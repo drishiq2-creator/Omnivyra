@@ -12,7 +12,7 @@ import { persistGrantedScopesByPlatformUser, normaliseScopes } from '../../../..
 import { logOAuthEvent, safeHost } from '../../../../backend/auth/oauthTelemetry';
 import { describeProviderError } from '../../../../backend/auth/safeErrorLog';
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
-import { refuseIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
 import { config } from '@/config';
 
 type MetaPageSummary = {
@@ -274,8 +274,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const userId = sessionUser.id;
     // TPIG (Phase B, WS-C): THE central integration-agreement gate for the server-verified company, BEFORE the token
     // exchange and before anything is persisted - a callback reached without the start route still stops here. This callback always also writes a Threads connection, so the Threads agreement is required too.
+    // A refusal redirects to the callback's error destination with code INTEGRATION_AGREEMENT_REQUIRED/UNREADABLE.
     // Mode 'off' (default) returns before any read.
-    if (await refuseIfNoIntegrationAgreement(res,
+    if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery(errDest, q),
       { organizationId: companyId, providerKey: 'social:instagram', entryPoint: 'oauth:instagram' },
       { organizationId: companyId, providerKey: 'social:threads', entryPoint: 'oauth:threads' })) return;
 

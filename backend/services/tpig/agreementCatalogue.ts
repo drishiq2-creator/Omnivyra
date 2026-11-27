@@ -20,7 +20,7 @@ import crmHubspot from '../../../config/integration-agreements/agreements/provid
 import salesNav from '../../../config/integration-agreements/agreements/provider-salesnav-linkedin_sales_navigator.json';
 
 export const PROVIDER_CATEGORIES = [
-  'social', 'community', 'crm', 'cms', 'webhook', 'data_vendor', 'custom_api', 'sending_domain', 'salesnav',
+  'social', 'community', 'crm', 'cms', 'webhook', 'data_vendor', 'custom_api', 'sending_domain', 'salesnav', 'analytics',
 ] as const;
 export type ProviderCategory = (typeof PROVIDER_CATEGORIES)[number];
 

@@ -1,5 +1,6 @@
 import { ownedDbTable } from '../db/writeOwner';
-import { integrationUseDecision, socialProviderKey } from './tpig/integrationGate';
+import { integrationUseDecisionFor, socialProviderKey } from './tpig/integrationGate';
+import { resolvePublishingOrganization } from './creator/publishingOrganizationResolver';
 /**
  * Engagement Ingestion Service
  *
@@ -750,15 +751,7 @@ const providerFailureStreaks = new Map<string, number>();
  */
 export async function ingestComments(
   scheduled_post_id: string,
-  opts: {
-    refreshBudget?: RefreshBudget;
-    /**
-     * TPIG (Phase B, WS-C): the post's owning company as the CALLER resolved it server-side (the engagement polling
-     * processor passes social_accounts.company_id). When given, THE central gate decides whether the account may be
-     * USED before its token is read; absent = no TPIG check at this call (callers not yet wired: see the WS-C report).
-     */
-    organizationId?: string | null;
-  } = {},
+  opts: { refreshBudget?: RefreshBudget } = {},
 ): Promise<IngestCommentsResult> {
   const post = await getScheduledPost(scheduled_post_id);
   if (!post) {
@@ -768,15 +761,16 @@ export async function ingestComments(
   if (!platformPostId) {
     return { success: false, ingested: 0, error: 'Post not yet published (no platform_post_id)' };
   }
-  if (opts.organizationId !== undefined) {
-    // In 'enforce' a closed decision skips this post with the reason recorded in `error` (no token read, no provider
-    // call, nothing written or deleted). Mode 'off' (default) returns before any read.
-    const tpigUse = await integrationUseDecision({
-      organizationId: opts.organizationId,
-      providerKey: socialProviderKey(post.platform) ?? '',
-    });
-    if (tpigUse.use === false) return { success: false, ingested: 0, error: tpigUse.reason };
-  }
+  // TPIG (Phase B, WS-C) USE gate, UNCONDITIONAL for every caller (polling processor, scheduler batch, LinkedIn
+  // workspace, /api/social/comments): the company is derived server-side from the post's OWN social account
+  // (resolvePublishingOrganization - social_accounts.company_id), never from the caller. An unresolvable or unreadable
+  // company fails closed in 'enforce'. Mode 'off' (default) returns before the company is resolved - no extra read.
+  // A refusal skips this post with the reason in `error` (no token read, no provider call, nothing written).
+  const tpigUse = await integrationUseDecisionFor({
+    providerKey: socialProviderKey(post.platform),
+    resolveOrganizationId: () => resolvePublishingOrganization({ socialAccountId: post.social_account_id || null }),
+  });
+  if (tpigUse.use === false) return { success: false, ingested: 0, error: tpigUse.reason };
   let token = await getToken(post.social_account_id);
   if (!token?.access_token) {
     return { success: false, ingested: 0, error: 'No access token for social account', failure: 'config' };

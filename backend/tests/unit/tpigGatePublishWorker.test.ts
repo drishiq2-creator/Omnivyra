@@ -357,3 +357,64 @@ describe('publishProcessor - TPIG use gate', () => {
     expect(post('sp-1').status).toBe('published');
   });
 });
+
+// ─── B-1(a): publishNow (manual publish route + cron safety net) ───────────
+describe('publishNow - TPIG use gate (before the claim and any provider call)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { publishNow } = require('../../services/publishNowService');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const orgResolver = require('../../services/creator/publishingOrganizationResolver');
+  const run = (id: string) => publishNow({ scheduled_post_id: id, social_account_id: ACCOUNT, user_id: USER, publish_source: 'test' });
+
+  test('mode unset: publishes as today; the company is not even resolved by the gate; ledger never read', async () => {
+    seedPost('sp-1');
+    const r = await run('sp-1');
+    expect(r.status).toBe('PUBLISHED');
+    expect(publishesFor('sp-1')).toBe(1);
+    expect(ledger.readTpigRows).not.toHaveBeenCalled();
+    expect(catalogue.getAgreementCatalogue).not.toHaveBeenCalled();
+    expect(assertSpy).not.toHaveBeenCalled();
+  });
+
+  test('enforce, no acceptance: no claim, no provider call; post failed with the TPIG code; result suppressed', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
+    seedPost('sp-1');
+    const r = await run('sp-1');
+    expect(r).toMatchObject({ status: 'FAILED', suppressed: true, code: 'TPIG_AGREEMENT_REQUIRED' });
+    expect(platformCalls).toEqual([]);
+    expect(post('sp-1').status).toBe('failed');
+    expect(post('sp-1').error_code).toBe('TPIG_AGREEMENT_REQUIRED');
+    expect(String(post('sp-1').error_message)).toContain('TPIG_AGREEMENT_REQUIRED:social:linkedin:required');
+    expect(orgResolver.resolvePublishingOrganization).toHaveBeenCalledWith({ socialAccountId: ACCOUNT });
+    expect(store.scheduled_posts).toHaveLength(1);
+  });
+
+  test('enforce, no acceptance, thread root: the thread orchestrator is never called', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
+    seedPost('sp-t', { is_thread_start: true });
+    const r = await run('sp-t');
+    expect(r).toMatchObject({ status: 'FAILED', suppressed: true });
+    expect(threadCalls).toEqual([]);
+  });
+
+  test('enforce, unresolvable company: fails closed (tenant_unresolved)', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, 'all'));
+    orgResolver.resolvePublishingOrganization.mockResolvedValueOnce(null);
+    seedPost('sp-1');
+    const r = await run('sp-1');
+    expect(r.message).toContain('tenant_unresolved');
+    expect(platformCalls).toEqual([]);
+  });
+
+  test('enforce, accepted: publishes (failing control)', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, 'all'));
+    seedPost('sp-1');
+    const r = await run('sp-1');
+    expect(r.status).toBe('PUBLISHED');
+    expect(publishesFor('sp-1')).toBe(1);
+  });
+});

@@ -321,6 +321,19 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // must show it as not posted.
       // (A literal, not the imported constant: suites that stub publishNowService
       // with only `publishNow` would otherwise compare against undefined.)
+      // TPIG (Phase B, WS-C): publishNow refused before any claim or provider call because the provider agreement is
+      // not in force (enforce mode only). The central route answer: 403 REQUIRED / 503 UNREADABLE.
+      if (result.code === 'TPIG_AGREEMENT_REQUIRED' || result.code === 'TPIG_AGREEMENT_UNREADABLE') {
+        const unreadable = result.code === 'TPIG_AGREEMENT_UNREADABLE';
+        return res.status(unreadable ? 503 : 403).json({
+          error: unreadable ? 'INTEGRATION_AGREEMENT_UNREADABLE' : 'INTEGRATION_AGREEMENT_REQUIRED',
+          status: result.status,
+          message: result.message,
+          platform: post.platform,
+          timestamp: result.timestamp,
+        });
+      }
+
       if (result.code === 'PRIOR_JOB_CANCEL_FAILED') {
         return res.status(503).json({
           status: result.status,

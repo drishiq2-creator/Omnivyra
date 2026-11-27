@@ -43,6 +43,7 @@ import { recordAuditEntry } from './creatorAuditTrailService';
 import { recordPublishFailure } from './creatorQueueReliabilityService';
 import { validateCreatorPublishSemanticsLive } from './creatorPublishValidation';
 import { publishThread } from './threadRuntime/threadPublishOrchestrator';
+import { integrationUseDecisionFor, socialProviderKey } from './tpig/integrationGate';
 import {
   classifyPublishAttempt,
   isPreCallClaim,
@@ -234,7 +235,7 @@ export type PublishNowResult = {
    * PUBLISH_NOW_PRIOR_JOB_CANCEL_FAILED. `post_fenced` says whether the row
    * was moved out of every publisher's reach ('cancelled').
    */
-  code?: typeof PUBLISH_NOW_PRIOR_JOB_CANCEL_FAILED;
+  code?: typeof PUBLISH_NOW_PRIOR_JOB_CANCEL_FAILED | 'TPIG_AGREEMENT_REQUIRED' | 'TPIG_AGREEMENT_UNREADABLE';
   post_fenced?: boolean;
   timestamp: string;
 };
@@ -674,6 +675,29 @@ export async function publishNow(input: PublishNowInput): Promise<PublishNowResu
     };
   }
 
+  // TPIG (Phase B, WS-C) USE gate - THE central gate for the post's owning company (resolved server-side from the
+  // connected account, the same resolver the queue worker uses; never caller-supplied) and its platform
+  // (platform -> social:<platform>). Mode 'off' (default): returns before the company is even resolved - no read of any
+  // kind, behaviour unchanged. 'enforce' + closed decision: NO claim, NO provider call; the post is marked failed with
+  // the TPIG code (a CAS on the status this run read, so another execution's claim is never overwritten; a row that
+  // already carries a platform post id is never rewritten) and the result is `suppressed` so callers write nothing.
+  const tpigRefusal = async (): Promise<PublishNowResult | null> => {
+    const use = await integrationUseDecisionFor({
+      providerKey: socialProviderKey(scheduledPost.platform),
+      resolveOrganizationId: () => resolvePublishingOrganization({
+        socialAccountId: social_account_id || scheduledPost.social_account_id || null,
+      }),
+    });
+    if (use.use === true) return null;
+    const message = `Publish blocked: integration agreement not in force (${use.reason})`;
+    const readStatus = typeof scheduledPost.status === 'string' ? scheduledPost.status : '';
+    if (readStatus && !scheduledPost.platform_post_id) {
+      await updateScheduledPostOnFailure(scheduled_post_id, message, readStatus, use.code).catch(() => undefined);
+    }
+    logger.warn('publishNow.tpig_refused', { surface: 'publishNow', publishSource: input.publish_source ?? 'unknown', scheduledPostId: scheduled_post_id, reason: use.reason });
+    return { status: 'FAILED', message, timestamp, suppressed: true, code: use.code };
+  };
+
   // Phase 1B.2.2 — thread orchestrator delegation.
   // If this row is the root of a multi-row thread (is_thread_start=TRUE),
   // hand off to the thread publish orchestrator instead of running the
@@ -689,6 +713,8 @@ export async function publishNow(input: PublishNowInput): Promise<PublishNowResu
   // orchestrator's per-node idempotency safely skips already-published nodes
   // and continues with unpublished ones (the resume-from-failed path).
   if (scheduledPost.is_thread_start === true) {
+    const refusedThread = await tpigRefusal();
+    if (refusedThread) return refusedThread;
     const threadResult = await publishThread({
       root_scheduled_post_id: scheduled_post_id,
       social_account_id,
@@ -738,6 +764,10 @@ export async function publishNow(input: PublishNowInput): Promise<PublishNowResu
       refusal: 'not_claimable',
     };
   }
+
+  // TPIG use gate (see tpigRefusal above): after the idempotent already-published answer, BEFORE the claim.
+  const refusedSingle = await tpigRefusal();
+  if (refusedSingle) return refusedSingle;
 
   // ── POST-LEVEL PUBLISH CLAIM ───────────────────────────────────────────
   //

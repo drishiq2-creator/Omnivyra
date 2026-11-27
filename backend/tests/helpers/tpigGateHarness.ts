@@ -106,6 +106,7 @@ export const __db = {
   set(table: string, row: Row): void { (dbState.rows[table] ??= []).push(row); },
   writes(): Array<{ table: string; op: string }> { return dbState.writes.map(({ table, op }) => ({ table, op })); },
   wrote(table: string): boolean { return dbState.writes.some((w) => w.table === table); },
+  payloads(table: string): unknown[] { return dbState.writes.filter((w) => w.table === table).map((w) => w.payload); },
   from(table: string): any {
     let op = 'select';
     let payload: any = null;
@@ -132,3 +133,9 @@ export const __db = {
     return chain;
   },
 };
+
+/** A recording fake CMS adapter: every method name called is pushed to __cmsCalls (answers an empty list). */
+export const __cmsCalls: string[] = [];
+export function __cmsCall(name: string) {
+  return async () => { __cmsCalls.push(name); return []; };
+}

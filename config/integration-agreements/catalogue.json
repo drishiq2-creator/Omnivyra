@@ -60,6 +60,7 @@
     { "key": "cms:shopify",       "category": "cms",     "name": "Shopify",      "integrationName": "Shopify store connection", "agreementId": "provider-cms-shopify", "entryPoints": ["integration:shopify"] },
     { "key": "cms:wix",           "category": "cms",     "name": "Wix",          "integrationName": "Wix site connection", "agreementId": "provider-cms-wix", "entryPoints": ["integration:wix"] },
     { "key": "cms:squarespace",   "category": "cms",     "name": "Squarespace",  "integrationName": "Squarespace site connection", "agreementId": "provider-cms-squarespace", "entryPoints": ["integration:squarespace"] },
+    { "key": "cms:wordpress_plugin", "category": "cms",     "name": "WordPress plugin", "integrationName": "Omnivyra WordPress plugin connection (site registration and sync)", "agreementId": "provider-cms-wordpress_plugin", "entryPoints": ["wordpress_plugin:connect"] },
     { "key": "webhook:lead_webhook", "category": "webhook", "name": "Lead webhook", "integrationName": "Inbound lead webhook", "agreementId": "provider-webhook-lead_webhook", "entryPoints": ["integration:lead_webhook"] },
 
     { "key": "data_vendor:apollo",     "category": "data_vendor", "name": "Apollo",     "integrationName": "Apollo data vendor (your own key)", "agreementId": "provider-data_vendor-apollo", "entryPoints": ["lead_source:apollo"] },
@@ -70,6 +71,9 @@
 
     { "key": "custom_api:tenant_defined", "category": "custom_api", "name": "Custom third-party API", "integrationName": "A third-party API your company defines or requests", "agreementId": "provider-custom_api-tenant_defined", "entryPoints": ["external_api:tenant", "external_api:enable", "external_api:request_approval"] },
     { "key": "sending_domain:ses", "category": "sending_domain", "name": "Email sending domain", "integrationName": "Sending domain (Amazon SES)", "agreementId": "provider-sending_domain-ses", "entryPoints": ["sending_domain:register"] },
+
+    { "key": "analytics:google_analytics",      "category": "analytics", "name": "Google Analytics",      "integrationName": "Google Analytics 4 property connection", "agreementId": "provider-analytics-google_analytics", "entryPoints": ["oauth:google_analytics"] },
+    { "key": "analytics:google_search_console", "category": "analytics", "name": "Google Search Console", "integrationName": "Google Search Console property connection", "agreementId": "provider-analytics-google_search_console", "entryPoints": ["oauth:google_search_console"] },
 
     { "key": "salesnav:linkedin_sales_navigator", "category": "salesnav", "name": "LinkedIn Sales Navigator", "integrationName": "Sales Navigator transfer into your Omnivyra tenant", "agreementId": "provider-salesnav-linkedin_sales_navigator", "immediateSuspension": true, "entryPoints": ["salesnav:gate"] }
   ]

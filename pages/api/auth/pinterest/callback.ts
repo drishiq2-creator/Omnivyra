@@ -10,7 +10,7 @@ import { checkAndGrantSetupCredits } from '../../../../backend/services/earnCred
 import { logOAuthEvent, safeHost } from '../../../../backend/auth/oauthTelemetry';
 import { describeProviderError, summarizeProviderBody } from '../../../../backend/auth/safeErrorLog';
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
-import { refuseIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -102,8 +102,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const userId = sessionUser.id;
     // TPIG (Phase B, WS-C): THE central integration-agreement gate for the server-verified company, BEFORE the token
     // exchange and before anything is persisted - a callback reached without the start route still stops here.
+    // A refusal redirects to the callback's error destination with code INTEGRATION_AGREEMENT_REQUIRED/UNREADABLE.
     // Mode 'off' (default) returns before any read.
-    if (await refuseIfNoIntegrationAgreement(res,
+    if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery(errDest, q),
       { organizationId: companyId, providerKey: 'social:pinterest', entryPoint: 'oauth:pinterest' })) return;
 
     const oauthCredentials = await getOAuthCredentialsForPlatform('pinterest');

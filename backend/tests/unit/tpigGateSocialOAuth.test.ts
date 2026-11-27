@@ -147,8 +147,27 @@ function expectProceeded(c: Case, res: any) {
     expect(new URL(String(res.redirectUrl)).searchParams.get('scope')).toBe(c.scope);
   }
 }
+/**
+ * The refusal answer: a START route answers the central JSON (403/503); a CALLBACK (SF-3) redirects to its own error
+ * destination with the machine code and provider, like its other failures - never raw JSON.
+ */
+function expectRefused(c: Case, res: any, code: 'INTEGRATION_AGREEMENT_REQUIRED' | 'INTEGRATION_AGREEMENT_UNREADABLE', provider?: string) {
+  if (c.kind === 'start') {
+    expect(res.statusCode).toBe(code === 'INTEGRATION_AGREEMENT_REQUIRED' ? 403 : 503);
+    expect(res.body).toMatchObject({ error: code, ...(provider ? { provider } : {}) });
+    expect(res.redirectUrl).toBeNull();
+  } else {
+    expect(res.statusCode).toBe(302);
+    expect(res.body).toBeUndefined();
+    const url = new URL(String(res.redirectUrl), 'http://x.test');
+    if (!c.flow) expect(url.pathname).toBe(c.mod.startsWith('community-ai/') ? '/community-ai/connectors' : '/back');
+    expect(url.searchParams.get('code')).toBe(code);
+    if (provider) expect(url.searchParams.get('provider')).toBe(provider);
+    expect(url.searchParams.get('error')).toBeTruthy();
+  }
+}
+
 function expectNothingDone(res: any) {
-  expect(res.redirectUrl).toBeNull();
   expect(getOAuthCredentialsForPlatform).not.toHaveBeenCalled();
   expect(fetchMock).not.toHaveBeenCalled();
   expect(saveToken).not.toHaveBeenCalled();
@@ -179,8 +198,8 @@ describe.each(CASES)('$name', (c) => {
     setTpigMode('enforce');
     ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
     const res = await run(c);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ error: 'INTEGRATION_AGREEMENT_REQUIRED', provider: c.providers[0], state: 'required' });
+    expectRefused(c, res, 'INTEGRATION_AGREEMENT_REQUIRED', c.providers[0]);
+    if (c.kind === 'start') expect(res.body).toMatchObject({ state: 'required' });
     expectNothingDone(res);
   });
 
@@ -197,8 +216,7 @@ describe.each(CASES)('$name', (c) => {
       setTpigMode('enforce');
       ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, [c.providers[0]]));
       const res = await run(c);
-      expect(res.statusCode).toBe(403);
-      expect(res.body).toMatchObject({ provider: c.providers[1] });
+      expectRefused(c, res, 'INTEGRATION_AGREEMENT_REQUIRED', c.providers[1]);
       expectNothingDone(res);
     });
   }
@@ -207,8 +225,7 @@ describe.each(CASES)('$name', (c) => {
     setTpigMode('enforce');
     ledger.readTpigRows.mockResolvedValue(LEDGER_UNREADABLE);
     const res = await run(c);
-    expect(res.statusCode).toBe(503);
-    expect(res.body).toMatchObject({ error: 'INTEGRATION_AGREEMENT_UNREADABLE' });
+    expectRefused(c, res, 'INTEGRATION_AGREEMENT_UNREADABLE');
     expectNothingDone(res);
   });
 });

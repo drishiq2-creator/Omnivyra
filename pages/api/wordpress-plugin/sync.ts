@@ -1,5 +1,6 @@
 import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { tpigErrorResponse } from '../../../backend/services/tpig/governanceService';
 import { syncWordPressPluginEvent } from '../../../backend/services/wordpressPluginService';
 
 function bearer(req: NextApiRequest): string {
@@ -13,7 +14,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const { event_type, payload, idempotency_key } = req.body || {};
   if (!token) return res.status(401).json({ error: 'Plugin bearer token is required' });
   if (!event_type) return res.status(400).json({ error: 'event_type is required' });
-  const result = await syncWordPressPluginEvent({
+  // TPIG (Phase B, WS-C): an inbound plugin sync is a USE of the integration; under 'enforce' without the agreement
+  // the external sender gets the central 403/503 answer (the service throws before anything is stored).
+  let result: Awaited<ReturnType<typeof syncWordPressPluginEvent>>;
+  try {
+  result = await syncWordPressPluginEvent({
     accessToken: token,
     eventType: String(event_type),
     payload: typeof payload === 'object' && payload !== null ? payload : {},
@@ -21,6 +26,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     nonce: typeof req.headers['x-omnivera-nonce'] === 'string' ? req.headers['x-omnivera-nonce'] : null,
     timestamp: typeof req.headers['x-omnivera-timestamp'] === 'string' ? req.headers['x-omnivera-timestamp'] : null,
   });
+  } catch (err) {
+    const tpig = tpigErrorResponse(err);
+    if (tpig) return res.status(tpig.status).json(tpig.body);
+    throw err;
+  }
   if (!result.accepted) return res.status(401).json({ error: 'Invalid plugin token' });
   return res.status(202).json(result);
 }

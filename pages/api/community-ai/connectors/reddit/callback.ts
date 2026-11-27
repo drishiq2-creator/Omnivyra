@@ -3,7 +3,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { saveToken } from '../../../../../backend/services/platformTokenService';
 import { dualWriteSocialAccount } from '../../../../../backend/auth/tokenStore';
 import { requireManageConnectors, getCommunityAiConnectorCallbackUrl, readConnectorOAuthState, withQuery } from '../utils';
-import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 import { persistGrantedScopesByPlatformUser, normaliseScopes } from '../../../../../backend/auth/oauthScopePersistence';
 import { logOAuthEvent, safeHost } from '../../../../../backend/auth/oauthTelemetry';
@@ -114,8 +114,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   // TPIG (Phase B, WS-C): THE central integration-agreement gate for the state-verified company, BEFORE the token
   // exchange and before anything is saved (the connector token AND the dualWriteSocialAccount row). A callback reached without the start route still stops
-  // here. Mode 'off' (default) returns before any read.
-  if (await refuseIfNoIntegrationAgreement(res,
+  // here; a refusal redirects back with code INTEGRATION_AGREEMENT_REQUIRED/UNREADABLE. Mode 'off' (default) returns
+  // before any read.
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
     { organizationId, providerKey: 'community:reddit', entryPoint: 'community:reddit' },
     { organizationId, providerKey: 'social:reddit', entryPoint: 'oauth:reddit' })) return;
 

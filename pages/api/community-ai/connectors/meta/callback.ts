@@ -4,7 +4,7 @@ import { saveToken } from '../../../../../backend/services/platformTokenService'
 import { isWhatsAppEnabled } from '../../../../../backend/services/whatsappAvailability';
 import { dualWriteSocialAccount } from '../../../../../backend/auth/tokenStore';
 import { requireManageConnectors, getCommunityAiConnectorCallbackUrl, readConnectorOAuthState, withQuery } from '../utils';
-import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 import { syncInstagramAndThreadsFromMeta } from '../../../../../backend/services/metaDerivedAccountsService';
 import { logOAuthEvent, safeHost } from '../../../../../backend/auth/oauthTelemetry';
@@ -119,8 +119,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   // TPIG (Phase B, WS-C): THE central integration-agreement gate for the state-verified company, BEFORE the token
   // exchange and before anything is saved (community:meta covers the Facebook/Instagram/WhatsApp connector tokens; social:facebook covers the dualWriteSocialAccount row (derived Instagram/Threads rows are gated at syncInstagramAndThreadsFromMeta)). A callback reached without the start route still stops
-  // here. Mode 'off' (default) returns before any read.
-  if (await refuseIfNoIntegrationAgreement(res,
+  // here; a refusal redirects back with code INTEGRATION_AGREEMENT_REQUIRED/UNREADABLE. Mode 'off' (default) returns
+  // before any read.
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
     { organizationId, providerKey: 'community:meta', entryPoint: 'community:meta' },
     { organizationId, providerKey: 'social:facebook', entryPoint: 'oauth:facebook' })) return;
 

@@ -16,7 +16,12 @@ import { loadAgreementCatalogue, resolveProvider } from '../../services/tpig/agr
 
 const ROOT = process.cwd();
 const read = (p: string) => readFileSync(join(ROOT, p), 'utf8');
-const GATE_CALLS = ['refuseIfNoIntegrationAgreement', 'assertIntegrationAgreements', 'assertIntegrationAgreement', 'integrationUseDecision'];
+const GATE_CALLS = [
+  'refuseIfNoIntegrationAgreement', 'redirectIfNoIntegrationAgreement', 'assertIntegrationAgreements',
+  'assertIntegrationAgreement', 'integrationUseDecision', 'integrationUseDecisionFor',
+];
+/** Every central-gate adapter call (used by the controls and the scans). */
+const ANY_GATE_CALL = /\b(refuseIfNoIntegrationAgreement|redirectIfNoIntegrationAgreement|assertIntegrationAgreements?|integrationUseDecision(For)?)\(/;
 
 /** The text of the first call to `callee(` starting at `from`, up to its balanced closing paren. */
 function callText(src: string, callee: string, from = 0): { at: number; text: string } | null {
@@ -102,8 +107,26 @@ const MATRIX: Row[] = [
   { cat: '10 workers', file: 'backend/queue/jobProcessors/publishProcessor.ts', fn: 'processPublishJobInner', needs: ['params.organizationId', 'socialProviderKey(scheduledPost.platform)'], guarded: 'publishToPlatform(scheduled_post_id', providers: [] },
   { cat: '10 workers', file: 'backend/jobs/analyticsIngestionJob.ts', fn: 'runDailyGrowthIngestion', needs: ['account.company_id', 'socialProviderKey(account.platform)'], guarded: 'getToken(account.id)', providers: [] },
   { cat: '10 workers', file: 'backend/jobs/analyticsIngestionJob.ts', fn: 'runPendingPostPolls', needs: ['poll.company_id', 'socialProviderKey(platform)'], guarded: 'getToken(accountId)', providers: [] },
-  { cat: '10 workers', file: 'backend/services/engagementIngestionService.ts', fn: 'ingestComments', needs: ['opts.organizationId', 'socialProviderKey(post.platform)'], guarded: 'getToken(post.social_account_id)', providers: [] },
-  { cat: '10 workers', file: 'backend/queue/jobProcessors/engagementPollingProcessor.ts', fn: 'processEngagementPollingJob', needs: [], guarded: '', providers: [] },
+  { cat: '10 workers', file: 'backend/services/engagementIngestionService.ts', fn: 'ingestComments', needs: ['socialProviderKey(post.platform)', 'resolvePublishingOrganization({ socialAccountId: post.social_account_id'], guarded: 'getToken(post.social_account_id)', providers: [] },
+  // ── review follow-up (B-1 a/c/d) ──
+  { cat: '10 workers', file: 'backend/services/publishNowService.ts', fn: 'publishNow', needs: ['socialProviderKey(scheduledPost.platform)', 'resolvePublishingOrganization('], guarded: 'publishThread({', providers: [] },
+  { cat: '1b analytics OAuth', file: 'pages/api/analytics/connect/google.ts', fn: 'handler', needs: ['`analytics:${capability}`', '`oauth:${capability}`'], guarded: 'await connector(', providers: ['analytics:google_analytics', 'analytics:google_search_console'], entryPoints: ['oauth:google_analytics', 'oauth:google_search_console'] },
+  { cat: '1b analytics OAuth', file: 'pages/api/analytics/connect/google/callback.ts', fn: 'handler', needs: ['`analytics:${tpigCapability}`', 'decodedState.companyId'], guarded: 'handleGoogleOAuthCallback({', providers: [] },
+  { cat: '4b WordPress plugin', file: 'pages/api/wordpress-plugin/register.ts', fn: 'handler', needs: ["'cms:wordpress_plugin'", "'wordpress_plugin:connect'"], guarded: 'registerWordPressPlugin({', providers: ['cms:wordpress_plugin'], entryPoints: ['wordpress_plugin:connect'] },
+  { cat: '4b WordPress plugin', file: 'pages/api/wordpress-plugin/setup-session.ts', fn: 'handler', needs: ["'cms:wordpress_plugin'"], guarded: 'createWordPressSetupSession({', providers: ['cms:wordpress_plugin'] },
+  { cat: '4b WordPress plugin', file: 'backend/services/wordpressPluginSetupService.ts', fn: 'consumeWordPressSetupSession', needs: ["'cms:wordpress_plugin'", '(session as any).company_id'], guarded: 'createWebsite({', providers: ['cms:wordpress_plugin'] },
+  { cat: '4b WordPress plugin', file: 'backend/services/wordpressPluginService.ts', fn: 'exchangeWordPressPluginToken', needs: ["'cms:wordpress_plugin'", '(data as any).company_id'], guarded: "ownedDbTable('wordpress_plugin_registrations')\n    .update", providers: ['cms:wordpress_plugin'] },
+  { cat: '4b WordPress plugin', file: 'backend/services/wordpressPluginService.ts', fn: 'syncWordPressPluginEvent', needs: ["'cms:wordpress_plugin'", 'auth.companyId'], guarded: "ownedDbTable('wordpress_plugin_events')", providers: ['cms:wordpress_plugin'] },
+  { cat: '5b use: lead webhook', file: 'backend/services/intelligence/outboundCrmSyncService.ts', fn: 'syncToCrm', needs: ["'integration:lead_webhook'"], guarded: 'resolveWebhookDestination(companyId)', providers: ['webhook:lead_webhook'], entryPoints: ['integration:lead_webhook'] },
+  { cat: '5b use: lead webhook', file: 'backend/services/integrationService.ts', fn: 'sendLead', needs: ["'integration:lead_webhook'"], guarded: "getActiveIntegration(companyId, 'lead_webhook')", providers: [] },
+  { cat: '4c use: CMS publishing', file: 'backend/services/integrationService.ts', fn: 'publishBlog', needs: ['`integration:${type}`'], guarded: 'adapter.publishPost(', providers: [] },
+  { cat: '4c use: CMS publishing', file: 'backend/services/publishingJobService.ts', fn: 'executeClaimedPublishingJob', needs: ['job.company_id', '`integration:${job.provider}`'], guarded: 'getCmsAdapter(job.provider)', providers: [] },
+  { cat: '4c use: CMS publishing', file: 'backend/services/intelligence/cmsReconciliationService.ts', fn: 'buildCmsReconciliationReport', needs: ['`integration:${cmsProvider}`'], guarded: 'getCmsAdapter(cmsProvider)', providers: [] },
+  { cat: '6b use: custom API', file: 'backend/services/externalApi/execution.ts', fn: 'executeWithAccountLoop', needs: ['input.source.company_id', "'custom_api:tenant_defined'"], guarded: 'fetchWithRetry(', providers: ['custom_api:tenant_defined'] },
+  { cat: '8b use: data vendor', file: 'backend/services/enrichment/providers/credentials.ts', fn: 'makeTenantCredentialPort', needs: ['`lead_source:${'], guarded: 'const state = await resolveCredentialState(input);', providers: [] },
+  { cat: '2b use: community connectors', file: 'backend/services/platformTokenService.ts', fn: 'getToken', needs: ['communityProviderKey(normalized)', 'organization_id'], guarded: 'resolveSocialAccountIdForOrg(organization_id', providers: [] },
+  { cat: '10 workers', file: 'backend/services/providerReconciliation/reconcileRow.ts', fn: 'reconcileRow', needs: ['socialProviderKey(row.platform)', 'row.social_account_id'], guarded: 'verifyPublishedPost({', providers: [] },
+  { cat: '10 workers', file: 'pages/api/accounts/[platform]/test.ts', fn: 'handler', needs: ['account.company_id'], guarded: 'getToken(account.id)', providers: [] },
   { cat: '10 workers', file: 'backend/services/whatsappBroadcastService.ts', fn: 'processBatch', needs: ["'social:whatsapp'", 'account.company_id'], guarded: 'getValidAccessToken(broadcast.social_account_id)', providers: ['social:whatsapp'] },
 ];
 /** Where the search for the gate call starts (a stable line of the function, never the gate call itself). */
@@ -113,6 +136,9 @@ const anchorFor = (_src: string, r: Row): string => {
   if (r.fn === 'handler (default set)') return 'const existingSet';
   if (r.fn === 'handler approve') return "if (resolvedAction === 'approve'";
   if (r.fn === 'handleExternalApisPost (tenant)') return 'const resolvedApiKeyEnv';
+  if (r.fn === 'getToken') return 'export const getToken = async (';
+  if (r.fn === 'makeTenantCredentialPort') return 'async resolveCredential(input)';
+  if (r.fn === 'executeWithAccountLoop') return 'export async function executeWithAccountLoop(';
   if (r.fn.startsWith('handler')) return 'async function handler(';
   return `function ${r.fn}(`;
 };
@@ -143,7 +169,7 @@ describe.each(MATRIX.filter((r) => r.guarded))('$cat | $file : $fn', (r) => {
     const start = src.indexOf(a);
     expect(start).toBeGreaterThanOrEqual(0);
     // removed: every central-gate call after the anchor renamed away
-    const removed = src.slice(0, start) + src.slice(start).replace(/\b(refuseIfNoIntegrationAgreement|assertIntegrationAgreements?|integrationUseDecision)\(/g, 'noGate(');
+    const removed = src.slice(0, start) + src.slice(start).replace(new RegExp(ANY_GATE_CALL.source, 'g'), 'noGate(');
     expect(pin(removed, a, r.needs, r.guarded)).toMatch(/no central-gate call/);
     // wrong key: the first needed token replaced
     expect(pin(src.split(r.needs[0]).join('WRONG_TOKEN'), a, r.needs, r.guarded)).toMatch(/no central-gate call/);
@@ -153,12 +179,38 @@ describe.each(MATRIX.filter((r) => r.guarded))('$cat | $file : $fn', (r) => {
   });
 });
 
-describe('engagement polling passes the server-resolved org into the gated ingestComments', () => {
+describe('publishNow: the gate runs on BOTH paths before any claim or provider call', () => {
+  const src = read('backend/services/publishNowService.ts');
+  const body = src.slice(src.indexOf('export async function publishNow('));
+  const order = (b: string) => ({
+    thread: [b.indexOf('await tpigRefusal()'), b.indexOf('publishThread({')],
+    single: [b.lastIndexOf('await tpigRefusal()'), b.indexOf('claimScheduledPostForPublish(')],
+  });
+  it('pin: refusal checked before publishThread and before the post-level claim', () => {
+    const o = order(body);
+    expect(o.thread[0]).toBeGreaterThan(0);
+    expect(o.thread[0]).toBeLessThan(o.thread[1]);
+    expect(o.single[0]).toBeGreaterThan(o.thread[1]);
+    expect(o.single[0]).toBeLessThan(o.single[1]);
+  });
+  it('failing control: removing the single-row check is detected', () => {
+    const i = body.lastIndexOf('await tpigRefusal()');
+    const mutated = body.slice(0, i) + 'await noGate()' + body.slice(i + 'await tpigRefusal()'.length);
+    const o = order(mutated);
+    expect(o.single[0] > o.thread[1] && o.single[0] < o.single[1]).toBe(false);
+  });
+});
+
+describe('ingestComments is gated for EVERY caller (no caller-supplied company)', () => {
   it('pin + control', () => {
-    const src = read('backend/queue/jobProcessors/engagementPollingProcessor.ts');
-    const re = /ingestComments\(postId, \{ refreshBudget, organizationId: orgId \}\)/;
-    expect(src).toMatch(re);
-    expect(src.replace('organizationId: orgId', '')).not.toMatch(re);
+    const src = read('backend/services/engagementIngestionService.ts');
+    const fn = src.slice(src.indexOf('export async function ingestComments('));
+    const gate = callText(fn, 'integrationUseDecisionFor');
+    expect(gate).not.toBeNull();
+    expect(gate!.text).not.toMatch(/opts\./);
+    expect(fn.slice(0, gate!.at)).not.toMatch(/if \(opts\./);
+    const mutated = fn.replace('const tpigUse = await integrationUseDecisionFor(', 'if (opts.organizationId) await integrationUseDecisionFor(');
+    expect(mutated.slice(0, callText(mutated, 'integrationUseDecisionFor')!.at)).toMatch(/if \(opts\./);
   });
 });
 
@@ -178,7 +230,7 @@ function walk(dir: string, out: string[] = []): string[] {
   }
   return out;
 }
-const hasGate = (src: string) => /\b(refuseIfNoIntegrationAgreement|assertIntegrationAgreements?)\(/.test(src);
+const hasGate = (src: string) => ANY_GATE_CALL.test(src);
 const ungated = (files: Array<[string, string]>) => files.filter(([f, s]) => PERSIST.test(s) && !REFRESH_ALLOWLIST.has(f) && !hasGate(s)).map(([f]) => f);
 
 describe('every token / social-account persistence caller is gated (keyed from the call)', () => {
@@ -192,5 +244,60 @@ describe('every token / social-account persistence caller is gated (keyed from t
   it('failing control: a synthetic callback that saves a token without the gate is reported', () => {
     expect(ungated([['pages/api/auth/newprovider/callback.ts', "await setToken(accountId, tokenObj);"]])).toEqual(['pages/api/auth/newprovider/callback.ts']);
     expect(ungated([['pages/api/auth/newprovider/callback.ts', "if (await refuseIfNoIntegrationAgreement(res, {})) return;\nawait setToken(a, t);"]])).toEqual([]);
+  });
+});
+
+// ── B-1 e: scan keyed on callers of the provider-USE seams ───────────────────────────────────────────────────────
+const USE_SEAM = /\b(publishToPlatform|publishThread|getToken|getCmsAdapter)\(/;
+const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/[^\n]*/g, '$1');
+/** Callers that may use a seam ungated - each with the reason (removing/refreshing access, definitions, diagnostics). */
+const USE_ALLOWLIST: Record<string, string> = {
+  'backend/auth/tokenStore.ts': 'defines getToken (the token store itself)',
+  'backend/auth/tokenRefreshFlows.ts': 'token REFRESH - renewing access must always work',
+  'backend/auth/metaAuthService.ts': 'Meta token REFRESH/exchange - renewing access must always work',
+  'backend/services/tenantCredentialDisconnect.ts': 'DISCONNECT - removing access must always work',
+  'backend/adapters/platformAdapter.ts': 'defines publishToPlatform; its callers (publishProcessor, publishNow, threadPublishOrchestrator) are gated / reached only via gated callers',
+  'backend/services/threadRuntime/threadPublishOrchestrator.ts': 'defines publishThread; reached only from publishProcessor and publishNow, both gated before the call',
+  'backend/services/socialPlatformPublisher.ts': 'deprecated module with no importer (asserted below); its publishToPlatform is a local function',
+  'backend/services/cms/registry.ts': 'defines getCmsAdapter',
+  'backend/services/integrationHealthService.ts': 'credential-validity diagnostic (health check), same class as token refresh: verifies access, moves no tenant content',
+  'backend/services/integrations/healthProbeService.ts': 'credential-validity probe (same class as token refresh)',
+  'pages/api/social-accounts/verify-config.ts': 'credential-validity diagnostic for the connect screen',
+  'pages/api/super-admin/linkedin-media-smoke-test.ts': 'platform-operator smoke test (Super Admin), not tenant use',
+  'backend/services/communityAiActionExecutorContracts.ts': 'community token via platformTokenService.getToken, which is gated',
+  'backend/services/communityAiScheduler.ts': 'community token via platformTokenService.getToken, which is gated',
+  'backend/services/connectors/redditListeningConnector.ts': 'community token via platformTokenService.getToken, which is gated',
+  'backend/services/providerReconciliation/providers/facebookReconciliation.ts': 'provider lookup reached only via reconcileRow, which is gated',
+  'backend/services/providerReconciliation/providers/instagramReconciliation.ts': 'provider lookup reached only via reconcileRow, which is gated',
+  'backend/services/providerReconciliation/providers/linkedinReconciliation.ts': 'provider lookup reached only via reconcileRow, which is gated',
+  'backend/services/providerReconciliation/providers/twitterReconciliation.ts': 'provider lookup reached only via reconcileRow, which is gated',
+};
+const useUngated = (files: Array<[string, string]>) =>
+  files.filter(([f, src]) => { const code = stripComments(src); return USE_SEAM.test(code) && !(f in USE_ALLOWLIST) && !ANY_GATE_CALL.test(code); }).map(([f]) => f);
+
+describe('B-1 e: every caller of a provider-use seam is gated or allow-listed with a reason', () => {
+  const files = [...walk('pages/api'), ...walk('backend'), ...walk('lib')]
+    .map((f) => [relative(ROOT, join(ROOT, f)).replace(/\\/g, '/'), read(f)] as [string, string]);
+  it('the scan is not vacuous', () => {
+    expect(files.filter(([, s2]) => USE_SEAM.test(stripComments(s2))).length).toBeGreaterThanOrEqual(15);
+  });
+  it('no ungated, un-allow-listed caller', () => {
+    expect(useUngated(files)).toEqual([]);
+  });
+  it('every allow-list entry still exists and still calls a seam (no stale exemptions)', () => {
+    const byName = new Map(files);
+    for (const f of Object.keys(USE_ALLOWLIST)) {
+      expect([f, byName.has(f)]).toEqual([f, true]);
+      expect([f, USE_SEAM.test(stripComments(byName.get(f)!))]).toEqual([f, true]);
+    }
+  });
+  it('the deprecated socialPlatformPublisher has no importer', () => {
+    expect(files.filter(([f, s2]) => f !== 'backend/services/socialPlatformPublisher.ts' && /socialPlatformPublisher['"]/.test(s2)).map(([f]) => f)).toEqual([]);
+  });
+  it('failing controls: an ungated synthetic caller is reported; a comment mention is not a call', () => {
+    expect(useUngated([['backend/services/newPoller.ts', 'const t = await getToken(acc.id); await fetch(u);']])).toEqual(['backend/services/newPoller.ts']);
+    expect(useUngated([['backend/services/newPublisher.ts', 'await publishToPlatform(id, acc);']])).toEqual(['backend/services/newPublisher.ts']);
+    expect(useUngated([['backend/services/newPoller.ts', "const u = await integrationUseDecisionFor({ resolveOrganizationId: f }); if (u.use) await getToken(a);"]])).toEqual([]);
+    expect(useUngated([['backend/services/doc.ts', '// we call getToken( elsewhere']])).toEqual([]);
   });
 });

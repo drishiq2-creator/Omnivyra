@@ -312,3 +312,63 @@ describe('data vendor: the acknowledgement stays first and independent', () => {
     expect(ledger.readTpigRows).not.toHaveBeenCalled();
   });
 });
+
+// ─── NIT: a credential-ROTATION-only update is never gated (rotating/removing secrets always works) ───────────────
+describe('updateIntegration: credential rotation is not gated; any other change is', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { isCredentialRotationOnly } = require('../../services/integrationService');
+  const stored = { id: 'int-9', company_id: ORG, type: 'lead_webhook', name: 'Hook', website_connection_id: 'conn-1', created_by: USER,
+    config: { webhook_url: 'https://hooks.example.test/in', signing_mode: 'signed', webhook_secret: 'old-secret' } };
+  const put = (body: Record<string, unknown>) => call(route('integrations/[id]'), { method: 'PUT', query: { id: 'int-9', company_id: ORG }, body });
+  beforeEach(() => { db.set('company_integrations', stored); setTpigMode('enforce'); ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, [])); });
+
+  it('pure classifier (with failing controls)', () => {
+    const cfg = { webhook_url: 'https://hooks.example.test/in', signing_mode: 'signed', webhook_secret: 'new-secret' };
+    expect(isCredentialRotationOnly(stored, { config: cfg })).toBe(true);
+    expect(isCredentialRotationOnly(stored, { config: cfg, name: 'Hook' })).toBe(true);
+    expect(isCredentialRotationOnly(stored, { config: { ...cfg, webhook_url: 'https://evil.example.test/' } })).toBe(false);
+    expect(isCredentialRotationOnly(stored, { config: { ...cfg, signing_mode: 'legacy' } })).toBe(false);
+    expect(isCredentialRotationOnly(stored, { config: cfg, name: 'Renamed' })).toBe(false);
+    expect(isCredentialRotationOnly(stored, { config: cfg, websiteId: 'web-2' })).toBe(false);
+    expect(isCredentialRotationOnly(stored, { name: 'Hook' })).toBe(false);
+    expect(isCredentialRotationOnly(stored, { config: { webhook_url: 'https://hooks.example.test/in', signing_mode: 'signed' } })).toBe(false);
+  });
+  it('enforce, nothing accepted: rotating the secret succeeds and the new secret is stored; the ledger is not consulted', async () => {
+    const res = await put({ config: { webhook_url: 'https://hooks.example.test/in', signing_mode: 'signed', webhook_secret: 'new-secret' } });
+    expect(res.statusCode).toBe(200);
+    expect(credService.upsertConnectionCredentials).toHaveBeenCalled();
+    expect(ledger.readTpigRows).not.toHaveBeenCalled();
+  });
+  it('enforce, nothing accepted: changing the destination with the secret is refused (control)', async () => {
+    const res = await put({ config: { webhook_url: 'https://other.example.test/in', signing_mode: 'signed', webhook_secret: 'new-secret' } });
+    expect(res.statusCode).toBe(403);
+    expect(credService.upsertConnectionCredentials).not.toHaveBeenCalled();
+    expect(db.writes()).toEqual([]);
+  });
+});
+
+// ─── B-1(d): direct USE senders in integrationService ───────────────────────────────────────────────────────────
+describe('sendLead / publishBlog use gates', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { sendLead, publishBlog } = require('../../services/integrationService');
+  it('sendLead: mode unset reads the integration as today; enforce + none sends nothing and reads no integration', async () => {
+    const before = db.writes().length;
+    await sendLead(ORG, { name: 'n' });
+    expect(ledger.readTpigRows).not.toHaveBeenCalled();
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await sendLead(ORG, { name: 'n' });
+    expect(warn.mock.calls.some((c) => String(JSON.stringify(c)).includes('TPIG_AGREEMENT_REQUIRED:webhook:lead_webhook'))).toBe(true);
+    expect(db.writes().length).toBe(before);
+  });
+  it('publishBlog: mode unset proceeds to the integration lookup; enforce + none refuses; accepted proceeds (control)', async () => {
+    expect((await publishBlog(ORG, { title: 't', content: 'c' })).message).toBe('No active wordpress integration found.');
+    expect(ledger.readTpigRows).not.toHaveBeenCalled();
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
+    expect((await publishBlog(ORG, { title: 't', content: 'c' })).message).toContain('TPIG_AGREEMENT_REQUIRED:cms:wordpress');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, 'all'));
+    expect((await publishBlog(ORG, { title: 't', content: 'c' })).message).toBe('No active wordpress integration found.');
+  });
+});

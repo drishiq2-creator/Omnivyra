@@ -13,7 +13,7 @@
  * as before. Removing access (disconnect, revoke, delete) and token refresh are deliberately never routed through here.
  */
 import {
-  assertIntegrationAgreement, type DecideRequest, TpigAgreementRequired, TpigAgreementUnreadable, tpigErrorResponse,
+  assertIntegrationAgreement, type DecideRequest, TpigAgreementRequired, TpigAgreementUnreadable, tpigEnforcementMode, tpigErrorResponse,
 } from './governanceService';
 
 /**
@@ -68,5 +68,75 @@ export async function integrationUseDecision(req: DecideRequest): Promise<Integr
       return { use: false, code: 'TPIG_AGREEMENT_REQUIRED', reason: `TPIG_AGREEMENT_REQUIRED:${e.decision.providerKey ?? 'unresolved'}:${e.decision.state}` };
     }
     throw e;
+  }
+}
+
+/**
+ * The Community-AI connector provider key for a stored platform name. One Meta connector covers Facebook, Instagram
+ * and WhatsApp (catalogue: community:meta); 'twitter' is X. Unknown platforms resolve to a key the catalogue does not
+ * hold, which the central gate answers 'provider_unresolved' (closed).
+ */
+export function communityProviderKey(platform: unknown): string | null {
+  if (typeof platform !== 'string' || !platform.trim()) return null;
+  const p = platform.trim().toLowerCase();
+  if (p === 'facebook' || p === 'instagram' || p === 'whatsapp' || p === 'meta') return 'community:meta';
+  return `community:${p === 'twitter' ? 'x' : p}`;
+}
+
+/**
+ * Worker adapter for a USE whose company is not yet known at the call site. In mode 'off' it returns before the
+ * company is resolved (no extra read of any kind); otherwise the company is resolved server-side and an unresolvable
+ * or unreadable company is passed on as null, which the central gate answers 'tenant_unresolved' (closed).
+ */
+export async function integrationUseDecisionFor(input: {
+  providerKey?: string | null;
+  entryPoint?: string;
+  resolveOrganizationId: () => Promise<string | null | undefined>;
+}): Promise<IntegrationUse> {
+  if (tpigEnforcementMode() === 'off') return { use: true };
+  let organizationId: string | null = null;
+  try {
+    organizationId = (await input.resolveOrganizationId()) ?? null;
+  } catch {
+    organizationId = null;
+  }
+  return integrationUseDecision({
+    organizationId,
+    ...(input.providerKey !== undefined ? { providerKey: input.providerKey ?? '' } : {}),
+    ...(input.entryPoint ? { entryPoint: input.entryPoint } : {}),
+  });
+}
+
+/** `base` with `params` appended as a query string (keeps an existing query). */
+export function appendQuery(base: string, params: Record<string, string>): string {
+  return `${base}${base.includes('?') ? '&' : '?'}${new URLSearchParams(params).toString()}`;
+}
+
+interface RedirectResponse { redirect(url: string): unknown }
+
+/**
+ * Browser-redirect adapter for OAuth CALLBACKS: on refusal the user is sent back to the callback's own error
+ * destination (like every other callback failure) with a human message, the machine code
+ * (INTEGRATION_AGREEMENT_REQUIRED / INTEGRATION_AGREEMENT_UNREADABLE) and the provider key. Returns true when it
+ * redirected. Any non-TPIG error is rethrown untouched.
+ */
+export async function redirectIfNoIntegrationAgreement(
+  res: RedirectResponse,
+  toUrl: (params: Record<string, string>) => string,
+  ...reqs: DecideRequest[]
+): Promise<boolean> {
+  try {
+    await assertIntegrationAgreements(reqs);
+    return false;
+  } catch (e) {
+    const answer = tpigErrorResponse(e);
+    if (!answer) throw e;
+    const code = String(answer.body.error);
+    const provider = String(answer.body.provider ?? '');
+    const message = code === 'INTEGRATION_AGREEMENT_UNREADABLE'
+      ? 'The integration agreement could not be verified - please try again'
+      : 'Your company must accept the integration agreement for this provider before connecting it';
+    res.redirect(toUrl({ error: message, code, provider }));
+    return true;
   }
 }

@@ -35,6 +35,9 @@ jest.mock('../../services/analyticsNormalizationService', () => ({
 }));
 jest.mock('../../db/platformMetricsSnapshotStore', () => ({ getLatestSnapshotsPerPlatform: jest.fn(async () => []) }));
 jest.mock('../../db/queries', () => ({ getScheduledPost: jest.fn() }));
+jest.mock('../../services/creator/publishingOrganizationResolver', () => ({
+  resolvePublishingOrganization: jest.fn(async () => '11111111-1111-4111-8111-111111111111'),
+}));
 jest.mock('../../services/jobRunner', () => ({
   runJob: jest.fn(async (_o: unknown, fn: () => Promise<unknown>) => ({ status: 'completed', result: await fn() })),
 }));
@@ -62,6 +65,7 @@ const ingester = require('../../services/platformAnalyticsIngester');
 const norm = require('../../services/analyticsNormalizationService');
 const queries = require('../../db/queries');
 const metaAuth = require('../../auth/metaAuthService');
+const orgResolver = require('../../services/creator/publishingOrganizationResolver');
 const { runDailyGrowthIngestion, runPendingPostPolls } = require('../../jobs/analyticsIngestionJob');
 const { processEngagementPollingJob } = require('../../queue/jobProcessors/engagementPollingProcessor');
 const { processBatch } = require('../../services/whatsappBroadcastService');
@@ -153,6 +157,14 @@ describe('engagement polling (processEngagementPollingJob -> ingestComments)', (
     expect(tokenStore.getToken).toHaveBeenCalledWith('acc-9');
     expect(r.failures_count).toBe(1);
     expect(ledger.readTpigRows).not.toHaveBeenCalled();
+    // off mode: the company is not even resolved (no extra read) and the central gate is not consulted
+    expect(orgResolver.resolvePublishingOrganization).not.toHaveBeenCalled();
+    expect(assertSpy).not.toHaveBeenCalled();
+  });
+  it('enforce: the company is derived from the post own social account (never the caller)', async () => {
+    enforceAll();
+    await processEngagementPollingJob();
+    expect(orgResolver.resolvePublishingOrganization).toHaveBeenCalledWith({ socialAccountId: 'acc-9' });
     expect(assertSpy.mock.calls[0][0]).toMatchObject({ organizationId: ORG, providerKey: 'social:youtube' });
   });
   it('enforce, no acceptance: skipped with the reason; the token is never read', async () => {
@@ -192,5 +204,45 @@ describe('WhatsApp broadcast (processBatch)', () => {
     enforceAll();
     await processBatch('b-1', ['r-1']);
     expect(metaAuth.getValidAccessToken).toHaveBeenCalled();
+  });
+});
+
+describe('ingestComments called DIRECTLY (scheduler batch, LinkedIn workspace, /api/social/comments): gated with no caller input', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { ingestComments } = require('../../services/engagementIngestionService');
+  beforeEach(() => {
+    queries.getScheduledPost.mockResolvedValue({ id: 'sp-7', platform: 'linkedin', platform_post_id: 'li-7', social_account_id: 'acc-7' });
+    tokenStore.getToken.mockResolvedValue(null);
+  });
+  it('mode unset: unchanged (token read), no company resolution, ledger never read', async () => {
+    await ingestComments('sp-7');
+    expect(tokenStore.getToken).toHaveBeenCalledWith('acc-7');
+    expect(orgResolver.resolvePublishingOrganization).not.toHaveBeenCalled();
+    expect(ledger.readTpigRows).not.toHaveBeenCalled();
+  });
+  it('enforce, no acceptance: refused with the reason; token never read', async () => {
+    enforceNone();
+    const r = await ingestComments('sp-7');
+    expect(r).toMatchObject({ success: false, ingested: 0 });
+    expect(r.error).toContain('TPIG_AGREEMENT_REQUIRED:social:linkedin');
+    expect(tokenStore.getToken).not.toHaveBeenCalled();
+  });
+  it('enforce, company unresolvable from the account: fails closed even with everything accepted', async () => {
+    enforceAll();
+    orgResolver.resolvePublishingOrganization.mockResolvedValueOnce(null);
+    const r = await ingestComments('sp-7');
+    expect(r.error).toContain('tenant_unresolved');
+    expect(tokenStore.getToken).not.toHaveBeenCalled();
+  });
+  it('enforce, unreadable company lookup: fails closed', async () => {
+    enforceAll();
+    orgResolver.resolvePublishingOrganization.mockRejectedValueOnce(new Error('read failed'));
+    const r = await ingestComments('sp-7');
+    expect(r.error).toContain('tenant_unresolved');
+  });
+  it('enforce, accepted: token read (control)', async () => {
+    enforceAll();
+    await ingestComments('sp-7');
+    expect(tokenStore.getToken).toHaveBeenCalledWith('acc-7');
   });
 });
