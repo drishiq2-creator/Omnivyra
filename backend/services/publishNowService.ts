@@ -679,8 +679,8 @@ export async function publishNow(input: PublishNowInput): Promise<PublishNowResu
   // connected account, the same resolver the queue worker uses; never caller-supplied) and its platform
   // (platform -> social:<platform>). Mode 'off' (default): returns before the company is even resolved - no read of any
   // kind, behaviour unchanged. 'enforce' + closed decision: NO claim, NO provider call; the post is marked failed with
-  // the TPIG code (a CAS on the status this run read, so another execution's claim is never overwritten; a row that
-  // already carries a platform post id is never rewritten) and the result is `suppressed` so callers write nothing.
+  // the TPIG code ONLY when it is a plain, untouched 'scheduled' row (see N-1 below; any other row is left exactly as
+  // it is) and the result is `suppressed` so callers write nothing.
   const tpigRefusal = async (): Promise<PublishNowResult | null> => {
     const use = await integrationUseDecisionFor({
       providerKey: socialProviderKey(scheduledPost.platform),
