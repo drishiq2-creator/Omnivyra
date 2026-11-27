@@ -150,6 +150,7 @@ DECLARE
   v_user uuid := (p->>'accepted_by')::uuid;
   v_kind text := p->>'agreement_kind';
   v_idem text := p->>'idempotency_key';
+  v_scopes jsonb := CASE WHEN jsonb_typeof(p->'accepted_scopes') = 'array' THEN p->'accepted_scopes' ELSE '[]'::jsonb END;
   v_existing record;
   v_consent uuid;
   v_doc uuid;
@@ -180,7 +181,7 @@ BEGIN
   VALUES (v_org, p->>'platform',
           CASE v_kind WHEN 'general' THEN 'tpig_general_agreement' ELSE 'tpig_provider_agreement' END,
           p->>'agreement_version', v_user, (p->>'accepted_at')::timestamptz,
-          coalesce(p->'accepted_scopes', '[]'::jsonb), 'ui', coalesce(p->'consent_metadata', '{}'::jsonb))
+          v_scopes, 'ui', CASE WHEN jsonb_typeof(p->'consent_metadata') = 'object' THEN p->'consent_metadata' ELSE '{}'::jsonb END)
   RETURNING id INTO v_consent;
 
   INSERT INTO public.integration_agreement_documents (
@@ -189,8 +190,10 @@ BEGIN
     accepted_by_role, legal_company_name, authority_declaration, accepted_at, accepted_timezone, idempotency_key)
   VALUES (
     v_org, v_consent, v_kind, p->>'provider_key', p->>'integration_name', p->>'agreement_id', p->>'agreement_version',
-    p->>'agreement_status', p->>'accepted_text', p->>'text_sha256', coalesce(p->'accepted_scopes', '[]'::jsonb),
-    p->'declarations', v_user, p->>'accepted_by_name', 'COMPANY_ADMIN', p->>'legal_company_name',
+    p->>'agreement_status', p->>'accepted_text', p->>'text_sha256', v_scopes,
+    -- A JSON null (the app sends declarations:null for a provider) is SQL NULL here, never the jsonb 'null' scalar.
+    CASE WHEN jsonb_typeof(p->'declarations') = 'object' THEN p->'declarations' END,
+    v_user, p->>'accepted_by_name', 'COMPANY_ADMIN', p->>'legal_company_name',
     p->>'authority_declaration', (p->>'accepted_at')::timestamptz, p->>'accepted_timezone', v_idem)
   RETURNING id INTO v_doc;
 
