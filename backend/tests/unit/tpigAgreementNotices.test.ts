@@ -211,6 +211,18 @@ describe('recipients = every active Company Admin (COMPANY_ADMIN and the ADMIN a
     expect(legacy.map((x) => x.user_id)).toEqual([U_CA]);
   });
 
+  it('re-review SF-6: every spelling normalizeRole treats as Company Admin is a recipient (same rule as acceptance)', async () => {
+    const U_X = '55555555-5555-4555-8555-555555555557';
+    const U_Y = '55555555-5555-4555-8555-555555555558';
+    mockTables.user_company_roles.push(
+      { user_id: U_X, company_id: ORG_A, role: 'CompanyAdmin', status: 'active' },
+      { user_id: U_Y, company_id: ORG_A, role: ' company admin ', status: 'active' },
+    );
+    mockTables.users.push({ id: U_X, email: 'x@example.test', name: null }, { id: U_Y, email: 'y@example.test', name: null });
+    const r = await resolveTpigNoticeRecipients(ORG_A);
+    expect(Array.isArray(r) && r.map((x) => x.userId)).toEqual([U_CA, U_AD, U_ad, U_X, U_Y]);
+  });
+
   it('an unreadable roles read is "unreadable", never an empty list', async () => {
     const r = await resolveTpigNoticeRecipients('not-a-uuid');
     expect(r).toBe('unreadable');

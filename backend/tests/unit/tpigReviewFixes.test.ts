@@ -18,16 +18,25 @@ import catalogueJson from '../../../config/integration-agreements/catalogue.json
 const ORG = '11111111-1111-4111-8111-111111111111';
 const ADMIN = '33333333-3333-4333-8333-333333333333';
 
+it('the Production project ref is the first CERT_FAKE_PROD_MARKERS entry', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  expect(require('../../services/tpig/governanceRouteSupport').TPIG_PROD_PROJECT_REF).toBe('klkiseupptzbecbxwrky');
+});
+
 describe('SF-5: tpigAcceptanceEnabled refuses a non-production runtime on the Production database', () => {
   const PROD_URL = 'https://klkiseupptzbecbxwrky.supabase.co';
   it.each([
     [{ TPIG_ACCEPTANCE_ENABLED: 'true', SUPABASE_URL: PROD_URL }, false],
     [{ TPIG_ACCEPTANCE_ENABLED: 'true', NEXT_PUBLIC_SUPABASE_URL: PROD_URL, VERCEL_ENV: 'preview' }, false],
-    [{ TPIG_ACCEPTANCE_ENABLED: 'true', DATABASE_URL: 'postgres://u@aws-1-ap-southeast-1.pooler.supabase.com:6543/postgres' }, false],
-    [{ TPIG_ACCEPTANCE_ENABLED: 'true', SUPABASE_URL: PROD_URL, VERCEL_ENV: 'production' }, true],
+    [{ TPIG_ACCEPTANCE_ENABLED: 'true', DATABASE_URL: 'postgres://postgres.klkiseupptzbecbxwrky@aws-1-ap-southeast-1.pooler.supabase.com:6543/postgres' }, false],
+    // re-review N-6: another project on the same regional pooler is NOT Production.
+    [{ TPIG_ACCEPTANCE_ENABLED: 'true', DATABASE_URL: 'postgres://postgres.stagingref000000000@aws-1-ap-southeast-1.pooler.supabase.com:6543/postgres' }, true],
+    // re-review SF-5: a pulled production env file (VERCEL_ENV=production, no serverless marker) on a laptop is refused.
+    [{ TPIG_ACCEPTANCE_ENABLED: 'true', SUPABASE_URL: PROD_URL, VERCEL_ENV: 'production', VERCEL: '1' }, false],
+    [{ TPIG_ACCEPTANCE_ENABLED: 'true', SUPABASE_URL: PROD_URL, VERCEL_ENV: 'production', AWS_LAMBDA_FUNCTION_NAME: 'fn' }, true],
     [{ TPIG_ACCEPTANCE_ENABLED: 'true', SUPABASE_URL: 'https://placeholder.supabase.co' }, true],
     [{ TPIG_ACCEPTANCE_ENABLED: 'TRUE', SUPABASE_URL: 'https://placeholder.supabase.co' }, false],
-    [{ SUPABASE_URL: PROD_URL, VERCEL_ENV: 'production' }, false],
+    [{ SUPABASE_URL: PROD_URL, VERCEL_ENV: 'production', AWS_LAMBDA_FUNCTION_NAME: 'fn' }, false],
   ])('%p -> %p', (env, expected) => {
     expect(tpigAcceptanceEnabled(env as Record<string, string>)).toBe(expected);
   });

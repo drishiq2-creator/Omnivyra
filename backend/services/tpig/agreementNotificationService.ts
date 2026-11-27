@@ -14,6 +14,7 @@
  *   Limited"; no affiliation or endorsement is implied.
  * - Delivery status / attempts / timestamps are the existing email_jobs columns (listNoticeDeliveries).
  */
+import { normalizeRole, Role } from '../rbacPrimitives';
 import { ownedDbTable } from '../../db/writeOwner';
 import { getCanonicalAppUrl } from '../../config/getCanonicalAppUrl';
 import {
@@ -30,7 +31,6 @@ export const TPIG_SUPPORT_EMAIL = 'support@omnivyra.com';
 export const TPIG_HISTORY_PATH = '/settings/integration-governance';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ADMIN_ROLES = new Set(['COMPANY_ADMIN', 'ADMIN']);
 
 export class TpigNoticeFailed extends Error {
   constructor(readonly reason: 'invalid_input' | 'unreadable' | 'document_not_found' | 'consent_not_found') {
@@ -65,8 +65,10 @@ export async function resolveTpigNoticeRecipients(organizationId: string): Promi
     const byUser = new Map<string, string>();
     for (const r of roles as Array<{ user_id?: unknown; role?: unknown; status?: unknown }>) {
       if (typeof r.user_id !== 'string' || r.status !== 'active') continue;
-      const role = typeof r.role === 'string' ? r.role.trim().toUpperCase() : '';
-      if (ADMIN_ROLES.has(role) && !byUser.has(r.user_id)) byUser.set(r.user_id, role);
+      // Re-review SF-6: the SAME normalisation as the acceptance authority check (isTenantCompanyAdmin -> normalizeRole),
+      // so every admin who may accept also receives the notice (CompanyAdmin, 'company admin', ADMIN, ...).
+      const role = typeof r.role === 'string' ? r.role : '';
+      if (normalizeRole(role) === Role.COMPANY_ADMIN && !byUser.has(r.user_id)) byUser.set(r.user_id, 'COMPANY_ADMIN');
     }
     if (byUser.size === 0) return [];
     const usersRes = await ownedDbTable('users').select('id, email, name').in('id', [...byUser.keys()]);

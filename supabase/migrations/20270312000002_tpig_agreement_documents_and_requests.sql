@@ -226,7 +226,9 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM public.user_company_roles r
      WHERE r.user_id = v_user AND r.company_id = v_org AND r.status = 'active'
-       AND regexp_replace(upper(btrim(r.role)), '[[:space:]]+', '_', 'g') IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')
+       -- re-review N-7: trim ALL leading/trailing whitespace (as JS trim), not only spaces.
+       AND regexp_replace(upper(regexp_replace(r.role, '^[[:space:]]+|[[:space:]]+$', '', 'g')), '[[:space:]]+', '_', 'g')
+           IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')
   ) THEN
     RAISE EXCEPTION 'tpig_record_acceptance: the accepting user is not an active Company Admin of this company'
       USING ERRCODE = '42501';
@@ -276,12 +278,15 @@ DO $grants$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.tpig_record_acceptance(jsonb) FROM anon';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text) FROM anon';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.tpig_record_acceptance(jsonb) FROM authenticated';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text) FROM authenticated';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
     EXECUTE 'GRANT EXECUTE ON FUNCTION public.tpig_record_acceptance(jsonb) TO service_role';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text) TO service_role';
   END IF;
 END
 $grants$;
@@ -321,13 +326,15 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')
      AND (has_table_privilege('authenticated', 'public.integration_agreement_documents', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
           OR has_table_privilege('authenticated', 'public.integration_agreement_requests', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-          OR has_function_privilege('authenticated', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE')) THEN
+          OR has_function_privilege('authenticated', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE')
+          OR has_function_privilege('authenticated', 'public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text)', 'EXECUTE')) THEN
     RAISE EXCEPTION 'tpig documents postcondition: authenticated can reach a TPIG object';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
      AND (has_table_privilege('anon', 'public.integration_agreement_documents', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
           OR has_table_privilege('anon', 'public.integration_agreement_requests', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-          OR has_function_privilege('anon', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE')) THEN
+          OR has_function_privilege('anon', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE')
+          OR has_function_privilege('anon', 'public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text)', 'EXECUTE')) THEN
     RAISE EXCEPTION 'tpig documents postcondition: anon can reach a TPIG object';
   END IF;
   -- Both ways (review B-2): service_role can do exactly what the app needs, and can NEVER delete or truncate evidence.

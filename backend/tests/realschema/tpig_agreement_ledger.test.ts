@@ -187,6 +187,9 @@ describe('20270312000002: tpig_record_acceptance + write-once documents', () => 
     await db.query(`INSERT INTO public.users (id, email) VALUES ($1, 'alias-a@example.test')`, [ALIAS]);
     await db.query(`INSERT INTO public.user_company_roles (user_id, company_id, role, status) VALUES ($1, $2, ' company admin ', 'active')`, [ALIAS, ORG_A]);
     expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0001` }))])).toBe('ok');
+    // re-review N-7: a tab/newline around the role is trimmed like JS trim (accepted, as by the app).
+    await db.query(`UPDATE public.user_company_roles SET role = E'admin	' WHERE user_id = $1`, [ALIAS]);
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0003` }))])).toBe('ok');
     await db.query(`UPDATE public.user_company_roles SET role = 'content_creator' WHERE user_id = $1`, [ALIAS]);
     expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0002` }))])).toBe('42501');
   }));
@@ -198,7 +201,9 @@ describe('20270312000002: tpig_record_acceptance + write-once documents', () => 
              has_table_privilege('authenticated', 'public.integration_agreement_documents', 'SELECT') AS auth_sel,
              has_table_privilege('anon', 'public.integration_agreement_requests', 'SELECT') AS anon_sel,
              has_function_privilege('authenticated', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE') AS auth_exec,
-             has_function_privilege('service_role', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE') AS svc_exec`);
-    expect(rows[0]).toEqual({ rls_d: true, rls_r: true, auth_sel: false, anon_sel: false, auth_exec: false, svc_exec: true });
+             has_function_privilege('service_role', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE') AS svc_exec,
+             has_function_privilege('anon', 'public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text)', 'EXECUTE') AS anon_replay,
+             has_function_privilege('authenticated', 'public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text)', 'EXECUTE') AS auth_replay`);
+    expect(rows[0]).toEqual({ rls_d: true, rls_r: true, auth_sel: false, anon_sel: false, auth_exec: false, svc_exec: true, anon_replay: false, auth_replay: false });
   });
 });
