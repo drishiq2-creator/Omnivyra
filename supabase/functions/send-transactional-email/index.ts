@@ -9,6 +9,9 @@
 //   • team_invite             — invitation with custom token URL
 //   • company_referral        — "your company is already on Omnivyra"
 //   • inbound_signup_notice   — admin notice when prospect from same domain joins
+//   • tpig_agreement_notice   — TPIG Phase B: Company Admin notice that a third-party integration agreement was
+//                               accepted / withdrawn / superseded (HTML + text, link to the authenticated history
+//                               page only; no attachment, no storage URL). Validated before render.
 //
 // Secrets (set via `supabase secrets set --project-ref <ref> KEY=VALUE`):
 //   EMAIL_FROM            — verified SES sender (e.g. "noreply@omnivyra.com")
@@ -91,6 +94,23 @@ type Template =
       remainingCredits: number;
       projectedRequiredCredits: number;
       ctaUrl: string;
+    }
+  // TPIG Phase B — a composed Company Admin notice. Every field is a plain string from the stored acceptance
+  // record; the only link is `historyUrl`, which must point at this app's integration-governance page.
+  | {
+      type: "tpig_agreement_notice";
+      recipientEmail: string;
+      event: string;
+      companyName: string;
+      platformName: string;
+      integrationName: string;
+      acceptedByName: string;
+      occurredAt: string;
+      agreementId: string;
+      agreementVersion: string;
+      fingerprint: string;
+      historyUrl: string;
+      supportEmail: string;
     }
   // PI-041-A-O — the first PASS-THROUGH template, and deliberately unlike the
   // seven above it.
@@ -311,6 +331,56 @@ function render(t: Template): Envelope {
         headers: listUnsubscribeHeaders(t.unsubscribeUrl),
       };
     }
+    case "tpig_agreement_notice": {
+      // TPIG Phase B. Composed here from plain strings; every value is escaped for HTML and the one link is the
+      // validated history URL (safeHref). Wording never implies affiliation with, or endorsement by, the platform.
+      const what = TPIG_EVENT_WORDING[t.event] ?? "updated";
+      const href = safeHref(t.historyUrl);
+      const rows: Array<[string, string]> = [
+        ["Company", t.companyName],
+        ["Third-party platform", t.platformName],
+        ["Integration", t.integrationName],
+        ["Integration provided by", "Omnivyra — Drishiq Labs Private Limited"],
+        ["Accepted by", t.acceptedByName],
+        ["When", t.occurredAt],
+        ["Agreement", t.agreementId + " (version " + t.agreementVersion + ")"],
+        ["Agreement text fingerprint (SHA-256)", t.fingerprint],
+      ];
+      const disclaimer = "Third-party platforms named in this notice are independent of Omnivyra. Omnivyra is not affiliated with, endorsed by or sponsored by them; this notice concerns your company's agreement with Omnivyra for this integration.";
+      const withdraw = "A Company Admin can review the full record, download the accepted agreement, withdraw the acceptance or disconnect the integration from Integration governance in Omnivyra settings.";
+      const support = "Questions: " + t.supportEmail;
+      const html = [
+        `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#10233d">`,
+        `<h2 style="margin:0 0 16px">Integration agreement ${escapeHtml(what)}</h2>`,
+        `<table style="border-collapse:collapse;margin:0 0 20px">`,
+        rows.map(([k, v]) => `<tr><td style="padding:2px 12px 2px 0;color:#6B7C93">${escapeHtml(k)}</td><td style="padding:2px 0">${escapeHtml(v)}</td></tr>`).join(""),
+        `</table>`,
+        `<p style="margin:0 0 20px;line-height:1.6">${escapeHtml(disclaimer)}</p>`,
+        `<p style="margin:0 0 24px"><a href="${href}" style="display:inline-block;background:#0A66C2;color:#fff;padding:12px 18px;border-radius:999px;text-decoration:none;font-weight:600">View the agreement record</a></p>`,
+        `<p style="margin:0 0 12px;line-height:1.6">${escapeHtml(withdraw)}</p>`,
+        `<p style="margin:0;color:#6B7C93;font-size:13px">${escapeHtml(support)}</p>`,
+        `</div>`,
+      ].join("");
+      const text = [
+        "Integration agreement " + what,
+        "",
+        ...rows.map(([k, v]) => k + ": " + v),
+        "",
+        disclaimer,
+        "",
+        "View the agreement record (sign-in required): " + t.historyUrl,
+        "",
+        withdraw,
+        support,
+        "",
+      ].join("\n");
+      return {
+        to: t.recipientEmail,
+        subject: "Third-party integration agreement " + what + ": " + t.platformName,
+        html,
+        text,
+      };
+    }
   }
 }
 
@@ -440,6 +510,40 @@ function invalidLeadOutreach(t: Record<string, unknown>): string | null {
   return null;
 }
 
+/** TPIG Phase B — the event wording; any other event value is refused before render. */
+const TPIG_EVENT_WORDING: Record<string, string> = {
+  accepted: "accepted",
+  withdrawn: "withdrawn",
+  superseded: "superseded by a newer version",
+};
+
+/**
+ * TPIG Phase B — refuse a `tpig_agreement_notice` payload that is not exactly sendable, BEFORE render and before
+ * SES: every field a non-empty string, a known event, a sha256 fingerprint, and a history link that is an https
+ * URL on THIS app's integration-governance page (never a storage URL or any other host).
+ */
+function invalidTpigNotice(t: Record<string, unknown>): string | null {
+  for (const field of ["recipientEmail", "event", "companyName", "platformName", "integrationName", "acceptedByName",
+    "occurredAt", "agreementId", "agreementVersion", "fingerprint", "historyUrl", "supportEmail"]) {
+    if (typeof t[field] !== "string" || (t[field] as string).trim() === "") return "INVALID_TPIG_NOTICE_PAYLOAD";
+  }
+  if (!Object.prototype.hasOwnProperty.call(TPIG_EVENT_WORDING, t.event as string)) return "INVALID_TPIG_NOTICE_EVENT";
+  if (!/^[0-9a-f]{64}$/.test(t.fingerprint as string)) return "INVALID_TPIG_NOTICE_FINGERPRINT";
+  let url: URL;
+  let app: URL;
+  try {
+    url = new URL(t.historyUrl as string);
+    app = new URL(getAppUrl());
+  } catch {
+    return "INVALID_TPIG_NOTICE_URL";
+  }
+  if (url.protocol !== "https:" || url.origin !== app.origin || url.pathname !== "/settings/integration-governance"
+    || url.username !== "" || url.password !== "") {
+    return "INVALID_TPIG_NOTICE_URL";
+  }
+  return null;
+}
+
 Deno.serve(async (req) => {
   // ───── TEMPORARY ENV DEBUG ─────────────────────────────────────────────
   // Diagnoses the SES wrong-region bug. Remove once region drift is
@@ -500,6 +604,8 @@ Deno.serve(async (req) => {
     // Template union above; the two must stay in sync or an unknown type reaches
     // `render()` and returns undefined.
     "lead_outreach",
+    // TPIG Phase B — the Company Admin agreement notice (validated by invalidTpigNotice before render).
+    "tpig_agreement_notice",
   ]);
   const requestedType = (body as { type?: string }).type;
   if (!requestedType || !KNOWN_TYPES.has(requestedType)) {
@@ -512,6 +618,17 @@ Deno.serve(async (req) => {
 
   if (requestedType === "lead_outreach") {
     const invalid = invalidLeadOutreach(body as unknown as Record<string, unknown>);
+    if (invalid) {
+      console.error(invalid);
+      return new Response(JSON.stringify({ error: invalid }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
+
+  if (requestedType === "tpig_agreement_notice") {
+    const invalid = invalidTpigNotice(body as unknown as Record<string, unknown>);
     if (invalid) {
       console.error(invalid);
       return new Response(JSON.stringify({ error: invalid }), {

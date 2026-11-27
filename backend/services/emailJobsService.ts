@@ -52,6 +52,36 @@ export interface CredentialsPayload {
 
 export type InvitePayload = MagicLinkPayload | CredentialsPayload;
 
+/**
+ * TPIG Phase B (Workstream E) - the ONE non-invite template this outbox carries: the Company Admin notice that a
+ * third-party integration agreement was accepted / withdrawn / superseded. Link only (no attachment, no signed
+ * storage URL). Built by backend/services/tpig/agreementNotificationService.ts; its recipient is gated by the TPIG
+ * allowlist at enqueue AND in the drain. Invite templates are unaffected by this addition.
+ */
+export const TPIG_AGREEMENT_NOTICE_TEMPLATE = 'tpig_agreement_notice' as const;
+export type TpigNoticeTemplateKey = typeof TPIG_AGREEMENT_NOTICE_TEMPLATE;
+export type EmailTemplateKey = InviteTemplateKey | TpigNoticeTemplateKey;
+
+export interface TpigAgreementNoticePayload {
+  recipientEmail: string;
+  organizationId: string;
+  consentRecordId: string;
+  documentId: string;
+  event: 'accepted' | 'withdrawn' | 'superseded';
+  companyName: string;
+  platformName: string;
+  integrationName: string;
+  acceptedByName: string;
+  /** Human-readable instant WITH timezone, e.g. `2027-03-15 17:30:00 (Asia/Kolkata, GMT+05:30)`. */
+  occurredAt: string;
+  occurredAtIso: string;
+  agreementId: string;
+  agreementVersion: string;
+  fingerprint: string;
+  historyUrl: string;
+  supportEmail: string;
+}
+
 interface EncryptedField {
   alg: 'aes-256-gcm';
   iv: string;        // base64
@@ -60,9 +90,10 @@ interface EncryptedField {
 }
 
 const SENSITIVE_FIELD_MARK = '__encrypted__';
-const SENSITIVE_FIELDS_BY_TEMPLATE: Readonly<Record<InviteTemplateKey, readonly string[]>> = {
+const SENSITIVE_FIELDS_BY_TEMPLATE: Readonly<Record<EmailTemplateKey, readonly string[]>> = {
   team_invite_magic_link: [],
   team_invite_credentials: ['temporaryPassword'],
+  tpig_agreement_notice: [],
 };
 
 function getEncryptionKey(): Buffer {
@@ -126,7 +157,7 @@ function hashPayloadForDedupe(templateKey: string, recipientEmail: string, invit
  *
  * NEVER logs the plaintext.
  */
-function redactPayloadForStorage(templateKey: InviteTemplateKey, payload: Record<string, unknown>): {
+function redactPayloadForStorage(templateKey: EmailTemplateKey, payload: Record<string, unknown>): {
   storedPayload: Record<string, unknown>;
   encrypted: boolean;
 } {
@@ -152,14 +183,15 @@ function redactPayloadForStorage(templateKey: InviteTemplateKey, payload: Record
 
 export interface EnqueueResult {
   jobId: string;
-  status: 'queued';
+  /** 'skipped' only for a TPIG notice recorded with a skipReason (never for an invite). */
+  status: 'queued' | 'skipped';
   replayed: boolean;
 }
 
 export interface EnqueueOptions {
-  templateKey: InviteTemplateKey;
+  templateKey: EmailTemplateKey;
   recipientEmail: string;
-  payload: InvitePayload;
+  payload: InvitePayload | TpigAgreementNoticePayload;
   invitationId: string | null;
   correlationId: string;
   /**
@@ -171,6 +203,11 @@ export interface EnqueueOptions {
    * Optional override for the per-row retry cap. Defaults to 5.
    */
   maxRetries?: number;
+  /**
+   * TPIG notice ONLY: record the job as NOT deliverable (status 'dead', dead_lettered_at set, last_error
+   * `SKIPPED:<reason>`) instead of queueing it, so a blocked recipient stays visible and is never claimed.
+   */
+  skipReason?: string;
 }
 
 /**
@@ -185,12 +222,22 @@ export async function enqueueEmailJob(opts: EnqueueOptions): Promise<EnqueueResu
     opts.payload as unknown as Record<string, unknown>,
   );
 
-  const jobTypeByTemplate: Record<InviteTemplateKey, string> = {
+  const jobTypeByTemplate: Record<EmailTemplateKey, string> = {
     team_invite_magic_link: 'team_invite_magic_link',
     team_invite_credentials: 'team_invite_credentials',
+    tpig_agreement_notice: 'tpig_agreement_notice',
   };
 
   const idempotencyKey = opts.idempotencyKey?.trim() || null;
+  const isTpigNotice = opts.templateKey === TPIG_AGREEMENT_NOTICE_TEMPLATE;
+  if (isTpigNotice && !idempotencyKey) {
+    // Every TPIG notice is keyed per (consent record, event, recipient): a retry must never duplicate it.
+    throw new Error('EMAIL_JOB_ENQUEUE_FAILED:TPIG_NOTICE_REQUIRES_IDEMPOTENCY_KEY');
+  }
+  if (!isTpigNotice && opts.skipReason !== undefined) {
+    throw new Error('EMAIL_JOB_ENQUEUE_FAILED:SKIP_REASON_IS_TPIG_ONLY');
+  }
+  const skipped = isTpigNotice && typeof opts.skipReason === 'string' && opts.skipReason.length > 0;
 
   // Pre-flight: idempotency replay path.
   if (idempotencyKey) {
@@ -204,7 +251,9 @@ export async function enqueueEmailJob(opts: EnqueueOptions): Promise<EnqueueResu
     }
   }
 
-  const payloadHash = hashPayloadForDedupe(opts.templateKey, recipientEmail, opts.invitationId);
+  // A TPIG notice has no invitation id; its dedupe identity is its idempotency key, so two DIFFERENT notices to the
+  // same admin never collide on the pending-payload unique index (invites keep the invitation id, unchanged).
+  const payloadHash = hashPayloadForDedupe(opts.templateKey, recipientEmail, isTpigNotice ? idempotencyKey : opts.invitationId);
 
   const insertPayload: Record<string, unknown> = {
     job_type: jobTypeByTemplate[opts.templateKey],
@@ -223,6 +272,11 @@ export async function enqueueEmailJob(opts: EnqueueOptions): Promise<EnqueueResu
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
   };
+  if (skipped) {
+    insertPayload.status = 'dead';
+    insertPayload.dead_lettered_at = insertPayload.created_at;
+    insertPayload.last_error = `SKIPPED:${opts.skipReason}`;
+  }
 
   const { data: inserted, error: insErr } = await supabase
     .from('email_jobs')
@@ -268,6 +322,19 @@ export async function enqueueEmailJob(opts: EnqueueOptions): Promise<EnqueueResu
   }
 
   const jobId = (inserted as any).id as string;
+
+  if (skipped) {
+    const { error: skipEvtErr } = await supabase.rpc('record_email_event', {
+      p_job_id: jobId,
+      p_event_type: 'dead_lettered',
+      p_metadata: { skipped: true },
+      p_failure_reason: `SKIPPED:${opts.skipReason}`,
+    });
+    if (skipEvtErr) {
+      logger.warn('email_jobs_skipped_event_write_failed', { jobId, message: skipEvtErr.message });
+    }
+    return { jobId, status: 'skipped', replayed: false };
+  }
 
   // Write 'queued' event. Best-effort — never blocks the enqueue itself.
   const { error: evtErr } = await supabase.rpc('record_email_event', {
@@ -324,6 +391,7 @@ export function buildSendEnvelopeFromClaim(claimed: {
   const typeByTemplate: Record<string, string> = {
     team_invite_magic_link: 'team_invite',
     team_invite_credentials: 'team_invite_credentials',
+    tpig_agreement_notice: 'tpig_agreement_notice',
   };
   const edgeType = typeByTemplate[claimed.template_key];
   if (!edgeType) {
@@ -355,6 +423,19 @@ export function buildSendEnvelopeFromClaim(claimed: {
         temporaryPassword: String(work.temporaryPassword ?? ''),
       },
     };
+  }
+
+  if (claimed.template_key === TPIG_AGREEMENT_NOTICE_TEMPLATE) {
+    // Every field must be a non-empty string: a half-built notice is dead-lettered, never sent.
+    const fields = ['event', 'companyName', 'platformName', 'integrationName', 'acceptedByName', 'occurredAt',
+      'agreementId', 'agreementVersion', 'fingerprint', 'historyUrl', 'supportEmail'] as const;
+    const body: Record<string, unknown> = { type: edgeType, recipientEmail: claimed.recipient_email };
+    for (const f of fields) {
+      const v = work[f];
+      if (typeof v !== 'string' || v.trim() === '') return { ok: false, error: `TPIG_NOTICE_FIELD_MISSING:${f}` };
+      body[f] = v;
+    }
+    return { ok: true, body };
   }
 
   return { ok: false, error: 'UNHANDLED_TEMPLATE' };
