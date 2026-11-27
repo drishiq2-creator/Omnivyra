@@ -8,6 +8,7 @@ import { createWebsiteConnection, resolveWebsiteForCompany } from './websiteServ
 import {
   deleteConnectionCredentials,
   mergeConnectionConfig,
+  SECRET_CONFIG_KEYS,
   splitSecretConfig,
   upsertConnectionCredentials,
 } from './integrationCredentialService';
@@ -473,8 +474,11 @@ export function isCredentialRotationOnly(
   if (!updates.config || typeof updates.config !== 'object') return false;
   const prev = (existing.config ?? {}) as Record<string, string>;
   const next = normalizeIntegrationConfig(existing.type, restoreRedactedSecrets(updates.config, prev));
-  if (!Object.keys(next).some((k) => isSecretConfigKey(k))) return false;
-  const keys = new Set([...Object.keys(next), ...Object.keys(prev)].filter((k) => !isSecretConfigKey(k)));
+  // Only keys that are STORED as credentials (splitSecretConfig / upsertConnectionCredentials: SECRET_CONFIG_KEYS)
+  // may differ. The broad redaction heuristic is NOT used here: it also matches non-secret keys such as auth_header
+  // (a header NAME), whose change must stay gated.
+  if (!Object.keys(next).some((k) => SECRET_CONFIG_KEYS.has(k))) return false;
+  const keys = new Set([...Object.keys(next), ...Object.keys(prev)].filter((k) => !SECRET_CONFIG_KEYS.has(k)));
   for (const k of keys) if (String(next[k] ?? '') !== String(prev[k] ?? '')) return false;
   return true;
 }
@@ -681,6 +685,11 @@ export async function validateIntegration(
 ): Promise<TestResult> {
   const integration = await getIntegration(id, companyId);
   if (!integration) return { success: false, message: 'Integration not found.' };
+  // TPIG (Phase B, WS-C) USE gate: a connection test calls the provider with the stored credentials (for a lead
+  // webhook it SENDS a signed test lead to the tenant URL), so the agreement must be in force (THE central gate)
+  // before anything is written or sent. Mode 'off' (default): reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: companyId, entryPoint: `integration:${integration.type}` });
+  if (tpigUse.use === false) return { success: false, message: `Integration agreement not in force (${tpigUse.reason}).`, code: tpigUse.code };
   const normalizedConfig = normalizeIntegrationConfig(integration.type, integration.config);
   if (JSON.stringify(normalizedConfig) !== JSON.stringify(integration.config)) {
     integration.config = normalizedConfig;

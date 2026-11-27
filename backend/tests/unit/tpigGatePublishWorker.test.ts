@@ -418,3 +418,35 @@ describe('publishNow - TPIG use gate (before the claim and any provider call)', 
     expect(publishesFor('sp-1')).toBe(1);
   });
 });
+
+// ─── N-1: the publishNow refusal NEVER writes over an in-flight / cancelled / uncertain / failed row ───────────────
+describe('publishNow refusal - write only from a plain scheduled row (N-1)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { publishNow } = require('../../services/publishNowService');
+  const refuse = async (overrides: Row) => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
+    seedPost('sp-n1', overrides);
+    const before = JSON.stringify(post('sp-n1'));
+    const r = await publishNow({ scheduled_post_id: 'sp-n1', social_account_id: ACCOUNT, user_id: USER, publish_source: 'test' });
+    expect(r).toMatchObject({ status: 'FAILED', suppressed: true, code: 'TPIG_AGREEMENT_REQUIRED' });
+    expect(platformCalls).toEqual([]);
+    return { before, after: JSON.stringify(post('sp-n1')) };
+  };
+  test.each([
+    ['in flight (publishing + PUBLISH_CALL_STARTED)', { status: 'publishing', error_code: 'PUBLISH_CALL_STARTED' }],
+    ['held pre-call claim (publishing + PUBLISH_CLAIMED:<token>)', { status: 'publishing', error_code: 'PUBLISH_CLAIMED:tok-1' }],
+    ['cancelled fence (PRIOR_JOB_CANCEL_FAILED)', { status: 'cancelled', error_code: 'PRIOR_JOB_CANCEL_FAILED' }],
+    ['uncertain failed (PUBLISH_OUTCOME_UNCERTAIN)', { status: 'failed', error_code: 'PUBLISH_OUTCOME_UNCERTAIN' }],
+    ['plain retryable failed', { status: 'failed', error_code: 'LINKEDIN_RATE_LIMIT' }],
+    ['scheduled but carrying a code', { status: 'scheduled', error_code: 'SOMETHING' }],
+  ])('%s: left byte-identical', async (_name, overrides) => {
+    const { before, after } = await refuse(overrides as Row);
+    expect(after).toBe(before);
+  });
+  test('a plain scheduled row (no code) is marked failed with the TPIG code', async () => {
+    const { before, after } = await refuse({ status: 'scheduled', error_code: null });
+    expect(after).not.toBe(before);
+    expect(post('sp-n1')).toMatchObject({ status: 'failed', error_code: 'TPIG_AGREEMENT_REQUIRED' });
+  });
+});

@@ -4,7 +4,7 @@ import { requireManageConnectors } from '../utils';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 import { encodeOAuthState } from '../../../../../backend/auth/oauthState';
 import { getBaseUrl } from '../../../../../backend/auth/getBaseUrl';
-import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 
 /** The scopes this connector requests (also the scopes the TPIG gate checks). */
 const YOUTUBE_CONNECTOR_SCOPES: readonly string[] = [
@@ -33,7 +33,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect: the connector's own
   // agreement AND the social account agreement (it finishes on /api/auth/youtube/callback, which also writes the
   // social account). Mode 'off' (default) returns before any read.
-  if (await refuseIfNoIntegrationAgreement(res,
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
     { organizationId, providerKey: 'community:youtube', entryPoint: 'community:youtube', requestedScopes: YOUTUBE_CONNECTOR_SCOPES },
     { organizationId, providerKey: 'social:youtube', entryPoint: 'oauth:youtube', requestedScopes: YOUTUBE_CONNECTOR_SCOPES })) return;
 

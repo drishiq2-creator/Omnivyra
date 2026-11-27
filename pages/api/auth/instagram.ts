@@ -5,7 +5,7 @@ import { encodeOAuthState } from '../../../backend/auth/oauthState';
 import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../backend/services/supabaseAuthService';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
-import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 
 /** The scopes this route requests (also the scopes the TPIG gate checks against the accepted agreements). */
 const INSTAGRAM_SCOPES: readonly string[] = [
@@ -39,7 +39,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect. The Instagram
     // callback ALWAYS also establishes a Threads connection (storeThreadsConnection + derivation), so both provider
     // agreements are required here. Mode 'off' (default) returns before any read.
-    if (await refuseIfNoIntegrationAgreement(res,
+    if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/social-platforms', q),
       { organizationId: companyId, providerKey: 'social:instagram', entryPoint: 'oauth:instagram', requestedScopes: INSTAGRAM_SCOPES },
       { organizationId: companyId, providerKey: 'social:threads', entryPoint: 'oauth:threads', requestedScopes: INSTAGRAM_SCOPES })) return;
 

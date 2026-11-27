@@ -136,7 +136,10 @@ export async function redirectIfNoIntegrationAgreement(
     const message = code === 'INTEGRATION_AGREEMENT_UNREADABLE'
       ? 'The integration agreement could not be verified - please try again'
       : 'Your company must accept the integration agreement for this provider before connecting it';
-    res.redirect(toUrl({ error: message, code, provider }));
+    const extra: Record<string, string> = {};
+    if (answer.body.state) extra.state = String(answer.body.state);
+    if (Array.isArray(answer.body.missingScopes)) extra.missing_scopes = (answer.body.missingScopes as string[]).join(' ');
+    res.redirect(toUrl({ error: message, code, provider, ...extra }));
     return true;
   }
 }

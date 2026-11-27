@@ -1,4 +1,5 @@
 import { supabase } from '../db/supabaseClient';
+import { integrationUseDecision } from './tpig/integrationGate';
 import { ensureCanonicalDomain, hashKey, normalizeUrl, resolveCompanyWebsite, safeNumber, slugifyKeyword, todayIsoDate } from './ingestionUtils';
 import { ownedDbTable } from '../db/writeOwner';
 import { authorizeProviderCall, recordProviderUsage } from './providers/providerCostGovernor';
@@ -176,6 +177,11 @@ async function ensureKeyword(companyId: string, keyword: string, pageUrl: string
 }
 
 export async function ingestGscData(input: GscIngestionInput, deps: SearchAnalyticsDeps = {}): Promise<GscIngestionResult> {
+  // TPIG (Phase B, WS-C) USE gate: a Search Console import needs the company's Search Console agreement in force
+  // (THE central gate) before any provider read; 'enforce' + closed: the run stops with the TPIG reason (recorded by
+  // the scheduler), nothing written. Mode 'off' (default): reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: input.companyId, providerKey: 'analytics:google_search_console' });
+  if (tpigUse.use === false) throw new Error(`integration_agreement_blocked:${tpigUse.reason}`);
   // Canonical governor gate (no provider bypass): honors kill-switch / dry-run.
   // GSC is free → normally a pass-through; records the run for usage visibility.
   const gov = authorizeProviderCall({ providerId: 'search_console', organizationId: input.companyId });

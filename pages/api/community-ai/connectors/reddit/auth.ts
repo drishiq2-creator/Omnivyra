@@ -1,7 +1,7 @@
 import { createApiRoute as __createApiRoute } from '../../../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireManageConnectors, getCommunityAiConnectorCallbackUrl, mintConnectorOAuthState } from '../utils';
-import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 
 /** The scopes this connector requests (also the scopes the TPIG gate checks). */
@@ -23,7 +23,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (!access) return;
   // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect: the connector's own
   // agreement AND the social account agreement (its callback also writes the social account (dualWriteSocialAccount)). Mode 'off' (default) returns before any read.
-  if (await refuseIfNoIntegrationAgreement(res,
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
     { organizationId, providerKey: 'community:reddit', entryPoint: 'community:reddit', requestedScopes: REDDIT_CONNECTOR_SCOPES },
     { organizationId, providerKey: 'social:reddit', entryPoint: 'oauth:reddit', requestedScopes: REDDIT_CONNECTOR_SCOPES })) return;
 

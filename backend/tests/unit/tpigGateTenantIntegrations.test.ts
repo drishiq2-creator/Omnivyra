@@ -372,3 +372,44 @@ describe('sendLead / publishBlog use gates', () => {
     expect((await publishBlog(ORG, { title: 't', content: 'c' })).message).toBe('No active wordpress integration found.');
   });
 });
+
+// ─── NIT (rotation): only keys STORED as credentials may change; auth_header (a header NAME) is not a secret ───────
+describe('isCredentialRotationOnly uses the stored-credential key set, never the broad redaction heuristic', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { isCredentialRotationOnly } = require('../../services/integrationService');
+  const blog = { type: 'custom_blog_api', name: 'Blog', config: { endpoint_url: 'https://blog.example.test/api', auth_header: 'Authorization', api_key: 'old' } };
+  it('changing the api_key only is a rotation; changing auth_header (with or without the key) is NOT', () => {
+    expect(isCredentialRotationOnly(blog, { config: { endpoint_url: 'https://blog.example.test/api', auth_header: 'Authorization', api_key: 'new' } })).toBe(true);
+    expect(isCredentialRotationOnly(blog, { config: { endpoint_url: 'https://blog.example.test/api', auth_header: 'X-Evil', api_key: 'new' } })).toBe(false);
+    expect(isCredentialRotationOnly(blog, { config: { endpoint_url: 'https://blog.example.test/api', auth_header: 'X-Evil', api_key: 'old' } })).toBe(false);
+  });
+  it('a body whose only "secret-looking" key is auth_header is not a rotation', () => {
+    expect(isCredentialRotationOnly({ ...blog, config: { auth_header: 'A' } }, { config: { auth_header: 'B' } })).toBe(false);
+  });
+});
+
+// ─── N-4: validateIntegration (connection test - sends a signed test lead / calls the CMS) is gated ───────────────
+describe('validateIntegration use gate', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { validateIntegration } = require('../../services/integrationService');
+  beforeEach(() => db.set('company_integrations', { id: 'int-v', company_id: ORG, type: 'lead_webhook', name: 'H', website_connection_id: null,
+    config: { webhook_url: 'http://plain.example.test/in', signing_mode: 'signed' } }));
+  it('mode unset: the test runs as today (reaches the https check); ledger never read', async () => {
+    const r = await validateIntegration('int-v', ORG);
+    expect(r.code).toBe('WEBHOOK_HTTPS_REQUIRED');
+    expect(ledger.readTpigRows).not.toHaveBeenCalled();
+  });
+  it('enforce, no acceptance: refused before anything is written or sent', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
+    const r = await validateIntegration('int-v', ORG);
+    expect(r).toMatchObject({ success: false, code: 'TPIG_AGREEMENT_REQUIRED' });
+    expect(r.message).toContain('webhook:lead_webhook');
+    expect(db.writes()).toEqual([]);
+  });
+  it('enforce, accepted: the test runs (control)', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, 'all'));
+    expect((await validateIntegration('int-v', ORG)).code).toBe('WEBHOOK_HTTPS_REQUIRED');
+  });
+});

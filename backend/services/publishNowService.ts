@@ -690,9 +690,20 @@ export async function publishNow(input: PublishNowInput): Promise<PublishNowResu
     });
     if (use.use === true) return null;
     const message = `Publish blocked: integration agreement not in force (${use.reason})`;
-    const readStatus = typeof scheduledPost.status === 'string' ? scheduledPost.status : '';
-    if (readStatus && !scheduledPost.platform_post_id) {
-      await updateScheduledPostOnFailure(scheduled_post_id, message, readStatus, use.code).catch(() => undefined);
+    // N-1: the refusal may mark ONLY a plain, untouched 'scheduled' row (no error_code: no claim fence, no
+    // PUBLISH_CALL_STARTED marker, no uncertain/cancel code) - the CAS repeats BOTH conditions at write time. Any other
+    // row (publishing/in-flight, cancelled fence, uncertain or already-failed) is left byte-identical: the refusal is
+    // only returned, so a live worker's marker can never be overwritten into a claimable 'failed'.
+    if (scheduledPost.status === 'scheduled' && !(scheduledPost as { error_code?: string | null }).error_code && !scheduledPost.platform_post_id) {
+      try {
+        await ownedDbTable('scheduled_posts')
+          .update({ status: 'failed', error_message: message, error_code: use.code, updated_at: new Date().toISOString() })
+          .eq('id', scheduled_post_id)
+          .eq('status', 'scheduled')
+          .is('error_code', null)
+          .is('platform_post_id', null)
+          .select('id');
+      } catch { /* the refusal stands whether or not the mark landed */ }
     }
     logger.warn('publishNow.tpig_refused', { surface: 'publishNow', publishSource: input.publish_source ?? 'unknown', scheduledPostId: scheduled_post_id, reason: use.reason });
     return { status: 'FAILED', message, timestamp, suppressed: true, code: use.code };

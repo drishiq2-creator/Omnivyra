@@ -5,7 +5,7 @@ import { encodeOAuthState } from '../../../../backend/auth/oauthState';
 import { getOAuthCredentialsForPlatform } from '../../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 import { enforceCompanyAccess } from '../../../../backend/services/userContextService';
-import { refuseIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
 
 /** The scopes this route requests (also the scopes the TPIG gate checks against the accepted agreement). */
 const FACEBOOK_SCOPES: readonly string[] = ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts', 'pages_manage_engagement', 'business_management', 'public_profile'];
@@ -30,8 +30,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       if (!access) return;
     }
     // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect. Mode 'off' (default)
-    // returns before any read; 'enforce' answers 403/503 and the provider is never contacted.
-    if (await refuseIfNoIntegrationAgreement(res,
+    // returns before any read; 'enforce' redirects back (code INTEGRATION_AGREEMENT_*) and the provider is never contacted.
+    if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/social-platforms', q),
       { organizationId: companyId, providerKey: 'social:facebook', entryPoint: 'oauth:facebook', requestedScopes: FACEBOOK_SCOPES })) return;
 
     const credentials = await getOAuthCredentialsForPlatform('facebook');

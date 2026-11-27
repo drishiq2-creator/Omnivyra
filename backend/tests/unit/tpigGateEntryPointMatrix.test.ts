@@ -13,6 +13,7 @@
 import { readFileSync, readdirSync, statSync } from 'fs';
 import { join, relative } from 'path';
 import { loadAgreementCatalogue, resolveProvider } from '../../services/tpig/agreementCatalogue';
+import { callSitesOf, gateCallsIn, scanSeamCalls, SEAMS } from '../helpers/tpigSeamScan';
 
 const ROOT = process.cwd();
 const read = (p: string) => readFileSync(join(ROOT, p), 'utf8');
@@ -247,57 +248,89 @@ describe('every token / social-account persistence caller is gated (keyed from t
   });
 });
 
-// ── B-1 e: scan keyed on callers of the provider-USE seams ───────────────────────────────────────────────────────
-const USE_SEAM = /\b(publishToPlatform|publishThread|getToken|getCmsAdapter)\(/;
-const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/[^\n]*/g, '$1');
-/** Callers that may use a seam ungated - each with the reason (removing/refreshing access, definitions, diagnostics). */
+// ── B-1 e / N-4: PER-CALL scan of the provider-USE seams ────────────────────────────────────────────────────────
+// Every call of publishToPlatform / publishThread / resumeThreadPublish / getToken / getCmsAdapter / getValidAccessToken
+// (aliases included) must be preceded by a central-gate call INSIDE ITS OWN enclosing function, or that function must
+// be allow-listed here with its reason. A gate elsewhere in the same file exempts nothing.
 const USE_ALLOWLIST: Record<string, string> = {
-  'backend/auth/tokenStore.ts': 'defines getToken (the token store itself)',
-  'backend/auth/tokenRefreshFlows.ts': 'token REFRESH - renewing access must always work',
-  'backend/auth/metaAuthService.ts': 'Meta token REFRESH/exchange - renewing access must always work',
-  'backend/services/tenantCredentialDisconnect.ts': 'DISCONNECT - removing access must always work',
-  'backend/adapters/platformAdapter.ts': 'defines publishToPlatform; its callers (publishProcessor, publishNow, threadPublishOrchestrator) are gated / reached only via gated callers',
-  'backend/services/threadRuntime/threadPublishOrchestrator.ts': 'defines publishThread; reached only from publishProcessor and publishNow, both gated before the call',
-  'backend/services/socialPlatformPublisher.ts': 'deprecated module with no importer (asserted below); its publishToPlatform is a local function',
-  'backend/services/cms/registry.ts': 'defines getCmsAdapter',
-  'backend/services/integrationHealthService.ts': 'credential-validity diagnostic (health check), same class as token refresh: verifies access, moves no tenant content',
-  'backend/services/integrations/healthProbeService.ts': 'credential-validity probe (same class as token refresh)',
-  'pages/api/social-accounts/verify-config.ts': 'credential-validity diagnostic for the connect screen',
-  'pages/api/super-admin/linkedin-media-smoke-test.ts': 'platform-operator smoke test (Super Admin), not tenant use',
-  'backend/services/communityAiActionExecutorContracts.ts': 'community token via platformTokenService.getToken, which is gated',
-  'backend/services/communityAiScheduler.ts': 'community token via platformTokenService.getToken, which is gated',
-  'backend/services/connectors/redditListeningConnector.ts': 'community token via platformTokenService.getToken, which is gated',
-  'backend/services/providerReconciliation/providers/facebookReconciliation.ts': 'provider lookup reached only via reconcileRow, which is gated',
-  'backend/services/providerReconciliation/providers/instagramReconciliation.ts': 'provider lookup reached only via reconcileRow, which is gated',
-  'backend/services/providerReconciliation/providers/linkedinReconciliation.ts': 'provider lookup reached only via reconcileRow, which is gated',
-  'backend/services/providerReconciliation/providers/twitterReconciliation.ts': 'provider lookup reached only via reconcileRow, which is gated',
+  'backend/auth/tokenRefreshFlows.ts::refreshExpiringSocialAccountsForCompany>anon@560': 'token REFRESH - renewing access must always work',
+  'backend/auth/metaAuthService.ts::getSocialAccountAuthContext': 'Meta token read/refresh behind getValidAccessToken; every getValidAccessToken caller is gated (scanned)',
+  'backend/services/tenantCredentialDisconnect.ts::disconnectSocialAccounts': 'DISCONNECT - removing access must always work',
+  'backend/adapters/platformAdapter.ts::publishToPlatform': 'the publish adapter itself; every publishToPlatform caller is gated or internal-only (scanned)',
+  'backend/services/socialPlatformPublisher.ts::publishScheduledPost': 'deprecated module with no importer (asserted below)',
+  'backend/services/integrationHealthService.ts::runIntegrationHealthCheck': 'credential-validity diagnostic (health check), same class as token refresh: verifies access, moves no tenant content',
+  'backend/services/integrations/healthProbeService.ts::runHealthProbeSweep>anon@143': 'credential-validity probe (same class as token refresh)',
+  'pages/api/social-accounts/verify-config.ts::handler': 'credential-validity diagnostic for the connect screen',
+  'pages/api/super-admin/linkedin-media-smoke-test.ts::handler': 'platform-operator smoke test (Super Admin), not tenant use',
+  'pages/api/super-admin/threads/[threadId]/resume.ts::handler': 'resumeThreadPublish gates the TENANT agreement itself (company from the thread account) - pinned in the matrix and tested',
+  'backend/services/communityAiActionExecutorContracts.ts::resolveExecutionMode': 'community token via platformTokenService.getToken, which is gated (scanned: its getTokenFromStore call is gated)',
+  'backend/services/communityAiActionExecutorContracts.ts::runApiExecution': 'community token via platformTokenService.getToken, which is gated',
+  'backend/services/communityAiScheduler.ts::runCommunityAiScheduler': 'community token via platformTokenService.getToken, which is gated',
+  'backend/services/connectors/redditListeningConnector.ts::fetchOAuthToken': 'community token via platformTokenService.getToken, which is gated',
+  'backend/services/providerReconciliation/providers/facebookReconciliation.ts::lookup': 'provider lookup reached only via reconcileRow, which is gated',
+  'backend/services/providerReconciliation/providers/instagramReconciliation.ts::lookup': 'provider lookup reached only via reconcileRow, which is gated',
+  'backend/services/providerReconciliation/providers/linkedinReconciliation.ts::lookup': 'provider lookup reached only via reconcileRow, which is gated',
+  'backend/services/providerReconciliation/providers/twitterReconciliation.ts::lookup': 'provider lookup reached only via reconcileRow, which is gated',
+  // internal helpers: allowed ONLY because their single caller is gated (asserted by INTERNAL_ONLY below)
+  'backend/services/integrationService.ts::testConnection': 'internal helper of validateIntegration (gated) - single caller asserted',
+  'backend/services/publishNowService.ts::runSingleRowPublish': 'internal helper of publishNow (gated before the claim) - single caller asserted',
+  'backend/services/threadRuntime/threadPublishOrchestrator.ts::publishOneNode': 'internal helper of publishThread, whose callers are gated - single caller asserted',
 };
-const useUngated = (files: Array<[string, string]>) =>
-  files.filter(([f, src]) => { const code = stripComments(src); return USE_SEAM.test(code) && !(f in USE_ALLOWLIST) && !ANY_GATE_CALL.test(code); }).map(([f]) => f);
+/** helper -> the ONLY function allowed to call it (and that function must itself be gated or a gated seam). */
+const INTERNAL_ONLY: Array<[string, string, string]> = [
+  ['backend/services/integrationService.ts', 'testConnection', 'validateIntegration'],
+  ['backend/services/publishNowService.ts', 'runSingleRowPublish', 'publishNow'],
+  ['backend/services/threadRuntime/threadPublishOrchestrator.ts', 'publishOneNode', 'publishThread'],
+];
 
-describe('B-1 e: every caller of a provider-use seam is gated or allow-listed with a reason', () => {
+const ungatedCalls = (files: Array<[string, string]>) =>
+  files.flatMap(([f, src]) => scanSeamCalls(f, src))
+    .filter((c) => !c.gated && !(`${c.file}::${c.fn}` in USE_ALLOWLIST))
+    .map((c) => `${c.file}::${c.fn} ${c.seam} L${c.line}`);
+
+describe('N-4: every provider-use seam CALL is gated in its own function, or its function is allow-listed', () => {
   const files = [...walk('pages/api'), ...walk('backend'), ...walk('lib')]
+    .filter((f) => !f.endsWith('.d.ts'))
     .map((f) => [relative(ROOT, join(ROOT, f)).replace(/\\/g, '/'), read(f)] as [string, string]);
+  const all = files.flatMap(([f, src]) => scanSeamCalls(f, src));
   it('the scan is not vacuous', () => {
-    expect(files.filter(([, s2]) => USE_SEAM.test(stripComments(s2))).length).toBeGreaterThanOrEqual(15);
+    expect(all.length).toBeGreaterThanOrEqual(25);
+    expect(all.filter((c) => c.gated).length).toBeGreaterThanOrEqual(8);
   });
-  it('no ungated, un-allow-listed caller', () => {
-    expect(useUngated(files)).toEqual([]);
+  it('no ungated, un-allow-listed seam call', () => {
+    expect(ungatedCalls(files)).toEqual([]);
   });
-  it('every allow-list entry still exists and still calls a seam (no stale exemptions)', () => {
-    const byName = new Map(files);
-    for (const f of Object.keys(USE_ALLOWLIST)) {
-      expect([f, byName.has(f)]).toEqual([f, true]);
-      expect([f, USE_SEAM.test(stripComments(byName.get(f)!))]).toEqual([f, true]);
-    }
+  it('every allow-list entry is still a real, ungated seam call site (no stale exemptions)', () => {
+    const ungated = new Set(all.filter((c) => !c.gated).map((c) => `${c.file}::${c.fn}`));
+    for (const k of Object.keys(USE_ALLOWLIST)) expect([k, ungated.has(k)]).toEqual([k, true]);
+  });
+  it.each(INTERNAL_ONLY)('%s: %s is called ONLY from %s, which is itself gated (or a scanned seam)', (file, helper, caller) => {
+    expect(callSitesOf(file, read(file), helper)).toEqual([caller]);
+    expect(gateCallsIn(file, read(file), caller) > 0 || SEAMS.includes(caller)).toBe(true);
   });
   it('the deprecated socialPlatformPublisher has no importer', () => {
     expect(files.filter(([f, s2]) => f !== 'backend/services/socialPlatformPublisher.ts' && /socialPlatformPublisher['"]/.test(s2)).map(([f]) => f)).toEqual([]);
   });
-  it('failing controls: an ungated synthetic caller is reported; a comment mention is not a call', () => {
-    expect(useUngated([['backend/services/newPoller.ts', 'const t = await getToken(acc.id); await fetch(u);']])).toEqual(['backend/services/newPoller.ts']);
-    expect(useUngated([['backend/services/newPublisher.ts', 'await publishToPlatform(id, acc);']])).toEqual(['backend/services/newPublisher.ts']);
-    expect(useUngated([['backend/services/newPoller.ts', "const u = await integrationUseDecisionFor({ resolveOrganizationId: f }); if (u.use) await getToken(a);"]])).toEqual([]);
-    expect(useUngated([['backend/services/doc.ts', '// we call getToken( elsewhere']])).toEqual([]);
+  it('failing controls: a SECOND, ungated seam call in an otherwise-gated file is caught; aliases and comments handled', () => {
+    const gatedThenUngated = [
+      "import { integrationUseDecision } from './tpig/integrationGate';",
+      "import { getToken as readTok } from '../auth/tokenStore';",
+      'export async function a(o: string) { const u = await integrationUseDecision({ organizationId: o }); if (u.use) await readTok(o); }',
+      'export async function b(o: string) { await readTok(o); }',
+      '// getToken( in a comment is not a call',
+      "const label = 'getToken(';",
+    ].join('\n');
+    expect(ungatedCalls([['backend/services/newPoller.ts', gatedThenUngated]])).toEqual(['backend/services/newPoller.ts::b getToken L4']);
+    // a gate AFTER the seam call does not count
+    expect(ungatedCalls([['backend/services/late.ts', "export async function c(o: string) { await getToken(o); await integrationUseDecision({ organizationId: o }); }"]]))
+      .toEqual(['backend/services/late.ts::c getToken L1']);
+    // the real integrationService: removing validateIntegration's gate makes its internal helper's caller ungated
+    const svc = read('backend/services/integrationService.ts');
+    expect(gateCallsIn('i.ts', svc, 'validateIntegration')).toBeGreaterThan(0);
+    const vi = svc.indexOf('export async function validateIntegration(');
+    const gi = svc.indexOf('await integrationUseDecision(', vi);
+    const mutated = svc.slice(0, gi) + 'await noGate(' + svc.slice(gi + 'await integrationUseDecision('.length);
+    expect(mutated).not.toBe(svc);
+    expect(gateCallsIn('i.ts', mutated, 'validateIntegration')).toBe(0);
   });
 });

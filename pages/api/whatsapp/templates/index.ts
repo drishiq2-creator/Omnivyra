@@ -16,6 +16,7 @@ import {
 } from '../../../../backend/services/whatsappTemplateService';
 import { loadOwnedSenderAccount } from '../../../../backend/services/whatsappBroadcastService';
 import { refuseIfWhatsAppDisabled } from '../../../../backend/services/whatsappAvailability';
+import { tpigErrorResponse } from '../../../../backend/services/tpig/governanceService';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   // ── GET: list templates ───────────────────────────────────────────────────
@@ -89,6 +90,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const templateId = await submitTemplate(input);
       return res.status(201).json({ template_id: templateId });
     } catch (err) {
+      const tpig = tpigErrorResponse(err); // TPIG: agreement not in force -> the central 403/503 answer
+      if (tpig) return res.status(tpig.status).json(tpig.body);
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to submit template' });
     }
   }

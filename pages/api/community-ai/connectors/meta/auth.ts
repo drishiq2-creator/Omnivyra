@@ -2,7 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../../../lib/platform/
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireManageConnectors, getCommunityAiConnectorCallbackUrl, mintConnectorOAuthState } from '../utils';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
-import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 
 /**
  * GET /api/community-ai/connectors/meta/auth
@@ -86,7 +86,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // dualWriteSocialAccount row). Derived Instagram/Threads rows are gated at syncInstagramAndThreadsFromMeta.
   // Mode 'off' (default) returns before any read.
   const requestedScopes = resolveProvider(req.query.provider) === 'instagram' ? INSTAGRAM_SCOPES : FACEBOOK_SCOPES;
-  if (await refuseIfNoIntegrationAgreement(res,
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
     { organizationId, providerKey: 'community:meta', entryPoint: 'community:meta', requestedScopes },
     { organizationId, providerKey: 'social:facebook', entryPoint: 'oauth:facebook', requestedScopes })) return;
 

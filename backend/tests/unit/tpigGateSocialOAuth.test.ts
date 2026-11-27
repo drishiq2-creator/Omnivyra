@@ -152,15 +152,14 @@ function expectProceeded(c: Case, res: any) {
  * destination with the machine code and provider, like its other failures - never raw JSON.
  */
 function expectRefused(c: Case, res: any, code: 'INTEGRATION_AGREEMENT_REQUIRED' | 'INTEGRATION_AGREEMENT_UNREADABLE', provider?: string) {
-  if (c.kind === 'start') {
-    expect(res.statusCode).toBe(code === 'INTEGRATION_AGREEMENT_REQUIRED' ? 403 : 503);
-    expect(res.body).toMatchObject({ error: code, ...(provider ? { provider } : {}) });
-    expect(res.redirectUrl).toBeNull();
-  } else {
+  // Starts AND callbacks are browser GETs: both redirect (SF-3) - starts to their error page, callbacks to errDest.
+  {
     expect(res.statusCode).toBe(302);
     expect(res.body).toBeUndefined();
     const url = new URL(String(res.redirectUrl), 'http://x.test');
-    if (!c.flow) expect(url.pathname).toBe(c.mod.startsWith('community-ai/') ? '/community-ai/connectors' : '/back');
+    const home = c.mod.startsWith('community-ai/') ? '/community-ai/connectors' : (c.kind === 'start' ? '/social-platforms' : '/back');
+    if (!c.flow) expect(url.pathname).toBe(home);
+    expect(url.hostname).toBe('x.test'); // same-origin path, never the provider
     expect(url.searchParams.get('code')).toBe(code);
     if (provider) expect(url.searchParams.get('provider')).toBe(provider);
     expect(url.searchParams.get('error')).toBeTruthy();
@@ -199,7 +198,7 @@ describe.each(CASES)('$name', (c) => {
     ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
     const res = await run(c);
     expectRefused(c, res, 'INTEGRATION_AGREEMENT_REQUIRED', c.providers[0]);
-    if (c.kind === 'start') expect(res.body).toMatchObject({ state: 'required' });
+    expect(new URL(String(res.redirectUrl), 'http://x.test').searchParams.get('state')).toBe('required');
     expectNothingDone(res);
   });
 
@@ -235,9 +234,8 @@ describe('scopes: the start route passes the scopes it requests', () => {
     setTpigMode('enforce');
     ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, 'all', ['openid', 'profile', 'email']));
     const res = await run(CASES[0]);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ state: 'scope_not_accepted', missingScopes: ['w_member_social'] });
-    expect(res.redirectUrl).toBeNull();
+    const u = new URL(String(res.redirectUrl), 'http://x.test');
+    expect([u.pathname, u.searchParams.get('state'), u.searchParams.get('missing_scopes')]).toEqual(['/social-platforms', 'scope_not_accepted', 'w_member_social']);
   });
   it('observe mode: decides and logs, never blocks', async () => {
     setTpigMode('observe');

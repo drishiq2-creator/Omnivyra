@@ -1,7 +1,7 @@
 import { createApiRoute as __createApiRoute } from '../../../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireManageConnectors } from '../utils';
-import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 import { encodeOAuthState } from '../../../../../backend/auth/oauthState';
 import { getCanonicalOAuthRedirectUri } from '../../../../../backend/auth/getCanonicalOAuthRedirectUri';
@@ -25,7 +25,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (!access) return;
   // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect: the connector's own
   // agreement AND the social account agreement (it finishes on /api/auth/linkedin/callback, which also writes the social account). Mode 'off' (default) returns before any read.
-  if (await refuseIfNoIntegrationAgreement(res,
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
     { organizationId, providerKey: 'community:linkedin', entryPoint: 'community:linkedin', requestedScopes: LINKEDIN_CONNECTOR_SCOPES },
     { organizationId, providerKey: 'social:linkedin', entryPoint: 'oauth:linkedin', requestedScopes: LINKEDIN_CONNECTOR_SCOPES })) return;
 
