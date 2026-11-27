@@ -325,6 +325,12 @@ export const executeAction = async (
     idempotency_key?: string;
     /** final_text to record on persist. */
     final_text?: string | null;
+    /** The caller holds this dispatch lease: the persist lands only while it
+     *  still does (STATE_MISMATCH otherwise). Used by the manual execute route. */
+    lease_guard?: { expectedLeaseId: string; expectedHolderId: string };
+    /** Set to reached=true immediately before the provider call (the per-mode
+     *  switch in runExecution). A throw while it is false is provably pre-send. */
+    send_boundary?: { reached: boolean };
     /** When true + persist:true, insert a minimal `pending` row for the
      *  given action id if none exists. Used by ad-hoc callers (engagement
      *  APIs, bulk engagement) that pass a synthetic action id rather than
@@ -421,6 +427,7 @@ export const executeAction = async (
       correlationId,
       idempotencyKey: options?.idempotency_key ?? null,
       final_text: options?.final_text ?? null,
+      leaseGuard: options?.lease_guard,
       command_chain: Array.isArray(chain) && chain.length > 0 ? chain : undefined,
       rowHint: {
         platform: action.platform,
@@ -496,7 +503,7 @@ const legacyPolicyFlag = (flag: CommunityAiPolicyFlag): string =>
 const runExecution = async (
   action: CommunityAiAction,
   approved: boolean,
-  options?: { notify?: boolean; webhook?: boolean; source?: 'manual' | 'auto' | 'scheduler' | 'bulk'; auto?: boolean }
+  options?: { notify?: boolean; webhook?: boolean; source?: 'manual' | 'auto' | 'scheduler' | 'bulk'; auto?: boolean; send_boundary?: { reached: boolean } }
 ): Promise<ExecutionResult> => {
   // Round 28 (kill-switch caller integration, review P-2): ONE policy decision
   // for every executeAction caller, from the fail-closed evaluator. The
@@ -650,6 +657,10 @@ const runExecution = async (
       error: { code: 'PLAN_LIMIT_EXCEEDED', ...enforcement },
     };
   }
+
+  // ── Send boundary: everything above is gates and reads; the switch below
+  // is where a provider call / send / dispatch can happen.
+  if (options?.send_boundary) options.send_boundary.reached = true;
 
   // ── Execute through the resolved mode, with a single API→Browser fallback.
   let result: ExecutionResult;

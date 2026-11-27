@@ -9,6 +9,7 @@ import {
 import { logCommunityAiActionEvent } from '../../../backend/services/communityAiActionLogService';
 import { notifyCommunityAiBulk } from '../../../backend/services/communityAiNotificationService';
 import { sendCommunityAiWebhooks } from '../../../backend/services/communityAiWebhookService';
+import { LOST_RESPONSE_SKIP_REASONS } from '../../../backend/services/communityAiPersistedStatus';
 
 type ActionsRequest = {
   tenant_id?: string;
@@ -175,6 +176,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       status: action.status || 'pending',
       scheduled_at: action.scheduled_at,
       execution_result: action.execution_result,
+      // A skipped row whose send may have happened (lost response) is not a plain skip.
+      skip_reason: action.skip_reason ?? null,
+      outcome_unknown: action.status === 'skipped' && LOST_RESPONSE_SKIP_REASONS.has(String(action.skip_reason ?? '')),
       last_event: lastEventMap[action.id] || null,
       last_event_type: lastEventMap[action.id]?.event_type || null,
       rule_name:

@@ -31,7 +31,7 @@ const PROD_STATUSES = new Set(['pending', 'approved', 'executed', 'failed', 'ski
 const db = {
   actions: [] as Row[],
   /** every UPDATE attempted on community_ai_actions, with its outcome */
-  writes: [] as Array<{ patch: Row; error: string | null; matched: number }>,
+  writes: [] as Array<{ patch: Row; error: string | null; matched: number; eqs: Row }>,
   /** inject a failure for an UPDATE whose patch satisfies the predicate */
   failWhen: null as null | ((patch: Row) => boolean),
 };
@@ -63,6 +63,7 @@ function parseOr(expr: string): (r: Row) => boolean {
 
 function actionsTable() {
   const filters: Array<(r: Row) => boolean> = [];
+  const eqs: Row = {};
   let patch: Row | null = null;
   const run = async (single: boolean) => {
     await Promise.resolve();
@@ -72,20 +73,20 @@ function actionsTable() {
     if (patch) {
       const violation = checkViolation(patch);
       if (violation) {
-        db.writes.push({ patch, error: violation.code, matched: 0 });
+        db.writes.push({ patch, error: violation.code, matched: 0, eqs });
         return { data: null, error: violation };
       }
       if (db.failWhen && db.failWhen(patch)) {
-        db.writes.push({ patch, error: 'INJECTED', matched: 0 });
+        db.writes.push({ patch, error: 'INJECTED', matched: 0, eqs });
         return { data: null, error: { code: '08006', message: 'injected connection failure' } };
       }
       const key = patch.idempotency_key;
       if (key && hits.length > 0 && db.actions.some((r) => r !== hits[0] && r.organization_id === hits[0].organization_id && r.idempotency_key === key)) {
-        db.writes.push({ patch, error: '23505', matched: 0 });
+        db.writes.push({ patch, error: '23505', matched: 0, eqs });
         return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
       }
       for (const h of hits) Object.assign(h, patch);
-      db.writes.push({ patch, error: null, matched: hits.length });
+      db.writes.push({ patch, error: null, matched: hits.length, eqs });
     }
     const out = hits.map((r) => ({ ...r }));
     return single ? { data: out[0] ?? null, error: null } : { data: out, error: null };
@@ -93,7 +94,7 @@ function actionsTable() {
   const q: any = {
     select: () => q,
     update: (p: Row) => { patch = { ...p }; return q; },
-    eq: (k: string, v: unknown) => { filters.push((r) => r[k] === v); return q; },
+    eq: (k: string, v: unknown) => { eqs[k] = v; filters.push((r) => r[k] === v); return q; },
     is: (k: string, v: unknown) => { filters.push((r) => (r[k] ?? null) === v); return q; },
     in: (k: string, v: unknown[]) => { filters.push((r) => v.includes(r[k])); return q; },
     or: (expr: string) => { filters.push(parseOr(expr)); return q; },
@@ -135,7 +136,10 @@ const ORG = '00000000-0000-4000-8000-00000000000a';
 
 import executeRoute from '../../../pages/api/community-ai/actions/execute';
 import { executeAction } from '../../services/communityAiActionExecutor';
+import { getCommunityAiActionById } from '../../db/communityAiActionStore';
+import { logCommunityAiActionEvent } from '../../services/communityAiActionLogService';
 
+const logEvent = logCommunityAiActionEvent as unknown as jest.Mock;
 const executeMock = executeAction as unknown as jest.Mock;
 
 const row = (over: Row = {}): Row => ({
@@ -247,8 +251,12 @@ describe('concurrency: exactly one run', () => {
     // let both reach the claim before the executor finishes
     for (let i = 0; i < 20; i += 1) await Promise.resolve();
     release();
-    const codes = (await Promise.all([a, b])).map((r) => r.statusCode).sort();
+    const both = await Promise.all([a, b]);
+    const codes = both.map((r) => r.statusCode).sort();
     expect(codes).toEqual([200, 409]);
+    // N-1: the loser read the row before the winner's claim, lost the CAS and
+    // re-read it: it is now leased.
+    expect(both.find((r) => r.statusCode === 409)!.body).toMatchObject({ error: 'ACTION_LEASED' });
     expect(executeMock).toHaveBeenCalledTimes(1);
     expect(refusedWrites()).toEqual([]);
   });
@@ -324,6 +332,10 @@ describe('L-2: a deduplicated persist never leaves the row executable', () => {
     dedup();
     const res = await execute();
     expect(res.statusCode).toBe(200);
+    // S-4: the answer describes THIS row (quarantined), not the prior one.
+    expect(res.body).toMatchObject({ status: 'sent_unverified', deduplicated: true, prior_action_id: 'act-0', prior_status: 'executed' });
+    expect(logEvent).toHaveBeenCalledWith(expect.objectContaining({ event_type: 'skipped' }));
+    expect(logEvent).not.toHaveBeenCalledWith(expect.objectContaining({ event_type: 'executed' }));
     expect(theRow()).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN', dispatch_lease_id: null });
     expect(theRow().execution_result).toMatchObject({ deduplicated: true, prior_action_id: 'act-0', prior_status: 'executed' });
     expect((await execute()).statusCode).toBe(409);
@@ -388,9 +400,24 @@ describe('lost response: never success, never retryable, never re-run', () => {
     expect(executeMock).toHaveBeenCalledTimes(1);
   });
 
-  it('the executor threw after the claim: 500 EXECUTION_OUTCOME_UNKNOWN, retryable false, quarantined', async () => {
+  it('S-5: a throw BEFORE the send boundary: 503 retryable, our lease and key released, the row runs on retry', async () => {
     db.actions = [row()];
-    executeMock.mockImplementation(async () => { throw new Error('socket hang up'); });
+    executeMock.mockImplementationOnce(async () => { throw new Error('usage service down'); });
+    const res = await execute({ action_id: 'act-1', approved: true, idempotency_key: 'k-1' });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'EXECUTION_NOT_STARTED', retryable: true });
+    expect(theRow()).toMatchObject({ status: 'pending', dispatch_lease_id: null, idempotency_key: null, skip_reason: null });
+    const retry = await execute({ action_id: 'act-1', approved: true, idempotency_key: 'k-1' });
+    expect(retry.statusCode).toBe(200);
+    expect(executeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('the executor threw AFTER the send boundary: 500 EXECUTION_OUTCOME_UNKNOWN, retryable false, quarantined', async () => {
+    db.actions = [row()];
+    executeMock.mockImplementation(async (_a: Row, _ok: boolean, opts: Row) => {
+      opts.send_boundary.reached = true;
+      throw new Error('socket hang up');
+    });
     const res = await execute();
     expect(res.statusCode).toBe(500);
     expect(res.body).toMatchObject({ error: 'EXECUTION_OUTCOME_UNKNOWN', retryable: false });
@@ -427,5 +454,97 @@ describe('lost response: never success, never retryable, never re-run', () => {
     const res = await execute();
     expect(res.statusCode).toBe(400);
     expect(theRow()).toMatchObject({ status: 'failed', skip_reason: null });
+  });
+});
+
+describe('S-2: the terminal write is lease-guarded', () => {
+  it('the executor is handed OUR lease as its persist guard', async () => {
+    db.actions = [row()];
+    let seen: Row | null = null;
+    executeMock.mockImplementation(async (action: Row, _ok: boolean, opts: Row) => {
+      seen = { guard: opts.lease_guard, rowLease: theRow().dispatch_lease_id };
+      await persist(action.id, { status: 'executed' });
+      return { ok: true, status: 'executed' };
+    });
+    await execute();
+    expect(seen).not.toBeNull();
+    expect(seen!.guard).toEqual({ expectedLeaseId: seen!.rowLease, expectedHolderId: 'community_ai_manual_execute' });
+  });
+});
+
+describe('S-3: our expired lease on a non-browser row leaves pending as outcome-unknown', () => {
+  const expired = () => new Date(Date.now() - 60 * 1000).toISOString();
+
+  it('api row with OUR expired lease: quarantined skipped/OUTCOME_UNKNOWN (CAS on that lease id), 409, nothing runs', async () => {
+    db.actions = [row({ dispatch_lease_id: 'ours-old', dispatch_lease_holder_id: 'community_ai_manual_execute', dispatch_lease_expires_at: expired() })];
+    const res = await execute();
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ error: 'DISPATCH_OUTCOME_UNKNOWN', quarantined: true, retryable: false });
+    expect(theRow()).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN', dispatch_lease_id: null });
+    const q = db.writes.find((w) => w.patch.skip_reason === 'OUTCOME_UNKNOWN')!;
+    expect(q.eqs).toMatchObject({ id: 'act-1', organization_id: ORG, dispatch_lease_id: 'ours-old' });
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL: a browser row with our expired lease is left for the reaper', async () => {
+    db.actions = [row({ execution_mode: 'browser', dispatch_lease_id: 'ours-old', dispatch_lease_holder_id: 'community_ai_manual_execute', dispatch_lease_expires_at: expired() })];
+    const res = await execute();
+    expect(res.body).toMatchObject({ error: 'DISPATCH_OUTCOME_UNKNOWN', quarantined: false });
+    expect(theRow()).toMatchObject({ status: 'pending', dispatch_lease_id: 'ours-old' });
+  });
+
+  it("CONTROL: another holder's expired lease on an api row is not touched", async () => {
+    db.actions = [row({ dispatch_lease_id: 'sched', dispatch_lease_holder_id: 'community_ai_scheduler', dispatch_lease_expires_at: expired() })];
+    const res = await execute();
+    expect(res.body).toMatchObject({ error: 'DISPATCH_OUTCOME_UNKNOWN', quarantined: false });
+    expect(theRow()).toMatchObject({ status: 'pending', dispatch_lease_id: 'sched' });
+  });
+});
+
+describe('S-6 / N-2 / N-3: idempotency and tenant scoping', () => {
+  it('pre-check replay: a prior row with the key answers idempotently, presented status, nothing runs', async () => {
+    db.actions = [row(), row({ id: 'act-0', status: 'skipped', skip_reason: 'SENT_UNVERIFIED', idempotency_key: 'k-9' })];
+    const res = await execute({ action_id: 'act-1', approved: true, idempotency_key: 'k-9' });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ action_id: 'act-0', idempotent: true, status: 'sent_unverified' });
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it('keyed claim collision (23505): the prior row answers, presented status, nothing runs', async () => {
+    db.actions = [row()];
+    // A concurrent request stamps the same key on another row between our
+    // pre-check and our claim.
+    (getCommunityAiActionById as jest.Mock).mockImplementationOnce(async (id: string) => {
+      const hit = db.actions.find((r) => r.id === id)!;
+      const snapshot = { ...hit };
+      db.actions.push(row({ id: 'act-0', status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN', idempotency_key: 'k-7' }));
+      return { data: snapshot, error: null };
+    });
+    const res = await execute({ action_id: 'act-1', approved: true, idempotency_key: 'k-7' });
+    expect(db.writes.some((w) => w.error === '23505')).toBe(true);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ action_id: 'act-0', idempotent: true, status: 'sent_unverified' });
+    expect(executeMock).not.toHaveBeenCalled();
+    expect(theRow()).toMatchObject({ status: 'pending', dispatch_lease_id: null, idempotency_key: null });
+  });
+
+  it('CONTROL: a key nobody holds is stamped by the claim and the row runs', async () => {
+    db.actions = [row()];
+    const res = await execute({ action_id: 'act-1', approved: true, idempotency_key: 'k-new' });
+    expect(res.statusCode).toBe(200);
+    expect(theRow().idempotency_key).toBe('k-new');
+    expect(executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('N-2: claim, release and quarantine writes are all scoped to the organization', async () => {
+    db.actions = [row({ execution_mode: 'browser', action_type: 'dm' })];
+    executeMock.mockImplementation(async (action: Row) => {
+      await persist(action.id, { status: 'pending' });
+      return { ok: true, status: 'dispatched', execution_mode: 'browser' };
+    });
+    await execute();
+    const leaseWrites = db.writes.filter((w) => 'dispatch_lease_id' in w.patch);
+    expect(leaseWrites.length).toBeGreaterThanOrEqual(2);
+    for (const w of leaseWrites) expect(w.eqs.organization_id).toBe(ORG);
   });
 });

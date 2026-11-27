@@ -267,6 +267,14 @@ export default function CommunityActionsView({ d }: { d: S }) {
                     <td className="px-3 py-2">
                       <div className="flex flex-col gap-1">
                         <span>{action.status}</span>
+                        {action.outcome_unknown && (
+                          <span
+                            className="inline-flex w-fit items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-orange-50 text-orange-700 border border-orange-200"
+                            title={`Outcome unknown (${action.skip_reason}): it may have been sent. Check the platform before acting again.`}
+                          >
+                            Outcome unknown
+                          </span>
+                        )}
                         {autoExecuted && (
                           <span
                             className="inline-flex w-fit items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-emerald-50 text-emerald-700 border border-emerald-200"
