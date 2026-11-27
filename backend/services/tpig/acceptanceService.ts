@@ -35,7 +35,7 @@ export type AcceptRefusal =
   | 'tenant_unresolved' | 'no_user' | 'provider_unresolved' | 'agreement_unavailable' | 'agreement_not_approved'
   | 'stale_text' | 'authority_not_confirmed' | 'legal_name_required' | 'name_required' | 'invalid_timezone'
   | 'invalid_idempotency_key' | 'platform_selection_unresolved' | 'declarations_incomplete' | 'scope_not_covered'
-  | 'membership_unknown' | 'not_company_admin' | 'write_failed';
+  | 'membership_unknown' | 'not_company_admin' | 'idempotency_conflict' | 'write_failed';
 
 export class TpigAcceptRefused extends Error {
   constructor(readonly code: AcceptRefusal) { super(`tpig acceptance refused: ${code}`); this.name = 'TpigAcceptRefused'; }
@@ -69,7 +69,8 @@ export interface AcceptInput {
 
 export interface PostCommitContext {
   organizationId: string;
-  kind: 'general' | 'provider';
+  /** 'unknown' after a withdrawal: the hook reads the kind/provider from the stored document, never from a guess. */
+  kind: 'general' | 'provider' | 'unknown';
   providerKey: string | null;
   result: RecordAcceptanceResult;
 }
@@ -96,11 +97,12 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
 
   let providerKey: string | null = null;
   let integrationName: string | null = null;
+  let providerDisplayName: string | null = null;
   let agreementId: string;
   if (input.kind === 'provider') {
     const p = resolveProvider(c, input.providerKey);
     if (!p) throw new TpigAcceptRefused('provider_unresolved');
-    providerKey = p.key; integrationName = p.integrationName; agreementId = p.agreementId;
+    providerKey = p.key; integrationName = p.integrationName; providerDisplayName = p.name; agreementId = p.agreementId;
   } else if (input.kind === 'general') {
     agreementId = c.generalAgreementId;
   } else {
@@ -154,6 +156,7 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
       platform: input.kind === 'general' ? TPIG_GENERAL_PLATFORM : tpigProviderPlatform(providerKey as string),
       provider_key: providerKey,
       integration_name: integrationName,
+      provider_display_name: providerDisplayName,
       agreement_id: a.agreementId,
       agreement_version: a.version,
       agreement_status: 'approved',
@@ -177,6 +180,7 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
     });
   } catch (e) {
     if (e instanceof TpigLedgerWriteFailed && e.reason === 'not_company_admin') throw new TpigAcceptRefused('not_company_admin');
+    if (e instanceof TpigLedgerWriteFailed && e.reason === 'idempotency_conflict') throw new TpigAcceptRefused('idempotency_conflict');
     throw new TpigAcceptRefused('write_failed');
   }
 
@@ -189,7 +193,8 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
       postCommit[hook.name] = 'failed';
     }
   }
-  return { ...result, agreementId: a.agreementId, agreementVersion: a.version, postCommit };
+  // Review SF-1: answer with the STORED acceptance's agreement (identical for a true replay; the DB refuses a mismatch).
+  return { ...result, agreementId: result.agreementId ?? a.agreementId, agreementVersion: result.agreementVersion ?? a.version, postCommit };
 }
 
 // ── Withdrawal ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -214,7 +219,7 @@ export async function withdrawIntegrationAgreement(
   if (outcome === 'withdrawn') {
     for (const hook of deps.afterCommit ?? []) {
       try {
-        await hook.run({ organizationId: input.organizationId, kind: 'provider', providerKey: null, result: { replayed: false, consentRecordId: input.consentRecordId, documentId: '' } });
+        await hook.run({ organizationId: input.organizationId, kind: 'unknown', providerKey: null, result: { replayed: false, consentRecordId: input.consentRecordId, documentId: '' } });
         postCommit[hook.name] = 'ok';
       } catch { postCommit[hook.name] = 'failed'; }
     }
@@ -224,7 +229,7 @@ export async function withdrawIntegrationAgreement(
 
 // ── Routing to an authorised Company Admin (D-2) ─────────────────────────────────────────────────────────────────
 
-export type RequestRefusal = 'tenant_unresolved' | 'no_user' | 'provider_unresolved' | 'not_a_member' | 'membership_unknown' | 'write_failed';
+export type RequestRefusal = 'tenant_unresolved' | 'no_user' | 'provider_unresolved' | 'agreement_not_approved' | 'not_a_member' | 'membership_unknown' | 'write_failed';
 export class TpigRequestRefused extends Error {
   constructor(readonly code: RequestRefusal) { super(`tpig request refused: ${code}`); this.name = 'TpigRequestRefused'; }
 }
@@ -257,6 +262,9 @@ export async function requestAgreementFromAdmins(
   const c = deps.catalogue ?? getAgreementCatalogue();
   const p = resolveProvider(c, input.providerKey);
   if (!p) throw new TpigRequestRefused('provider_unresolved');
+  // Review nit: no admin is asked to accept something that cannot be accepted (missing or draft agreement).
+  const pa = resolveAgreement(c, p.agreementId);
+  if (!pa || pa.status !== 'approved') throw new TpigRequestRefused('agreement_not_approved');
   const member = await (deps.isMember ?? isActiveCompanyMember)(input.userId, input.organizationId);
   if (member === 'unreadable') throw new TpigRequestRefused('membership_unknown');
   if (!member) throw new TpigRequestRefused('not_a_member');
@@ -264,17 +272,17 @@ export async function requestAgreementFromAdmins(
 
   const existing = await ownedDbTable('integration_agreement_requests').select('*')
     .eq('organization_id', input.organizationId).eq('provider_key', p.key).eq('status', 'pending').limit(1);
-  if (existing.error || !Array.isArray(existing.data)) throw new TpigRequestRefused('write_failed');
+  if (existing.error || (existing.status !== 200 && existing.status !== 206) || !Array.isArray(existing.data)) throw new TpigRequestRefused('write_failed');
   if (existing.data.length > 0) return { request: existing.data[0] as AgreementRequestRow, created: false, notified: 'skipped' };
 
   const ins = await ownedDbTable('integration_agreement_requests')
     .insert({ organization_id: input.organizationId, provider_key: p.key, requested_by: input.userId, note })
     .select('*');
-  if (ins.error || !Array.isArray(ins.data) || ins.data.length !== 1) {
+  if (ins.error || (ins.status !== 200 && ins.status !== 201) || !Array.isArray(ins.data) || ins.data.length !== 1) {
     // A concurrent identical request won the one-pending index: answer with it.
     const again = await ownedDbTable('integration_agreement_requests').select('*')
       .eq('organization_id', input.organizationId).eq('provider_key', p.key).eq('status', 'pending').limit(1);
-    if (!again.error && Array.isArray(again.data) && again.data.length > 0) return { request: again.data[0] as AgreementRequestRow, created: false, notified: 'skipped' };
+    if (!again.error && (again.status === 200 || again.status === 206) && Array.isArray(again.data) && again.data.length > 0) return { request: again.data[0] as AgreementRequestRow, created: false, notified: 'skipped' };
     throw new TpigRequestRefused('write_failed');
   }
   const row = ins.data[0] as AgreementRequestRow;

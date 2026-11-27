@@ -85,7 +85,7 @@ describe('20270312000002: tpig_record_acceptance + write-once documents', () => 
     await seedPeople();
     const first = await record(payload());
     const again = await record(payload({ accepted_at: '2027-03-15T12:05:00Z' }));
-    expect(again).toEqual({ replayed: true, consent_record_id: first.consent_record_id, document_id: first.document_id });
+    expect(again).toEqual({ replayed: true, consent_record_id: first.consent_record_id, document_id: first.document_id, agreement_id: 'provider-social-linkedin', agreement_version: 'v1' });
     const n = await db.query(`SELECT count(*) FROM public.integration_agreement_documents WHERE organization_id = $1`, [ORG_A]);
     expect(Number(n.rows[0].count)).toBe(1);
   }));
@@ -143,6 +143,52 @@ describe('20270312000002: tpig_record_acceptance + write-once documents', () => 
     expect(await attempt(`UPDATE public.integration_agreement_requests SET status = 'accepted' WHERE organization_id = $1`, [ORG_A])).toBe('23514');
     // CONTROL: a different provider is its own pending request.
     expect(await effect(`INSERT INTO public.integration_agreement_requests (organization_id, provider_key, requested_by) VALUES ($1, 'cms:ghost', $2)`, [ORG_A, MEMBER_A])).toBe('ok');
+  }));
+
+  it('review B-2: TRUNCATE is refused even for the owner; service_role has no DELETE/TRUNCATE (both ways)', () => inRollback(async () => {
+    await seedPeople();
+    await record(payload());
+    expect(await attempt(`TRUNCATE public.integration_agreement_documents`)).not.toBe('ok');
+    const { rows } = await db.query(`
+      SELECT has_table_privilege('service_role', 'public.integration_agreement_documents', 'DELETE') AS del,
+             has_table_privilege('service_role', 'public.integration_agreement_documents', 'TRUNCATE') AS trunc,
+             has_table_privilege('service_role', 'public.integration_agreement_requests', 'DELETE') AS req_del,
+             has_table_privilege('service_role', 'public.integration_agreement_documents', 'INSERT') AS ins,
+             has_table_privilege('service_role', 'public.integration_agreement_documents', 'UPDATE') AS upd`);
+    expect(rows[0]).toEqual({ del: false, trunc: false, req_del: false, ins: true, upd: true });
+    const n = await db.query(`SELECT count(*) FROM public.integration_agreement_documents WHERE organization_id = $1`, [ORG_A]);
+    expect(Number(n.rows[0].count)).toBe(1);
+  }));
+
+  it('review SF-2: a draft status or a platform that does not match the kind/provider is refused (22023)', () => inRollback(async () => {
+    await seedPeople();
+    const call = (p: Record<string, unknown>) => attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(p)]);
+    expect(await call(payload({ agreement_status: 'draft', idempotency_key: `${ADMIN_A}:key-d001` }))).toBe('22023');
+    expect(await call(payload({ platform: 'tpig:crm:hubspot', idempotency_key: `${ADMIN_A}:key-d002` }))).toBe('22023');
+    expect(await call(payload({ agreement_kind: 'general', idempotency_key: `${ADMIN_A}:key-d003`, declarations: { a: 'connect_now' } }))).toBe('22023');
+    // CONTROL: the matching shape is accepted.
+    expect(await call(payload({ idempotency_key: `${ADMIN_A}:key-d004` }))).toBe('ok');
+  }));
+
+  it('review SF-1: a reused key for a DIFFERENT acceptance is TP409; the same acceptance replays with its stored agreement', () => inRollback(async () => {
+    await seedPeople();
+    const first = await record(payload());
+    expect(first).toMatchObject({ agreement_id: 'provider-social-linkedin', agreement_version: 'v1' });
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ agreement_version: 'v2' }))])).toBe('TP409');
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({
+      provider_key: 'crm:hubspot', platform: 'tpig:crm:hubspot', agreement_id: 'provider-crm-hubspot' }))])).toBe('TP409');
+    const again = await record(payload());
+    expect(again).toMatchObject({ replayed: true, consent_record_id: first.consent_record_id, agreement_id: 'provider-social-linkedin', agreement_version: 'v1' });
+  }));
+
+  it('review SF-6: the database role check normalises like normalizeRole (admin aliases accepted, others refused)', () => inRollback(async () => {
+    await seedPeople();
+    const ALIAS = '00000000-0000-4000-8000-0000000000a5';
+    await db.query(`INSERT INTO public.users (id, email) VALUES ($1, 'alias-a@example.test')`, [ALIAS]);
+    await db.query(`INSERT INTO public.user_company_roles (user_id, company_id, role, status) VALUES ($1, $2, ' company admin ', 'active')`, [ALIAS, ORG_A]);
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0001` }))])).toBe('ok');
+    await db.query(`UPDATE public.user_company_roles SET role = 'content_creator' WHERE user_id = $1`, [ALIAS]);
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0002` }))])).toBe('42501');
   }));
 
   it('client roles cannot reach any TPIG object (RLS on, no privilege, function not executable)', async () => {

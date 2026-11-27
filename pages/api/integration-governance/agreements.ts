@@ -20,6 +20,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     res.setHeader('Allow', 'GET');
     return res.status(405).json({ error: 'Method not allowed' });
   }
+  if (!tpigAcceptanceEnabled()) return res.status(404).json({ error: 'Not found' });
   const tenant = await requireTenantAccess(req, res, requestedCompanyId(req.query as Record<string, unknown>));
   if (!tenant) return;
   const org = tenant.organizationId;

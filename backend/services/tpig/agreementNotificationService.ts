@@ -176,7 +176,7 @@ export async function enqueueAgreementNotices(input: EnqueueNoticesInput, deps: 
     documentId: doc.id,
     event: input.event,
     companyName,
-    platformName: platformDisplayName(doc.provider_key),
+    platformName: doc.provider_display_name ?? platformDisplayName(doc.provider_key),
     integrationName: doc.integration_name ?? 'General third-party integration acknowledgement',
     acceptedByName: doc.accepted_by_name,
     occurredAt: formatInTimezone(occurredIso, doc.accepted_timezone),

@@ -63,6 +63,7 @@ export interface RecordAcceptancePayload {
   platform: string;
   provider_key: string | null;
   integration_name: string | null;
+  provider_display_name: string | null;
   agreement_id: string;
   agreement_version: string;
   agreement_status: 'approved';
@@ -79,10 +80,14 @@ export interface RecordAcceptancePayload {
   consent_metadata: Record<string, unknown>;
 }
 
-export interface RecordAcceptanceResult { replayed: boolean; consentRecordId: string; documentId: string }
+export interface RecordAcceptanceResult {
+  replayed: boolean; consentRecordId: string; documentId: string;
+  /** The STORED acceptance's agreement (a replay answers with the first acceptance's own agreement, never the request's). */
+  agreementId?: string; agreementVersion?: string;
+}
 
 export class TpigLedgerWriteFailed extends Error {
-  constructor(readonly reason: 'not_company_admin' | 'write_failed') { super(`tpig ledger write failed: ${reason}`); this.name = 'TpigLedgerWriteFailed'; }
+  constructor(readonly reason: 'not_company_admin' | 'idempotency_conflict' | 'write_failed') { super(`tpig ledger write failed: ${reason}`); this.name = 'TpigLedgerWriteFailed'; }
 }
 
 /** Record ONE acceptance atomically (consent row + document row). Replays return the first acceptance. */
@@ -94,15 +99,19 @@ export async function recordTpigAcceptance(p: RecordAcceptancePayload): Promise<
     throw new TpigLedgerWriteFailed('write_failed');
   }
   if (res?.error) {
-    throw new TpigLedgerWriteFailed(res.error.code === '42501' ? 'not_company_admin' : 'write_failed');
+    throw new TpigLedgerWriteFailed(res.error.code === '42501' ? 'not_company_admin' : res.error.code === 'TP409' ? 'idempotency_conflict' : 'write_failed');
   }
-  const d = (res?.data ?? null) as { replayed?: unknown; consent_record_id?: unknown; document_id?: unknown } | null;
+  const d = (res?.data ?? null) as { replayed?: unknown; consent_record_id?: unknown; document_id?: unknown; agreement_id?: unknown; agreement_version?: unknown } | null;
   if (!d || typeof d.consent_record_id !== 'string' || typeof d.document_id !== 'string' || typeof d.replayed !== 'boolean') {
     // The function returned no usable answer: the write may or may not have committed. Never claim either.
     throw new TpigLedgerWriteFailed('write_failed');
   }
   if (!d.replayed) invalidateCapabilityAggregate(p.organization_id);
-  return { replayed: d.replayed, consentRecordId: d.consent_record_id, documentId: d.document_id };
+  return {
+    replayed: d.replayed, consentRecordId: d.consent_record_id, documentId: d.document_id,
+    ...(typeof d.agreement_id === 'string' ? { agreementId: d.agreement_id } : {}),
+    ...(typeof d.agreement_version === 'string' ? { agreementVersion: d.agreement_version } : {}),
+  };
 }
 
 /**
@@ -134,6 +143,7 @@ export interface AgreementDocumentRow {
   agreement_kind: 'general' | 'provider';
   provider_key: string | null;
   integration_name: string | null;
+  provider_display_name: string | null;
   agreement_id: string;
   agreement_version: string;
   agreement_status: string;

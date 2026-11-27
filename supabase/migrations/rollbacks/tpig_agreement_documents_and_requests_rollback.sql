@@ -24,9 +24,11 @@ END
 $pol$;
 
 DROP FUNCTION IF EXISTS public.tpig_record_acceptance(jsonb);
+DROP FUNCTION IF EXISTS public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text);
 DROP TABLE public.integration_agreement_requests;
 DROP TRIGGER IF EXISTS integration_agreement_documents_append_only ON public.integration_agreement_documents;
 DROP TABLE public.integration_agreement_documents;
 DROP FUNCTION IF EXISTS public.integration_agreement_documents_append_only();
+DROP FUNCTION IF EXISTS public.integration_agreement_documents_no_truncate();
 
 COMMIT;

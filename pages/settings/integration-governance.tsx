@@ -7,7 +7,12 @@
  * Raw server error text is never shown; codes are mapped to client copy.
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type { GetServerSideProps } from 'next';
 import Head from 'next/head';
+import { tpigAcceptanceEnabled } from '../../backend/services/tpig/governanceRouteSupport';
+
+/** Review SF-4: the page does not exist (404) unless the TPIG surface is enabled for this environment. */
+export const getServerSideProps: GetServerSideProps = async () => (tpigAcceptanceEnabled() ? { props: {} } : { notFound: true });
 import { useCompanyContext } from '@/components/CompanyContext';
 import { apiFetch } from '@/lib/apiFetch';
 import { parseJsonResponse } from '@/lib/utils/safeFetchJson';

@@ -105,7 +105,8 @@ export async function renderAgreementDocumentPdf(row: AgreementDocumentRow): Pro
   label('Legal company name', row.legal_company_name);
 
   heading('Integration');
-  label('Third-party platform', platformDisplayName(row.provider_key));
+  // Review nit: the stored display name (as accepted), never today's catalogue; fallback = the stored provider key.
+  label('Third-party platform', row.provider_display_name ?? (row.provider_key ?? 'Not platform-specific (general third-party integration acknowledgement)'));
   label('Provider key', row.provider_key ?? '(general acknowledgement)');
   label('Integration name', row.integration_name ?? '(general acknowledgement)');
   label('Agreement kind', row.agreement_kind);

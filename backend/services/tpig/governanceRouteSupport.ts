@@ -2,15 +2,25 @@
  * Shared, side-effect-free helpers for the /api/integration-governance/* routes (TPIG Phase B, Workstream F).
  */
 import type { AcceptRefusal, RequestRefusal } from './acceptanceService';
+import { CERT_FAKE_PROD_MARKERS } from '../../adapters/certFakePublisher';
 
 /**
- * OWNER BOUNDARY: acceptance, request and withdrawal are OFF unless TPIG_ACCEPTANCE_ENABLED is exactly the string
- * 'true' (not 'TRUE', '1', ' true'). Off -> the routes answer 404, so no real tenant acceptance can be recorded in an
- * environment that has not opted in.
+ * OWNER BOUNDARY: the whole TPIG surface (acceptance, request, withdrawal AND the read routes + settings page, review
+ * SF-4) is OFF unless TPIG_ACCEPTANCE_ENABLED is exactly the string 'true' (not 'TRUE', '1', ' true'). Off -> 404,
+ * so no real tenant acceptance can be recorded, and nothing is shown, in an environment that has not opted in.
+ *
+ * Review SF-5: a NON-production runtime pointed at the PRODUCTION database (a developer laptop whose .env.local targets
+ * Production) is refused even with the flag on, so a local run can never append undeletable acceptances to the
+ * Production ledger. Production markers are the repository's existing list (CERT_FAKE_PROD_MARKERS); only
+ * VERCEL_ENV === 'production' exactly counts as the Production runtime.
  */
+const DB_TARGET_VARS = ['SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_URL', 'SUPABASE_POOLER_URL', 'SUPABASE_POOLER_DB_URL', 'DATABASE_URL'];
 export function tpigAcceptanceEnabled(env: Record<string, string | undefined> = process.env): boolean {
   try {
-    return env.TPIG_ACCEPTANCE_ENABLED === 'true';
+    if (env.TPIG_ACCEPTANCE_ENABLED !== 'true') return false;
+    if (env.VERCEL_ENV === 'production') return true;
+    const target = DB_TARGET_VARS.map((k) => String(env[k] ?? '')).join(' ').toLowerCase();
+    return !CERT_FAKE_PROD_MARKERS.some((m) => target.includes(m.toLowerCase()));
   } catch {
     return false;
   }
@@ -30,6 +40,7 @@ export function acceptRefusalStatus(code: AcceptRefusal): number {
     case 'agreement_not_approved':
     case 'agreement_unavailable':
     case 'platform_selection_unresolved':
+    case 'idempotency_conflict':
       return 409;
     case 'membership_unknown':
     case 'write_failed':
@@ -45,6 +56,8 @@ export function requestRefusalStatus(code: RequestRefusal): number {
   switch (code) {
     case 'not_a_member':
       return 403;
+    case 'agreement_not_approved':
+      return 409;
     case 'membership_unknown':
     case 'write_failed':
       return 503;

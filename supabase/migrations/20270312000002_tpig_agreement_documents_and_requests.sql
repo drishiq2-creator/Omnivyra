@@ -41,9 +41,12 @@ CREATE TABLE IF NOT EXISTS public.integration_agreement_documents (
   agreement_kind         text NOT NULL CHECK (agreement_kind IN ('general', 'provider')),
   provider_key           text NULL,
   integration_name       text NULL,
+  -- The third-party platform's display name AS ACCEPTED (review nit): the document never depends on today's catalogue.
+  provider_display_name  text NULL CHECK (provider_display_name IS NULL OR length(provider_display_name) BETWEEN 1 AND 300),
   agreement_id           text NOT NULL CHECK (length(agreement_id) BETWEEN 1 AND 200),
   agreement_version      text NOT NULL CHECK (length(agreement_version) BETWEEN 1 AND 200),
-  agreement_status       text NOT NULL CHECK (agreement_status IN ('approved', 'draft')),
+  -- Only an APPROVED agreement can ever be accepted (review SF-2): a draft can never become documentary evidence.
+  agreement_status       text NOT NULL CHECK (agreement_status = 'approved'),
   accepted_text          text NOT NULL CHECK (length(accepted_text) > 0),
   text_sha256            text NOT NULL CHECK (text_sha256 ~ '^[0-9a-f]{64}$'),
   accepted_scopes        jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(accepted_scopes) = 'array'),
@@ -103,7 +106,24 @@ CREATE TRIGGER integration_agreement_documents_append_only
   BEFORE UPDATE OR DELETE ON public.integration_agreement_documents
   FOR EACH ROW EXECUTE FUNCTION public.integration_agreement_documents_append_only();
 
+-- TRUNCATE bypasses row triggers (review B-2): a statement-level trigger refuses it.
+CREATE OR REPLACE FUNCTION public.integration_agreement_documents_no_truncate()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $fn$
+BEGIN
+  RAISE EXCEPTION 'integration_agreement_documents is append-only; TRUNCATE is refused';
+END
+$fn$;
+
+DROP TRIGGER IF EXISTS integration_agreement_documents_no_truncate ON public.integration_agreement_documents;
+CREATE TRIGGER integration_agreement_documents_no_truncate
+  BEFORE TRUNCATE ON public.integration_agreement_documents
+  FOR EACH STATEMENT EXECUTE FUNCTION public.integration_agreement_documents_no_truncate();
+
 REVOKE ALL ON FUNCTION public.integration_agreement_documents_append_only() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.integration_agreement_documents_no_truncate() FROM PUBLIC;
 
 CREATE TABLE IF NOT EXISTS public.integration_agreement_requests (
   id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -128,10 +148,32 @@ CREATE INDEX IF NOT EXISTS idx_iar_org_requested ON public.integration_agreement
 
 ALTER TABLE public.integration_agreement_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.integration_agreement_requests ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON public.integration_agreement_documents FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON public.integration_agreement_requests FROM PUBLIC, anon, authenticated;
+-- Default privileges give service_role ALL on new public tables, so a GRANT alone narrows nothing (review B-2):
+-- revoke everything first, then grant exactly what the app needs. No DELETE / TRUNCATE for anyone but the owner.
+REVOKE ALL ON public.integration_agreement_documents FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON public.integration_agreement_requests FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT, INSERT, UPDATE ON public.integration_agreement_documents TO service_role;
 GRANT SELECT, INSERT, UPDATE ON public.integration_agreement_requests TO service_role;
+
+-- Replay answer for a repeated idempotency key: the stored acceptance ONLY if it is the same acceptance; else TP409.
+CREATE OR REPLACE FUNCTION public.tpig_acceptance_replay(
+  e_consent uuid, e_doc uuid, e_user uuid, e_kind text, e_provider text, e_agreement_id text, e_version text,
+  p_user uuid, p_kind text, p_provider text, p_agreement_id text, p_version text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $fn$
+BEGIN
+  IF e_user IS DISTINCT FROM p_user OR e_kind IS DISTINCT FROM p_kind
+     OR e_provider IS DISTINCT FROM p_provider OR e_agreement_id IS DISTINCT FROM p_agreement_id
+     OR e_version IS DISTINCT FROM p_version THEN
+    RAISE EXCEPTION 'tpig_record_acceptance: idempotency key already used for a different acceptance' USING ERRCODE = 'TP409';
+  END IF;
+  RETURN jsonb_build_object('replayed', true, 'consent_record_id', e_consent, 'document_id', e_doc,
+                            'agreement_id', e_agreement_id, 'agreement_version', e_version);
+END
+$fn$;
+REVOKE ALL ON FUNCTION public.tpig_acceptance_replay(uuid, uuid, uuid, text, text, text, text, uuid, text, text, text, text) FROM PUBLIC;
 
 -- ONE transaction for the acceptance: consent row + document row. The caller (integrationAgreementLedger.ts) has
 -- already verified the shown version/hash, the approved status and the admin role; the role is checked AGAIN here so
@@ -146,28 +188,45 @@ DECLARE
   v_org uuid := (p->>'organization_id')::uuid;
   v_user uuid := (p->>'accepted_by')::uuid;
   v_kind text := p->>'agreement_kind';
+  v_provider text := p->>'provider_key';
   v_idem text := p->>'idempotency_key';
   v_scopes jsonb := CASE WHEN jsonb_typeof(p->'accepted_scopes') = 'array' THEN p->'accepted_scopes' ELSE '[]'::jsonb END;
   v_existing record;
   v_consent uuid;
   v_doc uuid;
 BEGIN
-  IF v_org IS NULL OR v_user IS NULL OR v_idem IS NULL OR v_kind NOT IN ('general', 'provider') THEN
+  IF v_org IS NULL OR v_user IS NULL OR v_idem IS NULL OR v_kind IS NULL OR v_kind NOT IN ('general', 'provider') THEN
     RAISE EXCEPTION 'tpig_record_acceptance: organization_id, accepted_by, idempotency_key and agreement_kind are required'
       USING ERRCODE = '22023';
   END IF;
+  -- The caller's payload is not trusted for the evidence's shape (review SF-2): only an APPROVED agreement, and the
+  -- ledger platform must be exactly the one the kind/provider implies.
+  IF p->>'agreement_status' IS DISTINCT FROM 'approved' THEN
+    RAISE EXCEPTION 'tpig_record_acceptance: only an approved agreement can be accepted' USING ERRCODE = '22023';
+  END IF;
+  IF (v_kind = 'general' AND (p->>'platform' IS DISTINCT FROM 'tpig' OR v_provider IS NOT NULL))
+     OR (v_kind = 'provider' AND (v_provider IS NULL OR p->>'platform' IS DISTINCT FROM 'tpig:' || v_provider)) THEN
+    RAISE EXCEPTION 'tpig_record_acceptance: platform does not match the agreement kind/provider' USING ERRCODE = '22023';
+  END IF;
 
-  SELECT d.consent_record_id, d.id INTO v_existing
+  -- Idempotent replay: the SAME acceptance only (review SF-1). A reused key for a different user, agreement, version
+  -- or provider is a conflict (TP409), never "here is some other acceptance".
+  SELECT d.consent_record_id, d.id, d.accepted_by, d.agreement_kind, d.provider_key, d.agreement_id, d.agreement_version
+    INTO v_existing
     FROM public.integration_agreement_documents d
    WHERE d.organization_id = v_org AND d.idempotency_key = v_idem;
   IF FOUND THEN
-    RETURN jsonb_build_object('replayed', true, 'consent_record_id', v_existing.consent_record_id, 'document_id', v_existing.id);
+    RETURN public.tpig_acceptance_replay(v_existing.consent_record_id, v_existing.id, v_existing.accepted_by, v_existing.agreement_kind,
+      v_existing.provider_key, v_existing.agreement_id, v_existing.agreement_version, v_user, v_kind, v_provider,
+      p->>'agreement_id', p->>'agreement_version');
   END IF;
 
+  -- Authority, re-checked in the database with the SAME normalisation as the app's normalizeRole (review SF-6):
+  -- trim, upper-case, whitespace runs -> '_'; ADMIN / COMPANYADMIN / COMPANY_ADMIN are a Company Admin.
   IF NOT EXISTS (
     SELECT 1 FROM public.user_company_roles r
      WHERE r.user_id = v_user AND r.company_id = v_org AND r.status = 'active'
-       AND upper(r.role) IN ('COMPANY_ADMIN', 'ADMIN')
+       AND regexp_replace(upper(btrim(r.role)), '[[:space:]]+', '_', 'g') IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')
   ) THEN
     RAISE EXCEPTION 'tpig_record_acceptance: the accepting user is not an active Company Admin of this company'
       USING ERRCODE = '42501';
@@ -182,27 +241,31 @@ BEGIN
   RETURNING id INTO v_consent;
 
   INSERT INTO public.integration_agreement_documents (
-    organization_id, consent_record_id, agreement_kind, provider_key, integration_name, agreement_id, agreement_version,
-    agreement_status, accepted_text, text_sha256, accepted_scopes, declarations, accepted_by, accepted_by_name,
+    organization_id, consent_record_id, agreement_kind, provider_key, integration_name, provider_display_name, agreement_id,
+    agreement_version, agreement_status, accepted_text, text_sha256, accepted_scopes, declarations, accepted_by, accepted_by_name,
     accepted_by_role, legal_company_name, authority_declaration, accepted_at, accepted_timezone, idempotency_key)
   VALUES (
-    v_org, v_consent, v_kind, p->>'provider_key', p->>'integration_name', p->>'agreement_id', p->>'agreement_version',
-    p->>'agreement_status', p->>'accepted_text', p->>'text_sha256', v_scopes,
+    v_org, v_consent, v_kind, v_provider, p->>'integration_name', p->>'provider_display_name', p->>'agreement_id',
+    p->>'agreement_version', 'approved', p->>'accepted_text', p->>'text_sha256', v_scopes,
     -- A JSON null (the app sends declarations:null for a provider) is SQL NULL here, never the jsonb 'null' scalar.
     CASE WHEN jsonb_typeof(p->'declarations') = 'object' THEN p->'declarations' END,
     v_user, p->>'accepted_by_name', 'COMPANY_ADMIN', p->>'legal_company_name',
     p->>'authority_declaration', (p->>'accepted_at')::timestamptz, p->>'accepted_timezone', v_idem)
   RETURNING id INTO v_doc;
 
-  RETURN jsonb_build_object('replayed', false, 'consent_record_id', v_consent, 'document_id', v_doc);
+  RETURN jsonb_build_object('replayed', false, 'consent_record_id', v_consent, 'document_id', v_doc,
+                            'agreement_id', p->>'agreement_id', 'agreement_version', p->>'agreement_version');
 EXCEPTION
   WHEN unique_violation THEN
-    -- A concurrent request with the same idempotency key committed first: return ITS acceptance (this one rolled back).
-    SELECT d.consent_record_id, d.id INTO v_existing
+    -- A concurrent request with the same idempotency key committed first: the same rule as a replay.
+    SELECT d.consent_record_id, d.id, d.accepted_by, d.agreement_kind, d.provider_key, d.agreement_id, d.agreement_version
+      INTO v_existing
       FROM public.integration_agreement_documents d
      WHERE d.organization_id = v_org AND d.idempotency_key = v_idem;
     IF FOUND THEN
-      RETURN jsonb_build_object('replayed', true, 'consent_record_id', v_existing.consent_record_id, 'document_id', v_existing.id);
+      RETURN public.tpig_acceptance_replay(v_existing.consent_record_id, v_existing.id, v_existing.accepted_by, v_existing.agreement_kind,
+      v_existing.provider_key, v_existing.agreement_id, v_existing.agreement_version, v_user, v_kind, v_provider,
+      p->>'agreement_id', p->>'agreement_version');
     END IF;
     RAISE;
 END
@@ -256,9 +319,28 @@ BEGIN
     RAISE EXCEPTION 'tpig documents postcondition: the append-only trigger is missing or disabled';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated')
-     AND (has_table_privilege('authenticated', 'public.integration_agreement_documents', 'SELECT')
+     AND (has_table_privilege('authenticated', 'public.integration_agreement_documents', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          OR has_table_privilege('authenticated', 'public.integration_agreement_requests', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
           OR has_function_privilege('authenticated', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE')) THEN
     RAISE EXCEPTION 'tpig documents postcondition: authenticated can reach a TPIG object';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+     AND (has_table_privilege('anon', 'public.integration_agreement_documents', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          OR has_table_privilege('anon', 'public.integration_agreement_requests', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          OR has_function_privilege('anon', 'public.tpig_record_acceptance(jsonb)', 'EXECUTE')) THEN
+    RAISE EXCEPTION 'tpig documents postcondition: anon can reach a TPIG object';
+  END IF;
+  -- Both ways (review B-2): service_role can do exactly what the app needs, and can NEVER delete or truncate evidence.
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
+     AND (has_table_privilege('service_role', 'public.integration_agreement_documents', 'DELETE,TRUNCATE')
+          OR has_table_privilege('service_role', 'public.integration_agreement_requests', 'DELETE,TRUNCATE')
+          OR NOT has_table_privilege('service_role', 'public.integration_agreement_documents', 'SELECT')
+          OR NOT has_table_privilege('service_role', 'public.integration_agreement_documents', 'INSERT')) THEN
+    RAISE EXCEPTION 'tpig documents postcondition: service_role privileges are not exactly SELECT/INSERT/UPDATE';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.integration_agreement_documents'::regclass
+                  AND tgname = 'integration_agreement_documents_no_truncate' AND tgenabled IN ('O', 'A')) THEN
+    RAISE EXCEPTION 'tpig documents postcondition: the TRUNCATE trigger is missing or disabled';
   END IF;
 END
 $post$;

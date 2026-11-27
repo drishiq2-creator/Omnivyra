@@ -118,6 +118,21 @@ async function acceptAs(user: string, org: string, over: Record<string, unknown>
   return call(acceptHandler, 'POST', { companyId: org }, acceptBody(over));
 }
 
+describe('review SF-4: the READ routes are behind the same gate', () => {
+  it.each([[undefined], ['TRUE'], ['false']])('value %p -> agreements/history/document answer 404 and read nothing', async (v) => {
+    if (v === undefined) delete process.env[ENV_KEY]; else process.env[ENV_KEY] = v;
+    const ag = await call(agreementsHandler, 'GET', { companyId: ORG_A });
+    const h = await call(historyHandler, 'GET', { companyId: ORG_A });
+    const d = await call(documentHandler, 'GET', { companyId: ORG_A, documentId: '99999999-9999-4999-8999-999999999999' });
+    expect([ag.statusCode, h.statusCode, d.statusCode]).toEqual([404, 404, 404]);
+    expect(mockDb.calls).toHaveLength(0);
+  });
+  it('CONTROL: with the gate open the same reads answer 200', async () => {
+    expect((await call(agreementsHandler, 'GET', { companyId: ORG_A })).statusCode).toBe(200);
+    expect((await call(historyHandler, 'GET', { companyId: ORG_A })).statusCode).toBe(200);
+  });
+});
+
 describe('gate: TPIG_ACCEPTANCE_ENABLED must be exactly "true"', () => {
   it.each([[undefined], [''], ['TRUE'], ['1'], [' true'], ['yes'], ['false']])('value %p -> accept/request/withdraw answer 404 and write nothing', async (v) => {
     if (v === undefined) delete process.env[ENV_KEY]; else process.env[ENV_KEY] = v;

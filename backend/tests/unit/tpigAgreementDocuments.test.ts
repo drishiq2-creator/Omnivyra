@@ -118,7 +118,7 @@ const TEXT = renderAgreementText({
 
 const docRow = (over: Partial<AgreementDocumentRow> = {}): AgreementDocumentRow => ({
   id: DOC_A, organization_id: ORG_A, consent_record_id: CONSENT, agreement_kind: 'provider', provider_key: 'social:linkedin',
-  integration_name: 'LinkedIn publishing', agreement_id: 'provider-social-linkedin', agreement_version: 'v1',
+  integration_name: 'LinkedIn publishing', provider_display_name: 'LinkedIn', agreement_id: 'provider-social-linkedin', agreement_version: 'v1',
   agreement_status: 'approved', accepted_text: TEXT, text_sha256: sha256Hex(TEXT), accepted_scopes: ['openid', 'w_member_social'],
   declarations: null, accepted_by: ADMIN, accepted_by_name: 'Synthetic Admin', accepted_by_role: 'COMPANY_ADMIN',
   legal_company_name: 'Example Test Pvt Ltd', authority_declaration: 'I confirm that I am authorised to accept this agreement and bind Example Test Pvt Ltd to its applicable terms.',
