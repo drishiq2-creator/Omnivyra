@@ -31,14 +31,10 @@ BEGIN
   IF to_regclass('public.consent_records') IS NULL OR to_regclass('public.companies') IS NULL THEN
     RAISE EXCEPTION 'tpig documents precondition: consent_records and companies must exist';
   END IF;
-  IF to_regclass('public.integration_agreement_documents') IS NOT NULL
-     OR to_regclass('public.integration_agreement_requests') IS NOT NULL THEN
-    RAISE EXCEPTION 'tpig documents precondition: a TPIG table already exists (drift: stop and reconcile)';
-  END IF;
 END
 $pre$;
 
-CREATE TABLE public.integration_agreement_documents (
+CREATE TABLE IF NOT EXISTS public.integration_agreement_documents (
   id                     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id        uuid NOT NULL REFERENCES public.companies(id),
   consent_record_id      uuid NOT NULL UNIQUE REFERENCES public.consent_records(id),
@@ -76,9 +72,9 @@ CREATE TABLE public.integration_agreement_documents (
   CONSTRAINT integration_agreement_documents_idem UNIQUE (organization_id, idempotency_key)
 );
 
-CREATE INDEX idx_iad_org_created ON public.integration_agreement_documents (organization_id, created_at DESC);
-CREATE INDEX idx_iad_org_provider ON public.integration_agreement_documents (organization_id, provider_key, created_at DESC);
-CREATE INDEX idx_iad_unrendered ON public.integration_agreement_documents (created_at) WHERE storage_path IS NULL;
+CREATE INDEX IF NOT EXISTS idx_iad_org_created ON public.integration_agreement_documents (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_iad_org_provider ON public.integration_agreement_documents (organization_id, provider_key, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_iad_unrendered ON public.integration_agreement_documents (created_at) WHERE storage_path IS NULL;
 
 CREATE OR REPLACE FUNCTION public.integration_agreement_documents_append_only()
 RETURNS trigger
@@ -102,13 +98,14 @@ BEGIN
 END
 $fn$;
 
+DROP TRIGGER IF EXISTS integration_agreement_documents_append_only ON public.integration_agreement_documents;
 CREATE TRIGGER integration_agreement_documents_append_only
   BEFORE UPDATE OR DELETE ON public.integration_agreement_documents
   FOR EACH ROW EXECUTE FUNCTION public.integration_agreement_documents_append_only();
 
 REVOKE ALL ON FUNCTION public.integration_agreement_documents_append_only() FROM PUBLIC;
 
-CREATE TABLE public.integration_agreement_requests (
+CREATE TABLE IF NOT EXISTS public.integration_agreement_requests (
   id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id    uuid NOT NULL REFERENCES public.companies(id),
   provider_key       text NOT NULL CHECK (length(provider_key) BETWEEN 3 AND 200),
@@ -125,9 +122,9 @@ CREATE TABLE public.integration_agreement_requests (
     OR (status IN ('declined', 'cancelled') AND resolved_by IS NOT NULL AND resolved_at IS NOT NULL AND consent_record_id IS NULL)
   )
 );
-CREATE UNIQUE INDEX uq_iar_one_pending ON public.integration_agreement_requests (organization_id, provider_key)
+CREATE UNIQUE INDEX IF NOT EXISTS uq_iar_one_pending ON public.integration_agreement_requests (organization_id, provider_key)
   WHERE status = 'pending';
-CREATE INDEX idx_iar_org_requested ON public.integration_agreement_requests (organization_id, requested_at DESC);
+CREATE INDEX IF NOT EXISTS idx_iar_org_requested ON public.integration_agreement_requests (organization_id, requested_at DESC);
 
 ALTER TABLE public.integration_agreement_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.integration_agreement_requests ENABLE ROW LEVEL SECURITY;

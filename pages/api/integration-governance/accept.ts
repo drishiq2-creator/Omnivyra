@@ -1,6 +1,7 @@
 import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireTenantAccess } from '../../../backend/security/TenantGuard';
+import '../../../backend/services/tpig/tpigWiring';
 import { acceptIntegrationAgreement, TpigAcceptRefused } from '../../../backend/services/tpig/acceptanceService';
 import { acceptPostCommitHooks } from '../../../backend/services/tpig/postCommitHooks';
 import {

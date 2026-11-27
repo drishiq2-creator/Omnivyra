@@ -1,6 +1,7 @@
 import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireTenantAccess } from '../../../backend/security/TenantGuard';
+import '../../../backend/services/tpig/tpigWiring';
 import { ACK_UNREADABLE, isTenantCompanyAdmin } from '../../../backend/services/compliance/tenantDataAck';
 import { getAgreementDocument, LEDGER_UNREADABLE } from '../../../backend/services/tpig/integrationAgreementLedger';
 import { verifyAgreementFingerprint } from '../../../backend/services/tpig/agreementCatalogue';
