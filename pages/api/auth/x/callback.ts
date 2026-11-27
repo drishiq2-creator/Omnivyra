@@ -12,6 +12,7 @@ import { persistGrantedScopes, normaliseScopes } from '../../../../backend/auth/
 import { logOAuthEvent, safeHost } from '../../../../backend/auth/oauthTelemetry';
 import { describeProviderError } from '../../../../backend/auth/safeErrorLog';
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
+import { refuseIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
 import { getOAuthRedirectBase } from '../../../../backend/auth/oauthRedirectBase';
 
 // SEC91-W2B-2: the same builder as /api/auth/x and the community-AI X connector start —
@@ -109,6 +110,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
     }
     const userId = sessionUser.id;
+    // TPIG (Phase B, WS-C): THE central integration-agreement gate for the server-verified company, BEFORE the token
+    // exchange and before anything is persisted - a callback reached without the start route still stops here. The community-ai flow also saves a connector token for its tenant, so that agreement is required too.
+    // Mode 'off' (default) returns before any read.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'social:x', entryPoint: 'oauth:x' },
+      ...(stateFlow === 'community-ai' && stateTenantId
+        ? [{ organizationId: stateTenantId, providerKey: 'community:x', entryPoint: 'community:x' }] : []))) return;
 
     const oauthCredentials = await getOAuthCredentialsForPlatform(platform);
     if (!oauthCredentials?.client_id || !oauthCredentials?.client_secret) {

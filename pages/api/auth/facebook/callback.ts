@@ -16,6 +16,7 @@ import { persistGrantedScopes, normaliseScopes } from '../../../../backend/auth/
 import { logOAuthEvent, safeHost } from '../../../../backend/auth/oauthTelemetry';
 import { describeProviderError } from '../../../../backend/auth/safeErrorLog';
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
+import { refuseIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
 
 /**
  * Why this Facebook connection cannot publish — in words the operator can act
@@ -130,6 +131,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
     }
     const userId = sessionUser.id;
+    // TPIG (Phase B, WS-C): THE central integration-agreement gate for the server-verified company, BEFORE the token
+    // exchange and before anything is persisted - a callback reached without the start route still stops here. (Derived Instagram/Threads rows are gated at syncInstagramAndThreadsFromMeta.)
+    // Mode 'off' (default) returns before any read.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'social:facebook', entryPoint: 'oauth:facebook' })) return;
 
     const oauthCredentials = await getOAuthCredentialsForPlatform('facebook');
     if (!oauthCredentials?.client_id || !oauthCredentials?.client_secret) {

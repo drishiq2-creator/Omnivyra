@@ -5,6 +5,7 @@ import { encodeOAuthState } from '../../../backend/auth/oauthState';
 import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../backend/services/supabaseAuthService';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 import { getOAuthRedirectBase } from '../../../backend/auth/oauthRedirectBase';
 
 const base64Url = (input: Buffer) =>
@@ -20,6 +21,9 @@ const base64Url = (input: Buffer) =>
 function getXRedirectBase(req: NextApiRequest) {
   return getOAuthRedirectBase(req, { loopback: '127.0.0.1' });
 }
+
+/** The scopes this route requests (also the scopes the TPIG gate checks against the accepted agreement). */
+const X_SCOPES: readonly string[] = ['tweet.read', 'tweet.write', 'media.write', 'users.read', 'like.write', 'follows.write', 'offline.access'];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -40,6 +44,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const access = await enforceCompanyAccess({ req, res, companyId });
       if (!access) return;
     }
+    // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect. Mode 'off' (default)
+    // returns before any read; 'enforce' answers 403/503 and the provider is never contacted.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'social:x', entryPoint: 'oauth:x', requestedScopes: X_SCOPES })) return;
 
     const credentials = await getOAuthCredentialsForPlatform('x');
     if (!credentials?.client_id) {
@@ -56,7 +64,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       client_id: credentials.client_id,
       redirect_uri: `${getXRedirectBase(req)}/auth/x/callback`,
       state,
-      scope: 'tweet.read tweet.write media.write users.read like.write follows.write offline.access',
+      scope: X_SCOPES.join(' '),
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
     });

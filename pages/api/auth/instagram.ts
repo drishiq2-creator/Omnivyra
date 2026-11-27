@@ -5,6 +5,17 @@ import { encodeOAuthState } from '../../../backend/auth/oauthState';
 import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../backend/services/supabaseAuthService';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
+
+/** The scopes this route requests (also the scopes the TPIG gate checks against the accepted agreements). */
+const INSTAGRAM_SCOPES: readonly string[] = [
+  'pages_show_list',
+  'pages_read_engagement',
+  'instagram_basic',
+  'instagram_manage_insights',
+  'instagram_content_publish',
+  'business_management',
+];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -25,6 +36,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const access = await enforceCompanyAccess({ req, res, companyId });
       if (!access) return;
     }
+    // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect. The Instagram
+    // callback ALWAYS also establishes a Threads connection (storeThreadsConnection + derivation), so both provider
+    // agreements are required here. Mode 'off' (default) returns before any read.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'social:instagram', entryPoint: 'oauth:instagram', requestedScopes: INSTAGRAM_SCOPES },
+      { organizationId: companyId, providerKey: 'social:threads', entryPoint: 'oauth:threads', requestedScopes: INSTAGRAM_SCOPES })) return;
 
     const credentials = await getOAuthCredentialsForPlatform('instagram');
     if (!credentials?.client_id) {
@@ -41,14 +58,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // Business Portfolio (Meta Business Suite). Without it, /me/accounts
       // returns empty even when the user is a Page admin, and the callback
       // throws "No Instagram Business account found".
-      scope: [
-        'pages_show_list',
-        'pages_read_engagement',
-        'instagram_basic',
-        'instagram_manage_insights',
-        'instagram_content_publish',
-        'business_management',
-      ].join(','),
+      scope: INSTAGRAM_SCOPES.join(','),
       response_type: 'code',
       state,
     });

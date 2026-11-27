@@ -3,6 +3,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { saveToken } from '../../../../../backend/services/platformTokenService';
 import { dualWriteSocialAccount } from '../../../../../backend/auth/tokenStore';
 import { requireManageConnectors, getCommunityAiConnectorCallbackUrl, readConnectorOAuthState, withQuery } from '../utils';
+import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 import { logOAuthEvent, safeHost } from '../../../../../backend/auth/oauthTelemetry';
 
@@ -109,6 +110,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       `/community-ai/connectors?error=${encodeURIComponent('This connection was started by a different user — please try again')}`
     );
   }
+
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate for the state-verified company, BEFORE the token
+  // exchange and before anything is saved (the connector token AND the dualWriteSocialAccount row). A callback reached without the start route still stops
+  // here. Mode 'off' (default) returns before any read.
+  if (await refuseIfNoIntegrationAgreement(res,
+    { organizationId, providerKey: 'community:linkedin', entryPoint: 'community:linkedin' },
+    { organizationId, providerKey: 'social:linkedin', entryPoint: 'oauth:linkedin' })) return;
 
   const credentials = await getOAuthCredentialsForPlatform('linkedin');
   if (!credentials?.client_id || !credentials?.client_secret) {

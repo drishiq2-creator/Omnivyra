@@ -5,6 +5,10 @@ import { getCanonicalOAuthRedirectUri } from '../../../backend/auth/getCanonical
 import { encodeOAuthState } from '../../../backend/auth/oauthState';
 import { getSupabaseUserFromRequest } from '../../../backend/services/supabaseAuthService';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
+
+/** The scopes this route requests (also the scopes the TPIG gate checks against the accepted agreement). */
+const LINKEDIN_SCOPES: readonly string[] = ['openid', 'profile', 'email', 'w_member_social'];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -25,6 +29,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const access = await enforceCompanyAccess({ req, res, companyId });
       if (!access) return;
     }
+    // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect. Mode 'off' (default)
+    // returns before any read; 'enforce' answers 403/503 and the provider is never contacted.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'social:linkedin', entryPoint: 'oauth:linkedin', requestedScopes: LINKEDIN_SCOPES })) return;
     const userId = user.id;
     const returnTo = (req.query.returnTo as string) || '';
     const platform = 'linkedin';
@@ -53,7 +61,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       client_id: clientId,
       redirect_uri: redirectUri,
       state,
-      scope: 'openid profile email w_member_social',
+      scope: LINKEDIN_SCOPES.join(' '),
     });
 
     const oauthUrl = `https://www.linkedin.com/oauth/v2/authorization?${params.toString()}`;

@@ -5,6 +5,10 @@ import { encodeOAuthState } from '../../../../backend/auth/oauthState';
 import { getOAuthCredentialsForPlatform } from '../../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 import { enforceCompanyAccess } from '../../../../backend/services/userContextService';
+import { refuseIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
+
+/** The scopes this route requests (also the scopes the TPIG gate checks against the accepted agreement). */
+const TIKTOK_SCOPES: readonly string[] = ['user.info.basic', 'video.list', 'video.upload'];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -25,6 +29,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const access = await enforceCompanyAccess({ req, res, companyId });
       if (!access) return;
     }
+    // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect. Mode 'off' (default)
+    // returns before any read; 'enforce' answers 403/503 and the provider is never contacted.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'social:tiktok', entryPoint: 'oauth:tiktok', requestedScopes: TIKTOK_SCOPES })) return;
 
     const credentials = await getOAuthCredentialsForPlatform('tiktok');
     if (!credentials?.client_id) {
@@ -37,7 +45,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const params = new URLSearchParams({
       client_key: credentials.client_id,
       redirect_uri: `${getBaseUrl(req)}/api/auth/tiktok/callback`,
-      scope: 'user.info.basic,video.list,video.upload',
+      scope: TIKTOK_SCOPES.join(','),
       response_type: 'code',
       state,
     });

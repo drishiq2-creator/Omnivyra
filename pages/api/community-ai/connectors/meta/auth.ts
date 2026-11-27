@@ -2,6 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../../../lib/platform/
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireManageConnectors, getCommunityAiConnectorCallbackUrl, mintConnectorOAuthState } from '../utils';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
+import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 
 /**
  * GET /api/community-ai/connectors/meta/auth
@@ -80,6 +81,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const access = await requireManageConnectors(req, res, organizationId);
   if (!access) return;
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect: the Meta connector
+  // agreement (Facebook/Instagram/WhatsApp connector tokens) AND the Facebook social account agreement (the callback's
+  // dualWriteSocialAccount row). Derived Instagram/Threads rows are gated at syncInstagramAndThreadsFromMeta.
+  // Mode 'off' (default) returns before any read.
+  const requestedScopes = resolveProvider(req.query.provider) === 'instagram' ? INSTAGRAM_SCOPES : FACEBOOK_SCOPES;
+  if (await refuseIfNoIntegrationAgreement(res,
+    { organizationId, providerKey: 'community:meta', entryPoint: 'community:meta', requestedScopes },
+    { organizationId, providerKey: 'social:facebook', entryPoint: 'oauth:facebook', requestedScopes })) return;
 
   // Meta uses Facebook App credentials
   const credentials = await getOAuthCredentialsForPlatform('meta');

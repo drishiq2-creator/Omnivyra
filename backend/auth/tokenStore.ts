@@ -23,6 +23,7 @@ import { ownedDbTable } from '../db/writeOwner';
 
 import { supabase } from '../db/supabaseClient';
 import { decryptWithKeyRing, encryptWithKeyRing } from './encryptionKeyRing';
+import { assertIntegrationAgreements, socialProviderKey } from '../services/tpig/integrationGate';
 
 /**
  * Encryption key handling is shared with credentialEncryption via ./encryptionKeyRing:
@@ -212,6 +213,12 @@ export async function dualWriteSocialAccount(opts: {
   permissions?: string[];
 }): Promise<void> {
   const { userId, companyId, platform, platformUserId, accountName, token, permissions } = opts;
+  // TPIG (Phase B, WS-C) persistence backstop: this is the shared seam where a connector flow establishes a social
+  // account, so THE central gate is asserted here, OUTSIDE the non-fatal try below (a refusal must never be swallowed
+  // into "connected"). In 'enforce' a closed decision throws TpigAgreementRequired/Unreadable before any read or write;
+  // mode 'off' (default) returns before any read. setToken is deliberately NOT gated: token refresh shares it and
+  // must always work. Callers also gate before their token exchange; this catches any caller that does not.
+  await assertIntegrationAgreements([{ organizationId: companyId, providerKey: socialProviderKey(platform) ?? '' }]);
   // Persist scopes when caller supplies them. Without this, the row's
   // permissions column ends up null and verify-config / publish-time scope
   // checks have nothing to compare against.

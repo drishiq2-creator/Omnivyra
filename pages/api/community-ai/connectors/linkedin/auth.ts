@@ -1,9 +1,13 @@
 import { createApiRoute as __createApiRoute } from '../../../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireManageConnectors } from '../utils';
+import { refuseIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 import { encodeOAuthState } from '../../../../../backend/auth/oauthState';
 import { getCanonicalOAuthRedirectUri } from '../../../../../backend/auth/getCanonicalOAuthRedirectUri';
+
+/** The scopes this connector requests (also the scopes the TPIG gate checks). */
+const LINKEDIN_CONNECTOR_SCOPES: readonly string[] = ['openid', 'profile', 'email', 'w_member_social'];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -19,6 +23,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const access = await requireManageConnectors(req, res, organizationId);
   if (!access) return;
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect: the connector's own
+  // agreement AND the social account agreement (it finishes on /api/auth/linkedin/callback, which also writes the social account). Mode 'off' (default) returns before any read.
+  if (await refuseIfNoIntegrationAgreement(res,
+    { organizationId, providerKey: 'community:linkedin', entryPoint: 'community:linkedin', requestedScopes: LINKEDIN_CONNECTOR_SCOPES },
+    { organizationId, providerKey: 'social:linkedin', entryPoint: 'oauth:linkedin', requestedScopes: LINKEDIN_CONNECTOR_SCOPES })) return;
 
   const credentials = await getOAuthCredentialsForPlatform('linkedin');
   const clientId = credentials?.client_id;
@@ -49,7 +58,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     response_type: 'code',
     client_id: clientId,
     redirect_uri: redirectUri,
-    scope: 'openid profile email w_member_social',
+    scope: LINKEDIN_CONNECTOR_SCOPES.join(' '),
     state,
   });
 

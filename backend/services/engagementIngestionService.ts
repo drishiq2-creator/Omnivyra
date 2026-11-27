@@ -1,4 +1,5 @@
 import { ownedDbTable } from '../db/writeOwner';
+import { integrationUseDecision, socialProviderKey } from './tpig/integrationGate';
 /**
  * Engagement Ingestion Service
  *
@@ -749,7 +750,15 @@ const providerFailureStreaks = new Map<string, number>();
  */
 export async function ingestComments(
   scheduled_post_id: string,
-  opts: { refreshBudget?: RefreshBudget } = {},
+  opts: {
+    refreshBudget?: RefreshBudget;
+    /**
+     * TPIG (Phase B, WS-C): the post's owning company as the CALLER resolved it server-side (the engagement polling
+     * processor passes social_accounts.company_id). When given, THE central gate decides whether the account may be
+     * USED before its token is read; absent = no TPIG check at this call (callers not yet wired: see the WS-C report).
+     */
+    organizationId?: string | null;
+  } = {},
 ): Promise<IngestCommentsResult> {
   const post = await getScheduledPost(scheduled_post_id);
   if (!post) {
@@ -758,6 +767,15 @@ export async function ingestComments(
   const platformPostId = post.platform_post_id;
   if (!platformPostId) {
     return { success: false, ingested: 0, error: 'Post not yet published (no platform_post_id)' };
+  }
+  if (opts.organizationId !== undefined) {
+    // In 'enforce' a closed decision skips this post with the reason recorded in `error` (no token read, no provider
+    // call, nothing written or deleted). Mode 'off' (default) returns before any read.
+    const tpigUse = await integrationUseDecision({
+      organizationId: opts.organizationId,
+      providerKey: socialProviderKey(post.platform) ?? '',
+    });
+    if (tpigUse.use === false) return { success: false, ingested: 0, error: tpigUse.reason };
   }
   let token = await getToken(post.social_account_id);
   if (!token?.access_token) {

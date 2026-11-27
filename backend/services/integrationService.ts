@@ -16,6 +16,7 @@ import { recordAuditEvent } from './auditEventService';
 import { constantTimeEqual } from '../security/constantTimeEqual';
 import { getCmsAdapter, isCmsProvider } from './cms/registry';
 import { ensureCanonicalConnectionForIntegration } from './cms/cmsConnectionNormalizationService';
+import { assertIntegrationAgreement } from './tpig/governanceService';
 
 export type IntegrationType =
   | 'lead_webhook'
@@ -357,6 +358,11 @@ export async function createIntegration(
   config: Record<string, string>,
   options: { websiteId?: string | null; authType?: string } = {},
 ): Promise<Integration> {
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate before anything is written (website connection,
+  // credentials, integration row). The provider is resolved by the catalogue from the entry point
+  // integration:<type> (hubspot -> crm:hubspot, lead_webhook -> webhook:lead_webhook, CMS types -> cms:<type>); an
+  // unknown type has no provider and fails closed. Mode 'off' (default) returns before any read.
+  await assertIntegrationAgreement({ organizationId: companyId, entryPoint: `integration:${type}` });
   const normalizedConfig = normalizeIntegrationConfig(type, config);
   // Owner decision 1: a NEW lead webhook is 'signed' unless the caller explicitly asks for a compatibility mode.
   if (type === 'lead_webhook' && !normalizedConfig.signing_mode) normalizedConfig.signing_mode = 'signed';
@@ -398,6 +404,9 @@ export async function updateIntegration(
 ): Promise<Integration> {
   const existing = await getIntegration(id, companyId);
   if (!existing) throw new Error('Integration not found');
+  // TPIG (Phase B, WS-C): an update re-configures (and may re-credential) an established integration, so THE central
+  // gate is asserted before any write. deleteIntegration is deliberately NOT gated: removing access always works.
+  await assertIntegrationAgreement({ organizationId: companyId, entryPoint: `integration:${existing.type}` });
 
   const payload: Record<string, unknown> = { updated_at: new Date().toISOString() };
   if (updates.name) payload.name = updates.name;

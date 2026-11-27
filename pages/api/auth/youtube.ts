@@ -5,6 +5,17 @@ import { encodeOAuthState } from '../../../backend/auth/oauthState';
 import { getBaseUrl } from '../../../backend/auth/getBaseUrl';
 import { getSupabaseUserFromRequest } from '../../../backend/services/supabaseAuthService';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
+
+/** The scopes this route requests (also the scopes the TPIG gate checks against the accepted agreement). */
+const YOUTUBE_SCOPES: readonly string[] = [
+  'openid',
+  'email',
+  'profile',
+  'https://www.googleapis.com/auth/youtube',
+  'https://www.googleapis.com/auth/youtube.upload',
+  'https://www.googleapis.com/auth/youtube.force-ssl',
+];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -25,6 +36,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const access = await enforceCompanyAccess({ req, res, companyId });
       if (!access) return;
     }
+    // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect. Mode 'off' (default)
+    // returns before any read; 'enforce' answers 403/503 and the provider is never contacted.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'social:youtube', entryPoint: 'oauth:youtube', requestedScopes: YOUTUBE_SCOPES })) return;
     const userId = user.id;
     const returnTo = (req.query.returnTo as string) || '';
     const platform = 'youtube';
@@ -45,14 +60,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: `${getBaseUrl(req)}/api/auth/youtube/callback`,
-      scope: [
-        'openid',
-        'email',
-        'profile',
-        'https://www.googleapis.com/auth/youtube',
-        'https://www.googleapis.com/auth/youtube.upload',
-        'https://www.googleapis.com/auth/youtube.force-ssl',
-      ].join(' '),
+      scope: YOUTUBE_SCOPES.join(' '),
       response_type: 'code',
       access_type: 'offline',
       prompt: 'consent',
