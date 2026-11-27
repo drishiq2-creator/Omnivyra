@@ -48,7 +48,10 @@ function agreementView(a: AgreementVersion | null) {
   if (!a) return null;
   return {
     agreementId: a.agreementId, version: a.version, status: a.status, title: a.title, publishedAt: a.publishedAt,
-    material: a.material, scopes: [...a.scopes], text: a.text, textSha256: a.textSha256,
+    material: a.material, scopes: [...a.scopes],
+    // A DRAFT is never shown to a customer as agreement wording (CT integration fix): its text and hash are withheld,
+    // so nothing can be read, or echoed back for acceptance, until counsel approves the version.
+    text: a.status === 'approved' ? a.text : null, textSha256: a.status === 'approved' ? a.textSha256 : null,
   };
 }
 

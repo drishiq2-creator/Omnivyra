@@ -414,6 +414,23 @@ describe('agreements (catalogue view)', () => {
     expect(`${t.prefix}Synthetic Co Ltd${t.suffix}`).toBe(mockDb.tables.integration_agreement_documents[0].authority_declaration);
   });
 
+  it('a DRAFT agreement is listed without its text or hash; CONTROL: the approved one shows its text', async () => {
+    const hubspotDraft = { agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version: 'd0', status: 'draft',
+      publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'HubSpot draft', sections: [{ heading: 'D', body: 'Draft wording.' }], scopes: [] };
+    mockCat = loadAgreementCatalogue(catalogueJson as never, [general, linkedin(), hubspotDraft] as never);
+    mockUser = ADMIN_A;
+    const r = await call(agreementsHandler, 'GET', { companyId: ORG_A });
+    const providers = r.body!.providers as Array<Record<string, any>>;
+    const ok = providers.find((p) => p.key === 'social:linkedin')!.agreement;
+    expect(ok.status).toBe('approved');
+    expect(ok.text).toContain('Synthetic LinkedIn test text.');
+    const draft = providers.find((p) => p.key === 'crm:hubspot')!.agreement;
+    expect(draft.status).toBe('draft');
+    expect(draft.text).toBeNull();
+    expect(draft.textSha256).toBeNull();
+    expect(JSON.stringify(r.body)).not.toContain('Draft wording.');
+  });
+
   it('company B sees its own (empty) decisions, never A\'s acceptance', async () => {
     await acceptAs(ADMIN_A, ORG_A);
     mockUser = ADMIN_B;

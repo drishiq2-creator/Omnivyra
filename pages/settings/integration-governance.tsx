@@ -13,7 +13,7 @@ import { apiFetch } from '@/lib/apiFetch';
 import { parseJsonResponse } from '@/lib/utils/safeFetchJson';
 
 type Decision = { allowed: boolean; state: string; agreementVersion: string | null; acceptedVersion: string | null; acceptedAt: string | null };
-type AgreementView = { agreementId: string; version: string; status: 'approved' | 'draft'; title: string; text: string; textSha256: string; scopes: string[] } | null;
+type AgreementView = { agreementId: string; version: string; status: 'approved' | 'draft'; title: string; text: string | null; textSha256: string | null; scopes: string[] } | null;
 type ProviderRow = { key: string; category: string; name: string; integrationName: string; agreementId: string; agreement: AgreementView; decision: Decision };
 type AgreementsResponse = {
   readable: boolean;
