@@ -380,7 +380,7 @@ describe('delivery history (existing email_jobs columns)', () => {
     Object.assign(ca, { status: 'failed', retry_count: 2, last_error: 'SES throttled', next_attempt_at: '2027-03-15T13:00:00.000Z', last_attempt_at: '2027-03-15T12:30:00.000Z' });
     const list = await listNoticeDeliveries(ORG_A, CONSENT);
     expect(Array.isArray(list)).toBe(true);
-    const rows = list as Array<Row>;
+    const rows = list as unknown as Array<Row>;
     expect(rows).toHaveLength(3);
     expect(rows.find((r) => r.recipientEmail === 'ca@example.test')).toMatchObject({
       status: 'failed', attempts: 2, lastError: 'SES throttled', nextAttemptAt: '2027-03-15T13:00:00.000Z', event: 'accepted',

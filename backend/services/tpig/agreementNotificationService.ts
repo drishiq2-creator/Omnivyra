@@ -19,7 +19,7 @@ import { getCanonicalAppUrl } from '../../config/getCanonicalAppUrl';
 import {
   enqueueEmailJob, TPIG_AGREEMENT_NOTICE_TEMPLATE, type TpigAgreementNoticePayload,
 } from '../emailJobsService';
-import { tpigRecipientDecision } from './emailRecipientAllowlist';
+import { type RecipientBlockReason, tpigRecipientDecision } from './emailRecipientAllowlist';
 import { formatInTimezone, platformDisplayName } from './agreementDocumentRenderer';
 import type { AgreementDocumentRow } from './integrationAgreementLedger';
 import type { PostCommitContext } from './acceptanceService';
@@ -193,6 +193,8 @@ export async function enqueueAgreementNotices(input: EnqueueNoticesInput, deps: 
   for (const admin of admins) {
     if (!admin.email) { outcomes.push({ userId: admin.userId, outcome: 'no_email' }); continue; }
     const decision = tpigRecipientDecision(admin.email, deps.env ?? process.env);
+    // Explicit (the repo compiles with strict:false, where the boolean discriminant does not narrow).
+    const blockedReason = decision.deliverable === true ? null : (decision as { reason: RecipientBlockReason }).reason;
     const key = noticeIdempotencyKey(input.consentRecordId, input.event, admin.userId);
     try {
       const r = await enqueue({
@@ -202,12 +204,12 @@ export async function enqueueAgreementNotices(input: EnqueueNoticesInput, deps: 
         invitationId: null,
         correlationId: `tpig:${input.consentRecordId.toLowerCase()}`,
         idempotencyKey: key,
-        ...(decision.deliverable ? {} : { skipReason: decision.reason }),
+        ...(blockedReason === null ? {} : { skipReason: blockedReason }),
       });
       outcomes.push(r.replayed
         ? { userId: admin.userId, outcome: 'replayed', jobId: r.jobId }
         : r.status === 'skipped'
-          ? { userId: admin.userId, outcome: 'skipped', jobId: r.jobId, skipReason: decision.deliverable ? undefined : decision.reason }
+          ? { userId: admin.userId, outcome: 'skipped', jobId: r.jobId, skipReason: blockedReason ?? undefined }
           : { userId: admin.userId, outcome: 'queued', jobId: r.jobId });
     } catch {
       outcomes.push({ userId: admin.userId, outcome: 'enqueue_failed' });
