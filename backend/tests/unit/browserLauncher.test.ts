@@ -5,6 +5,10 @@
  * a temp directory with hand-written cmdline files, and process.kill is a spy,
  * so the force-kill path is exercised without signalling anything real.
  */
+// Type-level pin: the launcher's local option type must stay assignable to the REAL Playwright
+// LaunchOptions (playwright-core is not shadowed by backend/types/playwright.d.ts). Checked by
+// the backend-tests typecheck; erased at runtime.
+import type { LaunchOptions as PlaywrightCoreLaunchOptions } from 'playwright-core';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -26,6 +30,11 @@ import {
 } from '../../services/browserRuntime/browserLauncher';
 import { BROWSER_RUNTIME_REFUSED } from '../../services/browserRuntime/browserRuntimeEnv';
 import * as rpaEnv from '../../services/rpaWorker/rpaEnv';
+
+const _launchOptionsAssignableToPlaywright: PlaywrightCoreLaunchOptions = buildLaunchOptions('type-pin', {
+  proxy: { server: 'http://127.0.0.1:9', bypass: '127.0.0.1' },
+});
+void _launchOptionsAssignableToPlaywright;
 
 const WORKER = { OMNIVYRA_BROWSER_RUNTIME: 'worker' };
 

@@ -29,7 +29,7 @@
 import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type { Browser, LaunchOptions } from 'playwright';
+import type { Browser } from 'playwright';
 import { BROWSER_RUNTIME_REFUSED, browserRuntimeDecision } from './browserRuntimeEnv';
 
 /**
@@ -89,7 +89,32 @@ export function isBrowserRuntimeRefused(err: unknown): err is BrowserRuntimeRefu
   return Boolean(err) && (err as { code?: unknown }).code === BROWSER_RUNTIME_REFUSED;
 }
 
-type ChromiumLike = { launch: (options?: LaunchOptions) => Promise<Browser> };
+/**
+ * The launch options this module actually passes - a structural subset of Playwright's
+ * `LaunchOptions` (playwright-core types.d.ts), declared locally because the repository's
+ * stand-in `backend/types/playwright.d.ts` (which shadows the real package in the full
+ * backend/worker programs) exports only chromium/Browser/Page. Every field below exists
+ * with the same name and type on the real `LaunchOptions`, so an object of this type is
+ * assignable to it.
+ */
+export interface BrowserLaunchProxy {
+  server: string;
+  bypass?: string;
+  username?: string;
+  password?: string;
+}
+export interface BrowserLaunchOptions {
+  headless: boolean;
+  chromiumSandbox: boolean;
+  timeout: number;
+  handleSIGINT: boolean;
+  handleSIGTERM: boolean;
+  handleSIGHUP: boolean;
+  args: string[];
+  proxy?: BrowserLaunchProxy;
+}
+
+type ChromiumLike = { launch: (options?: BrowserLaunchOptions) => Promise<Browser> };
 export type PlaywrightLike = { chromium?: ChromiumLike | null } | null | undefined;
 
 export interface LaunchBrowserOptions {
@@ -100,7 +125,7 @@ export interface LaunchBrowserOptions {
   timeoutMs?: number;
   /** Additional switches (e.g. the soak harness's dead proxy). Appended after the defaults. */
   extraArgs?: readonly string[];
-  proxy?: LaunchOptions['proxy'];
+  proxy?: BrowserLaunchProxy;
 }
 
 interface OpenBrowser {
@@ -126,7 +151,7 @@ let deps: LauncherDeps = realDeps();
 let envOverrideForTests: Record<string, string | undefined> | null = null;
 
 /** The exact options every launch uses. Exported so tests and the soak harness see the same thing. */
-export function buildLaunchOptions(id: string, opts: Omit<LaunchBrowserOptions, 'purpose' | 'playwright'> = {}): LaunchOptions {
+export function buildLaunchOptions(id: string, opts: Omit<LaunchBrowserOptions, 'purpose' | 'playwright'> = {}): BrowserLaunchOptions {
   const timeout = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_LAUNCH_TIMEOUT_MS;
   return {
     headless: true,
