@@ -170,7 +170,8 @@ const poll = async (org: string) => {
   const res = await call(commandsRoute, { method: 'GET', headers: { 'x-omnivyra-capability-version': 'cap-test' } });
   return { status: res.statusCode, ids: (res.body?.commands ?? []).map((c: Row) => c.id) as string[] };
 };
-const transitioned = () => store.updates.some((u) => u.payload.status === 'executing');
+// The route claims by dispatch lease (Production's status CHECK has no 'executing').
+const transitioned = () => store.updates.some((u) => u.payload.dispatch_lease_holder_id === 'community_ai_manual_execute');
 const claimed = (id: string) => store.actions.find((r) => r.id === id)?.dispatch_lease_id != null;
 
 beforeEach(() => {

@@ -1,5 +1,6 @@
 import { createApiRoute as __createApiRoute } from '../../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { randomUUID } from 'crypto';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { getCommunityAiActionById } from '../../../../backend/db/communityAiActionStore';
 import { enforceActionRole, requireTenantScope } from '../utils';
@@ -29,6 +30,21 @@ type ExecuteRequest = {
 
 // Statuses from which an action may legally transition into execution.
 const EXECUTABLE_FROM_STATUSES = new Set(['pending', 'approved', 'scheduled']);
+
+/**
+ * The manual claim is the dispatch LEASE, not a status. Production's
+ * community_ai_actions_status_check admits only pending | approved | executed |
+ * failed | skipped (supabase/_schema/baseline.sql:205): the former
+ * `status: 'executing'` claim was refused (23514) on every call, so this route
+ * answered 500 STATE_TRANSITION_FAILED and never executed anything. Same lease
+ * rule as /api/extension/commands and the scheduler: a live lease belongs to
+ * someone else; an expired one is free. The lease outlives any request; if the
+ * request dies mid-run the row stays claimed until it expires.
+ */
+const MANUAL_EXECUTE_CLAIM_LEASE_MS = 15 * 60 * 1000;
+const MANUAL_EXECUTE_LEASE_HOLDER = 'community_ai_manual_execute';
+/** Lost-response quarantine reason (communityAiPersistedStatus OUTCOME_UNKNOWN). */
+const OUTCOME_UNKNOWN = 'OUTCOME_UNKNOWN';
 
 function readIdempotencyKey(req: NextApiRequest, body: ExecuteRequest): string | null {
   const headerVal = req.headers['idempotency-key'];
@@ -176,13 +192,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     });
   }
 
-  // ── Atomic state-machine transition: pending/approved/scheduled → executing.
-  // Persists the executor's `execution_mode` choice up front and stamps
-  // `idempotency_key` (race-safe via the unique index — a concurrent caller
-  // with the same key fails the update and we surface the prior row).
+  // ── Atomic claim: an executable row with no live lease takes OUR lease.
+  // The status is NOT changed (see MANUAL_EXECUTE_CLAIM_LEASE_MS). Persists the
+  // executor's `execution_mode` choice up front and stamps `idempotency_key`
+  // (race-safe via the unique index — a concurrent caller with the same key
+  // fails the update and we surface the prior row).
   const transitionAt = new Date().toISOString();
+  const claimLeaseId = randomUUID();
   const transitionPayload: Record<string, any> = {
-    status: 'executing',
+    dispatch_lease_id: claimLeaseId,
+    dispatch_lease_holder_id: MANUAL_EXECUTE_LEASE_HOLDER,
+    dispatch_lease_expires_at: new Date(Date.parse(transitionAt) + MANUAL_EXECUTE_CLAIM_LEASE_MS).toISOString(),
     execution_mode: executionMode,
     final_text: finalText,
     updated_at: transitionAt,
@@ -194,6 +214,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     .update(transitionPayload)
     .eq('id', actionId)
     .in('status', Array.from(EXECUTABLE_FROM_STATUSES))
+    .or(`dispatch_lease_expires_at.is.null,dispatch_lease_expires_at.lt.${transitionAt}`)
     .select('id, status')
     .maybeSingle();
 
@@ -249,39 +270,94 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     console.warn('[community-ai/execute] notify failed:', notifyErr?.message || notifyErr);
   }
 
+  // Lost response: the provider call may have happened but its outcome was not
+  // recorded. Never 'failed' (retryable) and never released: the row is
+  // quarantined as skipped/OUTCOME_UNKNOWN while it still carries OUR lease
+  // (a terminal write by anyone else cleared it). If even that write fails the
+  // lease is kept, so nothing re-executes the row before it expires.
+  const quarantineOutcomeUnknown = async (evidence: Record<string, unknown>) => {
+    try {
+      const { error: qErr } = await supabase
+        .from('community_ai_actions')
+        .update({
+          status: 'skipped',
+          skip_reason: OUTCOME_UNKNOWN,
+          execution_result: { ok: false, status: 'skipped', reason: OUTCOME_UNKNOWN, source: 'manual_execute', ...evidence },
+          dispatch_lease_id: null,
+          dispatch_lease_holder_id: null,
+          dispatch_lease_expires_at: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', actionId)
+        .eq('dispatch_lease_id', claimLeaseId)
+        .select('id')
+        .maybeSingle();
+      if (qErr) console.error('[community-ai/execute] outcome-unknown quarantine failed:', qErr.message);
+    } catch (qErr: any) {
+      console.error('[community-ai/execute] outcome-unknown quarantine failed:', qErr?.message || qErr);
+    }
+  };
+
   // The executor now owns the terminal row write (persist:true). It stamps
   // status, execution_mode, execution_result, idempotency_key, the
   // correlation id, and clears lease fields on terminal transitions.
-  const result = await executeAction(
-    {
-      id: action.id,
-      tenant_id: action.tenant_id,
-      organization_id: action.organization_id,
-      platform: action.platform,
-      action_type: action.action_type as 'like' | 'reply' | 'schedule' | 'follow' | 'share',
-      target_id: action.target_id,
-      suggested_text: finalText,
-      playbook_id: action.playbook_id,
-      requires_approval: action.requires_approval,
-      requires_human_approval: action.requires_human_approval,
-      risk_level: action.risk_level as 'high' | 'medium' | 'low',
-      execution_mode: executionMode as any,
-      tone_used: action.tone_used,
-      approved_at: approvedAtIso,
-    },
-    body.approved === true,
-    {
-      source: 'manual',
-      persist: true,
-      idempotency_key: idempotencyKey ?? undefined,
-      final_text: finalText,
-    }
-  );
+  let result: Awaited<ReturnType<typeof executeAction>>;
+  try {
+    result = await executeAction(
+      {
+        id: action.id,
+        tenant_id: action.tenant_id,
+        organization_id: action.organization_id,
+        platform: action.platform,
+        action_type: action.action_type as 'like' | 'reply' | 'schedule' | 'follow' | 'share',
+        target_id: action.target_id,
+        suggested_text: finalText,
+        playbook_id: action.playbook_id,
+        requires_approval: action.requires_approval,
+        requires_human_approval: action.requires_human_approval,
+        risk_level: action.risk_level as 'high' | 'medium' | 'low',
+        execution_mode: executionMode as any,
+        tone_used: action.tone_used,
+        approved_at: approvedAtIso,
+      },
+      body.approved === true,
+      {
+        source: 'manual',
+        persist: true,
+        idempotency_key: idempotencyKey ?? undefined,
+        final_text: finalText,
+      }
+    );
+  } catch (execErr: any) {
+    console.error('[community-ai/execute] executor threw after claim:', execErr?.message || execErr);
+    await quarantineOutcomeUnknown({ error: 'EXECUTOR_THREW', message: String(execErr?.message || execErr).slice(0, 500) });
+    return res.status(500).json({ error: 'EXECUTION_OUTCOME_UNKNOWN', action_id: actionId, retryable: false });
+  }
 
   const nextStatus = result.status === 'dispatched' ? 'pending' : result.status;
 
   if (result.response?.persist_error) {
-    return res.status(500).json({ error: 'TERMINAL_WRITE_FAILED', execution: result });
+    await quarantineOutcomeUnknown({ error: 'TERMINAL_WRITE_FAILED', execution: result });
+    return res.status(500).json({ error: 'TERMINAL_WRITE_FAILED', execution: result, retryable: false });
+  }
+
+  // A terminal persist cleared the lease. A non-terminal one ('dispatched' is
+  // stored as 'pending' for the extension) must not keep OUR lease, or the
+  // extension never hands the row out. Only our lease; a deduplicated persist
+  // did not write this row and keeps it claimed.
+  if (!result.deduplicated) {
+    try {
+      const { error: releaseError } = await supabase
+        .from('community_ai_actions')
+        .update({ dispatch_lease_id: null, dispatch_lease_holder_id: null, dispatch_lease_expires_at: null })
+        .eq('id', actionId)
+        .eq('dispatch_lease_id', claimLeaseId)
+        .select('id')
+        .maybeSingle();
+      if (releaseError) console.warn('[community-ai/execute] lease release failed:', releaseError.message);
+    } catch (releaseErr: any) {
+      console.warn('[community-ai/execute] lease release failed:', releaseErr?.message || releaseErr);
+    }
   }
 
   // Skip the outcome event for in-flight browser dispatches — the extension's
