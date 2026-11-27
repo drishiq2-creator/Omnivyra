@@ -36,15 +36,24 @@ const EXECUTABLE_FROM_STATUSES = new Set(['pending', 'approved', 'scheduled']);
  * community_ai_actions_status_check admits only pending | approved | executed |
  * failed | skipped (supabase/_schema/baseline.sql:205): the former
  * `status: 'executing'` claim was refused (23514) on every call, so this route
- * answered 500 STATE_TRANSITION_FAILED and never executed anything. Same lease
- * rule as /api/extension/commands and the scheduler: a live lease belongs to
- * someone else; an expired one is free. The lease outlives any request; if the
- * request dies mid-run the row stays claimed until it expires.
+ * answered 500 STATE_TRANSITION_FAILED and never executed anything.
+ *
+ * Claimable means `dispatch_lease_id IS NULL`: never leased, or released by
+ * whoever held it (our own release, the extension's chain advance, a terminal
+ * persist and the lease reaper all null the lease). A lease that is still set
+ * is either live (someone else is running the row) or EXPIRED WITHOUT A
+ * RELEASE: the holder (extension, scheduler or a manual run that died) may
+ * already have sent, acknowledged or not. That row is never re-claimed here;
+ * it is left for the lease reaper / outcome-unknown handling (L-1).
+ * The lease outlives any request.
  */
 const MANUAL_EXECUTE_CLAIM_LEASE_MS = 15 * 60 * 1000;
 const MANUAL_EXECUTE_LEASE_HOLDER = 'community_ai_manual_execute';
 /** Lost-response quarantine reason (communityAiPersistedStatus OUTCOME_UNKNOWN). */
 const OUTCOME_UNKNOWN = 'OUTCOME_UNKNOWN';
+
+/** 409 code for a row whose previous lease expired unreleased (a send may have happened). */
+const DISPATCH_OUTCOME_UNKNOWN = 'DISPATCH_OUTCOME_UNKNOWN';
 
 function readIdempotencyKey(req: NextApiRequest, body: ExecuteRequest): string | null {
   const headerVal = req.headers['idempotency-key'];
@@ -192,7 +201,22 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     });
   }
 
-  // ── Atomic claim: an executable row with no live lease takes OUR lease.
+  // L-1: a lease that is still set is never taken over (see the header).
+  // The CAS below enforces this atomically; this read only picks the code.
+  if ((action as any).dispatch_lease_id != null) {
+    const expiresAt = Date.parse(String((action as any).dispatch_lease_expires_at ?? ''));
+    const live = Number.isFinite(expiresAt) && expiresAt > Date.now();
+    return live
+      ? res.status(409).json({ error: 'ACTION_LEASED', action_id: actionId })
+      : res.status(409).json({
+          error: DISPATCH_OUTCOME_UNKNOWN,
+          action_id: actionId,
+          acknowledged: (action as any).dispatch_acknowledged_at != null,
+          retryable: false,
+        });
+  }
+
+  // ── Atomic claim: an executable row with no lease takes OUR lease.
   // The status is NOT changed (see MANUAL_EXECUTE_CLAIM_LEASE_MS). Persists the
   // executor's `execution_mode` choice up front and stamps `idempotency_key`
   // (race-safe via the unique index — a concurrent caller with the same key
@@ -214,7 +238,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     .update(transitionPayload)
     .eq('id', actionId)
     .in('status', Array.from(EXECUTABLE_FROM_STATUSES))
-    .or(`dispatch_lease_expires_at.is.null,dispatch_lease_expires_at.lt.${transitionAt}`)
+    .is('dispatch_lease_id', null)
     .select('id, status')
     .maybeSingle();
 
@@ -341,11 +365,21 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     return res.status(500).json({ error: 'TERMINAL_WRITE_FAILED', execution: result, retryable: false });
   }
 
-  // A terminal persist cleared the lease. A non-terminal one ('dispatched' is
-  // stored as 'pending' for the extension) must not keep OUR lease, or the
-  // extension never hands the row out. Only our lease; a deduplicated persist
-  // did not write this row and keeps it claimed.
-  if (!result.deduplicated) {
+  // L-2: a deduplicated persist did NOT write this row: another row already
+  // holds the action's idempotency key (the platform accepted it earlier), and
+  // this run's own provider call happened too. The row must never run again:
+  // quarantined skipped/OUTCOME_UNKNOWN with the prior row as evidence, under
+  // our lease (if that write fails, the unreleased lease still refuses re-runs).
+  if (result.deduplicated) {
+    await quarantineOutcomeUnknown({
+      deduplicated: true,
+      prior_action_id: result.prior_action_id ?? null,
+      prior_status: result.status ?? null,
+    });
+  } else {
+    // A terminal persist cleared the lease. A non-terminal one ('dispatched'
+    // is stored as 'pending' for the extension) must not keep OUR lease, or
+    // the extension never hands the row out. Only our lease.
     try {
       const { error: releaseError } = await supabase
         .from('community_ai_actions')

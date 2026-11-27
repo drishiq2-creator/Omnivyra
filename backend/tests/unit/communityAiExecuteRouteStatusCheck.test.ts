@@ -258,15 +258,88 @@ describe('concurrency: exactly one run', () => {
     db.actions = [row({ status: 'approved', approved_at: '2026-11-01T00:00:00Z', dispatch_lease_id: 'other', dispatch_lease_holder_id: 'community_ai_scheduler', dispatch_lease_expires_at: live })];
     const res = await execute();
     expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ error: 'ACTION_LEASED' });
     expect(executeMock).not.toHaveBeenCalled();
     expect(theRow()).toMatchObject({ dispatch_lease_id: 'other', status: 'approved' });
   });
+});
 
-  it('CONTROL: an expired lease is free and the row runs', async () => {
-    const expired = new Date(Date.now() - 60 * 1000).toISOString();
-    db.actions = [row({ dispatch_lease_id: 'old', dispatch_lease_holder_id: 'x', dispatch_lease_expires_at: expired })];
+describe('L-1: a lease that expired without a release is never re-claimed (the holder may have sent)', () => {
+  const expired = () => new Date(Date.now() - 60 * 1000).toISOString();
+
+  it('extension lease expired WITHOUT an ack on a pending browser row: 409 DISPATCH_OUTCOME_UNKNOWN, nothing runs, row untouched', async () => {
+    db.actions = [row({ execution_mode: 'browser', action_type: 'dm', dispatch_lease_id: 'lease-ext', dispatch_lease_holder_id: 'ext-holder', dispatch_lease_expires_at: expired() })];
+    const before = { ...theRow() };
+    const res = await execute();
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ error: 'DISPATCH_OUTCOME_UNKNOWN', acknowledged: false, retryable: false });
+    expect(executeMock).not.toHaveBeenCalled();
+    expect(theRow()).toEqual(before);
+  });
+
+  it('acknowledged and then expired: also refused (the extension certainly received it)', async () => {
+    db.actions = [row({ execution_mode: 'browser', dispatch_lease_id: 'lease-ext', dispatch_lease_holder_id: 'ext-holder', dispatch_lease_expires_at: expired(), dispatch_acknowledged_at: '2026-11-28T00:00:00Z' })];
+    const res = await execute();
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ error: 'DISPATCH_OUTCOME_UNKNOWN', acknowledged: true });
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it('the CAS itself refuses an expired lease (the read-side check is only for the code)', async () => {
+    db.actions = [row({ dispatch_lease_id: 'old', dispatch_lease_holder_id: 'community_ai_scheduler', dispatch_lease_expires_at: expired() })];
+    const { data, error } = await from('community_ai_actions')
+      .update({ dispatch_lease_id: 'mine' }).eq('id', 'act-1').is('dispatch_lease_id', null).select('id').maybeSingle();
+    expect(error).toBeNull();
+    expect(data).toBeNull();
+    expect(theRow().dispatch_lease_id).toBe('old');
+  });
+
+  it('CONTROL: a never-leased row is claimable', async () => {
+    db.actions = [row({ dispatch_lease_expires_at: expired() /* stale expiry without a lease id = released */ })];
+    expect((await execute()).statusCode).toBe(200);
+    expect(executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('CONTROL: a row OUR release left (browser dispatch) is claimable again', async () => {
+    db.actions = [row({ execution_mode: 'browser', action_type: 'dm' })];
+    executeMock.mockImplementation(async (action: Row) => {
+      await persist(action.id, { status: 'pending' });
+      return { ok: true, status: 'dispatched', execution_mode: 'browser' };
+    });
+    expect((await execute()).statusCode).toBe(200);
+    expect(theRow().dispatch_lease_id).toBeNull();
+    expect((await execute()).statusCode).toBe(200);
+    expect(executeMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('L-2: a deduplicated persist never leaves the row executable', () => {
+  const dedup = () =>
+    executeMock.mockImplementation(async () => ({
+      ok: true, status: 'executed', deduplicated: true, prior_action_id: 'act-0',
+    }));
+
+  it('row quarantined skipped/OUTCOME_UNKNOWN with the prior row as evidence; a second execute does not run', async () => {
+    db.actions = [row()];
+    dedup();
     const res = await execute();
     expect(res.statusCode).toBe(200);
+    expect(theRow()).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN', dispatch_lease_id: null });
+    expect(theRow().execution_result).toMatchObject({ deduplicated: true, prior_action_id: 'act-0', prior_status: 'executed' });
+    expect((await execute()).statusCode).toBe(409);
+    expect(executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('quarantine write fails: our lease is kept, and even after it expires the row is refused', async () => {
+    db.actions = [row()];
+    dedup();
+    db.failWhen = (p) => p.status === 'skipped';
+    await execute();
+    expect(theRow().dispatch_lease_holder_id).toBe('community_ai_manual_execute');
+    theRow().dispatch_lease_expires_at = new Date(Date.now() - 1000).toISOString();
+    const again = await execute();
+    expect(again.statusCode).toBe(409);
+    expect(again.body).toMatchObject({ error: 'DISPATCH_OUTCOME_UNKNOWN' });
     expect(executeMock).toHaveBeenCalledTimes(1);
   });
 });
@@ -338,6 +411,10 @@ describe('lost response: never success, never retryable, never re-run', () => {
     expect(Date.parse(theRow().dispatch_lease_expires_at)).toBeGreaterThan(Date.now());
     const again = await execute();
     expect(again.statusCode).toBe(409);
+    expect(again.body).toMatchObject({ error: 'ACTION_LEASED' });
+    // after the lease lapses the row is still refused (L-1), never re-run
+    theRow().dispatch_lease_expires_at = new Date(Date.now() - 1000).toISOString();
+    expect((await execute()).body).toMatchObject({ error: 'DISPATCH_OUTCOME_UNKNOWN' });
     expect(executeMock).toHaveBeenCalledTimes(1);
   });
 
