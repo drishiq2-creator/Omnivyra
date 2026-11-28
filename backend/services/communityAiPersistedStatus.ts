@@ -99,7 +99,7 @@ export function presentCommunityActionStatus(row: { status?: unknown; skip_reaso
  *                              (pages/api/community-ai/actions/execute.ts);
  *   classifyPersistedCertainty - RPA retry gate (rpaWorkerService
  *                              .checkRpaRetryAuthorised); bulk prior-send guard
- *                              (bulkEngagementService.sendReply); actions list
+ *                              (bulkEngagementPriorSendGuard); actions list
  *                              send_certainty / outcome_unknown
  *                              (pages/api/community-ai/actions.ts); operator
  *                              resolution (communityAiOutcomeResolution
