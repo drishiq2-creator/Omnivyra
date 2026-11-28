@@ -25,7 +25,7 @@ import { parseSalesNavUrl, type SalesNavCallerContext, type SalesNavGateDecision
 import { salesNavRouteGate } from '../salesNav/gate';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../salesNav/memberBinding';
 import { selectRunEngine, type EngineSelectionReason, type LeaseEngine } from '../salesNav/runLease';
-import { findOpenRun, startSalesNavRun, type SalesNavRunRow, type SalesNavStoreDeps } from '../salesNav/store';
+import { findOpenRun, isStaleOpenRun, startSalesNavRun, type SalesNavRunRow, type SalesNavStoreDeps } from '../salesNav/store';
 
 /** The provider key the Control Plane accepts (TPIG's catalogue key is 'salesnav:linkedin_sales_navigator'). */
 export const SALESNAV_PROVIDER = 'linkedin_sales_navigator' as const;
@@ -220,6 +220,9 @@ export async function submitSalesNavExtraction(
   if (open === 'unreadable') return { outcome: 'refused', reason: 'store_unreadable' };
   let run: SalesNavRunRow | null = open;
   let idempotent = false;
+  // review 2 S4-9: an open run the lazy stale close would end (a queued run left waiting for customer intervention, or
+  // a stalled running one) does not hold the member's slot against a DIFFERENT list: the start below closes it
+  if (run && run.canonical_url !== parsed.canonicalUrl && isStaleOpenRun(run, (store.now ?? (() => new Date()))())) run = null;
   if (run) {
     if (run.canonical_url !== parsed.canonicalUrl || run.transport !== RUN_TRANSPORT) return { outcome: 'refused', reason: 'run_already_open' };
     idempotent = true;

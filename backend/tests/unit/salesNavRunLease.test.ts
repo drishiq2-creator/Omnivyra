@@ -13,7 +13,7 @@ import {
 } from '../../services/salesNav/loop';
 import {
   claimRunLease, classifyRunPageCertainty, extensionLeaseOwner, handoffRunLease, mayHandOffAutomatically,
-  reconcileRunPage, releaseRunLease, workerLeaseOwner,
+  reconcileRunPage, releaseRunLease, SALESNAV_RUN_LEASE_TTL_SECONDS, workerLeaseOwner,
 } from '../../services/salesNav/runLease';
 import { translateSalesNavLead } from '../../services/salesNav/ingestAdapter';
 import { bindSalesNavMember, closeSalesNavRun, markPendingReservation, recordSalesNavPage, startSalesNavRun } from '../../services/salesNav/store';
@@ -26,9 +26,13 @@ const M1 = 'ACoAAAleaseTest00001';
 const URN = `urn:li:fsd_profile:${M1}`;
 const LIST = 'https://www.linkedin.com/sales/lists/people/777';
 const T0 = new Date('2026-11-28T12:00:00Z');
+/** One second past the lease TTL (review 2 S4-4 raised it from 60 s to 110 s): the lease has lapsed. */
+const LAPSE = SALESNAV_RUN_LEASE_TTL_SECONDS + 1;
 const ctx = { organizationId: ORG, initiatedBy: USER };
 const SESSION = { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' };
-const EXT = extensionLeaseOwner(SESSION);
+// review 2 S4-5: the owner is the verified session AND the claimant's instance id (sent as leaseInstance)
+const INSTANCE = 'inst-lease-0001';
+const EXT = extensionLeaseOwner(SESSION, INSTANCE) as string;
 const WKR_A = workerLeaseOwner('worker-a', 'boot0001')!;
 const WKR_A_RESTARTED = workerLeaseOwner('worker-a', 'boot0002')!;
 const WKR_B = workerLeaseOwner('worker-b', 'boot0001')!;
@@ -79,18 +83,18 @@ const synthReader = (pages: number): EngineReadPage => async (cmd) => ({
   leads: [lead(`keyP${cmd.pageIndex}0001`), lead(`keyP${cmd.pageIndex}0002`)],
 });
 async function extensionNext(w: W, gen: unknown) {
-  const n = call({ attestedMemberId: URN, leaseGeneration: gen }, { id: w.runId });
+  const n = call({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
   await nextHandler(n.req, n.res, w.extDeps);
   return n.res;
 }
 async function extensionPage(w: W, gen: unknown, over: Record<string, unknown> = {}) {
   const b = pageBody(over);
-  const p = call({ ...b, reader_version: b.readerVersion, attestedMemberId: URN, leaseGeneration: gen }, { id: w.runId });
+  const p = call({ ...b, reader_version: b.readerVersion, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
   await pagesHandler(p.req, p.res, w.extDeps);
   return p.res;
 }
 async function extensionLease(w: W, action: string, gen?: number) {
-  const l = call({ action, leaseGeneration: gen }, { id: w.runId });
+  const l = call({ action, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
   await leaseHandler(l.req, l.res, w.extDeps);
   return l.res;
 }
@@ -119,7 +123,7 @@ describe('fencing-token rejection on reserve (/next) and submit (/pages)', () =>
     const w = await world();
     await extensionLease(w, 'claim');
     const other = { ...w.extDeps, auth: async () => ({ session: { ...SESSION, hmacNonce: 'other-tab' } }) };
-    const n = call({ attestedMemberId: URN, leaseGeneration: 1, owner: EXT }, { id: w.runId });
+    const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE, owner: EXT }, { id: w.runId });
     await nextHandler(n.req, n.res, other);
     expect(n.res._json).toMatchObject({ error: 'LEASE_FENCED', reason: 'lease_lost' });
     expect(w.quota).not.toHaveBeenCalled();
@@ -130,7 +134,7 @@ describe('fencing-token rejection on reserve (/next) and submit (/pages)', () =>
     const w = await world();
     await extensionLease(w, 'claim');
     const other = { ...w.extDeps, auth: async () => ({ session: { ...SESSION, hmacNonce: 'other-tab' } }) };
-    const l = call({ action: 'claim' }, { id: w.runId });
+    const l = call({ action: 'claim', leaseInstance: INSTANCE }, { id: w.runId });
     await leaseHandler(l.req, l.res, other);
     expect(l.res._status).toBe(409);
     expect(l.res._json).toEqual({ error: 'LEASE_REFUSED', outcome: 'held_by_other' });
@@ -185,9 +189,9 @@ describe('extension disconnect and lease expiry', () => {
     const w = await world();
     await extensionLease(w, 'claim');
     expect((await extensionNext(w, 1))._json.command).toBe('read');     // reserved, then the browser went away
-    w.advance(61);
-    expect(classifyRunPageCertainty(w.run() as never, T0.getTime() + 61_000)).toBe('outcome_unknown');
-    expect(mayHandOffAutomatically(w.run() as never, T0.getTime() + 61_000)).toBe(false);
+    w.advance(LAPSE);
+    expect(classifyRunPageCertainty(w.run() as never, T0.getTime() + LAPSE * 1000)).toBe('outcome_unknown');
+    expect(mayHandOffAutomatically(w.run() as never, T0.getTime() + LAPSE * 1000)).toBe(false);
     expect(await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: WKR_A }, w.store))
       .toMatchObject({ outcome: 'reconciliation_required' });
     expect(w.run()).toMatchObject({ status: 'unknown', status_code: 'response_lost', uncertain_page_index: 0, active_route: 'extension', lease_owner: null });
@@ -201,7 +205,7 @@ describe('extension disconnect and lease expiry', () => {
     const w = await world();
     await extensionLease(w, 'claim');
     await extensionNext(w, 1);
-    w.advance(61);
+    w.advance(LAPSE);
     await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: WKR_A }, w.store);
     expect(await reconcileRunPage(ctx, w.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w.store)).toMatchObject({ outcome: 'kept_unknown' });
     expect(w.run().status).toBe('unknown');
@@ -213,8 +217,8 @@ describe('extension disconnect and lease expiry', () => {
     await extensionLease(w, 'claim');
     expect((await extensionNext(w, 1))._json.command).toBe('read');
     expect((await extensionPage(w, 1))._status).toBe(200);             // page 0 recorded; nothing outstanding
-    w.advance(61);
-    expect(mayHandOffAutomatically(w.run() as never, T0.getTime() + 61_000)).toBe(true);
+    w.advance(LAPSE);
+    expect(mayHandOffAutomatically(w.run() as never, T0.getTime() + LAPSE * 1000)).toBe(true);
     expect(await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: null }, w.store))
       .toMatchObject({ outcome: 'handed_off', generation: 2 });
     const pagesSeen: number[] = [];
@@ -227,7 +231,7 @@ describe('extension disconnect and lease expiry', () => {
     const w = await world();
     await handoffRunLease(ctx, w.runId, { expectedGeneration: 0, fromOwner: null, toEngine: 'rpa', toOwner: null }, w.store);
     let reads = 0;
-    const slow: EngineReadPage = async (cmd) => { reads += 1; w.advance(90); return synthReader(5)(cmd); };
+    const slow: EngineReadPage = async (cmd) => { reads += 1; w.advance(LAPSE); return synthReader(5)(cmd); };
     const d = await driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: WKR_A, attestedMemberId: URN, readPage: slow, readerVersion: 'snr-1' }, w.loopDeps);
     expect(d).toEqual({ stoppedBy: 'refusal:LEASE_FENCED', pagesSubmitted: 0, released: false });
     expect(reads).toBe(1);                                  // no second page after losing ownership
@@ -248,7 +252,7 @@ describe('worker restart', () => {
     expect(await decideNextPage(ctx, w.runId, { route: 'rpa', attestedMemberId: URN, lease: { owner: WKR_A, generation: 2 } }, w.loopDeps)).toMatchObject({ kind: 'read' });
     // crash before submitting; the process restarts with a new boot nonce
     expect(await claimRunLease(ctx, w.runId, { engine: 'rpa', owner: WKR_A_RESTARTED }, w.store)).toMatchObject({ outcome: 'held_by_other' });
-    w.advance(61);
+    w.advance(LAPSE);
     expect(await claimRunLease(ctx, w.runId, { engine: 'rpa', owner: WKR_A_RESTARTED }, w.store)).toMatchObject({ outcome: 'reconciliation_required' });
     expect(w.run()).toMatchObject({ status: 'unknown', status_code: 'response_lost', uncertain_page_index: 0 });
   });
@@ -259,7 +263,7 @@ describe('worker restart', () => {
     const old = { owner: WKR_A, generation: 2 };
     await decideNextPage(ctx, w.runId, { route: 'rpa', attestedMemberId: URN, lease: old }, w.loopDeps);
     expect(await submitPage(ctx, w.runId, { ...pageBody(), route: 'rpa', attestedMemberId: URN, lease: old }, w.loopDeps)).toMatchObject({ kind: 'ok' });
-    w.advance(61);
+    w.advance(LAPSE);
     expect(await claimRunLease(ctx, w.runId, { engine: 'rpa', owner: WKR_A_RESTARTED }, w.store)).toMatchObject({ outcome: 'claimed', generation: 3 });
     // the zombie pre-crash process tries to continue
     expect(await decideNextPage(ctx, w.runId, { route: 'rpa', attestedMemberId: URN, lease: old }, w.loopDeps)).toMatchObject({ kind: 'refusal', error: 'LEASE_FENCED' });

@@ -1,0 +1,208 @@
+# Extension lease protocol — Sales Navigator run lease (client contract)
+
+Status: **server side built and tested locally only** (branch `fix/round2-salesnav-20261128`, migration
+`20270315000020`, not applied anywhere). Nothing here is deployed or enabled. `SALESNAV_EXTENSION_LEGAL_CLEARED`
+stays unset, so every call below that continues work ends at the legal stop (§8) until the owner clears it.
+
+This is the contract the Chrome extension (`C:/omnivyra-extension`, `background/li15Worker.js`, Sales Navigator
+loop `snTick`) has to implement to drive a **lease-managed** run. The server is `backend/apiHandlers/salesNav/
+extensionRoutes.ts` over `backend/services/salesNav/loop.ts` / `runLease.ts`. The background is in
+`CONTROL-PLANE-CONTRACT.md` (§3 lease and fencing, §7a legacy vs lease-managed).
+
+Every request below is the existing **v15 HMAC-signed POST** (`signedPost`), same headers, same session. Bodies are
+JSON objects. Field names are exact and case-sensitive.
+
+## 1. Concepts
+
+| Term | Meaning |
+|---|---|
+| run | one `salesnav_extraction_runs` row, the id from `POST /api/salesnav/runs/open` |
+| **legacy run** | a run no lease was ever taken on (server: `lease_generation = 0`). Today's builds drive these without any lease field, unchanged. |
+| **lease-managed run** | a run whose lease was ever claimed, or whose engine the Control Plane selected (`lease_generation ≥ 1`). It **never** becomes legacy again. |
+| `leaseInstance` | **the client's claimant id**, chosen by the client: 8–64 characters of `[A-Za-z0-9_-]`. |
+| lease owner | derived **by the server** from the verified session **plus** `leaseInstance` (one-way hash). The client never sends or sees an owner. |
+| `leaseGeneration` | the fencing token, an integer ≥ 1 returned by a successful claim. It is presented on every run call. |
+| `leaseExpiresAt` | ISO time at which the lease lapses unless renewed. TTL is **110 s** today (server constant). Do not hard-code it: use the returned `leaseExpiresAt`. |
+
+### 1.1 Choosing `leaseInstance`
+
+- Generate it **once per extraction loop instance**, with `crypto.getRandomValues` (for example 16 random bytes as
+  hex, which is 32 characters).
+- Keep it, together with the run id and the generation, in `chrome.storage.session` under one key per run (for
+  example `omvx_sn_lease:<runId>` → `{ instance, generation, expiresAt }`). A service-worker restart within the same
+  browser session then re-claims as the **same** claimant and gets `already_held`. It does not wait for its own
+  lease to lapse.
+- Never share one instance between two loops. Two loops with the same session and **different** instances are two
+  holders: the second is refused (`held_by_other`) while the first one's lease is live. That is the protection.
+  Reusing one instance in two loops defeats it.
+- Never log it, and never send it anywhere but these routes.
+
+## 2. Calls
+
+### 2.1 `POST /api/salesnav/runs/:id/lease`
+
+| `action` | Body | Success (200) |
+|---|---|---|
+| `claim` | `{ action: 'claim', leaseInstance }` | `{ outcome: 'claimed' \| 'already_held', leaseGeneration, leaseExpiresAt }` |
+| `renew` | `{ action: 'renew', leaseInstance, leaseGeneration }` | `{ outcome: 'renewed', leaseGeneration, leaseExpiresAt }` |
+| `release` | `{ action: 'release', leaseInstance, leaseGeneration }` | `{ outcome: 'released' }` (no generation) |
+
+- `claimed`: a new generation was issued. Store it and replace any generation stored for this run.
+- `already_held`: the same claimant (session + instance) still holds a live lease. It is a renew in place: same
+  generation, new expiry. This also holds when this claimant has a page reserved. A re-claim by the holder is never
+  treated as a lapse.
+- Membership: `claim` and `renew` need an **active** membership. `release` is an outcome report and is accepted
+  for the session's own run without one, like `/pause` and `/close`.
+- Member: all three need the session's user to have bound **the run's own LinkedIn member** (via `/api/salesnav/bind`).
+  Otherwise the answer is `403 { error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' }`.
+
+Refusals:
+
+| HTTP | Body | Meaning | Client action |
+|---|---|---|---|
+| 400 | `{ error: 'LEASE_INSTANCE_REQUIRED' }` | missing or malformed `leaseInstance` | bug: fix the client |
+| 400 | `{ error: 'LEASE_ACTION_INVALID' }` / `'LEASE_GENERATION_REQUIRED'` / `'RUN_ID_REQUIRED'` | malformed call | bug |
+| 403 | `{ error: 'GATE_CLOSED', reason: 'legal_not_cleared' }` | legal stop (claim and renew only) | stop. Show nothing new. |
+| 403 | `{ … code: 'EXTENSION_MEMBERSHIP_INACTIVE' }` | membership not active | stop (the existing auth handling) |
+| 403 | `{ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' }` | not this user's member's run | stop for this run |
+| 404 | `{ error: 'RUN_NOT_FOUND' }` | no such run for this company | drop the run |
+| 409 | `{ error: 'LEASE_REFUSED', outcome }` | see below. **No generation is ever returned on a refusal.** | see below |
+| 503 | `{ error: 'LEASE_UNREADABLE' }` / `{ error: 'STORE_UNREADABLE' }` | the server could not get an answer | do not proceed. Retry on a later tick. |
+
+`outcome` values on `409`:
+
+| `outcome` | From | Meaning | Client action |
+|---|---|---|---|
+| `held_by_other` | claim | another claimant (another instance, session or worker) holds a live lease | do nothing for this run on this tick |
+| `reconciliation_required` | claim | the previous holder's lease lapsed **with a page reserved**. The page may have been read, so the server closed the run `unknown/response_lost`. | stop. The run is closed. Show its status from `/status`. |
+| `engine_not_selected` | claim | the run is held by the other engine (Playwright) | stop for this run |
+| `run_not_running` | claim / renew | the run is not `running` (paused, closed, queued) | stop. Read `/status` for the reason. |
+| `not_browser_run` | claim | an API-transport run | drop |
+| `lease_lost` | renew | you no longer hold the lease: another claimant, a release, a handoff, an uncertain close or a reconciliation took it | **stop at once** (§5) |
+| `lease_expired` | renew | your lease lapsed before this renew; a lapsed lease is never renewed | **stop at once** (§5) |
+| `not_holder` | release | nothing to release (not yours, or a stale generation) | forget the stored lease |
+| `reservation_outstanding` | release | you have a page reserved. Releasing would hide a page that may be in flight. | submit that page's outcome to `/pages` first (§4), then release |
+| `owner_invalid` / `ttl_invalid` | claim / renew | server-side bug | report it. Do not proceed. |
+
+### 2.2 Run calls carry the lease
+
+On a lease-managed run, add both fields to every one of these bodies, in addition to the existing fields:
+
+```json
+{ "leaseGeneration": 3, "leaseInstance": "9f2c…" }
+```
+
+| Route | Existing body | Lease check |
+|---|---|---|
+| `POST /api/salesnav/runs/:id/next` | `{ attestedMemberId }` | the server **renews** the lease as its first step |
+| `POST /api/salesnav/runs/:id/pages` | `{ pageIndex, finalUrl, outcome, unknownCode?, hasNextPage, listTotal, leads, reader_version, attestedMemberId }` | the server **renews** the lease as its first step |
+| `POST /api/salesnav/runs/:id/pause` | `{ status: 'auth_expired', code }` | must be the live holder (no renew) |
+| `POST /api/salesnav/runs/:id/close` | `{ status, code, retryAfterAt? }` | must be the live holder (no renew) |
+| `POST /api/salesnav/runs/:id/cancel` | `{}` | **none**. A user's cancel is always accepted. |
+
+Refusals added on these routes, for lease-managed runs only:
+
+| HTTP | Body | Meaning |
+|---|---|---|
+| 409 | `{ error: 'LEASE_REQUIRED' }` | no valid lease presented: `leaseGeneration` missing or not an integer ≥ 1, or `leaseInstance` missing or malformed |
+| 409 | `{ error: 'LEASE_FENCED', reason }` | the presented lease is not the live one. `reason` is the renew outcome (`lease_lost`, `lease_expired`, `run_not_running`). |
+| 503 | `{ error: 'LEASE_UNREADABLE' }` | the server could not check the lease |
+
+A fenced call changes nothing. No cap is consumed, nothing is screened or ingested, and the run is not closed or
+paused. That includes a `/next` with a wrong `attestedMemberId`, which closes the run `refused/member_mismatch`
+only when it comes from the live holder.
+
+The `/next` and `/pages` success answers are unchanged: a signed `read` command (verify it exactly as today),
+`paused`, `stop`, and the page counts.
+
+## 3. One tick (the order matters)
+
+```
+1  POST /runs/open                                   -> run (or none). status 'queued' -> nothing to do this tick
+2  have a stored { instance, generation } for run?   -> renew  (on 409: §5; on 200: keep going)
+   else                                              -> claim  (on 409/403/404/503: per the tables; on 200: store)
+3  POST /runs/:id/next  {attestedMemberId, leaseGeneration, leaseInstance}
+     read   -> verify the envelope exactly as today (snVerifyNext)
+     paused -> stop this tick (do NOT release: the run continues later; let the lease lapse or renew next tick)
+     stop   -> the run ended: release (§4), clear the stored lease
+     409 LEASE_* -> §5
+4  pacing floor (EXTRACT.paceMs). If >= 30 s since the last successful lease call: renew
+5  navigate, probeExtract. If >= 30 s since the last successful lease call: renew
+6  POST /runs/:id/pages {…, leaseGeneration, leaseInstance}
+     200 -> if run.status != 'running' (completed / unknown / …): release (§4), clear the stored lease
+     409 LEASE_* -> §5 (do NOT resubmit the page)
+```
+
+## 4. Renewal cadence and release
+
+- The server renews at every `/next` and every `/pages`. The client additionally calls `renew` **whenever 30 s
+  have passed since its last successful lease call while it is working on a page**: during the pacing wait, during
+  rendering, and before `/pages`. With TTL 110 s this keeps more than 70 s of headroom. The longest unrenewed
+  window in today's reader is 81 s, which fits the TTL even without extra renews.
+- Renew only while you are actually working on the run. A loop that has stopped must not keep a lease alive.
+- **Release** when the run ends by the extension's own observation (`/next` answered `stop`, or `/pages` answered a
+  closed run), or when the user signs out or the loop shuts down **with no page reserved**. If release answers
+  `reservation_outstanding`, first submit the outstanding page: its real outcome, or
+  `{ outcome: 'unknown', unknownCode: 'page_unconfirmed', … }` if it was not read to the end. Then release.
+- If release is not possible (offline, browser closing), let the lease lapse: after 110 s anyone may claim. If you
+  had a page reserved, the next claim by another claimant closes the run `unknown/response_lost`, because the page
+  may have been read. That is intended.
+
+## 5. Losing the lease (`LEASE_FENCED`, renew `lease_lost` / `lease_expired`)
+
+The lease is gone, and the server will not accept anything from this claimant for this run.
+
+1. **Stop at once.** Do not navigate, do not extract, and do not send `/pages`, `/pause` or `/close` for this run.
+   A fenced `/pages` is refused anyway, and its leads are never ingested.
+2. **Do not resubmit a page** that was refused with `LEASE_FENCED`. That page's outcome now belongs to the server.
+3. **Do not release.** The lease is not yours to give back.
+4. Clear the stored `{ instance, generation }` for the run and close its tab.
+5. Never adopt a generation from anywhere else. Never "retry" with `generation + 1`.
+6. A later tick starts again from step 1. A fresh `claim` decides:
+   - `held_by_other` or `engine_not_selected`: someone else has the run;
+   - `reconciliation_required`: the run is now closed;
+   - `claimed`: a new generation, and the run continues from the **server's** position via `/next`.
+
+If a lease call **times out** or fails on the network, you do not know whether it applied. Do not start a new page
+on the strength of an unconfirmed lease. Continue only after a later renew returns `200`, and stop if none
+succeeds before `leaseExpiresAt` minus 15 s.
+
+## 6. `LEASE_REQUIRED` on a run you thought was legacy
+
+The run is lease-managed: someone claimed it, or the Control Plane selected its engine. Claim it (§2.1). A
+protocol-speaking build should **always claim before its first `/next`**. Claiming a legacy run makes it
+lease-managed from then on. After that, an older build on the same account gets `LEASE_REQUIRED` for that run.
+
+Claiming a legacy run while an older build has a page reserved returns `reconciliation_required`. The run is then
+closed `unknown/response_lost`, because the page may have been read.
+
+## 7. Legacy runs (unchanged)
+
+A run no lease was ever taken on accepts today's bodies without `leaseGeneration` / `leaseInstance`, and behaves
+exactly as before. The lease fields are ignored on such a run. Legacy mode will be **removed** in a later server
+release, once a build that implements this document is the minimum supported extension version. From then on
+every run is lease-managed, and a call without a lease is refused `LEASE_REQUIRED`.
+
+## 8. Legal stop and other stops
+
+- While `SALESNAV_EXTENSION_LEGAL_CLEARED` is not exactly `true`, the following answer
+  `403 { error: 'GATE_CLOSED', reason: 'legal_not_cleared' }`: `claim`, `renew`, `/bind` and `/pages`.
+  `/next` answers `stop` with `refused/gate_closed`. Stop, and do not retry until the server's status says the
+  route is open.
+- `release`, `/pause`, `/close` and `/cancel` stay available (they only stop work).
+- A paused run (`auth_expired`, `paused_daily_cap`) is resumed by the **user** in the web app, never by the
+  extension. If it was paused with a page reserved, it cannot be resumed until an operator reconciles that page.
+  The extension sees `run_not_running` on claim until then.
+
+## 9. Checklist for the extension change
+
+- [ ] Generate and store `leaseInstance` per loop (§1.1) in `chrome.storage.session`, together with `runId` and
+      `leaseGeneration`.
+- [ ] `claim` before the first `/next` of a run; `renew` on later ticks.
+- [ ] Send `leaseGeneration` + `leaseInstance` on `/next`, `/pages`, `/pause` and `/close` (not `/cancel`).
+- [ ] Renew every 30 s while working on a page (§4).
+- [ ] Handle every outcome in §2.1 and §2.2. On `LEASE_FENCED`, `lease_lost` or `lease_expired`, follow §5 exactly.
+- [ ] Release at the end of a run, only with no page reserved (§4).
+- [ ] Never log `leaseInstance` or the generation together with the session. Never send them to any other host.
+- [ ] Tests: a second loop with another instance is refused; a lost lease stops the loop with no `/pages` sent;
+      `already_held` after a service-worker restart; release refused while a page is reserved.

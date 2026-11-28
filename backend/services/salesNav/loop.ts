@@ -23,11 +23,11 @@ import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTal
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from './gate';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
-  closeSalesNavRun, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage, reserveSalesNavQuota,
-  toRunStatusView, type SalesNavRunRow, type SalesNavStoreDeps,
+  closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
+  reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow, type SalesNavStoreDeps,
 } from './store';
 import {
-  claimRunLease, isRunLease, releaseRunLease, renewRunLease, type RunLease,
+  claimRunLease, instanceLeaseOwner, isRunLease, releaseRunLease, renewRunLease, type RunLease,
 } from './runLease';
 
 export type BrowserRoute = 'extension' | 'rpa';
@@ -63,6 +63,21 @@ async function runOrRefusal(org: string, runId: string | undefined, store: Sales
   return run;
 }
 const isRefusal = (v: unknown): v is LoopRefusal => !!v && typeof v === 'object' && (v as LoopRefusal).kind === 'refusal';
+
+/**
+ * Review 2 S4-1 (rollout): lease enforcement is PER RUN. A run is LEASE-MANAGED once any lease function has changed
+ * its holder (claim, handoff, release, uncertain close, reconcile, engine selection): lease_generation >= 1, durable in
+ * the row, and the fence trigger never lets it decrease - so a lease-managed run can never become legacy again.
+ * A run no lease was ever taken on (generation 0: every run started by today's POST /api/salesnav/runs and driven by
+ * today's extension builds, which send no lease) keeps exactly the pre-lease behaviour; its engine writes carry
+ * LEGACY_UNLEASED (generation still 0), so a legacy writer racing a first claim changes nothing.
+ * Legacy mode is removed after an extension release that speaks the lease protocol (CONTROL-PLANE-CONTRACT.md 7).
+ */
+export function isLeaseManaged(run: Pick<SalesNavRunRow, 'lease_generation'>): boolean {
+  const g = Number((run as { lease_generation?: unknown }).lease_generation ?? 0);
+  // anything but a clean 0 (incl. an unparseable value) is treated as managed: fail toward the lease, never away
+  return !(Number.isFinite(g) && g === 0);
+}
 
 /**
  * Workstream 4 (20270315000020): the engine must HOLD the run's lease at the generation it presents. Verified by
@@ -107,25 +122,32 @@ export async function decideNextPage(
   // a Cancel (or any close) STOPS the next page for every route
   if (run.status !== 'running') return { kind: 'stop', status: run.status, code: run.status_code };
 
+  // Review 2 S4-6: on a lease-managed run the lease comes FIRST - before any decision that WRITES (the member-mismatch,
+  // gate and command closes below). The member-mismatch close is decided from the request BODY (attestedMemberId),
+  // so an unfenced caller (a lapsed or superseded holder, another instance) must not be able to trigger it: it is
+  // refused here and changes nothing. Every close below also carries the fence, so it applies only for the live
+  // holder. A legacy run (S4-1) keeps the pre-lease order; its closes carry LEGACY_UNLEASED.
+  let lease: SalesNavEngineFence = LEGACY_UNLEASED;
+  if (isLeaseManaged(run)) {
+    const held = await leaseOrRefusal(ctx, run, input.lease, store);
+    if (isRefusal(held)) return held;
+    lease = held;
+  }
   if (canonicalMemberId(input.attestedMemberId) !== run.member_id) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'member_mismatch' }, store);
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'member_mismatch', fence: lease }, store);
     return { kind: 'stop', status: 'refused', code: 'member_mismatch' };
   }
   const gate = await (deps.gate ?? salesNavRouteGate)(ctx, input.route);
   if (!gate.allowed) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed' }, store);
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed', fence: lease }, store);
     return { kind: 'stop', status: 'refused', code: 'gate_closed' };
   }
   const pageIndex = run.next_page_index;
   const commanded = pageUrlFor(run.canonical_url, pageIndex);
   if (!commanded) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'failed', code: 'internal_error' }, store);
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'failed', code: 'internal_error', fence: lease }, store);
     return { kind: 'stop', status: 'failed', code: 'internal_error' };
   }
-  // the lease LAST before the cap is touched: the stops above only END work (safe for any caller of the route);
-  // a reservation, or a re-issue of one, is made only for the live holder at the presented generation
-  const lease = await leaseOrRefusal(ctx, run, input.lease, store);
-  if (isRefusal(lease)) return lease;
 
   let granted: number;
   if (run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
@@ -138,7 +160,7 @@ export async function decideNextPage(
     const quota = await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested) }, store);
     if (quota.granted <= 0) {
       // ONLY the quota granting 0 pauses for the cap (never a computed 0)
-      await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap' }, store);
+      await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap', fence: lease }, store);
       return { kind: 'paused', status: 'paused_daily_cap', code: 'daily_cap', resumesAt: nextUtcMidnight(now) };
     }
     granted = Math.min(MAX_SALESNAV_PAGE, quota.granted);
@@ -188,9 +210,14 @@ export async function submitPage(
   if (run.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE', extra: { heldBy: run.active_route } };
   if (run.status !== 'running') return { kind: 'refusal', http: 409, error: 'RUN_NOT_RUNNING', extra: { status: run.status } };
   // Workstream 4: a fenced engine's page is neither ingested nor allowed to end the run. The renew also extends
-  // the lease for the screen + ingest below; every write after it carries the same fence.
-  const lease = await leaseOrRefusal(ctx, run, input.lease, store);
-  if (isRefusal(lease)) return lease;
+  // the lease for the screen + ingest below; every write after it carries the same fence. A LEGACY run (S4-1) keeps
+  // the pre-lease behaviour; its writes carry LEGACY_UNLEASED (they apply only while no lease was ever taken).
+  let lease: SalesNavEngineFence = LEGACY_UNLEASED;
+  if (isLeaseManaged(run)) {
+    const held = await leaseOrRefusal(ctx, run, input.lease, store);
+    if (isRefusal(held)) return held;
+    lease = held;
+  }
   const view = async () => {
     const after = await loadRun(ctx.organizationId, run.id, store);
     return after && after !== 'unreadable' ? toRunStatusView(after, now) : null;
@@ -306,9 +333,25 @@ export const ROUTE_REPORTABLE_CLOSES = [
 
 export type ReportResult = { readonly kind: 'ok' } | { readonly kind: 'already_closed' } | LoopRefusal;
 
+/**
+ * Review 2 S4-6: a ROUTE's stop report (pause / close) on a lease-managed run is accepted only from the holder of the
+ * presented lease - checked against the loaded row (no renew: stopping needs no more time) and then carried as the
+ * write's fence, so the database re-checks it atomically. A legacy run (S4-1) keeps the pre-lease behaviour; its
+ * write carries LEGACY_UNLEASED. A USER's Cancel (uiRoutes / the extension cancel) is not a route report: unfenced.
+ */
+function reportFence(run: SalesNavRunRow, lease: unknown, now: Date): SalesNavEngineFence | LoopRefusal {
+  if (!isLeaseManaged(run)) return LEGACY_UNLEASED;
+  if (!isRunLease(lease)) return { kind: 'refusal', http: 409, error: 'LEASE_REQUIRED' };
+  const exp = Date.parse(String(run.lease_expires_at ?? ''));
+  const held = run.lease_owner === lease.owner && Number(run.lease_generation) === lease.generation
+    && Number.isFinite(exp) && exp > now.getTime();
+  return held ? lease : { kind: 'refusal', http: 409, error: 'LEASE_FENCED', extra: { reason: 'lease_lost' } };
+}
+
 /** A route reports LinkedIn logged out / checkpoint: the run STOPS (auth_expired) and the user is told. */
 export async function reportPause(
-  ctx: SalesNavCallerContext, runId: string | undefined, input: { route: BrowserRoute; status: unknown; code: unknown },
+  ctx: SalesNavCallerContext, runId: string | undefined,
+  input: { route: BrowserRoute; status: unknown; code: unknown; lease?: unknown },
   deps: SalesNavLoopDeps = {},
 ): Promise<ReportResult> {
   const store = deps.store ?? {};
@@ -317,7 +360,9 @@ export async function reportPause(
   if (loaded.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE' };
   // a route reports ONLY auth_expired; the daily-cap pause is the server's (decideNextPage)
   if (input.status !== 'auth_expired') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
-  const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status: 'auth_expired', code: String(input.code) }, store);
+  const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
+  if (isRefusal(fence)) return fence;
+  const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status: 'auth_expired', code: String(input.code), fence }, store);
   if (r === 'ok') return { kind: 'ok' };
   if (r === 'code_not_allowed') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
   if (r === 'unreadable') return { kind: 'refusal', http: 503, error: 'STORE_UNREADABLE' };
@@ -327,7 +372,7 @@ export async function reportPause(
 /** A route reports a terminal outcome from the allowlist; the status comes from the matched pair, never a cast. */
 export async function reportClose(
   ctx: SalesNavCallerContext, runId: string | undefined,
-  input: { route: BrowserRoute; status: unknown; code: unknown; retryAfterAt?: unknown }, deps: SalesNavLoopDeps = {},
+  input: { route: BrowserRoute; status: unknown; code: unknown; retryAfterAt?: unknown; lease?: unknown }, deps: SalesNavLoopDeps = {},
 ): Promise<ReportResult> {
   const store = deps.store ?? {};
   const loaded = await runOrRefusal(ctx.organizationId, runId, store);
@@ -335,9 +380,11 @@ export async function reportClose(
   if (loaded.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE' };
   const pair = ROUTE_REPORTABLE_CLOSES.find(([s, c]) => s === input.status && c === input.code);
   if (!pair) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
+  const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
+  if (isRefusal(fence)) return fence;
   const r = await closeSalesNavRun(ctx, {
     runId: loaded.id, status: pair[0], code: pair[1],
-    retryAfterAt: typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null,
+    retryAfterAt: typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null, fence,
   }, store);
   if (r === 'ok') return { kind: 'ok' };
   if (r === 'unreadable') return { kind: 'refusal', http: 503, error: 'STORE_UNREADABLE' };
@@ -373,18 +420,25 @@ export interface DriveResult {
 export async function driveRunUnderLease(
   ctx: SalesNavCallerContext, runId: string,
   input: {
+    /** The engine PROCESS identity (workerLeaseOwner). The drive claims as `<owner>.<instance>` (review 2 S4-5). */
     engine: BrowserRoute; owner: string; attestedMemberId: unknown; readPage: EngineReadPage; maxPages?: number;
     /** The engine's own page-reader version (sent with a read that failed; a page states its own). */
     readerVersion: string;
+    /** This drive's instance id (default: a fresh random one per call), so two drives are two holders. */
+    instanceId?: string;
   },
   deps: SalesNavLoopDeps = {},
 ): Promise<DriveResult> {
   const store = deps.store ?? {};
-  const claimed = await claimRunLease(ctx, runId, { engine: input.engine, owner: input.owner }, store);
+  // S4-5: the holder is THIS drive, not the process - a second drive of the same run in the same process (same
+  // worker id + boot nonce) is a different owner and is refused while this one's lease is live
+  const owner = instanceLeaseOwner(input.owner, input.instanceId);
+  if (!owner) return { stoppedBy: 'lease:owner_invalid', pagesSubmitted: 0, released: false };
+  const claimed = await claimRunLease(ctx, runId, { engine: input.engine, owner }, store);
   if ((claimed.outcome !== 'claimed' && claimed.outcome !== 'already_held') || typeof claimed.generation !== 'number') {
     return { stoppedBy: `lease:${claimed.outcome}`, pagesSubmitted: 0, released: false };
   }
-  const lease: RunLease = { owner: input.owner, generation: claimed.generation };
+  const lease: RunLease = { owner, generation: claimed.generation };
   let pagesSubmitted = 0;
   let stoppedBy = 'max_pages';
   for (let i = 0; i < (input.maxPages ?? 40); i += 1) {

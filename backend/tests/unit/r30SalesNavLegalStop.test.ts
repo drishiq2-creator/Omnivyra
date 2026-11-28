@@ -18,8 +18,6 @@ import { ackHandler, type SalesNavUiDeps } from '../../apiHandlers/salesNav/uiRo
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared } from '../../services/salesNav/gate';
 import { submitPage } from '../../services/salesNav/loop';
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
-import { claimRunLease, extensionLeaseOwner } from '../../services/salesNav/runLease';
-import { leaseRpc } from '../helpers/salesNavLeaseFake';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 
 const SWITCH = 'SALESNAV_EXTENSION_LEGAL_CLEARED';
@@ -57,7 +55,7 @@ function extDeps(db = fakeDb(), over: Partial<SalesNavExtensionDeps> = {}) {
   const table = jest.fn((name: string) => db.table(name));
   const deps: SalesNavExtensionDeps = {
     auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' } }),
-    store: { table, rpc: leaseRpc(db, null, () => NOW) as never, now: () => NOW },
+    store: { table, now: () => NOW },
     screen: screen as never,
     ingest: ingest as never,
     secretFor: () => 'test-only-secret',
@@ -73,10 +71,6 @@ async function dbWithRun() {
   await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, st);
   const r = await startSalesNavRun({ organizationId: ORG, initiatedBy: USER }, { transport: 'extension', url: LIST }, st);
   if (!('runId' in r)) throw new Error('no run');
-  // Workstream 4: the session's extension instance holds the run lease (generation 1)
-  const owner = extensionLeaseOwner({ userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' });
-  const claimed = await claimRunLease({ organizationId: ORG, initiatedBy: USER }, r.runId, { engine: 'extension', owner }, { rpc: leaseRpc(db, null, () => NOW) as never });
-  if (claimed.outcome !== 'claimed') throw new Error(`no lease: ${JSON.stringify(claimed)}`);
   return { db, runId: r.runId };
 }
 
@@ -164,7 +158,7 @@ describe('POST /bind under the legal stop', () => {
 describe('POST /runs/:id/pages under the legal stop', () => {
   const page = (runId: string) => call('POST', {
     pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: false, listTotal: 1,
-    leads: [{ lead_key: 'k1', full_name: 'Lead k1' }], reader_version: 'snr-1', attestedMemberId: URN, leaseGeneration: 1,
+    leads: [{ lead_key: 'k1', full_name: 'Lead k1' }], reader_version: 'snr-1', attestedMemberId: URN,
   }, { id: runId });
 
   it.each(CLOSED)('switch %p -> 403; no run read, no screen, no ingest', async (v) => {

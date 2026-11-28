@@ -20,21 +20,44 @@
  * (communityAiPersistedStatus.ts SendCertainty / mayAutoResend), read as "was the page read?" - there is no second
  * vocabulary for run pages.
  */
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { ownedDbRpc } from '../../db/writeOwner';
 import { mayAutoResend, type SendCertainty } from '../communityAiPersistedStatus';
 import type { SalesNavCallerContext } from './contract';
 
 export type LeaseEngine = 'extension' | 'rpa';
 
-/** Default lease length. Shorter than SALESNAV_RUN_STALE_SECONDS (120), so a live holder is never shown stale. */
-export const SALESNAV_RUN_LEASE_TTL_SECONDS = 60;
+/**
+ * Review 2 S4-4: the reader's LONGEST window between two lease renewals of one page, from the extension's own
+ * constants (C:/omnivyra-extension background/li15Worker.js @ ext/ws3-control-plane-20261128: TIMEOUTS, EXTRACT and
+ * probeExtract). The server renews at /next and again at /pages; in between the extension:
+ *   receives the /next answer           TIMEOUTS.fetchMs    15 s (its fetch timeout)
+ *   waits the fixed pacing floor        EXTRACT.paceMs      20 s (waited AFTER /next, before navigating)
+ *   renders + extracts (probeExtract)   TIMEOUTS.renderMs   20 s, plus one last attempt that started just before the
+ *                                       deadline: TIMEOUTS.tabMs 10 s + TIMEOUTS.renderPollMs 1 s
+ *   sends /pages                        TIMEOUTS.fetchMs    15 s
+ *   = 81 s. Navigation (chrome.tabs.update/create) does not wait for the load, so it adds no budget of its own.
+ */
+export const SALESNAV_READER_MAX_PAGE_SECONDS = 81;
+
+/**
+ * Default lease length: 110 s.
+ *   >= the reader's longest page (81 s) with a 29 s (~35%) margin, so a slow but healthy page never lapses the lease
+ *      between /next and /pages (an explicit /lease renew every 30 s adds more - EXTENSION-LEASE-PROTOCOL.md);
+ *   <  SALESNAV_RUN_STALE_SECONDS (120): claim and renew set last_activity_at, so while a lease is live the run's
+ *      last activity is younger than the TTL, hence younger than the stale window - a live holder is never stale-closed
+ *      nor shown stale;
+ *   within the SQL bound (10..300 s, salesnav_run_lease_claim / renew).
+ */
+export const SALESNAV_RUN_LEASE_TTL_SECONDS = 110;
 
 /** What an engine presents on every reserve and page submit. */
 export interface RunLease { readonly owner: string; readonly generation: number }
 
 export const LEASE_OUTCOMES = [
   'claimed', 'already_held', 'renewed', 'released', 'handed_off', 'reopened', 'kept_unknown', 'selected', 'recorded',
+  // review 2 S4-2: a PAUSED run's uncertain page - cleared (resumable) or the run closed unknown/response_lost
+  'cleared', 'closed_unknown',
   'held_by_other', 'reconciliation_required', 'engine_not_selected', 'run_not_running', 'run_not_found',
   'not_browser_run', 'lease_lost', 'lease_expired', 'not_holder', 'reservation_outstanding', 'generation_mismatch',
   'not_reconcilable', 'page_mismatch', 'member_has_open_run', 'lease_held', 'run_not_open', 'run_not_queued',
@@ -89,12 +112,29 @@ export function isRunLease(v: unknown): v is RunLease {
 }
 
 /**
- * The lease owner of an EXTENSION session: derived server-side from the VERIFIED session (never from a body), one
- * per redeemed session. A one-way hash - the session nonce is never stored or logged.
+ * Review 2 S4-5: the per-CLAIMANT instance id. One verified session (or one worker process) may run more than one
+ * loop - two extension tabs / service-worker revivals sharing a session, two drives in one worker. The owner therefore
+ * names the CLAIMANT, not just the session: a second loop with the same session but another instance id is a
+ * different holder and is refused (held_by_other) while the first one's lease is live. The extension sends its own
+ * instance id (EXTENSION-LEASE-PROTOCOL.md: random per extraction loop); it is only an input to a one-way hash.
  */
-export function extensionLeaseOwner(s: { userId: string; orgId: string; expiresAt: number; hmacNonce?: string }): string {
+export const LEASE_INSTANCE_SHAPE = /^[A-Za-z0-9_-]{8,64}$/;
+export const isLeaseInstance = (v: unknown): v is string => typeof v === 'string' && LEASE_INSTANCE_SHAPE.test(v);
+
+/**
+ * The lease owner of an EXTENSION claimant: derived server-side from the VERIFIED session (never from a body) PLUS the
+ * claimant's instance id (S4-5). A one-way hash - neither the session nonce nor the instance id is stored or logged.
+ * Without an instance the value is the session-only owner (in-process callers and tests); the HTTP routes always
+ * require one (extensionRoutes.leaseOf): a malformed instance yields null, which no lease function accepts.
+ */
+type ExtLeaseSession = { userId: string; orgId: string; expiresAt: number; hmacNonce?: string };
+export function extensionLeaseOwner(s: ExtLeaseSession): string;
+export function extensionLeaseOwner(s: ExtLeaseSession, instance: unknown): string | null;
+export function extensionLeaseOwner(s: ExtLeaseSession, instance?: unknown): string | null {
+  if (instance !== undefined && !isLeaseInstance(instance)) return null;
   const h = createHash('sha256')
-    .update(`omnivyra.salesnav.lease.ext.v1\n${s.orgId}\n${s.userId}\n${s.expiresAt}\n${s.hmacNonce ?? ''}`)
+    .update(`omnivyra.salesnav.lease.ext.v1\n${s.orgId}\n${s.userId}\n${s.expiresAt}\n${s.hmacNonce ?? ''}`
+      + (instance === undefined ? '' : `\ninstance\n${instance}`))
     .digest('hex');
   return `ext:${h.slice(0, 40)}`;
 }
@@ -102,11 +142,18 @@ export function extensionLeaseOwner(s: { userId: string; orgId: string; expiresA
 /**
  * The lease owner of a WORKER process: the worker id plus a per-PROCESS boot nonce, so a restarted worker is a
  * different holder (its pre-crash self can never share its generation). Null when either part is malformed.
+ * driveRunUnderLease appends a per-DRIVE instance (S4-5), so two drives in one process are two holders.
  */
 export function workerLeaseOwner(workerId: string, bootNonce: string): string | null {
   const owner = `wkr:${workerId}.${bootNonce}`;
   return /^[A-Za-z0-9_-]{1,60}$/.test(workerId) && /^[A-Za-z0-9_-]{6,40}$/.test(bootNonce) && OWNER_SHAPE.test(owner)
     ? owner : null;
+}
+
+/** A claimant-scoped owner: `<owner>.<instance>` (S4-5); null when the result is not a valid owner. */
+export function instanceLeaseOwner(owner: string, instance: string = randomBytes(6).toString('hex')): string | null {
+  const o = `${owner}.${instance}`;
+  return isLeaseInstance(instance) && OWNER_SHAPE.test(owner) && OWNER_SHAPE.test(o) ? o : null;
 }
 
 const ttl = (n?: number) => n ?? SALESNAV_RUN_LEASE_TTL_SECONDS;

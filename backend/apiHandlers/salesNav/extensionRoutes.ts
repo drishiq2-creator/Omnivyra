@@ -10,12 +10,14 @@
  *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code }
  *   POST /api/salesnav/runs/:id/close       { status, code, retryAfterAt? }   route-REPORTED terminals only
  *   POST /api/salesnav/runs/:id/cancel      (extension half; the session half is in uiRoutes.ts)
- *   POST /api/salesnav/runs/:id/lease       { action: 'claim' | 'renew' | 'release', leaseGeneration? }
+ *   POST /api/salesnav/runs/:id/lease       { action: 'claim' | 'renew' | 'release', leaseInstance, leaseGeneration? }
  *
- * Workstream 4 (20270315000020, the run lease): /next and /pages also carry { leaseGeneration }. The lease OWNER is
- * never taken from a body - it is derived from the VERIFIED session (runLease.extensionLeaseOwner), so one redeemed
- * extension session is one engine instance. A missing, lost, lapsed or superseded lease refuses (409 LEASE_REQUIRED /
- * LEASE_FENCED) before anything is reserved, read or ingested; the extension must stop and re-claim.
+ * Workstream 4 (20270315000020, the run lease): /next, /pages, /pause and /close also carry { leaseGeneration,
+ * leaseInstance } (docs/automation-control-plane/EXTENSION-LEASE-PROTOCOL.md). The lease OWNER is never taken from a
+ * body - it is derived from the VERIFIED session plus the claimant's instance id (runLease.extensionLeaseOwner; review
+ * 2 S4-5: two loops of one session are two holders). On a LEASE-MANAGED run (review 2 S4-1) a missing, lost, lapsed or
+ * superseded lease refuses (409 LEASE_REQUIRED / LEASE_FENCED) before anything is reserved, read or ingested; the
+ * extension must stop and re-claim. A legacy run (no lease ever taken) keeps the pre-lease contract.
  *
  * /next (cb, 2026-11-21): the reservation IS the 074 consume (never refunded). Consume first, then mark the run
  * pending. If the mark fails after a granted consume, the cap stays spent and a RETRIED /next consumes AGAIN - a
@@ -37,7 +39,7 @@ import {
 } from '../../services/salesNav/loop';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
 import {
-  claimRunLease, extensionLeaseOwner, releaseRunLease, renewRunLease, type LeaseAnswer,
+  claimRunLease, extensionLeaseOwner, isLeaseInstance, releaseRunLease, renewRunLease, type LeaseAnswer,
 } from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
@@ -109,6 +111,29 @@ async function reportOnlyOwnsRun(
   if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
   if (run.transport !== 'extension' || !member || run.member_id !== member) {
     res.status(403).json({ success: false, error: 'Access denied to organization', code: 'EXTENSION_MEMBERSHIP_INACTIVE', reason: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Review 2 S4-3: the lease of a run is taken, kept or given back ONLY by a session whose user has bound the run's OWN
+ * LinkedIn member (the same rule reportOnlyOwnsRun applies to a report-only session, here for EVERY session): user B
+ * of the same company, with another (or no) member bound, can neither claim nor renew user A's run. A second user
+ * bound to the SAME member is the same member owner, which is also what the Control Plane's extension eligibility
+ * accepts (salesNavEngineSelection.ts: any live session whose user is bound to the run's member). A missing run is
+ * left to the lease function's own 404.
+ */
+async function sessionMemberOwnsRun(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, runId: string, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<boolean> {
+  const run = await loadRun(a.ctx.organizationId, runId, a.store);
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!run) return true;
+  const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!member || run.member_id !== member) {
+    res.status(403).json({ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' });
     return false;
   }
   return true;
@@ -193,8 +218,13 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
 const loopDeps = (deps: SalesNavExtensionDeps, store: SalesNavStoreDeps) =>
   ({ store, gate: deps.gate, legalCleared: deps.legalCleared, screen: deps.screen, ingest: deps.ingest, now: deps.now });
 const refuse = (res: NextApiResponse, r: LoopRefusal) => res.status(r.http).json({ error: r.error, ...(r.extra ?? {}) });
-/** The presented lease: the session-derived owner and the body's generation (shape-checked by the loop). */
-const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({ owner: extensionLeaseOwner(s), generation: b.leaseGeneration });
+/**
+ * The presented lease: the owner derived from the verified session AND the body's leaseInstance (S4-5), and the body's
+ * generation (shape-checked by the loop). No / a malformed instance -> owner null -> LEASE_REQUIRED on a lease-managed run.
+ */
+const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({
+  owner: b.leaseInstance === undefined ? null : extensionLeaseOwner(s, b.leaseInstance), generation: b.leaseGeneration,
+});
 
 export async function nextHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
@@ -255,7 +285,7 @@ export async function pauseHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!a) return;
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
   const b = body(req);
-  return report(res, await reportPause(a.ctx, runIdOf(req), { route: 'extension', status: b.status, code: b.code }, loopDeps(deps, a.store)), { paused: true });
+  return report(res, await reportPause(a.ctx, runIdOf(req), { route: 'extension', status: b.status, code: b.code, lease: leaseOf(a.s, b) }, loopDeps(deps, a.store)), { paused: true });
 }
 
 export async function closeHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
@@ -265,7 +295,7 @@ export async function closeHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
   const b = body(req);
   return report(res, await reportClose(a.ctx, runIdOf(req),
-    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt }, loopDeps(deps, a.store)), { closed: true });
+    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt, lease: leaseOf(a.s, b) }, loopDeps(deps, a.store)), { closed: true });
 }
 
 // -- POST /runs/:id/cancel (extension half) -----------------------------------------------------------------------
@@ -297,16 +327,21 @@ export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!a) return;
   const runId = runIdOf(req);
   if (!runId) return res.status(400).json({ error: 'RUN_ID_REQUIRED' });
-  const owner = extensionLeaseOwner(a.s);
+  // S4-5: the claimant's instance id is REQUIRED - the owner is the session AND the instance (never the session alone)
+  const instance = body(req).leaseInstance;
+  if (!isLeaseInstance(instance)) return res.status(400).json({ error: 'LEASE_INSTANCE_REQUIRED' });
+  const owner = extensionLeaseOwner(a.s, instance) as string;
   const gen = body(req).leaseGeneration;
+  if (action !== 'claim' && action !== 'renew' && action !== 'release') return res.status(400).json({ error: 'LEASE_ACTION_INVALID' });
+  // taking or keeping a lease is CONTINUING work: stopped by the legal switch like /bind and /pages - before any read
+  if (action !== 'release' && legalStop(res, deps)) return;
+  // S4-3: claim, renew AND release - only for a session whose user has bound the run's own member
+  if (!(await sessionMemberOwnsRun(a, runId, res, deps))) return;
   if (action === 'release') {
     if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
     if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
     return leaseAnswer(res, await releaseRunLease(a.ctx, runId, { owner, generation: gen }, a.store));
   }
-  if (action !== 'claim' && action !== 'renew') return res.status(400).json({ error: 'LEASE_ACTION_INVALID' });
-  // taking or keeping a lease is CONTINUING work: stopped by the legal switch like /bind and /pages
-  if (legalStop(res, deps)) return;
   if (action === 'claim') return leaseAnswer(res, await claimRunLease(a.ctx, runId, { engine: 'extension', owner }, a.store));
   if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
   return leaseAnswer(res, await renewRunLease(a.ctx, runId, { owner, generation: gen }, a.store));

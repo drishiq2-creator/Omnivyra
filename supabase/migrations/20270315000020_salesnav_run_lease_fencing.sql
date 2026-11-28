@@ -13,16 +13,27 @@
 --   lease_generation     bigint, +1 on every change of holder (claim, handoff, release, uncertain close,
 --                        reconcile, engine selection) - never decreases (trigger)
 --   lease_expires_at     set exactly when lease_owner is set
---   uncertain_page_index the page whose /next reservation was outstanding when the lease LAPSED (the page may
---                        have been read): set only on unknown/response_lost, cleared only by reconciliation
+--   uncertain_page_index the page whose /next reservation was outstanding when the lease LAPSED, or when a
+--                        lease-managed run was paused / closed / stale-closed with it outstanding (review 2 S4-2):
+--                        the page may have been read. Cleared only by reconciliation.
 --   engine_selection_*   the Control Plane's recorded choice of engine and why (closed set)
+--   reconciled_*         review 2 S4-7: WHO decided the last reconciliation, WHEN, WHICH resolution, for WHICH page
+--                        (reconciled_by / reconciled_at / reconcile_resolution / reconciled_page_index; all or none)
 --
 -- RULES (each enforced in SQL below, tested in backend/tests/realschema/salesnav_run_lease.test.ts):
 --   * every reserve (POST /runs/:id/next -> markPendingReservation) and every page record (POST /pages ->
 --     recordSalesNavPage) is a guarded UPDATE that names the presented (lease_owner, lease_generation); a writer
 --     holding an older generation matches no row (fenced). The store adds the predicate; these functions are the
---     only writers of the lease columns.
+--     only writers of the lease columns - ENFORCED (review 2 S4-8): service_role keeps UPDATE on every other column
+--     of the table but not on the eleven lease / selection / reconciliation columns (section 12), so a direct table
+--     UPDATE of them by the application role is refused (42501); the SECURITY DEFINER functions, owned by the
+--     migration role, are unaffected. No application code writes these columns directly (checked by grep at
+--     review 2: backend/, lib/, pages/ write them only through runLease.ts -> these functions).
 --   * renew never resurrects a lapsed lease: an expired lease cannot be renewed, the engine must stop.
+--   * review 2 S4-4: claim, re-claim and renew are ACTIVITY (last_activity_at = now()): the lazy stale close
+--     (store.startSalesNavRun, SALESNAV_RUN_STALE_SECONDS 120) keys on last_activity_at, and the TTL the app uses
+--     (runLease.SALESNAV_RUN_LEASE_TTL_SECONDS 110) is shorter than that window, so a run whose lease is live is
+--     never stale. A re-claim by the SAME owner while its lease is live is a renew (already_held), never a close.
 --   * an EXPIRED lease does NOT prove the previous engine did not read: a run whose lease lapsed with a /next
 --     reservation outstanding is closed 'unknown' / 'response_lost' (EXISTING status + code - no new status),
 --     with uncertain_page_index recording the page, and is NEVER handed to another engine by claim or handoff.
@@ -30,6 +41,12 @@
 --     (the shared execution-safety vocabulary, communityAiPersistedStatus.ts), reopens it.
 --   * a run with NO outstanding reservation and a lapsed (or no) lease is handed off atomically: one row lock,
 --     a compare-and-set on the generation the caller observed, generation + 1.
+--   * review 2 S4-2: a PAUSE or CLOSE of a lease-managed run that clears an outstanding reservation without the page
+--     being recorded (any writer: the store's pause / close / Cancel / lazy stale close) records that page in
+--     uncertain_page_index (trigger, below). A paused run with an uncertain page cannot be resumed (the CHECK refuses
+--     running + uncertain page; the store says reconciliation_required) until salesnav_run_lease_reconcile decides:
+--     confirmed_not_sent clears it (the run stays paused, resumable), outcome_unknown closes it unknown/response_lost.
+--     A stale close of such a run is unknown/response_lost (not run_stale): the lease lapsed with the page reserved.
 --
 -- STATUS VOCABULARY: unchanged. 073's status/code CHECK is not touched. The only transition added is the
 -- reconciliation reopen unknown/response_lost -> running (closed_at cleared, 073 CHECK holds), which requires the
@@ -69,6 +86,11 @@ ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS uncertain_p
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selection_reason text NULL;
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selection_detail text NULL;
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selected_at timestamptz NULL;
+-- review 2 S4-7: the reconciliation record (the last decision; the actor is the operator's user id)
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_by uuid NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_at timestamptz NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconcile_resolution text NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_page_index integer NULL;
 
 -- 2. constraints (guarded: re-running the file is a no-op) -----------------------------------------------------------
 DO $srl_checks$
@@ -86,9 +108,12 @@ BEGIN
      || 'OR (active_route = ''rpa'' AND lease_owner LIKE ''wkr:%'')'),
     ('salesnav_extraction_runs_lease_generation_nonneg',
      'lease_generation >= 0'),
+    -- review 2 S4-2: also on a pause (resume waits for reconciliation) and on a close (informational: final);
+    -- never on a queued / running / completed run
     ('salesnav_extraction_runs_uncertain_page',
-     'uncertain_page_index IS NULL OR (status = ''unknown'' AND status_code = ''response_lost'' '
-     || 'AND uncertain_page_index BETWEEN 0 AND 1000)'),
+     'uncertain_page_index IS NULL OR (uncertain_page_index BETWEEN 0 AND 1000 AND ('
+     || '(status = ''unknown'' AND status_code = ''response_lost'') '
+     || 'OR status IN (''paused_daily_cap'', ''auth_expired'', ''cancelled'', ''refused'', ''failed'', ''rate_limited'')))'),
     ('salesnav_extraction_runs_engine_selection_reason',
      'engine_selection_reason IS NULL OR engine_selection_reason IN '
      || '(''extension_eligible'', ''playwright_eligible'', ''customer_intervention_required'')'),
@@ -100,7 +125,14 @@ BEGIN
      '(engine_selection_reason IS NULL) = (engine_selected_at IS NULL)'),
     -- a run waiting for the customer is never 'running' (nothing may execute it)
     ('salesnav_extraction_runs_intervention_not_running',
-     'engine_selection_reason IS DISTINCT FROM ''customer_intervention_required'' OR status <> ''running''')
+     'engine_selection_reason IS DISTINCT FROM ''customer_intervention_required'' OR status <> ''running'''),
+    -- review 2 S4-7: the reconciliation record is complete or absent, and names a known resolution
+    ('salesnav_extraction_runs_reconcile_resolution',
+     'reconcile_resolution IS NULL OR reconcile_resolution IN (''confirmed_not_sent'', ''outcome_unknown'')'),
+    ('salesnav_extraction_runs_reconcile_record',
+     '((reconciled_by IS NULL) = (reconciled_at IS NULL)) AND ((reconciled_by IS NULL) = (reconcile_resolution IS NULL)) '
+     || 'AND ((reconciled_by IS NULL) = (reconciled_page_index IS NULL)) '
+     || 'AND (reconciled_page_index IS NULL OR reconciled_page_index BETWEEN 0 AND 1000)')
   ) AS v(name, def) LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
                     AND conname = c.name) THEN
@@ -111,7 +143,9 @@ END
 $srl_checks$;
 
 -- 3. the fencing invariant, for EVERY writer (also a direct table UPDATE): the generation never decreases, and the
---    holder (instance or engine) never changes without a new generation.
+--    holder (instance or engine) never changes without a new generation. Review 2 S4-2: a reservation of a
+--    lease-managed run cleared by a pause / close (not by the page record, which advances the position, and not by
+--    a lease function, which bumps the generation and records the page itself) is recorded as uncertain.
 CREATE OR REPLACE FUNCTION public.salesnav_run_lease_fence_guard()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -126,6 +160,16 @@ BEGIN
      AND NEW.lease_generation = OLD.lease_generation THEN
     RAISE EXCEPTION 'salesnav run lease: the holder changed without a new fencing generation'
       USING ERRCODE = '23514';
+  END IF;
+  IF OLD.lease_generation > 0 AND NEW.lease_generation = OLD.lease_generation
+     AND OLD.pending_page_index IS NOT NULL AND NEW.pending_page_index IS NULL
+     AND NEW.next_page_index = OLD.next_page_index THEN
+    IF NEW.status IN ('paused_daily_cap', 'auth_expired', 'cancelled', 'refused', 'failed', 'rate_limited') THEN
+      NEW.uncertain_page_index := OLD.pending_page_index;
+    ELSIF NEW.status = 'unknown' AND NEW.status_code = 'run_stale' THEN
+      NEW.status_code := 'response_lost';
+      NEW.uncertain_page_index := OLD.pending_page_index;
+    END IF;
   END IF;
   RETURN NEW;
 END
@@ -194,8 +238,9 @@ BEGIN
 
   v_live := r.lease_owner IS NOT NULL AND r.lease_expires_at > now();
   IF v_live AND r.lease_owner = p_owner THEN
+    -- the SAME owner, lease still live: a renew in place (S4-4) - even with its own reservation outstanding
     UPDATE public.salesnav_extraction_runs
-       SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now()
+       SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now(), last_activity_at = now()
      WHERE id = r.id;
     RETURN QUERY SELECT 'already_held'::text, r.lease_generation, now() + make_interval(secs => p_ttl_seconds), r.active_route;
     RETURN;
@@ -212,7 +257,7 @@ BEGIN
 
   UPDATE public.salesnav_extraction_runs
      SET lease_owner = p_owner, lease_expires_at = now() + make_interval(secs => p_ttl_seconds),
-         lease_generation = r.lease_generation + 1, updated_at = now()
+         lease_generation = r.lease_generation + 1, updated_at = now(), last_activity_at = now()
    WHERE id = r.id;
   RETURN QUERY SELECT 'claimed'::text, r.lease_generation + 1, now() + make_interval(secs => p_ttl_seconds), r.active_route;
 END
@@ -246,8 +291,9 @@ BEGIN
   IF r.status <> 'running' THEN
     RETURN QUERY SELECT 'run_not_running'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
+  -- S4-4: a renew is activity - the stale close keys on last_activity_at
   UPDATE public.salesnav_extraction_runs
-     SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now()
+     SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now(), last_activity_at = now()
    WHERE id = r.id;
   RETURN QUERY SELECT 'renewed'::text, r.lease_generation, now() + make_interval(secs => p_ttl_seconds), r.active_route;
 END
@@ -347,9 +393,13 @@ END
 $$;
 
 -- 9. reconcile: the EXPLICIT decision about a page whose outcome is unknown --------------------------------------
+--    unknown/response_lost:
 --    'confirmed_not_sent'  an actor states the reserved page was provably NOT read: the run reopens at that page
 --                          (unknown -> running), lease free, generation + 1 (the cap already spent stays spent).
 --    'outcome_unknown'     the run stays unknown/response_lost (recorded no-op answer).
+--    paused (paused_daily_cap / auth_expired) with an uncertain page (review 2 S4-2):
+--    'confirmed_not_sent'  the uncertain page is cleared; the run stays paused and may be resumed ('cleared').
+--    'outcome_unknown'     the page may have been read: the run closes unknown/response_lost ('closed_unknown').
 CREATE OR REPLACE FUNCTION public.salesnav_run_lease_reconcile(
   p_run_id uuid, p_organization_id uuid, p_actor uuid, p_page_index integer, p_resolution text)
 RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
@@ -371,20 +421,44 @@ BEGIN
   IF NOT FOUND THEN
     RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
   END IF;
-  IF r.status <> 'unknown' OR r.status_code IS DISTINCT FROM 'response_lost' OR r.uncertain_page_index IS NULL THEN
+  IF r.uncertain_page_index IS NULL
+     OR NOT ((r.status = 'unknown' AND r.status_code IS NOT DISTINCT FROM 'response_lost')
+             OR r.status IN ('paused_daily_cap', 'auth_expired')) THEN
     RETURN QUERY SELECT 'not_reconcilable'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   IF p_page_index IS NULL OR p_page_index <> r.uncertain_page_index THEN
     RETURN QUERY SELECT 'page_mismatch'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
+  IF r.status IN ('paused_daily_cap', 'auth_expired') THEN
+    IF p_resolution = 'outcome_unknown' THEN
+      UPDATE public.salesnav_extraction_runs
+         SET status = 'unknown', status_code = 'response_lost', closed_at = now(), retry_after_at = NULL,
+             lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1, updated_at = now(), reconciled_by = p_actor, reconciled_at = now(),
+             reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
+       WHERE id = r.id;
+      RETURN QUERY SELECT 'closed_unknown'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route; RETURN;
+    END IF;
+    UPDATE public.salesnav_extraction_runs
+       SET uncertain_page_index = NULL, lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = r.lease_generation + 1, updated_at = now(), reconciled_by = p_actor, reconciled_at = now(),
+             reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
+     WHERE id = r.id;
+    RETURN QUERY SELECT 'cleared'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
   IF p_resolution = 'outcome_unknown' THEN
+    -- the answer is recorded (S4-7), the run stays unknown/response_lost; the holder does not change (no generation)
+    UPDATE public.salesnav_extraction_runs
+       SET updated_at = now(), reconciled_by = p_actor, reconciled_at = now(),
+             reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
+     WHERE id = r.id;
     RETURN QUERY SELECT 'kept_unknown'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   BEGIN
     UPDATE public.salesnav_extraction_runs
        SET status = 'running', status_code = NULL, closed_at = NULL, uncertain_page_index = NULL,
            lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1,
-           updated_at = now(), last_activity_at = now()
+           updated_at = now(), last_activity_at = now(), reconciled_by = p_actor, reconciled_at = now(),
+             reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
      WHERE id = r.id;
   EXCEPTION WHEN unique_violation THEN
     -- the member started another run meanwhile (073: one open run per member): this one stays unknown
@@ -457,6 +531,24 @@ BEGIN
 END
 $$;
 
+-- 11a. review 2 S4-8: the lease columns are writable ONLY through the functions below. A column privilege cannot
+--      narrow a TABLE-level grant (PostgreSQL ORs them), so the table-level UPDATE that 073 granted service_role is
+--      revoked and UPDATE is re-granted on every OTHER column, enumerated from the catalog (a column a later migration
+--      adds must GRANT UPDATE on it explicitly - the postcondition below fails closed until it does). SELECT and
+--      INSERT are unchanged (INSERT of these columns is not used: a new run takes their defaults).
+DO $srl_column_grants$
+DECLARE
+  v_cols text;
+BEGIN
+  REVOKE UPDATE ON TABLE public.salesnav_extraction_runs FROM service_role;
+  SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) INTO v_cols
+    FROM pg_attribute a
+   WHERE a.attrelid = 'public.salesnav_extraction_runs'::regclass AND a.attnum > 0 AND NOT a.attisdropped
+     AND a.attname NOT IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index', 'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at', 'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index');
+  EXECUTE format('GRANT UPDATE (%s) ON TABLE public.salesnav_extraction_runs TO service_role', v_cols);
+END
+$srl_column_grants$;
+
 -- 11. privileges: service_role only, for the six callable functions -------------------------------------------------
 REVOKE ALL ON FUNCTION public.salesnav_run_lease_claim(uuid, uuid, text, text, integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.salesnav_run_lease_renew(uuid, uuid, text, bigint, integer) FROM PUBLIC, anon, authenticated;
@@ -476,8 +568,9 @@ COMMENT ON COLUMN public.salesnav_extraction_runs.lease_generation IS
   'engine selection); never decreases (trigger salesnav_extraction_runs_lease_fence). Every reserve and page record '
   'names it; a stale holder matches no row.';
 COMMENT ON COLUMN public.salesnav_extraction_runs.uncertain_page_index IS
-  'The page whose reservation was outstanding when the lease lapsed (it may have been read). Set only with '
-  'unknown/response_lost; cleared only by salesnav_run_lease_reconcile.';
+  'The page whose reservation was outstanding when the lease lapsed, or when a lease-managed run was paused or '
+  'closed with it outstanding (it may have been read). Set with unknown/response_lost, a pause (resume waits for '
+  'reconciliation) or a close (final); cleared only by salesnav_run_lease_reconcile.';
 
 -- 12. POSTCONDITIONS (each RAISEs, naming what tripped) ---------------------------------------------------------------
 DO $verify$
@@ -495,7 +588,8 @@ DECLARE
     'public.salesnav_run_lease_fence_guard()'];
 BEGIN
   FOREACH c IN ARRAY ARRAY['lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index',
-                           'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at'] LOOP
+                           'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at',
+                           'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index'] LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
                     AND attname = c AND NOT attisdropped) THEN
       RAISE EXCEPTION 'SRL postcondition: column salesnav_extraction_runs.% is missing', c;
@@ -506,6 +600,7 @@ BEGIN
                            'salesnav_extraction_runs_uncertain_page', 'salesnav_extraction_runs_engine_selection_reason',
                            'salesnav_extraction_runs_engine_selection_detail', 'salesnav_extraction_runs_engine_selection_pair',
                            'salesnav_extraction_runs_intervention_not_running',
+                           'salesnav_extraction_runs_reconcile_resolution', 'salesnav_extraction_runs_reconcile_record',
                            -- 073's own CHECKs are untouched
                            'salesnav_extraction_runs_status_code', 'salesnav_extraction_runs_active_route',
                            'salesnav_extraction_runs_pending', 'salesnav_extraction_runs_closed_at'] LOOP
@@ -513,6 +608,31 @@ BEGIN
       RAISE EXCEPTION 'SRL postcondition: constraint % is missing', c;
     END IF;
   END LOOP;
+  -- S4-8: service_role writes every column EXCEPT the lease set - both directions, column by column
+  IF has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE') THEN
+    RAISE EXCEPTION 'SRL postcondition: service_role still holds TABLE-level UPDATE on salesnav_extraction_runs';
+  END IF;
+  IF NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'SELECT')
+     OR NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') THEN
+    RAISE EXCEPTION 'SRL postcondition: service_role lost SELECT or INSERT on salesnav_extraction_runs';
+  END IF;
+  FOR c IN SELECT a.attname FROM pg_attribute a
+            WHERE a.attrelid = 'public.salesnav_extraction_runs'::regclass AND a.attnum > 0 AND NOT a.attisdropped LOOP
+    IF c IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index', 'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at', 'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index') THEN
+      IF has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'UPDATE') THEN
+        RAISE EXCEPTION 'SRL postcondition: service_role can UPDATE lease column %', c;
+      END IF;
+    ELSIF NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'UPDATE') THEN
+      RAISE EXCEPTION 'SRL postcondition: service_role cannot UPDATE column % (a new column needs GRANT UPDATE (%) TO service_role)', c, c;
+    END IF;
+    FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)
+         AND has_column_privilege(r, 'public.salesnav_extraction_runs', c, 'UPDATE') THEN
+        RAISE EXCEPTION 'SRL postcondition: % can UPDATE column %', r, c;
+      END IF;
+    END LOOP;
+  END LOOP;
+
   SELECT count(*) INTO v_n FROM pg_trigger
    WHERE tgrelid = 'public.salesnav_extraction_runs'::regclass AND tgname = 'salesnav_extraction_runs_lease_fence'
      AND NOT tgisinternal AND tgenabled = 'O';
@@ -553,7 +673,7 @@ BEGIN
     END IF;
   END LOOP;
 
-  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 7 columns, 9 CHECKs, fence trigger, 6 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
+  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 11 columns, 11 CHECKs, fence trigger, lease columns not writable by service_role, 6 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
 END
 $verify$;
 

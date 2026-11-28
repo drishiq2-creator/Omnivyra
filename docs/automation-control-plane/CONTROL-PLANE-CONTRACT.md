@@ -32,11 +32,21 @@ submit (Control Plane) --> queued --(engine selected)--> running --(pages)--> co
 
 running + lease lapsed with a page reserved --> unknown / response_lost  (uncertain_page_index = that page)
 unknown / response_lost --(reconcile: actor + 'confirmed_not_sent')--> running at the same page
+
+lease-managed run paused with a page reserved --> paused, uncertain_page_index = that page   (review 2 S4-2)
+   --(reconcile 'confirmed_not_sent')--> paused, page cleared --(resume)--> running
+   --(reconcile 'outcome_unknown')----> unknown / response_lost
+lease-managed run closed / cancelled with a page reserved --> closed, uncertain_page_index recorded (final)
+lease-managed run stale-closed with a page reserved --> unknown / response_lost (not run_stale)
+queued run idle for the stale window, member starts another run --> unknown / run_stale       (review 2 S4-9)
 ```
 
-The only new transition is the reconciliation reopen `unknown/response_lost → running`. It needs a recorded
-`uncertain_page_index`, the same page index, a non-null actor, and the explicit resolution
-`confirmed_not_sent`. Every other `unknown` code stays final.
+The only new transition into `running` is the reconciliation reopen `unknown/response_lost → running`. It needs a
+recorded `uncertain_page_index`, the same page index, a non-null actor, and the explicit resolution
+`confirmed_not_sent`. Every other `unknown` code stays final. A paused run with an uncertain page cannot be
+resumed: `resumeSalesNavRun` answers `reconciliation_required`, and the `uncertain_page` CHECK refuses `running`
+with an uncertain page for any writer. Every applied reconciliation is recorded on the run (S4-7): `reconciled_by`
+(the actor), `reconciled_at`, `reconcile_resolution`, `reconciled_page_index`. The last decision is the one kept.
 
 ## 3. Lease and fencing semantics
 
@@ -47,33 +57,72 @@ All lease state changes go through six `SECURITY DEFINER` functions (`SET search
 | Function | Succeeds when | Effect |
 |---|---|---|
 | `salesnav_run_lease_claim(run, org, engine, owner, ttl)` | run `running`, `engine = active_route`, lease free or lapsed, **no reservation outstanding** | `generation + 1`, owner, expiry |
-| ″ | same owner, live | `already_held`, extends expiry, same generation |
+| ″ | same owner, live (also with its own page reserved) | `already_held`: a renew in place - extends expiry, same generation, never a close |
 | ″ | lapsed **with** a reservation | **closes the run `unknown/response_lost`**, `reconciliation_required` |
 | `salesnav_run_lease_renew(run, org, owner, generation, ttl)` | live holder at that generation, run `running` | extends expiry; a lapsed lease is **never** renewed (`lease_expired`) |
 | `salesnav_run_lease_release(run, org, owner, generation)` | holder, no reservation outstanding | clears the lease, `generation + 1` |
 | `salesnav_run_lease_handoff(run, org, expected_generation, from_owner, to_engine, to_owner, ttl)` | compare-and-set on `expected_generation`; lease free, lapsed, or held by `from_owner`; no reservation | changes `active_route` (and optionally the instance), `generation + 1` |
 | ″ | lapsed with a reservation | closes the run `unknown/response_lost`, `reconciliation_required` |
-| `salesnav_run_lease_reconcile(run, org, actor, page_index, resolution)` | see §2 | reopens (`generation + 1`) or `kept_unknown` |
+| `salesnav_run_lease_reconcile(run, org, actor, page_index, resolution)` | see §2 | `unknown/response_lost`: `reopened` (`generation + 1`) or `kept_unknown`; paused with an uncertain page: `cleared` or `closed_unknown` (`generation + 1`); records the decision |
 | `salesnav_run_select_engine(run, org, engine, reason, detail)` | open run, no live lease, no reservation | records the selection; `queued → running` when an engine is chosen |
 
-Owners: `ext:<40 hex>` is derived server-side from the verified extension session
-(`runLease.extensionLeaseOwner`); `wkr:<workerId>.<bootNonce>` is one worker process
-(`runLease.workerLeaseOwner`). A restarted worker has a new boot nonce, so it is a different holder.
+Claim, re-claim and renew set `last_activity_at = now()` (S4-4). The lazy stale close keys on that column.
+
+**TTL** (`runLease.SALESNAV_RUN_LEASE_TTL_SECONDS` = 110 s, S4-4) is set from the extension reader's longest window
+between two renewals of one page, `SALESNAV_READER_MAX_PAGE_SECONDS` = 81 s (from `li15Worker.js`: /next answer 15 s,
+pacing floor 20 s, render 20 s, a last tab attempt 10 s, a poll 1 s, /pages request 15 s). That leaves a 29 s
+margin. It is also shorter than `SALESNAV_RUN_STALE_SECONDS` (120 s), so a run whose lease is live is never stale.
+(The extension comments name a 180 s stale window, "contract v2.4"; the server constant is 120 s. The TTL is below
+both.)
+
+Owners name the **claimant**, not only the session (S4-5):
+- `ext:<40 hex>` is a one-way hash of the verified extension session plus the claimant's `leaseInstance`
+  (`runLease.extensionLeaseOwner(session, instance)`). The extension sends the instance; the server derives the owner.
+- `wkr:<workerId>.<bootNonce>.<instance>` is one drive in one worker process (`runLease.workerLeaseOwner` +
+  `instanceLeaseOwner`; `driveRunUnderLease` draws a fresh instance per call). A restarted worker has a new boot
+  nonce, so it is a different holder.
+- Two loops of one session, or two drives of one process, are therefore two holders. The second is refused
+  (`held_by_other`) while the first one's lease is live.
+
 CHECKs bind owner kind to engine (`ext:` only while `active_route = 'extension'`, `wkr:` only for `rpa`).
+`/lease` claim, renew and release are accepted only from a session whose user has bound the run's own LinkedIn
+member (S4-3).
+
+**Writers of the lease columns** (S4-8): the eleven lease / engine-selection / reconciliation columns are writable
+only through the functions above. `service_role` has no table-level UPDATE on `salesnav_extraction_runs`, only
+UPDATE on every other column. A direct UPDATE of a lease column by the application role fails with 42501. A
+migration that adds a column must `GRANT UPDATE (col) … TO service_role`, and the 20270315000020 postcondition
+fails closed until it does.
 
 Fencing, enforced in three layers:
 
-1. **Before work**: `decideNextPage` and `submitPage` renew the presented `(owner, generation)` first; anything
-   but `renewed` refuses `409 LEASE_REQUIRED` / `LEASE_FENCED` before the cap is consumed or a lead is screened.
-   The current generation is never returned to a refused caller.
-2. **On every write**: the reservation (`markPendingReservation`) and the page record / engine close
-   (`recordSalesNavPage`, `closeSalesNavRun` from `submitPage`) are guarded UPDATEs that also match
-   `lease_owner`, `lease_generation` and `lease_expires_at > now`. A superseded holder changes no row.
-3. **For any writer**: trigger `salesnav_extraction_runs_lease_fence` refuses a decreasing generation and any change
-   of `lease_owner` or `active_route` without a new generation (SQLSTATE 23514).
+Fencing on a **lease-managed** run (§7a), enforced in three layers:
 
-Correctness rests on the generation (a database compare-and-set). The expiry check in layer 2 uses the app clock
-and only stops a lapsed holder sooner; clock skew cannot let a superseded holder write.
+1. **Before work**: `decideNextPage` and `submitPage` renew the presented `(owner, generation)` first. In
+   `decideNextPage` this happens before any decision that writes (S4-6), including the member-mismatch close, which
+   is decided from the request body. Anything but `renewed` refuses `409 LEASE_REQUIRED` / `LEASE_FENCED` before the
+   cap is consumed, a lead is screened or the run is closed. A route's stop report (`/pause`, `/close`) is accepted
+   only from the holder of the presented lease. A user's Cancel is not fenced. The current generation is never
+   returned to a refused caller.
+2. **On every write**: the reservation (`markPendingReservation`), the page record, and every engine close or pause
+   (`recordSalesNavPage`, `closeSalesNavRun`, `pauseSalesNavRun` from the loop and the route reports) are guarded
+   UPDATEs. They also match `lease_owner`, `lease_generation` and `lease_expires_at > now`, so a superseded holder
+   changes no row. On a legacy run the same writes match `lease_generation = 0` instead (`store.LEGACY_UNLEASED`).
+3. **For any writer**: trigger `salesnav_extraction_runs_lease_fence` does three things:
+   - refuses a decreasing generation (SQLSTATE 23514);
+   - refuses any change of `lease_owner` or `active_route` without a new generation (SQLSTATE 23514);
+   - on a lease-managed run, records a reservation as uncertain when a pause or close clears it without the page
+     being recorded (S4-2).
+
+Correctness rests on the generation (a database compare-and-set). The expiry check in layer 2 compares the
+database's `lease_expires_at` with the **app** clock (S4-11; this is deliberate). The skew is only ever in the safe
+direction:
+- a fast app clock makes a live holder look lapsed sooner; its write changes no row and it must stop;
+- a slow app clock lets a holder whose lease just lapsed in the database write until the app clock catches up. That
+  holder is still the current one: nothing has superseded it, because claim and handoff check expiry with the
+  database clock and bump the generation, and the generation predicate then fences it.
+
+No clock is involved in deciding that a holder was superseded.
 
 An engine that loses its lease **stops**: `driveRunUnderLease` ends at the first `LEASE_*` refusal, never re-claims
 on its own, and does not release a lease that is no longer its own.
@@ -158,7 +207,7 @@ including a throw, counts as ineligible or closed.
 | `decideNextPage` | `read{pageIndex, pageUrl, position, maxLeads}` \| `paused` \| `stop{status, code}` \| refusal `{http, error}` incl. `LEASE_REQUIRED` / `LEASE_FENCED` / `LEASE_UNREADABLE` |
 | `submitPage` | `ok{accepted, created, updated, skippedDuplicates, heldForReview, dropped, quotaRefused, run}` \| refusal |
 | `driveRunUnderLease` | `{ stoppedBy, pagesSubmitted, released }` |
-| extension HTTP | `POST /runs/:id/lease {action: claim\|renew\|release, leaseGeneration?}` → `200 {outcome, leaseGeneration, leaseExpiresAt}` \| `409 {error:'LEASE_REFUSED', outcome}` \| `404` \| `503`; `/next` and `/pages` take `leaseGeneration` |
+| extension HTTP | `POST /runs/:id/lease {action: claim\|renew\|release, leaseInstance, leaseGeneration?}` → `200 {outcome, leaseGeneration, leaseExpiresAt}` \| `409 {error:'LEASE_REFUSED', outcome}` \| `403` (not the run's member) \| `400` \| `404` \| `503`; `/next`, `/pages`, `/pause`, `/close` take `leaseGeneration` + `leaseInstance`. The client contract is `EXTENSION-LEASE-PROTOCOL.md` |
 
 Both engines hand `ingestLeadBatch` the same records for the same page. The only difference is
 `capture_transport` (provenance). The canonical identity (`translateSalesNavLead(...).normalized`) is identical.
@@ -169,7 +218,7 @@ Both engines hand `ingestLeadBatch` the same records for the same page. The only
 |---|---|
 | Lease, fencing, handoff, reconcile, selection SQL | **Built and proven on a local PG17 replay** (unit + real-schema + concurrent connections). Not applied to any shared, E2E or Production database. |
 | Lease enforcement in the loop and extension routes | **Built, unit-tested.** Not deployed. |
-| Extension client using the lease | **Not built.** `C:/omnivyra-extension` does not call `/lease` and does not send `leaseGeneration`, so against this server every extension `/next` and `/pages` answers `409 LEASE_REQUIRED`. |
+| Extension client using the lease | **Not built.** `C:/omnivyra-extension` does not call `/lease` and does not send `leaseGeneration`. Enforcement is per run (§7a), so today's builds keep working on the runs they can reach (legacy runs); the client contract is `EXTENSION-LEASE-PROTOCOL.md`. |
 | Playwright engine | **Designed only.** `driveRunUnderLease` is the driver, tested with a synthetic reader. No Playwright reader is wired, RPA login is disabled (owner decision #17), and no worker runtime or tenant session source exists. Playwright is never eligible today. |
 | Extension eligibility | **Designed only.** The default presence (`extension_sessions.last_seen`) does not record the product, so it never yields `product: 'salesnav'`. The extension is never eligible until a heartbeat carries the session's product. |
 | TPIG | **Not wired.** Default governance is closed. |
@@ -179,9 +228,38 @@ Both engines hand `ingestLeadBatch` the same records for the same page. The only
 
 ## 7. Deploy order (when the owner asks)
 
-1. Apply `20270315000020` (after 073/074). It is idempotent, and its postconditions RAISE on any drift.
-2. Deploy server code. `RUN_COLUMNS` selects the new columns, so code deployed without the migration fails closed
-   (`STORE_UNREADABLE`).
-3. Ship an extension build that claims, renews and releases the lease, and sends `leaseGeneration`.
-4. Rollback: revert the code first, then run `rollbacks/salesnav_run_lease_fencing_rollback.sql`. It refuses while
-   any open run holds a live lease or is waiting for reconciliation.
+1. Apply `20270315000020` (after 073/074) **before** any of this server code is deployed. The store READS the new
+   columns (`RUN_COLUMNS` selects `lease_*`, `uncertain_page_index`, `engine_selection_*`) and the legacy guard
+   WRITES against `lease_generation`, so code deployed without the migration fails closed on every Sales Navigator
+   run read (`STORE_UNREADABLE`) - it never silently skips the fence. The migration alone changes no behaviour for
+   the current code (new columns with defaults, functions nobody calls yet). It is idempotent, and its postconditions
+   RAISE on any drift.
+2. Deploy server code. Existing runs and every run started by today's `POST /api/salesnav/runs` are legacy runs
+   (§7a) and keep working with the released extension builds.
+3. Ship an extension build that implements `EXTENSION-LEASE-PROTOCOL.md` (claim, renew, release, `leaseGeneration`
+   + `leaseInstance` on every run call).
+4. Remove legacy mode (§7a) in a later server release.
+5. Rollback: revert the code first, then run `rollbacks/salesnav_run_lease_fencing_rollback.sql`. It refuses while
+   any open run holds a live lease, has a page reserved under a lease, or is waiting for reconciliation.
+
+### 7a. Transition: legacy runs and lease-managed runs (review 2 S4-1)
+
+Enforcement is decided **per run**, from durable state in the row, never from what a caller sends:
+
+| Run | Marker | `/next`, `/pages`, `/pause`, `/close` |
+|---|---|---|
+| **legacy** | `lease_generation = 0`: no lease function has ever changed its holder | the pre-lease behaviour, unchanged. The engine writes carry `lease_generation = 0` as a guard (`store.LEGACY_UNLEASED`), so a legacy write that loaded the run before a first claim changes no row. |
+| **lease-managed** | `lease_generation >= 1`: set by the first claim, handoff, release, uncertain close, reconcile or engine selection | lease required (`409 LEASE_REQUIRED` / `LEASE_FENCED`) |
+
+- A run becomes lease-managed the first time an engine claims it, or when the Control Plane selects its engine
+  (`salesnav_run_select_engine` bumps the generation). Every Control Plane run that can execute is lease-managed.
+- A lease-managed run never falls back to legacy. The generation never decreases (trigger
+  `salesnav_extraction_runs_lease_fence`), and `service_role` cannot write the lease columns directly (S4-8). This
+  holds even with no current holder, for example after a release.
+- An extension build that speaks the protocol can claim a legacy run, which makes it lease-managed from then on. A
+  claim while a legacy page reservation is outstanding closes the run `unknown/response_lost`, because the page may
+  have been read. That is the same rule as for a lapsed lease.
+- **Legacy mode is removed** (every run lease-managed: `isLeaseManaged` returns true, and `/runs` starts runs
+  already claimed) after **an extension release that speaks the lease protocol is the minimum supported build**,
+  that is, when no supported build is left that sends `/next` without `leaseGeneration`. Until then, removing it would
+  break Sales Navigator extraction for every existing client.

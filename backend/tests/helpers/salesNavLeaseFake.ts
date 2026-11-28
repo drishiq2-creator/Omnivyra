@@ -40,6 +40,7 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (r.active_route !== a.p_engine) return ans('engine_not_selected', gen(r), null, r.active_route);
       if (live(r) && r.lease_owner === a.p_owner) {
         r.lease_expires_at = exp(a.p_ttl_seconds);
+        r.last_activity_at = iso(clock().getTime());             // review 2 S4-4: a (re-)claim is activity
         return ans('already_held', gen(r), r.lease_expires_at, r.active_route);
       }
       if (live(r)) return ans('held_by_other', gen(r), null, r.active_route);
@@ -47,7 +48,8 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
         closeUncertain(r);
         return ans('reconciliation_required', gen(r), null, r.active_route);
       }
-      Object.assign(r, { lease_owner: a.p_owner, lease_expires_at: exp(a.p_ttl_seconds), lease_generation: gen(r) + 1 });
+      Object.assign(r, { lease_owner: a.p_owner, lease_expires_at: exp(a.p_ttl_seconds), lease_generation: gen(r) + 1,
+        last_activity_at: iso(clock().getTime()) });
       return ans('claimed', gen(r), r.lease_expires_at, r.active_route);
     },
     salesnav_run_lease_renew(a) {
@@ -58,6 +60,7 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (Date.parse(r.lease_expires_at) <= clock().getTime()) return ans('lease_expired', gen(r), r.lease_expires_at, r.active_route);
       if (r.status !== 'running') return ans('run_not_running', gen(r), null, r.active_route);
       r.lease_expires_at = exp(a.p_ttl_seconds);
+      r.last_activity_at = iso(clock().getTime());               // review 2 S4-4: a renew is activity
       return ans('renewed', gen(r), r.lease_expires_at, r.active_route);
     },
     salesnav_run_lease_release(a) {
@@ -93,14 +96,27 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (!['confirmed_not_sent', 'outcome_unknown'].includes(a.p_resolution)) return ans('resolution_invalid');
       const r = find(a);
       if (!r) return ans('run_not_found');
-      if (r.status !== 'unknown' || r.status_code !== 'response_lost' || r.uncertain_page_index == null) return ans('not_reconcilable', gen(r), null, r.active_route);
+      const paused = ['paused_daily_cap', 'auth_expired'].includes(r.status);
+      if (r.uncertain_page_index == null || !((r.status === 'unknown' && r.status_code === 'response_lost') || paused)) return ans('not_reconcilable', gen(r), null, r.active_route);
       if (a.p_page_index !== r.uncertain_page_index) return ans('page_mismatch', gen(r), null, r.active_route);
-      if (a.p_resolution === 'outcome_unknown') return ans('kept_unknown', gen(r), null, r.active_route);
+      // review 2 S4-7: every applied decision records who, when, which resolution, which page
+      const rec = { reconciled_by: a.p_actor, reconciled_at: iso(clock().getTime()), reconcile_resolution: a.p_resolution,
+        reconciled_page_index: r.uncertain_page_index };
+      if (paused) {                                               // review 2 S4-2
+        if (a.p_resolution === 'outcome_unknown') {
+          Object.assign(r, rec, { status: 'unknown', status_code: 'response_lost', closed_at: iso(clock().getTime()), retry_after_at: null,
+            lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1 });
+          return ans('closed_unknown', gen(r), null, r.active_route);
+        }
+        Object.assign(r, rec, { uncertain_page_index: null, lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1 });
+        return ans('cleared', gen(r), null, r.active_route);
+      }
+      if (a.p_resolution === 'outcome_unknown') { Object.assign(r, rec); return ans('kept_unknown', gen(r), null, r.active_route); }
       const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired'];
       if (db.t.salesnav_extraction_runs.some((o) => o !== r && o.member_id === r.member_id && OPEN.includes(o.status))) {
         return ans('member_has_open_run', gen(r), null, r.active_route);
       }
-      Object.assign(r, { status: 'running', status_code: null, closed_at: null, uncertain_page_index: null,
+      Object.assign(r, rec, { status: 'running', status_code: null, closed_at: null, uncertain_page_index: null,
         lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1, last_activity_at: iso(clock().getTime()) });
       return ans('reopened', gen(r), null, r.active_route);
     },
