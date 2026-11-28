@@ -21,6 +21,7 @@ numbers refer to the base.
 | Interface 3 | C's `decideEntitlement`: local `EntitlementPort`, production default `ENTITLEMENT_NOT_WIRED` (unavailable, so nothing new is created) until the integration wires C's module. |
 | Interface 4 | `evaluateExecutionGovernance` (route gate + TPIG) at `/next`, `/pages`, lease claim/renew and resume. A calls it before `claimRunLease` in the driver. |
 | Unchanged | No new run status (`EXECUTION-LIFECYCLE.md`). |
+| Interface 5 (E) | `submitPage` calls E's `validatePageEnvelope` right after the `NO_RESERVATION` check, so both engines follow one envelope rule. Until E integrates, it is imported through a local stand-in (`automationControlPlane/pageEnvelope.ts`, E's body copied verbatim from 6261fcf55). A failure is recorded `unknown/page_unconfirmed` and nothing is ingested. **Two behaviour changes:** (1) an outcome other than `ok`/`unknown` used to be ingested as a read and now is not; (2) a page with more leads than its reservation used to be sliced to the grant and is now `unknown/page_unconfirmed`. Both are tested in `salesNavExtensionRoutes.test.ts`, each with a control. |
 Companion contract: `EXECUTION-LIFECYCLE.md` (the states a submitter is told about).
 
 Readers: Control Tower (reconciliation), A (worker dispatch), C (entitlement), D (availability), E (result schema),

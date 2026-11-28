@@ -73,7 +73,9 @@ function jsdomPage(pages: Map<string, string>): ReaderPage & { visited: string[]
       current = href;
     },
     url: () => current,
-    async evaluate(expr: string) { if (!win) throw new Error('no page'); return win.eval(expr); },
+    // Playwright returns evaluate() results SERIALISED BY VALUE into Node's realm (plain objects); a raw JSDOM value
+    // carries the window's own Object.prototype, which the shared envelope rule (E-Q2) rightly refuses as not plain
+    async evaluate(expr: string) { if (!win) throw new Error('no page'); const v = await win.eval(expr); return v === undefined ? v : JSON.parse(JSON.stringify(v)); },
   };
 }
 
