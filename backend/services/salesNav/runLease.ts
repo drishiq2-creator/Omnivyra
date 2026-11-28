@@ -27,8 +27,29 @@ import type { SalesNavCallerContext } from './contract';
 
 export type LeaseEngine = 'extension' | 'rpa';
 
-/** Default lease length. Shorter than SALESNAV_RUN_STALE_SECONDS (120), so a live holder is never shown stale. */
-export const SALESNAV_RUN_LEASE_TTL_SECONDS = 60;
+/**
+ * Review 2 S4-4: the reader's LONGEST window between two lease renewals of one page, from the extension's own
+ * constants (C:/omnivyra-extension background/li15Worker.js @ ext/ws3-control-plane-20261128: TIMEOUTS, EXTRACT and
+ * probeExtract). The server renews at /next and again at /pages; in between the extension:
+ *   receives the /next answer           TIMEOUTS.fetchMs    15 s (its fetch timeout)
+ *   waits the fixed pacing floor        EXTRACT.paceMs      20 s (waited AFTER /next, before navigating)
+ *   renders + extracts (probeExtract)   TIMEOUTS.renderMs   20 s, plus one last attempt that started just before the
+ *                                       deadline: TIMEOUTS.tabMs 10 s + TIMEOUTS.renderPollMs 1 s
+ *   sends /pages                        TIMEOUTS.fetchMs    15 s
+ *   = 81 s. Navigation (chrome.tabs.update/create) does not wait for the load, so it adds no budget of its own.
+ */
+export const SALESNAV_READER_MAX_PAGE_SECONDS = 81;
+
+/**
+ * Default lease length: 110 s.
+ *   >= the reader's longest page (81 s) with a 29 s (~35%) margin, so a slow but healthy page never lapses the lease
+ *      between /next and /pages (an explicit /lease renew every 30 s adds more - EXTENSION-LEASE-PROTOCOL.md);
+ *   <  SALESNAV_RUN_STALE_SECONDS (120): claim and renew set last_activity_at, so while a lease is live the run's
+ *      last activity is younger than the TTL, hence younger than the stale window - a live holder is never stale-closed
+ *      nor shown stale;
+ *   within the SQL bound (10..300 s, salesnav_run_lease_claim / renew).
+ */
+export const SALESNAV_RUN_LEASE_TTL_SECONDS = 110;
 
 /** What an engine presents on every reserve and page submit. */
 export interface RunLease { readonly owner: string; readonly generation: number }

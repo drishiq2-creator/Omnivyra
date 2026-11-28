@@ -9,7 +9,11 @@ import {
   leaseHandler, nextHandler, pagesHandler, type SalesNavExtensionDeps,
 } from '../../apiHandlers/salesNav/extensionRoutes';
 import { decideNextPage, driveRunUnderLease, submitPage, type EngineReadPage } from '../../services/salesNav/loop';
-import { claimRunLease, extensionLeaseOwner, handoffRunLease, workerLeaseOwner } from '../../services/salesNav/runLease';
+import {
+  claimRunLease, extensionLeaseOwner, handoffRunLease, SALESNAV_READER_MAX_PAGE_SECONDS, SALESNAV_RUN_LEASE_TTL_SECONDS,
+  workerLeaseOwner,
+} from '../../services/salesNav/runLease';
+import { SALESNAV_RUN_STALE_SECONDS } from '../../services/salesNav/contract';
 import {
   bindSalesNavMember, LEGACY_UNLEASED, markPendingReservation, startSalesNavRun,
 } from '../../services/salesNav/store';
@@ -245,5 +249,58 @@ describe('S4-3: only a session whose user bound the run\'s own member may claim 
     const r = await lease(w, 'claim', {}, asB(w));
     expect(r._status).toBe(403);
     expect(w.run().lease_generation).toBe(0);
+  });
+});
+
+describe('S4-4: the TTL covers a slow page, renewals are activity, a same-owner re-claim is a renew', () => {
+  const held = (gen: number, over: Record<string, unknown> = {}) => ({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE, ...over });
+  it('the TTL is >= the reader's longest page with >= 25% margin, and shorter than the stale window', () => {
+    expect(SALESNAV_READER_MAX_PAGE_SECONDS).toBe(15 + 20 + 20 + 10 + 1 + 15);
+    expect(SALESNAV_RUN_LEASE_TTL_SECONDS).toBeGreaterThanOrEqual(Math.ceil(SALESNAV_READER_MAX_PAGE_SECONDS * 1.25));
+    expect(SALESNAV_RUN_LEASE_TTL_SECONDS).toBeLessThan(SALESNAV_RUN_STALE_SECONDS);
+    expect(SALESNAV_RUN_LEASE_TTL_SECONDS).toBeLessThanOrEqual(300);   // the SQL bound
+  });
+  it('a page that takes the reader's full worst case (81 s) between /next and /pages is still accepted', async () => {
+    const w = await world();
+    await lease(w, 'claim');
+    const n = call(held(1), { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);
+    expect(n.res._json.command).toBe('read');
+    w.advance(SALESNAV_READER_MAX_PAGE_SECONDS);
+    const p = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 60, reader_version: 'snr-1',
+      leads: [lead('keyS00001')], ...held(1) }, { id: w.runId });
+    await pagesHandler(p.req, p.res, w.extDeps);
+    expect(p.res._status).toBe(200);
+    expect(w.ingest).toHaveBeenCalledTimes(1);
+  });
+  it('/lease renew is ACTIVITY: a holder that keeps renewing is never stale-closed; control: an idle run is', async () => {
+    const w = await world();
+    await lease(w, 'claim');
+    w.advance(100);
+    expect((await lease(w, 'renew', { leaseGeneration: 1 }))._json).toMatchObject({ outcome: 'renewed' });
+    expect(Date.parse(w.run().last_activity_at)).toBe(T0.getTime() + 100_000);
+    w.advance(30);                                       // 130 s after the start, 30 s after the renew
+    const other = await startSalesNavRun(ctx, { transport: 'extension', url: 'https://www.linkedin.com/sales/lists/people/4712' }, { table: w.db.table, now: () => new Date(T0.getTime() + 130_000) });
+    expect(other).toEqual({ refused: 'run_already_open' });   // NOT stale-closed: the holder is live
+    expect(w.run().status).toBe('running');
+    // control: with no renewal for longer than the stale window the same start closes it unknown/run_stale
+    const idle = await world();
+    const late = new Date(T0.getTime() + (SALESNAV_RUN_STALE_SECONDS + 1) * 1000);
+    expect(await startSalesNavRun(ctx, { transport: 'extension', url: 'https://www.linkedin.com/sales/lists/people/4713' }, { table: idle.db.table, now: () => late }))
+      .toMatchObject({ kind: 'lead_list' });
+    expect(idle.run()).toMatchObject({ status: 'unknown', status_code: 'run_stale' });
+  });
+  it('a re-claim by the SAME owner with its lease live (even with its page reserved) is a renew: same generation, run still running', async () => {
+    const w = await world();
+    await lease(w, 'claim');
+    const n = call(held(1), { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);
+    expect(w.run().pending_page_index).toBe(0);
+    w.advance(50);
+    const again = await lease(w, 'claim');
+    expect(again._json).toMatchObject({ outcome: 'already_held', leaseGeneration: 1 });
+    expect(w.run()).toMatchObject({ status: 'running', pending_page_index: 0, uncertain_page_index: null, lease_generation: 1 });
+    expect(Date.parse(w.run().last_activity_at)).toBe(T0.getTime() + 50_000);
+    expect(Date.parse(w.run().lease_expires_at)).toBe(T0.getTime() + (50 + SALESNAV_RUN_LEASE_TTL_SECONDS) * 1000);
   });
 });

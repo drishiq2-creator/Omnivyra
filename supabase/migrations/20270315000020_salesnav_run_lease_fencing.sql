@@ -23,6 +23,10 @@
 --     holding an older generation matches no row (fenced). The store adds the predicate; these functions are the
 --     only writers of the lease columns.
 --   * renew never resurrects a lapsed lease: an expired lease cannot be renewed, the engine must stop.
+--   * review 2 S4-4: claim, re-claim and renew are ACTIVITY (last_activity_at = now()): the lazy stale close
+--     (store.startSalesNavRun, SALESNAV_RUN_STALE_SECONDS 120) keys on last_activity_at, and the TTL the app uses
+--     (runLease.SALESNAV_RUN_LEASE_TTL_SECONDS 110) is shorter than that window, so a run whose lease is live is
+--     never stale. A re-claim by the SAME owner while its lease is live is a renew (already_held), never a close.
 --   * an EXPIRED lease does NOT prove the previous engine did not read: a run whose lease lapsed with a /next
 --     reservation outstanding is closed 'unknown' / 'response_lost' (EXISTING status + code - no new status),
 --     with uncertain_page_index recording the page, and is NEVER handed to another engine by claim or handoff.
@@ -194,8 +198,9 @@ BEGIN
 
   v_live := r.lease_owner IS NOT NULL AND r.lease_expires_at > now();
   IF v_live AND r.lease_owner = p_owner THEN
+    -- the SAME owner, lease still live: a renew in place (S4-4) - even with its own reservation outstanding
     UPDATE public.salesnav_extraction_runs
-       SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now()
+       SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now(), last_activity_at = now()
      WHERE id = r.id;
     RETURN QUERY SELECT 'already_held'::text, r.lease_generation, now() + make_interval(secs => p_ttl_seconds), r.active_route;
     RETURN;
@@ -212,7 +217,7 @@ BEGIN
 
   UPDATE public.salesnav_extraction_runs
      SET lease_owner = p_owner, lease_expires_at = now() + make_interval(secs => p_ttl_seconds),
-         lease_generation = r.lease_generation + 1, updated_at = now()
+         lease_generation = r.lease_generation + 1, updated_at = now(), last_activity_at = now()
    WHERE id = r.id;
   RETURN QUERY SELECT 'claimed'::text, r.lease_generation + 1, now() + make_interval(secs => p_ttl_seconds), r.active_route;
 END
@@ -246,8 +251,9 @@ BEGIN
   IF r.status <> 'running' THEN
     RETURN QUERY SELECT 'run_not_running'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
+  -- S4-4: a renew is activity - the stale close keys on last_activity_at
   UPDATE public.salesnav_extraction_runs
-     SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now()
+     SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now(), last_activity_at = now()
    WHERE id = r.id;
   RETURN QUERY SELECT 'renewed'::text, r.lease_generation, now() + make_interval(secs => p_ttl_seconds), r.active_route;
 END

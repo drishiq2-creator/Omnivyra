@@ -40,6 +40,7 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (r.active_route !== a.p_engine) return ans('engine_not_selected', gen(r), null, r.active_route);
       if (live(r) && r.lease_owner === a.p_owner) {
         r.lease_expires_at = exp(a.p_ttl_seconds);
+        r.last_activity_at = iso(clock().getTime());             // review 2 S4-4: a (re-)claim is activity
         return ans('already_held', gen(r), r.lease_expires_at, r.active_route);
       }
       if (live(r)) return ans('held_by_other', gen(r), null, r.active_route);
@@ -47,7 +48,8 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
         closeUncertain(r);
         return ans('reconciliation_required', gen(r), null, r.active_route);
       }
-      Object.assign(r, { lease_owner: a.p_owner, lease_expires_at: exp(a.p_ttl_seconds), lease_generation: gen(r) + 1 });
+      Object.assign(r, { lease_owner: a.p_owner, lease_expires_at: exp(a.p_ttl_seconds), lease_generation: gen(r) + 1,
+        last_activity_at: iso(clock().getTime()) });
       return ans('claimed', gen(r), r.lease_expires_at, r.active_route);
     },
     salesnav_run_lease_renew(a) {
@@ -58,6 +60,7 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (Date.parse(r.lease_expires_at) <= clock().getTime()) return ans('lease_expired', gen(r), r.lease_expires_at, r.active_route);
       if (r.status !== 'running') return ans('run_not_running', gen(r), null, r.active_route);
       r.lease_expires_at = exp(a.p_ttl_seconds);
+      r.last_activity_at = iso(clock().getTime());               // review 2 S4-4: a renew is activity
       return ans('renewed', gen(r), r.lease_expires_at, r.active_route);
     },
     salesnav_run_lease_release(a) {
