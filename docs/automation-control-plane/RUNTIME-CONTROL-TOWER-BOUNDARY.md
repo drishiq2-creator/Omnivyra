@@ -51,7 +51,7 @@ No adapter, route or orchestration step chooses an engine itself.
 | Concern | Owner | The one place |
 |---|---|---|
 | Entry point for "extract this list" | Control Tower | `submitSalesNavExtraction` (`salesNavEngineSelection.ts:199`). HTTP: `POST /api/salesnav/extractions` (`backend/apiHandlers/salesNav/controlTowerRoutes.ts`) |
-| Production ports (governance, sessions, worker, presence) | Control Tower | `backend/services/automationControlPlane/controlTowerWiring.ts` (`controlTowerEngineDeps`) |
+| Production ports (governance, sessions, worker, presence) | Control Tower | `backend/services/automationControlPlane/controlTowerWiring.ts` (`controlTowerEngineDeps`: TPIG step, `RPA_TENANT_SESSION_ELIGIBILITY`, worker NOT available, product-aware presence) |
 | Job record, lease, page loop, ingestion | Control Tower (salesNav) | `salesnav_extraction_runs`, `runLease.ts`, `loop.ts`, `ingestAdapter.ts`. No thread_runtime row, no BullMQ job, no new table |
 | Customer-facing status / intervention | Control Tower | `backend/services/automationControlPlane/customerExecutionStatus.ts`. HTTP: `GET /api/salesnav/extractions/:id` |
 | Orchestration event for a submission | Orchestration (existing registry) | `emitOrchestrationEvent({ event: 'OrchestrationPlanned', metadata: { domain: 'browser_automation', authority: 'runtime_control_tower' } })` from `controlTowerRoutes.ts` (`submissionEvent`) |
@@ -103,23 +103,23 @@ These items are honest gaps, not done work. The fact that an interface exists do
 
 1. **The legal stop is closed.** Every submission ends at 403 `legal_not_cleared`. This is intended and stays until
    the owner's legal decision.
-2. **Governance is closed.** `GOVERNANCE_NOT_EVALUATED` (`salesNavEngineSelection.ts:96`) refuses every engine with
-   `tpig_agreement:not_evaluated` until Workstream D's TPIG step is wired in `controlTowerWiring.ts`. The customer sees
-   "the agreement Omnivyra needs for it is not in place".
-3. **The extension is never chosen in production**, even with the legal switch and governance open. The default
-   presence (`extensionSessionsPresence`, `salesNavEngineSelection.ts:68`) reads `extension_sessions`, which has no
-   product column, so a session's product is always `null`. Every run would stay queued with
-   `extension:product_not_salesnav`. The page says so honestly: "an Omnivyra extension is signed in, but we couldn't
-   confirm it is the Sales Navigator extension".
-   - The fix belongs to the existing session registry, not a new one: record the redeemed product, which is already
-     in the signed token (`extensionSessionService.ts:22`), on the heartbeat.
-   - That needs a migration plus a change to the heartbeat writer (`pages/api/extension/commands.ts:133`), or a
-     heartbeat from the Sales Navigator extension's own signed calls.
-   - This is not owned by this workstream. It needs an owner decision.
-4. **Playwright is never chosen.** Three things block it:
-   - RPA login is disabled (owner decision #17);
-   - `TENANT_SESSIONS_UNAVAILABLE` stays until Workstream B wires `TenantSessionEligibility`;
-   - `WORKER_RUNTIME_NOT_WIRED` reads no worker registry.
+2. **Governance is TPIG's step, and TPIG is off.** Agent E (2026-11-28) wired `tpigSalesNavGovernance()`
+   (`governanceTpig.ts`) as the default and in `controlTowerWiring.ts`. With `TPIG_ENFORCEMENT_MODE` unset (`off`, its
+   default) TPIG answers no decision, so every engine is still refused `tpig_agreement:not_evaluated` ("the agreement
+   Omnivyra needs for it is not in place"). Opening it needs TPIG `observe`/`enforce` plus an accepted agreement:
+   an owner decision, not engineering.
+3. **The extension can now be chosen - once the migration is applied.** The heartbeat records the product from the
+   signed session token (`backend/services/extensionHeartbeat.ts`; writers: `/api/extension/commands` and every signed
+   Sales Navigator call of an active session) into `extension_sessions.product` (migration `20270315000030`, NOT
+   APPLIED anywhere). Until it is applied the heartbeat falls back to the pre-column write and presence still sees
+   `product: null` (`extension:product_not_salesnav`). Applying it is its own owner ask.
+4. **Playwright is never chosen.** Remaining blockers:
+   - RPA login is disabled (owner decision #17): the selection stops at `playwright:rpa_login_disabled`, and the wired
+     `RPA_TENANT_SESSION_ELIGIBILITY` answers `login_disabled` before any read;
+   - the worker port stays `WORKER_RUNTIME_NOT_WIRED` on purpose: `driveRunUnderLease` has no production caller (no
+     worker job drives a Sales Navigator run). Wiring "available" without that consumer would route runs nowhere.
+     This is an engineering gap (a worker consumer under the existing queue/registry), plus the soak plan.
+   - `rpa_sessions` encryption (20270315000010) is not applied.
 5. **The acknowledgement is recorded for the extension only.** The page records the LinkedIn notice for
    `transport: 'extension'`, a fixed value. The rpa gate needs its own acknowledgement, so once Playwright becomes
    eligible, that gate would refuse with `ack_missing` until the page records an rpa acknowledgement too. Recording
