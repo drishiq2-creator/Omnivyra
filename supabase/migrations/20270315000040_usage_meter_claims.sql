@@ -375,6 +375,41 @@ BEGIN
     RAISE EXCEPTION 'UMC postcondition: service_role must hold SELECT on usage_meter_claims (the settlement sweep)';
   END IF;
 
+  -- review F40-2: MAINTAIN (PostgreSQL 17+) is a table privilege too - nobody but the owner holds it
+  IF current_setting('server_version_num')::int >= 170000 THEN
+    FOREACH r IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) AND has_table_privilege(r, 'public.usage_meter_claims', 'MAINTAIN') THEN
+        RAISE EXCEPTION 'UMC postcondition: % must not hold MAINTAIN on usage_meter_claims', r;
+      END IF;
+    END LOOP;
+  END IF;
+
+  -- review F40-2: column-level privileges, both ways. Client roles hold none on any column; service_role reads
+  -- every column (the sweep) and writes none (writes go through the two functions).
+  FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN CONTINUE; END IF;
+    FOREACH p IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'] LOOP
+      IF has_any_column_privilege(r, 'public.usage_meter_claims', p) THEN
+        RAISE EXCEPTION 'UMC postcondition: % holds a column-level % on usage_meter_claims', r, p;
+      END IF;
+    END LOOP;
+  END LOOP;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    FOREACH p IN ARRAY ARRAY['INSERT', 'UPDATE', 'REFERENCES'] LOOP
+      IF has_any_column_privilege('service_role', 'public.usage_meter_claims', p) THEN
+        RAISE EXCEPTION 'UMC postcondition: service_role holds a column-level % on usage_meter_claims (writes go through the functions)', p;
+      END IF;
+    END LOOP;
+    SELECT count(*) INTO v_n FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'usage_meter_claims'
+       AND NOT has_column_privilege('service_role', 'public.usage_meter_claims', c.column_name, 'SELECT');
+    IF v_n <> 0 THEN RAISE EXCEPTION 'UMC postcondition: service_role cannot read % column(s) of usage_meter_claims', v_n; END IF;
+  END IF;
+  -- PUBLIC: no grant at all in the table ACL (grantee 0)
+  SELECT count(*) INTO v_n FROM pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+   WHERE c.oid = 'public.usage_meter_claims'::regclass AND a.grantee = 0;
+  IF v_n <> 0 THEN RAISE EXCEPTION 'UMC postcondition: PUBLIC holds % privilege(s) on usage_meter_claims', v_n; END IF;
+
   -- functions: SECURITY DEFINER, pinned search_path + lock_timeout, EXECUTE for service_role only
   FOREACH f IN ARRAY ARRAY['public.usage_claim_reserve(uuid,text,text,integer,numeric)', 'public.usage_claim_settle(uuid,text,text,text)'] LOOP
     IF to_regprocedure(f) IS NULL THEN RAISE EXCEPTION 'UMC postcondition: % is missing', f; END IF;
