@@ -466,3 +466,21 @@ and no Docker. Tools (durable): `C:/omnivyra-archive/tools/agentF/f-migration-pr
   - Red control: the pre-image (before 010) admits plaintext.
 - **080 (Agent B draft) applied on top:** proves B80-1. service_role holds no INSERT/UPDATE on the five new columns,
   and an INSERT naming them is denied.
+
+**Tests at d3e9077e7** (evidence `agentF-phase3-tests.log`, `agentF-rs-rerun.log`):
+- **Unit:** 17 changed-file suites, **387/387 pass**. They include the new `salesNavStatusCodeRequired060.test.ts`,
+  the F-R1/F-R5/K3 pins, the 020 parity, `consentCapabilityParity`, the TPIG suites, and the gov-H registry
+  controls.
+- **Real-schema:** 17 programme suites, run against the local chain database (S_k). 16 of 17 pass.
+  - `rpa_session_store_s3_2` first failed: its pre-image helper inserts plaintext after the rollback, which F-R1
+    now refuses. That was a test-setup change, not a regression. It now rebuilds the Production pre-image by
+    dropping the guard, after asserting the guard is there, and gains an F-R1 case. It passes **7/7**.
+  - **1 failure, pre-existing at base 9b3315b4e and not caused by any migration:**
+    `rpa_session_restore_end_to_end` expects `rpaTenantSessionEligibility()` to answer `reason: 'unavailable'`.
+    The code at `backend/services/rpaWorker/tenantSessionEligibility.ts:57` answers `'login_disabled'`, and neither
+    file changed in this round. Raised to the Control Tower for that file's owner. Agent F does not own it.
+- The local PG17 cluster was stopped and removed after the evidence was archived.
+- **End gates @ d3e9077e7:** migration quality OK (143 new valid, 0 violations). Typecheck certification **PASS**
+  (backend 0/0; backend-tests 146/153, 0 net-new identities, 7 baselined errors resolved elsewhere, baseline not
+  lowered in this change). gitleaks 8.30.1: no leaks (9b3315b4e..HEAD). The reconcile-scope check shows no
+  scope file and no new launch site.
