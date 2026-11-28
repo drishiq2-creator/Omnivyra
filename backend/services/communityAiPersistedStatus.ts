@@ -159,6 +159,26 @@ export const LEASE_REAPER_UNKNOWN_CODES: ReadonlySet<string> = new Set([
   'EXECUTING_TIMEOUT',
 ]);
 
+/**
+ * Review3 R3-1 (wire contract W1, docs/automation-control-plane/EXTENSION-RESULT-CONTRACT.md):
+ * extension error codes that mean "the send may or may not have happened".
+ * A 'failed' report carrying one of these (or result.outcome_unknown === true)
+ * is persisted as skipped / OUTCOME_UNKNOWN, never 'failed' (retryable).
+ * Accepted without the flag so already-released extension builds are covered.
+ */
+export const EXTENSION_UNCERTAIN_ERROR_CODES: ReadonlySet<string> = new Set([
+  'LEASE_LOST_OUTCOME_UNKNOWN',
+  'TIMEOUT',
+  'HANDLER_EXCEPTION',
+]);
+
+/** W1: is an extension-reported outcome uncertain? (flag, or an uncertain error code) */
+export function isUncertainExtensionReport(report: { outcome_unknown?: unknown; error_code?: unknown } | null | undefined): boolean {
+  if (!report) return false;
+  if (report.outcome_unknown === true) return true;
+  return EXTENSION_UNCERTAIN_ERROR_CODES.has(String(report.error_code ?? '').trim().toUpperCase());
+}
+
 type PersistedRowLike = {
   status?: unknown;
   skip_reason?: unknown;
@@ -180,12 +200,20 @@ export function classifyPersistedCertainty(row: PersistedRowLike | null | undefi
     // R2 legacy: the old reaper labelled a claimed, unreported dispatch 'failed'.
     return 'outcome_unknown';
   }
-  if (
-    status !== 'executed' && er && er.source === 'operator_resolution' && Array.isArray(er.late_extension_results)
-    && (er.late_extension_results as Array<Record<string, unknown>>).some((r) => r && r.reported_status === 'success')
-  ) {
+  if (status === 'failed' && er && er.source === 'extension') {
+    // Review3 R3-1: a row written 'failed' before W1 from an uncertain extension report (TIMEOUT /
+    // HANDLER_EXCEPTION / LEASE_LOST_OUTCOME_UNKNOWN / outcome_unknown) may have been sent.
+    const resp = er.response && typeof er.response === 'object' ? (er.response as Record<string, unknown>) : {};
+    if (isUncertainExtensionReport({ outcome_unknown: resp.outcome_unknown, error_code: resp.error_code ?? er.error })) {
+      return 'outcome_unknown';
+    }
+  }
+  if (status !== 'executed' && er && er.source === 'operator_resolution' && Array.isArray(er.late_extension_results)) {
+    const late = er.late_extension_results as Array<Record<string, unknown>>;
     // Review2 S1-2: the extension reported a send AFTER an operator called the row not-sent.
-    return 'sent_unconfirmed';
+    if (late.some((r) => r && r.reported_status === 'success')) return 'sent_unconfirmed';
+    // Review3 R3-1: ... or reported that it does not know whether it sent: the operator's "not sent" is contradicted.
+    if (late.some((r) => r && (r.outcome_unknown === true || isUncertainExtensionReport(r)))) return 'outcome_unknown';
   }
   if (row.dispatch_lease_id != null && status !== 'skipped' && status !== 'failed') {
     const exp = Date.parse(String(row.dispatch_lease_expires_at ?? ''));

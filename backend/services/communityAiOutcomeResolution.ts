@@ -188,6 +188,13 @@ export type LateExtensionResult = {
   confirmed: boolean;
   platform_id: string | null;
   error_code: string | null;
+  /** Review3 R3-1 (W1): the report says the send may or may not have happened. */
+  outcome_unknown?: boolean;
+};
+
+type LateRow = {
+  id: string; organization_id: string; status: string; execution_result: unknown;
+  updated_at?: string | null; platform?: string | null; action_type?: string | null;
 };
 
 /**
@@ -197,43 +204,80 @@ export type LateExtensionResult = {
  * status is NOT changed and nothing is re-sent) and audited. A reported
  * success on a row the operator called not-sent makes the row
  * sent_unconfirmed (classifyPersistedCertainty), so nothing re-sends it.
+ * Review3 R3-1: an UNCERTAIN late report (W1: outcome_unknown / TIMEOUT /
+ * HANDLER_EXCEPTION / LEASE_LOST_OUTCOME_UNKNOWN) contradicts a not-sent
+ * resolution too: the row becomes outcome_unknown (never re-sent; an operator
+ * may re-resolve it). It never contradicts an 'executed' resolution.
+ * The append is a CAS on the version read (updated_at), so two concurrent late
+ * reports cannot overwrite each other's evidence: a CAS miss re-reads the row
+ * and retries once.
  * Only the reporter of the exact lease the operator resolved is accepted
  * (execution_result.previous.lease_id + lease_holder). Never throws.
  */
 export async function recordLateExtensionResultAfterResolution(input: {
-  row: { id: string; organization_id: string; status: string; execution_result: unknown; platform?: string | null; action_type?: string | null };
+  row: LateRow;
   leaseId: string;
   holderId: string;
   result: LateExtensionResult;
 }): Promise<{ recorded: boolean; conflict: boolean; reason?: string }> {
-  const er = input.row.execution_result && typeof input.row.execution_result === 'object'
-    ? (input.row.execution_result as Record<string, any>)
-    : null;
-  if (!er || er.source !== OPERATOR_RESOLUTION_SOURCE) return { recorded: false, conflict: false, reason: 'not_operator_resolved' };
-  const prev = er.previous && typeof er.previous === 'object' ? er.previous : {};
+  const erOf = (row: LateRow) => (row.execution_result && typeof row.execution_result === 'object'
+    ? (row.execution_result as Record<string, any>)
+    : null);
+  const er0 = erOf(input.row);
+  if (!er0 || er0.source !== OPERATOR_RESOLUTION_SOURCE) return { recorded: false, conflict: false, reason: 'not_operator_resolved' };
+  const prev = er0.previous && typeof er0.previous === 'object' ? er0.previous : {};
   if (!input.leaseId || String(prev.lease_id ?? '') !== input.leaseId || String(prev.lease_holder ?? '') !== input.holderId) {
     return { recorded: false, conflict: false, reason: 'not_the_resolved_lease' };
   }
   const reportedSent = input.result.reported_status === 'success';
-  const conflict = reportedSent !== (input.row.status === 'executed');
-  const entry = { ...input.result, received_at: new Date().toISOString(), conflicts_with_resolution: conflict };
-  const prior = Array.isArray(er.late_extension_results) ? er.late_extension_results : [];
+  const uncertain = !reportedSent && input.result.outcome_unknown === true;
+  // executed resolution: only a plain (certain) failure contradicts it; not-sent: a success or an uncertain report does.
+  const conflict = input.row.status === 'executed' ? (!reportedSent && !uncertain) : (reportedSent || uncertain);
+  const entry = {
+    ...input.result,
+    outcome_unknown: uncertain,
+    received_at: new Date().toISOString(),
+    conflicts_with_resolution: conflict,
+  };
   let recorded = false;
+  let row: LateRow = input.row;
   try {
-    const { data, error } = await supabase
-      .from('community_ai_actions')
-      .update({ execution_result: { ...er, late_extension_results: [...prior, entry].slice(-10) } })
-      .eq('id', input.row.id)
-      .eq('organization_id', input.row.organization_id)
-      .eq('status', input.row.status)
-      .select('id')
-      .maybeSingle();
-    recorded = !error && Boolean(data);
+    for (let attempt = 0; attempt < 2 && !recorded; attempt++) {
+      if (attempt > 0) {
+        // CAS miss: re-read the current version (same tenant, same operator status) and retry once.
+        const { data: fresh, error: readError } = await supabase
+          .from('community_ai_actions')
+          .select('id, organization_id, status, execution_result, updated_at')
+          .eq('id', input.row.id)
+          .eq('organization_id', input.row.organization_id)
+          .maybeSingle();
+        if (readError || !fresh || fresh.status !== input.row.status) break;
+        const freshEr = erOf(fresh as LateRow);
+        if (!freshEr || freshEr.source !== OPERATOR_RESOLUTION_SOURCE) break;
+        row = { ...input.row, ...(fresh as LateRow) };
+      }
+      const er = erOf(row) as Record<string, any>;
+      const prior = Array.isArray(er.late_extension_results) ? er.late_extension_results : [];
+      let q = supabase
+        .from('community_ai_actions')
+        .update({
+          execution_result: { ...er, late_extension_results: [...prior, entry].slice(-10) },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', input.row.id)
+        .eq('organization_id', input.row.organization_id)
+        .eq('status', input.row.status);
+      q = row.updated_at == null ? q.is('updated_at', null) : q.eq('updated_at', row.updated_at);
+      const { data, error } = await q.select('id').maybeSingle();
+      if (error) break;
+      recorded = Boolean(data);
+    }
   } catch {
     recorded = false;
   }
+  const er = erOf(row) ?? er0;
   console.warn('COMMUNITY_AI_LATE_EXTENSION_RESULT_AFTER_OPERATOR_RESOLUTION', {
-    action_id: input.row.id, operator_status: input.row.status, reported_status: input.result.reported_status, conflict, recorded,
+    action_id: input.row.id, operator_status: input.row.status, reported_status: input.result.reported_status, outcome_unknown: uncertain, conflict, recorded,
   });
   void logAuditEvent({
     operation: 'UPDATE',
@@ -248,7 +292,7 @@ export async function recordLateExtensionResultAfterResolution(input: {
       action_id: input.row.id, platform: input.row.platform ?? null, action_type: input.row.action_type ?? null,
       operator_status: input.row.status, operator_resolution: er.resolution ?? null, lease_id: input.leaseId,
       reported_status: input.result.reported_status, confirmed: input.result.confirmed,
-      platform_id: input.result.platform_id, error_code: input.result.error_code, conflict, recorded,
+      platform_id: input.result.platform_id, error_code: input.result.error_code, outcome_unknown: uncertain, conflict, recorded,
     },
   }).catch(() => {});
   return { recorded, conflict };
