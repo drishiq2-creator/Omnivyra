@@ -1,5 +1,7 @@
 /**
  * Review4 wire-contract codes on POST /api/extension/action-result (W1):
+ *   F-5  TAB_NOT_DELIVERED (new builds: the submit provably never reached the tab) is definite ('failed');
+ *        TAB_UNREACHABLE (ambiguous) stays uncertain.
  *   F-6  NO_RESULT (the handler ran and returned nothing; released builds send it
  *        without outcome_unknown) is uncertain: skipped / OUTCOME_UNKNOWN, never failed.
  * REAL route + REAL persistExecutionResult + REAL classifier + REAL bulk guard over
@@ -53,7 +55,9 @@ jest.mock('@/backend/services/engagementOutboundMirrorService', () => ({ mirrorO
 
 import handler from '../../../pages/api/extension/action-result';
 import { refusePriorOrInFlightSend } from '../../services/bulkEngagementPriorSendGuard';
-import { classifyPersistedCertainty } from '../../services/communityAiPersistedStatus';
+import {
+  classifyPersistedCertainty, EXTENSION_DEFINITE_NOT_DELIVERED_CODE, EXTENSION_UNCERTAIN_ERROR_CODES,
+} from '../../services/communityAiPersistedStatus';
 
 const HOLDER_A = createHash('sha256').update(`lease-holder:user-1:${ORG}:nonce-A`).digest('hex').slice(0, 32);
 const TARGET = 'urn:li:dm:42';
@@ -115,5 +119,30 @@ describe('F-6: NO_RESULT is uncertain (released builds send it without the flag)
     expect(res.body).toEqual({ success: true, status: 'failed' });
     expect(classifyPersistedCertainty(row)).toBe('confirmed_not_sent');
     expect(await guard()).toBeNull();
+  });
+});
+
+describe('F-5: TAB_NOT_DELIVERED (provably undelivered, new builds) is definite; TAB_UNREACHABLE stays uncertain', () => {
+  it('TAB_NOT_DELIVERED + clicked:false, no flag -> failed, confirmed_not_sent, guard lets the target go', async () => {
+    expect(EXTENSION_DEFINITE_NOT_DELIVERED_CODE).toBe('TAB_NOT_DELIVERED');
+    expect(EXTENSION_UNCERTAIN_ERROR_CODES.has(EXTENSION_DEFINITE_NOT_DELIVERED_CODE)).toBe(false);
+    const row = seedClaimed();
+    const res = await reportCode('TAB_NOT_DELIVERED', { clicked: false });
+    expect(res.body).toEqual({ success: true, status: 'failed' });
+    expect(row).toMatchObject({ status: 'failed', dispatch_lease_id: null });
+    expect(classifyPersistedCertainty(row)).toBe('confirmed_not_sent');
+    expect(await guard()).toBeNull();
+  });
+  it('CONTROL: TAB_UNREACHABLE (released builds: ambiguous, possibly after delivery) stays uncertain', async () => {
+    const row = seedClaimed();
+    const res = await reportCode('TAB_UNREACHABLE', { clicked: false });
+    expect(res.body).toMatchObject({ status: 'skipped', outcome_unknown: true });
+    expect(row).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' });
+    expect(classifyPersistedCertainty(row)).toBe('outcome_unknown');
+  });
+  it('CONTROL: TAB_NOT_DELIVERED WITH outcome_unknown:true is still uncertain (the flag always wins)', async () => {
+    const row = seedClaimed();
+    await reportCode('TAB_NOT_DELIVERED', { outcome_unknown: true });
+    expect(row).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' });
   });
 });

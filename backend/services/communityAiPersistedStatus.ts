@@ -182,6 +182,16 @@ export const LEASE_REAPER_UNKNOWN_CODES: ReadonlySet<string> = new Set([
  *   it without outcome_unknown).
  * Pre-click refusals (COMPOSER_NOT_FOUND, TARGET_NOT_ACTIONABLE,
  * SUBMIT_NOT_AVAILABLE, ...) are NOT here: they stay 'failed'.
+ * Review4 F-5: TAB_NOT_DELIVERED (new extension builds: the submit message
+ * provably never reached the tab - no receiving end / no tab - clicked:false)
+ * is deliberately NOT here: it is definite and stays 'failed'
+ * (EXTENSION_DEFINITE_NOT_DELIVERED_CODE). Released builds send TAB_UNREACHABLE
+ * for that case too, and TAB_UNREACHABLE stays uncertain (it is also a
+ * rejection AFTER delivery).
+ */
+export const EXTENSION_DEFINITE_NOT_DELIVERED_CODE = 'TAB_NOT_DELIVERED';
+/**
+ * The uncertain codes (see above).
  */
 export const EXTENSION_UNCERTAIN_ERROR_CODES: ReadonlySet<string> = new Set([
   'LEASE_LOST_OUTCOME_UNKNOWN',

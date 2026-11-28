@@ -38,7 +38,9 @@ The server treats a `status: 'failed'` report as **uncertain** when EITHER
 | `NO_RESULT` | (review 4 F-6, released builds) the handler RAN and returned nothing: a write may have clicked. New builds also send `outcome_unknown: true` with it for a write action |
 
 Pre-click refusals (`COMPOSER_NOT_FOUND`, `TARGET_NOT_ACTIONABLE`, `SUBMIT_NOT_AVAILABLE`, …) are definite: they stay
-`failed`. A new build should send `outcome_unknown: true` explicitly and may then use any code.
+`failed`. Review 4 F-5: so is `TAB_NOT_DELIVERED` (`EXTENSION_DEFINITE_NOT_DELIVERED_CODE`). New builds send it with
+`clicked: false` when the submit message provably never reached the tab (no receiving end / no tab). Released builds
+send `TAB_UNREACHABLE` in that case, and `TAB_UNREACHABLE` stays uncertain. A new build should send `outcome_unknown: true` explicitly and may then use any code.
 
 No server code reads `submit_attempted_at` (the extension's comments mention it; the server neither stores nor
 consults it): uncertainty is decided ONLY by `outcome_unknown` and the codes above.
