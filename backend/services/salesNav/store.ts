@@ -358,6 +358,18 @@ export function toRunStatusView(run: SalesNavRunRow, now: Date) {
  * intervention (20270315000020 CHECK intervention_not_running: such a run is never 'running', and the only way out of
  * 'queued' is an engine selection, which replaces that reason). A legacy run that started 'running' and went stale
  * is NOT claimed as never started (a reservation leaves no trace there): fail toward "it may have run".
+ *
+ * Review 4 F-8 (checked, left as is): a 'queued' run whose engine selection never ran (engine_selection_reason NULL)
+ * and that the S4-9 stale close ended (unknown/run_stale) is NOT claimed as never started either, because its row
+ * cannot prove it. Every column it could be told apart by is identical to a LEGACY run that was started 'running',
+ * reserved page 0 on /next (no lease claim, lease_generation 0) and went stale with that page possibly read:
+ *   status/status_code unknown/run_stale (the close overwrites the status; no column keeps the earlier one),
+ *   lease_generation 0, pages_read 0, next_page_index 0, pending_page_index/pending_granted NULL (the stale close
+ *   clears them), uncertain_page_index NULL (the fence trigger records it only when lease_generation > 0),
+ *   engine_selection_reason/engine_selected_at NULL, active_route = the transport (set at insert for both).
+ * Only last_activity_at differs (the reservation bumps it), compared with created_at - but those come from two clocks
+ * (the app's and the database's), so the comparison is not a proof. Proving it needs a recorded "started queued" fact
+ * (a column or status history), which this review does not add (no new table / status); fail toward "it may have run".
  */
 export function isNeverStartedRun(run: Pick<SalesNavRunRow, 'status' | 'pages_read' | 'pending_page_index' | 'uncertain_page_index'
   | 'engine_selection_reason'>): boolean {
