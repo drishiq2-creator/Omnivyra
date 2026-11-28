@@ -32,6 +32,8 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
       eq: (c: string, v: unknown) => { filters.push((r) => r[c] === v); return b; },
       in: (c: string, v: unknown[]) => { filters.push((r) => v.includes(r[c])); return b; },
       lt: (c: string, v: string) => { filters.push((r) => String(r[c]) < v); return b; },
+      gt: (c: string, v: string) => { filters.push((r) => r[c] != null && String(r[c]) > v); return b; },
+      gte: (c: string, v: string) => { filters.push((r) => r[c] != null && String(r[c]) >= v); return b; },
       is: (c: string, v: unknown) => { filters.push((r) => (r[c] ?? null) === v); return b; },
       order: () => b,
       limit: (n: number) => { limitN = n; return b; },

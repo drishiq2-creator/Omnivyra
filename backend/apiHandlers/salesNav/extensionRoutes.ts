@@ -10,6 +10,12 @@
  *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code }
  *   POST /api/salesnav/runs/:id/close       { status, code, retryAfterAt? }   route-REPORTED terminals only
  *   POST /api/salesnav/runs/:id/cancel      (extension half; the session half is in uiRoutes.ts)
+ *   POST /api/salesnav/runs/:id/lease       { action: 'claim' | 'renew' | 'release', leaseGeneration? }
+ *
+ * Workstream 4 (20270315000020, the run lease): /next and /pages also carry { leaseGeneration }. The lease OWNER is
+ * never taken from a body - it is derived from the VERIFIED session (runLease.extensionLeaseOwner), so one redeemed
+ * extension session is one engine instance. A missing, lost, lapsed or superseded lease refuses (409 LEASE_REQUIRED /
+ * LEASE_FENCED) before anything is reserved, read or ingested; the extension must stop and re-claim.
  *
  * /next (cb, 2026-11-21): the reservation IS the 074 consume (never refunded). Consume first, then mark the run
  * pending. If the mark fails after a granted consume, the cap stays spent and a RETRIED /next consumes AGAIN - a
@@ -30,6 +36,9 @@ import {
   type LoopRefusal, type NextDecision, type ReportResult, type SubmitResult,
 } from '../../services/salesNav/loop';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
+import {
+  claimRunLease, extensionLeaseOwner, releaseRunLease, renewRunLease, type LeaseAnswer,
+} from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
@@ -184,11 +193,16 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
 const loopDeps = (deps: SalesNavExtensionDeps, store: SalesNavStoreDeps) =>
   ({ store, gate: deps.gate, legalCleared: deps.legalCleared, screen: deps.screen, ingest: deps.ingest, now: deps.now });
 const refuse = (res: NextApiResponse, r: LoopRefusal) => res.status(r.http).json({ error: r.error, ...(r.extra ?? {}) });
+/** The presented lease: the session-derived owner and the body's generation (shape-checked by the loop). */
+const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({ owner: extensionLeaseOwner(s), generation: b.leaseGeneration });
 
 export async function nextHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
-  const d = await decideNextPage(a.ctx, runIdOf(req), { route: 'extension', attestedMemberId: body(req).attestedMemberId }, loopDeps(deps, a.store));
+  const b = body(req);
+  const d = await decideNextPage(a.ctx, runIdOf(req), {
+    route: 'extension', attestedMemberId: b.attestedMemberId, lease: leaseOf(a.s, b),
+  }, loopDeps(deps, a.store));
   if (d.kind === 'refusal') return refuse(res, d as LoopRefusal);
   if (d.kind === 'paused') {
     const p = d as Extract<NextDecision, { kind: 'paused' }>;
@@ -221,7 +235,7 @@ export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, de
   const out = await submitPage(a.ctx, runIdOf(req), {
     route: 'extension', pageIndex: b.pageIndex, finalUrl: b.finalUrl, outcome: b.outcome, unknownCode: b.unknownCode,
     hasNextPage: b.hasNextPage, listTotal: b.listTotal, leads: b.leads, readerVersion: b.reader_version,
-    attestedMemberId: b.attestedMemberId,
+    attestedMemberId: b.attestedMemberId, lease: leaseOf(a.s, b),
   }, loopDeps(deps, a.store));
   if (out.kind === 'refusal') return refuse(res, out as LoopRefusal);
   const ok = out as Extract<SubmitResult, { kind: 'ok' }>;
@@ -261,4 +275,39 @@ export async function cancelRunExtensionHandler(req: NextApiRequest, res: NextAp
   if (!a) return;
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
   return cancelRunCore(a.ctx.organizationId, a.s.userId, runIdOf(req), res, a.store);
+}
+
+// -- POST /runs/:id/lease - the extension's side of THE run lease (runLease.ts) ----------------------------------------
+const LEASE_OK = new Set(['claimed', 'already_held', 'renewed', 'released']);
+function leaseAnswer(res: NextApiResponse, r: LeaseAnswer) {
+  if (r.outcome === 'store_unreadable') return res.status(503).json({ error: 'LEASE_UNREADABLE' });
+  if (r.outcome === 'run_not_found') return res.status(404).json({ error: 'RUN_NOT_FOUND' });
+  const ok = LEASE_OK.has(r.outcome);
+  return res.status(ok ? 200 : 409).json({
+    ...(ok ? {} : { error: 'LEASE_REFUSED' }), outcome: r.outcome,
+    // the generation is returned ONLY to the holder it was issued to (a refusal never hands one out)
+    ...(ok && r.outcome !== 'released' ? { leaseGeneration: r.generation, leaseExpiresAt: r.expiresAt } : {}),
+  });
+}
+
+export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
+  const action = body(req).action;
+  // releasing STOPS work: accepted for the session's own run without an active membership (like pause / close)
+  const a = await authed(req, res, deps, action === 'release' ? 'report-outcome' : 'required');
+  if (!a) return;
+  const runId = runIdOf(req);
+  if (!runId) return res.status(400).json({ error: 'RUN_ID_REQUIRED' });
+  const owner = extensionLeaseOwner(a.s);
+  const gen = body(req).leaseGeneration;
+  if (action === 'release') {
+    if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
+    if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
+    return leaseAnswer(res, await releaseRunLease(a.ctx, runId, { owner, generation: gen }, a.store));
+  }
+  if (action !== 'claim' && action !== 'renew') return res.status(400).json({ error: 'LEASE_ACTION_INVALID' });
+  // taking or keeping a lease is CONTINUING work: stopped by the legal switch like /bind and /pages
+  if (legalStop(res, deps)) return;
+  if (action === 'claim') return leaseAnswer(res, await claimRunLease(a.ctx, runId, { engine: 'extension', owner }, a.store));
+  if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
+  return leaseAnswer(res, await renewRunLease(a.ctx, runId, { owner, generation: gen }, a.store));
 }
