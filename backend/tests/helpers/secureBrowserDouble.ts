@@ -39,6 +39,8 @@ export function secureBrowserDouble(fakePage: any, opts: SecureBrowserDoubleOpti
   const response = (u: string) => ({
     url: () => u, status: () => opts.status ?? 200,
     request: () => ({ url: () => u, redirectedFrom: () => null }),
+    // the "server bytes" of the double: the fake page's own HTML (content()), as a real response body would be
+    text: async () => (typeof fakePage.content === 'function' ? String(await fakePage.content()) : ''),
   });
   const page: any = Object.create(fakePage);
   Object.assign(page, {

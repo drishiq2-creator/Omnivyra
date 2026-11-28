@@ -56,10 +56,13 @@ const FEED = 'https://www.linkedin.com/feed/update/urn:li:activity:1/';
 
 /** A fake Playwright page whose evaluate() really runs the expression in a JSDOM window of `body`. */
 function syntheticPage(body: string, url = FEED) {
-  const dom = new JSDOM(`<!doctype html><html><body>${body}</body></html>`, { url, runScripts: 'outside-only' });
+  const served = `<!doctype html><html><body>${body}</body></html>`;
+  const dom = new JSDOM(served, { url, runScripts: 'outside-only' });
   const w = dom.window as unknown as { eval: (s: string) => unknown };
   return {
     evaluate: jest.fn(async (expr: string) => w.eval(expr)),
+    // the double's server bytes (the response body the page was served with; page scripts cannot change it)
+    content: jest.fn(async () => served),
     goto: jest.fn(async () => undefined),
     waitForTimeout: jest.fn(async () => undefined),
     url: () => url,
@@ -165,6 +168,16 @@ describe('the REAL runner: identity on the NEUTRAL page before the target (5th r
     expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_IDENTITY_UNREADABLE' });
     expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
     expect(markRpaSessionReauthRequired).not.toHaveBeenCalled();
+    expect(resolveSelector).not.toHaveBeenCalled();
+  });
+  it('review MEDIUM 2: the served page names ANOTHER member but a page script rewrote the DOM to the bound one -> UNREADABLE (terminal), no step; control: the DOM alone claims the bound member', async () => {
+    const p = syntheticPage(meCode(urn(OTHER)));
+    await p.evaluate(`document.querySelector('code').textContent = ${JSON.stringify(JSON.stringify({ data: { $type: 'com.linkedin.voyager.common.Me', dashEntityUrn: urn(BOUND), plainId: 1 }, included: [] }))}`);
+    // FAILING CONTROL: a DOM-only read is fooled
+    expect(await observeRpaPageIdentity('linkedin', evaluatorOf(p))).toEqual({ kind: 'linkedin_member', memberUrn: urn(BOUND) });
+    launchWith(p);
+    expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_IDENTITY_UNREADABLE' });
+    expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
     expect(resolveSelector).not.toHaveBeenCalled();
   });
   it('a platform with no identity probe is refused BEFORE any browser launch (TERMINAL, RPA_SESSION_IDENTITY_UNVERIFIABLE)', async () => {

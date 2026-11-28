@@ -156,11 +156,18 @@ export function validateReaderResultJson(json: unknown, ctx: ReaderResultContext
 }
 
 /**
- * The worker's read expression returns { r: <reader result>, m: <member urn the page shows> }. Validate the wrapper,
- * then the reader result; a 'read' whose member is not the acting member is a MEMBER_MISMATCH stop - checked HERE in
- * Node, outside any world, in addition to the reader's own check.
+ * The worker's read expression returns { r: reader result, m: <member urn the DOM shows> }. Validate the wrapper,
+ * then the reader result. Agent E (review MEDIUM 2): `m` comes from the DOM, which page scripts control, so it is
+ * UNTRUSTED and can only refuse. The trusted member is `serverMember` (serverIdentity.memberFromServerBytes over the
+ * navigation's server bytes):
+ *   serverMember present: it must be the acting member (else MEMBER_MISMATCH), and a DOM member that disagrees
+ *                         with it makes the page unconfirmed (the page rewrote its identity);
+ *   serverMember absent:  the DOM member must still be the acting member (refuse-only); the positive identity proof
+ *                         for the drive is the server-byte check on the neutral page at session open.
  */
-export function validateWorkerReadJson(json: unknown, ctx: ReaderResultContext & { readonly actingMemberUrn: string }): ValidatedReaderResult {
+export function validateWorkerReadJson(
+  json: unknown, ctx: ReaderResultContext & { readonly actingMemberUrn: string; readonly serverMember?: string | null },
+): ValidatedReaderResult {
   const parsed = parseUntrustedJson(json);
   if (parsed.ok === false) return unconfirmed(parsed.reason);
   const w = parsed.value;
@@ -172,6 +179,10 @@ export function validateWorkerReadJson(json: unknown, ctx: ReaderResultContext &
   if (v.kind !== 'read') return v;
   const shown = canonicalMemberId(w.m);
   const acting = canonicalMemberId(ctx.actingMemberUrn);
+  const server = ctx.serverMember ? canonicalMemberId(ctx.serverMember) : null;
+  if (ctx.serverMember && !server) return unconfirmed('server_member_malformed', v.readerVersion);
+  if (server && shown && shown !== server) return unconfirmed('member_conflict', v.readerVersion);
+  if (server && server !== acting) return { kind: 'stop', outcome: 'refused', code: 'MEMBER_MISMATCH', readerVersion: v.readerVersion };
   if (!shown || !acting || shown !== acting) return { kind: 'stop', outcome: 'refused', code: 'MEMBER_MISMATCH', readerVersion: v.readerVersion };
   return v;
 }

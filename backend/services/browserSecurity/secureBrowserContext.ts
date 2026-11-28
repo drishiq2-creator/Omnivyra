@@ -1,6 +1,7 @@
 import type { BrowserLaunchProxy } from '../browserRuntime/browserLauncher';
 import { startEgressProxy, type EgressProxyHandle, type EgressProxyOptions } from './egressProxy';
 import { createIsolatedEvaluator, type IsolatedEvaluator } from './isolatedPageEval';
+import { SERVER_BYTES_MAX_CHARS, type ServerIdentityBytes } from './serverIdentity';
 import {
   isAllowedNavigation, isAllowedSubresourceHost, isIpLiteralHost, redactUrlsInText, type BrowsingPurpose,
 } from './navigationPolicy';
@@ -35,6 +36,11 @@ export interface SecureNavResult {
   readonly status: number | null;
   /** Redacted (origin + path only) error text of a failed navigation. */
   readonly error?: string;
+  /**
+   * Agent E (review MEDIUM 2): the SERVER's bytes of this navigation - the main document body and any voyager "me"
+   * response bodies - read in Node before page scripts could alter anything. Never logged; used only for identity.
+   */
+  readonly serverBytes?: ServerIdentityBytes;
 }
 
 /** What a reader / identity check needs from a page. Doubles implement it in tests; production gets it from here. */
@@ -125,6 +131,15 @@ export async function createSecureContext(browser: any, opts: CreateSecureContex
       });
     }
     context.on('request', (req: any) => { if (isMainFrameNav(req, page)) hops.push(String(req.url())); });
+    // the voyager "me" API responses of THIS page (server bytes), captured during a navigation only
+    let meBodies: Array<Promise<string | null>> | null = null;
+    context.on('response', (res: any) => {
+      try {
+        if (!meBodies || res.frame().page() !== page) return;
+        if (!/^\/voyager\/api\/me(\/|$)/.test(new URL(String(res.url())).pathname)) return;
+        meBodies.push(res.text().then((t: string) => (typeof t === 'string' && t.length <= SERVER_BYTES_MAX_CHARS ? t : null), () => null));
+      } catch { /* a response without a frame (service worker) is never identity */ }
+    });
     page = await context.newPage();
     context.on('page', (p: any) => { if (p !== page) p.close().catch(() => undefined); });
     const cdp = await context.newCDPSession(page);
@@ -138,6 +153,7 @@ export async function createSecureContext(browser: any, opts: CreateSecureContex
       evaluator,
       async navigate(url: string, timeoutMs: number): Promise<SecureNavResult> {
         hops = [];
+        meBodies = [];
         let resp: any = null;
         let error: string | undefined;
         try {
@@ -157,7 +173,29 @@ export async function createSecureContext(browser: any, opts: CreateSecureContex
         let networkUrl: string | null = null;
         let status: number | null = null;
         try { networkUrl = resp ? String(resp.url()) : null; status = resp ? Number(resp.status()) : null; } catch { networkUrl = null; }
-        return { kind: resp && !error ? 'loaded' : 'failed', hops: all, networkUrl, pageUrl, status, ...(error ? { error } : {}) };
+        // the main document's body as the SERVER sent it (Playwright reads it from the network layer, not the DOM)
+        let documentHtml: string | null = null;
+        let readFailed = false;
+        if (resp && !error) {
+          // bounded: a hung renderer must not hold the drive (the read is then a transport failure, never identity)
+          const t = await Promise.race([
+            resp.text().catch(() => undefined),
+            new Promise<undefined>((r) => setTimeout(() => r(undefined), 3_000)),
+          ]);
+          if (typeof t === 'string') documentHtml = t.length <= SERVER_BYTES_MAX_CHARS ? t : null;
+          else readFailed = true;
+        }
+        const pending = meBodies ?? [];
+        meBodies = null;
+        const settled = await Promise.race([
+          Promise.all(pending),
+          new Promise<Array<string | null>>((r) => setTimeout(() => r([]), 2_000)),
+        ]);
+        const meJson = settled.filter((t): t is string => typeof t === 'string');
+        return {
+          kind: resp && !error ? 'loaded' : 'failed', hops: all, networkUrl, pageUrl, status, ...(error ? { error } : {}),
+          serverBytes: { documentHtml, meJson, readFailed },
+        };
       },
     };
     return {

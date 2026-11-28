@@ -6,6 +6,7 @@ import type { IsolatedEvalResult } from '../browserSecurity/isolatedPageEval';
 import { parseUntrustedJson } from '../browserSecurity/pageReadResult';
 import { isAllowedNavigation, type BrowsingPurpose } from '../browserSecurity/navigationPolicy';
 import { navigationVerdict, type SecureBrowsingTarget } from '../browserSecurity/secureBrowserContext';
+import { memberFromServerBytes, reconcileMember } from '../browserSecurity/serverIdentity';
 
 /**
  * Workstream B, SESSION-STORE-ACTIVATION prerequisite 1 (worker side): before a RESTORED session is used, the account
@@ -131,5 +132,13 @@ export async function verifyIdentityOnNeutralPage(
     return { verdict: 'login_wall', code: 'RPA_SESSION_LOGIN_WALL' };
   }
   if (v.verdict !== 'ok') return { verdict: 'navigation_failed', code: 'RPA_IDENTITY_PAGE_UNCONFIRMED' };
-  return verifyRpaSessionIdentity(input.platform, input.boundProviderAccountId, target.evaluator, input.readerScript);
+  // Agent E (review MEDIUM 2): the member is read from the SERVER's bytes (document body / voyager "me" responses) in
+  // Node; the DOM-derived member (isolated world) is untrusted and can only refuse: missing server identity or a DOM
+  // member that disagrees with it -> unreadable.
+  const readerScript = input.readerScript ?? loadSalesNavReaderScript;
+  const serverMember = memberFromServerBytes(nav.serverBytes, readerScript);
+  const dom = await observeRpaPageIdentity(input.platform, target.evaluator, readerScript);
+  const domMember = dom.kind === 'linkedin_member' ? dom.memberUrn : null;
+  const { member } = reconcileMember(serverMember, domMember);
+  return checkRpaSessionAccountIdentity(input.platform, input.boundProviderAccountId, { kind: 'linkedin_member', memberUrn: member });
 }

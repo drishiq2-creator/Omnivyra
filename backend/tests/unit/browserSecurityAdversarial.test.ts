@@ -369,6 +369,46 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     await c.context.close();
   });
 
+  // ---------------------------------------------------------------- 9.20 - 9.21: identity forged in the DOM (review MEDIUM 2)
+  const forgeMe = `<script>document.querySelector('code').textContent = ${JSON.stringify(JSON.stringify({ data: { $type: 'com.linkedin.voyager.common.Me', dashEntityUrn: URN, plainId: 1 }, included: [] }))};</script>`;
+  it('9.20 a list page whose server bytes name ANOTHER member, rewritten in the DOM to the acting member: never read; control: the isolated-world DOM read IS fooled', async () => {
+    const s = await secure(new Map([[P0.pageUrl, html(fixture({ member: OTHER, body: forgeMe }))]]));
+    const out = await s.reader.readPage(CMD);
+    expect(out).not.toMatchObject({ outcome: 'ok' });
+    expect(out).toMatchObject({ outcome: 'unknown', unknownCode: 'page_unconfirmed', leads: [] });
+    // FAILING CONTROL: the DOM (even read from the isolated world) says the acting member - only the server bytes do not
+    expect(await s.h.target.evaluator.evaluateJson(readerExpression(SCRIPT, 'R.readMemberUrn(document)'))).toEqual({ ok: true, json: JSON.stringify(URN) });
+    await s.h.close();
+  });
+  it('9.21 the neutral identity page forged in the DOM: openSalesNavReaderSession refuses UNREADABLE and never opens the list; control: the DOM claims the acting member', async () => {
+    const requested: string[] = [];
+    const fx: Fx = new Map([
+      [SALESNAV_IDENTITY_PAGE, html(`<!doctype html><html><body>${meCode(OTHER)}${forgeMe}</body></html>`)],
+      [P0.pageUrl, html(fixture())],
+    ]);
+    const r = await openSalesNavReaderSession({
+      actingMemberUrn: URN, urlKind: 'lead_list', storageState: undefined, playwright: PW, closeTimeoutMs: 60_000,
+      deps: {
+        proxy: { lookup: async () => ['127.0.0.1'] },
+        onContext: async (h) => {
+          await h.context.route('**/*', (route: any) => {
+            const u = route.request().url();
+            requested.push(u);
+            const f = fx.get(u);
+            return f ? route.fulfill(f) : route.fallback();
+          });
+        },
+      },
+    });
+    expect(r).toEqual({ ok: false, code: 'RPA_SESSION_IDENTITY_UNREADABLE', targetVisited: false, identityPageVisited: true });
+    expect(requested).not.toContain(P0.pageUrl);
+    // FAILING CONTROL: the same page's DOM, read in an isolated world, claims the acting member
+    const c = await secure(fx);
+    await c.h.target.navigate(SALESNAV_IDENTITY_PAGE, 10_000);
+    expect(await c.h.target.evaluator.evaluateJson(readerExpression(SCRIPT, 'R.readMemberUrn(document)'))).toEqual({ ok: true, json: JSON.stringify(URN) });
+    await c.h.close();
+  });
+
   // ---------------------------------------------------------------- 9.18 - 9.19: tenancy and parity
   it('9.18 two organizations: distinct contexts - a cookie of A is absent in B; control: it is present in A', async () => {
     const st = (v: string) => ({ cookies: [{ name: 'org', value: v, domain: '.linkedin.com', path: '/', expires: -1, httpOnly: false, secure: true, sameSite: 'None' }], origins: [] });

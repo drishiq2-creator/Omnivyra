@@ -3,6 +3,7 @@ import { isCommandedPage, parseSalesNavUrl } from '../salesNav/contract';
 import { loadSalesNavReaderScript, readerExpression } from './salesNavReaderScript';
 import { validateReaderResultValue, validateWorkerReadJson, type ValidatedReaderResult } from '../browserSecurity/pageReadResult';
 import { navigationVerdict, type SecureBrowsingTarget } from '../browserSecurity/secureBrowserContext';
+import { memberFromServerBytes } from '../browserSecurity/serverIdentity';
 
 /**
  * Workstream B: the Playwright worker's Sales Navigator PAGE READ for the in-process driver
@@ -20,7 +21,8 @@ import { navigationVerdict, type SecureBrowsingTarget } from '../browserSecurity
  *   4. evaluate THE ONE reader (lib/salesnav, bytes unchanged) in a CDP ISOLATED WORLD with a deadline; the world
  *      returns ONE size-checked JSON string { r: reader result, m: the member the page shows }
  *   5. validate it (browserSecurity/pageReadResult): an envelope failure -> unknown/page_unconfirmed; a 'read' whose
- *      member is not the acting member (checked in Node too) -> close refused/member_mismatch; the leads go to
+ *      SERVER-byte member (serverIdentity, read in Node from the navigation's response bodies) is not the acting
+ *      member -> close refused/member_mismatch; a DOM member that contradicts the server's -> unconfirmed; the leads go to
  *      submitPage UNCHANGED, where fromWire drops and counts any single bad lead - exactly as for the extension.
  *   Mapping (the extension's, li15Worker.js snOutcomeCall + the /pages body):
  *     read -> 'ok'; unknown -> 'unknown' + code map; auth_expired -> pause (checkpoint | logged_out from the final URL);
@@ -140,7 +142,11 @@ export function createSalesNavPlaywrightReader(input: SalesNavPlaywrightReaderIn
     const res = await target.evaluator.evaluateJson(readerExpression(script, call));
     if (res.ok === false) return unknownPage(finalUrl, 'page_unconfirmed', null);
     // 5. validate (envelope) and map
-    const v = validateWorkerReadJson(res.json, { maxLeads: cmd.maxLeads, pageIndex: cmd.pageIndex, actingMemberUrn: input.actingMemberUrn });
+    // the member from the SERVER's bytes of this navigation (trusted); the DOM's `m` can only refuse (review MEDIUM 2)
+    const serverMember = nav.serverBytes ? memberFromServerBytes(nav.serverBytes, () => script) : null;
+    const v = validateWorkerReadJson(res.json, {
+      maxLeads: cmd.maxLeads, pageIndex: cmd.pageIndex, actingMemberUrn: input.actingMemberUrn, serverMember,
+    });
     return validatedToPage(v, finalUrl, cmd.pageIndex, input.onStop);
   };
   return { ok: true, readPage };

@@ -46,7 +46,7 @@ The page is LinkedIn. We trust LinkedIn's servers to serve LinkedIn. We do not t
 
 **Explicit limit: no OS sandbox (security review, MEDIUM 1).** The worker runs Chromium with `chromiumSandbox: false` (`backend/services/browserRuntime/browserLauncher.ts:157-158`), and `Dockerfile.worker` has no `USER`, so the worker and every renderer run as **root**. A renderer exploit (a Chromium RCE served by an allowed page or an injected script) escapes everything this contract builds. The isolated world, the route guard and the egress proxy are in-browser or in-process controls, and they do not hold against it. The attacker would run as root in the worker container: they could read the worker's environment (Supabase service key, Redis URL, encryption keys), open raw sockets that bypass the proxy, and reach the Railway private network. The boundary in this contract stops page **scripts** and page **navigation**, not native code execution. Section 13 has the proposal that closes this (both files are in the virality-38 reconcile scope; E does not edit them).
 
-Out of scope (inherent): **the DOM content itself is page-controlled.** No isolation stops LinkedIn's own page, or a script able to write the DOM, from rendering fake rows. The isolated world protects *our code*, not *the data*. Data is bounded by the schema (section 4), the commanded-page check, the per-run repeat backstop (`loop.ts:292`) and the reservation cap. It is never trusted as identity: lead keys are member-scoped locators (`contract.ts:62-67`).
+Out of scope (inherent): **the DOM content itself is page-controlled.** No isolation stops LinkedIn's own page, or a script able to write the DOM, from rendering fake rows. The isolated world protects *our code*, not *the data*. That is why the logged-in **identity** is never taken from the DOM. It is read from the server's response bytes in Node (section 2.2, review MEDIUM 2). Lead **data** stays DOM-derived and is bounded as below. Data is bounded by the schema (section 4), the commanded-page check, the per-run repeat backstop (`loop.ts:292`) and the reservation cap. It is never trusted as identity: lead keys are member-scoped locators (`contract.ts:62-67`).
 
 ---
 
@@ -82,7 +82,10 @@ evaluateIsolated(page, cdp, { script, call, deadlineMs, maxResultChars }) -> { o
 
 - The reader bytes do **not change**. The same `lib/salesnav` source runs in the isolated world exactly as it runs in the extension's content-script world. The parity sha256 pin (`backend/tests/unit/salesNavPageReader.shared.test.ts`) stays green and `READER_VERSION` stays `snr-1`.
 - `readerExpression` loses its main-world guard (`salesNavReaderScript.ts:58`). Fresh-world globals cannot pre-exist. The F2 bypass disappears with the main world. The guard can stay as a harmless check.
-- `acting_member_urn` is no longer exposed to page JS (it lives only in the isolated world). The worker **also** re-checks member identity server-side, outside any world: the isolated `R.readMemberUrn(document)` result is compared with `canonicalMemberId` in Node. A reader `MEMBER_MISMATCH` and a Node-side mismatch are both refusals.
+- `acting_member_urn` is no longer exposed to page JS (it lives only in the isolated world).
+- **Corrected (security review MEDIUM 2):** a member read from the DOM is NOT trusted, not even from the isolated world, because page scripts can rewrite the DOM before any reader looks. The trusted member comes from the **server's bytes**: the main document's response body and any captured voyager `me` response body. These are read in Node with the reader's own `readMemberUrn` rule (`browserSecurity/serverIdentity.ts`). A DOM-derived member can only refuse.
+  - On the neutral identity page, a missing server identity, or a DOM member that disagrees with it, makes the identity **unreadable**.
+  - On a list page, a server member other than the acting member gives MEMBER_MISMATCH, and a DOM member that contradicts the server's gives unknown/page_unconfirmed. When a page carries no server identity, the per-page DOM check is refuse-only. The positive proof for the drive is then the server-byte check on the neutral page at session open.
 
 ### 2.3 Limits (stated, not hidden)
 - **Chromium-only** (CDP). The worker only launches Chromium (`browserLauncher.ts:187-198`). A non-Chromium engine gets `RPA_ISOLATION_UNAVAILABLE` (fail closed).
@@ -252,7 +255,7 @@ E-owned (register):
 | NEW `backend/services/rpaWorker/pageReadResult.ts` | `validatePageReadResult` (4) |
 | NEW `backend/services/rpaWorker/secureBrowserContext.ts` | `secureLaunchOptions()`, `createSecureContext()`, `secureGoto()`, purpose allow-lists, `IDENTITY_PAGE` (3) |
 | NEW `backend/services/rpaWorker/browserEgressProxy.ts` | CONNECT allow-list proxy that uses `lib/security/ssrfGuard.ts` `isBlockedIp` (3.1) |
-| `backend/services/rpaWorker/salesNavPlaywrightReader.ts` | `secureGoto` instead of `goto` (:116); `evaluateIsolated` instead of `page.evaluate` (:122); `validatePageReadResult` instead of `readerResultToPage` (:74-100, kept as a thin mapper); `finalUrl = resp.url()` after the hop check; Node-side member re-check |
+| `backend/services/rpaWorker/salesNavPlaywrightReader.ts` | `secureGoto` instead of `goto` (:116); `evaluateIsolated` instead of `page.evaluate` (:122); `validatePageReadResult` instead of `readerResultToPage` (:74-100, kept as a thin mapper); `finalUrl = resp.url()` after the hop check; member from the server's bytes (`serverIdentity`), DOM member refuse-only |
 | `backend/services/rpaWorker/salesNavReaderScript.ts` | `readerExpression` returns `JSON.stringify(result)` with an in-world length check; doc comment updated (main-world LIMIT removed) |
 | `backend/services/rpaWorker/rpaSessionIdentity.ts` | `observeRpaPageIdentity` through `evaluateIsolated` (:77); export `IDENTITY_PAGE` and `verifyIdentityOnNeutralPage` |
 | **`backend/services/rpaWorker/rpaPlaywrightRunner.ts`** (VIRALITY-38 RECONCILE SCOPE, listed explicitly) | (a) section 3.5 order: unverifiable and target allow-list refused before restore and launch; identity verified on `IDENTITY_PAGE` before `goto(target)` (:196-229 restructured). (b) `terminal: true` + `target_visited: false` on login-wall, mismatch, unreadable and unverifiable (:212, :222, :228). (c) `launchBrowser({ purpose, playwright, proxy, extraArgs })` from `secureLaunchOptions()` (:198; no edit to `browserLauncher.ts`). (d) `createSecureContext` instead of `browser.newContext` (:199). (e) `secureGoto` for target (:203). (f) error URL redaction (:194, :293). (g) screenshot mirror only when explicitly configured (:266-270; owner decision) |
@@ -341,7 +344,7 @@ The worker's Chromium runs **unsandboxed and as root** (`browserLauncher.ts:157-
 |---|---|---|---|
 | isolated-world string | ONE JSON string, at most 256 KiB, checked in the world and again in Node. A non-string, an oversized value, an exception, a destroyed world or a deadline all mean unconfirmed | `browserSecurity/isolatedPageEval.ts` | worker (the extension has no CDP) |
 | parse | prototype keys (`__proto__`, `constructor`, `prototype`) refused at any depth; depth at most 6; at most 20,000 nodes | `pageReadResult.parseUntrustedJson` | worker; the HTTP path gets the same key and depth check inside `validatePageEnvelope` |
-| reader envelope | exact top-level keys; an accepted `reader_version`; closed outcome/code pairs; a stop carries no data; `leads.length <= min(reservation, 25)`; `source.page_index` equals the command; types of `has_next_page`, `list_total`, `skipped`. The member is re-checked in Node | `pageReadResult.validateReaderResultValue` / `validateWorkerReadJson` | worker |
+| reader envelope | exact top-level keys; an accepted `reader_version`; closed outcome/code pairs; a stop carries no data; `leads.length <= min(reservation, 25)`; `source.page_index` equals the command; types of `has_next_page`, `list_total`, `skipped`. The member comes from the navigation's SERVER bytes (`serverIdentity.memberFromServerBytes`), and the DOM member can only refuse | `pageReadResult.validateReaderResultValue` / `validateWorkerReadJson` | worker |
 | submitPage envelope | outcome is `ok` or `unknown`; an unknown page carries no leads; for an ok page, leads is an array no longer than the reservation or 25; no prototype key; at most 256 KiB; `hasNextPage` is boolean or null; `listTotal` is null or a safe integer 0..10M | `pageReadResult.validatePageEnvelope` | **both. B must call it in `submitPage` (diff below)** |
 | per lead | dropped and counted (`rejected`) | the existing `ingestAdapter.fromWire` in `submitPage` | both (unchanged) |
 
@@ -591,3 +594,17 @@ New REQUIRED variant `sandboxed-nonroot`, run on the image built from the Option
 3. Failing control: the same harness with `chromiumSandbox: false` must show the renderer in the host user namespace (identity `uid_map`). If the sandboxed variant shows that too, the variant fails.
 4. Launch/close cycles under `--pids-limit` as today, so the sandbox's extra processes are inside the pid budget.
 5. The Railway check is owner-run: deploy the image to a staging service and run `node -e "require('child_process').execSync('unshare -U true')"`. Exit 0 means user namespaces are available and Option A works there.
+
+### 12.11 Identity from the server's bytes (security review MEDIUM 2)
+| Where | Trusted source | DOM-derived member (isolated world) |
+|---|---|---|
+| neutral identity page (runner + `openSalesNavReaderSession`) | `memberFromServerBytes(nav.serverBytes)`: `<code>` bootstraps of the main document body plus voyager `me` response bodies captured with `context.on('response')` | refuse-only. A missing server member, or a disagreeing DOM member, makes the identity UNREADABLE |
+| each Sales Navigator list page | the same, per navigation | refuse-only. A disagreeing DOM member gives unknown/page_unconfirmed; a server member other than the acting member gives MEMBER_MISMATCH |
+
+The reader script runs in a Node `vm` context with no DOM and no page. It gets only a minimal document whose `querySelectorAll('code')` returns the server's texts, so the rule is the reader's (there is no second parser). Scripts in the served bytes never run. Proof:
+- `browserSecurityServerIdentity.test.ts` (pure);
+- adversarial 9.20 (a list page whose DOM is rewritten to the acting member is never read; the control shows the isolated-world DOM read IS fooled);
+- adversarial 9.21 (a forged identity page: `openSalesNavReaderSession` returns UNREADABLE and the list is never requested);
+- `rpaSessionIdentity.test.ts` "review MEDIUM 2" (the runner: UNREADABLE, terminal).
+
+UNVERIFIED live: whether LinkedIn inlines the `Me` bootstrap in the document, serves it as a voyager `me` XHR, or neither. With neither, identity is unreadable, which fails closed and is terminal.
