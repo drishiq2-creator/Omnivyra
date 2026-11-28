@@ -8,8 +8,6 @@
  */
 import { nextHandler, pagesHandler, type SalesNavExtensionDeps } from '../../apiHandlers/salesNav/extensionRoutes';
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
-import { claimRunLease, extensionLeaseOwner } from '../../services/salesNav/runLease';
-import { leaseRpc } from '../helpers/salesNavLeaseFake';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 
 const ORG = 'org-a';
@@ -42,23 +40,18 @@ async function pageWith(outcomes: (records: any[]) => Outcome[], leads: string[]
     auth: async () => ({ session: { userId: USER, orgId: org, expiresAt: 9e12, hmacNonce: 'n' } }),
     gate: async () => ({ allowed: true, reason: 'cleared' }),
     legalCleared: () => true,
-    store: { table: db.table, rpc: leaseRpc(db, (async (_f: string, a: any) => ({ data: [{ granted: a.p_count, consumed: a.p_count, remaining: 100 }], error: null, status: 200 })) as never, () => NOW) as never, now: () => NOW },
+    store: { table: db.table, rpc: (async (_f: string, a: any) => ({ data: [{ granted: a.p_count, consumed: a.p_count, remaining: 100 }], error: null, status: 200 })) as never, now: () => NOW },
     screen: (async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 })) as never,
     ingest: ingest as never,
     secretFor: () => 'test-only-secret',
     now: () => NOW,
   };
-  // Workstream 4: the page is driven under the session engine's run lease
-  const owner = extensionLeaseOwner({ userId: USER, orgId: org, expiresAt: 9e12, hmacNonce: 'n' });
-  const claimed = await claimRunLease({ organizationId: org, initiatedBy: USER }, r.runId, { engine: 'extension', owner }, deps.store as never);
-  if (claimed.outcome !== 'claimed') throw new Error(`no lease: ${JSON.stringify(claimed)}`);
-  const n = call({ attestedMemberId: URN, leaseGeneration: claimed.generation }, { id: r.runId });
+  const n = call({ attestedMemberId: URN }, { id: r.runId });
   await nextHandler(n.req, n.res, deps);
   if (n.res._json?.command !== 'read') throw new Error(`no read: ${JSON.stringify(n.res._json)}`);
   const p = call({
     pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: false, listTotal: leads.length,
     leads: leads.map((k) => ({ lead_key: k, full_name: `Lead ${k}` })), reader_version: 'snr-1', attestedMemberId: URN,
-    leaseGeneration: claimed.generation,
   }, { id: r.runId });
   await pagesHandler(p.req, p.res, deps);
   return { res: p.res, run: db.t.salesnav_extraction_runs[0], ingest };
