@@ -1,6 +1,6 @@
 -- ROLLBACK for 20270315000020_salesnav_run_lease_fencing.sql (NOT APPLIED ANYWHERE as of 2026-11-28).
 --
--- Drops the six lease functions, the two internal functions, the fence trigger, the nine CHECKs and the seven
+-- Drops the six lease functions, the two internal functions, the fence trigger, the eleven CHECKs and the eleven
 -- columns. Run rows are KEPT (073 is untouched); lease, uncertain-page and engine-selection state is LOST.
 --
 -- REFUSES while any OPEN run is leased or awaits reconciliation: dropping the generation then would let a stale
@@ -39,6 +39,8 @@ DROP TRIGGER IF EXISTS salesnav_extraction_runs_lease_fence ON public.salesnav_e
 DROP FUNCTION IF EXISTS public.salesnav_run_lease_fence_guard();
 
 ALTER TABLE public.salesnav_extraction_runs
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_reconcile_record,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_reconcile_resolution,
   DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_intervention_not_running,
   DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_engine_selection_pair,
   DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_engine_selection_detail,
@@ -50,6 +52,10 @@ ALTER TABLE public.salesnav_extraction_runs
   DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_owner_shape;
 
 ALTER TABLE public.salesnav_extraction_runs
+  DROP COLUMN IF EXISTS reconciled_page_index,
+  DROP COLUMN IF EXISTS reconcile_resolution,
+  DROP COLUMN IF EXISTS reconciled_at,
+  DROP COLUMN IF EXISTS reconciled_by,
   DROP COLUMN IF EXISTS engine_selected_at,
   DROP COLUMN IF EXISTS engine_selection_detail,
   DROP COLUMN IF EXISTS engine_selection_reason,
@@ -65,7 +71,8 @@ BEGIN
   END IF;
   IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
               AND attname IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index',
-                              'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at')
+                              'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at',
+                              'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index')
               AND NOT attisdropped) THEN
     RAISE EXCEPTION 'SRL rollback postcondition: a lease column still exists';
   END IF;

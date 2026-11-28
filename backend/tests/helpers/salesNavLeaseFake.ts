@@ -99,21 +99,24 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       const paused = ['paused_daily_cap', 'auth_expired'].includes(r.status);
       if (r.uncertain_page_index == null || !((r.status === 'unknown' && r.status_code === 'response_lost') || paused)) return ans('not_reconcilable', gen(r), null, r.active_route);
       if (a.p_page_index !== r.uncertain_page_index) return ans('page_mismatch', gen(r), null, r.active_route);
+      // review 2 S4-7: every applied decision records who, when, which resolution, which page
+      const rec = { reconciled_by: a.p_actor, reconciled_at: iso(clock().getTime()), reconcile_resolution: a.p_resolution,
+        reconciled_page_index: r.uncertain_page_index };
       if (paused) {                                               // review 2 S4-2
         if (a.p_resolution === 'outcome_unknown') {
-          Object.assign(r, { status: 'unknown', status_code: 'response_lost', closed_at: iso(clock().getTime()), retry_after_at: null,
+          Object.assign(r, rec, { status: 'unknown', status_code: 'response_lost', closed_at: iso(clock().getTime()), retry_after_at: null,
             lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1 });
           return ans('closed_unknown', gen(r), null, r.active_route);
         }
-        Object.assign(r, { uncertain_page_index: null, lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1 });
+        Object.assign(r, rec, { uncertain_page_index: null, lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1 });
         return ans('cleared', gen(r), null, r.active_route);
       }
-      if (a.p_resolution === 'outcome_unknown') return ans('kept_unknown', gen(r), null, r.active_route);
+      if (a.p_resolution === 'outcome_unknown') { Object.assign(r, rec); return ans('kept_unknown', gen(r), null, r.active_route); }
       const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired'];
       if (db.t.salesnav_extraction_runs.some((o) => o !== r && o.member_id === r.member_id && OPEN.includes(o.status))) {
         return ans('member_has_open_run', gen(r), null, r.active_route);
       }
-      Object.assign(r, { status: 'running', status_code: null, closed_at: null, uncertain_page_index: null,
+      Object.assign(r, rec, { status: 'running', status_code: null, closed_at: null, uncertain_page_index: null,
         lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1, last_activity_at: iso(clock().getTime()) });
       return ans('reopened', gen(r), null, r.active_route);
     },

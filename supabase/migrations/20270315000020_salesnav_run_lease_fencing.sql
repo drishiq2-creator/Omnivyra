@@ -17,6 +17,8 @@
 --                        lease-managed run was paused / closed / stale-closed with it outstanding (review 2 S4-2):
 --                        the page may have been read. Cleared only by reconciliation.
 --   engine_selection_*   the Control Plane's recorded choice of engine and why (closed set)
+--   reconciled_*         review 2 S4-7: WHO decided the last reconciliation, WHEN, WHICH resolution, for WHICH page
+--                        (reconciled_by / reconciled_at / reconcile_resolution / reconciled_page_index; all or none)
 --
 -- RULES (each enforced in SQL below, tested in backend/tests/realschema/salesnav_run_lease.test.ts):
 --   * every reserve (POST /runs/:id/next -> markPendingReservation) and every page record (POST /pages ->
@@ -80,6 +82,11 @@ ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS uncertain_p
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selection_reason text NULL;
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selection_detail text NULL;
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selected_at timestamptz NULL;
+-- review 2 S4-7: the reconciliation record (the last decision; the actor is the operator's user id)
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_by uuid NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_at timestamptz NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconcile_resolution text NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_page_index integer NULL;
 
 -- 2. constraints (guarded: re-running the file is a no-op) -----------------------------------------------------------
 DO $srl_checks$
@@ -114,7 +121,14 @@ BEGIN
      '(engine_selection_reason IS NULL) = (engine_selected_at IS NULL)'),
     -- a run waiting for the customer is never 'running' (nothing may execute it)
     ('salesnav_extraction_runs_intervention_not_running',
-     'engine_selection_reason IS DISTINCT FROM ''customer_intervention_required'' OR status <> ''running''')
+     'engine_selection_reason IS DISTINCT FROM ''customer_intervention_required'' OR status <> ''running'''),
+    -- review 2 S4-7: the reconciliation record is complete or absent, and names a known resolution
+    ('salesnav_extraction_runs_reconcile_resolution',
+     'reconcile_resolution IS NULL OR reconcile_resolution IN (''confirmed_not_sent'', ''outcome_unknown'')'),
+    ('salesnav_extraction_runs_reconcile_record',
+     '((reconciled_by IS NULL) = (reconciled_at IS NULL)) AND ((reconciled_by IS NULL) = (reconcile_resolution IS NULL)) '
+     || 'AND ((reconciled_by IS NULL) = (reconciled_page_index IS NULL)) '
+     || 'AND (reconciled_page_index IS NULL OR reconciled_page_index BETWEEN 0 AND 1000)')
   ) AS v(name, def) LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
                     AND conname = c.name) THEN
@@ -415,24 +429,32 @@ BEGIN
     IF p_resolution = 'outcome_unknown' THEN
       UPDATE public.salesnav_extraction_runs
          SET status = 'unknown', status_code = 'response_lost', closed_at = now(), retry_after_at = NULL,
-             lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1, updated_at = now()
+             lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1, updated_at = now(), reconciled_by = p_actor, reconciled_at = now(),
+             reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
        WHERE id = r.id;
       RETURN QUERY SELECT 'closed_unknown'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route; RETURN;
     END IF;
     UPDATE public.salesnav_extraction_runs
        SET uncertain_page_index = NULL, lease_owner = NULL, lease_expires_at = NULL,
-           lease_generation = r.lease_generation + 1, updated_at = now()
+           lease_generation = r.lease_generation + 1, updated_at = now(), reconciled_by = p_actor, reconciled_at = now(),
+             reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
      WHERE id = r.id;
     RETURN QUERY SELECT 'cleared'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   IF p_resolution = 'outcome_unknown' THEN
+    -- the answer is recorded (S4-7), the run stays unknown/response_lost; the holder does not change (no generation)
+    UPDATE public.salesnav_extraction_runs
+       SET updated_at = now(), reconciled_by = p_actor, reconciled_at = now(),
+             reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
+     WHERE id = r.id;
     RETURN QUERY SELECT 'kept_unknown'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   BEGIN
     UPDATE public.salesnav_extraction_runs
        SET status = 'running', status_code = NULL, closed_at = NULL, uncertain_page_index = NULL,
            lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1,
-           updated_at = now(), last_activity_at = now()
+           updated_at = now(), last_activity_at = now(), reconciled_by = p_actor, reconciled_at = now(),
+             reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
      WHERE id = r.id;
   EXCEPTION WHEN unique_violation THEN
     -- the member started another run meanwhile (073: one open run per member): this one stays unknown
@@ -544,7 +566,8 @@ DECLARE
     'public.salesnav_run_lease_fence_guard()'];
 BEGIN
   FOREACH c IN ARRAY ARRAY['lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index',
-                           'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at'] LOOP
+                           'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at',
+                           'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index'] LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
                     AND attname = c AND NOT attisdropped) THEN
       RAISE EXCEPTION 'SRL postcondition: column salesnav_extraction_runs.% is missing', c;
@@ -555,6 +578,7 @@ BEGIN
                            'salesnav_extraction_runs_uncertain_page', 'salesnav_extraction_runs_engine_selection_reason',
                            'salesnav_extraction_runs_engine_selection_detail', 'salesnav_extraction_runs_engine_selection_pair',
                            'salesnav_extraction_runs_intervention_not_running',
+                           'salesnav_extraction_runs_reconcile_resolution', 'salesnav_extraction_runs_reconcile_record',
                            -- 073's own CHECKs are untouched
                            'salesnav_extraction_runs_status_code', 'salesnav_extraction_runs_active_route',
                            'salesnav_extraction_runs_pending', 'salesnav_extraction_runs_closed_at'] LOOP
@@ -602,7 +626,7 @@ BEGIN
     END IF;
   END LOOP;
 
-  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 7 columns, 9 CHECKs, fence trigger, 6 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
+  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 11 columns, 11 CHECKs, fence trigger, 6 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
 END
 $verify$;
 
