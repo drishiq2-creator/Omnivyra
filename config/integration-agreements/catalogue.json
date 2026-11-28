@@ -1,0 +1,80 @@
+{
+  "$comment": "TPIG provider catalogue (owner directive 2026-11-27, Phase B). Maps each integration a tenant can establish to its PROVIDER-SPECIFIC agreement. It is NOT a new platform catalogue: social keys mirror pages/api/social-accounts/status.ts SUPPORTED_PLATFORMS (pinned by a parity test), CMS/CRM/webhook keys mirror pages/api/integrations ALLOWED_TYPES, data vendors mirror ACQUISITION_SOURCES. A provider whose agreement file is missing, or is a draft, can never satisfy the gate. NO agreement in this repository is approved: every text is a DRAFT FIXTURE pending counsel.",
+  "version": 1,
+  "onboardingPlatforms": {
+    "$comment": "D-1 UNRESOLVED (owner). The canonical onboarding platform list is NOT selected. While `selection` is null the onboarding declaration cannot be completed and the general acknowledgement refuses (platform_selection_unresolved). The candidates are recorded with their sources only; neither is chosen.",
+    "selection": null,
+    "decision": "D-1",
+    "candidates": {
+      "A_backend_canonical_minus_blog": {
+        "source": "backend/constants/platforms.ts CANONICAL_PLATFORMS (without 'blog')",
+        "platforms": ["linkedin", "x", "youtube", "reddit", "facebook", "instagram", "tiktok", "whatsapp"]
+      },
+      "B_own_oauth_connect_route": {
+        "source": "pages/api/auth/<platform> start routes",
+        "platforms": ["linkedin", "x", "youtube", "instagram", "facebook", "tiktok", "pinterest", "reddit"]
+      },
+      "connect_screen_all_social": {
+        "source": "pages/api/social-accounts/status.ts SUPPORTED_PLATFORMS (category social) - includes Threads",
+        "platforms": ["linkedin", "x", "youtube", "instagram", "facebook", "whatsapp", "tiktok", "pinterest", "threads", "reddit"]
+      },
+      "platform_registry_table": {
+        "source": "platform_registry seed (20260701000000_runtime_missing_contract_tables.sql)",
+        "platforms": ["linkedin", "x", "youtube", "reddit", "facebook", "instagram", "tiktok", "whatsapp", "pinterest", "quora"]
+      }
+    }
+  },
+  "transition": {
+    "$comment": "D-4 UNRESOLVED (owner). Existing-company grace period. `graceDays` null = NO grace period (the mechanism is present and inactive). `startsAt` is the defined start event (the date enforcement is switched on for existing tenants). Providers with `immediateSuspension: true` never get a grace period.",
+    "graceDays": null,
+    "startsAt": null,
+    "decision": "D-4"
+  },
+  "general": { "agreementId": "tpig-general" },
+  "providers": [
+    { "key": "social:linkedin",  "category": "social", "name": "LinkedIn",  "integrationName": "LinkedIn account connection (publishing and analytics)", "agreementId": "provider-social-linkedin", "entryPoints": ["oauth:linkedin"] },
+    { "key": "social:x",         "category": "social", "name": "X",         "integrationName": "X account connection (publishing and analytics)", "agreementId": "provider-social-x", "entryPoints": ["oauth:x"] },
+    { "key": "social:youtube",   "category": "social", "name": "YouTube",   "integrationName": "YouTube channel connection", "agreementId": "provider-social-youtube", "entryPoints": ["oauth:youtube"] },
+    { "key": "social:instagram", "category": "social", "name": "Instagram", "integrationName": "Instagram account connection", "agreementId": "provider-social-instagram", "entryPoints": ["oauth:instagram"] },
+    { "key": "social:facebook",  "category": "social", "name": "Facebook",  "integrationName": "Facebook Page connection", "agreementId": "provider-social-facebook", "entryPoints": ["oauth:facebook"] },
+    { "key": "social:whatsapp",  "category": "social", "name": "WhatsApp",  "integrationName": "WhatsApp Business connection", "agreementId": "provider-social-whatsapp", "entryPoints": ["oauth:meta"] },
+    { "key": "social:tiktok",    "category": "social", "name": "TikTok",    "integrationName": "TikTok account connection", "agreementId": "provider-social-tiktok", "entryPoints": ["oauth:tiktok"] },
+    { "key": "social:pinterest", "category": "social", "name": "Pinterest", "integrationName": "Pinterest account connection", "agreementId": "provider-social-pinterest", "entryPoints": ["oauth:pinterest"] },
+    { "key": "social:threads",   "category": "social", "name": "Threads",   "integrationName": "Threads account connection (via Instagram)", "agreementId": "provider-social-threads", "entryPoints": ["oauth:threads"] },
+    { "key": "social:reddit",    "category": "social", "name": "Reddit",    "integrationName": "Reddit account connection", "agreementId": "provider-social-reddit", "entryPoints": ["oauth:reddit"] },
+    { "key": "social:spotify",   "category": "social", "name": "Spotify",   "integrationName": "Spotify account connection", "agreementId": "provider-social-spotify", "entryPoints": ["oauth:spotify"] },
+
+    { "key": "community:linkedin", "category": "community", "name": "LinkedIn", "integrationName": "Community engagement connector (LinkedIn)", "agreementId": "provider-community-linkedin", "entryPoints": ["community:linkedin"] },
+    { "key": "community:x",        "category": "community", "name": "X",        "integrationName": "Community engagement connector (X)", "agreementId": "provider-community-x", "entryPoints": ["community:x"] },
+    { "key": "community:youtube",  "category": "community", "name": "YouTube",  "integrationName": "Community engagement connector (YouTube)", "agreementId": "provider-community-youtube", "entryPoints": ["community:youtube"] },
+    { "key": "community:meta",     "category": "community", "name": "Meta (Facebook, Instagram, WhatsApp)", "integrationName": "Community engagement connector (Meta)", "agreementId": "provider-community-meta", "entryPoints": ["community:meta"] },
+    { "key": "community:reddit",   "category": "community", "name": "Reddit",   "integrationName": "Community engagement connector (Reddit)", "agreementId": "provider-community-reddit", "entryPoints": ["community:reddit"] },
+
+    { "key": "crm:hubspot",       "category": "crm",     "name": "HubSpot",      "integrationName": "HubSpot CRM integration", "agreementId": "provider-crm-hubspot", "entryPoints": ["integration:hubspot"] },
+    { "key": "cms:wordpress",     "category": "cms",     "name": "WordPress",    "integrationName": "WordPress site connection", "agreementId": "provider-cms-wordpress", "entryPoints": ["integration:wordpress"] },
+    { "key": "cms:custom_blog_api", "category": "cms",   "name": "Custom blog API", "integrationName": "Custom blog API connection", "agreementId": "provider-cms-custom_blog_api", "entryPoints": ["integration:custom_blog_api"] },
+    { "key": "cms:ghost",         "category": "cms",     "name": "Ghost",        "integrationName": "Ghost site connection", "agreementId": "provider-cms-ghost", "entryPoints": ["integration:ghost"] },
+    { "key": "cms:drupal",        "category": "cms",     "name": "Drupal",       "integrationName": "Drupal site connection", "agreementId": "provider-cms-drupal", "entryPoints": ["integration:drupal"] },
+    { "key": "cms:joomla",        "category": "cms",     "name": "Joomla",       "integrationName": "Joomla site connection", "agreementId": "provider-cms-joomla", "entryPoints": ["integration:joomla"] },
+    { "key": "cms:webflow",       "category": "cms",     "name": "Webflow",      "integrationName": "Webflow site connection", "agreementId": "provider-cms-webflow", "entryPoints": ["integration:webflow"] },
+    { "key": "cms:shopify",       "category": "cms",     "name": "Shopify",      "integrationName": "Shopify store connection", "agreementId": "provider-cms-shopify", "entryPoints": ["integration:shopify"] },
+    { "key": "cms:wix",           "category": "cms",     "name": "Wix",          "integrationName": "Wix site connection", "agreementId": "provider-cms-wix", "entryPoints": ["integration:wix"] },
+    { "key": "cms:squarespace",   "category": "cms",     "name": "Squarespace",  "integrationName": "Squarespace site connection", "agreementId": "provider-cms-squarespace", "entryPoints": ["integration:squarespace"] },
+    { "key": "cms:wordpress_plugin", "category": "cms",     "name": "WordPress plugin", "integrationName": "Omnivyra WordPress plugin connection (site registration and sync)", "agreementId": "provider-cms-wordpress_plugin", "entryPoints": ["wordpress_plugin:connect"] },
+    { "key": "webhook:lead_webhook", "category": "webhook", "name": "Lead webhook", "integrationName": "Inbound lead webhook", "agreementId": "provider-webhook-lead_webhook", "entryPoints": ["integration:lead_webhook"] },
+
+    { "key": "data_vendor:apollo",     "category": "data_vendor", "name": "Apollo",     "integrationName": "Apollo data vendor (your own key)", "agreementId": "provider-data_vendor-apollo", "entryPoints": ["lead_source:apollo"] },
+    { "key": "data_vendor:rapidapi",   "category": "data_vendor", "name": "RapidAPI",   "integrationName": "RapidAPI data source (your own key)", "agreementId": "provider-data_vendor-rapidapi", "entryPoints": ["lead_source:rapidapi"] },
+    { "key": "data_vendor:zoominfo",   "category": "data_vendor", "name": "ZoomInfo",   "integrationName": "ZoomInfo data vendor (your own key)", "agreementId": "provider-data_vendor-zoominfo", "entryPoints": ["lead_source:zoominfo"] },
+    { "key": "data_vendor:clearbit",   "category": "data_vendor", "name": "Clearbit",   "integrationName": "Clearbit data vendor (your own key)", "agreementId": "provider-data_vendor-clearbit", "entryPoints": ["lead_source:clearbit"] },
+    { "key": "data_vendor:crunchbase", "category": "data_vendor", "name": "Crunchbase", "integrationName": "Crunchbase data vendor (your own key)", "agreementId": "provider-data_vendor-crunchbase", "entryPoints": ["lead_source:crunchbase"] },
+
+    { "key": "custom_api:tenant_defined", "category": "custom_api", "name": "Custom third-party API", "integrationName": "A third-party API your company defines or requests", "agreementId": "provider-custom_api-tenant_defined", "entryPoints": ["external_api:tenant", "external_api:enable", "external_api:request_approval"] },
+    { "key": "sending_domain:ses", "category": "sending_domain", "name": "Email sending domain", "integrationName": "Sending domain (Amazon SES)", "agreementId": "provider-sending_domain-ses", "entryPoints": ["sending_domain:register"] },
+
+    { "key": "analytics:google_analytics",      "category": "analytics", "name": "Google Analytics",      "integrationName": "Google Analytics 4 property connection", "agreementId": "provider-analytics-google_analytics", "entryPoints": ["oauth:google_analytics"] },
+    { "key": "analytics:google_search_console", "category": "analytics", "name": "Google Search Console", "integrationName": "Google Search Console property connection", "agreementId": "provider-analytics-google_search_console", "entryPoints": ["oauth:google_search_console"] },
+
+    { "key": "salesnav:linkedin_sales_navigator", "category": "salesnav", "name": "LinkedIn Sales Navigator", "integrationName": "Sales Navigator transfer into your Omnivyra tenant", "agreementId": "provider-salesnav-linkedin_sales_navigator", "immediateSuspension": true, "entryPoints": ["salesnav:gate"] }
+  ]
+}

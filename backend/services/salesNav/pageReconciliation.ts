@@ -11,7 +11,7 @@
  * (p_expected_generation) and the exact uncertain page index. The audit is written by the caller BEFORE the write
  * (beforeWrite); if it cannot be written nothing is reconciled (fail closed).
  */
-import type { SalesNavCallerContext } from './contract';
+import { SALESNAV_RESUMABLE_STATUSES, type SalesNavCallerContext } from './contract';
 import { reconcileRunPage, type PageResolution, type RunLeaseDeps } from './runLease';
 import { loadRun, type SalesNavStoreDeps } from './store';
 
@@ -58,7 +58,7 @@ export async function reconcileUncertainRunPage(
   if (!run) return { status: 'not_found' };
   const uncertain = run.uncertain_page_index ?? null;
   const reconcilable = uncertain !== null
-    && ((run.status === 'unknown' && run.status_code === 'response_lost') || run.status === 'paused_daily_cap' || run.status === 'auth_expired');
+    && ((run.status === 'unknown' && run.status_code === 'response_lost') || (SALESNAV_RESUMABLE_STATUSES as readonly string[]).includes(run.status));
   if (!reconcilable) return { status: 'not_reconcilable', run_status: run.status, uncertain_page_index: uncertain };
   if (pageIndex !== uncertain) return { status: 'page_mismatch', uncertain_page_index: uncertain };
   const currentGeneration = Number(run.lease_generation);

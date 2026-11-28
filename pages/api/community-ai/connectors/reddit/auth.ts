@@ -1,7 +1,11 @@
 import { createApiRoute as __createApiRoute } from '../../../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireManageConnectors, getCommunityAiConnectorCallbackUrl, mintConnectorOAuthState } from '../utils';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
+
+/** The scopes this connector requests (also the scopes the TPIG gate checks). */
+const REDDIT_CONNECTOR_SCOPES: readonly string[] = ['identity', 'read', 'submit', 'vote', 'subscribe'];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -17,6 +21,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const access = await requireManageConnectors(req, res, organizationId);
   if (!access) return;
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect: the connector's own
+  // agreement AND the social account agreement (its callback also writes the social account (dualWriteSocialAccount)). Mode 'off' (default) returns before any read.
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
+    { organizationId, providerKey: 'community:reddit', entryPoint: 'community:reddit', requestedScopes: REDDIT_CONNECTOR_SCOPES },
+    { organizationId, providerKey: 'social:reddit', entryPoint: 'oauth:reddit', requestedScopes: REDDIT_CONNECTOR_SCOPES })) return;
 
   const credentials = await getOAuthCredentialsForPlatform('reddit');
   const clientId = credentials?.client_id;
@@ -39,7 +48,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     state,
     redirect_uri: redirectUri,
     duration: 'permanent',
-    scope: 'identity read submit vote subscribe',
+    scope: REDDIT_CONNECTOR_SCOPES.join(' '),
   });
 
   const oauthUrl = `https://www.reddit.com/api/v1/authorize?${params.toString()}`;

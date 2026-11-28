@@ -3,6 +3,7 @@ import { ownedDbTable } from '../db/writeOwner';
 import { createWebsite, createWebsiteConnection, normalizeWebsiteUrl } from './websiteService';
 import { registerWordPressPlugin, exchangeWordPressPluginToken, syncWordPressPluginEvent } from './wordpressPluginService';
 import { recordAuditEvent } from './auditEventService';
+import { assertIntegrationAgreement } from './tpig/governanceService';
 
 function hash(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -70,6 +71,9 @@ export async function consumeWordPressSetupSession(input: {
     .gt('expires_at', now)
     .maybeSingle();
   if (error || !session) throw new Error('Setup token is invalid or expired');
+  // TPIG (Phase B, WS-C): the setup session's company must have the plugin agreement in force (THE central gate)
+  // BEFORE a website, connection, registration or token is created. Throws TpigAgreementRequired/Unreadable.
+  await assertIntegrationAgreement({ organizationId: (session as any).company_id, providerKey: 'cms:wordpress_plugin', entryPoint: 'wordpress_plugin:connect' });
 
   const canonicalUrl = normalizeWebsiteUrl(input.siteUrl);
   const expectedDomain = String((session as any).expected_domain || '');

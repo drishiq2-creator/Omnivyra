@@ -12,13 +12,15 @@ const ack = (capability: string, platform = 'salesnav:unipile') => effect(
   [ORG_A, platform, capability]);
 
 describe('075: the consent ledger admits the Sales Navigator restriction acknowledgement', () => {
-  it('the capability check is EXACTLY the 9 values and validated', async () => {
+  // 20270312000001 (TPIG Phase B) widened the same check by exactly two values after 075; the exact set is now 11.
+  it('the capability check is EXACTLY the 9 values of 075 plus the 2 TPIG values, and validated', async () => {
     const { rows } = await db.query(
       `SELECT array_agg(m[1] ORDER BY m[1]) AS v, bool_and(c.convalidated) AS valid
          FROM pg_constraint c, regexp_matches(pg_get_constraintdef(c.oid), '''([a-z_]+)''', 'g') AS m
         WHERE c.conrelid = 'public.consent_records'::regclass AND c.conname = 'consent_records_capability_check'`);
     expect(rows[0].v).toEqual(['ingest_comments', 'ingest_communities', 'ingest_dms', 'ingest_mentions', 'listen',
-      'monitor_competitors', 'publish', 'salesnav_linkedin_restriction_ack', 'tenant_data_controller_ack']);
+      'monitor_competitors', 'publish', 'salesnav_linkedin_restriction_ack', 'tenant_data_controller_ack',
+      'tpig_general_agreement', 'tpig_provider_agreement']);
     expect(rows[0].valid).toBe(true);
   });
 
@@ -27,7 +29,7 @@ describe('075: the consent ledger admits the Sales Navigator restriction acknowl
     expect(await ack('salesnav_linkedin_restriction_ack')).toBe('ok');
   }));
 
-  it('control: a capability outside the 9 is refused', () => inRollback(async () => {
+  it('control: a capability outside the set is refused', () => inRollback(async () => {
     await seedTenants();
     expect(await ack('salesnav_made_up_ack')).toBe('23514');
   }));

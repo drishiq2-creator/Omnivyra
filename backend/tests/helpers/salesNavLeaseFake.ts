@@ -98,7 +98,7 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (!r) return ans('run_not_found');
       // review 3 R3-3: CAS on the generation the operator inspected
       if (a.p_expected_generation == null || gen(r) !== a.p_expected_generation) return ans('generation_mismatch', gen(r), null, r.active_route);
-      const paused = ['paused_daily_cap', 'auth_expired'].includes(r.status);
+      const paused = ['paused_daily_cap', 'auth_expired', 'paused_engine_unavailable'].includes(r.status);
       if (r.uncertain_page_index == null || !((r.status === 'unknown' && r.status_code === 'response_lost') || paused)) return ans('not_reconcilable', gen(r), null, r.active_route);
       if (a.p_page_index !== r.uncertain_page_index) return ans('page_mismatch', gen(r), null, r.active_route);
       // review 2 S4-7: every applied decision records who, when, which resolution, which page
@@ -114,7 +114,7 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
         return ans('cleared', gen(r), null, r.active_route);
       }
       if (a.p_resolution === 'outcome_unknown') { Object.assign(r, rec); return ans('kept_unknown', gen(r), null, r.active_route); }
-      const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired'];
+      const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired', 'paused_engine_unavailable'];
       if (db.t.salesnav_extraction_runs.some((o) => o !== r && o.member_id === r.member_id && OPEN.includes(o.status))) {
         return ans('member_has_open_run', gen(r), null, r.active_route);
       }
@@ -124,7 +124,7 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
     },
     // review 3 R3-3 (W3): the live holder stops with its reservation not attempted (follows the SQL branch for branch)
     salesnav_run_lease_stop_not_attempted(a) {
-      if (!['auth_expired', 'rate_limited', 'refused', 'failed'].includes(a.p_status) || a.p_code == null) return ans('reason_invalid');
+      if (!['auth_expired', 'paused_engine_unavailable', 'rate_limited', 'refused', 'failed'].includes(a.p_status) || a.p_code == null) return ans('reason_invalid');
       const r = find(a);
       if (!r) return ans('run_not_found');
       if ((r.lease_owner ?? null) !== a.p_owner || a.p_generation == null || gen(r) !== a.p_generation) return ans('lease_lost', gen(r), null, r.active_route);
@@ -133,7 +133,7 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (r.pending_page_index == null || a.p_page_index == null || r.pending_page_index !== a.p_page_index) return ans('page_mismatch', gen(r), null, r.active_route);
       const now = iso(clock().getTime());
       Object.assign(r, { status: a.p_status, status_code: a.p_code, retry_after_at: a.p_retry_after_at ?? null,
-        closed_at: a.p_status === 'auth_expired' ? null : now, pending_page_index: null, pending_granted: null,
+        closed_at: ['auth_expired', 'paused_engine_unavailable'].includes(a.p_status) ? null : now, pending_page_index: null, pending_granted: null,
         lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1, updated_at: now, last_activity_at: now });
       return ans('released_not_attempted', gen(r), null, r.active_route);
     },

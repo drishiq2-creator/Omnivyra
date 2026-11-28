@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { ownedDbTable } from '../db/writeOwner';
 import { recordAuditEvent } from './auditEventService';
+import { assertIntegrationAgreement } from './tpig/governanceService';
 
 export function createPluginNonce(): { nonce: string; hash: string } {
   const nonce = crypto.randomBytes(24).toString('hex');
@@ -140,6 +141,9 @@ export async function exchangeWordPressPluginToken(input: {
     .maybeSingle();
   if (error || !data) throw new Error(error?.message || 'Registration not found');
   if ((data as any).revoked_at) throw new Error('Plugin registration has been revoked');
+  // TPIG (Phase B, WS-C): no plugin access token is minted for a company whose plugin agreement is not in force
+  // (THE central gate, before the nonce is consumed). Throws TpigAgreementRequired/Unreadable.
+  await assertIntegrationAgreement({ organizationId: (data as any).company_id, providerKey: 'cms:wordpress_plugin', entryPoint: 'wordpress_plugin:connect' });
   const expected = hashSecret(input.nonce);
   if (!safeTimingEqual(expected, String((data as any).auth_nonce_hash || ''))) {
     throw new Error('Invalid plugin nonce');
@@ -332,6 +336,9 @@ export async function syncWordPressPluginEvent(input: {
 }): Promise<{ accepted: boolean; registrationId?: string }> {
   const auth = await authenticateWordPressPluginToken(input.accessToken);
   if (!auth) return { accepted: false };
+  // TPIG (Phase B, WS-C) USE gate: an inbound sync for the token's company needs the plugin agreement in force
+  // (THE central gate) before anything is stored. Throws TpigAgreementRequired/Unreadable (route: 403/503).
+  await assertIntegrationAgreement({ organizationId: auth.companyId, providerKey: 'cms:wordpress_plugin' });
   const payload = input.payload ?? {};
   const eventKey = input.idempotencyKey ?? `${input.eventType}:${hashSecret(JSON.stringify(payload)).slice(0, 24)}`;
   const replay = validateReplay(input.timestamp);

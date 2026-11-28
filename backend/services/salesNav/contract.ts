@@ -181,7 +181,7 @@ export function canonicalMemberId(raw: unknown): string | null {
 
 // -- 5. the job model --------------------------------------------------------------------------------------------
 export const SALESNAV_RUN_STATUSES = [
-  'queued', 'running', 'paused_daily_cap', 'auth_expired',
+  'queued', 'running', 'paused_daily_cap', 'auth_expired', 'paused_engine_unavailable',
   'completed', 'rate_limited', 'refused', 'failed', 'cancelled', 'unknown',
 ] as const;
 
@@ -190,10 +190,17 @@ export const SALESNAV_RUN_STATUSES = [
  *   paused_daily_cap  the member's cap was reached: resumes AUTOMATICALLY after the UTC day reset (shown honestly as
  *                     "paused for today's limit - resumes tomorrow", with Cancel).
  *   auth_expired      LinkedIn logged out / checkpoint: WAITS for the user to reconnect and resume (or Cancel).
+ *   paused_engine_unavailable  (Workstream D, 20270315000020) the ENGINE stopped, not LinkedIn: its lease renewal
+ *                     could not be confirmed before it opened the reserved page (lease_unconfirmed), or the engine
+ *                     is going offline (engine_offline). WAITS for a resume (or Cancel); a resume with an uncertain
+ *                     page still waits for reconciliation. Replaces closing such a run failed / transport_error.
  * A resumed run first RE-VERIFIES its position (else unknown / page_position_mismatch) and the login (else
  * auth_expired). Replaces v1's terminal 'partial_capped'.
  */
-export const SALESNAV_RESUMABLE_STATUSES = ['paused_daily_cap', 'auth_expired'] as const;
+export const SALESNAV_RESUMABLE_STATUSES = ['paused_daily_cap', 'auth_expired', 'paused_engine_unavailable'] as const;
+
+/** Every NON-terminal status (073 + 020: the one-open-run-per-member index and the closed_at CHECK use this set). */
+export const SALESNAV_OPEN_STATUSES = ['queued', 'running', ...SALESNAV_RESUMABLE_STATUSES] as const;
 
 /**
  * v1.2 (a9 / 7c, 2026-11-20). A run with no page result within this window is STALE: it is closed 'unknown'
@@ -232,8 +239,13 @@ export const SALESNAV_TERMINAL_STATUSES = Object.keys(SALESNAV_STATUS_CODES) as 
 export const SALESNAV_PAUSE_CODES = {
   paused_daily_cap: ['daily_cap'],
   auth_expired: ['logged_out', 'checkpoint'],
+  paused_engine_unavailable: ['lease_unconfirmed', 'engine_offline'],
 } as const;
 export type SalesNavResumableStatus = keyof typeof SALESNAV_PAUSE_CODES;
+
+/** The pauses a ROUTE (engine) may report; paused_daily_cap is the server's own (decideNextPage). */
+export const SALESNAV_ROUTE_REPORTABLE_PAUSES = ['auth_expired', 'paused_engine_unavailable'] as const;
+export type SalesNavRouteReportablePause = (typeof SALESNAV_ROUTE_REPORTABLE_PAUSES)[number];
 
 /**
  * Map a vendor's network distance onto connection_degree (1..3). Unipile: 'DISTANCE_1'..'DISTANCE_3'; out of network,

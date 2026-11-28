@@ -221,7 +221,7 @@ export function reconcileRunPage(
 }
 
 /** The engine-reported stops a not-attempted release may carry (the pause, and the route-reportable closes). */
-export type NotAttemptedStopStatus = 'auth_expired' | 'rate_limited' | 'refused' | 'failed';
+export type NotAttemptedStopStatus = 'auth_expired' | 'paused_engine_unavailable' | 'rate_limited' | 'refused' | 'failed';
 
 /**
  * Review 3 R3-3 (wire contract W3): the LIVE holder stops the run - an auth_expired pause or a route-reportable close -

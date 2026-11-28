@@ -57,6 +57,8 @@
  */
 
 import { supabase } from '../../db/supabaseClient';
+import { integrationUseDecisionFor, socialProviderKey } from '../tpig/integrationGate';
+import { resolvePublishingOrganization } from '../creator/publishingOrganizationResolver';
 import { ownedDbTable } from '../../db/writeOwner';
 import {
   getScheduledPost,
@@ -696,6 +698,25 @@ export async function resumeThreadPublish(input: {
       failed_count: 0,
       blocked_count: 0,
       message: 'Thread root is missing social_account_id or user_id; cannot resume',
+      timestamp,
+    };
+  }
+  // TPIG (Phase B, WS-C) USE gate: an operator resume publishes with the TENANT's connected account, so the tenant's
+  // provider agreement must be in force (THE central gate; company resolved server-side from the thread's own
+  // account; unresolvable -> closed). A refusal publishes nothing and writes nothing. Mode 'off' (default): no read.
+  const tpigUse = await integrationUseDecisionFor({
+    providerKey: socialProviderKey((root as any).platform),
+    resolveOrganizationId: () => resolvePublishingOrganization({ socialAccountId }),
+  });
+  if (tpigUse.use === false) {
+    return {
+      status: 'FAILED',
+      root_id: input.root_scheduled_post_id,
+      total_nodes: 0,
+      published_count: 0,
+      failed_count: 0,
+      blocked_count: 0,
+      message: `Resume blocked: integration agreement not in force (${tpigUse.reason})`,
       timestamp,
     };
   }

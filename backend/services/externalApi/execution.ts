@@ -28,6 +28,7 @@ import { ownedDbTable } from '../../db/writeOwner';
 // sent to approved destinations — never process.env[anyName].
 import { createSourceEnvResolver } from './envResolutionPolicy';
 import { reportableMissingEnvName } from './credentialReference';
+import { integrationUseDecision } from '../tpig/integrationGate';
 
 const UNKNOWN_ORG = '00000000-0000-0000-0000-000000000000';
 
@@ -523,6 +524,18 @@ export async function executeWithAccountLoop(input: {
   companyId: string | null;
   recordHealth: boolean;
 }): Promise<AccountLoopResult> {
+  // TPIG (Phase B, WS-C) USE gate: a source OWNED by a company (tenant-defined, or a request approved for it:
+  // source.company_id) is that company's custom-API integration, so THE central gate decides before any request.
+  // Platform-owned catalogue sources (company_id null - Omnivyra's own keys) are not a tenant integration and are
+  // not gated here (their per-company enablement is gated at /api/external-apis/access and company-config).
+  // 'enforce' + closed: no request, the skip is logged. Mode 'off' (default): reads nothing.
+  if (input.source.company_id) {
+    const tpigUse = await integrationUseDecision({ organizationId: input.source.company_id, providerKey: 'custom_api:tenant_defined' });
+    if (tpigUse.use === false) {
+      console.warn('EXTERNAL_API_TPIG_REFUSED', { source: input.source.name, sourceId: input.source.id, reason: tpigUse.reason });
+      return { success: false, payload: null, accountId: null, exhausted: false, clientError: true, missingEnv: [], health: null, healthScore: null };
+    }
+  }
   const accountSlots: Array<ProviderAccount | null> =
     input.allAccounts.length > 0 ? input.allAccounts : [null];
 

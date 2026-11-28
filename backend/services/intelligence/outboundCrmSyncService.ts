@@ -33,6 +33,7 @@ import crypto from 'crypto';
 import { ownedDbTable } from '../../db/writeOwner';
 import { recordComplianceAudit, type ComplianceActor } from '../audit/complianceAuditService';
 import { getIntegrations } from '../integrationService';
+import { integrationUseDecision } from '../tpig/integrationGate';
 
 export type OutboundCrmProvider = 'hubspot' | 'salesforce' | 'zoho' | 'webhook_only';
 export type OutboundCrmEvent = 'create' | 'update' | 'stage_change' | 'closed_won';
@@ -332,6 +333,11 @@ export async function syncToCrm(input: OutboundSyncInput): Promise<OutboundSyncR
   if (NATIVE_PROVIDERS.includes(input.provider)) {
     return refuse(`${input.provider} outbound sync is not available: no tenant-owned ${input.provider} credential exists (native CRM connectors are not implemented); nothing was sent`, preKey);
   }
+
+  // TPIG (Phase B, WS-C) USE gate: delivering to the tenant's lead webhook needs the webhook agreement in force (THE
+  // central gate). 'enforce' + closed: refused and recorded, nothing sent. Mode 'off' (default): reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: companyId, entryPoint: 'integration:lead_webhook' });
+  if (tpigUse.use === false) return refuse(`integration agreement not in force (${tpigUse.reason}); nothing was sent`, preKey);
 
   // webhook_only — the tenant's own lead_webhook destination.
   const dest = await resolveWebhookDestination(companyId);

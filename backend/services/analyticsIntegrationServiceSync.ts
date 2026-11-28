@@ -1,5 +1,6 @@
 /** Analytics integration — sync jobs, aggregation, entrypoints — split from analyticsIntegrationService.ts (barrel preserved; importers unchanged). */
 import { decodeOAuthState, encodeOAuthState } from '../auth/oauthState';
+import { integrationUseDecision } from './tpig/integrationGate';
 import { decryptCredential, encryptCredential } from '../auth/credentialEncryption';
 import { getAnalyticsProviderConfig } from './analyticsProviderConfigService';
 import { ownedDbTable } from '../db/writeOwner';
@@ -496,15 +497,26 @@ export async function getValidAccessTokenForIntegration(integrationId: string): 
 }
 
 export async function getValidAccessTokenForCompany(companyId: string): Promise<string | null> {
+  // TPIG (Phase B, WS-C) USE gate: the company's Google Analytics token is handed out only while its agreement is in
+  // force (THE central gate); a refusal is "not connected" (callers' existing path), reason logged. Off: no read.
+  if (!(await analyticsUseAllowed(companyId, 'analytics:google_analytics'))) return null;
   const integration = await getAnalyticsIntegration(companyId);
   if (!integration || integration.status !== 'connected') return null;
   return getValidAccessTokenForIntegration(integration.id);
 }
 
 export async function getValidSearchConsoleAccessTokenForCompany(companyId: string): Promise<string | null> {
+  if (!(await analyticsUseAllowed(companyId, 'analytics:google_search_console'))) return null; // TPIG USE gate (see above)
   const integration = await getAnalyticsIntegrationForProvider(companyId, GSC_PROVIDER);
   if (!integration || integration.status !== 'connected') return null;
   return getValidAccessTokenForIntegration(integration.id);
+}
+
+/** TPIG USE adapter for Google analytics: true = use allowed; a refusal is logged with its reason. */
+async function analyticsUseAllowed(companyId: string, providerKey: string): Promise<boolean> {
+  const use = await integrationUseDecision({ organizationId: companyId, providerKey });
+  if (use.use === false) console.warn('[analytics] provider use skipped', { company_id: companyId, reason: use.reason });
+  return use.use;
 }
 
 export async function listGoogleAnalyticsProperties(
@@ -514,7 +526,9 @@ export async function listGoogleAnalyticsProperties(
   const integration = await getAnalyticsIntegration(companyId);
   if (!integration) return [];
 
-  if (options.syncRemote !== false) {
+  // TPIG (Phase B, WS-C): the remote property refresh is a provider USE - skipped while the agreement is not in force
+  // (the stored list is still returned). Mode 'off' (default): no read.
+  if (options.syncRemote !== false && (await analyticsUseAllowed(companyId, 'analytics:google_analytics'))) {
     const accessToken = await getValidAccessTokenForIntegration(integration.id);
     if (accessToken) {
       const remoteProperties = await fetchGAAccountsAndProperties(accessToken);
@@ -541,7 +555,7 @@ export async function listSearchConsoleProperties(
   const integration = await getAnalyticsIntegrationForProvider(companyId, GSC_PROVIDER);
   if (!integration) return [];
 
-  if (options.syncRemote !== false) {
+  if (options.syncRemote !== false && (await analyticsUseAllowed(companyId, 'analytics:google_search_console'))) {
     const accessToken = await getValidAccessTokenForIntegration(integration.id);
     if (accessToken) {
       const remoteSites = await fetchSearchConsoleSites(accessToken);

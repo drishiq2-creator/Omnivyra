@@ -59,10 +59,21 @@
 --     falls back to the ordinary stop, i.e. uncertain - fail safe).
 --   * review 3 R3-3: reconciliation is a compare-and-set on the generation the operator inspected
 --     (p_expected_generation): a run that changed since is 'generation_mismatch' and nothing is written.
+--   * Workstream D (2026-11-28): an ENGINE STOP is resumable. The live holder whose lease renewal could not be
+--     confirmed before it opened the reserved page (or whose engine is going offline) pauses the run
+--     'paused_engine_unavailable' (codes lease_unconfirmed | engine_offline) instead of closing it failed /
+--     transport_error. With pageDisposition 'not_attempted' it goes through salesnav_run_lease_stop_not_attempted
+--     (reservation + lease released, generation + 1, nothing uncertain): the run stays resumable. Without it, the
+--     ordinary pause records the reserved page as uncertain (fence trigger) and resume waits for reconciliation.
 --
--- STATUS VOCABULARY: unchanged. 073's status/code CHECK is not touched. The only transition added is the
--- reconciliation reopen unknown/response_lost -> running (closed_at cleared, 073 CHECK holds), which requires the
--- recorded uncertain page and an actor.
+-- STATUS VOCABULARY: ONE resumable status is added (Workstream D): 'paused_engine_unavailable' with the closed code
+-- set ('lease_unconfirmed', 'engine_offline'). 073's CHECK may already be applied, so it is NOT edited there: section
+-- 2b DROPs and re-ADDs 073's NAMED constraints salesnav_extraction_runs_status_code and _closed_at (073's exact pairs
+-- plus the one new pair / open status) and rebuilds the one-open-run-per-member unique index with the new open status
+-- (a paused run keeps its member's slot, like 073's two pauses). The rollback restores 073's exact definitions and
+-- refuses while any run is in the new status. The only other transition added is the reconciliation reopen
+-- unknown/response_lost -> running (closed_at cleared, 073 CHECK holds), which requires the recorded uncertain page and
+-- an actor.
 --
 -- SECURITY. Every callable function (seven): SECURITY DEFINER, SET search_path = public, pg_temp, REVOKE ALL FROM PUBLIC, anon,
 -- authenticated, EXECUTE granted to service_role only; postconditions prove it both ways. The internal helper and
@@ -127,7 +138,8 @@ BEGIN
     ('salesnav_extraction_runs_uncertain_page',
      'uncertain_page_index IS NULL OR (uncertain_page_index BETWEEN 0 AND 1000 AND ('
      || '(status = ''unknown'' AND status_code = ''response_lost'') '
-     || 'OR status IN (''paused_daily_cap'', ''auth_expired'', ''cancelled'', ''refused'', ''failed'', ''rate_limited'')))'),
+     || 'OR status IN (''paused_daily_cap'', ''auth_expired'', ''paused_engine_unavailable'', '
+     || '''cancelled'', ''refused'', ''failed'', ''rate_limited'')))'),
     ('salesnav_extraction_runs_engine_selection_reason',
      'engine_selection_reason IS NULL OR engine_selection_reason IN '
      || '(''extension_eligible'', ''playwright_eligible'', ''customer_intervention_required'')'),
@@ -156,6 +168,34 @@ BEGIN
 END
 $srl_checks$;
 
+-- 2b. Workstream D: the resumable ENGINE STOP status (073's named CHECKs + open-run index, widened by DROP/ADD) -----
+--     Re-running is a no-op in effect (the same definitions are re-created). 073's original text is restored by the
+--     rollback, byte-for-byte the same pairs.
+ALTER TABLE public.salesnav_extraction_runs DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_status_code;
+ALTER TABLE public.salesnav_extraction_runs ADD CONSTRAINT salesnav_extraction_runs_status_code CHECK (
+       (status IN ('queued', 'running') AND status_code IS NULL)
+    OR (status = 'paused_daily_cap' AND status_code = 'daily_cap')
+    OR (status = 'auth_expired'     AND status_code IN ('logged_out', 'checkpoint'))
+    OR (status = 'paused_engine_unavailable' AND status_code IN ('lease_unconfirmed', 'engine_offline'))
+    OR (status = 'completed'        AND status_code IN ('no_next_page', 'empty_first_page'))
+    OR (status = 'rate_limited'     AND status_code IN ('site_rate_limit', 'vendor_rate_limit'))
+    OR (status = 'refused'          AND status_code IN ('gate_closed', 'url_not_allowed', 'member_unresolved',
+                                                        'member_mismatch', 'quota_unreadable',
+                                                        'reader_version_unsupported'))
+    OR (status = 'failed'           AND status_code IN ('dom_changed', 'vendor_error', 'transport_error', 'internal_error'))
+    OR (status = 'cancelled'        AND status_code = 'user_cancelled')
+    OR (status = 'unknown'          AND status_code IN ('page_unconfirmed', 'structure_unrecognised',
+                                                        'next_page_unreadable', 'page_position_mismatch',
+                                                        'page_repeated', 'run_stale', 'response_lost'))
+  );
+ALTER TABLE public.salesnav_extraction_runs DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_closed_at;
+ALTER TABLE public.salesnav_extraction_runs ADD CONSTRAINT salesnav_extraction_runs_closed_at CHECK (
+    (status IN ('queued', 'running', 'paused_daily_cap', 'auth_expired', 'paused_engine_unavailable')) = (closed_at IS NULL));
+DROP INDEX IF EXISTS public.salesnav_extraction_runs_one_open_per_member;
+CREATE UNIQUE INDEX IF NOT EXISTS salesnav_extraction_runs_one_open_per_member
+  ON public.salesnav_extraction_runs (member_id)
+  WHERE status IN ('queued', 'running', 'paused_daily_cap', 'auth_expired', 'paused_engine_unavailable');
+
 -- 3. the fencing invariant, for EVERY writer (also a direct table UPDATE): the generation never decreases, and the
 --    holder (instance or engine) never changes without a new generation. Review 2 S4-2: a reservation of a
 --    lease-managed run cleared by a pause / close (not by the page record, which advances the position, and not by
@@ -178,7 +218,7 @@ BEGIN
   IF OLD.lease_generation > 0 AND NEW.lease_generation = OLD.lease_generation
      AND OLD.pending_page_index IS NOT NULL AND NEW.pending_page_index IS NULL
      AND NEW.next_page_index = OLD.next_page_index THEN
-    IF NEW.status IN ('paused_daily_cap', 'auth_expired', 'cancelled', 'refused', 'failed', 'rate_limited') THEN
+    IF NEW.status IN ('paused_daily_cap', 'auth_expired', 'paused_engine_unavailable', 'cancelled', 'refused', 'failed', 'rate_limited') THEN
       NEW.uncertain_page_index := OLD.pending_page_index;
     ELSIF NEW.status = 'unknown' AND NEW.status_code = 'run_stale' THEN
       NEW.status_code := 'response_lost';
@@ -411,7 +451,7 @@ $$;
 --    'confirmed_not_sent'  an actor states the reserved page was provably NOT read: the run reopens at that page
 --                          (unknown -> running), lease free, generation + 1 (the cap already spent stays spent).
 --    'outcome_unknown'     the run stays unknown/response_lost (recorded no-op answer).
---    paused (paused_daily_cap / auth_expired) with an uncertain page (review 2 S4-2):
+--    paused (paused_daily_cap / auth_expired / paused_engine_unavailable) with an uncertain page (review 2 S4-2):
 --    'confirmed_not_sent'  the uncertain page is cleared; the run stays paused and may be resumed ('cleared').
 --    'outcome_unknown'     the page may have been read: the run closes unknown/response_lost ('closed_unknown').
 CREATE OR REPLACE FUNCTION public.salesnav_run_lease_reconcile(
@@ -442,13 +482,13 @@ BEGIN
   END IF;
   IF r.uncertain_page_index IS NULL
      OR NOT ((r.status = 'unknown' AND r.status_code IS NOT DISTINCT FROM 'response_lost')
-             OR r.status IN ('paused_daily_cap', 'auth_expired')) THEN
+             OR r.status IN ('paused_daily_cap', 'auth_expired', 'paused_engine_unavailable')) THEN
     RETURN QUERY SELECT 'not_reconcilable'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   IF p_page_index IS NULL OR p_page_index <> r.uncertain_page_index THEN
     RETURN QUERY SELECT 'page_mismatch'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
-  IF r.status IN ('paused_daily_cap', 'auth_expired') THEN
+  IF r.status IN ('paused_daily_cap', 'auth_expired', 'paused_engine_unavailable') THEN
     IF p_resolution = 'outcome_unknown' THEN
       UPDATE public.salesnav_extraction_runs
          SET status = 'unknown', status_code = 'response_lost', closed_at = now(), retry_after_at = NULL,
@@ -489,7 +529,8 @@ $$;
 
 -- 9b. review 3 R3-3 (wire contract W3): the LIVE holder stops with its reservation NOT ATTEMPTED ------------------
 --     It never navigated to the reserved page (proved by the engine: a login wall / checkpoint seen before
---     navigation, a renew failure before navigation). One locked update: the run pauses (auth_expired) or closes
+--     navigation, a renew failure before navigation). One locked update: the run pauses (auth_expired, or Workstream
+--     D's paused_engine_unavailable: the lease renewal was not confirmed before the page was opened) or closes
 --     (a route-reportable terminal), the reservation is cleared, the lease is released and the generation bumped -
 --     so the fence trigger does not record the page as uncertain (that branch is for a stop that keeps the
 --     generation). The cap already consumed for the page stays spent (never refunded). Refused - nothing changes -
@@ -505,7 +546,8 @@ AS $$
 DECLARE
   r public.salesnav_extraction_runs%ROWTYPE;
 BEGIN
-  IF p_status IS NULL OR p_status NOT IN ('auth_expired', 'rate_limited', 'refused', 'failed') OR p_code IS NULL THEN
+  IF p_status IS NULL OR p_status NOT IN ('auth_expired', 'paused_engine_unavailable', 'rate_limited', 'refused', 'failed')
+     OR p_code IS NULL THEN
     RETURN QUERY SELECT 'reason_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
   END IF;
   SELECT * INTO r FROM public.salesnav_extraction_runs
@@ -528,7 +570,7 @@ BEGIN
   BEGIN
     UPDATE public.salesnav_extraction_runs
        SET status = p_status, status_code = p_code, retry_after_at = p_retry_after_at,
-           closed_at = CASE WHEN p_status = 'auth_expired' THEN NULL ELSE now() END,
+           closed_at = CASE WHEN p_status IN ('auth_expired', 'paused_engine_unavailable') THEN NULL ELSE now() END,
            pending_page_index = NULL, pending_granted = NULL,
            lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1,
            updated_at = now(), last_activity_at = now()
@@ -688,13 +730,29 @@ BEGIN
                            'salesnav_extraction_runs_engine_selection_detail', 'salesnav_extraction_runs_engine_selection_pair',
                            'salesnav_extraction_runs_intervention_not_running',
                            'salesnav_extraction_runs_reconcile_resolution', 'salesnav_extraction_runs_reconcile_record',
-                           -- 073's own CHECKs are untouched
+                           -- 073's CHECKs (status_code / closed_at re-created by section 2b, the rest untouched)
                            'salesnav_extraction_runs_status_code', 'salesnav_extraction_runs_active_route',
                            'salesnav_extraction_runs_pending', 'salesnav_extraction_runs_closed_at'] LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass AND conname = c) THEN
       RAISE EXCEPTION 'SRL postcondition: constraint % is missing', c;
     END IF;
   END LOOP;
+  -- Workstream D: the widened vocabulary is what is in force (CHECK, closed_at, the open-run index)
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
+                  AND conname = 'salesnav_extraction_runs_status_code'
+                  AND pg_get_constraintdef(oid) LIKE '%paused_engine_unavailable%lease_unconfirmed%engine_offline%') THEN
+    RAISE EXCEPTION 'SRL postcondition: the status/code CHECK does not admit paused_engine_unavailable';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
+                  AND conname = 'salesnav_extraction_runs_closed_at'
+                  AND pg_get_constraintdef(oid) LIKE '%paused_engine_unavailable%') THEN
+    RAISE EXCEPTION 'SRL postcondition: the closed_at CHECK does not treat paused_engine_unavailable as open';
+  END IF;
+  SELECT count(*) INTO v_n FROM pg_indexes
+   WHERE schemaname = 'public' AND tablename = 'salesnav_extraction_runs'
+     AND indexname = 'salesnav_extraction_runs_one_open_per_member'
+     AND indexdef LIKE 'CREATE UNIQUE INDEX%(member_id) WHERE%paused_engine_unavailable%';
+  IF v_n <> 1 THEN RAISE EXCEPTION 'SRL postcondition: the one-open-run index does not hold paused_engine_unavailable'; END IF;
   -- review 4 F-4: the single-flight submission claim exists and is an APPLICATION column (written by the store)
   IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
                   AND attname = 'page_submit_claimed_at' AND NOT attisdropped) THEN

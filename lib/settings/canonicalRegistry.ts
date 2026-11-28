@@ -46,12 +46,19 @@ export const SETTINGS_ROUTE_SECURITY = '/settings/security' as const;
 export const SETTINGS_ROUTE_INTEGRATIONS = '/integrations?focus=website' as const;
 
 /**
+ * TPIG (Phase B): the company's third-party integration agreements - catalogue, acceptance history, documents.
+ * Any member sees status; Company Admins see full records. Not linked from the header menus yet (owner decision).
+ */
+export const SETTINGS_ROUTE_INTEGRATION_GOVERNANCE = '/settings/integration-governance' as const;
+
+/**
  * Master object form (use the named constants above for type-narrowing imports).
  */
 export const SETTINGS_ROUTES = {
   companyAdminAccess: SETTINGS_ROUTE_COMPANY_ADMIN_ACCESS,
   security:           SETTINGS_ROUTE_SECURITY,
   integrations:       SETTINGS_ROUTE_INTEGRATIONS,
+  integrationGovernance: SETTINGS_ROUTE_INTEGRATION_GOVERNANCE,
 } as const;
 
 export type SettingsRouteKey = keyof typeof SETTINGS_ROUTES;
