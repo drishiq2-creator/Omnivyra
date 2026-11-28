@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { loadRpaSession } from './rpaSessionStore';
+import { loadRpaSession, markRpaSessionReauthRequired, type RpaSessionKey } from './rpaSessionStore';
+import { detectLoginWall } from './rpaLoginWall';
 import { resolveSelector, waitForAny, type ResolverCandidate } from './selectorResolver';
 import { makeCancellationChecker, RpaCancelledError, type CancellationChecker } from './rpaCancellationChecker';
 import { saveRpaArtifact } from './rpaArtifactStore';
@@ -143,7 +144,21 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
     return { success: false, error: 'RPA_PLAYWRIGHT_NOT_INSTALLED' };
   }
 
-  const storageState = await loadRpaSession(task.organization_id, task.platform);
+  // The session of exactly this tenant + provider account. loadRpaSession selects by all
+  // three key columns and verifies the decrypted identity before returning anything;
+  // a missing account, a non-active row or any mismatch is "no session" (fail closed).
+  const sessionKey: RpaSessionKey = {
+    organizationId: task.organization_id,
+    platform: task.platform,
+    providerAccountId: task.provider_account_id ?? '',
+  };
+  if (!sessionKey.providerAccountId.trim()) {
+    console.warn('[rpaPlaywrightRunner] RPA_SESSION_ACCOUNT_UNSPECIFIED: task names no provider account', {
+      organizationId: task.organization_id, platform: task.platform,
+    });
+    return { success: false, error: 'RPA_NO_SESSION' };
+  }
+  const storageState = await loadRpaSession(sessionKey);
   if (!storageState) {
     return { success: false, error: 'RPA_NO_SESSION' };
   }
@@ -171,6 +186,15 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
     await checkpoint(cancelled);
     await page.goto(script.targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     await page.waitForTimeout(500);
+
+    // Login wall: the restored session is no longer authenticated. Nothing has been
+    // touched yet, so this is a definite failure; the stored session is wiped and the
+    // account needs a new login (reauth_required).
+    const landedUrl = typeof page.url === 'function' ? page.url() : null;
+    if (detectLoginWall(task.platform, { url: landedUrl }).loginWall) {
+      await markRpaSessionReauthRequired(sessionKey, 'login_wall', { source: 'rpa_runner' });
+      return { success: false, error: 'RPA_SESSION_LOGIN_WALL' };
+    }
 
     for (const step of script.steps) {
       await runStep(page, step, cancelled, markInteracted);

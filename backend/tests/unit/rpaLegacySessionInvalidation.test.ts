@@ -81,6 +81,13 @@ jest.mock('../../services/platformTokenService', () => ({
   getPlatformsWithActiveSocialAccountsForOrg: async () => [],
 }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
+// Runner env seam (no browser, no probe launch): the Playwright module the runner sees.
+const mockPlaywright: { current: unknown } = { current: null };
+jest.mock('../../services/rpaWorker/rpaEnv', () => ({
+  rpaEnvReady: async () => ({ ok: true }),
+  isProbeFailure: () => false,
+  loadPlaywrightModule: async () => mockPlaywright.current,
+}));
 
 /* eslint-disable @typescript-eslint/no-var-requires */
 const store = require('../../services/rpaWorker/rpaSessionStore');
@@ -99,13 +106,28 @@ const MARKER = { format: 'omnivyra.rpa_session.invalidated', reason: 'legacy_pla
 const FUTURE = () => new Date(Date.now() + 3_600_000).toISOString();
 const PAST = () => new Date(Date.now() - 60_000).toISOString();
 
-const sealFor = (org: string, platform: string, key = KEY_A) => {
+// rpa_sessions is keyed by (organization, platform, provider account) — 20270315000010.
+const ACCT = 'acct-fake-1';
+const keyOf = (org: string, platform: string, account = ACCT) => ({ organizationId: org, platform, providerAccountId: account });
+/** A sealed session: { envelope, keyId } (the row stores both). */
+const sealFor = (org: string, platform: string, key = KEY_A, account = ACCT) => {
   const prev = mockConfig.ENCRYPTION_KEY;
   mockConfig.ENCRYPTION_KEY = key;
-  try { return store.sealRpaSession(org, platform, STATE); } finally { mockConfig.ENCRYPTION_KEY = prev; }
+  try { return store.sealRpaSession(keyOf(org, platform, account), STATE); } finally { mockConfig.ENCRYPTION_KEY = prev; }
 };
-const row = (org: string, platform: string, storage_state: unknown, expires_at: string | null = null): Row =>
-  ({ id: `${org}-${platform}`, organization_id: org, platform, storage_state, expires_at, account_tier: null });
+const isSealed = (v: any): v is { envelope: unknown; keyId: string } => !!v && typeof v === 'object' && 'envelope' in v && 'keyId' in v;
+/** A row as the store writes it: a sealed session is 'active'; anything else is a non-active legacy / marker row. */
+const row = (org: string, platform: string, storage_state: unknown, expires_at: string | null = null): Row => {
+  const sealed = isSealed(storage_state) ? storage_state : null;
+  return {
+    id: `${org}-${platform}`, organization_id: org, platform,
+    provider_account_id: ACCT,
+    storage_state: sealed ? sealed.envelope : storage_state,
+    encryption_key_id: sealed ? sealed.keyId : null,
+    session_state: sealed ? 'active' : 'reauth_required',
+    expires_at, account_tier: null,
+  };
+};
 
 let consoleSpies: jest.SpyInstance[] = [];
 const loggedText = () => consoleSpies
@@ -132,38 +154,38 @@ afterEach(() => {
 describe('worker loader refuses invalidated and plaintext rows', () => {
   it('invalidated marker → loadRpaSession null; logs a fixed code, no content', async () => {
     mockTables.rpa_sessions.push(row(ORG_A, 'linkedin', MARKER, FUTURE()));
-    expect(await store.loadRpaSession(ORG_A, 'linkedin')).toBeNull();
+    expect(await store.loadRpaSession(keyOf(ORG_A, 'linkedin'))).toBeNull();
     expect(loggedText()).toContain('RPA_SESSION_INVALIDATED_REFUSED');
   });
 
   it('legacy plaintext → loadRpaSession null; cookie never logged', async () => {
     mockTables.rpa_sessions.push(row(ORG_A, 'linkedin', STATE));
-    expect(await store.loadRpaSession(ORG_A, 'linkedin')).toBeNull();
+    expect(await store.loadRpaSession(keyOf(ORG_A, 'linkedin'))).toBeNull();
     expect(loggedText()).toContain('RPA_SESSION_PLAINTEXT_REFUSED');
   });
 
   it('the Playwright runner refuses a marker row with RPA_NO_SESSION before launching a browser', async () => {
     mockTables.rpa_sessions.push(row(ORG_A, 'linkedin', MARKER));
+    // Base runner has no deps-injection seam: rpaEnv is module-mocked above.
     const launch = jest.fn();
     const url = 'https://www.linkedin.com/feed/update/urn:li:activity:1/';
-    const r = await runRpaScript(
-      { tenant_id: ORG_A, organization_id: ORG_A, platform: 'linkedin', action_type: 'like', target_url: url, text: null, action_id: 'act-1' },
-      { targetUrl: url, steps: [{ kind: 'wait_for_any', selectors: ['button.like'] }] },
-      {
-        envReady: async () => ({ ok: true as const }),
-        loadPlaywright: async () => ({ chromium: { launch } }),
-        loadSession: store.loadRpaSession,
-        makeCancellationChecker: () => async () => false,
-        saveArtifact: async () => null,
-      },
-    );
-    expect(r).toMatchObject({ success: false, error: 'RPA_NO_SESSION', may_have_acted: false });
-    expect(launch).not.toHaveBeenCalled();
+    mockPlaywright.current = { chromium: { launch } };
+    try {
+      const r = await runRpaScript(
+        { tenant_id: ORG_A, organization_id: ORG_A, platform: 'linkedin', action_type: 'like', target_url: url, text: null, action_id: 'act-1', provider_account_id: ACCT },
+        { targetUrl: url, steps: [{ kind: 'wait_for_any', selectors: [{ css: 'button.like' }] }] },
+      );
+      expect(r).toMatchObject({ success: false, error: 'RPA_NO_SESSION' });
+      expect(r.outcome_unknown).toBeFalsy();
+      expect(launch).not.toHaveBeenCalled();
+    } finally {
+      mockPlaywright.current = null;
+    }
   });
 
   it('a valid envelope still loads (control)', async () => {
     mockTables.rpa_sessions.push(row(ORG_A, 'linkedin', sealFor(ORG_A, 'linkedin'), FUTURE()));
-    expect(await store.loadRpaSession(ORG_A, 'linkedin')).toEqual(STATE);
+    expect(await store.loadRpaSession(keyOf(ORG_A, 'linkedin'))).toEqual(STATE);
   });
 
   it('getRpaAccountTier ignores a marker row', async () => {
@@ -175,7 +197,7 @@ describe('worker loader refuses invalidated and plaintext rows', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 describe('checkRpaSessionRow', () => {
   const check = (ss: unknown, exp: string | null = null, org = ORG_A, p = 'linkedin') =>
-    store.checkRpaSessionRow({ storage_state: ss, expires_at: exp }, org, p);
+    store.checkRpaSessionRow({ storage_state: isSealed(ss) ? ss.envelope : ss, expires_at: exp }, keyOf(org, p));
 
   it('classifies every unusable shape as reauth_required with a reason', () => {
     expect(check(STATE)).toEqual({ status: 'reauth_required', reason: 'legacy_plaintext' });

@@ -127,7 +127,7 @@ function normalize(p: string): string {
  * The decrypted state is discarded inside the check and never logged.
  *
  * Tenant isolation: rows are filtered by organization_id AND each row's
- * ciphertext must be bound to that same organization + platform.
+ * ciphertext must be bound to that same organization + platform + provider account.
  */
 async function loadRpaSessionPlatforms(organizationId: string): Promise<{
   connected: Set<string>;
@@ -139,10 +139,13 @@ async function loadRpaSessionPlatforms(organizationId: string): Promise<{
     const nowMs = Date.now();
     const { data } = await supabase
       .from('rpa_sessions')
-      .select('platform, expires_at, ss_format:storage_state->>format, ss_alg:storage_state->>alg, ss_ciphertext:storage_state->>ciphertext')
+      .select('platform, provider_account_id, session_state, encryption_key_id, expires_at, ss_format:storage_state->>format, ss_alg:storage_state->>alg, ss_ciphertext:storage_state->>ciphertext')
       .eq('organization_id', organizationId);
     type Row = {
       platform?: string;
+      provider_account_id?: string | null;
+      session_state?: string | null;
+      encryption_key_id?: string | null;
       expires_at?: string | null;
       ss_format?: string | null;
       ss_alg?: string | null;
@@ -151,14 +154,23 @@ async function loadRpaSessionPlatforms(organizationId: string): Promise<{
     for (const row of (data || []) as Row[]) {
       if (!row.platform) continue;
       const platform = normalize(row.platform);
+      // One row per provider account: the platform is connected when ANY of this org's
+      // accounts holds a usable session. Each row is checked against its own
+      // (org, platform, account) key, so a row's ciphertext must be bound to it.
       const verdict = checkRpaSessionRow(
         {
           storage_state: { format: row.ss_format, alg: row.ss_alg, ciphertext: row.ss_ciphertext },
           expires_at: row.expires_at ?? null,
+          session_state: row.session_state ?? null,
+          encryption_key_id: row.encryption_key_id ?? null,
+          provider_account_id: row.provider_account_id ?? null,
         },
-        organizationId,
-        // The ciphertext is bound to the stored (lower-cased) platform name.
-        row.platform.toLowerCase(),
+        {
+          organizationId,
+          // The ciphertext is bound to the stored (lower-cased) platform name.
+          platform: row.platform.toLowerCase(),
+          providerAccountId: row.provider_account_id ?? '',
+        },
         nowMs,
       );
       if (verdict.status === 'connected') connected.add(platform);

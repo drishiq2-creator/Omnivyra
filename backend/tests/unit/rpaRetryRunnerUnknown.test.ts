@@ -46,6 +46,8 @@ const launch = jest.fn(async () => ({
 const task = {
   tenant_id: 'org-1', organization_id: 'org-1', platform: 'linkedin', action_type: 'like' as const,
   target_url: 'https://www.linkedin.com/feed/update/urn:1', action_id: 'act-1',
+  // rpa_sessions is keyed by provider account (20270315000010); a task without one is refused.
+  provider_account_id: 'acct-1',
 };
 const LIKE: RpaScript = {
   targetUrl: task.target_url,

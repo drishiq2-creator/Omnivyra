@@ -9,8 +9,10 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
  * the blob in a secure context.
  *
  * Returns: { status: 'pending' | 'registered' | 'reauth_required', reauth_reason?, last_login_at?, expires_at?, account_tier? }
- * (reauth_reason: 'legacy_plaintext' | 'invalidated' — a legacy plaintext row,
- *  or one scrubbed by migration 20261231000010; both require a new login)
+ * (reauth_reason: any RpaSessionReauthReason — e.g. 'legacy_plaintext', 'invalidated'
+ *  (scrubbed by migration 20270315000010), 'expired', 'revoked'; all require a new login)
+ * One row per provider account: 'registered' when ANY of the org's accounts on this
+ * platform holds a usable session (accounts_connected counts them).
  * (account_tier is reported only when server-verified; never a client claim)
  */
 
@@ -18,10 +20,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 
 import { verifyRpaAuthToken } from '../../../../backend/services/rpaWorker/rpaAuthTokens';
 import { supabase } from '../../../../backend/db/supabaseClient';
-import {
-  isEncryptedSessionEnvelope,
-  structuralReauthReason,
-} from '../../../../backend/services/rpaWorker/rpaSessionStore';
+import { checkRpaSessionRow } from '../../../../backend/services/rpaWorker/rpaSessionStore';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -40,14 +39,34 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const { organization_id, platform } = verified.payload;
 
   try {
-    const { data } = await supabase
+    // One row per provider account (migration 20270315000010). Only the envelope's
+    // format / alg / ciphertext and the tier flag are projected; the stored value is
+    // never returned and a legacy plaintext blob is never fetched.
+    const { data, error } = await supabase
       .from('rpa_sessions')
-      .select('account_tier, last_login_at, expires_at, last_verified_at, storage_state')
+      .select('provider_account_id, session_state, encryption_key_id, account_tier, last_login_at, expires_at, last_verified_at, ss_format:storage_state->>format, ss_alg:storage_state->>alg, ss_ciphertext:storage_state->>ciphertext, ss_tier_verified:storage_state->>account_tier_verified')
       .eq('organization_id', organization_id)
-      .eq('platform', platform)
-      .maybeSingle();
+      .eq('platform', platform);
+    if (error) {
+      // A read failure is not "no session" (never answer pending on an error).
+      return res.status(503).json({ error: 'SESSION_STATUS_UNAVAILABLE' });
+    }
 
-    if (!data) {
+    type Row = {
+      provider_account_id?: string | null;
+      session_state?: string | null;
+      encryption_key_id?: string | null;
+      account_tier?: string | null;
+      last_login_at?: string | null;
+      expires_at?: string | null;
+      last_verified_at?: string | null;
+      ss_format?: string | null;
+      ss_alg?: string | null;
+      ss_ciphertext?: string | null;
+      ss_tier_verified?: string | null;
+    };
+    const rows = (Array.isArray(data) ? data : []) as Row[];
+    if (rows.length === 0) {
       return res.status(200).json({
         status: 'pending',
         organization_id,
@@ -56,22 +75,33 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
     }
 
-    // A legacy plaintext session, or one invalidated at rest, is refused by
-    // the worker; report it as needing re-authentication. The blob itself is
-    // never returned.
-    const storageState = (data as { storage_state?: unknown }).storage_state;
-    const encrypted = isEncryptedSessionEnvelope(storageState);
-    const tierVerified = encrypted
-      && ((data as { storage_state?: { account_tier_verified?: unknown } }).storage_state?.account_tier_verified === true);
+    const verdicts = rows.map((r) => ({
+      row: r,
+      verdict: checkRpaSessionRow(
+        {
+          storage_state: { format: r.ss_format, alg: r.ss_alg, ciphertext: r.ss_ciphertext },
+          expires_at: r.expires_at ?? null,
+          session_state: r.session_state ?? null,
+          encryption_key_id: r.encryption_key_id ?? null,
+          provider_account_id: r.provider_account_id ?? null,
+        },
+        { organizationId: organization_id, platform, providerAccountId: r.provider_account_id ?? '' },
+      ),
+    }));
+    const live = verdicts.filter((v) => v.verdict.status === 'connected');
+    const first = (live[0] ?? verdicts[0]).row;
+    const firstVerdict = (live[0] ?? verdicts[0]).verdict;
+    const tierVerified = live.length > 0 && first.ss_tier_verified === 'true';
     return res.status(200).json({
-      status: encrypted ? 'registered' : 'reauth_required',
-      ...(encrypted ? {} : { reauth_reason: structuralReauthReason(storageState) }),
+      status: live.length > 0 ? 'registered' : 'reauth_required',
+      ...(firstVerdict.status === 'reauth_required' ? { reauth_reason: firstVerdict.reason } : {}),
       organization_id,
       platform,
-      account_tier: tierVerified ? data.account_tier : null,
-      last_login_at: data.last_login_at,
-      expires_at: data.expires_at,
-      last_verified_at: data.last_verified_at,
+      accounts_connected: live.length,
+      account_tier: tierVerified ? first.account_tier ?? null : null,
+      last_login_at: first.last_login_at ?? null,
+      expires_at: first.expires_at ?? null,
+      last_verified_at: first.last_verified_at ?? null,
     });
   } catch (err) {
     console.error('[rpa/auth/callback]', err);

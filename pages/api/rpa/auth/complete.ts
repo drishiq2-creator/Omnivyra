@@ -32,6 +32,8 @@ type Body = {
   capture?: { cookies?: unknown; origins?: unknown };
   account_tier?: string | null;
   expires_at?: string | null;
+  /** Provider account the session belongs to (rpa_sessions key, 20270315000010). */
+  provider_account_id?: string | null;
 };
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -73,7 +75,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(400).json({ error: 'capture yielded zero valid cookies' });
     }
 
-    await saveRpaSession(organization_id, platform, storageState, {
+    // ACTIVATION PREREQUISITE (D2): this is the CLIENT's claim of which provider account
+    // the session belongs to. Before owner #17 is reverted it must be replaced by a
+    // server-side check of the logged-in account (see rpaSessionStore header).
+    const providerAccountId = typeof body.provider_account_id === 'string' ? body.provider_account_id.trim() : '';
+    if (!providerAccountId) return res.status(400).json({ error: 'provider_account_id required' });
+
+    await saveRpaSession({ organizationId: organization_id, platform, providerAccountId }, storageState, {
       account_tier: body.account_tier != null ? String(body.account_tier) : null,
       last_login_at: new Date().toISOString(),
       expires_at: body.expires_at ?? null,
