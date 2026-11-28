@@ -19,6 +19,9 @@
 --   engine_selection_*   the Control Plane's recorded choice of engine and why (closed set)
 --   reconciled_*         review 2 S4-7: WHO decided the last reconciliation, WHEN, WHICH resolution, for WHICH page
 --                        (reconciled_by / reconciled_at / reconcile_resolution / reconciled_page_index; all or none)
+--   page_submit_claimed_at  review 4 F-4: the single-flight claim of the outstanding reservation's /pages submission
+--                        (loop.submitPage claims it before screening + ingesting, the page record clears it). NOT a
+--                        lease column: the application writes it (service_role UPDATE / INSERT like every other column).
 --
 -- RULES (each enforced in SQL below, tested in backend/tests/realschema/salesnav_run_lease.test.ts):
 --   * every reserve (POST /runs/:id/next -> markPendingReservation) and every page record (POST /pages ->
@@ -100,6 +103,8 @@ ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_at timestamptz NULL;
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconcile_resolution text NULL;
 ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS reconciled_page_index integer NULL;
+-- review 4 F-4: single-flight /pages submission (two concurrent submissions of one reservation never both ingest)
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS page_submit_claimed_at timestamptz NULL;
 
 -- 2. constraints (guarded: re-running the file is a no-op) -----------------------------------------------------------
 DO $srl_checks$
@@ -643,6 +648,11 @@ COMMENT ON COLUMN public.salesnav_extraction_runs.lease_generation IS
   'Fencing generation: +1 on every change of holder (claim / handoff / release / uncertain close / reconcile / '
   'engine selection); never decreases (trigger salesnav_extraction_runs_lease_fence). Every reserve and page record '
   'names it; a stale holder matches no row.';
+COMMENT ON COLUMN public.salesnav_extraction_runs.page_submit_claimed_at IS
+  'Review 4 F-4: when the outstanding reservation''s /pages submission was claimed (single flight: a concurrent '
+  'submission of the same reservation is answered PAGE_SUBMIT_IN_PROGRESS and ingests nothing). Cleared by the page '
+  'record, a failed submission and every new reservation; a claim older than SALESNAV_PAGE_SUBMIT_CLAIM_SECONDS '
+  '(store.ts) is void (a crashed submitter).';
 COMMENT ON COLUMN public.salesnav_extraction_runs.uncertain_page_index IS
   'The page whose reservation was outstanding when the lease lapsed, or when a lease-managed run was paused or '
   'closed with it outstanding (it may have been read). Set with unknown/response_lost, a pause (resume waits for '
@@ -685,6 +695,14 @@ BEGIN
       RAISE EXCEPTION 'SRL postcondition: constraint % is missing', c;
     END IF;
   END LOOP;
+  -- review 4 F-4: the single-flight submission claim exists and is an APPLICATION column (written by the store)
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
+                  AND attname = 'page_submit_claimed_at' AND NOT attisdropped) THEN
+    RAISE EXCEPTION 'SRL postcondition: column salesnav_extraction_runs.page_submit_claimed_at is missing';
+  END IF;
+  IF NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', 'page_submit_claimed_at', 'UPDATE') THEN
+    RAISE EXCEPTION 'SRL postcondition: service_role cannot UPDATE page_submit_claimed_at';
+  END IF;
   -- S4-8 / R3-6: service_role writes (UPDATE and INSERT) every column EXCEPT the lease set - both directions, column by
   -- column, and holds no table-level UPDATE or INSERT that would OR them back in
   IF has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE') THEN
@@ -758,7 +776,7 @@ BEGIN
     END IF;
   END LOOP;
 
-  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 11 columns, 11 CHECKs, fence trigger, lease columns neither updatable nor insertable by service_role, 7 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
+  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 11 lease columns + the submission claim, 11 CHECKs, fence trigger, lease columns neither updatable nor insertable by service_role, 7 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
 END
 $verify$;
 

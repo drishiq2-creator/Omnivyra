@@ -62,6 +62,7 @@ ALTER TABLE public.salesnav_extraction_runs
   DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_owner_shape;
 
 ALTER TABLE public.salesnav_extraction_runs
+  DROP COLUMN IF EXISTS page_submit_claimed_at,
   DROP COLUMN IF EXISTS reconciled_page_index,
   DROP COLUMN IF EXISTS reconcile_resolution,
   DROP COLUMN IF EXISTS reconciled_at,
@@ -98,7 +99,8 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
               AND attname IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index',
                               'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at',
-                              'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index')
+                              'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index',
+                              'page_submit_claimed_at')
               AND NOT attisdropped) THEN
     RAISE EXCEPTION 'SRL rollback postcondition: a lease column still exists';
   END IF;
