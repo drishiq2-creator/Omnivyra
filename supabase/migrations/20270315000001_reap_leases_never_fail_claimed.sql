@@ -21,8 +21,21 @@
 -- route (same predicate), and it keeps the bulk guard closed.
 --
 -- WHAT CHANGES
---   * The 'pending'+'browser' expired-lease block no longer writes. It only
---     COUNTS those rows (claimed_unknown) so the cron log still shows them.
+--   * The 'pending'+'browser' expired-lease block no longer writes for an
+--     EXTENSION claim. It only COUNTS those rows (claimed_unknown, a gauge: the
+--     rows open right now, re-counted every call; never summed across calls).
+--   * Review F-3(c): a 'pending'+'browser' row whose EXPIRED lease is held by a
+--     SERVER claimant ('community_ai_scheduler' / 'community_ai_manual_execute')
+--     and was never acknowledged is provably unsent and is RELEASED
+--     (server_lease_released). Proof: the hand-out offers only rows with
+--     dispatch_lease_id IS NULL, so no extension ever received it while the
+--     server lease was set; a server claimant never sends on a browser row
+--     (prepareBrowserDispatch has no side effect; an API attempt reaches
+--     'browser' only through a fallback, which runs only after a definite
+--     provider refusal; an API attempt that died mid-call leaves the row
+--     execution_mode 'api', not 'browser'). Such a row is left behind only when
+--     the claimant died between persisting the dispatch and releasing its own
+--     lease; releasing it lets the intended dispatch reach the extension once.
 --   * The 'dispatched'/'acknowledged' and 'executing' blocks are removed. The
 --     production status CHECK (community_ai_actions_status_check: pending,
 --     approved, executed, failed, skipped) makes those statuses impossible, so
@@ -38,7 +51,9 @@
 -- reads them as outcome_unknown, and its callers act on that: the RPA retry gate
 -- (rpaWorkerService.checkRpaRetryAuthorised: refused, terminal), the bulk
 -- prior-send guard (bulkEngagementService.sendReply: no re-send to that target)
--- and the actions list (pages/api/community-ai/actions.ts: outcome_unknown flag).
+-- the actions list (pages/api/community-ai/actions.ts: outcome_unknown flag) and the
+-- operator resolution (engagementDispatchRecoveryService.resolveOutcomeUnknownAction,
+-- POST /api/super-admin/community-ai/resolve-outcome).
 -- The prod count is a separate, owner-approved read (D4 query plan).
 --
 -- ACL. CREATE OR REPLACE keeps the existing ACL. The REVOKE/GRANT below restate
@@ -57,11 +72,32 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_claimed_unknown integer := 0;
-  v_lease_cleared   integer := 0;
+  v_claimed_unknown      integer := 0;
+  v_lease_cleared        integer := 0;
+  v_server_lease_released integer := 0;
 BEGIN
+  -- Review F-3(c): an expired, unacknowledged SERVER lease on a pending browser
+  -- row was never handed to an extension: provably unsent. Release it.
+  WITH released AS (
+    UPDATE community_ai_actions
+    SET    dispatch_lease_id         = NULL,
+           dispatch_lease_expires_at = NULL,
+           dispatch_lease_holder_id  = NULL,
+           dispatch_acknowledged_at  = NULL,
+           updated_at                = NOW()
+    WHERE  status                    = 'pending'
+      AND  execution_mode            = 'browser'
+      AND  dispatch_lease_id         IS NOT NULL
+      AND  dispatch_lease_holder_id  IN ('community_ai_scheduler', 'community_ai_manual_execute')
+      AND  dispatch_acknowledged_at  IS NULL
+      AND  dispatch_lease_expires_at IS NOT NULL
+      AND  dispatch_lease_expires_at < NOW()
+    RETURNING 1
+  )
+  SELECT COUNT(*) INTO v_server_lease_released FROM released;
+
   -- Claimed browser dispatches whose lease expired unreported: delivery unknown.
-  -- Report only. The row keeps status 'pending' and its lease (never re-offered).
+  -- Report only (a gauge). The row keeps status 'pending' and its lease (never re-offered).
   SELECT COUNT(*) INTO v_claimed_unknown
   FROM   community_ai_actions
   WHERE  status                    = 'pending'
@@ -91,6 +127,7 @@ BEGIN
     'reaped_dispatched', 0,
     'reaped_executing',  0,
     'claimed_unknown',   v_claimed_unknown,
+    'server_lease_released', v_server_lease_released,
     'lease_cleared',     v_lease_cleared,
     'reaped_at',         NOW()
   );

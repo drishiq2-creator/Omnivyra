@@ -101,7 +101,10 @@ export function presentCommunityActionStatus(row: { status?: unknown; skip_reaso
  *                              .checkRpaRetryAuthorised); bulk prior-send guard
  *                              (bulkEngagementService.sendReply); actions list
  *                              send_certainty / outcome_unknown
- *                              (pages/api/community-ai/actions.ts);
+ *                              (pages/api/community-ai/actions.ts); operator
+ *                              resolution (engagementDispatchRecoveryService
+ *                              .resolveOutcomeUnknownAction: only an
+ *                              outcome_unknown row is resolvable);
  *   mayAutoResend            - executor API->browser fallback; RPA retry gate.
  * The scheduler, the manual execute route's claim and the extension hand-out
  * do not call it: they enforce the same rule by their claim predicate

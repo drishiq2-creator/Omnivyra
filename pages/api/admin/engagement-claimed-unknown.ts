@@ -22,13 +22,18 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  * and never reports delivery as successful — `delivery` is always 'unknown',
  * because that is the honest answer.
  *
+ * Review F-3: it also lists 'approved' rows held by an EXPIRED server claim
+ * (scheduler / manual execute died mid-run: `expired_server_leases`). Each row
+ * of either list is resolved, after checking the platform, by the audited
+ * POST /api/super-admin/community-ai/resolve-outcome (CAS on the listed lease_id).
+ *
  * Query: ?organization_id=<uuid>&limit=<1..500>
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { SUPER_ADMIN_DASHBOARD_VIEW } from '../../../shared/contracts/security';
-import { listClaimedUnknownDispatches } from '../../../backend/services/engagementDispatchRecoveryService';
+import { listClaimedUnknownDispatches, listExpiredServerLeases } from '../../../backend/services/engagementDispatchRecoveryService';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -51,6 +56,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       organizationId: organizationId ?? null,
       limit,
     });
+    const serverLeases = await listExpiredServerLeases({ organizationId: organizationId ?? null, limit });
 
     return res.status(200).json({
       success: true,
@@ -61,6 +67,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         'Delivery is UNKNOWN for every row. Do not retry and do not mark failed. ' +
         'Confirm on the platform whether the message was actually sent before acting.',
       dispatches: rows,
+      expired_server_leases: serverLeases,
+      resolve_with: 'POST /api/super-admin/community-ai/resolve-outcome',
     });
   } catch (err) {
     const message = (err as Error)?.message ?? 'Failed to list claimed-unknown dispatches';
