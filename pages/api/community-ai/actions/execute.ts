@@ -293,6 +293,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       .eq('organization_id', scope.organizationId)
       .in('status', Array.from(EXECUTABLE_FROM_STATUSES))
       .is('approved_at', null)
+      // Review F-8: never re-state a row someone holds under a dispatch lease.
+      .is('dispatch_lease_id', null)
       .select('id, status, requires_human_approval')
       .maybeSingle();
     if (markError) {
@@ -301,7 +303,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(503).json({ error: 'APPROVAL_STATE_WRITE_FAILED', reason: approvalReason, retryable: true });
     }
     if (!marked) {
-      // The row changed under us (approved, executed or moved on): re-read and retry.
+      if ((action as any).dispatch_lease_id != null) {
+        return res.status(409).json({ error: 'ACTION_LEASED', action_id: actionId, reason: approvalReason });
+      }
+      // The row changed under us (approved, executed, leased or moved on): re-read and retry.
       return res.status(409).json({ error: 'ACTION_STATE_CHANGED', reason: approvalReason });
     }
     return res.status(403).json({

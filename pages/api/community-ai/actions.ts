@@ -331,10 +331,24 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
 
     if (body.status === 'skipped') {
-      await supabase
+      // Review F-8: never skip a row someone holds under a dispatch lease (the
+      // manual route / scheduler mid-run, an extension dispatch): overwriting
+      // it would hide a send that may be in flight. Tenant/org scoped CAS.
+      const { data: skippedRow, error: skipError } = await supabase
         .from('community_ai_actions')
         .update({ status: 'skipped', updated_at: new Date().toISOString() })
-        .eq('id', actionId);
+        .eq('id', actionId)
+        .eq('tenant_id', scope.tenantId)
+        .eq('organization_id', scope.organizationId)
+        .is('dispatch_lease_id', null)
+        .select('id')
+        .maybeSingle();
+      if (skipError) {
+        return res.status(500).json({ error: 'FAILED_TO_SKIP_ACTION' });
+      }
+      if (!skippedRow) {
+        return res.status(409).json({ error: 'ACTION_LEASED', action_id: actionId });
+      }
 
       await logCommunityAiActionEvent({
         action_id: actionId,

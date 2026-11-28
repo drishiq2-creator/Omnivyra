@@ -125,6 +125,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     .update(updatePayload)
     .eq('id', actionId)
     .eq('status', 'pending')
+    // Review F-8: a pending row under a dispatch lease (handed to an extension,
+    // or claimed by the manual route) is not re-stated: 'approved' would make
+    // the holder's own result report fail its state check.
+    .is('dispatch_lease_id', null)
     .select('*')
     .maybeSingle();
 
@@ -150,6 +154,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const { data: latest } = await getCommunityAiActionById(actionId);
     if (latest && latest.status === 'approved') {
       return res.status(200).json({ ...latest, idempotent: true });
+    }
+    if (latest && (latest as { dispatch_lease_id?: string | null }).dispatch_lease_id != null) {
+      return res.status(409).json({ error: 'ACTION_LEASED', action_id: actionId });
     }
     return res.status(409).json({ error: 'ACTION_NOT_PENDING' });
   }

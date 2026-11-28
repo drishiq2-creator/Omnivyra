@@ -108,6 +108,8 @@ jest.mock('../../db/supabaseClient', () => {
       update: (p: Row) => { payload = p; return q; },
       eq: () => q,
       in: () => q,
+      // Review F-8: approve's CAS now also requires dispatch_lease_id IS NULL (these rows carry no lease).
+      is: () => q,
       gte: () => q,
       maybeSingle: async () => {
         if (payload) {
