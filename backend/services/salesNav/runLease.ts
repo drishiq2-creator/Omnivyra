@@ -20,7 +20,7 @@
  * (communityAiPersistedStatus.ts SendCertainty / mayAutoResend), read as "was the page read?" - there is no second
  * vocabulary for run pages.
  */
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { ownedDbRpc } from '../../db/writeOwner';
 import { mayAutoResend, type SendCertainty } from '../communityAiPersistedStatus';
 import type { SalesNavCallerContext } from './contract';
@@ -89,12 +89,29 @@ export function isRunLease(v: unknown): v is RunLease {
 }
 
 /**
- * The lease owner of an EXTENSION session: derived server-side from the VERIFIED session (never from a body), one
- * per redeemed session. A one-way hash - the session nonce is never stored or logged.
+ * Review 2 S4-5: the per-CLAIMANT instance id. One verified session (or one worker process) may run more than one
+ * loop - two extension tabs / service-worker revivals sharing a session, two drives in one worker. The owner therefore
+ * names the CLAIMANT, not just the session: a second loop with the same session but another instance id is a
+ * different holder and is refused (held_by_other) while the first one's lease is live. The extension sends its own
+ * instance id (EXTENSION-LEASE-PROTOCOL.md: random per extraction loop); it is only an input to a one-way hash.
  */
-export function extensionLeaseOwner(s: { userId: string; orgId: string; expiresAt: number; hmacNonce?: string }): string {
+export const LEASE_INSTANCE_SHAPE = /^[A-Za-z0-9_-]{8,64}$/;
+export const isLeaseInstance = (v: unknown): v is string => typeof v === 'string' && LEASE_INSTANCE_SHAPE.test(v);
+
+/**
+ * The lease owner of an EXTENSION claimant: derived server-side from the VERIFIED session (never from a body) PLUS the
+ * claimant's instance id (S4-5). A one-way hash - neither the session nonce nor the instance id is stored or logged.
+ * Without an instance the value is the session-only owner (in-process callers and tests); the HTTP routes always
+ * require one (extensionRoutes.leaseOf): a malformed instance yields null, which no lease function accepts.
+ */
+type ExtLeaseSession = { userId: string; orgId: string; expiresAt: number; hmacNonce?: string };
+export function extensionLeaseOwner(s: ExtLeaseSession): string;
+export function extensionLeaseOwner(s: ExtLeaseSession, instance: unknown): string | null;
+export function extensionLeaseOwner(s: ExtLeaseSession, instance?: unknown): string | null {
+  if (instance !== undefined && !isLeaseInstance(instance)) return null;
   const h = createHash('sha256')
-    .update(`omnivyra.salesnav.lease.ext.v1\n${s.orgId}\n${s.userId}\n${s.expiresAt}\n${s.hmacNonce ?? ''}`)
+    .update(`omnivyra.salesnav.lease.ext.v1\n${s.orgId}\n${s.userId}\n${s.expiresAt}\n${s.hmacNonce ?? ''}`
+      + (instance === undefined ? '' : `\ninstance\n${instance}`))
     .digest('hex');
   return `ext:${h.slice(0, 40)}`;
 }
@@ -102,11 +119,18 @@ export function extensionLeaseOwner(s: { userId: string; orgId: string; expiresA
 /**
  * The lease owner of a WORKER process: the worker id plus a per-PROCESS boot nonce, so a restarted worker is a
  * different holder (its pre-crash self can never share its generation). Null when either part is malformed.
+ * driveRunUnderLease appends a per-DRIVE instance (S4-5), so two drives in one process are two holders.
  */
 export function workerLeaseOwner(workerId: string, bootNonce: string): string | null {
   const owner = `wkr:${workerId}.${bootNonce}`;
   return /^[A-Za-z0-9_-]{1,60}$/.test(workerId) && /^[A-Za-z0-9_-]{6,40}$/.test(bootNonce) && OWNER_SHAPE.test(owner)
     ? owner : null;
+}
+
+/** A claimant-scoped owner: `<owner>.<instance>` (S4-5); null when the result is not a valid owner. */
+export function instanceLeaseOwner(owner: string, instance: string = randomBytes(6).toString('hex')): string | null {
+  const o = `${owner}.${instance}`;
+  return isLeaseInstance(instance) && OWNER_SHAPE.test(owner) && OWNER_SHAPE.test(o) ? o : null;
 }
 
 const ttl = (n?: number) => n ?? SALESNAV_RUN_LEASE_TTL_SECONDS;

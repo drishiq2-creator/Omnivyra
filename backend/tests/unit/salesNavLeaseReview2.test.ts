@@ -8,8 +8,8 @@
 import {
   leaseHandler, nextHandler, pagesHandler, type SalesNavExtensionDeps,
 } from '../../apiHandlers/salesNav/extensionRoutes';
-import { decideNextPage, submitPage } from '../../services/salesNav/loop';
-import { claimRunLease, extensionLeaseOwner } from '../../services/salesNav/runLease';
+import { decideNextPage, driveRunUnderLease, submitPage, type EngineReadPage } from '../../services/salesNav/loop';
+import { claimRunLease, extensionLeaseOwner, handoffRunLease, workerLeaseOwner } from '../../services/salesNav/runLease';
 import {
   bindSalesNavMember, LEGACY_UNLEASED, markPendingReservation, startSalesNavRun,
 } from '../../services/salesNav/store';
@@ -173,5 +173,50 @@ describe('S4-6: an unfenced caller cannot close (or pause) a lease-managed run',
     const lc = call({ status: 'failed', code: 'transport_error' }, { id: l.runId });
     await closeHandler(lc.req, lc.res, l.extDeps);
     expect(lc.res._json).toEqual({ closed: true });
+  });
+});
+
+describe('S4-5: the owner is the CLAIMANT (session + instance), so two loops of one session are two holders', () => {
+  it('same session, another instance: refused while the first lease is live; control: the same instance re-claims in place', async () => {
+    const w = await world();
+    expect((await lease(w, 'claim'))._json).toMatchObject({ outcome: 'claimed', leaseGeneration: 1 });
+    const second = await lease(w, 'claim', { leaseInstance: 'inst-bbbb0002' });
+    expect(second._status).toBe(409);
+    expect(second._json).toEqual({ error: 'LEASE_REFUSED', outcome: 'held_by_other' });
+    // and the second loop cannot drive the run with the first one's generation
+    const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: 'inst-bbbb0002' }, { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);
+    expect(n.res._json).toMatchObject({ error: 'LEASE_FENCED', reason: 'lease_lost' });
+    expect(w.quota).not.toHaveBeenCalled();
+    expect((await lease(w, 'claim'))._json).toMatchObject({ outcome: 'already_held', leaseGeneration: 1 });
+  });
+  it('the instance id is required and shape-checked (400); nothing is claimed', async () => {
+    const w = await world();
+    for (const bad of [undefined, '', 'short', 'has space!', 'x'.repeat(65)]) {
+      const l = call({ action: 'claim', ...(bad === undefined ? {} : { leaseInstance: bad }) }, { id: w.runId });
+      await leaseHandler(l.req, l.res, w.extDeps);
+      expect(l.res._status).toBe(400);
+      expect(l.res._json).toEqual({ error: 'LEASE_INSTANCE_REQUIRED' });
+    }
+    expect(w.run()).toMatchObject({ lease_owner: null, lease_generation: 0 });
+  });
+  it('two drives in ONE worker process (same worker id + boot nonce): exactly one reads; control: two drives one after the other both work', async () => {
+    const w = await world();
+    await handoffRunLease(ctx, w.runId, { expectedGeneration: 0, fromOwner: null, toEngine: 'rpa', toOwner: null }, w.store);
+    const proc = workerLeaseOwner('worker-a', 'boot0001')!;
+    const reads: string[] = [];
+    const reader = (who: string): EngineReadPage => async (cmd) => {
+      reads.push(who);
+      return { finalUrl: cmd.pageUrl, outcome: 'ok', hasNextPage: cmd.pageIndex < 1, listTotal: 4, readerVersion: 'snr-1',
+        leads: [lead(`keyD${cmd.pageIndex}${who}01`), lead(`keyD${cmd.pageIndex}${who}02`)] };
+    };
+    const [a, b] = await Promise.all([
+      driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: proc, attestedMemberId: URN, readPage: reader('A'), readerVersion: 'snr-1' }, w.loopDeps),
+      driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: proc, attestedMemberId: URN, readPage: reader('B'), readerVersion: 'snr-1' }, w.loopDeps),
+    ]);
+    expect([a.stoppedBy, b.stoppedBy].sort()).toEqual(['lease:held_by_other', 'stop:completed']);
+    expect(new Set(reads).size).toBe(1);
+    expect(w.run().lease_owner ?? null).toBeNull();                       // the winner released
+    expect(String(w.run().status)).toBe('completed');
   });
 });

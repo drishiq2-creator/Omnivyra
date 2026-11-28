@@ -28,7 +28,9 @@ const LIST = 'https://www.linkedin.com/sales/lists/people/777';
 const T0 = new Date('2026-11-28T12:00:00Z');
 const ctx = { organizationId: ORG, initiatedBy: USER };
 const SESSION = { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' };
-const EXT = extensionLeaseOwner(SESSION);
+// review 2 S4-5: the owner is the verified session AND the claimant's instance id (sent as leaseInstance)
+const INSTANCE = 'inst-lease-0001';
+const EXT = extensionLeaseOwner(SESSION, INSTANCE) as string;
 const WKR_A = workerLeaseOwner('worker-a', 'boot0001')!;
 const WKR_A_RESTARTED = workerLeaseOwner('worker-a', 'boot0002')!;
 const WKR_B = workerLeaseOwner('worker-b', 'boot0001')!;
@@ -79,18 +81,18 @@ const synthReader = (pages: number): EngineReadPage => async (cmd) => ({
   leads: [lead(`keyP${cmd.pageIndex}0001`), lead(`keyP${cmd.pageIndex}0002`)],
 });
 async function extensionNext(w: W, gen: unknown) {
-  const n = call({ attestedMemberId: URN, leaseGeneration: gen }, { id: w.runId });
+  const n = call({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
   await nextHandler(n.req, n.res, w.extDeps);
   return n.res;
 }
 async function extensionPage(w: W, gen: unknown, over: Record<string, unknown> = {}) {
   const b = pageBody(over);
-  const p = call({ ...b, reader_version: b.readerVersion, attestedMemberId: URN, leaseGeneration: gen }, { id: w.runId });
+  const p = call({ ...b, reader_version: b.readerVersion, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
   await pagesHandler(p.req, p.res, w.extDeps);
   return p.res;
 }
 async function extensionLease(w: W, action: string, gen?: number) {
-  const l = call({ action, leaseGeneration: gen }, { id: w.runId });
+  const l = call({ action, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
   await leaseHandler(l.req, l.res, w.extDeps);
   return l.res;
 }
@@ -119,7 +121,7 @@ describe('fencing-token rejection on reserve (/next) and submit (/pages)', () =>
     const w = await world();
     await extensionLease(w, 'claim');
     const other = { ...w.extDeps, auth: async () => ({ session: { ...SESSION, hmacNonce: 'other-tab' } }) };
-    const n = call({ attestedMemberId: URN, leaseGeneration: 1, owner: EXT }, { id: w.runId });
+    const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE, owner: EXT }, { id: w.runId });
     await nextHandler(n.req, n.res, other);
     expect(n.res._json).toMatchObject({ error: 'LEASE_FENCED', reason: 'lease_lost' });
     expect(w.quota).not.toHaveBeenCalled();
@@ -130,7 +132,7 @@ describe('fencing-token rejection on reserve (/next) and submit (/pages)', () =>
     const w = await world();
     await extensionLease(w, 'claim');
     const other = { ...w.extDeps, auth: async () => ({ session: { ...SESSION, hmacNonce: 'other-tab' } }) };
-    const l = call({ action: 'claim' }, { id: w.runId });
+    const l = call({ action: 'claim', leaseInstance: INSTANCE }, { id: w.runId });
     await leaseHandler(l.req, l.res, other);
     expect(l.res._status).toBe(409);
     expect(l.res._json).toEqual({ error: 'LEASE_REFUSED', outcome: 'held_by_other' });

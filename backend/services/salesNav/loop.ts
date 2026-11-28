@@ -27,7 +27,7 @@ import {
   reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow, type SalesNavStoreDeps,
 } from './store';
 import {
-  claimRunLease, isRunLease, releaseRunLease, renewRunLease, type RunLease,
+  claimRunLease, instanceLeaseOwner, isRunLease, releaseRunLease, renewRunLease, type RunLease,
 } from './runLease';
 
 export type BrowserRoute = 'extension' | 'rpa';
@@ -420,18 +420,25 @@ export interface DriveResult {
 export async function driveRunUnderLease(
   ctx: SalesNavCallerContext, runId: string,
   input: {
+    /** The engine PROCESS identity (workerLeaseOwner). The drive claims as `<owner>.<instance>` (review 2 S4-5). */
     engine: BrowserRoute; owner: string; attestedMemberId: unknown; readPage: EngineReadPage; maxPages?: number;
     /** The engine's own page-reader version (sent with a read that failed; a page states its own). */
     readerVersion: string;
+    /** This drive's instance id (default: a fresh random one per call), so two drives are two holders. */
+    instanceId?: string;
   },
   deps: SalesNavLoopDeps = {},
 ): Promise<DriveResult> {
   const store = deps.store ?? {};
-  const claimed = await claimRunLease(ctx, runId, { engine: input.engine, owner: input.owner }, store);
+  // S4-5: the holder is THIS drive, not the process - a second drive of the same run in the same process (same
+  // worker id + boot nonce) is a different owner and is refused while this one's lease is live
+  const owner = instanceLeaseOwner(input.owner, input.instanceId);
+  if (!owner) return { stoppedBy: 'lease:owner_invalid', pagesSubmitted: 0, released: false };
+  const claimed = await claimRunLease(ctx, runId, { engine: input.engine, owner }, store);
   if ((claimed.outcome !== 'claimed' && claimed.outcome !== 'already_held') || typeof claimed.generation !== 'number') {
     return { stoppedBy: `lease:${claimed.outcome}`, pagesSubmitted: 0, released: false };
   }
-  const lease: RunLease = { owner: input.owner, generation: claimed.generation };
+  const lease: RunLease = { owner, generation: claimed.generation };
   let pagesSubmitted = 0;
   let stoppedBy = 'max_pages';
   for (let i = 0; i < (input.maxPages ?? 40); i += 1) {
