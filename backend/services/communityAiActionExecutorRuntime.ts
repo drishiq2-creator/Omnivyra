@@ -29,6 +29,8 @@ import {
   settleCommunityAction,
   settlementForCommunityActionRow,
   settlementForExecutionResult,
+  EntitlementUnavailableError,
+  ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS,
 } from './entitlement/entitlementDecision';
 import { ownedDbTable } from '../db/writeOwner';
 import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS, classifyResultCertainty, mayAutoResend } from './communityAiPersistedStatus';
@@ -320,6 +322,80 @@ export async function persistExecutionResult(input: {
   return { ok: true, current_status: updated.status };
 }
 
+/**
+ * ENTITLEMENT: record one 'unavailable' refusal on the row (execution_result.entitlement_unavailable_attempts, the last
+ * reason and time), guarded on the row's CURRENT status (and our lease, when we hold one) so it never moves the row.
+ * At ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS the refusal is surfaced: terminal 'failed' (ENTITLEMENT_UNAVAILABLE_EXHAUSTED,
+ * nothing sent - a user may retry it) plus a notification. Never throws; a failed bookkeeping write leaves the row as
+ * it was (still re-executable).
+ */
+async function recordEntitlementUnavailableAttempt(
+  action: CommunityAiAction,
+  runResult: ExecutionResult,
+  correlationId: string,
+  leaseGuard?: { expectedLeaseId: string; expectedHolderId: string },
+): Promise<ExecutionResult> {
+  try {
+    const { data: row, error } = await ownedDbTable('community_ai_actions')
+      .select('id, status, execution_result')
+      .eq('id', action.id)
+      .eq('organization_id', action.organization_id)
+      .maybeSingle();
+    if (error || !row) return runResult;
+    const prior = row.execution_result && typeof row.execution_result === 'object' ? (row.execution_result as Record<string, any>) : {};
+    const attempts = (Number(prior.entitlement_unavailable_attempts) || 0) + 1;
+    const reason = (runResult.error as { reason?: string } | undefined)?.reason ?? null;
+    if (attempts >= ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS) {
+      const exhausted: ExecutionResult = {
+        ok: false,
+        status: 'failed',
+        error: 'ENTITLEMENT_UNAVAILABLE_EXHAUSTED',
+        response: { source: 'entitlement', entitlement_unavailable_attempts: attempts, last_reason: reason, sent: false },
+      };
+      const written = await persistExecutionResult({
+        actionId: action.id,
+        organizationId: action.organization_id,
+        result: exhausted,
+        correlationId,
+        leaseGuard,
+        expectedFromStatuses: [String(row.status)],
+        rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
+      });
+      if (!written.ok) return runResult;
+      try {
+        await notifyCommunityAi({
+          tenant_id: action.tenant_id,
+          organization_id: action.organization_id,
+          action_id: action.id,
+          event_type: 'failed',
+          message: `Action on ${action.platform} not started: the plan allowance could not be confirmed ${attempts} times. Nothing was sent; retry it when the service is available.`,
+        });
+      } catch (e: any) {
+        console.warn('COMMUNITY_AI_NOTIFY_FAILED', e?.message || e);
+      }
+      return { ...exhausted, correlation_id: correlationId };
+    }
+    let q = ownedDbTable('community_ai_actions')
+      .update({
+        execution_result: {
+          ...prior,
+          entitlement_unavailable_attempts: attempts,
+          last_entitlement_unavailable_reason: reason,
+          last_entitlement_unavailable_at: new Date().toISOString(),
+        },
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', action.id)
+      .eq('organization_id', action.organization_id)
+      .eq('status', String(row.status));
+    if (leaseGuard) q = q.eq('dispatch_lease_id', leaseGuard.expectedLeaseId).eq('dispatch_lease_holder_id', leaseGuard.expectedHolderId);
+    await q.select('id').maybeSingle();
+    return { ...runResult, response: { ...(runResult.response as Record<string, unknown>), entitlement_unavailable_attempts: attempts } };
+  } catch {
+    return runResult;
+  }
+}
+
 export const executeAction = async (
   action: CommunityAiAction,
   approved: boolean,
@@ -424,6 +500,12 @@ export const executeAction = async (
 
   const runResult = await runExecution(action, approved, options);
   runResult.correlation_id = correlationId;
+  // ENTITLEMENT (Agent C, 2026-11-29): an unconfirmable allowance before the send boundary leaves the row as it is
+  // (re-executable, nothing claimed). The attempt is recorded on the row; after ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS
+  // consecutive refusals it is surfaced (terminal 'failed', user-retryable, notified) instead of retried silently.
+  if (options?.persist && (runResult.response as { entitlement_not_started?: boolean } | undefined)?.entitlement_not_started === true) {
+    return recordEntitlementUnavailableAttempt(action, runResult, correlationId, options?.lease_guard);
+  }
   // Echo automation-entry metadata back on the result. These are pure
   // pass-throughs: the execution pipeline behaves identically whether
   // auto or manual. UIs use auto_executed to badge the outcome; ops
@@ -696,26 +778,38 @@ const runExecution = async (
   const entitlement = entitlementKey
     ? await decideEntitlement({ organizationId: action.organization_id, resource: ENTITLEMENT_RESOURCE, requestKey: entitlementKey, units: 1 })
     : null;
-  if (!entitlement || entitlement.decision !== 'allowed') {
+  if (entitlement?.decision === 'quota_exceeded') {
+    // A DECISION: terminal, exactly like every plan-limit refusal before it.
     return {
       ok: false,
       status: 'blocked',
-      error: entitlement?.decision === 'quota_exceeded'
-        ? {
-            code: 'PLAN_LIMIT_EXCEEDED',
-            message: entitlement.message,
-            resource_key: ENTITLEMENT_RESOURCE,
-            limit: entitlement.limit,
-            current_usage: entitlement.used,
-            outstanding: entitlement.outstanding,
-            allowed_until: entitlement.allowedUntil,
-            resets_at: entitlement.periodEnd,
-          }
-        : {
-            code: 'ENTITLEMENT_UNAVAILABLE',
-            message: entitlement?.decision === 'unavailable' ? entitlement.message : UNAVAILABLE_MESSAGE,
-            reason: entitlement?.decision === 'unavailable' ? entitlement.reason : 'invalid_request',
-          },
+      error: {
+        code: 'PLAN_LIMIT_EXCEEDED',
+        message: entitlement.message,
+        resource_key: ENTITLEMENT_RESOURCE,
+        limit: entitlement.limit,
+        current_usage: entitlement.used,
+        outstanding: entitlement.outstanding,
+        allowed_until: entitlement.allowedUntil,
+        resets_at: entitlement.periodEnd,
+      },
+    };
+  }
+  if (!entitlement || entitlement.decision !== 'allowed') {
+    // NOT a decision: the allowance could not be confirmed. Nothing was sent (this is before the send boundary) and
+    // nothing was claimed, so the work must stay re-executable in its current status - never a terminal skip.
+    const reason = entitlement?.decision === 'unavailable' ? entitlement.reason : 'invalid_request';
+    const message = entitlement?.decision === 'unavailable' ? entitlement.message : UNAVAILABLE_MESSAGE;
+    console.warn('COMMUNITY_AI_ENTITLEMENT_UNAVAILABLE', action.id, { reason, source: options?.source ?? null });
+    // A caller with a pre-send path (send_boundary: manual execute route, scheduler) releases its claim on a throw.
+    if (options?.send_boundary) throw new EntitlementUnavailableError(reason, message);
+    // Any other caller: a non-terminal result; executeAction records the attempt and does NOT persist it as terminal.
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'ENTITLEMENT_UNAVAILABLE',
+      error: { code: 'ENTITLEMENT_UNAVAILABLE', message, reason, retryable: true },
+      response: { entitlement_not_started: true },
     };
   }
 

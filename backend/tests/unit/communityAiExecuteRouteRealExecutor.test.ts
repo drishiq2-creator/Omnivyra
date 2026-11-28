@@ -85,6 +85,10 @@ jest.mock('../../services/entitlement/entitlementDecision', () => {
     ...m,
     decideEntitlement: jest.fn(async (i: any) => {
       const u = await usage.impl();
+      // {unavailable:true}: the allowance could not be confirmed (Supabase down) - the real function's answer shape
+      if (u && u.unavailable === true) {
+        return { decision: 'unavailable', requestKey: i.requestKey, code: 'ENTITLEMENT_UNAVAILABLE', reason: 'claim_store_unreadable', message: m.UNAVAILABLE_MESSAGE };
+      }
       return u && u.allowed === false
         ? { decision: 'quota_exceeded', requestKey: i.requestKey, code: 'PLAN_LIMIT_EXCEEDED', message: 'limit', limit: 1, allowedUntil: 1, used: 1, outstanding: 0, periodEnd: '2099-01-01T00:00:00.000Z' }
         : m.decideEntitlement(i);
@@ -99,7 +103,7 @@ jest.mock('../../services/communityAiActionLogService', () => ({ logCommunityAiA
 jest.mock('../../services/communityAiNotificationService', () => ({ notifyCommunityAi: jest.fn(async () => undefined) }));
 jest.mock('../../services/communityAiWebhookService', () => ({ sendCommunityAiWebhooks: jest.fn(async () => undefined) }));
 jest.mock('../../services/playbooks/playbookService', () => ({ getPlaybookById: jest.fn(async () => null) }));
-const sim = { throwIt: false };
+const sim = { throwIt: false, sends: 0 };
 jest.mock('../../services/communityAiActionExecutorContracts', () => {
   const actual = jest.requireActual('../../services/communityAiActionExecutorContracts');
   return {
@@ -107,6 +111,7 @@ jest.mock('../../services/communityAiActionExecutorContracts', () => {
     recordExecutionMetric: jest.fn(async () => undefined),
     recordManualSimulation: (a: any) => {
       if (sim.throwIt) throw new Error('crashed while sending');
+      sim.sends += 1;
       return actual.recordManualSimulation(a);
     },
   };
@@ -127,6 +132,9 @@ const ORG = '00000000-0000-4000-8000-00000000000a';
 
 import executeRoute from '../../../pages/api/community-ai/actions/execute';
 import { deriveAutoIdempotencyKey } from '../../services/communityAiActionExecutorContracts';
+import { executeAction } from '../../services/communityAiActionExecutor';
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { notifyCommunityAi } = require('../../services/communityAiNotificationService');
 
 const row = (over: Row = {}): Row => ({
   id: 'act-1', tenant_id: ORG, organization_id: ORG, platform: 'linkedin', action_type: 'like',
@@ -152,6 +160,8 @@ beforeEach(() => {
   db.refused = [];
   usage.impl = async () => ({ allowed: true });
   sim.throwIt = false;
+  sim.sends = 0;
+  (notifyCommunityAi as jest.Mock).mockClear();
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
 });
@@ -224,4 +234,67 @@ it('review F-7(a): a refusal (plan limit, before the send boundary) whose termin
   expect(res.body).toMatchObject({ error: 'TERMINAL_WRITE_FAILED', sent: false, retryable: true });
   // The other holder's lease is untouched; nothing is quarantined.
   expect(theRow()).toMatchObject({ status: 'pending', dispatch_lease_id: 'stolen', skip_reason: null });
+});
+
+// ENTITLEMENT (coordinator 2026-11-29, defect on 7dd28f01c): 'unavailable' before the send boundary must leave the
+// work re-executable - at 7dd28f01c it was persisted as terminal skipped and the action was lost.
+describe('entitlement UNAVAILABLE is not a decision about the work', () => {
+  it('manual execute: a transient UNAVAILABLE -> 503 not started, row untouched and claimable; after recovery it executes ONCE', async () => {
+    db.actions = [row()];
+    usage.impl = async () => ({ unavailable: true });
+    const first = await execute();
+    expect(first.statusCode).toBe(503);
+    expect(first.body).toMatchObject({ error: 'EXECUTION_NOT_STARTED', retryable: true });
+    expect(theRow()).toMatchObject({ status: 'pending', skip_reason: null, dispatch_lease_id: null });
+    expect(sim.sends).toBe(0);
+    usage.impl = async () => ({ allowed: true }); // Supabase is back
+    const second = await execute();
+    expect(second.statusCode).toBe(200);
+    expect(second.body).toMatchObject({ status: 'sent_unverified' });
+    expect(sim.sends).toBe(1);
+    expect((await execute()).statusCode).toBe(409); // and never again
+    expect(sim.sends).toBe(1);
+  });
+
+  it('CONTROL: quota_exceeded stays TERMINAL (a decision, like every plan-limit refusal): skipped, never re-run', async () => {
+    db.actions = [row()];
+    usage.impl = async () => ({ allowed: false });
+    const res = await execute();
+    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(theRow()).toMatchObject({ status: 'skipped', skip_reason: 'PLAN_LIMIT_EXCEEDED', dispatch_lease_id: null });
+    usage.impl = async () => ({ allowed: true });
+    expect((await execute()).statusCode).toBe(409);
+    expect(sim.sends).toBe(0);
+  });
+
+  it('a caller WITHOUT a pre-send path (auto rules, engagement APIs): the row keeps its status, the attempt is recorded, recovery executes ONCE', async () => {
+    db.actions = [row({ status: 'approved' })];
+    usage.impl = async () => ({ unavailable: true });
+    const out = await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true });
+    expect(out).toMatchObject({ ok: false, status: 'blocked', reason: 'ENTITLEMENT_UNAVAILABLE' });
+    expect(theRow()).toMatchObject({ status: 'approved', skip_reason: null });
+    expect(theRow().execution_result).toMatchObject({ entitlement_unavailable_attempts: 1, last_entitlement_unavailable_reason: 'claim_store_unreadable' });
+    usage.impl = async () => ({ allowed: true });
+    const again = await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true });
+    expect(again).toMatchObject({ status: 'sent_unverified' });
+    expect(theRow()).toMatchObject({ status: 'skipped', skip_reason: 'SENT_UNVERIFIED' });
+    expect(sim.sends).toBe(1);
+  });
+
+  it('bounded: after 5 consecutive UNAVAILABLE refusals it is SURFACED (failed, user-retryable, notified) instead of retried silently', async () => {
+    db.actions = [row({ status: 'approved' })];
+    usage.impl = async () => ({ unavailable: true });
+    for (let i = 1; i <= 4; i++) {
+      await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true });
+      expect(theRow()).toMatchObject({ status: 'approved' });
+      expect(theRow().execution_result.entitlement_unavailable_attempts).toBe(i);
+    }
+    expect(notifyCommunityAi).not.toHaveBeenCalled();
+    const fifth = await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true });
+    expect(fifth).toMatchObject({ ok: false, status: 'failed', error: 'ENTITLEMENT_UNAVAILABLE_EXHAUSTED' });
+    expect(theRow()).toMatchObject({ status: 'failed' });
+    expect(theRow().execution_result.response).toMatchObject({ entitlement_unavailable_attempts: 5, sent: false });
+    expect(notifyCommunityAi).toHaveBeenCalledWith(expect.objectContaining({ action_id: 'act-1', event_type: 'failed' }));
+    expect(sim.sends).toBe(0);
+  });
 });

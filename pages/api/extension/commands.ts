@@ -262,7 +262,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         const usage = entitlementKey
           ? await decideEntitlement({ organizationId: session.orgId, resource: ENTITLEMENT_RESOURCE, requestKey: entitlementKey, units: 1 })
           : null;
-        if (!usage || usage.decision !== 'allowed') continue;
+        // unavailable is NOT a decision about the row: it stays pending and unclaimed (nothing sent, nothing claimed) and
+        // is offered again on the next poll; only the attempt is logged. quota_exceeded also leaves it unclaimed.
+        if (!usage || usage.decision !== 'allowed') {
+          if (!usage || usage.decision === 'unavailable') {
+            console.warn('[extension/commands] entitlement unavailable; row left unclaimed:', row.id, usage ? usage.reason : 'invalid_request');
+          }
+          continue;
+        }
 
         // Round 24D / G-7 — contact governance is re-checked at hand-out,
         // the last point before the browser sends: a recipient suppressed

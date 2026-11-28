@@ -408,3 +408,18 @@ claims, the usage summary is unchanged; C-O6 the settlement sweep is Agent C's, 
   9b3315b4e: 16 of 24 fail (finding 2, fail-closed, every metering assertion).
 - 24 existing suites whose subject is not entitlement carry the allow-all double
   (`backend/tests/helpers/entitlementDoubles.ts`), the explicit successor of their `allowed: true` usage mock.
+
+### 7.5 `unavailable` keeps unsent work re-executable (fix on 7dd28f01c, coordinator 2026-11-29)
+
+`unavailable` is not a decision about the work: the reserve runs before the send boundary, so nothing was sent and
+nothing was claimed. At 7dd28f01c the executor returned `blocked`, which was persisted as terminal `skipped` — a
+transient Supabase outage lost the action. Now:
+
+| Caller | On `unavailable` | Bound / visibility |
+|---|---|---|
+| manual execute route (passes `send_boundary`) | executor throws `EntitlementUnavailableError` before the boundary → the route's existing pre-send path releases its lease (and the stamped key) → 503 `EXECUTION_NOT_STARTED`, `retryable: true`; row keeps its status | the human sees the 503 at once |
+| scheduler (passes `send_boundary`) | same throw → the scheduler's existing pre-send path releases its lease | `execution_result.scheduler_pre_send_failures` + `last_pre_send_error` (`ENTITLEMENT_UNAVAILABLE (...)`); at `SCHEDULER_MAX_PRE_SEND_FAILURES` (5) terminal `failed` + notify |
+| every other `persist: true` caller (auto rules, automation, engagement APIs, bulk) | a non-terminal `blocked` / `ENTITLEMENT_UNAVAILABLE` result that executeAction does NOT persist; row keeps its status | `execution_result.entitlement_unavailable_attempts` / `last_entitlement_unavailable_reason` / `_at`; at `ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS` (5) terminal `failed` `ENTITLEMENT_UNAVAILABLE_EXHAUSTED` (`sent: false`, user-retryable) + notify |
+| extension hand-out | row left pending and unclaimed (unchanged), offered on the next poll; the attempt is logged | the hand-out re-decides every poll |
+
+`quota_exceeded` is unchanged: terminal `blocked` → `skipped` / `PLAN_LIMIT_EXCEEDED`, like every plan-limit refusal.

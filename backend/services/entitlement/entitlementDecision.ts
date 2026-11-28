@@ -92,6 +92,25 @@ export const UNAVAILABLE_MESSAGE = "We couldn't confirm your plan's usage allowa
   + 'nothing was charged. Please try again in a few minutes. If this keeps happening, contact support (reference '
   + 'ENTITLEMENT_UNAVAILABLE).';
 
+/**
+ * 'unavailable' BEFORE the send boundary is not a decision about the work - nothing was sent and nothing was claimed.
+ * The work must stay re-executable in its current status (coordinator 2026-11-29, defect on 7dd28f01c):
+ *  - a caller that handles pre-send throws (it passes `send_boundary`: the manual execute route, the scheduler) gets
+ *    this error and RELEASES its claim - 503 retryable / the scheduler's bounded pre-send counter;
+ *  - any other caller gets a non-terminal 'blocked' result that executeAction does NOT persist as terminal; it records
+ *    the attempt on the row and, after ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS consecutive refusals, surfaces it
+ *    (terminal 'failed' ENTITLEMENT_UNAVAILABLE_EXHAUSTED + a notification; 'failed' stays user-retryable).
+ * quota_exceeded is a decision and stays terminal, like every plan-limit refusal before it.
+ */
+export class EntitlementUnavailableError extends Error {
+  readonly code = 'ENTITLEMENT_UNAVAILABLE' as const;
+  constructor(readonly reason: EntitlementUnavailableReason, message: string = UNAVAILABLE_MESSAGE) {
+    super(`ENTITLEMENT_UNAVAILABLE (${reason}): ${message}`);
+    this.name = 'EntitlementUnavailableError';
+  }
+}
+export const ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS = 5;
+
 const unavailable = (requestKey: string, reason: EntitlementUnavailableReason): EntitlementDecision => ({
   decision: 'unavailable', requestKey, code: 'ENTITLEMENT_UNAVAILABLE', reason, message: UNAVAILABLE_MESSAGE,
 });
