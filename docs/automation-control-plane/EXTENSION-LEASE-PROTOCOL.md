@@ -259,6 +259,9 @@ every run is lease-managed, and a call without a lease is refused `LEASE_REQUIRE
 - The run status view (`/status`, `/runs/open`, and the web page) now carries `reconciliationRequired: true` when a
   page may have been read and is waiting for an operator reconcile (it does not expose the page index). Resume is
   refused (`reconciliation_required`) until then; show a stopped state with no Resume.
+- Review 3 R3-9: the view also carries `neverStarted: true` when the run provably never started (still `queued`, or
+  closed after waiting for customer intervention, with nothing read and no page ever reserved). A queued run that the
+  stale window closed keeps the existing `unknown/run_stale` status/code; show it as "not started", not "stalled".
 - 400 order: the route checks `LEASE_INSTANCE_REQUIRED` before `LEASE_ACTION_INVALID`.
 - On a run that is not `running`, `/next` answers `paused` / `stop` before any lease check (no fence needed to learn
   that a run has stopped).

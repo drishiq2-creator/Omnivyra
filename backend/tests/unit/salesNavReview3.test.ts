@@ -9,7 +9,8 @@ import {
   closeHandler, leaseHandler, nextHandler, pauseHandler, type SalesNavExtensionDeps,
 } from '../../apiHandlers/salesNav/extensionRoutes';
 import { extensionLeaseOwner, SALESNAV_RUN_LEASE_TTL_SECONDS } from '../../services/salesNav/runLease';
-import { bindSalesNavMember, resumeSalesNavRun, startSalesNavRun } from '../../services/salesNav/store';
+import { bindSalesNavMember, isNeverStartedRun, resumeSalesNavRun, startSalesNavRun, toRunStatusView } from '../../services/salesNav/store';
+import { runMessage } from '../../../components/prospects/salesnav/SalesNavExtract';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
 
@@ -209,5 +210,54 @@ describe('R3-8: a LEGACY run (generation 0) is driven only by a session bound to
     const n = call({ attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, depsC);
     expect(n.res._json).toMatchObject({ command: 'read' });
+  });
+});
+
+describe('R3-9: a never-started queued run closed by the stale window says it NEVER STARTED (status vocabulary unchanged)', () => {
+  const LIST_B = 'https://www.linkedin.com/sales/lists/people/4713';
+  const late = new Date(T0.getTime() + 10 * 60_000);
+  async function staleClosedQueued() {
+    const { selectRunEngine } = await import('../../services/salesNav/runLease');
+    const db = fakeDb();
+    const rpc = leaseRpc(db, null, () => T0);
+    await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
+    const q = await startSalesNavRun(ctx, { transport: 'extension', url: LIST, queued: true }, { table: db.table, now: () => T0 });
+    if (!('runId' in q)) throw new Error('no queued run');
+    // the Control Plane found no eligible engine: the run waits for the customer (engine NULL)
+    expect(await selectRunEngine(ctx, q.runId, { engine: null, reason: 'customer_intervention_required', detail: 'no_live_session' }, { rpc: rpc as never }))
+      .toMatchObject({ outcome: 'recorded' });
+    // a new start for the member after the stale window closes it (S4-9)
+    expect(await startSalesNavRun(ctx, { transport: 'extension', url: LIST_B }, { table: db.table, now: () => late })).toMatchObject({ canonicalUrl: LIST_B });
+    const row = db.t.salesnav_extraction_runs.find((r) => r.id === q.runId)!;
+    return { db, row };
+  }
+  it('the scenario exists: the queued run is closed unknown/run_stale - which the page showed as "Stalled"', async () => {
+    const { row } = await staleClosedQueued();
+    expect(row).toMatchObject({ status: 'unknown', status_code: 'run_stale', pages_read: 0 });
+    expect(runMessage({ status: 'unknown', code: 'run_stale' })).toMatch(/Stalled/);
+  });
+  it('the view reports neverStarted: true and the message says it never started (status/code unchanged)', async () => {
+    const { row } = await staleClosedQueued();
+    const view = toRunStatusView(row as never, late);
+    expect(view).toMatchObject({ status: 'unknown', code: 'run_stale', neverStarted: true, reconciliationRequired: false });
+    expect(runMessage(view)).toMatch(/^Not started/);
+    expect(runMessage(view)).not.toMatch(/Stalled/);
+  });
+  it('CONTROL: a run that STARTED (running, legacy, may have reserved) and went stale is not claimed as never started', async () => {
+    const w = await world();
+    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);                   // page 0 reserved (cap consumed)
+    expect(await startSalesNavRun(ctx, { transport: 'extension', url: LIST_B }, { table: w.db.table, now: () => late })).toMatchObject({ canonicalUrl: LIST_B });
+    const row = w.db.t.salesnav_extraction_runs.find((r) => r.id === w.runId)!;
+    expect(row).toMatchObject({ status: 'unknown', status_code: 'run_stale' });
+    const view = toRunStatusView(row as never, late);
+    expect(view.neverStarted).toBe(false);
+    expect(runMessage(view)).toMatch(/Stalled/);
+  });
+  it('CONTROL: an open queued run is never started; a run that read a page is not', () => {
+    const base = { pending_page_index: null, uncertain_page_index: null, engine_selection_reason: null };
+    expect(isNeverStartedRun({ ...base, status: 'queued', pages_read: 0 } as never)).toBe(true);
+    expect(isNeverStartedRun({ ...base, status: 'unknown', pages_read: 1, engine_selection_reason: 'customer_intervention_required' } as never)).toBe(false);
+    expect(isNeverStartedRun({ ...base, status: 'unknown', pages_read: 0 } as never)).toBe(false);
   });
 });
