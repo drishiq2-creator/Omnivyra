@@ -23,15 +23,50 @@
 --     this tree and is not a pre-image of anything here.)
 --   * audit_events rows written by the scrub (the record of what was invalidated).
 --
--- REFUSES when the old key cannot hold the data: more than one row per
--- (organization_id, platform) — i.e. a tenant connected several provider accounts.
+-- CONTENT-FREE MARKER ROWS ARE DELETED FIRST (review2 S3-1). After the forward
+-- migration, the first re-login of an (organization, platform) leaves TWO rows: the
+-- scrubbed legacy row (provider_account_id NULL, an invalidated marker) and the new
+-- account row - which the old (organization_id, platform) key cannot hold. A row is
+-- deleted only when it is PROVABLY content-free (non-active, no key id, storage_state
+-- a marker with ONLY the marker keys - the same test as rpa_sessions_at_rest_chk) AND
+-- its (organization_id, platform) has another row that is either not a marker or a
+-- newer marker. So every row holding an envelope is kept, and a pair holding only
+-- markers keeps its newest one ("reauth_required" stays visible). Nothing that could
+-- hold session material is ever deleted.
+--
+-- REFUSES when the old key still cannot hold the data: more than one ENVELOPE row
+-- per (organization_id, platform) - a tenant connected several provider accounts.
 -- Resolve by revoking the extra accounts through rpaSessionStore.revokeRpaSession
--- first (an operator decision), then re-run.
+-- first (an operator decision: revoke turns the row into a content-free 'revoked'
+-- marker, which this rollback then deletes), then re-run.
 --
 -- After rollback, code older than this branch reads active envelopes as opaque jsonb;
 -- that code must not be redeployed while RPA login is enabled (owner #17 keeps it off).
 
 BEGIN;
+
+DELETE FROM public.rpa_sessions s
+ WHERE COALESCE(
+         s.session_state IN ('reauth_required', 'revoked')
+         AND s.encryption_key_id IS NULL
+         AND jsonb_typeof(s.storage_state) = 'object'
+         AND s.storage_state->>'format' IN ('omnivyra.rpa_session.invalidated', 'omnivyra.rpa_session.revoked')
+         AND (s.storage_state - ARRAY['format', 'reason', 'invalidated_at', 'revoked_at']) = '{}'::jsonb,
+         false)
+   AND EXISTS (
+         SELECT 1
+           FROM public.rpa_sessions o
+          WHERE o.organization_id = s.organization_id
+            AND o.platform = s.platform
+            AND o.id <> s.id
+            AND (NOT COALESCE(
+         o.session_state IN ('reauth_required', 'revoked')
+         AND o.encryption_key_id IS NULL
+         AND jsonb_typeof(o.storage_state) = 'object'
+         AND o.storage_state->>'format' IN ('omnivyra.rpa_session.invalidated', 'omnivyra.rpa_session.revoked')
+         AND (o.storage_state - ARRAY['format', 'reason', 'invalidated_at', 'revoked_at']) = '{}'::jsonb,
+         false)
+                 OR (o.updated_at, o.id) > (s.updated_at, s.id)));
 
 DO $guard$
 DECLARE

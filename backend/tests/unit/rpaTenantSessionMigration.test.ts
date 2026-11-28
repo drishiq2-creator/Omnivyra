@@ -96,6 +96,20 @@ describe('20270315000010 static contract', () => {
     expect(post).not.toMatch(/information_schema\.role_table_grants/);
   });
 
+  it('review2 S3-1: the rollback deletes ONLY provably content-free markers that share a pair, before its guard', () => {
+    const del = rb.slice(rb.indexOf('DELETE FROM public.rpa_sessions s'), rb.indexOf('DO $guard$'));
+    expect(rb.indexOf('DELETE FROM public.rpa_sessions s')).toBeGreaterThan(-1);
+    expect(rb.indexOf('DELETE FROM public.rpa_sessions s')).toBeLessThan(rb.indexOf('DO $guard$'));
+    expect((rb.match(/\bDELETE\b/g) ?? []).length).toBe(1);
+    // The deleted row must be a marker with ONLY the marker keys (the at-rest CHECK's test) ...
+    expect(del).toMatch(/s\.session_state IN \('reauth_required', 'revoked'\)\s+AND s\.encryption_key_id IS NULL/);
+    expect(del).toContain("(s.storage_state - ARRAY['format', 'reason', 'invalidated_at', 'revoked_at']) = '{}'::jsonb");
+    // ... and must share its (organization_id, platform) with a non-marker or a newer marker.
+    expect(del).toMatch(/o\.organization_id = s\.organization_id\s+AND o\.platform = s\.platform\s+AND o\.id <> s\.id/);
+    expect(del).toMatch(/NOT COALESCE\(\s+o\.session_state IN/);
+    expect(del).toContain('(o.updated_at, o.id) > (s.updated_at, s.id)');
+  });
+
   it('rollback: structure only, refuses when the old key cannot hold the rows, never re-grants', () => {
     expect(rb).toMatch(/HAVING count\(\*\) > 1/);
     expect(rb).toContain("RAISE EXCEPTION 'rollback of 20270315000010 refused");
