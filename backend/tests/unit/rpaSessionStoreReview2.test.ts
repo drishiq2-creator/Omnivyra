@@ -19,6 +19,9 @@
  * The REAL store + binding over an in-memory rpa_sessions fake; the route test
  * lifts the login block in the test only (the production constant stays true).
  */
+// A module, not a global script: its declarations must not merge with other script-mode test files (tsc).
+export {};
+
 const mockConfig = { ENCRYPTION_KEY: 'c'.repeat(64), ENCRYPTION_KEY_PREVIOUS: undefined as string | undefined };
 jest.mock('@/config', () => ({ config: mockConfig }));
 
