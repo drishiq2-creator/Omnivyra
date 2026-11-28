@@ -53,6 +53,11 @@ export async function getSalesNavSetup(companyId: string, transport = 'extension
   return res.json();
 }
 
+/**
+ * The acknowledgement is still RECORDED per transport (restrictionAck / 073). The page records it for the extension -
+ * a fixed value, never a customer choice. (When Omnivyra's managed browser becomes eligible its gate needs an 'rpa'
+ * acknowledgement too - see docs/automation-control-plane/RUNTIME-CONTROL-TOWER-BOUNDARY.md, open item.)
+ */
 export async function acceptSalesNavRestriction(companyId: string, shown: { version: string; textSha256: string }): Promise<void> {
   const res = await apiFetch(`/api/salesnav/ack${q(companyId)}`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
@@ -61,6 +66,38 @@ export async function acceptSalesNavRestriction(companyId: string, shown: { vers
   if (!res.ok) throw await readError(res);
 }
 
+/** What the Runtime Control Tower tells the customer (backend/services/automationControlPlane/customerExecutionStatus.ts). */
+export interface SalesNavExecution {
+  state: 'running' | 'starting' | 'needs_action' | 'paused' | 'finished' | 'not_started' | 'stopped' | 'legal_stop' | 'refused';
+  engine: 'extension' | 'cloud_browser' | null;
+  engineMessage: string | null;
+  message: string;
+  actions: Array<{ code: string; text: string }>;
+}
+
+export interface SalesNavExtractionView extends Omit<SalesNavRunView, 'transport'> { execution: SalesNavExecution }
+
+/**
+ * Submit a list URL to the Runtime Control Tower. The customer does NOT choose an engine: the Control Tower picks the
+ * extension or Omnivyra's managed browser (or says what the customer must do first). A resubmit of the same list
+ * returns the same run and re-checks how it can run ("Check again").
+ */
+export async function submitSalesNavExtraction(companyId: string, url: string): Promise<{ runId: string; idempotent: boolean; execution: SalesNavExecution }> {
+  const res = await apiFetch(`/api/salesnav/extractions${q(companyId)}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+  if (!res.ok) throw await readError(res);
+  return res.json();
+}
+
+export async function getSalesNavExtraction(companyId: string, runId: string): Promise<SalesNavExtractionView> {
+  const res = await apiFetch(`/api/salesnav/extractions/${encodeURIComponent(runId)}${q(companyId)}`);
+  if (!res.ok) throw await readError(res);
+  return res.json();
+}
+
+/** LEGACY (transport-specific POST /api/salesnav/runs) - kept for existing callers; the Extract page no longer uses it. */
 export async function startSalesNavRun(companyId: string, url: string): Promise<{ runId: string; kind: string; canonicalUrl: string }> {
   const res = await apiFetch(`/api/salesnav/runs${q(companyId)}`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
@@ -70,6 +107,7 @@ export async function startSalesNavRun(companyId: string, url: string): Promise<
   return res.json();
 }
 
+/** LEGACY status read (GET /api/salesnav/runs/:id); the Extract page reads getSalesNavExtraction. */
 export async function getSalesNavRun(companyId: string, runId: string): Promise<SalesNavRunView> {
   const res = await apiFetch(`/api/salesnav/runs/${encodeURIComponent(runId)}${q(companyId)}`);
   if (!res.ok) throw await readError(res);

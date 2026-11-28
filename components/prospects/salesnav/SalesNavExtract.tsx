@@ -6,6 +6,10 @@
  *      this browser session);
  *   3. the CONNECTION - the Omnivyra extension binds the user's logged-in LinkedIn account; this page only reports it;
  *   4. the RUN - paste a URL, Extract, then a live status (polled) with Cancel / Resume.
+ *
+ * Runtime Control Tower (owner addendum 2026-11-28): the customer submits the URL ONLY. The page never asks which
+ * engine (extension / managed browser) runs it - POST /api/salesnav/extractions decides, and the run panel says which
+ * engine was chosen and why, or what the customer must do first ("needs your action"), with "Check again" to re-ask.
  * Anything the page could not read is shown as "couldn't check", never as "not accepted" / "not connected".
  *
  * Round 30 / P0-1: while the LEGAL switch is closed (gate reason `legal_not_cleared`) none of the four states is
@@ -15,8 +19,9 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  acceptSalesNavRestriction, cancelSalesNavRun, getSalesNavRun, getSalesNavSetup, resumeSalesNavRun,
-  SalesNavApiError, startSalesNavRun, type SalesNavRunView, type SalesNavSetup,
+  acceptSalesNavRestriction, cancelSalesNavRun, getSalesNavExtraction, getSalesNavSetup, resumeSalesNavRun,
+  SalesNavApiError, submitSalesNavExtraction, type SalesNavExecution, type SalesNavExtractionView, type SalesNavRunView,
+  type SalesNavSetup,
 } from './salesNavClient';
 import SalesNavStoppedState from './SalesNavStoppedState';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
@@ -74,7 +79,10 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   const [startError, setStartError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
-  const [run, setRun] = useState<SalesNavRunView | null>(null);
+  const [run, setRun] = useState<SalesNavExtractionView | null>(null);
+  /** The Control Tower's answer to the submit, shown until the first status read replaces it. */
+  const [submitted, setSubmitted] = useState<{ url: string; execution: SalesNavExecution } | null>(null);
+  const [startActions, setStartActions] = useState<SalesNavExecution['actions']>([]);
   const [runError, setRunError] = useState<string | null>(null);
   const [pairing, setPairing] = useState(false);
   const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
@@ -89,7 +97,7 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   useEffect(() => { void loadSetup(); }, [loadSetup]);
 
   const pollRun = useCallback(async (id: string) => {
-    try { setRun(await getSalesNavRun(companyId, id)); setRunError(null); }
+    try { setRun(await getSalesNavExtraction(companyId, id)); setRunError(null); }
     catch { setRunError("We couldn't refresh the run status. Retrying…"); }
   }, [companyId]);
 
@@ -118,19 +126,24 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
     } finally { setAccepting(false); setAgreed(false); }
   }
 
-  async function start() {
-    setStartError(null); setStarting(true);
+  async function start(listUrl: string = url.trim()) {
+    setStartError(null); setStartActions([]); setStarting(true);
     try {
-      const r = await startSalesNavRun(companyId, url.trim());
-      setRun(null); setRunId(r.runId);
+      const r = await submitSalesNavExtraction(companyId, listUrl);
+      setSubmitted({ url: listUrl, execution: r.execution });
+      if (r.runId === runId) { await pollRun(r.runId); if (!timer.current) timer.current = setInterval(() => { void pollRun(r.runId); }, POLL_MS); }
+      else { setRun(null); setRunId(r.runId); }
     } catch (e) {
       const code = e instanceof SalesNavApiError ? e.code : null;
+      const exec = e instanceof SalesNavApiError ? (e.detail.execution as SalesNavExecution | undefined) : undefined;
+      setStartActions(Array.isArray(exec?.actions) ? exec!.actions : []);
+      if (code === 'GATE_CLOSED' && (e as SalesNavApiError).detail.reason === 'legal_not_cleared') { await loadSetup(); return; }
       setStartError(
         code === 'URL_REFUSED' ? 'That is not a Sales Navigator people search, saved search or lead list link.'
           : code === 'MEMBER_UNRESOLVED' ? 'Connect your LinkedIn account first: open LinkedIn in Chrome with the Omnivyra extension signed in.'
             : code === 'RUN_ALREADY_OPEN' ? 'A Sales Navigator run is already open for your LinkedIn account. Finish or cancel it first.'
-              : code === 'GATE_CLOSED' ? gateMessage(String((e as SalesNavApiError).detail.reason ?? ''))
-                : "We couldn't start the run. Please try again.");
+              : code === 'GATE_CLOSED' ? (exec?.message ?? gateMessage(String((e as SalesNavApiError).detail.reason ?? '')))
+                : exec?.message ?? "We couldn't start the run. Please try again.");
       if (code === 'GATE_CLOSED') await loadSetup();
     } finally { setStarting(false); }
   }
@@ -226,6 +239,7 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
             {starting ? 'Starting…' : 'Extract'}
           </button>
           {startError && <p className="text-sm text-red-700" role="alert">{startError}</p>}
+          {startError && startActions.length > 0 && <ActionList actions={startActions} testId="start-actions" />}
         </section>
       )}
 
@@ -233,7 +247,12 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
         <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="run-panel">
           {run ? (
             <>
-              <p className="text-sm font-medium text-gray-900" data-testid="run-message">{runMessage(run)}</p>
+              {/* a queued run waiting for the customer is NOT "Starting…": the Control Tower's words say what is needed */}
+              <p className="text-sm font-medium text-gray-900" data-testid="run-message">
+                {waitingForCustomer(run) ? run.execution.message : runMessage(run)}
+              </p>
+              <ExecutionPanel execution={run.execution} showMessage={false} pairing={pairing} onPair={() => { void pair(); }}
+                onCheckAgain={submitted && waitingForCustomer(run) ? () => { void start(submitted.url); } : null} checking={starting} />
               <dl className="mt-3 grid grid-cols-2 gap-2 text-sm text-gray-700 sm:grid-cols-3">
                 <div><dt className="text-gray-500">Pages read</dt><dd>{run.pagesRead}</dd></div>
                 <div><dt className="text-gray-500">Added</dt><dd>{run.added}</dd></div>
@@ -251,9 +270,61 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
                 )}
               </div>
             </>
-          ) : <p className="text-sm text-gray-500">Loading run…</p>}
+          ) : submitted
+            ? <ExecutionPanel execution={submitted.execution} showMessage pairing={pairing} onPair={() => { void pair(); }} onCheckAgain={null} checking={starting} />
+            : <p className="text-sm text-gray-500">Loading run…</p>}
           {runError && <p className="mt-2 text-sm text-amber-700" role="alert">{runError}</p>}
         </section>
+      )}
+    </div>
+  );
+}
+
+/** A queued run the Control Tower could not give an engine: it waits for the customer, and nothing executes it. */
+const waitingForCustomer = (run: SalesNavExtractionView): boolean =>
+  run.status === 'queued' && run.execution?.state === 'needs_action';
+
+function ActionList({ actions, testId }: { actions: SalesNavExecution['actions']; testId: string }) {
+  return (
+    <ul className="list-disc space-y-1 pl-5 text-sm text-gray-800" data-testid={testId}>
+      {actions.map((a) => <li key={a.code} data-action={a.code}>{a.text}</li>)}
+    </ul>
+  );
+}
+
+/**
+ * The Control Tower's view of the run: which engine it chose and why, or what the customer must do first. Built from
+ * the server's closed vocabularies only - no member, session or lease identifiers ever reach this component.
+ */
+export function ExecutionPanel({ execution, showMessage, pairing, onPair, onCheckAgain, checking }: {
+  execution: SalesNavExecution | undefined; showMessage: boolean; pairing: boolean; onPair: () => void;
+  onCheckAgain: (() => void) | null; checking: boolean;
+}) {
+  if (!execution) return null;
+  const needs = execution.state === 'needs_action' && execution.actions.length > 0;
+  return (
+    <div className="mt-2 space-y-2" data-testid="execution">
+      {execution.engineMessage && <p className="text-sm text-gray-700" data-testid="engine-choice">{execution.engineMessage}</p>}
+      {showMessage && <p className="text-sm text-gray-700" data-testid="execution-message">{execution.message}</p>}
+      {needs && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3" data-testid="needs-action">
+          <p className="text-sm font-semibold text-amber-900">Needs your action</p>
+          <ActionList actions={execution.actions} testId="needs-action-list" />
+          <div className="mt-2 flex gap-2">
+            {execution.actions.some((a) => a.code === 'pair_extension') && (
+              <button type="button" disabled={pairing} onClick={onPair} data-testid="needs-action-pair"
+                className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700 disabled:opacity-50">
+                {pairing ? 'Signing in…' : 'Sign in the Sales Navigator extension'}
+              </button>
+            )}
+            {onCheckAgain && (
+              <button type="button" disabled={checking} onClick={onCheckAgain}
+                className="rounded-lg bg-purple-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50">
+                {checking ? 'Checking…' : 'Check again'}
+              </button>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

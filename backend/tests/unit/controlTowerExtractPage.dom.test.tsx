@@ -1,0 +1,114 @@
+/**
+ * @jest-environment jsdom
+ *
+ * Runtime Control Tower on the Sales Navigator page (owner addendum 2026-11-28): the customer submits a URL and NO
+ * engine/transport; the page shows which engine the Control Tower chose and why, or "needs your action" with what to
+ * do and "Check again" (a resubmit of the same list); the legal stop from the submit shows the stopped state.
+ */
+import React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import '@testing-library/jest-dom';
+
+const mockApiFetch = jest.fn();
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+jest.mock('@/hooks/useExtensionBridge', () => ({ pairExtensionWithClaimCode: jest.fn(async () => ({ success: true })) }));
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { default: SalesNavExtract } = require('../../../components/prospects/salesnav/SalesNavExtract');
+
+const COMPANY = '11111111-2222-4333-8444-555555555555';
+const LIST = 'https://www.linkedin.com/sales/lists/people/123';
+const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' };
+const SETUP = { transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true };
+const COUNTS = { urlKind: 'lead_list', code: null, pagesRead: 0, leadsRead: 0, listTotal: null, added: 0, updated: 0, heldForReview: 0,
+  skippedAlreadyHave: 0, dropped: 0, notReadOverCap: 0, retryAfterAt: null, startedAt: '2026-11-28T10:00:00Z', closedAt: null };
+const RUNNING = { state: 'running', engine: 'extension', actions: [],
+  engineMessage: 'Omnivyra is using the Omnivyra extension in your Chrome, because it is signed in and connected to your LinkedIn account.', message: 'Started.' };
+const PAIR = { code: 'pair_extension', text: 'Sign in the Omnivyra Sales Navigator extension in Chrome and keep Chrome open.' };
+const NEEDS = { state: 'needs_action', engine: null, engineMessage: null, actions: [PAIR],
+  message: 'Needs your action: the Omnivyra Sales Navigator extension is not signed in and open in Chrome. Nothing is being read yet. When that is done, press "Check again".' };
+
+beforeEach(() => mockApiFetch.mockReset());
+
+async function extract() {
+  render(<SalesNavExtract companyId={COMPANY} />);
+  fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: LIST } });
+  fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+}
+
+describe('the Control Tower picks the engine - the customer only submits a URL', () => {
+  it('the page offers NO engine / transport choice anywhere', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, SETUP));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    await screen.findByRole('button', { name: 'Extract' });
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByText(/transport|playwright|rpa/i)).toBeNull();
+  });
+
+  it('Extract posts { url } only to /api/salesnav/extractions and shows the engine chosen and why', async () => {
+    mockApiFetch
+      .mockResolvedValueOnce(json(200, SETUP))
+      .mockResolvedValueOnce(json(201, { runId: 'run-1', idempotent: false, execution: RUNNING }))
+      .mockResolvedValue(json(200, { runId: 'run-1', status: 'running', ...COUNTS, execution: RUNNING }));
+    await extract();
+    expect(await screen.findByTestId('engine-choice')).toHaveTextContent('Omnivyra extension in your Chrome');
+    const [url, init] = mockApiFetch.mock.calls[1];
+    expect(url).toBe(`/api/salesnav/extractions?companyId=${COMPANY}`);
+    expect(JSON.parse(init.body)).toEqual({ url: LIST });
+    // the status is read from the Control Tower view
+    await waitFor(() => expect(mockApiFetch.mock.calls[2][0]).toBe(`/api/salesnav/extractions/run-1?companyId=${COMPANY}`));
+    expect(screen.queryByTestId('needs-action')).toBeNull();
+  });
+
+  it('needs your action: a queued run says what to do (not "Starting…"), offers pairing and "Check again", which resubmits the SAME list', async () => {
+    mockApiFetch
+      .mockResolvedValueOnce(json(200, SETUP))
+      .mockResolvedValueOnce(json(202, { runId: 'run-1', idempotent: false, execution: NEEDS }))
+      .mockResolvedValueOnce(json(200, { runId: 'run-1', status: 'queued', ...COUNTS, neverStarted: true, execution: NEEDS }))
+      .mockResolvedValueOnce(json(200, { runId: 'run-1', idempotent: true, execution: RUNNING }))     // Check again
+      .mockResolvedValue(json(200, { runId: 'run-1', status: 'running', ...COUNTS, execution: RUNNING }));
+    await extract();
+    const msg = await screen.findByTestId('run-message');
+    await waitFor(() => expect(msg).toHaveTextContent('Needs your action'));
+    expect(msg).not.toHaveTextContent('Starting');
+    expect(screen.getByTestId('needs-action-list')).toHaveTextContent('Sign in the Omnivyra Sales Navigator extension');
+    expect(screen.getByTestId('needs-action-pair')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(screen.getByTestId('engine-choice')).toHaveTextContent('Omnivyra extension'));
+    const resubmit = mockApiFetch.mock.calls.find((c, i) => i > 2 && c[1]?.method === 'POST');
+    expect(resubmit[0]).toBe(`/api/salesnav/extractions?companyId=${COMPANY}`);
+    expect(JSON.parse(resubmit[1].body)).toEqual({ url: LIST });
+  });
+
+  it('CONTROL: a running run (an engine chosen) offers no "Check again" and no needs-action panel', async () => {
+    mockApiFetch
+      .mockResolvedValueOnce(json(200, SETUP))
+      .mockResolvedValueOnce(json(201, { runId: 'run-1', idempotent: false, execution: RUNNING }))
+      .mockResolvedValue(json(200, { runId: 'run-1', status: 'running', ...COUNTS, execution: RUNNING }));
+    await extract();
+    expect(await screen.findByTestId('run-message')).toHaveTextContent('Reading your list');
+    expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
+  });
+
+  it('a refusal carries its "needs your action" list (e.g. not connected: pair + connect LinkedIn)', async () => {
+    mockApiFetch
+      .mockResolvedValueOnce(json(200, SETUP))
+      .mockResolvedValueOnce(json(409, { error: 'MEMBER_UNRESOLVED', execution: { state: 'refused', engine: null, engineMessage: null,
+        message: 'Needs your action: your LinkedIn account is not connected yet.',
+        actions: [PAIR, { code: 'connect_linkedin', text: 'Open LinkedIn in Chrome, signed in as yourself.' }] } }));
+    await extract();
+    expect(await screen.findByTestId('start-actions')).toHaveTextContent('Open LinkedIn in Chrome, signed in as yourself');
+  });
+
+  it('the legal stop answered by the submit shows the stopped state (no list input any more)', async () => {
+    mockApiFetch
+      .mockResolvedValueOnce(json(200, SETUP))
+      .mockResolvedValueOnce(json(403, { error: 'GATE_CLOSED', reason: 'legal_not_cleared' }))
+      .mockResolvedValueOnce(json(200, { ...SETUP, gate: { allowed: false, reason: 'legal_not_cleared' } }));
+    await extract();
+    expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
+  });
+});
