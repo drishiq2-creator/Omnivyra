@@ -95,6 +95,10 @@ async function mockRpc(fn: string, args: Record<string, any>) {
     return { data: true, error: null };
   }
   mockDb.touches.push(`rpc:${fn}`);
+  if (fn === 'salesnav_run_lease_release') {
+    // Review3 R3-5: the lease function answers (the route's lease-holder binding is the SQL function's, not under test)
+    return { data: [{ outcome: 'released', generation: 2, expires_at: null, engine: 'extension' }], error: null, status: 200 };
+  }
   return { data: null, error: null };
 }
 
@@ -570,6 +574,40 @@ describe('S-1: an outcome report for work already handed out is recorded after t
       expect(mockDb.tables.salesnav_extraction_runs[0].status).toBe('running');
       mockDb.tables.salesnav_extraction_runs = [run()];
       expect((await close(s)).statusCode).toBe(200);
+    });
+
+    // Review3 R3-5: the lease RELEASE gives work back (EXTENSION-LEASE-PROTOCOL.md 2.1: accepted without an active
+    // membership, like pause / close). The real middleware refused it: /lease was not in REPORT_OUTCOME_PATHS.
+    const lease = (s: Session, action: string) => signedCall(R.snLease, s, 'POST', '/api/salesnav/runs/r1/lease',
+      { action, leaseInstance: 'inst-abcdef12', leaseGeneration: 1 }, '?id=r1');
+    it('R3-5: lease RELEASE after suspension reaches the lease function and answers released', async () => {
+      const s = await pair();
+      mockDb.companies.set(ORG, 'suspended');
+      mockDb.touches.length = 0;
+      const r = await lease(s, 'release');
+      expect(r.statusCode).toBe(200);
+      expect(r.body).toEqual({ outcome: 'released' });
+      expect(mockDb.touches).toContain('rpc:salesnav_run_lease_release');
+    });
+    it('R3-5 CONTROL: claim and renew on the same path after suspension stay refused 403 before any lease call', async () => {
+      const s = await pair();
+      mockDb.companies.set(ORG, 'suspended');
+      for (const action of ['claim', 'renew']) {
+        mockDb.touches.length = 0;
+        const r = await lease(s, action);
+        expect(r.statusCode).toBe(403);
+        expect(r.body).toMatchObject({ ...MEMBERSHIP_REFUSAL, reason: 'ORG_INACTIVE' });
+        expect(mockDb.touches).toEqual([]);
+      }
+    });
+    it('R3-5 CONTROL: release of a run of ANOTHER member in report-only mode is refused (run-owner binding)', async () => {
+      mockDb.tables.salesnav_extraction_runs = [run({ member_id: 'ACwOTHER' })];
+      const s = await pair();
+      mockDb.companies.set(ORG, 'suspended');
+      mockDb.touches.length = 0;
+      const r = await lease(s, 'release');
+      expect(r.statusCode).toBe(403);
+      expect(mockDb.touches).not.toContain('rpc:salesnav_run_lease_release');
     });
 
     it('lookup outage: close accepted; /next answers 503 TENANT_LOOKUP_ERROR (N-3)', async () => {
