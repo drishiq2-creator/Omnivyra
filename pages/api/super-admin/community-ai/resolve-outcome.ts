@@ -12,9 +12,17 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
  * The operator checks the platform first. Nothing is sent here, ever: the row
  * only moves to a terminal status (executed / failed / skipped), only from the
  * exact state inspected (CAS on organization + status + the exact lease id,
- * and only after that lease expired). Same authority as publish recovery
- * (PUBLISH_RECOVERY_MANAGE with step-up + platform write authority), rate
- * limited, and audited (audit_logs, fail-closed).
+ * and only after that lease expired; review2 S1-2: not_sent / skipped on an
+ * EXTENSION claim only 24 h after it expired). 'executed' requires the
+ * platform_id seen on the platform (review2 S1-5, as publish reconcile).
+ * Same authority as publish recovery (PUBLISH_RECOVERY_MANAGE with step-up +
+ * platform write authority), rate limited.
+ *
+ * Audit, FAIL-CLOSED (review2 S1-5): the strict audit_logs row naming the
+ * operator, the prior state and the note is written BEFORE the row is changed;
+ * if it cannot be written, nothing is resolved (503 AUDIT_UNAVAILABLE). If the
+ * resolution then does not land (concurrent change / write error), a second
+ * ..._NOT_APPLIED audit row says so. A malformed JSON body is a 400.
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -25,7 +33,7 @@ import { requireCapability } from '../../../../backend/security/requireCapabilit
 import { enforcePlatformWriteAuthority } from '../../../../backend/security/platformWriteAuthority';
 import { PUBLISH_RECOVERY_MANAGE } from '../../../../shared/contracts/security/SecurityCapabilities';
 import { insertAuditLogStrict, SYSTEM_USER_ID } from '../../../../backend/services/auditActorService';
-import { resolveOutcomeUnknownAction } from '../../../../backend/services/engagementDispatchRecoveryService';
+import { resolveOutcomeUnknownAction } from '../../../../backend/services/communityAiOutcomeResolution';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
@@ -34,7 +42,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
   if (!(await requireAdminRateLimit(req, res, 'rl:super-admin:community-ai:resolve-outcome', 20, 60, { sensitive: true }))) return;
 
-  const body = (typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {}) as {
+  let parsed: unknown;
+  try {
+    parsed = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
+  } catch {
+    return res.status(400).json({ error: 'INVALID_JSON_BODY' });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return res.status(400).json({ error: 'INVALID_JSON_BODY' });
+  }
+  const body = parsed as {
     organization_id?: string;
     action_id?: string;
     lease_id?: string;
@@ -58,6 +75,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (!(await enforcePlatformWriteAuthority(req, res, guard.principal, PUBLISH_RECOVERY_MANAGE, 'community_ai.resolve_outcome'))) return;
   const actorUserId = guard.principal.userId || SYSTEM_USER_ID;
 
+  const note = String(body.note ?? '').trim().slice(0, 500);
+  let auditWritten = false;
+  const auditNotApplied = async (reason: string) => {
+    if (!auditWritten) return;
+    const r = await insertAuditLogStrict({
+      actorUserId, action: 'SUPER_ADMIN_COMMUNITY_AI_OUTCOME_RESOLVE_NOT_APPLIED', targetUserId: null, companyId: organizationId,
+      metadata: { capability: PUBLISH_RECOVERY_MANAGE, action_id: actionId, reason },
+    });
+    if (!r.ok) logger.error('super_admin_community_ai_resolve_not_applied_audit_failed', { actionId, reason, error: r.error });
+  };
+
   let result;
   try {
     result = await resolveOutcomeUnknownAction({
@@ -68,9 +96,34 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       note: String(body.note ?? ''),
       platformId: body.platform_id ?? null,
       actorUserId,
+      beforeWrite: async (ctx) => {
+        const audit = await insertAuditLogStrict({
+          actorUserId,
+          action: 'SUPER_ADMIN_COMMUNITY_AI_OUTCOME_RESOLVE',
+          targetUserId: null,
+          companyId: organizationId,
+          metadata: {
+            capability: PUBLISH_RECOVERY_MANAGE,
+            action_id: actionId,
+            resolution: ctx.resolution,
+            new_status: ctx.status,
+            previous_status: ctx.previous.status ?? null,
+            previous_skip_reason: ctx.previous.skip_reason ?? null,
+            previous_lease_id: ctx.previous.lease_id ?? null,
+            previous_lease_holder: ctx.previous.lease_holder ?? null,
+            platform_id: ctx.platformId,
+            note,
+            written: 'before_row_update',
+          },
+        });
+        if (!audit.ok) logger.error('super_admin_community_ai_resolve_audit_failed', { actionId, error: audit.error });
+        auditWritten = audit.ok;
+        return audit.ok;
+      },
     });
   } catch (err) {
     logger.error('super_admin_community_ai_resolve_failed', { actionId, message: (err as Error).message });
+    await auditNotApplied('write_error');
     return res.status(500).json({ error: 'RESOLVE_FAILED' });
   }
 
@@ -82,32 +135,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     case 'not_unknown':
       return res.status(409).json({ error: 'OUTCOME_NOT_UNKNOWN', send_certainty: result.send_certainty });
     case 'changed':
+      await auditNotApplied('changed');
       return res.status(409).json({ error: 'ACTION_CHANGED_OR_LEASE_MISMATCH' });
+    case 'too_early':
+      return res.status(409).json({ error: 'NOT_SENT_TOO_EARLY_FOR_EXTENSION_CLAIM', not_before: result.not_before });
+    case 'audit_failed':
+      // Fail closed: nothing was written.
+      return res.status(503).json({ error: 'AUDIT_UNAVAILABLE', resolved: false });
     default:
       break;
-  }
-
-  const audit = await insertAuditLogStrict({
-    actorUserId,
-    action: 'SUPER_ADMIN_COMMUNITY_AI_OUTCOME_RESOLVE',
-    targetUserId: null,
-    companyId: organizationId,
-    metadata: {
-      capability: PUBLISH_RECOVERY_MANAGE,
-      action_id: actionId,
-      resolution: result.resolution,
-      previous_status: result.previous.status ?? null,
-      previous_skip_reason: result.previous.skip_reason ?? null,
-      previous_lease_id: result.previous.lease_id ?? null,
-      previous_lease_holder: result.previous.lease_holder ?? null,
-      platform_id: result.resolution === 'executed' ? String(body.platform_id ?? '').trim() || null : null,
-      note: String(body.note ?? '').trim().slice(0, 500),
-    },
-  });
-  if (!audit.ok) {
-    // The resolution landed (it carries operator + note in execution_result); say the audit row did not.
-    logger.error('super_admin_community_ai_resolve_audit_failed', { actionId, error: audit.error });
-    return res.status(200).json({ ...result, audit_recorded: false });
   }
 
   return res.status(200).json({ ...result, audit_recorded: true });

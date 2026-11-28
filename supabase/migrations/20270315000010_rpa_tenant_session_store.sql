@@ -22,7 +22,9 @@
 -- WHAT CHANGES (rpa_sessions is EXTENDED; no second session table)
 --   1. Columns (ADD COLUMN IF NOT EXISTS): provider_account_id text,
 --      encryption_key_id text, session_state text NOT NULL DEFAULT
---      'reauth_required', reauth_reason text, revoked_at timestamptz.
+--      'reauth_required', reauth_reason text, revoked_at timestamptz,
+--      bound_by_user_id uuid (review2 S3-4: the user whose login bound the
+--      account; another user may overwrite it only with the org admin role).
 --      The fail-safe DEFAULT means every PRE-EXISTING row starts non-active.
 --   2. At-rest scrub of every pre-existing row (carried forward from the held,
 --      never-landed 20261231000010_rpa_legacy_session_invalidation, with the
@@ -44,9 +46,16 @@
 --      keys; non-active => a marker with ONLY marker keys, so no ciphertext or
 --      cookie can sit on a revoked / reauth row).
 --   5. Unique key (organization_id, platform, provider_account_id) replaces
---      uq_rpa_sessions_org_platform.
---   6. REVOKE ALL on rpa_sessions FROM PUBLIC, anon, authenticated (the same
---      narrowing 20270204000000 prepares; idempotent if that one is applied).
+--      uq_rpa_sessions_org_platform. Review2 S3-4: partial unique index
+--      uq_rpa_sessions_bound_account (platform, provider_account_id) WHERE
+--      the row is not revoked: one provider account is bound to at most ONE
+--      organization at a time (the login routes still take the account id from
+--      the client; server-side verification is an activation prerequisite).
+--   6. REVOKE ALL on rpa_sessions FROM PUBLIC, anon, authenticated. The pre-image
+--      in this tree is 20260527_phase7_rpa_operations (no explicit grants: client
+--      roles hold the Supabase default privileges). A separate narrowing
+--      (20270204000000) exists only on another, unmerged branch - not in this
+--      tree; this REVOKE is idempotent if it is ever applied first.
 --      service_role keeps its grants. No functions, triggers or schedules.
 --   7. Postconditions (count-only messages).
 --
@@ -76,6 +85,7 @@ ALTER TABLE public.rpa_sessions ADD COLUMN IF NOT EXISTS encryption_key_id text;
 ALTER TABLE public.rpa_sessions ADD COLUMN IF NOT EXISTS session_state text NOT NULL DEFAULT 'reauth_required';
 ALTER TABLE public.rpa_sessions ADD COLUMN IF NOT EXISTS reauth_reason text;
 ALTER TABLE public.rpa_sessions ADD COLUMN IF NOT EXISTS revoked_at timestamptz;
+ALTER TABLE public.rpa_sessions ADD COLUMN IF NOT EXISTS bound_by_user_id uuid;
 
 -- ── 2 + 3. at-rest scrub of every row that is not an active, bound envelope ─
 -- Candidate = not (active AND bound keyed envelope) AND not already a marker.
@@ -210,6 +220,9 @@ ALTER TABLE public.rpa_sessions ADD CONSTRAINT rpa_sessions_at_rest_chk CHECK (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_rpa_sessions_org_platform_account
   ON public.rpa_sessions (organization_id, platform, provider_account_id);
 DROP INDEX IF EXISTS public.uq_rpa_sessions_org_platform;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rpa_sessions_bound_account
+  ON public.rpa_sessions (platform, provider_account_id)
+  WHERE session_state <> 'revoked' AND provider_account_id IS NOT NULL;
 
 -- ── 6. client privileges ────────────────────────────────────────────────────
 REVOKE ALL ON TABLE public.rpa_sessions FROM PUBLIC, anon, authenticated;
@@ -218,6 +231,8 @@ COMMENT ON COLUMN public.rpa_sessions.provider_account_id IS
   'Provider account the session belongs to (e.g. LinkedIn member id). Part of the key; also sealed inside the ciphertext and checked on restore.';
 COMMENT ON COLUMN public.rpa_sessions.encryption_key_id IS
   'encryptionKeyRing key id (8 hex) that sealed storage_state; null for markers. Used to find rows to re-seal after a key rotation.';
+COMMENT ON COLUMN public.rpa_sessions.bound_by_user_id IS
+  'User whose login bound this provider account (rpaSessionStore.saveRpaSession). Another user may overwrite the binding only with the org admin role (rpaSessionBinding).';
 COMMENT ON COLUMN public.rpa_sessions.session_state IS
   'active (usable encrypted envelope) | reauth_required (marker; new login needed) | revoked (marker; disconnected). Non-active rows hold no session material (rpa_sessions_at_rest_chk).';
 COMMENT ON TABLE public.rpa_sessions IS
@@ -255,6 +270,9 @@ BEGIN
   IF to_regclass('public.uq_rpa_sessions_org_platform_account') IS NULL THEN
     RAISE EXCEPTION 'rpa tenant session store postcondition: uq_rpa_sessions_org_platform_account missing';
   END IF;
+  IF to_regclass('public.uq_rpa_sessions_bound_account') IS NULL THEN
+    RAISE EXCEPTION 'rpa tenant session store postcondition: uq_rpa_sessions_bound_account missing';
+  END IF;
   IF to_regclass('public.uq_rpa_sessions_org_platform') IS NOT NULL THEN
     RAISE EXCEPTION 'rpa tenant session store postcondition: uq_rpa_sessions_org_platform still present';
   END IF;
@@ -270,9 +288,15 @@ BEGIN
       END IF;
     END LOOP;
   END LOOP;
-  IF EXISTS (SELECT 1 FROM information_schema.role_table_grants
-              WHERE table_schema = 'public' AND table_name = 'rpa_sessions' AND grantee = 'PUBLIC') THEN
-    v_held := v_held || 'PUBLIC';
+  -- PUBLIC from the ACL itself (grantee oid 0). information_schema.role_table_grants
+  -- shows only grants the CURRENT role can see (its own / its roles'), so it is not a
+  -- proof that PUBLIC holds nothing (review2 S3-8).
+  IF EXISTS (SELECT 1
+               FROM pg_class c
+               CROSS JOIN LATERAL aclexplode(c.relacl) a
+              WHERE c.oid = 'public.rpa_sessions'::regclass
+                AND a.grantee = 0) THEN
+    v_held := array_append(v_held, 'PUBLIC'::text);
   END IF;
   IF array_length(v_held, 1) IS NOT NULL THEN
     RAISE EXCEPTION 'rpa tenant session store postcondition: client privileges still held: %', array_to_string(v_held, '; ');

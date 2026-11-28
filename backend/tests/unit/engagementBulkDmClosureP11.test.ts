@@ -23,6 +23,8 @@ const db: Record<string, Row[]> = {
   engagement_messages: [], engagement_threads: [], community_ai_actions: [],
 };
 
+/** Review2 S1-4: inject a read error on community_ai_actions (single-row read / list read). */
+const readFail = { single: false, list: false };
 function builder(table: string) {
   const eqs: Array<[string, unknown]> = [];
   const ins: Array<[string, unknown[]]> = [];
@@ -35,9 +37,15 @@ function builder(table: string) {
     eq(c: string, v: unknown) { eqs.push([c, v]); return api; },
     in(c: string, v: unknown[]) { ins.push([c, v]); return api; },
     order() { return api; }, limit() { return api; },
-    maybeSingle() { return Promise.resolve({ data: rows()[0] ?? null, error: null }); },
+    maybeSingle() {
+      if (table === 'community_ai_actions' && readFail.single) return Promise.resolve({ data: null, error: { message: 'synthetic read failure' } });
+      return Promise.resolve({ data: rows()[0] ?? null, error: null });
+    },
     upsert(row: Row) { (db[table] ??= []).push(row); return Promise.resolve({ error: null }); },
-    then(res: (v: unknown) => unknown) { return Promise.resolve({ data: rows(), error: null }).then(res); },
+    then(res: (v: unknown) => unknown) {
+      if (table === 'community_ai_actions' && readFail.list) return Promise.resolve({ data: null, error: { message: 'synthetic read failure' } }).then(res);
+      return Promise.resolve({ data: rows(), error: null }).then(res);
+    },
   };
   return api;
 }
@@ -107,6 +115,7 @@ const claimable = () =>
   db.community_ai_actions.filter((a) => a.status === 'pending' && a.execution_mode === 'browser');
 
 beforeEach(() => {
+  readFail.single = false; readFail.list = false;
   db.engagement_messages = []; db.engagement_threads = []; db.community_ai_actions = [];
   actionable.clear();
   executeActionMock.mockClear();
@@ -294,5 +303,66 @@ describe('review F-6: a prior send with an unknown / unconfirmed outcome blocks 
     db.community_ai_actions.push(priorRow({ target_id: 'urn:li:dm:OTHER', status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' }));
     const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
     expect(r.sent).toBe(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe('review2 S1-4: the prior-send guards cover every uncertain status and fail closed', () => {
+  const FUTURE = '2099-01-01T00:00:00.000Z';
+  const PAST = '2026-01-01T00:00:00.000Z';
+  const prior = (over: Row) => ({
+    id: `prior-${Math.random()}`, organization_id: ORG, platform: 'linkedin', action_type: 'dm', target_id: 'urn:li:dm:A',
+    execution_mode: 'api', dispatch_lease_id: null, dispatch_lease_expires_at: null, skip_reason: null, execution_result: null, ...over,
+  });
+
+  it.each([
+    ['approved, live server lease (in_flight)', { status: 'approved', dispatch_lease_id: 'l1', dispatch_lease_expires_at: FUTURE }],
+    ['approved, expired unreleased lease (outcome_unknown)', { status: 'approved', dispatch_lease_id: 'l1', dispatch_lease_expires_at: PAST }],
+    ['pending api row, live lease (in_flight)', { status: 'pending', dispatch_lease_id: 'l1', dispatch_lease_expires_at: FUTURE }],
+    ['pending api row, NULL-expiry lease (outcome_unknown)', { status: 'pending', dispatch_lease_id: 'l1', dispatch_lease_expires_at: null }],
+  ])('%s -> skipped_outcome_unknown, nothing executed', async (_n, over) => {
+    seed('A', 'dm'); actionable.add('A');
+    db.community_ai_actions.push(prior(over as Row));
+    const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
+    expect(r.outcomes.skipped_outcome_unknown).toBe(1);
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL: an approved row with NO lease (queued, provably unsent) does not block', async () => {
+    seed('A', 'dm'); actionable.add('A');
+    db.community_ai_actions.push(prior({ status: 'approved' }));
+    const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
+    expect(r.sent).toBe(1);
+  });
+
+  it('a history beyond PRIOR_SEND_SCAN_CAP is refused (never silently truncated), even if every read row is safe', async () => {
+    const { PRIOR_SEND_SCAN_CAP } = jest.requireActual('../../services/bulkEngagementPriorSendGuard');
+    seed('A', 'dm'); actionable.add('A');
+    for (let i = 0; i <= PRIOR_SEND_SCAN_CAP; i += 1) db.community_ai_actions.push(prior({ status: 'failed', execution_result: { source: 'extension' } }));
+    const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
+    expect(r.outcomes.skipped_outcome_unknown).toBe(1);
+    expect(executeActionMock).not.toHaveBeenCalled();
+    // CONTROL: exactly at the cap the safe history does not block.
+    db.community_ai_actions.pop();
+    executeActionMock.mockClear();
+    db.community_ai_actions = db.community_ai_actions.filter((a) => a.status === 'failed');
+    expect((await bulkReplyThreads(ORG, ['A'], textFor, USER)).sent).toBe(1);
+  });
+
+  it('REFUSED: the in-flight browser read fails -> fail closed, nothing executed', async () => {
+    seed('A', 'dm'); actionable.add('A');
+    readFail.single = true;
+    const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
+    expect(r.sent).toBe(0);
+    expect(r.outcomes.skipped_outcome_unknown).toBe(1);
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+
+  it('REFUSED: the prior-send read fails -> fail closed, nothing executed', async () => {
+    seed('A', 'dm'); actionable.add('A');
+    readFail.list = true;
+    const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
+    expect(r.outcomes.skipped_outcome_unknown).toBe(1);
+    expect(executeActionMock).not.toHaveBeenCalled();
   });
 });

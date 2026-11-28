@@ -63,14 +63,16 @@ export type PlatformHealth = {
   ingress: Record<IngressMechanism, IngressStatus>;
   overall: 'green' | 'orange' | 'red';
   /** Stored RPA session state: 'connected' only for a usable encrypted
-   *  session; 'reauth_required' when a row exists but cannot be used. */
+   *  session; 'reauth_required' when a row exists but cannot be used;
+   *  review2 S3-7: 'unknown' when the sessions could not be read (a read
+   *  error is never reported as 'none'). */
   rpa_session: RpaSessionHealth;
   /** Non-secret reason when rpa_session is 'reauth_required'. */
   rpa_session_reason: RpaSessionReauthReason | null;
   observed_at: string;
 };
 
-export type RpaSessionHealth = 'connected' | 'reauth_required' | 'none';
+export type RpaSessionHealth = 'connected' | 'reauth_required' | 'none' | 'unknown';
 
 // Platforms that have an API connector for engagement actions.
 const API_CONNECTOR_PLATFORMS = new Set<string>([
@@ -132,15 +134,21 @@ function normalize(p: string): string {
 async function loadRpaSessionPlatforms(organizationId: string): Promise<{
   connected: Set<string>;
   reauth: Map<string, RpaSessionReauthReason>;
+  /** Review2 S3-7: the read failed - state unknown, NOT "no session". */
+  readFailed: boolean;
 }> {
   const connected = new Set<string>();
   const reauth = new Map<string, RpaSessionReauthReason>();
+  let readFailed = false;
   try {
     const nowMs = Date.now();
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('rpa_sessions')
       .select('platform, provider_account_id, session_state, encryption_key_id, expires_at, ss_format:storage_state->>format, ss_alg:storage_state->>alg, ss_ciphertext:storage_state->>ciphertext')
       .eq('organization_id', organizationId);
+    if (error || (data != null && !Array.isArray(data))) {
+      return { connected, reauth, readFailed: true };
+    }
     type Row = {
       platform?: string;
       provider_account_id?: string | null;
@@ -178,9 +186,10 @@ async function loadRpaSessionPlatforms(organizationId: string): Promise<{
     }
     for (const p of Array.from(connected)) reauth.delete(p);
   } catch {
-    /* treat as absent */
+    // Review2 S3-7: a read failure is not "no session".
+    readFailed = true;
   }
-  return { connected, reauth };
+  return { connected, reauth, readFailed };
 }
 
 /**
@@ -422,7 +431,10 @@ export async function getPlatformHealth(organizationId: string): Promise<Platfor
       api:              apiConnected && API_CONNECTOR_PLATFORMS.has(platform)
                          ? apiStatusFor(platform, action)
                          : 'none',
-      rpa:              rpaStatusFor(platform, action, rpaOk),
+      // Review2 S3-7: unreadable sessions -> 'unverified' (cannot prove), never 'no_session'.
+      rpa:              rpaSessions.readFailed && rpaStatusFor(platform, action, rpaOk) === 'no_session'
+                         ? 'unverified'
+                         : rpaStatusFor(platform, action, rpaOk),
       extension:        extensionStatusFor(platform, action, extVerifiedFlag, extConnectedFlag),
       publish_adapter:  publishAdapterStatusFor(platform, action),
     });
@@ -451,7 +463,7 @@ export async function getPlatformHealth(organizationId: string): Promise<Platfor
       egress,
       ingress,
       overall: scoreOverall(egress, ingress),
-      rpa_session: rpaOk ? 'connected' : rpaReauthReason ? 'reauth_required' : 'none',
+      rpa_session: rpaOk ? 'connected' : rpaSessions.readFailed ? 'unknown' : rpaReauthReason ? 'reauth_required' : 'none',
       rpa_session_reason: rpaOk ? null : rpaReauthReason,
       observed_at: new Date().toISOString(),
     });

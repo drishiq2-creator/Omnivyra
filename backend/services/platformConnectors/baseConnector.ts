@@ -51,6 +51,11 @@ export const isAmbiguousHttpStatus = (status: number): boolean => status === 408
  * reply of a 2xx (or an `acceptStatuses` code); throws ProviderCallError
  * otherwise, classified as above. `describe` builds the error message from
  * the provider's error body.
+ *
+ * Review2 S1-1: an empty 2xx is outcome-unknown BY DEFAULT. A caller opts in
+ * per call with `emptyBodyOkStatuses` ONLY for an endpoint whose documented
+ * success reply has no body (it must cite the provider doc at the call site
+ * and read the created id from the documented header via `headers`).
  */
 export async function providerRequest(
   url: string,
@@ -58,8 +63,10 @@ export async function providerRequest(
   options: {
     describe: (payload: any, status: number) => string;
     acceptStatuses?: number[];
+    /** Documented success statuses whose reply body is empty (per-call opt-in; see above). */
+    emptyBodyOkStatuses?: number[];
   },
-): Promise<{ status: number; data: any; accepted: boolean }> {
+): Promise<{ status: number; data: any; accepted: boolean; headers: { get(name: string): string | null } }> {
   let response: Response;
   try {
     // ssrf-ok: every caller passes a fixed provider API endpoint
@@ -84,12 +91,22 @@ export async function providerRequest(
   if (!response.ok && !accepted) {
     throw new ProviderCallError(options.describe(payload, response.status), isAmbiguousHttpStatus(response.status), response.status);
   }
-  if (response.ok && !text) {
-    // Every supported provider answers a successful write with a body; an empty
-    // 2xx proves neither the write nor its absence.
+  if (response.ok && !text && !(options.emptyBodyOkStatuses?.includes(response.status) ?? false)) {
+    // Unless the call opted in (a documented empty success), an empty 2xx
+    // proves neither the write nor its absence.
     throw new ProviderCallError(`PROVIDER_EMPTY_2XX_BODY (${response.status})`, true, response.status);
   }
-  return { status: response.status, data: payload, accepted };
+  const headers = {
+    get: (name: string): string | null => {
+      try {
+        const value = (response as { headers?: { get?: (n: string) => string | null } }).headers?.get?.(name);
+        return typeof value === 'string' && value.length > 0 ? value : null;
+      } catch {
+        return null;
+      }
+    },
+  };
+  return { status: response.status, data: payload, accepted, headers };
 }
 
 /**

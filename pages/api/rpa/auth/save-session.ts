@@ -24,6 +24,13 @@ import { RPA_LOGIN_DISABLED, rejectRpaLogin } from '../../../../backend/services
 
 import { verifyRpaAuthToken } from '../../../../backend/services/rpaWorker/rpaAuthTokens';
 import { saveRpaSession } from '../../../../backend/services/rpaWorker/rpaSessionStore';
+import {
+  isRpaSessionBindingRefusal,
+  RPA_SESSION_BINDING_ADMIN_ROLES,
+  RPA_SESSION_BINDING_HTTP_STATUS,
+} from '../../../../backend/services/rpaWorker/rpaSessionBinding';
+import { getUserRole } from '../../../../backend/services/rbacService';
+
 
 type SaveSessionBody = {
   session_token?: string;
@@ -67,18 +74,28 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const { organization_id, platform } = verified.payload;
     const accountTier = body.account_tier != null ? String(body.account_tier) : null;
 
-    // ACTIVATION PREREQUISITE (D2): this is the CLIENT's claim of which provider account
-    // the session belongs to. Before owner #17 is reverted it must be replaced by a
-    // server-side check of the logged-in account (see rpaSessionStore header).
+    // ACTIVATION PREREQUISITE (D2, review2 S3-4): this is the CLIENT's claim of which
+    // provider account the session belongs to. Before owner #17 is reverted it must be
+    // replaced by a server-side check of the logged-in account
+    // (docs/automation-control-plane/SESSION-STORE-ACTIVATION.md). Until then the store
+    // refuses an account bound to another organization, and another user's binding
+    // unless the caller is an org admin (rpaSessionBinding).
     const providerAccountId = typeof body.provider_account_id === 'string' ? body.provider_account_id.trim() : '';
     if (!providerAccountId) return res.status(400).json({ error: 'provider_account_id required' });
+    const actorUserId = verified.payload.user_id ?? null;
+    const actorRole = actorUserId ? await getUserRole(actorUserId, organization_id).catch(() => ({ role: null })) : { role: null };
+    const actor = {
+      actorUserId,
+      actorIsAdmin: RPA_SESSION_BINDING_ADMIN_ROLES.has(String(actorRole?.role ?? '')),
+      source: 'rpa_auth_save_session',
+    };
 
     await saveRpaSession({ organizationId: organization_id, platform, providerAccountId }, storageState as Parameters<typeof saveRpaSession>[1], {
       account_tier: accountTier,
       last_login_at: new Date().toISOString(),
       expires_at: body.expires_at ?? null,
       last_verified_at: new Date().toISOString(),
-    });
+    }, actor);
 
     return res.status(200).json({
       success: true,
@@ -87,6 +104,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       account_tier: accountTier,
     });
   } catch (err) {
+    const code = (err as Error)?.message;
+    if (isRpaSessionBindingRefusal(code)) return res.status(RPA_SESSION_BINDING_HTTP_STATUS[code]).json({ error: code });
     console.error('[rpa/auth/save-session]', err);
     return res.status(500).json({ error: (err as Error)?.message || 'Failed to save RPA session' });
   }

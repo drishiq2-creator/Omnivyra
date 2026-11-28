@@ -11,6 +11,17 @@ export const OUTCOME_UNKNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
   'DISPATCH_OUTCOME_UNKNOWN',
 ]);
 
+/**
+ * Review2 S1-9: TERMINAL_WRITE_FAILED is answered twice by the execute route:
+ *   503 { sent: false, retryable: true }  - a refusal before the send boundary
+ *                                           whose write failed: nothing sent;
+ *   500 { retryable: false }              - the write failed AFTER the send
+ *                                           boundary: the row is quarantined
+ *                                           outcome-unknown. Do not resend.
+ * Only an explicit retryable:true is a plain (retryable) error.
+ */
+export const TERMINAL_WRITE_FAILED_CODE = 'TERMINAL_WRITE_FAILED';
+
 export const OUTCOME_UNKNOWN_MESSAGE =
   'Outcome unknown: this action may already have been sent. Do not resend it - check the platform first.';
 
@@ -21,7 +32,8 @@ export type ExecuteOutcomeView =
 
 export function describeExecuteResponse(httpOk: boolean, data: any): ExecuteOutcomeView {
   const code = typeof data?.error === 'string' ? data.error : '';
-  if (OUTCOME_UNKNOWN_ERROR_CODES.has(code) || data?.outcome_unknown === true) {
+  const terminalWriteUnknown = code === TERMINAL_WRITE_FAILED_CODE && data?.retryable !== true;
+  if (OUTCOME_UNKNOWN_ERROR_CODES.has(code) || terminalWriteUnknown || data?.outcome_unknown === true) {
     return { kind: 'outcome_unknown', status: String(data?.status || 'sent_unverified'), message: OUTCOME_UNKNOWN_MESSAGE };
   }
   if (!httpOk) return { kind: 'error', message: code || 'Execution failed' };

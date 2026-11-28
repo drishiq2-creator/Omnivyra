@@ -99,10 +99,10 @@ export function presentCommunityActionStatus(row: { status?: unknown; skip_reaso
  *                              (pages/api/community-ai/actions/execute.ts);
  *   classifyPersistedCertainty - RPA retry gate (rpaWorkerService
  *                              .checkRpaRetryAuthorised); bulk prior-send guard
- *                              (bulkEngagementService.sendReply); actions list
+ *                              (bulkEngagementPriorSendGuard); actions list
  *                              send_certainty / outcome_unknown
  *                              (pages/api/community-ai/actions.ts); operator
- *                              resolution (engagementDispatchRecoveryService
+ *                              resolution (communityAiOutcomeResolution
  *                              .resolveOutcomeUnknownAction: only an
  *                              outcome_unknown row is resolvable);
  *   mayAutoResend            - executor API->browser fallback; RPA retry gate.
@@ -179,6 +179,13 @@ export function classifyPersistedCertainty(row: PersistedRowLike | null | undefi
   if (status === 'failed' && er && er.source === 'lease_reaper' && LEASE_REAPER_UNKNOWN_CODES.has(String(er.error_code ?? ''))) {
     // R2 legacy: the old reaper labelled a claimed, unreported dispatch 'failed'.
     return 'outcome_unknown';
+  }
+  if (
+    status !== 'executed' && er && er.source === 'operator_resolution' && Array.isArray(er.late_extension_results)
+    && (er.late_extension_results as Array<Record<string, unknown>>).some((r) => r && r.reported_status === 'success')
+  ) {
+    // Review2 S1-2: the extension reported a send AFTER an operator called the row not-sent.
+    return 'sent_unconfirmed';
   }
   if (row.dispatch_lease_id != null && status !== 'skipped' && status !== 'failed') {
     const exp = Date.parse(String(row.dispatch_lease_expires_at ?? ''));

@@ -9,6 +9,7 @@ import {
 } from '../../auth/encryptionKeyRing';
 import { ENCRYPTED_CREDENTIAL_PATTERN } from '../../security/credentialSafety';
 import { recordAuditEvent } from '../auditEventService';
+import { checkRpaSessionBinding } from './rpaSessionBinding';
 
 /**
  * RPA tenant session store (owner decision D2, 2026-11-28). Playwright's `storageState`
@@ -74,6 +75,8 @@ export type RpaSessionKey = {
 export type RpaSessionActor = {
   actorUserId?: string | null;
   source: string;
+  /** Review2 S3-4: the caller holds the org admin role (only for the saveRpaSession binding rule). */
+  actorIsAdmin?: boolean;
 };
 
 export const RPA_SESSION_ENVELOPE_FORMAT = 'omnivyra.rpa_session.v1';
@@ -170,6 +173,23 @@ async function removeLegacyPlaintextCopy(organizationId: string, platformLc: str
 }
 
 export type SealedRpaSession = { envelope: SessionEnvelope; keyId: string };
+
+/**
+ * Review2 S3-6: audit_events.company_id REFERENCES companies(id) (ON DELETE SET NULL),
+ * and an rpa_sessions organization is not necessarily a companies row, so an audit with
+ * company_id = organization_id could be refused by the FK (recordAuditEvent then only
+ * logs a warning: the audit row is LOST). Mirror migration 20270315000010's scrub
+ * audit: company_id only when the organization exists in companies, else null. The
+ * organization id is always in the audit metadata. A read error is "unknown" -> null.
+ */
+export async function rpaAuditCompanyId(organizationId: string): Promise<string | null> {
+  try {
+    const { data, error } = await ownedDbTable('companies').select('id').eq('id', organizationId).maybeSingle();
+    return !error && data && (data as { id?: unknown }).id === organizationId ? organizationId : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Encrypt a storageState for exactly one (organization, platform, provider account).
@@ -327,10 +347,17 @@ function classifyRow(row: RpaSessionRowInput, key: RpaSessionKey, nowMs: number)
 }
 
 const ROW_COLUMNS =
-  'organization_id, platform, provider_account_id, session_state, encryption_key_id, expires_at, storage_state';
+  'organization_id, platform, provider_account_id, session_state, encryption_key_id, expires_at, storage_state, updated_at';
+
+/**
+ * Review2 S3-5: the version of the session row a caller acted on (its updated_at,
+ * which every save / wipe rewrites). A wipe fenced on it changes nothing once the row
+ * moved on (e.g. a fresh login after this worker restored the old session).
+ */
+export type RpaSessionObservedVersion = { updatedAt: string | null };
 
 export type RpaSessionRestore =
-  | { ok: true; state: PlaywrightStorageState; keyId: string }
+  | { ok: true; state: PlaywrightStorageState; keyId: string; version: RpaSessionObservedVersion }
   | { ok: false; reason: RpaSessionReauthReason | 'not_found' | 'read_failed' };
 
 /**
@@ -357,7 +384,8 @@ export async function restoreRpaSession(key: RpaSessionKey, nowMs: number = Date
       });
       return { ok: false, reason: r.reason };
     }
-    return { ok: true, state: r.state, keyId: r.keyId };
+    const updatedAt = (data as { updated_at?: unknown }).updated_at;
+    return { ok: true, state: r.state, keyId: r.keyId, version: { updatedAt: typeof updatedAt === 'string' ? updatedAt : null } };
   } catch {
     return { ok: false, reason: 'read_failed' };
   }
@@ -383,6 +411,10 @@ export async function saveRpaSession(
 ): Promise<{ keyId: string }> {
   const k = normaliseRpaSessionKey(key);
   const now = new Date().toISOString();
+  // Review2 S3-4: never bind an account another organization holds, or overwrite
+  // another user's binding without the admin role (rpaSessionBinding). Fail closed.
+  const binding = await checkRpaSessionBinding(k, actor);
+  if (binding.ok === false) throw new Error(binding.code);
   const { envelope, keyId } = sealRpaSession(k, state);
 
   const { error } = await ownedDbTable('rpa_sessions').upsert(
@@ -400,10 +432,15 @@ export async function saveRpaSession(
       expires_at: metadata?.expires_at ?? null,
       // Saving verifies nothing: only a real verifier may stamp this.
       last_verified_at: metadata?.last_verified_at ?? null,
+      bound_by_user_id: actor.actorUserId ?? null,
       updated_at: now,
     },
     { onConflict: 'organization_id,platform,provider_account_id' },
   );
+  if (error && (error as { code?: string }).code === '23505') {
+    // uq_rpa_sessions_bound_account: another organization bound it concurrently.
+    throw new Error('RPA_SESSION_ACCOUNT_BOUND_TO_OTHER_ORG');
+  }
   if (error) {
     // The PostgREST message never carries row values for a write; keep it short anyway.
     throw new Error(`RPA_SESSION_PERSIST_FAILED:${String((error as { message?: string }).message ?? 'unknown').slice(0, 120)}`);
@@ -411,7 +448,7 @@ export async function saveRpaSession(
 
   await removeLegacyPlaintextCopy(k.organizationId, k.platform);
   await recordAuditEvent({
-    companyId: k.organizationId,
+    companyId: await rpaAuditCompanyId(k.organizationId),
     actorUserId: actor.actorUserId ?? null,
     actorType: actor.actorUserId ? 'user' : 'system',
     action: 'rpa_session.saved',
@@ -465,6 +502,7 @@ async function wipeRpaSession(
   target: 'reauth_required' | 'revoked',
   reason: RpaSessionReauthReason | string,
   actor: RpaSessionActor,
+  observed?: RpaSessionObservedVersion,
 ): Promise<RpaSessionWipeOutcome> {
   const k = normaliseRpaSessionKey(key);
   const now = new Date().toISOString();
@@ -473,8 +511,14 @@ async function wipeRpaSession(
     : { format: RPA_SESSION_INVALIDATED_FORMAT, reason, invalidated_at: now };
   let credentialsDeleted = false;
   let credentialsReason: string | undefined;
-  try {
-    const { data, error } = await ownedDbTable('rpa_sessions')
+  let staleObservation = false;
+  if (observed && !observed.updatedAt) {
+    // Fenced, but the caller never saw a version: nothing it saw can be proven current.
+    staleObservation = true;
+    credentialsReason = 'stale_observation';
+  }
+  if (!staleObservation) try {
+    let wipe = ownedDbTable('rpa_sessions')
       .update({
         storage_state: marker,
         session_state: target,
@@ -487,10 +531,14 @@ async function wipeRpaSession(
       })
       .eq('organization_id', k.organizationId)
       .eq('platform', k.platform)
-      .eq('provider_account_id', k.providerAccountId)
-      .select(WIPE_VERIFY_COLUMNS)
-      .maybeSingle();
-    if (error) {
+      .eq('provider_account_id', k.providerAccountId);
+    // Review2 S3-5: only the row version this caller observed (a fresh login is never wiped by a stale worker).
+    if (observed) wipe = wipe.eq('updated_at', observed.updatedAt);
+    const { data, error } = await wipe.select(WIPE_VERIFY_COLUMNS).maybeSingle();
+    if (observed && !error && !data) {
+      staleObservation = true;
+      credentialsReason = 'stale_observation';
+    } else if (error) {
       credentialsReason = `update_failed:${String((error as { message?: string }).message ?? 'error').slice(0, 120)}`;
     } else {
       const proof = rpaSessionProvenWiped(data as Record<string, unknown> | null, target);
@@ -500,6 +548,23 @@ async function wipeRpaSession(
   } catch (err) {
     credentialsReason = `update_threw:${err instanceof Error ? err.message.slice(0, 120) : 'error'}`;
   }
+  if (staleObservation) {
+    // Not a failed wipe: the row is no longer the session this caller saw. Left alone.
+    console.warn('[rpaSessionStore] wipe skipped: the session row changed since it was observed', {
+      organizationId: k.organizationId, platform: k.platform, reason,
+    });
+    await recordAuditEvent({
+      companyId: await rpaAuditCompanyId(k.organizationId),
+      actorUserId: actor.actorUserId ?? null,
+      actorType: actor.actorUserId ? 'user' : 'system',
+      action: 'rpa_session.wipe_skipped_stale',
+      resourceType: 'rpa_session',
+      resourceId: `${k.platform}:${k.providerAccountId}`,
+      severity: 'info',
+      metadata: { source: actor.source, organization_id: k.organizationId, platform: k.platform, provider_account_id: k.providerAccountId, reason, target },
+    });
+    return { credentials_deleted: false, credentials_reason: 'stale_observation', session_state: target };
+  }
   await removeLegacyPlaintextCopy(k.organizationId, k.platform);
 
   if (!credentialsDeleted) {
@@ -508,7 +573,7 @@ async function wipeRpaSession(
     });
   }
   await recordAuditEvent({
-    companyId: k.organizationId,
+    companyId: await rpaAuditCompanyId(k.organizationId),
     actorUserId: actor.actorUserId ?? null,
     actorType: actor.actorUserId ? 'user' : 'system',
     action: target === 'revoked' ? 'rpa_session.revoked' : 'rpa_session.reauth_required',
@@ -538,17 +603,27 @@ async function wipeRpaSession(
  * provider-side revoke for a browser session; the platform session itself stays valid at
  * the provider until it expires or the user logs out there (stated in the audit source).
  */
-export function revokeRpaSession(key: RpaSessionKey, actor: RpaSessionActor): Promise<RpaSessionWipeOutcome> {
-  return wipeRpaSession(key, 'revoked', 'revoked', actor);
+export function revokeRpaSession(
+  key: RpaSessionKey,
+  actor: RpaSessionActor,
+  observed?: RpaSessionObservedVersion,
+): Promise<RpaSessionWipeOutcome> {
+  return wipeRpaSession(key, 'revoked', 'revoked', actor, observed);
 }
 
-/** Expiry / login wall / logged out: wipe the now-useless session and require a new login. */
+/**
+ * Expiry / login wall / logged out: wipe the now-useless session and require a new login.
+ * Review2 S3-5: a worker passes the version it restored (restoreRpaSession().version);
+ * the wipe then lands only on that exact row version, so a worker that observed an old
+ * session cannot wipe a fresh login made meanwhile (credentials_reason 'stale_observation').
+ */
 export function markRpaSessionReauthRequired(
   key: RpaSessionKey,
   reason: RpaSessionReauthReason,
   actor: RpaSessionActor,
+  observed?: RpaSessionObservedVersion,
 ): Promise<RpaSessionWipeOutcome> {
-  return wipeRpaSession(key, 'reauth_required', reason, actor);
+  return wipeRpaSession(key, 'reauth_required', reason, actor, observed);
 }
 
 /**

@@ -70,7 +70,7 @@ let onSchedulerExecute: (() => Promise<void>) | null = null;
 // How the (spied) executor ends. 'executed' performs the REAL executor's
 // terminal persist (persist:true): status executed + lease cleared, only while
 // opts.lease_guard still matches the row (persistExecutionResult's CAS).
-type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error' | 'persist_error_before_send';
+type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error' | 'persist_error_before_send' | 'persisted_unknown' | 'refused';
 let executorEnd: ExecutorEnd = 'executed';
 const leaseGuardsSeen: Array<{ source: string; guard: any }> = [];
 jest.mock('../../services/communityAiActionExecutor', () => ({
@@ -83,6 +83,17 @@ jest.mock('../../services/communityAiActionExecutor', () => ({
     if (executorEnd === 'persist_error_before_send') return { ok: false, status: 'failed', error: 'STATE_MISMATCH', response: { persist_error: 'STATE_MISMATCH' } };
     if (opts?.send_boundary) opts.send_boundary.reached = true;
     if (executorEnd === 'throw_after_send') throw new Error('socket hang up');
+    if (executorEnd === 'persisted_unknown') {
+      // Review2 S1-7: the REAL executor's outcome-unknown shape (apiOutcomeUnknown), persisted by the executor
+      // itself under the caller's lease guard (skipped + skip_reason OUTCOME_UNKNOWN, lease cleared).
+      const r = db.actions.find((x) => x.id === a.id);
+      const g = opts?.lease_guard;
+      if (r && g && r.dispatch_lease_id === g.expectedLeaseId) {
+        Object.assign(r, { status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN', dispatch_lease_id: null, dispatch_lease_holder_id: null, dispatch_lease_expires_at: null });
+      }
+      return { ok: false, status: 'skipped', reason: 'OUTCOME_UNKNOWN', error: { code: 'OUTCOME_UNKNOWN', cause: 'HTTP 504' }, response: { outcome_unknown: true, provider_call_started: true } };
+    }
+    if (executorEnd === 'refused') return { ok: false, status: 'failed', error: 'PROVIDER_REFUSED_422', response: { http_status: 422 } };
     if (executorEnd === 'dedup') return { ok: true, status: 'executed', deduplicated: true, prior_action_id: 'act-0' };
     // Review F-9: the REAL executor's failed-persist shape (ok:false, status:'failed', persist_error).
     if (executorEnd === 'persist_error') return { ok: false, status: 'failed', error: 'STATE_MISMATCH', response: { persist_error: 'STATE_MISMATCH' } };
@@ -363,6 +374,21 @@ describe('review F-7: scheduler send-boundary honesty and tick accounting', () =
     const out = await tick();
     expect(db.actions[0]).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' });
     expect(out).toMatchObject({ processed: 1, executed: 0, failed: 0, unknown: 1 });
+  });
+
+  it('review2 S1-7: an outcome-unknown result the EXECUTOR persisted counts as unknown (not skipped-and-uncounted, not failed)', async () => {
+    executorEnd = 'persisted_unknown';
+    const out = await tick();
+    // The scenario exists: the executor ran (send boundary reached) and persisted skipped/OUTCOME_UNKNOWN itself.
+    expect(runs).toEqual(['scheduler']);
+    expect(db.actions[0]).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN', dispatch_lease_id: null });
+    expect(out).toMatchObject({ processed: 1, executed: 0, failed: 0, unknown: 1 });
+  });
+
+  it('review2 S1-7 CONTROL: a definite provider refusal still counts as failed, not unknown', async () => {
+    executorEnd = 'refused';
+    const out = await tick();
+    expect(out).toMatchObject({ processed: 1, executed: 0, failed: 1, unknown: 0 });
   });
 
   it('(d) consecutive pre-send throws are recorded on the row and stop after SCHEDULER_MAX_PRE_SEND_FAILURES (terminal failed, nothing sent)', async () => {

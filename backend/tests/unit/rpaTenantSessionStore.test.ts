@@ -150,6 +150,8 @@ beforeEach(() => {
   for (const k of Object.keys(mockTables)) delete mockTables[k];
   mockTables.rpa_sessions = [];
   mockTables.audit_events = [];
+  // Review2 S3-6: the fixture organizations are companies rows (the audit FK target).
+  mockTables.companies = [{ id: ORG_A }, { id: ORG_B }];
   for (const k of Object.keys(mockFail)) delete (mockFail as Row)[k];
   mockWrites.length = 0;
   mockConfig.ENCRYPTION_KEY = KEY_A;
@@ -202,7 +204,11 @@ describe('R1 tenant and provider-account isolation', () => {
 
   it('a ciphertext copied onto another tenant\'s row is refused (binding_mismatch)', async () => {
     await store.saveRpaSession(K(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
-    await store.saveRpaSession(K(ORG_B, ACCT_1), stateWith(SECRET_2), undefined, ACTOR);
+    // Review2 S3-4: the store refuses binding ACCT_1 to a second organization, so org B's
+    // own (validly sealed) row is seeded directly - the attack under test is the copy.
+    const sealedB = store.sealRpaSession(K(ORG_B, ACCT_1), stateWith(SECRET_2));
+    sessions().push({ id: 'row-b', organization_id: ORG_B, platform: 'linkedin', provider_account_id: ACCT_1,
+      storage_state: sealedB.envelope, encryption_key_id: sealedB.keyId, session_state: 'active', expires_at: null });
     expect((await store.restoreRpaSession(K(ORG_B, ACCT_1))).ok).toBe(true);
     findRow(ORG_B, ACCT_1)!.storage_state = JSON.parse(JSON.stringify(findRow(ORG_A, ACCT_1)!.storage_state));
     findRow(ORG_B, ACCT_1)!.encryption_key_id = findRow(ORG_A, ACCT_1)!.encryption_key_id;
@@ -375,11 +381,21 @@ describe('R4 restoration verifies identity before Playwright', () => {
     expect(contexts).toEqual([{ storageState: stateWith(SECRET_2) }]);
   });
 
-  it('a task that names no provider account is refused before any browser launch', async () => {
+  it('a task that names no provider account is refused before any browser launch (review2 S3-3: own code + metric)', async () => {
     await store.saveRpaSession(K(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
     const r = await runRpaScript(task(), SCRIPT);
-    expect(r).toMatchObject({ success: false, error: 'RPA_NO_SESSION' });
+    expect(r).toMatchObject({ success: false, error: 'RPA_SESSION_ACCOUNT_UNBOUND' });
     expect(mockLaunch).not.toHaveBeenCalled();
+    expect(loggedText()).toContain('RPA_SESSION_ACCOUNT_UNBOUND');
+    expect(mockTables.system_health_metrics).toEqual([
+      expect.objectContaining({ component: 'rpa_worker', metric_name: 'rpa_session_account_unbound', metric_value: 1 }),
+    ]);
+  });
+
+  it('review2 S3-3 CONTROL: a task with an account but no stored session stays RPA_NO_SESSION (no unbound metric)', async () => {
+    const r = await runRpaScript(task(ACCT_2), SCRIPT);
+    expect(r).toMatchObject({ success: false, error: 'RPA_NO_SESSION' });
+    expect(mockTables.system_health_metrics ?? []).toEqual([]);
   });
 
   it('a mis-bound session is refused before any browser launch', async () => {

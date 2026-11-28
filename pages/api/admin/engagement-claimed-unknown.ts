@@ -22,8 +22,10 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  * and never reports delivery as successful — `delivery` is always 'unknown',
  * because that is the honest answer.
  *
- * Review F-3: it also lists 'approved' rows held by an EXPIRED server claim
- * (scheduler / manual execute died mid-run: `expired_server_leases`). Each row
+ * Review F-3: it also lists rows held by an EXPIRED (or NULL-expiry) server
+ * claim (scheduler / manual execute died mid-run: `expired_server_leases`;
+ * review2 S1-3: every claimable status - pending / approved / scheduled - in
+ * any execution mode). Each row
  * of either list is resolved, after checking the platform, by the audited
  * POST /api/super-admin/community-ai/resolve-outcome (CAS on the listed lease_id).
  *

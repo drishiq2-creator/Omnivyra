@@ -42,6 +42,7 @@ import { supabase } from '@/backend/db/supabaseClient';
 import { recordOutcome } from '@/backend/services/extensionReliabilityService';
 import { persistExecutionResult, recordExecutionMetric } from '@/backend/services/communityAiActionExecutor';
 import { mirrorOutboundDmAction } from '@/backend/services/engagementOutboundMirrorService';
+import { recordLateExtensionResultAfterResolution } from '@/backend/services/communityAiOutcomeResolution';
 
 type NormalizedResult = {
   success: boolean;
@@ -124,6 +125,29 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
     if (existing.organization_id !== session.orgId) {
       return res.status(403).json({ success: false, error: 'TENANT_SCOPE_VIOLATION' });
+    }
+
+    // Review2 S1-2: a late result for a row an OPERATOR already resolved (on this
+    // reporter's exact lease) is evidence: recorded on the row + audited, never
+    // dropped, never a status change, never a re-send.
+    if (TERMINAL_STATUSES.has(existing.status || '')) {
+      const late = await recordLateExtensionResultAfterResolution({
+        row: existing as any,
+        leaseId: submittedLeaseId,
+        holderId: deriveHolderId({ userId: session.userId, orgId: session.orgId, hmacNonce: session.hmacNonce as string }),
+        result: {
+          reported_status: status,
+          confirmed: result?.confirmed === true,
+          platform_id: result?.platform_id ?? null,
+          error_code: result?.error_code ?? null,
+        },
+      });
+      if (late.recorded) {
+        return res.status(200).json({
+          success: true, idempotent: true, status: existing.status, operator_resolved: true,
+          late_result_recorded: true, conflicts_with_resolution: late.conflict,
+        });
+      }
     }
 
     // Idempotency replay: same key already recorded a terminal outcome.
