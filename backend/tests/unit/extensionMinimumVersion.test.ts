@@ -219,7 +219,30 @@ describe('Sales Navigator: lease-managed operations need the minimum build (enfo
     await nextHandler(n.req, n.res, w.deps);
     expect(n.res._json.error).toBe('EXTENSION_UPGRADE_REQUIRED');
   });
+  it('fifth review F4: a same-company NON-OWNER gets the same answer with enforcement ON as OFF (no lease-managed oracle)', async () => {
+    const asOther = async (policy: MinimumVersionPolicyLike) => {
+      const w = await snWorld(policy);
+      await claimWith(w, '1.0.1');                                     // the owner holds the lease: lease-managed
+      expect(w.run().lease_generation).toBeGreaterThan(0);             // the scenario EXISTS before its refusal
+      const other = { organizationId: ORG, initiatedBy: 'user-ver-other' };
+      await bindSalesNavMember(other, 'extension', 'ACoAAAversionMem0002', { table: w.db.table });
+      const deps: SalesNavExtensionDeps = { ...w.deps, auth: async () => ({ session: { userId: 'user-ver-other', orgId: ORG, expiresAt: 9e12, hmacNonce: 'n', product: 'salesnav' } }) };
+      const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: 'inst-other-0001' }, { id: w.runId }, '1.0.0');
+      await nextHandler(n.req, n.res, deps);
+      const p = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', leads: [{ lead_key: 'k1' }], reader_version: 'snr-1', attestedMemberId: URN, leaseGeneration: 1, leaseInstance: 'inst-other-0001' }, { id: w.runId }, '1.0.0');
+      await pagesHandler(p.req, p.res, deps);
+      expect(w.quota).not.toHaveBeenCalled();
+      expect(w.ingest).not.toHaveBeenCalled();
+      return { next: [n.res._status, n.res._json], pages: [p.res._status, p.res._json] };
+    };
+    const on = await asOther(ON);
+    const off = await asOther(salesNavMinimumVersionPolicy());
+    expect(on.next[1]?.error).not.toBe('EXTENSION_UPGRADE_REQUIRED');
+    expect(on.pages[1]?.error).not.toBe('EXTENSION_UPGRADE_REQUIRED');
+    expect(on).toEqual(off);
+  });
 });
+type MinimumVersionPolicyLike = ReturnType<typeof salesNavMinimumVersionPolicy>;
 
 // -- /api/extension/commands: write commands only to >= 1.5.3 -------------------------------------------------------
 const reply = (over: Row = {}): Row => ({
