@@ -11,6 +11,7 @@ import { getToken } from './platformTokenService';
 import { resolveCommunityAiPlatformPolicy, decideCommunityAiAutomatedTick } from './communityAiPlatformPolicyService';
 import { canExecuteAction } from './executionGuardrailService';
 import { ownedDbTable } from '../db/writeOwner';
+import { classifyResultCertainty } from './communityAiPersistedStatus';
 import {
   postExecuteDisposition,
   quarantineOutcomeUnknownUnderLease,
@@ -23,7 +24,9 @@ type SchedulerResult = {
   processed: number;
   executed: number;
   failed: number;
-  /** Review F-7(e): quarantined outcome-unknown runs (a send may have happened): never counted as failed. */
+  /** Review F-7(e): quarantined outcome-unknown runs (a send may have happened): never counted as failed.
+   *  Review2 S1-7: also every run whose result the EXECUTOR itself persisted as outcome-unknown
+   *  (skipped / OUTCOME_UNKNOWN: an API timeout / 5xx after the request, an RPA crash after the click). */
   unknown: number;
   /** Review F-7(d): runs that threw before the send boundary this tick (released, or exhausted -> failed). */
   not_started: number;
@@ -396,7 +399,9 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
 
     const nextStatus =
       result.status === 'skipped' ? 'skipped' : result.ok ? 'executed' : 'failed';
-    if (result.ok) executed += 1;
+    // Review2 S1-7: an outcome-unknown result the executor persisted itself is 'unknown', not a plain skip.
+    if (classifyResultCertainty(result) === 'outcome_unknown') unknown += 1;
+    else if (result.ok) executed += 1;
     else if (result.status !== 'skipped') failed += 1;
 
     await logCommunityAiActionEvent({
