@@ -33,6 +33,9 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireExtensionAuth } from '../../middleware/extensionAuthMiddleware';
 import { deriveExtensionHmacSecret } from '../../services/extensionSessionService';
 import { recordExtensionHeartbeat } from '../../services/extensionHeartbeat';
+import {
+  EXTENSION_UPGRADE_REQUIRED, meetsMinimumVersion, readExtensionVersion, salesNavMinimumVersionPolicy, type MinimumVersionPolicy,
+} from '../../services/extensionVersionPolicy';
 import type { ingestLeadBatch } from '../../services/leadIngestion/orchestrator';
 import type { ScreenFn } from '../../services/prospectImportReview/screen';
 import { resolveDailyCap } from '../../services/salesNav/contract';
@@ -65,6 +68,8 @@ export interface SalesNavExtensionDeps {
   readonly now?: () => Date;
   /** The heartbeat writer (default: extensionHeartbeat.recordExtensionHeartbeat over the store's table). Tests only. */
   readonly heartbeat?: (s: ExtSession) => Promise<unknown>;
+  /** The Sales Navigator minimum-version policy (default: the env read per request, OFF unless exactly 'true'). Tests only. */
+  readonly minVersion?: MinimumVersionPolicy;
 }
 
 /** The route-reportable close pairs live in loop.ts (ONE allowlist for every browser route). */
@@ -177,6 +182,32 @@ async function legacyRunOwnedBySession(
   return true;
 }
 
+/**
+ * Agent E: the minimum extension version for LEASE-MANAGED operations (extensionVersionPolicy.ts; OFF by default).
+ * `leaseOp` true = the lease claim / renew itself (always lease-managed); otherwise the run decides: a LEGACY run
+ * (generation 0) is never refused by version, a missing run is left to the handler's own 404. Answers true when the
+ * handler may proceed, false after writing the fixed 409 - before anything is reserved, read or ingested.
+ */
+async function versionAllowsLeaseManaged(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
+  leaseOp: boolean,
+): Promise<boolean> {
+  const policy = deps.minVersion ?? salesNavMinimumVersionPolicy();
+  if (!policy.enforced) return true;                                   // OFF: nothing is read, nothing changes
+  const decision = meetsMinimumVersion(policy, readExtensionVersion(req));
+  if (decision.allowed === true) return true;
+  if (!leaseOp) {
+    const runId = runIdOf(req);
+    if (!runId) return true;
+    const run = await loadRun(a.ctx.organizationId, runId, a.store);
+    if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+    if (!run || !isLeaseManaged(run)) return true;                     // legacy runs are unaffected
+  }
+  const refused = decision as Extract<typeof decision, { allowed: false }>;
+  res.status(409).json({ error: EXTENSION_UPGRADE_REQUIRED, reason: refused.reason, minimumVersion: refused.minimumVersion });
+  return false;
+}
+
 const memberUrn = (id: string) => `urn:li:fsd_profile:${id}`;
 
 /**
@@ -267,6 +298,7 @@ const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({
 export async function nextHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
+  if (!(await versionAllowsLeaseManaged(a, req, res, deps, false))) return;
   if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   const d = await decideNextPage(a.ctx, runIdOf(req), {
@@ -304,6 +336,7 @@ export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, de
   const a = await authed(req, res, deps);
   if (!a) return;
   if (legalStop(res, deps)) return;
+  if (!(await versionAllowsLeaseManaged(a, req, res, deps, false))) return;
   if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   const out = await submitPage(a.ctx, runIdOf(req), {
@@ -386,6 +419,8 @@ export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, de
   if (action !== 'claim' && action !== 'renew' && action !== 'release') return res.status(400).json({ error: 'LEASE_ACTION_INVALID' });
   // taking or keeping a lease is CONTINUING work: stopped by the legal switch like /bind and /pages - before any read
   if (action !== 'release' && legalStop(res, deps)) return;
+  // a lease is the lease-managed protocol itself: claim / renew need the minimum build (release only stops work)
+  if (action !== 'release' && !(await versionAllowsLeaseManaged(a, req, res, deps, true))) return;
   // S4-3: claim, renew AND release - only for a session whose user has bound the run's own member
   if (!(await sessionMemberOwnsRun(a, runId, res, deps))) return;
   if (action === 'release') {

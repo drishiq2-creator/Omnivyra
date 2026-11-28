@@ -321,3 +321,20 @@ every run is lease-managed, and a call without a lease is refused `LEASE_REQUIRE
   uncertain (§S4-2): that run cannot be resumed until an operator reconciles it - unless the pause carries
   `pageDisposition: 'not_attempted'` from the live holder (§2.4, review 3). Operators reconcile through
   `POST /api/super-admin/salesnav/reconcile-page`.
+
+## 11. Minimum extension version (server half, Agent E 2026-11-28) - OFF by default
+
+Server: `backend/services/extensionVersionPolicy.ts` (one parser, one comparison). Client contract: the extension's
+`docs/EXTENSION-ROLLOUT-PLAN.md` section 4 - every request carries `X-Omnivyra-Extension-Version: <manifest version>`
+(the Sales Navigator bodies may also carry `extension_version`; the header wins). **A missing or malformed version is a
+released (old) build.**
+
+| Surface | Switch (enabled ONLY by the exact string `true`) | Threshold (default) | When enforced |
+|---|---|---|---|
+| Sales Navigator lease-managed operations | `SALESNAV_EXTENSION_MIN_VERSION_ENFORCED` | `SALESNAV_EXTENSION_MIN_VERSION` (`1.0.1`) | `lease` claim / renew, and `/next` / `/pages` of a **lease-managed** run, answer `409 { error: 'EXTENSION_UPGRADE_REQUIRED', reason: 'version_missing' \| 'version_below_minimum', minimumVersion }` before anything is reserved, read or ingested. A **legacy** run (generation 0) and the stop calls (`/pause`, `/close`, `/cancel`, lease `release`) are never refused by version. |
+| `/api/extension/commands` write commands | `ENGAGEMENT_EXTENSION_WRITE_MIN_VERSION_ENFORCED` | `ENGAGEMENT_EXTENSION_WRITE_MIN_VERSION` (`1.5.3`) | a build below the minimum is handed no WRITE command; the row stays unclaimed (provably unsent). Read-only inbox syncs are unchanged. |
+
+Why off: enforcing at deploy would refuse every released build at once (they send no version on these calls).
+Switch each on only after the new builds are distributed and telemetry shows the released ones are gone (rollout plan
+section 4, step 5). An unparseable threshold falls back to the default, never to "no minimum". The client shows the
+server error and does not act.

@@ -34,6 +34,7 @@ import { resolveCommunityAiPlatformPolicy, decideCommunityAiExecutionPolicy } fr
 import { checkCommunityActionContactGovernance } from '@/backend/services/communityAiContactGovernanceGate';
 import { EXTENSION_BROWSER_INGESTION_SUSPENDED, SUSPENDED_COLLECTION_COMMANDS } from '@/backend/services/extensionIngestionSuspension';
 import { recordExtensionHeartbeat } from '@/backend/services/extensionHeartbeat';
+import { engagementWriteMinimumVersionPolicy, meetsMinimumVersion, readExtensionVersion } from '@/backend/services/extensionVersionPolicy';
 
 const heartbeatTable = (name: string) => supabase.from(name);
 
@@ -206,6 +207,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // route) is handed out; unreadable or execution off hands out nothing.
     const policyResolution = await resolveCommunityAiPlatformPolicy();
 
+    // Agent E (2026-11-28): minimum extension version for WRITE commands (extensionVersionPolicy.ts). OFF unless
+    // ENGAGEMENT_EXTENSION_WRITE_MIN_VERSION_ENFORCED is exactly 'true'; then a build that states no version (every
+    // released build) or one below the minimum (default 1.5.3) is handed NO write command - the row stays unclaimed
+    // (provably unsent). Read-only inbox syncs are unchanged. Decided once per poll from the request header.
+    const writeVersion = meetsMinimumVersion(engagementWriteMinimumVersionPolicy(), readExtensionVersion(req));
+
     for (const row of data || []) {
       // ── Chain-aware step selection ────────────────────────────────────────
       // When the row carries a command_chain, dispatch the step at
@@ -233,6 +240,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       if (isCurrentlyDisabled(row.platform, topAction)) continue;
 
       if (!READ_ONLY_EXTENSION_ACTIONS.has(capabilityAction)) {
+        if (writeVersion.allowed === false) continue;
         const policyDecision = decideCommunityAiExecutionPolicy(policyResolution, {
           initiator: 'extension_handout',
           approved_at: ((row as any).approved_at as string | null) ?? null,
