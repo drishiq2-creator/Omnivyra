@@ -16,6 +16,10 @@ export interface SecureBrowserDoubleOptions {
   readonly onNewContext?: (opts: unknown) => void;
   /** The response status the double reports (default 200). */
   readonly status?: number;
+  /** The response status for one navigation (overrides `status`). */
+  readonly statusFor?: (gotoUrl: string) => number;
+  /** The NETWORK url the response reports for a navigation (default: the page's url) - to model pushState divergence. */
+  readonly responseUrlFor?: (gotoUrl: string) => string;
 }
 
 export interface SecureBrowserDouble {
@@ -48,7 +52,8 @@ export function secureBrowserDouble(fakePage: any, opts: SecureBrowserDoubleOpti
       visited.push(url);
       if (typeof fakePage.goto === 'function') await fakePage.goto(url, o);
       current = url;
-      return response(urlNow());
+      const r = response(opts.responseUrlFor ? opts.responseUrlFor(url) : urlNow());
+      return opts.statusFor ? { ...r, status: () => opts.statusFor!(url) } : r;
     },
     url: () => urlNow(),
     isClosed: () => closed,

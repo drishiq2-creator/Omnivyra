@@ -131,7 +131,11 @@ export async function verifyIdentityOnNeutralPage(
   if (detectLoginWall(input.platform, { url: landed }).loginWall || detectLoginWall(input.platform, { url: nav.pageUrl }).loginWall) {
     return { verdict: 'login_wall', code: 'RPA_SESSION_LOGIN_WALL' };
   }
+  // review LOW 9: a TRANSPORT failure on the neutral page (no response, HTTP >= 400, a URL that changed under us, or a
+  // body that could not be read) is navigation_failed - retryable, the target was never visited. An identity that
+  // was READ and is wrong / absent stays terminal (mismatch / unreadable).
   if (v.verdict !== 'ok') return { verdict: 'navigation_failed', code: 'RPA_IDENTITY_PAGE_UNCONFIRMED' };
+  if (nav.serverBytes?.readFailed === true) return { verdict: 'navigation_failed', code: 'RPA_IDENTITY_PAGE_UNCONFIRMED' };
   // Agent E (review MEDIUM 2): the member is read from the SERVER's bytes (document body / voyager "me" responses) in
   // Node; the DOM-derived member (isolated world) is untrusted and can only refuse: missing server identity or a DOM
   // member that disagrees with it -> unreadable.

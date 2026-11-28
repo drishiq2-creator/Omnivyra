@@ -7,7 +7,8 @@
  * this test only) proves the same listener IS reachable through the proxy - so a refusal cannot pass by accident.
  */
 import net from 'net';
-import { splitConnectTarget, startEgressProxy, type EgressProxyHandle } from '../../services/browserSecurity/egressProxy';
+import { isBlockedEgressAddress, splitConnectTarget, startEgressProxy, type EgressProxyHandle } from '../../services/browserSecurity/egressProxy';
+import { PassThrough } from 'stream';
 import { isBlockedIp } from '../../../lib/security/ssrfGuard';
 
 function listener(): Promise<{ port: number; connections: () => number; close: () => Promise<void> }> {
@@ -110,6 +111,54 @@ describe('egress proxy', () => {
     expect(status).toBe('HTTP/1.1 403 Forbidden');
     expect(internal.connections()).toBe(0);
     expect(JSON.stringify(p.stats())).not.toContain('token');
+  });
+
+  it('review LOW 9: every resolved address is tried in order; control: the first fails, the second (also checked) connects', async () => {
+    const tried: string[] = [];
+    const p = await start({
+      allowHost: allowLinkedin, lookup: async () => ['93.184.216.34', '93.184.216.35'],
+      connect: (_port, address) => {
+        tried.push(address);
+        if (address === '93.184.216.34') { const s = new net.Socket(); setImmediate(() => s.emit('error', new Error('ECONNREFUSED'))); return s; }
+        return net.connect({ port: internal.port, host: '127.0.0.1' });
+      },
+    });
+    const { status, socket } = await connectVia(p, 'www.linkedin.com:443');
+    socket.destroy();
+    expect(status).toBe('HTTP/1.1 200 Connection Established');
+    expect(tried).toEqual(['93.184.216.34', '93.184.216.35']);
+  });
+  it('review LOW 9: an upstream that never connects times out AND closes the client (502); control: a connecting upstream is tunnelled (above)', async () => {
+    const hung = () => Object.assign(new PassThrough(), { setTimeout(ms: number, cb?: () => void) { if (ms > 0 && cb) setTimeout(cb, ms); return this; } });
+    const p = await start({ allowHost: allowLinkedin, lookup: async () => ['93.184.216.34'], connect: () => hung() as never, connectTimeoutMs: 200 });
+    const t = Date.now();
+    const { status, socket } = await connectVia(p, 'www.linkedin.com:443');
+    expect(status).toBe('HTTP/1.1 502 Bad Gateway');
+    await new Promise<void>((r) => { if (socket.destroyed) r(); else socket.once('close', () => r()); });
+    expect(Date.now() - t).toBeLessThan(4_000);
+    expect(p.stats().log.map((l) => l.verdict)).toContain('upstream_failed');
+  });
+  it.each([
+    ['NAT64 of an RFC1918 address', '64:ff9b::a00:1'],
+    ['NAT64 local-use prefix', '64:ff9b:1::a9fe:a9fe'],
+    ['6to4 of loopback', '2002:7f00:1::1'],
+    ['Teredo', '2001:0:4136:e378::1'],
+    ['documentation', '2001:db8::1'],
+    ['discard', '100::1'],
+    ['site-local', 'fec0::1'],
+  ])('review LOW 9: %s (%s) is a blocked egress address, and an allowed host resolving to it is refused', async (_n, ip) => {
+    expect(isBlockedEgressAddress(ip)).toBe(true);
+    const connect = jest.fn(() => net.connect({ port: internal.port, host: '127.0.0.1' }));
+    const p = await start({ allowHost: allowLinkedin, lookup: async () => [ip], connect });
+    const { status, socket } = await connectVia(p, 'www.linkedin.com:443');
+    socket.destroy();
+    expect(status).toBe('HTTP/1.1 403 Forbidden');
+    expect(connect).not.toHaveBeenCalled();
+  });
+  it('review LOW 9 CONTROLS: public IPv4 / IPv6 addresses are not blocked by the extra ranges', () => {
+    expect(isBlockedEgressAddress('93.184.216.34')).toBe(false);
+    expect(isBlockedEgressAddress('2a00:1450:4001:82b::200e')).toBe(false);
+    expect(isBlockedEgressAddress('not-an-ip')).toBe(true);
   });
 
   it('splitConnectTarget', () => {

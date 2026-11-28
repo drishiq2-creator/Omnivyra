@@ -258,6 +258,14 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
       await markRpaSessionReauthRequired(sessionKey, 'account_mismatch', { source: 'rpa_runner' }, restored.version);
       return terminalBeforeTarget(identity.code);
     }
+    if (identity.verdict === 'navigation_failed') {
+      // review LOW 9: a transport failure on the NEUTRAL page is retryable (only the neutral page is revisited; the
+      // target was never requested) - a definite failure, NOT terminal
+      console.warn(`[rpaPlaywrightRunner] ${identity.code}: identity page not confirmed (transport); retryable`, {
+        organizationId: task.organization_id, platform: task.platform, actionId: task.action_id,
+      });
+      return asResult({ success: false, target_visited: false, error: identity.code });
+    }
     if (identity.verdict !== 'match') {
       console.warn(`[rpaPlaywrightRunner] ${identity.code}: restored session not used`, {
         organizationId: task.organization_id, platform: task.platform, actionId: task.action_id,
@@ -274,6 +282,13 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
     }
     if (navVerdict.verdict === 'failed') {
       return { success: false, error: `RPA_TARGET_NAVIGATION_FAILED${nav.error ? `:${nav.error}` : ''}`.slice(0, 300) };
+    }
+    if (navVerdict.verdict === 'url_diverged') {
+      // review LOW 9: the page URL changed after load (history.pushState). Steps run only when the page is STILL an
+      // allowed action target; otherwise a definite failure before anything is touched.
+      if (!isAllowedRpaTarget(platform, nav.pageUrl)) {
+        return asResult({ success: false, target_visited: true, error: 'RPA_TARGET_URL_DIVERGED' });
+      }
     }
     await page.waitForTimeout(500);
 

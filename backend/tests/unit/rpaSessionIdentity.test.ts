@@ -180,6 +180,34 @@ describe('the REAL runner: identity on the NEUTRAL page before the target (5th r
     expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
     expect(resolveSelector).not.toHaveBeenCalled();
   });
+  it('review LOW 9: a TRANSPORT failure on the neutral page (HTTP 503) is RETRYABLE (not terminal), target never requested; control: a wrong account stays terminal', async () => {
+    const p = syntheticPage(meCode(urn(BOUND)));
+    dbl = secureBrowserDouble(p, { statusFor: (u) => (u === RPA_IDENTITY_PAGE.linkedin ? 503 : 200) });
+    mockLaunch.mockResolvedValue(dbl.browser);
+    const r = await runRpaScript(task(), LIKE);
+    expect(r).toEqual({ success: false, target_visited: false, error: 'RPA_IDENTITY_PAGE_UNCONFIRMED' });
+    expect((r as { terminal?: boolean }).terminal).toBeUndefined();
+    expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
+    expect(markRpaSessionReauthRequired).not.toHaveBeenCalled();
+    // CONTROL: the identity was READ and is another member -> terminal (never retried)
+    launchWith(syntheticPage(meCode(urn(OTHER))));
+    expect(await runRpaScript(task(), LIKE)).toMatchObject({ terminal: true, error: 'RPA_SESSION_ACCOUNT_MISMATCH' });
+  });
+  it('review LOW 9: the target URL changed after load (pushState) to a page that is NOT an action target -> RPA_TARGET_URL_DIVERGED, no step; control: same divergence to an allowed target proceeds', async () => {
+    const IDENTITY = RPA_IDENTITY_PAGE.linkedin;
+    const p = syntheticPage(meCode(urn(BOUND)), IDENTITY);              // page.url() stays on /feed/ (not a target)
+    dbl = secureBrowserDouble(p, { responseUrlFor: (u) => u });          // the network URL is what was navigated
+    mockLaunch.mockResolvedValue(dbl.browser);
+    expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, target_visited: true, error: 'RPA_TARGET_URL_DIVERGED' });
+    expect(resolveSelector).not.toHaveBeenCalled();
+    // CONTROL: the page URL diverges to ANOTHER allowed action target -> the steps run
+    const OTHER_POST = 'https://www.linkedin.com/posts/someone_activity-2/';
+    const p2 = syntheticPage(meCode(urn(BOUND)), OTHER_POST);
+    dbl = secureBrowserDouble(p2, { responseUrlFor: (u) => (u === IDENTITY ? OTHER_POST : u) });
+    mockLaunch.mockResolvedValue(dbl.browser);
+    expect((await runRpaScript(task(), LIKE)).success).toBe(true);
+    expect(resolveSelector).toHaveBeenCalled();
+  });
   it('a platform with no identity probe is refused BEFORE any browser launch (TERMINAL, RPA_SESSION_IDENTITY_UNVERIFIABLE)', async () => {
     launchWith(syntheticPage(meCode(urn(BOUND)), 'https://x.example.invalid/status/1'));
     expect(await runRpaScript(task('twitter', 'https://x.example.invalid/status/1'), { ...LIKE, targetUrl: 'https://x.example.invalid/status/1' }))

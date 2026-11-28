@@ -674,3 +674,13 @@ Nothing in this contract is active for Sales Navigator in Production until both 
 - **Decision:** document the limit; do **not** add a worker-only rejection. Register E-Q2 binds both engines to ONE per-lead rule (`fromWire`), so a worker-only token filter would make the engines diverge.
   - Proposal for the `ingestAdapter.fromWire` owner (shared, both engines): drop and count a text field whose value matches `/\bajax:\d{10,}\b/` or contains a run of 40 or more base64url characters with no whitespace. This is an owner decision because it changes stored evidence for both engines.
 - `redactUrlsInText` now also redacts URLs **without a scheme** (`host.tld/path`, `//host/path`). A token-like **path** segment (`/checkpoint/challenge/<token>`, `/sales/lead/<id>,<search>,<token>`) becomes `:redacted`. Route words, numeric ids and `urn:` segments are kept. Unit cases cover both, each with controls.
+
+### 12.16 Robustness fixes (security review LOW 9)
+- **Egress proxy.** Every resolved address is tried in order. Each address is checked first: any blocked one refuses the whole host. When an upstream connect errors or times out, the proxy moves to the next address. When none connects, the **client socket is closed** (502), not left hanging.
+- **IPv6 transition ranges.** `lib/security/ssrfGuard.isBlockedIp` (not E's file) does not cover NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/32`), documentation (`2001:db8::/32`), discard (`100::/64`) or site-local (`fec0::/10`). The proxy refuses them via `isBlockedEgressAddress`. The same ranges are **proposed to the ssrfGuard owner**, so `safeFetch` gets them too.
+- **Transient identity failure.** A transport failure on the neutral identity page (no response, HTTP >= 400, a URL that changed, or an unreadable body) is `RPA_IDENTITY_PAGE_UNCONFIRMED` with `target_visited: false` and **no `terminal` flag**. It is retryable, because only the neutral page is revisited. An identity that was READ and is wrong or absent stays terminal (`RPA_SESSION_ACCOUNT_MISMATCH`, `RPA_SESSION_IDENTITY_UNREADABLE`). For `openSalesNavReaderSession` the same code is a not-attempted refusal, so A retries on the next claim.
+- **`url_diverged` in the runner.** When the page URL changes after load (pushState), the steps run only if the new page is still an allowed action target. Otherwise the result is `RPA_TARGET_URL_DIVERGED`, a definite failure before anything is touched.
+
+Tests (each with a control):
+- `browserSecurityEgressProxy.test.ts`: tries all addresses, upstream timeout closes the client, the transition ranges;
+- `rpaSessionIdentity.test.ts`: transient vs terminal, url_diverged.

@@ -6,6 +6,30 @@ import { isBlockedIp } from '../../../lib/security/ssrfGuard';
 import { isIpLiteralHost } from './navigationPolicy';
 
 /**
+ * Security review LOW 9: IPv6 transition / special ranges that lib/security/ssrfGuard.isBlockedIp does not cover
+ * (that file is not E's; the same ranges are proposed to its owner in RESULT-REPORTING 12.16). Each can carry or
+ * reach an IPv4 address the IPv4 rules would refuse, so the proxy refuses them outright (fail closed; LinkedIn's
+ * public addresses are none of them):
+ *   64:ff9b::/96 and 64:ff9b:1::/48 (NAT64), 2002::/16 (6to4), 2001::/32 (Teredo), 2001:db8::/32 (documentation),
+ *   100::/64 (discard), fec0::/10 (deprecated site-local).
+ */
+const EXTRA_BLOCKED_V6 = new net.BlockList();
+for (const [a, bits] of [['64:ff9b::', 96], ['64:ff9b:1::', 48], ['2002::', 16], ['2001::', 32], ['2001:db8::', 32], ['100::', 64], ['fec0::', 10]] as const) {
+  EXTRA_BLOCKED_V6.addSubnet(a, bits, 'ipv6');
+}
+/** isBlockedIp plus the transition ranges above. Fail closed: anything unparseable is blocked. */
+export function isBlockedEgressAddress(ip: string, base: (ip: string) => boolean = isBlockedIp): boolean {
+  try {
+    if (base(ip) === true) return true;
+    const clean = ip.startsWith('[') && ip.endsWith(']') ? ip.slice(1, -1) : ip;
+    if (net.isIP(clean) === 6 && EXTRA_BLOCKED_V6.check(clean, 'ipv6')) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Agent E (RESULT-REPORTING.md section 3.1; register E-Q1): the DECISIVE egress control of an automation browser.
  *
  * An in-process HTTP CONNECT proxy on 127.0.0.1:<ephemeral>. The browser is launched with it as its proxy and with
@@ -62,7 +86,7 @@ export function splitConnectTarget(target: unknown): { host: string; port: strin
 
 export async function startEgressProxy(opts: EgressProxyOptions): Promise<EgressProxyHandle> {
   const lookup = opts.lookup ?? defaultLookup;
-  const blocked = opts.isBlockedIp ?? isBlockedIp;
+  const blocked = opts.isBlockedIp ? opts.isBlockedIp : (ip: string) => isBlockedEgressAddress(ip);
   const connect = opts.connect ?? ((port: number, address: string) => net.connect({ port, host: address }));
   const connectTimeoutMs = opts.connectTimeoutMs ?? 15_000;
   const maxConcurrent = opts.maxConcurrent ?? 64;
@@ -114,22 +138,41 @@ export async function startEgressProxy(opts: EgressProxyOptions): Promise<Egress
         refuse(client, host, port, 'refused_blocked_address');
         return;
       }
-      let upstream: ReturnType<typeof connect>;
-      try { upstream = connect(443, addresses[0]); } catch { record(host, port, 'upstream_failed'); client.destroy(); return; }
-      track(upstream);
-      upstream.on('error', () => { try { client.destroy(); } catch { /* gone */ } });
-      client.on('close', () => { try { upstream.destroy(); } catch { /* gone */ } });
-      upstream.setTimeout?.(connectTimeoutMs, () => { try { upstream.destroy(); } catch { /* gone */ } });
-      upstream.once('connect', () => {
-        upstream.setTimeout?.(0);
-        record(host, port, 'allowed');
-        try {
-          client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-          if (head && head.length) upstream.write(head);
-          upstream.pipe(client);
-          client.pipe(upstream);
-        } catch { try { upstream.destroy(); client.destroy(); } catch { /* gone */ } }
-      });
+      // review LOW 9: try EVERY resolved address in order (each was checked above - any blocked one refused the
+      // host); a connect error or a connect timeout moves to the next; when none connects the CLIENT is closed too
+      let clientGone = false;
+      client.once('close', () => { clientGone = true; });
+      const attempt = (i: number) => {
+        if (clientGone) return;
+        if (i >= addresses.length) {
+          record(host, port, 'upstream_failed');
+          try { client.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); } catch { /* gone */ }
+          setTimeout(() => { try { client.destroy(); } catch { /* gone */ } }, 1_000).unref?.();
+          return;
+        }
+        let upstream: ReturnType<typeof connect>;
+        try { upstream = connect(443, addresses[i]); } catch { attempt(i + 1); return; }
+        track(upstream);
+        let connected = false;
+        let moved = false;
+        const next = () => { if (moved || connected) return; moved = true; try { upstream.destroy(); } catch { /* gone */ } attempt(i + 1); };
+        upstream.on('error', () => { if (connected) { try { client.destroy(); } catch { /* gone */ } } else next(); });
+        upstream.setTimeout?.(connectTimeoutMs, () => { if (connected) { try { upstream.destroy(); client.destroy(); } catch { /* gone */ } } else next(); });
+        client.once('close', () => { try { upstream.destroy(); } catch { /* gone */ } });
+        upstream.once('connect', () => {
+          if (moved) { try { upstream.destroy(); } catch { /* gone */ } return; }
+          connected = true;
+          upstream.setTimeout?.(0);
+          record(host, port, 'allowed');
+          try {
+            client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            if (head && head.length) upstream.write(head);
+            upstream.pipe(client);
+            client.pipe(upstream);
+          } catch { try { upstream.destroy(); client.destroy(); } catch { /* gone */ } }
+        });
+      };
+      attempt(0);
     })();
   });
 
