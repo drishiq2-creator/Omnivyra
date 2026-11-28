@@ -66,7 +66,28 @@ const AUTH_RESPONSE_TIMEOUT_MS = 15000;
 const PLATFORM_SYNC_TIMEOUT_MS = 15000;
 const PLATFORM_ACTION_TIMEOUT_MS = 45000;
 
-function waitForWindowMessage<T>(responseType: string, timeoutMs = RESPONSE_TIMEOUT_MS): Promise<T> {
+/** Extension products that answer only page messages addressed to them (extension commandCenterBridge.js). */
+export type ExtensionProduct = 'salesnav' | 'linkedin_engagement';
+
+/**
+ * WS3 B1: the claim-code message. With a product it is addressed to exactly that
+ * extension (two Omnivyra LinkedIn extensions may share the page; each redeems
+ * only codes addressed to it). Without one it is the unchanged legacy message.
+ */
+export function buildClaimCodeMessage(claimCode: string, product?: ExtensionProduct) {
+  return product
+    ? { type: 'OMNIVYRA_CLAIM_CODE', product, data: { claim_code: claimCode } }
+    : { type: 'OMNIVYRA_CLAIM_CODE', data: { claim_code: claimCode } };
+}
+
+/** A reply counts only if it has the expected type and, when a product was addressed, comes from THAT product. */
+export function isReplyFor(data: unknown, responseType: string, product?: ExtensionProduct): boolean {
+  const d = data as { type?: unknown; product?: unknown } | null;
+  if (!d || d.type !== responseType) return false;
+  return product ? d.product === product : true;
+}
+
+function waitForWindowMessage<T>(responseType: string, timeoutMs = RESPONSE_TIMEOUT_MS, product?: ExtensionProduct): Promise<T> {
   return new Promise((resolve, reject) => {
     const timeout = window.setTimeout(() => {
       window.removeEventListener('message', handleMessage);
@@ -75,7 +96,7 @@ function waitForWindowMessage<T>(responseType: string, timeoutMs = RESPONSE_TIME
 
     function handleMessage(event: MessageEvent) {
       if (event.source !== window) return;
-      if (event.data?.type !== responseType) return;
+      if (!isReplyFor(event.data, responseType, product)) return;
 
       window.clearTimeout(timeout);
       window.removeEventListener('message', handleMessage);
@@ -120,18 +141,13 @@ async function authenticateExtensionToken(_payload: ExtensionTokenPayload) {
   };
 }
 
-async function redeemWithClaimCode(claimCode: string) {
+async function redeemWithClaimCode(claimCode: string, product?: ExtensionProduct) {
   const responsePromise = waitForWindowMessage<{ success?: boolean; message?: string }>(
     'OMNIVYRA_CLAIM_CODE_RESULT',
     AUTH_RESPONSE_TIMEOUT_MS,
+    product,
   );
-  window.postMessage(
-    {
-      type: 'OMNIVYRA_CLAIM_CODE',
-      data: { claim_code: claimCode },
-    },
-    window.location.origin,
-  );
+  window.postMessage(buildClaimCodeMessage(claimCode, product), window.location.origin);
   return await responsePromise;
 }
 
@@ -277,11 +293,11 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
   );
 
   const authenticateExtensionViaClaimCode = useCallback(
-    async (organizationId: string) => {
+    async (organizationId: string, product?: ExtensionProduct) => {
       setAuthenticating(true);
       try {
         const claimCode = await fetchClaimCode(organizationId);
-        const result = await redeemWithClaimCode(claimCode);
+        const result = await redeemWithClaimCode(claimCode, product);
         if (!result?.success) throw new Error(result?.message || 'Unable to authenticate browser extension');
         await refresh();
         return result;
