@@ -35,6 +35,7 @@ import { checkCommunityActionContactGovernance } from '@/backend/services/commun
 import { EXTENSION_BROWSER_INGESTION_SUSPENDED, SUSPENDED_COLLECTION_COMMANDS } from '@/backend/services/extensionIngestionSuspension';
 import { recordExtensionHeartbeat } from '@/backend/services/extensionHeartbeat';
 import { engagementWriteMinimumVersionPolicy, meetsMinimumVersion, readExtensionVersion } from '@/backend/services/extensionVersionPolicy';
+import { checkUsageBeforeExecution } from '@/backend/services/usageEnforcementService';
 
 const heartbeatTable = (name: string) => supabase.from(name);
 
@@ -212,6 +213,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // released build) or one below the minimum (default 1.5.3) is handed NO write command - the row stays unclaimed
     // (provably unsent). Read-only inbox syncs are unchanged. Decided once per poll from the request header.
     const writeVersion = meetsMinimumVersion(engagementWriteMinimumVersionPolicy(), readExtensionVersion(req));
+    // Write commands handed out (claimed) in THIS poll: the plan-limit re-check projects each one (below).
+    let writesHandedOut = 0;
 
     for (const row of data || []) {
       // ── Chain-aware step selection ────────────────────────────────────────
@@ -246,6 +249,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           approved_at: ((row as any).approved_at as string | null) ?? null,
         });
         if (policyDecision.allowed === false) continue;
+
+        // Agent E (2026-11-28): the PLAN LIMIT is re-checked at hand-out with the executor's own enforcement
+        // (runExecution: checkUsageBeforeExecution, automation_executions, +1), projecting the writes already handed out
+        // in this poll. A refused row is left UNCLAIMED (provably unsent); it is offered again once usage allows.
+        // NOTE: checkUsageBeforeExecution answers allowed on its own read errors (its existing contract, unchanged).
+        const usage = await checkUsageBeforeExecution({
+          organization_id: session.orgId,
+          resource_key: 'automation_executions',
+          projected_increment: 1 + writesHandedOut,
+        });
+        if (usage.allowed === false) continue;
 
         // Round 24D / G-7 — contact governance is re-checked at hand-out,
         // the last point before the browser sends: a recipient suppressed
@@ -416,6 +430,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         continue;
       }
       if (!claimed || !claimed.id) continue; // another worker won the claim
+      if (!READ_ONLY_EXTENSION_ACTIONS.has(capabilityAction)) writesHandedOut += 1;
 
       commands.push({
         id: row.id,
