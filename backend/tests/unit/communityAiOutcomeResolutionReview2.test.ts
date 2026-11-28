@@ -1,5 +1,7 @@
 /**
  * Review2 (second independent review) of the F-3 operator resolution path.
+ *   S1-3  listExpiredServerLeases lists every status a server claimant can
+ *         claim (pending / approved / scheduled), any mode.
  *   S1-6  a lease with NULL dispatch_lease_expires_at is lapsed: listed and
  *         resolvable (CAS still on the exact lease id).
  * Real service + real route over an in-memory table whose reads and updates
@@ -103,5 +105,29 @@ describe('S1-6: a lease with NULL expiry is lapsed', () => {
     ];
     expect((await listClaimedUnknownDispatches({ organizationId: ORG })).map((r) => r.action_id)).toEqual(['ext-null']);
     expect((await listExpiredServerLeases({ organizationId: ORG })).map((r) => r.action_id)).toEqual(['srv-null']);
+  });
+});
+
+describe('S1-3: expired server claims are listed for every claimable status, any mode', () => {
+  const srv = (id: string, status: string, over: Row = {}) =>
+    leased({ id, status, dispatch_lease_id: `l-${id}`, dispatch_lease_holder_id: 'community_ai_manual_execute', dispatch_acknowledged_at: null, ...over });
+
+  it.each([
+    ['pending', 'browser'], ['pending', 'api'], ['approved', 'api'], ['approved', 'manual'], ['scheduled', 'api'],
+  ])('a %s row (%s mode) under an expired manual-execute / scheduler claim is listed', async (status, mode) => {
+    db.actions = [srv('a', status, { execution_mode: mode }), srv('b', status, { execution_mode: mode, dispatch_lease_holder_id: 'community_ai_scheduler' })];
+    const rows = await listExpiredServerLeases({ organizationId: ORG });
+    expect(rows.map((r) => r.action_id).sort()).toEqual(['a', 'b']);
+    expect(rows[0]).toMatchObject({ status, execution_mode: mode, delivery: 'unknown' });
+  });
+
+  it('CONTROL: terminal rows, live server claims and extension holders are not listed', async () => {
+    db.actions = [
+      srv('exec', 'executed'), srv('fail', 'failed'), srv('skip', 'skipped'),
+      srv('live', 'pending', { dispatch_lease_expires_at: '2099-01-01T00:00:00.000Z' }),
+      srv('ext', 'pending', { dispatch_lease_holder_id: 'ext-holder-hash' }),
+      srv('other-org', 'pending', { organization_id: 'org-2' }),
+    ];
+    expect(await listExpiredServerLeases({ organizationId: ORG })).toEqual([]);
   });
 });

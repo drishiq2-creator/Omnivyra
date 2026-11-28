@@ -289,6 +289,7 @@ export type ExpiredServerLease = {
   platform: string | null;
   action_type: string | null;
   target_id: string | null;
+  status: string | null;
   execution_mode: string | null;
   holder: string;
   lease_id: string;
@@ -298,12 +299,19 @@ export type ExpiredServerLease = {
 };
 
 /**
- * Review F-3(b), READ-ONLY: 'approved' rows still held by an EXPIRED server
- * claim (the scheduler or the manual execute route died mid-run and its
+ * Review F-3(b), READ-ONLY: rows still held by an EXPIRED server claim (the
+ * scheduler or the manual execute route died mid-run and its
  * quarantine/release never landed). Nothing re-claims them (every claimant
  * requires dispatch_lease_id IS NULL), so without this listing they are
  * invisible. An operator resolves each with resolveOutcomeUnknownAction.
+ *
+ * Review2 S1-3: every status a server claimant can claim, in any execution
+ * mode: the manual route claims pending / approved / scheduled
+ * (SERVER_CLAIMABLE_STATUSES), the scheduler approved. It used to list
+ * 'approved' only, so a manual-route claim on a pending row was invisible.
  */
+export const SERVER_CLAIMABLE_STATUSES: readonly string[] = ['pending', 'approved', 'scheduled'];
+
 export async function listExpiredServerLeases(options?: {
   organizationId?: string | null;
   limit?: number;
@@ -312,8 +320,8 @@ export async function listExpiredServerLeases(options?: {
   const { data, error } = await selectLapsedLeases(() => {
     let query = supabase
       .from('community_ai_actions')
-      .select('id, organization_id, platform, action_type, target_id, execution_mode, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at')
-      .eq('status', 'approved')
+      .select('id, organization_id, status, platform, action_type, target_id, execution_mode, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at')
+      .in('status', [...SERVER_CLAIMABLE_STATUSES])
       .in('dispatch_lease_holder_id', Array.from(SERVER_LEASE_HOLDERS))
       .not('dispatch_lease_id', 'is', null);
     if (options?.organizationId) query = query.eq('organization_id', options.organizationId);
@@ -329,6 +337,7 @@ export async function listExpiredServerLeases(options?: {
     platform: (r.platform as string) ?? null,
     action_type: (r.action_type as string) ?? null,
     target_id: (r.target_id as string) ?? null,
+    status: (r.status as string) ?? null,
     execution_mode: (r.execution_mode as string) ?? null,
     holder: String(r.dispatch_lease_holder_id),
     lease_id: String(r.dispatch_lease_id),

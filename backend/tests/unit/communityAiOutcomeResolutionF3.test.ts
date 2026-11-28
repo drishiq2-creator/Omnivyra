@@ -149,7 +149,7 @@ describe('F-3(a) resolveOutcomeUnknownAction', () => {
 });
 
 describe('F-3(b) listExpiredServerLeases', () => {
-  it('lists approved rows under an EXPIRED server claim only', async () => {
+  it('lists rows under an EXPIRED server claim only (review2 S1-3: pending too)', async () => {
     db.actions = [
       claimedUnknown({ id: 's-exp', status: 'approved', dispatch_lease_id: 'l1', dispatch_lease_holder_id: 'community_ai_manual_execute' }),
       claimedUnknown({ id: 's-live', status: 'approved', dispatch_lease_id: 'l2', dispatch_lease_holder_id: 'community_ai_scheduler', dispatch_lease_expires_at: FUTURE }),
@@ -157,7 +157,7 @@ describe('F-3(b) listExpiredServerLeases', () => {
       claimedUnknown({ id: 'pending-srv', status: 'pending', dispatch_lease_id: 'l4', dispatch_lease_holder_id: 'community_ai_scheduler' }),
     ];
     const rows = await listExpiredServerLeases({ organizationId: ORG });
-    expect(rows.map((r) => r.action_id)).toEqual(['s-exp']);
+    expect(rows.map((r) => r.action_id)).toEqual(['s-exp', 'pending-srv']);
     expect(rows[0]).toMatchObject({ holder: 'community_ai_manual_execute', lease_id: 'l1', delivery: 'unknown' });
   });
 });
