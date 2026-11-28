@@ -6,8 +6,8 @@
  * over ONE in-memory community_ai_actions table whose update evaluates every
  * filter (id, tenant, org, status). executeAction is a spy that counts runs.
  * The other side's claim is injected at the exact interleaving point:
- *   - route first: inside the scheduler's guardrail check (the last step before
- *     its claim), the route executes the row;
+ *   - route first: at the scheduler's claim (review F-2: the claim is the first
+ *     write, before every gate), the route executes the row;
  *   - scheduler first: inside the scheduler's executeAction, the route tries.
  * Exactly one execution in both orders. The scheduler's claim is the dispatch
  * lease (the real status CHECK has no 'executing'); the route's CAS requires
@@ -16,6 +16,10 @@
 import { orFilter } from '../helpers/rpaClaimQueueDouble';
 type Row = Record<string, any>;
 const db: { actions: Row[] } = { actions: [] };
+// Review F-2: the scheduler now claims BEFORE its gates, so "the other side gets
+// in first" is injected at the claim itself: the hook runs, then the claim's
+// filters are evaluated against whatever the row looks like by then.
+let beforeSchedulerClaim: (() => Promise<void>) | null = null;
 
 function query(table: string) {
   const filters: Array<(r: Row) => boolean> = [];
@@ -38,7 +42,11 @@ function query(table: string) {
     lte: (k: string, v: string) => { filters.push((r) => r[k] != null && String(r[k]) <= v); return q; },
     order: () => q,
     limit: () => q,
-    maybeSingle: async () => { const h = run(); return { data: h[0] ? { ...h[0] } : null, error: null }; },
+    maybeSingle: async () => {
+      if (patch?.dispatch_lease_holder_id === 'community_ai_scheduler' && beforeSchedulerClaim) {
+        const f = beforeSchedulerClaim; beforeSchedulerClaim = null; await f();
+      }
+      const h = run(); return { data: h[0] ? { ...h[0] } : null, error: null }; },
     single: async () => { const h = run(); return { data: h[0] ? { ...h[0] } : null, error: null }; },
     then: (ok: any, ko: any) => Promise.resolve().then(() => ({ data: run().map((r) => ({ ...r })), error: null })).then(ok, ko),
   };
@@ -74,19 +82,22 @@ jest.mock('../../services/communityAiActionExecutor', () => ({
     if (opts?.send_boundary) opts.send_boundary.reached = true;
     if (executorEnd === 'throw_after_send') throw new Error('socket hang up');
     if (executorEnd === 'dedup') return { ok: true, status: 'executed', deduplicated: true, prior_action_id: 'act-0' };
-    if (executorEnd === 'persist_error') return { ok: true, status: 'executed', response: { persist_error: 'STATE_MISMATCH' } };
+    // Review F-9: the REAL executor's failed-persist shape (ok:false, status:'failed', persist_error).
+    if (executorEnd === 'persist_error') return { ok: false, status: 'failed', error: 'STATE_MISMATCH', response: { persist_error: 'STATE_MISMATCH' } };
     if (opts?.persist) {
       const r = db.actions.find((x) => x.id === a.id);
       const g = opts?.lease_guard;
       if (r && (!g || (r.dispatch_lease_id === g.expectedLeaseId && r.dispatch_lease_holder_id === g.expectedHolderId))) {
         Object.assign(r, { status: 'executed', dispatch_lease_id: null, dispatch_lease_holder_id: null, dispatch_lease_expires_at: null });
       } else {
-        return { ok: true, status: 'executed', response: { persist_error: 'STATE_MISMATCH' } };
+        return { ok: false, status: 'failed', error: 'STATE_MISMATCH', response: { persist_error: 'STATE_MISMATCH' } };
       }
     }
     return { ok: true, status: 'executed' };
   }),
-  persistExecutionResult: jest.fn(async () => ({ ok: true })),
+  // Review F-2: the REAL persistExecutionResult over the in-memory table (it applies id/status/lease filters).
+  persistExecutionResult: (...a: any[]) =>
+    jest.requireActual('../../services/communityAiActionExecutorRuntime').persistExecutionResult(...a),
   loadHistoryMetrics: jest.fn(async () => ({ replies_last_hour: 0, follows_today: 0, actions_today: 0 })),
 }));
 jest.mock('../../services/communityAiPlatformPolicyService', () =>
@@ -102,10 +113,11 @@ jest.mock('../../services/playbooks/playbookService', () => ({ getPlaybookById: 
 jest.mock('../../services/playbooks/playbookValidator', () => ({ validateActionAgainstPlaybook: jest.fn(() => ({ allowed: true, requires_approval: false })) }));
 jest.mock('../../services/platformTokenService', () => ({ getToken: jest.fn(async () => null) }));
 let onGuardrail: (() => Promise<void>) | null = null;
+let guardrailAllowed = true;
 jest.mock('../../services/executionGuardrailService', () => ({
   canExecuteAction: jest.fn(async () => {
     if (onGuardrail) { const f = onGuardrail; onGuardrail = null; await f(); }
-    return { allowed: true };
+    return guardrailAllowed ? { allowed: true } : { allowed: false, reason: 'DAILY_CAP' };
   }),
 }));
 
@@ -135,6 +147,8 @@ beforeEach(() => {
   executorEnd = 'executed';
   onGuardrail = null;
   onSchedulerExecute = null;
+  beforeSchedulerClaim = null;
+  guardrailAllowed = true;
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   jest.spyOn(console, 'debug').mockImplementation(() => undefined);
 });
@@ -149,7 +163,7 @@ describe('SF-1: scheduler and manual execute claim the same row: exactly one run
 
   it('route claims first (between the scheduler load and its claim): the scheduler skips; one run', async () => {
     let routeStatus = 0;
-    onGuardrail = async () => { routeStatus = (await routeExecute()).statusCode; };
+    beforeSchedulerClaim = async () => { routeStatus = (await routeExecute()).statusCode; };
     await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
     expect(routeStatus).toBe(200);
     expect(runs).toEqual(['manual']);
@@ -215,7 +229,7 @@ describe('scheduler lease predicate: dispatch_lease_id IS NULL, never "expired"'
 
   it('the scheduler claim is tenant/org scoped: a row whose stored org differs is not claimed or run', async () => {
     db.actions = [{ ...row() }];
-    onGuardrail = async () => { db.actions[0].organization_id = 'org-2'; };
+    beforeSchedulerClaim = async () => { db.actions[0].organization_id = 'org-2'; };
     await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
     expect(runs).toEqual([]);
     expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: null });
@@ -284,4 +298,46 @@ describe('owner 11-28 D3 blocker: the scheduler holds the same ownership safegua
     await tick();
     expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: 'other-lease', dispatch_lease_holder_id: 'other' });
   });
+});
+
+describe('review F-2: a scheduler gate refusal never writes a row someone else holds', () => {
+  const tick = () => runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+  const { persistExecutionResult: realPersist } = jest.requireActual('../../services/communityAiActionExecutorRuntime');
+  const MANUAL = { expectedLeaseId: 'manual-lease', expectedHolderId: 'community_ai_manual_execute' };
+  const holdByManualRoute = () =>
+    Object.assign(db.actions[0], {
+      dispatch_lease_id: MANUAL.expectedLeaseId,
+      dispatch_lease_holder_id: MANUAL.expectedHolderId,
+      dispatch_lease_expires_at: '2099-01-01T00:00:00.000Z',
+    });
+  const gates: Array<[string, () => void, Row]> = [
+    ['PLAYBOOK_REQUIRED', () => { db.actions[0].playbook_id = null; }, { status: 'failed' }],
+    ['platform not connected (api mode, no token)', () => { db.actions[0].execution_mode = 'api'; }, { status: 'failed' }],
+    ['guardrail refusal', () => { guardrailAllowed = false; }, { status: 'skipped', skip_reason: 'DAILY_CAP' }],
+    ['TENANT_SCOPE_MISSING', () => { db.actions[0].tenant_id = null; }, { status: 'failed' }],
+  ];
+
+  it.each(gates)('CONTROL (scenario exists): %s on a FREE row is written terminal and the lease is clear', async (_n, arrange, terminal) => {
+    arrange();
+    await tick();
+    expect(runs).toEqual([]);
+    expect(db.actions[0]).toMatchObject({ ...terminal, dispatch_lease_id: null, dispatch_lease_holder_id: null });
+  });
+
+  it.each(gates)('%s while the manual route holds the lease: row untouched; the manual terminal write lands', async (_n, arrange) => {
+    arrange();
+    holdByManualRoute();
+    const before = { ...db.actions[0] };
+    await tick();
+    expect(runs).toEqual([]);
+    expect(db.actions[0]).toEqual(before);
+    const manual = await realPersist({
+      actionId: 'act-1', organizationId: 'org-1', correlationId: 'c-1',
+      result: { ok: true, status: 'executed', execution_mode: 'manual' },
+      leaseGuard: MANUAL,
+    });
+    expect(manual.ok).toBe(true);
+    expect(db.actions[0]).toMatchObject({ status: 'executed', dispatch_lease_id: null });
+  });
+
 });

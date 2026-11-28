@@ -82,6 +82,8 @@ const loadHistoryMetrics = async (
 const SCHEDULER_CLAIM_LEASE_MS = 15 * 60 * 1000;
 export const SCHEDULER_LEASE_HOLDER = 'community_ai_scheduler';
 
+type ExecutorResult = Awaited<ReturnType<typeof executeAction>>;
+
 export const runCommunityAiScheduler = async (now = new Date()): Promise<SchedulerResult> => {
   // Round 28 (review P-1): fail-closed tick gate. A missing policy row, an
   // unreadable policy or execution_enabled=false stops the scheduler before
@@ -122,55 +124,94 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
   let failed = 0;
 
   for (const action of actions) {
-    if (!action.tenant_id || !action.organization_id) {
-      failed += 1;
-      await persistExecutionResult({
-        actionId: action.id,
-        organizationId: action.organization_id || 'unknown',
-        correlationId: randomUUID(),
-        result: { ok: false, status: 'failed', error: 'TENANT_SCOPE_MISSING', response: { source: 'scheduler' } },
-        rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
-      });
-      await logCommunityAiActionEvent({
-        action_id: action.id,
-        tenant_id: action.tenant_id || 'unknown',
-        organization_id: action.organization_id || 'unknown',
-        event_type: 'failed',
-        event_payload: { error: 'TENANT_SCOPE_MISSING' },
-      });
-      continue;
-    }
-
-    if (action.intent_classification?.primary_intent === 'network_expansion') {
+    const scoped = Boolean(action.tenant_id && action.organization_id);
+    // A pure read decision, no row write: the row is left exactly as loaded.
+    if (scoped && action.intent_classification?.primary_intent === 'network_expansion') {
       await logCommunityAiActionEvent({
         action_id: action.id,
         tenant_id: action.tenant_id,
         organization_id: action.organization_id,
         event_type: 'skipped',
-        event_payload: {
-          reason: 'PHASE_5B_OBSERVATION_LOCK',
-        },
+        event_payload: { reason: 'PHASE_5B_OBSERVATION_LOCK' },
       });
       continue;
     }
 
-    if (!action.playbook_id) {
-      failed += 1;
-      const failure = { ok: false, status: 'failed' as const, error: 'PLAYBOOK_REQUIRED', response: { source: 'scheduler' } };
-      await persistExecutionResult({
+    // Review SF-1 + F-2: claim the row FIRST, before any gate that writes a
+    // terminal status, so a row someone else holds (the manual execute route
+    // mid-run, an extension dispatch) is never written by the scheduler.
+    // The claim is the dispatch LEASE, not a status change: the real
+    // community_ai_actions_status_check (supabase/_schema/baseline.sql) admits
+    // only pending/approved/executed/failed/skipped, so 'executing' would be
+    // refused (backend/tests/realschema/r3comm_* proves it). Tenant/org scoped,
+    // only from 'approved', only when the row carries NO lease (an expired lease
+    // that was never released may already have sent: it is not free; every
+    // proper release nulls dispatch_lease_id). The manual route's CAS requires
+    // the same condition, so exactly one side gets the row. 0 rows or an error
+    // = skip, nothing written, nothing executed.
+    const leaseId = randomUUID();
+    const claimAtMs = Date.now();
+    let claim = ownedDbTable('community_ai_actions')
+      .update({
+        dispatch_lease_id: leaseId,
+        dispatch_lease_holder_id: SCHEDULER_LEASE_HOLDER,
+        dispatch_lease_expires_at: new Date(claimAtMs + SCHEDULER_CLAIM_LEASE_MS).toISOString(),
+        updated_at: new Date(claimAtMs).toISOString(),
+      })
+      .eq('id', action.id);
+    // A row with no tenant/org scope is still claimed by its exact (missing) scope, so its refusal is fenced too.
+    claim = action.tenant_id ? claim.eq('tenant_id', action.tenant_id) : claim.is('tenant_id', null);
+    claim = action.organization_id ? claim.eq('organization_id', action.organization_id) : claim.is('organization_id', null);
+    const { data: claimedRow, error: claimError } = await claim
+      .eq('status', 'approved')
+      .is('dispatch_lease_id', null)
+      .select('id, status')
+      .maybeSingle();
+    if (claimError || !claimedRow) {
+      if (claimError) console.warn('COMMUNITY_AI_SCHEDULER_CLAIM_FAILED', action.id, claimError.message);
+      continue;
+    }
+
+    // Owner 11-28 (D3 blocker): the scheduler holds the SAME exclusive-ownership
+    // safeguards as the manual execute route (communityAiActionLease). Every
+    // terminal write below lands only while OUR lease is still on the row and
+    // the row is still 'approved' (a writer that lost ownership changes nothing).
+    const leaseRef = { actionId: action.id, organizationId: action.organization_id, leaseId, source: SCHEDULER_LEASE_HOLDER };
+    const leaseGuard = { expectedLeaseId: leaseId, expectedHolderId: SCHEDULER_LEASE_HOLDER };
+    const tenantId = action.tenant_id || 'unknown';
+    const organizationId = action.organization_id || 'unknown';
+
+    /** A gate refused the row before any send: terminal write under our lease, then event/notify. */
+    const refuse = async (
+      result: { ok: false; status: 'failed' | 'skipped'; error?: string; reason?: string; response: Record<string, unknown> },
+      opts: { event: boolean; notify: boolean },
+    ) => {
+      const written = await persistExecutionResult({
         actionId: action.id,
-        organizationId: action.organization_id,
+        organizationId,
         correlationId: randomUUID(),
-        result: failure,
+        result,
+        leaseGuard,
+        expectedFromStatuses: ['approved'],
         rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
       });
-      await logCommunityAiActionEvent({
-        action_id: action.id,
-        tenant_id: action.tenant_id,
-        organization_id: action.organization_id,
-        event_type: 'failed',
-        event_payload: failure,
-      });
+      if (!written?.ok) {
+        // Nothing was sent: hand the row back (only if it is still ours) and record nothing terminal.
+        await releaseLeaseIfOurs(ownedDbTable, leaseRef);
+        console.warn('COMMUNITY_AI_SCHEDULER_REFUSAL_NOT_WRITTEN', action.id, written?.error ?? null);
+        return;
+      }
+      if (result.status === 'failed') failed += 1;
+      if (opts.event) {
+        await logCommunityAiActionEvent({
+          action_id: action.id,
+          tenant_id: tenantId,
+          organization_id: organizationId,
+          event_type: result.status,
+          event_payload: result.status === 'skipped' ? { reason: result.reason } : result,
+        });
+      }
+      if (!opts.notify) return;
       await notifyCommunityAi({
         tenant_id: action.tenant_id,
         organization_id: action.organization_id,
@@ -186,56 +227,27 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
         message: `Scheduled action failed on ${action.platform}`,
         metadata: { platform: action.platform, action_type: action.action_type },
       });
+    };
+    const failure = (code: string) => ({ ok: false as const, status: 'failed' as const, error: code, response: { source: 'scheduler' } });
+
+    if (!scoped) {
+      await refuse(failure('TENANT_SCOPE_MISSING'), { event: true, notify: false });
+      continue;
+    }
+    if (!action.playbook_id) {
+      await refuse(failure('PLAYBOOK_REQUIRED'), { event: true, notify: true });
       continue;
     }
 
     let playbook = null;
     try {
-      playbook = await getPlaybookById(
-        action.playbook_id,
-        action.tenant_id,
-        action.organization_id
-      );
-    } catch (error: any) {
-      failed += 1;
-      const failure = { ok: false, status: 'failed' as const, error: 'PLAYBOOK_NOT_FOUND', response: { source: 'scheduler' } };
-      await persistExecutionResult({
-        actionId: action.id,
-        organizationId: action.organization_id,
-        correlationId: randomUUID(),
-        result: failure,
-        rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
-      });
-      await logCommunityAiActionEvent({
-        action_id: action.id,
-        tenant_id: action.tenant_id,
-        organization_id: action.organization_id,
-        event_type: 'failed',
-        event_payload: failure,
-      });
-      await notifyCommunityAi({
-        tenant_id: action.tenant_id,
-        organization_id: action.organization_id,
-        action_id: action.id,
-        event_type: 'failed',
-        message: `Scheduled action failed on ${action.platform}`,
-      });
-      void sendCommunityAiWebhooks({
-        tenant_id: action.tenant_id,
-        organization_id: action.organization_id,
-        event_type: 'failed',
-        action_id: action.id,
-        message: `Scheduled action failed on ${action.platform}`,
-        metadata: { platform: action.platform, action_type: action.action_type },
-      });
+      playbook = await getPlaybookById(action.playbook_id, action.tenant_id, action.organization_id);
+    } catch {
+      await refuse(failure('PLAYBOOK_NOT_FOUND'), { event: true, notify: true });
       continue;
     }
 
-    const historyMetrics = await loadHistoryMetrics(
-      action.tenant_id,
-      action.organization_id,
-      action.playbook_id
-    );
+    const historyMetrics = await loadHistoryMetrics(action.tenant_id, action.organization_id, action.playbook_id);
     const playbookValidation = validateActionAgainstPlaybook(
       {
         action_type: action.action_type,
@@ -257,59 +269,10 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
         'AUTOMATION_LEVEL_AUTOMATE_LIMIT',
       ]);
       if (skipReasons.has(reason)) {
-        await persistExecutionResult({
-          actionId: action.id,
-          organizationId: action.organization_id,
-          correlationId: randomUUID(),
-          result: { ok: false, status: 'skipped', reason, response: { source: 'scheduler' } },
-          rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
-        });
-        await logCommunityAiActionEvent({
-          action_id: action.id,
-          tenant_id: action.tenant_id,
-          organization_id: action.organization_id,
-          event_type: 'skipped',
-          event_payload: { reason },
-        });
-        continue;
+        await refuse({ ok: false, status: 'skipped', reason, response: { source: 'scheduler' } }, { event: true, notify: false });
+      } else {
+        await refuse(failure(reason), { event: true, notify: true });
       }
-
-      failed += 1;
-      const failure = {
-        ok: false,
-        status: 'failed' as const,
-        error: reason,
-        response: { source: 'scheduler' },
-      };
-      await persistExecutionResult({
-        actionId: action.id,
-        organizationId: action.organization_id,
-        correlationId: randomUUID(),
-        result: failure,
-        rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
-      });
-      await logCommunityAiActionEvent({
-        action_id: action.id,
-        tenant_id: action.tenant_id,
-        organization_id: action.organization_id,
-        event_type: 'failed',
-        event_payload: failure,
-      });
-      await notifyCommunityAi({
-        tenant_id: action.tenant_id,
-        organization_id: action.organization_id,
-        action_id: action.id,
-        event_type: 'failed',
-        message: `Scheduled action failed on ${action.platform}`,
-      });
-      void sendCommunityAiWebhooks({
-        tenant_id: action.tenant_id,
-        organization_id: action.organization_id,
-        event_type: 'failed',
-        action_id: action.id,
-        message: `Scheduled action failed on ${action.platform}`,
-        metadata: { platform: action.platform, action_type: action.action_type },
-      });
       continue;
     }
 
@@ -317,51 +280,12 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
     if (executionMode === 'api') {
       let tokenRow: { access_token?: string | null } | null = null;
       try {
-        tokenRow = await getToken(
-          action.tenant_id,
-          action.organization_id,
-          (action.platform || '').toString().trim().toLowerCase()
-        );
-      } catch (error: any) {
+        tokenRow = await getToken(action.tenant_id, action.organization_id, (action.platform || '').toString().trim().toLowerCase());
+      } catch {
         tokenRow = null;
       }
       if (!tokenRow?.access_token) {
-        failed += 1;
-        const failure = {
-          ok: false,
-          status: 'failed' as const,
-          error: 'Platform not connected',
-          response: { source: 'scheduler' },
-        };
-        await persistExecutionResult({
-          actionId: action.id,
-          organizationId: action.organization_id,
-          correlationId: randomUUID(),
-          result: failure,
-          rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
-        });
-        await logCommunityAiActionEvent({
-          action_id: action.id,
-          tenant_id: action.tenant_id,
-          organization_id: action.organization_id,
-          event_type: 'failed',
-          event_payload: failure,
-        });
-        await notifyCommunityAi({
-          tenant_id: action.tenant_id,
-          organization_id: action.organization_id,
-          action_id: action.id,
-          event_type: 'failed',
-          message: `Scheduled action failed on ${action.platform}`,
-        });
-        void sendCommunityAiWebhooks({
-          tenant_id: action.tenant_id,
-          organization_id: action.organization_id,
-          event_type: 'failed',
-          action_id: action.id,
-          message: `Scheduled action failed on ${action.platform}`,
-          metadata: { platform: action.platform, action_type: action.action_type },
-        });
+        await refuse(failure('Platform not connected'), { event: true, notify: true });
         continue;
       }
     }
@@ -379,70 +303,25 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       { source: 'scheduler' }
     );
     if (!guardrail.allowed) {
-      // 'skipped_guardrail' is a scheduler-specific status retained for
-      // backwards compatibility. Route through persistExecutionResult so the
-      // central pipeline owns every row write; the status CHECK still
-      // permits the legacy value.
-      await persistExecutionResult({
-        actionId: action.id,
-        organizationId: action.organization_id,
-        correlationId: randomUUID(),
-        result: {
+      // Route through persistExecutionResult so the central pipeline owns every
+      // row write (stored as skipped + skip_reason, the CHECK-faithful mapping).
+      await refuse(
+        {
           ok: false,
           status: 'skipped',
           reason: guardrail.reason ?? 'GUARDRAIL',
           response: { source: 'scheduler', guardrail_reason: guardrail.reason ?? null },
         },
-        rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
-      });
+        { event: false, notify: false },
+      );
       continue;
     }
 
-    // Review SF-1: claim the row before executing, so a row the user also
-    // executes by hand (B-2: refused -> approved -> execute again, while it
-    // carries a due scheduled_at) runs exactly once.
-    // The claim is the dispatch LEASE, not a status change: the real
-    // community_ai_actions_status_check (supabase/_schema/baseline.sql) admits
-    // only pending/approved/executed/failed/skipped, so 'executing' would be
-    // refused (backend/tests/realschema/r3comm_* proves it). Tenant/org scoped,
-    // only from 'approved', only when the row carries NO lease (dispatch_lease_id
-    // null; an expired-but-unreleased lease is not free). The manual execute
-    // route's CAS requires the same condition, so exactly one side gets the row. 0 rows
-    // or an error = skip, nothing executed.
-    const leaseId = randomUUID();
-    const claimAtMs = Date.now();
-    const { data: claimedRow, error: claimError } = await ownedDbTable('community_ai_actions')
-      .update({
-        dispatch_lease_id: leaseId,
-        dispatch_lease_holder_id: SCHEDULER_LEASE_HOLDER,
-        dispatch_lease_expires_at: new Date(claimAtMs + SCHEDULER_CLAIM_LEASE_MS).toISOString(),
-        updated_at: new Date(claimAtMs).toISOString(),
-      })
-      .eq('id', action.id)
-      .eq('tenant_id', action.tenant_id)
-      .eq('organization_id', action.organization_id)
-      .eq('status', 'approved')
-      // Only a row with NO lease at all. An expired lease that was never released (an extension that may have
-      // sent and lost its result, a tick that died mid-execute) is NOT free: re-claiming it could send twice.
-      // Every proper release nulls dispatch_lease_id (releaseLeaseIfOurs below, the extension's chain advance,
-      // terminal persistExecutionResult, the reaper).
-      .is('dispatch_lease_id', null)
-      .select('id, status')
-      .maybeSingle();
-    if (claimError || !claimedRow) {
-      if (claimError) console.warn('COMMUNITY_AI_SCHEDULER_CLAIM_FAILED', action.id, claimError.message);
-      continue;
-    }
-    // Owner 11-28 (D3 blocker): the scheduler holds the SAME exclusive-ownership
-    // safeguards as the manual execute route (communityAiActionLease):
-    //   - the terminal write lands only while OUR lease is still on the row
-    //     (lease_guard: a writer that lost ownership changes nothing);
     //   - a throw AFTER the send boundary, a deduplicated persist, or a failed
     //     terminal write quarantines the row as skipped/OUTCOME_UNKNOWN under our
     //     lease; it is never released back to 'approved' (that re-sends next tick);
     //   - otherwise only OUR lease is released (a no-op after a terminal persist;
     //     a 'pending' browser dispatch must not keep it, or no extension gets it).
-    const leaseRef = { actionId: action.id, organizationId: action.organization_id, leaseId, source: SCHEDULER_LEASE_HOLDER };
     const sendBoundary = { reached: false };
     const quarantineAsUnknown = async (evidence: Record<string, unknown>) => {
       const quarantined = await quarantineOutcomeUnknownUnderLease(ownedDbTable, { ...leaseRef, evidence });
@@ -451,14 +330,14 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
         event_type: 'skipped', event_payload: { reason: 'OUTCOME_UNKNOWN', source: 'scheduler', quarantined, ...evidence } });
       failed += 1;
     };
-    let result: Awaited<ReturnType<typeof executeAction>>;
+    let result: ExecutorResult;
     try {
       result = await executeAction(action, true, {
         notify: true,
         webhook: true,
         source: 'scheduler',
         persist: true,
-        lease_guard: { expectedLeaseId: leaseId, expectedHolderId: SCHEDULER_LEASE_HOLDER },
+        lease_guard: leaseGuard,
         send_boundary: sendBoundary,
       });
     } catch (execErr: unknown) {
