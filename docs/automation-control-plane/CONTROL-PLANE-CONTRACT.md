@@ -169,7 +169,7 @@ Both engines hand `ingestLeadBatch` the same records for the same page. The only
 |---|---|
 | Lease, fencing, handoff, reconcile, selection SQL | **Built and proven on a local PG17 replay** (unit + real-schema + concurrent connections). Not applied to any shared, E2E or Production database. |
 | Lease enforcement in the loop and extension routes | **Built, unit-tested.** Not deployed. |
-| Extension client using the lease | **Not built.** `C:/omnivyra-extension` does not call `/lease` and does not send `leaseGeneration`, so against this server every extension `/next` and `/pages` answers `409 LEASE_REQUIRED`. |
+| Extension client using the lease | **Not built.** `C:/omnivyra-extension` does not call `/lease` and does not send `leaseGeneration`. Enforcement is per run (§7a), so today's builds keep working on the runs they can reach (legacy runs); the client contract is `EXTENSION-LEASE-PROTOCOL.md`. |
 | Playwright engine | **Designed only.** `driveRunUnderLease` is the driver, tested with a synthetic reader. No Playwright reader is wired, RPA login is disabled (owner decision #17), and no worker runtime or tenant session source exists. Playwright is never eligible today. |
 | Extension eligibility | **Designed only.** The default presence (`extension_sessions.last_seen`) does not record the product, so it never yields `product: 'salesnav'`. The extension is never eligible until a heartbeat carries the session's product. |
 | TPIG | **Not wired.** Default governance is closed. |
@@ -179,9 +179,38 @@ Both engines hand `ingestLeadBatch` the same records for the same page. The only
 
 ## 7. Deploy order (when the owner asks)
 
-1. Apply `20270315000020` (after 073/074). It is idempotent, and its postconditions RAISE on any drift.
-2. Deploy server code. `RUN_COLUMNS` selects the new columns, so code deployed without the migration fails closed
-   (`STORE_UNREADABLE`).
-3. Ship an extension build that claims, renews and releases the lease, and sends `leaseGeneration`.
-4. Rollback: revert the code first, then run `rollbacks/salesnav_run_lease_fencing_rollback.sql`. It refuses while
-   any open run holds a live lease or is waiting for reconciliation.
+1. Apply `20270315000020` (after 073/074) **before** any of this server code is deployed. The store READS the new
+   columns (`RUN_COLUMNS` selects `lease_*`, `uncertain_page_index`, `engine_selection_*`) and the legacy guard
+   WRITES against `lease_generation`, so code deployed without the migration fails closed on every Sales Navigator
+   run read (`STORE_UNREADABLE`) - it never silently skips the fence. The migration alone changes no behaviour for
+   the current code (new columns with defaults, functions nobody calls yet). It is idempotent, and its postconditions
+   RAISE on any drift.
+2. Deploy server code. Existing runs and every run started by today's `POST /api/salesnav/runs` are legacy runs
+   (§7a) and keep working with the released extension builds.
+3. Ship an extension build that implements `EXTENSION-LEASE-PROTOCOL.md` (claim, renew, release, `leaseGeneration`
+   + `leaseInstance` on every run call).
+4. Remove legacy mode (§7a) in a later server release.
+5. Rollback: revert the code first, then run `rollbacks/salesnav_run_lease_fencing_rollback.sql`. It refuses while
+   any open run holds a live lease, has a page reserved under a lease, or is waiting for reconciliation.
+
+### 7a. Transition: legacy runs and lease-managed runs (review 2 S4-1)
+
+Enforcement is decided **per run**, from durable state in the row, never from what a caller sends:
+
+| Run | Marker | `/next`, `/pages`, `/pause`, `/close` |
+|---|---|---|
+| **legacy** | `lease_generation = 0`: no lease function has ever changed its holder | the pre-lease behaviour, unchanged. The engine writes carry `lease_generation = 0` as a guard (`store.LEGACY_UNLEASED`), so a legacy write that loaded the run before a first claim changes no row. |
+| **lease-managed** | `lease_generation >= 1`: set by the first claim, handoff, release, uncertain close, reconcile or engine selection | lease required (`409 LEASE_REQUIRED` / `LEASE_FENCED`) |
+
+- A run becomes lease-managed the first time an engine claims it, or when the Control Plane selects its engine
+  (`salesnav_run_select_engine` bumps the generation). Every Control Plane run that can execute is lease-managed.
+- A lease-managed run never falls back to legacy. The generation never decreases (trigger
+  `salesnav_extraction_runs_lease_fence`), and `service_role` cannot write the lease columns directly (S4-8). This
+  holds even with no current holder, for example after a release.
+- An extension build that speaks the protocol can claim a legacy run, which makes it lease-managed from then on. A
+  claim while a legacy page reservation is outstanding closes the run `unknown/response_lost`, because the page may
+  have been read. That is the same rule as for a lapsed lease.
+- **Legacy mode is removed** (every run lease-managed: `isLeaseManaged` returns true, and `/runs` starts runs
+  already claimed) after **an extension release that speaks the lease protocol is the minimum supported build**,
+  that is, when no supported build is left that sends `/next` without `leaseGeneration`. Until then, removing it would
+  break Sales Navigator extraction for every existing client.

@@ -23,8 +23,8 @@ import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTal
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from './gate';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
-  closeSalesNavRun, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage, reserveSalesNavQuota,
-  toRunStatusView, type SalesNavRunRow, type SalesNavStoreDeps,
+  closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
+  reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow, type SalesNavStoreDeps,
 } from './store';
 import {
   claimRunLease, isRunLease, releaseRunLease, renewRunLease, type RunLease,
@@ -63,6 +63,21 @@ async function runOrRefusal(org: string, runId: string | undefined, store: Sales
   return run;
 }
 const isRefusal = (v: unknown): v is LoopRefusal => !!v && typeof v === 'object' && (v as LoopRefusal).kind === 'refusal';
+
+/**
+ * Review 2 S4-1 (rollout): lease enforcement is PER RUN. A run is LEASE-MANAGED once any lease function has changed
+ * its holder (claim, handoff, release, uncertain close, reconcile, engine selection): lease_generation >= 1, durable in
+ * the row, and the fence trigger never lets it decrease - so a lease-managed run can never become legacy again.
+ * A run no lease was ever taken on (generation 0: every run started by today's POST /api/salesnav/runs and driven by
+ * today's extension builds, which send no lease) keeps exactly the pre-lease behaviour; its engine writes carry
+ * LEGACY_UNLEASED (generation still 0), so a legacy writer racing a first claim changes nothing.
+ * Legacy mode is removed after an extension release that speaks the lease protocol (CONTROL-PLANE-CONTRACT.md 7).
+ */
+export function isLeaseManaged(run: Pick<SalesNavRunRow, 'lease_generation'>): boolean {
+  const g = Number((run as { lease_generation?: unknown }).lease_generation ?? 0);
+  // anything but a clean 0 (incl. an unparseable value) is treated as managed: fail toward the lease, never away
+  return !(Number.isFinite(g) && g === 0);
+}
 
 /**
  * Workstream 4 (20270315000020): the engine must HOLD the run's lease at the generation it presents. Verified by
@@ -123,9 +138,14 @@ export async function decideNextPage(
     return { kind: 'stop', status: 'failed', code: 'internal_error' };
   }
   // the lease LAST before the cap is touched: the stops above only END work (safe for any caller of the route);
-  // a reservation, or a re-issue of one, is made only for the live holder at the presented generation
-  const lease = await leaseOrRefusal(ctx, run, input.lease, store);
-  if (isRefusal(lease)) return lease;
+  // a reservation, or a re-issue of one, is made only for the live holder at the presented generation. A LEGACY run
+  // (S4-1) is reserved under LEGACY_UNLEASED instead: applies only while the run is still unleased.
+  let lease: SalesNavEngineFence = LEGACY_UNLEASED;
+  if (isLeaseManaged(run)) {
+    const held = await leaseOrRefusal(ctx, run, input.lease, store);
+    if (isRefusal(held)) return held;
+    lease = held;
+  }
 
   let granted: number;
   if (run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
@@ -188,9 +208,14 @@ export async function submitPage(
   if (run.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE', extra: { heldBy: run.active_route } };
   if (run.status !== 'running') return { kind: 'refusal', http: 409, error: 'RUN_NOT_RUNNING', extra: { status: run.status } };
   // Workstream 4: a fenced engine's page is neither ingested nor allowed to end the run. The renew also extends
-  // the lease for the screen + ingest below; every write after it carries the same fence.
-  const lease = await leaseOrRefusal(ctx, run, input.lease, store);
-  if (isRefusal(lease)) return lease;
+  // the lease for the screen + ingest below; every write after it carries the same fence. A LEGACY run (S4-1) keeps
+  // the pre-lease behaviour; its writes carry LEGACY_UNLEASED (they apply only while no lease was ever taken).
+  let lease: SalesNavEngineFence = LEGACY_UNLEASED;
+  if (isLeaseManaged(run)) {
+    const held = await leaseOrRefusal(ctx, run, input.lease, store);
+    if (isRefusal(held)) return held;
+    lease = held;
+  }
   const view = async () => {
     const after = await loadRun(ctx.organizationId, run.id, store);
     return after && after !== 'unreadable' ? toRunStatusView(after, now) : null;

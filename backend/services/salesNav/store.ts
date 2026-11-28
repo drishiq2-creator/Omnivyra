@@ -256,9 +256,30 @@ export interface SalesNavRunRow {
  */
 export interface SalesNavLeaseFence { readonly owner: string; readonly generation: number }
 
-function fenced(q: any, fence: SalesNavLeaseFence | undefined, nowIso: string): any {
+/**
+ * Review 2 S4-1 (rollout): the guard an engine write carries on a LEGACY run - a run no lease was ever taken on
+ * (lease_generation = 0; see loop.ts isLeaseManaged). Today's extension builds speak no lease protocol, so their runs
+ * keep exactly the pre-lease behaviour, but the write still names generation 0: once anyone claims the run (generation
+ * >= 1, and the trigger never lets it decrease) a legacy writer that loaded it before the claim changes NO row. A
+ * lease-managed run therefore never falls back to legacy, even across that race.
+ */
+export const LEGACY_UNLEASED = Object.freeze({ legacy: true as const });
+export type SalesNavEngineFence = SalesNavLeaseFence | typeof LEGACY_UNLEASED;
+
+/**
+ * Review 2 S4-11: the expiry predicate compares the DATABASE's lease_expires_at with the APP clock. That is the safe
+ * direction only: a skewed app clock can make a live holder look lapsed (its write changes no row and it must stop),
+ * never a superseded holder look current - superseding is the generation compare, which involves no clock at all.
+ */
+function fenced(q: any, fence: SalesNavEngineFence | undefined, nowIso: string): any {
   if (!fence) return q;
+  if ('legacy' in fence) return q.eq('lease_generation', 0);
   return q.eq('lease_owner', fence.owner).eq('lease_generation', fence.generation).gt('lease_expires_at', nowIso);
+}
+
+/** A write that THROWS (the client, the network) is not an answer: it is 'unreadable', never a success. */
+async function answerOf(q: PromiseLike<DbResult>): Promise<DbResult | null> {
+  try { return await q; } catch { return null; }
 }
 
 /** One run of THIS company: the row, null when there is none (for this company), or 'unreadable'. */
@@ -307,15 +328,18 @@ export function toRunStatusView(run: SalesNavRunRow, now: Date) {
 /** A guarded update: applies only when the run is still in `expect`; reports whether exactly one row changed. */
 async function guardedUpdate(
   org: string, runId: string,
-  expect: { status: SalesNavRunStatus | readonly SalesNavRunStatus[]; nextPageIndex?: number; fence?: SalesNavLeaseFence },
+  expect: { status: SalesNavRunStatus | readonly SalesNavRunStatus[]; nextPageIndex?: number; fence?: SalesNavEngineFence },
   patch: Record<string, unknown>, table: (n: string) => any,
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable'> {
-  let q = table(RUNS).update(patch, { count: 'exact' }).eq('id', runId).eq('organization_id', org);
-  q = Array.isArray(expect.status) ? q.in('status', expect.status as string[]) : q.eq('status', expect.status);
-  if (typeof expect.nextPageIndex === 'number') q = q.eq('next_page_index', expect.nextPageIndex);
-  q = fenced(q, expect.fence, String(patch.updated_at ?? new Date().toISOString()));
-  const r: DbResult = await q;
-  if (r.error || typeof r.count !== 'number') return 'unreadable';
+  let r: DbResult | null;
+  try {
+    let q = table(RUNS).update(patch, { count: 'exact' }).eq('id', runId).eq('organization_id', org);
+    q = Array.isArray(expect.status) ? q.in('status', expect.status as string[]) : q.eq('status', expect.status);
+    if (typeof expect.nextPageIndex === 'number') q = q.eq('next_page_index', expect.nextPageIndex);
+    q = fenced(q, expect.fence, String(patch.updated_at ?? new Date().toISOString()));
+    r = await answerOf(q);
+  } catch { r = null; }
+  if (!r || r.error || typeof r.count !== 'number') return 'unreadable';
   return r.count === 1 ? 'ok' : 'not_in_expected_state';
 }
 
@@ -334,8 +358,9 @@ export async function recordSalesNavPage(
   input: {
     runId: string; pageIndex: number; outcome: 'ok' | 'unknown'; hasNextPage: boolean | null; listTotal: unknown;
     leadKeys: readonly string[]; unknownCode?: string; vendorCursor?: string | null;
-    /** A browser engine's lease: the record applies only while it still holds the run at this generation. */
-    fence?: SalesNavLeaseFence;
+    /** A browser engine's lease (the record applies only while it still holds the run at this generation), or
+     *  LEGACY_UNLEASED for a run no lease was ever taken on (the record applies only while that is still so). */
+    fence?: SalesNavEngineFence;
     /** The page's ingestion counts, ADDED to the run's totals in the same update. */
     counts?: Partial<Record<'leads_read' | 'accepted' | 'rejected' | 'created_count' | 'updated_count'
       | 'held_for_review' | 'skipped_duplicates' | 'dropped' | 'quota_refused', number>>;
@@ -443,8 +468,9 @@ export async function closeSalesNavRun(
   ctx: SalesNavCallerContext,
   input: {
     runId: string; status: SalesNavTerminalStatus; code: string; retryAfterAt?: string | null;
-    /** An ENGINE's close (submitPage's refusals) applies only under its lease; a user's Cancel carries none. */
-    fence?: SalesNavLeaseFence;
+    /** An ENGINE's close (the loop's refusals, a route's reported close) applies only under its lease, or - on a
+     *  legacy run - only while the run is still unleased (LEGACY_UNLEASED). A user's Cancel carries none. */
+    fence?: SalesNavEngineFence;
   },
   deps: SalesNavStoreDeps = {},
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
@@ -527,19 +553,25 @@ export async function markPendingReservation(
   ctx: SalesNavCallerContext,
   input: {
     runId: string; pageIndex: number; granted: number; totalUnreliable: boolean;
-    /** 20270315000020: the reserving engine's lease - REQUIRED (a reservation is only ever made under a lease). */
-    fence: SalesNavLeaseFence;
+    /**
+     * 20270315000020: the reserving engine's lease, or LEGACY_UNLEASED on a run no lease was ever taken on (review 2
+     * S4-1: today's extension builds) - REQUIRED: a reservation is never made without one of the two guards.
+     */
+    fence: SalesNavEngineFence;
   },
   deps: SalesNavStoreDeps = {},
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable'> {
   const table = deps.table ?? ownedDbTable;
   const now = (deps.now ?? (() => new Date()))().toISOString();
   if (!input.fence) return 'not_in_expected_state';
-  const r: DbResult = await fenced(table(RUNS).update({
-    pending_page_index: input.pageIndex, pending_granted: input.granted, total_unreliable: input.totalUnreliable,
-    updated_at: now, last_activity_at: now,
-  }, { count: 'exact' }).eq('id', input.runId).eq('organization_id', ctx.organizationId).eq('status', 'running')
-    .eq('next_page_index', input.pageIndex).is('pending_page_index', null), input.fence, now);
-  if (r.error || typeof r.count !== 'number') return 'unreadable';
+  let r: DbResult | null;
+  try {
+    r = await answerOf(fenced(table(RUNS).update({
+      pending_page_index: input.pageIndex, pending_granted: input.granted, total_unreliable: input.totalUnreliable,
+      updated_at: now, last_activity_at: now,
+    }, { count: 'exact' }).eq('id', input.runId).eq('organization_id', ctx.organizationId).eq('status', 'running')
+      .eq('next_page_index', input.pageIndex).is('pending_page_index', null), input.fence, now));
+  } catch { r = null; }
+  if (!r || r.error || typeof r.count !== 'number') return 'unreadable';
   return r.count === 1 ? 'ok' : 'not_in_expected_state';
 }

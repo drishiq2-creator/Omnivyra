@@ -48,7 +48,10 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
         const row: Row = { id: `run-${++seq}`, status: 'running', next_page_index: 0, pages_read: 0, leads_read: 0,
           accepted: 0, rejected: 0, created_count: 0, updated_count: 0, held_for_review: 0, skipped_duplicates: 0,
           dropped: 0, quota_refused: 0, seen_lead_keys: [], list_total: null, total_unreliable: false,
-          last_has_next_page: null, status_code: null, vendor_cursor: null, closed_at: null, ...payload };
+          last_has_next_page: null, status_code: null, vendor_cursor: null, closed_at: null,
+          // 20270315000020's column defaults (a run starts unleased: lease_generation 0 = a legacy run, review 2 S4-1)
+          ...(name === 'salesnav_extraction_runs' ? { lease_owner: null, lease_generation: 0, lease_expires_at: null, uncertain_page_index: null } : {}),
+          ...payload };
         if (name !== 'salesnav_extraction_runs') delete row.id;
         const v = violation(name, row);
         if (v) return { data: null, error: { code: v }, status: 409 };

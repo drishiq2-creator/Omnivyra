@@ -1,0 +1,135 @@
+/**
+ * Review 2 of the Sales Navigator run lease / Control Plane (2026-11-28): one describe per finding (S4-n), each
+ * against the REAL loop / store / routes over the shared fake 073 store (salesNavFakeDb, whose filters apply) and the
+ * lease double (salesNavLeaseFake, which follows the 20270315000020 SQL; the SQL itself is proven on the real schema
+ * in backend/tests/realschema/salesnav_run_lease.test.ts). Synthetic only: no LinkedIn, no network.
+ * Every refusal is paired with a CONTROL (the same call that is allowed).
+ */
+import {
+  leaseHandler, nextHandler, pagesHandler, type SalesNavExtensionDeps,
+} from '../../apiHandlers/salesNav/extensionRoutes';
+import { decideNextPage, submitPage } from '../../services/salesNav/loop';
+import { claimRunLease, extensionLeaseOwner } from '../../services/salesNav/runLease';
+import {
+  bindSalesNavMember, LEGACY_UNLEASED, markPendingReservation, startSalesNavRun,
+} from '../../services/salesNav/store';
+import { fakeDb } from '../helpers/salesNavFakeDb';
+import { leaseRpc } from '../helpers/salesNavLeaseFake';
+
+const ORG = 'org-a';
+const USER = 'user-a';
+const M1 = 'ACoAAAreviewTwo00001';
+const URN = `urn:li:fsd_profile:${M1}`;
+const LIST = 'https://www.linkedin.com/sales/lists/people/4711';
+const T0 = new Date('2026-11-28T12:00:00Z');
+const ctx = { organizationId: ORG, initiatedBy: USER };
+const SESSION = { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' };
+const INSTANCE = 'inst-aaaa0001';
+const lead = (k: string) => ({ lead_key: k, full_name: `Lead ${k}`, title: 'Head of Data', company_name: 'Synthetic Co' });
+
+function call(body: unknown, query: Record<string, string> = {}) {
+  const res: any = { _status: 0, _json: undefined as any };
+  res.status = (c: number) => { res._status = c; return res; };
+  res.json = (b: unknown) => { res._json = b; return res; };
+  res.setHeader = () => undefined;
+  return { req: { method: 'POST', query, body } as any, res };
+}
+
+async function world() {
+  const db = fakeDb();
+  let now = T0;
+  const clock = () => now;
+  const quota = jest.fn(async (_fn: string, a: any) => ({ data: [{ granted: Math.min(a.p_count, 25), consumed: 1, remaining: 100 }], error: null, status: 200 }));
+  const rpc = leaseRpc(db, quota as never, clock);
+  const store = { table: db.table, rpc: rpc as never, now: clock };
+  const ingest = jest.fn(async ({ records }: any) => ({
+    organizationId: ORG, source: 's', total: records.length, succeeded: records.length, failed: 0,
+    outcomes: records.map((_r: unknown, i: number) => ({ externalId: 'x', ok: true, prospectId: `p-${i}`, prospectOutcome: 'created', provenanceOutcome: 'created' })),
+  }));
+  const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
+  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
+  await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
+  const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST }, { table: db.table, now: clock });
+  if (!('runId' in r)) throw new Error('no run');
+  const extDeps: SalesNavExtensionDeps = {
+    auth: async () => ({ session: SESSION }), gate: loopDeps.gate, legalCleared: () => true, store,
+    screen: screen as never, ingest: ingest as never, secretFor: () => 'test-only-secret', now: clock,
+  };
+  return {
+    db, quota, rpc, store, ingest, screen, loopDeps, extDeps, runId: r.runId,
+    run: () => db.t.salesnav_extraction_runs[0],
+    advance: (s: number) => { now = new Date(now.getTime() + s * 1000); },
+  };
+}
+type W = Awaited<ReturnType<typeof world>>;
+
+/** Today's extension build: no leaseGeneration, no leaseInstance (C:/omnivyra-extension li15Worker.js /next + /pages). */
+async function legacyNext(w: W, deps = w.extDeps) {
+  const n = call({ attestedMemberId: URN }, { id: w.runId });
+  await nextHandler(n.req, n.res, deps);
+  return n.res;
+}
+async function legacyPage(w: W, over: Record<string, unknown> = {}) {
+  const p = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 60, reader_version: 'snr-1',
+    leads: [lead('keyR00001'), lead('keyR00002')], attestedMemberId: URN, ...over }, { id: w.runId });
+  await pagesHandler(p.req, p.res, w.extDeps);
+  return p.res;
+}
+async function lease(w: W, action: string, extra: Record<string, unknown> = {}, deps = w.extDeps) {
+  const l = call({ action, leaseInstance: INSTANCE, ...extra }, { id: w.runId });
+  await leaseHandler(l.req, l.res, deps);
+  return l.res;
+}
+
+describe('S4-1 rollout: lease enforcement is per run; legacy runs keep the pre-lease behaviour', () => {
+  it('a LEGACY run (no lease ever taken) is read and ingested by a build that sends no lease - exactly as before', async () => {
+    const w = await world();
+    expect(w.run().lease_generation).toBe(0);
+    const n = await legacyNext(w);
+    expect(n._json).toMatchObject({ command: 'read', pageIndex: 0, maxLeads: 25 });
+    expect(w.run()).toMatchObject({ pending_page_index: 0, pending_granted: 25 });
+    const p = await legacyPage(w);
+    expect(p._status).toBe(200);
+    expect(w.ingest).toHaveBeenCalledTimes(1);
+    expect(w.run()).toMatchObject({ next_page_index: 1, pages_read: 1, lease_generation: 0, lease_owner: null });
+  });
+  it('a LEASE-MANAGED run refuses a build that sends no lease (LEASE_REQUIRED), nothing consumed; control: the holder reads', async () => {
+    const w = await world();
+    expect((await lease(w, 'claim'))._json).toMatchObject({ outcome: 'claimed', leaseGeneration: 1 });
+    const n = await legacyNext(w);
+    expect(n._status).toBe(409);
+    expect(n._json.error).toBe('LEASE_REQUIRED');
+    expect(w.quota).not.toHaveBeenCalled();
+    const p = await legacyPage(w);
+    expect(p._json.error).toBe('LEASE_REQUIRED');
+    expect(w.ingest).not.toHaveBeenCalled();
+    const held = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    await nextHandler(held.req, held.res, w.extDeps);
+    expect(held.res._json.command).toBe('read');
+  });
+  it('once lease-managed, NEVER legacy again: after the holder releases (no holder at all) a lease-less build is still refused', async () => {
+    const w = await world();
+    await lease(w, 'claim');
+    expect((await lease(w, 'release', { leaseGeneration: 1 }))._json).toMatchObject({ outcome: 'released' });
+    expect(w.run()).toMatchObject({ lease_owner: null, lease_generation: 2 });
+    expect((await legacyNext(w))._json.error).toBe('LEASE_REQUIRED');
+    expect(w.quota).not.toHaveBeenCalled();
+  });
+  it('the race: a legacy writer that loaded the run BEFORE a first claim changes NO row after it (LEGACY_UNLEASED names generation 0)', async () => {
+    const w = await world();
+    await claimRunLease(ctx, w.runId, { engine: 'extension', owner: extensionLeaseOwner(SESSION) }, w.store);
+    expect(await markPendingReservation(ctx, { runId: w.runId, pageIndex: 0, granted: 25, totalUnreliable: false, fence: LEGACY_UNLEASED }, w.store))
+      .toBe('not_in_expected_state');
+    expect(w.run().pending_page_index ?? null).toBeNull();
+    // control: on a still-unleased run the same legacy write applies
+    const w2 = await world();
+    expect(await markPendingReservation(ctx, { runId: w2.runId, pageIndex: 0, granted: 25, totalUnreliable: false, fence: LEGACY_UNLEASED }, w2.store)).toBe('ok');
+  });
+  it('the in-process loop on a legacy run reserves and records without a lease (legacy mode is per run, not per caller)', async () => {
+    const w = await world();
+    expect(await decideNextPage(ctx, w.runId, { route: 'extension', attestedMemberId: URN }, w.loopDeps)).toMatchObject({ kind: 'read' });
+    expect(await submitPage(ctx, w.runId, { route: 'extension', pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: false, listTotal: 2,
+      leads: [lead('keyR00003')], readerVersion: 'snr-1', attestedMemberId: URN }, w.loopDeps)).toMatchObject({ kind: 'ok' });
+    expect(w.run()).toMatchObject({ status: 'completed', lease_generation: 0 });
+  });
+});
