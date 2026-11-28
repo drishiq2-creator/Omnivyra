@@ -11,6 +11,8 @@ import {
 import { verifyNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
+import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { claimRunLease, extensionLeaseOwner } from '../../services/salesNav/runLease';
 
 const ORG = 'org-a';
 const USER = 'user-a';
@@ -19,6 +21,12 @@ const URN = `urn:li:fsd_profile:${M1}`;
 const LIST = 'https://www.linkedin.com/sales/lists/people/123';
 const SECRET = 'test-only-session-secret';
 const NOW = new Date('2026-11-21T12:00:00Z');
+// Workstream 4: every run here is driven under THE run lease, claimed by the session's own engine instance
+const SESSION = { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' };
+const OWNER = extensionLeaseOwner(SESSION);
+const GEN = 1;
+/** A write chain that fails at whatever length the store builds it (the fence adds filters). */
+const failingChain = (): any => new Proxy({}, { get: (_t, k) => (k === 'then' ? (res: any) => res({ error: { message: 'down' }, count: null }) : () => failingChain()) });
 
 function call(body: unknown, query: Record<string, string> = {}) {
   const res: any = { _status: 0, _json: undefined as any, _headers: {} as Record<string, string> };
@@ -37,13 +45,17 @@ function env(opts: { granted?: number; gate?: boolean } = {}) {
   });
   const ingest = jest.fn(async ({ records }: any) => ({
     organizationId: ORG, source: 's', total: records.length, succeeded: records.length, failed: 0,
-    outcomes: records.map(() => ({ externalId: 'x', ok: true, provenanceOutcome: 'created' })),
+    // Round 30 / P0-2: the orchestrator now reports the PROSPECT verdict; "created" is counted from it (one new
+    // prospect per record here). The old double carried only provenanceOutcome - the evidence verdict.
+    outcomes: records.map((_r: unknown, i: number) => ({ externalId: 'x', ok: true, prospectId: `p-${i}`, prospectOutcome: 'created', provenanceOutcome: 'created' })),
   }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
   const deps: SalesNavExtensionDeps = {
     auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' } }),
     gate: async () => ({ allowed: opts.gate ?? true, reason: opts.gate === false ? 'tenant_flag_off:salesnav_extraction' : 'cleared' }),
-    store: { table: db.table, rpc, now: () => NOW },
+    // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
+    legalCleared: () => true,
+    store: { table: db.table, rpc: leaseRpc(db, rpc as never, () => NOW), now: () => NOW },
     screen: screen as never,
     ingest: ingest as never,
     secretFor: () => SECRET,
@@ -57,6 +69,8 @@ async function withRun(opts: { granted?: number; gate?: boolean } = {}) {
   await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, st);
   const r = await startSalesNavRun({ organizationId: ORG, initiatedBy: USER }, { transport: 'extension', url: LIST }, st);
   if (!('runId' in r)) throw new Error('no run');
+  const claimed = await claimRunLease({ organizationId: ORG, initiatedBy: USER }, r.runId, { engine: 'extension', owner: OWNER }, e.deps.store as never);
+  if (claimed.outcome !== 'claimed' || claimed.generation !== GEN) throw new Error(`no lease: ${JSON.stringify(claimed)}`);
   return { ...e, runId: r.runId };
 }
 const run0 = (db: ReturnType<typeof fakeDb>) => db.t.salesnav_extraction_runs[0];
@@ -117,7 +131,7 @@ describe('POST /runs/open and /status', () => {
 describe('POST /runs/:id/next - the server decides, the answer is signed', () => {
   it('reserves BEFORE the read and answers a SIGNED read command for the run\'s own list position', async () => {
     const e = await withRun();
-    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    const { req, res } = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
     await nextHandler(req, res, e.deps);
     expect(res._json).toMatchObject({ command: 'read', pageIndex: 0, pageUrl: LIST, maxLeads: 25, position: { param: 'page', value: '1' } });
     expect(verifyNextEnvelope(res._json.envelope, res._json.envelope_signature, SECRET)).toBe(true);
@@ -128,7 +142,7 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
   it('IDEMPOTENT per page: a second /next re-issues the same command and does NOT consume again', async () => {
     const e = await withRun();
     for (let i = 0; i < 2; i += 1) {
-      const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+      const { req, res } = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
       await nextHandler(req, res, e.deps);
       expect(res._json).toMatchObject({ command: 'read', pageIndex: 0, maxLeads: 25 });
     }
@@ -136,7 +150,7 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
   });
   it('the quota granting 0 -> paused_daily_cap with resumesAt the next UTC midnight', async () => {
     const e = await withRun({ granted: 0 });
-    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    const { req, res } = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
     await nextHandler(req, res, e.deps);
     expect(res._json).toEqual({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap', resumesAt: '2026-11-22T00:00:00.000Z' });
     expect(run0(e.db)).toMatchObject({ status: 'paused_daily_cap', pending_page_index: null });
@@ -151,7 +165,7 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
   });
   it('a gate closed mid-run -> stop refused/gate_closed, nothing consumed', async () => {
     const e = await withRun({ gate: false });
-    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    const { req, res } = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
     await nextHandler(req, res, e.deps);
     expect(res._json).toMatchObject({ command: 'stop', code: 'gate_closed' });
     expect(e.rpc).not.toHaveBeenCalled();
@@ -164,34 +178,34 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
       if (n === 'salesnav_extraction_runs' && failMark) {
         const upd = b.update;
         b.update = (patch: any, o?: any) => (patch && 'pending_granted' in patch && patch.pending_granted !== null
-          ? { ...b, eq: () => ({ eq: () => ({ eq: () => ({ eq: () => ({ is: async () => ({ error: { message: 'down' }, count: null }) }) }) }) }) }
+          ? failingChain()
           : upd(patch, o));
       }
       return b;
     };
     const failing = { ...e.deps, store: { ...e.deps.store, table } };
-    const first = call({ attestedMemberId: URN }, { id: e.runId });
+    const first = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
     await nextHandler(first.req, first.res, failing);
     expect(first.res._status).toBe(503);
     expect(first.res._json).toEqual({ error: 'RESERVATION_NOT_RECORDED', capConsumed: 25 });
     failMark = false;
-    const retry = call({ attestedMemberId: URN }, { id: e.runId });
+    const retry = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
     await nextHandler(retry.req, retry.res, failing);
     expect(retry.res._json.command).toBe('read');
     expect(e.rpc).toHaveBeenCalledTimes(2);                   // two consumes for one page: the owner-ruled direction
     const page = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 60, reader_version: 'snr-1',
-      attestedMemberId: URN, leads: Array.from({ length: 30 }, (_, i) => lead(`key00000${String(i).padStart(2, '0')}`)) }, { id: e.runId });
+      attestedMemberId: URN, leaseGeneration: GEN, leads: Array.from({ length: 30 }, (_, i) => lead(`key00000${String(i).padStart(2, '0')}`)) }, { id: e.runId });
     await pagesHandler(page.req, page.res, failing);
     expect(e.ingest.mock.calls[0][0].records).toHaveLength(25);  // never more than ONE page's grant
   });
   it('a paused run answers paused; a closed one answers stop', async () => {
     const e = await withRun();
     Object.assign(run0(e.db), { status: 'auth_expired', status_code: 'checkpoint' });
-    const p = call({ attestedMemberId: URN }, { id: e.runId });
+    const p = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
     await nextHandler(p.req, p.res, e.deps);
     expect(p.res._json).toEqual({ command: 'paused', status: 'auth_expired', code: 'checkpoint' });
     Object.assign(run0(e.db), { status: 'completed', status_code: 'no_next_page', closed_at: 'x' });
-    const s = call({ attestedMemberId: URN }, { id: e.runId });
+    const s = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
     await nextHandler(s.req, s.res, e.deps);
     expect(s.res._json).toEqual({ command: 'stop', status: 'completed', code: 'no_next_page' });
   });
@@ -200,13 +214,13 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
 describe('POST /runs/:id/pages', () => {
   async function reserved(opts: { granted?: number } = {}) {
     const e = await withRun(opts);
-    const n = call({ attestedMemberId: URN }, { id: e.runId });
+    const n = call({ attestedMemberId: URN, leaseGeneration: GEN }, { id: e.runId });
     await nextHandler(n.req, n.res, e.deps);
     return e;
   }
   const page = (runId: string, over: Record<string, unknown> = {}) => call({
     pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 60, reader_version: 'snr-1',
-    attestedMemberId: URN, leads: [lead('keyA00001'), lead('keyA00002')], ...over,
+    attestedMemberId: URN, leaseGeneration: GEN, leads: [lead('keyA00001'), lead('keyA00002')], ...over,
   }, { id: runId });
 
   it('ingests the page, records counts, clears the reservation and advances the position', async () => {
@@ -333,7 +347,8 @@ describe('the SHARED loop (loop.ts), in-process as the RPA route calls it (89 R4
     expect(d).toMatchObject({ kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE', extra: { heldBy: 'extension' } });
     expect(e.rpc).not.toHaveBeenCalled();
     const s = await loop.submitPage(ctx, e.runId, { route: 'rpa', pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true,
-      listTotal: 1, leads: [lead('keyR00001')], readerVersion: 'snr-1', attestedMemberId: URN }, { store: e.deps.store });
+      // round 30: submitPage checks the legal switch first; this test is about the route holder, on the CLEARED path
+      listTotal: 1, leads: [lead('keyR00001')], readerVersion: 'snr-1', attestedMemberId: URN }, { store: e.deps.store, legalCleared: () => true });
     expect(s).toMatchObject({ kind: 'refusal', error: 'RUN_NOT_HELD_BY_ROUTE' });
   });
   it('reportClose accepts a transport failure before any read; an unlisted pair is refused; a second close is already_closed', async () => {
@@ -353,8 +368,8 @@ describe('submitPage marks a run-ending refusal EXPLICITLY (89 R4): extra.closed
   const ctx = { organizationId: ORG, initiatedBy: USER };
   const submit = (e: any, over: Record<string, unknown> = {}, store = e.deps.store) => loop.submitPage(ctx, e.runId, {
     route: 'extension', pageIndex: 0, finalUrl: LIST, outcome: 'unknown', unknownCode: 'structure_unrecognised',
-    hasNextPage: null, listTotal: null, leads: [], readerVersion: 'snr-1', attestedMemberId: URN, ...over,
-  }, { store });
+    hasNextPage: null, listTotal: null, leads: [], readerVersion: 'snr-1', attestedMemberId: URN, lease: { owner: OWNER, generation: GEN }, ...over,
+  }, { store, legalCleared: () => true });   // round 30: the CLEARED path (the legal stop: r30SalesNavLegalStop.test.ts)
   it('a close that APPLIED -> closed: true, with the code and the closed run view', async () => {
     const e = await withRun();
     expect(await submit(e)).toMatchObject({ kind: 'refusal', extra: { closed: true, code: 'structure_unrecognised', run: { status: 'unknown' } } });
@@ -363,7 +378,7 @@ describe('submitPage marks a run-ending refusal EXPLICITLY (89 R4): extra.closed
     const e = await withRun();
     const broken = { ...e.deps.store, table: (n: string) => {
       const b = e.db.table(n);
-      if (n === 'salesnav_extraction_runs') { const upd = b.update; b.update = (p: any, o?: any) => (p && p.status === 'unknown' ? { ...b, eq: () => ({ eq: () => ({ eq: () => ({ eq: async () => ({ error: { message: 'down' }, count: null }) }) }) }) } : upd(p, o)); }
+      if (n === 'salesnav_extraction_runs') { const upd = b.update; b.update = (p: any, o?: any) => (p && p.status === 'unknown' ? failingChain() : upd(p, o)); }
       return b;
     } };
     const r: any = await submit(e, {}, broken);

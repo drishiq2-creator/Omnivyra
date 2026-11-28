@@ -51,12 +51,13 @@ jest.mock('../../db/writeOwner', () => {
       return wrap;
     },
     ownedDbRpc: async (fn: string, args: Record<string, unknown>) => {
-      if (fn === 'salesnav_consume_daily_quota') {
+      // 074's consume AND the 20270315000020 lease functions: every salesnav_* function runs on the real schema
+      if (/^salesnav_[a-z_]+$/.test(fn)) {
         const { db } = require('./setup');
         const keys = Object.keys(args);
         await db.query('SAVEPOINT snE2E_rpc');
         try {
-          const r = await db.query(`SELECT * FROM public.salesnav_consume_daily_quota(${keys.map((k, i) => `${k} => $${i + 1}`).join(', ')})`, keys.map((k) => args[k]));
+          const r = await db.query(`SELECT * FROM public.${fn}(${keys.map((k, i) => `${k} => $${i + 1}`).join(', ')})`, keys.map((k) => args[k]));
           await db.query('RELEASE SAVEPOINT snE2E_rpc');
           return { data: r.rows, error: null, status: 200 };
         } catch (e: any) {
@@ -82,6 +83,9 @@ const { LEAD_INGESTION_FLAG_KEY } = require('../../services/leadIngestion/orches
 const { upsertFeatureFlag } = require('../../services/featureFlagService');
 const { bindSalesNavMember, startSalesNavRun, loadRun } = require('../../services/salesNav/store');
 const { decideNextPage, submitPage } = require('../../services/salesNav/loop');
+const { claimRunLease, handoffRunLease } = require('../../services/salesNav/runLease');
+const { ingestLeadBatch } = require('../../services/leadIngestion/orchestrator');
+const { toBatchRecord } = require('../../services/salesNav/ingestAdapter');
 const { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } = require('../../services/salesNav/restrictionAck');
 const { SALESNAV_EXTRACTION_FLAG, salesNavTransportFlag } = require('../../services/salesNav/gate');
 /* eslint-enable @typescript-eslint/no-var-requires */
@@ -97,6 +101,7 @@ const MEMBER = 'ACoAAAsnE2Etest00001';
 const URN = `urn:li:fsd_profile:${MEMBER}`;
 const LIST = 'https://www.linkedin.com/sales/lists/people/987654';
 const ctx = { organizationId: ORG, initiatedBy: USER };
+const EXT_OWNER = 'ext:e2e0000000000000000000000000000000000001';
 const q = (sql: string, params: unknown[] = []) => db.query(sql, params);
 const LEADS = [
   { lead_key: 'ACwAAAe2eLead001', full_name: 'Ada Lovelace', title: 'Head of Analytics', company_name: 'Engine Co',
@@ -137,15 +142,23 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
     const started = await startSalesNavRun(ctx, { transport: 'extension', url: LIST });
     expect(started).toMatchObject({ kind: 'lead_list', canonicalUrl: LIST });
     const runId = started.runId as string;
+    // Workstream 4: the engine works under THE run lease (the real 20270315000020 functions)
+    const claimed = await claimRunLease(ctx, runId, { engine: 'extension', owner: EXT_OWNER });
+    expect(claimed).toMatchObject({ outcome: 'claimed', generation: 1 });
+    const lease = { owner: EXT_OWNER, generation: 1 };
+    // a STALE generation is fenced on the real schema before anything is consumed
+    expect(await decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN, lease: { owner: EXT_OWNER, generation: 2 } }))
+      .toMatchObject({ kind: 'refusal', error: 'LEASE_FENCED' });
+    expect((await q(`SELECT count(*)::int n FROM public.salesnav_daily_quota WHERE member_id = $1`, [MEMBER])).rows[0].n).toBe(0);
 
     // page 0: the server decides, reserving cap through the REAL 074 function
-    const d0 = await decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN });
+    const d0 = await decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN, lease });
     expect(d0).toMatchObject({ kind: 'read', pageIndex: 0, pageUrl: LIST, maxLeads: 25 });
     expect((await q(`SELECT consumed FROM public.salesnav_daily_quota WHERE member_id = $1`, [MEMBER])).rows[0].consumed).toBe(25);
 
     const s0 = await submitPage(ctx, runId, {
       route: 'extension', pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 3,
-      leads: LEADS, readerVersion: 'snr-1', attestedMemberId: URN,
+      leads: LEADS, readerVersion: 'snr-1', attestedMemberId: URN, lease,
     });
     expect(s0).toMatchObject({ kind: 'ok', body: { accepted: 3, quotaRefused: 0 } });
     const body = (s0 as { body: Record<string, number> }).body;
@@ -171,11 +184,11 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
 
     // page 1: the SAME three leads again -> refused as a repeat BEFORE ingestion; the run ends unknown/page_repeated
     const before = (await q(`SELECT count(*)::int n FROM public.source_records WHERE organization_id = $1`, [ORG])).rows[0].n;
-    const d1 = await decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN });
+    const d1 = await decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN, lease });
     expect(d1).toMatchObject({ kind: 'read', pageIndex: 1 });
     const s1 = await submitPage(ctx, runId, {
       route: 'extension', pageIndex: 1, finalUrl: `${LIST}?page=2`, outcome: 'ok', hasNextPage: true, listTotal: 3,
-      leads: LEADS, readerVersion: 'snr-1', attestedMemberId: URN,
+      leads: LEADS, readerVersion: 'snr-1', attestedMemberId: URN, lease,
     });
     expect(s1).toMatchObject({ kind: 'refusal', error: 'PAGE_REPEATED', extra: { closed: true } });
     expect((await q(`SELECT count(*)::int n FROM public.source_records WHERE organization_id = $1`, [ORG])).rows[0].n).toBe(before);
@@ -187,8 +200,45 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
     await upsertFeatureFlag({ organizationId: ORG, flagKey: salesNavTransportFlag('extension'), enabled: false, rationale: 'off', createdBy: null });
     await bindSalesNavMember(ctx, 'extension', URN);
     const started = await startSalesNavRun(ctx, { transport: 'extension', url: LIST });
-    const d = await decideNextPage(ctx, started.runId, { route: 'extension', attestedMemberId: URN });
+    const d = await decideNextPage(ctx, started.runId, { route: 'extension', attestedMemberId: URN, lease: { owner: EXT_OWNER, generation: 1 } });
     expect(d).toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed' });
     expect((await q(`SELECT count(*)::int n FROM public.salesnav_daily_quota WHERE member_id = $1`, [MEMBER])).rows[0].n).toBe(0);
+  }));
+  it('Workstream 4: a page reserved under the extension, then a handoff after the lease lapsed -> unknown/response_lost; the late page ingests NOTHING', () => inRollback(async () => {
+    await enableEverything();
+    await bindSalesNavMember(ctx, 'extension', URN);
+    const runId = (await startSalesNavRun(ctx, { transport: 'extension', url: LIST })).runId as string;
+    await claimRunLease(ctx, runId, { engine: 'extension', owner: EXT_OWNER });
+    const lease = { owner: EXT_OWNER, generation: 1 };
+    expect(await decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN, lease })).toMatchObject({ kind: 'read' });
+    await q(`UPDATE public.salesnav_extraction_runs SET lease_expires_at = now() - interval '1 second' WHERE id = $1`, [runId]);
+    expect(await handoffRunLease(ctx, runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: 'wkr:e2e-worker.boot0001' }))
+      .toMatchObject({ outcome: 'reconciliation_required' });
+    const before = (await q(`SELECT count(*)::int n FROM public.source_records WHERE organization_id = $1`, [ORG])).rows[0].n;
+    const late = await submitPage(ctx, runId, {
+      route: 'extension', pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 3,
+      leads: LEADS, readerVersion: 'snr-1', attestedMemberId: URN, lease,
+    });
+    expect(late).toMatchObject({ kind: 'refusal', error: 'RUN_NOT_RUNNING' });
+    expect((await q(`SELECT count(*)::int n FROM public.source_records WHERE organization_id = $1`, [ORG])).rows[0].n).toBe(before);
+    expect(await loadRun(ORG, runId)).toMatchObject({ status: 'unknown', status_code: 'response_lost', uncertain_page_index: 0 });
+  }));
+
+  it('Workstream 4: a DUPLICATE batch reaching PI ingestion is a no-op (the idempotency a concurrent duplicate /pages relies on)', () => inRollback(async () => {
+    await enableEverything();
+    await bindSalesNavMember(ctx, 'extension', URN);
+    const runId = (await startSalesNavRun(ctx, { transport: 'extension', url: LIST })).runId as string;
+    const records = LEADS.slice(0, 2).map((l) => toBatchRecord({ ...l, captured_at: '2026-11-28T12:00:00.000Z' }, 'extension'));
+    const batch = () => ingestLeadBatch({ organizationId: ORG, source: 'linkedin_sales_navigator', records, ingestionRunId: runId, now: '2026-11-28T12:00:00.000Z' });
+    const first = await batch();
+    expect(first.outcomes.filter((o: any) => o.prospectOutcome === 'created')).toHaveLength(2);
+    const counts = async () => ({
+      persons: (await q(`SELECT count(*)::int n FROM public.unified_persons WHERE company_id = $1`, [ORG])).rows[0].n,
+      evidence: (await q(`SELECT count(*)::int n FROM public.source_records WHERE organization_id = $1`, [ORG])).rows[0].n,
+    });
+    const after1 = await counts();
+    const second = await batch();
+    expect(second.outcomes.filter((o: any) => o.prospectOutcome === 'created')).toHaveLength(0);
+    expect(await counts()).toEqual(after1);
   }));
 });

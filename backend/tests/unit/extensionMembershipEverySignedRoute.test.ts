@@ -136,6 +136,7 @@ const R = {
   snPause: require('../../../pages/api/salesnav/runs/[id]/pause').default,
   snClose: require('../../../pages/api/salesnav/runs/[id]/close').default,
   snCancel: require('../../../pages/api/salesnav/runs/[id]/cancel').default,
+  snLease: require('../../../pages/api/salesnav/runs/[id]/lease').default,
 };
 const { CAPABILITY_MAP_VERSION } = require('../../services/engagementCapabilityMap');
 const sessionSvc = require('../../services/extensionSessionService');
@@ -229,6 +230,8 @@ const ROUTES: Array<[string, (s: Session) => Promise<Res>]> = [
   ['salesnav /runs/:id/pause', (s) => signedCall(R.snPause, s, 'POST', '/api/salesnav/runs/r1/pause', { status: 'auth_expired', code: 'x' }, '?id=r1')],
   ['salesnav /runs/:id/close', (s) => signedCall(R.snClose, s, 'POST', '/api/salesnav/runs/r1/close', { status: 'failed', code: 'x' }, '?id=r1')],
   ['salesnav /runs/:id/cancel', (s) => signedCall(R.snCancel, s, 'POST', '/api/salesnav/runs/r1/cancel', {}, '?id=r1')],
+  // Workstream 4: taking the run lease STARTS work (strict); its 'release' action is an outcome report
+  ['salesnav /runs/:id/lease (claim)', (s) => signedCall(R.snLease, s, 'POST', '/api/salesnav/runs/r1/lease', { action: 'claim' }, '?id=r1')],
 ];
 
 const MEMBERSHIP_REFUSAL = { success: false, error: 'Access denied to organization', code: 'EXTENSION_MEMBERSHIP_INACTIVE' };
@@ -265,7 +268,7 @@ const route = (name: string) => { const r = ROUTES.find(([n]) => n === name); if
 
 describe('F(1): a live session for a company that becomes SUSPENDED is refused on every signed route that hands out or starts work', () => {
   it('the strict set is every signed route except the four outcome reports', () => {
-    expect(STRICT_ROUTES.map(([n]) => n)).toEqual(expect.arrayContaining(['validate', 'commands (hand-out)', 'dispatch renew', 'salesnav /runs/:id/next', 'salesnav /runs/:id/pages', 'salesnav /bind', 'salesnav /runs/open', 'salesnav /status']));
+    expect(STRICT_ROUTES.map(([n]) => n)).toEqual(expect.arrayContaining(['validate', 'commands (hand-out)', 'dispatch renew', 'salesnav /runs/:id/next', 'salesnav /runs/:id/pages', 'salesnav /bind', 'salesnav /runs/open', 'salesnav /status', 'salesnav /runs/:id/lease (claim)']));
     expect(STRICT_ROUTES).toHaveLength(ROUTES.length - OUTCOME_ROUTES.size);
   });
   it.each(STRICT_ROUTES)('%s: CONTROL passes auth while active; refused 403 once suspended', async (_name, send) => {

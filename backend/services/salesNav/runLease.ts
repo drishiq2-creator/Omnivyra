@@ -1,0 +1,209 @@
+/**
+ * THE RUN LEASE (Workstream 4 Control Plane, owner 2026-11-28): one lease with fencing per canonical extraction run
+ * (salesnav_extraction_runs, migration 20270315000020). Both browser engines - the Chrome extension and the
+ * Playwright worker - hold a run ONLY through this lease; the engine itself is still 073's active_route.
+ *
+ *   claim     the engine selected for the run (active_route) takes the lease          -> generation + 1
+ *   renew     the live holder at the presented generation extends it; a LAPSED lease is never renewed (stop)
+ *   release   the holder gives it back (refused while its /next reservation is outstanding) -> generation + 1
+ *   handoff   compare-and-set on the observed generation; moves the run to another engine -> generation + 1
+ *   reconcile the explicit decision about a page whose outcome is unknown (the only way such a run reopens)
+ *   select    the Control Plane records the chosen engine and why (salesNavEngineSelection.ts)
+ *
+ * Every function is a SECURITY DEFINER SQL function taking one row lock; this module only calls them and reads
+ * their answer AS an answer (an error, a non-200 or a row that is not the closed shape is 'store_unreadable',
+ * never a success). The fencing itself is in the database: every reserve and page record (store.ts) is an UPDATE
+ * that names the presented (lease_owner, lease_generation), and a trigger refuses any holder change without a new
+ * generation.
+ *
+ * Certainty: a run's outstanding page is classified with THE shared execution-safety vocabulary
+ * (communityAiPersistedStatus.ts SendCertainty / mayAutoResend), read as "was the page read?" - there is no second
+ * vocabulary for run pages.
+ */
+import { createHash } from 'crypto';
+import { ownedDbRpc } from '../../db/writeOwner';
+import { mayAutoResend, type SendCertainty } from '../communityAiPersistedStatus';
+import type { SalesNavCallerContext } from './contract';
+
+export type LeaseEngine = 'extension' | 'rpa';
+
+/** Default lease length. Shorter than SALESNAV_RUN_STALE_SECONDS (120), so a live holder is never shown stale. */
+export const SALESNAV_RUN_LEASE_TTL_SECONDS = 60;
+
+/** What an engine presents on every reserve and page submit. */
+export interface RunLease { readonly owner: string; readonly generation: number }
+
+export const LEASE_OUTCOMES = [
+  'claimed', 'already_held', 'renewed', 'released', 'handed_off', 'reopened', 'kept_unknown', 'selected', 'recorded',
+  'held_by_other', 'reconciliation_required', 'engine_not_selected', 'run_not_running', 'run_not_found',
+  'not_browser_run', 'lease_lost', 'lease_expired', 'not_holder', 'reservation_outstanding', 'generation_mismatch',
+  'not_reconcilable', 'page_mismatch', 'member_has_open_run', 'lease_held', 'run_not_open', 'run_not_queued',
+  'engine_invalid', 'owner_invalid', 'ttl_invalid', 'actor_required', 'resolution_invalid', 'reason_invalid',
+  'detail_invalid',
+] as const;
+export type LeaseOutcome = (typeof LEASE_OUTCOMES)[number];
+
+export interface LeaseAnswer {
+  readonly outcome: LeaseOutcome | 'store_unreadable';
+  readonly generation: number | null;
+  readonly expiresAt: string | null;
+  readonly engine: LeaseEngine | null;
+}
+
+type DbResult = { data?: unknown; error?: unknown; status?: number };
+export interface RunLeaseDeps {
+  readonly rpc?: (fn: string, args: Record<string, unknown>) => PromiseLike<DbResult>;
+}
+
+const UNREADABLE: LeaseAnswer = { outcome: 'store_unreadable', generation: null, expiresAt: null, engine: null };
+const OWNER_SHAPE = /^(ext|wkr):[A-Za-z0-9._-]{1,120}$/;
+
+/** bigint arrives as a JSON number (PostgREST) or a decimal string (node-postgres): both, nothing else. */
+function generationOf(v: unknown): number | null | undefined {
+  if (v === null) return null;
+  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return v;
+  if (typeof v === 'string' && /^\d{1,15}$/.test(v)) return Number(v);
+  return undefined;
+}
+
+async function call(fn: string, args: Record<string, unknown>, deps: RunLeaseDeps): Promise<LeaseAnswer> {
+  let r: DbResult;
+  try { r = await (deps.rpc ?? ownedDbRpc)(fn, args); } catch { return UNREADABLE; }
+  if (!r || r.error || r.status !== 200 || !Array.isArray(r.data) || r.data.length !== 1) return UNREADABLE;
+  const row = r.data[0] as Record<string, unknown>;
+  if (!(LEASE_OUTCOMES as readonly string[]).includes(String(row.outcome))) return UNREADABLE;
+  const generation = generationOf(row.generation);
+  if (generation === undefined) return UNREADABLE;
+  const engine = row.engine === 'extension' || row.engine === 'rpa' ? row.engine : null;
+  const expiresAt = typeof row.expires_at === 'string' ? row.expires_at
+    : row.expires_at instanceof Date ? row.expires_at.toISOString() : null;
+  return { outcome: row.outcome as LeaseOutcome, generation, expiresAt, engine };
+}
+
+/** A presented lease is well-formed (shape only - ownership is the database's answer). */
+export function isRunLease(v: unknown): v is RunLease {
+  if (!v || typeof v !== 'object') return false;
+  const l = v as Record<string, unknown>;
+  return typeof l.owner === 'string' && OWNER_SHAPE.test(l.owner)
+    && typeof l.generation === 'number' && Number.isSafeInteger(l.generation) && l.generation >= 1;
+}
+
+/**
+ * The lease owner of an EXTENSION session: derived server-side from the VERIFIED session (never from a body), one
+ * per redeemed session. A one-way hash - the session nonce is never stored or logged.
+ */
+export function extensionLeaseOwner(s: { userId: string; orgId: string; expiresAt: number; hmacNonce?: string }): string {
+  const h = createHash('sha256')
+    .update(`omnivyra.salesnav.lease.ext.v1\n${s.orgId}\n${s.userId}\n${s.expiresAt}\n${s.hmacNonce ?? ''}`)
+    .digest('hex');
+  return `ext:${h.slice(0, 40)}`;
+}
+
+/**
+ * The lease owner of a WORKER process: the worker id plus a per-PROCESS boot nonce, so a restarted worker is a
+ * different holder (its pre-crash self can never share its generation). Null when either part is malformed.
+ */
+export function workerLeaseOwner(workerId: string, bootNonce: string): string | null {
+  const owner = `wkr:${workerId}.${bootNonce}`;
+  return /^[A-Za-z0-9_-]{1,60}$/.test(workerId) && /^[A-Za-z0-9_-]{6,40}$/.test(bootNonce) && OWNER_SHAPE.test(owner)
+    ? owner : null;
+}
+
+const ttl = (n?: number) => n ?? SALESNAV_RUN_LEASE_TTL_SECONDS;
+
+export function claimRunLease(
+  ctx: SalesNavCallerContext, runId: string, input: { engine: LeaseEngine; owner: string; ttlSeconds?: number },
+  deps: RunLeaseDeps = {},
+): Promise<LeaseAnswer> {
+  return call('salesnav_run_lease_claim', {
+    p_run_id: runId, p_organization_id: ctx.organizationId, p_engine: input.engine, p_owner: input.owner,
+    p_ttl_seconds: ttl(input.ttlSeconds),
+  }, deps);
+}
+
+export function renewRunLease(
+  ctx: SalesNavCallerContext, runId: string, lease: RunLease, deps: RunLeaseDeps = {}, ttlSeconds?: number,
+): Promise<LeaseAnswer> {
+  return call('salesnav_run_lease_renew', {
+    p_run_id: runId, p_organization_id: ctx.organizationId, p_owner: lease.owner, p_generation: lease.generation,
+    p_ttl_seconds: ttl(ttlSeconds),
+  }, deps);
+}
+
+export function releaseRunLease(
+  ctx: SalesNavCallerContext, runId: string, lease: RunLease, deps: RunLeaseDeps = {},
+): Promise<LeaseAnswer> {
+  return call('salesnav_run_lease_release', {
+    p_run_id: runId, p_organization_id: ctx.organizationId, p_owner: lease.owner, p_generation: lease.generation,
+  }, deps);
+}
+
+export function handoffRunLease(
+  ctx: SalesNavCallerContext, runId: string,
+  input: { expectedGeneration: number; fromOwner: string | null; toEngine: LeaseEngine; toOwner: string | null; ttlSeconds?: number },
+  deps: RunLeaseDeps = {},
+): Promise<LeaseAnswer> {
+  return call('salesnav_run_lease_handoff', {
+    p_run_id: runId, p_organization_id: ctx.organizationId, p_expected_generation: input.expectedGeneration,
+    p_from_owner: input.fromOwner, p_to_engine: input.toEngine, p_to_owner: input.toOwner,
+    p_ttl_seconds: ttl(input.ttlSeconds),
+  }, deps);
+}
+
+/** Only these two resolutions exist; 'confirmed_not_sent' is the one that reopens a run (mayAutoResend's class). */
+export type PageResolution = Extract<SendCertainty, 'confirmed_not_sent' | 'outcome_unknown'>;
+
+export function reconcileRunPage(
+  ctx: SalesNavCallerContext, runId: string, input: { actor: string; pageIndex: number; resolution: PageResolution },
+  deps: RunLeaseDeps = {},
+): Promise<LeaseAnswer> {
+  return call('salesnav_run_lease_reconcile', {
+    p_run_id: runId, p_organization_id: ctx.organizationId, p_actor: input.actor, p_page_index: input.pageIndex,
+    p_resolution: input.resolution,
+  }, deps);
+}
+
+export type EngineSelectionReason = 'extension_eligible' | 'playwright_eligible' | 'customer_intervention_required';
+
+export function selectRunEngine(
+  ctx: SalesNavCallerContext, runId: string,
+  input: { engine: LeaseEngine | null; reason: EngineSelectionReason; detail: string | null },
+  deps: RunLeaseDeps = {},
+): Promise<LeaseAnswer> {
+  return call('salesnav_run_select_engine', {
+    p_run_id: runId, p_organization_id: ctx.organizationId, p_engine: input.engine, p_reason: input.reason,
+    p_detail: input.detail,
+  }, deps);
+}
+
+/** The run fields the page-certainty classification reads. */
+export interface RunLeaseView {
+  readonly status: string;
+  readonly pending_page_index: number | null;
+  readonly lease_owner: string | null;
+  readonly lease_expires_at: string | null;
+  readonly uncertain_page_index: number | null;
+}
+
+/**
+ * Was the run's current page READ? - in the shared vocabulary:
+ *   in_flight           a page is reserved and its holder's lease is live (it may be reading right now);
+ *   outcome_unknown     a page is reserved and the lease lapsed, or the run was closed unknown with a recorded
+ *                       uncertain page, or closed 'unknown' at all: the page may have been read;
+ *   confirmed_not_sent  no page is reserved: no engine has been issued a page, so none can be mid-read.
+ * Only confirmed_not_sent may be handed to another engine without a human (mayAutoResend).
+ */
+export function classifyRunPageCertainty(run: RunLeaseView, nowMs: number): SendCertainty {
+  if (run.uncertain_page_index !== null && run.uncertain_page_index !== undefined) return 'outcome_unknown';
+  if (run.status === 'unknown') return 'outcome_unknown';
+  if (run.pending_page_index !== null && run.pending_page_index !== undefined) {
+    const exp = Date.parse(String(run.lease_expires_at ?? ''));
+    return run.lease_owner && Number.isFinite(exp) && exp > nowMs ? 'in_flight' : 'outcome_unknown';
+  }
+  return 'confirmed_not_sent';
+}
+
+/** The single automatic-handoff rule: only a run whose page provably was not read. */
+export function mayHandOffAutomatically(run: RunLeaseView, nowMs: number): boolean {
+  return mayAutoResend(classifyRunPageCertainty(run, nowMs));
+}

@@ -1,0 +1,187 @@
+# Automation Control Plane — shared contract (Sales Navigator, milestone 1)
+
+Owner request 2026-11-28 (Workstream 4). Status: **built and tested locally only.** Nothing here is applied,
+deployed or enabled anywhere. `SALESNAV_EXTENSION_LEGAL_CLEARED` / `SALESNAV_RPA_LEGAL_CLEARED` stay unset, so
+every path below ends refused before any extraction.
+
+This file is the contract other workstreams build against: Workstream 2 (tenant sessions), the extension
+(`C:/omnivyra-extension`), the Playwright worker, and the TPIG integration.
+
+## 1. One job record, one loop
+
+| Concern | The one place | Not allowed |
+|---|---|---|
+| Job record | `salesnav_extraction_runs` (073) + forward migration `20270315000020` | a second job/queue/session table |
+| Engine holder | `active_route` (`extension` \| `rpa`) | a second "engine" field |
+| Engine instance + fencing | `lease_owner`, `lease_generation`, `lease_expires_at` (20270315000020) | in-memory or per-engine locks |
+| Execution loop | `backend/services/salesNav/loop.ts` (`decideNextPage`, `submitPage`, `driveRunUnderLease`) | a per-engine loop |
+| Page reservation | `pending_page_index` / `pending_granted` via `POST /runs/:id/next` | reading without a reservation |
+| Ingestion | `submitPage` → screen → `ingestLeadBatch` | another ingestion path |
+| Certainty vocabulary | `communityAiPersistedStatus.ts` `SendCertainty` / `mayAutoResend` | a run-specific vocabulary |
+
+## 2. Run lifecycle (status vocabulary unchanged)
+
+Statuses and codes are exactly 073's closed CHECK. No status was added.
+
+```
+submit (Control Plane) --> queued --(engine selected)--> running --(pages)--> completed | refused | failed |
+                             |                              |                 cancelled | rate_limited | unknown
+                             | (customer intervention:      +--> paused_daily_cap / auth_expired --> running
+                             |  stays queued, nothing runs)
+                             +--> cancelled (user)
+
+running + lease lapsed with a page reserved --> unknown / response_lost  (uncertain_page_index = that page)
+unknown / response_lost --(reconcile: actor + 'confirmed_not_sent')--> running at the same page
+```
+
+The only new transition is the reconciliation reopen `unknown/response_lost → running`. It needs a recorded
+`uncertain_page_index`, the same page index, a non-null actor, and the explicit resolution
+`confirmed_not_sent`. Every other `unknown` code stays final.
+
+## 3. Lease and fencing semantics
+
+All lease state changes go through six `SECURITY DEFINER` functions (`SET search_path = public, pg_temp`,
+`REVOKE ALL … FROM PUBLIC, anon, authenticated`, EXECUTE for `service_role` only). Each takes one row lock
+(`SELECT … FOR UPDATE`) and returns `(outcome, generation, expires_at, engine)`.
+
+| Function | Succeeds when | Effect |
+|---|---|---|
+| `salesnav_run_lease_claim(run, org, engine, owner, ttl)` | run `running`, `engine = active_route`, lease free or lapsed, **no reservation outstanding** | `generation + 1`, owner, expiry |
+| ″ | same owner, live | `already_held`, extends expiry, same generation |
+| ″ | lapsed **with** a reservation | **closes the run `unknown/response_lost`**, `reconciliation_required` |
+| `salesnav_run_lease_renew(run, org, owner, generation, ttl)` | live holder at that generation, run `running` | extends expiry; a lapsed lease is **never** renewed (`lease_expired`) |
+| `salesnav_run_lease_release(run, org, owner, generation)` | holder, no reservation outstanding | clears the lease, `generation + 1` |
+| `salesnav_run_lease_handoff(run, org, expected_generation, from_owner, to_engine, to_owner, ttl)` | compare-and-set on `expected_generation`; lease free, lapsed, or held by `from_owner`; no reservation | changes `active_route` (and optionally the instance), `generation + 1` |
+| ″ | lapsed with a reservation | closes the run `unknown/response_lost`, `reconciliation_required` |
+| `salesnav_run_lease_reconcile(run, org, actor, page_index, resolution)` | see §2 | reopens (`generation + 1`) or `kept_unknown` |
+| `salesnav_run_select_engine(run, org, engine, reason, detail)` | open run, no live lease, no reservation | records the selection; `queued → running` when an engine is chosen |
+
+Owners: `ext:<40 hex>` is derived server-side from the verified extension session
+(`runLease.extensionLeaseOwner`); `wkr:<workerId>.<bootNonce>` is one worker process
+(`runLease.workerLeaseOwner`). A restarted worker has a new boot nonce, so it is a different holder.
+CHECKs bind owner kind to engine (`ext:` only while `active_route = 'extension'`, `wkr:` only for `rpa`).
+
+Fencing, enforced in three layers:
+
+1. **Before work**: `decideNextPage` and `submitPage` renew the presented `(owner, generation)` first; anything
+   but `renewed` refuses `409 LEASE_REQUIRED` / `LEASE_FENCED` before the cap is consumed or a lead is screened.
+   The current generation is never returned to a refused caller.
+2. **On every write**: the reservation (`markPendingReservation`) and the page record / engine close
+   (`recordSalesNavPage`, `closeSalesNavRun` from `submitPage`) are guarded UPDATEs that also match
+   `lease_owner`, `lease_generation` and `lease_expires_at > now`. A superseded holder changes no row.
+3. **For any writer**: trigger `salesnav_extraction_runs_lease_fence` refuses a decreasing generation and any change
+   of `lease_owner` or `active_route` without a new generation (SQLSTATE 23514).
+
+Correctness rests on the generation (a database compare-and-set). The expiry check in layer 2 uses the app clock
+and only stops a lapsed holder sooner; clock skew cannot let a superseded holder write.
+
+An engine that loses its lease **stops**: `driveRunUnderLease` ends at the first `LEASE_*` refusal, never re-claims
+on its own, and does not release a lease that is no longer its own.
+
+### Uncertain outcomes
+
+A lapsed lease does not prove the page was not read. Classification (shared vocabulary):
+
+| Run state | Certainty | Automatic handoff |
+|---|---|---|
+| no reservation outstanding | `confirmed_not_sent` | allowed |
+| reservation outstanding, lease live | `in_flight` | no |
+| reservation outstanding, lease lapsed | `outcome_unknown` | no → closed `unknown/response_lost` |
+| `unknown` (any code) | `outcome_unknown` | no |
+
+`runLease.mayHandOffAutomatically` is `mayAutoResend(classifyRunPageCertainty(run))`.
+
+### Idempotency
+
+- A duplicate `/next` for an outstanding reservation re-issues it and does not consume the cap again (existing).
+- A page submitted again after it was recorded finds no reservation → `409 NO_RESERVATION`, nothing ingested (existing).
+- The same batch submitted twice **at once**: one record wins the `next_page_index` CAS; the other is
+  `PAGE_NOT_RECORDED` and the run keeps running. A page behind the run's position is now `page_already_recorded`.
+  Before this change it closed the run `unknown/page_position_mismatch`. Both racers reach `ingestLeadBatch`, and the
+  second call is a PI no-op: no new person, no new evidence row (proven on the real schema).
+
+## 4. Engine selection rules (`backend/services/automationControlPlane/salesNavEngineSelection.ts`)
+
+`submitSalesNavExtraction(ctx, { provider, url })`. `ctx` is the verified tenant and user. The body has no engine
+field, and none is read.
+
+1. `provider` must be `linkedin_sales_navigator`; the URL goes through `parseSalesNavUrl` (allowlist +
+   canonicalisation, `page` parameter dropped).
+2. The provider account is the user's bound member from `memberBinding.activeExtensionBinding`. An unreadable
+   store is refused (`store_unreadable`), never treated as "unbound".
+3. Gates are evaluated per engine, **before a run exists**: `salesNavRouteGate(ctx, transport)` (legal switch →
+   tenant flags → acknowledgement), then the governance step. If no engine's gate is open, the result is
+   `refused / gate_closed` with the per-engine reasons.
+   - Default governance `GOVERNANCE_NOT_EVALUATED` is **closed** (`tpig_agreement:not_evaluated`). TPIG's composer is
+     not on this branch. Integration wires
+     `(ctx, t, gate) => composeSalesNavWithTpig(gate, await assertIntegrationAgreement(...))`. Trap: in TPIG `off` mode
+     `assertIntegrationAgreement` returns a null decision, and the composer treats that as closed. So SalesNav cannot
+     open while TPIG is off. The integration has to decide that ordering on purpose.
+4. One canonical run per member (073's unique index): the same list returns the same run (`existing_run`,
+   `idempotent: true`). A concurrent duplicate loses the insert and adopts the winner. A different list while one is
+   open is refused (`run_already_open`). New runs are created `queued`, under transport `extension`.
+5. Choice:
+   - **extension**: the gate is open, a live session (`ExtensionPresence`) has `product === 'salesnav'`, and that
+     session's user is bound to the **same** member;
+   - else **Playwright**: the gate is open, `RPA_LOGIN_DISABLED` is false, `WorkerRuntimeAvailability.available() === true`,
+     and `TenantSessionEligibility.forMember({ organizationId, memberId })` answers `eligible: true`;
+   - else **customer_intervention_required**: the run stays `queued`, which a CHECK enforces.
+6. The choice and why are recorded on the run (`engine_selection_reason` ∈ {`extension_eligible`,
+   `playwright_eligible`, `customer_intervention_required`}, `engine_selection_detail` e.g.
+   `extension:no_live_session,playwright:rpa_login_disabled`). Resubmitting re-evaluates a `queued` run and never
+   re-routes a run that has already started.
+
+### Ports other workstreams implement
+
+```ts
+interface TenantSessionEligibility {            // Workstream 2
+  forMember(i: { organizationId: string; memberId: string }): Promise<
+    | { eligible: true; sessionRef: string }
+    | { eligible: false; reason: 'unavailable' | 'no_session' | 'session_invalid' | 'unreadable' }>;
+}
+interface WorkerRuntimeAvailability { available(): Promise<boolean | 'unreadable'> }   // worker
+interface ExtensionPresence {                   // extension heartbeat with product
+  liveSessions(org: string): Promise<ReadonlyArray<{ userId: string; product: string | null }> | 'unreadable'>;
+}
+type SalesNavGovernance = (ctx, transport, gate) => Promise<{ allowed: boolean; reason: string }>;   // TPIG
+```
+
+Any answer other than an explicit positive (`eligible: true`, `true`, `product: 'salesnav'`, `allowed: true`),
+including a throw, counts as ineligible or closed.
+
+## 5. Unified result contract
+
+| Call | Answer |
+|---|---|
+| `submitSalesNavExtraction` | `refused{reason, gates?}` \| `engine_selected{runId, engine, reason, detail, idempotent}` \| `customer_intervention_required{runId, detail, idempotent}` \| `existing_run{runId, engine, reason, idempotent:true}` |
+| lease functions / `runLease.ts` | `{ outcome, generation, expiresAt, engine }`; `store_unreadable` for any non-answer |
+| `decideNextPage` | `read{pageIndex, pageUrl, position, maxLeads}` \| `paused` \| `stop{status, code}` \| refusal `{http, error}` incl. `LEASE_REQUIRED` / `LEASE_FENCED` / `LEASE_UNREADABLE` |
+| `submitPage` | `ok{accepted, created, updated, skippedDuplicates, heldForReview, dropped, quotaRefused, run}` \| refusal |
+| `driveRunUnderLease` | `{ stoppedBy, pagesSubmitted, released }` |
+| extension HTTP | `POST /runs/:id/lease {action: claim\|renew\|release, leaseGeneration?}` → `200 {outcome, leaseGeneration, leaseExpiresAt}` \| `409 {error:'LEASE_REFUSED', outcome}` \| `404` \| `503`; `/next` and `/pages` take `leaseGeneration` |
+
+Both engines hand `ingestLeadBatch` the same records for the same page. The only difference is
+`capture_transport` (provenance). The canonical identity (`translateSalesNavLead(...).normalized`) is identical.
+
+## 6. Operational vs designed (as of this branch)
+
+| Capability | State |
+|---|---|
+| Lease, fencing, handoff, reconcile, selection SQL | **Built and proven on a local PG17 replay** (unit + real-schema + concurrent connections). Not applied to any shared, E2E or Production database. |
+| Lease enforcement in the loop and extension routes | **Built, unit-tested.** Not deployed. |
+| Extension client using the lease | **Not built.** `C:/omnivyra-extension` does not call `/lease` and does not send `leaseGeneration`, so against this server every extension `/next` and `/pages` answers `409 LEASE_REQUIRED`. |
+| Playwright engine | **Designed only.** `driveRunUnderLease` is the driver, tested with a synthetic reader. No Playwright reader is wired, RPA login is disabled (owner decision #17), and no worker runtime or tenant session source exists. Playwright is never eligible today. |
+| Extension eligibility | **Designed only.** The default presence (`extension_sessions.last_seen`) does not record the product, so it never yields `product: 'salesnav'`. The extension is never eligible until a heartbeat carries the session's product. |
+| TPIG | **Not wired.** Default governance is closed. |
+| Control Plane route (HTTP) | **Not built.** The service exists. The existing `POST /api/salesnav/runs` (customer chooses `transport`) is unchanged. |
+| Reconciliation | **Function only.** There is no operator UI or route. |
+| Legal | **Stopped.** Every path ends `refused / gate_closed` (`legal_not_cleared`). |
+
+## 7. Deploy order (when the owner asks)
+
+1. Apply `20270315000020` (after 073/074). It is idempotent, and its postconditions RAISE on any drift.
+2. Deploy server code. `RUN_COLUMNS` selects the new columns, so code deployed without the migration fails closed
+   (`STORE_UNREADABLE`).
+3. Ship an extension build that claims, renews and releases the lease, and sends `leaseGeneration`.
+4. Rollback: revert the code first, then run `rollbacks/salesnav_run_lease_fencing_rollback.sql`. It refuses while
+   any open run holds a live lease or is waiting for reconciliation.

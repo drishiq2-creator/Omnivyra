@@ -1,0 +1,79 @@
+-- ROLLBACK for 20270315000020_salesnav_run_lease_fencing.sql (NOT APPLIED ANYWHERE as of 2026-11-28).
+--
+-- Drops the six lease functions, the two internal functions, the fence trigger, the nine CHECKs and the seven
+-- columns. Run rows are KEPT (073 is untouched); lease, uncertain-page and engine-selection state is LOST.
+--
+-- REFUSES while any OPEN run is leased or awaits reconciliation: dropping the generation then would let a stale
+-- engine write again (the fence would be gone while an engine still believes it holds a run). Stop the engines,
+-- let leases lapse or release them, and reconcile unknown/response_lost runs first. The application code that
+-- presents lease generations (store.ts / loop.ts / runLease.ts) must be reverted BEFORE this runs, or every
+-- reserve and page record fails closed (the columns it filters on no longer exist).
+
+BEGIN;
+
+DO $guard$
+DECLARE v_n integer;
+BEGIN
+  IF to_regclass('public.salesnav_extraction_runs') IS NULL THEN RETURN; END IF;
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
+              AND attname = 'lease_owner' AND NOT attisdropped) THEN
+    EXECUTE 'SELECT count(*) FROM public.salesnav_extraction_runs
+              WHERE (lease_owner IS NOT NULL AND lease_expires_at > now()
+                     AND status IN (''queued'', ''running'', ''paused_daily_cap'', ''auth_expired''))
+                 OR uncertain_page_index IS NOT NULL' INTO v_n;
+    IF v_n > 0 THEN
+      RAISE EXCEPTION 'SRL rollback refused: % run(s) hold a live lease or await reconciliation', v_n;
+    END IF;
+  END IF;
+END
+$guard$;
+
+DROP FUNCTION IF EXISTS public.salesnav_run_select_engine(uuid, uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_release(uuid, uuid, text, bigint);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_renew(uuid, uuid, text, bigint, integer);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_claim(uuid, uuid, text, text, integer);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_close_uncertain(uuid);
+DROP TRIGGER IF EXISTS salesnav_extraction_runs_lease_fence ON public.salesnav_extraction_runs;
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_fence_guard();
+
+ALTER TABLE public.salesnav_extraction_runs
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_intervention_not_running,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_engine_selection_pair,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_engine_selection_detail,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_engine_selection_reason,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_uncertain_page,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_generation_nonneg,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_owner_engine,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_pair,
+  DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_owner_shape;
+
+ALTER TABLE public.salesnav_extraction_runs
+  DROP COLUMN IF EXISTS engine_selected_at,
+  DROP COLUMN IF EXISTS engine_selection_detail,
+  DROP COLUMN IF EXISTS engine_selection_reason,
+  DROP COLUMN IF EXISTS uncertain_page_index,
+  DROP COLUMN IF EXISTS lease_expires_at,
+  DROP COLUMN IF EXISTS lease_generation,
+  DROP COLUMN IF EXISTS lease_owner;
+
+DO $verify$
+BEGIN
+  IF to_regprocedure('public.salesnav_run_lease_claim(uuid, uuid, text, text, integer)') IS NOT NULL THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: salesnav_run_lease_claim still exists';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
+              AND attname IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index',
+                              'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at')
+              AND NOT attisdropped) THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: a lease column still exists';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
+                  AND conname = 'salesnav_extraction_runs_status_code') THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: the 073 status/code CHECK must survive the rollback';
+  END IF;
+END
+$verify$;
+
+COMMIT;
