@@ -68,8 +68,9 @@ describe('SalesNavExtract', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
     expect(await screen.findByTestId('run-message')).toHaveTextContent('Reading your list');
     const [url, init] = mockApiFetch.mock.calls[1];
-    expect(url).toBe(`/api/salesnav/runs?companyId=${COMPANY}`);
-    expect(JSON.parse(init.body)).toEqual({ transport: 'extension', url: 'https://www.linkedin.com/sales/lists/people/123' });
+    // Runtime Control Tower (owner 2026-11-28): the URL goes to the Control Tower; the customer sends NO transport
+    expect(url).toBe(`/api/salesnav/extractions?companyId=${COMPANY}`);
+    expect(JSON.parse(init.body)).toEqual({ url: 'https://www.linkedin.com/sales/lists/people/123' });
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
   });
