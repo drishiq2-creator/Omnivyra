@@ -207,9 +207,9 @@ describe('extension disconnect and lease expiry', () => {
     await extensionNext(w, 1);
     w.advance(LAPSE);
     await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: WKR_A }, w.store);
-    expect(await reconcileRunPage(ctx, w.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w.store)).toMatchObject({ outcome: 'kept_unknown' });
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w.store)).toMatchObject({ outcome: 'kept_unknown' });
     expect(w.run().status).toBe('unknown');
-    expect(await reconcileRunPage(ctx, w.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'reopened', generation: 3 });
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'admin-1', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'reopened', generation: 3 });
     expect(w.run()).toMatchObject({ status: 'running', next_page_index: 0, lease_owner: null });
   });
   it('control: disconnect with NO page reserved -> handed off atomically and the worker continues from the SAME position', async () => {
@@ -272,22 +272,88 @@ describe('worker restart', () => {
 });
 
 describe('duplicate page / batch submission is a no-op (existing per-page idempotency)', () => {
-  it('the same page submitted twice: the second finds no reservation (NO_RESERVATION) and ingests nothing', async () => {
+  it('the same page submitted twice: the second answers page_already_recorded (R3-2 / W2) and ingests nothing', async () => {
     const w = await world();
     await extensionLease(w, 'claim');
     await extensionNext(w, 1);
     expect((await extensionPage(w, 1))._status).toBe(200);
     const again = await extensionPage(w, 1);
-    expect(again._json.error).toBe('NO_RESERVATION');
+    expect(again._status).toBe(200);
+    expect(again._json).toMatchObject({ recorded: false, reason: 'page_already_recorded', pageIndex: 0 });
     expect(w.ingest).toHaveBeenCalledTimes(1);
     expect(w.run()).toMatchObject({ pages_read: 1, next_page_index: 1, leads_read: 2 });
   });
-  it('a duplicate /next re-issues the SAME reservation (no second consume) under the same lease', async () => {
+  it('R3-2 (W2): a duplicate /next by the SAME live holder answers resubmit - never a second read command, no second consume', async () => {
+    const w = await world();
+    await extensionLease(w, 'claim');
+    const first = await extensionNext(w, 1);
+    expect(first._json).toMatchObject({ command: 'read', pageIndex: 0 });
+    const again = await extensionNext(w, 1);
+    expect(again._status).toBe(200);
+    expect(again._json).toEqual({ command: 'resubmit', pageIndex: 0 });
+    expect(again._json.envelope).toBeUndefined();
+    expect(w.quota).toHaveBeenCalledTimes(1);
+    expect(w.run()).toMatchObject({ pending_page_index: 0, next_page_index: 0 });
+    // the client re-POSTs the outcome it holds: recorded ONCE; a further resubmission is page_already_recorded
+    expect((await extensionPage(w, 1))._status).toBe(200);
+    expect((await extensionPage(w, 1))._json).toMatchObject({ reason: 'page_already_recorded' });
+    expect(w.ingest).toHaveBeenCalledTimes(1);
+    expect(w.run()).toMatchObject({ pages_read: 1, next_page_index: 1, pending_page_index: null });
+    // CONTROL: the next page (nothing reserved) is a normal read
+    expect((await extensionNext(w, 1))._json).toMatchObject({ command: 'read', pageIndex: 1 });
+  });
+  it('R3-2 CONTROL: another claimant never gets the resubmit (held_by_other / fenced), and a LEGACY run keeps the idempotent re-issue', async () => {
     const w = await world();
     await extensionLease(w, 'claim');
     await extensionNext(w, 1);
+    const other = { owner: extensionLeaseOwner(SESSION, 'inst-other-0002') as string, generation: 1 };
+    expect(await decideNextPage(ctx, w.runId, { route: 'extension', attestedMemberId: URN, lease: other }, w.loopDeps))
+      .toMatchObject({ kind: 'refusal', error: 'LEASE_FENCED' });
+    const legacy = await world();
+    const d1 = await decideNextPage(ctx, legacy.runId, { route: 'extension', attestedMemberId: URN }, legacy.loopDeps);
+    const d2 = await decideNextPage(ctx, legacy.runId, { route: 'extension', attestedMemberId: URN }, legacy.loopDeps);
+    expect(d1).toMatchObject({ kind: 'read', pageIndex: 0 });
+    expect(d2).toMatchObject({ kind: 'read', pageIndex: 0 });
+    expect(legacy.quota).toHaveBeenCalledTimes(1);
+  });
+  it('R3-2: an ingest-then-record failure is resubmitted (never re-read) and recorded once', async () => {
+    const w = await world();
+    await extensionLease(w, 'claim');
     await extensionNext(w, 1);
-    expect(w.quota).toHaveBeenCalledTimes(1);
+    // the page record (the update that advances the position) fails once AFTER the leads were ingested
+    let failRecord = true;
+    const table = w.store.table;
+    const failing = (name: string) => {
+      const t = table(name);
+      if (name !== 'salesnav_extraction_runs') return t;
+      return new Proxy(t, { get(target: any, prop: string) {
+        if (prop === 'update') {
+          return (patch: Record<string, unknown>, opts?: unknown) => {
+            if (failRecord && 'pages_read' in patch) {
+              failRecord = false;
+              const q: any = { eq: () => q, in: () => q, is: () => q, gt: () => q, lt: () => q,
+                then: (ok: any, ko: any) => Promise.resolve({ data: null, error: { message: 'injected' }, status: 500, count: null }).then(ok, ko) };
+              return q;
+            }
+            return target.update(patch, opts);
+          };
+        }
+        const v = target[prop];
+        return typeof v === 'function' ? v.bind(target) : v;
+      } });
+    };
+    const deps = { ...w.extDeps, store: { ...w.store, table: failing } };
+    const p = call({ ...pageBody(), reader_version: 'snr-1', attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    await pagesHandler(p.req, p.res, deps);
+    expect(p.res._json).toMatchObject({ error: 'PAGE_NOT_RECORDED', reason: 'store_unreadable' });
+    expect(w.ingest).toHaveBeenCalledTimes(1);
+    expect(w.run()).toMatchObject({ pending_page_index: 0, next_page_index: 0, pages_read: 0 });
+    // the holder asks again: resubmit, not a read
+    expect((await extensionNext(w, 1))._json).toEqual({ command: 'resubmit', pageIndex: 0 });
+    expect((await extensionPage(w, 1))._status).toBe(200);
+    expect(w.run()).toMatchObject({ pages_read: 1, next_page_index: 1, pending_page_index: null });
+    // the second ingest call is a PI no-op for identical records (realschema salesnav_page_end_to_end proves it)
+    expect(w.ingest).toHaveBeenCalledTimes(2);
   });
   it('the same BATCH submitted concurrently: recorded ONCE, the loser changes nothing (PAGE_NOT_RECORDED) and the run keeps RUNNING', async () => {
     const w = await world();

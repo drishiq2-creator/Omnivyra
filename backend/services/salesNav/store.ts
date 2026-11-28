@@ -346,7 +346,25 @@ export function toRunStatusView(run: SalesNavRunRow, now: Date) {
     reconciliationRequired:
       run.uncertain_page_index !== null && run.uncertain_page_index !== undefined
       && (run.closed_at == null || (run.status === 'unknown' && run.status_code === 'response_lost')),
+    // review 3 R3-9: the S4-9 stale close ends a never-started 'queued' run as unknown/run_stale (the status vocabulary
+    // cannot grow), which read as "stalled while reading". The view says the run NEVER STARTED when that is provable.
+    neverStarted: isNeverStartedRun(run),
   };
+}
+
+/**
+ * Review 3 R3-9: provably never started - nothing was read and no page was ever reserved. Only from facts the schema
+ * guarantees: the run is still 'queued' (a reservation requires 'running'), or it was left waiting for customer
+ * intervention (20270315000020 CHECK intervention_not_running: such a run is never 'running', and the only way out of
+ * 'queued' is an engine selection, which replaces that reason). A legacy run that started 'running' and went stale
+ * is NOT claimed as never started (a reservation leaves no trace there): fail toward "it may have run".
+ */
+export function isNeverStartedRun(run: Pick<SalesNavRunRow, 'status' | 'pages_read' | 'pending_page_index' | 'uncertain_page_index'
+  | 'engine_selection_reason'>): boolean {
+  if (Number(run.pages_read ?? 0) !== 0) return false;
+  if (run.pending_page_index !== null && run.pending_page_index !== undefined) return false;
+  if (run.uncertain_page_index !== null && run.uncertain_page_index !== undefined) return false;
+  return run.status === 'queued' || run.engine_selection_reason === 'customer_intervention_required';
 }
 
 /** A guarded update: applies only when the run is still in `expect`; reports whether exactly one row changed. */

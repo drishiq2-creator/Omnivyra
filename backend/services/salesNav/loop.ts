@@ -5,8 +5,16 @@
  * page), the same cap (the 074 consume, idempotent per page, never refunded), the same handoff position and the same
  * ingestion rules - there is no second implementation of the loop.
  *
- *   decideNextPage  -> read (with the reserved maxLeads) | paused | stop
+ *   decideNextPage  -> read (with the reserved maxLeads) | resubmit | paused | stop
  *   submitPage      -> the page's counts, or a refusal; ingests at most the reservation, never without one
+ *
+ * Review3 R3-2 (wire contract W2): on a LEASE-MANAGED run a /next that finds its page already reserved is the SAME live
+ * holder asking again (only the reserving holder can pass the renew: a claim by anyone else with a reservation
+ * outstanding closes the run unknown/response_lost, a handoff refuses it). That page is never re-issued for reading:
+ * the answer is 'resubmit' - the holder re-POSTs the outcome it already holds to /pages. submitPage INGESTS before it
+ * RECORDS the page, so a resubmission after an ingest-then-record failure ingests the same leads again: that is
+ * idempotent at the PI layer (identical records resolve to the existing person + evidence; realschema
+ * salesnav_page_end_to_end), and a page already recorded answers page_already_recorded without ingesting anything.
  *
  * cb (2026-11-21): the reservation IS the 074 consume. Consume first, then mark the run pending. If the mark fails
  * after a granted consume, the cap stays spent and a retried decideNextPage consumes AGAIN - a double spend of cap for
@@ -15,7 +23,7 @@
 import { ingestLeadBatch } from '../leadIngestion/orchestrator';
 import { screenDiscoveredRecords, type ScreenFn } from '../prospectImportReview/screen';
 import {
-  ACCEPTED_READER_VERSIONS, canonicalMemberId, isAllowedClose, isCommandedPage, isRepeatedPage, MAX_SALESNAV_PAGE,
+  ACCEPTED_READER_VERSIONS, canonicalMemberId, isAllowedClose, isAllowedPause, isCommandedPage, isRepeatedPage, MAX_SALESNAV_PAGE,
   pageReservationRequest, pageUrlFor, SALESNAV_SOURCE,
   type SalesNavCallerContext, type SalesNavPagePosition, type SalesNavRunStatus,
 } from './contract';
@@ -27,7 +35,8 @@ import {
   reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow, type SalesNavStoreDeps,
 } from './store';
 import {
-  claimRunLease, instanceLeaseOwner, isRunLease, releaseRunLease, renewRunLease, type RunLease,
+  claimRunLease, instanceLeaseOwner, isRunLease, releaseRunLease, renewRunLease, stopRunNotAttempted,
+  type NotAttemptedStopStatus, type RunLease,
 } from './runLease';
 
 export type BrowserRoute = 'extension' | 'rpa';
@@ -48,6 +57,8 @@ export interface LoopRefusal { readonly kind: 'refusal'; readonly http: number; 
 export type NextDecision =
   | { readonly kind: 'read'; readonly runId: string; readonly memberId: string; readonly pageIndex: number;
       readonly pageUrl: string; readonly position: SalesNavPagePosition; readonly maxLeads: number }
+  /** R3-2 (W2): the caller's page is already reserved by it - re-POST the outcome it holds to /pages, never re-read. */
+  | { readonly kind: 'resubmit'; readonly runId: string; readonly pageIndex: number }
   | { readonly kind: 'paused'; readonly status: SalesNavRunStatus; readonly code: string | null; readonly resumesAt?: string }
   | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null }
   | LoopRefusal;
@@ -149,9 +160,13 @@ export async function decideNextPage(
     return { kind: 'stop', status: 'failed', code: 'internal_error' };
   }
 
+  // R3-2 (W2): the live holder (the renew above passed) asks for a page it has already reserved: never a second read
+  if (isLeaseManaged(run) && run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
+    return { kind: 'resubmit', runId: run.id, pageIndex };
+  }
   let granted: number;
   if (run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
-    granted = run.pending_granted;                       // idempotent re-issue: NO second consume
+    granted = run.pending_granted;                       // LEGACY run (S4-1): idempotent re-issue, NO second consume
   } else {
     const ask = pageReservationRequest({
       pageIndex, listTotal: run.list_total, readSoFar: run.leads_read,
@@ -247,6 +262,11 @@ export async function submitPage(
     return closeWith('unknown', code, 200, 'PAGE_UNKNOWN');
   }
   const pageIndex = Number(input.pageIndex);
+  // R3-2 (W2): a resubmission of a page that was recorded meanwhile ingests nothing and says so (not a refusal: the
+  // outcome the client holds IS on the run)
+  if (Number.isInteger(pageIndex) && pageIndex >= 0 && pageIndex < run.next_page_index) {
+    return { kind: 'ok', http: 200, body: { recorded: false, reason: 'page_already_recorded', pageIndex, run: await view() } };
+  }
   // no reservation for this page -> nothing is ingested (a page without a decideNextPage, or a replay of a spent page)
   if (run.pending_page_index !== pageIndex || typeof run.pending_granted !== 'number') {
     return { kind: 'refusal', http: 409, error: 'NO_RESERVATION' };
@@ -331,7 +351,29 @@ export const ROUTE_REPORTABLE_CLOSES = [
   ['failed', 'internal_error'], ['failed', 'transport_error'],
 ] as const;
 
-export type ReportResult = { readonly kind: 'ok' } | { readonly kind: 'already_closed' } | LoopRefusal;
+export type ReportResult =
+  /** pageDisposition: 'not_attempted' when the outstanding reservation was released as never attempted (W3). */
+  | { readonly kind: 'ok'; readonly pageDisposition?: 'not_attempted' }
+  | { readonly kind: 'already_closed' } | LoopRefusal;
+
+/** Review 3 R3-3 (wire contract W3): what the engine says about its outstanding reservation when it stops. */
+export type PageDisposition = 'not_attempted' | 'attempted';
+
+/**
+ * W3: a stop from the LIVE fenced holder that says its reserved page was NOT attempted releases that reservation
+ * without recording it as uncertain (salesnav_run_lease_stop_not_attempted: one locked update, the SQL re-checks the
+ * holder, its generation, its expiry and the page). 'attempted', an absent / unknown disposition, a legacy run, no
+ * reservation, or ANY other answer from the function -> null: the caller does today's stop (uncertain - fail safe).
+ */
+async function stopNotAttemptedOrNull(
+  ctx: SalesNavCallerContext, run: SalesNavRunRow, fence: SalesNavEngineFence, disposition: unknown,
+  stop: { status: NotAttemptedStopStatus; code: string; retryAfterAt?: string | null }, store: SalesNavStoreDeps,
+): Promise<ReportResult | null> {
+  if (disposition !== 'not_attempted' || 'legacy' in fence) return null;
+  if (run.pending_page_index === null || run.pending_page_index === undefined) return null;
+  const r = await stopRunNotAttempted(ctx, run.id, { lease: fence, pageIndex: run.pending_page_index, ...stop }, store);
+  return r.outcome === 'released_not_attempted' ? { kind: 'ok', pageDisposition: 'not_attempted' } : null;
+}
 
 /**
  * Review 2 S4-6: a ROUTE's stop report (pause / close) on a lease-managed run is accepted only from the holder of the
@@ -351,7 +393,7 @@ function reportFence(run: SalesNavRunRow, lease: unknown, now: Date): SalesNavEn
 /** A route reports LinkedIn logged out / checkpoint: the run STOPS (auth_expired) and the user is told. */
 export async function reportPause(
   ctx: SalesNavCallerContext, runId: string | undefined,
-  input: { route: BrowserRoute; status: unknown; code: unknown; lease?: unknown },
+  input: { route: BrowserRoute; status: unknown; code: unknown; lease?: unknown; pageDisposition?: unknown },
   deps: SalesNavLoopDeps = {},
 ): Promise<ReportResult> {
   const store = deps.store ?? {};
@@ -362,6 +404,9 @@ export async function reportPause(
   if (input.status !== 'auth_expired') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
   const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
   if (isRefusal(fence)) return fence;
+  if (!isAllowedPause('auth_expired', input.code)) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
+  const released = await stopNotAttemptedOrNull(ctx, loaded, fence, input.pageDisposition, { status: 'auth_expired', code: String(input.code) }, store);
+  if (released) return released;
   const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status: 'auth_expired', code: String(input.code), fence }, store);
   if (r === 'ok') return { kind: 'ok' };
   if (r === 'code_not_allowed') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
@@ -372,7 +417,8 @@ export async function reportPause(
 /** A route reports a terminal outcome from the allowlist; the status comes from the matched pair, never a cast. */
 export async function reportClose(
   ctx: SalesNavCallerContext, runId: string | undefined,
-  input: { route: BrowserRoute; status: unknown; code: unknown; retryAfterAt?: unknown; lease?: unknown }, deps: SalesNavLoopDeps = {},
+  input: { route: BrowserRoute; status: unknown; code: unknown; retryAfterAt?: unknown; lease?: unknown; pageDisposition?: unknown },
+  deps: SalesNavLoopDeps = {},
 ): Promise<ReportResult> {
   const store = deps.store ?? {};
   const loaded = await runOrRefusal(ctx.organizationId, runId, store);
@@ -382,6 +428,9 @@ export async function reportClose(
   if (!pair) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
   const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
   if (isRefusal(fence)) return fence;
+  const retryAfterAt = typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null;
+  const released = await stopNotAttemptedOrNull(ctx, loaded, fence, input.pageDisposition, { status: pair[0], code: pair[1], retryAfterAt }, store);
+  if (released) return released;
   const r = await closeSalesNavRun(ctx, {
     runId: loaded.id, status: pair[0], code: pair[1],
     retryAfterAt: typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null, fence,
@@ -444,6 +493,9 @@ export async function driveRunUnderLease(
   for (let i = 0; i < (input.maxPages ?? 40); i += 1) {
     const d = await decideNextPage(ctx, runId, { route: input.engine, attestedMemberId: input.attestedMemberId, lease }, deps);
     if (d.kind === 'refusal') { stoppedBy = `refusal:${(d as LoopRefusal).error}`; break; }
+    // R3-2: this driver submits every page it read before asking again, so a resubmit means it lost the outcome: stop
+    // (the reservation stays outstanding; it is never re-read)
+    if (d.kind === 'resubmit') { stoppedBy = `resubmit:${(d as { pageIndex: number }).pageIndex}`; break; }
     if (d.kind !== 'read') { stoppedBy = `${d.kind}:${(d as { status: string }).status}`; break; }
     const cmd = d as Extract<NextDecision, { kind: 'read' }>;
     let page: Awaited<ReturnType<EngineReadPage>>;

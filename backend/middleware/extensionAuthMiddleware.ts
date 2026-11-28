@@ -82,6 +82,21 @@ export const REPORT_OUTCOME_PATHS: ReadonlyArray<RegExp> = Object.freeze([
   /^\/api\/salesnav\/runs\/[^/]+\/(?:pause|close|cancel)$/,
 ]);
 
+/**
+ * Review3 R3-5: the run-lease route carries three actions; only RELEASE gives work back (an outcome report, like
+ * pause / close - EXTENSION-LEASE-PROTOCOL.md 2.1). claim and renew take or keep work and stay strict. The action
+ * is read from the parsed body, which the signature verified above covers byte for byte (withExtensionRawBody).
+ */
+export const REPORT_OUTCOME_RELEASE_PATH = /^\/api\/salesnav\/runs\/[^/]+\/lease$/;
+
+/** Is this SIGNED request one of the outcome reports that may run without an active membership? */
+export function isReportOutcomeRequest(path: string, body: unknown): boolean {
+  if (REPORT_OUTCOME_PATHS.some((re) => re.test(path))) return true;
+  if (!REPORT_OUTCOME_RELEASE_PATH.test(path)) return false;
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+  return b !== null && b.action === 'release';
+}
+
 export type ExtensionAuthOptions = { membership?: 'required' | 'report-outcome' };
 /** 'active': membership holds. 'report-only': only an outcome report for work this session already holds. */
 export type ExtensionAuthMembership = 'active' | 'report-only';
@@ -201,9 +216,10 @@ export async function requireExtensionAuth(
   // a non-ok answer) and leaves an expired, unreleased lease that a legacy client can be re-offered and resend.
   // Signature, org pinning and the route's lease-holder / run-owner binding still apply; the route gets
   // membership 'report-only' and must not hand out or start work. A lookup ERROR is treated the same: recording
-  // an outcome authorises nothing new. Only REPORT_OUTCOME_PATHS may use this, whatever the caller asks.
+  // an outcome authorises nothing new. Only REPORT_OUTCOME_PATHS (+ a lease RELEASE, R3-5) may use this, whatever
+  // the caller asks.
   if (options.membership === 'report-outcome') {
-    if (REPORT_OUTCOME_PATHS.some((re) => re.test(path))) {
+    if (isReportOutcomeRequest(path, req.body)) {
       console.warn('[extensionAuth] outcome report accepted without an active membership', {
         path, orgId: session.orgId, reason: String(m?.reason ?? 'UNREADABLE'),
       });

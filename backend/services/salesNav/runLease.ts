@@ -7,7 +7,10 @@
  *   renew     the live holder at the presented generation extends it; a LAPSED lease is never renewed (stop)
  *   release   the holder gives it back (refused while its /next reservation is outstanding) -> generation + 1
  *   handoff   compare-and-set on the observed generation; moves the run to another engine -> generation + 1
- *   reconcile the explicit decision about a page whose outcome is unknown (the only way such a run reopens)
+ *   reconcile the explicit decision about a page whose outcome is unknown (the only way such a run reopens); a CAS
+ *             on the generation the operator inspected (review 3 R3-3)
+ *   stop not attempted  the live holder pauses / closes with its reservation NOT attempted (W3): released, never
+ *             recorded as uncertain -> generation + 1
  *   select    the Control Plane records the chosen engine and why (salesNavEngineSelection.ts)
  *
  * Every function is a SECURITY DEFINER SQL function taking one row lock; this module only calls them and reads
@@ -58,6 +61,8 @@ export const LEASE_OUTCOMES = [
   'claimed', 'already_held', 'renewed', 'released', 'handed_off', 'reopened', 'kept_unknown', 'selected', 'recorded',
   // review 2 S4-2: a PAUSED run's uncertain page - cleared (resumable) or the run closed unknown/response_lost
   'cleared', 'closed_unknown',
+  // review 3 R3-3 (W3): the live holder stopped with its reservation not attempted
+  'released_not_attempted',
   'held_by_other', 'reconciliation_required', 'engine_not_selected', 'run_not_running', 'run_not_found',
   'not_browser_run', 'lease_lost', 'lease_expired', 'not_holder', 'reservation_outstanding', 'generation_mismatch',
   'not_reconcilable', 'page_mismatch', 'member_has_open_run', 'lease_held', 'run_not_open', 'run_not_queued',
@@ -201,12 +206,37 @@ export function handoffRunLease(
 export type PageResolution = Extract<SendCertainty, 'confirmed_not_sent' | 'outcome_unknown'>;
 
 export function reconcileRunPage(
-  ctx: SalesNavCallerContext, runId: string, input: { actor: string; pageIndex: number; resolution: PageResolution },
+  ctx: SalesNavCallerContext, runId: string,
+  input: {
+    actor: string; pageIndex: number; resolution: PageResolution;
+    /** Review 3 R3-3: the run's lease_generation the operator inspected - a run that changed since is refused. */
+    expectedGeneration: number;
+  },
   deps: RunLeaseDeps = {},
 ): Promise<LeaseAnswer> {
   return call('salesnav_run_lease_reconcile', {
     p_run_id: runId, p_organization_id: ctx.organizationId, p_actor: input.actor, p_page_index: input.pageIndex,
-    p_resolution: input.resolution,
+    p_resolution: input.resolution, p_expected_generation: input.expectedGeneration,
+  }, deps);
+}
+
+/** The engine-reported stops a not-attempted release may carry (the pause, and the route-reportable closes). */
+export type NotAttemptedStopStatus = 'auth_expired' | 'rate_limited' | 'refused' | 'failed';
+
+/**
+ * Review 3 R3-3 (wire contract W3): the LIVE holder stops the run - an auth_expired pause or a route-reportable close -
+ * with its outstanding reservation NOT ATTEMPTED (it proves it never navigated to that page). The reservation and the
+ * lease are released in one locked update (generation + 1), so the page is not recorded as uncertain. Anything but
+ * 'released_not_attempted' changed nothing: the caller falls back to the ordinary stop (uncertain - fail safe).
+ */
+export function stopRunNotAttempted(
+  ctx: SalesNavCallerContext, runId: string,
+  input: { lease: RunLease; pageIndex: number; status: NotAttemptedStopStatus; code: string; retryAfterAt?: string | null },
+  deps: RunLeaseDeps = {},
+): Promise<LeaseAnswer> {
+  return call('salesnav_run_lease_stop_not_attempted', {
+    p_run_id: runId, p_organization_id: ctx.organizationId, p_owner: input.lease.owner, p_generation: input.lease.generation,
+    p_page_index: input.pageIndex, p_status: input.status, p_code: input.code, p_retry_after_at: input.retryAfterAt ?? null,
   }, deps);
 }
 

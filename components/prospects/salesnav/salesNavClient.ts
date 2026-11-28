@@ -43,6 +43,8 @@ export interface SalesNavRunView {
   retryAfterAt: string | null; startedAt: string; closedAt: string | null;
   /** A page may have been read and is waiting for a review in Omnivyra; Resume is refused until then. */
   reconciliationRequired?: boolean;
+  /** Review 3 R3-9: provably never started (nothing read, no page ever reserved) - e.g. a queued run closed stale. */
+  neverStarted?: boolean;
 }
 
 export async function getSalesNavSetup(companyId: string, transport = 'extension'): Promise<SalesNavSetup> {

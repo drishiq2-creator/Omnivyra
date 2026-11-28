@@ -42,8 +42,9 @@ const renew = (run: string, owner: string, gen: number, org = ORG_A) => fn('sale
 const release = (run: string, owner: string, gen: number) => fn('salesnav_run_lease_release', [run, ORG_A, owner, gen]);
 const handoff = (run: string, expected: number, from: string | null, to: string, toOwner: string | null) =>
   fn('salesnav_run_lease_handoff', [run, ORG_A, expected, from, to, toOwner, 60]);
-const reconcile = (run: string, actor: string | null, page: number, resolution: string) =>
-  fn('salesnav_run_lease_reconcile', [run, ORG_A, actor, page, resolution]);
+// review 3 R3-3: the operator presents the generation it inspected (here: the run's current one)
+const reconcile = async (run: string, actor: string | null, page: number, resolution: string, generation?: unknown) =>
+  fn('salesnav_run_lease_reconcile', [run, ORG_A, actor, page, resolution, generation === undefined ? (await row(run)).lease_generation : generation]);
 const row = async (run: string) => (await db.query('SELECT * FROM public.salesnav_extraction_runs WHERE id = $1', [run])).rows[0];
 const lapse = (run: string) => db.query(`UPDATE public.salesnav_extraction_runs SET lease_expires_at = now() - interval '1 second' WHERE id = $1`, [run]);
 /** The store's reserve write (markPendingReservation) exactly as PostgREST issues it, with the presented fence. */
@@ -317,7 +318,8 @@ describe('privileges', () => {
   const FNS = [
     'salesnav_run_lease_claim(uuid, uuid, text, text, integer)', 'salesnav_run_lease_renew(uuid, uuid, text, bigint, integer)',
     'salesnav_run_lease_release(uuid, uuid, text, bigint)', 'salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer)',
-    'salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text)', 'salesnav_run_select_engine(uuid, uuid, text, text, text)',
+    'salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text, bigint)',
+    'salesnav_run_lease_stop_not_attempted(uuid, uuid, text, bigint, integer, text, text, timestamptz)', 'salesnav_run_select_engine(uuid, uuid, text, text, text)',
   ];
   it.each(FNS)('%s: service_role only (anon / authenticated cannot execute)', async (f) => {
     const { rows } = await db.query(

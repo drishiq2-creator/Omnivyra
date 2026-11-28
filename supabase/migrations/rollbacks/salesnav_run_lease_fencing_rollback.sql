@@ -1,6 +1,6 @@
 -- ROLLBACK for 20270315000020_salesnav_run_lease_fencing.sql (NOT APPLIED ANYWHERE as of 2026-11-28).
 --
--- Drops the six lease functions, the two internal functions, the fence trigger, the eleven CHECKs and the eleven
+-- Drops the seven lease functions, the two internal functions, the fence trigger, the eleven CHECKs and the eleven
 -- columns. Run rows are KEPT (073 is untouched); lease, uncertain-page and engine-selection state is LOST.
 --
 -- REFUSES while any OPEN run is leased or awaits reconciliation: dropping the generation then would let a stale
@@ -36,6 +36,9 @@ END
 $guard$;
 
 DROP FUNCTION IF EXISTS public.salesnav_run_select_engine(uuid, uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_stop_not_attempted(uuid, uuid, text, bigint, integer, text, text, timestamptz);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text, bigint);
+-- (the pre-review-3 five-argument signature, in case a draft of this file was replayed somewhere throwaway)
 DROP FUNCTION IF EXISTS public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text);
 DROP FUNCTION IF EXISTS public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer);
 DROP FUNCTION IF EXISTS public.salesnav_run_lease_release(uuid, uuid, text, bigint);
@@ -71,18 +74,26 @@ ALTER TABLE public.salesnav_extraction_runs
   DROP COLUMN IF EXISTS lease_generation,
   DROP COLUMN IF EXISTS lease_owner;
 
--- review 2 S4-8: give service_role back the TABLE-level UPDATE 073 granted (the forward migration replaced it with
--- column grants; a table-level REVOKE also clears those)
-REVOKE UPDATE ON TABLE public.salesnav_extraction_runs FROM service_role;
-GRANT UPDATE ON TABLE public.salesnav_extraction_runs TO service_role;
+-- review 2 S4-8 / review 3 R3-6: give service_role back the TABLE-level UPDATE and INSERT 073 granted (the forward
+-- migration replaced them with column grants; a table-level REVOKE also clears those)
+REVOKE UPDATE, INSERT ON TABLE public.salesnav_extraction_runs FROM service_role;
+GRANT UPDATE, INSERT ON TABLE public.salesnav_extraction_runs TO service_role;
 
 DO $verify$
 BEGIN
-  IF NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE') THEN
-    RAISE EXCEPTION 'SRL rollback postcondition: service_role must hold 073''s table-level UPDATE again';
+  IF NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE')
+     OR NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: service_role must hold 073''s table-level UPDATE and INSERT again';
   END IF;
   IF to_regprocedure('public.salesnav_run_lease_claim(uuid, uuid, text, text, integer)') IS NOT NULL THEN
     RAISE EXCEPTION 'SRL rollback postcondition: salesnav_run_lease_claim still exists';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'public' AND p.proname IN ('salesnav_run_lease_claim', 'salesnav_run_lease_renew',
+                'salesnav_run_lease_release', 'salesnav_run_lease_handoff', 'salesnav_run_lease_reconcile',
+                'salesnav_run_lease_stop_not_attempted', 'salesnav_run_select_engine', 'salesnav_run_lease_close_uncertain',
+                'salesnav_run_lease_fence_guard')) THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: a run lease function still exists';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
               AND attname IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index',

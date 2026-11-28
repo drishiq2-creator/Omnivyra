@@ -241,4 +241,60 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
     expect(second.outcomes.filter((o: any) => o.prospectOutcome === 'created')).toHaveLength(0);
     expect(await counts()).toEqual(after1);
   }));
+
+  it('R3-2 (W2): ingest succeeded, the page RECORD failed -> /next answers resubmit; the resubmitted page creates no person and no evidence row, and is recorded once', () => inRollback(async () => {
+    await enableEverything();
+    await bindSalesNavMember(ctx, 'extension', URN);
+    const runId = (await startSalesNavRun(ctx, { transport: 'extension', url: LIST })).runId as string;
+    await claimRunLease(ctx, runId, { engine: 'extension', owner: EXT_OWNER });
+    const lease = { owner: EXT_OWNER, generation: 1 };
+    expect(await decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN, lease })).toMatchObject({ kind: 'read', pageIndex: 0 });
+    // the store the loop uses: the real tables, except that the page record (the update advancing the position) fails ONCE
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { ownedDbTable } = require('../../db/writeOwner');
+    let failRecord = true;
+    const table = (name: string) => {
+      const t = ownedDbTable(name);
+      if (name !== 'salesnav_extraction_runs') return t;
+      return new Proxy(t, { get(target: any, prop: string) {
+        if (prop === 'update') {
+          return (patch: Record<string, unknown>, opts?: unknown) => {
+            if (failRecord && 'pages_read' in patch) {
+              failRecord = false;
+              const f: any = { eq: () => f, in: () => f, is: () => f, gt: () => f, lt: () => f,
+                then: (ok: any, ko: any) => Promise.resolve({ data: null, error: { message: 'injected' }, status: 500, count: null }).then(ok, ko) };
+              return f;
+            }
+            return target.update(patch, opts);
+          };
+        }
+        return target[prop];
+      } });
+    };
+    const deps = { store: { table } };
+    const page = () => submitPage(ctx, runId, {
+      route: 'extension', pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 3,
+      leads: LEADS, readerVersion: 'snr-1', attestedMemberId: URN, lease,
+    }, deps);
+    const counts = async () => ({
+      persons: (await q(`SELECT count(*)::int n FROM public.unified_persons WHERE company_id = $1`, [ORG])).rows[0].n,
+      evidence: (await q(`SELECT count(*)::int n FROM public.source_records WHERE organization_id = $1`, [ORG])).rows[0].n,
+    });
+    const s0 = await page();
+    expect(s0).toMatchObject({ kind: 'refusal', error: 'PAGE_NOT_RECORDED' });
+    const afterIngest = await counts();
+    expect(afterIngest.persons).toBeGreaterThanOrEqual(1);            // the scenario: the ingest DID land
+    expect(await loadRun(ORG, runId)).toMatchObject({ pending_page_index: 0, next_page_index: 0, pages_read: 0 });
+
+    expect(await decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN, lease }, deps))
+      .toEqual({ kind: 'resubmit', runId, pageIndex: 0 });
+    const s1 = await page();
+    expect(s1).toMatchObject({ kind: 'ok', body: { created: 0 } });
+    expect(await counts()).toEqual(afterIngest);                       // no second person, no second evidence row
+    expect(await loadRun(ORG, runId)).toMatchObject({ status: 'running', next_page_index: 1, pending_page_index: null, pages_read: 1 });
+    const s2 = await page();
+    expect(s2).toMatchObject({ kind: 'ok', body: { recorded: false, reason: 'page_already_recorded' } });
+    expect(await counts()).toEqual(afterIngest);
+    expect(await loadRun(ORG, runId)).toMatchObject({ pages_read: 1 });
+  }));
 });

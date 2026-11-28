@@ -34,9 +34,13 @@ export function gateMessage(reason: string): string {
 }
 
 /** What a run's status means to the user (statuses / codes: the shared contract's closed sets). */
-export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { reconciliationRequired?: boolean }): string {
+export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { reconciliationRequired?: boolean; neverStarted?: boolean }): string {
   if (run.reconciliationRequired) {
     return 'Stopped: a page may have been read but was not confirmed. It needs a review in Omnivyra before this list can continue.';
+  }
+  // review 3 R3-9: a run that never started was closed (unknown/run_stale) - it did not stall while reading
+  if (run.neverStarted && run.status === 'unknown') {
+    return 'Not started: this run was waiting to start and was closed before anything was read. Nothing was imported - start it again.';
   }
   switch (run.status) {
     case 'running': return 'Reading your list. Keep Chrome open with the Omnivyra extension signed in.';

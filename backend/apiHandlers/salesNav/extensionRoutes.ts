@@ -7,8 +7,10 @@
  *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run }
  *   POST /api/salesnav/runs/:id/next        { attestedMemberId }   the SERVER decides; the 'read' answer is SIGNED
  *   POST /api/salesnav/runs/:id/pages       { pageIndex, finalUrl, outcome, ... leads, reader_version, attestedMemberId }
- *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code }
- *   POST /api/salesnav/runs/:id/close       { status, code, retryAfterAt? }   route-REPORTED terminals only
+ *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code, pageDisposition? }
+ *   POST /api/salesnav/runs/:id/close       { status, code, retryAfterAt?, pageDisposition? }   route-REPORTED terminals only
+ *     pageDisposition (W3, review 3 R3-3): 'not_attempted' | 'attempted' for the outstanding reservation; honoured only
+ *     from the LIVE fenced holder (else ignored: the page is recorded uncertain, the fail-safe default)
  *   POST /api/salesnav/runs/:id/cancel      (extension half; the session half is in uiRoutes.ts)
  *   POST /api/salesnav/runs/:id/lease       { action: 'claim' | 'renew' | 'release', leaseInstance, leaseGeneration? }
  *
@@ -22,7 +24,8 @@
  * /next (cb, 2026-11-21): the reservation IS the 074 consume (never refunded). Consume first, then mark the run
  * pending. If the mark fails after a granted consume, the cap stays spent and a RETRIED /next consumes AGAIN - a
  * double spend of cap for one page, never more than one page ingested. Owner-ruled direction: less reading, never
- * more. A /next for a page whose reservation is already outstanding RE-ISSUES it without consuming (idempotent).
+ * more. A /next for a page whose reservation is already outstanding: on a LEGACY run it RE-ISSUES it without consuming
+ * (idempotent); on a lease-managed run it answers { command: 'resubmit', pageIndex } (R3-2, wire contract W2).
  * /pages: refuses a page that has no reservation, ingests at most pending_granted leads, and clears the reservation in
  * the same update that advances the position.
  */
@@ -34,7 +37,7 @@ import type { ScreenFn } from '../../services/prospectImportReview/screen';
 import { resolveDailyCap } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import {
-  decideNextPage, reportClose, reportPause, submitPage,
+  decideNextPage, isLeaseManaged, reportClose, reportPause, submitPage,
   type LoopRefusal, type NextDecision, type ReportResult, type SubmitResult,
 } from '../../services/salesNav/loop';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
@@ -139,6 +142,30 @@ async function sessionMemberOwnsRun(
   return true;
 }
 
+/**
+ * Review3 R3-8: a LEGACY run (lease_generation 0 - no lease was ever taken, so no lease function ever checked the
+ * caller) is driven only by a session whose user has bound the run's OWN member - the same rule as the lease (S4-3).
+ * Before this, user B of the same company could /next, /pages, /pause or /close user A's legacy run by its id. A
+ * lease-managed run is bound already: its lease was claimed through sessionMemberOwnsRun and every engine call is
+ * fenced to that claimant. A missing run id / run is left to the handler's own 400 / 404.
+ */
+async function legacyRunOwnedBySession(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<boolean> {
+  const runId = runIdOf(req);
+  if (!runId) return true;
+  const run = await loadRun(a.ctx.organizationId, runId, a.store);
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!run || isLeaseManaged(run)) return true;
+  const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!member || run.member_id !== member) {
+    res.status(403).json({ error: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    return false;
+  }
+  return true;
+}
+
 const memberUrn = (id: string) => `urn:li:fsd_profile:${id}`;
 
 /**
@@ -229,6 +256,7 @@ const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({
 export async function nextHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   const d = await decideNextPage(a.ctx, runIdOf(req), {
     route: 'extension', attestedMemberId: b.attestedMemberId, lease: leaseOf(a.s, b),
@@ -241,6 +269,10 @@ export async function nextHandler(req: NextApiRequest, res: NextApiResponse, dep
   if (d.kind === 'stop') {
     const st = d as Extract<NextDecision, { kind: 'stop' }>;
     return res.status(200).json({ command: 'stop', status: st.status, code: st.code });
+  }
+  if (d.kind === 'resubmit') {
+    // R3-2 (W2): the page is already reserved by this live holder - re-POST its outcome to /pages, never re-read
+    return res.status(200).json({ command: 'resubmit', pageIndex: (d as Extract<NextDecision, { kind: 'resubmit' }>).pageIndex });
   }
   const r = d as Extract<NextDecision, { kind: 'read' }>;
   const secret = (deps.secretFor ?? defaultSecret)(a.s);
@@ -261,6 +293,7 @@ export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, de
   const a = await authed(req, res, deps);
   if (!a) return;
   if (legalStop(res, deps)) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   const out = await submitPage(a.ctx, runIdOf(req), {
     route: 'extension', pageIndex: b.pageIndex, finalUrl: b.finalUrl, outcome: b.outcome, unknownCode: b.unknownCode,
@@ -276,7 +309,9 @@ export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, de
 async function report(res: NextApiResponse, r: ReportResult, okBody: Record<string, unknown>) {
   if (r.kind === 'refusal') return refuse(res, r as LoopRefusal);
   if (r.kind === 'already_closed') return res.status(409).json({ error: 'RUN_NOT_OPEN' });
-  return res.status(200).json(okBody);
+  // W3: say which disposition the server APPLIED ('not_attempted' only when the reservation was released as such)
+  const disposition = (r as { pageDisposition?: string }).pageDisposition;
+  return res.status(200).json({ ...okBody, ...(disposition ? { pageDisposition: disposition } : {}) });
 }
 
 export async function pauseHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
@@ -284,8 +319,11 @@ export async function pauseHandler(req: NextApiRequest, res: NextApiResponse, de
   const a = await authed(req, res, deps, 'report-outcome');
   if (!a) return;
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
-  return report(res, await reportPause(a.ctx, runIdOf(req), { route: 'extension', status: b.status, code: b.code, lease: leaseOf(a.s, b) }, loopDeps(deps, a.store)), { paused: true });
+  return report(res, await reportPause(a.ctx, runIdOf(req), {
+    route: 'extension', status: b.status, code: b.code, lease: leaseOf(a.s, b), pageDisposition: b.pageDisposition,
+  }, loopDeps(deps, a.store)), { paused: true });
 }
 
 export async function closeHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
@@ -293,9 +331,11 @@ export async function closeHandler(req: NextApiRequest, res: NextApiResponse, de
   const a = await authed(req, res, deps, 'report-outcome');
   if (!a) return;
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   return report(res, await reportClose(a.ctx, runIdOf(req),
-    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt, lease: leaseOf(a.s, b) }, loopDeps(deps, a.store)), { closed: true });
+    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt, lease: leaseOf(a.s, b), pageDisposition: b.pageDisposition },
+    loopDeps(deps, a.store)), { closed: true });
 }
 
 // -- POST /runs/:id/cancel (extension half) -----------------------------------------------------------------------

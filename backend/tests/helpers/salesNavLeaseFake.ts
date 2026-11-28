@@ -96,6 +96,8 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (!['confirmed_not_sent', 'outcome_unknown'].includes(a.p_resolution)) return ans('resolution_invalid');
       const r = find(a);
       if (!r) return ans('run_not_found');
+      // review 3 R3-3: CAS on the generation the operator inspected
+      if (a.p_expected_generation == null || gen(r) !== a.p_expected_generation) return ans('generation_mismatch', gen(r), null, r.active_route);
       const paused = ['paused_daily_cap', 'auth_expired'].includes(r.status);
       if (r.uncertain_page_index == null || !((r.status === 'unknown' && r.status_code === 'response_lost') || paused)) return ans('not_reconcilable', gen(r), null, r.active_route);
       if (a.p_page_index !== r.uncertain_page_index) return ans('page_mismatch', gen(r), null, r.active_route);
@@ -119,6 +121,21 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       Object.assign(r, rec, { status: 'running', status_code: null, closed_at: null, uncertain_page_index: null,
         lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1, last_activity_at: iso(clock().getTime()) });
       return ans('reopened', gen(r), null, r.active_route);
+    },
+    // review 3 R3-3 (W3): the live holder stops with its reservation not attempted (follows the SQL branch for branch)
+    salesnav_run_lease_stop_not_attempted(a) {
+      if (!['auth_expired', 'rate_limited', 'refused', 'failed'].includes(a.p_status) || a.p_code == null) return ans('reason_invalid');
+      const r = find(a);
+      if (!r) return ans('run_not_found');
+      if ((r.lease_owner ?? null) !== a.p_owner || a.p_generation == null || gen(r) !== a.p_generation) return ans('lease_lost', gen(r), null, r.active_route);
+      if (Date.parse(r.lease_expires_at) <= clock().getTime()) return ans('lease_expired', gen(r), r.lease_expires_at, r.active_route);
+      if (r.status !== 'running') return ans('run_not_running', gen(r), null, r.active_route);
+      if (r.pending_page_index == null || a.p_page_index == null || r.pending_page_index !== a.p_page_index) return ans('page_mismatch', gen(r), null, r.active_route);
+      const now = iso(clock().getTime());
+      Object.assign(r, { status: a.p_status, status_code: a.p_code, retry_after_at: a.p_retry_after_at ?? null,
+        closed_at: a.p_status === 'auth_expired' ? null : now, pending_page_index: null, pending_granted: null,
+        lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1, updated_at: now, last_activity_at: now });
+      return ans('released_not_attempted', gen(r), null, r.active_route);
     },
     salesnav_run_select_engine(a) {
       const e = a.p_engine ?? null;
