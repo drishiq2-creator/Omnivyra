@@ -28,7 +28,7 @@ const postJson = async (
   url: string,
   body: Record<string, any>,
   authToken: string,
-  options?: { idempotentStatuses?: number[] },
+  options?: { idempotentStatuses?: number[]; emptyBodyOkStatuses?: number[] },
 ) => {
   // Review F-1: providerRequest classifies a failure as a definite refusal
   // (readable 4xx) or outcome-unknown (transport failure after send, 408/5xx,
@@ -46,11 +46,12 @@ const postJson = async (
     },
     {
       acceptStatuses: options?.idempotentStatuses,
+      emptyBodyOkStatuses: options?.emptyBodyOkStatuses,
       describe: (payload, status) =>
         typeof payload === 'string' && payload ? payload : payload?.message || `LinkedIn request failed (${status})`,
     },
   );
-  return { status: result.status, data: result.data, idempotent: result.accepted };
+  return { status: result.status, data: result.data, idempotent: result.accepted, restliId: result.headers.get('x-restli-id') };
 };
 
 const normalizeTargetUrn = (targetId: string) => targetId.trim();
@@ -153,6 +154,13 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
             shareCommentary: { text: action.suggested_text },
             shareMediaCategory: 'NONE',
           };
+      // Review2 S1-1: LinkedIn documents the UGC Post create success as
+      // "201 Created" with the new post's URN in the X-RestLi-Id response
+      // header and NO body (Microsoft Learn, LinkedIn > Consumer > Share on
+      // LinkedIn, "Create a Text Share": "A successful response will return
+      // 201 Created, and the newly created post will be identified by the
+      // X-RestLi-Id response header"). That empty 201 is the success shape
+      // for THIS call only; any other empty 2xx stays outcome-unknown.
       const result = await postJson(
         `${LINKEDIN_API}/ugcPosts`,
         {
@@ -165,9 +173,16 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
             'com.linkedin.ugc.MemberNetworkVisibility': 'PUBLIC',
           },
         },
-        authToken
+        authToken,
+        { emptyBodyOkStatuses: [201] },
       );
-      return { success: true, platform_id: extractLinkedInId(result), platform_response: result };
+      const shareId = extractLinkedInId(result) ?? result.restliId;
+      if (!shareId) {
+        // The documented proof of the created post is missing: the write may have
+        // landed, but nothing identifies it. Held, never re-sent.
+        throw new ProviderCallError(`LINKEDIN_UGCPOST_ID_MISSING (${result.status})`, true, result.status);
+      }
+      return { success: true, platform_id: shareId, platform_response: result };
     }
 
     return { success: false, error: 'ACTION_TYPE_NOT_SUPPORTED' };
