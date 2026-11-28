@@ -381,11 +381,21 @@ describe('R4 restoration verifies identity before Playwright', () => {
     expect(contexts).toEqual([{ storageState: stateWith(SECRET_2) }]);
   });
 
-  it('a task that names no provider account is refused before any browser launch', async () => {
+  it('a task that names no provider account is refused before any browser launch (review2 S3-3: own code + metric)', async () => {
     await store.saveRpaSession(K(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
     const r = await runRpaScript(task(), SCRIPT);
-    expect(r).toMatchObject({ success: false, error: 'RPA_NO_SESSION' });
+    expect(r).toMatchObject({ success: false, error: 'RPA_SESSION_ACCOUNT_UNBOUND' });
     expect(mockLaunch).not.toHaveBeenCalled();
+    expect(loggedText()).toContain('RPA_SESSION_ACCOUNT_UNBOUND');
+    expect(mockTables.system_health_metrics).toEqual([
+      expect.objectContaining({ component: 'rpa_worker', metric_name: 'rpa_session_account_unbound', metric_value: 1 }),
+    ]);
+  });
+
+  it('review2 S3-3 CONTROL: a task with an account but no stored session stays RPA_NO_SESSION (no unbound metric)', async () => {
+    const r = await runRpaScript(task(ACCT_2), SCRIPT);
+    expect(r).toMatchObject({ success: false, error: 'RPA_NO_SESSION' });
+    expect(mockTables.system_health_metrics ?? []).toEqual([]);
   });
 
   it('a mis-bound session is refused before any browser launch', async () => {

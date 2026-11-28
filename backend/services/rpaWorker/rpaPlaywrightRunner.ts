@@ -1,6 +1,16 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { markRpaSessionReauthRequired, restoreRpaSession, type RpaSessionKey } from './rpaSessionStore';
+import { recordMetric } from '../systemHealthMetricsService';
+
+/**
+ * Review2 S3-3: nothing sets RpaTask.provider_account_id yet (login stays disabled,
+ * owner #17), so EVERY RPA task is refused before a browser starts. That refusal is
+ * its own code - never the generic RPA_NO_SESSION - plus a log line and a
+ * system_health_metrics counter, so it is visible. Wiring it is an activation
+ * prerequisite: docs/automation-control-plane/SESSION-STORE-ACTIVATION.md.
+ */
+export const RPA_SESSION_ACCOUNT_UNBOUND = 'RPA_SESSION_ACCOUNT_UNBOUND';
 import { detectLoginWall } from './rpaLoginWall';
 import { resolveSelector, waitForAny, type ResolverCandidate } from './selectorResolver';
 import { makeCancellationChecker, RpaCancelledError, type CancellationChecker } from './rpaCancellationChecker';
@@ -153,10 +163,13 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
     providerAccountId: task.provider_account_id ?? '',
   };
   if (!sessionKey.providerAccountId.trim()) {
-    console.warn('[rpaPlaywrightRunner] RPA_SESSION_ACCOUNT_UNSPECIFIED: task names no provider account', {
-      organizationId: task.organization_id, platform: task.platform,
+    console.warn(`[rpaPlaywrightRunner] ${RPA_SESSION_ACCOUNT_UNBOUND}: task names no provider account (activation prerequisite)`, {
+      organizationId: task.organization_id, platform: task.platform, actionId: task.action_id,
     });
-    return { success: false, error: 'RPA_NO_SESSION' };
+    await recordMetric('rpa_worker', 'rpa_session_account_unbound', 1, 'count', {
+      organization_id: task.organization_id, platform: task.platform, action_id: task.action_id,
+    }).catch(() => undefined);
+    return { success: false, error: RPA_SESSION_ACCOUNT_UNBOUND };
   }
   // Review2 S3-5: keep the version restored, so a login-wall wipe is fenced on it.
   const restored = await restoreRpaSession(sessionKey);
