@@ -754,12 +754,15 @@ async function startCron(opts: { hostOwnsShutdown?: boolean } = {}) {
         reaped_pending:    row.reaped_pending    ?? 0,
         reaped_dispatched: row.reaped_dispatched ?? 0,
         reaped_executing:  row.reaped_executing  ?? 0,
+        // R2 (20270315000001): claimed dispatches whose lease expired unreported.
+        // Left pending + leased (delivery unknown) for an operator; never failed.
+        claimed_unknown:   row.claimed_unknown   ?? 0,
         lease_cleared:     row.lease_cleared     ?? 0,
         errors:            0,
       };
     },
     COMMUNITY_AI_LEASE_REAP_INTERVAL_MS, 'communityAiLeaseReaper',
-    ['reaped_pending', 'reaped_dispatched', 'reaped_executing', 'lease_cleared', 'errors']
+    ['reaped_pending', 'reaped_dispatched', 'reaped_executing', 'claimed_unknown', 'lease_cleared', 'errors']
   );
 
   // ── Community AI metric-event DLQ flush (every 60s) ──────────────────────
