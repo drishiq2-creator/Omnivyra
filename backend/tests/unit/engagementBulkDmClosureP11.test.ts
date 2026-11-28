@@ -260,3 +260,39 @@ describe('T9/T10 comment closure is unchanged', () => {
     expect(claimable()).toHaveLength(0);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe('review F-6: a prior send with an unknown / unconfirmed outcome blocks a bulk re-send', () => {
+  const priorRow = (over: Row) => ({
+    id: 'prior-1', organization_id: ORG, platform: 'linkedin', action_type: 'dm', target_id: 'urn:li:dm:A',
+    execution_mode: 'browser', dispatch_lease_id: null, dispatch_lease_expires_at: null, ...over,
+  });
+
+  it('CONTROL (scenario exists): a plain failed prior (provider refused, provably unsent) does not block: one dispatch', async () => {
+    seed('A', 'dm'); actionable.add('A');
+    db.community_ai_actions.push(priorRow({ status: 'failed', execution_result: { source: 'extension', error: 'NOT_FOUND' } }));
+    const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
+    expect(r.sent).toBe(1);
+    expect(executeActionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a reaper-mislabelled failed (claimed dispatch, lease expired unreported)', { status: 'failed', execution_result: { source: 'lease_reaper', error_code: 'DISPATCH_LEASE_EXPIRED' } }],
+    ['skipped / OUTCOME_UNKNOWN', { status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' }],
+    ['skipped / SENT_UNVERIFIED', { status: 'skipped', skip_reason: 'SENT_UNVERIFIED' }],
+  ])('%s -> skipped_outcome_unknown, nothing executed', async (_n, over) => {
+    seed('A', 'dm'); actionable.add('A');
+    db.community_ai_actions.push(priorRow(over as Row));
+    const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
+    expect(r.sent).toBe(0);
+    expect(r.outcomes.skipped_outcome_unknown).toBe(1);
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+
+  it('a prior for a DIFFERENT target does not block (same org/platform/action only)', async () => {
+    seed('A', 'dm'); actionable.add('A');
+    db.community_ai_actions.push(priorRow({ target_id: 'urn:li:dm:OTHER', status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' }));
+    const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
+    expect(r.sent).toBe(1);
+  });
+});

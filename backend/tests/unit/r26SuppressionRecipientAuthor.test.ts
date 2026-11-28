@@ -332,6 +332,18 @@ describe('S-3: RPA retry flush re-checks contact governance', () => {
     await expect(checkRpaRetryAuthorised(retryTask)).resolves.toEqual({ ok: true });
   });
 
+  it('review F-6: a reaper-mislabelled failed row (claimed, lease expired unreported) is outcome-unknown: refused, TERMINAL', async () => {
+    seedAuthor(ORG_A, CLEAN_PERSON, { platformMessageId: COMMENT });
+    db.tables.community_ai_actions.push({ ...rowOfRecord(), execution_result: { source: 'lease_reaper', error_code: 'DISPATCH_LEASE_EXPIRED_IN_FLIGHT' } });
+    await expect(checkRpaRetryAuthorised(retryTask)).resolves.toEqual({ ok: false, reason: 'RPA_RETRY_OUTCOME_UNKNOWN', terminal: true });
+  });
+
+  it('review F-6 CONTROL: a deferred RPA run (failed + RPA_QUEUED_FOR_WORKER, provably unsent) is still authorised', async () => {
+    seedAuthor(ORG_A, CLEAN_PERSON, { platformMessageId: COMMENT });
+    db.tables.community_ai_actions.push({ ...rowOfRecord(), execution_result: { source: 'executor', error: 'RPA_QUEUED_FOR_WORKER', reason: 'NOT_ATTEMPTED' } });
+    await expect(checkRpaRetryAuthorised(retryTask)).resolves.toEqual({ ok: true });
+  });
+
   it('a terminal refusal retires the retry row at once (attempts = max, no next_retry_at); CONTROL: a non-terminal one backs off', async () => {
     // Phase C: rows are claimed and finalised through the claim RPCs; the
     // outcome is asserted on the row itself.

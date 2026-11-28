@@ -36,6 +36,7 @@ import { isThreadActionable } from './engagementThreadService';
 import { isDmMessageType } from '../../lib/engagement/messageRoles';
 import { createHash } from 'crypto';
 import { resolveEngagementAuthorIdentity, personIdentityMetadata } from './communityAiContactGovernanceGate';
+import { classifyPersistedCertainty } from './communityAiPersistedStatus';
 
 const MAX_BULK_BATCH = 20;
 
@@ -80,6 +81,8 @@ export type BulkSendOutcome =
   | 'skipped_capability'
   /** A browser-mode send for this exact target is already queued for delivery. */
   | 'skipped_already_dispatched'
+  /** Review F-6: an earlier send to this exact target has an unknown / unconfirmed outcome (or that state is unreadable). */
+  | 'skipped_outcome_unknown'
   | 'failed_dispatch';
 
 export async function sendReply(
@@ -235,6 +238,56 @@ export async function sendReply(
     }
   }
 
+  // Review F-6: a previous send to this exact target whose outcome is unknown
+  // or unconfirmed (skipped/OUTCOME_UNKNOWN or SENT_UNVERIFIED, a reaper-
+  // mislabelled 'failed') may be live: a bulk re-send would be the double send.
+  // The shared classifier decides; any mode. A read error refuses (a failed
+  // read is not proof that no such row exists).
+  {
+    const { data: priorRows, error: priorError } = await supabase
+      .from('community_ai_actions')
+      .select('id, status, skip_reason, execution_result, dispatch_lease_id, dispatch_lease_expires_at')
+      .eq('organization_id', organizationId)
+      .eq('platform', normalizedPlatform)
+      .eq('action_type', capabilityAction)
+      .eq('target_id', targetId)
+      .in('status', ['skipped', 'failed'])
+      .limit(50);
+    const nowMs = Date.now();
+    const uncertain = priorError
+      ? null
+      : ((priorRows ?? []) as Array<Record<string, unknown>>).find((r) =>
+          ['outcome_unknown', 'sent_unconfirmed'].includes(classifyPersistedCertainty(r, nowMs)),
+        );
+    if (priorError || uncertain) {
+      void logAuditEvent({
+        operation: 'INSERT',
+        table: 'engagement_bulk_reply_rejected',
+        companyId: organizationId,
+        userId: userId ?? 'unknown',
+        success: false,
+        errorMessage: priorError
+          ? 'Bulk dispatch skipped: prior-send state unreadable'
+          : 'Bulk dispatch skipped: a previous send to this target has an unknown outcome',
+        metadata: {
+          platform: normalizedPlatform,
+          action: capabilityAction,
+          thread_id: message.thread_id,
+          target_id: targetId,
+          prior_action_id: (uncertain as { id?: string } | null | undefined)?.id ?? null,
+          code: priorError ? 'PRIOR_SEND_STATE_UNREADABLE' : 'PRIOR_SEND_OUTCOME_UNKNOWN',
+        },
+      }).catch(() => {});
+      return {
+        ok: false,
+        error: priorError
+          ? 'Could not verify earlier sends to this conversation; nothing was sent'
+          : 'An earlier send to this conversation may already have been delivered; check the platform before resending',
+        outcome: 'skipped_outcome_unknown',
+      };
+    }
+  }
+
   // Round 26 (S-2): bulk replies reach the AUTHOR of the message replied to (the DM recipient for a DM thread).
   // Stamp that person so every governance boundary checks them, not the comment URN. A read error refuses the
   // send (fail closed); an unknown author is left to the gate, which refuses with CONTACT_IDENTITY_UNRESOLVED.
@@ -360,6 +413,7 @@ export async function bulkReplyThreads(
     skipped_unauthorized: 0,
     skipped_capability: 0,
     skipped_already_dispatched: 0,
+    skipped_outcome_unknown: 0,
     skipped_no_message: 0,
     failed_generation: 0,
     failed_dispatch: 0,

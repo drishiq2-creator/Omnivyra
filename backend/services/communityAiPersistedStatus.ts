@@ -92,9 +92,22 @@ export function presentCommunityActionStatus(row: { status?: unknown; skip_reaso
 
 /**
  * Execution-safety (owner 11-28, Workstream 5): the ONE send-certainty
- * classification shared by the API executor fallback, the scheduler, the
- * manual execute route, the extension hand-out, RPA retry and the lease
- * reaper. It distinguishes what is known about the platform side effect:
+ * classification. Real callers (review F-6; keep this list exact):
+ *   classifyResultCertainty  - executor API->browser fallback
+ *                              (communityAiActionExecutorRuntime.runExecution);
+ *                              manual execute route outcome presentation
+ *                              (pages/api/community-ai/actions/execute.ts);
+ *   classifyPersistedCertainty - RPA retry gate (rpaWorkerService
+ *                              .checkRpaRetryAuthorised); bulk prior-send guard
+ *                              (bulkEngagementService.sendReply); actions list
+ *                              send_certainty / outcome_unknown
+ *                              (pages/api/community-ai/actions.ts);
+ *   mayAutoResend            - executor API->browser fallback; RPA retry gate.
+ * The scheduler, the manual execute route's claim and the extension hand-out
+ * do not call it: they enforce the same rule by their claim predicate
+ * (dispatch_lease_id IS NULL), and the lease reaper is SQL
+ * (reap_community_ai_action_leases). It distinguishes what is known about the
+ * platform side effect:
  *
  *   confirmed_sent      the platform confirmed the write ('executed');
  *   sent_unconfirmed    the send was issued, confirmation not observable

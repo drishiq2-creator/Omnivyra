@@ -35,8 +35,11 @@
 -- STATUS VOCABULARY: unchanged. No new status, no new table, no data rewrite.
 -- Rows the OLD reaper already mislabelled 'failed' (execution_result.source =
 -- 'lease_reaper') are NOT rewritten here; backend classifyPersistedCertainty()
--- reads them as outcome_unknown, and the prod count is a separate, owner-approved
--- read (D4 query plan).
+-- reads them as outcome_unknown, and its callers act on that: the RPA retry gate
+-- (rpaWorkerService.checkRpaRetryAuthorised: refused, terminal), the bulk
+-- prior-send guard (bulkEngagementService.sendReply: no re-send to that target)
+-- and the actions list (pages/api/community-ai/actions.ts: outcome_unknown flag).
+-- The prod count is a separate, owner-approved read (D4 query plan).
 --
 -- ACL. CREATE OR REPLACE keeps the existing ACL. The REVOKE/GRANT below restate
 -- the 20261026000000 contract (no EXECUTE for PUBLIC/anon/authenticated;

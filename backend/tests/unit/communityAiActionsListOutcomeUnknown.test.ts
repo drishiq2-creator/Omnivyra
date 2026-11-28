@@ -46,3 +46,23 @@ it('lost-response skips are flagged outcome_unknown; other skips are not', async
   expect(byId.b).toMatchObject({ outcome_unknown: true });
   expect(byId.c).toMatchObject({ outcome_unknown: false, skip_reason: 'CONTACT_SUPPRESSED' });
 });
+
+it('review F-6: a reaper-mislabelled failed row and an expired-unreleased lease are flagged too (shared classifier)', async () => {
+  tables.community_ai_actions = [
+    { ...base, id: 'r', status: 'failed', execution_result: { source: 'lease_reaper', error_code: 'DISPATCH_LEASE_EXPIRED' } },
+    { ...base, id: 'f', status: 'failed', execution_result: { source: 'extension', error: 'NOT_FOUND' } },
+    { ...base, id: 'l', status: 'pending', execution_mode: 'browser', dispatch_lease_id: 'lease-x', dispatch_lease_expires_at: '2020-01-01T00:00:00.000Z' },
+  ];
+  const res: any = { statusCode: 0 };
+  res.setHeader = () => res;
+  res.status = (c: number) => { res.statusCode = c; return res; };
+  res.json = (p: any) => { res.body = p; return res; };
+  await (actionsRoute as any)({ method: 'GET', headers: {}, query: {}, body: {} }, res);
+  expect(res.statusCode).toBe(200);
+  const all = [...res.body.pending_actions, ...res.body.completed_actions, ...res.body.skipped_actions, ...res.body.scheduled_actions];
+  const byId = Object.fromEntries(all.map((a: Row) => [a.action_id, a]));
+  expect(byId.r).toMatchObject({ outcome_unknown: true, send_certainty: 'outcome_unknown' });
+  expect(byId.l).toMatchObject({ outcome_unknown: true, send_certainty: 'outcome_unknown' });
+  // CONTROL: a provider-refused failure is a plain failure.
+  expect(byId.f).toMatchObject({ outcome_unknown: false, send_certainty: 'confirmed_not_sent' });
+});

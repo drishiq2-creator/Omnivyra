@@ -24,6 +24,7 @@ import {
 } from '../communityAiPlatformPolicyService';
 import { ownedDbTable } from '../../db/writeOwner';
 import { checkCommunityActionContactGovernance } from '../communityAiContactGovernanceGate';
+import { classifyPersistedCertainty, mayAutoResend } from '../communityAiPersistedStatus';
 
 export type RpaTask = {
   tenant_id: string;
@@ -267,7 +268,7 @@ export async function checkRpaRetryAuthorised(task: RpaTask): Promise<RpaRetryGa
   let row: Record<string, any> | null = null;
   try {
     const { data, error } = await ownedDbTable('community_ai_actions')
-      .select('id, organization_id, status, approved_at, platform, action_type, target_id, dispatch_lease_id')
+      .select('id, organization_id, status, skip_reason, execution_result, approved_at, platform, action_type, target_id, dispatch_lease_id, dispatch_lease_expires_at')
       .eq('id', task.action_id)
       .eq('organization_id', task.organization_id)
       .maybeSingle();
@@ -288,6 +289,13 @@ export async function checkRpaRetryAuthorised(task: RpaTask): Promise<RpaRetryGa
   // lease may be released). Read-side only; see execute.ts header.
   if (row.dispatch_lease_id != null) {
     return { ok: false, reason: 'RPA_RETRY_ACTION_LEASED' };
+  }
+  // Review F-6: the shared send-certainty rule. A 'failed' row is re-run only
+  // when it is provably unsent; a reaper-mislabelled 'failed' (a claimed
+  // dispatch whose lease expired unreported, written before 20270315000001)
+  // is outcome-unknown: retired, never re-sent.
+  if (!mayAutoResend(classifyPersistedCertainty(row))) {
+    return { ok: false, reason: 'RPA_RETRY_OUTCOME_UNKNOWN', terminal: true };
   }
   const decision = decideCommunityAiExecutionPolicy(resolution, {
     initiator: 'rpa_retry',

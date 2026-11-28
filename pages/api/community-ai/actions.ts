@@ -9,7 +9,7 @@ import {
 import { logCommunityAiActionEvent } from '../../../backend/services/communityAiActionLogService';
 import { notifyCommunityAiBulk } from '../../../backend/services/communityAiNotificationService';
 import { sendCommunityAiWebhooks } from '../../../backend/services/communityAiWebhookService';
-import { LOST_RESPONSE_SKIP_REASONS } from '../../../backend/services/communityAiPersistedStatus';
+import { classifyPersistedCertainty } from '../../../backend/services/communityAiPersistedStatus';
 
 type ActionsRequest = {
   tenant_id?: string;
@@ -151,6 +151,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
     };
 
+    const listedAtMs = Date.now();
     const serialized = (actions || []).map((action) => ({
       action_id: action.id,
       tenant_id: action.tenant_id,
@@ -176,9 +177,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       status: action.status || 'pending',
       scheduled_at: action.scheduled_at,
       execution_result: action.execution_result,
-      // A skipped row whose send may have happened (lost response) is not a plain skip.
+      // A row whose send may have happened is not a plain skip / failure (review
+      // F-6: the shared classifier, so a reaper-mislabelled 'failed' and an
+      // expired-unreleased lease are flagged too, not only lost-response skips).
       skip_reason: action.skip_reason ?? null,
-      outcome_unknown: action.status === 'skipped' && LOST_RESPONSE_SKIP_REASONS.has(String(action.skip_reason ?? '')),
+      send_certainty: classifyPersistedCertainty(action, listedAtMs),
+      outcome_unknown: ['outcome_unknown', 'sent_unconfirmed'].includes(classifyPersistedCertainty(action, listedAtMs)),
       last_event: lastEventMap[action.id] || null,
       last_event_type: lastEventMap[action.id]?.event_type || null,
       rule_name:
