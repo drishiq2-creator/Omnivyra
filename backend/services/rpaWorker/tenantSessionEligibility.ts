@@ -1,0 +1,87 @@
+import { ownedDbTable } from '../../db/writeOwner';
+import type { TenantSessionEligibility } from '../automationControlPlane/salesNavEngineSelection';
+import { canonicalMemberId } from '../salesNav/contract';
+import { RPA_LOGIN_DISABLED } from './rpaLoginBlock';
+import { RPA_LINKEDIN_PLATFORM } from './rpaProviderAccountResolver';
+import { checkRpaSessionRow, type RpaSessionReauthReason } from './rpaSessionStore';
+
+/**
+ * Workstream B: THE Playwright implementation of the Control Plane's TenantSessionEligibility port
+ * (automationControlPlane/salesNavEngineSelection.ts). "Is there a usable, TENANT-OWNED Playwright session for this
+ * LinkedIn member?" - answered from the ONE session store (rpa_sessions, 20270315000010) with the SAME row test the
+ * worker applies before it launches a browser (rpaSessionStore.checkRpaSessionRow: active, unexpired, a valid envelope
+ * that decrypts under the key it names and is bound to exactly this organization + platform + provider account).
+ *
+ * Order (each step short-circuits):
+ *   1. RPA login disabled (owner decision #17)       -> ineligible 'unavailable', detail 'rpa_login_disabled'
+ *      TODAY THIS IS ALWAYS THE ANSWER: RPA_LOGIN_DISABLED is true, so no session can be eligible, whatever is stored.
+ *   2. the member id is not a canonical LinkedIn member -> 'no_session', detail 'member_invalid'
+ *   3. the row for (organization, 'linkedin', member) - read by ALL THREE key columns (tenant match is the query, and
+ *      checkRpaSessionRow re-checks the row's own columns):
+ *        read error                                   -> 'unreadable'  (a failed read is never "no session")
+ *        no row                                       -> 'no_session'
+ *        reauth_required / revoked / expired / undecryptable / bound elsewhere
+ *                                                     -> 'session_invalid', detail = the store's reauth reason
+ *   4. otherwise                                      -> eligible, sessionRef 'rpa_sessions:linkedin:<member>' (an
+ *      opaque, non-secret reference; the session material never leaves the store here - it is decrypted only to
+ *      prove it opens and is discarded).
+ *
+ * Eligibility is NOT execution: an eligible session is still verified on the page before use (rpaSessionIdentity),
+ * and the run still needs the gates, the lease and a worker runtime.
+ */
+
+export type RpaSessionEligibilityAnswer =
+  | { readonly eligible: true; readonly sessionRef: string }
+  | {
+      readonly eligible: false;
+      readonly reason: 'unavailable' | 'no_session' | 'session_invalid' | 'unreadable';
+      /** Why, in the store's own vocabulary (never a secret). Extra to the port's shape; the port ignores it. */
+      readonly detail: 'rpa_login_disabled' | 'member_invalid' | 'read_failed' | 'not_found' | RpaSessionReauthReason;
+    };
+
+export interface RpaTenantSessionEligibilityDeps {
+  readonly table?: (name: string) => any;
+  /** Tests only: the owner decision #17 block (default: the constant, true today). */
+  readonly rpaLoginDisabled?: boolean;
+  readonly nowMs?: () => number;
+}
+
+const ROW_COLUMNS = 'organization_id, platform, provider_account_id, session_state, encryption_key_id, expires_at, storage_state';
+
+export function rpaTenantSessionEligibility(deps: RpaTenantSessionEligibilityDeps = {}): {
+  forMember(input: { organizationId: string; memberId: string }): Promise<RpaSessionEligibilityAnswer>;
+} {
+  return {
+    async forMember(input) {
+      if (deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED) return { eligible: false, reason: 'unavailable', detail: 'rpa_login_disabled' };
+      const org = typeof input?.organizationId === 'string' ? input.organizationId.trim() : '';
+      const member = canonicalMemberId(input?.memberId);
+      if (!org || !member) return { eligible: false, reason: 'no_session', detail: 'member_invalid' };
+      const key = { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: member };
+      let row: Record<string, unknown> | null;
+      try {
+        const { data, error } = await (deps.table ?? ownedDbTable)('rpa_sessions')
+          .select(ROW_COLUMNS)
+          .eq('organization_id', org)
+          .eq('platform', RPA_LINKEDIN_PLATFORM)
+          .eq('provider_account_id', member)
+          .maybeSingle();
+        if (error) return { eligible: false, reason: 'unreadable', detail: 'read_failed' };
+        row = (data as Record<string, unknown> | null) ?? null;
+      } catch {
+        return { eligible: false, reason: 'unreadable', detail: 'read_failed' };
+      }
+      if (!row) return { eligible: false, reason: 'no_session', detail: 'not_found' };
+      const status = checkRpaSessionRow(row as Parameters<typeof checkRpaSessionRow>[0], key, (deps.nowMs ?? Date.now)());
+      if (status.status !== 'connected') return { eligible: false, reason: 'session_invalid', detail: status.reason };
+      return { eligible: true, sessionRef: `rpa_sessions:${RPA_LINKEDIN_PLATFORM}:${member}` };
+    },
+  };
+}
+
+/** The default instance the Control Plane wires (EngineSelectionDeps.sessions). */
+export const RPA_TENANT_SESSION_ELIGIBILITY = rpaTenantSessionEligibility();
+
+// Compile-time proof the implementation satisfies the Control Plane's port (no runtime effect).
+const _portCheck: TenantSessionEligibility = RPA_TENANT_SESSION_ELIGIBILITY;
+void _portCheck;
