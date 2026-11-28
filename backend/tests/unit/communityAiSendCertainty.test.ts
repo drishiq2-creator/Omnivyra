@@ -69,9 +69,9 @@ describe('postExecuteDisposition: what a lease holder does after executeAction',
     expect(postExecuteDisposition({ threw: true, error: new Error('x'), sendBoundaryReached: false })).toEqual({ kind: 'release' });
   });
   it('persist_error -> quarantine; deduplicated -> quarantine; terminal success -> release', () => {
-    expect(postExecuteDisposition({ threw: false, result: { ok: true, status: 'executed', response: { persist_error: 'STATE_MISMATCH' } } }).kind).toBe('quarantine');
-    expect(postExecuteDisposition({ threw: false, result: { ok: true, status: 'executed', deduplicated: true, prior_action_id: 'a0' } }))
+    expect(postExecuteDisposition({ threw: false, result: { ok: true, status: 'executed', response: { persist_error: 'STATE_MISMATCH' } }, sendBoundaryReached: true }).kind).toBe('quarantine');
+    expect(postExecuteDisposition({ threw: false, result: { ok: true, status: 'executed', deduplicated: true, prior_action_id: 'a0' }, sendBoundaryReached: true }))
       .toEqual({ kind: 'quarantine', evidence: { deduplicated: true, prior_action_id: 'a0', prior_status: 'executed' } });
-    expect(postExecuteDisposition({ threw: false, result: { ok: true, status: 'executed' } })).toEqual({ kind: 'release' });
+    expect(postExecuteDisposition({ threw: false, result: { ok: true, status: 'executed' }, sendBoundaryReached: true })).toEqual({ kind: 'release' });
   });
 });

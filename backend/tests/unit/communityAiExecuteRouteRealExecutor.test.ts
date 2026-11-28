@@ -195,3 +195,18 @@ it('S-5 CONTROL: a throw after the send boundary -> 500 outcome unknown, quarant
   sim.throwIt = false;
   expect((await execute()).statusCode).toBe(409);
 });
+
+it('review F-7(a): a refusal (plan limit, before the send boundary) whose terminal write fails -> 503 sent:false retryable, never quarantined', async () => {
+  db.actions = [row()];
+  usage.impl = async () => {
+    // The terminal write then fails its lease guard (STATE_MISMATCH).
+    Object.assign(theRow(), { dispatch_lease_id: 'stolen', dispatch_lease_holder_id: 'community_ai_scheduler' });
+    return { allowed: false, reason: 'limit' };
+  };
+  const res = await execute();
+  expect(res.body.execution.response).toMatchObject({ persist_error: 'STATE_MISMATCH' });
+  expect(res.statusCode).toBe(503);
+  expect(res.body).toMatchObject({ error: 'TERMINAL_WRITE_FAILED', sent: false, retryable: true });
+  // The other holder's lease is untouched; nothing is quarantined.
+  expect(theRow()).toMatchObject({ status: 'pending', dispatch_lease_id: 'stolen', skip_reason: null });
+});

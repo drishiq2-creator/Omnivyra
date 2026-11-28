@@ -10,7 +10,13 @@ import { logCommunityAiActionEvent } from '../../../../backend/services/communit
 import { notifyCommunityAi } from '../../../../backend/services/communityAiNotificationService';
 import { sendCommunityAiWebhooks } from '../../../../backend/services/communityAiWebhookService';
 import { classifyResultCertainty, presentCommunityActionStatus, toPersistedCommunityActionStatus } from '../../../../backend/services/communityAiPersistedStatus';
-import { quarantineOutcomeUnknownUnderLease, releaseLeaseIfOurs } from '../../../../backend/services/communityAiActionLease';
+import {
+  MANUAL_EXECUTE_LEASE_HOLDER,
+  postExecuteDisposition,
+  quarantineOutcomeUnknownUnderLease,
+  releaseLeaseIfOurs,
+  SERVER_CLAIM_LEASE_MS,
+} from '../../../../backend/services/communityAiActionLease';
 import { getPlaybookById } from '../../../../backend/services/playbooks/playbookService';
 import {
   checkCommunityActionContactGovernance,
@@ -72,8 +78,10 @@ const EXECUTABLE_FROM_STATUSES = new Set(['pending', 'approved', 'scheduled']);
  * run is not seen. Our terminal write is lease-guarded (persist only lands
  * while we still hold the lease), so a racing writer is never overwritten.
  */
-const MANUAL_EXECUTE_CLAIM_LEASE_MS = 15 * 60 * 1000;
-const MANUAL_EXECUTE_LEASE_HOLDER = 'community_ai_manual_execute';
+// Review F-7(c): the claim TTL is the shared SERVER_CLAIM_LEASE_MS, held strictly
+// above the longest executor timeout with margin (communityAiActionLease), so the
+// S-3 quarantine of OUR expired lease never hits a run that is still in flight.
+const MANUAL_EXECUTE_CLAIM_LEASE_MS = SERVER_CLAIM_LEASE_MS;
 /** Lost-response quarantine reason (communityAiPersistedStatus OUTCOME_UNKNOWN). */
 const OUTCOME_UNKNOWN = 'OUTCOME_UNKNOWN';
 
@@ -499,6 +507,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const nextStatus = result.status === 'dispatched' ? 'pending' : result.status;
 
   if (result.response?.persist_error) {
+    // Review F-7(a): a refusal whose terminal write failed before the send
+    // boundary sent nothing: release (and the key our claim stamped), retryable.
+    if (postExecuteDisposition({ threw: false, result, sendBoundaryReached: sendBoundary.reached }).kind === 'release') {
+      await releaseOurLease(actionId, scope.organizationId, claimLeaseId, idempotencyKey ? { idempotency_key: null } : {});
+      return res.status(503).json({ error: 'TERMINAL_WRITE_FAILED', action_id: actionId, sent: false, retryable: true, execution: result });
+    }
     await quarantineOutcomeUnknown({
       actionId, organizationId: scope.organizationId, leaseId: claimLeaseId,
       evidence: { error: 'TERMINAL_WRITE_FAILED', execution: result },

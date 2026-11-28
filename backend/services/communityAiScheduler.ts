@@ -11,12 +11,22 @@ import { getToken } from './platformTokenService';
 import { resolveCommunityAiPlatformPolicy, decideCommunityAiAutomatedTick } from './communityAiPlatformPolicyService';
 import { canExecuteAction } from './executionGuardrailService';
 import { ownedDbTable } from '../db/writeOwner';
-import { postExecuteDisposition, quarantineOutcomeUnknownUnderLease, releaseLeaseIfOurs } from './communityAiActionLease';
+import {
+  postExecuteDisposition,
+  quarantineOutcomeUnknownUnderLease,
+  releaseLeaseIfOurs,
+  SCHEDULER_LEASE_HOLDER,
+  SERVER_CLAIM_LEASE_MS,
+} from './communityAiActionLease';
 
 type SchedulerResult = {
   processed: number;
   executed: number;
   failed: number;
+  /** Review F-7(e): quarantined outcome-unknown runs (a send may have happened): never counted as failed. */
+  unknown: number;
+  /** Review F-7(d): runs that threw before the send boundary this tick (released, or exhausted -> failed). */
+  not_started: number;
 };
 
 const loadHistoryMetrics = async (
@@ -78,9 +88,14 @@ const loadHistoryMetrics = async (
   }
 };
 
-/** SF-1: how long the scheduler's claim on a row lives if the tick dies mid-run (then it is claimable again). */
-const SCHEDULER_CLAIM_LEASE_MS = 15 * 60 * 1000;
-export const SCHEDULER_LEASE_HOLDER = 'community_ai_scheduler';
+export { SCHEDULER_LEASE_HOLDER };
+/**
+ * Review F-7(d): consecutive pre-send executor throws on one row before the
+ * scheduler stops retrying it (terminal 'failed': provably nothing was sent).
+ * The count lives in the row's execution_result (no new column/table); any
+ * terminal write resets it.
+ */
+export const SCHEDULER_MAX_PRE_SEND_FAILURES = 5;
 
 type ExecutorResult = Awaited<ReturnType<typeof executeAction>>;
 
@@ -105,7 +120,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       },
       created_at: new Date().toISOString(),
     });
-    return { processed: 0, executed: 0, failed: 0 };
+    return { processed: 0, executed: 0, failed: 0, unknown: 0, not_started: 0 };
   }
 
   const cutoff = now.toISOString();
@@ -117,11 +132,13 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
 
   if (error || !actions) {
     console.warn('COMMUNITY_AI_SCHEDULER_LOAD_FAILED', error?.message);
-    return { processed: 0, executed: 0, failed: 0 };
+    return { processed: 0, executed: 0, failed: 0, unknown: 0, not_started: 0 };
   }
 
   let executed = 0;
   let failed = 0;
+  let unknown = 0;
+  let notStarted = 0;
 
   for (const action of actions) {
     const scoped = Boolean(action.tenant_id && action.organization_id);
@@ -155,7 +172,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       .update({
         dispatch_lease_id: leaseId,
         dispatch_lease_holder_id: SCHEDULER_LEASE_HOLDER,
-        dispatch_lease_expires_at: new Date(claimAtMs + SCHEDULER_CLAIM_LEASE_MS).toISOString(),
+        dispatch_lease_expires_at: new Date(claimAtMs + SERVER_CLAIM_LEASE_MS).toISOString(),
         updated_at: new Date(claimAtMs).toISOString(),
       })
       .eq('id', action.id);
@@ -328,7 +345,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       console.error('COMMUNITY_AI_SCHEDULER_OUTCOME_UNKNOWN', action.id, { quarantined });
       await logCommunityAiActionEvent({ action_id: action.id, tenant_id: action.tenant_id, organization_id: action.organization_id,
         event_type: 'skipped', event_payload: { reason: 'OUTCOME_UNKNOWN', source: 'scheduler', quarantined, ...evidence } });
-      failed += 1;
+      unknown += 1;
     };
     let result: ExecutorResult;
     try {
@@ -344,13 +361,29 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       const disposition = postExecuteDisposition({ threw: true, error: execErr, sendBoundaryReached: sendBoundary.reached });
       if (disposition.kind === 'quarantine') {
         await quarantineAsUnknown(disposition.evidence);
+        continue;
+      }
+      // Provably pre-send. Review F-7(d): recorded on the row and bounded, so a
+      // row whose gate keeps throwing is not retried silently every tick.
+      notStarted += 1;
+      const message = (execErr instanceof Error ? execErr.message : String(execErr)).split(/\r?\n/)[0].slice(0, 300);
+      const prior = action.execution_result && typeof action.execution_result === 'object' ? action.execution_result : {};
+      const count = (Number(prior.scheduler_pre_send_failures) || 0) + 1;
+      console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, { consecutive: count, message });
+      if (count >= SCHEDULER_MAX_PRE_SEND_FAILURES) {
+        await refuse(
+          { ...failure('SCHEDULER_PRE_SEND_FAILURES_EXHAUSTED'), response: { source: 'scheduler', scheduler_pre_send_failures: count, last_error: message } },
+          { event: true, notify: true },
+        );
       } else {
-        await releaseLeaseIfOurs(ownedDbTable, leaseRef);
-        console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, execErr instanceof Error ? execErr.message : execErr);
+        await releaseLeaseIfOurs(ownedDbTable, {
+          ...leaseRef,
+          extra: { execution_result: { ...prior, scheduler_pre_send_failures: count, last_pre_send_error: message, source: 'scheduler' } },
+        });
       }
       continue;
     }
-    const disposition = postExecuteDisposition({ threw: false, result });
+    const disposition = postExecuteDisposition({ threw: false, result, sendBoundaryReached: sendBoundary.reached });
     if (disposition.kind === 'quarantine') {
       await quarantineAsUnknown(disposition.evidence);
       continue;
@@ -375,5 +408,5 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
     });
   }
 
-  return { processed: actions.length, executed, failed };
+  return { processed: actions.length, executed, failed, unknown, not_started: notStarted };
 };

@@ -70,7 +70,7 @@ let onSchedulerExecute: (() => Promise<void>) | null = null;
 // How the (spied) executor ends. 'executed' performs the REAL executor's
 // terminal persist (persist:true): status executed + lease cleared, only while
 // opts.lease_guard still matches the row (persistExecutionResult's CAS).
-type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error';
+type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error' | 'persist_error_before_send';
 let executorEnd: ExecutorEnd = 'executed';
 const leaseGuardsSeen: Array<{ source: string; guard: any }> = [];
 jest.mock('../../services/communityAiActionExecutor', () => ({
@@ -79,6 +79,8 @@ jest.mock('../../services/communityAiActionExecutor', () => ({
     leaseGuardsSeen.push({ source: opts?.source, guard: opts?.lease_guard ?? null });
     if (opts?.source === 'scheduler' && onSchedulerExecute) { const f = onSchedulerExecute; onSchedulerExecute = null; await f(); }
     if (executorEnd === 'throw_before_send') throw new Error('gate read failed');
+    // A gate refusal (nothing sent) whose terminal write then failed: the real executor's persist_error shape.
+    if (executorEnd === 'persist_error_before_send') return { ok: false, status: 'failed', error: 'STATE_MISMATCH', response: { persist_error: 'STATE_MISMATCH' } };
     if (opts?.send_boundary) opts.send_boundary.reached = true;
     if (executorEnd === 'throw_after_send') throw new Error('socket hang up');
     if (executorEnd === 'dedup') return { ok: true, status: 'executed', deduplicated: true, prior_action_id: 'act-0' };
@@ -340,4 +342,54 @@ describe('review F-2: a scheduler gate refusal never writes a row someone else h
     expect(db.actions[0]).toMatchObject({ status: 'executed', dispatch_lease_id: null });
   });
 
+});
+
+describe('review F-7: scheduler send-boundary honesty and tick accounting', () => {
+  const tick = () => runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+
+  it('(a) a failed terminal write BEFORE the send boundary releases the row (not quarantined); CONTROL: after the boundary it is quarantined', async () => {
+    executorEnd = 'persist_error_before_send';
+    await tick();
+    expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: null });
+    expect(db.actions[0].skip_reason).toBeUndefined();
+    db.actions = [row()];
+    executorEnd = 'persist_error';
+    await tick();
+    expect(db.actions[0]).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' });
+  });
+
+  it('(e) a quarantined run counts as unknown, never failed', async () => {
+    executorEnd = 'throw_after_send';
+    const out = await tick();
+    expect(db.actions[0]).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' });
+    expect(out).toMatchObject({ processed: 1, executed: 0, failed: 0, unknown: 1 });
+  });
+
+  it('(d) consecutive pre-send throws are recorded on the row and stop after SCHEDULER_MAX_PRE_SEND_FAILURES (terminal failed, nothing sent)', async () => {
+    const { SCHEDULER_MAX_PRE_SEND_FAILURES } = jest.requireActual('../../services/communityAiScheduler');
+    expect(SCHEDULER_MAX_PRE_SEND_FAILURES).toBe(5);
+    executorEnd = 'throw_before_send';
+    for (let n = 1; n < SCHEDULER_MAX_PRE_SEND_FAILURES; n += 1) {
+      const out = await tick();
+      expect(out.not_started).toBe(1);
+      expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: null });
+      expect(db.actions[0].execution_result).toMatchObject({ scheduler_pre_send_failures: n, last_pre_send_error: 'gate read failed' });
+    }
+    const last = await tick();
+    expect(last).toMatchObject({ failed: 1, not_started: 1 });
+    expect(db.actions[0]).toMatchObject({ status: 'failed', dispatch_lease_id: null });
+    expect(db.actions[0].execution_result).toMatchObject({ error: 'SCHEDULER_PRE_SEND_FAILURES_EXHAUSTED' });
+    const ticksBefore = runs.length;
+    await tick();
+    expect(runs.length).toBe(ticksBefore); // a failed row is no longer loaded
+  });
+
+  it('(d) CONTROL: below the bound the row stays claimable and a later run executes normally', async () => {
+    executorEnd = 'throw_before_send';
+    await tick();
+    expect(db.actions[0].execution_result).toMatchObject({ scheduler_pre_send_failures: 1 });
+    executorEnd = 'executed';
+    await tick();
+    expect(db.actions[0].status).toBe('executed');
+  });
 });

@@ -19,6 +19,23 @@
  */
 import { OUTCOME_UNKNOWN_SKIP_REASON } from './communityAiPersistedStatus';
 
+/** Holder id of the manual execute route's claim (pages/api/community-ai/actions/execute.ts). */
+export const MANUAL_EXECUTE_LEASE_HOLDER = 'community_ai_manual_execute';
+/** Holder id of the scheduler's claim (communityAiScheduler). */
+export const SCHEDULER_LEASE_HOLDER = 'community_ai_scheduler';
+/** Server-side claimants (never an extension session: those holders are per-session hashes). */
+export const SERVER_LEASE_HOLDERS: ReadonlySet<string> = new Set([MANUAL_EXECUTE_LEASE_HOLDER, SCHEDULER_LEASE_HOLDER]);
+
+/**
+ * Review F-7(c): how long a server claim (manual route, scheduler) lives. The
+ * manual route quarantines its OWN expired, unreleased lease (S-3), so the
+ * claim must outlive any run still in flight: it is held strictly above the
+ * longest executor provider timeout (EXECUTION_TIMEOUTS_MS.rpa = 5 min) with a
+ * 3x margin (pinned by communityAiLeaseInvariantsF7.test.ts). Gates before the
+ * provider call carry no timeout of their own; the margin covers them.
+ */
+export const SERVER_CLAIM_LEASE_MS = 15 * 60 * 1000;
+
 /** A table accessor: `supabase.from` or `ownedDbTable` (each caller keeps its own write owner). */
 export type ActionTableAccessor = (table: 'community_ai_actions') => any;
 
@@ -99,7 +116,9 @@ export type PostExecuteDisposition =
   | { kind: 'quarantine'; evidence: Record<string, unknown> };
 
 export function postExecuteDisposition(
-  outcome: { threw: true; error: unknown; sendBoundaryReached: boolean } | { threw: false; result: any },
+  outcome:
+    | { threw: true; error: unknown; sendBoundaryReached: boolean }
+    | { threw: false; result: any; sendBoundaryReached: boolean },
 ): PostExecuteDisposition {
   // `in` narrowing: the backend tsconfig has no strictNullChecks, so a boolean
   // literal discriminant does not narrow this union.
@@ -111,6 +130,9 @@ export function postExecuteDisposition(
   }
   const result = outcome.result ?? {};
   if (result?.response?.persist_error) {
+    // Review F-7(a): a refusal whose terminal write failed BEFORE the send
+    // boundary sent nothing: release (the row is re-tried), never quarantine.
+    if (!outcome.sendBoundaryReached) return { kind: 'release' };
     return { kind: 'quarantine', evidence: { error: 'TERMINAL_WRITE_FAILED', execution: result } };
   }
   if (result?.deduplicated) {

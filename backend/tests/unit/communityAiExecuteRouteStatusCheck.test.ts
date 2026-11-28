@@ -382,10 +382,14 @@ describe('browser dispatch hands the row to the extension', () => {
 });
 
 describe('lost response: never success, never retryable, never re-run', () => {
+  // "After the provider call": the real executor sets send_boundary.reached
+  // before the provider call (review F-7(a): a persist failure BEFORE it is a
+  // provable non-send and is released instead).
   const lostPersist = () =>
-    executeMock.mockImplementation(async () => ({
-      ok: false, status: 'failed', error: 'PERSIST_FAILED', response: { persist_error: 'PERSIST_FAILED' },
-    }));
+    executeMock.mockImplementation(async (_a: unknown, _ok: unknown, opts: any) => {
+      if (opts?.send_boundary) opts.send_boundary.reached = true;
+      return { ok: false, status: 'failed', error: 'PERSIST_FAILED', response: { persist_error: 'PERSIST_FAILED' } };
+    });
 
   it('persist failed after the provider call: 500, retryable false, row quarantined skipped/OUTCOME_UNKNOWN', async () => {
     db.actions = [row()];
