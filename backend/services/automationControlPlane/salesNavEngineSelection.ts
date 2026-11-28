@@ -20,12 +20,15 @@
  * No extraction happens here. With SALESNAV_<T>_LEGAL_CLEARED not exactly 'true' every path ends at step 3.
  */
 import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
+import { rpaTenantSessionEligibility } from '../rpaWorker/tenantSessionEligibility';
 import { ownedDbTable } from '../../db/writeOwner';
 import { parseSalesNavUrl, type SalesNavCallerContext, type SalesNavGateDecision, type SalesNavTransport } from '../salesNav/contract';
 import { salesNavRouteGate } from '../salesNav/gate';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../salesNav/memberBinding';
 import { selectRunEngine, type EngineSelectionReason, type LeaseEngine } from '../salesNav/runLease';
 import { findOpenRun, isStaleOpenRun, startSalesNavRun, type SalesNavRunRow, type SalesNavStoreDeps } from '../salesNav/store';
+import { resolveSalesNavExecutionPolicy, withSalesNavExecutionPolicy } from './governanceExecutionPolicy';
+import { tpigSalesNavGovernance } from './governanceTpig';
 
 /** The provider key the Control Plane accepts (TPIG's catalogue key is 'salesnav:linkedin_sales_navigator'). */
 export const SALESNAV_PROVIDER = 'linkedin_sales_navigator' as const;
@@ -41,10 +44,14 @@ const RUN_TRANSPORT: SalesNavTransport = 'extension';
 export interface TenantSessionEligibility {
   forMember(input: { organizationId: string; memberId: string }): Promise<
     | { readonly eligible: true; readonly sessionRef: string }
-    | { readonly eligible: false; readonly reason: 'unavailable' | 'no_session' | 'session_invalid' | 'unreadable' }>;
+    | { readonly eligible: false; readonly reason: 'unavailable' | 'login_disabled' | 'no_session' | 'session_invalid' | 'unreadable' }>;
 }
 
-/** Until Workstream 2 lands: no session source exists, so Playwright is never eligible. */
+/**
+ * A port that knows no session source: Playwright is never eligible. NOT the default any more (Agent E, 2026-11-28):
+ * the default is the rpa_sessions implementation (rpaWorker/tenantSessionEligibility.ts), which answers
+ * 'login_disabled' while owner decision #17 holds. Kept for callers/tests that need "no source at all".
+ */
 export const TENANT_SESSIONS_UNAVAILABLE: TenantSessionEligibility = {
   forMember: async () => ({ eligible: false, reason: 'unavailable' }),
 };
@@ -53,27 +60,61 @@ export const TENANT_SESSIONS_UNAVAILABLE: TenantSessionEligibility = {
 export interface WorkerRuntimeAvailability { available(): Promise<boolean | 'unreadable'> }
 export const WORKER_RUNTIME_NOT_WIRED: WorkerRuntimeAvailability = { available: async () => false };
 
-/** Live extension sessions of the company: who, and which product build (null = not stated). */
+/**
+ * Live extension sessions of the company: who, which product package (null = not stated: a legacy session), and when
+ * its heartbeat was last seen (ISO; the unattended execution policy needs it to PROVE the session is online now).
+ */
 export interface ExtensionPresence {
-  liveSessions(organizationId: string): Promise<ReadonlyArray<{ readonly userId: string; readonly product: string | null }> | 'unreadable'>;
+  liveSessions(organizationId: string): Promise<ReadonlyArray<{
+    readonly userId: string; readonly product: string | null; readonly lastSeenAt?: string | null;
+  }> | 'unreadable'>;
 }
 
 /** A session is live when its heartbeat (extension_sessions.last_seen) is this recent (platformHealthService's window). */
 export const EXTENSION_LIVE_WINDOW_SECONDS = 600;
 
 /**
- * Default presence: extension_sessions heartbeats in the window. That table does NOT record the product the session
- * was redeemed for, so product is null and such a session is NOT eligible (product must be exactly 'salesnav').
+ * extension_sessions.last_seen is `timestamp WITHOUT time zone` holding the UTC wall time the heartbeat wrote (an ISO
+ * string with 'Z'; Postgres drops the offset). PostgREST returns it without a zone, which Date.parse would read as
+ * LOCAL time - so a zoneless value is read as UTC. Anything unparseable -> null (never "fresh").
+ */
+export function heartbeatIso(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const v = raw.trim().replace(' ', 'T');
+  const zoned = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(v) ? v : `${v}Z`;
+  const t = Date.parse(zoned);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+
+const missingColumn = (e: unknown) => {
+  const c = (e as { code?: unknown } | null)?.code;
+  return c === 'PGRST204' || c === '42703';
+};
+
+/**
+ * Default presence: extension_sessions heartbeats of THIS company in the window, with the product each heartbeat
+ * recorded (20270315000030; written by backend/services/extensionHeartbeat.ts from the SIGNED session token). Only a
+ * session whose product is exactly 'salesnav' can be eligible (evaluateEngineEligibility): a legacy (null) or
+ * 'linkedin_engagement' session is never counted as the Sales Navigator package. Until the column exists the read
+ * falls back to the pre-column select (product null -> never eligible, as before). A read failure is 'unreadable'.
  */
 export function extensionSessionsPresence(table: (n: string) => any = ownedDbTable, now: () => Date = () => new Date()): ExtensionPresence {
   return {
     async liveSessions(organizationId) {
       try {
         const since = new Date(now().getTime() - EXTENSION_LIVE_WINDOW_SECONDS * 1000).toISOString();
-        const r = await table('extension_sessions').select('user_id, last_seen').eq('org_id', organizationId).gte('last_seen', since).limit(50);
+        const read = (cols: string) => table('extension_sessions').select(cols).eq('org_id', organizationId)
+          .gte('last_seen', since).order('last_seen', { ascending: false }).limit(50);
+        let r = await read('user_id, last_seen, product');
+        if (r.error && missingColumn(r.error)) r = await read('user_id, last_seen');
         if (r.error || !Array.isArray(r.data)) return 'unreadable';
-        return (r.data as Array<{ user_id?: unknown }>).filter((x) => typeof x.user_id === 'string')
-          .map((x) => ({ userId: x.user_id as string, product: null }));
+        return (r.data as Array<{ user_id?: unknown; last_seen?: unknown; product?: unknown }>)
+          .filter((x) => typeof x.user_id === 'string')
+          .map((x) => ({
+            userId: x.user_id as string,
+            product: typeof x.product === 'string' ? x.product : null,
+            lastSeenAt: heartbeatIso(x.last_seen),
+          }));
       } catch {
         return 'unreadable';
       }
@@ -92,12 +133,21 @@ export interface TpigDecisionLike { readonly providerKey: string; readonly allow
  */
 export type SalesNavGovernance = (ctx: SalesNavCallerContext, transport: SalesNavTransport, gate: SalesNavGateDecision) => Promise<SalesNavGateDecision>;
 
-/** TPIG is not on this branch: governance is NOT evaluated, so it is CLOSED (the gate's own refusal still wins). */
+/** Governance that is NOT evaluated is CLOSED (the gate's own refusal still wins). No longer the default (see below). */
 export const GOVERNANCE_NOT_EVALUATED: SalesNavGovernance = async (_ctx, _t, gate) =>
   (gate && gate.allowed === true ? { allowed: false, reason: 'tpig_agreement:not_evaluated' } : { allowed: false, reason: gate?.reason ?? 'legal_not_cleared' });
 
+/** The default governance: TPIG's composer over its central decision (closed while TPIG is 'off'). */
+const DEFAULT_GOVERNANCE: SalesNavGovernance = tpigSalesNavGovernance();
+
 export interface EngineSelectionDeps {
   readonly gate?: typeof salesNavRouteGate;
+  /**
+   * Who is submitting (governanceExecutionPolicy.ts): only the exact 'interactive' (a person at the browser now - the
+   * customer's own POST /api/salesnav/extractions) is interactive; anything else or missing is UNATTENDED, where the
+   * extension is chosen only on a heartbeat proven fresh within UNATTENDED_EXTENSION_LIVE_WINDOW_SECONDS.
+   */
+  readonly executionMode?: unknown;
   readonly governance?: SalesNavGovernance;
   readonly binding?: ExtensionMemberBindingPort;
   readonly presence?: ExtensionPresence;
@@ -122,7 +172,9 @@ async function engineGate(ctx: SalesNavCallerContext, t: SalesNavTransport, deps
   try { g = await (deps.gate ?? salesNavRouteGate)(ctx, t); } catch { g = { allowed: false, reason: 'gate_unreadable' }; }
   if (!g || g.allowed !== true) return { allowed: false, reason: g?.reason ?? 'gate_unreadable' };
   try {
-    const d = await (deps.governance ?? GOVERNANCE_NOT_EVALUATED)(ctx, t, g);
+    // default: TPIG's own step (governanceTpig.ts). TPIG 'off' (its default) answers decision null -> CLOSED
+    // ('tpig_agreement:not_evaluated'), exactly as GOVERNANCE_NOT_EVALUATED did; observe/enforce compose a real decision.
+    const d = await (deps.governance ?? DEFAULT_GOVERNANCE)(ctx, t, g);
     return d && d.allowed === true ? { allowed: true, reason: d.reason } : { allowed: false, reason: d?.reason ?? 'tpig_agreement:unreadable' };
   } catch {
     return { allowed: false, reason: 'tpig_agreement:unreadable' };
@@ -144,8 +196,10 @@ export async function evaluateEngineEligibility(
   if (!gates.extension.allowed) {
     why.push(`extension:${tag(gates.extension.reason)}`);
   } else {
-    const live = await (deps.presence ?? extensionSessionsPresence(store.table)).liveSessions(ctx.organizationId);
-    if (live === 'unreadable') why.push('extension:presence_unreadable');
+    // unreadable (or a throwing port) is never "no session"
+    let live: Awaited<ReturnType<ExtensionPresence['liveSessions']>>;
+    try { live = await (deps.presence ?? extensionSessionsPresence(store.table)).liveSessions(ctx.organizationId); } catch { live = 'unreadable'; }
+    if (live === 'unreadable' || !Array.isArray(live)) why.push('extension:presence_unreadable');
     else if (!live.length) why.push('extension:no_live_session');
     else {
       let found: 'eligible' | 'product' | 'member' | 'unreadable' = 'member';
@@ -169,7 +223,9 @@ export async function evaluateEngineEligibility(
     if (avail !== true) why.push(avail === 'unreadable' ? 'playwright:worker_unreadable' : 'playwright:worker_unavailable');
     else {
       let s: Awaited<ReturnType<TenantSessionEligibility['forMember']>>;
-      try { s = await (deps.sessions ?? TENANT_SESSIONS_UNAVAILABLE).forMember({ organizationId: ctx.organizationId, memberId: member }); } catch { s = { eligible: false, reason: 'unreadable' }; }
+      // default: THE rpa_sessions implementation (Workstream B), read through the same store seam as everything else
+      const sessions = deps.sessions ?? rpaTenantSessionEligibility({ table: store.table, rpaLoginDisabled: deps.rpaLoginDisabled });
+      try { s = await sessions.forMember({ organizationId: ctx.organizationId, memberId: member }); } catch { s = { eligible: false, reason: 'unreadable' }; }
       if (s && s.eligible === true) return { engine: 'rpa', reason: 'playwright_eligible', detail: 'playwright:tenant_session' };
       why.push(`playwright:session_${s && 'reason' in s ? s.reason : 'unreadable'}`);
     }
@@ -248,6 +304,9 @@ export async function submitSalesNavExtraction(
   if (idempotent && run.status !== 'queued') {
     return { outcome: 'existing_run', runId: run.id, engine: run.active_route, reason: run.engine_selection_reason, idempotent: true };
   }
-  const choice = await evaluateEngineEligibility(ctx, member, gates, deps);
+  // the execution policy narrows the presence the selection may use (unattended: a proven-fresh heartbeat only)
+  const policyDeps = withSalesNavExecutionPolicy(resolveSalesNavExecutionPolicy(deps.executionMode), deps,
+    () => extensionSessionsPresence(store.table), store.now);
+  const choice = await evaluateEngineEligibility(ctx, member, gates, policyDeps);
   return recordSelection(ctx, run, choice, idempotent, store);
 }

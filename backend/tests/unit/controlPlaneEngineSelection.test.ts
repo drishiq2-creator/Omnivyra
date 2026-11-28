@@ -35,7 +35,8 @@ async function world(over: Partial<EngineSelectionDeps> = {}) {
   const store = { table: db.table, rpc: rpc as never, now: () => NOW };
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const presence = { liveSessions: jest.fn(async () => [{ userId: USER, product: 'salesnav' as string | null }]) };
-  const deps: EngineSelectionDeps = { gate: OPEN, governance: ALLOW_TPIG as never, presence, store, ...over };
+  // Agent E: missing executionMode is UNATTENDED now; these cases are the interactive rule (the customer's own submit)
+  const deps: EngineSelectionDeps = { gate: OPEN, governance: ALLOW_TPIG as never, presence, store, executionMode: 'interactive', ...over };
   return { db, rpc, quota, store, presence, deps, runs: () => db.t.salesnav_extraction_runs };
 }
 const submit = (w: Awaited<ReturnType<typeof world>>, url = LIST, c = ctx) =>
@@ -125,11 +126,13 @@ describe('engine selection (gate stubbed open)', () => {
     w.presence.liveSessions.mockResolvedValue([{ userId: USER, product: 'linkedin_engagement' }, { userId: USER, product: null }]);
     expect(await submit(w)).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:product_not_salesnav,playwright:rpa_login_disabled' });
   });
-  it('the DEFAULT presence (extension_sessions heartbeats) cannot state the product, so it never makes the extension eligible', async () => {
-    const rows = [{ user_id: USER, last_seen: '2026-11-28T11:59:00.000Z' }];
-    const table = () => { const b: any = { select: () => b, eq: () => b, gte: () => b, limit: async () => ({ data: rows, error: null }) }; return b; };
-    expect(await extensionSessionsPresence(table as never, () => NOW).liveSessions(ORG)).toEqual([{ userId: USER, product: null }]);
-    const failing = () => { const b: any = { select: () => b, eq: () => b, gte: () => b, limit: async () => ({ data: null, error: { message: 'down' } }) }; return b; };
+  it('the DEFAULT presence reads the heartbeat PRODUCT (20270315000030): a legacy row is null (never eligible), a salesnav row says so', async () => {
+    // Agent E: this case used to pin the gap ("cannot state the product"); the product is now recorded on the heartbeat
+    const rows = [{ user_id: USER, last_seen: '2026-11-28T11:59:00', product: null }, { user_id: USER2, last_seen: '2026-11-28T11:58:00', product: 'salesnav' }];
+    const table = () => { const b: any = { select: () => b, eq: () => b, gte: () => b, order: () => b, limit: async () => ({ data: rows, error: null }) }; return b; };
+    expect(await extensionSessionsPresence(table as never, () => NOW).liveSessions(ORG)).toEqual([
+      { userId: USER, product: null, lastSeenAt: '2026-11-28T11:59:00.000Z' }, { userId: USER2, product: 'salesnav', lastSeenAt: '2026-11-28T11:58:00.000Z' }]);
+    const failing = () => { const b: any = { select: () => b, eq: () => b, gte: () => b, order: () => b, limit: async () => ({ data: null, error: { message: 'down' } }) }; return b; };
     expect(await extensionSessionsPresence(failing as never, () => NOW).liveSessions(ORG)).toBe('unreadable');
   });
   it('no live extension; Playwright today: RPA login is disabled (owner decision #17) -> customer intervention, nothing runs', async () => {

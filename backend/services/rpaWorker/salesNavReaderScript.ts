@@ -10,20 +10,24 @@ import path from 'path';
  * The script is EVALUATED (page.evaluate over CDP), not injected as a <script> tag: a page Content-Security-Policy
  * blocks an inline script tag but not a DevTools-protocol evaluation (unverified against the live site).
  *
- * PACKAGING GAP (reported, not fixed here): Dockerfile.worker copies only dist/ and templates/ into the production
- * image, and tsconfig.worker.json compiles only the backend TypeScript - lib/salesnav/*.js is NOT in the worker image. In the
- * image this loader therefore answers null and every caller fails closed (identity unreadable / reader missing)
- * until the image copies lib/salesnav (one COPY line in Dockerfile.worker, owned by another session).
+ * PACKAGING: tsconfig.worker.json compiles only the backend TypeScript, so lib/salesnav/*.js reaches the worker image
+ * ONLY through `COPY lib/salesnav ./lib/salesnav` in Dockerfile.worker (Agent E, 2026-11-28; pinned by
+ * backend/tests/unit/workerImageSalesNavReader.test.ts). In the image (WORKDIR /app, this file compiled to
+ * /app/dist/backend/services/rpaWorker) the second and third candidates below resolve /app/lib/salesnav. Without the
+ * files this loader answers null and every caller fails closed (identity unreadable / reader missing).
  */
 
 export const SALESNAV_READER_FILES = ['profileUrlClass.js', 'salesNavPageReader.js'] as const;
 
-/** Directories searched, in order: the source tree (tests, local), then the image working directory. */
-export function salesNavReaderDirs(): string[] {
+/**
+ * Directories searched, in order: the source tree (tests, local), then the image layout (dist/../lib), then the working
+ * directory. `dirname` / `cwd` are parameters only so the image layout can be proven in a test.
+ */
+export function salesNavReaderDirs(dirname: string = __dirname, cwd: string = process.cwd()): string[] {
   return [
-    path.resolve(__dirname, '..', '..', '..', 'lib', 'salesnav'),
-    path.resolve(__dirname, '..', '..', '..', '..', 'lib', 'salesnav'),
-    path.resolve(process.cwd(), 'lib', 'salesnav'),
+    path.resolve(dirname, '..', '..', '..', 'lib', 'salesnav'),
+    path.resolve(dirname, '..', '..', '..', '..', 'lib', 'salesnav'),
+    path.resolve(cwd, 'lib', 'salesnav'),
   ];
 }
 

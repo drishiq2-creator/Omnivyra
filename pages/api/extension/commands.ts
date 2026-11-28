@@ -33,6 +33,12 @@ import { resolveAccountTier } from '@/backend/services/rpaWorker/rpaAccountTier'
 import { resolveCommunityAiPlatformPolicy, decideCommunityAiExecutionPolicy } from '@/backend/services/communityAiPlatformPolicyService';
 import { checkCommunityActionContactGovernance } from '@/backend/services/communityAiContactGovernanceGate';
 import { EXTENSION_BROWSER_INGESTION_SUSPENDED, SUSPENDED_COLLECTION_COMMANDS } from '@/backend/services/extensionIngestionSuspension';
+import { recordExtensionHeartbeat } from '@/backend/services/extensionHeartbeat';
+import { salesNavLegalCleared } from '@/backend/services/salesNav/gate';
+import { engagementWriteMinimumVersionPolicy, meetsMinimumVersion, readExtensionVersion } from '@/backend/services/extensionVersionPolicy';
+import { checkUsageBeforeExecution } from '@/backend/services/usageEnforcementService';
+
+const heartbeatTable = (name: string) => supabase.from(name);
 
 const LEASE_TTL_SECONDS = 90; // longer than the extension's 30s handler timeout + retries
 
@@ -102,6 +108,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // package polls here only because redeem echoed product 'salesnav' ("this server filters by product"). Nothing
   // is read or claimed. Legacy (no product) and 'linkedin_engagement' sessions are unchanged.
   if (session.product === 'salesnav') {
+    // the Sales Navigator package is alive: its heartbeat (product 'salesnav') is what the Control Tower reads -
+    // written only while the Sales Navigator legal switch is exactly 'true' (round 30: nothing is written under the stop)
+    let snCleared = false;
+    try { snCleared = salesNavLegalCleared('extension') === true; } catch { snCleared = false; }
+    if (snCleared) void recordExtensionHeartbeat(session, { table: heartbeatTable });
     return res.status(200).json({ success: true, commands: [] });
   }
 
@@ -122,43 +133,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // the extension is alive and polling. Stamp extension_sessions.last_seen
   // so the platform-health badge can flip from 'unverified' to 'ok' as
   // soon as the extension is loaded — not only after a successful action.
-  // Best-effort: failures here must not block command dispatch.
-  //
-  // The table has no unique index on (user_id, org_id), so we can't use
-  // upsert-on-conflict. Pattern: UPDATE → if zero rows matched, INSERT.
-  void (async () => {
-    try {
-      const nowTs = new Date().toISOString();
-      const { data: updated } = await supabase
-        .from('extension_sessions')
-        .update({ last_seen: nowTs, updated_at: nowTs })
-        .eq('user_id', session.userId)
-        .eq('org_id', session.orgId)
-        .select('id')
-        .limit(1);
-
-      if (!updated || updated.length === 0) {
-        // No prior session row for this (user, org) — likely the first
-        // poll under DEV_EXTENSION_AUTH_BYPASS, where no real redeem ever
-        // ran. Insert a minimal heartbeat row so subsequent polls can
-        // UPDATE it cleanly.
-        const tokenForRow = `heartbeat:${session.userId}:${session.orgId}`;
-        await supabase.from('extension_sessions').insert({
-          user_id: session.userId,
-          org_id: session.orgId,
-          session_token: tokenForRow,
-          last_seen: nowTs,
-          expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-          created_at: nowTs,
-          updated_at: nowTs,
-        });
-      }
-    } catch (hbErr) {
-      // Heartbeat is opportunistic. If a constraint or race means we
-      // can't write, swallow — the command flow still works.
-      console.warn('[extension/commands] heartbeat write skipped:', (hbErr as Error)?.message);
-    }
-  })();
+  // Best-effort and fire-and-forget: it never blocks command dispatch.
+  // Agent E (2026-11-28): ONE writer (extensionHeartbeat.ts) records the
+  // session's PRODUCT (from the signed token) on the row, so the Control
+  // Tower can tell a Sales Navigator session from an engagement one.
+  void recordExtensionHeartbeat(session, { table: heartbeatTable });
 
   try {
     const nowIso = new Date().toISOString();
@@ -233,6 +212,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // route) is handed out; unreadable or execution off hands out nothing.
     const policyResolution = await resolveCommunityAiPlatformPolicy();
 
+    // Agent E (2026-11-28): minimum extension version for WRITE commands (extensionVersionPolicy.ts). OFF unless
+    // ENGAGEMENT_EXTENSION_WRITE_MIN_VERSION_ENFORCED is exactly 'true'; then a build that states no version (every
+    // released build) or one below the minimum (default 1.5.3) is handed NO write command - the row stays unclaimed
+    // (provably unsent). Read-only inbox syncs are unchanged. Decided once per poll from the request header.
+    const writeVersion = meetsMinimumVersion(engagementWriteMinimumVersionPolicy(), readExtensionVersion(req));
+    // Write commands handed out (claimed) in THIS poll: the plan-limit re-check projects each one (below).
+    let writesHandedOut = 0;
+
     for (const row of data || []) {
       // ── Chain-aware step selection ────────────────────────────────────────
       // When the row carries a command_chain, dispatch the step at
@@ -260,11 +247,23 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       if (isCurrentlyDisabled(row.platform, topAction)) continue;
 
       if (!READ_ONLY_EXTENSION_ACTIONS.has(capabilityAction)) {
+        if (writeVersion.allowed === false) continue;
         const policyDecision = decideCommunityAiExecutionPolicy(policyResolution, {
           initiator: 'extension_handout',
           approved_at: ((row as any).approved_at as string | null) ?? null,
         });
         if (policyDecision.allowed === false) continue;
+
+        // Agent E (2026-11-28): the PLAN LIMIT is re-checked at hand-out with the executor's own enforcement
+        // (runExecution: checkUsageBeforeExecution, automation_executions, +1), projecting the writes already handed out
+        // in this poll. A refused row is left UNCLAIMED (provably unsent); it is offered again once usage allows.
+        // NOTE: checkUsageBeforeExecution answers allowed on its own read errors (its existing contract, unchanged).
+        const usage = await checkUsageBeforeExecution({
+          organization_id: session.orgId,
+          resource_key: 'automation_executions',
+          projected_increment: 1 + writesHandedOut,
+        });
+        if (usage.allowed === false) continue;
 
         // Round 24D / G-7 — contact governance is re-checked at hand-out,
         // the last point before the browser sends: a recipient suppressed
@@ -435,6 +434,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         continue;
       }
       if (!claimed || !claimed.id) continue; // another worker won the claim
+      if (!READ_ONLY_EXTENSION_ACTIONS.has(capabilityAction)) writesHandedOut += 1;
 
       commands.push({
         id: row.id,

@@ -30,6 +30,7 @@ export type CustomerActionCode =
   | 'pair_extension'      // sign in the Omnivyra Sales Navigator extension (the page's pair button)
   | 'connect_linkedin'    // open LinkedIn in Chrome as yourself so the extension can connect your account
   | 'sign_in_linkedin'    // LinkedIn signed the user out / asked for a check
+  | 'resume_run'          // the engine stopped before reading (paused_engine_unavailable): Resume continues it
   | 'update_extension'
   | 'accept_notice'       // the LinkedIn notice must be (re)accepted
   | 'review_needed'       // a page may have been read and was not confirmed: a review in Omnivyra first
@@ -56,6 +57,7 @@ const ACTION_TEXT: Record<CustomerActionCode, string> = {
   pair_extension: 'Sign in the Omnivyra Sales Navigator extension in Chrome (use "Sign in the Sales Navigator extension" on this page) and keep Chrome open.',
   connect_linkedin: 'Open LinkedIn in Chrome, signed in as yourself, so the Omnivyra extension can connect your LinkedIn account.',
   sign_in_linkedin: 'Sign in to LinkedIn in Chrome, then press Resume.',
+  resume_run: 'Press Resume to continue from the same page.',
   update_extension: 'Update the Omnivyra Sales Navigator extension, then start again.',
   accept_notice: 'Read and accept the LinkedIn notice on this page.',
   review_needed: 'A page may have been read but was not confirmed. It needs a review in Omnivyra before this list can continue; nothing more is read until then.',
@@ -245,6 +247,11 @@ export function describeRunExecution(run: RunExecutionInput): CustomerExecutionV
     case 'running': return view('running', 'Reading your list.');
     case 'paused_daily_cap': return view('paused', "Paused for today's limit. It continues after midnight (UTC).");
     case 'auth_expired': return view('needs_action', 'Paused: LinkedIn signed you out (or asked for a check).', ['sign_in_linkedin']);
+    // Workstream D / Agent E: the ENGINE stopped before opening the reserved page (lease unconfirmed / going offline);
+    // nothing was read on that page and the user resumes it (it continues at the same page)
+    case 'paused_engine_unavailable': return view('needs_action', engine === 'cloud_browser'
+      ? "Paused: Omnivyra's managed browser stopped before reading. Nothing was read on that page."
+      : 'Paused: the extension stopped before reading. Nothing was read on that page.', ['resume_run']);
     case 'completed': return view('finished', run.code === 'empty_first_page' ? 'Done - the list was empty.' : 'Done - the whole list was read.');
     case 'cancelled': return view('finished', 'Cancelled.');
     case 'refused':

@@ -122,7 +122,7 @@ describe('through submitSalesNavExtraction (the engine selection consuming the a
     const store = { table: db.table, rpc: rpc as never, now: () => NOW };
     await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
     const presence = { liveSessions: jest.fn(async () => [{ userId: ctx.initiatedBy, product: 'salesnav' as string | null }]) };
-    const deps: EngineSelectionDeps = { gate: realGate(env) as never, governance: gov(tpig), presence, store };
+    const deps: EngineSelectionDeps = { gate: realGate(env) as never, governance: gov(tpig), presence, store, executionMode: 'interactive' };
     const out = await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST }, deps);
     return { out, runs: db.t.salesnav_extraction_runs ?? [] };
   }

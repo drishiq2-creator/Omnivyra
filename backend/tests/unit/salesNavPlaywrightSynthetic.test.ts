@@ -155,13 +155,23 @@ describe('the Playwright reader mapping is the extension\'s (pure)', () => {
   it.each([
     [{ ok: true, outcome: 'unknown', outcome_code: 'PAGE_POSITION_MISMATCH', reader_version: 'snr-1' }, 'page_position_mismatch'],
     [{ ok: true, outcome: 'unknown', outcome_code: 'PAGE_NOT_RECOGNISED', reader_version: 'snr-1' }, 'structure_unrecognised'],
-    [{ ok: true, outcome: 'auth_expired', outcome_code: 'LOGIN_OR_CHECKPOINT', reader_version: 'snr-1' }, 'page_unconfirmed'],
-    [{ ok: true, outcome: 'refused', outcome_code: 'MEMBER_MISMATCH', reader_version: 'snr-1' }, 'page_unconfirmed'],
-    [null, 'page_unconfirmed'],
+    [{ ok: true, outcome: 'something_new', reader_version: 'snr-1' }, 'page_unconfirmed'],
   ])('%j -> unknown %s, no leads', (r, code) => {
     const stops: unknown[] = [];
     const out = readerResultToPage(r as never, LIST, 0, (s) => stops.push(s));
     expect(out).toMatchObject({ outcome: 'unknown', unknownCode: code, leads: [] });
+  });
+  // Agent E: these used to be submitted as unknown/page_unconfirmed (the driver had no pause/close channel); they are
+  // now the extension's own /pause and /close (li15Worker.js snOutcomeCall), reported by the driver under its lease
+  it.each([
+    [{ ok: true, outcome: 'auth_expired', outcome_code: 'LOGIN_OR_CHECKPOINT' }, LIST, { engineStop: 'pause', status: 'auth_expired', code: 'logged_out' }],
+    [{ ok: true, outcome: 'auth_expired' }, 'https://www.linkedin.com/checkpoint/challenge/x', { engineStop: 'pause', status: 'auth_expired', code: 'checkpoint' }],
+    [{ ok: true, outcome: 'rate_limited' }, LIST, { engineStop: 'close', status: 'rate_limited', code: 'site_rate_limit' }],
+    [{ ok: true, outcome: 'refused', outcome_code: 'MEMBER_MISMATCH' }, LIST, { engineStop: 'close', status: 'refused', code: 'member_mismatch' }],
+    [{ ok: true, outcome: 'refused', outcome_code: 'OFF_LIST' }, LIST, { engineStop: 'close', status: 'refused', code: 'url_not_allowed' }],
+    [null, LIST, { engineStop: 'close', status: 'failed', code: 'internal_error' }],
+  ])('%j at %s -> the extension stop %j (never a page with leads)', (r, finalUrl, stop) => {
+    expect(readerResultToPage(r as never, finalUrl, 0)).toMatchObject(stop);
   });
   it('a missing reader script refuses BEFORE any run is driven (no reservation consumed)', () => {
     expect(createSalesNavPlaywrightReader({ page: jsdomPage(new Map()), actingMemberUrn: URN, urlKind: 'lead_list', readerScript: () => null }))
@@ -187,15 +197,15 @@ describe('driver + Playwright reader over the JSDOM page double (always runs)', 
     expect(ingested(rpaWorld)).toEqual(ingested(extWorld));
     expect(ingested(rpaWorld)[0].records).toHaveLength(2);
   });
-  it('a page logged in as ANOTHER member ingests nothing (reader MEMBER_MISMATCH -> unknown); control above ingests', async () => {
+  it('a page logged in as ANOTHER member ingests nothing (reader MEMBER_MISMATCH -> close refused/member_mismatch); control above ingests', async () => {
     const w = await world();
     await toRpa(w);
     const stops: unknown[] = [];
     const reader = createSalesNavPlaywrightReader({ page: jsdomPage(fixtures(3, 'urn:li:fsd_profile:ACoAAAintruderMem01')), actingMemberUrn: URN, urlKind: 'lead_list', onStop: (s) => stops.push(s) });
     if (reader.ok === false) throw new Error(reader.code);
     const d = await driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, w.loopDeps);
-    expect(d.stoppedBy).toBe('refusal:PAGE_UNKNOWN');
-    expect(w.run()).toMatchObject({ status: 'unknown' });
+    expect(d.stoppedBy).toBe('close:refused');
+    expect(w.run()).toMatchObject({ status: 'refused', status_code: 'member_mismatch', uncertain_page_index: 0 });
     expect(w.ingest).not.toHaveBeenCalled();
     expect(stops).toEqual([{ outcome: 'refused', code: 'MEMBER_MISMATCH', pageIndex: 0 }]);
   });

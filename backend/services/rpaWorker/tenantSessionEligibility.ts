@@ -13,7 +13,8 @@ import { checkRpaSessionRow, type RpaSessionReauthReason } from './rpaSessionSto
  * that decrypts under the key it names and is bound to exactly this organization + platform + provider account).
  *
  * Order (each step short-circuits):
- *   1. RPA login disabled (owner decision #17)       -> ineligible 'unavailable', detail 'rpa_login_disabled'
+ *   1. RPA login disabled (owner decision #17)       -> ineligible 'login_disabled', detail 'rpa_login_disabled'
+ *      (the port's own reason since Agent E 2026-11-28; it was 'unavailable', which also meant "no source")
  *      TODAY THIS IS ALWAYS THE ANSWER: RPA_LOGIN_DISABLED is true, so no session can be eligible, whatever is stored.
  *   2. the member id is not a canonical LinkedIn member -> 'no_session', detail 'member_invalid'
  *   3. the row for (organization, 'linkedin', member) - read by ALL THREE key columns (tenant match is the query, and
@@ -34,7 +35,7 @@ export type RpaSessionEligibilityAnswer =
   | { readonly eligible: true; readonly sessionRef: string }
   | {
       readonly eligible: false;
-      readonly reason: 'unavailable' | 'no_session' | 'session_invalid' | 'unreadable';
+      readonly reason: 'login_disabled' | 'no_session' | 'session_invalid' | 'unreadable';
       /** Why, in the store's own vocabulary (never a secret). Extra to the port's shape; the port ignores it. */
       readonly detail: 'rpa_login_disabled' | 'member_invalid' | 'read_failed' | 'not_found' | RpaSessionReauthReason;
     };
@@ -53,7 +54,7 @@ export function rpaTenantSessionEligibility(deps: RpaTenantSessionEligibilityDep
 } {
   return {
     async forMember(input) {
-      if (deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED) return { eligible: false, reason: 'unavailable', detail: 'rpa_login_disabled' };
+      if (deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED) return { eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' };
       const org = typeof input?.organizationId === 'string' ? input.organizationId.trim() : '';
       const member = canonicalMemberId(input?.memberId);
       if (!org || !member) return { eligible: false, reason: 'no_session', detail: 'member_invalid' };
