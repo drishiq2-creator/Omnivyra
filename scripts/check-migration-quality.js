@@ -808,23 +808,75 @@ function setNullContradictions(sql) {
  * and nothing at apply time says so. A migration after that version which ADDs a column to the table must, in the
  * same file, GRANT UPDATE (col) and INSERT (col) on it to service_role - or say why not with
  * `-- snruns-grant-ok: <reason>` (e.g. a column only a SECURITY DEFINER function writes). Pure function.
+ *
+ * Review4 F-7: also flagged - a later TABLE-level GRANT UPDATE | INSERT | ALL [PRIVILEGES] on the table (or ON ALL
+ * TABLES IN SCHEMA public) TO service_role: it re-opens the lease columns 20270315000020 closed. Scanned too: DDL in
+ * DO $ ... $ bodies, both static and inside EXECUTE '...' / EXECUTE format('...') literals. Only a subcommand that
+ * STARTS with ADD adds a column (`ALTER COLUMN x ADD GENERATED ...` does not).
  */
 const SNRUNS_GRANT_FROM = '20270315000020';
+
+/** Split at top-level commas (outside parentheses and single-quoted literals). */
+function splitTopLevel(text) {
+  const out = [];
+  let depth = 0; let quoted = false; let cur = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quoted) { if (ch === "'") quoted = false; cur += ch; continue; }
+    if (ch === "'") { quoted = true; cur += ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) { out.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+/**
+ * Review4 F-7: the comment-stripped migration with every dollar body blanked EXCEPT the bodies of DO blocks, whose
+ * string literals are blanked except EXECUTE '...' / EXECUTE format('...') ones (kept, quotes blanked) - DDL a DO
+ * block runs, statically or dynamically. Length-preserving: offsets map 1:1 onto the original.
+ */
+function snRunsScanText(sql) {
+  const nc = stripSqlComments(sql);
+  const out = stripDollarBodies(nc).split('');
+  for (const m of nc.matchAll(/\bDO\s+(?:LANGUAGE\s+\w+\s+)?(\$[A-Za-z_]*\$)([\s\S]*?)\1/gi)) {
+    const tag = m[1];
+    const body = m[2];
+    const bodyStart = m.index + m[0].length - tag.length - body.length;
+    const keep = body.split('');
+    for (const lit of body.matchAll(/'(?:[^']|'')*'/g)) {
+      const dynamic = /\bEXECUTE\s+(?:format\s*\(\s*)?$/i.test(body.slice(0, lit.index));
+      const last = lit.index + lit[0].length - 1;
+      for (let i = lit.index; i <= last; i += 1) {
+        if (keep[i] === '\n') continue;
+        if (!dynamic || i === lit.index || i === last) keep[i] = ' ';
+      }
+    }
+    for (let i = 0; i < keep.length; i += 1) out[bodyStart + i] = keep[i];
+  }
+  return out.join('');
+}
+
 function salesNavRunsGrantViolations(sql, version) {
   if (!version || version.length !== 14 || version <= SNRUNS_GRANT_FROM) return [];
   const v = [];
   const lines = sql.split('\n');
-  const clean = stripDollarBodies(stripSqlComments(sql));
+  const clean = snRunsScanText(sql);
   const tbl = '(?:"?public"?\\.)?"?salesnav_extraction_runs"?(?![\\w])';
   const alterRe = new RegExp(`\\bALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?${tbl}([^;]*)`, 'gi');
-  const grants = [...clean.matchAll(new RegExp(`\\bGRANT\\s+([^;]*?)\\bON\\s+(?:TABLE\\s+)?${tbl}\\s+TO\\s+([^;]*)`, 'gi'))]
-    .filter((g) => roleList(g[2]).includes('service_role'))
-    .map((g) => g[1]);
+  const grantMatches = [...clean.matchAll(new RegExp(`\\bGRANT\\s+([^;]*?)\\bON\\s+(?:TABLE\\s+)?${tbl}\\s+TO\\s+([^;]*)`, 'gi'))]
+    .filter((g) => roleList(g[2]).includes('service_role'));
+  const grants = grantMatches.map((g) => g[1]);
   const granted = (priv, col) => grants.some((g) => new RegExp(`\\b${priv}\\s*\\(([^)]*)\\)`, 'gi').test(g)
     && [...g.matchAll(new RegExp(`\\b${priv}\\s*\\(([^)]*)\\)`, 'gi'))]
       .some((m) => m[1].split(',').map((c) => c.trim().replace(/"/g, '').toLowerCase()).includes(col)));
   for (const m of clean.matchAll(alterRe)) {
-    for (const a of m[1].matchAll(/\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/gi)) {
+    for (const sub of splitTopLevel(m[1])) {
+      // Review4 F-7: only a subcommand that STARTS with ADD adds something (not ALTER COLUMN x ADD GENERATED ...).
+      const a = sub.match(/^\s*ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i);
+      if (!a) continue;
       const col = a[1].toLowerCase();
       if (['constraint', 'primary', 'unique', 'check', 'foreign', 'exclude'].includes(col)) continue;
       const idx = m.index;
@@ -842,6 +894,25 @@ function salesNavRunsGrantViolations(sql, version) {
       }
     }
   }
+  // Review4 F-7: a TABLE-level UPDATE / INSERT / ALL to service_role (on the table, or on ALL TABLES IN SCHEMA public)
+  // re-opens the lease columns 20270315000020 closed.
+  const schemaGrants = [...clean.matchAll(/\bGRANT\s+([^;]*?)\bON\s+ALL\s+TABLES\s+IN\s+SCHEMA\s+([^;]*?)\s+TO\s+([^;]*)/gi)]
+    .filter((g) => roleList(g[2]).includes('public') && roleList(g[3]).includes('service_role'));
+  for (const g of [...grantMatches, ...schemaGrants]) {
+    const tableLevel = splitTopLevel(g[1]).map((x) => x.trim().replace(/\s+/g, ' ').toUpperCase())
+      .filter((x) => x === 'UPDATE' || x === 'INSERT' || x === 'ALL' || x === 'ALL PRIVILEGES');
+    if (!tableLevel.length) continue;
+    const ln = lineOf(sql, g.index);
+    if (annotated(lines, ln, 'snruns-grant-ok')) continue;
+    v.push({
+      line: ln,
+      rule: `TABLE-level GRANT ${tableLevel.join(', ')} ON public.salesnav_extraction_runs TO service_role `
+        + '- since 20270315000020 service_role holds only COLUMN-level UPDATE / INSERT on this table (the lease columns are '
+        + 'written only by the lease functions); a table-level grant re-opens the lease columns. Grant the columns by name instead.',
+      text: g[0],
+    });
+  }
+  v.sort((a, b) => a.line - b.line);
   return v;
 }
 
@@ -1022,5 +1093,6 @@ module.exports = {
   slugOf,
   // review 3 R3-6 — rule 9
   salesNavRunsGrantViolations,
+  snRunsScanText,
   SNRUNS_GRANT_FROM,
 };
