@@ -25,6 +25,7 @@ import {
 } from './salesNavClient';
 import SalesNavStoppedState from './SalesNavStoppedState';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
+import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/services/salesNav/contract';
 
 const POLL_MS = 5000;
 
@@ -52,6 +53,7 @@ export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { rec
     case 'queued': return 'Starting…';
     case 'paused_daily_cap': return "Paused for today's limit. It continues after midnight (UTC) - press Resume then.";
     case 'auth_expired': return 'LinkedIn signed you out (or asked for a check). Sign in to LinkedIn in Chrome, then press Resume.';
+    case 'paused_engine_unavailable': return 'The extension stopped before reading; press Resume.';
     case 'completed': return run.code === 'empty_first_page' ? 'Done - the list was empty.' : 'Done - the whole list was read.';
     case 'cancelled': return 'Cancelled.';
     case 'rate_limited': return 'Stopped: LinkedIn asked us to slow down. Nothing more was read; try again later.';
@@ -67,8 +69,13 @@ export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { rec
   }
 }
 
-const OPEN = new Set(['running', 'queued', 'paused_daily_cap', 'auth_expired']);
-const RESUMABLE = new Set(['paused_daily_cap', 'auth_expired']);
+/**
+ * Agent E (2026-11-28): the open / resumable sets come from THE contract (contract.ts, pure, no imports) instead of a
+ * hand-kept copy - the copy missed paused_engine_unavailable, so such a run showed "something went wrong", stopped
+ * polling and offered no Resume.
+ */
+export const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
+export const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
 export default function SalesNavExtract({ companyId }: { companyId: string }) {
   const [setup, setSetup] = useState<SalesNavSetup | null>(null);
