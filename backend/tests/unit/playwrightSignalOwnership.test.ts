@@ -175,6 +175,56 @@ describe('planted controls — the alias scanner catches indirect launches', () 
   });
 });
 
+const LAUNCHER = 'backend/services/browserRuntime/browserLauncher.ts';
+
+/** `launchBrowser(` CALLS (not its definition, not a comment line). */
+function launchBrowserCallers(file: string, src: string): string[] {
+  const out: string[] = [];
+  src.split('\n').forEach((line, i) => {
+    if (/^\s*(\/\/|\*|\/\*)/.test(line)) return;
+    if (/\bfunction\s+launchBrowser\s*\(/.test(line)) return;
+    if (/\blaunchBrowser\s*\(/.test(line)) out.push(`${file}:${i + 1}`);
+  });
+  return out;
+}
+
+/**
+ * The launcher's buildLaunchOptions() must apply withWorkerSignalOwnership() and
+ * spell none of the three flags itself (one source of truth for them).
+ */
+function launcherUsesSharedFlags(src: string): boolean {
+  const start = src.indexOf('export function buildLaunchOptions(');
+  if (start < 0) return false;
+  const end = src.indexOf('\n}\n', start);
+  const body = src.slice(start, end < 0 ? undefined : end);
+  return /\bwithWorkerSignalOwnership\s*\(/.test(body)
+    && !/handleSIG(INT|TERM|HUP)\s*:/.test(body)
+    && /from '\.\.\/playwrightLaunchOptions'/.test(src);
+}
+
+describe('planted controls — launchBrowser caller count and launcher single source', () => {
+  it('counts calls, not the definition or comments', () => {
+    const src = [
+      'export async function launchBrowser(opts: LaunchBrowserOptions): Promise<Browser> {',
+      ' * Every launch goes through launchBrowser(), so ...',
+      '// launchBrowser({ purpose: "x" })',
+      "const b = await launchBrowser({ purpose: 'a' });",
+      "browser = await launchBrowser({ purpose: 'b', playwright: pw });",
+    ].join('\n');
+    expect(launchBrowserCallers('f.ts', src)).toEqual(['f.ts:4', 'f.ts:5']);
+  });
+
+  it('flags a launcher that spells the flags itself, skips the helper, or does not import it', () => {
+    const imp = "import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';\n";
+    const body = (ret: string) => `export function buildLaunchOptions(id: string) {\n  return ${ret};\n}\n`;
+    expect(launcherUsesSharedFlags(imp + body('withWorkerSignalOwnership({ headless: true })'))).toBe(true);
+    expect(launcherUsesSharedFlags(imp + body('withWorkerSignalOwnership({ headless: true, handleSIGTERM: false })'))).toBe(false);
+    expect(launcherUsesSharedFlags(imp + body('{ headless: true, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }'))).toBe(false);
+    expect(launcherUsesSharedFlags(body('withWorkerSignalOwnership({ headless: true })'))).toBe(false);
+    expect(launcherUsesSharedFlags('export const x = 1;\n')).toBe(false);
+  });
+});
+
 function scanRepo(): Site[] {
   return repoSources().flatMap(([f, src]) => scanSource(f, src));
 }
@@ -241,11 +291,27 @@ describe('planted controls — the scanner catches a missing option', () => {
 describe('repo scan — every server-code browser launch defers shutdown signals to the worker', () => {
   const sites = scanRepo();
 
-  it('the scan finds the launch sites (non-vacuous)', () => {
-    // 8 Playwright launches + 1 Puppeteer launch at the time of writing. A floor,
-    // not an exact count, so a new (wrapped) site does not need a test edit.
-    expect(sites.length).toBeGreaterThanOrEqual(9);
-    expect(sites.some((s) => s.file === 'backend/services/rpaWorker/rpaPlaywrightRunner.ts')).toBe(true);
+  it('the scan finds the direct launch sites (non-vacuous)', () => {
+    // Reconciled with the Sales Navigator browser runtime: worker launches go
+    // through launchBrowser(), so the DIRECT sites are the launcher's own call, the
+    // web PDF export's two Playwright launches and its serverless Puppeteer launch
+    // (4 at the time of writing). A floor, so a new (wrapped) site needs no edit.
+    expect(sites.length).toBeGreaterThanOrEqual(4);
+    expect(sites.some((s) => s.file === LAUNCHER)).toBe(true);
+  });
+
+  it('worker launches go through launchBrowser() (non-vacuous caller count)', () => {
+    const callers = repoSources().flatMap(([f, src]) => launchBrowserCallers(f, src));
+    // ads, creator-render soak, reddit discovery, reddit RPA, the RPA probe and the
+    // RPA runner at the time of writing.
+    expect(callers.length).toBeGreaterThanOrEqual(6);
+    expect(callers.some((c) => c.startsWith('backend/services/rpaWorker/rpaPlaywrightRunner.ts:'))).toBe(true);
+  });
+
+  it('the launcher takes its three signal flags from the shared helper (single source)', () => {
+    const src = repoSources().find(([f]) => f === LAUNCHER)?.[1] ?? '';
+    expect(src.length).toBeGreaterThan(0);
+    expect(launcherUsesSharedFlags(src)).toBe(true);
   });
 
   it('no launch site lacks withWorkerSignalOwnership() or a reasoned exemption', () => {

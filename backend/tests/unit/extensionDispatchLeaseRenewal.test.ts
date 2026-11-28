@@ -242,8 +242,12 @@ describe('re-offer rule is gated on PROVEN client capability', () => {
     expect(commandsSrc).toMatch(/supportsRenewal[\s\S]{0,200}is\('dispatch_lease_id',\s*null\)/);
   });
 
-  it('legacy clients keep the lapsed-lease behaviour so they are not stranded', () => {
-    expect(commandsSrc).toMatch(/else[\s\S]{0,300}dispatch_lease_expires_at\.lt\./);
+  // R3 (owner 11-28): this test used to DEFEND the lapsed-lease re-offer for
+  // legacy clients ("so they are not stranded"). A lapsed lease is not proof the
+  // first holder did not send; behaviour is proven in extensionCommandsNoReofferR3.
+  it('R3: no client build is offered a lapsed claim (no expiry-based re-offer remains)', () => {
+    expect(commandsSrc).not.toMatch(/dispatch_lease_expires_at\.lt\./);
+    expect(commandsSrc).toMatch(/query = query\.is\('dispatch_lease_id',\s*null\)/);
   });
 
   it('capability is never inferred from the capability-map version', () => {

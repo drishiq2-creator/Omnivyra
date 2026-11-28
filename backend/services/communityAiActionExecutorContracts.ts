@@ -7,6 +7,7 @@ import { supabase } from '../db/supabaseClient';
 
 import { getPlaybookById } from './playbooks/playbookService';
 import { validateActionAgainstPlaybook } from './playbooks/playbookValidator';
+import { isKnownExecutionMode, normalizeExecutionModeInput, RPA_QUEUED_FOR_WORKER } from './communityAiExecutionModes';
 import { getToken } from './platformTokenService';
 import { executeRpaTask } from './rpaWorker/rpaWorkerService';
 import { logCommunityAiActionEvent } from './communityAiActionLogService';
@@ -47,7 +48,11 @@ export type CommunityAiAction = {
   parent_comment_urn?: string | null;
 };
 
+/** Closed set; the runtime list lives in communityAiExecutionModes.EXECUTION_MODES (client-safe). */
 export type ExecutionMode = 'api' | 'rpa' | 'browser' | 'manual';
+
+/** Thrown by resolveExecutionMode for a declared mode outside the closed enum (fail closed: never probed or defaulted). */
+export const EXECUTION_MODE_INVALID = 'EXECUTION_MODE_INVALID';
 
 /**
  * Canonical result status. 'executed' is reserved for PLATFORM-CONFIRMED
@@ -395,9 +400,12 @@ export const loadHistoryMetrics = async (
 export const resolveExecutionMode = async (
   action: CommunityAiAction
 ): Promise<ExecutionMode> => {
-  const declared = (action.execution_mode || '').toString().toLowerCase();
-  if (declared === 'api' || declared === 'rpa' || declared === 'browser' || declared === 'manual') {
-    return declared;
+  const declared = normalizeExecutionModeInput(action.execution_mode);
+  if (declared !== null) {
+    if (isKnownExecutionMode(declared)) return declared;
+    // Phase C: an explicit but unknown mode is refused, never silently
+    // re-routed to api/browser.
+    throw Object.assign(new Error(EXECUTION_MODE_INVALID), { code: EXECUTION_MODE_INVALID });
   }
   // No explicit mode — probe available mechanisms.
   try {
@@ -447,16 +455,21 @@ export const recordManualSimulation = (action: CommunityAiAction): ExecutionResu
  *   permissive — HTTP 2xx / no error shape and no explicit failure signals
  *                (legacy connectors — recorded as sent_unverified to reflect
  *                the absence of an explicit confirmation)
- *   failed    — everything else
+ *   unknown   — the request may have reached the provider and no definite
+ *               refusal came back (review F-1): the connector set
+ *               outcome_unknown, returned nothing at all, or a legacy shape
+ *               carries a 408/5xx status. Never 'failed' (that is retryable
+ *               and triggers the browser fallback = a second send).
+ *   failed    — everything else (a definite provider refusal / a gate)
  *
  * Returned shape:
- *   { outcome: 'verified' | 'permissive' | 'failed',
+ *   { outcome: 'verified' | 'permissive' | 'unknown' | 'failed',
  *     platform_id: string | null,
  *     error: string | null,
  *     raw: any }
  */
 type ConnectorOutcome = {
-  outcome: 'verified' | 'permissive' | 'failed';
+  outcome: 'verified' | 'permissive' | 'unknown' | 'failed';
   platform_id: string | null;
   error: string | null;
   raw: any;
@@ -464,13 +477,17 @@ type ConnectorOutcome = {
 
 const normalizeConnectorResponse = (response: any): ConnectorOutcome => {
   if (!response) {
-    return { outcome: 'failed', platform_id: null, error: 'EMPTY_RESPONSE', raw: response };
+    // The connector was called and returned nothing: nothing proves the write was not issued.
+    return { outcome: 'unknown', platform_id: null, error: 'EMPTY_RESPONSE', raw: response ?? null };
   }
   const r = response as Record<string, any>;
   const platformId: string | null = typeof r.platform_id === 'string' ? r.platform_id : null;
 
   if (r.success === true) {
     return { outcome: 'verified', platform_id: platformId, error: null, raw: response };
+  }
+  if (r.outcome_unknown === true) {
+    return { outcome: 'unknown', platform_id: platformId, error: r.error || 'PROVIDER_OUTCOME_UNKNOWN', raw: response };
   }
   if (r.success === false) {
     return { outcome: 'failed', platform_id: platformId, error: r.error || 'EXECUTION_FAILED', raw: response };
@@ -486,6 +503,9 @@ const normalizeConnectorResponse = (response: any): ConnectorOutcome => {
 
   if (looksOk) {
     return { outcome: 'permissive', platform_id: platformId, error: null, raw: response };
+  }
+  if (statusCode != null && (statusCode === 408 || statusCode >= 500)) {
+    return { outcome: 'unknown', platform_id: platformId, error: r.error || `HTTP_${statusCode}`, raw: response };
   }
   return { outcome: 'failed', platform_id: platformId, error: r.error || 'EXECUTION_FAILED', raw: response };
 };
@@ -529,6 +549,15 @@ export const runApiExecution = async (action: CommunityAiAction): Promise<Execut
     );
     const normalized = normalizeConnectorResponse(response);
 
+    if (normalized.outcome === 'unknown') {
+      // Review F-1: the connector says the request may have reached the
+      // provider (transport failure after send, 408/5xx, unreadable/empty
+      // reply). Same terminal shape as a throw: outcome unknown, no fallback.
+      return apiOutcomeUnknown(normalized.error || 'PROVIDER_OUTCOME_UNKNOWN', {
+        http_status: (normalized.raw as { http_status?: number | null } | null)?.http_status ?? null,
+        connector_response: normalized.raw,
+      });
+    }
     if (normalized.outcome === 'failed') {
       return {
         ok: false,
@@ -548,14 +577,24 @@ export const runApiExecution = async (action: CommunityAiAction): Promise<Execut
       execution_mode: 'api',
     };
   } catch (error: any) {
-    return {
-      ok: false,
-      status: 'failed',
-      error: error?.message || 'EXECUTION_FAILED',
-      execution_mode: 'api',
-    };
+    // R1 (owner 11-28): connector.executeAction was CALLED. A throw from here on
+    // (our API_EXECUTION_TIMEOUT, a socket reset, a parse error on the reply)
+    // proves nothing about the provider side: the request may have been
+    // accepted. Never 'failed' (that is retryable and triggers the browser
+    // fallback = a second send): outcome unknown, terminal everywhere.
+    return apiOutcomeUnknown(String(error?.code || error?.message || 'API_EXECUTION_THREW'), {});
   }
 };
+
+/** R1 + review F-1: the one in-memory shape of an API call whose outcome is unknown. */
+const apiOutcomeUnknown = (cause: string, evidence: Record<string, unknown>): ExecutionResult => ({
+  ok: false,
+  status: 'skipped',
+  reason: OUTCOME_UNKNOWN_REASON,
+  error: { code: OUTCOME_UNKNOWN_REASON, cause: String(cause).split(/\r?\n/)[0].slice(0, 300) },
+  response: { ...evidence, outcome_unknown: true, provider_call_started: true, execution_mode: 'api' },
+  execution_mode: 'api',
+});
 
 /**
  * Round 28 (lost-response class): an RPA run whose outcome is unknown. In
@@ -575,6 +614,9 @@ const rpaOutcomeUnknown = (cause: string, evidence: Record<string, unknown>): Ex
   response: { ...evidence, outcome_unknown: true },
   execution_mode: 'rpa',
 });
+
+/** Phase C: an RPA run queued for the browser worker (not attempted here). */
+export { RPA_QUEUED_FOR_WORKER };
 
 export const runRpaExecution = async (action: CommunityAiAction): Promise<ExecutionResult> => {
   // RPA has no DM implementation. DMs flow exclusively via the
@@ -598,6 +640,21 @@ export const runRpaExecution = async (action: CommunityAiAction): Promise<Execut
       EXECUTION_TIMEOUTS_MS.rpa,
       'RPA_EXECUTION',
     );
+    if (!rpaResult?.success && rpaResult?.queued_for_worker === true) {
+      // Phase C: this process is not the browser worker. Nothing was attempted;
+      // the task is durably queued and the worker executes it after its own
+      // gate (kill switch, approval of record, contact governance). Persisted
+      // like any deferred RPA run ('failed' + the reason), which is the status
+      // the worker's retry gate re-executes from.
+      return {
+        ok: false,
+        status: 'failed',
+        error: RPA_QUEUED_FOR_WORKER,
+        reason: 'NOT_ATTEMPTED',
+        response: { ...rpaResult, execution_mode: 'rpa', not_attempted: true, queued_for_worker: true },
+        execution_mode: 'rpa',
+      };
+    }
     if (!rpaResult?.success && rpaResult?.outcome_unknown === true) {
       // The browser already interacted (click/submit) and success could not
       // be confirmed: the reply may be live. Neither success nor failure.

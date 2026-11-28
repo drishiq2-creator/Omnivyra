@@ -5,8 +5,16 @@
  * page), the same cap (the 074 consume, idempotent per page, never refunded), the same handoff position and the same
  * ingestion rules - there is no second implementation of the loop.
  *
- *   decideNextPage  -> read (with the reserved maxLeads) | paused | stop
+ *   decideNextPage  -> read (with the reserved maxLeads) | resubmit | paused | stop
  *   submitPage      -> the page's counts, or a refusal; ingests at most the reservation, never without one
+ *
+ * Review3 R3-2 (wire contract W2): on a LEASE-MANAGED run a /next that finds its page already reserved is the SAME live
+ * holder asking again (only the reserving holder can pass the renew: a claim by anyone else with a reservation
+ * outstanding closes the run unknown/response_lost, a handoff refuses it). That page is never re-issued for reading:
+ * the answer is 'resubmit' - the holder re-POSTs the outcome it already holds to /pages. submitPage INGESTS before it
+ * RECORDS the page, so a resubmission after an ingest-then-record failure ingests the same leads again: that is
+ * idempotent at the PI layer (identical records resolve to the existing person + evidence; realschema
+ * salesnav_page_end_to_end), and a page already recorded answers page_already_recorded without ingesting anything.
  *
  * cb (2026-11-21): the reservation IS the 074 consume. Consume first, then mark the run pending. If the mark fails
  * after a granted consume, the cap stays spent and a retried decideNextPage consumes AGAIN - a double spend of cap for
@@ -15,22 +23,29 @@
 import { ingestLeadBatch } from '../leadIngestion/orchestrator';
 import { screenDiscoveredRecords, type ScreenFn } from '../prospectImportReview/screen';
 import {
-  ACCEPTED_READER_VERSIONS, canonicalMemberId, isAllowedClose, isCommandedPage, isRepeatedPage, MAX_SALESNAV_PAGE,
+  ACCEPTED_READER_VERSIONS, canonicalMemberId, isAllowedClose, isAllowedPause, isCommandedPage, isRepeatedPage, MAX_SALESNAV_PAGE,
   pageReservationRequest, pageUrlFor, SALESNAV_SOURCE,
   type SalesNavCallerContext, type SalesNavPagePosition, type SalesNavRunStatus,
 } from './contract';
-import { salesNavRouteGate } from './gate';
+import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTally';
+import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from './gate';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
-  closeSalesNavRun, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage, reserveSalesNavQuota,
-  toRunStatusView, type SalesNavRunRow, type SalesNavStoreDeps,
+  closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
+  reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow, type SalesNavStoreDeps,
 } from './store';
+import {
+  claimRunLease, instanceLeaseOwner, isRunLease, releaseRunLease, renewRunLease, stopRunNotAttempted,
+  type NotAttemptedStopStatus, type RunLease,
+} from './runLease';
 
 export type BrowserRoute = 'extension' | 'rpa';
 
 export interface SalesNavLoopDeps {
   readonly store?: SalesNavStoreDeps;
   readonly gate?: typeof salesNavRouteGate;
+  /** Round 30: the legal switch checked by submitPage (default: the strict env read). Tests only. */
+  readonly legalCleared?: typeof salesNavLegalCleared;
   readonly screen?: ScreenFn;
   readonly ingest?: typeof ingestLeadBatch;
   readonly now?: () => Date;
@@ -42,6 +57,8 @@ export interface LoopRefusal { readonly kind: 'refusal'; readonly http: number; 
 export type NextDecision =
   | { readonly kind: 'read'; readonly runId: string; readonly memberId: string; readonly pageIndex: number;
       readonly pageUrl: string; readonly position: SalesNavPagePosition; readonly maxLeads: number }
+  /** R3-2 (W2): the caller's page is already reserved by it - re-POST the outcome it holds to /pages, never re-read. */
+  | { readonly kind: 'resubmit'; readonly runId: string; readonly pageIndex: number }
   | { readonly kind: 'paused'; readonly status: SalesNavRunStatus; readonly code: string | null; readonly resumesAt?: string }
   | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null }
   | LoopRefusal;
@@ -58,9 +75,49 @@ async function runOrRefusal(org: string, runId: string | undefined, store: Sales
 }
 const isRefusal = (v: unknown): v is LoopRefusal => !!v && typeof v === 'object' && (v as LoopRefusal).kind === 'refusal';
 
+/**
+ * Review 2 S4-1 (rollout): lease enforcement is PER RUN. A run is LEASE-MANAGED once any lease function has changed
+ * its holder (claim, handoff, release, uncertain close, reconcile, engine selection): lease_generation >= 1, durable in
+ * the row, and the fence trigger never lets it decrease - so a lease-managed run can never become legacy again.
+ * A run no lease was ever taken on (generation 0: every run started by today's POST /api/salesnav/runs and driven by
+ * today's extension builds, which send no lease) keeps exactly the pre-lease behaviour; its engine writes carry
+ * LEGACY_UNLEASED (generation still 0), so a legacy writer racing a first claim changes nothing.
+ * Legacy mode is removed after an extension release that speaks the lease protocol (CONTROL-PLANE-CONTRACT.md 7).
+ */
+export function isLeaseManaged(run: Pick<SalesNavRunRow, 'lease_generation'>): boolean {
+  const g = Number((run as { lease_generation?: unknown }).lease_generation ?? 0);
+  // anything but a clean 0 (incl. an unparseable value) is treated as managed: fail toward the lease, never away
+  return !(Number.isFinite(g) && g === 0);
+}
+
+/**
+ * Workstream 4 (20270315000020): the engine must HOLD the run's lease at the generation it presents. Verified by
+ * RENEWING it (one row lock in SQL - an atomic ownership check that also extends the lease for the work that
+ * follows). Anything but 'renewed' refuses, and the engine must stop: a lost, lapsed or superseded lease is never
+ * worked around. The writes that follow (the reservation, the page record) carry the same fence, so a handoff
+ * that lands in between still changes nothing they write.
+ */
+async function leaseOrRefusal(
+  ctx: SalesNavCallerContext, run: SalesNavRunRow, lease: unknown, store: SalesNavStoreDeps,
+): Promise<RunLease | LoopRefusal> {
+  if (!isRunLease(lease)) return { kind: 'refusal', http: 409, error: 'LEASE_REQUIRED' };
+  const r = await renewRunLease(ctx, run.id, lease, store);
+  if (r.outcome === 'store_unreadable') return { kind: 'refusal', http: 503, error: 'LEASE_UNREADABLE' };
+  if (r.outcome !== 'renewed') {
+    // the current generation is NOT returned: a fenced engine must re-claim (a new generation), never adopt one
+    return { kind: 'refusal', http: 409, error: 'LEASE_FENCED', extra: { reason: r.outcome } };
+  }
+  return lease;
+}
+
 /** The server's decision for the NEXT page of a run, for the route that holds it. */
 export async function decideNextPage(
-  ctx: SalesNavCallerContext, runId: string | undefined, input: { route: BrowserRoute; attestedMemberId: unknown },
+  ctx: SalesNavCallerContext, runId: string | undefined,
+  input: {
+    route: BrowserRoute; attestedMemberId: unknown;
+    /** The engine's run lease (owner + fencing generation). Required before anything is reserved or re-issued. */
+    lease?: unknown;
+  },
   deps: SalesNavLoopDeps = {},
 ): Promise<NextDecision> {
   const store = deps.store ?? {};
@@ -76,25 +133,40 @@ export async function decideNextPage(
   // a Cancel (or any close) STOPS the next page for every route
   if (run.status !== 'running') return { kind: 'stop', status: run.status, code: run.status_code };
 
+  // Review 2 S4-6: on a lease-managed run the lease comes FIRST - before any decision that WRITES (the member-mismatch,
+  // gate and command closes below). The member-mismatch close is decided from the request BODY (attestedMemberId),
+  // so an unfenced caller (a lapsed or superseded holder, another instance) must not be able to trigger it: it is
+  // refused here and changes nothing. Every close below also carries the fence, so it applies only for the live
+  // holder. A legacy run (S4-1) keeps the pre-lease order; its closes carry LEGACY_UNLEASED.
+  let lease: SalesNavEngineFence = LEGACY_UNLEASED;
+  if (isLeaseManaged(run)) {
+    const held = await leaseOrRefusal(ctx, run, input.lease, store);
+    if (isRefusal(held)) return held;
+    lease = held;
+  }
   if (canonicalMemberId(input.attestedMemberId) !== run.member_id) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'member_mismatch' }, store);
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'member_mismatch', fence: lease }, store);
     return { kind: 'stop', status: 'refused', code: 'member_mismatch' };
   }
   const gate = await (deps.gate ?? salesNavRouteGate)(ctx, input.route);
   if (!gate.allowed) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed' }, store);
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed', fence: lease }, store);
     return { kind: 'stop', status: 'refused', code: 'gate_closed' };
   }
   const pageIndex = run.next_page_index;
   const commanded = pageUrlFor(run.canonical_url, pageIndex);
   if (!commanded) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'failed', code: 'internal_error' }, store);
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'failed', code: 'internal_error', fence: lease }, store);
     return { kind: 'stop', status: 'failed', code: 'internal_error' };
   }
 
+  // R3-2 (W2): the live holder (the renew above passed) asks for a page it has already reserved: never a second read
+  if (isLeaseManaged(run) && run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
+    return { kind: 'resubmit', runId: run.id, pageIndex };
+  }
   let granted: number;
   if (run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
-    granted = run.pending_granted;                       // idempotent re-issue: NO second consume
+    granted = run.pending_granted;                       // LEGACY run (S4-1): idempotent re-issue, NO second consume
   } else {
     const ask = pageReservationRequest({
       pageIndex, listTotal: run.list_total, readSoFar: run.leads_read,
@@ -103,11 +175,11 @@ export async function decideNextPage(
     const quota = await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested) }, store);
     if (quota.granted <= 0) {
       // ONLY the quota granting 0 pauses for the cap (never a computed 0)
-      await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap' }, store);
+      await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap', fence: lease }, store);
       return { kind: 'paused', status: 'paused_daily_cap', code: 'daily_cap', resumesAt: nextUtcMidnight(now) };
     }
     granted = Math.min(MAX_SALESNAV_PAGE, quota.granted);
-    const marked = await markPendingReservation(ctx, { runId: run.id, pageIndex, granted, totalUnreliable: ask.totalUnreliable }, store);
+    const marked = await markPendingReservation(ctx, { runId: run.id, pageIndex, granted, totalUnreliable: ask.totalUnreliable, fence: lease }, store);
     // the cap is SPENT either way; a retry consumes again (header) - say so, never "nothing happened"
     if (marked !== 'ok') return { kind: 'refusal', http: 503, error: 'RESERVATION_NOT_RECORDED', extra: { capConsumed: granted } };
   }
@@ -125,6 +197,8 @@ export interface SubmitPageInput {
   readonly leads: unknown;
   readonly readerVersion: unknown;
   readonly attestedMemberId: unknown;
+  /** The engine's run lease (owner + fencing generation): verified before anything is read, screened or ingested. */
+  readonly lease?: unknown;
 }
 
 export type SubmitResult =
@@ -135,6 +209,14 @@ export type SubmitResult =
 export async function submitPage(
   ctx: SalesNavCallerContext, runId: string | undefined, input: SubmitPageInput, deps: SalesNavLoopDeps = {},
 ): Promise<SubmitResult> {
+  // Round 30 / P0-1: the legal switch FIRST, for every browser route (the extension handler checks it too; the
+  // in-process RPA route reaches here directly). Before any read, so a stopped transport ingests nothing and reveals
+  // nothing; fail closed on any value but the exact 'true'. The next decideNextPage closes the run (gate_closed).
+  let cleared = false;
+  try { cleared = (deps.legalCleared ?? salesNavLegalCleared)(input.route) === true; } catch { cleared = false; }
+  if (!cleared) {
+    return { kind: 'refusal', http: 403, error: SALESNAV_LEGAL_STOP_BODY.error, extra: { reason: SALESNAV_LEGAL_STOP_BODY.reason } };
+  }
   const store = deps.store ?? {};
   const now = (deps.now ?? (() => new Date()))();
   const loaded = await runOrRefusal(ctx.organizationId, runId, store);
@@ -142,6 +224,15 @@ export async function submitPage(
   const run = loaded;
   if (run.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE', extra: { heldBy: run.active_route } };
   if (run.status !== 'running') return { kind: 'refusal', http: 409, error: 'RUN_NOT_RUNNING', extra: { status: run.status } };
+  // Workstream 4: a fenced engine's page is neither ingested nor allowed to end the run. The renew also extends
+  // the lease for the screen + ingest below; every write after it carries the same fence. A LEGACY run (S4-1) keeps
+  // the pre-lease behaviour; its writes carry LEGACY_UNLEASED (they apply only while no lease was ever taken).
+  let lease: SalesNavEngineFence = LEGACY_UNLEASED;
+  if (isLeaseManaged(run)) {
+    const held = await leaseOrRefusal(ctx, run, input.lease, store);
+    if (isRefusal(held)) return held;
+    lease = held;
+  }
   const view = async () => {
     const after = await loadRun(ctx.organizationId, run.id, store);
     return after && after !== 'unreadable' ? toRunStatusView(after, now) : null;
@@ -152,11 +243,11 @@ export async function submitPage(
     let closed: boolean;
     if (status === 'unknown') {
       const r = await recordSalesNavPage(ctx, { runId: run.id, pageIndex: run.next_page_index, outcome: 'unknown', hasNextPage: null,
-        listTotal: null, leadKeys: [], unknownCode: code }, store);
+        listTotal: null, leadKeys: [], unknownCode: code, fence: lease }, store);
       // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back
       closed = !('reason' in r);
     } else {
-      closed = (await closeSalesNavRun(ctx, { runId: run.id, status, code }, store)) === 'ok';
+      closed = (await closeSalesNavRun(ctx, { runId: run.id, status, code, fence: lease }, store)) === 'ok';
     }
     return { kind: 'refusal', http, error, extra: { closed, code, run: await view() } };
   };
@@ -171,6 +262,11 @@ export async function submitPage(
     return closeWith('unknown', code, 200, 'PAGE_UNKNOWN');
   }
   const pageIndex = Number(input.pageIndex);
+  // R3-2 (W2): a resubmission of a page that was recorded meanwhile ingests nothing and says so (not a refusal: the
+  // outcome the client holds IS on the run)
+  if (Number.isInteger(pageIndex) && pageIndex >= 0 && pageIndex < run.next_page_index) {
+    return { kind: 'ok', http: 200, body: { recorded: false, reason: 'page_already_recorded', pageIndex, run: await view() } };
+  }
   // no reservation for this page -> nothing is ingested (a page without a decideNextPage, or a replay of a spent page)
   if (run.pending_page_index !== pageIndex || typeof run.pending_granted !== 'number') {
     return { kind: 'refusal', http: 409, error: 'NO_RESERVATION' };
@@ -208,17 +304,19 @@ export async function submitPage(
       organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records: screened.toIngest,
       ingestionRunId: run.id, now: capturedAt,
     });
-    for (const o of batch.outcomes) {
-      if (!o.ok) failed += 1;
-      else if (o.provenanceOutcome === 'created') created += 1;
-      else if (o.provenanceOutcome === 'changed') updated += 1;
-      else unchanged += 1;
-    }
+    // Round 30 / P0-2: "created" counts canonical PROSPECTS the resolver created (prospectOutcome), once each - not
+    // new EVIDENCE rows (provenanceOutcome), which counted a new source record for an existing prospect as a new
+    // lead. Every outcome lands in exactly one bucket, so accepted = created + updated + skipped + held + ... holds.
+    const t = tallyProspectOutcomes(batch.outcomes);
+    created = t.newProspects;
+    updated = t.updated + t.withoutProspect + t.unclassified;
+    unchanged = t.unchanged;
+    failed = t.rejected;
   }
   const skippedDuplicates = skippedInRun + screened.skippedDuplicates + unchanged;
   const recorded = await recordSalesNavPage(ctx, {
     runId: run.id, pageIndex, outcome: 'ok', hasNextPage: typeof input.hasNextPage === 'boolean' ? input.hasNextPage : null,
-    listTotal: input.listTotal, leadKeys: keys,
+    listTotal: input.listTotal, leadKeys: keys, fence: lease,
     counts: {
       leads_read: raw.length, accepted: withinCap.length, rejected: rejected + failed, created_count: created,
       updated_count: updated, held_for_review: screened.heldForReview, skipped_duplicates: skippedDuplicates,
@@ -253,11 +351,49 @@ export const ROUTE_REPORTABLE_CLOSES = [
   ['failed', 'internal_error'], ['failed', 'transport_error'],
 ] as const;
 
-export type ReportResult = { readonly kind: 'ok' } | { readonly kind: 'already_closed' } | LoopRefusal;
+export type ReportResult =
+  /** pageDisposition: 'not_attempted' when the outstanding reservation was released as never attempted (W3). */
+  | { readonly kind: 'ok'; readonly pageDisposition?: 'not_attempted' }
+  | { readonly kind: 'already_closed' } | LoopRefusal;
+
+/** Review 3 R3-3 (wire contract W3): what the engine says about its outstanding reservation when it stops. */
+export type PageDisposition = 'not_attempted' | 'attempted';
+
+/**
+ * W3: a stop from the LIVE fenced holder that says its reserved page was NOT attempted releases that reservation
+ * without recording it as uncertain (salesnav_run_lease_stop_not_attempted: one locked update, the SQL re-checks the
+ * holder, its generation, its expiry and the page). 'attempted', an absent / unknown disposition, a legacy run, no
+ * reservation, or ANY other answer from the function -> null: the caller does today's stop (uncertain - fail safe).
+ */
+async function stopNotAttemptedOrNull(
+  ctx: SalesNavCallerContext, run: SalesNavRunRow, fence: SalesNavEngineFence, disposition: unknown,
+  stop: { status: NotAttemptedStopStatus; code: string; retryAfterAt?: string | null }, store: SalesNavStoreDeps,
+): Promise<ReportResult | null> {
+  if (disposition !== 'not_attempted' || 'legacy' in fence) return null;
+  if (run.pending_page_index === null || run.pending_page_index === undefined) return null;
+  const r = await stopRunNotAttempted(ctx, run.id, { lease: fence, pageIndex: run.pending_page_index, ...stop }, store);
+  return r.outcome === 'released_not_attempted' ? { kind: 'ok', pageDisposition: 'not_attempted' } : null;
+}
+
+/**
+ * Review 2 S4-6: a ROUTE's stop report (pause / close) on a lease-managed run is accepted only from the holder of the
+ * presented lease - checked against the loaded row (no renew: stopping needs no more time) and then carried as the
+ * write's fence, so the database re-checks it atomically. A legacy run (S4-1) keeps the pre-lease behaviour; its
+ * write carries LEGACY_UNLEASED. A USER's Cancel (uiRoutes / the extension cancel) is not a route report: unfenced.
+ */
+function reportFence(run: SalesNavRunRow, lease: unknown, now: Date): SalesNavEngineFence | LoopRefusal {
+  if (!isLeaseManaged(run)) return LEGACY_UNLEASED;
+  if (!isRunLease(lease)) return { kind: 'refusal', http: 409, error: 'LEASE_REQUIRED' };
+  const exp = Date.parse(String(run.lease_expires_at ?? ''));
+  const held = run.lease_owner === lease.owner && Number(run.lease_generation) === lease.generation
+    && Number.isFinite(exp) && exp > now.getTime();
+  return held ? lease : { kind: 'refusal', http: 409, error: 'LEASE_FENCED', extra: { reason: 'lease_lost' } };
+}
 
 /** A route reports LinkedIn logged out / checkpoint: the run STOPS (auth_expired) and the user is told. */
 export async function reportPause(
-  ctx: SalesNavCallerContext, runId: string | undefined, input: { route: BrowserRoute; status: unknown; code: unknown },
+  ctx: SalesNavCallerContext, runId: string | undefined,
+  input: { route: BrowserRoute; status: unknown; code: unknown; lease?: unknown; pageDisposition?: unknown },
   deps: SalesNavLoopDeps = {},
 ): Promise<ReportResult> {
   const store = deps.store ?? {};
@@ -266,7 +402,12 @@ export async function reportPause(
   if (loaded.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE' };
   // a route reports ONLY auth_expired; the daily-cap pause is the server's (decideNextPage)
   if (input.status !== 'auth_expired') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
-  const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status: 'auth_expired', code: String(input.code) }, store);
+  const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
+  if (isRefusal(fence)) return fence;
+  if (!isAllowedPause('auth_expired', input.code)) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
+  const released = await stopNotAttemptedOrNull(ctx, loaded, fence, input.pageDisposition, { status: 'auth_expired', code: String(input.code) }, store);
+  if (released) return released;
+  const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status: 'auth_expired', code: String(input.code), fence }, store);
   if (r === 'ok') return { kind: 'ok' };
   if (r === 'code_not_allowed') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
   if (r === 'unreadable') return { kind: 'refusal', http: 503, error: 'STORE_UNREADABLE' };
@@ -276,7 +417,8 @@ export async function reportPause(
 /** A route reports a terminal outcome from the allowlist; the status comes from the matched pair, never a cast. */
 export async function reportClose(
   ctx: SalesNavCallerContext, runId: string | undefined,
-  input: { route: BrowserRoute; status: unknown; code: unknown; retryAfterAt?: unknown }, deps: SalesNavLoopDeps = {},
+  input: { route: BrowserRoute; status: unknown; code: unknown; retryAfterAt?: unknown; lease?: unknown; pageDisposition?: unknown },
+  deps: SalesNavLoopDeps = {},
 ): Promise<ReportResult> {
   const store = deps.store ?? {};
   const loaded = await runOrRefusal(ctx.organizationId, runId, store);
@@ -284,11 +426,96 @@ export async function reportClose(
   if (loaded.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE' };
   const pair = ROUTE_REPORTABLE_CLOSES.find(([s, c]) => s === input.status && c === input.code);
   if (!pair) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
+  const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
+  if (isRefusal(fence)) return fence;
+  const retryAfterAt = typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null;
+  const released = await stopNotAttemptedOrNull(ctx, loaded, fence, input.pageDisposition, { status: pair[0], code: pair[1], retryAfterAt }, store);
+  if (released) return released;
   const r = await closeSalesNavRun(ctx, {
     runId: loaded.id, status: pair[0], code: pair[1],
-    retryAfterAt: typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null,
+    retryAfterAt: typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null, fence,
   }, store);
   if (r === 'ok') return { kind: 'ok' };
   if (r === 'unreadable') return { kind: 'refusal', http: 503, error: 'STORE_UNREADABLE' };
   return { kind: 'already_closed' };
+}
+
+// -- the in-process engine driver (Workstream 4): ONE lease, the SAME loop ------------------------------------------
+
+/** What the server commands an in-process engine to read (the 'read' decision, minus the member). */
+export interface EnginePageCommand {
+  readonly runId: string; readonly pageIndex: number; readonly pageUrl: string;
+  readonly position: SalesNavPagePosition; readonly maxLeads: number;
+}
+
+/** The page an in-process engine read. Synthetic in tests; the Playwright reader in production (not wired here). */
+export type EngineReadPage = (cmd: EnginePageCommand) => Promise<Omit<SubmitPageInput, 'route' | 'lease' | 'pageIndex' | 'attestedMemberId'>>;
+
+export interface DriveResult {
+  /** Why the driver stopped: 'lease:<outcome>' | 'refusal:<ERROR>' | 'paused:<status>' | 'stop:<status>' | 'read_failed' | 'max_pages'. */
+  readonly stoppedBy: string;
+  readonly pagesSubmitted: number;
+  /** Whether the driver gave its lease back (never after losing it: the lease is then not its to give). */
+  readonly released: boolean;
+}
+
+/**
+ * Drive a run in-process (the Playwright worker's side; the extension drives the same decideNextPage / submitPage
+ * over HTTP). Claim the lease, then per page: decideNextPage -> readPage -> submitPage, every step under the lease.
+ * It STOPS on the first refusal - above all a LEASE_* refusal (lost, lapsed or superseded lease): it never re-claims
+ * on its own and never continues a run it no longer holds. A read that throws is submitted as unknown
+ * (page_unconfirmed): the page may have been read, so it is never retried.
+ */
+export async function driveRunUnderLease(
+  ctx: SalesNavCallerContext, runId: string,
+  input: {
+    /** The engine PROCESS identity (workerLeaseOwner). The drive claims as `<owner>.<instance>` (review 2 S4-5). */
+    engine: BrowserRoute; owner: string; attestedMemberId: unknown; readPage: EngineReadPage; maxPages?: number;
+    /** The engine's own page-reader version (sent with a read that failed; a page states its own). */
+    readerVersion: string;
+    /** This drive's instance id (default: a fresh random one per call), so two drives are two holders. */
+    instanceId?: string;
+  },
+  deps: SalesNavLoopDeps = {},
+): Promise<DriveResult> {
+  const store = deps.store ?? {};
+  // S4-5: the holder is THIS drive, not the process - a second drive of the same run in the same process (same
+  // worker id + boot nonce) is a different owner and is refused while this one's lease is live
+  const owner = instanceLeaseOwner(input.owner, input.instanceId);
+  if (!owner) return { stoppedBy: 'lease:owner_invalid', pagesSubmitted: 0, released: false };
+  const claimed = await claimRunLease(ctx, runId, { engine: input.engine, owner }, store);
+  if ((claimed.outcome !== 'claimed' && claimed.outcome !== 'already_held') || typeof claimed.generation !== 'number') {
+    return { stoppedBy: `lease:${claimed.outcome}`, pagesSubmitted: 0, released: false };
+  }
+  const lease: RunLease = { owner, generation: claimed.generation };
+  let pagesSubmitted = 0;
+  let stoppedBy = 'max_pages';
+  for (let i = 0; i < (input.maxPages ?? 40); i += 1) {
+    const d = await decideNextPage(ctx, runId, { route: input.engine, attestedMemberId: input.attestedMemberId, lease }, deps);
+    if (d.kind === 'refusal') { stoppedBy = `refusal:${(d as LoopRefusal).error}`; break; }
+    // R3-2: this driver submits every page it read before asking again, so a resubmit means it lost the outcome: stop
+    // (the reservation stays outstanding; it is never re-read)
+    if (d.kind === 'resubmit') { stoppedBy = `resubmit:${(d as { pageIndex: number }).pageIndex}`; break; }
+    if (d.kind !== 'read') { stoppedBy = `${d.kind}:${(d as { status: string }).status}`; break; }
+    const cmd = d as Extract<NextDecision, { kind: 'read' }>;
+    let page: Awaited<ReturnType<EngineReadPage>>;
+    try {
+      page = await input.readPage({ runId: cmd.runId, pageIndex: cmd.pageIndex, pageUrl: cmd.pageUrl, position: cmd.position, maxLeads: cmd.maxLeads });
+    } catch {
+      await submitPage(ctx, runId, {
+        route: input.engine, pageIndex: cmd.pageIndex, finalUrl: null, outcome: 'unknown', unknownCode: 'page_unconfirmed',
+        hasNextPage: null, listTotal: null, leads: [], readerVersion: input.readerVersion, attestedMemberId: input.attestedMemberId, lease,
+      }, deps);
+      stoppedBy = 'read_failed';
+      break;
+    }
+    const s = await submitPage(ctx, runId, { ...page, route: input.engine, pageIndex: cmd.pageIndex, attestedMemberId: input.attestedMemberId, lease }, deps);
+    if (s.kind === 'refusal') { stoppedBy = `refusal:${(s as LoopRefusal).error}`; break; }
+    pagesSubmitted += 1;
+    const after = (s as Extract<SubmitResult, { kind: 'ok' }>).body.run as { status?: string } | null;
+    if (after && after.status !== 'running') { stoppedBy = `stop:${after.status}`; break; }
+  }
+  if (stoppedBy.startsWith('refusal:LEASE_')) return { stoppedBy, pagesSubmitted, released: false };
+  const rel = await releaseRunLease(ctx, runId, lease, store);
+  return { stoppedBy, pagesSubmitted, released: rel.outcome === 'released' };
 }

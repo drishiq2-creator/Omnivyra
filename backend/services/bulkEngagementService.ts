@@ -36,6 +36,7 @@ import { isThreadActionable } from './engagementThreadService';
 import { isDmMessageType } from '../../lib/engagement/messageRoles';
 import { createHash } from 'crypto';
 import { resolveEngagementAuthorIdentity, personIdentityMetadata } from './communityAiContactGovernanceGate';
+import { refusePriorOrInFlightSend } from './bulkEngagementPriorSendGuard';
 
 const MAX_BULK_BATCH = 20;
 
@@ -80,6 +81,8 @@ export type BulkSendOutcome =
   | 'skipped_capability'
   /** A browser-mode send for this exact target is already queued for delivery. */
   | 'skipped_already_dispatched'
+  /** Review F-6: an earlier send to this exact target has an unknown / unconfirmed outcome (or that state is unreadable). */
+  | 'skipped_outcome_unknown'
   | 'failed_dispatch';
 
 export async function sendReply(
@@ -176,64 +179,13 @@ export async function sendReply(
   const executionMode = capability.mode ?? (isDm ? 'browser' : 'api');
   const targetId = message.platform_message_id ?? messageId;
 
-  // ── In-flight browser-dispatch guard (P1.1) ─────────────────────────────
-  //    A browser-mode action (every supported DM) is "queued" purely by its
-  //    community_ai_actions row: prepareBrowserDispatch has no side effect, and
-  //    persistExecutionResult maps 'dispatched' → status 'pending', which is
-  //    exactly what /api/extension/commands claims.
-  //
-  //    The executor's idempotency key does NOT protect this. Dedup is detected
-  //    at PERSIST time, which runs AFTER runExecution and — critically — after
-  //    auto_insert has already written a fresh `pending` + `browser` row. On a
-  //    second invocation the unique-index collision prevents that new row from
-  //    being STAMPED, but leaves it pending and claimable. The extension then
-  //    sends a second DM. The key protects the ledger, not the person's inbox.
-  //
-  //    So before dispatching we ask whether this exact target already has an
-  //    unclaimed/unfinished browser action. Uses existing state only — no new
-  //    table, no fabricated message, no invented platform_message_id. The
-  //    partial index idx_community_ai_actions_dispatch_pending
-  //    (organization_id, status, execution_mode, …) WHERE status='pending' AND
-  //    execution_mode='browser' makes this a bounded, company-scoped lookup.
-  //
-  //    Comments are untouched: they dispatch via 'api' and close through the
-  //    self-reply mirror below, which already prevents a second send.
-  if (executionMode === 'browser') {
-    const { data: inFlight } = await supabase
-      .from('community_ai_actions')
-      .select('id')
-      .eq('organization_id', organizationId)
-      .eq('status', 'pending')
-      .eq('execution_mode', 'browser')
-      .eq('platform', normalizedPlatform)
-      .eq('action_type', capabilityAction)
-      .eq('target_id', targetId)
-      .limit(1)
-      .maybeSingle();
-    if (inFlight) {
-      void logAuditEvent({
-        operation: 'INSERT',
-        table: 'engagement_bulk_reply_rejected',
-        companyId: organizationId,
-        userId: userId ?? 'unknown',
-        success: false,
-        errorMessage: 'Bulk dispatch skipped: an identical send is already queued for delivery',
-        metadata: {
-          platform: normalizedPlatform,
-          action: capabilityAction,
-          thread_id: message.thread_id,
-          target_id: targetId,
-          prior_action_id: (inFlight as { id?: string }).id ?? null,
-          code: 'DISPATCH_ALREADY_IN_FLIGHT',
-        },
-      }).catch(() => {});
-      return {
-        ok: false,
-        error: 'A reply to this conversation is already queued for delivery',
-        outcome: 'skipped_already_dispatched',
-      };
-    }
-  }
+  // P1.1 in-flight browser-dispatch guard + review F-6 / review2 S1-4 prior-send
+  // guard (bulkEngagementPriorSendGuard): both fail closed on a read error.
+  const priorSendRefusal = await refusePriorOrInFlightSend({
+    organizationId, userId: userId ?? null, platform: normalizedPlatform, actionType: capabilityAction,
+    targetId: String(targetId), threadId: message.thread_id, executionMode,
+  });
+  if (priorSendRefusal) return priorSendRefusal;
 
   // Round 26 (S-2): bulk replies reach the AUTHOR of the message replied to (the DM recipient for a DM thread).
   // Stamp that person so every governance boundary checks them, not the comment URN. A read error refuses the
@@ -360,6 +312,7 @@ export async function bulkReplyThreads(
     skipped_unauthorized: 0,
     skipped_capability: 0,
     skipped_already_dispatched: 0,
+    skipped_outcome_unknown: 0,
     skipped_no_message: 0,
     failed_generation: 0,
     failed_dispatch: 0,

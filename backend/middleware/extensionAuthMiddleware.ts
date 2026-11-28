@@ -17,10 +17,27 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import {
   verifyExtensionSessionToken,
   verifyExtensionRequestSignature,
+  type ExtensionSessionPayload,
 } from '@/backend/services/extensionSessionService';
 import { supabase } from '@/backend/db/supabaseClient';
+import { capturedRawBody } from './extensionRawBody';
+import { checkExtensionMembership } from '@/backend/services/extensionMembershipService';
+
+/** validate's 403 body text; core/authBridge.js VALIDATE_DEAD_403 maps exactly this string to ORG_ACCESS_REVOKED. */
+export const EXTENSION_ACCESS_DENIED_ERROR = 'Access denied to organization';
 
 function take(h: string | string[] | undefined) { return (Array.isArray(h) ? h[0] : h) || ''; }
+
+/** The bytes to hash for the signature, or null when they cannot be known exactly. */
+function signedBodyBytes(req: NextApiRequest): Buffer | null {
+  const raw = capturedRawBody(req);
+  if (raw) return raw;
+  // No capture. A GET/HEAD carries no body (fetch forbids one; the extension signs ''): hash the empty string, as
+  // before. Anything else would need a re-serialisation - refuse.
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD') return Buffer.alloc(0);
+  return null;
+}
 
 async function inferDevBypassOrgId(req: NextApiRequest): Promise<string | null> {
   const path = (req.url || '').split('?')[0] || '';
@@ -54,7 +71,41 @@ async function inferDevBypassOrgId(req: NextApiRequest): Promise<string | null> 
   return null;
 }
 
-export async function requireExtensionAuth(req: NextApiRequest, res: NextApiResponse) {
+/**
+ * Review S-1: the ONLY routes that may accept an outcome report without an active membership
+ * (requireExtensionAuth(req, res, { membership: 'report-outcome' })). Matched against the SIGNED pathname. Adding a
+ * route here is a security decision: it must report the outcome of work its session already holds, never hand out,
+ * renew or start work (dispatch/renew, commands, /next, /pages, /bind, /runs/open, /status stay strict).
+ */
+export const REPORT_OUTCOME_PATHS: ReadonlyArray<RegExp> = Object.freeze([
+  /^\/api\/extension\/action-result$/,
+  /^\/api\/salesnav\/runs\/[^/]+\/(?:pause|close|cancel)$/,
+]);
+
+/**
+ * Review3 R3-5: the run-lease route carries three actions; only RELEASE gives work back (an outcome report, like
+ * pause / close - EXTENSION-LEASE-PROTOCOL.md 2.1). claim and renew take or keep work and stay strict. The action
+ * is read from the parsed body, which the signature verified above covers byte for byte (withExtensionRawBody).
+ */
+export const REPORT_OUTCOME_RELEASE_PATH = /^\/api\/salesnav\/runs\/[^/]+\/lease$/;
+
+/** Is this SIGNED request one of the outcome reports that may run without an active membership? */
+export function isReportOutcomeRequest(path: string, body: unknown): boolean {
+  if (REPORT_OUTCOME_PATHS.some((re) => re.test(path))) return true;
+  if (!REPORT_OUTCOME_RELEASE_PATH.test(path)) return false;
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+  return b !== null && b.action === 'release';
+}
+
+export type ExtensionAuthOptions = { membership?: 'required' | 'report-outcome' };
+/** 'active': membership holds. 'report-only': only an outcome report for work this session already holds. */
+export type ExtensionAuthMembership = 'active' | 'report-only';
+
+export async function requireExtensionAuth(
+  req: NextApiRequest,
+  res: NextApiResponse,
+  options: ExtensionAuthOptions = {},
+): Promise<{ session: ExtensionSessionPayload; membership: ExtensionAuthMembership } | null> {
   // Dev bypass — short-circuit the entire HMAC/session chain when the
   // operator opts in via env. Refuses to run in production no matter what
   // the env says, so a stray flag in a deployed env can't disable auth.
@@ -90,6 +141,7 @@ export async function requireExtensionAuth(req: NextApiRequest, res: NextApiResp
         expiresAt: Date.now() + 24 * 60 * 60 * 1000,
         hmacNonce: 'dev-bypass',
       },
+      membership: 'active',
     };
   }
 
@@ -101,16 +153,25 @@ export async function requireExtensionAuth(req: NextApiRequest, res: NextApiResp
     return null;
   }
 
-  // Reconstruct raw body for signature verification. Next.js has already
-  // parsed JSON into req.body; re-serialize with stable formatting. The
-  // extension also serializes via JSON.stringify, so this matches for POST.
-  // For GET the body is empty.
-  const rawBody = req.method && req.method.toUpperCase() !== 'GET'
-    ? (req.body ? JSON.stringify(req.body) : '')
-    : '';
+  // The signature covers the EXACT bytes received (see withExtensionRawBody above).
+  // A request that cannot be signed at all (no signature headers, or a session without an HMAC nonce) is refused
+  // 401 by the verifier before any body is hashed; only a request that WOULD be hashed needs the captured bytes.
+  let rawBody = signedBodyBytes(req);
+  if (!rawBody) {
+    const signable = Boolean(take(req.headers['x-omnivyra-timestamp']) && take(req.headers['x-omnivyra-nonce'])
+      && take(req.headers['x-omnivyra-signature']) && session.hmacNonce);
+    if (signable) {
+      console.error('[extensionAuth] raw request body was not captured - route is missing withExtensionRawBody / bodyParser:false', req.url);
+      res.status(500).json({ success: false, error: 'RAW_BODY_UNAVAILABLE' });
+      return null;
+    }
+    rawBody = Buffer.alloc(0); // never hashed: the verifier refuses on the missing header / nonce first
+  }
 
+  // PATH = pathname only. The extension signs the endpoint path; its service worker appends ?organization_id= to
+  // GETs after signing. The query string is therefore unauthenticated: routes take the tenant from the session.
   const path = (req.url || '').split('?')[0] || '';
-  const verify = verifyExtensionRequestSignature({
+  const verify = await verifyExtensionRequestSignature({
     method: req.method || 'GET',
     path,
     rawBody,
@@ -121,9 +182,68 @@ export async function requireExtensionAuth(req: NextApiRequest, res: NextApiResp
   });
 
   if (!verify.ok) {
-    res.status(401).json({ success: false, error: 'SIGNATURE_INVALID', reason: verify.reason });
+    if ((verify as { status?: number }).status === 503) {
+      // The shared replay store could not answer: a transient service condition, never a signature verdict (the
+      // extension keeps its session on a 503; a 401 SIGNATURE_INVALID would sign it out).
+      res.status(503).json({ success: false, error: 'REPLAY_STORE_UNAVAILABLE', retryable: true });
+      return null;
+    }
+    res.status(401).json({ success: false, error: 'SIGNATURE_INVALID', reason: (verify as { reason?: string }).reason });
     return null;
   }
 
-  return { session };
+  // Item F: the token proves who paired and for which company AT REDEEM; it does not prove the membership still
+  // holds. Every signed route therefore re-applies the ONE extension membership rule (active role row AND active
+  // company - backend/services/extensionMembershipService.ts) for the session's pinned (user, org), after the
+  // signature (so an unsigned caller learns nothing about membership). Before this, only /validate re-checked:
+  // a suspended company's or a removed member's live session kept receiving commands, renewing leases, posting
+  // results, ingesting and driving Sales Navigator runs until the 12 h token expired.
+  // No cache: one membership + company read per signed request (the extension polls ~1/min). The platform-admin
+  // consult (bootstrap/redeem's explanatory code) is skipped here: it would add a read and change nothing.
+  let decision: unknown;
+  try {
+    decision = await checkExtensionMembership(session.userId, session.orgId, { explainPlatformAdmin: false });
+  } catch (error) {
+    console.error('[extensionAuth] membership check threw', (error as Error)?.message);
+    decision = undefined;
+  }
+  const m = decision as { ok?: unknown; outcome?: unknown; reason?: unknown } | null | undefined;
+  if (m?.ok === true) return { session, membership: 'active' };
+
+  // Review S-1: an OUTCOME REPORT for work this session already holds (action-result for its own lease; Sales
+  // Navigator pause/close/cancel for a run its member owns) is recorded even when the membership is now denied or
+  // cannot be read: refusing it loses the outcome of work that may already have happened (the client does not retry
+  // a non-ok answer) and leaves an expired, unreleased lease that a legacy client can be re-offered and resend.
+  // Signature, org pinning and the route's lease-holder / run-owner binding still apply; the route gets
+  // membership 'report-only' and must not hand out or start work. A lookup ERROR is treated the same: recording
+  // an outcome authorises nothing new. Only REPORT_OUTCOME_PATHS (+ a lease RELEASE, R3-5) may use this, whatever
+  // the caller asks.
+  if (options.membership === 'report-outcome') {
+    if (isReportOutcomeRequest(path, req.body)) {
+      console.warn('[extensionAuth] outcome report accepted without an active membership', {
+        path, orgId: session.orgId, reason: String(m?.reason ?? 'UNREADABLE'),
+      });
+      return { session, membership: 'report-only' };
+    }
+    console.error('[extensionAuth] report-outcome requested on a route outside the allowlist - refused as usual', path);
+  }
+
+  if (m?.ok === false && m.outcome === 'denied') {
+    // Definite. The error text is validate's load-bearing body: on /validate the extension maps it to
+    // ORG_ACCESS_REVOKED and signs out; on any other route a 403 is not a sign-out signal, the request is simply
+    // refused and the next validate (<= 60 s) signs the extension out. `code` / `reason` are for logs and support.
+    res.status(403).json({
+      success: false,
+      error: EXTENSION_ACCESS_DENIED_ERROR,
+      code: 'EXTENSION_MEMBERSHIP_INACTIVE',
+      reason: String(m.reason ?? 'NOT_A_MEMBER'),
+    });
+    return null;
+  }
+  // Review S-2: anything that is not ok === true and not a definite denial (lookup error, a throw, an unexpected
+  // shape) fails CLOSED but transient: a 503 keeps the extension's session (core/authBridge.js
+  // sessionInvalidationReason signs out only on 401 INVALID_SESSION / SIGNATURE_INVALID+definite reasons and on
+  // validate's 403 'Access denied to organization' / 'Extension session organization mismatch').
+  res.status(503).json({ success: false, error: 'TENANT_LOOKUP_ERROR', retryable: true });
+  return null;
 }

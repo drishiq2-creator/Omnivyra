@@ -7,14 +7,25 @@
  *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run }
  *   POST /api/salesnav/runs/:id/next        { attestedMemberId }   the SERVER decides; the 'read' answer is SIGNED
  *   POST /api/salesnav/runs/:id/pages       { pageIndex, finalUrl, outcome, ... leads, reader_version, attestedMemberId }
- *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code }
- *   POST /api/salesnav/runs/:id/close       { status, code, retryAfterAt? }   route-REPORTED terminals only
+ *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code, pageDisposition? }
+ *   POST /api/salesnav/runs/:id/close       { status, code, retryAfterAt?, pageDisposition? }   route-REPORTED terminals only
+ *     pageDisposition (W3, review 3 R3-3): 'not_attempted' | 'attempted' for the outstanding reservation; honoured only
+ *     from the LIVE fenced holder (else ignored: the page is recorded uncertain, the fail-safe default)
  *   POST /api/salesnav/runs/:id/cancel      (extension half; the session half is in uiRoutes.ts)
+ *   POST /api/salesnav/runs/:id/lease       { action: 'claim' | 'renew' | 'release', leaseInstance, leaseGeneration? }
+ *
+ * Workstream 4 (20270315000020, the run lease): /next, /pages, /pause and /close also carry { leaseGeneration,
+ * leaseInstance } (docs/automation-control-plane/EXTENSION-LEASE-PROTOCOL.md). The lease OWNER is never taken from a
+ * body - it is derived from the VERIFIED session plus the claimant's instance id (runLease.extensionLeaseOwner; review
+ * 2 S4-5: two loops of one session are two holders). On a LEASE-MANAGED run (review 2 S4-1) a missing, lost, lapsed or
+ * superseded lease refuses (409 LEASE_REQUIRED / LEASE_FENCED) before anything is reserved, read or ingested; the
+ * extension must stop and re-claim. A legacy run (no lease ever taken) keeps the pre-lease contract.
  *
  * /next (cb, 2026-11-21): the reservation IS the 074 consume (never refunded). Consume first, then mark the run
  * pending. If the mark fails after a granted consume, the cap stays spent and a RETRIED /next consumes AGAIN - a
  * double spend of cap for one page, never more than one page ingested. Owner-ruled direction: less reading, never
- * more. A /next for a page whose reservation is already outstanding RE-ISSUES it without consuming (idempotent).
+ * more. A /next for a page whose reservation is already outstanding: on a LEGACY run it RE-ISSUES it without consuming
+ * (idempotent); on a lease-managed run it answers { command: 'resubmit', pageIndex } (R3-2, wire contract W2).
  * /pages: refuses a page that has no reservation, ingests at most pending_granted leads, and clears the reservation in
  * the same update that advances the position.
  */
@@ -24,14 +35,17 @@ import { deriveExtensionHmacSecret } from '../../services/extensionSessionServic
 import type { ingestLeadBatch } from '../../services/leadIngestion/orchestrator';
 import type { ScreenFn } from '../../services/prospectImportReview/screen';
 import { resolveDailyCap } from '../../services/salesNav/contract';
-import { salesNavRouteGate } from '../../services/salesNav/gate';
+import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import {
-  decideNextPage, reportClose, reportPause, submitPage,
+  decideNextPage, isLeaseManaged, reportClose, reportPause, submitPage,
   type LoopRefusal, type NextDecision, type ReportResult, type SubmitResult,
 } from '../../services/salesNav/loop';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
+import {
+  claimRunLease, extensionLeaseOwner, isLeaseInstance, releaseRunLease, renewRunLease, type LeaseAnswer,
+} from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
-import { consumedToday, findOpenRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
 
 type ExtSession = { userId: string; orgId: string; expiresAt: number; hmacNonce?: string };
@@ -39,6 +53,8 @@ type ExtSession = { userId: string; orgId: string; expiresAt: number; hmacNonce?
 export interface SalesNavExtensionDeps {
   readonly auth?: (req: NextApiRequest, res: NextApiResponse) => Promise<{ session: ExtSession } | null>;
   readonly gate?: typeof salesNavRouteGate;
+  /** Round 30: the legal switch for /bind and /pages (default: the strict env read). Tests only. */
+  readonly legalCleared?: typeof salesNavLegalCleared;
   readonly binding?: ExtensionMemberBindingPort;
   readonly store?: SalesNavStoreDeps;
   readonly screen?: ScreenFn;
@@ -65,24 +81,112 @@ const post = (req: NextApiRequest, res: NextApiResponse): boolean => {
 const defaultSecret = (s: ExtSession): string | null =>
   (s.hmacNonce ? deriveExtensionHmacSecret({ userId: s.userId, orgId: s.orgId, expiresAt: s.expiresAt, nonce: s.hmacNonce }) : null);
 
-async function authed(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps) {
+async function authed(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps, mode: 'required' | 'report-outcome' = 'required') {
   if (!post(req, res)) return null;
   // ROUTE-AUTH-001: the primitive is INVOKED directly (provenance-checked by check-route-auth); deps only for tests
   const a = deps.auth
     ? await deps.auth(req, res)
-    : ((await requireExtensionAuth(req, res)) as unknown as { session: ExtSession } | null);
+    : ((await requireExtensionAuth(req, res, { membership: mode })) as unknown as { session: ExtSession; membership?: 'active' | 'report-only' } | null);
   if (!a) return null;                                   // the middleware already answered
   const s = a.session;
   const store = storeDepsFor(deps.binding ?? activeExtensionBinding, { ...(deps.store ?? {}), ...(deps.now ? { now: deps.now } : {}) });
-  return { s, ctx: { organizationId: s.orgId, initiatedBy: s.userId }, store, now: (deps.now ?? (() => new Date()))() };
+  return {
+    s, ctx: { organizationId: s.orgId, initiatedBy: s.userId }, store, now: (deps.now ?? (() => new Date()))(),
+    reportOnly: (a as { membership?: string }).membership === 'report-only',
+  };
+}
+
+/**
+ * Review S-1: a report-only session (membership denied / unreadable) may stop or close ONLY a run its OWN bound member
+ * runs (the member this user bound for the extension). Answers true when the handler may proceed (a missing run id or
+ * run is left to the handler's own 400/404), false after writing the refusal.
+ */
+async function reportOnlyOwnsRun(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<boolean> {
+  if (!a.reportOnly) return true;
+  const runId = runIdOf(req);
+  if (!runId) return true;
+  const run = await loadRun(a.ctx.organizationId, runId, a.store);
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!run) return true;
+  const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (run.transport !== 'extension' || !member || run.member_id !== member) {
+    res.status(403).json({ success: false, error: 'Access denied to organization', code: 'EXTENSION_MEMBERSHIP_INACTIVE', reason: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Review 2 S4-3: the lease of a run is taken, kept or given back ONLY by a session whose user has bound the run's OWN
+ * LinkedIn member (the same rule reportOnlyOwnsRun applies to a report-only session, here for EVERY session): user B
+ * of the same company, with another (or no) member bound, can neither claim nor renew user A's run. A second user
+ * bound to the SAME member is the same member owner, which is also what the Control Plane's extension eligibility
+ * accepts (salesNavEngineSelection.ts: any live session whose user is bound to the run's member). A missing run is
+ * left to the lease function's own 404.
+ */
+async function sessionMemberOwnsRun(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, runId: string, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<boolean> {
+  const run = await loadRun(a.ctx.organizationId, runId, a.store);
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!run) return true;
+  const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!member || run.member_id !== member) {
+    res.status(403).json({ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' });
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Review3 R3-8: a LEGACY run (lease_generation 0 - no lease was ever taken, so no lease function ever checked the
+ * caller) is driven only by a session whose user has bound the run's OWN member - the same rule as the lease (S4-3).
+ * Before this, user B of the same company could /next, /pages, /pause or /close user A's legacy run by its id. A
+ * lease-managed run is bound already: its lease was claimed through sessionMemberOwnsRun and every engine call is
+ * fenced to that claimant. A missing run id / run is left to the handler's own 400 / 404.
+ */
+async function legacyRunOwnedBySession(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<boolean> {
+  const runId = runIdOf(req);
+  if (!runId) return true;
+  const run = await loadRun(a.ctx.organizationId, runId, a.store);
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!run || isLeaseManaged(run)) return true;
+  const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!member || run.member_id !== member) {
+    res.status(403).json({ error: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    return false;
+  }
+  return true;
 }
 
 const memberUrn = (id: string) => `urn:li:fsd_profile:${id}`;
+
+/**
+ * Round 30 / P0-1 (closes K18): /bind and /pages stop under the legal switch, server-side. Checked AFTER the extension
+ * signature (an unsigned caller still gets the middleware's 401 and learns nothing) and BEFORE anything is read,
+ * bound or ingested. Fail closed: any value but the exact 'true', or an unreadable switch, refuses. The body is the
+ * one fixed legal-stop body - no run, binding or member state.
+ */
+function legalStop(res: NextApiResponse, deps: SalesNavExtensionDeps): boolean {
+  let cleared = false;
+  try { cleared = (deps.legalCleared ?? salesNavLegalCleared)('extension') === true; } catch { cleared = false; }
+  if (cleared) return false;
+  res.status(403).json({ ...SALESNAV_LEGAL_STOP_BODY });
+  return true;
+}
 
 // -- POST /bind ---------------------------------------------------------------------------------------------------
 export async function bindHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
+  if (legalStop(res, deps)) return;
   const out = await (deps.binding ?? activeExtensionBinding).bind(a.ctx, body(req).memberId, a.store);
   // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back
   if (!('reason' in out)) return res.status(200).json({ bound: true });
@@ -139,13 +243,24 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
 
 // -- POST /runs/:id/next - the SHARED loop decision (loop.ts), signed for the extension ---------------------------
 const loopDeps = (deps: SalesNavExtensionDeps, store: SalesNavStoreDeps) =>
-  ({ store, gate: deps.gate, screen: deps.screen, ingest: deps.ingest, now: deps.now });
+  ({ store, gate: deps.gate, legalCleared: deps.legalCleared, screen: deps.screen, ingest: deps.ingest, now: deps.now });
 const refuse = (res: NextApiResponse, r: LoopRefusal) => res.status(r.http).json({ error: r.error, ...(r.extra ?? {}) });
+/**
+ * The presented lease: the owner derived from the verified session AND the body's leaseInstance (S4-5), and the body's
+ * generation (shape-checked by the loop). No / a malformed instance -> owner null -> LEASE_REQUIRED on a lease-managed run.
+ */
+const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({
+  owner: b.leaseInstance === undefined ? null : extensionLeaseOwner(s, b.leaseInstance), generation: b.leaseGeneration,
+});
 
 export async function nextHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
-  const d = await decideNextPage(a.ctx, runIdOf(req), { route: 'extension', attestedMemberId: body(req).attestedMemberId }, loopDeps(deps, a.store));
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
+  const b = body(req);
+  const d = await decideNextPage(a.ctx, runIdOf(req), {
+    route: 'extension', attestedMemberId: b.attestedMemberId, lease: leaseOf(a.s, b),
+  }, loopDeps(deps, a.store));
   if (d.kind === 'refusal') return refuse(res, d as LoopRefusal);
   if (d.kind === 'paused') {
     const p = d as Extract<NextDecision, { kind: 'paused' }>;
@@ -154,6 +269,10 @@ export async function nextHandler(req: NextApiRequest, res: NextApiResponse, dep
   if (d.kind === 'stop') {
     const st = d as Extract<NextDecision, { kind: 'stop' }>;
     return res.status(200).json({ command: 'stop', status: st.status, code: st.code });
+  }
+  if (d.kind === 'resubmit') {
+    // R3-2 (W2): the page is already reserved by this live holder - re-POST its outcome to /pages, never re-read
+    return res.status(200).json({ command: 'resubmit', pageIndex: (d as Extract<NextDecision, { kind: 'resubmit' }>).pageIndex });
   }
   const r = d as Extract<NextDecision, { kind: 'read' }>;
   const secret = (deps.secretFor ?? defaultSecret)(a.s);
@@ -173,11 +292,13 @@ export async function nextHandler(req: NextApiRequest, res: NextApiResponse, dep
 export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
+  if (legalStop(res, deps)) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   const out = await submitPage(a.ctx, runIdOf(req), {
     route: 'extension', pageIndex: b.pageIndex, finalUrl: b.finalUrl, outcome: b.outcome, unknownCode: b.unknownCode,
     hasNextPage: b.hasNextPage, listTotal: b.listTotal, leads: b.leads, readerVersion: b.reader_version,
-    attestedMemberId: b.attestedMemberId,
+    attestedMemberId: b.attestedMemberId, lease: leaseOf(a.s, b),
   }, loopDeps(deps, a.store));
   if (out.kind === 'refusal') return refuse(res, out as LoopRefusal);
   const ok = out as Extract<SubmitResult, { kind: 'ok' }>;
@@ -188,27 +309,80 @@ export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, de
 async function report(res: NextApiResponse, r: ReportResult, okBody: Record<string, unknown>) {
   if (r.kind === 'refusal') return refuse(res, r as LoopRefusal);
   if (r.kind === 'already_closed') return res.status(409).json({ error: 'RUN_NOT_OPEN' });
-  return res.status(200).json(okBody);
+  // W3: say which disposition the server APPLIED ('not_attempted' only when the reservation was released as such)
+  const disposition = (r as { pageDisposition?: string }).pageDisposition;
+  return res.status(200).json({ ...okBody, ...(disposition ? { pageDisposition: disposition } : {}) });
 }
 
 export async function pauseHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
-  const a = await authed(req, res, deps);
+  // Review S-1: stopping/closing reports an outcome; accepted for the session's own run without an active membership.
+  const a = await authed(req, res, deps, 'report-outcome');
   if (!a) return;
+  if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
-  return report(res, await reportPause(a.ctx, runIdOf(req), { route: 'extension', status: b.status, code: b.code }, loopDeps(deps, a.store)), { paused: true });
+  return report(res, await reportPause(a.ctx, runIdOf(req), {
+    route: 'extension', status: b.status, code: b.code, lease: leaseOf(a.s, b), pageDisposition: b.pageDisposition,
+  }, loopDeps(deps, a.store)), { paused: true });
 }
 
 export async function closeHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
-  const a = await authed(req, res, deps);
+  // Review S-1: stopping/closing reports an outcome; accepted for the session's own run without an active membership.
+  const a = await authed(req, res, deps, 'report-outcome');
   if (!a) return;
+  if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   return report(res, await reportClose(a.ctx, runIdOf(req),
-    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt }, loopDeps(deps, a.store)), { closed: true });
+    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt, lease: leaseOf(a.s, b), pageDisposition: b.pageDisposition },
+    loopDeps(deps, a.store)), { closed: true });
 }
 
 // -- POST /runs/:id/cancel (extension half) -----------------------------------------------------------------------
 export async function cancelRunExtensionHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
-  const a = await authed(req, res, deps);
+  // Review S-1: cancelling stops work; accepted for the session's own run without an active membership.
+  const a = await authed(req, res, deps, 'report-outcome');
   if (!a) return;
+  if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
   return cancelRunCore(a.ctx.organizationId, a.s.userId, runIdOf(req), res, a.store);
+}
+
+// -- POST /runs/:id/lease - the extension's side of THE run lease (runLease.ts) ----------------------------------------
+const LEASE_OK = new Set(['claimed', 'already_held', 'renewed', 'released']);
+function leaseAnswer(res: NextApiResponse, r: LeaseAnswer) {
+  if (r.outcome === 'store_unreadable') return res.status(503).json({ error: 'LEASE_UNREADABLE' });
+  if (r.outcome === 'run_not_found') return res.status(404).json({ error: 'RUN_NOT_FOUND' });
+  const ok = LEASE_OK.has(r.outcome);
+  return res.status(ok ? 200 : 409).json({
+    ...(ok ? {} : { error: 'LEASE_REFUSED' }), outcome: r.outcome,
+    // the generation is returned ONLY to the holder it was issued to (a refusal never hands one out)
+    ...(ok && r.outcome !== 'released' ? { leaseGeneration: r.generation, leaseExpiresAt: r.expiresAt } : {}),
+  });
+}
+
+export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
+  const action = body(req).action;
+  // releasing STOPS work: accepted for the session's own run without an active membership (like pause / close)
+  const a = await authed(req, res, deps, action === 'release' ? 'report-outcome' : 'required');
+  if (!a) return;
+  const runId = runIdOf(req);
+  if (!runId) return res.status(400).json({ error: 'RUN_ID_REQUIRED' });
+  // S4-5: the claimant's instance id is REQUIRED - the owner is the session AND the instance (never the session alone)
+  const instance = body(req).leaseInstance;
+  if (!isLeaseInstance(instance)) return res.status(400).json({ error: 'LEASE_INSTANCE_REQUIRED' });
+  const owner = extensionLeaseOwner(a.s, instance) as string;
+  const gen = body(req).leaseGeneration;
+  if (action !== 'claim' && action !== 'renew' && action !== 'release') return res.status(400).json({ error: 'LEASE_ACTION_INVALID' });
+  // taking or keeping a lease is CONTINUING work: stopped by the legal switch like /bind and /pages - before any read
+  if (action !== 'release' && legalStop(res, deps)) return;
+  // S4-3: claim, renew AND release - only for a session whose user has bound the run's own member
+  if (!(await sessionMemberOwnsRun(a, runId, res, deps))) return;
+  if (action === 'release') {
+    if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
+    if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
+    return leaseAnswer(res, await releaseRunLease(a.ctx, runId, { owner, generation: gen }, a.store));
+  }
+  if (action === 'claim') return leaseAnswer(res, await claimRunLease(a.ctx, runId, { engine: 'extension', owner }, a.store));
+  if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
+  return leaseAnswer(res, await renewRunLease(a.ctx, runId, { owner, generation: gen }, a.store));
 }

@@ -158,6 +158,29 @@ describe('communityAiActionExecutor — manual api-mode', () => {
     expect(result.response?.api_error).toBe('LINKEDIN_RATE_LIMIT');
   });
 
+  it('R1: an API call that TIMES OUT is outcome-unknown: no browser fallback, never failed', async () => {
+    mockLinkedInExecuteAction.mockRejectedValueOnce(
+      Object.assign(new Error('API_EXECUTION_TIMEOUT'), { code: 'API_EXECUTION_TIMEOUT' }),
+    );
+    const result = await executeAction(
+      { ...baseAction(), execution_mode: 'api' },
+      true,
+      { source: 'manual', notify: false, webhook: false },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe('skipped');
+    expect(result.reason).toBe('OUTCOME_UNKNOWN');
+    expect(result.execution_mode).toBe('api');
+    expect(result.response?.fallback_from).toBeUndefined();
+    expect(result.response?.fallback_refused).toBe('API_OUTCOME_UNKNOWN');
+    expect(result.error).toMatchObject({ code: 'OUTCOME_UNKNOWN', cause: 'API_EXECUTION_TIMEOUT' });
+  });
+
+  // Review F-1: the former "socket hang up" test mocked a connector that
+  // REJECTS, which no real connector did (each caught into success:false, the
+  // actual defect). Replaced by communityAiConnectorOutcomeUnknownF1.test.ts,
+  // which drives the real connectors with a mocked fetch.
+
   it('queues LinkedIn DM triage as continue_thread, not start_new_dm', async () => {
     const result = await executeAction(
       {

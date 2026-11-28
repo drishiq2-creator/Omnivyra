@@ -28,6 +28,10 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  *     commands they do not own.
  *   - Only result.confirmed === true produces status='executed'. Any other
  *     success shape is recorded as 'sent_unverified'.
+ *   - Review3 R3-1 (wire contract W1, EXTENSION-RESULT-CONTRACT.md): a 'failed'
+ *     report whose outcome is uncertain (result.outcome_unknown === true, or
+ *     error_code LEASE_LOST_OUTCOME_UNKNOWN | TIMEOUT | HANDLER_EXCEPTION) is
+ *     persisted as skipped / OUTCOME_UNKNOWN, never 'failed' (re-sendable).
  *   - On any terminal status the lease fields are cleared so no executed
  *     row leaks stale lease metadata.
  *   - Idempotency: the Idempotency-Key header (if present) dedupes repeated
@@ -37,10 +41,13 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { createHash, randomUUID } from 'crypto';
 import { requireExtensionAuth } from '@/backend/middleware/extensionAuthMiddleware';
+import { withExtensionRawBody } from '@/backend/middleware/extensionRawBody';
 import { supabase } from '@/backend/db/supabaseClient';
 import { recordOutcome } from '@/backend/services/extensionReliabilityService';
 import { persistExecutionResult, recordExecutionMetric } from '@/backend/services/communityAiActionExecutor';
 import { mirrorOutboundDmAction } from '@/backend/services/engagementOutboundMirrorService';
+import { recordLateExtensionResultAfterResolution } from '@/backend/services/communityAiOutcomeResolution';
+import { isUncertainExtensionReport, OUTCOME_UNKNOWN_SKIP_REASON } from '@/backend/services/communityAiPersistedStatus';
 
 type NormalizedResult = {
   success: boolean;
@@ -50,6 +57,8 @@ type NormalizedResult = {
   verified_at?: string | null;
   error_code?: string | null;
   error_message?: string | null;
+  /** W1: the extension cannot tell whether the platform side effect happened. */
+  outcome_unknown?: boolean;
 };
 
 const TERMINAL_STATUSES = new Set(['executed', 'sent_unverified', 'failed', 'skipped', 'blocked']);
@@ -73,9 +82,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     return res.status(405).json({ success: false, error: 'Method not allowed' });
   }
 
-  const auth = await requireExtensionAuth(req, res);
+  // Review S-1: an outcome report for this session's OWN lease is recorded even after the company was suspended or
+  // the member removed (membership 'report-only'): losing it leaves an unknown-delivery row a legacy client can be
+  // re-offered and resend. The lease-holder binding below still applies; a report-only session never re-opens a
+  // chain for more work (it finalises the action instead).
+  const auth = await requireExtensionAuth(req, res, { membership: 'report-outcome' });
   if (!auth) return;
   const { session } = auth;
+  const reportOnly = auth.membership === 'report-only';
 
   if (!session.hmacNonce) {
     return res.status(401).json({ success: false, error: 'INVALID_SESSION', reason: 'SESSION_MISSING_HMAC_NONCE' });
@@ -109,7 +123,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   try {
     const { data: existing, error: fetchError } = await supabase
       .from('community_ai_actions')
-      .select('id, organization_id, status, platform, action_type, target_id, suggested_text, final_text, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, idempotency_key, execution_result, execution_correlation_id, command_chain, command_chain_index')
+      .select('id, organization_id, status, platform, action_type, target_id, suggested_text, final_text, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, idempotency_key, execution_result, execution_correlation_id, command_chain, command_chain_index, updated_at')
       .eq('id', commandId)
       .maybeSingle();
 
@@ -118,6 +132,30 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
     if (existing.organization_id !== session.orgId) {
       return res.status(403).json({ success: false, error: 'TENANT_SCOPE_VIOLATION' });
+    }
+
+    // Review2 S1-2: a late result for a row an OPERATOR already resolved (on this
+    // reporter's exact lease) is evidence: recorded on the row + audited, never
+    // dropped, never a status change, never a re-send.
+    if (TERMINAL_STATUSES.has(existing.status || '')) {
+      const late = await recordLateExtensionResultAfterResolution({
+        row: existing as any,
+        leaseId: submittedLeaseId,
+        holderId: deriveHolderId({ userId: session.userId, orgId: session.orgId, hmacNonce: session.hmacNonce as string }),
+        result: {
+          reported_status: status,
+          confirmed: result?.confirmed === true,
+          platform_id: result?.platform_id ?? null,
+          error_code: result?.error_code ?? null,
+          outcome_unknown: status === 'failed' && isUncertainExtensionReport(result),
+        },
+      });
+      if (late.recorded) {
+        return res.status(200).json({
+          success: true, idempotent: true, status: existing.status, operator_resolved: true,
+          late_result_recorded: true, conflicts_with_resolution: late.conflict,
+        });
+      }
     }
 
     // Idempotency replay: same key already recorded a terminal outcome.
@@ -157,13 +195,22 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (submittedLeaseId && submittedLeaseId !== rowLeaseId) {
       return res.status(409).json({ success: false, error: 'LEASE_ID_MISMATCH' });
     }
-    if (rowLeaseExpiresAt && new Date(rowLeaseExpiresAt).getTime() < Date.now()) {
+    // Review F-4: since R3 a lapsed lease is never re-claimed (every hand-out and
+    // claim requires dispatch_lease_id IS NULL, and the reaper keeps a claimed
+    // pending+browser row leased), so a row that still carries THIS reporter's
+    // exact lease id + holder after expiry is still this reporter's dispatch:
+    // its late result is the only evidence of what happened and is accepted.
+    // The persist below is a CAS on both (leaseGuard). A late report must name
+    // the lease it holds (a reporter that sends no lease id is still refused).
+    if (rowLeaseExpiresAt && new Date(rowLeaseExpiresAt).getTime() < Date.now() && submittedLeaseId !== rowLeaseId) {
       return res.status(409).json({ success: false, error: 'LEASE_EXPIRED' });
     }
 
     const isConfirmed = status === 'success' && result?.confirmed === true;
-    const finalStatus: 'executed' | 'sent_unverified' | 'failed' =
-      status === 'success' ? (isConfirmed ? 'executed' : 'sent_unverified') : 'failed';
+    // Review3 R3-1 (W1): an uncertain failure may have reached the platform: lost-response class, never 'failed'.
+    const outcomeUnknown = status === 'failed' && isUncertainExtensionReport(result);
+    const finalStatus: 'executed' | 'sent_unverified' | 'failed' | 'skipped' =
+      status === 'success' ? (isConfirmed ? 'executed' : 'sent_unverified') : outcomeUnknown ? 'skipped' : 'failed';
 
     // Surface the row's existing correlation id if one was stamped earlier
     // in the lifecycle (at /execute or at extension dispatch). If not,
@@ -197,6 +244,34 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const chain = Array.isArray(rawChain) ? rawChain : null;
     const chainIndex = Number((existing as any).command_chain_index ?? 0);
     const isIntermediateStep = !!(chain && chainIndex < chain.length - 1);
+
+    if (isIntermediateStep && status === 'success' && reportOnly) {
+      // The membership is gone: do not re-open the row for the next step (that would hand out more work). The
+      // remaining steps (the send is the LAST step of a chain) never ran, so the action is finalised as failed.
+      const stopped = await persistExecutionResult({
+        actionId: commandId,
+        organizationId: session.orgId,
+        correlationId,
+        idempotencyKey: idempotencyKey ?? existing.idempotency_key ?? null,
+        leaseGuard: { expectedLeaseId: rowLeaseId, expectedHolderId: rowHolderId },
+        rowHint: {
+          platform: existing.platform ?? null,
+          action_type: existing.action_type ?? null,
+          target_id: (existing as any).target_id ?? null,
+        },
+        result: {
+          ok: false,
+          status: 'failed',
+          execution_mode: 'browser',
+          response: { source: 'extension', chain_stopped_at_index: chainIndex, reason: 'MEMBERSHIP_INACTIVE' },
+          error: 'CHAIN_STOPPED_MEMBERSHIP_INACTIVE',
+        },
+      });
+      if (!stopped.ok) {
+        return res.status(409).json({ success: false, error: 'LEASE_MISMATCH', current_status: stopped.current_status ?? null });
+      }
+      return res.status(200).json({ success: true, status: 'failed', chain_stopped: true, error: 'CHAIN_STOPPED_MEMBERSHIP_INACTIVE' });
+    }
 
     if (isIntermediateStep && status === 'success') {
       const rowCorrelationIdForChain = (existing as any).execution_correlation_id as string | null;
@@ -257,8 +332,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         target_id: (existing as any).target_id ?? null,
       },
       result: {
-        ok: finalStatus !== 'failed',
+        ok: finalStatus === 'executed' || finalStatus === 'sent_unverified',
         status: finalStatus,
+        ...(outcomeUnknown ? { reason: OUTCOME_UNKNOWN_SKIP_REASON } : {}),
         platform_id: result?.platform_id ?? null,
         execution_mode: 'browser',
         response: {
@@ -269,9 +345,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           mode: result?.mode ?? null,
           error_code: result?.error_code ?? null,
           error_message: result?.error_message ?? null,
+          ...(outcomeUnknown ? { outcome_unknown: true } : {}),
         },
-        error: finalStatus === 'failed'
-          ? (result?.error_code || result?.error_message || 'EXTENSION_REPORTED_FAILURE')
+        error: finalStatus === 'failed' || finalStatus === 'skipped'
+          ? (result?.error_code || result?.error_message || (outcomeUnknown ? 'EXTENSION_OUTCOME_UNKNOWN' : 'EXTENSION_REPORTED_FAILURE'))
           : undefined,
       },
     });
@@ -312,13 +389,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       recordOutcome(
         String(existing.platform || ''),
         String(existing.action_type || ''),
-        isConfirmed ? 'confirmed' : status === 'success' ? 'unconfirmed' : 'failed',
+        isConfirmed ? 'confirmed' : status === 'success' || outcomeUnknown ? 'unconfirmed' : 'failed',
       );
     } catch (telemetryErr) {
       console.warn('[extension/action-result] reliability record failed:', (telemetryErr as Error)?.message);
     }
 
-    return res.status(200).json({ success: true, status: finalStatus });
+    return res.status(200).json({
+      success: true,
+      status: finalStatus,
+      ...(outcomeUnknown ? { outcome_unknown: true, skip_reason: OUTCOME_UNKNOWN_SKIP_REASON } : {}),
+    });
   } catch (error) {
     console.error('[extension/action-result]', error);
     return res.status(500).json({ success: false, error: (error as Error)?.message || 'action-result failed' });
@@ -326,4 +407,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 }
 
 // W0-1 (Gate A): canonical route pipeline — pass-through observability + request context.
-export default __createApiRoute(handler, { route: '/api/extension/action-result' });
+// Phase E: the extension request signature covers the RAW body bytes - Next must not consume the stream;
+// withExtensionRawBody captures them and parses req.body exactly as the default parser did.
+export const config = { api: { bodyParser: false } };
+export default __createApiRoute(withExtensionRawBody(handler), { route: '/api/extension/action-result' });

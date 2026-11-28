@@ -1,22 +1,25 @@
 import type { CommunityAiAction } from '../communityAiActionExecutor';
-import type { PlatformConnector } from './baseConnector';
+import { connectorFailure, ProviderCallError, providerRequest, type PlatformConnector } from './baseConnector';
 
 const LINKEDIN_API = 'https://api.linkedin.com/v2';
 
 // LinkedIn deprecated /v2/me + r_liteprofile. The current path is OIDC:
 // scopes `openid profile email`, endpoint /v2/userinfo, member id in `sub`.
 const getActorUrn = async (authToken: string) => {
-  const response = await fetch(`${LINKEDIN_API}/userinfo`, {
-    headers: { Authorization: `Bearer ${authToken}` },
-  });
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`LinkedIn userinfo lookup failed: ${errorText}`);
-  }
-  const profile = await response.json();
+  // Review F-1: a refused lookup (readable 4xx) is provably pre-write; any
+  // other failure here is held as outcome-unknown (conservative).
+  const { data: profile } = await providerRequest(
+    `${LINKEDIN_API}/userinfo`,
+    { headers: { Authorization: `Bearer ${authToken}` } },
+    {
+      describe: (payload, status) =>
+        `LinkedIn userinfo lookup failed (${status}): ${typeof payload === 'string' ? payload : JSON.stringify(payload ?? '')}`.slice(0, 300),
+    },
+  );
   const memberId = profile?.sub;
   if (!memberId || typeof memberId !== 'string') {
-    throw new Error('LinkedIn userinfo response missing sub claim');
+    // Provably pre-write: no write request has been issued yet.
+    throw new ProviderCallError('LinkedIn userinfo response missing sub claim', false, null);
   }
   return `urn:li:person:${memberId}`;
 };
@@ -25,34 +28,30 @@ const postJson = async (
   url: string,
   body: Record<string, any>,
   authToken: string,
-  options?: { idempotentStatuses?: number[] },
+  options?: { idempotentStatuses?: number[]; emptyBodyOkStatuses?: number[] },
 ) => {
-  // ssrf-ok: url is a fixed api.linkedin.com endpoint
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${authToken}`,
-      'X-Restli-Protocol-Version': '2.0.0',
-      'Content-Type': 'application/json',
+  // Review F-1: providerRequest classifies a failure as a definite refusal
+  // (readable 4xx) or outcome-unknown (transport failure after send, 408/5xx,
+  // unreadable or empty body); connectorFailure() maps it for the executor.
+  const result = await providerRequest(
+    url, // ssrf-ok: url is a fixed api.linkedin.com endpoint
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'X-Restli-Protocol-Version': '2.0.0',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
-  const text = await response.text();
-  let payload: any = null;
-  try {
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    payload = text || null;
-  }
-  const idempotentOk = options?.idempotentStatuses?.includes(response.status) ?? false;
-  if (!response.ok && !idempotentOk) {
-    throw new Error(
-      typeof payload === 'string'
-        ? payload
-        : payload?.message || `LinkedIn request failed (${response.status})`
-    );
-  }
-  return { status: response.status, data: payload, idempotent: idempotentOk };
+    {
+      acceptStatuses: options?.idempotentStatuses,
+      emptyBodyOkStatuses: options?.emptyBodyOkStatuses,
+      describe: (payload, status) =>
+        typeof payload === 'string' && payload ? payload : payload?.message || `LinkedIn request failed (${status})`,
+    },
+  );
+  return { status: result.status, data: result.data, idempotent: result.accepted, restliId: result.headers.get('x-restli-id') };
 };
 
 const normalizeTargetUrn = (targetId: string) => targetId.trim();
@@ -71,10 +70,10 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
     return { success: false, error: 'EXECUTION_MODE_NOT_ALLOWED' };
   }
 
-  const actor = await getActorUrn(authToken);
   const target = normalizeTargetUrn(action.target_id);
 
   try {
+    const actor = await getActorUrn(authToken);
     if (action.action_type === 'reply') {
       if (!action.suggested_text) {
         return { success: false, error: 'SUGGESTED_TEXT_REQUIRED' };
@@ -155,6 +154,13 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
             shareCommentary: { text: action.suggested_text },
             shareMediaCategory: 'NONE',
           };
+      // Review2 S1-1: LinkedIn documents the UGC Post create success as
+      // "201 Created" with the new post's URN in the X-RestLi-Id response
+      // header and NO body (Microsoft Learn, LinkedIn > Consumer > Share on
+      // LinkedIn, "Create a Text Share": "A successful response will return
+      // 201 Created, and the newly created post will be identified by the
+      // X-RestLi-Id response header"). That empty 201 is the success shape
+      // for THIS call only; any other empty 2xx stays outcome-unknown.
       const result = await postJson(
         `${LINKEDIN_API}/ugcPosts`,
         {
@@ -167,13 +173,20 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
             'com.linkedin.ugc.MemberNetworkVisibility': 'PUBLIC',
           },
         },
-        authToken
+        authToken,
+        { emptyBodyOkStatuses: [201] },
       );
-      return { success: true, platform_id: extractLinkedInId(result), platform_response: result };
+      const shareId = extractLinkedInId(result) ?? result.restliId;
+      if (!shareId) {
+        // The documented proof of the created post is missing: the write may have
+        // landed, but nothing identifies it. Held, never re-sent.
+        throw new ProviderCallError(`LINKEDIN_UGCPOST_ID_MISSING (${result.status})`, true, result.status);
+      }
+      return { success: true, platform_id: shareId, platform_response: result };
     }
 
     return { success: false, error: 'ACTION_TYPE_NOT_SUPPORTED' };
-  } catch (error: any) {
-    return { success: false, error: error?.message || 'LINKEDIN_EXECUTION_FAILED' };
+  } catch (error: unknown) {
+    return connectorFailure(error, 'LINKEDIN_EXECUTION_FAILED');
   }
 };

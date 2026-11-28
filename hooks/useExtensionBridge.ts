@@ -66,7 +66,43 @@ const AUTH_RESPONSE_TIMEOUT_MS = 15000;
 const PLATFORM_SYNC_TIMEOUT_MS = 15000;
 const PLATFORM_ACTION_TIMEOUT_MS = 45000;
 
-function waitForWindowMessage<T>(responseType: string, timeoutMs = RESPONSE_TIMEOUT_MS): Promise<T> {
+/** Extension products that answer only page messages addressed to them (extension commandCenterBridge.js). */
+export type ExtensionProduct = 'salesnav' | 'linkedin_engagement';
+
+/**
+ * WS3 B1: the claim-code message. With a product it is addressed to exactly that
+ * extension (two Omnivyra LinkedIn extensions may share the page; each redeems
+ * only codes addressed to it). Without one it is the unchanged legacy message.
+ */
+export function buildClaimCodeMessage(claimCode: string, product?: ExtensionProduct) {
+  return product
+    ? { type: 'OMNIVYRA_CLAIM_CODE', product, data: { claim_code: claimCode } }
+    : { type: 'OMNIVYRA_CLAIM_CODE', data: { claim_code: claimCode } };
+}
+
+/**
+ * Review 2 S4-10: WHICH packages legitimately answer a page message addressed to a product - exactly the extension's
+ * own rule (shared/product.js answersPageProduct + commandCenterBridge.js REPLY_PRODUCT = the package's PRODUCT):
+ *   salesnav             only the Sales Navigator package (PRODUCT 'salesnav'); the combined source build answers
+ *                        ENGAGEMENT-addressed messages only, so a 'combined' reply to a salesnav-addressed message
+ *                        cannot be legitimate;
+ *   linkedin_engagement  the engagement package AND the combined source build (it replies product: 'combined').
+ */
+export const ANSWERING_PRODUCTS: Readonly<Record<ExtensionProduct, readonly string[]>> = Object.freeze({
+  salesnav: Object.freeze(['salesnav']),
+  linkedin_engagement: Object.freeze(['linkedin_engagement', 'combined']),
+});
+
+/** A reply counts only if it has the expected type and, when a product was addressed, comes from a package that answers it. */
+export function isReplyFor(data: unknown, responseType: string, product?: ExtensionProduct): boolean {
+  const d = data as { type?: unknown; product?: unknown } | null;
+  if (!d || d.type !== responseType) return false;
+  if (!product) return true;
+  const answering = ANSWERING_PRODUCTS[product];
+  return !!answering && typeof d.product === 'string' && answering.includes(d.product);
+}
+
+function waitForWindowMessage<T>(responseType: string, timeoutMs = RESPONSE_TIMEOUT_MS, product?: ExtensionProduct): Promise<T> {
   return new Promise((resolve, reject) => {
     const timeout = window.setTimeout(() => {
       window.removeEventListener('message', handleMessage);
@@ -75,7 +111,7 @@ function waitForWindowMessage<T>(responseType: string, timeoutMs = RESPONSE_TIME
 
     function handleMessage(event: MessageEvent) {
       if (event.source !== window) return;
-      if (event.data?.type !== responseType) return;
+      if (!isReplyFor(event.data, responseType, product)) return;
 
       window.clearTimeout(timeout);
       window.removeEventListener('message', handleMessage);
@@ -120,19 +156,24 @@ async function authenticateExtensionToken(_payload: ExtensionTokenPayload) {
   };
 }
 
-async function redeemWithClaimCode(claimCode: string) {
+async function redeemWithClaimCode(claimCode: string, product?: ExtensionProduct) {
   const responsePromise = waitForWindowMessage<{ success?: boolean; message?: string }>(
     'OMNIVYRA_CLAIM_CODE_RESULT',
     AUTH_RESPONSE_TIMEOUT_MS,
+    product,
   );
-  window.postMessage(
-    {
-      type: 'OMNIVYRA_CLAIM_CODE',
-      data: { claim_code: claimCode },
-    },
-    window.location.origin,
-  );
+  window.postMessage(buildClaimCodeMessage(claimCode, product), window.location.origin);
   return await responsePromise;
+}
+
+/**
+ * Pair (sign in) an Omnivyra extension for the company: a one-time claim code, addressed to `product` when given (S4-10:
+ * the Sales Navigator page pairs product 'salesnav'). Pairing only redeems a session - it never starts extraction.
+ * Standalone (no polling), so a page can pair without mounting the whole bridge.
+ */
+export async function pairExtensionWithClaimCode(organizationId: string, product?: ExtensionProduct) {
+  const claimCode = await fetchClaimCode(organizationId);
+  return redeemWithClaimCode(claimCode, product);
 }
 
 async function fetchClaimCode(organizationId: string) {
@@ -277,11 +318,10 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
   );
 
   const authenticateExtensionViaClaimCode = useCallback(
-    async (organizationId: string) => {
+    async (organizationId: string, product?: ExtensionProduct) => {
       setAuthenticating(true);
       try {
-        const claimCode = await fetchClaimCode(organizationId);
-        const result = await redeemWithClaimCode(claimCode);
+        const result = await pairExtensionWithClaimCode(organizationId, product);
         if (!result?.success) throw new Error(result?.message || 'Unable to authenticate browser extension');
         await refresh();
         return result;

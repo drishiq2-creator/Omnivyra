@@ -104,6 +104,8 @@ jest.mock('../../../pages/api/community-ai/utils', () => ({
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 jest.mock('../../services/communityAiActionExecutor', () => ({
   executeAction: jest.fn(async () => ({ ok: true, status: 'executed' })),
+  // Phase C: the route reads playbook history for the limit checks.
+  loadHistoryMetrics: jest.fn(async () => ({ replies_last_hour: 0, follows_today: 0, actions_today: 0 })),
 }));
 jest.mock('../../services/communityAiActionLogService', () => ({ logCommunityAiActionEvent: jest.fn(async () => undefined) }));
 jest.mock('../../services/communityAiNotificationService', () => ({ notifyCommunityAi: jest.fn(async () => undefined) }));
@@ -170,7 +172,8 @@ const poll = async (org: string) => {
   const res = await call(commandsRoute, { method: 'GET', headers: { 'x-omnivyra-capability-version': 'cap-test' } });
   return { status: res.statusCode, ids: (res.body?.commands ?? []).map((c: Row) => c.id) as string[] };
 };
-const transitioned = () => store.updates.some((u) => u.payload.status === 'executing');
+// The route claims by dispatch lease (Production's status CHECK has no 'executing').
+const transitioned = () => store.updates.some((u) => u.payload.dispatch_lease_holder_id === 'community_ai_manual_execute');
 const claimed = (id: string) => store.actions.find((r) => r.id === id)?.dispatch_lease_id != null;
 
 beforeEach(() => {

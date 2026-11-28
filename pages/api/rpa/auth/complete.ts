@@ -25,6 +25,13 @@ import { RPA_LOGIN_DISABLED, rejectRpaLogin } from '../../../../backend/services
 
 import { verifyRpaAuthToken } from '../../../../backend/services/rpaWorker/rpaAuthTokens';
 import { saveRpaSession } from '../../../../backend/services/rpaWorker/rpaSessionStore';
+import {
+  isRpaSessionBindingRefusal,
+  RPA_SESSION_BINDING_ADMIN_ROLES,
+  RPA_SESSION_BINDING_HTTP_STATUS,
+} from '../../../../backend/services/rpaWorker/rpaSessionBinding';
+import { getUserRole } from '../../../../backend/services/rbacService';
+
 import { importSessionCapture } from '../../../../backend/services/rpaWorker/rpaSessionImporter';
 
 type Body = {
@@ -32,6 +39,8 @@ type Body = {
   capture?: { cookies?: unknown; origins?: unknown };
   account_tier?: string | null;
   expires_at?: string | null;
+  /** Provider account the session belongs to (rpa_sessions key, 20270315000010). */
+  provider_account_id?: string | null;
 };
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -73,12 +82,28 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(400).json({ error: 'capture yielded zero valid cookies' });
     }
 
-    await saveRpaSession(organization_id, platform, storageState, {
+    // ACTIVATION PREREQUISITE (D2, review2 S3-4): this is the CLIENT's claim of which
+    // provider account the session belongs to. Before owner #17 is reverted it must be
+    // replaced by a server-side check of the logged-in account
+    // (docs/automation-control-plane/SESSION-STORE-ACTIVATION.md). Until then the store
+    // refuses an account bound to another organization, and another user's binding
+    // unless the caller is an org admin (rpaSessionBinding).
+    const providerAccountId = typeof body.provider_account_id === 'string' ? body.provider_account_id.trim() : '';
+    if (!providerAccountId) return res.status(400).json({ error: 'provider_account_id required' });
+    const actorUserId = verified.payload.user_id ?? null;
+    const actorRole = actorUserId ? await getUserRole(actorUserId, organization_id).catch(() => ({ role: null })) : { role: null };
+    const actor = {
+      actorUserId,
+      actorIsAdmin: RPA_SESSION_BINDING_ADMIN_ROLES.has(String(actorRole?.role ?? '')),
+      source: 'rpa_auth_complete',
+    };
+
+    await saveRpaSession({ organizationId: organization_id, platform, providerAccountId }, storageState, {
       account_tier: body.account_tier != null ? String(body.account_tier) : null,
       last_login_at: new Date().toISOString(),
       expires_at: body.expires_at ?? null,
       last_verified_at: new Date().toISOString(),
-    });
+    }, actor);
 
     return res.status(200).json({
       success: true,
@@ -89,6 +114,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       account_tier: body.account_tier ?? null,
     });
   } catch (err) {
+    const code = (err as Error)?.message;
+    if (isRpaSessionBindingRefusal(code)) return res.status(RPA_SESSION_BINDING_HTTP_STATUS[code]).json({ error: code });
     console.error('[rpa/auth/complete]', err);
     return res.status(500).json({ error: (err as Error)?.message || 'Failed to complete RPA auth' });
   }

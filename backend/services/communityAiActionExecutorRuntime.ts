@@ -7,6 +7,11 @@ import { supabase } from '../db/supabaseClient';
 
 import { getPlaybookById } from './playbooks/playbookService';
 import { validateActionAgainstPlaybook } from './playbooks/playbookValidator';
+import {
+  isKnownExecutionMode,
+  normalizeExecutionModeInput,
+  playbookExecutionModeDecision,
+} from './communityAiExecutionModes';
 import { getToken } from './platformTokenService';
 import { executeRpaTask } from './rpaWorker/rpaWorkerService';
 import { logCommunityAiActionEvent } from './communityAiActionLogService';
@@ -20,7 +25,7 @@ import { logUsageEvent } from './usageLedgerService';
 import { incrementUsageMeter } from './usageMeterService';
 import { checkUsageBeforeExecution } from './usageEnforcementService';
 import { ownedDbTable } from '../db/writeOwner';
-import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS } from './communityAiPersistedStatus';
+import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS, classifyResultCertainty, mayAutoResend } from './communityAiPersistedStatus';
 import { checkCommunityActionContactGovernance, contactGateAuditPayload } from './communityAiContactGovernanceGate';
 
 import { type CommunityAiAction, type ExecutionMode, type ResultStatus, type ExecutionResult, type MetricEventType, deriveAutoIdempotencyKey, recordExecutionMetric, TERMINAL_ROW_STATUSES, validateAction, requiresApproval, loadHistoryMetrics, resolveExecutionMode, recordManualSimulation, runApiExecution, runRpaExecution, prepareBrowserDispatch, buildDmCommandChain } from './communityAiActionExecutorContracts';
@@ -325,6 +330,12 @@ export const executeAction = async (
     idempotency_key?: string;
     /** final_text to record on persist. */
     final_text?: string | null;
+    /** The caller holds this dispatch lease: the persist lands only while it
+     *  still does (STATE_MISMATCH otherwise). Used by the manual execute route. */
+    lease_guard?: { expectedLeaseId: string; expectedHolderId: string };
+    /** Set to reached=true immediately before the provider call (the per-mode
+     *  switch in runExecution). A throw while it is false is provably pre-send. */
+    send_boundary?: { reached: boolean };
     /** When true + persist:true, insert a minimal `pending` row for the
      *  given action id if none exists. Used by ad-hoc callers (engagement
      *  APIs, bulk engagement) that pass a synthetic action id rather than
@@ -421,6 +432,7 @@ export const executeAction = async (
       correlationId,
       idempotencyKey: options?.idempotency_key ?? null,
       final_text: options?.final_text ?? null,
+      leaseGuard: options?.lease_guard,
       command_chain: Array.isArray(chain) && chain.length > 0 ? chain : undefined,
       rowHint: {
         platform: action.platform,
@@ -496,7 +508,7 @@ const legacyPolicyFlag = (flag: CommunityAiPolicyFlag): string =>
 const runExecution = async (
   action: CommunityAiAction,
   approved: boolean,
-  options?: { notify?: boolean; webhook?: boolean; source?: 'manual' | 'auto' | 'scheduler' | 'bulk'; auto?: boolean }
+  options?: { notify?: boolean; webhook?: boolean; source?: 'manual' | 'auto' | 'scheduler' | 'bulk'; auto?: boolean; send_boundary?: { reached: boolean } }
 ): Promise<ExecutionResult> => {
   // Round 28 (kill-switch caller integration, review P-2): ONE policy decision
   // for every executeAction caller, from the fail-closed evaluator. The
@@ -556,6 +568,13 @@ const runExecution = async (
     return { ok: false, status: 'failed', error: validation.error };
   }
 
+  // Phase C: closed execution-mode enum, fail closed before any gate reads or
+  // side effect. An unknown declared mode is never probed or defaulted.
+  const declaredMode = normalizeExecutionModeInput(action.execution_mode);
+  if (declaredMode !== null && !isKnownExecutionMode(declaredMode)) {
+    return { ok: false, status: 'failed', error: 'EXECUTION_MODE_INVALID' };
+  }
+
   if (requiresApproval(action, approved)) {
     return { ok: false, status: 'failed', error: 'APPROVAL_REQUIRED' };
   }
@@ -604,7 +623,7 @@ const runExecution = async (
 
   const executionMode = await resolveExecutionMode(action);
 
-  let playbook = null;
+  let playbook: Awaited<ReturnType<typeof getPlaybookById>> | null = null;
   if (action.playbook_id) {
     try {
       playbook = await getPlaybookById(action.playbook_id, action.tenant_id, action.organization_id);
@@ -622,6 +641,9 @@ const runExecution = async (
         action_type: action.action_type,
         text: action.suggested_text,
         execution_mode: executionMode,
+        // B-1: a mode the executor probed itself (no declared mode) is a
+        // system fallback; a declared one was requested.
+        execution_mode_origin: declaredMode === null ? 'system_fallback' : 'requested',
         risk_level: action.risk_level,
       },
       playbook,
@@ -634,9 +656,28 @@ const runExecution = async (
         error: playbookValidation.reason || 'PLAYBOOK_VIOLATION',
       };
     }
+  } else if (executionMode === 'rpa') {
+    // Phase C: server-side browser automation needs a playbook that explicitly
+    // permits rpa, whoever the caller is (the manual route included).
+    return { ok: false, status: 'failed', error: 'PLAYBOOK_REQUIRED' };
   } else if (executionMode !== 'manual' && options?.source !== 'manual') {
+    // api and browser from an automated source need a playbook (which, for
+    // browser, must permit it: checked by the validator above).
+    // DELIBERATE EXCEPTION (Phase C report): a human-initiated, playbook-less
+    // browser dispatch (engagement reply/DM, bulk click: source 'manual',
+    // playbook_id null) keeps working; the extension runs it in the user's
+    // own browser. The community-ai execute route refuses a client-requested
+    // rpa/browser mode without a permitting playbook before it gets here.
     return { ok: false, status: 'failed', error: 'PLAYBOOK_REQUIRED' };
   }
+
+  // The API -> browser fallback is a SYSTEM-CHOSEN browser execution (B-1):
+  // with a playbook it keeps the pre-Phase-C behaviour (allowed unless the
+  // playbook explicitly sets browser_allowed === false, or manual_only);
+  // without one, only the playbook-less human-initiated exception above.
+  const browserFallbackAllowed = playbook
+    ? playbookExecutionModeDecision((playbook as any)?.execution_modes, 'browser', 'system_fallback').allowed
+    : options?.source === 'manual';
 
   const enforcement = await checkUsageBeforeExecution({
     organization_id: action.organization_id,
@@ -650,6 +691,10 @@ const runExecution = async (
       error: { code: 'PLAN_LIMIT_EXCEEDED', ...enforcement },
     };
   }
+
+  // ── Send boundary: everything above is gates and reads; the switch below
+  // is where a provider call / send / dispatch can happen.
+  if (options?.send_boundary) options.send_boundary.reached = true;
 
   // ── Execute through the resolved mode, with a single API→Browser fallback.
   let result: ExecutionResult;
@@ -674,7 +719,20 @@ const runExecution = async (
     case 'api':
     default:
       result = await runApiExecution(action);
-      if (!result.ok) {
+      if (!result.ok && !mayAutoResend(classifyResultCertainty(result))) {
+        // R1 (owner 11-28): the API attempt's outcome is unknown (timeout or
+        // throw after the provider call started). A browser fallback would be a
+        // second send of an operation that may already be live. No fallback.
+        result = {
+          ...result,
+          response: { ...(result.response || {}), fallback_refused: 'API_OUTCOME_UNKNOWN' },
+        };
+      } else if (!result.ok && !browserFallbackAllowed) {
+        result = {
+          ...result,
+          response: { ...(result.response || {}), fallback_refused: 'BROWSER_NOT_PERMITTED_BY_PLAYBOOK' },
+        };
+      } else if (!result.ok) {
         // Single fallback: API → Browser. No second retry, no infinite loop.
         await recordExecutionMetric({
           organization_id: action.organization_id,

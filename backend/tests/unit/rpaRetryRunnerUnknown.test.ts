@@ -13,6 +13,9 @@
 
 jest.mock('../../services/rpaWorker/rpaSessionStore', () => ({
   loadRpaSession: jest.fn(async () => ({ cookies: [], origins: [] })),
+  // Review2 S3-5: the runner restores via restoreRpaSession (it keeps the row version for a fenced wipe).
+  restoreRpaSession: jest.fn(async () => ({ ok: true, state: { cookies: [], origins: [] }, keyId: '0123abcd', version: { updatedAt: '2026-11-28T00:00:00.000Z' } })),
+  markRpaSessionReauthRequired: jest.fn(async () => ({ credentials_deleted: true, session_state: 'reauth_required' })),
 }));
 const resolveSelector = jest.fn();
 const waitForAny = jest.fn();
@@ -46,6 +49,8 @@ const launch = jest.fn(async () => ({
 const task = {
   tenant_id: 'org-1', organization_id: 'org-1', platform: 'linkedin', action_type: 'like' as const,
   target_url: 'https://www.linkedin.com/feed/update/urn:1', action_id: 'act-1',
+  // rpa_sessions is keyed by provider account (20270315000010); a task without one is refused.
+  provider_account_id: 'acct-1',
 };
 const LIKE: RpaScript = {
   targetUrl: task.target_url,

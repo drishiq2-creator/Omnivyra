@@ -754,12 +754,20 @@ async function startCron(opts: { hostOwnsShutdown?: boolean } = {}) {
         reaped_pending:    row.reaped_pending    ?? 0,
         reaped_dispatched: row.reaped_dispatched ?? 0,
         reaped_executing:  row.reaped_executing  ?? 0,
+        // R2 (20270315000001): claimed dispatches whose lease expired unreported.
+        // Left pending + leased (delivery unknown) for an operator; never failed.
+        // Review F-3: a GAUGE (rows open right now, re-counted every tick), not
+        // an event count - never sum it across ticks. Resolved per row via
+        // POST /api/super-admin/community-ai/resolve-outcome.
+        claimed_unknown_open: row.claimed_unknown ?? 0,
+        // Review F-3(c): expired server leases on never-handed-out browser rows, released (an event count).
+        server_lease_released: row.server_lease_released ?? 0,
         lease_cleared:     row.lease_cleared     ?? 0,
         errors:            0,
       };
     },
     COMMUNITY_AI_LEASE_REAP_INTERVAL_MS, 'communityAiLeaseReaper',
-    ['reaped_pending', 'reaped_dispatched', 'reaped_executing', 'lease_cleared', 'errors']
+    ['reaped_pending', 'reaped_dispatched', 'reaped_executing', 'claimed_unknown_open', 'server_lease_released', 'lease_cleared', 'errors']
   );
 
   // ── Community AI metric-event DLQ flush (every 60s) ──────────────────────
@@ -868,8 +876,11 @@ async function startCron(opts: { hostOwnsShutdown?: boolean } = {}) {
   // Fair round-robin: visits each org with a due retry, drains up to
   // `limit_per_org` rows per tick. Successes delete the row; failures
   // bump attempts with exponential backoff (capped 2h); unknown outcomes
-  // are parked, never retried. Order inside flushRetries (24C): due-count
-  // pre-check -> kill switch -> Chromium probe (failures back off, one log
+  // are parked, never retried. Phase C: rows are executed only after an atomic
+  // claim (claim_rpa_retry_queue); an expired claim is parked as outcome-unknown;
+  // only the browser worker (isBrowserWorkerRuntime) claims anything.
+  // Order inside flushRetries (24C): due-count pre-check -> browser-worker
+  // runtime gate -> kill switch -> Chromium probe (failures back off, one log
   // line per real probe) -> per-row approval gate. An empty queue never
   // launches a browser. The skip/probe counters are returned for
   // diagnostics but are NOT log fields, so idle ticks stay silent.
@@ -892,6 +903,8 @@ async function startCron(opts: { hostOwnsShutdown?: boolean } = {}) {
           errors:              result.errors,
           due:                 result.due,
           skipped_empty:       result.skipped_empty,
+          skipped_runtime:     result.skipped_runtime,
+          parked_expired:      result.parked_expired,
           skipped_policy:      result.skipped_policy,
           skipped_env:         result.skipped_env,
           env_failure_streak:  result.env_failure_streak,

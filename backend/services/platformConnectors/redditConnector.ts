@@ -1,34 +1,28 @@
 import type { CommunityAiAction } from '../communityAiActionExecutor';
-import type { PlatformConnector } from './baseConnector';
+import { connectorFailure, providerRequest, type PlatformConnector } from './baseConnector';
 
 const REDDIT_API = 'https://oauth.reddit.com';
 const USER_AGENT = 'community-ai/1.0';
 
 const postForm = async (path: string, body: Record<string, string>, authToken: string) => {
-  const response = await fetch(`${REDDIT_API}${path}`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${authToken}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': USER_AGENT,
+  // Review F-1: refusal (readable 4xx) vs outcome-unknown (see baseConnector).
+  const result = await providerRequest(
+    `${REDDIT_API}${path}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': USER_AGENT,
+      },
+      body: new URLSearchParams(body).toString(),
     },
-    body: new URLSearchParams(body).toString(),
-  });
-  const text = await response.text();
-  let payload: any = null;
-  try {
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    payload = text || null;
-  }
-  if (!response.ok) {
-    throw new Error(
-      typeof payload === 'string'
-        ? payload
-        : payload?.message || `Reddit request failed (${response.status})`
-    );
-  }
-  return { status: response.status, data: payload };
+    {
+      describe: (payload, status) =>
+        typeof payload === 'string' && payload ? payload : payload?.message || `Reddit request failed (${status})`,
+    },
+  );
+  return { status: result.status, data: result.data };
 };
 
 const extractRedditId = (result: { data?: any } | null): string | null => {
@@ -71,7 +65,7 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
     }
 
     return { success: false, error: 'ACTION_TYPE_NOT_SUPPORTED' };
-  } catch (error: any) {
-    return { success: false, error: error?.message || 'REDDIT_EXECUTION_FAILED' };
+  } catch (error: unknown) {
+    return connectorFailure(error, 'REDDIT_EXECUTION_FAILED');
   }
 };

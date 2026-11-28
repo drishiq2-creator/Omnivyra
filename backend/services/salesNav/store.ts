@@ -148,7 +148,16 @@ export type StartRunOutcome =
  * one-open-run slot; any other open run (queued, running and fresh, or paused) refuses with run_already_open.
  */
 export async function startSalesNavRun(
-  ctx: SalesNavCallerContext, input: { transport: SalesNavTransport; url: unknown }, deps: SalesNavStoreDeps = {},
+  ctx: SalesNavCallerContext,
+  input: {
+    transport: SalesNavTransport; url: unknown;
+    /**
+     * Control Plane (20270315000020): start the run 'queued' - nothing may execute it until
+     * salesnav_run_select_engine records an engine (queued -> running). Default: 'running' (unchanged).
+     */
+    queued?: boolean;
+  },
+  deps: SalesNavStoreDeps = {},
 ): Promise<StartRunOutcome> {
   const table = deps.table ?? ownedDbTable;
   const now = (deps.now ?? (() => new Date()))();
@@ -163,17 +172,23 @@ export async function startSalesNavRun(
   if (member === 'unreadable') return { refused: 'store_unreadable' };
   if (!member) return { refused: 'member_unresolved' };
 
-  // lazy stale close (contract v1.2): only a 'running' row idle for SALESNAV_RUN_STALE_SECONDS
+  // lazy stale close (contract v1.2): a 'running' row idle for SALESNAV_RUN_STALE_SECONDS - and (review 2 S4-9) a
+  // 'queued' one: a Control Plane run left waiting for customer intervention executes nothing, but it holds the
+  // member's one-open-run slot; once it has waited the same window, a new start for the member closes it the same
+  // way (unknown/run_stale - "no page result within the window"; no status added). A live lease is never stale: claim
+  // and renew are activity and the lease TTL is shorter than the window (runLease.ts, S4-4). A lease-managed run with
+  // a page reserved becomes unknown/response_lost with the page recorded (20270315000020 trigger, S4-2).
   const staleBefore = new Date(now.getTime() - SALESNAV_RUN_STALE_SECONDS * 1000).toISOString();
   const stale = await table(RUNS).update({
     status: 'unknown', status_code: 'run_stale', closed_at: now.toISOString(), updated_at: now.toISOString(),
     pending_page_index: null, pending_granted: null, 
-  }).eq('member_id', member).eq('status', 'running').lt('last_activity_at', staleBefore);
+  }).eq('member_id', member).in('status', STALE_CLOSABLE).lt('last_activity_at', staleBefore);
   if (stale.error) return { refused: 'store_unreadable' };
 
   const ins = await table(RUNS).insert({
     organization_id: ctx.organizationId, transport: input.transport, member_id: member,
-    url_kind: parsed.kind, canonical_url: parsed.canonicalUrl, status: 'running', initiated_by: ctx.initiatedBy,
+    url_kind: parsed.kind, canonical_url: parsed.canonicalUrl, status: input.queued ? 'queued' : 'running',
+    initiated_by: ctx.initiatedBy,
     last_activity_at: now.toISOString(),
     // the handoff holder: a browser-route run starts held by its own route; API routes have none (073 CHECK)
     active_route: input.transport === 'extension' || input.transport === 'rpa' ? input.transport : null,
@@ -185,11 +200,27 @@ export async function startSalesNavRun(
   return { runId: id, kind: parsed.kind, canonicalUrl: parsed.canonicalUrl, memberId: member };
 }
 
+/** The open statuses the lazy stale close may end (review 2 S4-9: queued too). Paused runs wait for the user. */
+const STALE_CLOSABLE = ['running', 'queued'];
+
+/**
+ * Would startSalesNavRun's lazy stale close end this open run? (review 2 S4-9) - so a caller that FOUND the run first
+ * (the Control Plane's findOpenRun) treats it the same way instead of refusing run_already_open forever.
+ */
+export function isStaleOpenRun(run: Pick<SalesNavRunRow, 'status' | 'last_activity_at'>, now: Date): boolean {
+  if (!STALE_CLOSABLE.includes(run.status)) return false;
+  const last = Date.parse(String(run.last_activity_at ?? ''));
+  return !Number.isFinite(last) || now.getTime() - last > SALESNAV_RUN_STALE_SECONDS * 1000;
+}
+
 /** The columns a run READ uses. vendor_cursor is read only by the transport that pages with it (runCursor). */
 const RUN_COLUMNS = 'id, organization_id, transport, member_id, url_kind, canonical_url, status, status_code, '
   + 'next_page_index, list_total, total_unreliable, last_has_next_page, pages_read, leads_read, accepted, rejected, '
   + 'created_count, updated_count, held_for_review, skipped_duplicates, dropped, quota_refused, seen_lead_keys, '
-  + 'retry_after_at, created_at, last_activity_at, closed_at, active_route, pending_page_index, pending_granted';
+  + 'retry_after_at, created_at, last_activity_at, closed_at, active_route, pending_page_index, pending_granted, '
+  // 20270315000020: the run lease (fencing) and the Control Plane's recorded engine choice
+  + 'lease_owner, lease_generation, lease_expires_at, uncertain_page_index, engine_selection_reason, '
+  + 'engine_selection_detail, engine_selected_at';
 
 export interface SalesNavRunRow {
   readonly id: string;
@@ -224,6 +255,49 @@ export interface SalesNavRunRow {
   /** The /next reservation outstanding for the page about to be read (both or neither). */
   readonly pending_page_index: number | null;
   readonly pending_granted: number | null;
+  /** 20270315000020: the engine INSTANCE holding the run lease ('ext:...' | 'wkr:...'), null when none. */
+  readonly lease_owner: string | null;
+  /** The fencing generation (+1 on every change of holder). bigint: a JSON number from PostgREST. */
+  readonly lease_generation: number;
+  readonly lease_expires_at: string | null;
+  /** The page whose reservation outlived its lease (unknown/response_lost only); cleared only by reconciliation. */
+  readonly uncertain_page_index: number | null;
+  readonly engine_selection_reason: string | null;
+  readonly engine_selection_detail: string | null;
+  readonly engine_selected_at: string | null;
+}
+
+/**
+ * The (owner, generation) a browser engine presents. Every guarded write that carries one ALSO matches
+ * lease_owner + lease_generation + an unexpired lease, so a holder that lost the lease (a handoff, a release, an
+ * uncertain close, a reconciliation - each bumps the generation in SQL) changes NO row: it is fenced.
+ */
+export interface SalesNavLeaseFence { readonly owner: string; readonly generation: number }
+
+/**
+ * Review 2 S4-1 (rollout): the guard an engine write carries on a LEGACY run - a run no lease was ever taken on
+ * (lease_generation = 0; see loop.ts isLeaseManaged). Today's extension builds speak no lease protocol, so their runs
+ * keep exactly the pre-lease behaviour, but the write still names generation 0: once anyone claims the run (generation
+ * >= 1, and the trigger never lets it decrease) a legacy writer that loaded it before the claim changes NO row. A
+ * lease-managed run therefore never falls back to legacy, even across that race.
+ */
+export const LEGACY_UNLEASED = Object.freeze({ legacy: true as const });
+export type SalesNavEngineFence = SalesNavLeaseFence | typeof LEGACY_UNLEASED;
+
+/**
+ * Review 2 S4-11: the expiry predicate compares the DATABASE's lease_expires_at with the APP clock. That is the safe
+ * direction only: a skewed app clock can make a live holder look lapsed (its write changes no row and it must stop),
+ * never a superseded holder look current - superseding is the generation compare, which involves no clock at all.
+ */
+function fenced(q: any, fence: SalesNavEngineFence | undefined, nowIso: string): any {
+  if (!fence) return q;
+  if ('legacy' in fence) return q.eq('lease_generation', 0);
+  return q.eq('lease_owner', fence.owner).eq('lease_generation', fence.generation).gt('lease_expires_at', nowIso);
+}
+
+/** A write that THROWS (the client, the network) is not an answer: it is 'unreadable', never a success. */
+async function answerOf(q: PromiseLike<DbResult>): Promise<DbResult | null> {
+  try { return await q; } catch { return null; }
 }
 
 /** One run of THIS company: the row, null when there is none (for this company), or 'unreadable'. */
@@ -266,25 +340,55 @@ export function toRunStatusView(run: SalesNavRunRow, now: Date) {
     retryAfterAt: run.retry_after_at,
     startedAt: run.created_at,
     closedAt: run.closed_at,
+    // review 2 follow-up (extension doc/code mismatch 1): a page that may have been read is waiting for an operator
+    // reconcile (S4-2 / salesnav_run_lease_reconcile). The view says so without exposing the page index; resume is
+    // refused until then (reconciliation_required). Open runs, and an unknown/response_lost close, can carry it.
+    reconciliationRequired:
+      run.uncertain_page_index !== null && run.uncertain_page_index !== undefined
+      && (run.closed_at == null || (run.status === 'unknown' && run.status_code === 'response_lost')),
+    // review 3 R3-9: the S4-9 stale close ends a never-started 'queued' run as unknown/run_stale (the status vocabulary
+    // cannot grow), which read as "stalled while reading". The view says the run NEVER STARTED when that is provable.
+    neverStarted: isNeverStartedRun(run),
   };
+}
+
+/**
+ * Review 3 R3-9: provably never started - nothing was read and no page was ever reserved. Only from facts the schema
+ * guarantees: the run is still 'queued' (a reservation requires 'running'), or it was left waiting for customer
+ * intervention (20270315000020 CHECK intervention_not_running: such a run is never 'running', and the only way out of
+ * 'queued' is an engine selection, which replaces that reason). A legacy run that started 'running' and went stale
+ * is NOT claimed as never started (a reservation leaves no trace there): fail toward "it may have run".
+ */
+export function isNeverStartedRun(run: Pick<SalesNavRunRow, 'status' | 'pages_read' | 'pending_page_index' | 'uncertain_page_index'
+  | 'engine_selection_reason'>): boolean {
+  if (Number(run.pages_read ?? 0) !== 0) return false;
+  if (run.pending_page_index !== null && run.pending_page_index !== undefined) return false;
+  if (run.uncertain_page_index !== null && run.uncertain_page_index !== undefined) return false;
+  return run.status === 'queued' || run.engine_selection_reason === 'customer_intervention_required';
 }
 
 /** A guarded update: applies only when the run is still in `expect`; reports whether exactly one row changed. */
 async function guardedUpdate(
-  org: string, runId: string, expect: { status: SalesNavRunStatus | readonly SalesNavRunStatus[]; nextPageIndex?: number },
+  org: string, runId: string,
+  expect: { status: SalesNavRunStatus | readonly SalesNavRunStatus[]; nextPageIndex?: number; fence?: SalesNavEngineFence },
   patch: Record<string, unknown>, table: (n: string) => any,
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable'> {
-  let q = table(RUNS).update(patch, { count: 'exact' }).eq('id', runId).eq('organization_id', org);
-  q = Array.isArray(expect.status) ? q.in('status', expect.status as string[]) : q.eq('status', expect.status);
-  if (typeof expect.nextPageIndex === 'number') q = q.eq('next_page_index', expect.nextPageIndex);
-  const r: DbResult = await q;
-  if (r.error || typeof r.count !== 'number') return 'unreadable';
+  let r: DbResult | null;
+  try {
+    let q = table(RUNS).update(patch, { count: 'exact' }).eq('id', runId).eq('organization_id', org);
+    q = Array.isArray(expect.status) ? q.in('status', expect.status as string[]) : q.eq('status', expect.status);
+    if (typeof expect.nextPageIndex === 'number') q = q.eq('next_page_index', expect.nextPageIndex);
+    q = fenced(q, expect.fence, String(patch.updated_at ?? new Date().toISOString()));
+    r = await answerOf(q);
+  } catch { r = null; }
+  if (!r || r.error || typeof r.count !== 'number') return 'unreadable';
   return r.count === 1 ? 'ok' : 'not_in_expected_state';
 }
 
 export type RecordPageOutcome =
   | { readonly recorded: true; readonly closed: null | { status: SalesNavTerminalStatus; code: string } }
-  | { readonly recorded: false; readonly reason: 'run_not_found' | 'run_not_running' | 'store_unreadable' | 'not_in_expected_state' };
+  | { readonly recorded: false; readonly reason: 'run_not_found' | 'run_not_running' | 'store_unreadable' | 'not_in_expected_state'
+      | 'page_already_recorded' };
 
 /**
  * Record one page result. An 'unknown' page, a page at the wrong position, or a page that is (mostly) already seen
@@ -296,6 +400,9 @@ export async function recordSalesNavPage(
   input: {
     runId: string; pageIndex: number; outcome: 'ok' | 'unknown'; hasNextPage: boolean | null; listTotal: unknown;
     leadKeys: readonly string[]; unknownCode?: string; vendorCursor?: string | null;
+    /** A browser engine's lease (the record applies only while it still holds the run at this generation), or
+     *  LEGACY_UNLEASED for a run no lease was ever taken on (the record applies only while that is still so). */
+    fence?: SalesNavEngineFence;
     /** The page's ingestion counts, ADDED to the run's totals in the same update. */
     counts?: Partial<Record<'leads_read' | 'accepted' | 'rejected' | 'created_count' | 'updated_count'
       | 'held_for_review' | 'skipped_duplicates' | 'dropped' | 'quota_refused', number>>;
@@ -310,7 +417,7 @@ export async function recordSalesNavPage(
   if (run.status !== 'running') return { recorded: false, reason: 'run_not_running' };
 
   const close = async (status: SalesNavTerminalStatus, code: string): Promise<RecordPageOutcome> => {
-    const r = await guardedUpdate(ctx.organizationId, run.id, { status: 'running', nextPageIndex: run.next_page_index }, {
+    const r = await guardedUpdate(ctx.organizationId, run.id, { status: 'running', nextPageIndex: run.next_page_index, fence: input.fence }, {
       status, status_code: code, closed_at: now, updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
     }, table);
     return r === 'ok' ? { recorded: true, closed: { status, code } } : { recorded: false, reason: r === 'unreadable' ? 'store_unreadable' : r };
@@ -320,6 +427,9 @@ export async function recordSalesNavPage(
     const code = isAllowedClose('unknown', input.unknownCode) ? String(input.unknownCode) : 'page_unconfirmed';
     return close('unknown', code);
   }
+  // Workstream 4: a page BEHIND the run's position was recorded meanwhile (the same batch submitted twice at once):
+  // a duplicate is a no-op, never a reason to end the run. Only a page AHEAD of the position is a mismatch.
+  if (Number.isInteger(input.pageIndex) && input.pageIndex < run.next_page_index) return { recorded: false, reason: 'page_already_recorded' };
   if (input.pageIndex !== run.next_page_index) return close('unknown', 'page_position_mismatch');
   const keys = [...new Set(input.leadKeys.filter((k) => typeof k === 'string' && k.length > 0))];
   if (isRepeatedPage(run.seen_lead_keys, keys)) return close('unknown', 'page_repeated');
@@ -350,7 +460,7 @@ export async function recordSalesNavPage(
     patch.status_code = run.pages_read === 0 && keys.length === 0 ? 'empty_first_page' : 'no_next_page';
     patch.closed_at = now;
   }
-  const r = await guardedUpdate(ctx.organizationId, run.id, { status: 'running', nextPageIndex: run.next_page_index }, patch, table);
+  const r = await guardedUpdate(ctx.organizationId, run.id, { status: 'running', nextPageIndex: run.next_page_index, fence: input.fence }, patch, table);
   if (r !== 'ok') return { recorded: false, reason: r === 'unreadable' ? 'store_unreadable' : r };
   return {
     recorded: true,
@@ -360,12 +470,18 @@ export async function recordSalesNavPage(
 
 /** Park a running run in a resumable state. */
 export async function pauseSalesNavRun(
-  ctx: SalesNavCallerContext, input: { runId: string; status: SalesNavResumableStatus; code: string; retryAfterAt?: string | null },
+  ctx: SalesNavCallerContext,
+  input: {
+    runId: string; status: SalesNavResumableStatus; code: string; retryAfterAt?: string | null;
+    /** An engine's pause (the loop's cap pause, a route's reported auth_expired) applies only under its lease, or -
+     *  on a legacy run - only while the run is still unleased (LEGACY_UNLEASED). */
+    fence?: SalesNavEngineFence;
+  },
   deps: SalesNavStoreDeps = {},
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
   if (!isAllowedPause(input.status, input.code)) return 'code_not_allowed';
   const now = (deps.now ?? (() => new Date()))().toISOString();
-  return guardedUpdate(ctx.organizationId, input.runId, { status: 'running' }, {
+  return guardedUpdate(ctx.organizationId, input.runId, { status: 'running', fence: input.fence }, {
     status: input.status, status_code: input.code, retry_after_at: input.retryAfterAt ?? null,
     updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
@@ -383,6 +499,11 @@ export async function resumeSalesNavRun(
   if (run === 'unreadable') return { resumed: false, reason: 'store_unreadable' };
   if (!run) return { resumed: false, reason: 'run_not_found' };
   if (run.status !== 'paused_daily_cap' && run.status !== 'auth_expired') return { resumed: false, reason: 'run_not_paused' };
+  // review 2 S4-2: the run was paused with a page reserved (it may have been read): resuming would reserve - and
+  // read - that page again. It waits for salesnav_run_lease_reconcile (the 20270315000020 CHECK refuses it too).
+  if (run.uncertain_page_index !== null && run.uncertain_page_index !== undefined) {
+    return { resumed: false, reason: 'reconciliation_required' };
+  }
   const bound = deps.boundInCompany
     ? await deps.boundInCompany(ctx.organizationId, run.transport, run.member_id)
     : await memberBoundInCompany(ctx.organizationId, run.transport, run.member_id, deps);
@@ -398,12 +519,17 @@ export async function resumeSalesNavRun(
 /** End a run (running or paused) with a contract-allowed (status, code). */
 export async function closeSalesNavRun(
   ctx: SalesNavCallerContext,
-  input: { runId: string; status: SalesNavTerminalStatus; code: string; retryAfterAt?: string | null },
+  input: {
+    runId: string; status: SalesNavTerminalStatus; code: string; retryAfterAt?: string | null;
+    /** An ENGINE's close (the loop's refusals, a route's reported close) applies only under its lease, or - on a
+     *  legacy run - only while the run is still unleased (LEGACY_UNLEASED). A user's Cancel carries none. */
+    fence?: SalesNavEngineFence;
+  },
   deps: SalesNavStoreDeps = {},
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
   if (!isAllowedClose(input.status, input.code)) return 'code_not_allowed';
   const now = (deps.now ?? (() => new Date()))().toISOString();
-  return guardedUpdate(ctx.organizationId, input.runId, { status: ['running', 'queued', 'paused_daily_cap', 'auth_expired'] }, {
+  return guardedUpdate(ctx.organizationId, input.runId, { status: ['running', 'queued', 'paused_daily_cap', 'auth_expired'], fence: input.fence }, {
     status: input.status, status_code: input.code, retry_after_at: input.retryAfterAt ?? null,
     closed_at: now, updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
@@ -477,16 +603,28 @@ export async function consumedToday(member: string, deps: SalesNavStoreDeps = {}
  * never refunded) and a retried /next consumes again - the owner-ruled direction (less reading, never more).
  */
 export async function markPendingReservation(
-  ctx: SalesNavCallerContext, input: { runId: string; pageIndex: number; granted: number; totalUnreliable: boolean },
+  ctx: SalesNavCallerContext,
+  input: {
+    runId: string; pageIndex: number; granted: number; totalUnreliable: boolean;
+    /**
+     * 20270315000020: the reserving engine's lease, or LEGACY_UNLEASED on a run no lease was ever taken on (review 2
+     * S4-1: today's extension builds) - REQUIRED: a reservation is never made without one of the two guards.
+     */
+    fence: SalesNavEngineFence;
+  },
   deps: SalesNavStoreDeps = {},
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable'> {
   const table = deps.table ?? ownedDbTable;
   const now = (deps.now ?? (() => new Date()))().toISOString();
-  const r: DbResult = await table(RUNS).update({
-    pending_page_index: input.pageIndex, pending_granted: input.granted, total_unreliable: input.totalUnreliable,
-    updated_at: now, last_activity_at: now,
-  }, { count: 'exact' }).eq('id', input.runId).eq('organization_id', ctx.organizationId).eq('status', 'running')
-    .eq('next_page_index', input.pageIndex).is('pending_page_index', null);
-  if (r.error || typeof r.count !== 'number') return 'unreadable';
+  if (!input.fence) return 'not_in_expected_state';
+  let r: DbResult | null;
+  try {
+    r = await answerOf(fenced(table(RUNS).update({
+      pending_page_index: input.pageIndex, pending_granted: input.granted, total_unreliable: input.totalUnreliable,
+      updated_at: now, last_activity_at: now,
+    }, { count: 'exact' }).eq('id', input.runId).eq('organization_id', ctx.organizationId).eq('status', 'running')
+      .eq('next_page_index', input.pageIndex).is('pending_page_index', null), input.fence, now));
+  } catch { r = null; }
+  if (!r || r.error || typeof r.count !== 'number') return 'unreadable';
   return r.count === 1 ? 'ok' : 'not_in_expected_state';
 }

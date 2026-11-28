@@ -7,12 +7,19 @@
  *   3. the CONNECTION - the Omnivyra extension binds the user's logged-in LinkedIn account; this page only reports it;
  *   4. the RUN - paste a URL, Extract, then a live status (polled) with Cancel / Resume.
  * Anything the page could not read is shown as "couldn't check", never as "not accepted" / "not connected".
+ *
+ * Round 30 / P0-1: while the LEGAL switch is closed (gate reason `legal_not_cleared`) none of the four states is
+ * shown: no acknowledgement, no list input, no Extract. The page renders SalesNavStoppedState instead - what is
+ * unavailable, and the supported route (the customer's own data through the import wizard). The server refuses
+ * /ack, /bind, /runs and /pages in this state regardless of what any page renders.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   acceptSalesNavRestriction, cancelSalesNavRun, getSalesNavRun, getSalesNavSetup, resumeSalesNavRun,
   SalesNavApiError, startSalesNavRun, type SalesNavRunView, type SalesNavSetup,
 } from './salesNavClient';
+import SalesNavStoppedState from './SalesNavStoppedState';
+import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
 
 const POLL_MS = 5000;
 
@@ -27,7 +34,14 @@ export function gateMessage(reason: string): string {
 }
 
 /** What a run's status means to the user (statuses / codes: the shared contract's closed sets). */
-export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'>): string {
+export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { reconciliationRequired?: boolean; neverStarted?: boolean }): string {
+  if (run.reconciliationRequired) {
+    return 'Stopped: a page may have been read but was not confirmed. It needs a review in Omnivyra before this list can continue.';
+  }
+  // review 3 R3-9: a run that never started was closed (unknown/run_stale) - it did not stall while reading
+  if (run.neverStarted && run.status === 'unknown') {
+    return 'Not started: this run was waiting to start and was closed before anything was read. Nothing was imported - start it again.';
+  }
   switch (run.status) {
     case 'running': return 'Reading your list. Keep Chrome open with the Omnivyra extension signed in.';
     case 'queued': return 'Starting…';
@@ -62,6 +76,8 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   const [runId, setRunId] = useState<string | null>(null);
   const [run, setRun] = useState<SalesNavRunView | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+  const [pairing, setPairing] = useState(false);
+  const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadSetup = useCallback(async () => {
@@ -119,6 +135,24 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
     } finally { setStarting(false); }
   }
 
+  /**
+   * Review 2 S4-10: sign the Omnivyra SALES NAVIGATOR extension in for this company - the claim code is addressed to
+   * product 'salesnav' (that package answers nothing else) and only its reply counts. Pairing redeems a session and
+   * nothing more: no run is started, nothing is read; the connection itself is still the extension's to report.
+   */
+  async function pair() {
+    setPairNote(null); setPairing(true);
+    try {
+      const r = await pairExtensionWithClaimCode(companyId, 'salesnav');
+      setPairNote(r?.success
+        ? { ok: true, text: 'The Sales Navigator extension is signed in. Open LinkedIn in Chrome so it can connect your account.' }
+        : { ok: false, text: "The Sales Navigator extension couldn't sign in. Please try again." });
+      if (r?.success) await loadSetup();
+    } catch {
+      setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
+    } finally { setPairing(false); }
+  }
+
   async function act(kind: 'cancel' | 'resume') {
     if (!runId) return;
     try {
@@ -132,6 +166,9 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
     return <section className="rounded-2xl border border-red-200 bg-white p-6 text-sm text-red-700" role="alert">{setupError}</section>;
   }
   if (!setup) return <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-500">Loading…</section>;
+
+  // THE legal stop first: it outranks every other state, including an acknowledgement nobody has given yet.
+  if (!setup.gate.allowed && setup.gate.reason === 'legal_not_cleared') return <SalesNavStoppedState />;
 
   const needsAck = setup.acked !== true;
   return (
@@ -172,6 +209,15 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
               : setup.bound === null ? "We couldn't check your LinkedIn connection right now."
                 : 'Connect your LinkedIn account: open LinkedIn in Chrome with the Omnivyra extension signed in.'}
           </p>
+          {setup.bound !== true && (
+            <div className="space-y-1">
+              <button type="button" disabled={pairing} onClick={() => { void pair(); }} data-testid="pair-extension"
+                className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700 disabled:opacity-50">
+                {pairing ? 'Signing in…' : 'Sign in the Sales Navigator extension'}
+              </button>
+              {pairNote && <p className={`text-sm ${pairNote.ok ? 'text-gray-700' : 'text-red-700'}`} role={pairNote.ok ? 'status' : 'alert'}>{pairNote.text}</p>}
+            </div>
+          )}
           <label className="block text-sm font-medium text-gray-800" htmlFor="salesnav-url">Sales Navigator list or search link</label>
           <input id="salesnav-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)}
             placeholder="https://www.linkedin.com/sales/lists/people/…" className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm" />
@@ -197,7 +243,7 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
                 <div><dt className="text-gray-500">Not checked / not imported</dt><dd>{run.dropped}</dd></div>
               </dl>
               <div className="mt-4 flex gap-2">
-                {RESUMABLE.has(run.status) && (
+                {RESUMABLE.has(run.status) && !run.reconciliationRequired && (
                   <button type="button" onClick={() => { void act('resume'); }} className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700">Resume</button>
                 )}
                 {OPEN.has(run.status) && (

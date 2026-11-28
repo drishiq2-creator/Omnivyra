@@ -18,7 +18,14 @@
  *   - Concurrent callers share one in-flight probe (one browser launch).
  */
 
-import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';
+import {
+  __setBrowserRuntimeEnvForTests,
+  browserLaunchDecision,
+  isBrowserRuntimeRefused,
+  launchBrowser,
+  releaseBrowserResources,
+} from '../browserRuntime/browserLauncher';
+import { BROWSER_RUNTIME_REFUSED } from '../browserRuntime/browserRuntimeEnv';
 
 export type ProbeResult = { ok: true } | { ok: false; reason: string };
 
@@ -83,6 +90,13 @@ export async function loadPlaywrightModule(): Promise<any | null> {
 
 /** One real probe. Returns the raw (possibly multi-line) reason on failure. */
 async function runProbe(): Promise<ProbeResult> {
+  // Review N-5: outside the browser worker the probe refuses BEFORE Playwright is
+  // even imported (the launcher would refuse the launch anyway; this makes the
+  // refusal independent of whether the module loads). Stable code, nothing spawned.
+  const gate = browserLaunchDecision();
+  if (gate.allowed !== true) {
+    return { ok: false, reason: `${BROWSER_RUNTIME_REFUSED}:${(gate as { reason: string }).reason}` };
+  }
   try {
     const pw = await loadPlaywright();
     if (!pw?.chromium?.launch) {
@@ -95,16 +109,18 @@ async function runProbe(): Promise<ProbeResult> {
     }
     let browser: any = null;
     try {
-      browser = await pw.chromium.launch(withWorkerSignalOwnership({ headless: true }));
+      browser = await launchBrowser({ purpose: 'rpa-env-probe', playwright: pw });
       return { ok: true };
     } catch (err: any) {
+      // Not the worker image (web/Vercel/local): nothing was spawned. Stable code, never retried here.
+      if (isBrowserRuntimeRefused(err)) return { ok: false, reason: `${err.code}:${err.reason}` };
       const msg = (err?.message || '').toString();
       if (msg.includes("Executable doesn't exist") || msg.includes('please run')) {
         return { ok: false, reason: 'PLAYWRIGHT_BROWSERS_NOT_INSTALLED' };
       }
       return { ok: false, reason: msg || 'PLAYWRIGHT_LAUNCH_FAILED' };
     } finally {
-      try { if (browser) await browser.close(); } catch { /* swallow */ }
+      await releaseBrowserResources({ browser });
     }
   } catch {
     return { ok: false, reason: 'PLAYWRIGHT_NOT_INSTALLED' };
@@ -209,4 +225,8 @@ export function __resetRpaEnvStateForTests(): void {
 /** Test-only: replace the dynamic `import('playwright')` (null restores it). */
 export function __setRpaPlaywrightLoaderForTests(loader: (() => Promise<any>) | null): void {
   playwrightLoaderOverride = loader;
+  // An injected (fake) Playwright stands in for the worker image, so the launcher's
+  // runtime gate is told it is the worker while the fake is installed; null restores
+  // the real environment. Production never calls this.
+  __setBrowserRuntimeEnvForTests(loader ? { OMNIVYRA_BROWSER_RUNTIME: 'worker' } : null);
 }

@@ -19,6 +19,20 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
       && t[name].some((r) => r.member_id === row.member_id && OPEN.includes(r.status) && r.id !== row.id)) return '23505';
     return null;
   };
+  /**
+   * 20270315000020's fence trigger, review 2 S4-2 branch: a lease-managed run whose reservation is cleared by a pause /
+   * close without the page being recorded records that page as uncertain (a stale close becomes response_lost).
+   * Mirrors the SQL (proven on the real schema: backend/tests/realschema/salesnav_lease_review2.test.ts).
+   */
+  const uncertainOnClear = (old: Row, next: Row): Row => {
+    if (!(Number(old.lease_generation ?? 0) > 0 && Number(next.lease_generation ?? 0) === Number(old.lease_generation ?? 0)
+      && old.pending_page_index != null && next.pending_page_index == null && next.next_page_index === old.next_page_index)) return {};
+    if (['paused_daily_cap', 'auth_expired', 'cancelled', 'refused', 'failed', 'rate_limited'].includes(next.status)) {
+      return { uncertain_page_index: old.pending_page_index };
+    }
+    if (next.status === 'unknown' && next.status_code === 'run_stale') return { status_code: 'response_lost', uncertain_page_index: old.pending_page_index };
+    return {};
+  };
   const table = (name: string) => {
     const filters: Array<(r: Row) => boolean> = [];
     let op: 'select' | 'insert' | 'upsert' | 'update' | 'delete' = 'select';
@@ -32,6 +46,8 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
       eq: (c: string, v: unknown) => { filters.push((r) => r[c] === v); return b; },
       in: (c: string, v: unknown[]) => { filters.push((r) => v.includes(r[c])); return b; },
       lt: (c: string, v: string) => { filters.push((r) => String(r[c]) < v); return b; },
+      gt: (c: string, v: string) => { filters.push((r) => r[c] != null && String(r[c]) > v); return b; },
+      gte: (c: string, v: string) => { filters.push((r) => r[c] != null && String(r[c]) >= v); return b; },
       is: (c: string, v: unknown) => { filters.push((r) => (r[c] ?? null) === v); return b; },
       order: () => b,
       limit: (n: number) => { limitN = n; return b; },
@@ -46,7 +62,10 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
         const row: Row = { id: `run-${++seq}`, status: 'running', next_page_index: 0, pages_read: 0, leads_read: 0,
           accepted: 0, rejected: 0, created_count: 0, updated_count: 0, held_for_review: 0, skipped_duplicates: 0,
           dropped: 0, quota_refused: 0, seen_lead_keys: [], list_total: null, total_unreliable: false,
-          last_has_next_page: null, status_code: null, vendor_cursor: null, closed_at: null, ...payload };
+          last_has_next_page: null, status_code: null, vendor_cursor: null, closed_at: null,
+          // 20270315000020's column defaults (a run starts unleased: lease_generation 0 = a legacy run, review 2 S4-1)
+          ...(name === 'salesnav_extraction_runs' ? { lease_owner: null, lease_generation: 0, lease_expires_at: null, uncertain_page_index: null } : {}),
+          ...payload };
         if (name !== 'salesnav_extraction_runs') delete row.id;
         const v = violation(name, row);
         if (v) return { data: null, error: { code: v }, status: 409 };
@@ -65,7 +84,7 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
           const next = { ...r, ...payload };
           const v = violation(name, next);
           if (v) return { data: null, error: { code: v }, status: 409, count: null };
-          Object.assign(r, payload);
+          Object.assign(r, payload, name === 'salesnav_extraction_runs' ? uncertainOnClear(r, next) : {});
         }
         return { data: null, error: null, status: 204, count: match.length };
       }
