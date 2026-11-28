@@ -116,6 +116,49 @@ describe('R3-3 / W3: the live holder stops with its reservation NOT attempted', 
   }));
 });
 
+describe('R3-6: service_role cannot INSERT the lease columns (only their defaults); the store\'s run creation still works', () => {
+  const LEASE_COLS: Array<[string, string]> = [
+    ['lease_owner', `'${EXT_A}'`], ['lease_generation', '5'], ['lease_expires_at', 'now()'], ['uncertain_page_index', '0'],
+    ['engine_selection_reason', `'extension_eligible'`], ['engine_selection_detail', `'x'`], ['engine_selected_at', 'now()'],
+    ['reconciled_by', `'${ACTOR}'`], ['reconciled_at', 'now()'], ['reconcile_resolution', `'outcome_unknown'`], ['reconciled_page_index', '0'],
+  ];
+  const insertWith = (col: string | null, v: string | null) => attempt(
+    `INSERT INTO public.salesnav_extraction_runs (organization_id, transport, member_id, url_kind, canonical_url, status,
+       initiated_by, last_activity_at, active_route${col ? ', ' + col : ''})
+     VALUES ($1, 'extension', $2, 'lead_list', $3, 'running', NULL, now(), 'extension'${v ? ', ' + v : ''}) RETURNING id`,
+    [ORG_A, member(), LIST]);
+  it.each(LEASE_COLS)('AS service_role: INSERT naming %s is refused (42501)', (col, v) => inRollback(async () => {
+    await seedTenants();
+    await db.query('SET LOCAL ROLE service_role');
+    expect(await insertWith(col, v)).toBe('42501');
+  }));
+  it('CONTROL AS service_role: the store\'s own run INSERT (startSalesNavRun\'s column set, RETURNING id) applies; the lease columns take their defaults', () => inRollback(async () => {
+    await seedTenants();
+    await db.query('SET LOCAL ROLE service_role');
+    expect(await insertWith(null, null)).toBe('ok');
+    const { rows } = await db.query(
+      `INSERT INTO public.salesnav_extraction_runs (organization_id, transport, member_id, url_kind, canonical_url, status,
+         initiated_by, last_activity_at, active_route)
+       VALUES ($1, 'extension', $2, 'lead_list', $3, 'queued', NULL, now(), 'extension') RETURNING id`, [ORG_A, member(), LIST]);
+    await db.query('RESET ROLE');
+    expect(await row(rows[0].id)).toMatchObject({ lease_owner: null, lease_generation: '0', lease_expires_at: null, uncertain_page_index: null,
+      engine_selection_reason: null, reconciled_by: null });
+  }));
+  it('the catalog: no table-level INSERT / UPDATE for service_role; INSERT + UPDATE on every non-lease column; neither on a lease column', async () => {
+    const { rows } = await db.query(`
+      SELECT a.attname,
+             has_column_privilege('service_role', 'public.salesnav_extraction_runs', a.attname, 'INSERT') AS i,
+             has_column_privilege('service_role', 'public.salesnav_extraction_runs', a.attname, 'UPDATE') AS u
+        FROM pg_attribute a WHERE a.attrelid = 'public.salesnav_extraction_runs'::regclass AND a.attnum > 0 AND NOT a.attisdropped`);
+    const lease = new Set(LEASE_COLS.map(([c]) => c));
+    expect(rows.filter((r) => lease.has(r.attname))).toHaveLength(11);
+    expect(rows.filter((r) => lease.has(r.attname)).every((r) => r.i === false && r.u === false)).toBe(true);
+    expect(rows.filter((r) => !lease.has(r.attname)).every((r) => r.i === true && r.u === true)).toBe(true);
+    expect((await db.query(`SELECT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') i,
+      has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE') u`)).rows[0]).toEqual({ i: false, u: false });
+  });
+});
+
 describe('R3-3: reconciliation is a CAS on the inspected generation', () => {
   it('a stale expected generation -> generation_mismatch, nothing written; CONTROL: the current one clears it', () => inRollback(async () => {
     await seedTenants();

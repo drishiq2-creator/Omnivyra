@@ -25,8 +25,9 @@
 --     recordSalesNavPage) is a guarded UPDATE that names the presented (lease_owner, lease_generation); a writer
 --     holding an older generation matches no row (fenced). The store adds the predicate; these functions are the
 --     only writers of the lease columns - ENFORCED (review 2 S4-8): service_role keeps UPDATE on every other column
---     of the table but not on the eleven lease / selection / reconciliation columns (section 12), so a direct table
---     UPDATE of them by the application role is refused (42501); the SECURITY DEFINER functions, owned by the
+--     of the table but not on the eleven lease / selection / reconciliation columns (section 11a), so a direct table
+--     UPDATE of them by the application role is refused (42501) - and (review 3 R3-6) the same for INSERT: a new run
+--     can only take their defaults (no lease, generation 0); the SECURITY DEFINER functions, owned by the
 --     migration role, are unaffected. No application code writes these columns directly (checked by grep at
 --     review 2: backend/, lib/, pages/ write them only through runLease.ts -> these functions).
 --   * renew never resurrects a lapsed lease: an expired lease cannot be renewed, the engine must stop.
@@ -598,21 +599,27 @@ BEGIN
 END
 $$;
 
--- 11a. review 2 S4-8: the lease columns are writable ONLY through the functions below. A column privilege cannot
---      narrow a TABLE-level grant (PostgreSQL ORs them), so the table-level UPDATE that 073 granted service_role is
---      revoked and UPDATE is re-granted on every OTHER column, enumerated from the catalog (a column a later migration
---      adds must GRANT UPDATE on it explicitly - the postcondition below fails closed until it does). SELECT and
---      INSERT are unchanged (INSERT of these columns is not used: a new run takes their defaults).
+-- 11a. review 2 S4-8 + review 3 R3-6: the lease columns are writable ONLY through the functions below - for UPDATE
+--      AND for INSERT (a run inserted with a lease owner / generation / uncertain page would bypass every function and
+--      the BEFORE UPDATE fence trigger). A column privilege cannot narrow a TABLE-level grant (PostgreSQL ORs them), so
+--      the table-level UPDATE and INSERT that 073 granted service_role are revoked and both are re-granted on every
+--      OTHER column, enumerated from the catalog at apply time. A new run therefore takes the lease columns' defaults
+--      (store.startSalesNavRun inserts none of them). SELECT is unchanged.
+--      TRUE BEHAVIOUR FOR LATER MIGRATIONS: a migration that later ADDs a column to salesnav_extraction_runs gets NO
+--      UPDATE or INSERT privilege on it for service_role (there is no table-level grant left to inherit). Unless that
+--      migration also runs GRANT UPDATE (col), INSERT (col) ... TO service_role, every application write naming the
+--      column fails at RUNTIME with 42501 (this file's postcondition ran once, at apply time, and does not re-run).
+--      scripts/check-migration-quality.js flags such an ADD COLUMN without a matching GRANT (rule SNRUNS-GRANT).
 DO $srl_column_grants$
 DECLARE
   v_cols text;
 BEGIN
-  REVOKE UPDATE ON TABLE public.salesnav_extraction_runs FROM service_role;
+  REVOKE UPDATE, INSERT ON TABLE public.salesnav_extraction_runs FROM service_role;
   SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) INTO v_cols
     FROM pg_attribute a
    WHERE a.attrelid = 'public.salesnav_extraction_runs'::regclass AND a.attnum > 0 AND NOT a.attisdropped
      AND a.attname NOT IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index', 'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at', 'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index');
-  EXECUTE format('GRANT UPDATE (%s) ON TABLE public.salesnav_extraction_runs TO service_role', v_cols);
+  EXECUTE format('GRANT UPDATE (%s), INSERT (%s) ON TABLE public.salesnav_extraction_runs TO service_role', v_cols, v_cols);
 END
 $srl_column_grants$;
 
@@ -678,13 +685,16 @@ BEGIN
       RAISE EXCEPTION 'SRL postcondition: constraint % is missing', c;
     END IF;
   END LOOP;
-  -- S4-8: service_role writes every column EXCEPT the lease set - both directions, column by column
+  -- S4-8 / R3-6: service_role writes (UPDATE and INSERT) every column EXCEPT the lease set - both directions, column by
+  -- column, and holds no table-level UPDATE or INSERT that would OR them back in
   IF has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE') THEN
     RAISE EXCEPTION 'SRL postcondition: service_role still holds TABLE-level UPDATE on salesnav_extraction_runs';
   END IF;
-  IF NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'SELECT')
-     OR NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') THEN
-    RAISE EXCEPTION 'SRL postcondition: service_role lost SELECT or INSERT on salesnav_extraction_runs';
+  IF has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') THEN
+    RAISE EXCEPTION 'SRL postcondition: service_role still holds TABLE-level INSERT on salesnav_extraction_runs';
+  END IF;
+  IF NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'SELECT') THEN
+    RAISE EXCEPTION 'SRL postcondition: service_role lost SELECT on salesnav_extraction_runs';
   END IF;
   FOR c IN SELECT a.attname FROM pg_attribute a
             WHERE a.attrelid = 'public.salesnav_extraction_runs'::regclass AND a.attnum > 0 AND NOT a.attisdropped LOOP
@@ -692,13 +702,18 @@ BEGIN
       IF has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'UPDATE') THEN
         RAISE EXCEPTION 'SRL postcondition: service_role can UPDATE lease column %', c;
       END IF;
-    ELSIF NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'UPDATE') THEN
-      RAISE EXCEPTION 'SRL postcondition: service_role cannot UPDATE column % (a new column needs GRANT UPDATE (%) TO service_role)', c, c;
+      IF has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'INSERT') THEN
+        RAISE EXCEPTION 'SRL postcondition: service_role can INSERT lease column %', c;
+      END IF;
+    ELSIF NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'UPDATE')
+       OR NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'INSERT') THEN
+      RAISE EXCEPTION 'SRL postcondition: service_role cannot UPDATE / INSERT column % (a new column needs GRANT UPDATE (%), INSERT (%) TO service_role)', c, c, c;
     END IF;
     FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
       IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)
-         AND has_column_privilege(r, 'public.salesnav_extraction_runs', c, 'UPDATE') THEN
-        RAISE EXCEPTION 'SRL postcondition: % can UPDATE column %', r, c;
+         AND (has_column_privilege(r, 'public.salesnav_extraction_runs', c, 'UPDATE')
+              OR has_column_privilege(r, 'public.salesnav_extraction_runs', c, 'INSERT')) THEN
+        RAISE EXCEPTION 'SRL postcondition: % can UPDATE or INSERT column %', r, c;
       END IF;
     END LOOP;
   END LOOP;
@@ -743,7 +758,7 @@ BEGIN
     END IF;
   END LOOP;
 
-  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 11 columns, 11 CHECKs, fence trigger, lease columns not writable by service_role, 7 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
+  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 11 columns, 11 CHECKs, fence trigger, lease columns neither updatable nor insertable by service_role, 7 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
 END
 $verify$;
 

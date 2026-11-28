@@ -74,15 +74,16 @@ ALTER TABLE public.salesnav_extraction_runs
   DROP COLUMN IF EXISTS lease_generation,
   DROP COLUMN IF EXISTS lease_owner;
 
--- review 2 S4-8: give service_role back the TABLE-level UPDATE 073 granted (the forward migration replaced it with
--- column grants; a table-level REVOKE also clears those)
-REVOKE UPDATE ON TABLE public.salesnav_extraction_runs FROM service_role;
-GRANT UPDATE ON TABLE public.salesnav_extraction_runs TO service_role;
+-- review 2 S4-8 / review 3 R3-6: give service_role back the TABLE-level UPDATE and INSERT 073 granted (the forward
+-- migration replaced them with column grants; a table-level REVOKE also clears those)
+REVOKE UPDATE, INSERT ON TABLE public.salesnav_extraction_runs FROM service_role;
+GRANT UPDATE, INSERT ON TABLE public.salesnav_extraction_runs TO service_role;
 
 DO $verify$
 BEGIN
-  IF NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE') THEN
-    RAISE EXCEPTION 'SRL rollback postcondition: service_role must hold 073''s table-level UPDATE again';
+  IF NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE')
+     OR NOT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: service_role must hold 073''s table-level UPDATE and INSERT again';
   END IF;
   IF to_regprocedure('public.salesnav_run_lease_claim(uuid, uuid, text, text, integer)') IS NOT NULL THEN
     RAISE EXCEPTION 'SRL rollback postcondition: salesnav_run_lease_claim still exists';

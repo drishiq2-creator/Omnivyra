@@ -214,7 +214,8 @@ describe('S4-8: the lease columns are written ONLY through the functions', () =>
     expect(rows.filter((r) => !lease.has(r.attname)).every((r) => r.u === true)).toBe(true);
     expect((await db.query(`SELECT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE') u,
       has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'SELECT') s,
-      has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') i`)).rows[0]).toEqual({ u: false, s: true, i: true });
+      has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') i`)).rows[0]).toEqual({ u: false, s: true, i: false });
+    // review 3 R3-6: table-level INSERT is replaced by column INSERT on the non-lease columns (salesnav_lease_review3)
   });
 });
 

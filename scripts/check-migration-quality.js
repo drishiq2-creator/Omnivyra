@@ -799,6 +799,52 @@ function setNullContradictions(sql) {
   return v;
 }
 
+/**
+ * RULE 9 — SALES NAVIGATOR RUN COLUMN GRANTS (review 3 R3-6).
+ *
+ * 20270315000020 revoked service_role's TABLE-level UPDATE and INSERT on public.salesnav_extraction_runs and
+ * re-granted both column by column (the lease columns excluded). A column a LATER migration adds therefore has no
+ * UPDATE / INSERT privilege for service_role at all: every application write naming it fails at RUNTIME with 42501,
+ * and nothing at apply time says so. A migration after that version which ADDs a column to the table must, in the
+ * same file, GRANT UPDATE (col) and INSERT (col) on it to service_role - or say why not with
+ * `-- snruns-grant-ok: <reason>` (e.g. a column only a SECURITY DEFINER function writes). Pure function.
+ */
+const SNRUNS_GRANT_FROM = '20270315000020';
+function salesNavRunsGrantViolations(sql, version) {
+  if (!version || version.length !== 14 || version <= SNRUNS_GRANT_FROM) return [];
+  const v = [];
+  const lines = sql.split('\n');
+  const clean = stripDollarBodies(stripSqlComments(sql));
+  const tbl = '(?:"?public"?\\.)?"?salesnav_extraction_runs"?(?![\\w])';
+  const alterRe = new RegExp(`\\bALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?${tbl}([^;]*)`, 'gi');
+  const grants = [...clean.matchAll(new RegExp(`\\bGRANT\\s+([^;]*?)\\bON\\s+(?:TABLE\\s+)?${tbl}\\s+TO\\s+([^;]*)`, 'gi'))]
+    .filter((g) => roleList(g[2]).includes('service_role'))
+    .map((g) => g[1]);
+  const granted = (priv, col) => grants.some((g) => new RegExp(`\\b${priv}\\s*\\(([^)]*)\\)`, 'gi').test(g)
+    && [...g.matchAll(new RegExp(`\\b${priv}\\s*\\(([^)]*)\\)`, 'gi'))]
+      .some((m) => m[1].split(',').map((c) => c.trim().replace(/"/g, '').toLowerCase()).includes(col)));
+  for (const m of clean.matchAll(alterRe)) {
+    for (const a of m[1].matchAll(/\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/gi)) {
+      const col = a[1].toLowerCase();
+      if (['constraint', 'primary', 'unique', 'check', 'foreign', 'exclude'].includes(col)) continue;
+      const idx = m.index;
+      const ln = lineOf(sql, idx);
+      if (annotated(lines, ln, 'snruns-grant-ok')) continue;
+      const missing = ['UPDATE', 'INSERT'].filter((p) => !granted(p, col));
+      if (missing.length) {
+        v.push({
+          line: ln,
+          rule: `ADD COLUMN salesnav_extraction_runs.${col} without GRANT ${missing.map((p) => `${p} (${col})`).join(', ')} ON TABLE public.salesnav_extraction_runs TO service_role `
+            + '- since 20270315000020 service_role holds only COLUMN-level UPDATE / INSERT on this table, so every application write naming the column fails at runtime with 42501. '
+            + 'Grant it in this migration, or `-- snruns-grant-ok: <reason>` when only a SECURITY DEFINER function writes it.',
+          text: m[0],
+        });
+      }
+    }
+  }
+  return v;
+}
+
 function main() {
   if (!fs.existsSync(MIG_DIR)) { console.log('[migration-quality] no supabase/migrations — skip'); process.exitCode = 0; return; }
   if (process.argv.includes('--scan-refs')) {
@@ -876,6 +922,10 @@ function main() {
       const key = `${path.basename(f)}:${viol.column}`;
       if (knownSetNull.has(key)) { knownSeen.add(key); continue; }
       errors.push(`${f}:${viol.line}\n    ✗ ${viol.rule}\n      ${viol.text}`);
+    }
+    // 9. Sales Navigator run column grants (review 3 R3-6).
+    for (const viol of salesNavRunsGrantViolations(sql, ver)) {
+      errors.push(`${f}:${viol.line}\n    ✗ ${viol.rule}\n      ${String(viol.text).split('\n')[0].trim().slice(0, 160)}`);
     }
   }
 
@@ -970,4 +1020,7 @@ module.exports = {
   setNullContradictions,
   scanRefs,
   slugOf,
+  // review 3 R3-6 — rule 9
+  salesNavRunsGrantViolations,
+  SNRUNS_GRANT_FROM,
 };
