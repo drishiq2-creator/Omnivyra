@@ -174,11 +174,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     //   already have happened and no result was ever recorded. Those rows
     //   become `claimed / delivery unknown` and go to operator recovery.
     //
-    //   v1.3.9 cannot renew. Applying the strict rule to it would strand every
-    //   command 90s after claim, so it keeps the legacy behaviour until the
-    //   renewal-capable build is published. The capability is PROVEN by an
-    //   explicit request header, never inferred from the capability-map version
-    //   (which self-heals and therefore cannot identify a client build).
+    //   v1.3.9 cannot renew. Since R3 it gets the SAME strict rule (no legacy
+    //   re-offer of a lapsed lease): a v1.3.9 command that outlives its lease
+    //   stays claimed / delivery unknown, and its late result is still accepted
+    //   by /api/extension/action-result while the row carries its exact lease id
+    //   + holder (review F-4). The renewal capability is PROVEN by an explicit
+    //   request header, never inferred from the capability-map version (which
+    //   self-heals and therefore cannot identify a client build); it selects
+    //   only the renewal behaviour, never eligibility.
     const supportsRenewal = String(req.headers['x-omnivyra-dispatch-renewal'] || '').trim() === '1';
 
     let query = supabase

@@ -77,9 +77,10 @@ function acceptsResult(row: ActionRow, nowMs: number, holderId: string, leaseId:
   if (!row.dispatch_lease_id || !row.dispatch_lease_holder_id) return { ok: false, error: 'NO_ACTIVE_LEASE' };
   if (row.dispatch_lease_holder_id !== holderId) return { ok: false, error: 'LEASE_HOLDER_MISMATCH' };
   if (leaseId !== row.dispatch_lease_id) return { ok: false, error: 'LEASE_ID_MISMATCH' };
-  if (row.dispatch_lease_expires_at !== null && row.dispatch_lease_expires_at < nowMs) {
-    return { ok: false, error: 'LEASE_EXPIRED' };
-  }
+  // Review F-4: past this point the row carries the reporter's exact lease id +
+  // holder; since R3 nothing re-claims a lapsed lease, so expiry alone is no
+  // longer a refusal (nowMs is kept for the historical scenarios above).
+  void nowMs;
   return { ok: true, idempotent: false as const };
 }
 
@@ -136,8 +137,9 @@ describe('the claim predicate, pinned against source', () => {
     expect(ackUpdate).not.toContain('dispatch_lease_expires_at');
   });
 
-  it('a late callback is rejected, so a slow claimant cannot record its send', () => {
-    expect(actionResultSrc).toContain('LEASE_EXPIRED');
+  it('review F-4: a late callback is accepted only on the exact lease id + holder (expiry alone no longer refuses)', () => {
+    // Expired AND not naming the row's lease -> still refused LEASE_EXPIRED.
+    expect(actionResultSrc).toMatch(/getTime\(\) < Date\.now\(\) && submittedLeaseId !== rowLeaseId\)[\s\S]{0,120}LEASE_EXPIRED/);
     expect(actionResultSrc).toContain('LEASE_HOLDER_MISMATCH');
   });
 });

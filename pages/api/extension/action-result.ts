@@ -163,7 +163,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (submittedLeaseId && submittedLeaseId !== rowLeaseId) {
       return res.status(409).json({ success: false, error: 'LEASE_ID_MISMATCH' });
     }
-    if (rowLeaseExpiresAt && new Date(rowLeaseExpiresAt).getTime() < Date.now()) {
+    // Review F-4: since R3 a lapsed lease is never re-claimed (every hand-out and
+    // claim requires dispatch_lease_id IS NULL, and the reaper keeps a claimed
+    // pending+browser row leased), so a row that still carries THIS reporter's
+    // exact lease id + holder after expiry is still this reporter's dispatch:
+    // its late result is the only evidence of what happened and is accepted.
+    // The persist below is a CAS on both (leaseGuard). A late report must name
+    // the lease it holds (a reporter that sends no lease id is still refused).
+    if (rowLeaseExpiresAt && new Date(rowLeaseExpiresAt).getTime() < Date.now() && submittedLeaseId !== rowLeaseId) {
       return res.status(409).json({ success: false, error: 'LEASE_EXPIRED' });
     }
 
