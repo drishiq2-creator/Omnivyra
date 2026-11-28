@@ -41,6 +41,9 @@ jest.mock('../../services/externalApiHealthService', () => ({ updateApiHealth: j
 jest.mock('../../services/usageLedgerService', () => ({ logUsageEvent: jest.fn(async () => undefined) }));
 jest.mock('../../services/usageMeterService', () => ({ incrementUsageMeter: jest.fn(async () => undefined) }));
 jest.mock('../../services/usageEnforcementService', () => ({ checkUsageBeforeExecution: jest.fn(async () => ({ allowed: true })) }));
+// ENTITLEMENT (Agent C 2026-11-29): the executor / hand-out now decide through entitlementDecision; plan entitlement is
+// not under test here - the allow-all double is the successor of the checkUsageBeforeExecution: allowed mock above.
+jest.mock('../../services/entitlement/entitlementDecision', () => require('../helpers/entitlementDoubles').allowAllEntitlementModule());
 jest.mock('../../auth/tokenStore', () => ({
   getToken: jest.fn(async () => ({ access_token: 'at' })),
   isTokenExpiringSoon: () => false,

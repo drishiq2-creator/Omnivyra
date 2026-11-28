@@ -76,6 +76,21 @@ jest.mock('../../services/communityAiContactGovernanceGate', () => ({
 }));
 const usage = { impl: async (): Promise<any> => ({ allowed: true }) };
 jest.mock('../../services/usageEnforcementService', () => ({ checkUsageBeforeExecution: jest.fn(async () => usage.impl()) }));
+// ENTITLEMENT (Agent C 2026-11-29): the executor decides through entitlementDecision. `usage.impl` stays this suite's
+// seam at the plan check: {allowed:true} -> 'allowed', {allowed:false} -> 'quota_exceeded', a throw stays a throw
+// before the send boundary (the real decideEntitlement never throws; the seam simulates any pre-boundary throw).
+jest.mock('../../services/entitlement/entitlementDecision', () => {
+  const m = require('../helpers/entitlementDoubles').allowAllEntitlementModule();
+  return {
+    ...m,
+    decideEntitlement: jest.fn(async (i: any) => {
+      const u = await usage.impl();
+      return u && u.allowed === false
+        ? { decision: 'quota_exceeded', requestKey: i.requestKey, code: 'PLAN_LIMIT_EXCEEDED', message: 'limit', limit: 1, allowedUntil: 1, used: 1, outstanding: 0, periodEnd: '2099-01-01T00:00:00.000Z' }
+        : m.decideEntitlement(i);
+    }),
+  };
+});
 jest.mock('../../services/usageLedgerService', () => ({ logUsageEvent: jest.fn(async () => undefined) }));
 jest.mock('../../services/usageMeterService', () => ({ incrementUsageMeter: jest.fn(async () => undefined) }));
 jest.mock('../../services/platformTokenService', () => ({ getToken: jest.fn(async () => null) }));

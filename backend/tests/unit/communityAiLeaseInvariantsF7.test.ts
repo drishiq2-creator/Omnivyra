@@ -21,6 +21,9 @@ jest.mock('../../db/writeOwner', () => ({ ownedDbTable: () => ({ insert: async (
 jest.mock('../../services/communityAiPlatformPolicyService', () =>
   jest.requireActual('../helpers/communityAiPolicyMock').policyServiceMock(() => ({ execution_enabled: true, auto_rules_enabled: true, require_human_approval: false })));
 jest.mock('../../services/usageEnforcementService', () => ({ checkUsageBeforeExecution: jest.fn(async () => ({ allowed: true })) }));
+// ENTITLEMENT (Agent C 2026-11-29): the executor / hand-out now decide through entitlementDecision; plan entitlement is
+// not under test here - the allow-all double is the successor of the checkUsageBeforeExecution: allowed mock above.
+jest.mock('../../services/entitlement/entitlementDecision', () => require('../helpers/entitlementDoubles').allowAllEntitlementModule());
 const boom = () => { throw new Error('side effect down'); };
 jest.mock('../../services/communityAiNotificationService', () => ({ notifyCommunityAi: jest.fn(async () => boom()) }));
 jest.mock('../../services/communityAiWebhookService', () => ({ sendCommunityAiWebhooks: jest.fn(async () => boom()) }));

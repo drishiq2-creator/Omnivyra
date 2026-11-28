@@ -21,9 +21,15 @@ import {
   type CommunityAiExecutionInitiator,
   type CommunityAiPolicyFlag,
 } from './communityAiPlatformPolicyService';
-import { logUsageEvent } from './usageLedgerService';
-import { incrementUsageMeter } from './usageMeterService';
-import { checkUsageBeforeExecution } from './usageEnforcementService';
+import {
+  decideEntitlement,
+  communityActionRequestKey,
+  ENTITLEMENT_RESOURCE,
+  UNAVAILABLE_MESSAGE,
+  settleCommunityAction,
+  settlementForCommunityActionRow,
+  settlementForExecutionResult,
+} from './entitlement/entitlementDecision';
 import { ownedDbTable } from '../db/writeOwner';
 import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS, classifyResultCertainty, mayAutoResend } from './communityAiPersistedStatus';
 import { checkCommunityActionContactGovernance, contactGateAuditPayload } from './communityAiContactGovernanceGate';
@@ -102,31 +108,19 @@ const emitWebhook = async (
   }
 };
 
-const recordUsage = async (action: CommunityAiAction) => {
-  try {
-    await logUsageEvent({
-      organization_id: action.organization_id,
-      campaign_id: null,
-      user_id: null,
-      source_type: 'automation_execution',
-      provider_name: action.platform,
-      model_name: null,
-      model_version: null,
-      source_name: `${action.platform}:${action.action_type}`,
-      process_type: 'community_execution',
-      metadata: { action_id: action.id },
-    });
-  } catch (error: any) {
-    console.warn('COMMUNITY_AI_USAGE_LOG_FAILED', error?.message || error);
-  }
-  try {
-    await incrementUsageMeter({
-      organization_id: action.organization_id,
-      source_type: 'automation_execution',
-    });
-  } catch (error: any) {
-    console.warn('COMMUNITY_AI_USAGE_METER_FAILED', error?.message || error);
-  }
+/**
+ * ENTITLEMENT (Agent C, 2026-11-29): settle this action's canonical claim from the attempt's result - consume when
+ * it was (or may have been, unconfirmed) sent, hold when the outcome is unknown, release when provably not sent;
+ * 'dispatched' (in flight to the extension) settles nothing. Consume meters usage_meter_monthly exactly once and
+ * writes the one usage_events row (settleCommunityAction). Replaces the unkeyed incrementUsageMeter. Never throws.
+ */
+const recordUsage = async (action: CommunityAiAction, result: ExecutionResult) => {
+  await settleCommunityAction({
+    organizationId: action.organization_id,
+    actionId: action.id,
+    outcome: settlementForExecutionResult(result as any),
+    usage: { platform: action.platform ?? null, action_type: action.action_type ?? null },
+  });
 };
 
 /**
@@ -312,6 +306,16 @@ export async function persistExecutionResult(input: {
       },
     });
   }
+
+  // ENTITLEMENT (Agent C, 2026-11-29): settle the canonical claim from what THIS terminal write stored (a non-terminal
+  // write - 'dispatched' re-pended - settles nothing). Idempotent; never throws; a failed settle leaves the claim
+  // counted for the sweep.
+  await settleCommunityAction({
+    organizationId: input.organizationId,
+    actionId: input.actionId,
+    outcome: settlementForCommunityActionRow({ status: finalStatus, skip_reason: skipReason ?? null, execution_result: update.execution_result }),
+    usage: { platform: input.rowHint?.platform ?? null, action_type: input.rowHint?.action_type ?? null },
+  });
 
   return { ok: true, current_status: updated.status };
 }
@@ -685,16 +689,33 @@ const runExecution = async (
     ? playbookExecutionModeDecision((playbook as any)?.execution_modes, 'browser', 'system_fallback').allowed
     : options?.source === 'manual';
 
-  const enforcement = await checkUsageBeforeExecution({
-    organization_id: action.organization_id,
-    resource_key: 'automation_executions',
-    projected_increment: 1,
-  });
-  if (!enforcement.allowed) {
+  // ENTITLEMENT (Agent C, 2026-11-29): one unit for this action's canonical key, reserved before the send boundary
+  // (idempotent: a retry, the API->browser fallback, every chain step and the extension hand-out reuse it). FAIL-CLOSED:
+  // an unreadable plan / meter / claim store blocks the send (it used to answer "allowed").
+  const entitlementKey = communityActionRequestKey(action.id);
+  const entitlement = entitlementKey
+    ? await decideEntitlement({ organizationId: action.organization_id, resource: ENTITLEMENT_RESOURCE, requestKey: entitlementKey, units: 1 })
+    : null;
+  if (!entitlement || entitlement.decision !== 'allowed') {
     return {
       ok: false,
       status: 'blocked',
-      error: { code: 'PLAN_LIMIT_EXCEEDED', ...enforcement },
+      error: entitlement?.decision === 'quota_exceeded'
+        ? {
+            code: 'PLAN_LIMIT_EXCEEDED',
+            message: entitlement.message,
+            resource_key: ENTITLEMENT_RESOURCE,
+            limit: entitlement.limit,
+            current_usage: entitlement.used,
+            outstanding: entitlement.outstanding,
+            allowed_until: entitlement.allowedUntil,
+            resets_at: entitlement.periodEnd,
+          }
+        : {
+            code: 'ENTITLEMENT_UNAVAILABLE',
+            message: entitlement?.decision === 'unavailable' ? entitlement.message : UNAVAILABLE_MESSAGE,
+            reason: entitlement?.decision === 'unavailable' ? entitlement.reason : 'invalid_request',
+          },
     };
   }
 
@@ -778,7 +799,6 @@ const runExecution = async (
       }
     }
     await emitWebhook(action, result.status === 'executed' ? 'executed' : 'sent_unverified', webhook);
-    await recordUsage(action);
   } else if (result.status === 'failed') {
     if (notify) {
       try {
@@ -795,6 +815,7 @@ const runExecution = async (
     }
     await emitWebhook(action, 'failed', webhook);
   }
+  await recordUsage(action, result);
 
   return result;
 };

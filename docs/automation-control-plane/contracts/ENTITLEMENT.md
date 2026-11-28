@@ -1,6 +1,7 @@
-# ENTITLEMENT contract — plan entitlement and usage enforcement (Agent C, phase 1 proposal)
+# ENTITLEMENT contract — plan entitlement and usage enforcement (Agent C)
 
-Status: **PROPOSAL, not implemented.** Baseline `integration/sn-exec-20261128` @ 9b3315b4e, worktree `C:/tmp/wsC2`,
+Status: **ACCEPTED (register "C (entitlement)" 2026-11-29); IMPLEMENTED locally (phase 3) — see §7.** Migration
+20270315000040 is NOT APPLIED anywhere. Baseline `integration/sn-exec-20261128` @ 9b3315b4e, worktree `C:/tmp/wsC2`,
 branch `wsC2/entitlement-20261129`. Owner: Agent C. Readers: A (worker dispatch), B (Control Tower submission),
 D (hand-out heartbeat lines share `pages/api/extension/commands.ts`), F (reviews migration 20270315000040).
 
@@ -343,3 +344,67 @@ Proposed changes in files Agent C does not own (to be made by their owners):
 - O-5 Should `allow_overage=true` plans still record claims (proposal: yes, for exactly-once metering) and should
   `outstanding` reservations be shown in usage-summary?
 - O-6 Who owns the backstop sweep job and its ALWAYS_RUN_JOBS registration?
+
+---
+
+## 7. Implementation (phase 3, 2026-11-29)
+
+Binding decisions applied (register "C (entitlement)"): C-O1 Sales Navigator runs claim `units: 0`; C-O2 extension
+writes are counted in `automation_executions`; C-O3 Agent C owns the settle calls in both `persistExecutionResult`
+copies, `communityAiOutcomeResolution.ts` and `engagementDispatchRecoveryService.ts`; C-O5 overage plans still record
+claims, the usage summary is unchanged; C-O6 the settlement sweep is Agent C's, ON by default, key in ALWAYS_RUN_JOBS.
+
+### 7.1 Interface (what A and B call)
+
+`backend/services/entitlement/entitlementDecision.ts`:
+- `decideEntitlement({ organizationId, resource: 'automation_executions', requestKey, units: 0 | 1 })` →
+  `allowed | quota_exceeded | unavailable` (each with `message` for the customer). Never throws.
+- `decideSalesNavRunEntitlement({ organizationId, runId })` → the same decision with `units: 0` (check only, records
+  nothing, fail-closed). **B** calls it at submission and resume; **A** calls it after claiming the run lease
+  (unavailable → release the lease, not attempted, retry next poll; register A-Q3).
+- `communityActionRequestKey(id)` / `salesNavRunRequestKey(id)` → the canonical key, or `null` for a non-uuid (the
+  caller then treats the request as `unavailable`).
+- `settleEntitlement`, `settleCommunityAction`, `settleCommunityActionFromStoredRow`, `settlementForCommunityActionRow`,
+  `settlementForExecutionResult`, `runEntitlementSettlementSweep`.
+
+### 7.2 Where it is wired
+
+| Point | File | Behaviour |
+|---|---|---|
+| executor plan check | communityAiActionExecutorRuntime.ts (runExecution, before the send boundary) | `units: 1`; not allowed → `blocked` with `PLAN_LIMIT_EXCEEDED` or `ENTITLEMENT_UNAVAILABLE` |
+| executor metering | communityAiActionExecutorRuntime.ts `recordUsage` | settles from the attempt's result (consume / hold / release; `dispatched` none); `incrementUsageMeter` removed; `logUsageEvent` only on a consume that transitioned |
+| both terminal writes | `persistExecutionResult` in communityAiActionExecutorRuntime.ts and communityAiExecutionResultService.ts | settle from what the write stored (non-terminal = none) |
+| extension hand-out | pages/api/extension/commands.ts | per write row `units: 1` on the action key; `writesHandedOut` removed; not allowed → row left unclaimed |
+| extension result | pages/api/extension/action-result.ts | terminal (duplicate / late) branches and the late-after-operator branch re-settle from the stored row; `skip_reason` added to the row read |
+| operator resolution | communityAiOutcomeResolution.ts (after the CAS write) | settle from the resolution |
+| dispatch recovery | engagementDispatchRecoveryService.ts (never-claimed release) | release |
+| sweep | backend/scheduler/entitlementSettlementCronJob.ts + cron.ts + ALWAYS_RUN_JOBS `entitlementSettlementSweep` | every 10 min, settle-only, off switch `ENTITLEMENT_SETTLEMENT_SWEEP_DISABLED=true` |
+| strict plan read | planResolutionService.ts `resolveOrganizationPlanLimitsStrict` | legacy `resolveOrganizationPlanLimits` unchanged |
+
+### 7.3 Activation / deploy order
+
+1. Agent F reviews 20270315000040 (+ rollback) and registers it; apply is its own owner ask.
+2. **Apply 0040 BEFORE deploying this code.** With the code live and 0040 absent, every executor send and every
+   extension write hand-out answers `unavailable` (fail-closed by contract) — customer-visible.
+3. The sweep needs no switch: it is inert until 0040 exists and only settles existing claims.
+4. Customer-visible effects to tell the owner: (a) a Supabase outage now blocks new automation sends instead of
+   letting them through; (b) extension writes are now counted in the monthly automation usage; (c) an org at its
+   limit no longer gets one extra extension write per poll.
+5. Rollback order: code first, then `rollbacks/usage_meter_claims_rollback.sql` (consumed units stay in the meter).
+
+### 7.4 Proof (local, 2026-11-29)
+
+- `backend/tests/realschema/entitlement_usage_meter_claims.test.ts` on a throwaway PG17 (127.0.0.1:55523, built by
+  `C:/omnivyra-archive/tools/agentC/entitlement-pg.sh`: CI bootstrap + the exact baseline DDL of usage_meter_monthly /
+  increment_usage_meter + 0040): 21/21. 12 concurrent sessions never exceed allowed_until 5; one key from 8 sessions
+  reserves once; a consume settled by 10 sessions meters 1; late consume after release meters once; release / hold
+  after consume change nothing; grants. **Failing control:** the same suite against a reserve WITHOUT the meter-row
+  `FOR UPDATE` fails the 12-session test (over-admission). Migration apply, re-apply, rollback, re-rollback,
+  re-apply: all exit 0 with postconditions.
+- `backend/tests/unit/entitlementDecision.test.ts` (fail-closed matrix with paired controls, limits, keys, mapping,
+  sweep, strict plan read), `extensionHandoutPlanLimitChain.test.ts` (rewritten: finding 2, fail-closed hand-out),
+  `extensionWriteMeteringExactlyOnce.test.ts` (metered once: duplicate, late, after operator, crash repair, chain),
+  `entitlementSettlementCronJob.test.ts`. **Failing control:** the hand-out and metering suites against base
+  9b3315b4e: 16 of 24 fail (finding 2, fail-closed, every metering assertion).
+- 24 existing suites whose subject is not entitlement carry the allow-all double
+  (`backend/tests/helpers/entitlementDoubles.ts`), the explicit successor of their `allowed: true` usage mock.

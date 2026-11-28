@@ -36,7 +36,7 @@ import { EXTENSION_BROWSER_INGESTION_SUSPENDED, SUSPENDED_COLLECTION_COMMANDS } 
 import { recordExtensionHeartbeat } from '@/backend/services/extensionHeartbeat';
 import { salesNavLegalCleared } from '@/backend/services/salesNav/gate';
 import { engagementWriteMinimumVersionPolicy, meetsMinimumVersion, readExtensionVersion } from '@/backend/services/extensionVersionPolicy';
-import { checkUsageBeforeExecution } from '@/backend/services/usageEnforcementService';
+import { decideEntitlement, communityActionRequestKey, ENTITLEMENT_RESOURCE } from '@/backend/services/entitlement/entitlementDecision';
 
 const heartbeatTable = (name: string) => supabase.from(name);
 
@@ -217,8 +217,6 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // released build) or one below the minimum (default 1.5.3) is handed NO write command - the row stays unclaimed
     // (provably unsent). Read-only inbox syncs are unchanged. Decided once per poll from the request header.
     const writeVersion = meetsMinimumVersion(engagementWriteMinimumVersionPolicy(), readExtensionVersion(req));
-    // Write commands handed out (claimed) in THIS poll: the plan-limit re-check projects each one (below).
-    let writesHandedOut = 0;
 
     for (const row of data || []) {
       // ── Chain-aware step selection ────────────────────────────────────────
@@ -254,16 +252,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         });
         if (policyDecision.allowed === false) continue;
 
-        // Agent E (2026-11-28): the PLAN LIMIT is re-checked at hand-out with the executor's own enforcement
-        // (runExecution: checkUsageBeforeExecution, automation_executions, +1), projecting the writes already handed out
-        // in this poll. A refused row is left UNCLAIMED (provably unsent); it is offered again once usage allows.
-        // NOTE: checkUsageBeforeExecution answers allowed on its own read errors (its existing contract, unchanged).
-        const usage = await checkUsageBeforeExecution({
-          organization_id: session.orgId,
-          resource_key: 'automation_executions',
-          projected_increment: 1 + writesHandedOut,
-        });
-        if (usage.allowed === false) continue;
+        // ENTITLEMENT (Agent C, 2026-11-29): the PLAN LIMIT at hand-out is ONE durable reservation per canonical action
+        // (community_ai_action:<row id> - the executor's own key, so a row the executor already reserved is not reserved
+        // again, and every chain step / poll / re-offer reuses it). It replaces the per-poll `1 + writesHandedOut`
+        // projection, which reset every poll while nothing metered extension writes (fifth review, finding 2): the
+        // reservation counts until /action-result settles it from the row (consume = metered exactly once). FAIL-CLOSED:
+        // quota_exceeded or unavailable leaves the row UNCLAIMED (provably unsent); it is offered again later.
+        const entitlementKey = communityActionRequestKey(row.id);
+        const usage = entitlementKey
+          ? await decideEntitlement({ organizationId: session.orgId, resource: ENTITLEMENT_RESOURCE, requestKey: entitlementKey, units: 1 })
+          : null;
+        if (!usage || usage.decision !== 'allowed') continue;
 
         // Round 24D / G-7 — contact governance is re-checked at hand-out,
         // the last point before the browser sends: a recipient suppressed
@@ -434,7 +433,6 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         continue;
       }
       if (!claimed || !claimed.id) continue; // another worker won the claim
-      if (!READ_ONLY_EXTENSION_ACTIONS.has(capabilityAction)) writesHandedOut += 1;
 
       commands.push({
         id: row.id,

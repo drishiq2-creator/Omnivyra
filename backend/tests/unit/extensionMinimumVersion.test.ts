@@ -66,6 +66,9 @@ jest.mock('@/backend/services/communityAiExecutionResultService', () => ({
 }));
 jest.mock('@/backend/services/rpaWorker/rpaAccountTier', () => ({ resolveAccountTier: async () => 'business' }));
 jest.mock('@/backend/services/usageEnforcementService', () => ({ checkUsageBeforeExecution: async () => ({ allowed: true }) }));
+// ENTITLEMENT (Agent C 2026-11-29): the executor / hand-out now decide through entitlementDecision; plan entitlement is
+// not under test here - the allow-all double is the successor of the checkUsageBeforeExecution: allowed mock above.
+jest.mock('../../services/entitlement/entitlementDecision', () => require('../helpers/entitlementDoubles').allowAllEntitlementModule());
 
 import commandsRoute from '../../../pages/api/extension/commands';
 import { __resetCommunityAiPlatformPolicyCacheForTests } from '../../services/communityAiPlatformPolicyService';

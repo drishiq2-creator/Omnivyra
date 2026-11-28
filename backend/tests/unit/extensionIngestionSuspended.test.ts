@@ -39,6 +39,10 @@ function builder(table: string) {
   return api;
 }
 const fakeSupabase = { from: (t: string) => { db.calls.push(t); return builder(t); }, rpc: (n: string) => { db.calls.push(`rpc:${n}`); return Promise.resolve({ data: null, error: null }); } };
+// ENTITLEMENT (Agent C 2026-11-29): the hand-out decides the plan limit through entitlementDecision (fail-closed). Plan
+// entitlement is not under test here; before this change the real checkUsageBeforeExecution answered 'allowed' over
+// this suite's doubles (they carry no plan rows). The allow-all double keeps exactly that outcome, explicitly.
+jest.mock('../../services/entitlement/entitlementDecision', () => require('../helpers/entitlementDoubles').allowAllEntitlementModule());
 jest.mock('../../db/supabaseClient', () => ({ supabase: fakeSupabase }));
 jest.mock('@/backend/db/supabaseClient', () => ({ supabase: fakeSupabase }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
