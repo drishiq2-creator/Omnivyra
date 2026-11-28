@@ -28,6 +28,19 @@ The server treats a `status: 'failed'` report as **uncertain** when EITHER
 | `LEASE_LOST_OUTCOME_UNKNOWN` | the lease was lost while the send was in progress |
 | `TIMEOUT` | the handler timed out after it started acting on the page |
 | `HANDLER_EXCEPTION` | the handler threw after it started acting on the page |
+| `POST_SUBMIT_EVIDENCE_MISSING` | (review 3 R3-1b, released builds) clicked; the post-submit evidence is missing |
+| `SUBMIT_NO_ANSWER` | (R3-1b) the tab gave no answer to `submit_write` |
+| `TAB_TIMEOUT` | (R3-1b) the message to the tab timed out |
+| `NO_RESPONSE` | (R3-1b) the tab answered nothing |
+| `TAB_UNREACHABLE` | (R3-1b) the message to the tab was rejected. Released builds also send it when the tab closed BEFORE the message was delivered; the code alone cannot tell the two apart, so it is treated as uncertain (fail safe: an operator resolves it) |
+| `CONTENT_SCRIPT_ERROR` | (R3-1b) the content script threw while handling the operation |
+| `ALREADY_SUBMITTED` | (R3-1b) the tab had already acted on this command |
+
+Pre-click refusals (`COMPOSER_NOT_FOUND`, `TARGET_NOT_ACTIONABLE`, `SUBMIT_NOT_AVAILABLE`, …) are definite: they stay
+`failed`. A new build should send `outcome_unknown: true` explicitly and may then use any code.
+
+No server code reads `submit_attempted_at` (the extension's comments mention it; the server neither stores nor
+consults it): uncertainty is decided ONLY by `outcome_unknown` and the codes above.
 
 An uncertain report is persisted as `status = 'skipped'`, `skip_reason = 'OUTCOME_UNKNOWN'` (the existing
 lost-response vocabulary; no new status) with `execution_result.response.outcome_unknown = true`, and the lease

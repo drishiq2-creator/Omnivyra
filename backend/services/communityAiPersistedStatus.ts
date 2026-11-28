@@ -165,11 +165,32 @@ export const LEASE_REAPER_UNKNOWN_CODES: ReadonlySet<string> = new Set([
  * A 'failed' report carrying one of these (or result.outcome_unknown === true)
  * is persisted as skipped / OUTCOME_UNKNOWN, never 'failed' (retryable).
  * Accepted without the flag so already-released extension builds are covered.
+ *
+ * Review3 R3-1b: the post-click codes the RELEASED extension line emits WITHOUT
+ * outcome_unknown (src/feat/split-packages-20261122 background/li15Worker.js
+ * writeOutcome after submit_write + sendToTab; platforms/linkedin/li15.js):
+ *   POST_SUBMIT_EVIDENCE_MISSING  clicked, the post-state evidence is missing
+ *   SUBMIT_NO_ANSWER              the tab gave no answer to submit_write
+ *   TAB_TIMEOUT / NO_RESPONSE     sendToTab timed out / answered nothing
+ *   TAB_UNREACHABLE               sendToTab rejected. ALSO emitted before delivery
+ *                                 (tab closed before the message arrived): the code
+ *                                 alone cannot tell, so it is uncertain (fail safe)
+ *   CONTENT_SCRIPT_ERROR          the content script threw while handling the op
+ *   ALREADY_SUBMITTED             the tab had already acted on this command
+ * Pre-click refusals (COMPOSER_NOT_FOUND, TARGET_NOT_ACTIONABLE,
+ * SUBMIT_NOT_AVAILABLE, ...) are NOT here: they stay 'failed'.
  */
 export const EXTENSION_UNCERTAIN_ERROR_CODES: ReadonlySet<string> = new Set([
   'LEASE_LOST_OUTCOME_UNKNOWN',
   'TIMEOUT',
   'HANDLER_EXCEPTION',
+  'POST_SUBMIT_EVIDENCE_MISSING',
+  'SUBMIT_NO_ANSWER',
+  'TAB_TIMEOUT',
+  'NO_RESPONSE',
+  'TAB_UNREACHABLE',
+  'CONTENT_SCRIPT_ERROR',
+  'ALREADY_SUBMITTED',
 ]);
 
 /** W1: is an extension-reported outcome uncertain? (flag, or an uncertain error code) */

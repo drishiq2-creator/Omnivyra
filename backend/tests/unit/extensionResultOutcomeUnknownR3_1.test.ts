@@ -201,3 +201,34 @@ describe('R3-1: late result after an operator resolution', () => {
     expect(classifyPersistedCertainty(row)).toBe('sent_unconfirmed');
   });
 });
+
+describe('R3-1b: the post-click codes RELEASED extension builds send WITHOUT outcome_unknown are uncertain', () => {
+  // verified in the extension clone (read-only): src/feat/split-packages-20261122 background/li15Worker.js writeOutcome /
+  // sendToTab; platforms/linkedin/li15.js CONTENT_SCRIPT_ERROR (:466) and ALREADY_SUBMITTED (:301)
+  const POST_CLICK = ['POST_SUBMIT_EVIDENCE_MISSING', 'SUBMIT_NO_ANSWER', 'TAB_TIMEOUT', 'NO_RESPONSE', 'TAB_UNREACHABLE',
+    'CONTENT_SCRIPT_ERROR', 'ALREADY_SUBMITTED'];
+  it.each(POST_CLICK)('%s (no flag) through the real route -> skipped/OUTCOME_UNKNOWN, outcome_unknown, guard blocks', async (code) => {
+    const row = seedClaimed();
+    const res = await report({ commandId: 'cmd-1', leaseId: 'lease-A', status: 'failed', result: { success: false, confirmed: false, error_code: code } });
+    expect(res.body).toMatchObject({ status: 'skipped', outcome_unknown: true });
+    expect(row).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' });
+    expect(classifyPersistedCertainty(row)).toBe('outcome_unknown');
+    expect(await guard()).toMatchObject({ ok: false, outcome: 'skipped_outcome_unknown' });
+  });
+  it.each(POST_CLICK)('%s on a row an older server already stored as failed (source extension) classifies outcome_unknown', async (code) => {
+    seedClaimed();
+    Object.assign(db.community_ai_actions[0], {
+      status: 'failed', dispatch_lease_id: null, dispatch_lease_holder_id: null, dispatch_lease_expires_at: null,
+      execution_result: { ok: false, status: 'failed', source: 'extension', error: code, response: { source: 'extension', error_code: code } },
+    });
+    expect(classifyPersistedCertainty(db.community_ai_actions[0])).toBe('outcome_unknown');
+    expect(await guard()).toMatchObject({ ok: false });
+  });
+  it.each(['COMPOSER_NOT_FOUND', 'TARGET_NOT_ACTIONABLE', 'SUBMIT_NOT_AVAILABLE'])('CONTROL: pre-click %s stays failed / confirmed_not_sent', async (code) => {
+    const row = seedClaimed();
+    const res = await report({ commandId: 'cmd-1', leaseId: 'lease-A', status: 'failed', result: { success: false, error_code: code } });
+    expect(res.body).toEqual({ success: true, status: 'failed' });
+    expect(classifyPersistedCertainty(row)).toBe('confirmed_not_sent');
+    expect(await guard()).toBeNull();
+  });
+});
