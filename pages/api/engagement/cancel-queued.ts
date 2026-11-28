@@ -51,6 +51,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     .update({
       status: 'failed',
       execution_result: { source: 'user', reason: 'user_cancelled' },
+      // Agent E (2026-11-28): a cancelled row keeps no dispatch plan - if it is ever re-pended, a stale chain step
+      // must not be what the extension is handed
+      command_chain: null,
+      command_chain_index: 0,
       updated_at: new Date().toISOString(),
     })
     .eq('id', actionId)

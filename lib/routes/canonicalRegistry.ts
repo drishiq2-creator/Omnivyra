@@ -46,6 +46,7 @@ export const CANONICAL_ROUTES: ReadonlyArray<RouteRegistryEntry> = [
   // ── Settings (canonical destinations; per-feature registry in lib/settings/canonicalRegistry.ts) ──
   { key: 'settings.security',    path: '/settings/security',                  domain: 'settings',     lifecycle: 'canonical',     description: 'Per-user security: passkeys / TOTP / sessions / trusted devices.' },
   { key: 'settings.access',      path: '/settings/company-admin-access',      domain: 'settings',     lifecycle: 'canonical',     description: 'Per-org access flags + intelligence tier overrides.' },
+  { key: 'settings.integration_governance', path: '/settings/integration-governance', domain: 'settings', lifecycle: 'experimental', description: 'TPIG: third-party integration agreements, acceptance history and documents (Phase B; not in the header menus yet).' },
   { key: 'settings.integrations', path: '/integrations?focus=website',         domain: 'integrations', lifecycle: 'canonical',     description: 'Canonical integrations page; covers OAuth + API setup.' },
   { key: 'settings.integrations.alias', path: '/settings/integrations',        domain: 'integrations', lifecycle: 'compatibility', canonicalKey: 'settings.integrations', description: '307 server-side redirect to /integrations?focus=website.' },
 

@@ -28,6 +28,7 @@ import {
 } from '../../services/rbacService';
 import { encryptCredential } from '../../auth/credentialEncryption';
 import { checkAndGrantSetupCredits } from '../../services/earnCreditsService';
+import { refuseIfNoIntegrationAgreement } from '../../services/tpig/integrationGate';
 import { requireCapability } from '../../security/requireCapability';
 import { hasCapability } from '../../security/AuthorizationService';
 import { resolvePrincipal } from '../../security/IdentityResolver';
@@ -257,6 +258,12 @@ export async function handleExternalApisPost(req: NextApiRequest, res: NextApiRe
       const { oauth_client_id_encrypted: _oid, oauth_client_secret_encrypted: _osec, ...apiSafe } = api as any;
       return res.status(201).json({ api: { ...redactSourceCredentialFields(apiSafe), has_oauth_credentials: !!(_oid && _osec) } });
     }
+
+    // TPIG (Phase B, WS-C): a tenant-defined third-party API is an integration the company establishes, so THE central
+    // integration-agreement gate runs before the insert (for the access-checked company). Mode 'off' (default)
+    // returns before any read. Platform-level (Super Admin) configs above are not tenant enablement and are not gated.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'custom_api:tenant_defined', entryPoint: 'external_api:tenant' })) return;
 
     // Tenant-created API: force category='others', is_whitelisted=false, is_enabled_global=true
     const { data, error } = await supabase

@@ -12,6 +12,11 @@
 -- an uncertain page (S4-2) awaits reconciliation too; a FINAL run's uncertain page is informational and does not block. The application code that
 -- presents lease generations (store.ts / loop.ts / runLease.ts) must be reverted BEFORE this runs, or every
 -- reserve and page record fails closed (the columns it filters on no longer exist).
+--
+-- Workstream D: restores 073's EXACT salesnav_extraction_runs_status_code and _closed_at CHECKs and 073's
+-- one-open-run-per-member index (the forward file widened them for 'paused_engine_unavailable'). REFUSES while ANY run
+-- is in 'paused_engine_unavailable': 073 cannot represent it. Resume, cancel or reconcile those runs first (the
+-- application code that writes the status must be reverted before that, or new ones keep appearing).
 
 BEGIN;
 
@@ -31,6 +36,10 @@ BEGIN
     IF v_n > 0 THEN
       RAISE EXCEPTION 'SRL rollback refused: % run(s) hold a live lease, have a page reserved under a lease, or await reconciliation', v_n;
     END IF;
+  END IF;
+  SELECT count(*) INTO v_n FROM public.salesnav_extraction_runs WHERE status = 'paused_engine_unavailable';
+  IF v_n > 0 THEN
+    RAISE EXCEPTION 'SRL rollback refused: % run(s) are paused_engine_unavailable (073 cannot represent the status) - resume or cancel them first', v_n;
   END IF;
 END
 $guard$;
@@ -60,6 +69,31 @@ ALTER TABLE public.salesnav_extraction_runs
   DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_owner_engine,
   DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_pair,
   DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_lease_owner_shape;
+
+-- Workstream D: 073's exact (status, code) CHECK, closed_at CHECK and open-run index (as 20270217000073 defines them)
+ALTER TABLE public.salesnav_extraction_runs DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_status_code;
+ALTER TABLE public.salesnav_extraction_runs ADD CONSTRAINT salesnav_extraction_runs_status_code CHECK (
+       (status IN ('queued', 'running') AND status_code IS NULL)
+    OR (status = 'paused_daily_cap' AND status_code = 'daily_cap')
+    OR (status = 'auth_expired'     AND status_code IN ('logged_out', 'checkpoint'))
+    OR (status = 'completed'        AND status_code IN ('no_next_page', 'empty_first_page'))
+    OR (status = 'rate_limited'     AND status_code IN ('site_rate_limit', 'vendor_rate_limit'))
+    OR (status = 'refused'          AND status_code IN ('gate_closed', 'url_not_allowed', 'member_unresolved',
+                                                        'member_mismatch', 'quota_unreadable',
+                                                        'reader_version_unsupported'))
+    OR (status = 'failed'           AND status_code IN ('dom_changed', 'vendor_error', 'transport_error', 'internal_error'))
+    OR (status = 'cancelled'        AND status_code = 'user_cancelled')
+    OR (status = 'unknown'          AND status_code IN ('page_unconfirmed', 'structure_unrecognised',
+                                                        'next_page_unreadable', 'page_position_mismatch',
+                                                        'page_repeated', 'run_stale', 'response_lost'))
+  );
+ALTER TABLE public.salesnav_extraction_runs DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_closed_at;
+ALTER TABLE public.salesnav_extraction_runs ADD CONSTRAINT salesnav_extraction_runs_closed_at CHECK (
+    (status IN ('queued', 'running', 'paused_daily_cap', 'auth_expired')) = (closed_at IS NULL));
+DROP INDEX IF EXISTS public.salesnav_extraction_runs_one_open_per_member;
+CREATE UNIQUE INDEX IF NOT EXISTS salesnav_extraction_runs_one_open_per_member
+  ON public.salesnav_extraction_runs (member_id)
+  WHERE status IN ('queued', 'running', 'paused_daily_cap', 'auth_expired');
 
 ALTER TABLE public.salesnav_extraction_runs
   DROP COLUMN IF EXISTS page_submit_claimed_at,
@@ -107,6 +141,19 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
                   AND conname = 'salesnav_extraction_runs_status_code') THEN
     RAISE EXCEPTION 'SRL rollback postcondition: the 073 status/code CHECK must survive the rollback';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
+              AND conname IN ('salesnav_extraction_runs_status_code', 'salesnav_extraction_runs_closed_at')
+              AND pg_get_constraintdef(oid) LIKE '%paused_engine_unavailable%')
+     OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
+                     AND conname = 'salesnav_extraction_runs_closed_at') THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: 073''s status/code and closed_at CHECKs must be restored exactly';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'salesnav_extraction_runs'
+                  AND indexname = 'salesnav_extraction_runs_one_open_per_member'
+                  AND indexdef LIKE 'CREATE UNIQUE INDEX%(member_id) WHERE%'
+                  AND indexdef NOT LIKE '%paused_engine_unavailable%') THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: 073''s one-open-run-per-member index must be restored';
   END IF;
 END
 $verify$;

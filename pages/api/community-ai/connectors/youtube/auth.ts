@@ -4,6 +4,17 @@ import { requireManageConnectors } from '../utils';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 import { encodeOAuthState } from '../../../../../backend/auth/oauthState';
 import { getBaseUrl } from '../../../../../backend/auth/getBaseUrl';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
+
+/** The scopes this connector requests (also the scopes the TPIG gate checks). */
+const YOUTUBE_CONNECTOR_SCOPES: readonly string[] = [
+  'openid',
+  'email',
+  'profile',
+  'https://www.googleapis.com/auth/youtube',
+  'https://www.googleapis.com/auth/youtube.upload',
+  'https://www.googleapis.com/auth/youtube.force-ssl',
+];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -19,6 +30,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const access = await requireManageConnectors(req, res, organizationId);
   if (!access) return;
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect: the connector's own
+  // agreement AND the social account agreement (it finishes on /api/auth/youtube/callback, which also writes the
+  // social account). Mode 'off' (default) returns before any read.
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
+    { organizationId, providerKey: 'community:youtube', entryPoint: 'community:youtube', requestedScopes: YOUTUBE_CONNECTOR_SCOPES },
+    { organizationId, providerKey: 'social:youtube', entryPoint: 'oauth:youtube', requestedScopes: YOUTUBE_CONNECTOR_SCOPES })) return;
 
   const credentials = await getOAuthCredentialsForPlatform('youtube');
   const clientId = credentials?.client_id;
@@ -40,14 +57,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const params = new URLSearchParams({
     client_id: clientId,
     redirect_uri: `${getBaseUrl(req)}/api/auth/youtube/callback`,
-    scope: [
-      'openid',
-      'email',
-      'profile',
-      'https://www.googleapis.com/auth/youtube',
-      'https://www.googleapis.com/auth/youtube.upload',
-      'https://www.googleapis.com/auth/youtube.force-ssl',
-    ].join(' '),
+    scope: YOUTUBE_CONNECTOR_SCOPES.join(' '),
     response_type: 'code',
     access_type: 'offline',
     prompt: 'consent',

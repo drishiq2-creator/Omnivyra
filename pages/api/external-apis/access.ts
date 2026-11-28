@@ -23,6 +23,7 @@ import {
   Role,
 } from '../../../backend/services/rbacService';
 import { isEnvVarName, describeRejectedEnvVarName } from '../../../backend/security/credentialSafety';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 import {
   findNewSecretShapedEntries,
   redactSourceCredentialFields,
@@ -457,6 +458,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
       const existingEnabled = await getEnabledApiIdsFromCompanyConfig(companyId);
       const existingSet = new Set(existingEnabled);
+      // TPIG (Phase B, WS-C): enabling a source the company did not already have enabled requires the custom-API
+      // agreement (THE central gate). A set that only keeps or removes sources is never blocked: removing access
+      // always works. Mode 'off' (default) returns before any read.
+      if (desiredIds.some((apiId) => !existingSet.has(apiId)) && await refuseIfNoIntegrationAgreement(res,
+        { organizationId: companyId, providerKey: 'custom_api:tenant_defined', entryPoint: 'external_api:enable' })) return;
 
       // OPT-010 W2-6: ONE bulk upsert replaces the per-catalog-entry loop.
       // APPROVED BEHAVIOR DISCLOSURE: a single statement is all-or-nothing —
@@ -512,6 +518,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (!api_source_id) {
       return res.status(400).json({ error: 'api_source_id is required' });
     }
+
+    // TPIG (Phase B, WS-C): enabling a source, or configuring how it is used (overrides), requires the custom-API
+    // agreement (THE central gate) before any write. Disabling (is_enabled: false alone) is never blocked.
+    // Mode 'off' (default) returns before any read.
+    const tpigOverrides =
+      (api_key_env_name != null && String(api_key_env_name).trim() !== '') ||
+      (headers_override != null && Object.keys(normalizeRecord(headers_override)).length > 0) ||
+      (query_params_override != null && Object.keys(normalizeRecord(query_params_override)).length > 0) ||
+      (typeof rate_limit_per_min === 'number');
+    if ((is_enabled === true || tpigOverrides) && await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'custom_api:tenant_defined', entryPoint: 'external_api:enable' })) return;
 
     if (typeof is_enabled === 'boolean') {
       if (is_enabled) {

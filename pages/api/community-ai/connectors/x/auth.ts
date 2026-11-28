@@ -1,6 +1,7 @@
 import { createApiRoute as __createApiRoute } from '../../../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireManageConnectors } from '../utils';
+import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 import { getOAuthCredentialsForPlatform } from '../../../../../backend/auth/oauthCredentialResolver';
 import { encodeOAuthState } from '../../../../../backend/auth/oauthState';
 import { getOAuthRedirectBase } from '../../../../../backend/auth/oauthRedirectBase';
@@ -12,6 +13,9 @@ const base64Url = (input: Buffer) =>
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/, '');
+
+/** The scopes this connector requests (also the scopes the TPIG gate checks). */
+const X_CONNECTOR_SCOPES: readonly string[] = ['tweet.read', 'tweet.write', 'users.read', 'like.write', 'follows.write', 'offline.access'];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -27,6 +31,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const access = await requireManageConnectors(req, res, organizationId);
   if (!access) return;
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate, before the provider redirect: the connector's own
+  // agreement AND the social account agreement (it finishes on /api/auth/x/callback, which also writes the social account). Mode 'off' (default) returns before any read.
+  if (await redirectIfNoIntegrationAgreement(res, (q) => appendQuery('/community-ai/connectors', q),
+    { organizationId, providerKey: 'community:x', entryPoint: 'community:x', requestedScopes: X_CONNECTOR_SCOPES },
+    { organizationId, providerKey: 'social:x', entryPoint: 'oauth:x', requestedScopes: X_CONNECTOR_SCOPES })) return;
 
   const credentials = await getOAuthCredentialsForPlatform('x');
   const clientId = credentials?.client_id;
@@ -61,7 +70,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     response_type: 'code',
     client_id: clientId,
     redirect_uri: redirectUri,
-    scope: 'tweet.read tweet.write users.read like.write follows.write offline.access',
+    scope: X_CONNECTOR_SCOPES.join(' '),
     state,
     code_challenge: codeChallenge,
     code_challenge_method: 'S256',

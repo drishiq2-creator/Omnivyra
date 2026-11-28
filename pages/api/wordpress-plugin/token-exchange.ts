@@ -1,5 +1,6 @@
 import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { tpigErrorResponse } from '../../../backend/services/tpig/governanceService';
 import { exchangeWordPressPluginToken } from '../../../backend/services/wordpressPluginService';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -18,6 +19,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     });
     return res.status(200).json(result);
   } catch (err) {
+    // TPIG (Phase B, WS-C): the company's plugin agreement is not in force -> the central 403/503 answer.
+    const tpig = tpigErrorResponse(err);
+    if (tpig) return res.status(tpig.status).json(tpig.body);
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Token exchange failed' });
   }
 }

@@ -1,6 +1,7 @@
 import { supabase } from '../db/supabaseClient';
 import { encryptTokenColumns, setToken, type TokenObject } from '../auth/tokenStore';
 import { ownedDbTable } from '../db/writeOwner';
+import { assertIntegrationAgreements } from './tpig/integrationGate';
 
 type MetaInstagramAccount = {
   id: string;
@@ -333,6 +334,15 @@ export async function syncInstagramAndThreadsFromMeta(input: UpsertDerivedAccoun
   instagramAccounts: Array<{ id: string; username?: string | null; name?: string | null }>;
   threadsAccounts: Array<{ id: string; instagram_id: string }>;
 }> {
+  // TPIG (Phase B, WS-C): this derivation ESTABLISHES Instagram and Threads social accounts (from the Instagram, the
+  // Facebook and the Meta-connector callbacks), so both provider agreements are asserted through THE central gate
+  // before Meta is called or any row is written. In 'enforce' a refusal throws: the Instagram callback fails, the
+  // Facebook / Meta-connector callbacks log "derivation skipped" (their existing best-effort path). Mode 'off'
+  // (default) returns before any read.
+  await assertIntegrationAgreements([
+    { organizationId: input.companyId, providerKey: 'social:instagram', entryPoint: 'oauth:instagram' },
+    { organizationId: input.companyId, providerKey: 'social:threads', entryPoint: 'oauth:threads' },
+  ]);
   const params = new URLSearchParams({
     fields: 'id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}',
     access_token: input.accessToken,

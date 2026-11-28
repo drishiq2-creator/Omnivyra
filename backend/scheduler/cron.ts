@@ -132,6 +132,7 @@ import { runSocialAccountTokenRefreshJob } from '../jobs/socialAccountTokenRefre
 import { runScheduledAnalyticsSync } from '../services/scheduledAnalyticsSync';
 import { refreshAnalyticsEnterpriseSnapshot } from '../services/analyticsEnterpriseSnapshotService';
 import { runReadinessSnapshotJob } from '../jobs/readinessSnapshotJob';
+import { runCommunityAiSchedulerCronStep } from './communityAiSchedulerCronJob';
 import { runHealthSnapshotJob } from '../jobs/healthSnapshotJob';
 import { runLifecycleSnapshotJob } from '../jobs/lifecycleSnapshotJob';
 import { runLeadThreadRecomputeQueueCleanup } from '../workers/leadThreadRecomputeWorker';
@@ -330,6 +331,7 @@ let lastOpportunitySlotsRun = 0;
 let lastGovernanceAuditRun = 0;
 let lastAutoOptimizationRun = 0;
 let lastReadinessSnapshotRun = 0; // CSA-002 — daily readiness snapshot
+let lastCommunityAiSchedulerRun = 0; // Workstream D — Community AI scheduler (switch COMMUNITY_AI_SCHEDULER_CRON_ENABLED, default OFF)
 let lastHealthSnapshotRun = 0;    // CSA-003 — daily health snapshot
 let lastLifecycleSnapshotRun = 0; // CSA-004 — daily lifecycle snapshot
 let lastEngagementPollingEnqueue = 0;
@@ -1151,6 +1153,13 @@ async function runSchedulerCycleBody(opts: { includePublishSafetyNet?: boolean }
       console.error('❌ Auto-optimization error:', formatCaughtError(error));
     }
   }
+
+  // Workstream D — the Community AI scheduler (runCommunityAiScheduler). OFF unless
+  // COMMUNITY_AI_SCHEDULER_CRON_ENABLED is exactly 'true'; then shouldRunCronJob
+  // (admin override / usage / interval) and the scheduler's own fail-closed
+  // platform-policy tick gate still apply. Its key is in ALWAYS_RUN_JOBS (else
+  // the never-written activity gate would keep it from ever firing). Never throws.
+  lastCommunityAiSchedulerRun = (await runCommunityAiSchedulerCronStep(lastCommunityAiSchedulerRun, { shouldRun: shouldRunCronJob })).lastRunMs;
 
   // CSA-002 — daily Customer Readiness snapshot. Persists ONE snapshot per
   // company per day into customer_readiness_snapshots (idempotent), activating

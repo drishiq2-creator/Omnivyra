@@ -95,7 +95,9 @@ export type RpaSessionReauthReason =
   | 'binding_mismatch'
   | 'key_id_mismatch'
   | 'login_wall'
-  | 'account_unspecified';
+  | 'account_unspecified'
+  /** Workstream B: the restored session is logged in as a DIFFERENT account than the one it is bound to. */
+  | 'account_mismatch';
 
 export type RpaSessionRowStatus =
   | { status: 'connected' }
@@ -279,6 +281,7 @@ const REFUSAL_CODE: Record<RpaSessionReauthReason, string> = {
   key_id_mismatch: 'RPA_SESSION_KEY_ID_MISMATCH',
   login_wall: 'RPA_SESSION_LOGIN_WALL',
   account_unspecified: 'RPA_SESSION_ACCOUNT_UNSPECIFIED',
+  account_mismatch: 'RPA_SESSION_ACCOUNT_MISMATCH',
 };
 
 export function rpaSessionRefusalCode(reason: RpaSessionReauthReason): string {

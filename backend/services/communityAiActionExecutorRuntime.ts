@@ -209,6 +209,12 @@ export async function persistExecutionResult(input: {
   if (Array.isArray(input.command_chain) && input.command_chain.length > 0) {
     update.command_chain = input.command_chain;
     update.command_chain_index = 0;
+  } else if (result.status === 'dispatched') {
+    // Agent E (2026-11-28): a NEW browser dispatch without a chain re-pends the row. A chain (and its index) left on
+    // the row by an earlier dispatch - a DM chain the user cancelled, or one that failed mid-way - must not survive:
+    // the hand-out would emit that stale step (e.g. continue_thread) instead of this dispatch.
+    update.command_chain = null;
+    update.command_chain_index = 0;
   }
 
   if (TERMINAL_ROW_STATUSES.has(finalStatus)) {

@@ -1,0 +1,175 @@
+/**
+ * Agent E task 1 - the Control Tower's production ports and defaults (synthetic; nothing enabled):
+ *   - the DEFAULT governance is TPIG's own step (governanceTpig.tpigSalesNavGovernance), so it still refuses while
+ *     TPIG is 'off' (the real assertion, env unset) and opens only on a real allowed TPIG decision;
+ *   - the DEFAULT sessions port is THE rpa_sessions implementation (read through the same store seam), answering
+ *     'login_disabled' while owner decision #17 holds;
+ *   - the execution policy is an input: missing mode = UNATTENDED (a proven-fresh heartbeat only), the customer's own
+ *     POST passes 'interactive' and nothing can override it;
+ *   - controlTowerEngineDeps wires governance / sessions / worker / presence (worker stays NOT available: no consumer).
+ * The legal gate is stubbed OPEN only inside this file (SALESNAV_*_LEGAL_CLEARED is never set).
+ */
+import * as tpigGov from '../../services/tpig/governanceService';
+
+jest.mock('../../services/tpig/governanceService', () => {
+  const actual = jest.requireActual('../../services/tpig/governanceService');
+  return { ...actual, assertIntegrationAgreement: jest.fn((...a: unknown[]) => actual.assertIntegrationAgreement(...a)) };
+});
+
+import {
+  evaluateEngineEligibility, submitSalesNavExtraction, WORKER_RUNTIME_NOT_WIRED, type EngineSelectionDeps,
+} from '../../services/automationControlPlane/salesNavEngineSelection';
+import { controlTowerEngineDeps } from '../../services/automationControlPlane/controlTowerWiring';
+import { RPA_TENANT_SESSION_ELIGIBILITY } from '../../services/rpaWorker/tenantSessionEligibility';
+import { submitExtractionHandler } from '../../apiHandlers/salesNav/controlTowerRoutes';
+import { bindSalesNavMember } from '../../services/salesNav/store';
+import { fakeDb } from '../helpers/salesNavFakeDb';
+import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { rowsTable } from '../helpers/controlTowerDoubles';
+
+const ORG = 'org-wire';
+const USER = 'user-wire';
+const M1 = 'ACoAAAwireMember0001';
+const LIST = 'https://www.linkedin.com/sales/lists/people/777';
+const NOW = new Date('2026-11-28T12:00:00Z');
+const ctx = { organizationId: ORG, initiatedBy: USER };
+const OPEN = async () => ({ allowed: true, reason: 'cleared' });
+const assertMock = tpigGov.assertIntegrationAgreement as unknown as jest.Mock;
+
+async function baseWorld(over: Partial<EngineSelectionDeps> = {}) {
+  const db = fakeDb();
+  const quota = jest.fn(async () => ({ data: [{ granted: 25, consumed: 25, remaining: 125 }], error: null, status: 200 }));
+  const rpc = leaseRpc(db, quota as never, () => NOW);
+  const rpaSessions = rowsTable([]);
+  const table = (n: string) => (n === 'rpa_sessions' ? rpaSessions.table(n) : db.table(n));
+  const store = { table, rpc: rpc as never, now: () => NOW };
+  await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
+  const presence = { liveSessions: jest.fn(async () => [{ userId: USER, product: 'salesnav' as string | null, lastSeenAt: undefined as string | undefined }]) };
+  const deps: EngineSelectionDeps = { gate: OPEN, presence, store, ...over };
+  return { db, store, presence, deps, rpaSessions, runs: () => db.t.salesnav_extraction_runs };
+}
+const submit = (deps: EngineSelectionDeps) => submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST }, deps);
+
+const savedEnv = process.env.TPIG_ENFORCEMENT_MODE;
+beforeEach(() => { delete process.env.TPIG_ENFORCEMENT_MODE; assertMock.mockClear(); });
+afterAll(() => { if (savedEnv === undefined) delete process.env.TPIG_ENFORCEMENT_MODE; else process.env.TPIG_ENFORCEMENT_MODE = savedEnv; });
+
+describe('the default governance is TPIG\'s step (governanceTpig.ts), not a stand-in', () => {
+  it('TPIG off (its default; the REAL assertion, env unset): every engine refused tpig_agreement:not_evaluated, no run', async () => {
+    const w = await baseWorld({ executionMode: 'interactive' });
+    expect(await submit(w.deps)).toEqual({ outcome: 'refused', reason: 'gate_closed',
+      gates: { extension: 'tpig_agreement:not_evaluated', rpa: 'tpig_agreement:not_evaluated' } });
+    expect(assertMock).toHaveBeenCalled();            // TPIG itself was asked (a stand-in would never call it)
+    expect(w.runs()).toHaveLength(0);
+  });
+  it('a REAL allowed TPIG decision (observe, accepted) opens the default governance -> engine selected (fails on the stand-in)', async () => {
+    assertMock.mockImplementation(async (req: { providerKey: string }) => ({ mode: 'observe', decision: { providerKey: req.providerKey, allowed: true, state: 'accepted' } }));
+    const w = await baseWorld({ executionMode: 'interactive' });
+    expect(await submit(w.deps)).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
+    assertMock.mockReset();
+    assertMock.mockImplementation((...a: unknown[]) => jest.requireActual('../../services/tpig/governanceService').assertIntegrationAgreement(...a));
+  });
+  it('a TPIG decision for ANOTHER provider, or enforce-unreadable, stays closed; the gate refusal wins without asking TPIG', async () => {
+    assertMock.mockImplementationOnce(async () => ({ mode: 'observe', decision: { providerKey: 'apollo:apollo', allowed: true, state: 'accepted' } }))
+      .mockImplementationOnce(async () => ({ mode: 'observe', decision: { providerKey: 'apollo:apollo', allowed: true, state: 'accepted' } }));
+    const w = await baseWorld({ executionMode: 'interactive' });
+    expect(await submit(w.deps)).toMatchObject({ outcome: 'refused', reason: 'gate_closed' });
+    assertMock.mockClear();
+    const closedGate = await baseWorld({ executionMode: 'interactive', gate: async () => ({ allowed: false, reason: 'legal_not_cleared' }) });
+    expect(await submit(closedGate.deps)).toEqual({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } });
+    expect(assertMock).not.toHaveBeenCalled();
+  });
+});
+
+const GATES = { extension: { allowed: false, reason: 'tenant_flag_off:x' }, rpa: { allowed: true, reason: 'cleared' } };
+
+describe('the default sessions port is THE rpa_sessions implementation', () => {
+  it('block lifted (test only) + worker available + no row in rpa_sessions -> playwright:session_no_session (was session_unavailable)', async () => {
+    const w = await baseWorld();
+    const out = await evaluateEngineEligibility(ctx, M1, GATES, { ...w.deps, rpaLoginDisabled: false, worker: { available: async () => true } });
+    expect(out).toMatchObject({ engine: null, detail: 'extension:tenant_flag_off:x,playwright:session_no_session' });
+    // the read was tenant + platform + member scoped
+    expect(w.rpaSessions.calls[0].filters).toEqual(['eq:organization_id', 'eq:platform', 'eq:provider_account_id']);
+  });
+  it('control: an unreadable rpa_sessions -> session_unreadable (never "no session")', async () => {
+    const w = await baseWorld();
+    const broken = rowsTable([], { fail: true });
+    const store = { ...w.store, table: (n: string) => (n === 'rpa_sessions' ? broken.table(n) : w.store.table(n)) };
+    const out = await evaluateEngineEligibility(ctx, M1, GATES, { ...w.deps, store, rpaLoginDisabled: false, worker: { available: async () => true } });
+    expect(out.detail).toBe('extension:tenant_flag_off:x,playwright:session_unreadable');
+  });
+  it('the production instance answers login_disabled before any read while owner decision #17 holds', async () => {
+    expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG, memberId: M1 })).toEqual({ eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' });
+  });
+});
+
+const ALLOW_TPIG = (async (_c: unknown, _t: unknown, g: { allowed: boolean; reason: string }) => g) as never;
+
+describe('the execution policy is an input: missing = unattended', () => {
+  const world = (over: Partial<EngineSelectionDeps> = {}) => baseWorld({ governance: ALLOW_TPIG, ...over });
+  const at = (s: number) => new Date(NOW.getTime() - s * 1000).toISOString();
+  it('no executionMode + a session WITHOUT a stated heartbeat -> not the extension (unattended needs proof)', async () => {
+    const w = await world();
+    expect(await submit(w.deps)).toMatchObject({ outcome: 'customer_intervention_required', detail: expect.stringContaining('extension:no_live_session') });
+  });
+  it('control: the same session, executionMode interactive -> the extension', async () => {
+    const w = await world({ executionMode: 'interactive' });
+    expect(await submit(w.deps)).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
+  });
+  it('unattended: a heartbeat 30 s old -> the extension; 300 s old -> not', async () => {
+    const fresh = await world();
+    fresh.presence.liveSessions.mockResolvedValue([{ userId: USER, product: 'salesnav', lastSeenAt: at(30) }]);
+    expect(await submit(fresh.deps)).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
+    const stale = await world({ executionMode: 'scheduled' });
+    stale.presence.liveSessions.mockResolvedValue([{ userId: USER, product: 'salesnav', lastSeenAt: at(300) }]);
+    expect(await submit(stale.deps)).toMatchObject({ outcome: 'customer_intervention_required' });
+  });
+});
+
+function call(body: unknown) {
+  const res: any = { _status: 0, _json: undefined };
+  res.status = (c: number) => { res._status = c; return res; };
+  res.json = (b: unknown) => { res._json = b; return res; };
+  res.setHeader = () => undefined;
+  return { req: { method: 'POST', query: { companyId: ORG }, body } as any, res };
+}
+
+describe('the customer\'s POST is interactive, and nothing overrides it', () => {
+  it('the route passes executionMode interactive (over an injected unattended one); the body cannot set it', async () => {
+    const seen: EngineSelectionDeps[] = [];
+    const submitSpy = (async (_c: unknown, _i: unknown, d: EngineSelectionDeps) => { seen.push(d); return { outcome: 'refused', reason: 'store_unreadable' }; }) as never;
+    const c = call({ url: LIST, executionMode: 'unattended' });
+    await submitExtractionHandler(c.req, c.res, {
+      requireTenant: (async () => ({ userId: USER })) as never, legalCleared: () => true, submit: submitSpy,
+      engine: { executionMode: 'unattended' }, emit: async () => undefined,
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0].executionMode).toBe('interactive');
+  });
+  it('legal stop (REAL switch, unset): 403 before submit is called', async () => {
+    const saved = { e: process.env.SALESNAV_EXTENSION_LEGAL_CLEARED, r: process.env.SALESNAV_RPA_LEGAL_CLEARED };
+    delete process.env.SALESNAV_EXTENSION_LEGAL_CLEARED; delete process.env.SALESNAV_RPA_LEGAL_CLEARED;
+    const submitSpy = jest.fn();
+    const c = call({ url: LIST });
+    await submitExtractionHandler(c.req, c.res, { requireTenant: (async () => ({ userId: USER })) as never, submit: submitSpy as never, emit: async () => undefined });
+    expect(c.res._status).toBe(403);
+    expect(c.res._json).toMatchObject({ reason: 'legal_not_cleared' });
+    expect(submitSpy).not.toHaveBeenCalled();
+    if (saved.e !== undefined) process.env.SALESNAV_EXTENSION_LEGAL_CLEARED = saved.e;
+    if (saved.r !== undefined) process.env.SALESNAV_RPA_LEGAL_CLEARED = saved.r;
+  });
+});
+
+describe('controlTowerEngineDeps: the production ports', () => {
+  it('governance, sessions, worker and presence are wired (an empty object meant every stand-in)', () => {
+    const d = controlTowerEngineDeps();
+    expect(typeof d.governance).toBe('function');
+    expect(d.sessions).toBe(RPA_TENANT_SESSION_ELIGIBILITY);
+    expect(d.worker).toBe(WORKER_RUNTIME_NOT_WIRED);
+    expect(typeof d.presence?.liveSessions).toBe('function');
+    expect(d.executionMode).toBeUndefined();
+  });
+  it('the wired worker port is NOT available (no process drives a Sales Navigator run yet)', async () => {
+    expect(await controlTowerEngineDeps().worker!.available()).toBe(false);
+  });
+});

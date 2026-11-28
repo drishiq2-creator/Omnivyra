@@ -228,13 +228,18 @@ describe('041-A-O — every pre-existing template is unchanged', () => {
     expect(branchHash('lead_outreach')).toBe('9fa6318d56363852');
   });
 
-  it('EXACTLY EIGHT TEMPLATES EXIST — one was added, none replaced', () => {
+  it('the TPIG agreement notice branch is pinned too', () => {
+    // Added by TPIG Phase B (Workstream E), AFTER lead_outreach, so every branch above keeps its hash.
+    expect(branchHash('tpig_agreement_notice')).toBe('b3d44b3837220522');
+  });
+
+  it('EXACTLY NINE TEMPLATES EXIST — tpig_agreement_notice was appended, none replaced', () => {
     const cases = [...renderSrc.matchAll(/case "([a-z_]+)":/g)].map((m) => m[1]);
     // In the order the switch declares them, so a reordering is also caught.
     expect(cases).toEqual([
       'team_invite', 'company_referral', 'inbound_signup_notice',
       'team_invite_credentials', 'domain_verification_reminder', 'activation_outreach',
-      'credit_alert', 'lead_outreach',
+      'credit_alert', 'lead_outreach', 'tpig_agreement_notice',
     ]);
   });
 
@@ -243,9 +248,12 @@ describe('041-A-O — every pre-existing template is unchanged', () => {
     // the imports, the `lead_outreach` variant and `Envelope`; the three helpers
     // are additionally pinned one by one below so a change to any of them is
     // caught on its own.
+    // Re-pinned by TPIG Phase B (was 2ddc9b5d7373092b): in this region TPIG changed ONLY the header comment
+    // (one template line) and added the `tpig_agreement_notice` Template variant before `lead_outreach`; the
+    // three helper pins below are unchanged.
     const helpers = indexSrc.slice(0, indexSrc.indexOf('function render(t: Template)'));
     expect(crypto.createHash('sha256').update(helpers).digest('hex').slice(0, 16))
-      .toBe('2ddc9b5d7373092b');
+      .toBe('8a7449489d8cb206');
   });
 
   it.each([
