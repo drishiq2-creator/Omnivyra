@@ -23,7 +23,7 @@ import { JSDOM } from 'jsdom';
 import { pageUrlFor } from '../../services/salesNav/contract';
 import { createSalesNavPlaywrightReader } from '../../services/rpaWorker/salesNavPlaywrightReader';
 import { loadSalesNavReaderScript, readerExpression } from '../../services/rpaWorker/salesNavReaderScript';
-import { createSecureContext, secureLaunchOptions, SECURE_BROWSER_ARGS, type SecureLaunch } from '../../services/browserSecurity/secureBrowserContext';
+import { createSecureContext, guardVerdict, secureLaunchOptions, SECURE_BROWSER_ARGS, type SecureLaunch } from '../../services/browserSecurity/secureBrowserContext';
 import { openSalesNavReaderSession } from '../../services/browserSecurity/salesNavReaderSession';
 import { validateWorkerReadJson } from '../../services/browserSecurity/pageReadResult';
 import { SALESNAV_IDENTITY_PAGE } from '../../services/browserSecurity/navigationPolicy';
@@ -101,12 +101,16 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
 
   type Fx = Map<string, { status?: number; headers?: Record<string, string>; body?: string }>;
   const html = (body: string) => ({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body });
-  /** A fresh SECURE context with fixtures layered on top of its guard (anything else falls back to the guard). */
+  /**
+   * A fresh SECURE context with fixtures layered UNDER its guard: a request the guard would abort falls back to the
+   * guard (which aborts it) and is NOT recorded, so `requested` lists only what actually left the browser.
+   */
   async function secure(fx: Fx, opts: { storageState?: unknown; evalDeadlineMs?: number } = {}) {
     const h = await createSecureContext(browser, { purpose: 'salesnav_read', ...opts });
     const requested: string[] = [];
     await h.context.route('**/*', (route: any) => {
       const u = route.request().url();
+      if (!guardVerdict('salesnav_read', route.request(), h.page)) return route.fallback();
       requested.push(u);
       const f = fx.get(u);
       return f ? route.fulfill(f) : route.fallback();
@@ -114,10 +118,12 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     return { h, requested, reader: createSalesNavPlaywrightReader({ target: h.target, actingMemberUrn: URN, urlKind: 'lead_list' }) as any };
   }
   /** The UNPROTECTED path: a plain context in the control browser, fixtures fulfilled, only the test listener reachable. */
+  const unprotectedRequested: string[] = [];
   async function unprotected(fx: Fx) {
     const context = await controlBrowser.newContext();
     await context.route('**/*', (route: any) => {
       const u = route.request().url();
+      unprotectedRequested.push(u);
       const f = fx.get(u);
       if (f) return route.fulfill(f);
       return new URL(u).hostname === '127.0.0.1' ? route.continue() : route.abort('blockedbyclient');
@@ -361,11 +367,34 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     await s.reader.readPage(CMD);
     await waitMs(1_500);
     expect(s.h.context.pages()).toHaveLength(1);
+    // review MEDIUM 3: the popup's FIRST request never left the browser (aborted as another page's request)
+    expect(s.requested).not.toContain(SALESNAV_IDENTITY_PAGE);
+    expect(s.h.blockedHosts()).toContain('www.linkedin.com');
     await s.h.close();
     const c = await unprotected(fx);
+    unprotectedRequested.length = 0;
     await c.page.goto(P0.pageUrl);
     await waitMs(1_500);
     expect(c.context.pages().length).toBeGreaterThan(1);
+    expect(unprotectedRequested).toContain(SALESNAV_IDENTITY_PAGE);
+    await c.context.close();
+  });
+
+  it('9.22 an iframe navigating to a LinkedIn PROFILE (an allowed host, NOT an allowed navigation) is aborted; control: unprotected, the profile is requested', async () => {
+    const PROFILE = 'https://www.linkedin.com/in/someone/';
+    const body = `<iframe src="${PROFILE}"></iframe>`;
+    const fx: Fx = new Map([[P0.pageUrl, html(fixture({ body }))], [PROFILE, html('<html><body>a profile view</body></html>')]]);
+    const s = await secure(fx);
+    expect(keysOf(await s.reader.readPage(CMD))).toEqual([leadId(1), leadId(2)]);
+    await waitMs(1_000);
+    expect(s.requested).not.toContain(PROFILE);
+    expect(s.h.blockedHosts()).toContain('www.linkedin.com');
+    await s.h.close();
+    const c = await unprotected(fx);
+    unprotectedRequested.length = 0;
+    await c.page.goto(P0.pageUrl);
+    await waitMs(1_000);
+    expect(unprotectedRequested).toContain(PROFILE);
     await c.context.close();
   });
 

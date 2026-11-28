@@ -70,11 +70,15 @@ export async function secureLaunchOptions(
   return { proxy: { server: egress.server, bypass: '<-loopback>' }, extraArgs: SECURE_BROWSER_ARGS, egress };
 }
 
-/** PURE: may this request leave the browser? (the route guard's rule; the proxy re-checks every connection) */
-export function requestAllowed(purpose: BrowsingPurpose, url: string, mainFrameNavigation: boolean): boolean {
+/**
+ * PURE: may this request leave the browser? (the route guard's rule; the proxy re-checks every connection)
+ * `navigation` is true for ANY navigation request - the main frame AND every iframe (security review MEDIUM 3): a
+ * document in any frame must be on the NAVIGATION allow-list, never merely on an allowed host.
+ */
+export function requestAllowed(purpose: BrowsingPurpose, url: string, navigation: boolean): boolean {
   let u: URL;
   try { u = new URL(url); } catch { return false; }
-  if (mainFrameNavigation) return isAllowedNavigation(purpose, url);
+  if (navigation) return isAllowedNavigation(purpose, url);
   if (u.protocol === 'data:' || u.protocol === 'blob:') return true;
   if (u.protocol !== 'https:' && u.protocol !== 'wss:') return false;
   if (u.username || u.password || (u.port && u.port !== '443')) return false;
@@ -99,6 +103,25 @@ export interface CreateSecureContextOptions {
 }
 
 const hostOf = (url: string) => { try { return new URL(url).hostname; } catch { return ''; } };
+
+/**
+ * The route guard's verdict for one request (security review MEDIUM 3). Exported so tests can layer fixtures UNDER
+ * the guard (a fixture is served only when the guard would let the request leave):
+ *   - the request must belong to THIS context's one page: a popup's (or any other page's) requests - including its
+ *     very first navigation - are aborted; a request with no frame (a worker's) is aborted;
+ *   - a navigation request in ANY frame must be on the navigation allow-list; any other request on the
+ *     sub-resource rule (requestAllowed).
+ */
+export function guardVerdict(purpose: BrowsingPurpose, req: any, page: any): boolean {
+  let frame: any;
+  try { frame = req.frame(); } catch { return false; }
+  let owner: any;
+  try { owner = frame?.page?.(); } catch { return false; }
+  if (!page || !owner || owner !== page) return false;
+  let navigation = false;
+  try { navigation = req.isNavigationRequest() === true; } catch { return false; }
+  return requestAllowed(purpose, String(req.url()), navigation);
+}
 const isMainFrameNav = (req: any, page: any): boolean => {
   try { return req.isNavigationRequest() === true && page !== null && req.frame() === page.mainFrame(); } catch { return false; }
 };
@@ -117,8 +140,7 @@ export async function createSecureContext(browser: any, opts: CreateSecureContex
     await context.route('**/*', (route: any) => {
       const req = route.request();
       const url = String(req.url());
-      const main = isMainFrameNav(req, page);
-      if (requestAllowed(purpose, url, main)) return route.continue();
+      if (guardVerdict(purpose, req, page)) return route.continue();
       if (blocked.length < 500) blocked.push(hostOf(url));
       return route.abort('blockedbyclient');
     });

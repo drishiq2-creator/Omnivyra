@@ -608,3 +608,8 @@ The reader script runs in a Node `vm` context with no DOM and no page. It gets o
 - `rpaSessionIdentity.test.ts` "review MEDIUM 2" (the runner: UNREADABLE, terminal).
 
 UNVERIFIED live: whether LinkedIn inlines the `Me` bootstrap in the document, serves it as a voyager `me` XHR, or neither. With neither, identity is unreadable, which fails closed and is terminal.
+
+### 12.12 Every frame, one page (security review MEDIUM 3)
+- `guardVerdict` (`secureBrowserContext.ts`) applies the **navigation** allow-list to EVERY `isNavigationRequest()`, in the main frame and in every iframe. An iframe pointed at `/in/<profile>` (an allowed host, not an allowed navigation) is aborted (adversarial 9.22; the control: unprotected, the profile is requested).
+- Every request whose `req.frame().page()` is not THIS context's one page is aborted, so a popup's very first request never leaves (9.14 now asserts that the popup URL never appears in what left the browser). A request with no frame, such as a worker's, is aborted too.
+- **Inherent, stated:** a page script on an allowed page can always `fetch`/XHR any allowed host (`www.linkedin.com`, `*.licdn.com`) **with the session cookies**. The guard and the proxy allow those hosts by design, because the page needs them. A hostile script running on LinkedIn's page can therefore act as the logged-in member against LinkedIn's own API (read, view, message), whatever this boundary does. The boundary only guarantees that such traffic never leaves LinkedIn's hosts, and that **our** results never trust it: the identity comes from the server's bytes, and the data is bounded by the validator. The residual risk is accepted only because the worker visits LinkedIn's own pages, nothing else, read-only for Sales Navigator.

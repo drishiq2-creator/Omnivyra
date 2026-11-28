@@ -8,7 +8,7 @@ import {
   isAllowedNavigation, isAllowedRpaTarget, isAllowedSubresourceHost, isIpLiteralHost, redactUrlsInText,
   RPA_IDENTITY_PAGE, SALESNAV_IDENTITY_PAGE,
 } from '../../services/browserSecurity/navigationPolicy';
-import { navigationVerdict, requestAllowed } from '../../services/browserSecurity/secureBrowserContext';
+import { guardVerdict, navigationVerdict, requestAllowed } from '../../services/browserSecurity/secureBrowserContext';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { scanSource } = require(path.join(__dirname, '..', '..', '..', 'scripts', 'check-outbound-ssrf.js'));
@@ -69,6 +69,30 @@ describe('sub-resource hosts (route guard + proxy)', () => {
     // a main-frame navigation uses the stricter NAVIGATION list (a licdn host is never a page)
     expect(requestAllowed('salesnav_read', 'https://static.licdn.com/a.html', true)).toBe(false);
     expect(requestAllowed('salesnav_read', LIST, true)).toBe(true);
+  });
+});
+
+describe('guardVerdict: every frame, one page (review MEDIUM 3)', () => {
+  const page = { id: 'p' };
+  const other = { id: 'popup' };
+  const req = (url: string, o: { nav?: boolean; owner?: unknown; noFrame?: boolean } = {}) => ({
+    url: () => url,
+    isNavigationRequest: () => o.nav === true,
+    frame: () => { if (o.noFrame) throw new Error('service worker request'); return { page: () => (o.owner === undefined ? page : o.owner) }; },
+  });
+  it('CONTROLS: the page\'s own allowed navigation and sub-resource pass', () => {
+    expect(guardVerdict('salesnav_read', req(LIST, { nav: true }), page)).toBe(true);
+    expect(guardVerdict('salesnav_read', req('https://static.licdn.com/a.js'), page)).toBe(true);
+  });
+  it('an iframe navigation to an allowed HOST but not an allowed page is aborted (any frame, not only the main one)', () => {
+    expect(guardVerdict('salesnav_read', req('https://www.linkedin.com/in/someone/', { nav: true }), page)).toBe(false);
+    // the same URL as a non-navigation sub-resource is a host decision (allowed host)
+    expect(guardVerdict('salesnav_read', req('https://www.linkedin.com/in/someone/'), page)).toBe(true);
+  });
+  it('another page\'s request (a popup\'s first navigation), a frameless request, and no page yet are aborted', () => {
+    expect(guardVerdict('salesnav_read', req(LIST, { nav: true, owner: other }), page)).toBe(false);
+    expect(guardVerdict('salesnav_read', req(LIST, { nav: true, noFrame: true }), page)).toBe(false);
+    expect(guardVerdict('salesnav_read', req(LIST, { nav: true }), null)).toBe(false);
   });
 });
 
