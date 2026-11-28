@@ -38,7 +38,7 @@ describe('reply matching: only the addressed extension answers', () => {
   });
 });
 
-describe('review 2 S4-10: the replies that can LEGITIMATELY answer an addressed message (the extension's own rule)', () => {
+describe('review 2 S4-10: the replies that can LEGITIMATELY answer an addressed message (the extension’s own rule)', () => {
   const T = 'OMNIVYRA_CLAIM_CODE_RESULT';
   // extension shared/product.js answersPageProduct @ ext/ws3-control-plane-20261128: the combined source build answers
   // ENGAGEMENT-addressed messages only, and replies product: 'combined' (REPLY_PRODUCT = PRODUCT)

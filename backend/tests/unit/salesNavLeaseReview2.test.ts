@@ -254,13 +254,13 @@ describe('S4-3: only a session whose user bound the run\'s own member may claim 
 
 describe('S4-4: the TTL covers a slow page, renewals are activity, a same-owner re-claim is a renew', () => {
   const held = (gen: number, over: Record<string, unknown> = {}) => ({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE, ...over });
-  it('the TTL is >= the reader's longest page with >= 25% margin, and shorter than the stale window', () => {
+  it('the TTL is >= the reader’s longest page with >= 25% margin, and shorter than the stale window', () => {
     expect(SALESNAV_READER_MAX_PAGE_SECONDS).toBe(15 + 20 + 20 + 10 + 1 + 15);
     expect(SALESNAV_RUN_LEASE_TTL_SECONDS).toBeGreaterThanOrEqual(Math.ceil(SALESNAV_READER_MAX_PAGE_SECONDS * 1.25));
     expect(SALESNAV_RUN_LEASE_TTL_SECONDS).toBeLessThan(SALESNAV_RUN_STALE_SECONDS);
     expect(SALESNAV_RUN_LEASE_TTL_SECONDS).toBeLessThanOrEqual(300);   // the SQL bound
   });
-  it('a page that takes the reader's full worst case (81 s) between /next and /pages is still accepted', async () => {
+  it('a page that takes the reader’s full worst case (81 s) between /next and /pages is still accepted', async () => {
     const w = await world();
     await lease(w, 'claim');
     const n = call(held(1), { id: w.runId });
