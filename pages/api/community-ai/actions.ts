@@ -338,12 +338,24 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // Review F-8: never skip a row someone holds under a dispatch lease (the
       // manual route / scheduler mid-run, an extension dispatch): overwriting
       // it would hide a send that may be in flight. Tenant/org scoped CAS.
+      // Review2 S1-8: an UNLEASED row is skippable only when it is provably
+      // unsent (confirmed_not_sent). A user skip of an outcome-unknown row (e.g.
+      // a legacy reaper-mislabelled 'failed', a quarantined skip) would make it
+      // look unsent - and re-sendable; of an executed row would hide the send.
+      // Those go to the operator resolution path. The CAS also pins the status read.
+      if (action.dispatch_lease_id == null) {
+        const sendCertainty = classifyPersistedCertainty(action);
+        if (sendCertainty !== 'confirmed_not_sent') {
+          return res.status(409).json({ error: 'OUTCOME_UNKNOWN_OPERATOR_REQUIRED', action_id: actionId, send_certainty: sendCertainty });
+        }
+      }
       const { data: skippedRow, error: skipError } = await supabase
         .from('community_ai_actions')
         .update({ status: 'skipped', updated_at: new Date().toISOString() })
         .eq('id', actionId)
         .eq('tenant_id', scope.tenantId)
         .eq('organization_id', scope.organizationId)
+        .eq('status', String(action.status ?? ''))
         .is('dispatch_lease_id', null)
         .select('id')
         .maybeSingle();

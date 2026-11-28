@@ -120,6 +120,29 @@ describe('F-8: user skip', () => {
   });
 });
 
+describe('review2 S1-8: user skip refuses a row that is not provably unsent', () => {
+  it.each([
+    ['a legacy reaper-mislabelled failed', { status: 'failed', execution_result: { source: 'lease_reaper', error_code: 'DISPATCH_LEASE_EXPIRED' } }, 'outcome_unknown'],
+    ['a quarantined skipped / OUTCOME_UNKNOWN', { status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' }, 'outcome_unknown'],
+    ['a skipped / SENT_UNVERIFIED', { status: 'skipped', skip_reason: 'SENT_UNVERIFIED' }, 'sent_unconfirmed'],
+    ['an executed row', { status: 'executed' }, 'confirmed_sent'],
+  ])('%s -> 409 OUTCOME_UNKNOWN_OPERATOR_REQUIRED, row untouched', async (_n, over, certainty) => {
+    db.actions = [row(over as Row)];
+    const before = { ...db.actions[0] };
+    const res = await call(actionsRoute, { action_id: 'act-1', status: 'skipped' });
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ error: 'OUTCOME_UNKNOWN_OPERATOR_REQUIRED', send_certainty: certainty });
+    expect(db.actions[0]).toEqual(before);
+  });
+
+  it('CONTROL: a plain failed row (provider refused, provably unsent) is still skippable', async () => {
+    db.actions = [row({ status: 'failed', execution_result: { source: 'extension', error: 'NOT_FOUND' } })];
+    const res = await call(actionsRoute, { action_id: 'act-1', status: 'skipped' });
+    expect(res.statusCode).toBe(200);
+    expect(db.actions[0].status).toBe('skipped');
+  });
+});
+
 describe('F-8: approve', () => {
   it('CONTROL: a free pending row needing approval is approved', async () => {
     db.actions = [row()];
