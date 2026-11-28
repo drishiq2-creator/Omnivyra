@@ -2,6 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { ownedDbTable } from '../../db/writeOwner';
 import { encryptCredential, decryptCredential } from '../../auth/credentialEncryption';
+import { ENCRYPTED_CREDENTIAL_PATTERN } from '../../security/credentialSafety';
 
 /**
  * RPA session storage. Playwright's `storageState` is a JSON blob holding
@@ -14,7 +15,8 @@ import { encryptCredential, decryptCredential } from '../../auth/credentialEncry
  * jsonb column holds only an envelope:
  *
  *   { format: 'omnivyra.rpa_session.v1', alg: 'aes-256-gcm',
- *     ciphertext: '<iv>:<tag>:<data>', account_tier_verified: false }
+ *     ciphertext: '<iv>:<tag>:<data>' (or 'k1:<keyId>:<iv>:<tag>:<data>'),
+ *     account_tier_verified: false }
  *
  * The plaintext inside the ciphertext is { organization_id, platform, state },
  * and is checked on load, so a ciphertext copied onto another tenant's row
@@ -73,7 +75,10 @@ type SessionEnvelope = {
   account_tier_verified: boolean;
 };
 
-const CIPHERTEXT_SHAPE = /^[0-9a-f]{24}:[0-9a-f]{32}:[0-9a-f]+$/;
+// The shared encrypted-credential shape: legacy iv:tag:data, and (once the ENCRYPTION_KEY
+// key ring is in) the keyed k1:<keyId>:iv:tag:data that encryptCredential writes. A local
+// copy of the legacy-only pattern would refuse every keyed envelope this module seals.
+const CIPHERTEXT_SHAPE = ENCRYPTED_CREDENTIAL_PATTERN;
 
 export function isEncryptedSessionEnvelope(value: unknown): value is SessionEnvelope {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
