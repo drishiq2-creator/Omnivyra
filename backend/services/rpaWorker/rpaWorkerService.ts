@@ -290,10 +290,8 @@ export async function checkRpaRetryAuthorised(task: RpaTask): Promise<RpaRetryGa
   if (row.dispatch_lease_id != null) {
     return { ok: false, reason: 'RPA_RETRY_ACTION_LEASED' };
   }
-  // Review F-6: the shared send-certainty rule. A 'failed' row is re-run only
-  // when it is provably unsent; a reaper-mislabelled 'failed' (a claimed
-  // dispatch whose lease expired unreported, written before 20270315000001)
-  // is outcome-unknown: retired, never re-sent.
+  // Review F-6: only a provably unsent row is re-run; a reaper-mislabelled
+  // 'failed' (claimed, lease expired unreported) is outcome-unknown: retired.
   if (!mayAutoResend(classifyPersistedCertainty(row))) {
     return { ok: false, reason: 'RPA_RETRY_OUTCOME_UNKNOWN', terminal: true };
   }

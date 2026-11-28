@@ -261,19 +261,13 @@ export async function sendReply(
         );
     if (priorError || uncertain) {
       void logAuditEvent({
-        operation: 'INSERT',
-        table: 'engagement_bulk_reply_rejected',
-        companyId: organizationId,
-        userId: userId ?? 'unknown',
-        success: false,
+        operation: 'INSERT', table: 'engagement_bulk_reply_rejected', companyId: organizationId,
+        userId: userId ?? 'unknown', success: false,
         errorMessage: priorError
           ? 'Bulk dispatch skipped: prior-send state unreadable'
           : 'Bulk dispatch skipped: a previous send to this target has an unknown outcome',
         metadata: {
-          platform: normalizedPlatform,
-          action: capabilityAction,
-          thread_id: message.thread_id,
-          target_id: targetId,
+          platform: normalizedPlatform, action: capabilityAction, thread_id: message.thread_id, target_id: targetId,
           prior_action_id: (uncertain as { id?: string } | null | undefined)?.id ?? null,
           code: priorError ? 'PRIOR_SEND_STATE_UNREADABLE' : 'PRIOR_SEND_OUTCOME_UNKNOWN',
         },
