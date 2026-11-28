@@ -13,10 +13,10 @@ import {
 } from '../../services/salesNav/loop';
 import {
   claimRunLease, classifyRunPageCertainty, extensionLeaseOwner, handoffRunLease, mayHandOffAutomatically,
-  reconcileRunPage, workerLeaseOwner,
+  reconcileRunPage, releaseRunLease, workerLeaseOwner,
 } from '../../services/salesNav/runLease';
 import { translateSalesNavLead } from '../../services/salesNav/ingestAdapter';
-import { bindSalesNavMember, recordSalesNavPage, startSalesNavRun } from '../../services/salesNav/store';
+import { bindSalesNavMember, closeSalesNavRun, markPendingReservation, recordSalesNavPage, startSalesNavRun } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
 
@@ -299,6 +299,31 @@ describe('duplicate page / batch submission is a no-op (existing per-page idempo
     // NOTE: both raced past the reservation check, so the PI batch was handed to ingest twice; that second call is
     // a no-op in PI (same externalId + evidence) - proven on the real schema in salesnav_page_end_to_end.
     expect(w.ingest).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('the store WRITES carry the fence (a renew that passed does not cover a handoff that lands before the write)', () => {
+  it('markPendingReservation / recordSalesNavPage / an engine close with a superseded generation change NO row; control: the holder writes', async () => {
+    const w = await world();
+    await claimRunLease(ctx, w.runId, { engine: 'extension', owner: EXT }, w.store);
+    const stale = { owner: EXT, generation: 1 };
+    // the lease moves on (release + re-claim by the same session = generation 3) between a renew and the write
+    await releaseRunLease(ctx, w.runId, stale, w.store);
+    await claimRunLease(ctx, w.runId, { engine: 'extension', owner: EXT }, w.store);
+    const current = { owner: EXT, generation: 3 };
+    expect(await markPendingReservation(ctx, { runId: w.runId, pageIndex: 0, granted: 25, totalUnreliable: false, fence: stale }, w.store)).toBe('not_in_expected_state');
+    expect(w.run().pending_page_index ?? null).toBeNull();
+    expect(await markPendingReservation(ctx, { runId: w.runId, pageIndex: 0, granted: 25, totalUnreliable: false, fence: current }, w.store)).toBe('ok');
+    const rec = (fence: typeof stale) => recordSalesNavPage(ctx, { runId: w.runId, pageIndex: 0, outcome: 'ok', hasNextPage: true, listTotal: 60, leadKeys: ['k1'], fence }, w.store);
+    expect(await rec(stale)).toEqual({ recorded: false, reason: 'not_in_expected_state' });
+    expect(w.run().next_page_index).toBe(0);
+    expect(await closeSalesNavRun(ctx, { runId: w.runId, status: 'failed', code: 'transport_error', fence: stale }, w.store)).toBe('not_in_expected_state');
+    expect(w.run().status).toBe('running');
+    expect(await rec(current)).toEqual({ recorded: true, closed: null });
+  });
+  it('a reservation without any fence is refused outright', async () => {
+    const w = await world();
+    expect(await markPendingReservation(ctx, { runId: w.runId, pageIndex: 0, granted: 25, totalUnreliable: false } as never, w.store)).toBe('not_in_expected_state');
   });
 });
 
