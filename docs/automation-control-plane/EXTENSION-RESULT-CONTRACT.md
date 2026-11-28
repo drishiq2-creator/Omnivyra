@@ -73,3 +73,16 @@ A result for a row an operator already resolved (on this reporter's exact lease)
 uncertain late report contradicts an operator's `not_sent` / `skipped` resolution (`conflicts_with_resolution:
 true`; the row classifies `outcome_unknown`, never re-sent, an operator may re-resolve it). The append is a CAS on
 the row's `updated_at`; a miss re-reads and retries once, so concurrent late reports cannot overwrite each other.
+
+## Released-build residual risk (review 4, recorded, not fixed server-side)
+
+The RELEASED extension line (`src/feat/split-packages-20261122`: `core/commandProcessor.js`
+`processCommandWithRetry`, `shared/resultContract.js` `isTransient`) treats `TIMEOUT` as transient for EVERY action,
+writes included, and retries up to `MAX_RETRIES` (3). `Promise.race` does not cancel the timed-out handler, so a
+write that timed out after it clicked can be executed again by the retry: a possible double post. This happens
+inside the extension, before the result is sent. The server cannot prevent it. The server only stores the final
+`TIMEOUT` as uncertain (skipped / `OUTCOME_UNKNOWN`), so nothing re-sends it again on top.
+
+The new build (review 3 E-1) treats `TIMEOUT` / `HANDLER_EXCEPTION` / `LEASE_LOST_OUTCOME_UNKNOWN` as terminal for a
+write (never retried) and sends `outcome_unknown: true`. **Mitigation: roll out the new extension build.** Until
+every installed extension runs it, a released build can still retry a timed-out write.
