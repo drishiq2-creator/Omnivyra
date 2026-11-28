@@ -24,8 +24,11 @@ import { resolveOrganizationPlanLimitsStrict } from '../../services/planResoluti
 import { makeClaimRegister } from '../helpers/entitlementDoubles';
 
 jest.mock('../../services/usageLedgerService', () => ({ logUsageEvent: jest.fn(async () => undefined) }));
+jest.mock('../../services/auditLoggingService', () => ({ logAuditEvent: jest.fn(async () => undefined) }));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { logUsageEvent } = require('../../services/usageLedgerService');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { logAuditEvent } = require('../../services/auditLoggingService');
 
 type Row = Record<string, any>;
 const ORG = '0000000a-0000-4000-8000-00000000a0a0';
@@ -40,7 +43,11 @@ const plan = (limit: number | null, over: Row = {}) => async () => ({
 const decide = (deps: Row, units: 0 | 1 = 1, requestKey = KEY) =>
   decideEntitlement({ organizationId: ORG, resource: 'automation_executions', requestKey, units }, { now: () => NOW, timeoutMs: 50, ...deps } as any);
 
-beforeEach(() => { jest.spyOn(console, 'warn').mockImplementation(() => undefined); (logUsageEvent as jest.Mock).mockClear(); });
+beforeEach(() => {
+  jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  (logUsageEvent as jest.Mock).mockClear();
+  (logAuditEvent as jest.Mock).mockClear();
+});
 afterEach(() => jest.restoreAllMocks());
 
 describe('canonical keys', () => {
@@ -137,7 +144,7 @@ describe('decideEntitlement - limits', () => {
 });
 
 describe('settlement', () => {
-  it('consume meters exactly once and writes ONE usage_events row; a duplicate settle writes none', async () => {
+  it('consume meters exactly once; NO cost-less usage_events call (the ledger refuses it with a critical anomaly)', async () => {
     const reg = makeClaimRegister(() => NOW);
     await decide({ rpc: reg.rpc, plan: plan(5) });
     const first = await settleCommunityAction({ organizationId: ORG, actionId: ACT, outcome: 'consume', usage: { platform: 'linkedin', action_type: 'reply' } }, { rpc: reg.rpc });
@@ -145,8 +152,26 @@ describe('settlement', () => {
     expect(first).toMatchObject({ status: 'settled', transitioned: true });
     expect(second).toMatchObject({ status: 'already', transitioned: false });
     expect(reg.metered(ORG)).toBe(1);
-    expect(logUsageEvent).toHaveBeenCalledTimes(1);
-    expect((logUsageEvent as jest.Mock).mock.calls[0][0]).toMatchObject({ organization_id: ORG, source_type: 'automation_execution', source_name: 'linkedin:reply', process_type: 'community_execution' });
+    expect(logUsageEvent).not.toHaveBeenCalled();
+    expect(logAuditEvent).not.toHaveBeenCalled(); // reserved -> consumed is no anomaly
+  });
+  it('F40-3: a consume of a RELEASED claim meters once AND raises an audit anomaly + error log naming the key', async () => {
+    const reg = makeClaimRegister(() => NOW);
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    await decide({ rpc: reg.rpc, plan: plan(5) });
+    await settleCommunityAction({ organizationId: ORG, actionId: ACT, outcome: 'release' }, { rpc: reg.rpc });
+    const late = await settleCommunityAction({ organizationId: ORG, actionId: ACT, outcome: 'consume' }, { rpc: reg.rpc });
+    expect(late).toMatchObject({ status: 'settled', transitioned: true, claim: 'consumed', prior: 'released' });
+    expect(reg.metered(ORG)).toBe(1);
+    expect(logAuditEvent).toHaveBeenCalledTimes(1);
+    expect((logAuditEvent as jest.Mock).mock.calls[0][0]).toMatchObject({
+      table: 'usage_meter_claims', companyId: ORG, metadata: { anomaly: 'consumed_after_release', request_key: KEY, action_id: ACT },
+    });
+    expect(errors).toHaveBeenCalledWith('ENTITLEMENT_CONSUMED_AFTER_RELEASE', { organization_id: ORG, request_key: KEY });
+    // a duplicate consume raises nothing more
+    await settleCommunityAction({ organizationId: ORG, actionId: ACT, outcome: 'consume' }, { rpc: reg.rpc });
+    expect(logAuditEvent).toHaveBeenCalledTimes(1);
+    expect(reg.metered(ORG)).toBe(1);
   });
   it('a settle that cannot reach the store is unavailable and never throws (the claim keeps counting)', async () => {
     expect(await settleEntitlement({ organizationId: ORG, resource: 'automation_executions', requestKey: KEY, outcome: 'consume' },

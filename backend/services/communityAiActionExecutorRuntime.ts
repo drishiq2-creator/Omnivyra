@@ -113,8 +113,9 @@ const emitWebhook = async (
 /**
  * ENTITLEMENT (Agent C, 2026-11-29): settle this action's canonical claim from the attempt's result - consume when
  * it was (or may have been, unconfirmed) sent, hold when the outcome is unknown, release when provably not sent;
- * 'dispatched' (in flight to the extension) settles nothing. Consume meters usage_meter_monthly exactly once and
- * writes the one usage_events row (settleCommunityAction). Replaces the unkeyed incrementUsageMeter. Never throws.
+ * 'dispatched' (in flight to the extension) settles nothing. Consume meters usage_meter_monthly exactly once
+ * (settleCommunityAction). Replaces the unkeyed incrementUsageMeter and the cost-less logUsageEvent the ledger always
+ * refused (critical pricing_missing anomaly, no row). Never throws.
  */
 const recordUsage = async (action: CommunityAiAction, result: ExecutionResult) => {
   await settleCommunityAction({

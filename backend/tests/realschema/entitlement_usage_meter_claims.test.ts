@@ -128,7 +128,8 @@ describe('usage_claim_settle - exactly once, completed work never lost', () => {
     const k = key();
     await reserve(db, org, k, 1, 10);
     expect(await settle(db, org, k, 'release')).toMatchObject({ status: 'settled', claim_state: 'released' });
-    expect(await settle(db, org, k, 'consume')).toMatchObject({ status: 'settled', transitioned: true, claim_state: 'consumed' });
+    // F40-3: the late consume reports prior_state 'released' so the caller raises the anomaly
+    expect(await settle(db, org, k, 'consume')).toMatchObject({ status: 'settled', transitioned: true, claim_state: 'consumed', prior_state: 'released' });
     expect(await settle(db, org, k, 'release')).toMatchObject({ status: 'already', transitioned: false, claim_state: 'consumed' });
     expect(await settle(db, org, k, 'hold_unknown')).toMatchObject({ status: 'already', claim_state: 'consumed' });
     expect(await settle(db, org, k, 'consume')).toMatchObject({ status: 'already' });
@@ -141,7 +142,7 @@ describe('usage_claim_settle - exactly once, completed work never lost', () => {
     const org = newOrg();
     const k = key();
     await reserve(db, org, k, 1, 10);
-    await settle(db, org, k, 'hold_unknown');
+    expect(await settle(db, org, k, 'hold_unknown')).toMatchObject({ claim_state: 'held', prior_state: 'reserved' });
     expect(await meter(org)).toBe(0);
     expect((await reserve(db, org, key(), 1, 10)).outstanding).toBe('2'); // the held one + this new reservation
     await settle(db, org, k, 'consume');

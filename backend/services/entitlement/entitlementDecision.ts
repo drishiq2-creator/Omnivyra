@@ -15,6 +15,10 @@
  * - Settlement is derived from the WORK ROW (classifyPersistedCertainty), never from a reporter: consume (sent /
  *   sent unconfirmed) runs the EXISTING increment_usage_meter exactly once; release (proven not sent); hold_unknown
  *   (lost response: keeps counting, not metered). A consumed claim is final - completed work is never un-charged.
+ *   A consume of a RELEASED claim still meters (the work happened) and raises an operator-visible anomaly (F40-3).
+ * - usage_meter_monthly is the record of a consumed unit. No usage_events row is written for it: that ledger refuses
+ *   a cost-less automation_execution row with a critical pricing_missing anomaly (usageLedgerService hard mode), so
+ *   the call the executor made before this contract never wrote a row either - it only raised that anomaly.
  * - No pricing, no credit amount, no credit-ledger write (pricing HOLD).
  */
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
@@ -48,8 +52,8 @@ export type EntitlementDecision =
 
 export type SettlementOutcome = 'consume' | 'release' | 'hold_unknown';
 export type SettlementResult =
-  | { status: 'settled' | 'already' | 'none'; transitioned: boolean; claim: string | null }
-  | { status: 'unavailable'; transitioned: false; claim: null; reason: EntitlementUnavailableReason };
+  | { status: 'settled' | 'already' | 'none'; transitioned: boolean; claim: string | null; prior: string | null }
+  | { status: 'unavailable'; transitioned: false; claim: null; prior: null; reason: EntitlementUnavailableReason };
 
 export type EntitlementDeps = {
   rpc?: (fn: string, args: Record<string, unknown>) => PromiseLike<unknown>;
@@ -220,7 +224,7 @@ export async function settleEntitlement(
   input: { organizationId: string; resource: EntitlementResource; requestKey: string; outcome: SettlementOutcome },
   deps: EntitlementDeps = {},
 ): Promise<SettlementResult> {
-  const fail = (reason: EntitlementUnavailableReason): SettlementResult => ({ status: 'unavailable', transitioned: false, claim: null, reason });
+  const fail = (reason: EntitlementUnavailableReason): SettlementResult => ({ status: 'unavailable', transitioned: false, claim: null, prior: null, reason });
   try {
     const org = uuidOf(input?.organizationId);
     const key = typeof input?.requestKey === 'string' ? input.requestKey : '';
@@ -236,7 +240,8 @@ export async function settleEntitlement(
       return fail('unexpected_answer');
     }
     const claim = row.claim_state == null ? null : String(row.claim_state);
-    return { status: row.status as 'settled' | 'already' | 'none', transitioned: row.transitioned, claim };
+    const prior = row.prior_state == null ? null : String(row.prior_state);
+    return { status: row.status as 'settled' | 'already' | 'none', transitioned: row.transitioned, claim, prior };
   } catch {
     return fail('threw');
   }
@@ -289,8 +294,31 @@ export function settlementForExecutionResult(result: { status?: unknown; reason?
 export type CommunityUsageContext = { platform?: string | null; action_type?: string | null };
 
 /**
- * Settle a community action and, ONLY when this call metered it (consume transitioned), write the one usage_events
- * row (the existing usage ledger, logUsageEvent). Never throws.
+ * Review F40-3 (Control Tower decision): a consume of a RELEASED claim - the work was called "proven not done" and is
+ * now reported done - is metered (honest: the work happened) AND raised as an operator-visible anomaly: one audit row
+ * and one error log naming the canonical key (no payload, no secrets). Never throws.
+ */
+async function raiseConsumedAfterRelease(organizationId: string, actionId: string, requestKey: string): Promise<void> {
+  try {
+    console.error('ENTITLEMENT_CONSUMED_AFTER_RELEASE', { organization_id: organizationId, request_key: requestKey });
+    const { logAuditEvent } = await import('../auditLoggingService');
+    await logAuditEvent({
+      operation: 'UPDATE',
+      table: 'usage_meter_claims',
+      companyId: organizationId,
+      userId: 'system:entitlement',
+      success: true,
+      errorMessage: 'ENTITLEMENT ANOMALY: a claim released as "not done" was consumed (the work was reported done) - metered once; check how the release was decided',
+      metadata: { anomaly: 'consumed_after_release', request_key: requestKey, action_id: actionId },
+    });
+  } catch {
+    /* the anomaly report never decides anything */
+  }
+}
+
+/**
+ * Settle a community action from a computed outcome. Consume meters usage_meter_monthly exactly once (the claim
+ * register); a consume of a released claim raises the F40-3 anomaly. Never throws.
  */
 export async function settleCommunityAction(
   input: { organizationId: string; actionId: string; outcome: SettlementOutcome | null; usage?: CommunityUsageContext },
@@ -307,28 +335,12 @@ export async function settleCommunityAction(
         action_id: input.actionId, outcome: input.outcome, reason: settled.reason,
       });
     }
-    if (settled.status === 'settled' && settled.transitioned && input.outcome === 'consume') {
-      try {
-        const { logUsageEvent } = await import('../usageLedgerService');
-        await logUsageEvent({
-          organization_id: input.organizationId,
-          campaign_id: null,
-          user_id: null,
-          source_type: 'automation_execution',
-          provider_name: input.usage?.platform ?? null,
-          model_name: null,
-          model_version: null,
-          source_name: `${input.usage?.platform ?? 'unknown'}:${input.usage?.action_type ?? 'unknown'}`,
-          process_type: 'community_execution',
-          metadata: { action_id: input.actionId, request_key: requestKey },
-        });
-      } catch (e: unknown) {
-        console.warn('COMMUNITY_AI_USAGE_LOG_FAILED', (e as Error)?.message || e);
-      }
+    if (settled.status === 'settled' && settled.transitioned && input.outcome === 'consume' && settled.prior === 'released') {
+      await raiseConsumedAfterRelease(input.organizationId, input.actionId, requestKey);
     }
     return settled;
   } catch {
-    return { status: 'unavailable', transitioned: false, claim: null, reason: 'threw' };
+    return { status: 'unavailable', transitioned: false, claim: null, prior: null, reason: 'threw' };
   }
 }
 

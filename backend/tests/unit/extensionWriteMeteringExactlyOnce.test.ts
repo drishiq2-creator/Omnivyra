@@ -49,7 +49,8 @@ jest.mock('@/backend/db/supabaseClient', () => ({ supabase: { from: (t: string) 
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => query(t), rpc: (f: string, a: any) => rpc(f, a) } }));
 jest.mock('../../db/writeOwner', () => ({ ownedDbTable: (t: string) => query(t), ownedDbRpc: (f: string, a: any) => rpc(f, a) }));
 jest.mock('@/backend/db/writeOwner', () => ({ ownedDbTable: (t: string) => query(t), ownedDbRpc: (f: string, a: any) => rpc(f, a) }));
-jest.mock('../../services/auditLoggingService', () => ({ logAuditEvent: jest.fn(async () => undefined) }));
+const audits: Row[] = [];
+jest.mock('../../services/auditLoggingService', () => ({ logAuditEvent: jest.fn(async (e: Row) => { audits.push(e); }) }));
 jest.mock('../../services/usageLedgerService', () => ({ logUsageEvent: jest.fn(async () => undefined) }));
 
 const ORG = '0000000a-0000-4000-8000-00000000a0a0';
@@ -101,7 +102,9 @@ beforeEach(() => {
   session = { userId: 'user-1', orgId: ORG, hmacNonce: 'nonce-A' };
   register = makeClaimRegister(); claimStoreDown = false;
   (logUsageEvent as jest.Mock).mockClear();
+  audits.length = 0;
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -112,14 +115,14 @@ describe('an extension-executed write is metered exactly once', () => {
     expect(register.metered(ORG)).toBe(0);
   });
 
-  it('a confirmed success meters ONE and writes ONE usage_events row', async () => {
+  it('a confirmed success meters ONE (and makes no cost-less usage_events call the ledger would refuse)', async () => {
     const row = await seedHandedOut();
     const res = await report(success);
     expect(res.body).toMatchObject({ success: true, status: 'executed' });
     expect(row.status).toBe('executed');
     expect(claimState()).toBe('consumed');
     expect(register.metered(ORG)).toBe(1);
-    expect(logUsageEvent).toHaveBeenCalledTimes(1);
+    expect(logUsageEvent).not.toHaveBeenCalled();
   });
 
   it('the SAME report twice (retrying extension, same Idempotency-Key) still meters ONE', async () => {
@@ -128,7 +131,6 @@ describe('an extension-executed write is metered exactly once', () => {
     const again = await report(success, { 'idempotency-key': 'idem-1' });
     expect(again.body).toMatchObject({ success: true, idempotent: true });
     expect(register.metered(ORG)).toBe(1);
-    expect(logUsageEvent).toHaveBeenCalledTimes(1);
   });
 
   it('a LATE second report (different key, row already terminal) still meters ONE', async () => {
@@ -203,6 +205,10 @@ describe('an extension-executed write is metered exactly once', () => {
     expect(res.body).toMatchObject({ late_result_recorded: true });
     expect(claimState()).toBe('consumed');
     expect(register.metered(ORG)).toBe(1);
+    // F40-3: released ("not done") then consumed is an operator-visible anomaly naming the canonical key
+    expect(audits.filter((a) => a.metadata?.anomaly === 'consumed_after_release')).toEqual([
+      expect.objectContaining({ table: 'usage_meter_claims', metadata: { anomaly: 'consumed_after_release', request_key: KEY, action_id: CMD } }),
+    ]);
     await report(success); // and again
     expect(register.metered(ORG)).toBe(1);
   });

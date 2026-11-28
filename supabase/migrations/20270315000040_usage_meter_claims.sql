@@ -32,9 +32,12 @@
 --      requests cannot exceed allowed_until (NULL = unlimited).
 --   3. public.usage_claim_settle(org, resource, request_key, outcome)
 --      outcome consume | release | hold_unknown -> exactly one row (status
---      settled|already|none, transitioned, claim_state, period_year,
---      period_month). consume increments the EXISTING increment_usage_meter for
---      the claim's own period, once.
+--      settled|already|none, transitioned, claim_state, prior_state,
+--      period_year, period_month). consume increments the EXISTING
+--      increment_usage_meter for the claim's own period, once. A consume of a
+--      RELEASED claim (the work was called "not done", then reported done)
+--      still meters - the work happened - and prior_state = 'released' lets the
+--      caller raise an operator-visible anomaly (review F40-3).
 --   4. Grants: table and both functions REVOKE ALL FROM PUBLIC, anon,
 --      authenticated, service_role; then service_role gets SELECT on the table
 --      (the settlement sweep reads open claims) and EXECUTE on the functions.
@@ -207,6 +210,7 @@ CREATE OR REPLACE FUNCTION public.usage_claim_settle(
   status        text,
   transitioned  boolean,
   claim_state   text,
+  prior_state   text,
   period_year   integer,
   period_month  integer
 )
@@ -262,7 +266,7 @@ BEGIN
 
   IF p_outcome = 'consume' THEN
     IF v_state = 'consumed' THEN
-      RETURN QUERY SELECT 'already'::text, false, v_state, v_year, v_month;
+      RETURN QUERY SELECT 'already'::text, false, v_state, v_state, v_year, v_month;
       RETURN;
     END IF;
     IF v_state IS NULL THEN
@@ -277,7 +281,7 @@ BEGIN
     PERFORM public.increment_usage_meter(
       p_organization_id, v_year, v_month,
       0::bigint, 0::bigint, 0::bigint, 0::bigint, 1::bigint, 0::numeric);
-    RETURN QUERY SELECT 'settled'::text, true, 'consumed'::text, v_year, v_month;
+    RETURN QUERY SELECT 'settled'::text, true, 'consumed'::text, v_state, v_year, v_month;
     RETURN;
   END IF;
 
@@ -286,11 +290,11 @@ BEGIN
       UPDATE public.usage_meter_claims c
          SET state = 'released', settled_at = now(), updated_at = now()
        WHERE c.organization_id = p_organization_id AND c.resource_key = p_resource_key AND c.request_key = p_request_key;
-      RETURN QUERY SELECT 'settled'::text, true, 'released'::text, v_year, v_month;
+      RETURN QUERY SELECT 'settled'::text, true, 'released'::text, v_state, v_year, v_month;
       RETURN;
     END IF;
     -- consumed is final (completed work is never un-charged); nothing to release when absent
-    RETURN QUERY SELECT CASE WHEN v_state IS NULL THEN 'none' ELSE 'already' END, false, v_state, v_year, v_month;
+    RETURN QUERY SELECT CASE WHEN v_state IS NULL THEN 'none' ELSE 'already' END, false, v_state, v_state, v_year, v_month;
     RETURN;
   END IF;
 
@@ -299,16 +303,16 @@ BEGIN
     UPDATE public.usage_meter_claims c
        SET state = 'held', settled_at = now(), updated_at = now()
      WHERE c.organization_id = p_organization_id AND c.resource_key = p_resource_key AND c.request_key = p_request_key;
-    RETURN QUERY SELECT 'settled'::text, true, 'held'::text, v_year, v_month;
+    RETURN QUERY SELECT 'settled'::text, true, 'held'::text, v_state, v_year, v_month;
     RETURN;
   END IF;
   IF v_state IS NULL THEN
     INSERT INTO public.usage_meter_claims (organization_id, resource_key, request_key, state, period_year, period_month, settled_at)
     VALUES (p_organization_id, p_resource_key, p_request_key, 'held', v_year, v_month, now());
-    RETURN QUERY SELECT 'settled'::text, true, 'held'::text, v_year, v_month;
+    RETURN QUERY SELECT 'settled'::text, true, 'held'::text, v_state, v_year, v_month;
     RETURN;
   END IF;
-  RETURN QUERY SELECT 'already'::text, false, v_state, v_year, v_month;
+  RETURN QUERY SELECT 'already'::text, false, v_state, v_state, v_year, v_month;
 END
 $fn$;
 

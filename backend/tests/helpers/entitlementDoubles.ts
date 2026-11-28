@@ -12,7 +12,7 @@
  *    route-level suites that exercise the real decideEntitlement. Every rule it encodes is proven against the real
  *    SQL in backend/tests/realschema/entitlement_usage_meter_claims.test.ts (same-key idempotency, used + outstanding
  *    + 1 <= allowed_until, released -> reserved, consume once from any non-consumed state, consumed is final,
- *    hold_unknown counts but is not metered, units 0 records nothing). It answers PostgREST-shaped
+ *    hold_unknown counts but is not metered, units 0 records nothing, settle reports prior_state). It answers PostgREST-shaped
  *    { data: [row], error: null, status: 200 }.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -73,8 +73,9 @@ export function makeClaimRegister(now: () => Date = () => new Date()) {
   function settle(a: Record<string, any>) {
     const c = find(a.p_organization_id, a.p_request_key);
     const { y, m } = c ? { y: c.y, m: c.m } : period();
+    const prior = c?.state ?? null;
     const row = (status: string, transitioned: boolean, claim_state: string | null) =>
-      ok({ status, transitioned, claim_state, period_year: y, period_month: m });
+      ok({ status, transitioned, claim_state, prior_state: prior, period_year: y, period_month: m });
     if (a.p_outcome === 'consume') {
       if (c?.state === 'consumed') return row('already', false, 'consumed');
       if (c) c.state = 'consumed';

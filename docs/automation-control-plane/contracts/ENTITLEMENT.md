@@ -372,7 +372,7 @@ claims, the usage summary is unchanged; C-O6 the settlement sweep is Agent C's, 
 | Point | File | Behaviour |
 |---|---|---|
 | executor plan check | communityAiActionExecutorRuntime.ts (runExecution, before the send boundary) | `units: 1`; not allowed → `blocked` with `PLAN_LIMIT_EXCEEDED` or `ENTITLEMENT_UNAVAILABLE` |
-| executor metering | communityAiActionExecutorRuntime.ts `recordUsage` | settles from the attempt's result (consume / hold / release; `dispatched` none); `incrementUsageMeter` removed; `logUsageEvent` only on a consume that transitioned |
+| executor metering | communityAiActionExecutorRuntime.ts `recordUsage` | settles from the attempt's result (consume / hold / release; `dispatched` none); `incrementUsageMeter` and the cost-less `logUsageEvent` removed (§7.6) |
 | both terminal writes | `persistExecutionResult` in communityAiActionExecutorRuntime.ts and communityAiExecutionResultService.ts | settle from what the write stored (non-terminal = none) |
 | extension hand-out | pages/api/extension/commands.ts | per write row `units: 1` on the action key; `writesHandedOut` removed; not allowed → row left unclaimed |
 | extension result | pages/api/extension/action-result.ts | terminal (duplicate / late) branches and the late-after-operator branch re-settle from the stored row; `skip_reason` added to the row read |
@@ -423,3 +423,23 @@ transient Supabase outage lost the action. Now:
 | extension hand-out | row left pending and unclaimed (unchanged), offered on the next poll; the attempt is logged | the hand-out re-decides every poll |
 
 `quota_exceeded` is unchanged: terminal `blocked` → `skipped` / `PLAN_LIMIT_EXCEEDED`, like every plan-limit refusal.
+
+### 7.6 Review follow-ups (Agent F on 7dd28f01c; coordinator 2026-11-29)
+
+- **F40-1** the rollback refuses while any claim is `reserved`/`held` (table locked first, count only); it drops only
+  consumed / released history; the meter keeps every consumed unit. Proof: `C:/omnivyra-archive/tools/agentC/entitlement-rollback-proof.sh`.
+- **F40-2** the forward postcondition proves MAINTAIN (PG17), column-level privileges both ways and no PUBLIC ACL entry;
+  each new check fires on a failing-control grant.
+- **F40-3** (Control Tower decision) a consume of a `released` claim meters it (the work happened) and raises an
+  operator-visible anomaly: one `audit_logs` row (`table: usage_meter_claims`, `metadata.anomaly:
+  consumed_after_release`, the canonical key, the action id) and an error log `ENTITLEMENT_CONSUMED_AFTER_RELEASE`
+  naming the key - no payload, no secrets. `usage_claim_settle` returns `prior_state` for this.
+- **Ledger anomaly — which case.** At 9b3315b4e the executor's `recordUsage` called `logUsageEvent({ source_type:
+  'automation_execution' })` with no cost on every synchronous executed / sent_unverified run; usageLedgerService's hard
+  mode refuses a cost-less non-exempt row with a critical `pricing_missing` anomaly, so **no usage_events row was ever
+  written** and an anomaly fired per run. At 7dd28f01c the settle path made the same call on **every consume, now
+  including extension writes** - it fired MORE often. Fix: the settle path no longer calls `logUsageEvent`; the unit is
+  recorded once in `usage_meter_monthly` (+ the claim). The ledger contents equal base (no row), the spurious critical
+  anomaly is gone, and nothing is priced (pricing HOLD). Writing a zero-cost `internal` row instead was rejected: it
+  would add rows under action_key `auto_post` (charge_mode fixed_credits) that billing reconciliation reads as usage
+  without a credit charge - a new billing signal under the HOLD.
