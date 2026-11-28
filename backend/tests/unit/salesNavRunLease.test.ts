@@ -207,9 +207,9 @@ describe('extension disconnect and lease expiry', () => {
     await extensionNext(w, 1);
     w.advance(LAPSE);
     await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: WKR_A }, w.store);
-    expect(await reconcileRunPage(ctx, w.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w.store)).toMatchObject({ outcome: 'kept_unknown' });
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w.store)).toMatchObject({ outcome: 'kept_unknown' });
     expect(w.run().status).toBe('unknown');
-    expect(await reconcileRunPage(ctx, w.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'reopened', generation: 3 });
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'admin-1', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'reopened', generation: 3 });
     expect(w.run()).toMatchObject({ status: 'running', next_page_index: 0, lease_owner: null });
   });
   it('control: disconnect with NO page reserved -> handed off atomically and the worker continues from the SAME position', async () => {

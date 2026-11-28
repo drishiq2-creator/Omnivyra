@@ -47,12 +47,20 @@
 --     running + uncertain page; the store says reconciliation_required) until salesnav_run_lease_reconcile decides:
 --     confirmed_not_sent clears it (the run stays paused, resumable), outcome_unknown closes it unknown/response_lost.
 --     A stale close of such a run is unknown/response_lost (not run_stale): the lease lapsed with the page reserved.
+--   * review 3 R3-3 (wire contract W3): the LIVE holder may stop (auth_expired pause, or a route-reportable close) with
+--     its outstanding reservation 'not_attempted' (it proves it never navigated to the page, e.g. a login wall seen
+--     before navigation): salesnav_run_lease_stop_not_attempted releases the reservation AND the lease in one locked
+--     update (generation + 1), so the page is NOT recorded as uncertain and a paused run stays resumable. Only the
+--     live holder at its exact generation, for its exact reserved page; anything else changes nothing (the caller
+--     falls back to the ordinary stop, i.e. uncertain - fail safe).
+--   * review 3 R3-3: reconciliation is a compare-and-set on the generation the operator inspected
+--     (p_expected_generation): a run that changed since is 'generation_mismatch' and nothing is written.
 --
 -- STATUS VOCABULARY: unchanged. 073's status/code CHECK is not touched. The only transition added is the
 -- reconciliation reopen unknown/response_lost -> running (closed_at cleared, 073 CHECK holds), which requires the
 -- recorded uncertain page and an actor.
 --
--- SECURITY. Every function: SECURITY DEFINER, SET search_path = public, pg_temp, REVOKE ALL FROM PUBLIC, anon,
+-- SECURITY. Every callable function (seven): SECURITY DEFINER, SET search_path = public, pg_temp, REVOKE ALL FROM PUBLIC, anon,
 -- authenticated, EXECUTE granted to service_role only; postconditions prove it both ways. The internal helper and
 -- the trigger function are not executable by any client role or service_role.
 --
@@ -401,7 +409,8 @@ $$;
 --    'confirmed_not_sent'  the uncertain page is cleared; the run stays paused and may be resumed ('cleared').
 --    'outcome_unknown'     the page may have been read: the run closes unknown/response_lost ('closed_unknown').
 CREATE OR REPLACE FUNCTION public.salesnav_run_lease_reconcile(
-  p_run_id uuid, p_organization_id uuid, p_actor uuid, p_page_index integer, p_resolution text)
+  p_run_id uuid, p_organization_id uuid, p_actor uuid, p_page_index integer, p_resolution text,
+  p_expected_generation bigint)
 RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -420,6 +429,10 @@ BEGIN
    WHERE id = p_run_id AND organization_id = p_organization_id FOR UPDATE;
   IF NOT FOUND THEN
     RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF p_expected_generation IS NULL OR r.lease_generation <> p_expected_generation THEN
+    -- review 3 R3-3: the run changed since the operator inspected it - decide again on what it is now
+    RETURN QUERY SELECT 'generation_mismatch'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   IF r.uncertain_page_index IS NULL
      OR NOT ((r.status = 'unknown' AND r.status_code IS NOT DISTINCT FROM 'response_lost')
@@ -465,6 +478,60 @@ BEGIN
     RETURN QUERY SELECT 'member_has_open_run'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END;
   RETURN QUERY SELECT 'reopened'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route;
+END
+$$;
+
+-- 9b. review 3 R3-3 (wire contract W3): the LIVE holder stops with its reservation NOT ATTEMPTED ------------------
+--     It never navigated to the reserved page (proved by the engine: a login wall / checkpoint seen before
+--     navigation, a renew failure before navigation). One locked update: the run pauses (auth_expired) or closes
+--     (a route-reportable terminal), the reservation is cleared, the lease is released and the generation bumped -
+--     so the fence trigger does not record the page as uncertain (that branch is for a stop that keeps the
+--     generation). The cap already consumed for the page stays spent (never refunded). Refused - nothing changes -
+--     for anyone but the live holder at its exact generation and exact reserved page.
+CREATE OR REPLACE FUNCTION public.salesnav_run_lease_stop_not_attempted(
+  p_run_id uuid, p_organization_id uuid, p_owner text, p_generation bigint, p_page_index integer,
+  p_status text, p_code text, p_retry_after_at timestamptz)
+RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r public.salesnav_extraction_runs%ROWTYPE;
+BEGIN
+  IF p_status IS NULL OR p_status NOT IN ('auth_expired', 'rate_limited', 'refused', 'failed') OR p_code IS NULL THEN
+    RETURN QUERY SELECT 'reason_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  SELECT * INTO r FROM public.salesnav_extraction_runs
+   WHERE id = p_run_id AND organization_id = p_organization_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.lease_owner IS DISTINCT FROM p_owner OR p_generation IS NULL OR r.lease_generation <> p_generation THEN
+    RETURN QUERY SELECT 'lease_lost'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.lease_expires_at <= now() THEN
+    RETURN QUERY SELECT 'lease_expired'::text, r.lease_generation, r.lease_expires_at, r.active_route; RETURN;
+  END IF;
+  IF r.status <> 'running' THEN
+    RETURN QUERY SELECT 'run_not_running'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.pending_page_index IS NULL OR p_page_index IS NULL OR r.pending_page_index <> p_page_index THEN
+    RETURN QUERY SELECT 'page_mismatch'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  BEGIN
+    UPDATE public.salesnav_extraction_runs
+       SET status = p_status, status_code = p_code, retry_after_at = p_retry_after_at,
+           closed_at = CASE WHEN p_status = 'auth_expired' THEN NULL ELSE now() END,
+           pending_page_index = NULL, pending_granted = NULL,
+           lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1,
+           updated_at = now(), last_activity_at = now()
+     WHERE id = r.id;
+  EXCEPTION WHEN check_violation THEN
+    -- a (status, code) pair 073's CHECK does not allow: nothing changes
+    RETURN QUERY SELECT 'reason_invalid'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END;
+  RETURN QUERY SELECT 'released_not_attempted'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route;
 END
 $$;
 
@@ -549,18 +616,20 @@ BEGIN
 END
 $srl_column_grants$;
 
--- 11. privileges: service_role only, for the six callable functions -------------------------------------------------
+-- 11. privileges: service_role only, for the seven callable functions -----------------------------------------------
 REVOKE ALL ON FUNCTION public.salesnav_run_lease_claim(uuid, uuid, text, text, integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.salesnav_run_lease_renew(uuid, uuid, text, bigint, integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.salesnav_run_lease_release(uuid, uuid, text, bigint) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text, bigint) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_stop_not_attempted(uuid, uuid, text, bigint, integer, text, text, timestamptz) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.salesnav_run_select_engine(uuid, uuid, text, text, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_claim(uuid, uuid, text, text, integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_renew(uuid, uuid, text, bigint, integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_release(uuid, uuid, text, bigint) TO service_role;
 GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer) TO service_role;
-GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text, bigint) TO service_role;
+GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_stop_not_attempted(uuid, uuid, text, bigint, integer, text, text, timestamptz) TO service_role;
 GRANT EXECUTE ON FUNCTION public.salesnav_run_select_engine(uuid, uuid, text, text, text) TO service_role;
 
 COMMENT ON COLUMN public.salesnav_extraction_runs.lease_generation IS
@@ -581,7 +650,8 @@ DECLARE
     'public.salesnav_run_lease_renew(uuid, uuid, text, bigint, integer)',
     'public.salesnav_run_lease_release(uuid, uuid, text, bigint)',
     'public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer)',
-    'public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text)',
+    'public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text, bigint)',
+    'public.salesnav_run_lease_stop_not_attempted(uuid, uuid, text, bigint, integer, text, text, timestamptz)',
     'public.salesnav_run_select_engine(uuid, uuid, text, text, text)'];
   v_internal text[] := ARRAY[
     'public.salesnav_run_lease_close_uncertain(uuid)',
@@ -673,7 +743,7 @@ BEGIN
     END IF;
   END LOOP;
 
-  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 11 columns, 11 CHECKs, fence trigger, lease columns not writable by service_role, 6 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
+  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 11 columns, 11 CHECKs, fence trigger, lease columns not writable by service_role, 7 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
 END
 $verify$;
 

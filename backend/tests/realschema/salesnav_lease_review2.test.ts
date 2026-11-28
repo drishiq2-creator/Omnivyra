@@ -32,8 +32,9 @@ const fn = async (name: string, args: unknown[]) =>
   (await db.query(`SELECT * FROM public.${name}(${args.map((_, i) => `$${i + 1}`).join(', ')})`, args)).rows[0];
 const claim = (run: string, owner = EXT_A, ttl = 110) => fn('salesnav_run_lease_claim', [run, ORG_A, 'extension', owner, ttl]);
 const renew = (run: string, gen: number, owner = EXT_A) => fn('salesnav_run_lease_renew', [run, ORG_A, owner, gen, 110]);
-const reconcile = (run: string, page: number, resolution: string, actor: string | null = ACTOR) =>
-  fn('salesnav_run_lease_reconcile', [run, ORG_A, actor, page, resolution]);
+// review 3 R3-3: the operator presents the generation it inspected (here: the run's current one)
+const reconcile = async (run: string, page: number, resolution: string, actor: string | null = ACTOR) =>
+  fn('salesnav_run_lease_reconcile', [run, ORG_A, actor, page, resolution, (await row(run)).lease_generation]);
 const row = async (run: string) => (await db.query('SELECT * FROM public.salesnav_extraction_runs WHERE id = $1', [run])).rows[0];
 const lapse = (run: string) => db.query(`UPDATE public.salesnav_extraction_runs SET lease_expires_at = now() - interval '1 second' WHERE id = $1`, [run]);
 /** markPendingReservation, fenced (store.ts). */

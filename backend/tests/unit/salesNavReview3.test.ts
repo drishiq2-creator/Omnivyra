@@ -1,0 +1,155 @@
+/**
+ * Review 3 of the Sales Navigator run lease (2026-11-28): one describe per finding (R3-n), each against the REAL loop /
+ * store / routes over the shared fake 073 store (salesNavFakeDb, whose filters apply) and the lease double
+ * (salesNavLeaseFake, which follows the 20270315000020 SQL; the SQL itself is proven on the real schema in
+ * backend/tests/realschema/salesnav_lease_review3.test.ts). Synthetic only: no LinkedIn, no network.
+ * Every refusal is paired with a CONTROL (the same call that is allowed).
+ */
+import {
+  closeHandler, leaseHandler, nextHandler, pauseHandler, type SalesNavExtensionDeps,
+} from '../../apiHandlers/salesNav/extensionRoutes';
+import { extensionLeaseOwner, SALESNAV_RUN_LEASE_TTL_SECONDS } from '../../services/salesNav/runLease';
+import { bindSalesNavMember, resumeSalesNavRun, startSalesNavRun } from '../../services/salesNav/store';
+import { fakeDb } from '../helpers/salesNavFakeDb';
+import { leaseRpc } from '../helpers/salesNavLeaseFake';
+
+const ORG = 'org-a';
+const USER = 'user-a';
+const M1 = 'ACoAAAreviewThree001';
+const URN = `urn:li:fsd_profile:${M1}`;
+const LIST = 'https://www.linkedin.com/sales/lists/people/4712';
+const T0 = new Date('2026-11-28T12:00:00Z');
+const ctx = { organizationId: ORG, initiatedBy: USER };
+const SESSION = { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' };
+const INSTANCE = 'inst-r3-00001';
+
+function call(body: unknown, query: Record<string, string> = {}) {
+  const res: any = { _status: 0, _json: undefined as any };
+  res.status = (c: number) => { res._status = c; return res; };
+  res.json = (b: unknown) => { res._json = b; return res; };
+  res.setHeader = () => undefined;
+  return { req: { method: 'POST', query, body } as any, res };
+}
+
+async function world() {
+  const db = fakeDb();
+  let now = T0;
+  const clock = () => now;
+  const quota = jest.fn(async (_fn: string, a: any) => ({ data: [{ granted: Math.min(a.p_count, 25), consumed: 1, remaining: 100 }], error: null, status: 200 }));
+  const rpc = leaseRpc(db, quota as never, clock);
+  const store = { table: db.table, rpc: rpc as never, now: clock };
+  const ingest = jest.fn();
+  const screen = jest.fn();
+  await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
+  const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST }, { table: db.table, now: clock });
+  if (!('runId' in r)) throw new Error('no run');
+  const extDeps: SalesNavExtensionDeps = {
+    auth: async () => ({ session: SESSION }), gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true,
+    store, screen: screen as never, ingest: ingest as never, secretFor: () => 'test-only-secret', now: clock,
+  };
+  return {
+    db, quota, rpc, store, extDeps, runId: r.runId,
+    run: () => db.t.salesnav_extraction_runs[0],
+    advance: (s: number) => { now = new Date(now.getTime() + s * 1000); },
+  };
+}
+type W = Awaited<ReturnType<typeof world>>;
+const held = (gen = 1, instance = INSTANCE) => ({ leaseGeneration: gen, leaseInstance: instance });
+async function claimAndReserve(w: W) {
+  const l = call({ action: 'claim', leaseInstance: INSTANCE }, { id: w.runId });
+  await leaseHandler(l.req, l.res, w.extDeps);
+  expect(l.res._json).toMatchObject({ outcome: 'claimed', leaseGeneration: 1 });
+  const n = call({ attestedMemberId: URN, ...held() }, { id: w.runId });
+  await nextHandler(n.req, n.res, w.extDeps);
+  expect(n.res._json.command).toBe('read');
+  expect(w.run().pending_page_index).toBe(0);
+}
+async function pause(w: W, body: Record<string, unknown>) {
+  const p = call({ status: 'auth_expired', code: 'checkpoint', ...body }, { id: w.runId });
+  await pauseHandler(p.req, p.res, w.extDeps);
+  return p.res;
+}
+
+describe('R3-3 / W3: an engine-reported pause / close may say its reserved page was NOT attempted', () => {
+  it('the scenario exists: today an auth_expired pause with a page reserved strands the run (uncertain page, resume refused)', async () => {
+    const w = await world();
+    await claimAndReserve(w);
+    const r = await pause(w, held());
+    expect(r._json).toEqual({ paused: true });
+    expect(w.run()).toMatchObject({ status: 'auth_expired', uncertain_page_index: 0 });
+    expect(await resumeSalesNavRun(ctx, { runId: w.runId }, w.store)).toEqual({ resumed: false, reason: 'reconciliation_required' });
+  });
+  it('live holder + pageDisposition not_attempted: reservation released, NO uncertain page, lease released, the run resumes', async () => {
+    const w = await world();
+    await claimAndReserve(w);
+    const r = await pause(w, { ...held(), pageDisposition: 'not_attempted' });
+    expect(r._status).toBe(200);
+    expect(r._json).toEqual({ paused: true, pageDisposition: 'not_attempted' });
+    expect(w.run()).toMatchObject({ status: 'auth_expired', status_code: 'checkpoint', pending_page_index: null,
+      uncertain_page_index: null, lease_owner: null, lease_generation: 2 });
+    expect(w.rpc.calls).toContain('salesnav_run_lease_stop_not_attempted');
+    expect(await resumeSalesNavRun(ctx, { runId: w.runId }, w.store)).toEqual({ resumed: true, nextPageIndex: 0 });
+  });
+  it('CONTROL: pageDisposition attempted (or absent) = today\'s behaviour (uncertain)', async () => {
+    const w = await world();
+    await claimAndReserve(w);
+    expect((await pause(w, { ...held(), pageDisposition: 'attempted' }))._json).toEqual({ paused: true });
+    expect(w.run()).toMatchObject({ status: 'auth_expired', uncertain_page_index: 0 });
+    expect(w.rpc.calls).not.toContain('salesnav_run_lease_stop_not_attempted');
+  });
+  it('an UNFENCED / stale caller\'s not_attempted is ignored: refused LEASE_FENCED, nothing changes (another instance, a stale generation)', async () => {
+    const w = await world();
+    await claimAndReserve(w);
+    const other = await pause(w, { ...held(1, 'inst-r3-other1'), pageDisposition: 'not_attempted' });
+    expect(other._json).toMatchObject({ error: 'LEASE_FENCED' });
+    const stale = await pause(w, { ...held(9), pageDisposition: 'not_attempted' });
+    expect(stale._json).toMatchObject({ error: 'LEASE_FENCED' });
+    expect(w.run()).toMatchObject({ status: 'running', pending_page_index: 0, uncertain_page_index: null, lease_generation: 1 });
+    expect(w.rpc.calls).not.toContain('salesnav_run_lease_stop_not_attempted');
+  });
+  it('a LAPSED lease: refused (fail safe), the page is never released as not attempted', async () => {
+    const w = await world();
+    await claimAndReserve(w);
+    w.advance(SALESNAV_RUN_LEASE_TTL_SECONDS + 1);
+    const r = await pause(w, { ...held(), pageDisposition: 'not_attempted' });
+    expect(r._json).toMatchObject({ error: 'LEASE_FENCED' });
+    expect(w.run()).toMatchObject({ status: 'running', pending_page_index: 0 });
+  });
+  it('the SQL refuses (the run moved between the route\'s check and the write): falls back to today\'s stop (uncertain)', async () => {
+    const w = await world();
+    await claimAndReserve(w);
+    // the function answers page_mismatch (as if the reservation changed under it): the fallback is the fenced ordinary pause
+    const real = w.store.rpc as any;
+    const deps: SalesNavExtensionDeps = { ...w.extDeps, store: { ...w.store, rpc: (async (fn: string, a: any) => (fn === 'salesnav_run_lease_stop_not_attempted'
+      ? { data: [{ outcome: 'page_mismatch', generation: 1, expires_at: null, engine: 'extension' }], error: null, status: 200 }
+      : real(fn, a))) as never } };
+    const p = call({ status: 'auth_expired', code: 'checkpoint', ...held(), pageDisposition: 'not_attempted' }, { id: w.runId });
+    await pauseHandler(p.req, p.res, deps);
+    expect(p.res._json).toEqual({ paused: true });
+    expect(w.run()).toMatchObject({ status: 'auth_expired', uncertain_page_index: 0 });
+  });
+  it('/close with not_attempted (route-reportable terminal): closed, no uncertain page; CONTROL: without it the page is recorded', async () => {
+    const w = await world();
+    await claimAndReserve(w);
+    const c = call({ status: 'failed', code: 'transport_error', ...held(), pageDisposition: 'not_attempted' }, { id: w.runId });
+    await closeHandler(c.req, c.res, w.extDeps);
+    expect(c.res._json).toEqual({ closed: true, pageDisposition: 'not_attempted' });
+    expect(w.run()).toMatchObject({ status: 'failed', status_code: 'transport_error', uncertain_page_index: null, pending_page_index: null });
+    const w2 = await world();
+    await claimAndReserve(w2);
+    const c2 = call({ status: 'failed', code: 'transport_error', ...held() }, { id: w2.runId });
+    await closeHandler(c2.req, c2.res, w2.extDeps);
+    expect(c2.res._json).toEqual({ closed: true });
+    expect(w2.run()).toMatchObject({ status: 'failed', uncertain_page_index: 0 });
+  });
+  it('a LEGACY run ignores the disposition (no lease, no trigger branch): plain pause', async () => {
+    const w = await world();
+    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);
+    const r = await pause(w, { pageDisposition: 'not_attempted' });
+    expect(r._json).toEqual({ paused: true });
+    expect(w.run()).toMatchObject({ status: 'auth_expired', uncertain_page_index: null, lease_generation: 0 });
+    expect(w.rpc.calls).not.toContain('salesnav_run_lease_stop_not_attempted');
+    expect(extensionLeaseOwner(SESSION, INSTANCE)).toMatch(/^ext:/);
+  });
+});

@@ -1,6 +1,6 @@
 -- ROLLBACK for 20270315000020_salesnav_run_lease_fencing.sql (NOT APPLIED ANYWHERE as of 2026-11-28).
 --
--- Drops the six lease functions, the two internal functions, the fence trigger, the eleven CHECKs and the eleven
+-- Drops the seven lease functions, the two internal functions, the fence trigger, the eleven CHECKs and the eleven
 -- columns. Run rows are KEPT (073 is untouched); lease, uncertain-page and engine-selection state is LOST.
 --
 -- REFUSES while any OPEN run is leased or awaits reconciliation: dropping the generation then would let a stale
@@ -36,6 +36,9 @@ END
 $guard$;
 
 DROP FUNCTION IF EXISTS public.salesnav_run_select_engine(uuid, uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_stop_not_attempted(uuid, uuid, text, bigint, integer, text, text, timestamptz);
+DROP FUNCTION IF EXISTS public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text, bigint);
+-- (the pre-review-3 five-argument signature, in case a draft of this file was replayed somewhere throwaway)
 DROP FUNCTION IF EXISTS public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text);
 DROP FUNCTION IF EXISTS public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer);
 DROP FUNCTION IF EXISTS public.salesnav_run_lease_release(uuid, uuid, text, bigint);
@@ -83,6 +86,13 @@ BEGIN
   END IF;
   IF to_regprocedure('public.salesnav_run_lease_claim(uuid, uuid, text, text, integer)') IS NOT NULL THEN
     RAISE EXCEPTION 'SRL rollback postcondition: salesnav_run_lease_claim still exists';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'public' AND p.proname IN ('salesnav_run_lease_claim', 'salesnav_run_lease_renew',
+                'salesnav_run_lease_release', 'salesnav_run_lease_handoff', 'salesnav_run_lease_reconcile',
+                'salesnav_run_lease_stop_not_attempted', 'salesnav_run_select_engine', 'salesnav_run_lease_close_uncertain',
+                'salesnav_run_lease_fence_guard')) THEN
+    RAISE EXCEPTION 'SRL rollback postcondition: a run lease function still exists';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
               AND attname IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index',

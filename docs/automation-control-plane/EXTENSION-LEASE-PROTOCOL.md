@@ -139,6 +139,28 @@ The `/next` and `/pages` success answers are unchanged: a signed `read` command 
 - A legacy run (no lease ever taken) keeps the old behaviour: a repeated `/next` re-issues the same `read` without
   consuming again.
 
+### 2.4 `pageDisposition` on `/pause` and `/close` (wire contract W3, review 3 R3-3)
+
+An engine-reported `/pause` or `/close` sent while a page is reserved may say what happened to that page:
+
+```json
+{ "status": "auth_expired", "code": "checkpoint", "leaseGeneration": 3, "leaseInstance": "9f2c…",
+  "pageDisposition": "not_attempted" }
+```
+
+| `pageDisposition` | Send it when | Server |
+|---|---|---|
+| `not_attempted` | you **never navigated** to the reserved page: e.g. the `auth_expired` login wall / checkpoint was detected before navigating, or a renew failed before navigating | releases the reservation **without** recording it as uncertain; the lease is released too (generation + 1). A paused run stays resumable by the user. The answer adds `pageDisposition: 'not_attempted'`. |
+| `attempted` or absent | anything else (you navigated, you are not sure, you lost the outcome) | today's behaviour: the page is recorded as uncertain and the run waits for an operator reconcile |
+
+- Honoured only from the **live fenced holder** (the exact instance and generation, lease not lapsed, for the page
+  it reserved). Any other caller is refused `LEASE_FENCED` as before; if the server cannot apply it (the run changed
+  under it), it falls back to the `attempted` behaviour. The answer says which disposition was applied: only an
+  answer carrying `pageDisposition: 'not_attempted'` means the page was released as not attempted.
+- Never send `not_attempted` after the tab started loading the page URL. When in doubt, omit it.
+- The cap consumed for that page stays spent.
+- After a `not_attempted` stop you hold no lease: claim again on the next tick if the run is running again.
+
 ## 3. One tick (the order matters)
 
 ```
@@ -241,4 +263,6 @@ every run is lease-managed, and a call without a lease is refused `LEASE_REQUIRE
 - On a run that is not `running`, `/next` answers `paused` / `stop` before any lease check (no fence needed to learn
   that a run has stopped).
 - The extension's own `/pause` (for example `auth_expired`) sent while a page is reserved records that page as
-  uncertain (§S4-2): that run cannot be resumed until an operator reconciles it. This is by design.
+  uncertain (§S4-2): that run cannot be resumed until an operator reconciles it - unless the pause carries
+  `pageDisposition: 'not_attempted'` from the live holder (§2.4, review 3). Operators reconcile through
+  `POST /api/super-admin/salesnav/reconcile-page`.

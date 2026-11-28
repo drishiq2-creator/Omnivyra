@@ -7,8 +7,10 @@
  *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run }
  *   POST /api/salesnav/runs/:id/next        { attestedMemberId }   the SERVER decides; the 'read' answer is SIGNED
  *   POST /api/salesnav/runs/:id/pages       { pageIndex, finalUrl, outcome, ... leads, reader_version, attestedMemberId }
- *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code }
- *   POST /api/salesnav/runs/:id/close       { status, code, retryAfterAt? }   route-REPORTED terminals only
+ *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code, pageDisposition? }
+ *   POST /api/salesnav/runs/:id/close       { status, code, retryAfterAt?, pageDisposition? }   route-REPORTED terminals only
+ *     pageDisposition (W3, review 3 R3-3): 'not_attempted' | 'attempted' for the outstanding reservation; honoured only
+ *     from the LIVE fenced holder (else ignored: the page is recorded uncertain, the fail-safe default)
  *   POST /api/salesnav/runs/:id/cancel      (extension half; the session half is in uiRoutes.ts)
  *   POST /api/salesnav/runs/:id/lease       { action: 'claim' | 'renew' | 'release', leaseInstance, leaseGeneration? }
  *
@@ -281,7 +283,9 @@ export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, de
 async function report(res: NextApiResponse, r: ReportResult, okBody: Record<string, unknown>) {
   if (r.kind === 'refusal') return refuse(res, r as LoopRefusal);
   if (r.kind === 'already_closed') return res.status(409).json({ error: 'RUN_NOT_OPEN' });
-  return res.status(200).json(okBody);
+  // W3: say which disposition the server APPLIED ('not_attempted' only when the reservation was released as such)
+  const disposition = (r as { pageDisposition?: string }).pageDisposition;
+  return res.status(200).json({ ...okBody, ...(disposition ? { pageDisposition: disposition } : {}) });
 }
 
 export async function pauseHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
@@ -290,7 +294,9 @@ export async function pauseHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!a) return;
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
   const b = body(req);
-  return report(res, await reportPause(a.ctx, runIdOf(req), { route: 'extension', status: b.status, code: b.code, lease: leaseOf(a.s, b) }, loopDeps(deps, a.store)), { paused: true });
+  return report(res, await reportPause(a.ctx, runIdOf(req), {
+    route: 'extension', status: b.status, code: b.code, lease: leaseOf(a.s, b), pageDisposition: b.pageDisposition,
+  }, loopDeps(deps, a.store)), { paused: true });
 }
 
 export async function closeHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
@@ -300,7 +306,8 @@ export async function closeHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
   const b = body(req);
   return report(res, await reportClose(a.ctx, runIdOf(req),
-    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt, lease: leaseOf(a.s, b) }, loopDeps(deps, a.store)), { closed: true });
+    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt, lease: leaseOf(a.s, b), pageDisposition: b.pageDisposition },
+    loopDeps(deps, a.store)), { closed: true });
 }
 
 // -- POST /runs/:id/cancel (extension half) -----------------------------------------------------------------------

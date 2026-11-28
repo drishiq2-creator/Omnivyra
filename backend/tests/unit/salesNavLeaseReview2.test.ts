@@ -331,13 +331,13 @@ describe('S4-2: a pause / close with a page reserved records the page as uncerta
     const { resumeSalesNavRun } = await import('../../services/salesNav/store');
     const w = await world();
     await reservedThenPaused(w);
-    expect(await reconcileRunPage(ctx, w.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store))
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'admin-1', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store))
       .toMatchObject({ outcome: 'cleared', generation: 2 });
     expect(w.run()).toMatchObject({ status: 'auth_expired', uncertain_page_index: null, lease_owner: null });
     expect(await resumeSalesNavRun(ctx, { runId: w.runId }, w.store)).toEqual({ resumed: true, nextPageIndex: 0 });
     const w2 = await world();
     await reservedThenPaused(w2);
-    expect(await reconcileRunPage(ctx, w2.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w2.store))
+    expect(await reconcileRunPage(ctx, w2.runId, { expectedGeneration: Number(w2.run().lease_generation), actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w2.store))
       .toMatchObject({ outcome: 'closed_unknown' });
     expect(w2.run()).toMatchObject({ status: 'unknown', status_code: 'response_lost', uncertain_page_index: 0 });
   });
@@ -373,11 +373,11 @@ describe('S4-7: a reconciliation records WHO decided, WHEN, WHICH resolution, fo
     expect(await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: null }, w.store))
       .toMatchObject({ outcome: 'reconciliation_required' });
     expect(w.run()).toMatchObject({ status: 'unknown', status_code: 'response_lost', uncertain_page_index: 0 });
-    expect(await reconcileRunPage(ctx, w.runId, { actor: 'op-1', pageIndex: 0, resolution: 'outcome_unknown' }, w.store)).toMatchObject({ outcome: 'kept_unknown' });
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'op-1', pageIndex: 0, resolution: 'outcome_unknown' }, w.store)).toMatchObject({ outcome: 'kept_unknown' });
     expect(w.run()).toMatchObject({ reconciled_by: 'op-1', reconcile_resolution: 'outcome_unknown', reconciled_page_index: 0 });
     expect(typeof w.run().reconciled_at).toBe('string');
     w.advance(5);
-    expect(await reconcileRunPage(ctx, w.runId, { actor: 'op-2', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'reopened' });
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'op-2', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'reopened' });
     expect(w.run()).toMatchObject({ status: 'running', uncertain_page_index: null, reconciled_by: 'op-2',
       reconcile_resolution: 'confirmed_not_sent', reconciled_page_index: 0 });
   });
@@ -389,8 +389,8 @@ describe('S4-7: a reconciliation records WHO decided, WHEN, WHICH resolution, fo
     await nextHandler(n.req, n.res, w.extDeps);
     w.advance(SALESNAV_RUN_LEASE_TTL_SECONDS + 1);
     await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: null }, w.store);
-    expect(await reconcileRunPage(ctx, w.runId, { actor: '', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'actor_required' });
-    expect(await reconcileRunPage(ctx, w.runId, { actor: 'op-1', pageIndex: 3, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'page_mismatch' });
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: '', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'actor_required' });
+    expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'op-1', pageIndex: 3, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'page_mismatch' });
     expect(w.run().reconciled_by ?? null).toBeNull();
   });
 });
