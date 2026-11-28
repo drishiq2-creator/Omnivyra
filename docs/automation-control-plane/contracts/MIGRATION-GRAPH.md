@@ -1,0 +1,315 @@
+# Contract: migration graph for the Runtime Control Tower programme
+
+Owner: **Agent F** (migration + extension release readiness). Other agents read this file and propose changes in
+their reports; only Agent F edits it.
+
+Baseline: server `integration/sn-exec-20261128` @ `9b3315b4e` (branch `wsF2/migration-release-20261129`).
+Written 2026-11-29, phase 1 (investigation only). No migration was edited, replayed or applied to produce it.
+Every "applied" statement below names its evidence. Where the evidence is a session note and not a catalog
+read, it says so; the D4 count-only queries (Q7 to Q11) are the way to turn those notes into proof.
+
+## 1. Applied status (read this first)
+
+| Version | Object | On `origin/main` (d9d047ae8) | Applied in Production | Evidence |
+|---|---|---|---|---|
+| 20260527 phase7 | `rpa_sessions` (plaintext `storage_state`) | yes | yes | D1 catalog read 2026-11-10 (4 rows, one org) |
+| 20270204000000 | `rpa_sessions` / `rpa_retry_queue` client REVOKE (R-1) | **no** (not in this tree) | **yes**, 2026-11-10 08:15Z | session record 2026-11-10 |
+| 20270209000002, 20270217000075 | `consent_records_capability_check` (9 values) | yes | yes (075 on 2026-11-21) | release record SALESNAV-073-075 |
+| **20270217000073** | `salesnav_extraction_runs` + owner + bindings | **yes** | **yes, 2026-11-21**, exact ACL | release record SALESNAV-073-075. **The file header still says "never applied anywhere": that line is stale.** Never edit 073. |
+| 20270217000074 | `salesnav_consume_daily_quota` | yes | yes (2026-11-21) | same record |
+| 20270312000001..3 | TPIG | no | no | file headers; not in the registry (section 6) |
+| 20270314000001 | `rpa_retry_queue` claim | no | no | registry `REPO_ONLY` |
+| 20270314000010 | extension handshake store | no | no | registry `REPO_ONLY` |
+| 20270315000001 | reaper never fails a claimed dispatch | no | no | registry `REPO_ONLY` |
+| 20270315000010 | encrypted tenant session store + at-rest scrub | no | no | registry `REPO_ONLY` |
+| 20270315000020 | run lease + fencing + `paused_engine_unavailable` | no | no | registry `REPO_ONLY` |
+| 20270315000030 | `extension_sessions.product` | no | no | registry `REPO_ONLY` |
+| 20270315000040..80 | allocated slots (section 4) | no files | no | ownership register 2026-11-29 |
+
+Consequences:
+
+- 20270315000020 and the new 20270315000060 ALTER a table that **is live in Production and holds rows**
+  (Sales Navigator is ON for the Omnivyra company). They are not greenfield migrations. Q9 and Q10 size the table.
+- The "edit in place until applied" rule holds for every programme file from 20270312000001 to 20270315000030.
+  It does **not** hold for 073, 074 or 075.
+- Supabase GitHub integration on Production: "Deploy to production" was OFF at the owner's dashboard check on
+  2026-11-23. A merge to `main` therefore does not apply migrations. Re-check that setting before any merge that
+  carries these files.
+- Production backups: PITR OFF, 7 daily physical backups, 7-day retention (read 2026-11-23). This matters for
+  D6 (RELEASE-READINESS-PLAN section 3).
+
+## 2. Dependency graph
+
+An edge `A -> B` means B must not be applied before A. **Schema** means B's preflight or DDL needs A's objects.
+**Code** means the application at `9b3315b4e` needs A before it is deployed. **Pre-image** means B's precondition
+pins A's exact definition.
+
+```
+ PRODUCTION TODAY                               PROGRAMME (not applied)
+ ----------------                               -----------------------
+
+ 20260639 email_jobs (7 job types) ----pre-image----> 20270312000003 email_jobs_tpig_agreement_notice
+ 20270217000075 consent_records (9) ---pre-image----> 20270312000001 consent_records_tpig_acks
+                                                            |  schema (capability values + consent_records FK)
+                                                            v
+ companies, storage.buckets/objects ---schema-------> 20270312000002 tpig_agreement_documents_and_requests
+
+ 20260527/phase9 rpa_retry_queue ------schema-------> 20270314000001 rpa_retry_queue_claim
+                                                            ^  logical (provider_account_id names an rpa_sessions
+                                                            |  account; no FK) - apply 010 first or together
+ 20260527 rpa_sessions + audit_events -schema-------> 20270315000010 rpa_tenant_session_store
+ 20270204000000 (R-1 REVOKE, prod only) -idempotent-> 20270315000010 (its REVOKE is a no-op over R-1)
+
+ auth.role() ---------------------------schema------> 20270314000010 extension_handshake_store
+ 20260713 reap_community_ai_action_leases -pre-image> 20270315000001 reap_leases_never_fail_claimed
+                                                            (rollback re-creates the 20260713 body: D4 Q1)
+
+ 20270217000073 salesnav_extraction_runs -schema-----> 20270315000020 salesnav_run_lease_fencing
+        |   (preflight: table, active_route,              |  (drops + re-adds 073's NAMED status_code and
+        |    named status_code CHECK)                     |   closed_at CHECKs and the one-open-run index)
+        |                                                 v
+        +-------------------------------schema------> 20270315000060 salesnav_runs_status_code_required (PROPOSED)
+                                                      (separate CHECK; independent of 020's DDL; version order
+                                                       puts it after 020; it may be applied before 020 only
+                                                       with a registry note: see section 5)
+
+ extension_sessions (last_seen) --------schema------> 20270315000030 extension_sessions_product
+
+ 20270315000040 (Agent C, entitlement)       no file yet - dependencies to be declared by the owner agent
+ 20270315000050 (Agent D, heartbeat/health)  no file yet - likely extension_sessions (-> 030)
+ 20270315000070 (Agent A, worker dispatch)   no file yet - likely salesnav_extraction_runs (-> 020)
+ 20270315000080 (Agent B, workflow)          no file yet - likely salesnav_extraction_runs (-> 020)
+```
+
+Code dependencies at `9b3315b4e`. These decide the deploy order. The fail behaviour is from reading the callers.
+
+| Migration | Code that needs it | If the code ships first |
+|---|---|---|
+| 20270314000010 | `extensionHandshakeStore.ts` (claim codes, request nonces) | **Every signed extension request answers 503 `REPLAY_STORE_UNAVAILABLE`** (`extensionSessionService.ts:198`), for both packages and the released builds too, and pairing fails. Fail-closed but a full extension outage. **Apply before the web deploy.** |
+| 20270315000020 | `store.ts`, `runLease.ts`, `loop.ts`, `pageReconciliation.ts`, the Sales Navigator routes and the super-admin reconcile route | The lease RPCs and the lease columns are missing, so Sales Navigator reserve, page and lease calls fail closed. Sales Navigator is ON for Omnivyra in Production, so this is an outage of a live feature. **Apply before the deploy.** |
+| 20270315000030 | heartbeat and presence read | Tolerated: the code falls back when the column is absent (030 header, "DEPLOY ORDER"). The product reads as unknown, so the extension is never selected for Sales Navigator. |
+| 20270315000010 | `rpaSessionStore.ts` (new columns) | RPA login stays blocked (owner #17, `rpaLoginBlock.ts`). Restores read `reauth_required`. No plaintext path opens. |
+| 20270314000001 | `rpaRetryQueue.ts` claim RPCs | The RPA retry flush fails closed (RPA is disabled anyway). |
+| 20270315000001 | the reaper cron | Not a code dependency. The old body keeps mislabelling (R2) until it is applied. |
+| 20270312000001..3 | TPIG services (switches OFF) | TPIG switches are off. Readers fail closed on an unreadable ledger. |
+
+## 3. Apply order (proposal, each step its own owner ask)
+
+1. 20270314000010, before any web deploy of the integration line.
+2. 20270315000020, then 20270315000060 (or 060 first: section 5), before any deploy that carries the lease code.
+3. 20270315000030 (any time; the code tolerates either order).
+4. 20270315000001, after D4 Q1 proves the rollback pre-image.
+5. 20270315000010, then the VACUUM step, then 20270314000001. Both wait for the session-store activation
+   prerequisites (`SESSION-STORE-ACTIVATION.md`). They are independent of the Sales Navigator line.
+6. 20270312000001, then 002, then 003. TPIG has its own owner decisions (D-1/D-4/counsel). Not on the Control Tower
+   critical path.
+7. 040/050/070/080: as each owner agent declares, reviewed by Agent F for ordering, grants, postconditions and rollback.
+
+**Rollback order is the exact reverse.** Every rollback below is valid only while everything applied after it has
+been rolled back first. Two cases where the reverse order is enforced in SQL:
+- the 073 rollback refuses while 074's function exists;
+- the 020 rollback restores 073's exact CHECK text. Run 060's rollback first: it is a plain DROP, so the order is
+  not enforced, but keep it.
+
+## 4. Allocated slots (ownership register 2026-11-29)
+
+| Version | Owner | Purpose | Status |
+|---|---|---|---|
+| 20270315000040 | Agent C | entitlement / usage enforcement | allocated, no file |
+| 20270315000050 | Agent D | extension heartbeat / operational health | allocated, no file |
+| 20270315000060 | Agent F | 073 status-code correction (D7), proposed below | allocated, plan only |
+| 20270315000070 | Agent A | worker dispatch / lifecycle | allocated, no file |
+| 20270315000080 | Agent B | workflow / orchestration integration | allocated, no file |
+
+None of the five is in `scripts/migrations/version-reservations.json` yet (section 6).
+
+## 5. 20270315000060 (proposed, D7): explicit "code required" CHECK
+
+**The defect.** 073's `salesnav_extraction_runs_status_code` is an OR of `(status = X AND status_code IN (...))`
+clauses. For a code-requiring status with `status_code` NULL, the matching clause is `TRUE AND NULL`, which is NULL.
+Every other clause is FALSE. The whole CHECK is NULL, and **a CHECK that evaluates to NULL passes**. So
+`('failed', NULL)`, `('completed', NULL)`, `('paused_daily_cap', NULL)` and the rest are admitted. An unknown
+status with NULL is still refused (every clause is FALSE). 020's re-created CHECK has the same shape, so it
+admits `('paused_engine_unavailable', NULL)` too. The contract wanted a closed (status, code) set. NULL gets around it.
+
+**Intended semantics** (`backend/services/salesNav/contract.ts`):
+
+| Status | Code | Source |
+|---|---|---|
+| `queued`, `running` | must be NULL | 073 first clause; no entry in `SALESNAV_STATUS_CODES` or `SALESNAV_PAUSE_CODES` |
+| `paused_daily_cap`, `auth_expired`, `paused_engine_unavailable` | required, from `SALESNAV_PAUSE_CODES` (`contract.ts:239-243`) | resumable |
+| `completed`, `rate_limited`, `refused`, `failed`, `cancelled`, `unknown` | required, from `SALESNAV_STATUS_CODES` (`contract.ts:214-232`) | terminal |
+
+Exactly two statuses permit no code. Every other status requires one.
+
+**Writers.** Each one already refuses NULL, so the CHECK only puts what the application already does into the database:
+
+| Writer (file:line @ 9b3315b4e) | How it sets the code | NULL possible? |
+|---|---|---|
+| `store.ts:182-185` lazy stale close | literal `run_stale` | no |
+| `store.ts:187-194` insert | omitted, so NULL with status `queued`/`running` | correct |
+| `store.ts:431-441` `recordSalesNavPage` close | literals, or `isAllowedClose`-checked code | no |
+| `store.ts:474` completion | literal `empty_first_page` / `no_next_page` | no |
+| `store.ts:496-500` `pauseSalesNavRun` | `isAllowedPause` (`String(null)` = `'null'`, not in the set) | no |
+| `store.ts:529` resume | NULL with `running` | correct |
+| `store.ts:545-549` `closeSalesNavRun` | `isAllowedClose` | no |
+| `loop.ts:432` route pause report | `isAllowedPause` before the store | no |
+| 020 `salesnav_run_lease_fence_guard` | rewrites `run_stale` to `response_lost` | no |
+| 020 `salesnav_run_lease_close_uncertain` | literal `response_lost` | no |
+| 020 `salesnav_run_lease_reconcile` | `response_lost`, or NULL with `running` | correct |
+| 020 `salesnav_run_lease_stop_not_attempted` | refuses `p_code IS NULL` (it **knew** about the hole) | no |
+| 020 `salesnav_run_select_engine` | NULL with `running` | correct |
+| `runLease.ts:237` | passes the `isAllowedPause`/`isAllowedClose`-checked code | no |
+| `origin/main` `store.ts:169,314,320,350,366,404` (the Production writer) | the same guards | no |
+
+Only direct SQL (an operator, a Management API statement, a test) can create a NULL-coded row. **Expected Production
+count: 0.** D4 Q10 proves it.
+
+**Readers that a NULL code would mislead:**
+- `loop.ts:135,139`: the `/next` answer carries `code: null` to the route. The extension acts on `command`, not on
+  `code` (`li15Worker.js` ~1140: anything but `read` stops), so it is safe. The popup shows a generic state.
+- `pageReconciliation.ts:61`, `store.ts:348`: `unknown` is reconcilable only with `response_lost`, so an
+  `('unknown', NULL)` run can never be reconciled and stays stranded.
+- `store.ts:324` view (`effectiveRunStatus`) and `pages/api/super-admin/salesnav/reconcile-page.ts:100`: shown as
+  NULL.
+
+**Proposed SQL** (phase 2; to be replayed locally and on CI real-schema; not written to `supabase/` yet):
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+-- preflight: table + 073 CHECK present (same refusals as 020's preflight); refuse if the constraint exists with a
+-- different definition (drift), no-op if it exists with this one.
+ALTER TABLE public.salesnav_extraction_runs
+  ADD CONSTRAINT salesnav_extraction_runs_status_code_required
+  CHECK (status IN ('queued', 'running') OR status_code IS NOT NULL) NOT VALID;
+-- VALIDATE only when no row violates it (a SHARE UPDATE EXCLUSIVE scan of a small table); otherwise leave it
+-- NOT VALID: new writes are enforced at once, and the remaining rows go to remediation. NOTICE with the count only.
+DO $v$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.salesnav_extraction_runs
+                  WHERE status NOT IN ('queued', 'running') AND status_code IS NULL) THEN
+    ALTER TABLE public.salesnav_extraction_runs VALIDATE CONSTRAINT salesnav_extraction_runs_status_code_required;
+  END IF;
+END $v$;
+-- postconditions: the constraint exists with exactly this definition; convalidated matches the count; 073/020's
+-- status_code CHECK is unchanged (md5 of pg_get_constraintdef against the replayed value); no grant changed.
+COMMIT;
+```
+
+Why it is a **separate** constraint and not a rewrite of `salesnav_extraction_runs_status_code`:
+- 073 is applied and must not change, and 020 already DROPs and re-ADDs that name. A third definition of the same
+  name would make the 020 rollback ("restore 073's exact text") and 060 fight over it.
+- It composes with both shapes. Under 073 alone, `paused_engine_unavailable` is refused by the old CHECK. Under
+  020, by the old CHECK if the code is wrong, or by 060 if it is NULL. 020's rollback leaves 060's constraint alone.
+- No status vocabulary change, and no placeholder code invented.
+
+NOT VALID and VALIDATE: ADD CONSTRAINT ... NOT VALID takes ACCESS EXCLUSIVE for a moment and does no scan. VALIDATE
+takes SHARE UPDATE EXCLUSIVE, so writes continue. Inside one transaction the ACCESS EXCLUSIVE is held until COMMIT,
+which is acceptable only because the table is small (Q9 `reltuples`, Q10 total). If Q10 shows a large table or any
+violator, split the VALIDATE into its own version. **That needs a second allocation (proposed 20270315000061), which
+the Control Tower must grant.** 060 has no spare number.
+
+**Data remediation (only if Q10 shows violators).** Do not invent a code. Per row, an operator chooses a code
+from the contract's closed set **from evidence** (route logs, `audit_events`, the run's counters: for example
+`pages_read` and `last_has_next_page = false` support `completed/no_next_page`). The update is a named,
+owner-approved data correction of its own, one row at a time, each with the row's before-image recorded. A row with
+no evidence stays as it is. The constraint then stays NOT VALID, and the release record lists those row ids as
+grandfathered. If the owner rules it, an alternative is a contract change that adds an explicit closed code meaning
+"not recorded". That is a contract change by c6/Agent B, not a 060 decision.
+
+**Rollback** (`rollbacks/salesnav_runs_status_code_required_rollback.sql`, phase 2):
+`ALTER TABLE public.salesnav_extraction_runs DROP CONSTRAINT IF EXISTS salesnav_extraction_runs_status_code_required;`
+with a postcondition that the constraint is gone and the status_code CHECK is unchanged. It loses no data, since
+the constraint only stops new NULLs. It is order-independent of 020's rollback. Run it before 020's by convention.
+
+**Tests to add in phase 2** (Agent F owns migration tests; G re-runs them):
+- real-schema: for every code-requiring status, `(status, NULL)` is 23514, with a control that `(status, valid code)`
+  is ok and `(queued|running, NULL)` is ok. Run it under 073 alone **and** under 073+020. A red control at 073 alone
+  without 060 proves the hole.
+- unit parity: `salesNavRunsMigrationParity.test.ts` gains an assertion that the 060 open set equals
+  `contract.ts` statuses missing from both code maps (today only `queued` and `running`).
+- test fixtures: `backend/tests/helpers/salesNavFakeDb.ts` / `salesNavLeaseFake.ts` do not enforce the CHECK. Add
+  a NULL-code refusal to the fake **only** if a unit test needs it, since a fake that enforces a rule can hide a
+  missing migration (feedback: test passes for the wrong reason).
+- extension: no change. Extension builds ignore `code` for control flow. Version compatibility is unaffected.
+- recovery/reconciliation: `pageReconciliation.ts` and `salesnav_run_lease_reconcile` write `response_lost` or
+  NULL-with-`running` only, so they stay compatible.
+
+## 6. Registry corrections (phase 2, `scripts/migrations/version-reservations.json`)
+
+Fifth independent review, finding 5 (minor), plus what this graph found:
+1. **20270315000020 note** says "No new status". Correct it: 020 adds `paused_engine_unavailable` (codes
+   `lease_unconfirmed`, `engine_offline`) and drops and re-adds 073's named `status_code` and `closed_at` CHECKs and
+   the one-open-run index. Its rollback refuses while any run is in that status.
+2. **Register 20270312000001, 20270312000002, 20270312000003** (TPIG Phase B, owner directive 2026-11-27,
+   `REPO_ONLY`, not applied, with each rollback's refusal rule).
+3. **Register 20270315000040, 050, 060, 070, 080** as `reserved` for their owners (section 4). 060's slug is
+   `salesnav_runs_status_code_required`. The others have no slug until their owners name one, recorded as
+   "slug pending, owner agent X".
+4. **20270217000073 (and 074, 075) entries**: status `reserved` and evidence `REPO_ONLY` are stale. They are on
+   `origin/main` and applied in Production 2026-11-21. Propose `merged` plus an "applied 2026-11-21 (release
+   record SALESNAV-073-075)" note. The registry owner (cb, releases) confirms; Agent F proposes but does not
+   decide another track's entry.
+5. Re-check that `node scripts/check-migration-quality.js --scan-refs` passes after the edit. Run it as a
+   light, non-jest check, and only when memory allows.
+
+## 7. Rollback verification plan
+
+Applies to every file from 20270312000001 to 20270315000060. Run on a throwaway local PG17 cluster (never Docker
+Desktop) or CI real-schema, one migration at a time, in a phase-2 session with enough free RAM:
+
+| Step | Check | Pass criterion |
+|---|---|---|
+| R1 | Replay the full chain, then forward `N` | postconditions RAISE nothing |
+| R2 | Catalog snapshot S(N) | tables, columns, constraints (`pg_get_constraintdef`), indexes, functions (`prosrc` md5 **and** `prosecdef`, `proconfig`, `proacl`), triggers, policies, ACLs including column ACLs |
+| R3 | Rollback `N` | it RAISEs nothing on an empty table |
+| R4 | Snapshot after the rollback equals S(N-1) | an exact diff, except where the rollback documents a kept item (010 keeps the REVOKE; 010 keeps the scrubbed markers and audit rows) |
+| R5 | Refusal controls | seed the state each rollback must refuse (a TPIG consent row; a TPIG document; a `tpig_agreement_notice` job; a claimed `rpa_retry_queue` row; a leased or uncertain or `paused_engine_unavailable` run for 020; two envelope rows per (org, platform) for 010), then show it RAISEs **and** changes nothing |
+| R6 | Re-apply `N` after the rollback | postconditions pass (an idempotent round trip) |
+| R7 | Prod pre-image | 20270315000001's rollback re-creates the 20260713 body: D4 Q1. 020's rollback restores 073's CHECK: compare with D4 Q9's md5. 010's rollback restores the 20260527 shape **minus** the 20270204000000 REVOKE, which stays (a Production-only migration this tree lacks; R-1 in prod and 010's REVOKE agree) |
+
+Known rollback findings (to be fixed in phase 2, in place, since the files are unapplied):
+- **F-R1 (010 rollback re-opens plaintext STORAGE).** It does not restore plaintext *data*. It drops
+  `rpa_sessions_at_rest_chk` and leaves **no** database-level guard, so any later writer (an older build, a manual
+  statement) could store cookies again without anything failing. Proposed: the rollback adds, in the same
+  transaction, `rpa_sessions_no_plaintext_chk`: `storage_state` is an object whose `format` is one of
+  `omnivyra.rpa_session.v1` / `.invalidated` / `.revoked`, and it has neither a `cookies` nor an `origins` key.
+  The CHECK is validated, and the postcondition checks it. Pre-split code that writes plaintext then fails at the
+  database, which is the fail-closed outcome owner #17 wants.
+- **F-R2 (rollbacks without postconditions).** `reap_leases_never_fail_claimed_rollback.sql` has no RAISE. Add a
+  postcondition on the restored function's `prosrc` md5, `prosecdef`, `proconfig` and `proacl`, against Q1.
+- **F-R3 (lock_timeout).** 010, 020, 030, 314-001 and 314-010 do not `SET LOCAL lock_timeout`. 020 and 060
+  ALTER a live table. Add `SET LOCAL lock_timeout = '5s'` (as 20270312000003 does) so an apply cannot queue behind
+  live traffic.
+- **F-R4 (073 rollback is not a Production tool).** It drops the three tables and all run history. Once 073 is
+  applied with data, the recovery for 073 is a forward fix, never its rollback. Record this in the 073 registry note.
+- **F-R5 (minor, 010).** The 2026-11-10 containment marker reason `containment_17a` fails
+  `^[a-z_]{1,40}$` (it has digits), so the follow-up UPDATE writes `reauth_reason = 'invalidated'` for the four
+  Production rows. The discriminator survives in `storage_state.reason`, but the column loses it. Optional: widen
+  both the inline regex and `rpa_sessions_reauth_reason_chk` to `^[a-z0-9_]{1,40}$`.
+
+## 8. Compatibility matrix: server state x extension build
+
+Server states:
+- **S0**: Production today (`origin/main` line, 073/074/075 applied, no programme migration).
+- **S1**: integration code deployed with 314-010 + 020 (+ 030) applied (the supported deploy).
+- **S1-bad**: integration code deployed **without** 314-010 or 020 (unsupported).
+- **S2**: S1 with minimum-version enforcement switched ON (`SALESNAV_EXTENSION_MIN_VERSION_ENFORCED`,
+  `ENGAGEMENT_EXTENSION_WRITE_MIN_VERSION_ENFORCED` = `'true'`).
+
+| Build | S0 | S1 | S1-bad | S2 |
+|---|---|---|---|---|
+| Engagement released 1.5.2 (`a75ba57`) | works (today; R-1 TIMEOUT write retry) | works. Uncertain results are stored `OUTCOME_UNKNOWN`. Legacy session (no product) | **503 on every signed call** (no 314-010) | write commands withheld (no header: `version_missing`); the row stays unclaimed; reads continue |
+| Engagement **1.5.3** (D5) | works (1.4 route) | works | 503 (no 314-010) | works |
+| Combined source build 1.5.1 (owner test only) | works | works (legacy) | 503 | writes withheld (1.5.1 < 1.5.3) |
+| Sales Navigator released 1.0.0 | legacy runs; legal stop | legacy runs only; `LEASE_REQUIRED` on lease-managed runs | 503 / SN calls fail closed (no 020) | lease-managed operations refused `EXTENSION_UPGRADE_REQUIRED`; legacy runs and stop calls still allowed |
+| Sales Navigator **1.0.1** (D5) | legacy mode (no `/lease` on S0) | lease protocol 2.5; legal stop until cleared | fail closed | works |
+
+Cross-cutting:
+- Product identity: a session redeemed on S0 carries **no product** (S0's redeem ignores it). On S1 the heartbeat
+  records `product` NULL for it, and the Control Tower never selects the extension for Sales Navigator
+  (`salesNavEngineSelection.ts` presence: NULL means not `salesnav`). **Sales Navigator users must re-pair after
+  S1 so that the extension engine can be selected.** Engagement legacy sessions keep pre-split behaviour (no re-pair
+  needed).
+- 060 changes no wire behaviour, so no extension build is affected.
+- 010 affects no extension build (RPA only).
