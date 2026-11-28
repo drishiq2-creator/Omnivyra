@@ -175,6 +175,23 @@ async function removeLegacyPlaintextCopy(organizationId: string, platformLc: str
 export type SealedRpaSession = { envelope: SessionEnvelope; keyId: string };
 
 /**
+ * Review2 S3-6: audit_events.company_id REFERENCES companies(id) (ON DELETE SET NULL),
+ * and an rpa_sessions organization is not necessarily a companies row, so an audit with
+ * company_id = organization_id could be refused by the FK (recordAuditEvent then only
+ * logs a warning: the audit row is LOST). Mirror migration 20270315000010's scrub
+ * audit: company_id only when the organization exists in companies, else null. The
+ * organization id is always in the audit metadata. A read error is "unknown" -> null.
+ */
+export async function rpaAuditCompanyId(organizationId: string): Promise<string | null> {
+  try {
+    const { data, error } = await ownedDbTable('companies').select('id').eq('id', organizationId).maybeSingle();
+    return !error && data && (data as { id?: unknown }).id === organizationId ? organizationId : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Encrypt a storageState for exactly one (organization, platform, provider account).
  * Throws RPA_SESSION_ENCRYPTION_FAILED (key ring missing / invalid, or an unexpected
  * ciphertext) — the caller must not store anything then.
@@ -431,7 +448,7 @@ export async function saveRpaSession(
 
   await removeLegacyPlaintextCopy(k.organizationId, k.platform);
   await recordAuditEvent({
-    companyId: k.organizationId,
+    companyId: await rpaAuditCompanyId(k.organizationId),
     actorUserId: actor.actorUserId ?? null,
     actorType: actor.actorUserId ? 'user' : 'system',
     action: 'rpa_session.saved',
@@ -537,7 +554,7 @@ async function wipeRpaSession(
       organizationId: k.organizationId, platform: k.platform, reason,
     });
     await recordAuditEvent({
-      companyId: k.organizationId,
+      companyId: await rpaAuditCompanyId(k.organizationId),
       actorUserId: actor.actorUserId ?? null,
       actorType: actor.actorUserId ? 'user' : 'system',
       action: 'rpa_session.wipe_skipped_stale',
@@ -556,7 +573,7 @@ async function wipeRpaSession(
     });
   }
   await recordAuditEvent({
-    companyId: k.organizationId,
+    companyId: await rpaAuditCompanyId(k.organizationId),
     actorUserId: actor.actorUserId ?? null,
     actorType: actor.actorUserId ? 'user' : 'system',
     action: target === 'revoked' ? 'rpa_session.revoked' : 'rpa_session.reauth_required',

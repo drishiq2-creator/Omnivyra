@@ -150,6 +150,8 @@ beforeEach(() => {
   for (const k of Object.keys(mockTables)) delete mockTables[k];
   mockTables.rpa_sessions = [];
   mockTables.audit_events = [];
+  // Review2 S3-6: the fixture organizations are companies rows (the audit FK target).
+  mockTables.companies = [{ id: ORG_A }, { id: ORG_B }];
   for (const k of Object.keys(mockFail)) delete (mockFail as Row)[k];
   mockWrites.length = 0;
   mockConfig.ENCRYPTION_KEY = KEY_A;

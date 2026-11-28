@@ -6,6 +6,9 @@
  * restored an old session cannot wipe a fresh login made meanwhile. Driven through
  * the REAL Playwright runner (login wall) as well as the store.
  *
+ * S3-6: store audits set company_id only when the organization is a companies row
+ * (audit_events.company_id FK), as the migration's scrub audit does.
+ *
  * S3-4: /api/rpa/auth/save-session and /complete take provider_account_id
  * FROM THE CLIENT. Login stays disabled (RPA_LOGIN_DISABLED, owner #17), but the
  * store must already refuse, fail closed:
@@ -260,5 +263,28 @@ describe('S3-5: a wipe is fenced on the session row version the caller observed'
     mockLaunch.mockResolvedValue(browserWith(pageAt('https://www.linkedin.com/login')));
     await runRpaScript(task, { targetUrl: task.target_url, steps: [] });
     expect(rowOf(ORG_A).session_state).toBe('reauth_required');
+  });
+});
+
+describe('S3-6: store audits never violate the audit_events -> companies FK', () => {
+  /** The real FK: an insert naming a company that is not a companies row is refused (the row is lost). */
+  const fkRefusals = () => mockTables.audit_events.filter((a) => a.company_id != null && !mockTables.companies.some((c) => c.id === a.company_id));
+
+  it('an organization that IS a companies row: company_id set', async () => {
+    await store.saveRpaSession(K(ORG_A), STATE, undefined, as('user-1'));
+    expect(mockTables.audit_events[0]).toMatchObject({ action: 'rpa_session.saved', company_id: ORG_A });
+  });
+
+  it('an organization that is NOT a companies row: company_id null, organization id kept in metadata (save, reauth, revoke)', async () => {
+    mockTables.companies = [{ id: ORG_B }];
+    await store.saveRpaSession(K(ORG_A), STATE, undefined, as('user-1'));
+    await store.markRpaSessionReauthRequired(K(ORG_A), 'expired', { source: 'unit_test' });
+    await store.revokeRpaSession(K(ORG_A), { source: 'unit_test' });
+    expect(mockTables.audit_events.map((a) => a.action)).toEqual(['rpa_session.saved', 'rpa_session.reauth_required', 'rpa_session.revoked']);
+    expect(fkRefusals()).toEqual([]);
+    for (const a of mockTables.audit_events) {
+      expect(a.company_id).toBeNull();
+      expect(a.metadata.organization_id).toBe(ORG_A);
+    }
   });
 });
