@@ -25,6 +25,12 @@
  * Scope note: this is the EXTENSION PROTOCOL, shared by every browser action
  * (likes, comments, DMs, publishing), not Engagement Center code. It is
  * deliberately not modified here — see the report's "IMPLEMENTATION BLOCKED".
+ *
+ * RE-EVALUATED (owner 11-28, R3): the finding is FIXED. /api/extension/commands
+ * now offers, to every client build, only rows with dispatch_lease_id IS NULL,
+ * and its claim CAS requires the same. `isOfferableBeforeR3` keeps the old
+ * predicate as the historical evidence; `isOfferable` mirrors the current one.
+ * The real-route proof is extensionCommandsNoReofferR3.test.ts.
  */
 
 import { readFileSync } from 'fs';
@@ -44,13 +50,23 @@ type ActionRow = {
   dispatch_acknowledged_at: number | null;
 };
 
-/** Mirrors commands.ts:143-151 exactly — including what it does NOT filter. */
-function isOfferable(row: ActionRow, nowMs: number, orgId: string): boolean {
+/** HISTORICAL: the pre-R3 legacy predicate (re-offered a lapsed lease). Kept as evidence only. */
+function isOfferableBeforeR3(row: ActionRow, nowMs: number, orgId: string): boolean {
   return (
     row.organization_id === orgId &&
     row.status === 'pending' &&
     row.execution_mode === 'browser' &&
     (row.dispatch_lease_expires_at === null || row.dispatch_lease_expires_at < nowMs)
+  );
+}
+
+/** Mirrors the CURRENT commands.ts predicate: never-claimed only, for every client build. */
+function isOfferable(row: ActionRow, _nowMs: number, orgId: string): boolean {
+  return (
+    row.organization_id === orgId &&
+    row.status === 'pending' &&
+    row.execution_mode === 'browser' &&
+    row.dispatch_lease_id === null
   );
 }
 
@@ -94,11 +110,11 @@ describe('the claim predicate, pinned against source', () => {
     );
     expect(claimQuery).toContain("eq('status', 'pending')");
     expect(claimQuery).toContain("eq('execution_mode', 'browser')");
-    expect(claimQuery).toContain('dispatch_lease_expires_at.lt.');
-    // The absence below is the defect. If someone later adds this filter, this
-    // assertion fails loudly and the finding gets re-evaluated — which is the
-    // point of pinning it.
-    expect(claimQuery).not.toContain('dispatch_acknowledged_at');
+    // R3: the lapsed-lease re-offer is gone; a set lease (acked or not) is never offered.
+    expect(claimQuery).not.toContain('dispatch_lease_expires_at.lt.');
+    expect(claimQuery).toMatch(/query = query\.is\('dispatch_lease_id',\s*null\)/);
+    // The claim CAS carries the same predicate (the atomic half).
+    expect(commandsSrc).toMatch(/\.eq\('status', 'pending'\)[\s\S]{0,300}\.is\('dispatch_lease_id', null\);/);
   });
 
   it('nothing renews the lease of an in-progress action', () => {
@@ -134,25 +150,27 @@ describe('T5/T6 — lease expiry re-offers a claimed command', () => {
     expect(isOfferable(row, t0 + 30_000, ORG)).toBe(false);
   });
 
-  it('T6: after expiry the SAME command is offered again', () => {
+  it('T6 (R3): after expiry the SAME command is NOT offered again', () => {
     const t0 = 1_000_000;
     const row = pendingBrowserAction();
     claim(row, t0, 'holder-A', 'lease-A');
-    expect(isOfferable(row, t0 + LEASE_TTL_MS + 1, ORG)).toBe(true);
+    expect(isOfferable(row, t0 + LEASE_TTL_MS + 1, ORG)).toBe(false);
+    // HISTORICAL CONTROL: the pre-R3 predicate re-offered it.
+    expect(isOfferableBeforeR3(row, t0 + LEASE_TTL_MS + 1, ORG)).toBe(true);
   });
 
-  it('an ACKNOWLEDGED command is still re-offered after expiry', () => {
+  it('(R3) an ACKNOWLEDGED command is not re-offered after expiry either', () => {
     const t0 = 1_000_000;
     const row = pendingBrowserAction();
     claim(row, t0, 'holder-A', 'lease-A');
     row.dispatch_acknowledged_at = t0 + 1_000;   // extension confirmed receipt
-    // Acknowledgement proves an extension took the work. It does not protect it.
-    expect(isOfferable(row, t0 + LEASE_TTL_MS + 1, ORG)).toBe(true);
+    expect(isOfferable(row, t0 + LEASE_TTL_MS + 1, ORG)).toBe(false);
+    expect(isOfferableBeforeR3(row, t0 + LEASE_TTL_MS + 1, ORG)).toBe(true);
   });
 });
 
 describe('T7–T10 — how many external sends can occur?', () => {
-  it('T7/T8/T9: claimant A executing past the lease is joined by claimant B', () => {
+  it('T7/T8/T9 (R3): claimant A executing past the lease is NOT joined by claimant B', () => {
     const t0 = 1_000_000;
     const row = pendingBrowserAction();
 
@@ -160,11 +178,9 @@ describe('T7–T10 — how many external sends can occur?', () => {
     row.dispatch_acknowledged_at = t0 + 500;
 
     const tAfter = t0 + LEASE_TTL_MS + 1;
-    expect(isOfferable(row, tAfter, ORG)).toBe(true);
-    claim(row, tAfter, 'holder-B', 'lease-B');    // B claims the SAME command
-
-    // Both A and B now perform the same browser action. Two external sends.
-    expect(row.dispatch_lease_holder_id).toBe('holder-B');
+    expect(isOfferable(row, tAfter, ORG)).toBe(false);
+    // The row stays A's: claimed / delivery unknown, for an operator.
+    expect(row.dispatch_lease_holder_id).toBe('holder-A');
   });
 
   it('T10: A\'s late callback is REJECTED, so its send is never recorded', () => {
@@ -195,23 +211,27 @@ describe('T7–T10 — how many external sends can occur?', () => {
     expect(r).toMatchObject({ ok: true, idempotent: true });
   });
 
-  it('QUANTIFIED: maximum external dispatch attempts is UNBOUNDED, not one', () => {
+  const sendsOver15Min = (offerable: typeof isOfferable) => {
     const t0 = 1_000_000;
     const row = pendingBrowserAction();
     let externalSends = 0;
-
-    // Simulate an action whose browser step never completes (or whose callbacks
-    // are all rejected as late), polled over 15 minutes.
+    // An action whose browser step never completes (or whose callbacks are all
+    // rejected as late), polled over 15 minutes.
     for (let t = t0; t <= t0 + 15 * 60_000; t += 60_000) {   // 60s polling
-      if (isOfferable(row, t, ORG)) {
+      if (offerable(row, t, ORG)) {
         claim(row, t, `holder-${t}`, `lease-${t}`);
-        externalSends += 1;                                   // the DM is sent again
+        externalSends += 1;
       }
     }
+    return externalSends;
+  };
 
-    expect(externalSends).toBeGreaterThan(1);
-    // Concretely: one re-send roughly every lease TTL for as long as it runs.
-    expect(externalSends).toBeGreaterThanOrEqual(8);
+  it('QUANTIFIED (R3): maximum external dispatch attempts is ONE', () => {
+    expect(sendsOver15Min(isOfferable)).toBe(1);
+  });
+
+  it('HISTORICAL CONTROL: the pre-R3 predicate allowed one re-send per lease TTL (unbounded)', () => {
+    expect(sendsOver15Min(isOfferableBeforeR3)).toBeGreaterThanOrEqual(8);
   });
 });
 

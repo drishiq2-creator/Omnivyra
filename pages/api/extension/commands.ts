@@ -188,13 +188,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       .eq('status', 'pending')
       .eq('execution_mode', 'browser');
 
-    if (supportsRenewal) {
-      // Strict: only work that has NEVER been claimed is offered.
-      query = query.is('dispatch_lease_id', null);
-    } else {
-      // Legacy (v1.3.9): unclaimed, or claimed with a lapsed lease.
-      query = query.or(`dispatch_lease_expires_at.is.null,dispatch_lease_expires_at.lt.${nowIso}`);
-    }
+    // R3 (owner 11-28): ONE predicate for every client build. Only work that
+    // has NEVER been claimed is offered. A lapsed lease is not proof that the
+    // previous holder did not execute (the lost-response class), so it is never
+    // re-offered, whatever the client; the legacy v1.3.9 re-offer of
+    // `dispatch_lease_expires_at < now` was a second claim on work that may
+    // already be live. A legacy client whose command outlives its lease leaves
+    // the row claimed / delivery unknown (listClaimedUnknownDispatches) for an
+    // operator decision, exactly like a renewal-capable client that vanished.
+    // supportsRenewal now only selects the renewal behaviour, never eligibility.
+    query = query.is('dispatch_lease_id', null);
+    void supportsRenewal;
 
     const { data, error } = await query
       .order('created_at', { ascending: false })
@@ -414,7 +418,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           updated_at: new Date().toISOString(),
         })
         .eq('id', row.id)
-        .eq('status', 'pending');
+        .eq('status', 'pending')
+        // R3: the atomic half of "never re-claim a claimed row" (the list
+        // filter above is only a read; this CAS is what a racing poll hits).
+        .is('dispatch_lease_id', null);
       update = priorExpiry == null
         ? update.is('dispatch_lease_expires_at', null)
         : update.eq('dispatch_lease_expires_at', priorExpiry);
