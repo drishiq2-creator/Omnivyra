@@ -29,9 +29,12 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  *   - Only result.confirmed === true produces status='executed'. Any other
  *     success shape is recorded as 'sent_unverified'.
  *   - Review3 R3-1 (wire contract W1, EXTENSION-RESULT-CONTRACT.md): a 'failed'
- *     report whose outcome is uncertain (result.outcome_unknown === true, or
- *     error_code LEASE_LOST_OUTCOME_UNKNOWN | TIMEOUT | HANDLER_EXCEPTION) is
- *     persisted as skipped / OUTCOME_UNKNOWN, never 'failed' (re-sendable).
+ *     report whose outcome is uncertain (result.outcome_unknown === true, or an
+ *     error_code in EXTENSION_UNCERTAIN_ERROR_CODES - the ONE list, in
+ *     backend/services/communityAiPersistedStatus.ts, via isUncertainExtensionReport;
+ *     it also covers the post-click codes released builds send without the flag)
+ *     is persisted as skipped / OUTCOME_UNKNOWN, never 'failed' (re-sendable).
+ *     Review4 F-9: the list is not repeated here so it cannot drift.
  *   - On any terminal status the lease fields are cleared so no executed
  *     row leaks stale lease metadata.
  *   - Idempotency: the Idempotency-Key header (if present) dedupes repeated
