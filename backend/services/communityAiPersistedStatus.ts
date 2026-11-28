@@ -102,7 +102,7 @@ export function presentCommunityActionStatus(row: { status?: unknown; skip_reaso
  *                              (bulkEngagementService.sendReply); actions list
  *                              send_certainty / outcome_unknown
  *                              (pages/api/community-ai/actions.ts); operator
- *                              resolution (engagementDispatchRecoveryService
+ *                              resolution (communityAiOutcomeResolution
  *                              .resolveOutcomeUnknownAction: only an
  *                              outcome_unknown row is resolvable);
  *   mayAutoResend            - executor API->browser fallback; RPA retry gate.

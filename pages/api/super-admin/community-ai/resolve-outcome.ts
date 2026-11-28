@@ -25,7 +25,7 @@ import { requireCapability } from '../../../../backend/security/requireCapabilit
 import { enforcePlatformWriteAuthority } from '../../../../backend/security/platformWriteAuthority';
 import { PUBLISH_RECOVERY_MANAGE } from '../../../../shared/contracts/security/SecurityCapabilities';
 import { insertAuditLogStrict, SYSTEM_USER_ID } from '../../../../backend/services/auditActorService';
-import { resolveOutcomeUnknownAction } from '../../../../backend/services/engagementDispatchRecoveryService';
+import { resolveOutcomeUnknownAction } from '../../../../backend/services/communityAiOutcomeResolution';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
