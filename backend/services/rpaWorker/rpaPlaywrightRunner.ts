@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { loadRpaSession, markRpaSessionReauthRequired, type RpaSessionKey } from './rpaSessionStore';
+import { markRpaSessionReauthRequired, restoreRpaSession, type RpaSessionKey } from './rpaSessionStore';
 import { detectLoginWall } from './rpaLoginWall';
 import { resolveSelector, waitForAny, type ResolverCandidate } from './selectorResolver';
 import { makeCancellationChecker, RpaCancelledError, type CancellationChecker } from './rpaCancellationChecker';
@@ -158,10 +158,12 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
     });
     return { success: false, error: 'RPA_NO_SESSION' };
   }
-  const storageState = await loadRpaSession(sessionKey);
-  if (!storageState) {
+  // Review2 S3-5: keep the version restored, so a login-wall wipe is fenced on it.
+  const restored = await restoreRpaSession(sessionKey);
+  if (restored.ok === false) {
     return { success: false, error: 'RPA_NO_SESSION' };
   }
+  const storageState = restored.state;
 
   const cancelled = makeCancellationChecker(task.action_id);
 
@@ -192,7 +194,7 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
     // account needs a new login (reauth_required).
     const landedUrl = typeof page.url === 'function' ? page.url() : null;
     if (detectLoginWall(task.platform, { url: landedUrl }).loginWall) {
-      await markRpaSessionReauthRequired(sessionKey, 'login_wall', { source: 'rpa_runner' });
+      await markRpaSessionReauthRequired(sessionKey, 'login_wall', { source: 'rpa_runner' }, restored.version);
       return { success: false, error: 'RPA_SESSION_LOGIN_WALL' };
     }
 
