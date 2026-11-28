@@ -5,6 +5,16 @@ nothing was built, replayed, published or run against Production. Prepared 2026-
 `wsF2/migration-release-20261129` (base `9b3315b4e`). Extension facts are read from
 `git -C C:/tmp/ext-ws-20261128 show e94edbc:<path>`.
 
+**Phase 3 status (2026-11-29, Agent F).** Nothing was published or applied to any shared database.
+- **Server:** K3 timeouts were added in place to the programme files. 060 is written (D7). F-R1, F-R2, F-R5 and F-R7 are
+  fixed. The registry is corrected. The full local PG17 replay plus the rollback chain R1 to R7, and the data proof on
+  rows shaped like Production's, are recorded in `contracts/MIGRATION-GRAPH.md` section 10.
+- **Extension:** branch `ext/agentF-release-20261129` @ `a62f9b6` (no remote). The bump is a ready patch,
+  `docs/release/version-bump-1.5.3-1.0.1.patch`, **not applied**. It becomes the last commit after D's branch merges.
+  The package proof PASSES (deterministic double build, permissions identical to the released `a75ba57`, manifests,
+  byte identity, no secrets). The matrix, activation order and retirement plan are in
+  `docs/release/RELEASE-CANDIDATE-1.5.3-1.0.1.md`.
+
 Companion documents:
 - `contracts/MIGRATION-GRAPH.md`: applied status, dependency graph, apply and rollback order, 060 design,
   compatibility matrix.

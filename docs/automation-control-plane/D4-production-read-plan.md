@@ -58,6 +58,9 @@ Expected: one row. `security_definer = true`, `config = NULL`, `anon_exec = auth
 `service_role_exec = true`, and `body_md5` equal to the md5 of the 20260713 `prosrc`. The comparison value
 is computed locally from the replayed function, not hand-typed. A mismatch means the rollback is not the
 pre-image, and it must be re-derived from Production before 20270315000001 can be approved.
+Local reference value (Agent F, 2026-11-29, replay on local PG17 by `C:/omnivyra-archive/tools/agentF/f-migration-proof.py`):
+`md5(prosrc)` = `bf2a0d9d9adcc1ec53a8b6404e14192d`. The 20270315000001 rollback's postcondition pins this value
+(F-R2). Q1 uses `md5(p.prosrc)`. If Production's body carries CR line ends, compare `md5(replace(prosrc, E'\r', ''))`.
 
 ### Q2 — reaper-mislabelled `failed` rows (R2 legacy)
 
@@ -286,6 +289,9 @@ FROM ident i;
   (`pg_get_constraintdef` / `indexdef` of the replayed objects; never hand-typed); `status_code_validated = true`;
   `corrective_060_present = 0`; `lease_columns_020_present = false`; `reltuples` small (it may be `-1` if the table
   was never analysed, in which case use Q10's total).
+- Local reference values (Agent F, 2026-11-29, 073 as replayed on local PG17): `status_code_def_md5` =
+  `9442f85770adee0dc4f206eaaf0132b5`, `closed_at_def_md5` = `6f9ea2d92052d9ee5f7f7bd5c0dd7bf7`,
+  `open_index_def_md5` = `cc05b39723241ae3ecff82f4a6e0c9a3`.
 - A mismatch means drift: 020's rollback is not the pre-image, and 020 and 060 are held until it is reconciled.
 - Tenant-identifiable data: none. Safeguards: common block. Impact: catalog only.
 

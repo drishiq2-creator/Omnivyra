@@ -67,6 +67,11 @@
 -- ============================================================================
 
 BEGIN;
+-- K3 (Agent F, 2026-11-29): bound every lock wait and every statement, so an apply never queues behind live
+-- traffic for long (ACCESS EXCLUSIVE waiters block every later reader). SET LOCAL ends with this transaction,
+-- so re-running the file is unaffected (idempotence unchanged).
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
 
 DO $pre$
 BEGIN
@@ -173,10 +178,13 @@ $scrub$;
 
 -- Marker rows that predate session_state (e.g. written by an earlier scrub) must
 -- not stay 'active' and carry their marker's reason. Content-free, so no audit row.
+-- F-R5 (owner F-Q7, 2026-11-29): digits are allowed, so the 2026-11-10 Production containment marker keeps its true
+-- reason 'containment_17a' instead of being normalised to 'invalidated' (the discriminator that proves which
+-- operation wrote the marker).
 UPDATE public.rpa_sessions
    SET session_state = CASE WHEN session_state = 'active' THEN 'reauth_required' ELSE session_state END,
        reauth_reason = COALESCE(reauth_reason,
-                                CASE WHEN (storage_state->>'reason') ~ '^[a-z_]{1,40}$'
+                                CASE WHEN (storage_state->>'reason') ~ '^[a-z0-9_]{1,40}$'
                                      THEN storage_state->>'reason' ELSE 'invalidated' END),
        encryption_key_id = NULL
  WHERE (session_state = 'active' OR reauth_reason IS NULL)
@@ -189,8 +197,11 @@ ALTER TABLE public.rpa_sessions ADD CONSTRAINT rpa_sessions_session_state_chk
 
 ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_reauth_reason_chk;
 ALTER TABLE public.rpa_sessions ADD CONSTRAINT rpa_sessions_reauth_reason_chk
-  CHECK (reauth_reason IS NULL OR reauth_reason ~ '^[a-z_]{1,40}$');
+  CHECK (reauth_reason IS NULL OR reauth_reason ~ '^[a-z0-9_]{1,40}$');
 
+-- F-R1: a re-apply after the rollback replaces the rollback's interim no-plaintext guard with the at-rest CHECK
+-- below, which is strictly stronger (same transaction: there is no moment without a guard).
+ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_no_plaintext_chk;
 ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_at_rest_chk;
 ALTER TABLE public.rpa_sessions ADD CONSTRAINT rpa_sessions_at_rest_chk CHECK (
   COALESCE(

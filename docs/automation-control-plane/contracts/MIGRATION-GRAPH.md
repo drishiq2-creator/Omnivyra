@@ -24,7 +24,9 @@ read, it says so; the D4 count-only queries (Q7 to Q11) are the way to turn thos
 | 20270315000010 | encrypted tenant session store + at-rest scrub | no | no | registry `REPO_ONLY` |
 | 20270315000020 | run lease + fencing + `paused_engine_unavailable` | no | no | registry `REPO_ONLY` |
 | 20270315000030 | `extension_sessions.product` | no | no | registry `REPO_ONLY` |
-| 20270315000040..80 | allocated slots (section 4) | no files | no | ownership register 2026-11-29 |
+| 20270315000060 | `salesnav_extraction_runs_status_code_required` (D7) | no | no | **written in phase 3** (Agent F), proven locally (section 10) |
+| 20270315000061 | separate VALIDATE for 060 (only if D4 Q10 finds violators) | no file | no | allocated to F (F-Q5) |
+| 20270315000040/50/70/80 | allocated slots (section 4) | 080 drafted by Agent B (uncommitted); others no file | no | ownership register 2026-11-29 |
 
 Consequences:
 
@@ -117,11 +119,13 @@ been rolled back first. Two cases where the reverse order is enforced in SQL:
 |---|---|---|---|
 | 20270315000040 | Agent C | entitlement / usage enforcement | allocated, no file |
 | 20270315000050 | Agent D | extension heartbeat / operational health | allocated, no file |
-| 20270315000060 | Agent F | 073 status-code correction (D7), proposed below | allocated, plan only |
+| 20270315000060 | Agent F | 073 status-code correction (D7) | **file written (phase 3)** |
+| 20270315000061 | Agent F | separate VALIDATE of 060, only if D4 Q10 > 0 | allocated (F-Q5), no file |
 | 20270315000070 | Agent A | worker dispatch / lifecycle | allocated, no file |
 | 20270315000080 | Agent B | workflow / orchestration integration | allocated, no file |
 
-None of the five is in `scripts/migrations/version-reservations.json` yet (section 6).
+All six (040/050/060/061/070/080) are registered in `scripts/migrations/version-reservations.json` (phase 3,
+section 6). Only 060 pins a slug; the others record "slug pending" until their owner commits a file.
 
 ## 5. 20270315000060 (proposed, D7): explicit "code required" CHECK
 
@@ -173,7 +177,14 @@ count: 0.** D4 Q10 proves it.
 - `store.ts:324` view (`effectiveRunStatus`) and `pages/api/super-admin/salesnav/reconcile-page.ts:100`: shown as
   NULL.
 
-**Proposed SQL** (phase 2; to be replayed locally and on CI real-schema; not written to `supabase/` yet):
+**Implemented (phase 3):** `supabase/migrations/20270315000060_salesnav_runs_status_code_required.sql` and
+`rollbacks/salesnav_runs_status_code_required_rollback.sql`. Both follow the design below. Beyond it, they add:
+- a drift refusal (a same-name constraint with any other definition);
+- postconditions: the definition is exact, `convalidated` equals "0 violators", and the 073/020 pair CHECK md5 and
+  the table ACL are unchanged;
+- `statement_timeout 120s`.
+Static pins are in `backend/tests/unit/salesNavStatusCodeRequired060.test.ts`. The behaviour is proven on rows shaped
+like Production's (section 10). The design as accepted:
 
 ```sql
 BEGIN;
@@ -235,9 +246,11 @@ the constraint only stops new NULLs. It is order-independent of 020's rollback. 
 - recovery/reconciliation: `pageReconciliation.ts` and `salesnav_run_lease_reconcile` write `response_lost` or
   NULL-with-`running` only, so they stay compatible.
 
-## 6. Registry corrections (phase 2, `scripts/migrations/version-reservations.json`)
+## 6. Registry corrections (`scripts/migrations/version-reservations.json`)
 
-Fifth independent review, finding 5 (minor), plus what this graph found:
+**Done in phase 3** (Agent F, 2026-11-29). Items 1 to 3 below are applied, and the migration-quality gate passes.
+Item 4 is **not applied** (F-Q6: cb owns those entries). The proposal for the Control Tower to raise with the
+owner/cb follows the list. The original list:
 1. **20270315000020 note** says "No new status". Correct it: 020 adds `paused_engine_unavailable` (codes
    `lease_unconfirmed`, `engine_offline`) and drops and re-adds 073's named `status_code` and `closed_at` CHECKs and
    the one-open-run index. Its rollback refuses while any run is in that status.
@@ -252,6 +265,15 @@ Fifth independent review, finding 5 (minor), plus what this graph found:
    decide another track's entry.
 5. Re-check that `node scripts/check-migration-quality.js --scan-refs` passes after the edit. Run it as a
    light, non-jest check, and only when memory allows.
+
+**Proposed correction for cb's entries (NOT applied; F-Q6).** Replace these three fields, and keep every other
+field, including the long design notes:
+
+| Version | `status` | `evidence` | note: prepend |
+|---|---|---|---|
+| 20270217000073 | `merged` | `PRODUCTION_CATALOG_VERIFIED` (once D4 Q9 has run; until then `REPO_ONLY`) | "APPLIED in Production 2026-11-21 with an exact ACL (release record SALESNAV-073-075); Sales Navigator ON for the Omnivyra company. Immutable: never edit, never use its rollback in Production (it drops all run history, F-R4); recovery is a forward fix. The file header's 'never applied anywhere' is stale. Corrected forward by 20270315000020 / 20270315000060." |
+| 20270217000074 | `merged` | as above | "APPLIED in Production 2026-11-21 (release record SALESNAV-073-075). Immutable." |
+| 20270217000075 | `merged` | as above | "APPLIED in Production 2026-11-21 (release record SALESNAV-073-075). Immutable. Pre-image of 20270312000001." |
 
 ## 7. Rollback verification plan
 
@@ -268,7 +290,9 @@ Desktop) or CI real-schema, one migration at a time, in a phase-2 session with e
 | R6 | Re-apply `N` after the rollback | postconditions pass (an idempotent round trip) |
 | R7 | Prod pre-image | 20270315000001's rollback re-creates the 20260713 body: D4 Q1. 020's rollback restores 073's CHECK: compare with D4 Q9's md5. 010's rollback restores the 20260527 shape **minus** the 20270204000000 REVOKE, which stays (a Production-only migration this tree lacks; R-1 in prod and 010's REVOKE agree) |
 
-Known rollback findings (to be fixed in phase 2, in place, since the files are unapplied):
+Known rollback findings. Status after phase 3 (2026-11-29): **F-R1, F-R2, F-R3 and F-R5 FIXED in place. F-R4
+documented** (it is not a Production tool). **F-R6 and F-R7 were found and handled by the local proof** (section 10).
+The original findings:
 - **F-R1 (010 rollback re-opens plaintext STORAGE).** It does not restore plaintext *data*. It drops
   `rpa_sessions_at_rest_chk` and leaves **no** database-level guard, so any later writer (an older build, a manual
   statement) could store cookies again without anything failing. Proposed: the rollback adds, in the same
@@ -287,6 +311,25 @@ Known rollback findings (to be fixed in phase 2, in place, since the files are u
   `^[a-z_]{1,40}$` (it has digits), so the follow-up UPDATE writes `reauth_reason = 'invalidated'` for the four
   Production rows. The discriminator survives in `storage_state.reason`, but the column loses it. Optional: widen
   both the inline regex and `rpa_sessions_reauth_reason_chk` to `^[a-z0-9_]{1,40}$`.
+
+What was done:
+- **F-R1 FIXED.** The 010 rollback adds a validated `rpa_sessions_no_plaintext_chk` **before** it drops the at-rest
+  CHECK, in the same transaction, and its postcondition proves the guard. A re-apply of 010 drops the interim guard,
+  because the at-rest CHECK is stronger.
+- **F-R2 FIXED.** The reaper rollback is now one transaction with `lock_timeout` and a postcondition: body md5
+  `bf2a0d9d9adcc1ec53a8b6404e14192d` (CR-normalised, the 20260713 body as replayed), SECURITY DEFINER, no config,
+  returns jsonb, service_role EXECUTE, no anon/authenticated/PUBLIC EXECUTE. A red control with a wrong md5 RAISEs
+  and changes nothing.
+- **F-R3 FIXED.** `SET LOCAL lock_timeout = '5s'` and `statement_timeout = '120s'` are added in place to 010, 020,
+  030, 314-001, 314-010, and also to TPIG 001/002/003 (003 already had lock_timeout). 060 has both.
+- **F-R5 FIXED** (F-Q7). `^[a-z0-9_]{1,40}$` in both the backfill and `rpa_sessions_reauth_reason_chk`. Proven:
+  the containment markers keep `containment_17a`.
+- **F-R6 (new, cosmetic).** The 010 rollback restores the 20260527 table COMMENT. The baseline (a Production dump)
+  shows **no** comment on `rpa_sessions`, so Production's pre-image may have none. This is harmless and recorded as
+  a documented difference.
+- **F-R7 (new, FIXED).** TPIG 001 and 003 were not re-runnable: their preconditions refused their own post-image
+  ("drift"). They now accept exactly their own post-image on a re-run (a no-op re-create). Any other value set
+  still refuses.
 
 ## 8. Compatibility matrix: server state x extension build
 
@@ -313,3 +356,113 @@ Cross-cutting:
   needed).
 - 060 changes no wire behaviour, so no extension build is affected.
 - 010 affects no extension build (RPA only).
+
+## 9. Review verdicts on other agents' migrations (Agent F reviews ordering, grants, postconditions, rollback)
+
+| Version | Owner | State reviewed | Verdict | Findings |
+|---|---|---|---|---|
+| 20270315000040 | Agent C | no file at 2026-11-29 (`C:/tmp/wsC2` @ e8f9ccb3e) | n/a | Review when committed |
+| 20270315000050 | Agent D | no file (`C:/tmp/wsD2` @ 6ac9c86f2) | n/a | Review when committed |
+| 20270315000070 | Agent A | no file (`C:/tmp/wsA2` @ 7d607abe2) | n/a | Review when committed |
+| 20270315000080 | Agent B | **uncommitted draft** `20270315000080_salesnav_run_submission_identity.sql` + rollback in `C:/tmp/wsB2` (read 2026-11-29) | **NOT APPROVED. One BLOCKING finding; fix it and re-submit** | see below |
+
+**080 review (draft as read on 2026-11-29):**
+- **B80-1 BLOCKING (correct sending / money: a workflow submission cannot be recorded).** The draft says "Grants:
+  NONE ... the columns inherit the table's privileges". That is false after 20270315000020: 020 REVOKEs table-level
+  INSERT/UPDATE from service_role and re-grants them **per column**, listing only the columns that existed at apply time.
+  The five new columns therefore have **no** service_role INSERT/UPDATE.
+  - Proven on local PG17 (073 + 020 + 060 applied, then the draft): `has_column_privilege('service_role', ..., 'INSERT')`
+    is **false** for submission_key, submission_source, execution_mode, workflow_execution_id and workflow_step_id
+    (true for status).
+  - `SET ROLE service_role; INSERT ... (submission_key, submission_source)` fails with **permission denied** (42501).
+  - The repo's migration gate already flags all five (rule SNRUNS-GRANT; `node scripts/check-migration-quality.js`
+    in `C:/tmp/wsB2` exits non-zero).
+  - Fix: `GRANT INSERT (submission_key, submission_source, execution_mode, workflow_execution_id, workflow_step_id)
+    ON TABLE public.salesnav_extraction_runs TO service_role;`, plus `UPDATE (...)` only for any column the code
+    updates after insert. If nothing updates them, record `-- snruns-grant-ok: insert-only` for UPDATE. Add a
+    postcondition that service_role holds exactly those column privileges and no client role does.
+- **B80-2 (must fix).** The client-privilege postcondition reads `information_schema.role_table_grants`, which shows only
+  grants visible to the current role. That is not proof that PUBLIC/anon hold nothing (review2 S3-8). Use
+  `aclexplode(relacl)` for PUBLIC (grantee 0) and `has_table_privilege` / `has_any_column_privilege` for anon and
+  authenticated, as 073 and 020 do.
+- **B80-3 (minor).** The unique index is built inside the transaction (not CONCURRENTLY). That is acceptable for this
+  small table under `lock_timeout 5s`, and it is stated in the header. Add D4-style evidence before apply (Q10 total) so
+  "small" is a measurement, not a belief.
+- **Ordering and dependencies: OK.** The preflight requires 020 (`engine_selection_reason`). It is independent of 060,
+  which runs earlier by version. 060's constraint and 080's CHECKs do not interact.
+- **Rollback: OK in shape.** It drops only what 080 added, has a postcondition, and keeps the one-open-run index. It
+  loses the submission identity (documented). Re-check the rollback order (080 first) in the R1-R7 chain once the fix
+  lands. Agent F will run it.
+
+## 10. Local PG17 proof (phase 3, 2026-11-29): R1 to R7 and Production-shaped data
+
+The proof ran on a disposable local PostgreSQL 17 on `127.0.0.1:55525`: `initdb`, trust auth on loopback, fsync off,
+and no Docker. Tools (durable): `C:/omnivyra-archive/tools/agentF/f-migration-proof.py` (chain) and
+`f-migration-data-proof.sql` (data). Evidence is in `C:/omnivyra-archive/evidence/agentF-20261129/`
+(`migration-proof-report-run4.json`, `migration-proof-verdict-run4.json`, `agentF-data-proof-run2.log`).
+**This is a local proof only. It says nothing about the shared, E2E or Production databases.**
+
+**Chain verdict: PASS** (run 4, files as committed with this change).
+- **R1, CI order** (bootstrap + loose baseline + every migration after ledgerMax in version order + the gap manifest):
+  every programme file applies (**0 programme failures**). Four pre-existing failures are outside the programme and
+  are local-only: three need the `vector` extension, which is not installed here (20260919000000, 20260922000000,
+  20270111000003), and one is 20270111000002, whose preflight needs `company_topic_coverage`, a table created by the
+  vector migration. CI's pgvector image has `vector`. Consequence: the local S0 lacks the class-wide EXECUTE
+  hardening, so function ACL pre-images here are the un-hardened ones. The chain compares like with like, so the
+  verdict holds, but Production ACL equality still needs D4 Q1.
+- **R2 to R6, reference chain** (S0 = every non-programme file + gaps, which includes the Production-applied
+  073/074/075). Then the ten programme files were applied one at a time, with a full catalog snapshot after each.
+  The snapshot covers tables and ACLs, columns and column ACLs, constraint definitions and `convalidated`, indexes,
+  functions (prosrc md5, secdef, config, ACL, volatility), triggers, policies and table comments. Then, in reverse
+  order, for each file:
+  - re-apply (== S_i: **idempotent, 10/10**);
+  - rollback (== S_(i-1): **10/10**);
+  - re-apply (== S_i: **10/10**);
+  - rollback again (== S_(i-1): **10/10**).
+  Finally, re-applying all ten forward == S_k.
+  The only differences allowed are 010's documented kept items: the client REVOKE, `rpa_sessions_no_plaintext_chk`
+  (F-R1), and the table comment (F-R6).
+- **R5 refusal controls on data:**
+  - the 020 rollback REFUSED while a run was `paused_engine_unavailable`, and left the lease columns in place;
+  - the 060 drift refusal works;
+  - the 010 rollback's two-envelope refusal is covered by `rpa_session_store_s3_2.test.ts` (S3-1 CONTROL);
+  - the TPIG and 314-001 rollback refusals are covered by their own real-schema tests.
+- **R7 / F-R2 red control:** the reaper rollback with a wrong expected md5 RAISES and leaves the function unchanged.
+- **Local reference values** (for D4 Q1 and Q9; compare Production against these, never hand-typed):
+  - reaper `md5(prosrc)` `bf2a0d9d9adcc1ec53a8b6404e14192d`;
+  - 073 `status_code` def md5 `9442f85770adee0dc4f206eaaf0132b5`;
+  - 073 `closed_at` def md5 `6f9ea2d92052d9ee5f7f7bd5c0dd7bf7`;
+  - one-open-run index def md5 `cc05b39723241ae3ecff82f4a6e0c9a3`.
+- Found by this proof and fixed in place: **F-R7** (TPIG 001/003 were not re-runnable). A harness note: 010's kept
+  items carry over to every earlier rollback step, which is by design.
+
+**Data proof: PASS, 52/52 checks** (`f-migration-data-proof.sql` on a template copy of S0).
+- Seed: 11 runs shaped like Production's 073 rows. Every 073 status is present: legacy runs (no lease), browser and
+  API transports, open and closed runs, `vendor_cursor`, `seen_lead_keys`.
+- **Red controls (the hole is real):** 073 alone admits `('failed', NULL)` and `('paused_daily_cap', NULL)`; 020 alone
+  admits `('paused_engine_unavailable', NULL)`. A wrong code is refused (control).
+- **020 on live-shaped rows:** every row is unchanged, and all 11 are legacy (generation 0, no lease, no uncertain
+  page).
+- **060:** validated in-file (0 violators) and changed no row.
+  - `(status, NULL)` is refused (23514) for **all nine** code-requiring statuses. Each `(status, valid code)` and
+    `(queued|running, NULL)` is still admitted. An UPDATE to `('failed', NULL)` is refused, and a valid pause UPDATE
+    is admitted.
+  - A re-run is a no-op.
+- **Rollbacks with rows:**
+  - after the 060 rollback the hole is open again (red control);
+  - the 020 rollback refuses while a run is `paused_engine_unavailable`; after that run is resolved it succeeds with
+    every run intact, and 073 refuses `paused_engine_unavailable` again.
+- **Violator path:** a `('completed', NULL)` row was created before 060. 060 still applies, stays **NOT VALID**,
+  refuses a NEW NULL, and does not touch the violator (no placeholder code). After an evidence-based remediation
+  (`no_next_page`), a 060 re-run **validates**.
+- **Drift:** a same-name constraint with another definition makes 060 RAISE and add nothing.
+- **010 on Production-shaped `rpa_sessions`:** the 4 containment markers (one org, four platforms) plus one plaintext
+  row for another org.
+  - The markers stay byte-identical, and `reauth_reason = 'containment_17a'` (F-R5).
+  - The plaintext row is scrubbed (`legacy_plaintext`, no cookies left), with exactly one count-only audit row.
+  - After the rollback, a plaintext or unformatted `storage_state` is **refused** (23514, F-R1) and a marker is
+    admitted (control). All markers are kept.
+  - A re-apply swaps the interim guard for the at-rest CHECK.
+  - Red control: the pre-image (before 010) admits plaintext.
+- **080 (Agent B draft) applied on top:** proves B80-1. service_role holds no INSERT/UPDATE on the five new columns,
+  and an INSERT naming them is denied.

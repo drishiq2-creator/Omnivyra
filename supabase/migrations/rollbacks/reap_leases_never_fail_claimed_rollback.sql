@@ -3,6 +3,18 @@
 -- pre-image; confirm against the owner-approved prod read before use).
 -- CREATE OR REPLACE without SET clears the pinned search_path (pre-image had none).
 -- WARNING: restores R2 (claimed browser dispatches relabelled failed).
+--
+-- F-R2 (Agent F, 2026-11-29): one transaction, bounded locks, and a POSTCONDITION that proves the restored function
+-- IS the pre-image - not just "a function of that name": the body md5 (CR-normalised) equals the 20260713 body as
+-- replayed on local PG17 (bf2a0d9d9adcc1ec53a8b6404e14192d, C:/omnivyra-archive/tools/agentF/f-migration-proof.py
+-- s0_reference_values); SECURITY DEFINER; no pinned config (the pre-image had none); returns jsonb; EXECUTE for
+-- service_role and NOT for anon / authenticated / PUBLIC (CREATE OR REPLACE keeps the forward file's narrowed ACL;
+-- a rollback never re-widens a privilege). D4 Q1 must show Production's body md5 equals the same value before this
+-- file is relied on; if not, re-derive the body from Production and update the expected md5 here.
+
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 
 CREATE OR REPLACE FUNCTION reap_community_ai_action_leases()
 RETURNS jsonb
@@ -128,3 +140,34 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION reap_community_ai_action_leases TO service_role;
+
+DO $post$
+DECLARE
+  fn regprocedure := to_regprocedure('public.reap_community_ai_action_leases()');
+  r record;
+BEGIN
+  IF fn IS NULL THEN RAISE EXCEPTION 'reaper rollback postcondition: public.reap_community_ai_action_leases() is missing'; END IF;
+  SELECT md5(replace(p.prosrc, E'\r', '')) AS body_md5, p.prosecdef, p.proconfig, p.prorettype::regtype::text AS ret, p.proacl
+    INTO r FROM pg_proc p WHERE p.oid = fn;
+  IF r.body_md5 <> 'bf2a0d9d9adcc1ec53a8b6404e14192d' THEN
+    RAISE EXCEPTION 'reaper rollback postcondition: body md5 % is not the 20260713 pre-image', r.body_md5;
+  END IF;
+  IF NOT r.prosecdef THEN RAISE EXCEPTION 'reaper rollback postcondition: not SECURITY DEFINER'; END IF;
+  IF r.proconfig IS NOT NULL THEN RAISE EXCEPTION 'reaper rollback postcondition: proconfig % (pre-image had none)', r.proconfig; END IF;
+  IF r.ret <> 'jsonb' THEN RAISE EXCEPTION 'reaper rollback postcondition: returns % (want jsonb)', r.ret; END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') AND NOT has_function_privilege('service_role', fn, 'EXECUTE') THEN
+    RAISE EXCEPTION 'reaper rollback postcondition: service_role cannot EXECUTE';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') AND has_function_privilege('anon', fn, 'EXECUTE') THEN
+    RAISE EXCEPTION 'reaper rollback postcondition: anon can EXECUTE';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') AND has_function_privilege('authenticated', fn, 'EXECUTE') THEN
+    RAISE EXCEPTION 'reaper rollback postcondition: authenticated can EXECUTE';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.oid = fn AND a.grantee = 0) THEN
+    RAISE EXCEPTION 'reaper rollback postcondition: PUBLIC holds EXECUTE';
+  END IF;
+END
+$post$;
+
+COMMIT;

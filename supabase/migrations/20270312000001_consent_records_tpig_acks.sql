@@ -27,6 +27,11 @@
 -- Production database change in TPIG Phase B).
 
 BEGIN;
+-- K3 (Agent F, 2026-11-29): bound every lock wait and every statement, so an apply never queues behind live
+-- traffic for long (ACCESS EXCLUSIVE waiters block every later reader). SET LOCAL ends with this transaction,
+-- so re-running the file is unaffected (idempotence unchanged).
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
 
 CREATE TEMP TABLE _tpig_trigger_preimage ON COMMIT DROP AS
   SELECT t.tgname::text AS tgname, t.tgenabled::text AS tgenabled, t.tgtype::int AS tgtype,
@@ -46,10 +51,15 @@ BEGIN
     FROM pg_constraint c, regexp_matches(pg_get_constraintdef(c.oid), '''([a-z_]+)''', 'g') AS m
    WHERE c.conrelid = 'public.consent_records'::regclass
      AND c.conname = 'consent_records_capability_check';
+  -- Agent F (2026-11-29, idempotence proof R6): a RE-RUN finds this file's own 11-value post-image; that is not
+  -- drift - the DROP/ADD below re-creates the same CHECK (a no-op in effect). Anything else still refuses.
   IF v IS DISTINCT FROM ARRAY['ingest_comments','ingest_communities','ingest_dms','ingest_mentions','listen',
                               'monitor_competitors','publish','salesnav_linkedin_restriction_ack',
-                              'tenant_data_controller_ack']::text[] THEN
-    RAISE EXCEPTION 'tpig acks precondition: consent_records_capability_check is %, expected EXACTLY the 9 values of 20270217000075 (drift: stop and reconcile)', v;
+                              'tenant_data_controller_ack']::text[]
+     AND v IS DISTINCT FROM ARRAY['ingest_comments','ingest_communities','ingest_dms','ingest_mentions','listen',
+                              'monitor_competitors','publish','salesnav_linkedin_restriction_ack',
+                              'tenant_data_controller_ack','tpig_general_agreement','tpig_provider_agreement']::text[] THEN
+    RAISE EXCEPTION 'tpig acks precondition: consent_records_capability_check is %, expected EXACTLY the 9 values of 20270217000075 (or this file''s own 11-value post-image on a re-run) (drift: stop and reconcile)', v;
   END IF;
   IF v_valid IS NOT TRUE THEN
     RAISE EXCEPTION 'tpig acks precondition: consent_records_capability_check is NOT VALIDATED - stop';

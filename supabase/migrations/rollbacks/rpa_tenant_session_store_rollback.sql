@@ -23,6 +23,8 @@
 --     version 20270204000000, exists only on another, unmerged branch - it is NOT in
 --     this tree and is not a pre-image of anything here.)
 --   * audit_events rows written by the scrub (the record of what was invalidated).
+--   * plaintext STORAGE (F-R1, 2026-11-29): the at-rest CHECK is replaced by rpa_sessions_no_plaintext_chk
+--     (envelope or marker only, never cookies / origins), so the pre-image's "any jsonb" is NOT restored.
 --
 -- CONTENT-FREE MARKER ROWS ARE DELETED FIRST (review2 S3-1). After the forward
 -- migration, the first re-login of an (organization, platform) leaves TWO rows: the
@@ -82,6 +84,25 @@ BEGIN
 END
 $guard$;
 
+-- F-R1 (Agent F, 2026-11-29; required by the Control Tower): a rollback NEVER re-enables plaintext storage. The
+-- forward file's at-rest CHECK depends on the columns dropped below, so it goes; in its place, in the SAME
+-- transaction (no window), a CHECK on the pre-image's own column: storage_state must be an AES-GCM v1 envelope or a
+-- content-free marker, and may never carry a Playwright storageState's 'cookies' / 'origins'. Code older than this
+-- branch that writes plaintext (rpaSessionStore before 20270315000010) is then refused at the database (23514) -
+-- the fail-closed outcome owner #17 requires. Every row left after the marker deletion above already satisfies it
+-- (it is an envelope or a marker, by the forward CHECK), so it validates in place. The forward file drops this
+-- guard again on a re-apply (its at-rest CHECK is strictly stronger).
+ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_no_plaintext_chk;
+ALTER TABLE public.rpa_sessions ADD CONSTRAINT rpa_sessions_no_plaintext_chk CHECK (
+  COALESCE(
+        jsonb_typeof(storage_state) = 'object'
+    AND storage_state->>'format' IN ('omnivyra.rpa_session.v1', 'omnivyra.rpa_session.invalidated',
+                                     'omnivyra.rpa_session.revoked')
+    AND NOT (storage_state ? 'cookies')
+    AND NOT (storage_state ? 'origins'),
+    false)
+);
+
 ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_at_rest_chk;
 ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_session_state_chk;
 ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_reauth_reason_chk;
@@ -114,6 +135,15 @@ BEGIN
                  WHERE conrelid = 'public.rpa_sessions'::regclass
                    AND conname IN ('rpa_sessions_at_rest_chk', 'rpa_sessions_session_state_chk', 'rpa_sessions_reauth_reason_chk')) THEN
     RAISE EXCEPTION 'rollback of 20270315000010 postcondition failed';
+  END IF;
+  -- F-R1: the no-plaintext guard is present AND validated (an unvalidated CHECK would prove nothing about old rows)
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conrelid = 'public.rpa_sessions'::regclass
+                    AND conname = 'rpa_sessions_no_plaintext_chk' AND contype = 'c' AND convalidated) THEN
+    RAISE EXCEPTION 'rollback of 20270315000010 postcondition failed: rpa_sessions_no_plaintext_chk missing or not validated';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.rpa_sessions WHERE storage_state ? 'cookies' OR storage_state ? 'origins') THEN
+    RAISE EXCEPTION 'rollback of 20270315000010 postcondition failed: a row holds plaintext storageState keys';
   END IF;
 END
 $post$;

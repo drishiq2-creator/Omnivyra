@@ -82,6 +82,14 @@ async function preImageWithLegacyRows() {
   // The scenario exists: the pre-image has no session_state column and accepts plaintext.
   const cols = (await q(`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='rpa_sessions'`)).rows.map((r) => r.column_name);
   expect(cols).not.toContain('session_state');
+  // F-R1 (Agent F, 2026-11-29): the rollback never re-enables plaintext storage - it leaves the validated
+  // rpa_sessions_no_plaintext_chk. PRODUCTION's pre-image (20260527) has no such guard, and that is the state the
+  // forward migration must scrub, so the guard is removed here to rebuild the real pre-image. Behaviour of the guard
+  // itself (plaintext refused after the rollback, a marker admitted) is proven by
+  // C:/omnivyra-archive/tools/agentF/f-migration-data-proof.sql and pinned in rpaTenantSessionMigration.test.ts.
+  expect((await q(`SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid = 'public.rpa_sessions'::regclass
+                     AND conname = 'rpa_sessions_no_plaintext_chk' AND convalidated`)).rows[0].n).toBe(1);
+  await q(`ALTER TABLE public.rpa_sessions DROP CONSTRAINT rpa_sessions_no_plaintext_chk`);
   await q(`INSERT INTO public.rpa_sessions (organization_id, platform, storage_state, account_tier, expires_at)
            VALUES ($1, 'linkedin', $2::jsonb, 'business', now() + interval '7 days'),
                   ($1, 'twitter',  $3::jsonb, NULL, NULL),
@@ -190,6 +198,22 @@ describe('20270315000010 on real PostgreSQL (review2 S3-2)', () => {
       const before = Number((await q(`SELECT count(*) AS n FROM public.rpa_sessions WHERE organization_id = $1`, [ORG])).rows[0].n);
       expect(await attemptMessage(ROLLBACK)).toMatch(/rollback of 20270315000010 refused/);
       expect(Number((await q(`SELECT count(*) AS n FROM public.rpa_sessions WHERE organization_id = $1`, [ORG])).rows[0].n)).toBe(before);
+    });
+  });
+
+  it('F-R1: after the rollback a plaintext storageState is REFUSED (23514) and a marker is admitted; CONTROL: the rebuilt pre-image admits plaintext', async () => {
+    await inRollback(async () => {
+      await preImageWithLegacyRows(); // the Production pre-image: plaintext rows were insertable (the control)
+      await q(MIGRATION);
+      expect(await attemptMessage(ROLLBACK)).toBeNull();
+      expect(await ins(ORG_2, PLAINTEXT, { platform: 'reddit' })).toBe('23514');
+      expect(await ins(ORG_2, { anything: 1 }, { platform: 'reddit' })).toBe('23514');
+      expect(await ins(ORG_2, MARKER, { platform: 'reddit' })).toBeNull();
+      // a re-apply replaces the interim guard with the stronger at-rest CHECK
+      await q(MIGRATION);
+      const names = (await q(`SELECT conname FROM pg_constraint WHERE conrelid = 'public.rpa_sessions'::regclass
+                                 AND conname IN ('rpa_sessions_no_plaintext_chk', 'rpa_sessions_at_rest_chk') ORDER BY 1`)).rows.map((r) => r.conname);
+      expect(names).toEqual(['rpa_sessions_at_rest_chk']);
     });
   });
 });
