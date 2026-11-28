@@ -5,7 +5,11 @@
 --
 -- REFUSES while any OPEN run is leased or awaits reconciliation: dropping the generation then would let a stale
 -- engine write again (the fence would be gone while an engine still believes it holds a run). Stop the engines,
--- let leases lapse or release them, and reconcile unknown/response_lost runs first. The application code that
+-- let leases lapse or release them, and reconcile unknown/response_lost runs first. Review 2 S4-9: it also refuses a
+-- lease-managed RUNNING run with a page reserved - under a live OR a LAPSED lease: the page may have been read, and
+-- after the rollback nothing would remember that (the pre-lease code would simply re-issue it). Close or reconcile
+-- such runs first (a claim by another instance, or a handoff, closes them unknown/response_lost). A paused run with
+-- an uncertain page (S4-2) awaits reconciliation too; a FINAL run's uncertain page is informational and does not block. The application code that
 -- presents lease generations (store.ts / loop.ts / runLease.ts) must be reverted BEFORE this runs, or every
 -- reserve and page record fails closed (the columns it filters on no longer exist).
 
@@ -20,9 +24,12 @@ BEGIN
     EXECUTE 'SELECT count(*) FROM public.salesnav_extraction_runs
               WHERE (lease_owner IS NOT NULL AND lease_expires_at > now()
                      AND status IN (''queued'', ''running'', ''paused_daily_cap'', ''auth_expired''))
-                 OR uncertain_page_index IS NOT NULL' INTO v_n;
+                 OR (status = ''running'' AND pending_page_index IS NOT NULL AND lease_generation > 0)
+                 OR (uncertain_page_index IS NOT NULL
+                     AND (status IN (''paused_daily_cap'', ''auth_expired'')
+                          OR (status = ''unknown'' AND status_code = ''response_lost'')))' INTO v_n;
     IF v_n > 0 THEN
-      RAISE EXCEPTION 'SRL rollback refused: % run(s) hold a live lease or await reconciliation', v_n;
+      RAISE EXCEPTION 'SRL rollback refused: % run(s) hold a live lease, have a page reserved under a lease, or await reconciliation', v_n;
     END IF;
   END IF;
 END

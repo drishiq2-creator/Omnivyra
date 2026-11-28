@@ -217,6 +217,40 @@ describe('S4-8: the lease columns are written ONLY through the functions', () =>
   });
 });
 
+describe('S4-9: the rollback guard', () => {
+  const rollback = readFileSync('supabase/migrations/rollbacks/salesnav_run_lease_fencing_rollback.sql', 'utf8');
+  const guard = (rollback.match(/DO \$guard\$[\s\S]*?\$guard\$;/) ?? [''])[0];
+  it('the guard block is found in the rollback file', () => { expect(guard).toMatch(/^DO \$guard\$/); });
+  it('refuses a lease-managed RUNNING run with a page reserved under a LAPSED lease; control: the same run with no reservation', () => inRollback(async () => {
+    await seedTenants();
+    const run = await newRun();
+    await claim(run);
+    await reserve(run, 1);
+    await lapse(run);
+    expect(await attempt(guard)).toBe('P0001');
+    await db.query(`UPDATE public.salesnav_extraction_runs SET pending_page_index = NULL, pending_granted = NULL WHERE id = $1`, [run]);
+    // (that clear is itself recorded by the trigger only for a pause / close, not for a running run)
+    expect(await row(run)).toMatchObject({ status: 'running', uncertain_page_index: null });
+    expect(await attempt(guard)).toBe('ok');
+  }));
+  it('refuses a PAUSED run awaiting reconciliation; a CANCELLED run\'s informational uncertain page does not block it', () => inRollback(async () => {
+    await seedTenants();
+    const paused = await newRun();
+    await claim(paused);
+    await reserve(paused, 1);
+    await pause(paused, 1);
+    expect(await attempt(guard)).toBe('P0001');
+    expect(await reconcile(paused, 0, 'confirmed_not_sent')).toMatchObject({ outcome: 'cleared' });
+    expect(await attempt(guard)).toBe('ok');
+    const cancelled = await newRun();
+    await claim(cancelled);
+    await reserve(cancelled, 1);
+    await cancel(cancelled);
+    expect(await row(cancelled)).toMatchObject({ status: 'cancelled', uncertain_page_index: 0 });
+    expect(await attempt(guard)).toBe('ok');
+  }));
+});
+
 // -- CONCURRENCY: the page record and a pause race on COMMITTED rows (separate connections) --------------------------
 describe('S4-2 concurrency: a page record and a pause of the same reserved page (separate connections, 20 rounds)', () => {
   const ORG_C = '00000000-0000-4000-8000-0000000c0c0d';

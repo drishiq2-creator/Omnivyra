@@ -394,3 +394,43 @@ describe('S4-7: a reconciliation records WHO decided, WHEN, WHICH resolution, fo
     expect(w.run().reconciled_by ?? null).toBeNull();
   });
 });
+
+describe('S4-9: a queued run left for customer intervention does not hold the member\'s slot forever', () => {
+  const LIST_B = 'https://www.linkedin.com/sales/lists/people/4799';
+  async function queuedWorld() {
+    const db = fakeDb();
+    await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
+    const q = await startSalesNavRun(ctx, { transport: 'extension', url: LIST, queued: true }, { table: db.table, now: () => T0 });
+    if (!('runId' in q)) throw new Error('no queued run');
+    return { db, runId: q.runId, row: () => db.t.salesnav_extraction_runs.find((r) => r.id === q.runId)! };
+  }
+  it('after the stale window, a new start for the member closes the queued run (unknown/run_stale) and starts; control: before it, run_already_open', async () => {
+    const w = await queuedWorld();
+    const early = new Date(T0.getTime() + (SALESNAV_RUN_STALE_SECONDS - 1) * 1000);
+    expect(await startSalesNavRun(ctx, { transport: 'extension', url: LIST_B }, { table: w.db.table, now: () => early })).toEqual({ refused: 'run_already_open' });
+    expect(w.row().status).toBe('queued');
+    const late = new Date(T0.getTime() + (SALESNAV_RUN_STALE_SECONDS + 1) * 1000);
+    expect(await startSalesNavRun(ctx, { transport: 'extension', url: LIST_B }, { table: w.db.table, now: () => late })).toMatchObject({ canonicalUrl: LIST_B });
+    expect(w.row()).toMatchObject({ status: 'unknown', status_code: 'run_stale' });
+  });
+  it('the Control Plane submit of a DIFFERENT list is no longer refused by a stale queued run; control: a fresh one still refuses', async () => {
+    const { submitSalesNavExtraction } = await import('../../services/automationControlPlane/salesNavEngineSelection');
+    const w = await queuedWorld();
+    const deps = (now: Date) => ({
+      gate: async () => ({ allowed: true, reason: 'cleared' }),
+      governance: (async (_c: unknown, _t: unknown, g: { allowed: boolean; reason: string }) => g) as never,
+      presence: { liveSessions: async () => [] },                // nobody online: customer intervention again
+      store: { table: w.db.table, rpc: leaseRpc(w.db, null, () => now) as never, now: () => now },
+    });
+    const fresh = new Date(T0.getTime() + 10_000);
+    expect(await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST_B }, deps(fresh)))
+      .toEqual({ outcome: 'refused', reason: 'run_already_open' });
+    const late = new Date(T0.getTime() + (SALESNAV_RUN_STALE_SECONDS + 1) * 1000);
+    const out = await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST_B }, deps(late));
+    expect(out).toMatchObject({ outcome: 'customer_intervention_required', idempotent: false });
+    expect(w.row()).toMatchObject({ status: 'unknown', status_code: 'run_stale' });
+    // the SAME list resubmitted is still the same run (idempotent re-evaluation), however long it waited
+    const again = await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST_B }, deps(new Date(late.getTime() + 10 * 60_000)));
+    expect(again).toMatchObject({ outcome: 'customer_intervention_required', idempotent: true, runId: (out as any).runId });
+  });
+});

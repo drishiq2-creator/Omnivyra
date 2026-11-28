@@ -172,12 +172,17 @@ export async function startSalesNavRun(
   if (member === 'unreadable') return { refused: 'store_unreadable' };
   if (!member) return { refused: 'member_unresolved' };
 
-  // lazy stale close (contract v1.2): only a 'running' row idle for SALESNAV_RUN_STALE_SECONDS
+  // lazy stale close (contract v1.2): a 'running' row idle for SALESNAV_RUN_STALE_SECONDS - and (review 2 S4-9) a
+  // 'queued' one: a Control Plane run left waiting for customer intervention executes nothing, but it holds the
+  // member's one-open-run slot; once it has waited the same window, a new start for the member closes it the same
+  // way (unknown/run_stale - "no page result within the window"; no status added). A live lease is never stale: claim
+  // and renew are activity and the lease TTL is shorter than the window (runLease.ts, S4-4). A lease-managed run with
+  // a page reserved becomes unknown/response_lost with the page recorded (20270315000020 trigger, S4-2).
   const staleBefore = new Date(now.getTime() - SALESNAV_RUN_STALE_SECONDS * 1000).toISOString();
   const stale = await table(RUNS).update({
     status: 'unknown', status_code: 'run_stale', closed_at: now.toISOString(), updated_at: now.toISOString(),
     pending_page_index: null, pending_granted: null, 
-  }).eq('member_id', member).eq('status', 'running').lt('last_activity_at', staleBefore);
+  }).eq('member_id', member).in('status', STALE_CLOSABLE).lt('last_activity_at', staleBefore);
   if (stale.error) return { refused: 'store_unreadable' };
 
   const ins = await table(RUNS).insert({
@@ -193,6 +198,19 @@ export async function startSalesNavRun(
   const id = rows?.[0]?.id;
   if (typeof id !== 'string') return { refused: 'store_unreadable' };
   return { runId: id, kind: parsed.kind, canonicalUrl: parsed.canonicalUrl, memberId: member };
+}
+
+/** The open statuses the lazy stale close may end (review 2 S4-9: queued too). Paused runs wait for the user. */
+const STALE_CLOSABLE = ['running', 'queued'];
+
+/**
+ * Would startSalesNavRun's lazy stale close end this open run? (review 2 S4-9) - so a caller that FOUND the run first
+ * (the Control Plane's findOpenRun) treats it the same way instead of refusing run_already_open forever.
+ */
+export function isStaleOpenRun(run: Pick<SalesNavRunRow, 'status' | 'last_activity_at'>, now: Date): boolean {
+  if (!STALE_CLOSABLE.includes(run.status)) return false;
+  const last = Date.parse(String(run.last_activity_at ?? ''));
+  return !Number.isFinite(last) || now.getTime() - last > SALESNAV_RUN_STALE_SECONDS * 1000;
 }
 
 /** The columns a run READ uses. vendor_cursor is read only by the transport that pages with it (runCursor). */
