@@ -89,3 +89,90 @@ export function presentCommunityActionStatus(row: { status?: unknown; skip_reaso
   if (status === 'skipped' && LOST_RESPONSE_SKIP_REASONS.has(String(row?.skip_reason ?? ''))) return 'sent_unverified';
   return status;
 }
+
+/**
+ * Execution-safety (owner 11-28, Workstream 5): the ONE send-certainty
+ * classification shared by the API executor fallback, the scheduler, the
+ * manual execute route, the extension hand-out, RPA retry and the lease
+ * reaper. It distinguishes what is known about the platform side effect:
+ *
+ *   confirmed_sent      the platform confirmed the write ('executed');
+ *   sent_unconfirmed    the send was issued, confirmation not observable
+ *                       ('sent_unverified' / skip_reason SENT_UNVERIFIED);
+ *   confirmed_not_sent  provably nothing reached the platform (a gate
+ *                       refused, the provider answered with a refusal, the
+ *                       row was never claimed);
+ *   outcome_unknown     a send may or may not have happened (timeout or throw
+ *                       after the provider call started, a claimed lease that
+ *                       expired unreported, a reaper-mislabelled 'failed');
+ *   in_flight           someone holds a live lease on it right now.
+ *
+ * Only `confirmed_not_sent` may ever be re-sent automatically
+ * (mayAutoResend). Everything else is held: re-sending an uncertain
+ * operation is the double-send this exists to prevent.
+ */
+export type SendCertainty =
+  | 'confirmed_sent'
+  | 'sent_unconfirmed'
+  | 'confirmed_not_sent'
+  | 'outcome_unknown'
+  | 'in_flight';
+
+const reasonCode = (result: ResultLike): string => {
+  const err = result?.error;
+  const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : null;
+  return String(result?.reason ?? code ?? '');
+};
+
+/** Certainty of an in-memory executor result (before or after persist). */
+export function classifyResultCertainty(result: ResultLike | null | undefined): SendCertainty {
+  if (!result) return 'outcome_unknown';
+  const status = String(result.status ?? '');
+  if (status === 'executed') return 'confirmed_sent';
+  if (status === 'sent_unverified') return 'sent_unconfirmed';
+  if (status === 'dispatched') return 'in_flight';
+  if (reasonCode(result) === OUTCOME_UNKNOWN_SKIP_REASON) return 'outcome_unknown';
+  if (status === 'failed' || status === 'blocked' || status === 'skipped') return 'confirmed_not_sent';
+  return 'outcome_unknown';
+}
+
+/** Reaper codes written by reap_community_ai_action_leases() before 20270315000001: these rows were CLAIMED. */
+export const LEASE_REAPER_UNKNOWN_CODES: ReadonlySet<string> = new Set([
+  'DISPATCH_LEASE_EXPIRED',
+  'DISPATCH_LEASE_EXPIRED_IN_FLIGHT',
+  'EXECUTING_TIMEOUT',
+]);
+
+type PersistedRowLike = {
+  status?: unknown;
+  skip_reason?: unknown;
+  execution_result?: unknown;
+  dispatch_lease_id?: unknown;
+  dispatch_lease_expires_at?: unknown;
+};
+
+/** Certainty of a stored community_ai_actions row at `nowMs`. */
+export function classifyPersistedCertainty(row: PersistedRowLike | null | undefined, nowMs: number = Date.now()): SendCertainty {
+  if (!row) return 'outcome_unknown';
+  const status = String(row.status ?? '');
+  const skip = String(row.skip_reason ?? '');
+  if (status === 'executed') return 'confirmed_sent';
+  if (status === 'skipped' && skip === SENT_UNVERIFIED_SKIP_REASON) return 'sent_unconfirmed';
+  if (status === 'skipped' && skip === OUTCOME_UNKNOWN_SKIP_REASON) return 'outcome_unknown';
+  const er = row.execution_result && typeof row.execution_result === 'object' ? (row.execution_result as Record<string, unknown>) : null;
+  if (status === 'failed' && er && er.source === 'lease_reaper' && LEASE_REAPER_UNKNOWN_CODES.has(String(er.error_code ?? ''))) {
+    // R2 legacy: the old reaper labelled a claimed, unreported dispatch 'failed'.
+    return 'outcome_unknown';
+  }
+  if (row.dispatch_lease_id != null && status !== 'skipped' && status !== 'failed') {
+    const exp = Date.parse(String(row.dispatch_lease_expires_at ?? ''));
+    // A lease that is set is never free: live = in flight, expired-unreleased = unknown.
+    return Number.isFinite(exp) && exp > nowMs ? 'in_flight' : 'outcome_unknown';
+  }
+  return 'confirmed_not_sent';
+}
+
+/** The single re-send rule: only a provably unsent operation may be re-attempted automatically. */
+export function mayAutoResend(certainty: SendCertainty): boolean {
+  return certainty === 'confirmed_not_sent';
+}

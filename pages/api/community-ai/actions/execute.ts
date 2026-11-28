@@ -10,6 +10,7 @@ import { logCommunityAiActionEvent } from '../../../../backend/services/communit
 import { notifyCommunityAi } from '../../../../backend/services/communityAiNotificationService';
 import { sendCommunityAiWebhooks } from '../../../../backend/services/communityAiWebhookService';
 import { presentCommunityActionStatus } from '../../../../backend/services/communityAiPersistedStatus';
+import { quarantineOutcomeUnknownUnderLease, releaseLeaseIfOurs } from '../../../../backend/services/communityAiActionLease';
 import { getPlaybookById } from '../../../../backend/services/playbooks/playbookService';
 import {
   checkCommunityActionContactGovernance,
@@ -91,32 +92,7 @@ async function quarantineOutcomeUnknown(input: {
   leaseId: string;
   evidence: Record<string, unknown>;
 }): Promise<boolean> {
-  try {
-    const { data, error } = await supabase
-      .from('community_ai_actions')
-      .update({
-        status: 'skipped',
-        skip_reason: OUTCOME_UNKNOWN,
-        execution_result: { ok: false, status: 'skipped', reason: OUTCOME_UNKNOWN, source: 'manual_execute', ...input.evidence },
-        dispatch_lease_id: null,
-        dispatch_lease_holder_id: null,
-        dispatch_lease_expires_at: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', input.actionId)
-      .eq('organization_id', input.organizationId)
-      .eq('dispatch_lease_id', input.leaseId)
-      .select('id')
-      .maybeSingle();
-    if (error) {
-      console.error('[community-ai/execute] outcome-unknown quarantine failed:', error.message);
-      return false;
-    }
-    return Boolean(data);
-  } catch (qErr: any) {
-    console.error('[community-ai/execute] outcome-unknown quarantine failed:', qErr?.message || qErr);
-    return false;
-  }
+  return quarantineOutcomeUnknownUnderLease((t) => supabase.from(t), { ...input, source: 'manual_execute' });
 }
 
 /** Release OUR lease only (no-op once a terminal write cleared it). */
@@ -126,19 +102,7 @@ async function releaseOurLease(
   leaseId: string,
   extra: Record<string, unknown> = {},
 ): Promise<void> {
-  try {
-    const { error } = await supabase
-      .from('community_ai_actions')
-      .update({ dispatch_lease_id: null, dispatch_lease_holder_id: null, dispatch_lease_expires_at: null, ...extra })
-      .eq('id', actionId)
-      .eq('organization_id', organizationId)
-      .eq('dispatch_lease_id', leaseId)
-      .select('id')
-      .maybeSingle();
-    if (error) console.warn('[community-ai/execute] lease release failed:', error.message);
-  } catch (releaseErr: any) {
-    console.warn('[community-ai/execute] lease release failed:', releaseErr?.message || releaseErr);
-  }
+  await releaseLeaseIfOurs((t) => supabase.from(t), { actionId, organizationId, leaseId, extra, source: 'manual_execute' });
 }
 
 function readIdempotencyKey(req: NextApiRequest, body: ExecuteRequest): string | null {

@@ -59,10 +59,31 @@ jest.mock('../../../pages/api/community-ai/utils', () => ({
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 const runs: string[] = [];
 let onSchedulerExecute: (() => Promise<void>) | null = null;
+// How the (spied) executor ends. 'executed' performs the REAL executor's
+// terminal persist (persist:true): status executed + lease cleared, only while
+// opts.lease_guard still matches the row (persistExecutionResult's CAS).
+type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error';
+let executorEnd: ExecutorEnd = 'executed';
+const leaseGuardsSeen: Array<{ source: string; guard: any }> = [];
 jest.mock('../../services/communityAiActionExecutor', () => ({
-  executeAction: jest.fn(async (_a: any, _ok: boolean, opts: any) => {
+  executeAction: jest.fn(async (a: any, _ok: boolean, opts: any) => {
     runs.push(opts?.source ?? 'unknown');
+    leaseGuardsSeen.push({ source: opts?.source, guard: opts?.lease_guard ?? null });
     if (opts?.source === 'scheduler' && onSchedulerExecute) { const f = onSchedulerExecute; onSchedulerExecute = null; await f(); }
+    if (executorEnd === 'throw_before_send') throw new Error('gate read failed');
+    if (opts?.send_boundary) opts.send_boundary.reached = true;
+    if (executorEnd === 'throw_after_send') throw new Error('socket hang up');
+    if (executorEnd === 'dedup') return { ok: true, status: 'executed', deduplicated: true, prior_action_id: 'act-0' };
+    if (executorEnd === 'persist_error') return { ok: true, status: 'executed', response: { persist_error: 'STATE_MISMATCH' } };
+    if (opts?.persist) {
+      const r = db.actions.find((x) => x.id === a.id);
+      const g = opts?.lease_guard;
+      if (r && (!g || (r.dispatch_lease_id === g.expectedLeaseId && r.dispatch_lease_holder_id === g.expectedHolderId))) {
+        Object.assign(r, { status: 'executed', dispatch_lease_id: null, dispatch_lease_holder_id: null, dispatch_lease_expires_at: null });
+      } else {
+        return { ok: true, status: 'executed', response: { persist_error: 'STATE_MISMATCH' } };
+      }
+    }
     return { ok: true, status: 'executed' };
   }),
   persistExecutionResult: jest.fn(async () => ({ ok: true })),
@@ -110,6 +131,8 @@ async function routeExecute() {
 beforeEach(() => {
   db.actions = [row()];
   runs.length = 0;
+  leaseGuardsSeen.length = 0;
+  executorEnd = 'executed';
   onGuardrail = null;
   onSchedulerExecute = null;
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -135,12 +158,18 @@ describe('SF-1: scheduler and manual execute claim the same row: exactly one run
   it('scheduler claims first: the route answers 409 and does not run; one run; the scheduler lease is released after', async () => {
     let routeRes: any = null;
     let leaseDuringRun: string | null = null;
-    onSchedulerExecute = async () => { leaseDuringRun = db.actions[0].dispatch_lease_holder_id; routeRes = await routeExecute(); };
+    let statusDuringRun: string | null = null;
+    onSchedulerExecute = async () => {
+      leaseDuringRun = db.actions[0].dispatch_lease_holder_id;
+      statusDuringRun = db.actions[0].status;
+      routeRes = await routeExecute();
+    };
     await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
     expect(leaseDuringRun).toBe('community_ai_scheduler');
-    expect(db.actions[0].status).toBe('approved'); // claim never writes a status the CHECK refuses
+    expect(statusDuringRun).toBe('approved'); // claim never writes a status the CHECK refuses
     expect(routeRes.statusCode).toBe(409);
-    expect(routeRes.body.error).toBe('ACTION_NOT_PENDING');
+    // Integration (exec branch L-1): a live lease is refused before the CAS with ACTION_LEASED.
+    expect(routeRes.body.error).toBe('ACTION_LEASED');
     expect(runs).toEqual(['scheduler']);
     expect(db.actions[0].dispatch_lease_id).toBeNull();
   });
@@ -190,5 +219,69 @@ describe('scheduler lease predicate: dispatch_lease_id IS NULL, never "expired"'
     await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
     expect(runs).toEqual([]);
     expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: null });
+  });
+});
+
+describe('owner 11-28 D3 blocker: the scheduler holds the same ownership safeguards as manual execute', () => {
+  const tick = () => runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+
+  it('the scheduler passes its lease as the terminal-write guard (fencing), like the route', async () => {
+    await tick();
+    expect(leaseGuardsSeen).toHaveLength(1);
+    expect(leaseGuardsSeen[0].guard).toMatchObject({ expectedHolderId: 'community_ai_scheduler', expectedLeaseId: expect.any(String) });
+    db.actions = [row()];
+    await routeExecute();
+    // CONTROL: the route does the same (one contract, both sides).
+    expect(leaseGuardsSeen[1].guard).toMatchObject({ expectedHolderId: 'community_ai_manual_execute' });
+  });
+
+  it('throw AFTER the send boundary: quarantined skipped/OUTCOME_UNKNOWN; neither the next tick nor the route re-runs it', async () => {
+    executorEnd = 'throw_after_send';
+    await tick();
+    expect(db.actions[0]).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN', dispatch_lease_id: null });
+    expect(db.actions[0].execution_result).toMatchObject({ source: 'community_ai_scheduler', error: 'EXECUTOR_THREW' });
+    executorEnd = 'executed';
+    await tick();
+    const r = await routeExecute();
+    expect(r.statusCode).toBeGreaterThanOrEqual(400);
+    expect(runs).toEqual(['scheduler']);
+  });
+
+  it('CONTROL: throw BEFORE the send boundary: provably unsent, lease released, the next tick runs it once', async () => {
+    executorEnd = 'throw_before_send';
+    await tick();
+    expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: null });
+    executorEnd = 'executed';
+    await tick();
+    expect(runs).toEqual(['scheduler', 'scheduler']);
+    expect(db.actions[0].status).toBe('executed');
+  });
+
+  it('deduplicated persist: quarantined, never released back to approved', async () => {
+    executorEnd = 'dedup';
+    await tick();
+    expect(db.actions[0]).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN', dispatch_lease_id: null });
+    expect(db.actions[0].execution_result).toMatchObject({ deduplicated: true, prior_action_id: 'act-0' });
+    executorEnd = 'executed';
+    await tick();
+    expect(runs).toEqual(['scheduler']);
+  });
+
+  it('failed terminal write (persist_error): quarantined, the next tick does not re-run it', async () => {
+    executorEnd = 'persist_error';
+    await tick();
+    expect(db.actions[0]).toMatchObject({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' });
+    executorEnd = 'executed';
+    await tick();
+    expect(runs).toEqual(['scheduler']);
+  });
+
+  it('lost ownership: the scheduler never quarantines or releases a lease that is no longer its own', async () => {
+    executorEnd = 'throw_after_send';
+    onSchedulerExecute = async () => {
+      Object.assign(db.actions[0], { dispatch_lease_id: 'other-lease', dispatch_lease_holder_id: 'other' });
+    };
+    await tick();
+    expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: 'other-lease', dispatch_lease_holder_id: 'other' });
   });
 });

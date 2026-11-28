@@ -11,6 +11,7 @@ import { getToken } from './platformTokenService';
 import { resolveCommunityAiPlatformPolicy, decideCommunityAiAutomatedTick } from './communityAiPlatformPolicyService';
 import { canExecuteAction } from './executionGuardrailService';
 import { ownedDbTable } from '../db/writeOwner';
+import { postExecuteDisposition, quarantineOutcomeUnknownUnderLease, releaseLeaseIfOurs } from './communityAiActionLease';
 
 type SchedulerResult = {
   processed: number;
@@ -79,6 +80,7 @@ const loadHistoryMetrics = async (
 
 /** SF-1: how long the scheduler's claim on a row lives if the tick dies mid-run (then it is claimable again). */
 const SCHEDULER_CLAIM_LEASE_MS = 15 * 60 * 1000;
+export const SCHEDULER_LEASE_HOLDER = 'community_ai_scheduler';
 
 export const runCommunityAiScheduler = async (now = new Date()): Promise<SchedulerResult> => {
   // Round 28 (review P-1): fail-closed tick gate. A missing policy row, an
@@ -412,7 +414,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
     const { data: claimedRow, error: claimError } = await ownedDbTable('community_ai_actions')
       .update({
         dispatch_lease_id: leaseId,
-        dispatch_lease_holder_id: 'community_ai_scheduler',
+        dispatch_lease_holder_id: SCHEDULER_LEASE_HOLDER,
         dispatch_lease_expires_at: new Date(claimAtMs + SCHEDULER_CLAIM_LEASE_MS).toISOString(),
         updated_at: new Date(claimAtMs).toISOString(),
       })
@@ -422,7 +424,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       .eq('status', 'approved')
       // Only a row with NO lease at all. An expired lease that was never released (an extension that may have
       // sent and lost its result, a tick that died mid-execute) is NOT free: re-claiming it could send twice.
-      // Every proper release nulls dispatch_lease_id (releaseSchedulerLease below, the extension's chain advance,
+      // Every proper release nulls dispatch_lease_id (releaseLeaseIfOurs below, the extension's chain advance,
       // terminal persistExecutionResult, the reaper).
       .is('dispatch_lease_id', null)
       .select('id, status')
@@ -431,22 +433,17 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       if (claimError) console.warn('COMMUNITY_AI_SCHEDULER_CLAIM_FAILED', action.id, claimError.message);
       continue;
     }
-    const releaseSchedulerLease = async () => {
-      // A terminal persist already cleared it; a non-terminal one ('pending' for
-      // the extension) must not keep the scheduler's lease. Only OUR lease.
-      try {
-        await ownedDbTable('community_ai_actions')
-          .update({ dispatch_lease_id: null, dispatch_lease_holder_id: null, dispatch_lease_expires_at: null })
-          .eq('id', action.id)
-          .eq('dispatch_lease_id', leaseId);
-      } catch (e: any) {
-        console.warn('COMMUNITY_AI_SCHEDULER_LEASE_RELEASE_FAILED', action.id, e?.message || e);
-      }
-    };
-
-    // Executor owns the terminal row write (persist:true). The scheduler
-    // simply observes the outcome; notify + webhook fan-out lives inside
-    // the executor so every entry point emits identically.
+    // Owner 11-28 (D3 blocker): the scheduler holds the SAME exclusive-ownership
+    // safeguards as the manual execute route (communityAiActionLease):
+    //   - the terminal write lands only while OUR lease is still on the row
+    //     (lease_guard: a writer that lost ownership changes nothing);
+    //   - a throw AFTER the send boundary, a deduplicated persist, or a failed
+    //     terminal write quarantines the row as skipped/OUTCOME_UNKNOWN under our
+    //     lease; it is never released back to 'approved' (that re-sends next tick);
+    //   - otherwise only OUR lease is released (a no-op after a terminal persist;
+    //     a 'pending' browser dispatch must not keep it, or no extension gets it).
+    const leaseRef = { actionId: action.id, organizationId: action.organization_id, leaseId, source: SCHEDULER_LEASE_HOLDER };
+    const sendBoundary = { reached: false };
     let result: Awaited<ReturnType<typeof executeAction>>;
     try {
       result = await executeAction(action, true, {
@@ -454,10 +451,42 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
         webhook: true,
         source: 'scheduler',
         persist: true,
+        lease_guard: { expectedLeaseId: leaseId, expectedHolderId: SCHEDULER_LEASE_HOLDER },
+        send_boundary: sendBoundary,
       });
-    } finally {
-      await releaseSchedulerLease();
+    } catch (execErr: unknown) {
+      const disposition = postExecuteDisposition({ threw: true, error: execErr, sendBoundaryReached: sendBoundary.reached });
+      if (disposition.kind === 'quarantine') {
+        const quarantined = await quarantineOutcomeUnknownUnderLease(ownedDbTable, { ...leaseRef, evidence: disposition.evidence });
+        console.error('COMMUNITY_AI_SCHEDULER_OUTCOME_UNKNOWN', action.id, { quarantined });
+        await logCommunityAiActionEvent({
+          action_id: action.id,
+          tenant_id: action.tenant_id,
+          organization_id: action.organization_id,
+          event_type: 'skipped',
+          event_payload: { reason: 'OUTCOME_UNKNOWN', source: 'scheduler', quarantined, ...disposition.evidence },
+        });
+        failed += 1;
+      } else {
+        await releaseLeaseIfOurs(ownedDbTable, leaseRef);
+        console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, execErr instanceof Error ? execErr.message : execErr);
+      }
+      continue;
     }
+    const disposition = postExecuteDisposition({ threw: false, result });
+    if (disposition.kind === 'quarantine') {
+      const quarantined = await quarantineOutcomeUnknownUnderLease(ownedDbTable, { ...leaseRef, evidence: disposition.evidence });
+      await logCommunityAiActionEvent({
+        action_id: action.id,
+        tenant_id: action.tenant_id,
+        organization_id: action.organization_id,
+        event_type: 'skipped',
+        event_payload: { reason: 'OUTCOME_UNKNOWN', source: 'scheduler', quarantined, ...disposition.evidence },
+      });
+      failed += 1;
+      continue;
+    }
+    await releaseLeaseIfOurs(ownedDbTable, leaseRef);
 
     if (result.status === 'skipped' && result.reason === 'HUMAN_APPROVAL_REQUIRED') {
       continue;
