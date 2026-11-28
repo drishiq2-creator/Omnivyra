@@ -7,6 +7,7 @@ import { getSupabaseUserFromRequest } from '../../../../../backend/services/supa
 import { logOAuthEvent, safeHost } from '../../../../../backend/auth/oauthTelemetry';
 import { getLegacySuperAdminSession } from '@/backend/services/superAdminSession';
 import { safeRelativeRedirectPath } from '../../../../../backend/auth/safeRedirect';
+import { redirectIfNoIntegrationAgreement } from '../../../../../backend/services/tpig/integrationGate';
 
 const DEFAULT_RETURN = '/integrations?focus=data';
 
@@ -170,6 +171,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     });
     return res.redirect(buildRedirectUrl(decodedState.returnTo ?? null, { error: 'missing_code' }));
   }
+
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate for the state's company, BEFORE the code exchange and
+  // before anything is persisted (a callback reached without the start route still stops here). A refusal redirects
+  // to the usual destination with code INTEGRATION_AGREEMENT_REQUIRED/UNREADABLE. Mode 'off' (default) reads nothing.
+  const tpigCapability = decodedState.flow === 'gsc' ? 'google_search_console' : 'google_analytics';
+  if (await redirectIfNoIntegrationAgreement(res, (q) => buildRedirectUrl(decodedState.returnTo ?? null, q),
+    { organizationId: decodedState.companyId ?? null, providerKey: `analytics:${tpigCapability}`, entryPoint: `oauth:${tpigCapability}` })) return;
 
   try {
     console.log('[GOOGLE-OAUTH][callback] invoking handleGoogleOAuthCallback');

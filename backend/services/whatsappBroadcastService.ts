@@ -1,5 +1,6 @@
 import { enqueueOrThrow } from '../middleware/queueBackpressure';
 import { ownedDbTable } from '../db/writeOwner';
+import { integrationUseDecision } from './tpig/integrationGate';
 /**
  * WhatsApp Broadcast Service
  *
@@ -359,6 +360,13 @@ export async function processBatch(
   const account = await assertOwnedSenderAccount(broadcast.company_id, broadcast.social_account_id);
 
   if (!account.phone_number_id) throw new Error('phone_number_id not set on social account');
+
+  // TPIG (Phase B, WS-C): USE of the WhatsApp account needs a current provider agreement for the broadcast's
+  // (ownership-checked) company - THE central gate, before the token is read. In 'enforce' a closed decision stops the
+  // batch exactly like the ownership refusal above: nothing is sent, recipients stay `pending`, nothing is deleted,
+  // and the job fails visibly with the reason. Mode 'off' (default) returns before any read.
+  const tpigUse = await integrationUseDecision({ organizationId: account.company_id, providerKey: 'social:whatsapp' });
+  if (tpigUse.use === false) throw new Error(`WhatsApp broadcast blocked: ${tpigUse.reason}`);
 
   const accessToken = await getValidAccessToken(broadcast.social_account_id);
 

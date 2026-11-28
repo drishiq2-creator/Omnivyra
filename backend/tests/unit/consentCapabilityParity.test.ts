@@ -27,18 +27,18 @@ export function latestCapabilityCheck(files: Array<{ name: string; sql: string }
 const files = readdirSync(DIR).filter((n) => n.endsWith('.sql')).map((name) => ({ name, sql: readFileSync(join(DIR, name), 'utf8') }));
 
 describe('consent capability parity: TypeScript == the database CHECK', () => {
-  it('CONSENT_CAPABILITIES is exactly the latest CHECK value set (075: 9 values)', () => {
+  it('CONSENT_CAPABILITIES is exactly the latest CHECK value set (TPIG 20270312000001: 11 values)', () => {
     const { file, values } = latestCapabilityCheck(files);
-    expect(file).toBe('20270217000075_consent_records_salesnav_ack.sql');
+    expect(file).toBe('20270312000001_consent_records_tpig_acks.sql');
     expect([...CONSENT_CAPABILITIES].sort()).toEqual(values);
-    expect(values).toHaveLength(9);
+    expect(values).toHaveLength(11);
   });
 
   it('CONTROL: a value added to the database only is caught', () => {
-    const drifted = files.map((f) => (f.name.startsWith('20270217000075') ? {
-      ...f, sql: f.sql.replace("'salesnav_linkedin_restriction_ack'\n  )) NOT VALID", "'salesnav_linkedin_restriction_ack', 'a_tenth_value'\n  )) NOT VALID"),
+    const drifted = files.map((f) => (f.name.startsWith('20270312000001') ? {
+      ...f, sql: f.sql.replace("'tpig_general_agreement', 'tpig_provider_agreement'\n  )) NOT VALID", "'tpig_general_agreement', 'tpig_provider_agreement', 'a_twelfth_value'\n  )) NOT VALID"),
     } : f));
-    expect(drifted.find((f) => f.name.startsWith('20270217000075'))!.sql).toContain('a_tenth_value');
+    expect(drifted.find((f) => f.name.startsWith('20270312000001'))!.sql).toContain('a_twelfth_value');
     expect([...CONSENT_CAPABILITIES].sort()).not.toEqual(latestCapabilityCheck(drifted).values);
   });
 

@@ -4,6 +4,7 @@ import { requireCompanyAccess } from '../../../../backend/middleware/authMiddlew
 import { getBaseUrl } from '../../../../backend/auth/getBaseUrl';
 import { connectGoogleAnalytics, connectGoogleSearchConsole } from '../../../../backend/services/analyticsIntegrationService';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
+import { refuseIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
 
 function errorMessageForClient(error: unknown, fallback: string): string {
   const message = error instanceof Error ? error.message : '';
@@ -34,6 +35,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     ? 'google_search_console'
     : 'google_analytics';
   if (!(await requireCompanyAccess(user.id, companyId, res))) return;
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate for the access-checked company, before the Google
+  // authorization URL is issued (each capability is its own provider). Mode 'off' (default) returns before any read.
+  if (await refuseIfNoIntegrationAgreement(res,
+    { organizationId: companyId, providerKey: `analytics:${capability}`, entryPoint: `oauth:${capability}` })) return;
 
   try {
     const connector = capability === 'google_search_console'

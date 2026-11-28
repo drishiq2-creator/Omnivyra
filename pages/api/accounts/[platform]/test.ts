@@ -10,6 +10,7 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
 import { NextApiRequest, NextApiResponse } from 'next';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { getToken } from '../../../../backend/auth/tokenStore';
+import { refuseIfNoIntegrationAgreement, socialProviderKey } from '../../../../backend/services/tpig/integrationGate';
 import { bearerAuthorization } from '../../../../lib/httpAuthHeaders';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 
@@ -56,6 +57,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         error: 'No active account found for this platform',
       });
     }
+
+    // TPIG (Phase B, WS-C) USE gate: this test calls the provider with the account's token, so the account's own
+    // company must have the provider agreement in force (THE central gate). Mode 'off' (default) reads nothing.
+    if (await refuseIfNoIntegrationAgreement(res,
+      { organizationId: account.company_id ?? null, providerKey: socialProviderKey(account.platform ?? platform) ?? '' })) return;
 
     // Try to get token
     const token = await getToken(account.id);

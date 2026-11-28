@@ -1,0 +1,247 @@
+/**
+ * TPIG central governance service (owner directive 2026-11-27, Phase B). THE one place that decides whether a
+ * company's legal acceptance covers an integration. Every entry point consumes decideIntegrationAgreement /
+ * assertIntegrationAgreement; no caller writes its own acceptance rule.
+ *
+ * SEPARATION (directive §2): this answers ONLY "is the provider agreement accepted, current and in scope?". It never
+ * grants access and never replaces Super Admin approval, OAuth permission, credentials, security approval, technical
+ * readiness, feature flags or a legal activation switch (e.g. SALESNAV_<T>_LEGAL_CLEARED) - those stay separate,
+ * independent conditions at each entry point. `allowed: true` here is necessary, never sufficient.
+ *
+ * FAIL CLOSED (directive §6): tenant or provider unresolved, agreement missing or draft, ledger unreadable, no
+ * acceptance, withdrawn, superseded (material new version), wording changed under the same version, scope outside
+ * the accepted scopes -> allowed:false. The ONLY allowed states are 'current', 'current_immaterial_update' and
+ * 'transition_grace' (D-4 mechanism, inactive until the owner sets a duration).
+ */
+import {
+  type AgreementCatalogue, type AgreementVersion, type ProviderEntry, getAgreementCatalogue, resolveAgreement,
+  resolveProvider, resolveProviderForEntryPoint, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
+} from './agreementCatalogue';
+import {
+  LEDGER_UNREADABLE, type LedgerUnreadable, readTpigRows, TPIG_GENERAL_CAPABILITY, TPIG_PROVIDER_CAPABILITY,
+  type TpigLedgerRow,
+} from './integrationAgreementLedger';
+import { transitionGrace, type TransitionContext } from './transitionPolicy';
+
+export type TpigState =
+  | 'current' | 'current_immaterial_update' | 'transition_grace'
+  | 'tenant_unresolved' | 'provider_unresolved' | 'agreement_unavailable' | 'draft_agreement'
+  | 'unreadable' | 'required' | 'withdrawn' | 'superseded' | 'text_changed' | 'scope_not_accepted';
+
+const ALLOWED_STATES: ReadonlySet<TpigState> = new Set(['current', 'current_immaterial_update', 'transition_grace']);
+
+export interface TpigDecision {
+  allowed: boolean;
+  state: TpigState;
+  providerKey: string | null;
+  agreementId: string | null;
+  agreementVersion: string | null;
+  acceptedVersion: string | null;
+  consentRecordId: string | null;
+  acceptedAt: string | null;
+  graceEndsAt: string | null;
+  /** Requested scopes the acceptance does not cover (material change). */
+  missingScopes: readonly string[];
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const meta = (r: TpigLedgerRow): Record<string, unknown> =>
+  (r.metadata && typeof r.metadata === 'object' && !Array.isArray(r.metadata) ? r.metadata : {}) as Record<string, unknown>;
+const scopesOf = (r: TpigLedgerRow): string[] =>
+  Array.isArray(r.scope_snapshot) ? (r.scope_snapshot as unknown[]).filter((s): s is string => typeof s === 'string') : [];
+
+function decision(state: TpigState, base: Partial<TpigDecision> = {}): TpigDecision {
+  return {
+    allowed: ALLOWED_STATES.has(state), state,
+    providerKey: null, agreementId: null, agreementVersion: null, acceptedVersion: null, consentRecordId: null,
+    acceptedAt: null, graceEndsAt: null, missingScopes: [], ...base,
+  };
+}
+
+/**
+ * PURE: the decision for one agreement given the ledger rows (newest first, withdrawn included).
+ * `requestedScopes` = the scopes/functionality the entry point is about to establish (empty = the agreement's own).
+ */
+export function decideFromRows(input: {
+  agreement: AgreementVersion | null;
+  providerKey: string | null;
+  rows: readonly TpigLedgerRow[] | LedgerUnreadable;
+  requestedScopes?: readonly string[];
+  transition?: TransitionContext | null;
+  now: Date;
+}): TpigDecision {
+  const a = input.agreement;
+  const base: Partial<TpigDecision> = { providerKey: input.providerKey, agreementId: a?.agreementId ?? null, agreementVersion: a?.version ?? null };
+  if (!a) return decision('agreement_unavailable', base);
+  if (a.status !== 'approved') return decision('draft_agreement', base);
+  if (input.rows === LEDGER_UNREADABLE || !Array.isArray(input.rows)) return decision('unreadable', base);
+
+  const grace = () => {
+    const g = input.transition ? transitionGrace(input.transition, input.now) : null;
+    return g ? decision('transition_grace', { ...base, graceEndsAt: g.endsAt }) : null;
+  };
+
+  const newest = input.rows[0];
+  if (!newest) return grace() ?? decision('required', base);
+  const accepted = { ...base, acceptedVersion: newest.consent_version, consentRecordId: newest.id, acceptedAt: newest.granted_at };
+  if (newest.revoked_at) return decision('withdrawn', accepted);
+
+  const m = meta(newest);
+  // Only an acceptance of an APPROVED text counts (a recorded draft acceptance, should one ever exist, never does).
+  if (m.agreement_status !== 'approved' || m.agreement_id !== a.agreementId) return decision('required', accepted);
+
+  let state: TpigState;
+  if (newest.consent_version === a.version) {
+    state = m.text_sha256 === a.textSha256 ? 'current' : 'text_changed';
+  } else {
+    // A NEWER version than the one accepted: material -> renewed acceptance (grace only if the owner configured
+    // one and the provider allows it); immaterial -> the earlier acceptance stays current.
+    state = a.material ? 'superseded' : 'current_immaterial_update';
+  }
+  if (state === 'superseded') {
+    const g = grace();
+    if (g) return { ...g, acceptedVersion: accepted.acceptedVersion, consentRecordId: accepted.consentRecordId, acceptedAt: accepted.acceptedAt };
+    return decision('superseded', accepted);
+  }
+  if (state === 'text_changed') return decision('text_changed', accepted);
+
+  const have = new Set(scopesOf(newest));
+  const missing = (input.requestedScopes ?? []).filter((s) => !have.has(s));
+  if (missing.length > 0) return decision('scope_not_accepted', { ...accepted, missingScopes: missing });
+  return decision(state, accepted);
+}
+
+export interface DecideRequest {
+  organizationId: unknown;
+  /** Either the provider key or the entry point id (resolved through the catalogue; ambiguity fails closed). */
+  providerKey?: string;
+  entryPoint?: string;
+  requestedScopes?: readonly string[];
+  transition?: TransitionContext | null;
+}
+
+export interface GovernanceDeps {
+  catalogue?: AgreementCatalogue;
+  read?: typeof readTpigRows;
+  now?: () => Date;
+}
+
+function resolveRequestProvider(c: AgreementCatalogue, req: DecideRequest): ProviderEntry | null {
+  if (req.providerKey && req.entryPoint) {
+    const p = resolveProvider(c, req.providerKey);
+    return p && p.entryPoints.includes(req.entryPoint) ? p : null;
+  }
+  if (req.providerKey) return resolveProvider(c, req.providerKey);
+  if (req.entryPoint) return resolveProviderForEntryPoint(c, req.entryPoint);
+  return null;
+}
+
+/** THE decision for a provider integration. Never throws: every failure is a closed state. */
+export async function decideIntegrationAgreement(req: DecideRequest, deps: GovernanceDeps = {}): Promise<TpigDecision> {
+  try {
+    if (typeof req.organizationId !== 'string' || !UUID.test(req.organizationId)) return decision('tenant_unresolved');
+    const c = deps.catalogue ?? getAgreementCatalogue();
+    const p = resolveRequestProvider(c, req);
+    if (!p) return decision('provider_unresolved', { providerKey: req.providerKey ?? null });
+    const a = resolveAgreement(c, p.agreementId);
+    if (!a || a.kind !== 'provider' || a.providerKey !== p.key) {
+      return decision('agreement_unavailable', { providerKey: p.key, agreementId: p.agreementId });
+    }
+    if (a.status !== 'approved') return decideFromRows({ agreement: a, providerKey: p.key, rows: [], now: new Date(0) });
+    const rows = await (deps.read ?? readTpigRows)(req.organizationId, TPIG_PROVIDER_CAPABILITY, tpigProviderPlatform(p.key));
+    const transition = req.transition && !p.immediateSuspension ? { ...req.transition, policy: req.transition.policy ?? c.transition } : null;
+    return decideFromRows({
+      agreement: a, providerKey: p.key, rows, requestedScopes: req.requestedScopes, transition,
+      now: (deps.now ?? (() => new Date()))(),
+    });
+  } catch {
+    return decision('unreadable', { providerKey: req.providerKey ?? null });
+  }
+}
+
+/** The general TPIG acknowledgement (onboarding) decision for a company. Never throws. */
+export async function decideGeneralAcknowledgement(organizationId: unknown, deps: GovernanceDeps = {}): Promise<TpigDecision> {
+  try {
+    if (typeof organizationId !== 'string' || !UUID.test(organizationId)) return decision('tenant_unresolved');
+    const c = deps.catalogue ?? getAgreementCatalogue();
+    const a = resolveAgreement(c, c.generalAgreementId);
+    if (!a || a.kind !== 'general') return decision('agreement_unavailable', { agreementId: c.generalAgreementId });
+    if (a.status !== 'approved') return decideFromRows({ agreement: a, providerKey: null, rows: [], now: new Date(0) });
+    const rows = await (deps.read ?? readTpigRows)(organizationId, TPIG_GENERAL_CAPABILITY, TPIG_GENERAL_PLATFORM);
+    return decideFromRows({ agreement: a, providerKey: null, rows, now: (deps.now ?? (() => new Date()))() });
+  } catch {
+    return decision('unreadable');
+  }
+}
+
+// ── Enforcement ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Rollout mode (no Production enforcement change in Phase B, directive §3/§16):
+ *   'enforce' - a closed decision refuses the operation (TpigAgreementRequired / TpigAgreementUnreadable);
+ *   'observe' - the decision is computed and logged (counts/states only), the operation proceeds;
+ *   'off'     - DEFAULT, and any other value: the gate is not consulted at all (today's behaviour, unchanged).
+ * Only the exact strings 'enforce' / 'observe' select those modes.
+ */
+export type TpigEnforcementMode = 'off' | 'observe' | 'enforce';
+export function tpigEnforcementMode(env: Record<string, string | undefined> = process.env): TpigEnforcementMode {
+  try {
+    const v = env.TPIG_ENFORCEMENT_MODE;
+    return v === 'enforce' ? 'enforce' : v === 'observe' ? 'observe' : 'off';
+  } catch {
+    return 'off';
+  }
+}
+
+export class TpigAgreementRequired extends Error {
+  constructor(readonly decision: TpigDecision) {
+    super(`integration agreement required (${decision.providerKey ?? 'unknown provider'}: ${decision.state})`);
+    this.name = 'TpigAgreementRequired';
+  }
+}
+export class TpigAgreementUnreadable extends Error {
+  constructor(readonly decision: TpigDecision) {
+    super(`integration agreement could not be verified (${decision.providerKey ?? 'unknown provider'})`);
+    this.name = 'TpigAgreementUnreadable';
+  }
+}
+
+export interface AssertResult { mode: TpigEnforcementMode; decision: TpigDecision | null }
+
+/**
+ * THE enforcement call for every entry point. In 'enforce' a closed decision throws; 'unreadable' throws the
+ * distinct TpigAgreementUnreadable (503, never "not accepted"). In 'off' nothing is read.
+ */
+export async function assertIntegrationAgreement(
+  req: DecideRequest,
+  deps: GovernanceDeps & { env?: Record<string, string | undefined>; log?: (line: Record<string, unknown>) => void } = {},
+): Promise<AssertResult> {
+  const mode = tpigEnforcementMode(deps.env);
+  if (mode === 'off') return { mode, decision: null };
+  const d = await decideIntegrationAgreement(req, deps);
+  if (mode === 'observe') {
+    try { (deps.log ?? ((l) => console.info('[tpig] observe', JSON.stringify(l))))({ provider: d.providerKey, state: d.state, allowed: d.allowed }); } catch { /* logging never decides */ }
+    return { mode, decision: d };
+  }
+  if (d.allowed) return { mode, decision: d };
+  if (d.state === 'unreadable') throw new TpigAgreementUnreadable(d);
+  throw new TpigAgreementRequired(d);
+}
+
+/** Map an enforcement error to an HTTP answer (routes use this; never leaks another tenant's data). */
+export function tpigErrorResponse(e: unknown): { status: number; body: Record<string, unknown> } | null {
+  if (e instanceof TpigAgreementUnreadable) {
+    return { status: 503, body: { error: 'INTEGRATION_AGREEMENT_UNREADABLE', provider: e.decision.providerKey } };
+  }
+  if (e instanceof TpigAgreementRequired) {
+    return {
+      status: 403,
+      body: {
+        error: 'INTEGRATION_AGREEMENT_REQUIRED', provider: e.decision.providerKey, state: e.decision.state,
+        agreementId: e.decision.agreementId, agreementVersion: e.decision.agreementVersion,
+        ...(e.decision.missingScopes.length ? { missingScopes: e.decision.missingScopes } : {}),
+      },
+    };
+  }
+  return null;
+}

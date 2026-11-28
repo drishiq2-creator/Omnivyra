@@ -4,6 +4,7 @@ import { requireCompanyAccess } from '../../../backend/middleware/authMiddleware
 import { getActiveProperty, getActiveSearchConsoleProperty } from '../../../backend/services/analyticsIntegrationService';
 import { enqueueManualSync, getManualSyncStatus, type ManualSyncTicket } from '../../../backend/services/analyticsManualSync';
 import { getSupabaseUserFromRequest } from '../../../backend/services/supabaseAuthService';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 
 /**
  * Manual "Sync now" for Google Analytics / Search Console.
@@ -67,6 +68,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       error: capability === 'google_search_console' ? 'no_active_search_console_property' : 'no_active_property',
     });
   }
+
+  // TPIG (Phase B, WS-C) USE gate: a manual sync is a USE of the Google integration; nothing is queued while the
+  // company's agreement for this capability is not in force (central 403/503). Mode 'off' (default): reads nothing.
+  if (await refuseIfNoIntegrationAgreement(res, { organizationId: companyId, providerKey: `analytics:${capability}` })) return;
 
   const ticket = await enqueueManualSync(companyId, source);
   console.log('[ANALYTICS-FORCE-SYNC]', {

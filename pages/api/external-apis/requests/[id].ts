@@ -13,6 +13,7 @@ import {
 } from '../../../../backend/services/rbacService';
 import { getLegacySuperAdminSession } from '../../../../backend/services/superAdminSession';
 import { isEnvVarName } from '../../../../backend/security/credentialSafety';
+import { refuseIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
 import {
   findNewSecretShapedEntries,
   secretInMapError,
@@ -180,6 +181,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         const badKeys = findNewSecretShapedEntries(requestRow[field], {});
         if (badKeys.length > 0) return res.status(400).json(secretInMapError(field, badKeys));
       }
+      // TPIG (Phase B, WS-C): Super Admin approval is NOT the company's acceptance - both are required. THE central
+      // gate checks the REQUESTING company's custom-API agreement (tenantCompanyId: the request row's own company)
+      // before anything is provisioned; a refusal writes nothing (the request stays in its current status).
+      // Mode 'off' (default) returns before any read.
+      if (await refuseIfNoIntegrationAgreement(res,
+        { organizationId: tenantCompanyId, providerKey: 'custom_api:tenant_defined', entryPoint: 'external_api:request_approval' })) return;
       await saveTenantPlatformConfig({
         name: requestRow.name,
         base_url: requestRow.base_url,

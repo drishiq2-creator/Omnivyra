@@ -3,6 +3,7 @@ import { assertTenantDataAck, TenantDataAckRequired, TenantDataAckUnreadable } f
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireExternalApiAccess } from '../../../backend/apiHandlers/externalApis/indexShared';
 import { requireTenantAccess } from '../../../backend/security/TenantGuard';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 import {
   configureProviderCredential,
   readProviderCredentialStatus,
@@ -121,6 +122,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         throw e;
       }
       const body = (req.body ?? {}) as { provider?: string; credentials?: unknown };
+      // TPIG (Phase B, WS-C): next to (never instead of) the data-controller acknowledgement, THE central gate checks
+      // the data vendor's own agreement (entry point lead_source:<provider> -> data_vendor:<provider>) for the verified
+      // tenant before the key is stored. Reading and REVOKING are never gated. Mode 'off' (default) returns before any read.
+      if (await refuseIfNoIntegrationAgreement(res,
+        { organizationId: tenantId, entryPoint: `lead_source:${String(body.provider ?? '').trim()}` })) return;
       const result = await configureProviderCredential({
         companyId: tenantId,
         providerId: String(body.provider ?? ''),

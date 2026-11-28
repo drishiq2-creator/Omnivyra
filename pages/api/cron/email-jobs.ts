@@ -42,7 +42,9 @@ import { logger } from '../../../backend/services/logger';
 import {
   buildSendEnvelopeFromClaim,
   computeNextAttemptAt,
+  TPIG_AGREEMENT_NOTICE_TEMPLATE,
 } from '../../../backend/services/emailJobsService';
+import { tpigRecipientDecision } from '../../../backend/services/tpig/emailRecipientAllowlist';
 import { bearerTokenMatches } from '../../../backend/security/constantTimeEqual';
 
 const BATCH_SIZE = 20;
@@ -113,10 +115,21 @@ async function finalize(
   }
 }
 
-async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' | 'decode_failed'> {
+async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' | 'decode_failed' | 'skipped'> {
   await emitEvent(job.id, 'claimed', null, { worker_retry_count: job.retry_count });
   if (job.retry_count > 0) {
     await emitEvent(job.id, 'retried', null, { attempt: job.retry_count + 1 });
+  }
+
+  // TPIG Phase B: the test-recipient allowlist is enforced AGAIN here, immediately before any send, for the TPIG
+  // notice type ONLY (invites are untouched). Outside VERCEL_ENV=production only allowlisted addresses are
+  // deliverable; a blocked job is dead-lettered with a visible SKIPPED reason and never reaches the Edge Function.
+  if (job.job_type === TPIG_AGREEMENT_NOTICE_TEMPLATE || job.template_key === TPIG_AGREEMENT_NOTICE_TEMPLATE) {
+    const decision = tpigRecipientDecision(job.recipient_email);
+    if (decision.deliverable !== true) {
+      await finalize(job.id, 'dead', { error: `SKIPPED:${decision.reason}` });
+      return 'skipped';
+    }
   }
 
   // Backwards-compat: legacy rows pre-rendered subject+html and lack a template_key.
@@ -208,6 +221,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     failed: 0,
     dead_lettered: 0,
     decode_failed: 0,
+    skipped: 0,
   };
 
   try {
@@ -228,6 +242,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       if (result === 'sent') summary.sent += 1;
       else if (result === 'failed') summary.failed += 1;
       else if (result === 'dead') summary.dead_lettered += 1;
+      else if (result === 'skipped') summary.skipped += 1;
       else summary.decode_failed += 1;
     }
 

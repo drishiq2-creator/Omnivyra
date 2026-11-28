@@ -1,0 +1,15 @@
+{
+  "$comment": "DRAFT FIXTURE for development and tests ONLY. This is NOT agreement wording and must never be shown to a customer as one. status 'draft' can never satisfy a TPIG acceptance or activation gate. Counsel replaces this file with approved text (a new version, status 'approved').",
+  "agreementId": "tpig-general",
+  "kind": "general",
+  "providerKey": null,
+  "version": "draft-fixture-0",
+  "status": "draft",
+  "publishedAt": "2026-11-27T00:00:00.000Z",
+  "material": true,
+  "title": "[DRAFT FIXTURE] Third-Party Integration Governance acknowledgement",
+  "sections": [
+    { "heading": "[DRAFT FIXTURE] Placeholder", "body": "[DRAFT FIXTURE - NOT AGREEMENT TEXT - PENDING COUNSEL] This placeholder exists so the governance system can be built and tested. It states no terms." }
+  ],
+  "scopes": []
+}
