@@ -37,7 +37,7 @@ import type { ScreenFn } from '../../services/prospectImportReview/screen';
 import { resolveDailyCap } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import {
-  decideNextPage, reportClose, reportPause, submitPage,
+  decideNextPage, isLeaseManaged, reportClose, reportPause, submitPage,
   type LoopRefusal, type NextDecision, type ReportResult, type SubmitResult,
 } from '../../services/salesNav/loop';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
@@ -142,6 +142,30 @@ async function sessionMemberOwnsRun(
   return true;
 }
 
+/**
+ * Review3 R3-8: a LEGACY run (lease_generation 0 - no lease was ever taken, so no lease function ever checked the
+ * caller) is driven only by a session whose user has bound the run's OWN member - the same rule as the lease (S4-3).
+ * Before this, user B of the same company could /next, /pages, /pause or /close user A's legacy run by its id. A
+ * lease-managed run is bound already: its lease was claimed through sessionMemberOwnsRun and every engine call is
+ * fenced to that claimant. A missing run id / run is left to the handler's own 400 / 404.
+ */
+async function legacyRunOwnedBySession(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<boolean> {
+  const runId = runIdOf(req);
+  if (!runId) return true;
+  const run = await loadRun(a.ctx.organizationId, runId, a.store);
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!run || isLeaseManaged(run)) return true;
+  const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!member || run.member_id !== member) {
+    res.status(403).json({ error: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    return false;
+  }
+  return true;
+}
+
 const memberUrn = (id: string) => `urn:li:fsd_profile:${id}`;
 
 /**
@@ -232,6 +256,7 @@ const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({
 export async function nextHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   const d = await decideNextPage(a.ctx, runIdOf(req), {
     route: 'extension', attestedMemberId: b.attestedMemberId, lease: leaseOf(a.s, b),
@@ -268,6 +293,7 @@ export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, de
   const a = await authed(req, res, deps);
   if (!a) return;
   if (legalStop(res, deps)) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   const out = await submitPage(a.ctx, runIdOf(req), {
     route: 'extension', pageIndex: b.pageIndex, finalUrl: b.finalUrl, outcome: b.outcome, unknownCode: b.unknownCode,
@@ -293,6 +319,7 @@ export async function pauseHandler(req: NextApiRequest, res: NextApiResponse, de
   const a = await authed(req, res, deps, 'report-outcome');
   if (!a) return;
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   return report(res, await reportPause(a.ctx, runIdOf(req), {
     route: 'extension', status: b.status, code: b.code, lease: leaseOf(a.s, b), pageDisposition: b.pageDisposition,
@@ -304,6 +331,7 @@ export async function closeHandler(req: NextApiRequest, res: NextApiResponse, de
   const a = await authed(req, res, deps, 'report-outcome');
   if (!a) return;
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
+  if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   const b = body(req);
   return report(res, await reportClose(a.ctx, runIdOf(req),
     { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt, lease: leaseOf(a.s, b), pageDisposition: b.pageDisposition },

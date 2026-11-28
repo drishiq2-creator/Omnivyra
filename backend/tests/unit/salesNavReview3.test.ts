@@ -153,3 +153,61 @@ describe('R3-3 / W3: an engine-reported pause / close may say its reserved page 
     expect(extensionLeaseOwner(SESSION, INSTANCE)).toMatch(/^ext:/);
   });
 });
+
+describe('R3-8: a LEGACY run (generation 0) is driven only by a session bound to the run\'s own member', () => {
+  const USER_B = 'user-b';
+  const M2 = 'ACoAAAreviewThreeB01';
+  const SESSION_B = { userId: USER_B, orgId: ORG, expiresAt: 9e12, hmacNonce: 'nb' };
+  async function withUserB(w: W) {
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER_B }, 'extension', M2, { table: w.db.table });
+    return { ...w.extDeps, auth: async () => ({ session: SESSION_B }) } as SalesNavExtensionDeps;
+  }
+  const pageBody = { pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 2, reader_version: 'snr-1',
+    leads: [{ lead_key: 'keyB00001', full_name: 'Lead B', title: 'T', company_name: 'C' }] };
+
+  it('the scenario exists: user A\'s run is legacy (no lease ever taken) and user B is an active session of the SAME company', async () => {
+    const w = await world();
+    await withUserB(w);
+    expect(w.run()).toMatchObject({ lease_generation: 0, member_id: M1, organization_id: ORG });
+  });
+  it('user B: /next, /pages, /pause and /close are refused 403 and change NOTHING (no consume, no ingest, still running)', async () => {
+    const w = await world();
+    const depsB = await withUserB(w);
+    const { pagesHandler } = await import('../../apiHandlers/salesNav/extensionRoutes');
+    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    await nextHandler(n.req, n.res, depsB);
+    expect(n.res._status).toBe(403);
+    expect(n.res._json).toEqual({ error: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    const p = call({ ...pageBody, attestedMemberId: URN }, { id: w.runId });
+    await pagesHandler(p.req, p.res, depsB);
+    expect(p.res._json).toEqual({ error: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    const pa = call({ status: 'auth_expired', code: 'checkpoint' }, { id: w.runId });
+    await pauseHandler(pa.req, pa.res, depsB);
+    expect(pa.res._status).toBe(403);
+    const c = call({ status: 'failed', code: 'transport_error' }, { id: w.runId });
+    await closeHandler(c.req, c.res, depsB);
+    expect(c.res._status).toBe(403);
+    expect(w.quota).not.toHaveBeenCalled();
+    expect(w.run()).toMatchObject({ status: 'running', pages_read: 0 });
+    expect(w.run().pending_page_index ?? null).toBeNull();
+  });
+  it('CONTROL: user A (bound to the run\'s member) drives and closes the same legacy run', async () => {
+    const w = await world();
+    await withUserB(w);
+    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);
+    expect(n.res._json).toMatchObject({ command: 'read', pageIndex: 0 });
+    const c = call({ status: 'failed', code: 'transport_error' }, { id: w.runId });
+    await closeHandler(c.req, c.res, w.extDeps);
+    expect(c.res._json).toEqual({ closed: true });
+    expect(w.run()).toMatchObject({ status: 'failed', status_code: 'transport_error' });
+  });
+  it('CONTROL: a second user bound to the SAME member is the same member owner (accepted, as for the lease)', async () => {
+    const w = await world();
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: 'user-c' }, 'extension', M1, { table: w.db.table });
+    const depsC = { ...w.extDeps, auth: async () => ({ session: { userId: 'user-c', orgId: ORG, expiresAt: 9e12, hmacNonce: 'nc' } }) } as SalesNavExtensionDeps;
+    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    await nextHandler(n.req, n.res, depsC);
+    expect(n.res._json).toMatchObject({ command: 'read' });
+  });
+});
