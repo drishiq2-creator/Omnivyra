@@ -1,0 +1,75 @@
+-- ROLLBACK for 20270315000010_rpa_tenant_session_store.sql — STRUCTURE ONLY.
+--
+-- Restores the pre-image of rpa_sessions' structure:
+--   * drops rpa_sessions_at_rest_chk, rpa_sessions_session_state_chk,
+--     rpa_sessions_reauth_reason_chk;
+--   * recreates uq_rpa_sessions_org_platform (organization_id, platform) and drops
+--     uq_rpa_sessions_org_platform_account;
+--   * drops provider_account_id, encryption_key_id, session_state, reauth_reason,
+--     revoked_at.
+--
+-- NOT restored (by design):
+--   * the at-rest scrub. Plaintext was never copied anywhere and must not come back;
+--     invalidated rows stay markers and their organisations log in again.
+--   * client privileges. The REVOKE from PUBLIC/anon/authenticated is kept: re-granting
+--     a credential table to client roles is never a rollback step (prod pre-image for
+--     rpa_sessions is the 20270204000000 narrowing).
+--   * audit_events rows written by the scrub (the record of what was invalidated).
+--
+-- REFUSES when the old key cannot hold the data: more than one row per
+-- (organization_id, platform) — i.e. a tenant connected several provider accounts.
+-- Resolve by revoking the extra accounts through rpaSessionStore.revokeRpaSession
+-- first (an operator decision), then re-run.
+--
+-- After rollback, code older than this branch reads active envelopes as opaque jsonb;
+-- that code must not be redeployed while RPA login is enabled (owner #17 keeps it off).
+
+BEGIN;
+
+DO $guard$
+DECLARE
+  v_dupes bigint;
+BEGIN
+  SELECT count(*) INTO v_dupes FROM (
+    SELECT 1 FROM public.rpa_sessions GROUP BY organization_id, platform HAVING count(*) > 1
+  ) d;
+  IF v_dupes <> 0 THEN
+    RAISE EXCEPTION 'rollback of 20270315000010 refused: % (organization_id, platform) pair(s) hold more than one provider account', v_dupes;
+  END IF;
+END
+$guard$;
+
+ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_at_rest_chk;
+ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_session_state_chk;
+ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_reauth_reason_chk;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rpa_sessions_org_platform
+  ON public.rpa_sessions (organization_id, platform);
+DROP INDEX IF EXISTS public.uq_rpa_sessions_org_platform_account;
+
+ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS provider_account_id;
+ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS encryption_key_id;
+ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS session_state;
+ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS reauth_reason;
+ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS revoked_at;
+
+COMMENT ON TABLE public.rpa_sessions IS
+  'Playwright storageState blobs per (org, platform). Seeded by the RPA '
+  'auth bootstrapping flow; consumed by rpaSessionStore at task launch.';
+
+DO $post$
+BEGIN
+  IF to_regclass('public.uq_rpa_sessions_org_platform') IS NULL
+     OR to_regclass('public.uq_rpa_sessions_org_platform_account') IS NOT NULL
+     OR EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'rpa_sessions'
+                   AND column_name IN ('provider_account_id', 'encryption_key_id', 'session_state', 'reauth_reason', 'revoked_at'))
+     OR EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conrelid = 'public.rpa_sessions'::regclass
+                   AND conname IN ('rpa_sessions_at_rest_chk', 'rpa_sessions_session_state_chk', 'rpa_sessions_reauth_reason_chk')) THEN
+    RAISE EXCEPTION 'rollback of 20270315000010 postcondition failed';
+  END IF;
+END
+$post$;
+
+COMMIT;
