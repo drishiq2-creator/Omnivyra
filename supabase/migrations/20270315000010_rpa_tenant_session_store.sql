@@ -273,8 +273,14 @@ BEGIN
       END IF;
     END LOOP;
   END LOOP;
-  IF EXISTS (SELECT 1 FROM information_schema.role_table_grants
-              WHERE table_schema = 'public' AND table_name = 'rpa_sessions' AND grantee = 'PUBLIC') THEN
+  -- PUBLIC from the ACL itself (grantee oid 0). information_schema.role_table_grants
+  -- shows only grants the CURRENT role can see (its own / its roles'), so it is not a
+  -- proof that PUBLIC holds nothing (review2 S3-8).
+  IF EXISTS (SELECT 1
+               FROM pg_class c
+               CROSS JOIN LATERAL aclexplode(c.relacl) a
+              WHERE c.oid = 'public.rpa_sessions'::regclass
+                AND a.grantee = 0) THEN
     v_held := v_held || 'PUBLIC';
   END IF;
   IF array_length(v_held, 1) IS NOT NULL THEN

@@ -89,6 +89,13 @@ describe('20270315000010 static contract', () => {
     expect(mig).toContain('$post$');
   });
 
+  it('review2 S3-8: the PUBLIC postcondition reads the ACL (aclexplode, grantee 0), not information_schema', () => {
+    const post = mig.slice(mig.indexOf('DO $post$'), mig.lastIndexOf('$post$'));
+    expect(post).toMatch(/aclexplode\(c\.relacl\)/);
+    expect(post).toMatch(/c\.oid = 'public\.rpa_sessions'::regclass\s+AND a\.grantee = 0/);
+    expect(post).not.toMatch(/information_schema\.role_table_grants/);
+  });
+
   it('rollback: structure only, refuses when the old key cannot hold the rows, never re-grants', () => {
     expect(rb).toMatch(/HAVING count\(\*\) > 1/);
     expect(rb).toContain("RAISE EXCEPTION 'rollback of 20270315000010 refused");
