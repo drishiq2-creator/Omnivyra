@@ -127,6 +127,18 @@ describe('redactUrlsInText', () => {
     expect(redactUrlsInText('x'.repeat(500)).length).toBe(300);
     expect(redactUrlsInText('a https://h.example/p?t=1 and wss://w.example/s#k end')).toBe('a https://h.example/p and wss://w.example/s end');
   });
+  it('review LOW 8: token-like PATH segments and scheme-less URLs are redacted too; controls: route words and plain text stay', () => {
+    expect(redactUrlsInText('at https://www.linkedin.com/checkpoint/challenge/AQGx7kP2mN9qR4tY8vB3wZ/next'))
+      .toBe('at https://www.linkedin.com/checkpoint/challenge/:redacted/next');
+    expect(redactUrlsInText('goto www.linkedin.com/sales/lead/ACwAAA123,NAME_SEARCH,tok?x=1 failed'))
+      .toBe('goto www.linkedin.com/sales/lead/:redacted failed');
+    expect(redactUrlsInText('fetch //cdn.example.com/a/b?sig=SECRET')).toBe('fetch //cdn.example.com/a/b');
+    // controls
+    expect(redactUrlsInText('https://www.linkedin.com/sales/lists/people/4242?page=2')).toBe('https://www.linkedin.com/sales/lists/people/4242');
+    expect(redactUrlsInText('https://www.linkedin.com/feed/update/urn:li:activity:7123456789012345678/')).toBe('https://www.linkedin.com/feed/update/urn:li:activity:7123456789012345678/');
+    expect(redactUrlsInText('elementHandle.click: Target page, context or browser has been closed')).toBe('elementHandle.click: Target page, context or browser has been closed');
+    expect(redactUrlsInText('net::ERR_TUNNEL_CONNECTION_FAILED')).toBe('net::ERR_TUNNEL_CONNECTION_FAILED');
+  });
 });
 
 describe('check:ssrf flags browser navigations to a dynamic URL (Agent E)', () => {

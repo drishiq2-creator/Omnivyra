@@ -400,6 +400,18 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     expect(logs.join('\n')).not.toContain('SECRETHTTPONLY123');
     // CONTROL: the session cookie was really there, and the page script really wrote document.cookie into the row
     expect((await s.h.context.cookies()).find((c: any) => c.name === 'li_at')?.value).toBe('SECRETHTTPONLY123');
+    // review LOW 8 - what the BOUNDARY provides (not merely what HttpOnly provides):
+    //  (1) OUR code cannot read the HttpOnly session cookie either: the isolated world's document.cookie lacks it
+    const ours = await s.h.target.evaluator.evaluateJson('document.cookie');
+    expect(ours.ok).toBe(true);
+    expect((ours as any).json).toContain('SECRETJS456');            // the world really reads cookies (control)
+    expect((ours as any).json).not.toContain('SECRETHTTPONLY123');
+    //  (2) no cookie value reaches diagnostics: the route guard's and the proxy's records are hosts / verdicts only
+    expect(JSON.stringify({ blocked: s.h.blockedHosts(), egress: secureLaunch.egress.stats() })).not.toMatch(/SECRET/);
+    //  (3) every field the page can fill is bounded by the schema (title <= 300)
+    expect(out.leads[0].title.length).toBeLessThanOrEqual(300);
+    //  STATED LIMIT: a NON-HttpOnly value (JSESSIONID, localStorage) the page writes into a row DOES flow into the
+    //  lead text (RESULT-REPORTING 12.15) - asserted so the limit cannot silently change
     expect(out.leads[0].title).toContain('SECRETJS456');
     for (const sp of spies) sp.mockRestore();
     await s.h.close();

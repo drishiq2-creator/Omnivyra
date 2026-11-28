@@ -664,3 +664,13 @@ Two pieces are built and tested but have **no production caller** at this head:
 - `openSalesNavReaderSession` is not yet called by the worker dispatch. A wires it per 12.4, and until then no Sales Navigator page is read by the worker at all.
 
 Nothing in this contract is active for Sales Navigator in Production until both land.
+
+### 12.15 Page-visible secrets in lead text; error-text redaction (security review LOW 8)
+- **Stated limit.** A hostile page can write any value it can read into a row's text: non-HttpOnly cookies such as `JSESSIONID` (LinkedIn's CSRF token, `ajax:<digits>`) and `localStorage`. That value then flows into `headline` / `title` / `company_name` / `location` (<= 300 characters each) and is stored as lead evidence. Adversarial 9.12 asserts this, so the limit cannot change silently.
+- What the boundary guarantees:
+  - the HttpOnly session cookie (`li_at`) is unreadable by page scripts **and by our own isolated world**;
+  - no cookie value reaches diagnostics, logs or error text;
+  - every field is bounded by the schema.
+- **Decision:** document the limit; do **not** add a worker-only rejection. Register E-Q2 binds both engines to ONE per-lead rule (`fromWire`), so a worker-only token filter would make the engines diverge.
+  - Proposal for the `ingestAdapter.fromWire` owner (shared, both engines): drop and count a text field whose value matches `/\bajax:\d{10,}\b/` or contains a run of 40 or more base64url characters with no whitespace. This is an owner decision because it changes stored evidence for both engines.
+- `redactUrlsInText` now also redacts URLs **without a scheme** (`host.tld/path`, `//host/path`). A token-like **path** segment (`/checkpoint/challenge/<token>`, `/sales/lead/<id>,<search>,<token>`) becomes `:redacted`. Route words, numeric ids and `urn:` segments are kept. Unit cases cover both, each with controls.

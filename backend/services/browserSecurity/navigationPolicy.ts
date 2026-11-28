@@ -90,12 +90,30 @@ export function isLinkedinAuthPage(url: unknown): boolean {
   return Boolean(u && isAuthPage(u));
 }
 
+/** A path segment that looks like a token (a signed / random id), not a route word. */
+function tokenLikeSegment(seg: string): boolean {
+  if (!seg) return false;
+  if (seg.includes(',')) return true;                       // /sales/lead/<id>,<search>,<authToken>
+  if (seg.length >= 40) return true;
+  return seg.length >= 16 && /[A-Za-z]/.test(seg) && /\d/.test(seg) && /^[A-Za-z0-9_\-.~%=+]+$/.test(seg);
+}
+
+// scheme://host/path?q, //host/path, or host.tld/path - the scheme is optional (security review LOW 8)
+const URLISH = /(?:\b([a-z][a-z0-9+.-]*:)\/\/|(?<![\w.\/-])\/\/)?((?:[a-z0-9-]+\.)+[a-z]{2,63}(?::\d{1,5})?)(\/[^\s'"<>?#]*)?([?#][^\s'"<>]*)?/gi;
+
 /**
- * Error text that may leave the worker (a result's `error`, a log line): every URL in it is cut to origin + path, so
- * a token in a redirect URL's query or fragment never travels; then the first line, at most `max` characters.
+ * Error text that may leave the worker (a result's `error`, a log line). Every URL in it, with or without a scheme,
+ * is cut to host + path: the query and fragment are dropped, and a path segment that looks like a token
+ * (`/checkpoint/challenge/<token>`, `/sales/lead/<id>,<search>,<token>`) becomes `:redacted`. Then the first line, at
+ * most `max` characters.
  */
 export function redactUrlsInText(text: unknown, max = 300): string {
   const first = String(text ?? '').split(/\r?\n/)[0];
-  const cut = first.replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s'"<>?#]*)[?#][^\s'"<>]*/gi, '$1');
+  const cut = first.replace(URLISH, (whole, scheme: string | undefined, host: string, p: string | undefined, q: string | undefined) => {
+    if (!p && !q) return whole;
+    const prefix = scheme ? `${scheme}//` : (whole.startsWith('//') ? '//' : '');
+    const path = (p ?? '').split('/').map((seg) => (tokenLikeSegment(seg) ? ':redacted' : seg)).join('/');
+    return `${prefix}${host}${path}`;
+  });
   return cut.slice(0, max);
 }
