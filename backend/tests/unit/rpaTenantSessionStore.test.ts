@@ -109,6 +109,11 @@ jest.mock('../../services/browserRuntime/browserLauncher', () => ({
   releaseBrowserResources: async () => ({}),
 }));
 jest.mock('../../services/rpaWorker/rpaArtifactStore', () => ({ saveRpaArtifact: async () => null }));
+// Workstream B: the runner verifies the page's logged-in account before any step; R4 here is about WHICH stored
+// state is handed to Playwright, so the identity verdict is 'match' (the gate itself: rpaSessionIdentity.test.ts).
+jest.mock('../../services/rpaWorker/rpaSessionIdentity', () => ({
+  verifyRpaSessionIdentity: jest.fn(async () => ({ verdict: 'match' })),
+}));
 jest.mock('../../services/rpaWorker/rpaCancellationChecker', () => {
   class RpaCancelledError extends Error {}
   return { makeCancellationChecker: () => async () => false, RpaCancelledError };

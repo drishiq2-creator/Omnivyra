@@ -12,6 +12,7 @@ import { recordMetric } from '../systemHealthMetricsService';
  */
 export const RPA_SESSION_ACCOUNT_UNBOUND = 'RPA_SESSION_ACCOUNT_UNBOUND';
 import { detectLoginWall } from './rpaLoginWall';
+import { verifyRpaSessionIdentity } from './rpaSessionIdentity';
 import { resolveSelector, waitForAny, type ResolverCandidate } from './selectorResolver';
 import { makeCancellationChecker, RpaCancelledError, type CancellationChecker } from './rpaCancellationChecker';
 import { saveRpaArtifact } from './rpaArtifactStore';
@@ -209,6 +210,22 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
     if (detectLoginWall(task.platform, { url: landedUrl }).loginWall) {
       await markRpaSessionReauthRequired(sessionKey, 'login_wall', { source: 'rpa_runner' }, restored.version);
       return { success: false, error: 'RPA_SESSION_LOGIN_WALL' };
+    }
+
+    // Workstream B (activation prerequisite 1, worker side): the account logged in on the page must BE the bound
+    // provider account before anything is touched. A different account -> the session is wiped (fenced on the
+    // restored version, reauth_required) and the task refused; no readable identity, or no identity probe for the
+    // platform -> refused, nothing wiped. All definite failures: nothing was interacted with.
+    const identity = await verifyRpaSessionIdentity(task.platform, sessionKey.providerAccountId, page);
+    if (identity.verdict === 'mismatch') {
+      await markRpaSessionReauthRequired(sessionKey, 'account_mismatch', { source: 'rpa_runner' }, restored.version);
+      return { success: false, error: identity.code };
+    }
+    if (identity.verdict !== 'match') {
+      console.warn(`[rpaPlaywrightRunner] ${identity.code}: restored session not used`, {
+        organizationId: task.organization_id, platform: task.platform, actionId: task.action_id,
+      });
+      return { success: false, error: identity.code };
     }
 
     for (const step of script.steps) {
