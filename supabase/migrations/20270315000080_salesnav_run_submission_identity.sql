@@ -103,6 +103,10 @@ ALTER TABLE public.salesnav_extraction_runs VALIDATE CONSTRAINT salesnav_extract
 ALTER TABLE public.salesnav_extraction_runs VALIDATE CONSTRAINT salesnav_extraction_runs_execution_mode;
 ALTER TABLE public.salesnav_extraction_runs VALIDATE CONSTRAINT salesnav_extraction_runs_workflow_ids;
 
+-- LIVE TABLE (F review B80-3): built under this transaction's lock_timeout (5s) / statement_timeout (60s); it holds a
+-- SHARE lock (writes wait) for the build. BEFORE APPLY, check the table's size through the D4 plan's read-only path
+-- (docs/automation-control-plane/D4-production-read-plan.md: pg_total_relation_size + row count, read-only) - if it is
+-- not small, apply in a low-traffic window. Not run by this migration's author.
 CREATE UNIQUE INDEX IF NOT EXISTS salesnav_extraction_runs_submission_key_uq
   ON public.salesnav_extraction_runs USING btree (organization_id, submission_key)
   WHERE submission_key IS NOT NULL;
@@ -168,12 +172,24 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- no client privilege on the table (073: service_role only); this migration grants clients nothing
-  SELECT count(*) INTO v_n FROM information_schema.role_table_grants
-   WHERE table_schema = 'public' AND table_name = 'salesnav_extraction_runs' AND grantee IN ('anon', 'authenticated', 'PUBLIC');
+  -- no client privilege on the table OR any of its columns (073: service_role only; F review B80-2: read the ACLs
+  -- themselves - information_schema.role_table_grants does not prove PUBLIC/anon hold nothing). Grantee 0 = PUBLIC.
+  SELECT count(*) INTO v_n FROM (
+    SELECT (aclexplode(c.relacl)).grantee AS g FROM pg_class c WHERE c.oid = 'public.salesnav_extraction_runs'::regclass
+    UNION ALL
+    SELECT (aclexplode(a.attacl)).grantee FROM pg_attribute a
+     WHERE a.attrelid = 'public.salesnav_extraction_runs'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL
+  ) x
+   WHERE x.g = 0 OR x.g IN (SELECT oid FROM pg_roles WHERE rolname IN ('anon', 'authenticated'));
   IF v_n <> 0 THEN
-    RAISE EXCEPTION 'SRSI postcondition: salesnav_extraction_runs has % client privilege(s); expected none', v_n;
+    RAISE EXCEPTION 'SRSI postcondition: salesnav_extraction_runs has % client (PUBLIC/anon/authenticated) ACL entr(y/ies); expected none', v_n;
   END IF;
+  FOREACH c IN ARRAY ARRAY['submission_key', 'submission_source', 'execution_mode', 'workflow_execution_id', 'workflow_step_id'] LOOP
+    IF has_column_privilege('anon', 'public.salesnav_extraction_runs', c, 'SELECT, INSERT, UPDATE, REFERENCES')
+       OR has_column_privilege('authenticated', 'public.salesnav_extraction_runs', c, 'SELECT, INSERT, UPDATE, REFERENCES') THEN
+      RAISE EXCEPTION 'SRSI postcondition: a client role holds a privilege on salesnav_extraction_runs.%', c;
+    END IF;
+  END LOOP;
 
   RAISE NOTICE 'SRSI: 5 submission columns (service_role INSERT only), 4 validated CHECKs, 1 unique submission-key index; no client privileges.';
 END
