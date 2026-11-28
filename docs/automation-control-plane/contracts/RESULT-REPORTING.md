@@ -657,3 +657,10 @@ No workflow runs it today; `jest backend/tests` is wired to no workflow. Propose
 | BROWSER-RT-1 | `backend/services/ads/adsAcquisitionRunner.ts:41`, `:45` | `launchBrowser({ purpose: 'ads-acquisition' })` without proxy; bare `newContext()` |
 | BROWSER-RT-2 | `backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts:50`, `:51` | unproxied launch; bare `newContext()` |
 | BROWSER-RT-3 | `backend/services/rpaWorker/redditRpaHandler.ts:44`, `:45` | unproxied launch; bare `newContext()` |
+
+### 12.14 Not yet wired (security review LOW 7)
+Two pieces are built and tested but have **no production caller** at this head:
+- `validatePageEnvelope` is not yet called by the shared `submitPage`. B wires it with the diff in 12.2, which the Control Tower has sent to B. Until then only the worker enforces the envelope; the extension path does not.
+- `openSalesNavReaderSession` is not yet called by the worker dispatch. A wires it per 12.4, and until then no Sales Navigator page is read by the worker at all.
+
+Nothing in this contract is active for Sales Navigator in Production until both land.
