@@ -104,15 +104,29 @@ export interface CreateSecureContextOptions {
 
 const hostOf = (url: string) => { try { return new URL(url).hostname; } catch { return ''; } };
 
+/** A service worker's main / imported script fetch (`Service-Worker: script`) or a request issued by a worker. */
+export function isServiceWorkerRequest(req: any): boolean {
+  try {
+    const h = typeof req.headers === 'function' ? req.headers() : {};
+    if (String(h?.['service-worker'] ?? '').toLowerCase() === 'script') return true;
+  } catch { return true; }
+  try { if (typeof req.serviceWorker === 'function' && req.serviceWorker()) return true; } catch { return true; }
+  return false;
+}
+
 /**
  * The route guard's verdict for one request (security review MEDIUM 3). Exported so tests can layer fixtures UNDER
  * the guard (a fixture is served only when the guard would let the request leave):
+ *   - a service-worker script / worker request is aborted (isServiceWorkerRequest);
  *   - the request must belong to THIS context's one page: a popup's (or any other page's) requests - including its
  *     very first navigation - are aborted; a request with no frame (a worker's) is aborted;
  *   - a navigation request in ANY frame must be on the navigation allow-list; any other request on the
  *     sub-resource rule (requestAllowed).
  */
 export function guardVerdict(purpose: BrowsingPurpose, req: any, page: any): boolean {
+  // security review LOW-MEDIUM 4: a service-worker SCRIPT is never fetched (Playwright's serviceWorkers:'block' is a
+  // main-world override a page bypasses via ServiceWorkerContainer.prototype.register), nor any worker's request
+  if (isServiceWorkerRequest(req)) return false;
   let frame: any;
   try { frame = req.frame(); } catch { return false; }
   let owner: any;
@@ -131,7 +145,11 @@ export async function createSecureContext(browser: any, opts: CreateSecureContex
   const purpose = opts.purpose;
   const context = await browser.newContext({
     ...(opts.storageState ? { storageState: opts.storageState } : {}),
-    serviceWorkers: 'block', acceptDownloads: false, permissions: [], bypassCSP: false, ignoreHTTPSErrors: false,
+    // review LOW-MEDIUM 4: 'allow', NOT 'block'. Measured on Chromium 147: with 'block' Playwright only patches
+    // navigator.serviceWorker.register in the main world AND stops routing worker traffic, so a prototype-bypassed
+    // registration fetched /sw.js straight to the network (2 proxy CONNECTs, never seen by the route guard). With
+    // 'allow' every service-worker script fetch and worker request is ROUTED, and guardVerdict aborts it.
+    serviceWorkers: 'allow', acceptDownloads: false, permissions: [], bypassCSP: false, ignoreHTTPSErrors: false,
   });
   const blocked: string[] = [];
   let page: any = null;

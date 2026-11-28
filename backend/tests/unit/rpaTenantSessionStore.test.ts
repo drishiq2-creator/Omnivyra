@@ -385,8 +385,9 @@ describe('R4 restoration verifies identity before Playwright', () => {
     mockLaunch.mockResolvedValue(browserWith(page('https://www.linkedin.com/feed/'), contexts));
     const r = await runRpaScript(task(ACCT_2), SCRIPT);
     expect(r.success).toBe(true);
-    // exactly that state, in ONE policy-enforced context (service workers blocked, no downloads, no permissions)
-    expect(contexts).toEqual([{ storageState: stateWith(SECRET_2), serviceWorkers: 'block', acceptDownloads: false, permissions: [], bypassCSP: false, ignoreHTTPSErrors: false }]);
+    // exactly that state, in ONE policy-enforced context (no downloads, no permissions; service workers 'allow' so the
+    // route guard SEES and aborts every worker script - 'block' let it bypass routing, review LOW-MEDIUM 4)
+    expect(contexts).toEqual([{ storageState: stateWith(SECRET_2), serviceWorkers: 'allow', acceptDownloads: false, permissions: [], bypassCSP: false, ignoreHTTPSErrors: false }]);
   });
 
   it('a task that names no provider account is refused before any browser launch (review2 S3-3: own code + metric)', async () => {

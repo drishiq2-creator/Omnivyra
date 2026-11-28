@@ -89,6 +89,13 @@ describe('guardVerdict: every frame, one page (review MEDIUM 3)', () => {
     // the same URL as a non-navigation sub-resource is a host decision (allowed host)
     expect(guardVerdict('salesnav_read', req('https://www.linkedin.com/in/someone/'), page)).toBe(true);
   });
+  it('review LOW-MEDIUM 4: a service-worker script fetch or a worker-issued request is aborted; control: the same URL as a normal sub-resource passes', () => {
+    const sw = { ...req('https://www.linkedin.com/sw.js'), headers: () => ({ 'service-worker': 'script' }) };
+    expect(guardVerdict('salesnav_read', sw, page)).toBe(false);
+    const fromWorker = { ...req('https://www.linkedin.com/x.js'), serviceWorker: () => ({ url: () => 'https://www.linkedin.com/sw.js' }) };
+    expect(guardVerdict('salesnav_read', fromWorker, page)).toBe(false);
+    expect(guardVerdict('salesnav_read', { ...req('https://www.linkedin.com/sw.js'), headers: () => ({}), serviceWorker: () => null }, page)).toBe(true);
+  });
   it('another page\'s request (a popup\'s first navigation), a frameless request, and no page yet are aborted', () => {
     expect(guardVerdict('salesnav_read', req(LIST, { nav: true, owner: other }), page)).toBe(false);
     expect(guardVerdict('salesnav_read', req(LIST, { nav: true, noFrame: true }), page)).toBe(false);

@@ -275,6 +275,42 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     await c.context.close();
   });
 
+  it('9.8b with a PERMISSIVE resolver/address rule (the host would be allowed and reachable), the service-worker script is still never fetched; control: an allowed XHR from the same page DOES leave', async () => {
+    // a second secure browser whose egress proxy ALLOWS www.linkedin.com -> 127.0.0.1 (this test only) and connects
+    // to a local sink: the guard alone must stop the worker script
+    let sinkConnections = 0;
+    const sink = net.createServer((sock) => { sinkConnections += 1; sock.on('error', () => undefined); sock.destroy(); });
+    await new Promise<void>((r) => sink.listen(0, '127.0.0.1', () => r()));
+    const sinkPort = (sink.address() as net.AddressInfo).port;
+    const permissive = await secureLaunchOptions('salesnav_read', {
+      lookup: async () => ['127.0.0.1'],
+      isBlockedIp: (ip) => ip !== '127.0.0.1',
+      connect: () => net.connect({ port: sinkPort, host: '127.0.0.1' }),
+    });
+    const b2: any = await launchBrowser({ purpose: 'adversarial-permissive', playwright: PW, proxy: permissive.proxy, extraArgs: permissive.extraArgs });
+    try {
+      const h = await createSecureContext(b2, { purpose: 'salesnav_read' });
+      const body = `<script>window.__sw = ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js').then(function(){ return 'registered'; }, function(){ return 'blocked'; });</script>`;
+      await h.context.route('**/*', (route: any) => (route.request().url() === P0.pageUrl
+        ? route.fulfill(html(fixture({ body }))) : route.fallback()));
+      await h.target.navigate(P0.pageUrl, 10_000);
+      expect(await Promise.race([h.page.evaluate('window.__sw'), waitMs(5_000).then(() => 'pending')])).not.toBe('registered');
+      expect(permissive.egress.stats().allowed).toBe(0);
+      expect(h.blockedHosts()).toContain('www.linkedin.com');
+      expect(await h.page.evaluate('navigator.serviceWorker.getRegistrations().then(function(r){ return r.length; })')).toBe(0);
+      expect(sinkConnections).toBe(0);
+      // FAILING CONTROL: the same page's allowed XHR is let through by the guard and the permissive proxy
+      await h.page.evaluate("fetch('https://www.linkedin.com/voyager/api/allowed-xhr').catch(function(){})");
+      await waitMs(1_500);
+      expect(sinkConnections).toBeGreaterThan(0);
+      await h.close();
+    } finally {
+      await releaseBrowserResources({ browser: b2 }, 60_000);
+      await permissive.egress.close();
+      await new Promise<void>((r) => sink.close(() => r()));
+    }
+  });
+
   it('9.9 history.pushState after landing: the network URL and page URL diverge -> unknown/page_unconfirmed; control: without it the page is read', async () => {
     const head = `<script>history.pushState({}, '', '/sales/lists/people/4242?page=3');</script>`;
     const s = await secure(new Map([[P0.pageUrl, html(fixture({ head }))]]));
