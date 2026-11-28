@@ -35,7 +35,8 @@ async function world(over: Partial<EngineSelectionDeps> = {}) {
   const store = { table: db.table, rpc: rpc as never, now: () => NOW };
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const presence = { liveSessions: jest.fn(async () => [{ userId: USER, product: 'salesnav' as string | null }]) };
-  const deps: EngineSelectionDeps = { gate: OPEN, governance: ALLOW_TPIG as never, presence, store, ...over };
+  // Agent E: missing executionMode is UNATTENDED now; these cases are the interactive rule (the customer's own submit)
+  const deps: EngineSelectionDeps = { gate: OPEN, governance: ALLOW_TPIG as never, presence, store, executionMode: 'interactive', ...over };
   return { db, rpc, quota, store, presence, deps, runs: () => db.t.salesnav_extraction_runs };
 }
 const submit = (w: Awaited<ReturnType<typeof world>>, url = LIST, c = ctx) =>

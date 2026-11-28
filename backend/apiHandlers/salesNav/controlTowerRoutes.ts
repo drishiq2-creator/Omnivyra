@@ -103,7 +103,10 @@ export async function submitExtractionHandler(req: NextApiRequest, res: NextApiR
   let result: ControlPlaneSubmitResult;
   try {
     // the provider defaults to Sales Navigator (the only one this page submits); a transport/engine field is NOT read
-    result = await (deps.submit ?? submitSalesNavExtraction)(ctx, { provider: b.provider ?? SALESNAV_PROVIDER, url: b.url }, deps.engine ?? controlTowerEngineDeps());
+    // a person pressed Extract in the web app: the INTERACTIVE execution policy (governanceExecutionPolicy.ts). Set
+    // here, after the deps, so neither the wiring nor a body can change it; every other caller is unattended.
+    const engine: EngineSelectionDeps = { ...(deps.engine ?? controlTowerEngineDeps()), executionMode: 'interactive' };
+    result = await (deps.submit ?? submitSalesNavExtraction)(ctx, { provider: b.provider ?? SALESNAV_PROVIDER, url: b.url }, engine);
   } catch {
     result = { outcome: 'refused', reason: 'store_unreadable' };
   }

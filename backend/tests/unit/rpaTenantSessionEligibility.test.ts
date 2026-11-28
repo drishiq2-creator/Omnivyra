@@ -58,18 +58,18 @@ const ask = (org: string, member: string) => open.forMember({ organizationId: or
 beforeEach(() => { mockRows.length = 0; mockFail.read = false; });
 
 describe('login disabled (owner #17): ineligible with an explicit reason', () => {
-  it('the production constant is true and the default instance answers unavailable/rpa_login_disabled even with an eligible row', async () => {
+  it('the production constant is true and the default instance answers login_disabled/rpa_login_disabled even with an eligible row', async () => {
     mockRows.push(activeRow(ORG_A, M1));
     expect(RPA_LOGIN_DISABLED).toBe(true);
     expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG_A, memberId: M1 }))
-      .toEqual({ eligible: false, reason: 'unavailable', detail: 'rpa_login_disabled' });
+      .toEqual({ eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' });
     // CONTROL: the same row with the block lifted (test only) is eligible
     expect(await ask(ORG_A, M1)).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${M1}` });
   });
   it('rpaLoginDisabled: true is checked before any read', async () => {
     mockFail.read = true;
     expect(await rpaTenantSessionEligibility({ rpaLoginDisabled: true }).forMember({ organizationId: ORG_A, memberId: M1 }))
-      .toMatchObject({ eligible: false, reason: 'unavailable' });
+      .toMatchObject({ eligible: false, reason: 'login_disabled' });
     expect(await ask(ORG_A, M1)).toMatchObject({ eligible: false, reason: 'unreadable' });
   });
 });

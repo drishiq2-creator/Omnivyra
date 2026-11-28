@@ -3,19 +3,34 @@
  * 2026-11-28). Every HTTP entry point (and any orchestration step that later submits a list) takes its
  * EngineSelectionDeps from here, so a port is switched on in one line, never per route.
  *
- * Today every port is the fail-closed default in salesNavEngineSelection.ts:
- *   governance  GOVERNANCE_NOT_EVALUATED   -> CLOSED ('tpig_agreement:not_evaluated'); Workstream D provides the
- *                                             TPIG governance step and it is wired HERE (`governance:`)
- *   sessions    TENANT_SESSIONS_UNAVAILABLE -> Playwright never eligible; Workstream B provides the
- *                                             TenantSessionEligibility implementation and it is wired HERE (`sessions:`)
- *   worker      WORKER_RUNTIME_NOT_WIRED   -> no worker runtime registry is read
- *   presence    extensionSessionsPresence  -> extension_sessions has no product column: never eligible (see
- *                                             docs/automation-control-plane/RUNTIME-CONTROL-TOWER-BOUNDARY.md)
- *   gate        salesNavRouteGate          -> SALESNAV_<T>_LEGAL_CLEARED is not 'true': every submission stops
- * Nothing here enables anything: an empty object means "use the closed defaults".
+ * Production ports (Agent E, 2026-11-28). Wiring a port does NOT open anything: each one is fail-closed on its own.
+ *   governance  tpigSalesNavGovernance()        TPIG's composer over its central decision (governanceTpig.ts). While
+ *                                               TPIG_ENFORCEMENT_MODE is 'off' (its default) the decision is null and
+ *                                               every engine is CLOSED ('tpig_agreement:not_evaluated').
+ *   sessions    RPA_TENANT_SESSION_ELIGIBILITY  THE rpa_sessions implementation (rpaWorker/tenantSessionEligibility.ts).
+ *                                               While RPA_LOGIN_DISABLED (owner decision #17) it answers
+ *                                               'login_disabled' before any read; the selection stops earlier anyway
+ *                                               ('playwright:rpa_login_disabled').
+ *   worker      WORKER_RUNTIME_NOT_WIRED        DELIBERATELY not available. No worker process drives a Sales Navigator
+ *                                               run today: driveRunUnderLease (salesNav/loop.ts) has NO production
+ *                                               caller and the RPA platform dispatch map has no Sales Navigator handler.
+ *                                               Answering "available" would route runs to an engine that never runs
+ *                                               them. Switch it here only together with that consumer.
+ *   presence    extensionSessionsPresence       extension_sessions heartbeats in the window, with the PRODUCT the
+ *                                               session was redeemed for (20270315000030; extensionHeartbeat.ts).
+ *   gate        salesNavRouteGate               SALESNAV_<T>_LEGAL_CLEARED is not 'true': every submission stops.
+ * executionMode is NOT set here: it is the caller's (the customer's own POST passes 'interactive'; anything else is
+ * unattended - governanceExecutionPolicy.ts).
  */
-import type { EngineSelectionDeps } from './salesNavEngineSelection';
+import { RPA_TENANT_SESSION_ELIGIBILITY } from '../rpaWorker/tenantSessionEligibility';
+import { tpigSalesNavGovernance } from './governanceTpig';
+import { extensionSessionsPresence, WORKER_RUNTIME_NOT_WIRED, type EngineSelectionDeps } from './salesNavEngineSelection';
 
 export function controlTowerEngineDeps(): EngineSelectionDeps {
-  return {};
+  return {
+    governance: tpigSalesNavGovernance(),
+    sessions: RPA_TENANT_SESSION_ELIGIBILITY,
+    worker: WORKER_RUNTIME_NOT_WIRED,
+    presence: extensionSessionsPresence(),
+  };
 }
