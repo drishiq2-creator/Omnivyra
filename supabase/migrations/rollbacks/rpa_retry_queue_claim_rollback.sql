@@ -1,7 +1,8 @@
 -- ROLLBACK for 20270314000001_rpa_retry_queue_claim.sql
 --
 -- Restores the pre-migration shape of public.rpa_retry_queue: no claim columns,
--- no claim/accept/finalize/park/renew/release/remaining functions, no release_count.
+-- no claim/accept/finalize/park/renew/release/remaining functions, no release_count,
+-- no provider_account_id (both accept signatures, 8- and 9-argument, are dropped).
 --
 -- REFUSES while any row is claimed (claim_token IS NOT NULL): such a row is being
 -- executed (or its lease expired and it has not been parked yet). Dropping the
@@ -33,6 +34,7 @@ BEGIN
 END
 $guard$;
 
+DROP FUNCTION IF EXISTS public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer, text);
 DROP FUNCTION IF EXISTS public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer);
 DROP FUNCTION IF EXISTS public.claim_rpa_retry_queue(text, integer, integer, uuid);
 DROP FUNCTION IF EXISTS public.finalize_rpa_retry_queue_claim(uuid, uuid, text, text, integer, boolean);
@@ -45,18 +47,20 @@ DELETE FROM public.rpa_retry_queue WHERE completed_at IS NOT NULL;
 
 DROP INDEX IF EXISTS public.idx_rpa_retry_queue_claim_expires;
 ALTER TABLE public.rpa_retry_queue DROP CONSTRAINT IF EXISTS rpa_retry_queue_claim_shape;
+ALTER TABLE public.rpa_retry_queue DROP CONSTRAINT IF EXISTS rpa_retry_queue_provider_account_shape;
 ALTER TABLE public.rpa_retry_queue
   DROP COLUMN IF EXISTS claim_token,
   DROP COLUMN IF EXISTS claimed_by,
   DROP COLUMN IF EXISTS claimed_at,
   DROP COLUMN IF EXISTS claim_expires_at,
   DROP COLUMN IF EXISTS completed_at,
-  DROP COLUMN IF EXISTS release_count;
+  DROP COLUMN IF EXISTS release_count,
+  DROP COLUMN IF EXISTS provider_account_id;
 
 DO $verify$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.rpa_retry_queue'::regclass
-              AND attname IN ('claim_token', 'claimed_by', 'claimed_at', 'claim_expires_at', 'completed_at', 'release_count')
+              AND attname IN ('claim_token', 'claimed_by', 'claimed_at', 'claim_expires_at', 'completed_at', 'release_count', 'provider_account_id')
               AND NOT attisdropped) THEN
     RAISE EXCEPTION 'RPA-CLAIM rollback postcondition: claim columns still present';
   END IF;

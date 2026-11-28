@@ -31,6 +31,7 @@ import {
   RPA_SESSION_BINDING_HTTP_STATUS,
 } from '../../../../backend/services/rpaWorker/rpaSessionBinding';
 import { getUserRole } from '../../../../backend/services/rbacService';
+import { resolveLoginProviderAccount, RPA_LOGIN_ACCOUNT_HTTP_STATUS } from '../../../../backend/services/rpaWorker/rpaLoginAccount';
 
 import { importSessionCapture } from '../../../../backend/services/rpaWorker/rpaSessionImporter';
 
@@ -82,14 +83,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(400).json({ error: 'capture yielded zero valid cookies' });
     }
 
-    // ACTIVATION PREREQUISITE (D2, review2 S3-4): this is the CLIENT's claim of which
-    // provider account the session belongs to. Before owner #17 is reverted it must be
-    // replaced by a server-side check of the logged-in account
-    // (docs/automation-control-plane/SESSION-STORE-ACTIVATION.md). Until then the store
-    // refuses an account bound to another organization, and another user's binding
-    // unless the caller is an org admin (rpaSessionBinding).
-    const providerAccountId = typeof body.provider_account_id === 'string' ? body.provider_account_id.trim() : '';
-    if (!providerAccountId) return res.status(400).json({ error: 'provider_account_id required' });
+    // Workstream B (activation prerequisite 1): the account is the SERVER's where a server-side source exists
+    // (LinkedIn: the user's bound member; a differing client claim is refused). Other platforms have no server-side
+    // source yet: the client claim is used and is NOT verified (rpaLoginAccount.ts; the worker refuses to use a
+    // restored session it cannot verify). The store still refuses an account bound to another organization, and
+    // another user's binding unless the caller is an org admin (rpaSessionBinding).
+    const account = await resolveLoginProviderAccount({
+      organizationId: organization_id, platform, userId: verified.payload.user_id ?? null, claimed: body.provider_account_id,
+    });
+    if (account.ok === false) return res.status(RPA_LOGIN_ACCOUNT_HTTP_STATUS[account.code]).json({ error: account.code });
+    const providerAccountId = account.providerAccountId;
     const actorUserId = verified.payload.user_id ?? null;
     const actorRole = actorUserId ? await getUserRole(actorUserId, organization_id).catch(() => ({ role: null })) : { role: null };
     const actor = {
@@ -102,7 +105,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       account_tier: body.account_tier != null ? String(body.account_tier) : null,
       last_login_at: new Date().toISOString(),
       expires_at: body.expires_at ?? null,
-      last_verified_at: new Date().toISOString(),
+      // Saving verifies nothing about the session itself: only a real verifier may stamp last_verified_at.
+      last_verified_at: null,
     }, actor);
 
     return res.status(200).json({

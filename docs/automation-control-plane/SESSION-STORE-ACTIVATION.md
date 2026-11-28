@@ -8,10 +8,19 @@ until every item below is done and the owner signs it off. No item may be skippe
 The sources are the Workstream 2 commits (22f378f5d, fb993645d) and the second independent review
 (review2 S3-1..S3-10).
 
+Workstream B (2026-11-28, local branch `wsB/playwright-completion-20261128`, not pushed) did parts of items 1 and 2
+and added items 10 to 13. Each item now says what is **done in code**, what is **still open**, and what can only be
+proven **with a real login** (owner-run). An interface that exists is not a working path. Nothing below is
+operational while `RPA_LOGIN_DISABLED` is true.
+
 ## What happens today
 
-- Every RPA task is refused before a browser starts, with `RPA_SESSION_ACCOUNT_UNBOUND`.
-  Nothing sets `RpaTask.provider_account_id` yet. The refusal shows up in three places:
+- `RPA_LOGIN_DISABLED` is true, so no stored session can exist that is usable: the login routes answer 410. The
+  Control Plane's Playwright eligibility (`rpaWorker/tenantSessionEligibility.ts`) answers
+  `{ eligible: false, reason: 'unavailable', detail: 'rpa_login_disabled' }` whatever is stored.
+- Workstream B: a task's provider account is now resolved server-side (item 2). An RPA task whose acting user has
+  no binding is still refused before a browser starts, with `RPA_SESSION_ACCOUNT_UNBOUND`. The refusal shows up in
+  three places:
   - the task result's `error`;
   - a `[rpaPlaywrightRunner] RPA_SESSION_ACCOUNT_UNBOUND` warning in the log;
   - the `system_health_metrics` row `component='rpa_worker'`, `metric_name='rpa_session_account_unbound'`.
@@ -23,9 +32,34 @@ The sources are the Workstream 2 commits (22f378f5d, fb993645d) and the second i
 ## Prerequisites (all required)
 
 1. **Server-side provider-account verification.** `/api/rpa/auth/save-session` and `/complete`
-   take `provider_account_id` from the client. Before login is re-enabled, the server must work
+   took `provider_account_id` from the client. Before login is re-enabled, the server must work
    out which account is actually logged in from the captured session (for example the platform's
    own "who am I" for that session) and refuse a mismatch.
+   - **Done in code (Workstream B):**
+     - *Routes* (`rpaWorker/rpaLoginAccount.ts`). For LinkedIn the account is the user's bound member, read
+       through the binding port (`salesNav/memberBinding.ts`). A client claim naming another member is refused
+       with 409 `RPA_LOGIN_ACCOUNT_CLAIM_MISMATCH`. No binding is 409; an unreadable binding is 503. The claim may
+       be omitted. The routes no longer stamp `last_verified_at`, because saving verifies nothing.
+     - *Worker* (`rpaWorker/rpaSessionIdentity.ts`, called by `rpaPlaywrightRunner` before any step). The page's
+       logged-in member, read by THE reader's `readMemberUrn`, must equal the bound account:
+       - mismatch: the session is wiped, fenced on the restored version (`reauth_required`, reason
+         `account_mismatch`), and the task is refused `RPA_SESSION_ACCOUNT_MISMATCH`;
+       - no readable identity: refused `RPA_SESSION_IDENTITY_UNREADABLE`, nothing wiped;
+       - a platform without a probe: refused `RPA_SESSION_IDENTITY_UNVERIFIABLE`.
+   - **Still open:**
+     - facebook, instagram, twitter and reddit have no server-side account source and no identity probe. Their
+       routes keep the client claim (unverified) and the worker refuses every restored session for them. Each
+       needs a probe before it can run.
+     - The capture itself is never opened at save time. The proof comes at first use, on the page.
+     - The worker reads in the page's main world; the extension reads in an isolated world. A page that
+       pre-defines the reader's globals is refused, and the globals are removed after each read. The page's own
+       scripts can still tamper with DOM built-ins, and nothing on this path can prevent that.
+     - **The reader is not in the worker image** (`Dockerfile.worker` copies only `dist/` and `templates/`), so in
+       the image every LinkedIn identity check answers unreadable, which fails closed. One `COPY lib/salesnav` line
+       is needed; that file belongs to another session.
+   - **Needs a real login:** that LinkedIn pages carry the voyager "Me" bootstrap the reader reads (its `data-x--`
+     fixtures are synthetic and unverified), and that a page Content-Security-Policy does not block the evaluated
+     reader.
    - Until then the store refuses, fail closed (review2 S3-4, `rpaSessionBinding.ts` plus the
      partial unique index `uq_rpa_sessions_bound_account`):
      - binding an account that another organization holds;
@@ -36,6 +70,22 @@ The sources are the Workstream 2 commits (22f378f5d, fb993645d) and the second i
    covers the executor's RPA path, the RPA retry queue and any manual RPA path. The runner never
    picks an account on its own. Until this is done every task fails `RPA_SESSION_ACCOUNT_UNBOUND`
    (review2 S3-3).
+   - **Done in code (Workstream B):** `executeRpaTask` replaces any caller-supplied account with the server
+     resolution (`rpaWorker/rpaProviderAccountResolver.ts`).
+     - The acting user comes from the action of record (`community_ai_actions.acting_user_id`, read by id and
+       organization).
+     - For LinkedIn the account is that user's bound member. For other platforms it is the user's own non-revoked
+       `rpa_sessions` binding. Several bindings count as ambiguous and stay unbound; none is guessed.
+     - An unreadable binding is refused before a queue row exists.
+     - The account is carried on the durable row (`rpa_retry_queue.provider_account_id`, added in place to the
+       NOT-applied 20270314000001, with a shape CHECK and postconditions; `rpa_retry_queue_accept` gained an
+       optional 9th argument).
+     - The retry flush re-resolves the account and refuses a changed binding as terminal
+       `RPA_SESSION_ACCOUNT_CHANGED`.
+   - **Still open:**
+     - Any manual RPA path that builds an `RpaTask` outside `executeRpaTask`. None is known today; check before
+       activation.
+     - Applying 20270314000001 is its own owner ask, together with its release (see its header).
 3. **Apply migration 20270315000010.** This is its own owner ask. It is not applied anywhere and
    is edited in place until it is.
    - Before applying, replay it on a throwaway database and run
@@ -73,6 +123,22 @@ The sources are the Workstream 2 commits (22f378f5d, fb993645d) and the second i
 9. **Live-provider checks are owner-run.** No test in this repository logs in to a real platform.
    The first real login and RPA task after activation are run by the owner and checked in
    Production.
+10. **Put the reader in the worker image** (Workstream B). Add `COPY lib/salesnav ./lib/salesnav` to the
+    production stage of `Dockerfile.worker`, which another session owns. Without it, both the identity check
+    (item 1) and the Playwright Sales Navigator read (`rpaWorker/salesNavPlaywrightReader.ts`) refuse, failing
+    closed.
+11. **Wire the Playwright eligibility into the Control Plane** (Agent A). Pass
+    `sessions: RPA_TENANT_SESSION_ELIGIBILITY` (from `rpaWorker/tenantSessionEligibility.ts`) in the
+    `EngineSelectionDeps` that the submit route gives `submitSalesNavExtraction`. Until then the default
+    `TENANT_SESSIONS_UNAVAILABLE` answers `unavailable`. Either way, while login is disabled the answer is
+    ineligible.
+12. **Linux browser soak.** Run `docs/automation-control-plane/PLAYWRIGHT-SOAK-PLAN.md`. That covers launch and
+    close, the close latency against the 2 s shutdown grace, force-kill of a hung browser, tini, the hard-exit
+    backstop and restart. Record the results "@ sha". It is prepared and has not been run.
+13. **Driver parity for pause and close** (salesNav `loop.ts` owner). The in-process driver has no channel for the
+    reader's `auth_expired`, `rate_limited` and `refused` outcomes; the extension sends these to `/pause` and
+    `/close`. The Playwright reader submits them as unknown `page_unconfirmed` with no leads. Nothing is ingested,
+    but the run ends `unknown` instead of pausing for re-authentication.
 
 ## Out of scope for activation
 

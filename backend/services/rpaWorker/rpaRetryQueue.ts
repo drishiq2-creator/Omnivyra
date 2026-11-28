@@ -81,6 +81,13 @@ const firstLine = (v: unknown, max = 300): string =>
 
 export type RpaQueueClaim = { queue_id: string; claim_token: string };
 
+/** A provider account id as the queue stores it (trimmed, 1..256; the CHECK in 20270314000001), else null. */
+export const rpaProviderAccountIdOrNull = (v: unknown): string | null => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t && t.length <= 256 ? t : null;
+};
+
 export type RpaAcceptResult =
   | { ok: true; accepted: true; queue_id: string; claim: RpaQueueClaim | null }
   | { ok: true; accepted: false; queue_id: string | null; claim: null }
@@ -112,6 +119,9 @@ export async function acceptRpaTask(
       p_text: task.text ?? null,
       p_claimed_by: opts?.claimFor ?? null,
       p_lease_seconds: opts?.claimFor ? (opts.leaseSeconds ?? RPA_CLAIM_LEASE_SECONDS) : null,
+      // Workstream B: the server-resolved provider account (rpaProviderAccountResolver), carried on the durable row
+      // so the retry flush runs the SAME account's session. null = unbound (the runner refuses).
+      p_provider_account_id: rpaProviderAccountIdOrNull(task.provider_account_id),
     });
     if (error) {
       const msg = firstLine((error as any)?.message || 'RPA_ACCEPT_FAILED');
@@ -152,6 +162,8 @@ export type ClaimedRpaRow = {
   attempts: number;
   max_attempts: number;
   claim_token: string;
+  /** Server-resolved at accept (20270314000001); null/absent = unbound. */
+  provider_account_id?: string | null;
 };
 
 /** Claim up to `limit` due rows (optionally for one org). Disjoint across concurrent callers. */
@@ -381,6 +393,7 @@ export async function flushRpaRetryQueueForOrg(input: {
         target_url: row.target_url,
         text: row.text ?? null,
         action_id: row.action_id,
+        provider_account_id: rpaProviderAccountIdOrNull(row.provider_account_id),
       };
       result = await handler(task, ctx);
     } catch (err: any) {

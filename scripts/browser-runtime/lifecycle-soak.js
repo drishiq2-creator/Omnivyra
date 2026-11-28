@@ -27,6 +27,13 @@
  *   contexts    one browser, M contexts opened/closed (--contexts=30): no context leak
  *   crash       SIGKILL the browser process mid-run (--crashes=5), next launch must work
  *   shutdown    child node process with an open browser gets SIGTERM; no orphan may remain
+ *   forcekill   (Workstream B) a HUNG browser: SIGSTOP its main process so close() cannot complete, then
+ *               releaseBrowserResources must return browser 'force_killed' (the launcher's /proc marker +
+ *               process-group SIGKILL path) within its bound, leave no live chromium, and the next launch works
+ *               (--forcekills, default 3). Needs the compiled launcher (dist).
+ *   hardexit    (Workstream B) the worker's hard-exit backstop (backend/workers/main.ts SEC-C6): a child whose
+ *               browser is HUNG (SIGSTOP) gets SIGTERM and exits through forceKillAllBrowsersSync(); no orphan,
+ *               no zombie may remain, and a fresh child (a worker RESTART) launches again (--hardexits, default 2).
  *
  * MEASURED per cycle (from /proc, Linux only): live chromium processes, zombie
  * (state Z) processes, total tasks (threads - what --pids-limit counts), chromium
@@ -211,6 +218,11 @@ function makeBrowserApi(rt, opts) {
             args: ['--disable-dev-shm-usage', '--disable-gpu'], proxy: DEAD_PROXY };
       return rt.pw.chromium.launch({ ...base, args: base.args.filter((a) => !drop.includes(a)) });
     },
+    /** The launcher's bounded release with an explicit bound (forcekill). */
+    async releaseWithin(t, ms) {
+      if (!rt.launcher) throw new Error('releaseWithin needs the compiled launcher');
+      return rt.launcher.releaseBrowserResources(t, ms);
+    },
     async release(t) {
       if (rt.launcher) return rt.launcher.releaseBrowserResources(t, 10_000);
       for (const k of ['page', 'context', 'browser']) { try { if (t[k]) await t[k].close(); } catch { /* counted by caller */ } }
@@ -248,7 +260,11 @@ async function oneCycle(api, site, counters, heavy) {
     if (title !== want) throw new Error(`unexpected title ${title}`);
     if (heavy) await page.screenshot({ fullPage: true });
   } finally {
+    const r0 = Date.now();
     await api.release({ page, context, browser });
+    // Workstream B: the release (page + context + browser close) latency, against the worker's shutdown budget
+    // (workerShutdown.ts BROWSER_CLOSE_GRACE_MS = 2000 before a force-kill).
+    if (counters.releaseMs) counters.releaseMs.push(Date.now() - r0);
   }
 }
 
@@ -306,7 +322,7 @@ async function scenarioNetwork(api, site, ctx) {
 
 async function scenarioSequential(api, site, ctx) {
   const results = [];
-  const counters = { blocked: 0 };
+  const counters = { blocked: 0, releaseMs: [] };
   const baseline = sample('sequential:baseline');
   const failures = [];
   const perCycle = [];
@@ -327,7 +343,10 @@ async function scenarioSequential(api, site, ctx) {
     max_tasks: Math.max(...tasks, 0), first_half_max_zombies: Math.max(0, ...perCycle.slice(0, half).map((s) => s.zombies)),
     second_half_max_zombies: Math.max(0, ...perCycle.slice(half).map((s) => s.zombies)),
     max_shm_used_bytes: Math.max(0, ...perCycle.map((s) => s.shm_used_bytes || 0)),
-    mean_cycle_ms: Math.round(perCycle.reduce((a, s) => a + s.cycle_ms, 0) / Math.max(1, perCycle.length)) },
+    mean_cycle_ms: Math.round(perCycle.reduce((a, s) => a + s.cycle_ms, 0) / Math.max(1, perCycle.length)),
+    release_ms_max: Math.max(0, ...counters.releaseMs),
+    release_ms_p95: [...counters.releaseMs].sort((a, b) => a - b)[Math.max(0, Math.ceil(counters.releaseMs.length * 0.95) - 1)] || 0,
+    release_over_2000ms: counters.releaseMs.filter((ms) => ms > 2000).length },
   samples: perCycle };
 }
 
@@ -427,6 +446,84 @@ async function scenarioCrash(api, site, ctx) {
   return { results, metrics: { baseline, final, rounds } };
 }
 
+/** A pid that has exited (absent) or is only a zombie (counted by the zombie check). */
+function pidGone(pid) {
+  const st = readText(`/proc/${pid}/stat`);
+  return st === null || /\) Z /.test(st);
+}
+
+async function scenarioForceKill(api, site, ctx) {
+  const results = [];
+  const counters = { blocked: 0 };
+  const baseline = sample('forcekill:baseline');
+  const rounds = [];
+  if (api.mode !== 'launcher') {
+    check(results, 'forcekill: runs through the compiled launcher', false, { mode: api.mode });
+    return { results, metrics: {} };
+  }
+  for (let i = 0; i < ctx.forcekills; i++) {
+    const round = { stopped: null, outcome: null, release_ms: null, pid_gone: false, recovered: false };
+    let browser = null; let context = null; let page = null;
+    try {
+      const before = new Set(childBrowserPids());
+      browser = await api.open();
+      context = await guardedContext(browser, counters);
+      page = await context.newPage();
+      await goto(page, `${site.base}/`);
+      const pid = childBrowserPids().find((p) => !before.has(p));
+      if (!pid) throw new Error('browser process not found');
+      process.kill(pid, 'SIGSTOP'); // hung: no close() can complete
+      round.stopped = pid;
+      const t0 = Date.now();
+      const out = await api.releaseWithin({ page, context, browser }, 2_000);
+      round.release_ms = Date.now() - t0;
+      round.outcome = out && out.browser;
+      browser = null; context = null; page = null;
+      await sleep(1000);
+      round.pid_gone = pidGone(pid);
+      await oneCycle(api, site, counters, false);
+      round.recovered = true;
+    } catch (e) {
+      round.error = String(e.message || e).split('\n')[0];
+    } finally {
+      if (browser) await api.release({ page, context, browser });
+    }
+    rounds.push(round);
+  }
+  await sleep(2000);
+  const final = sample('forcekill:final');
+  check(results, `forcekill: ${ctx.forcekills} hung browsers released as force_killed`, rounds.every((r) => r.outcome === 'force_killed'),
+    { outcomes: rounds.map((r) => r.outcome), errors: rounds.map((r) => r.error).filter(Boolean) });
+  // page + context + browser each bounded at 2 s, plus the kill: well under 10 s
+  check(results, 'forcekill: every release returned within its bound', rounds.every((r) => typeof r.release_ms === 'number' && r.release_ms < 10_000),
+    { release_ms: rounds.map((r) => r.release_ms) });
+  check(results, 'forcekill: the stopped browser process is gone', rounds.every((r) => r.pid_gone), { pids: rounds.map((r) => r.stopped) });
+  check(results, 'forcekill: the next launch works', rounds.every((r) => r.recovered), {});
+  endStateChecks(results, 'forcekill', baseline, final, api, ctx.tol);
+  return { results, metrics: { baseline, final, rounds } };
+}
+
+async function scenarioHardExit(api, site, ctx) {
+  const results = [];
+  const baseline = sample('hardexit:baseline');
+  const runs = [];
+  for (let i = 0; i < ctx.hardexits; i++) runs.push(await runChild(site, 'hardexit'));
+  // the RESTART: a fresh worker process launches a browser again after the backstop exit
+  const restart = await runChild(site, 'shutdown');
+  await sleep(2000);
+  const final = sample('hardexit:final');
+  check(results, 'hardexit: child reached READY with a hung browser', runs.every((r) => r.ready),
+    { runs: runs.map((r) => ({ code: r.code, ready: r.ready, stderr: r.stderr.slice(-300) })) });
+  check(results, 'hardexit: child exited through the backstop (exit 0 after forceKillAllBrowsersSync)',
+    runs.every((r) => r.code === 0 && /FORCE_KILLED [1-9]/.test(r.stdout)), { codes: runs.map((r) => r.code), out: runs.map((r) => r.stdout.slice(-200)) });
+  check(results, 'hardexit: hung browser pid gone after exit', runs.every((r) => r.ready && pidGone(r.ready)), { pids: runs.map((r) => r.ready) });
+  check(results, 'hardexit: restart - a fresh child launches and shuts down cleanly', Boolean(restart.ready) && restart.code === 0,
+    { code: restart.code, ready: restart.ready });
+  check(results, 'hardexit: no orphan chromium remains', final.chromium_live <= baseline.chromium_live, { baseline: baseline.chromium_live, final: final.chromium_live });
+  check(results, `hardexit: zombie growth <= ${ctx.tol}`, final.zombies - baseline.zombies <= ctx.tol, { baseline: baseline.zombies, final: final.zombies });
+  return { results, metrics: { baseline, final } };
+}
+
 function runChild(site, mode) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [__filename, `--child=${mode}`, `--server=${site.base}`], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
@@ -467,14 +564,22 @@ async function childMain(opts) {
   const rt = loadRuntime({ launcher: 'dist' });
   const api = makeBrowserApi(rt, {});
   const counters = { blocked: 0 };
-  process.on('SIGTERM', () => {
-    rt.launcher.closeAllBrowsers(2000).then((o) => { console.log(`CLOSED ${JSON.stringify(o)}`); process.exit(0); }, () => process.exit(3));
-  });
+  if (opts.child === 'hardexit') {
+    // main.ts SEC-C6 hard-exit backstop: the drain budget is gone, so no await - SIGKILL every registered
+    // browser's process group synchronously, then exit.
+    process.on('SIGTERM', () => { const n = rt.launcher.forceKillAllBrowsersSync(); console.log(`FORCE_KILLED ${n}`); process.exit(0); });
+  } else {
+    process.on('SIGTERM', () => {
+      rt.launcher.closeAllBrowsers(2000).then((o) => { console.log(`CLOSED ${JSON.stringify(o)}`); process.exit(0); }, () => process.exit(3));
+    });
+  }
   const browser = await api.open();
   const context = await guardedContext(browser, counters);
   const page = await context.newPage();
   await goto(page, `${opts.server}/`);
   const pid = childBrowserPids()[0] || 0;
+  // hardexit: the browser is HUNG before the signal arrives (a graceful close could never complete)
+  if (opts.child === 'hardexit' && pid) process.kill(pid, 'SIGSTOP');
   console.log(`READY ${pid}`);
   setInterval(() => undefined, 1000);
 }
@@ -537,11 +642,13 @@ async function main() {
     contexts: intOpt(opts.contexts, 30),
     crashes: intOpt(opts.crashes, 5),
     shutdowns: intOpt(opts.shutdowns, 3),
+    forcekills: intOpt(opts.forcekills, 3),
+    hardexits: intOpt(opts.hardexits, 2),
     tol: intOpt(opts['zombie-tolerance'], 0),
     heavy: Boolean(opts.heavy),
     samples: [],
   };
-  const scenarios = String(opts.scenarios || 'network,sequential,concurrent,contexts,crash,shutdown').split(',');
+  const scenarios = String(opts.scenarios || 'network,sequential,concurrent,contexts,crash,shutdown,forcekill,hardexit').split(',');
   const summary = {
     variant: opts.variant || 'unnamed',
     started_at: new Date().toISOString(),
@@ -563,7 +670,8 @@ async function main() {
     site = await startServer();
     summary.start = sample('start');
     const run = { network: scenarioNetwork, sequential: scenarioSequential, concurrent: scenarioConcurrent,
-      contexts: scenarioContexts, crash: scenarioCrash, shutdown: scenarioShutdown };
+      contexts: scenarioContexts, crash: scenarioCrash, shutdown: scenarioShutdown,
+      forcekill: scenarioForceKill, hardexit: scenarioHardExit };
     for (const name of scenarios) {
       if (!run[name]) throw new Error(`unknown scenario ${name}`);
       const t0 = Date.now();

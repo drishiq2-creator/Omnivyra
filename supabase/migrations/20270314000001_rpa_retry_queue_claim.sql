@@ -48,6 +48,15 @@
 --     release forever. Returns 'released' | 'parked_stuck' | 'not_held'.
 --   * count_rpa_retry_queue_remaining() - backlog count against each row's OWN
 --     max_attempts (review N-c; PostgREST cannot compare two columns).
+--   * provider_account_id (Workstream B, 2026-11-28): the provider account whose
+--     stored session (rpa_sessions, keyed by organization + platform + provider
+--     account, 20270315000010) runs the row. Resolved SERVER-SIDE at accept time
+--     (rpaProviderAccountResolver.ts: the user's SalesNav member binding, or the
+--     acting user's own rpa_sessions binding) - never from a client body. NULL =
+--     unbound: the runner refuses RPA_SESSION_ACCOUNT_UNBOUND. Shape CHECK mirrors
+--     rpa_sessions (trimmed, 1..256). rpa_retry_queue_accept takes it as an optional
+--     9th argument (default NULL); the 8-argument form is dropped first (this file
+--     has never been applied; the DROP keeps a throwaway replay re-runnable).
 --
 -- SECURITY. All seven functions are SECURITY INVOKER (they run with the caller's
 -- rights; the table's RLS policy and ACL still apply), pin search_path, and are
@@ -135,7 +144,28 @@ ALTER TABLE public.rpa_retry_queue
   ADD COLUMN IF NOT EXISTS claimed_at       timestamptz,
   ADD COLUMN IF NOT EXISTS claim_expires_at timestamptz,
   ADD COLUMN IF NOT EXISTS completed_at     timestamptz,
-  ADD COLUMN IF NOT EXISTS release_count    integer NOT NULL DEFAULT 0;
+  ADD COLUMN IF NOT EXISTS release_count    integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS provider_account_id text;
+
+COMMENT ON COLUMN public.rpa_retry_queue.provider_account_id IS
+  'Provider account whose stored session (rpa_sessions) runs this row; resolved server-side at accept '
+  '(never from a client). NULL = unbound: the runner refuses RPA_SESSION_ACCOUNT_UNBOUND.';
+
+DO $account_shape$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = 'public.rpa_retry_queue'::regclass
+       AND conname = 'rpa_retry_queue_provider_account_shape'
+  ) THEN
+    ALTER TABLE public.rpa_retry_queue
+      ADD CONSTRAINT rpa_retry_queue_provider_account_shape CHECK (
+        provider_account_id IS NULL
+        OR (length(provider_account_id) BETWEEN 1 AND 256 AND provider_account_id = btrim(provider_account_id))
+      );
+  END IF;
+END
+$account_shape$;
 
 COMMENT ON COLUMN public.rpa_retry_queue.claim_token IS
   'Set while one worker holds the row (claim_rpa_retry_queue / born-claimed accept). '
@@ -174,15 +204,19 @@ CREATE INDEX IF NOT EXISTS idx_rpa_retry_queue_claim_expires
   WHERE claim_token IS NOT NULL;
 
 -- ── 2. accept: durable, idempotent enqueue ──────────────────────────────────
+-- Signature gained p_provider_account_id during review (never applied anywhere); the
+-- DROP of the 8-argument form keeps a throwaway replay re-runnable and unambiguous.
+DROP FUNCTION IF EXISTS public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer);
 CREATE OR REPLACE FUNCTION public.rpa_retry_queue_accept(
-  p_organization_id uuid,
-  p_action_id       uuid,
-  p_platform        text,
-  p_action_type     text,
-  p_target_url      text,
-  p_text            text,
-  p_claimed_by      text,
-  p_lease_seconds   integer
+  p_organization_id     uuid,
+  p_action_id           uuid,
+  p_platform            text,
+  p_action_type         text,
+  p_target_url          text,
+  p_text                text,
+  p_claimed_by          text,
+  p_lease_seconds       integer,
+  p_provider_account_id text DEFAULT NULL
 )
 RETURNS TABLE (accepted boolean, queue_id uuid, claim_token uuid)
 LANGUAGE plpgsql
@@ -206,7 +240,8 @@ BEGIN
   INSERT INTO public.rpa_retry_queue AS q (
     action_id, organization_id, platform, action_type, target_url, text,
     attempts, next_retry_at,
-    claim_token, claimed_by, claimed_at, claim_expires_at
+    claim_token, claimed_by, claimed_at, claim_expires_at,
+    provider_account_id
   )
   VALUES (
     p_action_id, p_organization_id, p_platform, p_action_type, p_target_url, p_text,
@@ -214,7 +249,8 @@ BEGIN
     CASE WHEN p_claimed_by IS NULL THEN NULL ELSE gen_random_uuid() END,
     p_claimed_by,
     CASE WHEN p_claimed_by IS NULL THEN NULL ELSE now() END,
-    CASE WHEN p_claimed_by IS NULL THEN NULL ELSE now() + make_interval(secs => p_lease_seconds) END
+    CASE WHEN p_claimed_by IS NULL THEN NULL ELSE now() + make_interval(secs => p_lease_seconds) END,
+    nullif(btrim(p_provider_account_id), '')
   )
   ON CONFLICT DO NOTHING
   RETURNING q.id, q.claim_token INTO v_id, v_token;
@@ -485,14 +521,14 @@ END
 $fn$;
 
 -- ── 6. privileges: service_role only ────────────────────────────────────────
-REVOKE ALL ON FUNCTION public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.claim_rpa_retry_queue(text, integer, integer, uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.finalize_rpa_retry_queue_claim(uuid, uuid, text, text, integer, boolean) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.park_expired_rpa_retry_claims() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.renew_rpa_retry_queue_claim(uuid, uuid, integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.release_rpa_retry_queue_claim(uuid, uuid, text, integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.count_rpa_retry_queue_remaining() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.claim_rpa_retry_queue(text, integer, integer, uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.finalize_rpa_retry_queue_claim(uuid, uuid, text, text, integer, boolean) TO service_role;
 GRANT EXECUTE ON FUNCTION public.park_expired_rpa_retry_claims() TO service_role;
@@ -513,7 +549,7 @@ DECLARE
   v_leaked text[];
   v_n integer;
   fns regprocedure[] := ARRAY[
-    'public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer)'::regprocedure,
+    'public.rpa_retry_queue_accept(uuid, uuid, text, text, text, text, text, integer, text)'::regprocedure,
     'public.claim_rpa_retry_queue(text, integer, integer, uuid)'::regprocedure,
     'public.finalize_rpa_retry_queue_claim(uuid, uuid, text, text, integer, boolean)'::regprocedure,
     'public.park_expired_rpa_retry_claims()'::regprocedure,
@@ -522,7 +558,7 @@ DECLARE
     'public.count_rpa_retry_queue_remaining()'::regprocedure
   ];
 BEGIN
-  FOREACH c IN ARRAY ARRAY['claim_token', 'claimed_by', 'claimed_at', 'claim_expires_at', 'completed_at'] LOOP
+  FOREACH c IN ARRAY ARRAY['claim_token', 'claimed_by', 'claimed_at', 'claim_expires_at', 'completed_at', 'provider_account_id'] LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.rpa_retry_queue'::regclass
                     AND attname = c AND NOT attisdropped AND NOT attnotnull) THEN
       RAISE EXCEPTION 'RPA-CLAIM postcondition: nullable column rpa_retry_queue.% missing', c;
@@ -536,6 +572,15 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.rpa_retry_queue'::regclass
                   AND conname = 'rpa_retry_queue_claim_shape' AND contype = 'c' AND convalidated) THEN
     RAISE EXCEPTION 'RPA-CLAIM postcondition: rpa_retry_queue_claim_shape missing or not validated';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.rpa_retry_queue'::regclass
+                  AND conname = 'rpa_retry_queue_provider_account_shape' AND contype = 'c' AND convalidated) THEN
+    RAISE EXCEPTION 'RPA-CLAIM postcondition: rpa_retry_queue_provider_account_shape missing or not validated';
+  END IF;
+  -- exactly ONE accept overload (the 9-argument form): an 8-argument leftover would make calls ambiguous
+  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = 'rpa_retry_queue_accept') <> 1 THEN
+    RAISE EXCEPTION 'RPA-CLAIM postcondition: exactly one public.rpa_retry_queue_accept overload expected';
   END IF;
   FOREACH f IN ARRAY fns LOOP
     SELECT p.prosecdef, p.proconfig INTO v_secdef, v_config FROM pg_proc p WHERE p.oid = f;

@@ -30,6 +30,11 @@ jest.mock('../../services/rpaWorker/rpaCancellationChecker', () => {
 jest.mock('../../services/rpaWorker/rpaArtifactStore', () => ({
   saveRpaArtifact: jest.fn(async () => null),
 }));
+// Workstream B: the runner verifies the page's logged-in account before any step; this suite classifies outcomes
+// AFTER that gate, so the identity verdict is 'match' here (the gate itself: rpaSessionIdentity.test.ts).
+jest.mock('../../services/rpaWorker/rpaSessionIdentity', () => ({
+  verifyRpaSessionIdentity: jest.fn(async () => ({ verdict: 'match' })),
+}));
 
 import { runRpaScript, type RpaScript } from '../../services/rpaWorker/rpaPlaywrightRunner';
 import * as rpaEnv from '../../services/rpaWorker/rpaEnv';

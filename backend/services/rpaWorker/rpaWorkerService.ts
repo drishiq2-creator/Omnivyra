@@ -25,6 +25,7 @@ import {
 import { ownedDbTable } from '../../db/writeOwner';
 import { checkCommunityActionContactGovernance } from '../communityAiContactGovernanceGate';
 import { classifyPersistedCertainty, mayAutoResend } from '../communityAiPersistedStatus';
+import { resolveTaskProviderAccount, type RpaAccountResolution } from './rpaProviderAccountResolver';
 
 export type RpaTask = {
   tenant_id: string;
@@ -37,7 +38,11 @@ export type RpaTask = {
   /**
    * The provider account whose stored session runs this task (rpa_sessions is keyed by
    * organization + platform + provider account, migration 20270315000010). Absent →
-   * the runner refuses with RPA_NO_SESSION; it never picks an account on its own.
+   * the runner refuses with RPA_SESSION_ACCOUNT_UNBOUND; it never picks an account on its own.
+   * Workstream B: executeRpaTask OVERWRITES whatever a caller put here with the server-side
+   * resolution (rpaProviderAccountResolver: acting user of record -> binding); the durable
+   * row carries it (rpa_retry_queue.provider_account_id) and the retry flush re-resolves it
+   * and refuses a changed binding.
    */
   provider_account_id?: string | null;
 };
@@ -176,7 +181,12 @@ export const rpaSchedulerHooks = {
         }
         const h = handlers[normalizePlatform(task.platform)];
         if (!h) return { success: false, error: 'RPA_PLATFORM_NOT_SUPPORTED' };
-        return h(task, ctx);
+        const bound = await bindRetryTaskAccount(task);
+        if ('refused' in bound) {
+          console.warn(`[rpaRetryQueueFlush] refused action=${task.action_id} reason=${bound.refused.error}`);
+          return bound.refused;
+        }
+        return h(bound.task, ctx);
       },
       limitPerOrg: opts?.limit_per_org,
       maxOrgs: opts?.max_orgs,
@@ -322,6 +332,36 @@ export async function checkRpaRetryAuthorised(task: RpaTask): Promise<RpaRetryGa
   return { ok: true };
 }
 
+/** Platforms whose tasks run under a stored provider-account session (everything but the synthetic check). */
+const usesProviderSession = (platform: string) => normalizePlatform(platform) !== SYNTHETIC_PAGE_CHECK_PLATFORM;
+
+/** Task with the account the SERVER resolved (any caller-supplied value is discarded). */
+const withResolvedAccount = (task: RpaTask, r: RpaAccountResolution): RpaTask => ({
+  ...task,
+  provider_account_id: r.ok === true ? r.providerAccountId : null,
+});
+
+/**
+ * Workstream B: the retry flush runs a row with the account stored at accept ONLY while the server-side binding
+ * still names that same account. A binding that moved to another account (or was removed) since the accept is a
+ * TERMINAL refusal: the approved action is never silently run under another account's session. An unreadable
+ * binding is a definite, retryable failure (nothing ran). A legacy row with no stored account takes the current
+ * server-side resolution (or stays unbound: the runner refuses RPA_SESSION_ACCOUNT_UNBOUND).
+ */
+export async function bindRetryTaskAccount(task: RpaTask): Promise<{ task: RpaTask } | { refused: RpaResult }> {
+  if (!usesProviderSession(task.platform)) return { task: { ...task, provider_account_id: null } };
+  const stored = typeof task.provider_account_id === 'string' && task.provider_account_id.trim() ? task.provider_account_id.trim() : null;
+  const r = await resolveTaskProviderAccount(task);
+  if (r.ok === false && r.code === 'RPA_SESSION_ACCOUNT_UNREADABLE') {
+    return { refused: { success: false, error: r.code } };
+  }
+  if (stored) {
+    if (r.ok === true && r.providerAccountId === stored) return { task: { ...task, provider_account_id: stored } };
+    return { refused: { success: false, error: 'RPA_SESSION_ACCOUNT_CHANGED', terminal: true } };
+  }
+  return { task: withResolvedAccount(task, r) };
+}
+
 /** Keep the retry refusal strings existing tests and dashboards read. */
 const rpaRetryPolicyReason = (code: CommunityAiPolicyBlockReason): string => {
   switch (code) {
@@ -396,7 +436,8 @@ const validateTask = (task: RpaTask) => {
  *     The in-process task queue only serialises execution; it is no longer the
  *     only record of the task.
  */
-export const executeRpaTask = async (task: RpaTask): Promise<RpaResult> => {
+export const executeRpaTask = async (input: RpaTask): Promise<RpaResult> => {
+  let task: RpaTask = input;
   const validation = validateTask(task);
   if (!validation.ok) {
     return { success: false, not_attempted: true, error: validation.error };
@@ -405,6 +446,21 @@ export const executeRpaTask = async (task: RpaTask): Promise<RpaResult> => {
   const handler = handlers[normalizePlatform(task.platform)];
   if (!handler) {
     return { success: false, not_attempted: true, error: 'RPA_PLATFORM_NOT_SUPPORTED' };
+  }
+
+  // Workstream B (activation prerequisite 2): the provider account is resolved SERVER-SIDE from the action of
+  // record (acting user -> binding) and replaces anything the caller supplied. An unreadable binding refuses here,
+  // before any row exists (nothing ran; nothing is queued that could only fail). Unbound / ambiguous is queued
+  // unbound and refused by the runner with RPA_SESSION_ACCOUNT_UNBOUND (visible: metric + log).
+  if (usesProviderSession(task.platform)) {
+    const account = await resolveTaskProviderAccount(task);
+    if (account.ok === false && account.code === 'RPA_SESSION_ACCOUNT_UNREADABLE') {
+      return { success: false, not_attempted: true, error: account.code };
+    }
+    if (account.ok === false) console.warn(`[rpaWorker] ${account.code} action=${task.action_id} platform=${task.platform}`);
+    task = withResolvedAccount(task, account);
+  } else {
+    task = { ...task, provider_account_id: null };
   }
 
   if (!isBrowserWorkerRuntime()) {

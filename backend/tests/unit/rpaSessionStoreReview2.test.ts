@@ -50,11 +50,12 @@ function mockFrom(table: string) {
     }
     if (mockFail.select && table === 'rpa_sessions') return { data: null, error: { message: 'synthetic read failure' } };
     const out = rows().filter((r) => filters.every((f) => f(r))).map((r) => ({ ...r }));
-    return { data: single ? out[0] ?? null : out, error: null };
+    return { data: single ? out[0] ?? null : out, error: null, status: 200 };
   };
   const q: any = {
     select: () => q,
     eq: (k: string, v: unknown) => { filters.push((r) => r[k] === v); return q; },
+    limit: () => q,
     upsert: (p: Row, o?: { onConflict?: string }) => { op = 'upsert'; payload = p; onConflict = o?.onConflict ?? ''; return q; },
     insert: (p: Row) => { op = 'insert'; payload = p; return q; },
     update: (p: Row) => { op = 'update'; payload = p; return q; },
@@ -100,7 +101,9 @@ const { runRpaScript } = require('../../services/rpaWorker/rpaPlaywrightRunner')
 
 const ORG_A = '00000000-0000-0000-0000-0000000000a1';
 const ORG_B = '00000000-0000-0000-0000-0000000000b2';
-const ACCT = 'urn:li:member:fake-binding-1';
+// Workstream B: a canonical (synthetic) LinkedIn member id - the save route now takes the LinkedIn account from the
+// user's server-side member binding (rpaLoginAccount), so the bound member IS the stored provider_account_id.
+const ACCT = 'ACoAAAfakeBinding00001';
 const STATE = { cookies: [{ name: 'fake', value: 'FAKE-BINDING-COOKIE', domain: '.example.invalid', path: '/' }], origins: [] };
 const K = (org: string) => ({ organizationId: org, platform: 'linkedin', providerAccountId: ACCT });
 const as = (userId: string, admin = false) => ({ actorUserId: userId, actorIsAdmin: admin, source: 'unit_test' });
@@ -110,6 +113,8 @@ beforeEach(() => {
   mockTables.rpa_sessions = [];
   mockTables.audit_events = [];
   mockTables.companies = [{ id: ORG_A }, { id: ORG_B }];
+  // the users' server-side LinkedIn member bindings (salesnav_member_bindings, the binding port's path 2)
+  mockTables.salesnav_member_bindings = ['user-1', 'user-2'].map((u) => ({ organization_id: ORG_A, user_id: u, transport: 'extension', member_id: ACCT }));
   mockFail.select = false;
   tokenUser = 'user-1';
   onGoto = null;
