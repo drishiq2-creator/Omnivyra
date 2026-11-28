@@ -266,7 +266,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         // is offered again on the next poll; only the attempt is logged. quota_exceeded also leaves it unclaimed.
         if (!usage || usage.decision !== 'allowed') {
           if (!usage || usage.decision === 'unavailable') {
-            console.warn('[extension/commands] entitlement unavailable; row left unclaimed:', row.id, usage ? usage.reason : 'invalid_request');
+            console.warn('[extension/commands] entitlement unavailable; row left unclaimed:', row.id, usage?.decision === 'unavailable' ? usage.reason : 'invalid_request');
           }
           continue;
         }
