@@ -4,6 +4,9 @@
  *         its lease has been expired >= EXTENSION_NOT_SENT_MIN_EXPIRED_MS (24 h).
  *   S1-3  listExpiredServerLeases lists every status a server claimant can
  *         claim (pending / approved / scheduled), any mode.
+ *   S1-5  resolve route: the strict audit is written BEFORE the row changes and
+ *         a failed audit writes nothing (503); 'executed' requires platform_id;
+ *         a malformed JSON body is a 400.
  *   S1-6  a lease with NULL dispatch_lease_expires_at is lapsed: listed and
  *         resolvable (CAS still on the exact lease id).
  * Real service + real route over an in-memory table whose reads and updates
@@ -11,6 +14,8 @@
  */
 type Row = Record<string, any>;
 const db = { actions: [] as Row[], audits: [] as Row[] };
+let auditOk = true;
+let auditHook: ((a: Row) => void) | null = null;
 
 function actionsTable() {
   const filters: Array<(r: Row) => boolean> = [];
@@ -44,7 +49,12 @@ jest.mock('../../security/platformWriteAuthority', () => ({ enforcePlatformWrite
 jest.mock('../../services/requestAccessService', () => ({ requireAdminRateLimit: jest.fn(async () => true) }));
 jest.mock('../../services/auditActorService', () => ({
   SYSTEM_USER_ID: '00000000-0000-0000-0000-000000000000',
-  insertAuditLogStrict: jest.fn(async (a: Row) => { db.audits.push(a); return { ok: true }; }),
+  insertAuditLogStrict: jest.fn(async (a: Row) => {
+    if (auditHook) auditHook(a);
+    if (!auditOk) return { ok: false, error: 'synthetic audit outage' };
+    db.audits.push(a);
+    return { ok: true };
+  }),
 }));
 jest.mock('../../services/logger', () => ({ logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn() } }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
@@ -54,6 +64,7 @@ import {
   listClaimedUnknownDispatches,
   listExpiredServerLeases,
 } from '../../services/engagementDispatchRecoveryService';
+import resolveRoute from '../../../pages/api/super-admin/community-ai/resolve-outcome';
 
 const ORG = 'org-1';
 const PAST = '2026-01-01T00:00:00.000Z';
@@ -69,6 +80,8 @@ const resolve = (over: Row = {}) =>
 beforeEach(() => {
   db.actions = [];
   db.audits = [];
+  auditOk = true;
+  auditHook = null;
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 afterEach(() => jest.restoreAllMocks());
@@ -175,5 +188,79 @@ describe('S1-2: not-sent on an extension claim waits out the 24 h cut-off', () =
   it('CONTROL: a SERVER claim expired 1 h ago resolves not_sent at once (its runner is gone)', async () => {
     db.actions = [leased({ status: 'approved', dispatch_lease_id: 'lease-srv', dispatch_lease_holder_id: 'community_ai_manual_execute', dispatch_lease_expires_at: ago(H), dispatch_acknowledged_at: null })];
     expect((await resolve({ leaseId: 'lease-srv', resolution: 'not_sent' })).status).toBe('resolved');
+  });
+});
+
+describe('S1-5: resolve route audit is fail-closed; executed needs platform_id; bad JSON is 400', () => {
+  const call = async (body: unknown) => {
+    const res: any = { statusCode: 0 };
+    res.setHeader = () => res;
+    res.status = (c: number) => { res.statusCode = c; return res; };
+    res.json = (p: any) => { res.body = p; return res; };
+    await (resolveRoute as any)({ method: 'POST', headers: {}, query: {}, body }, res);
+    return res;
+  };
+  const body = { organization_id: ORG, action_id: 'act-1', lease_id: 'lease-ext', resolution: 'skipped', note: NOTE };
+
+  it('the scenario exists: with a working audit the row resolves (200, audit recorded)', async () => {
+    db.actions = [leased()];
+    const res = await call(body);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ status: 'resolved', audit_recorded: true });
+    expect(db.audits.map((a) => a.action)).toEqual(['SUPER_ADMIN_COMMUNITY_AI_OUTCOME_RESOLVE']);
+  });
+
+  it('the audit row is written BEFORE the row changes (the row is still unresolved at audit time)', async () => {
+    db.actions = [leased()];
+    const seen: string[] = [];
+    auditHook = () => { seen.push(db.actions[0].status); };
+    await call(body);
+    expect(seen).toEqual(['pending']);
+    expect(db.actions[0].status).toBe('skipped');
+  });
+
+  it('REFUSED: audit unavailable -> 503 AUDIT_UNAVAILABLE and NOTHING is written', async () => {
+    db.actions = [leased()];
+    const before = { ...db.actions[0] };
+    auditOk = false;
+    const res = await call(body);
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'AUDIT_UNAVAILABLE', resolved: false });
+    expect(db.actions[0]).toEqual(before);
+  });
+
+  it('a resolution that does not land after its audit is recorded as NOT_APPLIED', async () => {
+    db.actions = [leased()];
+    auditHook = (a) => { if (a.action === 'SUPER_ADMIN_COMMUNITY_AI_OUTCOME_RESOLVE') db.actions[0].dispatch_lease_id = 'lease-taken'; };
+    const res = await call(body);
+    expect(res.statusCode).toBe(409);
+    expect(db.audits.map((a) => a.action)).toEqual(['SUPER_ADMIN_COMMUNITY_AI_OUTCOME_RESOLVE', 'SUPER_ADMIN_COMMUNITY_AI_OUTCOME_RESOLVE_NOT_APPLIED']);
+    expect(db.audits[1].metadata).toMatchObject({ action_id: 'act-1', reason: 'changed' });
+  });
+
+  it.each([undefined, '', '   '])('REFUSED: executed without platform_id (%p) -> 400, row untouched, no audit', async (platformId) => {
+    db.actions = [leased()];
+    const before = { ...db.actions[0] };
+    const res = await call({ ...body, resolution: 'executed', platform_id: platformId });
+    expect(res.statusCode).toBe(400);
+    expect(res.body.error).toBe('INVALID_RESOLUTION');
+    expect(db.actions[0]).toEqual(before);
+    expect(db.audits).toHaveLength(0);
+  });
+
+  it('CONTROL: executed WITH platform_id resolves and records it (trimmed) on the row and the audit', async () => {
+    db.actions = [leased()];
+    const res = await call({ ...body, resolution: 'executed', platform_id: '  urn:li:msg:42 ' });
+    expect(res.statusCode).toBe(200);
+    expect(db.actions[0].execution_result.platform_id).toBe('urn:li:msg:42');
+    expect(db.audits[0].metadata.platform_id).toBe('urn:li:msg:42');
+  });
+
+  it.each(['{"organization_id":', 'not json', '[1,2]'])('malformed JSON body %p -> 400 INVALID_JSON_BODY (not 500)', async (raw) => {
+    db.actions = [leased()];
+    const res = await call(raw);
+    expect(res.statusCode).toBe(400);
+    expect(res.body.error).toBe('INVALID_JSON_BODY');
+    expect(db.actions[0].status).toBe('pending');
   });
 });

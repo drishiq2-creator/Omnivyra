@@ -33,7 +33,9 @@ export type ResolveOutcomeResult =
   | { status: 'not_unknown'; send_certainty: string }
   | { status: 'changed' }
   /** Review2 S1-2: not-sent on an extension claim before EXTENSION_NOT_SENT_MIN_EXPIRED_MS. */
-  | { status: 'too_early'; not_before: string | null };
+  | { status: 'too_early'; not_before: string | null }
+  /** Review2 S1-5: the caller's pre-write audit (beforeWrite) failed: nothing was written. */
+  | { status: 'audit_failed' };
 
 /**
  * Review F-3(a): the operator's resolution of ONE outcome-unknown row, after
@@ -56,12 +58,23 @@ export async function resolveOutcomeUnknownAction(input: {
   note: string;
   platformId?: string | null;
   actorUserId: string;
+  /**
+   * Review2 S1-5: runs after every check and immediately BEFORE the write, with
+   * exactly what is about to be written. Returning false (or throwing) aborts
+   * with 'audit_failed' and nothing is written (the route's fail-closed audit).
+   */
+  beforeWrite?: (ctx: { previous: Record<string, unknown>; resolution: OutcomeResolution; status: string; platformId: string | null }) => Promise<boolean>;
 }): Promise<ResolveOutcomeResult> {
   const note = String(input.note ?? '').trim();
   if (!input.organizationId || !input.actionId) return { status: 'invalid', reason: 'organization_id and action_id are required' };
   if (!RESOLUTIONS.has(input.resolution)) return { status: 'invalid', reason: 'resolution must be executed | not_sent | skipped' };
   if (note.length < 10) return { status: 'invalid', reason: 'note (what was checked on the platform) is required, min 10 chars' };
   const resolution = input.resolution as OutcomeResolution;
+  // Review2 S1-5 (mirrors reconcileUncertainPublish: 'published' requires the platform post id).
+  const platformId = String(input.platformId ?? '').trim().slice(0, 500) || null;
+  if (resolution === 'executed' && !platformId) {
+    return { status: 'invalid', reason: "platform_id (the id seen on the platform) is required for resolution 'executed'" };
+  }
 
   const { data: row, error } = await supabase
     .from('community_ai_actions')
@@ -115,7 +128,7 @@ export async function resolveOutcomeUnknownAction(input: {
       source: OPERATOR_RESOLUTION_SOURCE,
       resolution,
       ...(status === 'failed' ? { error: 'OPERATOR_CONFIRMED_NOT_SENT' } : {}),
-      platform_id: resolution === 'executed' ? (input.platformId ?? null) : null,
+      platform_id: resolution === 'executed' ? platformId : null,
       operator_user_id: input.actorUserId,
       note: note.slice(0, 500),
       resolved_at: resolvedAt,
@@ -128,6 +141,16 @@ export async function resolveOutcomeUnknownAction(input: {
     updated_at: resolvedAt,
     ...(status === 'executed' ? { executed_at: resolvedAt } : {}),
   };
+
+  if (input.beforeWrite) {
+    let audited = false;
+    try {
+      audited = await input.beforeWrite({ previous, resolution, status, platformId: resolution === 'executed' ? platformId : null });
+    } catch {
+      audited = false;
+    }
+    if (!audited) return { status: 'audit_failed' };
+  }
 
   let cas = supabase
     .from('community_ai_actions')

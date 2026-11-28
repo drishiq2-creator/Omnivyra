@@ -71,7 +71,8 @@ const claimedUnknown = (over: Row = {}): Row => ({
   dispatch_acknowledged_at: PAST, platform: 'linkedin', action_type: 'dm', target_id: 't-1', ...over,
 });
 const resolve = (over: Row = {}) =>
-  resolveOutcomeUnknownAction({ organizationId: ORG, actionId: 'act-1', leaseId: 'lease-ext', resolution: 'executed', note: NOTE, actorUserId: 'op-1', ...over } as any);
+  // Review2 S1-5: 'executed' requires the platform id the operator saw.
+  resolveOutcomeUnknownAction({ organizationId: ORG, actionId: 'act-1', leaseId: 'lease-ext', resolution: 'executed', note: NOTE, platformId: 'urn:li:msg:1', actorUserId: 'op-1', ...over } as any);
 
 beforeEach(() => {
   db.actions = [];
