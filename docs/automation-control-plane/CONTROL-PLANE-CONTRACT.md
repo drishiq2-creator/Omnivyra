@@ -145,10 +145,14 @@ A lapsed lease does not prove the page was not read. Classification (shared voca
 
 - A duplicate `/next` for an outstanding reservation re-issues it and does not consume the cap again (existing).
 - A page submitted again after it was recorded finds no reservation → `409 NO_RESERVATION`, nothing ingested (existing).
-- The same batch submitted twice **at once**: one record wins the `next_page_index` CAS; the other is
-  `PAGE_NOT_RECORDED` and the run keeps running. A page behind the run's position is now `page_already_recorded`.
-  Before this change it closed the run `unknown/page_position_mismatch`. Both racers reach `ingestLeadBatch`, and the
-  second call is a PI no-op: no new person, no new evidence row (proven on the real schema).
+- The same batch submitted twice **at once**: review 4 F-4 made `submitPage` single-flight per reservation. Before
+  screening and ingesting, a submission claims the reservation (`page_submit_claimed_at`, a CAS: running, at that
+  page, that page reserved, the fence, no live claim). The other submission ingests nothing and answers
+  `503 PAGE_SUBMIT_IN_PROGRESS` (unconfirmed: the client keeps its outcome and resubmits). The record clears the claim.
+  A failed submission releases its own claim, and a new reservation clears any claim. A claim older than
+  `SALESNAV_PAGE_SUBMIT_CLAIM_SECONDS` (110 s) is void (a crashed submitter). A page behind the run's position is
+  `page_already_recorded`. A submission that outlives the claim window can still race a resubmission; its second
+  ingest is a PI no-op (no new person, no new evidence row; proven on the real schema).
 
 ## 4. Engine selection rules (`backend/services/automationControlPlane/salesNavEngineSelection.ts`)
 

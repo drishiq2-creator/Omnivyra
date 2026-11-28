@@ -355,20 +355,21 @@ describe('duplicate page / batch submission is a no-op (existing per-page idempo
     // the second ingest call is a PI no-op for identical records (realschema salesnav_page_end_to_end proves it)
     expect(w.ingest).toHaveBeenCalledTimes(2);
   });
-  it('the same BATCH submitted concurrently: recorded ONCE, the loser changes nothing (PAGE_NOT_RECORDED) and the run keeps RUNNING', async () => {
+  it('the same BATCH submitted concurrently: recorded ONCE, ingested ONCE (review 4 F-4 single flight); the loser is PAGE_SUBMIT_IN_PROGRESS (503: unconfirmed) and the run keeps RUNNING', async () => {
     const w = await world();
     await extensionLease(w, 'claim');
     await extensionNext(w, 1);
     const [a, b] = await Promise.all([extensionPage(w, 1), extensionPage(w, 1)]);
     const statuses = [a._status, b._status].sort();
-    expect(statuses).toEqual([200, 409]);
-    const loser = a._status === 409 ? a._json : b._json;
-    expect(loser.error).toBe('PAGE_NOT_RECORDED');
-    expect(['page_already_recorded', 'not_in_expected_state']).toContain(loser.reason);
+    expect(statuses).toEqual([200, 503]);
+    const loser = a._status === 503 ? a._json : b._json;
+    expect(loser.error).toBe('PAGE_SUBMIT_IN_PROGRESS');
     expect(w.run()).toMatchObject({ status: 'running', status_code: null, pages_read: 1, next_page_index: 1, leads_read: 2, created_count: 2 });
-    // NOTE: both raced past the reservation check, so the PI batch was handed to ingest twice; that second call is
-    // a no-op in PI (same externalId + evidence) - proven on the real schema in salesnav_page_end_to_end.
-    expect(w.ingest).toHaveBeenCalledTimes(2);
+    // review 4 F-4: both raced past the reservation check; only the claim's winner reached ingest
+    expect(w.ingest).toHaveBeenCalledTimes(1);
+    // the loser's client resubmits later: the page is recorded meanwhile -> page_already_recorded, nothing ingested
+    expect((await extensionPage(w, 1))._json).toMatchObject({ recorded: false, reason: 'page_already_recorded' });
+    expect(w.ingest).toHaveBeenCalledTimes(1);
   });
 });
 

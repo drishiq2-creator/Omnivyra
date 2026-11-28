@@ -461,6 +461,8 @@ export async function recordSalesNavPage(
     // pending_page_index = next_page_index would refuse any other order)
     pending_page_index: null,
     pending_granted: null,
+    // review 4 F-4: the single-flight submission claim ends with the record
+    page_submit_claimed_at: null,
   };
   for (const [k, v] of Object.entries(input.counts ?? {})) {
     const n = Math.max(0, Math.floor(Number(v) || 0));
@@ -634,9 +636,65 @@ export async function markPendingReservation(
     r = await answerOf(fenced(table(RUNS).update({
       pending_page_index: input.pageIndex, pending_granted: input.granted, total_unreliable: input.totalUnreliable,
       updated_at: now, last_activity_at: now,
+      // review 4 F-4: a new reservation starts with no submission claim (a void one left by a crash is dropped)
+      page_submit_claimed_at: null,
     }, { count: 'exact' }).eq('id', input.runId).eq('organization_id', ctx.organizationId).eq('status', 'running')
       .eq('next_page_index', input.pageIndex).is('pending_page_index', null), input.fence, now));
   } catch { r = null; }
   if (!r || r.error || typeof r.count !== 'number') return 'unreadable';
   return r.count === 1 ? 'ok' : 'not_in_expected_state';
+}
+
+/**
+ * Review 4 F-4: a claimed /pages submission is void after this long (the submitter crashed or never finished). The
+ * screen + ingest of one page (at most MAX_SALESNAV_PAGE leads) is expected to finish well within it; a submission
+ * that outlives it can race a resubmission (both ingest - idempotent at the PI layer, as before this guard).
+ */
+export const SALESNAV_PAGE_SUBMIT_CLAIM_SECONDS = 110;
+
+/**
+ * Review 4 F-4: SINGLE-FLIGHT /pages submission. Atomically claims the run's outstanding reservation for THIS page
+ * (page_submit_claimed_at, 20270315000020) before anything is screened or ingested: a compare-and-set that applies only
+ * while the run is running at that page with that page reserved, the engine still holds it (fence), and no live claim
+ * exists (NULL, then - a second CAS - one older than SALESNAV_PAGE_SUBMIT_CLAIM_SECONDS). Exactly one of two concurrent
+ * submissions wins; the other gets 'not_claimed' and must ingest nothing. 'claimed' carries the claim's own stamp, the
+ * token releasePageSubmission needs.
+ */
+export async function claimPageSubmission(
+  ctx: SalesNavCallerContext,
+  input: { runId: string; pageIndex: number; fence: SalesNavEngineFence },
+  deps: SalesNavStoreDeps = {},
+): Promise<{ claimed: string } | 'not_claimed' | 'unreadable'> {
+  const table = deps.table ?? ownedDbTable;
+  const nowDate = (deps.now ?? (() => new Date()))();
+  const now = nowDate.toISOString();
+  const voidBefore = new Date(nowDate.getTime() - SALESNAV_PAGE_SUBMIT_CLAIM_SECONDS * 1000).toISOString();
+  if (!input.fence) return 'not_claimed';
+  const attempt = async (free: (q: any) => any): Promise<'ok' | 'none' | 'unreadable'> => {
+    let r: DbResult | null;
+    try {
+      r = await answerOf(free(fenced(table(RUNS).update({ page_submit_claimed_at: now }, { count: 'exact' })
+        .eq('id', input.runId).eq('organization_id', ctx.organizationId).eq('status', 'running')
+        .eq('next_page_index', input.pageIndex).eq('pending_page_index', input.pageIndex), input.fence, now)));
+    } catch { r = null; }
+    if (!r || r.error || typeof r.count !== 'number') return 'unreadable';
+    return r.count === 1 ? 'ok' : 'none';
+  };
+  const first = await attempt((q) => q.is('page_submit_claimed_at', null));
+  if (first === 'ok') return { claimed: now };
+  if (first === 'unreadable') return 'unreadable';
+  const second = await attempt((q) => q.lt('page_submit_claimed_at', voidBefore));
+  if (second === 'ok') return { claimed: now };
+  return second === 'unreadable' ? 'unreadable' : 'not_claimed';
+}
+
+/** Review 4 F-4: give back THIS submission's claim (its own stamp only) when the page was not recorded. Best effort. */
+export async function releasePageSubmission(
+  ctx: SalesNavCallerContext, input: { runId: string; claimed: string }, deps: SalesNavStoreDeps = {},
+): Promise<void> {
+  const table = deps.table ?? ownedDbTable;
+  try {
+    await answerOf(table(RUNS).update({ page_submit_claimed_at: null })
+      .eq('id', input.runId).eq('organization_id', ctx.organizationId).eq('page_submit_claimed_at', input.claimed));
+  } catch { /* the claim voids itself after SALESNAV_PAGE_SUBMIT_CLAIM_SECONDS */ }
 }

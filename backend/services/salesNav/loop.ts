@@ -15,6 +15,10 @@
  * RECORDS the page, so a resubmission after an ingest-then-record failure ingests the same leads again: that is
  * idempotent at the PI layer (identical records resolve to the existing person + evidence; realschema
  * salesnav_page_end_to_end), and a page already recorded answers page_already_recorded without ingesting anything.
+ * Review 4 F-4: submitPage is SINGLE-FLIGHT per reservation - it claims the reservation (store.claimPageSubmission)
+ * before screening + ingesting; a concurrent submission of the same reservation (a resubmit while the first is still
+ * working) ingests nothing and answers 503 PAGE_SUBMIT_IN_PROGRESS, which a client treats as unconfirmed (it keeps the
+ * outcome and resubmits later, then gets page_already_recorded).
  *
  * cb (2026-11-21): the reservation IS the 074 consume. Consume first, then mark the run pending. If the mark fails
  * after a granted consume, the cap stays spent and a retried decideNextPage consumes AGAIN - a double spend of cap for
@@ -31,8 +35,9 @@ import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTal
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from './gate';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
-  closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
-  reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow, type SalesNavStoreDeps,
+  claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
+  releasePageSubmission, reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow,
+  type SalesNavStoreDeps,
 } from './store';
 import {
   claimRunLease, instanceLeaseOwner, isRunLease, releaseRunLease, renewRunLease, stopRunNotAttempted,
@@ -293,50 +298,64 @@ export async function submitPage(
   const withinCap = fresh.slice(0, run.pending_granted);
   const quotaRefused = fresh.length - withinCap.length;
 
-  registerSalesNavLeadSource();
-  const records = withinCap.map((l) => toBatchRecord(l, input.route));
-  const screened = records.length
-    ? await (deps.screen ?? screenDiscoveredRecords)({ organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records, now: capturedAt })
-    : { toIngest: [], skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 };
-  let created = 0; let updated = 0; let unchanged = 0; let failed = 0;
-  if (screened.toIngest.length) {
-    const batch = await (deps.ingest ?? ingestLeadBatch)({
-      organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records: screened.toIngest,
-      ingestionRunId: run.id, now: capturedAt,
-    });
-    // Round 30 / P0-2: "created" counts canonical PROSPECTS the resolver created (prospectOutcome), once each - not
-    // new EVIDENCE rows (provenanceOutcome), which counted a new source record for an existing prospect as a new
-    // lead. Every outcome lands in exactly one bucket, so accepted = created + updated + skipped + held + ... holds.
-    const t = tallyProspectOutcomes(batch.outcomes);
-    created = t.newProspects;
-    updated = t.updated + t.withoutProspect + t.unclassified;
-    unchanged = t.unchanged;
-    failed = t.rejected;
+  // Review 4 F-4: single flight - claim the reservation for THIS submission before anything is screened or ingested.
+  const claim = await claimPageSubmission(ctx, { runId: run.id, pageIndex, fence: lease }, store);
+  if (claim === 'unreadable') return { kind: 'refusal', http: 503, error: 'PAGE_NOT_RECORDED', extra: { reason: 'store_unreadable' } };
+  if (claim === 'not_claimed') {
+    // another submission of this reservation is in flight (or the run moved on): nothing is ingested; unconfirmed (5xx)
+    return { kind: 'refusal', http: 503, error: 'PAGE_SUBMIT_IN_PROGRESS', extra: { pageIndex } };
   }
-  const skippedDuplicates = skippedInRun + screened.skippedDuplicates + unchanged;
-  const recorded = await recordSalesNavPage(ctx, {
-    runId: run.id, pageIndex, outcome: 'ok', hasNextPage: typeof input.hasNextPage === 'boolean' ? input.hasNextPage : null,
-    listTotal: input.listTotal, leadKeys: keys, fence: lease,
-    counts: {
-      leads_read: raw.length, accepted: withinCap.length, rejected: rejected + failed, created_count: created,
-      updated_count: updated, held_for_review: screened.heldForReview, skipped_duplicates: skippedDuplicates,
-      // the R3 screen could not check these against the company's leads (a probe read did not answer): NOT imported
-      // (fail closed) and COUNTED - never silently lost from the page's totals (found by the end-to-end test)
-      dropped: screened.probeUnknown,
-      quota_refused: quotaRefused,
-    },
-  }, store);
-  // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back
-  if ('reason' in recorded) {
-    return { kind: 'refusal', http: recorded.reason === 'store_unreadable' ? 503 : 409, error: 'PAGE_NOT_RECORDED', extra: { reason: recorded.reason } };
+  let recordedOk = false;
+  try {
+    registerSalesNavLeadSource();
+    const records = withinCap.map((l) => toBatchRecord(l, input.route));
+    const screened = records.length
+      ? await (deps.screen ?? screenDiscoveredRecords)({ organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records, now: capturedAt })
+      : { toIngest: [], skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 };
+    let created = 0; let updated = 0; let unchanged = 0; let failed = 0;
+    if (screened.toIngest.length) {
+      const batch = await (deps.ingest ?? ingestLeadBatch)({
+        organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records: screened.toIngest,
+        ingestionRunId: run.id, now: capturedAt,
+      });
+      // Round 30 / P0-2: "created" counts canonical PROSPECTS the resolver created (prospectOutcome), once each - not
+      // new EVIDENCE rows (provenanceOutcome), which counted a new source record for an existing prospect as a new
+      // lead. Every outcome lands in exactly one bucket, so accepted = created + updated + skipped + held + ... holds.
+      const t = tallyProspectOutcomes(batch.outcomes);
+      created = t.newProspects;
+      updated = t.updated + t.withoutProspect + t.unclassified;
+      unchanged = t.unchanged;
+      failed = t.rejected;
+    }
+    const skippedDuplicates = skippedInRun + screened.skippedDuplicates + unchanged;
+    const recorded = await recordSalesNavPage(ctx, {
+      runId: run.id, pageIndex, outcome: 'ok', hasNextPage: typeof input.hasNextPage === 'boolean' ? input.hasNextPage : null,
+      listTotal: input.listTotal, leadKeys: keys, fence: lease,
+      counts: {
+        leads_read: raw.length, accepted: withinCap.length, rejected: rejected + failed, created_count: created,
+        updated_count: updated, held_for_review: screened.heldForReview, skipped_duplicates: skippedDuplicates,
+        // the R3 screen could not check these against the company's leads (a probe read did not answer): NOT imported
+        // (fail closed) and COUNTED - never silently lost from the page's totals (found by the end-to-end test)
+        dropped: screened.probeUnknown,
+        quota_refused: quotaRefused,
+      },
+    }, store);
+    // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back
+    if ('reason' in recorded) {
+      return { kind: 'refusal', http: recorded.reason === 'store_unreadable' ? 503 : 409, error: 'PAGE_NOT_RECORDED', extra: { reason: recorded.reason } };
+    }
+    recordedOk = true;      // the record cleared the claim in the same update
+    return {
+      kind: 'ok', http: 200,
+      body: {
+        accepted: withinCap.length, rejected: rejected + failed, created, updated, heldForReview: screened.heldForReview,
+        skippedDuplicates, probeUnknown: screened.probeUnknown, dropped: screened.probeUnknown, quotaRefused, run: await view(),
+      },
+    };
+  } finally {
+    // not recorded (refused, or a throw in screen / ingest / record): give the claim back so a resubmission can proceed
+    if (!recordedOk) await releasePageSubmission(ctx, { runId: run.id, claimed: claim.claimed }, store);
   }
-  return {
-    kind: 'ok', http: 200,
-    body: {
-      accepted: withinCap.length, rejected: rejected + failed, created, updated, heldForReview: screened.heldForReview,
-      skippedDuplicates, probeUnknown: screened.probeUnknown, dropped: screened.probeUnknown, quotaRefused, run: await view(),
-    },
-  };
 }
 
 // -- route-reported pauses and closes (ONE allowlist for every browser route) ----------------------------------------
