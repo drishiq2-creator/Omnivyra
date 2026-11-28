@@ -47,7 +47,11 @@ lost-response vocabulary; no new status) with `execution_result.response.outcome
 fields are cleared. The answer is `{ success: true, status: 'skipped', outcome_unknown: true,
 skip_reason: 'OUTCOME_UNKNOWN' }`. `classifyPersistedCertainty` reads the row as `outcome_unknown`: nothing
 re-sends it automatically (the bulk prior-send guard refuses the target, the RPA retry gate refuses it); an
-operator resolves it after checking the platform (`/api/super-admin/community-ai/resolve-outcome`).
+operator resolves it after checking the platform (`/api/super-admin/community-ai/resolve-outcome`). Review 4
+F-1: an operator "not on the platform" (`not_sent` / `skipped`) on such a row (its outcome came from the extension:
+`execution_result.source = 'extension'`) is refused `too_early` until 24 h after the row's `updated_at`, exactly as
+for an expired extension claim (`EXTENSION_NOT_SENT_MIN_EXPIRED_MS`): the extension handler that timed out may
+still act in its tab. The write re-checks it (CAS on `updated_at`). `executed` is not held.
 
 A failure is `failed` **only** when it carries none of the codes above and no `outcome_unknown: true`. A client
 that knows nothing reached the platform (target not found, a gate refused before any action) must send a
