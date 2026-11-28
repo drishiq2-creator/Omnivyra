@@ -8,9 +8,23 @@
  *       manual-execute claim.
  * Real service + real route over an in-memory table whose update applies
  * every filter (eq / is / in / lt / not).
+ *
+ * Review2 S1-10: "never sends" is asserted after EVERY test against what the
+ * code under test could actually reach - global fetch, every platform
+ * connector module, the executor and the RPA task runner (each replaced by a
+ * recorder). The old control mocked an executor the service never imports, so
+ * it could not fail; the CONTROL at the bottom proves this one can.
  */
 type Row = Record<string, any>;
 const db = { actions: [] as Row[], audits: [] as Row[] };
+/** Review2 S1-10: every send-capable module the service could reach records here. */
+const sendLog: string[] = [];
+function recordSend(name: string): Promise<{ success: boolean }> {
+  sendLog.push(name);
+  return Promise.resolve({ success: true });
+}
+/** CONTROL hook: runs inside the service's own write (its reachable execution path). */
+let onUpdate: (() => void) | null = null;
 
 function actionsTable() {
   const filters: Array<(r: Row) => boolean> = [];
@@ -22,7 +36,7 @@ function actionsTable() {
   };
   const q: any = {
     select: () => q,
-    update: (p: Row) => { patch = { ...p }; return q; },
+    update: (p: Row) => { patch = { ...p }; if (onUpdate) onUpdate(); return q; },
     eq: (k: string, v: unknown) => { filters.push((r) => r[k] === v); return q; },
     is: (k: string, v: unknown) => { filters.push((r) => (r[k] ?? null) === v); return q; },
     in: (k: string, v: unknown[]) => { filters.push((r) => v.includes(r[k])); return q; },
@@ -55,8 +69,14 @@ jest.mock('../../services/auditActorService', () => ({
 }));
 jest.mock('../../services/logger', () => ({ logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn() } }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
-const sends: string[] = [];
-jest.mock('../../services/communityAiActionExecutor', () => ({ executeAction: jest.fn(async () => { sends.push('x'); return {}; }) }));
+jest.mock('../../services/communityAiActionExecutor', () => ({ executeAction: () => recordSend('communityAiActionExecutor') }));
+jest.mock('../../services/rpaWorker/rpaWorkerService', () => ({ executeRpaTask: () => recordSend('rpaWorkerService') }));
+for (const c of ['linkedin', 'facebook', 'instagram', 'reddit', 'twitter', 'youtube']) {
+  jest.doMock(`../../services/platformConnectors/${c}Connector`, () => ({ executeAction: () => recordSend(`${c}Connector`) }));
+}
+const CONNECTORS = ['linkedin', 'facebook', 'instagram', 'reddit', 'twitter', 'youtube'];
+const expectNothingSent = () => expect(sendLog).toEqual([]);
+let controlMode = false;
 
 import { resolveOutcomeUnknownAction, listExpiredServerLeases } from '../../services/engagementDispatchRecoveryService';
 import resolveRoute from '../../../pages/api/super-admin/community-ai/resolve-outcome';
@@ -77,8 +97,14 @@ const resolve = (over: Row = {}) =>
 beforeEach(() => {
   db.actions = [];
   db.audits = [];
-  sends.length = 0;
+  sendLog.length = 0;
+  onUpdate = null;
+  controlMode = false;
   platformAuthority = true;
+  (global as any).fetch = jest.fn(() => recordSend('fetch'));
+});
+afterEach(() => {
+  if (!controlMode) expectNothingSent();
 });
 
 describe('F-3(a) resolveOutcomeUnknownAction', () => {
@@ -91,7 +117,7 @@ describe('F-3(a) resolveOutcomeUnknownAction', () => {
       source: 'operator_resolution', resolution: 'executed', platform_id: 'urn:li:msg:9', operator_user_id: 'op-1',
       previous: { status: 'pending', lease_id: 'lease-ext', lease_holder: 'ext-holder-hash' },
     });
-    expect(sends).toEqual([]);
+    expectNothingSent();
   });
 
   it('not_sent -> failed (OPERATOR_CONFIRMED_NOT_SENT); skipped -> skipped/OPERATOR_RESOLVED_NOT_SENT', async () => {
@@ -201,5 +227,30 @@ describe('F-3(a) POST /api/super-admin/community-ai/resolve-outcome', () => {
     expect((await call({ ...body, lease_id: 'nope' })).statusCode).toBe(409);
     expect(db.actions[0].status).toBe('pending');
     expect((await call({ resolution: 'executed' })).statusCode).toBe(400);
+  });
+});
+
+describe('S1-10 CONTROL: the never-sends assertion can fail', () => {
+  it('a connector call made inside the service\'s own write is caught', async () => {
+    controlMode = true;
+    db.actions = [claimedUnknown()];
+    onUpdate = () => { void require('../../services/platformConnectors/linkedinConnector').executeAction({}, 'tok'); };
+    expect((await resolve({ platformId: 'urn:li:msg:9' })).status).toBe('resolved');
+    expect(sendLog).toEqual(['linkedinConnector']);
+    expect(() => expectNothingSent()).toThrow();
+  });
+
+  it('a global fetch made inside the service\'s own write is caught', async () => {
+    controlMode = true;
+    db.actions = [claimedUnknown()];
+    onUpdate = () => { void fetch('https://api.linkedin.com/v2/ugcPosts'); };
+    await resolve({ resolution: 'not_sent' });
+    expect(() => expectNothingSent()).toThrow();
+  });
+
+  it.each(CONNECTORS)('the %sConnector recorder is the module the executor would load', (c) => {
+    controlMode = true;
+    void require(`../../services/platformConnectors/${c}Connector`).executeAction({}, 'tok');
+    expect(sendLog).toEqual([`${c}Connector`]);
   });
 });
