@@ -30,6 +30,8 @@ type SaveSessionBody = {
   storage_state?: unknown;
   account_tier?: string | null;
   expires_at?: string | null;
+  /** Provider account the session belongs to (rpa_sessions key, 20270315000010). */
+  provider_account_id?: string | null;
 };
 
 function looksLikeStorageState(v: unknown): boolean {
@@ -65,7 +67,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const { organization_id, platform } = verified.payload;
     const accountTier = body.account_tier != null ? String(body.account_tier) : null;
 
-    await saveRpaSession(organization_id, platform, storageState as Parameters<typeof saveRpaSession>[2], {
+    // ACTIVATION PREREQUISITE (D2): this is the CLIENT's claim of which provider account
+    // the session belongs to. Before owner #17 is reverted it must be replaced by a
+    // server-side check of the logged-in account (see rpaSessionStore header).
+    const providerAccountId = typeof body.provider_account_id === 'string' ? body.provider_account_id.trim() : '';
+    if (!providerAccountId) return res.status(400).json({ error: 'provider_account_id required' });
+
+    await saveRpaSession({ organizationId: organization_id, platform, providerAccountId }, storageState as Parameters<typeof saveRpaSession>[1], {
       account_tier: accountTier,
       last_login_at: new Date().toISOString(),
       expires_at: body.expires_at ?? null,

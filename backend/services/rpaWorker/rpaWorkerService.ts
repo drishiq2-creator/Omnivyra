@@ -34,6 +34,12 @@ export type RpaTask = {
   target_url: string;
   text?: string | null;
   action_id: string;
+  /**
+   * The provider account whose stored session runs this task (rpa_sessions is keyed by
+   * organization + platform + provider account, migration 20270315000010). Absent →
+   * the runner refuses with RPA_NO_SESSION; it never picks an account on its own.
+   */
+  provider_account_id?: string | null;
 };
 
 export type RpaResult = {
