@@ -444,6 +444,13 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
     //     a 'pending' browser dispatch must not keep it, or no extension gets it).
     const leaseRef = { actionId: action.id, organizationId: action.organization_id, leaseId, source: SCHEDULER_LEASE_HOLDER };
     const sendBoundary = { reached: false };
+    const quarantineAsUnknown = async (evidence: Record<string, unknown>) => {
+      const quarantined = await quarantineOutcomeUnknownUnderLease(ownedDbTable, { ...leaseRef, evidence });
+      console.error('COMMUNITY_AI_SCHEDULER_OUTCOME_UNKNOWN', action.id, { quarantined });
+      await logCommunityAiActionEvent({ action_id: action.id, tenant_id: action.tenant_id, organization_id: action.organization_id,
+        event_type: 'skipped', event_payload: { reason: 'OUTCOME_UNKNOWN', source: 'scheduler', quarantined, ...evidence } });
+      failed += 1;
+    };
     let result: Awaited<ReturnType<typeof executeAction>>;
     try {
       result = await executeAction(action, true, {
@@ -457,16 +464,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
     } catch (execErr: unknown) {
       const disposition = postExecuteDisposition({ threw: true, error: execErr, sendBoundaryReached: sendBoundary.reached });
       if (disposition.kind === 'quarantine') {
-        const quarantined = await quarantineOutcomeUnknownUnderLease(ownedDbTable, { ...leaseRef, evidence: disposition.evidence });
-        console.error('COMMUNITY_AI_SCHEDULER_OUTCOME_UNKNOWN', action.id, { quarantined });
-        await logCommunityAiActionEvent({
-          action_id: action.id,
-          tenant_id: action.tenant_id,
-          organization_id: action.organization_id,
-          event_type: 'skipped',
-          event_payload: { reason: 'OUTCOME_UNKNOWN', source: 'scheduler', quarantined, ...disposition.evidence },
-        });
-        failed += 1;
+        await quarantineAsUnknown(disposition.evidence);
       } else {
         await releaseLeaseIfOurs(ownedDbTable, leaseRef);
         console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, execErr instanceof Error ? execErr.message : execErr);
@@ -475,15 +473,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
     }
     const disposition = postExecuteDisposition({ threw: false, result });
     if (disposition.kind === 'quarantine') {
-      const quarantined = await quarantineOutcomeUnknownUnderLease(ownedDbTable, { ...leaseRef, evidence: disposition.evidence });
-      await logCommunityAiActionEvent({
-        action_id: action.id,
-        tenant_id: action.tenant_id,
-        organization_id: action.organization_id,
-        event_type: 'skipped',
-        event_payload: { reason: 'OUTCOME_UNKNOWN', source: 'scheduler', quarantined, ...disposition.evidence },
-      });
-      failed += 1;
+      await quarantineAsUnknown(disposition.evidence);
       continue;
     }
     await releaseLeaseIfOurs(ownedDbTable, leaseRef);
