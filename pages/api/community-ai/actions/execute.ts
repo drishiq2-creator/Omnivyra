@@ -9,7 +9,7 @@ import { executeAction, loadHistoryMetrics } from '../../../../backend/services/
 import { logCommunityAiActionEvent } from '../../../../backend/services/communityAiActionLogService';
 import { notifyCommunityAi } from '../../../../backend/services/communityAiNotificationService';
 import { sendCommunityAiWebhooks } from '../../../../backend/services/communityAiWebhookService';
-import { presentCommunityActionStatus } from '../../../../backend/services/communityAiPersistedStatus';
+import { classifyResultCertainty, presentCommunityActionStatus, toPersistedCommunityActionStatus } from '../../../../backend/services/communityAiPersistedStatus';
 import { quarantineOutcomeUnknownUnderLease, releaseLeaseIfOurs } from '../../../../backend/services/communityAiActionLease';
 import { getPlaybookById } from '../../../../backend/services/playbooks/playbookService';
 import {
@@ -560,6 +560,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     });
   }
 
+  // Review F-5: an outcome-unknown run (the provider call may have happened,
+  // e.g. an API timeout / 5xx after the send) is neither executed nor failed:
+  // event 'skipped' + reason OUTCOME_UNKNOWN (never 'failed', which feeds
+  // last_event_type and the repeated-failure webhook), and the answer says so.
+  const outcomeUnknown = classifyResultCertainty(result) === 'outcome_unknown';
+
   // Skip the outcome event for in-flight browser dispatches — the extension's
   // /action-result writes the real terminal event once the command lands.
   if (result.status !== 'dispatched') {
@@ -570,9 +576,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       event_type:
         result.status === 'executed' || result.status === 'sent_unverified'
           ? 'executed'
-          : 'failed',
+          : outcomeUnknown
+            ? 'skipped'
+            : 'failed',
       event_payload: {
         ...result,
+        ...(outcomeUnknown ? { reason: OUTCOME_UNKNOWN } : {}),
         execution_mode: result.execution_mode || executionMode,
         final_text: finalText,
         playbook_id: action.playbook_id ?? null,
@@ -580,6 +589,20 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         user_id: roleGate.userId,
         timestamp: new Date().toISOString(),
       },
+    });
+  }
+
+  if (outcomeUnknown) {
+    return res.status(202).json({
+      tenant_id: scope.tenantId,
+      organization_id: scope.organizationId,
+      action_id: actionId,
+      // The stored row's presentation (skipped/OUTCOME_UNKNOWN -> sent_unverified).
+      status: presentCommunityActionStatus(toPersistedCommunityActionStatus(result)),
+      error: 'EXECUTION_OUTCOME_UNKNOWN',
+      outcome_unknown: true,
+      retryable: false,
+      execution: result,
     });
   }
 

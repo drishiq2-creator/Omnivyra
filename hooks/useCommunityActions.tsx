@@ -5,6 +5,7 @@ import CommunityAiLayout from '../components/community-ai/CommunityAiLayout';
 import SectionCard from '../components/community-ai/SectionCard';
 import { fetchWithAuth } from '../components/community-ai/fetchWithAuth';
 import type { PendingAction } from '../components/community-ai/types';
+import { describeExecuteResponse } from '../components/community-ai/executeOutcome';
 import {
   validateActionAgainstPlaybook,
   type PlaybookValidationInput,
@@ -237,21 +238,25 @@ export function useCommunityActions() {
         }),
       });
       const data = await response.json().catch(() => null);
-      if (!response.ok) {
-        throw new Error(data?.error || 'Execution failed');
+      // Review F-5: outcome unknown is its own state (do not resend), never "Execution failed".
+      const view = describeExecuteResponse(response.ok, data);
+      if (view.kind === 'error') {
+        throw new Error(view.message);
       }
       setActions((prev) =>
         prev.map((entry) =>
           entry.action_id === action.action_id
             ? {
                 ...entry,
-                status: data?.status || 'executed',
+                status: view.status,
                 execution_result: data?.execution || null,
               }
             : entry
         )
       );
       await loadActions();
+      // After the reload (which clears the banner): the warning must stay visible.
+      if (view.kind === 'outcome_unknown') setErrorMessage(view.message);
     } catch (error: any) {
       setErrorMessage(error?.message || 'Execution failed');
     } finally {
