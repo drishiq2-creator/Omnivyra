@@ -25,7 +25,7 @@ import { logUsageEvent } from './usageLedgerService';
 import { incrementUsageMeter } from './usageMeterService';
 import { checkUsageBeforeExecution } from './usageEnforcementService';
 import { ownedDbTable } from '../db/writeOwner';
-import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS } from './communityAiPersistedStatus';
+import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS, classifyResultCertainty, mayAutoResend } from './communityAiPersistedStatus';
 import { checkCommunityActionContactGovernance, contactGateAuditPayload } from './communityAiContactGovernanceGate';
 
 import { type CommunityAiAction, type ExecutionMode, type ResultStatus, type ExecutionResult, type MetricEventType, deriveAutoIdempotencyKey, recordExecutionMetric, TERMINAL_ROW_STATUSES, validateAction, requiresApproval, loadHistoryMetrics, resolveExecutionMode, recordManualSimulation, runApiExecution, runRpaExecution, prepareBrowserDispatch, buildDmCommandChain } from './communityAiActionExecutorContracts';
@@ -719,7 +719,15 @@ const runExecution = async (
     case 'api':
     default:
       result = await runApiExecution(action);
-      if (!result.ok && !browserFallbackAllowed) {
+      if (!result.ok && !mayAutoResend(classifyResultCertainty(result))) {
+        // R1 (owner 11-28): the API attempt's outcome is unknown (timeout or
+        // throw after the provider call started). A browser fallback would be a
+        // second send of an operation that may already be live. No fallback.
+        result = {
+          ...result,
+          response: { ...(result.response || {}), fallback_refused: 'API_OUTCOME_UNKNOWN' },
+        };
+      } else if (!result.ok && !browserFallbackAllowed) {
         result = {
           ...result,
           response: { ...(result.response || {}), fallback_refused: 'BROWSER_NOT_PERMITTED_BY_PLAYBOOK' },

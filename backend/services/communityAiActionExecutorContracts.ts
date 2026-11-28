@@ -556,10 +556,17 @@ export const runApiExecution = async (action: CommunityAiAction): Promise<Execut
       execution_mode: 'api',
     };
   } catch (error: any) {
+    // R1 (owner 11-28): connector.executeAction was CALLED. A throw from here on
+    // (our API_EXECUTION_TIMEOUT, a socket reset, a parse error on the reply)
+    // proves nothing about the provider side: the request may have been
+    // accepted. Never 'failed' (that is retryable and triggers the browser
+    // fallback = a second send): outcome unknown, terminal everywhere.
     return {
       ok: false,
-      status: 'failed',
-      error: error?.message || 'EXECUTION_FAILED',
+      status: 'skipped',
+      reason: OUTCOME_UNKNOWN_REASON,
+      error: { code: OUTCOME_UNKNOWN_REASON, cause: String(error?.code || error?.message || 'API_EXECUTION_THREW').split(/\r?\n/)[0].slice(0, 300) },
+      response: { outcome_unknown: true, provider_call_started: true, execution_mode: 'api' },
       execution_mode: 'api',
     };
   }
