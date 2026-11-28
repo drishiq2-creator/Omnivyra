@@ -17,7 +17,7 @@
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
-  parseSalesNavUrl, resolveDailyCap, SALESNAV_RUN_STALE_SECONDS,
+  parseSalesNavUrl, resolveDailyCap, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
   type SalesNavCallerContext, type SalesNavResumableStatus, type SalesNavRunStatus, type SalesNavTerminalStatus,
   type SalesNavTransport, type SalesNavUrlKind, type SalesNavUrlRefusal,
 } from './contract';
@@ -502,7 +502,8 @@ export async function pauseSalesNavRun(
 }
 
 /**
- * Continue a paused run. auth_expired needs the member to still be bound for the run's transport (else it stays
+ * Continue a paused run. auth_expired and paused_engine_unavailable need the member to still be bound for the run's
+ * transport (every pause is checked the same way, so this holds for all three; else it stays
  * paused - the user reconnects first). paused_daily_cap may be resumed any time: the quota decides, and a capped
  * member pauses again at its first reservation.
  */
@@ -512,7 +513,7 @@ export async function resumeSalesNavRun(
   const run = await loadRun(ctx.organizationId, input.runId, deps);
   if (run === 'unreadable') return { resumed: false, reason: 'store_unreadable' };
   if (!run) return { resumed: false, reason: 'run_not_found' };
-  if (run.status !== 'paused_daily_cap' && run.status !== 'auth_expired') return { resumed: false, reason: 'run_not_paused' };
+  if (!(SALESNAV_RESUMABLE_STATUSES as readonly string[]).includes(run.status)) return { resumed: false, reason: 'run_not_paused' };
   // review 2 S4-2: the run was paused with a page reserved (it may have been read): resuming would reserve - and
   // read - that page again. It waits for salesnav_run_lease_reconcile (the 20270315000020 CHECK refuses it too).
   if (run.uncertain_page_index !== null && run.uncertain_page_index !== undefined) {
@@ -543,7 +544,7 @@ export async function closeSalesNavRun(
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
   if (!isAllowedClose(input.status, input.code)) return 'code_not_allowed';
   const now = (deps.now ?? (() => new Date()))().toISOString();
-  return guardedUpdate(ctx.organizationId, input.runId, { status: ['running', 'queued', 'paused_daily_cap', 'auth_expired'], fence: input.fence }, {
+  return guardedUpdate(ctx.organizationId, input.runId, { status: [...SALESNAV_OPEN_STATUSES], fence: input.fence }, {
     status: input.status, status_code: input.code, retry_after_at: input.retryAfterAt ?? null,
     closed_at: now, updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
@@ -596,7 +597,7 @@ export async function reserveSalesNavQuota(
 export async function findOpenRun(org: string, member: string, deps: SalesNavStoreDeps = {}): Promise<SalesNavRunRow | null | 'unreadable'> {
   const table = deps.table ?? ownedDbTable;
   const rows = rowsOf(await table(RUNS).select(RUN_COLUMNS).eq('organization_id', org).eq('member_id', member)
-    .in('status', ['queued', 'running', 'paused_daily_cap', 'auth_expired']).limit(1));
+    .in('status', [...SALESNAV_OPEN_STATUSES]).limit(1));
   if (!rows) return 'unreadable';
   return (rows[0] as unknown as SalesNavRunRow | undefined) ?? null;
 }

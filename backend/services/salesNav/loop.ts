@@ -28,7 +28,7 @@ import { ingestLeadBatch } from '../leadIngestion/orchestrator';
 import { screenDiscoveredRecords, type ScreenFn } from '../prospectImportReview/screen';
 import {
   ACCEPTED_READER_VERSIONS, canonicalMemberId, isAllowedClose, isAllowedPause, isCommandedPage, isRepeatedPage, MAX_SALESNAV_PAGE,
-  pageReservationRequest, pageUrlFor, SALESNAV_SOURCE,
+  pageReservationRequest, pageUrlFor, SALESNAV_RESUMABLE_STATUSES, SALESNAV_ROUTE_REPORTABLE_PAUSES, SALESNAV_SOURCE,
   type SalesNavCallerContext, type SalesNavPagePosition, type SalesNavRunStatus,
 } from './contract';
 import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTally';
@@ -131,7 +131,7 @@ export async function decideNextPage(
   if (isRefusal(loaded)) return loaded;
   const run = loaded;
   if (run.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE', extra: { heldBy: run.active_route } };
-  if (run.status === 'paused_daily_cap' || run.status === 'auth_expired') {
+  if ((SALESNAV_RESUMABLE_STATUSES as readonly string[]).includes(run.status)) {
     return { kind: 'paused', status: run.status, code: run.status_code,
       ...(run.status === 'paused_daily_cap' ? { resumesAt: nextUtcMidnight(now) } : {}) };
   }
@@ -409,7 +409,12 @@ function reportFence(run: SalesNavRunRow, lease: unknown, now: Date): SalesNavEn
   return held ? lease : { kind: 'refusal', http: 409, error: 'LEASE_FENCED', extra: { reason: 'lease_lost' } };
 }
 
-/** A route reports LinkedIn logged out / checkpoint: the run STOPS (auth_expired) and the user is told. */
+/**
+ * A route reports LinkedIn logged out / checkpoint (auth_expired), or - Workstream D - that ITS ENGINE stopped before
+ * opening the reserved page (paused_engine_unavailable: lease_unconfirmed | engine_offline). Either way the run
+ * PAUSES (resumable) and the user is told; with pageDisposition 'not_attempted' the reservation is released without
+ * an uncertain page (W3), otherwise the page is recorded uncertain and resume waits for reconciliation.
+ */
 export async function reportPause(
   ctx: SalesNavCallerContext, runId: string | undefined,
   input: { route: BrowserRoute; status: unknown; code: unknown; lease?: unknown; pageDisposition?: unknown },
@@ -419,14 +424,15 @@ export async function reportPause(
   const loaded = await runOrRefusal(ctx.organizationId, runId, store);
   if (isRefusal(loaded)) return loaded;
   if (loaded.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE' };
-  // a route reports ONLY auth_expired; the daily-cap pause is the server's (decideNextPage)
-  if (input.status !== 'auth_expired') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
+  // a route reports ONLY its own pauses; the daily-cap pause is the server's (decideNextPage)
+  const status = SALESNAV_ROUTE_REPORTABLE_PAUSES.find((s) => s === input.status);
+  if (!status) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
   const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
   if (isRefusal(fence)) return fence;
-  if (!isAllowedPause('auth_expired', input.code)) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
-  const released = await stopNotAttemptedOrNull(ctx, loaded, fence, input.pageDisposition, { status: 'auth_expired', code: String(input.code) }, store);
+  if (!isAllowedPause(status, input.code)) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
+  const released = await stopNotAttemptedOrNull(ctx, loaded, fence, input.pageDisposition, { status, code: String(input.code) }, store);
   if (released) return released;
-  const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status: 'auth_expired', code: String(input.code), fence }, store);
+  const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status, code: String(input.code), fence }, store);
   if (r === 'ok') return { kind: 'ok' };
   if (r === 'code_not_allowed') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
   if (r === 'unreadable') return { kind: 'refusal', http: 503, error: 'STORE_UNREADABLE' };

@@ -1,4 +1,4 @@
-export const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired'];
+export const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired', 'paused_engine_unavailable'];
 /**
  * In-memory stand-in for the three 073 tables, enforcing the SAME keys as the migration: owner PK member_id (23505),
  * binding PK (company, user, transport) (23505) + composite FK to the owner (23503), one open run per member (23505).
@@ -27,7 +27,7 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
   const uncertainOnClear = (old: Row, next: Row): Row => {
     if (!(Number(old.lease_generation ?? 0) > 0 && Number(next.lease_generation ?? 0) === Number(old.lease_generation ?? 0)
       && old.pending_page_index != null && next.pending_page_index == null && next.next_page_index === old.next_page_index)) return {};
-    if (['paused_daily_cap', 'auth_expired', 'cancelled', 'refused', 'failed', 'rate_limited'].includes(next.status)) {
+    if (['paused_daily_cap', 'auth_expired', 'paused_engine_unavailable', 'cancelled', 'refused', 'failed', 'rate_limited'].includes(next.status)) {
       return { uncertain_page_index: old.pending_page_index };
     }
     if (next.status === 'unknown' && next.status_code === 'run_stale') return { status_code: 'response_lost', uncertain_page_index: old.pending_page_index };

@@ -102,7 +102,7 @@ On a lease-managed run, add both fields to every one of these bodies, in additio
 |---|---|---|
 | `POST /api/salesnav/runs/:id/next` | `{ attestedMemberId }` | the server **renews** the lease as its first step |
 | `POST /api/salesnav/runs/:id/pages` | `{ pageIndex, finalUrl, outcome, unknownCode?, hasNextPage, listTotal, leads, reader_version, attestedMemberId }` | the server **renews** the lease as its first step |
-| `POST /api/salesnav/runs/:id/pause` | `{ status: 'auth_expired', code }` | must be the live holder (no renew) |
+| `POST /api/salesnav/runs/:id/pause` | `{ status: 'auth_expired' \| 'paused_engine_unavailable', code }` (§2.5) | must be the live holder (no renew) |
 | `POST /api/salesnav/runs/:id/close` | `{ status, code, retryAfterAt? }` | must be the live holder (no renew) |
 | `POST /api/salesnav/runs/:id/cancel` | `{}` | **none**. A user's cancel is always accepted. |
 
@@ -160,6 +160,56 @@ An engine-reported `/pause` or `/close` sent while a page is reserved may say wh
 - Never send `not_attempted` after the tab started loading the page URL. When in doubt, omit it.
 - The cap consumed for that page stays spent.
 - After a `not_attempted` stop you hold no lease: claim again on the next tick if the run is running again.
+
+### 2.5 The engine stops before opening the page: `paused_engine_unavailable` (Workstream D, 2026-11-28)
+
+Server support: `20270315000020` (section 2b + `salesnav_run_lease_stop_not_attempted`), `contract.ts`
+(`SALESNAV_PAUSE_CODES.paused_engine_unavailable`), `loop.ts reportPause`. Local only until that migration is applied.
+
+**The case.** The client's renewal deadline (§5: no `200` renew before `leaseExpiresAt` minus 15 s) passes **before**
+the tab started loading the reserved page, or the extension is shutting down / going offline with a page reserved
+that it has not navigated to. The engine is unavailable, not LinkedIn, and nothing was read.
+
+**Today (replace this).** The client closes the run:
+
+```json
+POST /api/salesnav/runs/:id/close
+{ "status": "failed", "code": "transport_error", "leaseGeneration": 3, "leaseInstance": "9f2c…",
+  "pageDisposition": "not_attempted" }
+```
+
+That ENDS the run (`failed/transport_error`, `closed_at` set): the user must start the list again.
+
+**Change to.** Pause it instead, with the same lease fields and disposition:
+
+```json
+POST /api/salesnav/runs/:id/pause
+{ "status": "paused_engine_unavailable", "code": "lease_unconfirmed", "leaseGeneration": 3, "leaseInstance": "9f2c…",
+  "pageDisposition": "not_attempted" }
+```
+
+| `code` | Send it when |
+|---|---|
+| `lease_unconfirmed` | the renewal deadline passed (no confirmed renew) before you navigated to the reserved page |
+| `engine_offline` | the extension / browser is shutting down or going offline before it navigated to the reserved page |
+
+Answer `200 { paused: true, pageDisposition: 'not_attempted' }`: the reservation and the lease are released
+(generation + 1), no page is uncertain, the run is `paused_engine_unavailable` and the user can **Resume** it in the
+web app (it then continues at the same page). Answer `200 { paused: true }` (no `pageDisposition`): the server could
+not apply the release; the page is recorded uncertain and resume waits for an operator reconcile.
+
+Rules:
+- Only while you are still the **live holder**. If the lease already lapsed server-side the call is refused
+  `409 LEASE_FENCED`; then follow §5 (stop, do not retry) - there is nothing more to send.
+- Send `pageDisposition: 'not_attempted'` only if the tab never started loading the page URL (§2.4). If you had
+  started, send the pause **without** it (the page becomes uncertain; an operator reconciles).
+- With no page reserved, the same `/pause` (without `pageDisposition`) pauses the run; prefer it over `release`
+  when the run should continue later rather than be picked up by another engine.
+- Keep `/close {failed, transport_error}` only for a transport failure that is not an engine stop (a failed
+  request the engine cannot classify). Never send `/close` for a lapsed renewal any more.
+- On `/next` such a run answers `{ command: 'paused', status: 'paused_engine_unavailable', code }`: stop this tick,
+  as for any pause (§3); do not resume it yourself.
+- `422 CODE_NOT_ALLOWED`: any other code with `paused_engine_unavailable` (and `paused_daily_cap` from a route).
 
 ## 3. One tick (the order matters)
 
@@ -237,7 +287,7 @@ every run is lease-managed, and a call without a lease is refused `LEASE_REQUIRE
   `/next` answers `stop` with `refused/gate_closed`. Stop, and do not retry until the server's status says the
   route is open.
 - `release`, `/pause`, `/close` and `/cancel` stay available (they only stop work).
-- A paused run (`auth_expired`, `paused_daily_cap`) is resumed by the **user** in the web app, never by the
+- A paused run (`auth_expired`, `paused_daily_cap`, `paused_engine_unavailable`) is resumed by the **user** in the web app, never by the
   extension. If it was paused with a page reserved, it cannot be resumed until an operator reconciles that page.
   The extension sees `run_not_running` on claim until then.
 
@@ -249,6 +299,8 @@ every run is lease-managed, and a call without a lease is refused `LEASE_REQUIRE
 - [ ] Renew every 30 s while working on a page (§4).
 - [ ] Handle every outcome in §2.1 and §2.2. On `LEASE_FENCED`, `lease_lost` or `lease_expired`, follow §5 exactly.
 - [ ] Release at the end of a run, only with no page reserved (§4).
+- [ ] A renewal deadline that passes before the page was opened -> `/pause {paused_engine_unavailable,
+      lease_unconfirmed, pageDisposition: not_attempted}`, NOT `/close {failed, transport_error}` (§2.5).
 - [ ] Never log `leaseInstance` or the generation together with the session. Never send them to any other host.
 - [ ] Tests: a second loop with another instance is refused; a lost lease stops the loop with no `/pages` sent;
       a restarted worker (fresh instance) is refused `held_by_other` and the page is never re-issued; release
