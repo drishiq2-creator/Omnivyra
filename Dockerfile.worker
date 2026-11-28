@@ -67,7 +67,7 @@ RUN apt-get update \
 # GI-07: an init process as PID 1. Node as PID 1 never reaps orphaned
 # descendants, so every Chromium launch/close left defunct helper processes
 # behind (Linux CI run 46031764526: ~2 per launch, 56 after one test run).
-# tini reaps them. Without -g it forwards SIGTERM/SIGINT to its direct child
+# tini reaps them. Without -g it forwards SIGTERM/SIGINT/SIGHUP to its direct child
 # only, so the graceful drain in backend/workers/main.ts sees the same single
 # signal it does today, and tini exits with that child's exit status.
 RUN apt-get update \

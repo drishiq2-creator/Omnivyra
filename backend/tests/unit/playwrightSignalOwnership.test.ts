@@ -202,6 +202,73 @@ function launcherUsesSharedFlags(src: string): boolean {
     && /from '\.\.\/playwrightLaunchOptions'/.test(src);
 }
 
+/**
+ * EXACT inventories (owner review, Agent G): any added or removed launch site or
+ * launchBrowser( caller fails the repo scan, so a deleted caller cannot go
+ * unnoticed. Entries are "<file> <call>" (direct sites) or "<file>" (callers),
+ * one entry per occurrence; line numbers are deliberately not part of the key.
+ */
+const EXPECTED_DIRECT_SITES = [
+  'backend/services/browserRuntime/browserLauncher.ts chromium.launch',
+  'backend/services/export/htmlToPdfRenderer.ts chromium.launch',
+  'backend/services/export/htmlToPdfRenderer.ts chromium.launch',
+  'backend/services/export/htmlToPdfRenderer.ts puppeteer.launch',
+];
+const EXPECTED_LAUNCH_BROWSER_CALLERS = [
+  'backend/services/ads/adsAcquisitionRunner.ts',
+  'backend/services/creatorRenderDurableQueue.ts',
+  'backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts',
+  'backend/services/rpaWorker/redditRpaHandler.ts',
+  'backend/services/rpaWorker/rpaEnv.ts',
+  'backend/services/rpaWorker/rpaPlaywrightRunner.ts',
+];
+const INVENTORY_HINT =
+  'browser launch inventory changed: if this is intended, update EXPECTED_DIRECT_SITES / ' +
+  'EXPECTED_LAUNCH_BROWSER_CALLERS in backend/tests/unit/playwrightSignalOwnership.test.ts';
+
+/** Multiset difference of two inventories. */
+function inventoryDiff(expected: string[], actual: string[]): { added: string[]; removed: string[] } {
+  const left = new Map<string, number>();
+  for (const e of expected) left.set(e, (left.get(e) ?? 0) + 1);
+  const added: string[] = [];
+  for (const a of actual) {
+    const n = left.get(a) ?? 0;
+    if (n > 0) left.set(a, n - 1); else added.push(a);
+  }
+  const removed = [...left.entries()].flatMap(([k, n]) => Array<string>(n).fill(k));
+  return { added: added.sort(), removed: removed.sort() };
+}
+
+/** Throws with the update hint when the inventory differs in either direction. */
+function assertInventory(expected: string[], actual: string[]): void {
+  const { added, removed } = inventoryDiff(expected, actual);
+  if (added.length || removed.length) {
+    throw new Error(`${INVENTORY_HINT}\n  added:   ${JSON.stringify(added)}\n  removed: ${JSON.stringify(removed)}`);
+  }
+}
+
+describe('planted controls — exact inventory', () => {
+  it('a removed launchBrowser caller fails with the update hint', () => {
+    const actual = EXPECTED_LAUNCH_BROWSER_CALLERS.filter((f) => !f.endsWith('rpaEnv.ts'));
+    expect(() => assertInventory(EXPECTED_LAUNCH_BROWSER_CALLERS, actual)).toThrow(/update EXPECTED_DIRECT_SITES/);
+    expect(inventoryDiff(EXPECTED_LAUNCH_BROWSER_CALLERS, actual)).toEqual({
+      added: [], removed: ['backend/services/rpaWorker/rpaEnv.ts'],
+    });
+  });
+
+  it('an added caller, and one of two identical direct sites removed, both fail', () => {
+    expect(inventoryDiff(EXPECTED_LAUNCH_BROWSER_CALLERS, [...EXPECTED_LAUNCH_BROWSER_CALLERS, 'backend/new.ts']))
+      .toEqual({ added: ['backend/new.ts'], removed: [] });
+    const oneFewer = [...EXPECTED_DIRECT_SITES];
+    oneFewer.splice(1, 1); // drop one of the two htmlToPdfRenderer chromium.launch entries
+    expect(() => assertInventory(EXPECTED_DIRECT_SITES, oneFewer)).toThrow(/removed: \["backend\/services\/export\/htmlToPdfRenderer\.ts chromium\.launch"\]/);
+  });
+
+  it('the exact inventory passes', () => {
+    expect(() => assertInventory(EXPECTED_DIRECT_SITES, [...EXPECTED_DIRECT_SITES].reverse())).not.toThrow();
+  });
+});
+
 describe('planted controls — launchBrowser caller count and launcher single source', () => {
   it('counts calls, not the definition or comments', () => {
     const src = [
@@ -291,21 +358,17 @@ describe('planted controls — the scanner catches a missing option', () => {
 describe('repo scan — every server-code browser launch defers shutdown signals to the worker', () => {
   const sites = scanRepo();
 
-  it('the scan finds the direct launch sites (non-vacuous)', () => {
+  it('the direct launch sites are exactly the expected inventory', () => {
     // Reconciled with the Sales Navigator browser runtime: worker launches go
     // through launchBrowser(), so the DIRECT sites are the launcher's own call, the
-    // web PDF export's two Playwright launches and its serverless Puppeteer launch
-    // (4 at the time of writing). A floor, so a new (wrapped) site needs no edit.
-    expect(sites.length).toBeGreaterThanOrEqual(4);
+    // web PDF export's two Playwright launches and its serverless Puppeteer launch.
+    assertInventory(EXPECTED_DIRECT_SITES, sites.map((s) => `${s.file} ${s.call}`));
     expect(sites.some((s) => s.file === LAUNCHER)).toBe(true);
   });
 
-  it('worker launches go through launchBrowser() (non-vacuous caller count)', () => {
+  it('the launchBrowser() callers are exactly the expected inventory', () => {
     const callers = repoSources().flatMap(([f, src]) => launchBrowserCallers(f, src));
-    // ads, creator-render soak, reddit discovery, reddit RPA, the RPA probe and the
-    // RPA runner at the time of writing.
-    expect(callers.length).toBeGreaterThanOrEqual(6);
-    expect(callers.some((c) => c.startsWith('backend/services/rpaWorker/rpaPlaywrightRunner.ts:'))).toBe(true);
+    assertInventory(EXPECTED_LAUNCH_BROWSER_CALLERS, callers.map((c) => c.replace(/:\d+$/, '')));
   });
 
   it('the launcher takes its three signal flags from the shared helper (single source)', () => {
