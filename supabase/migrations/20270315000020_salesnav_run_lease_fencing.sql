@@ -1,0 +1,560 @@
+-- ============================================================================
+-- 20270315000020 salesnav_run_lease_fencing
+-- prepared 2026-11-28 (owner 11-28, Workstream 4 Control Plane, first shared integration milestone)
+-- NOT APPLIED ANYWHERE. Apply is its own owner ask, after 20270217000073 (it ALTERs that table).
+-- ============================================================================
+--
+-- WHAT. An atomic RUN-LEVEL LEASE with FENCING on the ONE canonical job record, salesnav_extraction_runs (073).
+-- No second job table, queue, scheduler or session registry. The engine that holds a run is still 073's
+-- active_route ('extension' | 'rpa'); this adds WHICH INSTANCE of that engine holds it, until when, and a
+-- monotonically increasing fencing generation:
+--
+--   lease_owner          the engine INSTANCE: 'ext:<hash of the extension session>' or 'wkr:<worker id>'
+--   lease_generation     bigint, +1 on every change of holder (claim, handoff, release, uncertain close,
+--                        reconcile, engine selection) - never decreases (trigger)
+--   lease_expires_at     set exactly when lease_owner is set
+--   uncertain_page_index the page whose /next reservation was outstanding when the lease LAPSED (the page may
+--                        have been read): set only on unknown/response_lost, cleared only by reconciliation
+--   engine_selection_*   the Control Plane's recorded choice of engine and why (closed set)
+--
+-- RULES (each enforced in SQL below, tested in backend/tests/realschema/salesnav_run_lease.test.ts):
+--   * every reserve (POST /runs/:id/next -> markPendingReservation) and every page record (POST /pages ->
+--     recordSalesNavPage) is a guarded UPDATE that names the presented (lease_owner, lease_generation); a writer
+--     holding an older generation matches no row (fenced). The store adds the predicate; these functions are the
+--     only writers of the lease columns.
+--   * renew never resurrects a lapsed lease: an expired lease cannot be renewed, the engine must stop.
+--   * an EXPIRED lease does NOT prove the previous engine did not read: a run whose lease lapsed with a /next
+--     reservation outstanding is closed 'unknown' / 'response_lost' (EXISTING status + code - no new status),
+--     with uncertain_page_index recording the page, and is NEVER handed to another engine by claim or handoff.
+--     Only salesnav_run_lease_reconcile, with an actor and the explicit resolution 'confirmed_not_sent'
+--     (the shared execution-safety vocabulary, communityAiPersistedStatus.ts), reopens it.
+--   * a run with NO outstanding reservation and a lapsed (or no) lease is handed off atomically: one row lock,
+--     a compare-and-set on the generation the caller observed, generation + 1.
+--
+-- STATUS VOCABULARY: unchanged. 073's status/code CHECK is not touched. The only transition added is the
+-- reconciliation reopen unknown/response_lost -> running (closed_at cleared, 073 CHECK holds), which requires the
+-- recorded uncertain page and an actor.
+--
+-- SECURITY. Every function: SECURITY DEFINER, SET search_path = public, pg_temp, REVOKE ALL FROM PUBLIC, anon,
+-- authenticated, EXECUTE granted to service_role only; postconditions prove it both ways. The internal helper and
+-- the trigger function are not executable by any client role or service_role.
+--
+-- ROLLBACK: rollbacks/salesnav_run_lease_fencing_rollback.sql (drops the functions, trigger, constraints and
+-- columns; lease state is lost, run rows are kept).
+-- ============================================================================
+
+BEGIN;
+
+DO $preflight$
+BEGIN
+  IF to_regclass('public.salesnav_extraction_runs') IS NULL THEN
+    RAISE EXCEPTION 'SRL preflight: public.salesnav_extraction_runs (20270217000073) is missing';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
+                  AND attname = 'active_route' AND NOT attisdropped) THEN
+    RAISE EXCEPTION 'SRL preflight: salesnav_extraction_runs.active_route (the engine holder) is missing';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
+                  AND conname = 'salesnav_extraction_runs_status_code') THEN
+    RAISE EXCEPTION 'SRL preflight: the 073 status/code CHECK is missing - refusing to build on an unknown shape';
+  END IF;
+END
+$preflight$;
+
+-- 1. columns -------------------------------------------------------------------------------------------------------
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS lease_owner text NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS lease_generation bigint NOT NULL DEFAULT 0;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS lease_expires_at timestamptz NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS uncertain_page_index integer NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selection_reason text NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selection_detail text NULL;
+ALTER TABLE public.salesnav_extraction_runs ADD COLUMN IF NOT EXISTS engine_selected_at timestamptz NULL;
+
+-- 2. constraints (guarded: re-running the file is a no-op) -----------------------------------------------------------
+DO $srl_checks$
+DECLARE
+  c record;
+BEGIN
+  FOR c IN SELECT * FROM (VALUES
+    ('salesnav_extraction_runs_lease_owner_shape',
+     'lease_owner IS NULL OR lease_owner ~ ''^(ext|wkr):[A-Za-z0-9._-]{1,120}$'''),
+    ('salesnav_extraction_runs_lease_pair',
+     '(lease_owner IS NULL) = (lease_expires_at IS NULL)'),
+    -- an extension instance can only hold an extension-held run, a worker only an rpa-held one; API runs never
+    ('salesnav_extraction_runs_lease_owner_engine',
+     'lease_owner IS NULL OR (active_route = ''extension'' AND lease_owner LIKE ''ext:%'') '
+     || 'OR (active_route = ''rpa'' AND lease_owner LIKE ''wkr:%'')'),
+    ('salesnav_extraction_runs_lease_generation_nonneg',
+     'lease_generation >= 0'),
+    ('salesnav_extraction_runs_uncertain_page',
+     'uncertain_page_index IS NULL OR (status = ''unknown'' AND status_code = ''response_lost'' '
+     || 'AND uncertain_page_index BETWEEN 0 AND 1000)'),
+    ('salesnav_extraction_runs_engine_selection_reason',
+     'engine_selection_reason IS NULL OR engine_selection_reason IN '
+     || '(''extension_eligible'', ''playwright_eligible'', ''customer_intervention_required'')'),
+    ('salesnav_extraction_runs_engine_selection_detail',
+     -- (PostgreSQL regex repetition counts stop at 255: the length bound is a separate predicate)
+     'engine_selection_detail IS NULL OR (engine_selection_detail ~ ''^[a-z0-9_:,]+$'' '
+     || 'AND length(engine_selection_detail) <= 300)'),
+    ('salesnav_extraction_runs_engine_selection_pair',
+     '(engine_selection_reason IS NULL) = (engine_selected_at IS NULL)'),
+    -- a run waiting for the customer is never 'running' (nothing may execute it)
+    ('salesnav_extraction_runs_intervention_not_running',
+     'engine_selection_reason IS DISTINCT FROM ''customer_intervention_required'' OR status <> ''running''')
+  ) AS v(name, def) LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass
+                    AND conname = c.name) THEN
+      EXECUTE format('ALTER TABLE public.salesnav_extraction_runs ADD CONSTRAINT %I CHECK (%s)', c.name, c.def);
+    END IF;
+  END LOOP;
+END
+$srl_checks$;
+
+-- 3. the fencing invariant, for EVERY writer (also a direct table UPDATE): the generation never decreases, and the
+--    holder (instance or engine) never changes without a new generation.
+CREATE OR REPLACE FUNCTION public.salesnav_run_lease_fence_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.lease_generation < OLD.lease_generation THEN
+    RAISE EXCEPTION 'salesnav run lease: generation may not decrease (% -> %)', OLD.lease_generation, NEW.lease_generation
+      USING ERRCODE = '23514';
+  END IF;
+  IF (NEW.lease_owner IS DISTINCT FROM OLD.lease_owner OR NEW.active_route IS DISTINCT FROM OLD.active_route)
+     AND NEW.lease_generation = OLD.lease_generation THEN
+    RAISE EXCEPTION 'salesnav run lease: the holder changed without a new fencing generation'
+      USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_fence_guard() FROM PUBLIC, anon, authenticated, service_role;
+
+DROP TRIGGER IF EXISTS salesnav_extraction_runs_lease_fence ON public.salesnav_extraction_runs;
+CREATE TRIGGER salesnav_extraction_runs_lease_fence
+  BEFORE UPDATE ON public.salesnav_extraction_runs
+  FOR EACH ROW EXECUTE FUNCTION public.salesnav_run_lease_fence_guard();
+
+-- 4. internal: close a run whose reservation outlived its lease as unknown/response_lost (NOT callable by clients)
+CREATE OR REPLACE FUNCTION public.salesnav_run_lease_close_uncertain(p_run_id uuid)
+RETURNS void
+LANGUAGE sql
+SET search_path = public, pg_temp
+AS $$
+  UPDATE public.salesnav_extraction_runs
+     SET status = 'unknown', status_code = 'response_lost', closed_at = now(), updated_at = now(),
+         uncertain_page_index = pending_page_index, pending_page_index = NULL, pending_granted = NULL,
+         lease_owner = NULL, lease_expires_at = NULL, lease_generation = lease_generation + 1
+   WHERE id = p_run_id AND status = 'running' AND pending_page_index IS NOT NULL;
+$$;
+
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_close_uncertain(uuid) FROM PUBLIC, anon, authenticated, service_role;
+
+-- 5. claim: the engine currently selected for the run (active_route) takes or re-takes the lease --------------------
+CREATE OR REPLACE FUNCTION public.salesnav_run_lease_claim(
+  p_run_id uuid, p_organization_id uuid, p_engine text, p_owner text, p_ttl_seconds integer)
+RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r public.salesnav_extraction_runs%ROWTYPE;
+  v_live boolean;
+BEGIN
+  IF p_engine IS NULL OR p_engine NOT IN ('extension', 'rpa') THEN
+    RETURN QUERY SELECT 'engine_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF p_owner IS NULL OR p_owner !~ '^(ext|wkr):[A-Za-z0-9._-]{1,120}$'
+     OR (p_engine = 'extension') <> (p_owner LIKE 'ext:%') THEN
+    RETURN QUERY SELECT 'owner_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF p_ttl_seconds IS NULL OR p_ttl_seconds NOT BETWEEN 10 AND 300 THEN
+    RETURN QUERY SELECT 'ttl_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+
+  SELECT * INTO r FROM public.salesnav_extraction_runs
+   WHERE id = p_run_id AND organization_id = p_organization_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.active_route IS NULL THEN
+    RETURN QUERY SELECT 'not_browser_run'::text, r.lease_generation, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.status <> 'running' THEN
+    RETURN QUERY SELECT 'run_not_running'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.active_route <> p_engine THEN
+    -- a different engine takes a run ONLY through salesnav_run_lease_handoff
+    RETURN QUERY SELECT 'engine_not_selected'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+
+  v_live := r.lease_owner IS NOT NULL AND r.lease_expires_at > now();
+  IF v_live AND r.lease_owner = p_owner THEN
+    UPDATE public.salesnav_extraction_runs
+       SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now()
+     WHERE id = r.id;
+    RETURN QUERY SELECT 'already_held'::text, r.lease_generation, now() + make_interval(secs => p_ttl_seconds), r.active_route;
+    RETURN;
+  END IF;
+  IF v_live THEN
+    RETURN QUERY SELECT 'held_by_other'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.pending_page_index IS NOT NULL THEN
+    -- the lease lapsed (or never existed) with a page reserved: the page may have been read. Never reassigned.
+    PERFORM public.salesnav_run_lease_close_uncertain(r.id);
+    RETURN QUERY SELECT 'reconciliation_required'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route;
+    RETURN;
+  END IF;
+
+  UPDATE public.salesnav_extraction_runs
+     SET lease_owner = p_owner, lease_expires_at = now() + make_interval(secs => p_ttl_seconds),
+         lease_generation = r.lease_generation + 1, updated_at = now()
+   WHERE id = r.id;
+  RETURN QUERY SELECT 'claimed'::text, r.lease_generation + 1, now() + make_interval(secs => p_ttl_seconds), r.active_route;
+END
+$$;
+
+-- 6. renew: ONLY the live holder at the presented generation; a lapsed lease is never renewed ----------------------
+CREATE OR REPLACE FUNCTION public.salesnav_run_lease_renew(
+  p_run_id uuid, p_organization_id uuid, p_owner text, p_generation bigint, p_ttl_seconds integer)
+RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r public.salesnav_extraction_runs%ROWTYPE;
+BEGIN
+  IF p_ttl_seconds IS NULL OR p_ttl_seconds NOT BETWEEN 10 AND 300 THEN
+    RETURN QUERY SELECT 'ttl_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  SELECT * INTO r FROM public.salesnav_extraction_runs
+   WHERE id = p_run_id AND organization_id = p_organization_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.lease_owner IS DISTINCT FROM p_owner OR p_generation IS NULL OR r.lease_generation <> p_generation THEN
+    RETURN QUERY SELECT 'lease_lost'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.lease_expires_at <= now() THEN
+    RETURN QUERY SELECT 'lease_expired'::text, r.lease_generation, r.lease_expires_at, r.active_route; RETURN;
+  END IF;
+  IF r.status <> 'running' THEN
+    RETURN QUERY SELECT 'run_not_running'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  UPDATE public.salesnav_extraction_runs
+     SET lease_expires_at = now() + make_interval(secs => p_ttl_seconds), updated_at = now()
+   WHERE id = r.id;
+  RETURN QUERY SELECT 'renewed'::text, r.lease_generation, now() + make_interval(secs => p_ttl_seconds), r.active_route;
+END
+$$;
+
+-- 7. release: the holder gives the lease back; refused while ITS reservation is outstanding ------------------------
+CREATE OR REPLACE FUNCTION public.salesnav_run_lease_release(
+  p_run_id uuid, p_organization_id uuid, p_owner text, p_generation bigint)
+RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r public.salesnav_extraction_runs%ROWTYPE;
+BEGIN
+  SELECT * INTO r FROM public.salesnav_extraction_runs
+   WHERE id = p_run_id AND organization_id = p_organization_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.lease_owner IS DISTINCT FROM p_owner OR p_generation IS NULL OR r.lease_generation <> p_generation THEN
+    RETURN QUERY SELECT 'not_holder'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.status = 'running' AND r.pending_page_index IS NOT NULL THEN
+    -- releasing would hide a page that may be in flight: submit it (or report it unknown) first
+    RETURN QUERY SELECT 'reservation_outstanding'::text, r.lease_generation, r.lease_expires_at, r.active_route; RETURN;
+  END IF;
+  UPDATE public.salesnav_extraction_runs
+     SET lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1, updated_at = now()
+   WHERE id = r.id;
+  RETURN QUERY SELECT 'released'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route;
+END
+$$;
+
+-- 8. handoff: ATOMIC change of engine (and optionally instance), compare-and-set on the observed generation --------
+CREATE OR REPLACE FUNCTION public.salesnav_run_lease_handoff(
+  p_run_id uuid, p_organization_id uuid, p_expected_generation bigint, p_from_owner text,
+  p_to_engine text, p_to_owner text, p_ttl_seconds integer)
+RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r public.salesnav_extraction_runs%ROWTYPE;
+  v_live boolean;
+BEGIN
+  IF p_to_engine IS NULL OR p_to_engine NOT IN ('extension', 'rpa') THEN
+    RETURN QUERY SELECT 'engine_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF p_to_owner IS NOT NULL AND (p_to_owner !~ '^(ext|wkr):[A-Za-z0-9._-]{1,120}$'
+     OR (p_to_engine = 'extension') <> (p_to_owner LIKE 'ext:%')) THEN
+    RETURN QUERY SELECT 'owner_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF p_to_owner IS NOT NULL AND (p_ttl_seconds IS NULL OR p_ttl_seconds NOT BETWEEN 10 AND 300) THEN
+    RETURN QUERY SELECT 'ttl_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+
+  SELECT * INTO r FROM public.salesnav_extraction_runs
+   WHERE id = p_run_id AND organization_id = p_organization_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.active_route IS NULL THEN
+    RETURN QUERY SELECT 'not_browser_run'::text, r.lease_generation, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.status <> 'running' THEN
+    RETURN QUERY SELECT 'run_not_running'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF p_expected_generation IS NULL OR r.lease_generation <> p_expected_generation THEN
+    -- someone else changed the holder since the caller looked: the CAS loses, nothing changes
+    RETURN QUERY SELECT 'generation_mismatch'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+
+  v_live := r.lease_owner IS NOT NULL AND r.lease_expires_at > now();
+  IF v_live AND r.lease_owner IS DISTINCT FROM p_from_owner THEN
+    RETURN QUERY SELECT 'held_by_other'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.pending_page_index IS NOT NULL THEN
+    IF v_live THEN
+      RETURN QUERY SELECT 'reservation_outstanding'::text, r.lease_generation, r.lease_expires_at, r.active_route; RETURN;
+    END IF;
+    PERFORM public.salesnav_run_lease_close_uncertain(r.id);
+    RETURN QUERY SELECT 'reconciliation_required'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route;
+    RETURN;
+  END IF;
+
+  UPDATE public.salesnav_extraction_runs
+     SET active_route = p_to_engine, lease_owner = p_to_owner,
+         lease_expires_at = CASE WHEN p_to_owner IS NULL THEN NULL ELSE now() + make_interval(secs => p_ttl_seconds) END,
+         lease_generation = r.lease_generation + 1, updated_at = now()
+   WHERE id = r.id;
+  RETURN QUERY SELECT 'handed_off'::text, r.lease_generation + 1,
+    CASE WHEN p_to_owner IS NULL THEN NULL::timestamptz ELSE now() + make_interval(secs => p_ttl_seconds) END, p_to_engine;
+END
+$$;
+
+-- 9. reconcile: the EXPLICIT decision about a page whose outcome is unknown --------------------------------------
+--    'confirmed_not_sent'  an actor states the reserved page was provably NOT read: the run reopens at that page
+--                          (unknown -> running), lease free, generation + 1 (the cap already spent stays spent).
+--    'outcome_unknown'     the run stays unknown/response_lost (recorded no-op answer).
+CREATE OR REPLACE FUNCTION public.salesnav_run_lease_reconcile(
+  p_run_id uuid, p_organization_id uuid, p_actor uuid, p_page_index integer, p_resolution text)
+RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r public.salesnav_extraction_runs%ROWTYPE;
+BEGIN
+  IF p_actor IS NULL THEN
+    RETURN QUERY SELECT 'actor_required'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF p_resolution IS NULL OR p_resolution NOT IN ('confirmed_not_sent', 'outcome_unknown') THEN
+    RETURN QUERY SELECT 'resolution_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  SELECT * INTO r FROM public.salesnav_extraction_runs
+   WHERE id = p_run_id AND organization_id = p_organization_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.status <> 'unknown' OR r.status_code IS DISTINCT FROM 'response_lost' OR r.uncertain_page_index IS NULL THEN
+    RETURN QUERY SELECT 'not_reconcilable'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF p_page_index IS NULL OR p_page_index <> r.uncertain_page_index THEN
+    RETURN QUERY SELECT 'page_mismatch'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF p_resolution = 'outcome_unknown' THEN
+    RETURN QUERY SELECT 'kept_unknown'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  BEGIN
+    UPDATE public.salesnav_extraction_runs
+       SET status = 'running', status_code = NULL, closed_at = NULL, uncertain_page_index = NULL,
+           lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1,
+           updated_at = now(), last_activity_at = now()
+     WHERE id = r.id;
+  EXCEPTION WHEN unique_violation THEN
+    -- the member started another run meanwhile (073: one open run per member): this one stays unknown
+    RETURN QUERY SELECT 'member_has_open_run'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END;
+  RETURN QUERY SELECT 'reopened'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route;
+END
+$$;
+
+-- 10. engine selection (Control Plane): record the chosen engine and why on an OPEN run nobody holds -------------
+--     p_engine NULL = customer intervention required: the run stays 'queued' (nothing executes it).
+--     p_engine set  = queued -> running (or a running, unheld, unreserved run moves engine), generation + 1.
+CREATE OR REPLACE FUNCTION public.salesnav_run_select_engine(
+  p_run_id uuid, p_organization_id uuid, p_engine text, p_reason text, p_detail text)
+RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r public.salesnav_extraction_runs%ROWTYPE;
+BEGIN
+  IF (p_engine IS NULL AND p_reason IS DISTINCT FROM 'customer_intervention_required')
+     OR (p_engine = 'extension' AND p_reason IS DISTINCT FROM 'extension_eligible')
+     OR (p_engine = 'rpa' AND p_reason IS DISTINCT FROM 'playwright_eligible')
+     OR (p_engine IS NOT NULL AND p_engine NOT IN ('extension', 'rpa')) THEN
+    RETURN QUERY SELECT 'reason_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF p_detail IS NOT NULL AND (p_detail !~ '^[a-z0-9_:,]+$' OR length(p_detail) > 300) THEN
+    RETURN QUERY SELECT 'detail_invalid'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  SELECT * INTO r FROM public.salesnav_extraction_runs
+   WHERE id = p_run_id AND organization_id = p_organization_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.active_route IS NULL THEN
+    RETURN QUERY SELECT 'not_browser_run'::text, r.lease_generation, NULL::timestamptz, NULL::text; RETURN;
+  END IF;
+  IF r.status NOT IN ('queued', 'running') THEN
+    RETURN QUERY SELECT 'run_not_open'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.lease_owner IS NOT NULL AND r.lease_expires_at > now() THEN
+    RETURN QUERY SELECT 'lease_held'::text, r.lease_generation, r.lease_expires_at, r.active_route; RETURN;
+  END IF;
+  IF r.pending_page_index IS NOT NULL THEN
+    RETURN QUERY SELECT 'reservation_outstanding'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF p_engine IS NULL THEN
+    IF r.status <> 'queued' THEN
+      RETURN QUERY SELECT 'run_not_queued'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+    END IF;
+    UPDATE public.salesnav_extraction_runs
+       SET engine_selection_reason = p_reason, engine_selection_detail = p_detail, engine_selected_at = now(),
+           lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = r.lease_generation + CASE WHEN r.lease_owner IS NULL THEN 0 ELSE 1 END,
+           updated_at = now()
+     WHERE id = r.id;
+    RETURN QUERY SELECT 'recorded'::text, r.lease_generation + CASE WHEN r.lease_owner IS NULL THEN 0 ELSE 1 END,
+      NULL::timestamptz, r.active_route;
+    RETURN;
+  END IF;
+  UPDATE public.salesnav_extraction_runs
+     SET status = 'running', status_code = NULL, active_route = p_engine, lease_owner = NULL, lease_expires_at = NULL,
+         lease_generation = r.lease_generation + 1, engine_selection_reason = p_reason,
+         engine_selection_detail = p_detail, engine_selected_at = now(), updated_at = now(),
+         last_activity_at = CASE WHEN r.status = 'queued' THEN now() ELSE r.last_activity_at END
+   WHERE id = r.id;
+  RETURN QUERY SELECT 'selected'::text, r.lease_generation + 1, NULL::timestamptz, p_engine;
+END
+$$;
+
+-- 11. privileges: service_role only, for the six callable functions -------------------------------------------------
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_claim(uuid, uuid, text, text, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_renew(uuid, uuid, text, bigint, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_release(uuid, uuid, text, bigint) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.salesnav_run_select_engine(uuid, uuid, text, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_claim(uuid, uuid, text, text, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_renew(uuid, uuid, text, bigint, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_release(uuid, uuid, text, bigint) TO service_role;
+GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.salesnav_run_select_engine(uuid, uuid, text, text, text) TO service_role;
+
+COMMENT ON COLUMN public.salesnav_extraction_runs.lease_generation IS
+  'Fencing generation: +1 on every change of holder (claim / handoff / release / uncertain close / reconcile / '
+  'engine selection); never decreases (trigger salesnav_extraction_runs_lease_fence). Every reserve and page record '
+  'names it; a stale holder matches no row.';
+COMMENT ON COLUMN public.salesnav_extraction_runs.uncertain_page_index IS
+  'The page whose reservation was outstanding when the lease lapsed (it may have been read). Set only with '
+  'unknown/response_lost; cleared only by salesnav_run_lease_reconcile.';
+
+-- 12. POSTCONDITIONS (each RAISEs, naming what tripped) ---------------------------------------------------------------
+DO $verify$
+DECLARE
+  f text; v_def boolean; v_cfg text[]; v_n integer; r text; c text;
+  v_callable text[] := ARRAY[
+    'public.salesnav_run_lease_claim(uuid, uuid, text, text, integer)',
+    'public.salesnav_run_lease_renew(uuid, uuid, text, bigint, integer)',
+    'public.salesnav_run_lease_release(uuid, uuid, text, bigint)',
+    'public.salesnav_run_lease_handoff(uuid, uuid, bigint, text, text, text, integer)',
+    'public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text)',
+    'public.salesnav_run_select_engine(uuid, uuid, text, text, text)'];
+  v_internal text[] := ARRAY[
+    'public.salesnav_run_lease_close_uncertain(uuid)',
+    'public.salesnav_run_lease_fence_guard()'];
+BEGIN
+  FOREACH c IN ARRAY ARRAY['lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index',
+                           'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
+                    AND attname = c AND NOT attisdropped) THEN
+      RAISE EXCEPTION 'SRL postcondition: column salesnav_extraction_runs.% is missing', c;
+    END IF;
+  END LOOP;
+  FOREACH c IN ARRAY ARRAY['salesnav_extraction_runs_lease_owner_shape', 'salesnav_extraction_runs_lease_pair',
+                           'salesnav_extraction_runs_lease_owner_engine', 'salesnav_extraction_runs_lease_generation_nonneg',
+                           'salesnav_extraction_runs_uncertain_page', 'salesnav_extraction_runs_engine_selection_reason',
+                           'salesnav_extraction_runs_engine_selection_detail', 'salesnav_extraction_runs_engine_selection_pair',
+                           'salesnav_extraction_runs_intervention_not_running',
+                           -- 073's own CHECKs are untouched
+                           'salesnav_extraction_runs_status_code', 'salesnav_extraction_runs_active_route',
+                           'salesnav_extraction_runs_pending', 'salesnav_extraction_runs_closed_at'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.salesnav_extraction_runs'::regclass AND conname = c) THEN
+      RAISE EXCEPTION 'SRL postcondition: constraint % is missing', c;
+    END IF;
+  END LOOP;
+  SELECT count(*) INTO v_n FROM pg_trigger
+   WHERE tgrelid = 'public.salesnav_extraction_runs'::regclass AND tgname = 'salesnav_extraction_runs_lease_fence'
+     AND NOT tgisinternal AND tgenabled = 'O';
+  IF v_n <> 1 THEN RAISE EXCEPTION 'SRL postcondition: the lease fence trigger is missing or disabled'; END IF;
+
+  FOREACH f IN ARRAY v_callable LOOP
+    SELECT p.prosecdef, p.proconfig INTO v_def, v_cfg FROM pg_proc p WHERE p.oid = to_regprocedure(f);
+    IF NOT FOUND THEN RAISE EXCEPTION 'SRL postcondition: function % is missing', f; END IF;
+    IF NOT v_def THEN RAISE EXCEPTION 'SRL postcondition: % must be SECURITY DEFINER', f; END IF;
+    IF v_cfg IS DISTINCT FROM ARRAY['search_path=public, pg_temp'] THEN
+      RAISE EXCEPTION 'SRL postcondition: % must pin search_path = public, pg_temp, found %', f, v_cfg;
+    END IF;
+    IF NOT has_function_privilege('service_role', f, 'EXECUTE') THEN
+      RAISE EXCEPTION 'SRL postcondition: service_role cannot EXECUTE %', f;
+    END IF;
+    FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) AND has_function_privilege(r, f, 'EXECUTE') THEN
+        RAISE EXCEPTION 'SRL postcondition: % can EXECUTE %', r, f;
+      END IF;
+    END LOOP;
+    IF EXISTS (SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                WHERE p.oid = to_regprocedure(f) AND a.grantee = 0) THEN
+      RAISE EXCEPTION 'SRL postcondition: PUBLIC holds EXECUTE on %', f;
+    END IF;
+  END LOOP;
+  FOREACH f IN ARRAY v_internal LOOP
+    IF to_regprocedure(f) IS NULL THEN RAISE EXCEPTION 'SRL postcondition: function % is missing', f; END IF;
+    SELECT p.prosecdef INTO v_def FROM pg_proc p WHERE p.oid = to_regprocedure(f);
+    IF v_def THEN RAISE EXCEPTION 'SRL postcondition: internal % must NOT be SECURITY DEFINER', f; END IF;
+    FOREACH r IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) AND has_function_privilege(r, f, 'EXECUTE') THEN
+        RAISE EXCEPTION 'SRL postcondition: % can EXECUTE internal %', r, f;
+      END IF;
+    END LOOP;
+    IF EXISTS (SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                WHERE p.oid = to_regprocedure(f) AND a.grantee = 0) THEN
+      RAISE EXCEPTION 'SRL postcondition: PUBLIC holds EXECUTE on internal %', f;
+    END IF;
+  END LOOP;
+
+  RAISE NOTICE 'SRL: run lease + fencing on salesnav_extraction_runs verified - 7 columns, 9 CHECKs, fence trigger, 6 service_role-only SECURITY DEFINER functions, 2 internal functions closed to every client role.';
+END
+$verify$;
+
+COMMIT;
