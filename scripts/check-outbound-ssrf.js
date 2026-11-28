@@ -79,6 +79,49 @@ const BROWSER_NAV_ENFORCED = [
 ];
 const browserNavEnforced = (rel) => BROWSER_NAV_ENFORCED.some((p) => (p.endsWith('/') ? rel.startsWith(p) : rel === p));
 
+// Agent E (security review LOW 6): automation browsers must leave only through the egress proxy and only from the
+// one secure context. Flagged:
+//   browser-launch-no-proxy   a launchBrowser( call whose own argument object has no `proxy:` (purposes on
+//                             LAUNCH_PURPOSES_WITHOUT_PROXY never browse the network: the readiness probe launches and
+//                             closes; the creator-render soak renders local HTML);
+//   browser-context-outside   a .newContext( call outside createSecureContext (browserSecurity/secureBrowserContext.ts).
+// Same scope rule as browser-goto: ENFORCED in BROWSER_NAV_ENFORCED, report-only elsewhere (owner decision).
+// The runtime half (the launcher refusing an unproxied launch) is the RESULT-REPORTING 13.3 proposal.
+const LAUNCH_PURPOSES_WITHOUT_PROXY = ['rpa-env-probe', 'creator-render-soak'];
+const SECURE_CONTEXT_FILE = 'backend/services/browserSecurity/secureBrowserContext.ts';
+
+/** The browser-runtime findings of one source (pure; exported for tests). */
+function scanBrowserRuntime(src) {
+  const out = [];
+  const lineOf = (idx) => src.slice(0, idx).split(/\r?\n/).length;
+  const isCommentAt = (idx) => {
+    const ls = src.lastIndexOf('\n', idx) + 1;
+    const t = src.slice(ls, idx).trim();
+    return t.startsWith('//') || t.startsWith('*') || t.startsWith('/*');
+  };
+  const launchRe = /\blaunchBrowser\s*\)?\s*\(/g;
+  let m;
+  while ((m = launchRe.exec(src)) !== null) {
+    if (isCommentAt(m.index)) continue;
+    const before = src.slice(Math.max(0, m.index - 20), m.index);
+    if (/function\s+$/.test(before) || /typeof\s+$/.test(before)) continue;
+    // the call's argument text: up to the matching close paren (bounded)
+    let depth = 0; let j = m.index + m[0].length - 1; const end = Math.min(src.length, j + 2000);
+    for (; j < end; j++) { const c = src[j]; if (c === '(') depth++; else if (c === ')') { depth--; if (depth === 0) break; } }
+    const call = src.slice(m.index, j + 1);
+    const purpose = (/purpose\s*:\s*['"`]([^'"`]+)['"`]/.exec(call) || [])[1] || null;
+    if (/\bproxy\s*:/.test(call)) continue;
+    if (purpose && LAUNCH_PURPOSES_WITHOUT_PROXY.includes(purpose)) continue;
+    out.push({ line: lineOf(m.index), call: 'browser-launch-no-proxy', arg: purpose || '?' });
+  }
+  const ctxRe = /\.\s*newContext\s*\(/g;
+  while ((m = ctxRe.exec(src)) !== null) {
+    if (isCommentAt(m.index)) continue;
+    out.push({ line: lineOf(m.index), call: 'browser-context-outside', arg: 'newContext' });
+  }
+  return out;
+}
+
 // Suppression comment token (with a required reason after the colon).
 const SUPPRESS_RE = /\/\/\s*ssrf-ok:/;
 
@@ -328,25 +371,46 @@ function isAllowlisted(file) {
 function main() {
   const files = [];
   for (const d of SCAN_DIRS) walk(path.join(ROOT, d), files);
+  // Agent E: a failing control can add ONE out-of-tree file scanned AS IF it were at a repo path
+  // (SSRF_GUARD_EXTRA_FILE=<absolute file>::<repo-relative path>) - never a file planted in the working tree,
+  // which would race any concurrent run of this guard.
+  const asRel = new Map();
+  const extra = String(process.env.SSRF_GUARD_EXTRA_FILE || '');
+  if (extra.includes('::')) {
+    const [abs, rel] = extra.split('::');
+    if (abs && rel && fs.existsSync(abs)) { files.push(abs); asRel.set(abs, rel.split('\\').join('/')); }
+  }
+  const relOf = (file) => asRel.get(file) || path.relative(ROOT, file).split(path.sep).join('/');
 
   const violations = [];
   const knownHits = [];
   const browserNavReport = [];
+  const browserRuntimeReport = [];
   let browserOnly = 0;
   for (const file of files) {
     if (isAllowlisted(file)) continue;
     const src = fs.readFileSync(file, 'utf8');
-    if (isBrowserOnly(path.relative(ROOT, file), src)) { browserOnly++; continue; }
+    if (isBrowserOnly(relOf(file).split('/').join(path.sep), src)) { browserOnly++; continue; }
     const lines = src.split(/\r?\n/);
     for (const v of scanSource(src)) {
-      const rel = path.relative(ROOT, file).split(path.sep).join('/');
+      const rel = relOf(file);
       const text = (lines[v.line - 1] || '').trim();
       if (v.call === 'browser-goto' && !browserNavEnforced(rel)) { browserNavReport.push({ rel, line: v.line, arg: v.arg }); continue; }
       const known = KNOWN_OPEN.find((k) => k.file === rel && text.includes(k.contains));
       if (known) { known.hit = true; knownHits.push({ rel, line: v.line, known }); continue; }
       const reviewed = v.call === 'fetch-alias' && REVIEWED_ALIAS_CALLS.find((k) => k.file === rel && text.includes(k.contains));
       if (reviewed) { reviewed.hit = true; continue; }
-      violations.push({ file: path.relative(ROOT, file), line: v.line, call: v.call, arg: v.arg, text: text.slice(0, 140) });
+      violations.push({ file: relOf(file), line: v.line, call: v.call, arg: v.arg, text: text.slice(0, 140) });
+    }
+    {
+      const rel = relOf(file);
+      for (const v of scanBrowserRuntime(src)) {
+        if (v.call === 'browser-context-outside' && rel === SECURE_CONTEXT_FILE) continue;
+        const text = (lines[v.line - 1] || '').trim();
+        if (SUPPRESS_RE.test(text) || (v.line > 1 && SUPPRESS_RE.test(lines[v.line - 2] || ''))) continue;
+        if (!browserNavEnforced(rel)) { browserRuntimeReport.push({ rel, line: v.line, call: v.call, arg: v.arg }); continue; }
+        violations.push({ file: relOf(file), line: v.line, call: v.call, arg: v.arg, text: text.slice(0, 140) });
+      }
     }
   }
 
@@ -359,8 +423,10 @@ function main() {
   for (const k of REVIEWED_ALIAS_CALLS.filter((x) => !x.hit)) console.log(`WARN: reviewed alias call no longer matches — remove it: ${k.file} (${k.contains})`);
   console.log(`fetch aliases (W2F-4): alias / injected-fetch calls checked; ${reviewedHits} reviewed alias call site(s)`);
   console.log(`browser navigations (Agent E): .goto(<variable>) enforced in ${BROWSER_NAV_ENFORCED.length} browser-security path(s); ${browserNavReport.length} report-only site(s) elsewhere (--browser-nav-report lists them)`);
+  console.log(`browser runtime (Agent E): launchBrowser without proxy / newContext outside createSecureContext enforced in the same paths; ${browserRuntimeReport.length} report-only site(s) elsewhere`);
   if (process.argv.includes('--browser-nav-report')) {
     for (const r of browserNavReport) console.log(`BROWSER-NAV REPORT-ONLY: ${r.rel}:${r.line} [goto(${r.arg})]`);
+    for (const r of browserRuntimeReport) console.log(`BROWSER-RUNTIME REPORT-ONLY: ${r.rel}:${r.line} [${r.call}(${r.arg})]`);
   }
   if (violations.length === 0) {
     console.log(`RESULT: PASS — no raw dynamic-URL outbound calls outside the SSRF layer${knownHits.length ? ` (${knownHits.length} known open finding(s) tracked above)` : ''}.`);
@@ -386,5 +452,5 @@ function main() {
 }
 
 // Export the detection core for unit tests; run as CLI when invoked directly.
-module.exports = { scanSource, templateHostIsFixed, isBrowserOnly, fetchAliases, REVIEWED_ALIAS_CALLS, browserNavEnforced, BROWSER_NAV_ENFORCED };
+module.exports = { scanSource, templateHostIsFixed, isBrowserOnly, fetchAliases, REVIEWED_ALIAS_CALLS, browserNavEnforced, BROWSER_NAV_ENFORCED, scanBrowserRuntime, LAUNCH_PURPOSES_WITHOUT_PROXY };
 if (require.main === module) main();

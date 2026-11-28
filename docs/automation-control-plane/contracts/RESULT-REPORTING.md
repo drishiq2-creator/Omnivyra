@@ -642,3 +642,18 @@ No workflow runs it today; `jest backend/tests` is wired to no workflow. Propose
 - The suite contacts no site. Fixtures are fulfilled from memory, the proxy resolver is pinned to loopback, and the control browser resolves no name. It still needs no `--network none`.
 - Its triggers should include pull requests that touch `backend/services/browserSecurity/**`, `backend/services/rpaWorker/{salesNavPlaywrightReader,salesNavReaderScript,rpaSessionIdentity,rpaPlaywrightRunner}.ts` or `lib/salesnav/**`. That is an owner decision; today the workflow runs on dispatch and `ci-only/browser-runtime/**` only.
 - The Linux run also measures the sandbox variant of section 13.4 once Option A lands.
+
+### 12.10 check:ssrf browser-runtime rules (security review LOW 6) and FINDINGS
+- `browser-launch-no-proxy` flags a `launchBrowser(` call (including `(deps.launch ?? launchBrowser)(`) whose own argument object has no `proxy:`. It does not flag the no-network purposes `LAUNCH_PURPOSES_WITHOUT_PROXY` (`rpa-env-probe`, `creator-render-soak`).
+- `browser-context-outside` flags a `.newContext(` outside `createSecureContext`.
+- Both rules use the browser-goto scope rule: **enforced** in the browser-security paths, **report-only** elsewhere (`--browser-nav-report`). `KNOWN_OPEN` stays empty, and the `sec91FSsrfScanner` strict test is unchanged. `browserLauncher.ts` is unchanged; the launcher-side mandatory proxy is proposal 13.3.
+- Proof: unit cases, plus an end-to-end failing control (an unproxied launch and a bare `newContext` planted in an enforced file FAIL the guard).
+
+**FINDINGS** for the Control Tower to raise with the owners (all are outside E's ownership, and the reddit pair is in the virality-38 scope):
+| id | site | what |
+|---|---|---|
+| BROWSER-NAV-2 | `backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts:54` | `page.goto(input.source_url)`: no navigation allow-list |
+| BROWSER-NAV-3 | `backend/services/rpaWorker/redditRpaHandler.ts:49` | `page.goto(task.target_url)`: no navigation allow-list |
+| BROWSER-RT-1 | `backend/services/ads/adsAcquisitionRunner.ts:41`, `:45` | `launchBrowser({ purpose: 'ads-acquisition' })` without proxy; bare `newContext()` |
+| BROWSER-RT-2 | `backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts:50`, `:51` | unproxied launch; bare `newContext()` |
+| BROWSER-RT-3 | `backend/services/rpaWorker/redditRpaHandler.ts:44`, `:45` | unproxied launch; bare `newContext()` |

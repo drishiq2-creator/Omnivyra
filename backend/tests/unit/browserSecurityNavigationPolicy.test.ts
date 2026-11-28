@@ -147,10 +147,13 @@ describe('check:ssrf flags browser navigations to a dynamic URL (Agent E)', () =
     const fs = require('fs');
     const { spawnSync } = require('child_process');
     const repo = path.join(__dirname, '..', '..', '..');
-    const planted = path.join(repo, 'backend', 'services', 'browserSecurity', '__plantedGotoControl.ts');
+    // planted OUT of the tree and scanned as if it were an enforced file (never written into the repo: no race)
+    const planted = path.join(require('os').tmpdir(), `agentE-planted-goto-${process.pid}.ts`);
     fs.writeFileSync(planted, 'export async function planted(page: any, url: string) {\n  await page.goto(url);\n}\n');
     try {
-      const red = spawnSync('node', [path.join(repo, 'scripts', 'check-outbound-ssrf.js')], { cwd: repo, encoding: 'utf8' });
+      const red = spawnSync('node', [path.join(repo, 'scripts', 'check-outbound-ssrf.js')], {
+        cwd: repo, encoding: 'utf8', env: { ...process.env, SSRF_GUARD_EXTRA_FILE: `${planted}::backend/services/browserSecurity/__plantedGotoControl.ts` },
+      });
       expect(red.status).toBe(1);
       expect(red.stdout).toContain('__plantedGotoControl.ts:2  [browser-goto(url)]');
     } finally {
@@ -163,6 +166,37 @@ describe('check:ssrf flags browser navigations to a dynamic URL (Agent E)', () =
     // the two pre-existing reddit navigations outside the enforced scope are REPORTED (findings), not passed silently
     expect(green.stdout).toMatch(/BROWSER-NAV REPORT-ONLY: backend\/services\/rpaWorker\/redditRpaHandler\.ts:\d+/);
     expect(green.stdout).toMatch(/BROWSER-NAV REPORT-ONLY: backend\/services\/networkExpansion\/rpaDiscoveryHandlers\/redditDiscoveryRpa\.ts:\d+/);
+  }, 300_000);
+  it('review LOW 6: launchBrowser( without proxy (outside the no-network purposes) and .newContext( are flagged; controls: a proxied launch, the probe, comments', () => {
+    const { scanBrowserRuntime } = require(path.join(__dirname, '..', '..', '..', 'scripts', 'check-outbound-ssrf.js'));
+    expect(scanBrowserRuntime("const b = await launchBrowser({ purpose: 'reddit-rpa', playwright: pw });")).toEqual([{ line: 1, call: 'browser-launch-no-proxy', arg: 'reddit-rpa' }]);
+    expect(scanBrowserRuntime("b = await (deps.launch ?? launchBrowser)({\n  purpose: 'x',\n});")).toEqual([{ line: 1, call: 'browser-launch-no-proxy', arg: 'x' }]);
+    expect(scanBrowserRuntime('const c = await browser.newContext();')).toEqual([{ line: 1, call: 'browser-context-outside', arg: 'newContext' }]);
+    expect(scanBrowserRuntime("b = await launchBrowser({\n  purpose: 'salesnav-reader', proxy: secure.proxy,\n});")).toEqual([]);
+    expect(scanBrowserRuntime("b = await launchBrowser({ purpose: 'rpa-env-probe', playwright: pw });")).toEqual([]);
+    expect(scanBrowserRuntime("// launchBrowser({ purpose: 'x' }) and browser.newContext() in a comment\nexport async function launchBrowser(opts) {}\nconst f: typeof launchBrowser = g;")).toEqual([]);
+  });
+  it('review LOW 6 END-TO-END failing control: an unproxied launch / a bare newContext planted in an ENFORCED file fails the guard', () => {
+    const fs = require('fs');
+    const { spawnSync } = require('child_process');
+    const repo = path.join(__dirname, '..', '..', '..');
+    const planted = path.join(require('os').tmpdir(), `agentE-planted-launch-${process.pid}.ts`);
+    fs.writeFileSync(planted, "export async function planted(launchBrowser: any, browser: any) {\n  await launchBrowser({ purpose: 'planted' });\n  await browser.newContext();\n}\n");
+    try {
+      const red = spawnSync('node', [path.join(repo, 'scripts', 'check-outbound-ssrf.js')], {
+        cwd: repo, encoding: 'utf8', env: { ...process.env, SSRF_GUARD_EXTRA_FILE: `${planted}::backend/services/browserSecurity/__plantedLaunchControl.ts` },
+      });
+      expect(red.status).toBe(1);
+      expect(red.stdout).toContain('__plantedLaunchControl.ts:2  [browser-launch-no-proxy(planted)]');
+      expect(red.stdout).toContain('__plantedLaunchControl.ts:3  [browser-context-outside(newContext)]');
+    } finally {
+      fs.unlinkSync(planted);
+    }
+    const green = spawnSync('node', [path.join(repo, 'scripts', 'check-outbound-ssrf.js'), '--browser-nav-report'], { cwd: repo, encoding: 'utf8' });
+    expect(green.status).toBe(0);
+    expect(green.stdout).not.toMatch(/KNOWN OPEN/);
+    // the unproxied reddit / ads launches outside the enforced scope are REPORTED as findings
+    expect(green.stdout).toMatch(/BROWSER-RUNTIME REPORT-ONLY: backend\/services\/rpaWorker\/redditRpaHandler\.ts:\d+ \[browser-launch-no-proxy\(reddit-rpa\)\]/);
   }, 300_000);
   it('CONTROLS: a literal, a fixed-host template, an UPPER_SNAKE base and an ssrf-ok line are not flagged', () => {
     expect(scanSource("async function f(page) {\n  await page.goto('about:blank');\n}")).toEqual([]);
