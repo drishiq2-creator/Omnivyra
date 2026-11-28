@@ -61,8 +61,33 @@ function localChromium(): any | null {
   } catch { return null; }
 }
 const PW = localChromium();
-const describeChromium = PW ? describe : describe.skip;
-if (!PW) console.info('[browserSecurityAdversarial] no local Chromium: the real-browser adversarial plan is SKIPPED');
+/**
+ * Review LOW-MEDIUM 5: in CI (CI=true) a missing Chromium is a FAILURE, never a silent skip - the boundary is only
+ * proven against a real browser. Locally (no CI) the plan is skipped with a log line. The CI step that must install
+ * Chromium is described in RESULT-REPORTING 12.13 (CI owner).
+ */
+export function chromiumRequirement(pwPresent: boolean, env: Record<string, string | undefined>): 'run' | 'skip' | 'fail' {
+  if (pwPresent) return 'run';
+  return env.CI === 'true' ? 'fail' : 'skip';
+}
+const requirement = chromiumRequirement(Boolean(PW), process.env);
+const describeChromium = requirement === 'run' ? describe : describe.skip;
+if (requirement === 'skip') console.info('[browserSecurityAdversarial] no local Chromium: the real-browser adversarial plan is SKIPPED (local run, CI unset)');
+if (requirement === 'fail') {
+  describe('browser security adversarial plan: Chromium REQUIRED in CI', () => {
+    it('fails: CI=true but no Playwright Chromium is installed (npx playwright install --with-deps chromium)', () => {
+      throw new Error('browserSecurityAdversarial: CI=true and no Playwright Chromium - the boundary is not proven; install Chromium (RESULT-REPORTING 12.13)');
+    });
+  });
+}
+describe('chromiumRequirement (the CI rule itself; runs everywhere)', () => {
+  it('CI without Chromium fails; local without Chromium skips; with Chromium always runs', () => {
+    expect(chromiumRequirement(false, { CI: 'true' })).toBe('fail');
+    expect(chromiumRequirement(false, {})).toBe('skip');
+    expect(chromiumRequirement(false, { CI: 'false' })).toBe('skip');
+    expect(chromiumRequirement(true, { CI: 'true' })).toBe('run');
+  });
+});
 
 describeChromium('adversarial synthetic pages vs the browser security boundary (REAL Chromium, no network)', () => {
   jest.setTimeout(240_000);

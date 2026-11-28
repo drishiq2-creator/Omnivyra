@@ -613,3 +613,32 @@ UNVERIFIED live: whether LinkedIn inlines the `Me` bootstrap in the document, se
 - `guardVerdict` (`secureBrowserContext.ts`) applies the **navigation** allow-list to EVERY `isNavigationRequest()`, in the main frame and in every iframe. An iframe pointed at `/in/<profile>` (an allowed host, not an allowed navigation) is aborted (adversarial 9.22; the control: unprotected, the profile is requested).
 - Every request whose `req.frame().page()` is not THIS context's one page is aborted, so a popup's very first request never leaves (9.14 now asserts that the popup URL never appears in what left the browser). A request with no frame, such as a worker's, is aborted too.
 - **Inherent, stated:** a page script on an allowed page can always `fetch`/XHR any allowed host (`www.linkedin.com`, `*.licdn.com`) **with the session cookies**. The guard and the proxy allow those hosts by design, because the page needs them. A hostile script running on LinkedIn's page can therefore act as the logged-in member against LinkedIn's own API (read, view, message), whatever this boundary does. The boundary only guarantees that such traffic never leaves LinkedIn's hosts, and that **our** results never trust it: the identity comes from the server's bytes, and the data is bounded by the validator. The residual risk is accepted only because the worker visits LinkedIn's own pages, nothing else, read-only for Sales Navigator.
+
+### 12.13 The adversarial suite in CI (security review LOW-MEDIUM 5; for the CI owner)
+`browserSecurityAdversarial.test.ts` **fails** (it does not skip) when `CI=true` and no Playwright Chromium is installed (`chromiumRequirement`). Locally, without CI, it skips with a log line.
+
+No workflow runs it today; `jest backend/tests` is wired to no workflow. Proposed change to `.github/workflows/browser-runtime-lifecycle.yml` (the soak workflow), a new job beside `lifecycle`:
+```yaml
+  browser-security-adversarial:
+    name: Browser security adversarial plan (real Chromium, synthetic pages)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm ci --legacy-peer-deps
+      - name: Install the Playwright Chromium (the suite FAILS without it under CI=true)
+        run: npx playwright install --with-deps chromium
+      - name: Adversarial plan + browser-security units
+        env: { CI: 'true' }
+        run: >
+          node ./node_modules/jest/bin/jest.js --runInBand --ci
+          backend/tests/unit/browserSecurityAdversarial.test.ts backend/tests/unit/browserSecurityEgressProxy.test.ts
+          backend/tests/unit/browserSecurityNavigationPolicy.test.ts backend/tests/unit/browserSecurityPageReadResult.test.ts
+          backend/tests/unit/browserSecurityIsolatedEval.test.ts backend/tests/unit/browserSecurityServerIdentity.test.ts
+```
+- The suite contacts no site. Fixtures are fulfilled from memory, the proxy resolver is pinned to loopback, and the control browser resolves no name. It still needs no `--network none`.
+- Its triggers should include pull requests that touch `backend/services/browserSecurity/**`, `backend/services/rpaWorker/{salesNavPlaywrightReader,salesNavReaderScript,rpaSessionIdentity,rpaPlaywrightRunner}.ts` or `lib/salesnav/**`. That is an owner decision; today the workflow runs on dispatch and `ci-only/browser-runtime/**` only.
+- The Linux run also measures the sandbox variant of section 13.4 once Option A lands.
