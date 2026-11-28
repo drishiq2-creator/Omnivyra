@@ -5,8 +5,16 @@
  * page), the same cap (the 074 consume, idempotent per page, never refunded), the same handoff position and the same
  * ingestion rules - there is no second implementation of the loop.
  *
- *   decideNextPage  -> read (with the reserved maxLeads) | paused | stop
+ *   decideNextPage  -> read (with the reserved maxLeads) | resubmit | paused | stop
  *   submitPage      -> the page's counts, or a refusal; ingests at most the reservation, never without one
+ *
+ * Review3 R3-2 (wire contract W2): on a LEASE-MANAGED run a /next that finds its page already reserved is the SAME live
+ * holder asking again (only the reserving holder can pass the renew: a claim by anyone else with a reservation
+ * outstanding closes the run unknown/response_lost, a handoff refuses it). That page is never re-issued for reading:
+ * the answer is 'resubmit' - the holder re-POSTs the outcome it already holds to /pages. submitPage INGESTS before it
+ * RECORDS the page, so a resubmission after an ingest-then-record failure ingests the same leads again: that is
+ * idempotent at the PI layer (identical records resolve to the existing person + evidence; realschema
+ * salesnav_page_end_to_end), and a page already recorded answers page_already_recorded without ingesting anything.
  *
  * cb (2026-11-21): the reservation IS the 074 consume. Consume first, then mark the run pending. If the mark fails
  * after a granted consume, the cap stays spent and a retried decideNextPage consumes AGAIN - a double spend of cap for
@@ -48,6 +56,8 @@ export interface LoopRefusal { readonly kind: 'refusal'; readonly http: number; 
 export type NextDecision =
   | { readonly kind: 'read'; readonly runId: string; readonly memberId: string; readonly pageIndex: number;
       readonly pageUrl: string; readonly position: SalesNavPagePosition; readonly maxLeads: number }
+  /** R3-2 (W2): the caller's page is already reserved by it - re-POST the outcome it holds to /pages, never re-read. */
+  | { readonly kind: 'resubmit'; readonly runId: string; readonly pageIndex: number }
   | { readonly kind: 'paused'; readonly status: SalesNavRunStatus; readonly code: string | null; readonly resumesAt?: string }
   | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null }
   | LoopRefusal;
@@ -149,9 +159,13 @@ export async function decideNextPage(
     return { kind: 'stop', status: 'failed', code: 'internal_error' };
   }
 
+  // R3-2 (W2): the live holder (the renew above passed) asks for a page it has already reserved: never a second read
+  if (isLeaseManaged(run) && run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
+    return { kind: 'resubmit', runId: run.id, pageIndex };
+  }
   let granted: number;
   if (run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
-    granted = run.pending_granted;                       // idempotent re-issue: NO second consume
+    granted = run.pending_granted;                       // LEGACY run (S4-1): idempotent re-issue, NO second consume
   } else {
     const ask = pageReservationRequest({
       pageIndex, listTotal: run.list_total, readSoFar: run.leads_read,
@@ -247,6 +261,11 @@ export async function submitPage(
     return closeWith('unknown', code, 200, 'PAGE_UNKNOWN');
   }
   const pageIndex = Number(input.pageIndex);
+  // R3-2 (W2): a resubmission of a page that was recorded meanwhile ingests nothing and says so (not a refusal: the
+  // outcome the client holds IS on the run)
+  if (Number.isInteger(pageIndex) && pageIndex >= 0 && pageIndex < run.next_page_index) {
+    return { kind: 'ok', http: 200, body: { recorded: false, reason: 'page_already_recorded', pageIndex, run: await view() } };
+  }
   // no reservation for this page -> nothing is ingested (a page without a decideNextPage, or a replay of a spent page)
   if (run.pending_page_index !== pageIndex || typeof run.pending_granted !== 'number') {
     return { kind: 'refusal', http: 409, error: 'NO_RESERVATION' };
@@ -444,6 +463,9 @@ export async function driveRunUnderLease(
   for (let i = 0; i < (input.maxPages ?? 40); i += 1) {
     const d = await decideNextPage(ctx, runId, { route: input.engine, attestedMemberId: input.attestedMemberId, lease }, deps);
     if (d.kind === 'refusal') { stoppedBy = `refusal:${(d as LoopRefusal).error}`; break; }
+    // R3-2: this driver submits every page it read before asking again, so a resubmit means it lost the outcome: stop
+    // (the reservation stays outstanding; it is never re-read)
+    if (d.kind === 'resubmit') { stoppedBy = `resubmit:${(d as { pageIndex: number }).pageIndex}`; break; }
     if (d.kind !== 'read') { stoppedBy = `${d.kind}:${(d as { status: string }).status}`; break; }
     const cmd = d as Extract<NextDecision, { kind: 'read' }>;
     let page: Awaited<ReturnType<EngineReadPage>>;

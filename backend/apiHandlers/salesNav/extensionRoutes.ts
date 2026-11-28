@@ -22,7 +22,8 @@
  * /next (cb, 2026-11-21): the reservation IS the 074 consume (never refunded). Consume first, then mark the run
  * pending. If the mark fails after a granted consume, the cap stays spent and a RETRIED /next consumes AGAIN - a
  * double spend of cap for one page, never more than one page ingested. Owner-ruled direction: less reading, never
- * more. A /next for a page whose reservation is already outstanding RE-ISSUES it without consuming (idempotent).
+ * more. A /next for a page whose reservation is already outstanding: on a LEGACY run it RE-ISSUES it without consuming
+ * (idempotent); on a lease-managed run it answers { command: 'resubmit', pageIndex } (R3-2, wire contract W2).
  * /pages: refuses a page that has no reservation, ingests at most pending_granted leads, and clears the reservation in
  * the same update that advances the position.
  */
@@ -241,6 +242,10 @@ export async function nextHandler(req: NextApiRequest, res: NextApiResponse, dep
   if (d.kind === 'stop') {
     const st = d as Extract<NextDecision, { kind: 'stop' }>;
     return res.status(200).json({ command: 'stop', status: st.status, code: st.code });
+  }
+  if (d.kind === 'resubmit') {
+    // R3-2 (W2): the page is already reserved by this live holder - re-POST its outcome to /pages, never re-read
+    return res.status(200).json({ command: 'resubmit', pageIndex: (d as Extract<NextDecision, { kind: 'resubmit' }>).pageIndex });
   }
   const r = d as Extract<NextDecision, { kind: 'read' }>;
   const secret = (deps.secretFor ?? defaultSecret)(a.s);

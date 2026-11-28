@@ -119,7 +119,25 @@ paused. That includes a `/next` with a wrong `attestedMemberId`, which closes th
 only when it comes from the live holder.
 
 The `/next` and `/pages` success answers are unchanged: a signed `read` command (verify it exactly as today),
-`paused`, `stop`, and the page counts.
+`paused`, `stop`, and the page counts — plus the two answers of wire contract W2 below.
+
+### 2.3 Resubmit, never re-read (wire contract W2, review 3 R3-2)
+
+- On a lease-managed run, a `/next` from the live holder whose page is **already reserved** (it asked before and has
+  not recorded that page yet) answers `200 { command: 'resubmit', pageIndex }`. No cap is consumed and no read
+  command is issued. Only the reserving holder can get this answer (anyone else is fenced or closes the run
+  `unknown/response_lost`).
+- On `resubmit` the client **re-POSTs the outcome it already holds** for that `pageIndex` to `/pages` (the same leads,
+  `hasNextPage`, `listTotal`, …). It must **not** navigate to or read the page again.
+- A client that no longer holds that outcome (worker restarted, storage lost) must not re-read either: it pauses or
+  closes with `pageDisposition: 'attempted'` (§2.4, the default), which records the page as uncertain for an operator.
+- `/pages` for a page that is already recorded (its index is behind the run's position) answers
+  `200 { recorded: false, reason: 'page_already_recorded', pageIndex, run }` and ingests nothing. Treat it as success.
+- The server ingests a page BEFORE it records it, so a resubmission after an ingest-then-record failure ingests the
+  same leads again; identical records resolve to the existing person and evidence (no new person, no new evidence
+  row — realschema `salesnav_page_end_to_end`).
+- A legacy run (no lease ever taken) keeps the old behaviour: a repeated `/next` re-issues the same `read` without
+  consuming again.
 
 ## 3. One tick (the order matters)
 
@@ -129,6 +147,7 @@ The `/next` and `/pages` success answers are unchanged: a signed `read` command 
    else                                              -> claim  (on 409/403/404/503: per the tables; on 200: store)
 3  POST /runs/:id/next  {attestedMemberId, leaseGeneration, leaseInstance}
      read   -> verify the envelope exactly as today (snVerifyNext)
+     resubmit -> re-POST the held outcome of `pageIndex` to /pages (§2.3); never re-read
      paused -> stop this tick (do NOT release: the run continues later; let the lease lapse or renew next tick)
      stop   -> the run ended: release (§4), clear the stored lease
      409 LEASE_* -> §5
