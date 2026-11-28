@@ -1,8 +1,30 @@
 # WORKER-DISPATCH: the durable Playwright worker dispatch and lifecycle contract
 
-Owner: Agent A (register `C:/tmp/ownership-register-20261129.md`). Status: **PROPOSAL, Phase 1 (investigation only).**
-No product code has changed. Base: `integration/sn-exec-20261128` @ `9b3315b4e`, worktree `C:/tmp/wsA2`, branch
-`wsA2/worker-dispatch-20261129`. Line numbers refer to that base. Nothing has been applied, deployed or enabled.
+Owner: Agent A (register `C:/tmp/ownership-register-20261129.md`). Status: **IMPLEMENTED locally (Phase 3), dark.**
+Base: `integration/sn-exec-20261128` @ `9b3315b4e`, worktree `C:/tmp/wsA2`, branch `wsA2/worker-dispatch-20261129`.
+Sections 1-6 below are the Phase 1 proposal (line numbers refer to the base); section 0 is what was built and where it
+differs, per the Control Tower decisions A-Q1..A-Q7 and the B cross-agent reconciliation. Nothing has been applied,
+deployed or enabled.
+
+## 0. As built (Phase 3, 2026-11-29)
+
+| Item | As built | Where |
+|---|---|---|
+| The job | The run row (running + `rpa` + `playwright_eligible` + no live lease), polled every 10 s ±2 s. No queue, no new table, slot `20270315000070` NOT used (A-Q2). | `backend/services/workerDispatch/salesNavDispatchLoop.ts` `scanDispatchableRuns` |
+| Switch | `SALESNAV_WORKER_DISPATCH_ENABLED`, strict `'true'`, default OFF (A-Q7). Off: the module is never loaded, no timer, no `worker_health` row. | `workerDispatch/dispatchFlag.ts`; `backend/workers/main.ts` (browser worker only) |
+| Order per drive | B governance **before** the claim (register B #4: closed/unreadable takes no lease) -> claim -> C `decideEntitlement` (units 0, `salesnav_run:<id>`) -> session eligibility -> E reader session -> the paced, deadline-bounded page loop. | `salesNav/loop.ts driveRunUnderLease` (`governance`, `afterClaim`); dispatcher `prepare` |
+| A-Q3 mapping | entitlement unavailable and every transient engine / session-store failure: release, not attempted, backoff 60 s doubling to 15 min; the 5th consecutive one for the run -> `paused_engine_unavailable/engine_offline`. quota_exceeded: release + 15 min backoff, **no status** (B defines it). Session missing/invalid, login wall, identity mismatch -> `auth_expired/logged_out` (checkpoint -> `checkpoint`), `not_attempted`. | dispatcher `prepare` / `transient` |
+| Driver additions | `governance`, `afterClaim` (proceed / release / stop; proceed carries the reader, the OBSERVED member and the reader version), `shouldYield` (between pages), `paceMs` (20 s) + renew before navigation (not renewed -> pause `lease_unconfirmed`, not attempted), `readDeadlineMs` (60 s: overrun -> unknown/page_unconfirmed, `stoppedBy 'read_deadline'`), `maxPages` 10 per drive. | `salesNav/loop.ts` (driveRunUnderLease only) |
+| Availability | Published to `worker_health` (`worker_type 'salesnav_playwright'`, metadata schema 1) every 30 s and on stop; healthy only with dispatch on, not draining, Chromium ready, reader ready, capacity. Reader: tri-state, 90 s freshness, capacity_free ≥ 1. D composes it (register B #2). | `workerDispatch/workerRuntimeAvailability.ts` |
+| recordWorkerHeartbeat | Returns the upsert `{ error }` (A-Q6). | `backend/services/queueOperationsService.ts` |
+| Concurrency | own `CONCURRENCY_SALESNAV_DRIVE` (1..3, default 1) + `SALESNAV_DRIVES_PER_ORG` (default 1), round-robin per org, `rpa_queue_state` BLOCKED orgs skipped, the shared heavy slot taken before the claim. | dispatcher `pickCandidates` |
+| Shutdown | runtime stop: no new claim + a `draining` heartbeat; consumer drain: active drives yield at the next page boundary. `WORKER_DRAIN_TIMEOUT_MS ≥ 100 s` is an owner checklist item (A-Q5); otherwise a mid-read deploy can yield `unknown/response_lost`. | `backend/workers/main.ts` |
+| Other agents' modules | Coded against the agreed signatures behind local interfaces (`salesNavDispatchPorts.ts`); production defaults are fail-closed `*_NOT_WIRED` until B/C/E land - one line each in `salesNavDispatchWiring.ts`. E's validator is applied INSIDE E's reader session's `readPage`. | `workerDispatch/salesNavDispatchPorts.ts`, `salesNavDispatchWiring.ts` |
+| Housekeeping | `rpaTaskQueue.ts`: terminal refusals never re-run in-process; `workerTopologyManifest.ts:89` automation-tasks note corrected (the producer exists, default OFF), plus the two stale headers in `backend/queue`. | |
+
+**Not operational:** governance, entitlement and the reader session are unwired (fail-closed), so `reader_ready` is false,
+the published row is `degraded`, and the Control Tower never selects Playwright; B still wires the availability read
+(through D); RPA login (#17), the legal switches, TPIG and migrations 010/020 are unchanged and closed.
 
 The contract in one paragraph: **the Control Tower's engine selection already writes a durable job.** It is the
 `salesnav_extraction_runs` row in the state `status = 'running'`, `active_route = 'rpa'`, with no live lease. A worker

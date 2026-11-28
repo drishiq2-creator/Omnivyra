@@ -59,7 +59,9 @@ const processQueue = async () => {
       // definite failure is returned and finalised as a counted attempt. (A
       // re-run whose lease check then failed would release the row with the
       // real first attempt uncounted.)
-      if (!result.success && !result.outcome_unknown && !item.ctx?.renewClaim && item.attempts < MAX_ATTEMPTS) {
+      // Agent E / A (2026-11-29): a TERMINAL refusal (identity mismatch, unverifiable session, target not allowed) can
+      // never succeed on a re-run, so it is never re-run either.
+      if (!result.success && !result.outcome_unknown && !result.terminal && !item.ctx?.renewClaim && item.attempts < MAX_ATTEMPTS) {
         queue.push({ ...item, attempts: item.attempts + 1 });
         continue;
       }
