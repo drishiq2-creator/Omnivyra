@@ -304,3 +304,60 @@ describe('S4-4: the TTL covers a slow page, renewals are activity, a same-owner 
     expect(Date.parse(w.run().lease_expires_at)).toBe(T0.getTime() + (50 + SALESNAV_RUN_LEASE_TTL_SECONDS) * 1000);
   });
 });
+
+describe('S4-2: a pause / close with a page reserved records the page as uncertain; resume waits for reconciliation', () => {
+  const held = (over: Record<string, unknown> = {}) => ({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE, ...over });
+  async function reservedThenPaused(w: W) {
+    const { pauseHandler } = await import('../../apiHandlers/salesNav/extensionRoutes');
+    await lease(w, 'claim');
+    const n = call(held(), { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);
+    expect(w.run().pending_page_index).toBe(0);
+    const p = call({ status: 'auth_expired', code: 'checkpoint', ...held() }, { id: w.runId });
+    await pauseHandler(p.req, p.res, w.extDeps);              // LinkedIn showed a checkpoint mid-page
+    expect(p.res._json).toEqual({ paused: true });
+  }
+  it('pause mid-page: uncertain_page_index = the page; resume is refused (reconciliation_required) - page N is NOT re-reserved', async () => {
+    const { resumeSalesNavRun } = await import('../../services/salesNav/store');
+    const w = await world();
+    await reservedThenPaused(w);
+    expect(w.run()).toMatchObject({ status: 'auth_expired', pending_page_index: null, uncertain_page_index: 0 });
+    expect(await resumeSalesNavRun(ctx, { runId: w.runId }, w.store)).toEqual({ resumed: false, reason: 'reconciliation_required' });
+    expect(w.run().status).toBe('auth_expired');
+    expect(w.quota).toHaveBeenCalledTimes(1);                 // only the original reservation
+  });
+  it('reconcile confirmed_not_sent clears it (run stays paused, then resumes); outcome_unknown closes it unknown/response_lost', async () => {
+    const { reconcileRunPage } = await import('../../services/salesNav/runLease');
+    const { resumeSalesNavRun } = await import('../../services/salesNav/store');
+    const w = await world();
+    await reservedThenPaused(w);
+    expect(await reconcileRunPage(ctx, w.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store))
+      .toMatchObject({ outcome: 'cleared', generation: 2 });
+    expect(w.run()).toMatchObject({ status: 'auth_expired', uncertain_page_index: null, lease_owner: null });
+    expect(await resumeSalesNavRun(ctx, { runId: w.runId }, w.store)).toEqual({ resumed: true, nextPageIndex: 0 });
+    const w2 = await world();
+    await reservedThenPaused(w2);
+    expect(await reconcileRunPage(ctx, w2.runId, { actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w2.store))
+      .toMatchObject({ outcome: 'closed_unknown' });
+    expect(w2.run()).toMatchObject({ status: 'unknown', status_code: 'response_lost', uncertain_page_index: 0 });
+  });
+  it('a user Cancel with a page reserved records the page (informational: cancelled is final)', async () => {
+    const { closeSalesNavRun } = await import('../../services/salesNav/store');
+    const w = await world();
+    await lease(w, 'claim');
+    const n = call(held(), { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);
+    expect(await closeSalesNavRun(ctx, { runId: w.runId, status: 'cancelled', code: 'user_cancelled' }, w.store)).toBe('ok');
+    expect(w.run()).toMatchObject({ status: 'cancelled', uncertain_page_index: 0, pending_page_index: null });
+  });
+  it('control: a LEGACY run keeps the pre-lease pause/resume (no uncertain page, resume re-reserves)', async () => {
+    const { pauseHandler } = await import('../../apiHandlers/salesNav/extensionRoutes');
+    const { resumeSalesNavRun } = await import('../../services/salesNav/store');
+    const w = await world();
+    await legacyNext(w);
+    const p = call({ status: 'auth_expired', code: 'checkpoint' }, { id: w.runId });
+    await pauseHandler(p.req, p.res, w.extDeps);
+    expect(w.run()).toMatchObject({ status: 'auth_expired', uncertain_page_index: null });
+    expect(await resumeSalesNavRun(ctx, { runId: w.runId }, w.store)).toEqual({ resumed: true, nextPageIndex: 0 });
+  });
+});

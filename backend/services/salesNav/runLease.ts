@@ -56,6 +56,8 @@ export interface RunLease { readonly owner: string; readonly generation: number 
 
 export const LEASE_OUTCOMES = [
   'claimed', 'already_held', 'renewed', 'released', 'handed_off', 'reopened', 'kept_unknown', 'selected', 'recorded',
+  // review 2 S4-2: a PAUSED run's uncertain page - cleared (resumable) or the run closed unknown/response_lost
+  'cleared', 'closed_unknown',
   'held_by_other', 'reconciliation_required', 'engine_not_selected', 'run_not_running', 'run_not_found',
   'not_browser_run', 'lease_lost', 'lease_expired', 'not_holder', 'reservation_outstanding', 'generation_mismatch',
   'not_reconcilable', 'page_mismatch', 'member_has_open_run', 'lease_held', 'run_not_open', 'run_not_queued',

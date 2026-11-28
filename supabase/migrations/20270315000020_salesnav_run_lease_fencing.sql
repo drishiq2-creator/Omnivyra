@@ -13,8 +13,9 @@
 --   lease_generation     bigint, +1 on every change of holder (claim, handoff, release, uncertain close,
 --                        reconcile, engine selection) - never decreases (trigger)
 --   lease_expires_at     set exactly when lease_owner is set
---   uncertain_page_index the page whose /next reservation was outstanding when the lease LAPSED (the page may
---                        have been read): set only on unknown/response_lost, cleared only by reconciliation
+--   uncertain_page_index the page whose /next reservation was outstanding when the lease LAPSED, or when a
+--                        lease-managed run was paused / closed / stale-closed with it outstanding (review 2 S4-2):
+--                        the page may have been read. Cleared only by reconciliation.
 --   engine_selection_*   the Control Plane's recorded choice of engine and why (closed set)
 --
 -- RULES (each enforced in SQL below, tested in backend/tests/realschema/salesnav_run_lease.test.ts):
@@ -34,6 +35,12 @@
 --     (the shared execution-safety vocabulary, communityAiPersistedStatus.ts), reopens it.
 --   * a run with NO outstanding reservation and a lapsed (or no) lease is handed off atomically: one row lock,
 --     a compare-and-set on the generation the caller observed, generation + 1.
+--   * review 2 S4-2: a PAUSE or CLOSE of a lease-managed run that clears an outstanding reservation without the page
+--     being recorded (any writer: the store's pause / close / Cancel / lazy stale close) records that page in
+--     uncertain_page_index (trigger, below). A paused run with an uncertain page cannot be resumed (the CHECK refuses
+--     running + uncertain page; the store says reconciliation_required) until salesnav_run_lease_reconcile decides:
+--     confirmed_not_sent clears it (the run stays paused, resumable), outcome_unknown closes it unknown/response_lost.
+--     A stale close of such a run is unknown/response_lost (not run_stale): the lease lapsed with the page reserved.
 --
 -- STATUS VOCABULARY: unchanged. 073's status/code CHECK is not touched. The only transition added is the
 -- reconciliation reopen unknown/response_lost -> running (closed_at cleared, 073 CHECK holds), which requires the
@@ -90,9 +97,12 @@ BEGIN
      || 'OR (active_route = ''rpa'' AND lease_owner LIKE ''wkr:%'')'),
     ('salesnav_extraction_runs_lease_generation_nonneg',
      'lease_generation >= 0'),
+    -- review 2 S4-2: also on a pause (resume waits for reconciliation) and on a close (informational: final);
+    -- never on a queued / running / completed run
     ('salesnav_extraction_runs_uncertain_page',
-     'uncertain_page_index IS NULL OR (status = ''unknown'' AND status_code = ''response_lost'' '
-     || 'AND uncertain_page_index BETWEEN 0 AND 1000)'),
+     'uncertain_page_index IS NULL OR (uncertain_page_index BETWEEN 0 AND 1000 AND ('
+     || '(status = ''unknown'' AND status_code = ''response_lost'') '
+     || 'OR status IN (''paused_daily_cap'', ''auth_expired'', ''cancelled'', ''refused'', ''failed'', ''rate_limited'')))'),
     ('salesnav_extraction_runs_engine_selection_reason',
      'engine_selection_reason IS NULL OR engine_selection_reason IN '
      || '(''extension_eligible'', ''playwright_eligible'', ''customer_intervention_required'')'),
@@ -115,7 +125,9 @@ END
 $srl_checks$;
 
 -- 3. the fencing invariant, for EVERY writer (also a direct table UPDATE): the generation never decreases, and the
---    holder (instance or engine) never changes without a new generation.
+--    holder (instance or engine) never changes without a new generation. Review 2 S4-2: a reservation of a
+--    lease-managed run cleared by a pause / close (not by the page record, which advances the position, and not by
+--    a lease function, which bumps the generation and records the page itself) is recorded as uncertain.
 CREATE OR REPLACE FUNCTION public.salesnav_run_lease_fence_guard()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -130,6 +142,16 @@ BEGIN
      AND NEW.lease_generation = OLD.lease_generation THEN
     RAISE EXCEPTION 'salesnav run lease: the holder changed without a new fencing generation'
       USING ERRCODE = '23514';
+  END IF;
+  IF OLD.lease_generation > 0 AND NEW.lease_generation = OLD.lease_generation
+     AND OLD.pending_page_index IS NOT NULL AND NEW.pending_page_index IS NULL
+     AND NEW.next_page_index = OLD.next_page_index THEN
+    IF NEW.status IN ('paused_daily_cap', 'auth_expired', 'cancelled', 'refused', 'failed', 'rate_limited') THEN
+      NEW.uncertain_page_index := OLD.pending_page_index;
+    ELSIF NEW.status = 'unknown' AND NEW.status_code = 'run_stale' THEN
+      NEW.status_code := 'response_lost';
+      NEW.uncertain_page_index := OLD.pending_page_index;
+    END IF;
   END IF;
   RETURN NEW;
 END
@@ -353,9 +375,13 @@ END
 $$;
 
 -- 9. reconcile: the EXPLICIT decision about a page whose outcome is unknown --------------------------------------
+--    unknown/response_lost:
 --    'confirmed_not_sent'  an actor states the reserved page was provably NOT read: the run reopens at that page
 --                          (unknown -> running), lease free, generation + 1 (the cap already spent stays spent).
 --    'outcome_unknown'     the run stays unknown/response_lost (recorded no-op answer).
+--    paused (paused_daily_cap / auth_expired) with an uncertain page (review 2 S4-2):
+--    'confirmed_not_sent'  the uncertain page is cleared; the run stays paused and may be resumed ('cleared').
+--    'outcome_unknown'     the page may have been read: the run closes unknown/response_lost ('closed_unknown').
 CREATE OR REPLACE FUNCTION public.salesnav_run_lease_reconcile(
   p_run_id uuid, p_organization_id uuid, p_actor uuid, p_page_index integer, p_resolution text)
 RETURNS TABLE (outcome text, generation bigint, expires_at timestamptz, engine text)
@@ -377,11 +403,27 @@ BEGIN
   IF NOT FOUND THEN
     RETURN QUERY SELECT 'run_not_found'::text, NULL::bigint, NULL::timestamptz, NULL::text; RETURN;
   END IF;
-  IF r.status <> 'unknown' OR r.status_code IS DISTINCT FROM 'response_lost' OR r.uncertain_page_index IS NULL THEN
+  IF r.uncertain_page_index IS NULL
+     OR NOT ((r.status = 'unknown' AND r.status_code IS NOT DISTINCT FROM 'response_lost')
+             OR r.status IN ('paused_daily_cap', 'auth_expired')) THEN
     RETURN QUERY SELECT 'not_reconcilable'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   IF p_page_index IS NULL OR p_page_index <> r.uncertain_page_index THEN
     RETURN QUERY SELECT 'page_mismatch'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
+  END IF;
+  IF r.status IN ('paused_daily_cap', 'auth_expired') THEN
+    IF p_resolution = 'outcome_unknown' THEN
+      UPDATE public.salesnav_extraction_runs
+         SET status = 'unknown', status_code = 'response_lost', closed_at = now(), retry_after_at = NULL,
+             lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1, updated_at = now()
+       WHERE id = r.id;
+      RETURN QUERY SELECT 'closed_unknown'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route; RETURN;
+    END IF;
+    UPDATE public.salesnav_extraction_runs
+       SET uncertain_page_index = NULL, lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = r.lease_generation + 1, updated_at = now()
+     WHERE id = r.id;
+    RETURN QUERY SELECT 'cleared'::text, r.lease_generation + 1, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   IF p_resolution = 'outcome_unknown' THEN
     RETURN QUERY SELECT 'kept_unknown'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
@@ -482,8 +524,9 @@ COMMENT ON COLUMN public.salesnav_extraction_runs.lease_generation IS
   'engine selection); never decreases (trigger salesnav_extraction_runs_lease_fence). Every reserve and page record '
   'names it; a stale holder matches no row.';
 COMMENT ON COLUMN public.salesnav_extraction_runs.uncertain_page_index IS
-  'The page whose reservation was outstanding when the lease lapsed (it may have been read). Set only with '
-  'unknown/response_lost; cleared only by salesnav_run_lease_reconcile.';
+  'The page whose reservation was outstanding when the lease lapsed, or when a lease-managed run was paused or '
+  'closed with it outstanding (it may have been read). Set with unknown/response_lost, a pause (resume waits for '
+  'reconciliation) or a close (final); cleared only by salesnav_run_lease_reconcile.';
 
 -- 12. POSTCONDITIONS (each RAISEs, naming what tripped) ---------------------------------------------------------------
 DO $verify$

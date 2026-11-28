@@ -96,8 +96,18 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (!['confirmed_not_sent', 'outcome_unknown'].includes(a.p_resolution)) return ans('resolution_invalid');
       const r = find(a);
       if (!r) return ans('run_not_found');
-      if (r.status !== 'unknown' || r.status_code !== 'response_lost' || r.uncertain_page_index == null) return ans('not_reconcilable', gen(r), null, r.active_route);
+      const paused = ['paused_daily_cap', 'auth_expired'].includes(r.status);
+      if (r.uncertain_page_index == null || !((r.status === 'unknown' && r.status_code === 'response_lost') || paused)) return ans('not_reconcilable', gen(r), null, r.active_route);
       if (a.p_page_index !== r.uncertain_page_index) return ans('page_mismatch', gen(r), null, r.active_route);
+      if (paused) {                                               // review 2 S4-2
+        if (a.p_resolution === 'outcome_unknown') {
+          Object.assign(r, { status: 'unknown', status_code: 'response_lost', closed_at: iso(clock().getTime()), retry_after_at: null,
+            lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1 });
+          return ans('closed_unknown', gen(r), null, r.active_route);
+        }
+        Object.assign(r, { uncertain_page_index: null, lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1 });
+        return ans('cleared', gen(r), null, r.active_route);
+      }
       if (a.p_resolution === 'outcome_unknown') return ans('kept_unknown', gen(r), null, r.active_route);
       const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired'];
       if (db.t.salesnav_extraction_runs.some((o) => o !== r && o.member_id === r.member_id && OPEN.includes(o.status))) {

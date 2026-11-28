@@ -457,6 +457,11 @@ export async function resumeSalesNavRun(
   if (run === 'unreadable') return { resumed: false, reason: 'store_unreadable' };
   if (!run) return { resumed: false, reason: 'run_not_found' };
   if (run.status !== 'paused_daily_cap' && run.status !== 'auth_expired') return { resumed: false, reason: 'run_not_paused' };
+  // review 2 S4-2: the run was paused with a page reserved (it may have been read): resuming would reserve - and
+  // read - that page again. It waits for salesnav_run_lease_reconcile (the 20270315000020 CHECK refuses it too).
+  if (run.uncertain_page_index !== null && run.uncertain_page_index !== undefined) {
+    return { resumed: false, reason: 'reconciliation_required' };
+  }
   const bound = deps.boundInCompany
     ? await deps.boundInCompany(ctx.organizationId, run.transport, run.member_id)
     : await memberBoundInCompany(ctx.organizationId, run.transport, run.member_id, deps);
