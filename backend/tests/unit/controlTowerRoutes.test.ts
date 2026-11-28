@@ -43,7 +43,8 @@ async function world(opts: { bind?: boolean; live?: boolean; engine?: Partial<En
   const store = { table: db.table, rpc: rpc as never, now: () => NOW };
   if (opts.bind !== false) await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const presence = { liveSessions: jest.fn(async () => (opts.live === false ? [] : [{ userId: USER, product: 'salesnav' as string | null }])) };
-  const engine: EngineSelectionDeps = { gate: OPEN, governance: ALLOW_TPIG as never, presence, store, ...opts.engine };
+  // phase 3: C's entitlement stubbed ALLOWED (unit only; production: ENTITLEMENT_NOT_WIRED = unavailable)
+  const engine: EngineSelectionDeps = { gate: OPEN, governance: ALLOW_TPIG as never, presence, store, entitlement: { decide: async () => ({ decision: 'allowed' as const }) }, ...opts.engine };
   const emit = jest.fn(async () => undefined);
   const deps: ControlTowerRouteDeps = { requireTenant: signedIn(), legalCleared: () => true, engine, emit, store, now: () => NOW, ...opts.route };
   return { db, rpc, store, presence, emit, deps, runs: () => db.t.salesnav_extraction_runs as any[] };
@@ -239,13 +240,13 @@ describe('the customer execution view (pure)', () => {
     expect(JSON.stringify(odd)).not.toMatch(/xyz/);
   });
   it('gate_closed with every engine at legal_not_cleared is THE legal-stop body; a mix names the actionable category', () => {
-    expect(describeSubmitResult({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } }))
+    expect(describeSubmitResult({ outcome: 'refused', reason: 'gate_closed', retryable: false, gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } }))
       .toEqual({ status: 403, body: SALESNAV_LEGAL_STOP_BODY });
-    expect(describeSubmitResult({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'tenant_flag_off:salesnav_transport_extension', rpa: 'legal_not_cleared' } }).body)
+    expect(describeSubmitResult({ outcome: 'refused', reason: 'gate_closed', retryable: false, gates: { extension: 'tenant_flag_off:salesnav_transport_extension', rpa: 'legal_not_cleared' } }).body)
       .toMatchObject({ reason: 'not_enabled', execution: { actions: [{ code: 'contact_admin' }] } });
-    expect(describeSubmitResult({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'tpig_agreement:not_evaluated', rpa: 'legal_not_cleared' } }).body)
+    expect(describeSubmitResult({ outcome: 'refused', reason: 'gate_closed', retryable: false, gates: { extension: 'tpig_agreement:not_evaluated', rpa: 'legal_not_cleared' } }).body)
       .toMatchObject({ reason: 'agreement_missing' });
-    const unread = describeSubmitResult({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'flag_unreadable:salesnav_extraction', rpa: 'legal_not_cleared' } });
+    const unread = describeSubmitResult({ outcome: 'refused', reason: 'gate_closed', retryable: false, gates: { extension: 'flag_unreadable:salesnav_extraction', rpa: 'legal_not_cleared' } });
     expect(unread.status).toBe(503);
     // the raw internal gate reason is not returned
     expect(JSON.stringify(unread.body)).not.toContain('salesnav_extraction');
@@ -253,6 +254,6 @@ describe('the customer execution view (pure)', () => {
   it('the orchestration event carries closed vocabularies only', () => {
     const ev = submissionEvent(ORG, { outcome: 'customer_intervention_required', runId: 'r1', detail: 'extension:no_live_session', idempotent: false });
     expect(ev).toMatchObject({ event: 'OrchestrationPlanned', correlationId: 'r1', outcome: 'allowed', metadata: { outcome: 'customer_intervention_required', engine: null } });
-    expect(submissionEvent(ORG, { outcome: 'refused', reason: 'url_not_https' })).toMatchObject({ correlationId: 'salesnav_submission_refused', outcome: 'denied' });
+    expect(submissionEvent(ORG, { outcome: 'refused', reason: 'url_not_https', retryable: false })).toMatchObject({ correlationId: 'salesnav_submission_refused', outcome: 'denied' });
   });
 });

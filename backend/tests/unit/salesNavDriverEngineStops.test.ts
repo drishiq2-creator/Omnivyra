@@ -18,6 +18,7 @@ import { bindSalesNavMember, resumeSalesNavRun, startSalesNavRun } from '../../s
 import { createSalesNavPlaywrightReader, type ReaderPage } from '../../services/rpaWorker/salesNavPlaywrightReader';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-driver';
 const USER = 'user-driver';
@@ -36,7 +37,7 @@ async function world() {
   const store = { table: db.table, rpc: rpc as never, now: clock };
   const ingest = jest.fn(async ({ records }: any) => ({ outcomes: records.map(() => ({ ok: true, prospectOutcome: 'created' })) }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
-  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
+  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never, legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST }, { table: db.table, now: clock });
   if (!('runId' in r)) throw new Error('no run');

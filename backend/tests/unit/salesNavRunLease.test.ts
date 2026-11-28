@@ -19,6 +19,7 @@ import { translateSalesNavLead } from '../../services/salesNav/ingestAdapter';
 import { bindSalesNavMember, closeSalesNavRun, markPendingReservation, recordSalesNavPage, startSalesNavRun } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-a';
 const USER = 'user-a';
@@ -58,12 +59,12 @@ async function world() {
     outcomes: records.map((_r: unknown, i: number) => ({ externalId: 'x', ok: true, prospectId: `p-${i}`, prospectOutcome: 'created', provenanceOutcome: 'created' })),
   }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
-  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
+  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never, legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST }, { table: db.table, now: clock });
   if (!('runId' in r)) throw new Error('no run');
   const extDeps: SalesNavExtensionDeps = {
-    auth: async () => ({ session: SESSION }), gate: loopDeps.gate, legalCleared: () => true, store,
+    auth: async () => ({ session: SESSION }), gate: loopDeps.gate, governance: TPIG_PASS_THROUGH as never, legalCleared: () => true, store,
     screen: screen as never, ingest: ingest as never, secretFor: () => 'test-only-secret', now: clock,
   };
   return {

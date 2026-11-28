@@ -14,6 +14,7 @@ import {
 } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-a';
 const USER = 'user-a';
@@ -58,7 +59,7 @@ async function world() {
   const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST }, { table: db.table, now: clock });
   if (!('runId' in r)) throw new Error('no run');
   const extDeps: SalesNavExtensionDeps = {
-    auth: async () => ({ session: SESSION }), gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true, store,
+    auth: async () => ({ session: SESSION }), gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never, legalCleared: () => true, store,
     screen: screen as never, ingest: ingest as never, secretFor: () => 'test-only-secret', now: clock,
   };
   return {

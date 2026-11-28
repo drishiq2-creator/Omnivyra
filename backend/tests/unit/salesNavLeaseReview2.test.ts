@@ -19,6 +19,7 @@ import {
 } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-a';
 const USER = 'user-a';
@@ -51,12 +52,12 @@ async function world() {
     outcomes: records.map((_r: unknown, i: number) => ({ externalId: 'x', ok: true, prospectId: `p-${i}`, prospectOutcome: 'created', provenanceOutcome: 'created' })),
   }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
-  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
+  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never, legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST }, { table: db.table, now: clock });
   if (!('runId' in r)) throw new Error('no run');
   const extDeps: SalesNavExtensionDeps = {
-    auth: async () => ({ session: SESSION }), gate: loopDeps.gate, legalCleared: () => true, store,
+    auth: async () => ({ session: SESSION }), gate: loopDeps.gate, governance: TPIG_PASS_THROUGH as never, legalCleared: () => true, store,
     screen: screen as never, ingest: ingest as never, secretFor: () => 'test-only-secret', now: clock,
   };
   return {
@@ -421,16 +422,20 @@ describe('S4-9: a queued run left for customer intervention does not hold the me
       governance: (async (_c: unknown, _t: unknown, g: { allowed: boolean; reason: string }) => g) as never,
       presence: { liveSessions: async () => [] },                // nobody online: customer intervention again
       store: { table: w.db.table, rpc: leaseRpc(w.db, null, () => now) as never, now: () => now },
+      entitlement: { decide: async () => ({ decision: 'allowed' as const }) }, emit: async () => undefined,
     });
+    // phase 3: the canonical MANUAL request (ONE request shape for every submitter)
+    const asReq = (url: string) => ({ v: 1 as const, source: 'manual' as const, organizationId: ctx.organizationId, actingUserId: ctx.initiatedBy,
+      provider: 'linkedin_sales_navigator', url, workflow: null, idempotencyKey: null, requestedPolicy: 'interactive' as const });
     const fresh = new Date(T0.getTime() + 10_000);
-    expect(await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST_B }, deps(fresh)))
-      .toEqual({ outcome: 'refused', reason: 'run_already_open' });
+    expect(await submitSalesNavExtraction(asReq(LIST_B), deps(fresh)))
+      .toEqual({ outcome: 'refused', reason: 'run_already_open', retryable: true });
     const late = new Date(T0.getTime() + (SALESNAV_RUN_STALE_SECONDS + 1) * 1000);
-    const out = await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST_B }, deps(late));
+    const out = await submitSalesNavExtraction(asReq(LIST_B), deps(late));
     expect(out).toMatchObject({ outcome: 'customer_intervention_required', idempotent: false });
     expect(w.row()).toMatchObject({ status: 'unknown', status_code: 'run_stale' });
     // the SAME list resubmitted is still the same run (idempotent re-evaluation), however long it waited
-    const again = await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST_B }, deps(new Date(late.getTime() + 10 * 60_000)));
+    const again = await submitSalesNavExtraction(asReq(LIST_B), deps(new Date(late.getTime() + 10 * 60_000)));
     expect(again).toMatchObject({ outcome: 'customer_intervention_required', idempotent: true, runId: (out as any).runId });
   });
 });

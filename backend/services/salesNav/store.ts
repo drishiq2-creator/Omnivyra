@@ -140,7 +140,31 @@ export async function memberBoundInCompany(
 
 export type StartRunOutcome =
   | { readonly runId: string; readonly kind: SalesNavUrlKind; readonly canonicalUrl: string; readonly memberId: string }
-  | { readonly refused: SalesNavUrlRefusal | 'gate_closed' | 'member_unresolved' | 'run_already_open' | 'store_unreadable' };
+  | { readonly refused: SalesNavUrlRefusal | 'gate_closed' | 'member_unresolved' | 'run_already_open' | 'store_unreadable'
+      // 20270315000080 (Control Tower): a KEYED submission whose key already names a run (a concurrent retry won), or
+      // a keyed submission before 080 is applied (no idempotency possible: nothing is created)
+      | 'submission_key_exists' | 'idempotency_unavailable' };
+
+/**
+ * 20270315000080: who submitted a run, as recorded on it (all optional; NULL on rows created before 080). The key is
+ * the Control Tower's hash (salesNavEngineSelection.submissionKeyFor) - never a user, member or URL.
+ */
+export interface RunSubmissionColumns {
+  readonly submission_key: string | null;
+  readonly submission_source: 'manual' | 'workflow' | null;
+  readonly execution_mode: 'interactive' | 'unattended' | null;
+  readonly workflow_execution_id: string | null;
+  readonly workflow_step_id: string | null;
+}
+const SUBMISSION_COLUMNS = 'submission_key, submission_source, execution_mode, workflow_execution_id, workflow_step_id';
+const SUBMISSION_KEY_INDEX = 'salesnav_extraction_runs_submission_key_uq';
+/** PostgREST / Postgres "that column does not exist" (080 not applied). */
+const missingColumnErr = (r: DbResult): boolean => { const c = errCode(r); return c === 'PGRST204' || c === '42703'; };
+/** A 23505 on the 080 submission-key index (not the 073 one-open-run index): the message/details name the index. */
+const onSubmissionKeyIndex = (r: DbResult): boolean => {
+  const e = r.error as { message?: unknown; details?: unknown } | null;
+  return [e?.message, e?.details].some((v) => typeof v === 'string' && v.includes(SUBMISSION_KEY_INDEX));
+};
 
 /**
  * Start a run for the STARTING USER's bound member. The caller has ALREADY passed the route gate (salesNavRouteGate).
@@ -156,6 +180,10 @@ export async function startSalesNavRun(
      * salesnav_run_select_engine records an engine (queued -> running). Default: 'running' (unchanged).
      */
     queued?: boolean;
+    /** Control Tower: the run id chosen before the insert (the entitlement request key names it). Default: the DB's. */
+    id?: string;
+    /** Control Tower (20270315000080): the submission identity recorded on the run. */
+    submission?: RunSubmissionColumns;
   },
   deps: SalesNavStoreDeps = {},
 ): Promise<StartRunOutcome> {
@@ -185,15 +213,26 @@ export async function startSalesNavRun(
   }).eq('member_id', member).in('status', STALE_CLOSABLE).lt('last_activity_at', staleBefore);
   if (stale.error) return { refused: 'store_unreadable' };
 
-  const ins = await table(RUNS).insert({
+  const base = {
+    ...(input.id ? { id: input.id } : {}),
     organization_id: ctx.organizationId, transport: input.transport, member_id: member,
     url_kind: parsed.kind, canonical_url: parsed.canonicalUrl, status: input.queued ? 'queued' : 'running',
     initiated_by: ctx.initiatedBy,
     last_activity_at: now.toISOString(),
     // the handoff holder: a browser-route run starts held by its own route; API routes have none (073 CHECK)
     active_route: input.transport === 'extension' || input.transport === 'rpa' ? input.transport : null,
-  }).select('id');
-  if (ins.error) return { refused: errCode(ins) === '23505' ? 'run_already_open' : 'store_unreadable' };
+  };
+  let ins = await table(RUNS).insert(input.submission ? { ...base, ...input.submission } : base).select('id');
+  // 20270315000080 not applied: a KEYED submission cannot be made idempotent - refuse, nothing created (retryable);
+  // a key-less one is today's run and is created without the submission columns
+  if (ins.error && input.submission && missingColumnErr(ins)) {
+    if (input.submission.submission_key) return { refused: 'idempotency_unavailable' };
+    ins = await table(RUNS).insert(base).select('id');
+  }
+  if (ins.error) {
+    if (errCode(ins) !== '23505') return { refused: 'store_unreadable' };
+    return { refused: input.submission?.submission_key && onSubmissionKeyIndex(ins) ? 'submission_key_exists' : 'run_already_open' };
+  }
   const rows = rowsOf(ins);
   const id = rows?.[0]?.id;
   if (typeof id !== 'string') return { refused: 'store_unreadable' };
@@ -589,6 +628,53 @@ export async function reserveSalesNavQuota(
   if (!first) return none;
   if (first.granted > 0 || first.remaining <= 0) return first;
   return (await call(first.remaining)) ?? none;
+}
+
+// -- Control Tower submission identity (20270315000080) ------------------------------------------------------------
+
+/**
+ * The run a submission key names in THIS company - in ANY status, terminal included (a retried workflow step gets the
+ * same run after it ended). null when none; 'unavailable' when 080 is not applied (the column does not exist); else
+ * 'unreadable'. Never "none" on a failed read.
+ */
+export async function findRunBySubmissionKey(
+  org: string, key: string, deps: SalesNavStoreDeps = {},
+): Promise<(SalesNavRunRow & RunSubmissionColumns) | null | 'unreadable' | 'unavailable'> {
+  const table = deps.table ?? ownedDbTable;
+  let r: DbResult | null;
+  try {
+    r = await answerOf(table(RUNS).select(RUN_COLUMNS + ', ' + SUBMISSION_COLUMNS).eq('organization_id', org).eq('submission_key', key).limit(1));
+  } catch { r = null; }
+  if (!r) return 'unreadable';
+  if (r.error && missingColumnErr(r)) return 'unavailable';
+  const rows = rowsOf(r);
+  if (!rows) return 'unreadable';
+  return (rows[0] as unknown as (SalesNavRunRow & RunSubmissionColumns) | undefined) ?? null;
+}
+
+/** The submission identity of one run (all null on a pre-080 row or before 080 is applied), or 'unreadable'. */
+export async function loadRunSubmission(
+  org: string, runId: string, deps: SalesNavStoreDeps = {},
+): Promise<RunSubmissionColumns | 'unreadable'> {
+  const none: RunSubmissionColumns = { submission_key: null, submission_source: null, execution_mode: null, workflow_execution_id: null, workflow_step_id: null };
+  const table = deps.table ?? ownedDbTable;
+  let r: DbResult | null;
+  try { r = await answerOf(table(RUNS).select(SUBMISSION_COLUMNS).eq('id', runId).eq('organization_id', org).limit(1)); } catch { r = null; }
+  if (!r) return 'unreadable';
+  if (r.error && missingColumnErr(r)) return none;
+  const rows = rowsOf(r);
+  if (!rows) return 'unreadable';
+  const row = rows[0] as Record<string, unknown> | undefined;
+  if (!row) return none;
+  const str = (v: unknown) => (typeof v === 'string' ? v : null);
+  const src = str(row.submission_source); const mode = str(row.execution_mode);
+  return {
+    submission_key: str(row.submission_key),
+    submission_source: src === 'manual' || src === 'workflow' ? src : null,
+    execution_mode: mode === 'interactive' || mode === 'unattended' ? mode : null,
+    workflow_execution_id: str(row.workflow_execution_id),
+    workflow_step_id: str(row.workflow_step_id),
+  };
 }
 
 // -- route group B helpers ----------------------------------------------------------------------------------------

@@ -122,20 +122,24 @@ describe('through submitSalesNavExtraction (the engine selection consuming the a
     const store = { table: db.table, rpc: rpc as never, now: () => NOW };
     await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
     const presence = { liveSessions: jest.fn(async () => [{ userId: ctx.initiatedBy, product: 'salesnav' as string | null }]) };
-    const deps: EngineSelectionDeps = { gate: realGate(env) as never, governance: gov(tpig), presence, store, executionMode: 'interactive' };
-    const out = await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST }, deps);
+    const deps: EngineSelectionDeps = { gate: realGate(env) as never, governance: gov(tpig), presence, store,
+      entitlement: { decide: async () => ({ decision: 'allowed' as const }) }, emit: async () => undefined };
+    const out = await submitSalesNavExtraction({
+      v: 1, source: 'manual', organizationId: ctx.organizationId, actingUserId: ctx.initiatedBy, provider: 'linkedin_sales_navigator',
+      url: LIST, workflow: null, idempotencyKey: null, requestedPolicy: 'interactive',
+    }, deps);
     return { out, runs: db.t.salesnav_extraction_runs ?? [] };
   }
   const row = (n: string) => TPIG.find((r) => r.name === n)!;
 
   it('legal NOT cleared + TPIG enforce accepted -> refused before any run (the SN legal switch wins regardless of TPIG)', async () => {
     const w = await world({}, row('enforce + accepted'));
-    expect(w.out).toEqual({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } });
+    expect(w.out).toEqual({ outcome: 'refused', reason: 'gate_closed', retryable: false, gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } });
     expect(w.runs).toHaveLength(0);
   });
   it('legal cleared + TPIG off -> refused not_evaluated on both engines, no run', async () => {
     const w = await world(CLEARED, row('off (unset)'));
-    expect(w.out).toEqual({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'tpig_agreement:not_evaluated', rpa: 'tpig_agreement:not_evaluated' } });
+    expect(w.out).toEqual({ outcome: 'refused', reason: 'gate_closed', retryable: false, gates: { extension: 'tpig_agreement:not_evaluated', rpa: 'tpig_agreement:not_evaluated' } });
     expect(w.runs).toHaveLength(0);
   });
   it('legal cleared + TPIG enforce unreadable -> refused unreadable, no run', async () => {

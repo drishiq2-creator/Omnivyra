@@ -31,6 +31,7 @@ import {
 } from '../../services/browserRuntime/browserLauncher';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-synthetic';
 const USER = 'user-synthetic';
@@ -70,7 +71,7 @@ async function world() {
     outcomes: records.map((_r: unknown, i: number) => ({ externalId: 'x', ok: true, prospectId: `p-${i}`, prospectOutcome: 'created', provenanceOutcome: 'created' })),
   }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
-  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
+  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never, legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST }, { table: db.table, now: clock });
   if (!('runId' in r)) throw new Error('no run');
@@ -117,7 +118,7 @@ function call(body: unknown, query: Record<string, string> = {}) {
 }
 async function driveAsExtension(w: W, pages: Map<string, string>): Promise<number> {
   const extDeps: SalesNavExtensionDeps = {
-    auth: async () => ({ session: SESSION }), gate: w.loopDeps.gate, legalCleared: () => true, store: w.store,
+    auth: async () => ({ session: SESSION }), gate: w.loopDeps.gate, governance: TPIG_PASS_THROUGH as never, legalCleared: () => true, store: w.store,
     screen: w.loopDeps.screen, ingest: w.loopDeps.ingest, secretFor: () => 'test-only-secret', now: () => T0,
   };
   const l = call({ action: 'claim', leaseInstance: INSTANCE }, { id: w.runId });

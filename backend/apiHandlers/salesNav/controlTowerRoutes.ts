@@ -5,30 +5,33 @@
  *   GET  /api/salesnav/extractions/:id?companyId=                    the run's status + the customer execution view
  *
  * The customer submits a URL and nothing else: there is no transport / engine field, and none is read
- * (salesNavEngineSelection.submitSalesNavExtraction decides). The legacy transport-specific POST /api/salesnav/runs
- * (uiRoutes.startRunHandler) stays for existing clients; the web page no longer calls it.
+ * (salesNavEngineSelection.submitSalesNavExtraction decides). The legacy POST /api/salesnav/runs
+ * (uiRoutes.startRunHandler) builds the SAME canonical request (its `transport` is ignored).
  *
  * Order in POST, fixed:
  *   1. method; 2. the TENANT + USER from the verified session (requireTenantAccess binds the caller to companyId);
  *   3. THE LEGAL STOP: when no engine's SALESNAV_<T>_LEGAL_CLEARED is exactly 'true' the fixed legal-stop body is
  *      answered here - before the body is read, before any binding lookup, before any run can exist, and before any
- *      event is written; 4. submit; 5. one orchestration event (the existing CKRE-004 event registry, fire-and-forget).
+ *      event is written; 4. submit the canonical ExtractionSubmission (source 'manual', policy 'interactive' - set
+ *      here, never from the body; the optional Idempotency-Key header is its key) - the entry writes the ONE
+ *      orchestration event (the existing CKRE-004 event registry, fire-and-forget).
  * Bodies never carry a member id, lease owner, session reference or user id (customerExecutionStatus.ts).
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireTenantAccess } from '../../security/TenantGuard';
-import { emitOrchestrationEvent, type OrchestrationEvent } from '../../services/orchestration/orchestrationEventService';
+import type { OrchestrationEvent } from '../../services/orchestration/orchestrationEventService';
 import { controlTowerEngineDeps } from '../../services/automationControlPlane/controlTowerWiring';
+import { describeSubmission, toExecutionView } from '../../services/automationControlPlane/executionLifecycle';
 import {
-  describeRunExecution, describeSubmitResult,
-} from '../../services/automationControlPlane/customerExecutionStatus';
-import {
-  SALESNAV_PROVIDER, submitSalesNavExtraction, type ControlPlaneSubmitResult, type EngineSelectionDeps,
+  SALESNAV_PROVIDER, submissionEvent, submitSalesNavExtraction, type ControlPlaneSubmitResult, type EngineSelectionDeps,
+  type ExtractionSubmission,
 } from '../../services/automationControlPlane/salesNavEngineSelection';
 import type { SalesNavTransport } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared } from '../../services/salesNav/gate';
 import { activeExtensionBinding, storeDepsFor } from '../../services/salesNav/memberBinding';
-import { loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { loadRun, loadRunSubmission, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+
+export { submissionEvent };
 
 /** The engines the Control Tower can choose, by the transport whose legal switch governs each. */
 export const CONTROL_TOWER_ENGINE_TRANSPORTS: readonly SalesNavTransport[] = ['extension', 'rpa'];
@@ -66,26 +69,33 @@ export function anyEngineLegallyCleared(cleared: typeof salesNavLegalCleared = s
   });
 }
 
-/** The orchestration event for a submission: closed vocabularies only (no member, user, session or lease id). */
-export function submissionEvent(companyId: string, r: ControlPlaneSubmitResult): OrchestrationEvent {
-  const runId = 'runId' in r ? r.runId : null;
+/** The optional Idempotency-Key header (a malformed one is passed on and refused as request_invalid; absent -> null). */
+export function idempotencyKeyOf(req: NextApiRequest): string | null {
+  const h = req.headers?.['idempotency-key'];
+  const v = Array.isArray(h) ? h[0] : h;
+  return typeof v === 'string' && v.length ? v : null;
+}
+
+/**
+ * The canonical MANUAL request (the customer pressed Extract in the web app). Built from the verified tenant + user
+ * and the body's url/provider ONLY: a transport / engine / policy / workflow field in the body is never read.
+ */
+export function manualSubmission(companyId: string, userId: string, b: Record<string, unknown>, idempotencyKey: string | null): ExtractionSubmission {
   return {
-    event: 'OrchestrationPlanned',
-    correlationId: runId ?? 'salesnav_submission_refused',
-    outcome: r.outcome === 'refused' ? 'denied' : 'allowed',
-    companyId,
-    reason: r.outcome === 'refused' ? r.reason : r.outcome,
-    metadata: {
-      domain: 'browser_automation',
-      authority: 'runtime_control_tower',
-      provider: SALESNAV_PROVIDER,
-      outcome: r.outcome,
-      engine: r.outcome === 'engine_selected' || r.outcome === 'existing_run' ? r.engine : null,
-      selectionReason: r.outcome === 'engine_selected' ? r.reason : r.outcome === 'existing_run' ? r.reason : null,
-      detail: r.outcome === 'engine_selected' || r.outcome === 'customer_intervention_required' ? r.detail : null,
-      gates: r.outcome === 'refused' ? r.gates ?? null : null,
-    },
+    v: 1, source: 'manual', organizationId: companyId, actingUserId: userId,
+    provider: b.provider ?? SALESNAV_PROVIDER, url: b.url, workflow: null, idempotencyKey,
+    requestedPolicy: 'interactive',
   };
+}
+
+/** Submit through THE entry with the production ports (route deps only for tests). Never throws. */
+export async function submitManual(req: ExtractionSubmission, deps: ControlTowerRouteDeps): Promise<ControlPlaneSubmitResult> {
+  const engine: EngineSelectionDeps = { ...(deps.engine ?? controlTowerEngineDeps()), ...(deps.emit ? { emit: deps.emit } : {}) };
+  try {
+    return await (deps.submit ?? submitSalesNavExtraction)(req, engine);
+  } catch {
+    return { outcome: 'refused', reason: 'store_unreadable', retryable: true };
+  }
 }
 
 // -- POST /extractions ----------------------------------------------------------------------------------------------
@@ -98,20 +108,8 @@ export async function submitExtractionHandler(req: NextApiRequest, res: NextApiR
   // THE legal stop: after the tenant check (a non-member learns nothing), before anything else
   if (!anyEngineLegallyCleared(deps.legalCleared)) return res.status(403).json({ ...SALESNAV_LEGAL_STOP_BODY });
 
-  const b = body(req);
-  const ctx = { organizationId: String(companyId), initiatedBy: tenant.userId };
-  let result: ControlPlaneSubmitResult;
-  try {
-    // the provider defaults to Sales Navigator (the only one this page submits); a transport/engine field is NOT read
-    // a person pressed Extract in the web app: the INTERACTIVE execution policy (governanceExecutionPolicy.ts). Set
-    // here, after the deps, so neither the wiring nor a body can change it; every other caller is unattended.
-    const engine: EngineSelectionDeps = { ...(deps.engine ?? controlTowerEngineDeps()), executionMode: 'interactive' };
-    result = await (deps.submit ?? submitSalesNavExtraction)(ctx, { provider: b.provider ?? SALESNAV_PROVIDER, url: b.url }, engine);
-  } catch {
-    result = { outcome: 'refused', reason: 'store_unreadable' };
-  }
-  void (deps.emit ?? emitOrchestrationEvent)(submissionEvent(ctx.organizationId, result)).catch(() => undefined);
-  const out = describeSubmitResult(result);
+  const result = await submitManual(manualSubmission(String(companyId), tenant.userId, body(req), idempotencyKeyOf(req)), deps);
+  const out = describeSubmission(result);
   return res.status(out.status).json(out.body);
 }
 
@@ -128,11 +126,13 @@ export async function extractionStatusHandler(req: NextApiRequest, res: NextApiR
   const run = await loadRun(String(companyId), runId, store);
   if (run === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
   if (!run) return res.status(404).json({ error: 'RUN_NOT_FOUND' });
-  const { transport: _transport, ...view } = toRunStatusView(run, (deps.now ?? (() => new Date()))());
-  const execution = describeRunExecution({
-    status: view.status, code: view.code, activeRoute: run.active_route,
-    selectionReason: run.engine_selection_reason, selectionDetail: run.engine_selection_detail,
-    reconciliationRequired: view.reconciliationRequired === true, neverStarted: view.neverStarted === true,
+  const sub = await loadRunSubmission(String(companyId), run.id, store);
+  if (sub === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  const now = (deps.now ?? (() => new Date()))();
+  const { transport: _transport, ...view } = toRunStatusView(run, now);
+  const ev = toExecutionView(run, sub, now);
+  // the run status view (without the transport) + the shared lifecycle (EXECUTION-LIFECYCLE.md §3)
+  return res.status(200).json({
+    ...view, lifecycle: ev.lifecycle, final: ev.final, pauseKind: ev.pauseKind, resumesAt: ev.resumesAt, execution: ev.execution,
   });
-  return res.status(200).json({ ...view, execution });
 }

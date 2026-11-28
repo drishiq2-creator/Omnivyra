@@ -45,10 +45,18 @@ async function baseWorld(over: Partial<EngineSelectionDeps> = {}) {
   const store = { table, rpc: rpc as never, now: () => NOW };
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const presence = { liveSessions: jest.fn(async () => [{ userId: USER, product: 'salesnav' as string | null, lastSeenAt: undefined as string | undefined }]) };
-  const deps: EngineSelectionDeps = { gate: OPEN, presence, store, ...over };
+  // phase 3: C's entitlement stubbed ALLOWED (unit only; the production default is ENTITLEMENT_NOT_WIRED = unavailable)
+  const deps: EngineSelectionDeps = { gate: OPEN, presence, store, entitlement: { decide: async () => ({ decision: 'allowed' as const }) }, emit: async () => undefined, ...over };
   return { db, store, presence, deps, rpaSessions, runs: () => db.t.salesnav_extraction_runs };
 }
-const submit = (deps: EngineSelectionDeps) => submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST }, deps);
+/**
+ * Phase 3: the policy is the REQUEST's (ExtractionSubmission.requestedPolicy). These cases keep their old meaning by
+ * mapping the deps' legacy `executionMode` onto the request: exactly 'interactive' -> interactive, else unattended.
+ */
+const submit = (deps: EngineSelectionDeps) => submitSalesNavExtraction({
+  v: 1, source: 'manual', organizationId: ORG, actingUserId: USER, provider: 'linkedin_sales_navigator', url: LIST, workflow: null,
+  idempotencyKey: null, requestedPolicy: deps.executionMode === 'interactive' ? 'interactive' : 'unattended',
+}, deps);
 
 const savedEnv = process.env.TPIG_ENFORCEMENT_MODE;
 beforeEach(() => { delete process.env.TPIG_ENFORCEMENT_MODE; assertMock.mockClear(); });
@@ -57,7 +65,7 @@ afterAll(() => { if (savedEnv === undefined) delete process.env.TPIG_ENFORCEMENT
 describe('the default governance is TPIG\'s step (governanceTpig.ts), not a stand-in', () => {
   it('TPIG off (its default; the REAL assertion, env unset): every engine refused tpig_agreement:not_evaluated, no run', async () => {
     const w = await baseWorld({ executionMode: 'interactive' });
-    expect(await submit(w.deps)).toEqual({ outcome: 'refused', reason: 'gate_closed',
+    expect(await submit(w.deps)).toEqual({ outcome: 'refused', reason: 'gate_closed', retryable: false,
       gates: { extension: 'tpig_agreement:not_evaluated', rpa: 'tpig_agreement:not_evaluated' } });
     expect(assertMock).toHaveBeenCalled();            // TPIG itself was asked (a stand-in would never call it)
     expect(w.runs()).toHaveLength(0);
@@ -76,7 +84,7 @@ describe('the default governance is TPIG\'s step (governanceTpig.ts), not a stan
     expect(await submit(w.deps)).toMatchObject({ outcome: 'refused', reason: 'gate_closed' });
     assertMock.mockClear();
     const closedGate = await baseWorld({ executionMode: 'interactive', gate: async () => ({ allowed: false, reason: 'legal_not_cleared' }) });
-    expect(await submit(closedGate.deps)).toEqual({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } });
+    expect(await submit(closedGate.deps)).toEqual({ outcome: 'refused', reason: 'gate_closed', retryable: false, gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } });
     expect(assertMock).not.toHaveBeenCalled();
   });
 });
@@ -135,16 +143,16 @@ function call(body: unknown) {
 }
 
 describe('the customer\'s POST is interactive, and nothing overrides it', () => {
-  it('the route passes executionMode interactive (over an injected unattended one); the body cannot set it', async () => {
-    const seen: EngineSelectionDeps[] = [];
-    const submitSpy = (async (_c: unknown, _i: unknown, d: EngineSelectionDeps) => { seen.push(d); return { outcome: 'refused', reason: 'store_unreadable' }; }) as never;
-    const c = call({ url: LIST, executionMode: 'unattended' });
+  it('the route builds the request with policy interactive and source manual; the body cannot set either', async () => {
+    const seen: Array<{ requestedPolicy: string; source: string }> = [];
+    const submitSpy = (async (r: { requestedPolicy: string; source: string }) => { seen.push(r); return { outcome: 'refused', reason: 'store_unreadable', retryable: true }; }) as never;
+    const c = call({ url: LIST, executionMode: 'unattended', requestedPolicy: 'unattended', source: 'workflow' });
     await submitExtractionHandler(c.req, c.res, {
       requireTenant: (async () => ({ userId: USER })) as never, legalCleared: () => true, submit: submitSpy,
       engine: { executionMode: 'unattended' }, emit: async () => undefined,
     });
     expect(seen).toHaveLength(1);
-    expect(seen[0].executionMode).toBe('interactive');
+    expect(seen[0]).toMatchObject({ requestedPolicy: 'interactive', source: 'manual' });
   });
   it('legal stop (REAL switch, unset): 403 before submit is called', async () => {
     const saved = { e: process.env.SALESNAV_EXTENSION_LEGAL_CLEARED, r: process.env.SALESNAV_RPA_LEGAL_CLEARED };
@@ -168,6 +176,8 @@ describe('controlTowerEngineDeps: the production ports', () => {
     expect(d.worker).toBe(WORKER_RUNTIME_NOT_WIRED);
     expect(typeof d.presence?.liveSessions).toBe('function');
     expect(d.executionMode).toBeUndefined();
+    // phase 3: C's entitlement is NOT wired yet -> unavailable (no new run is created): fail closed
+    expect(d.entitlement).toBeDefined();
   });
   it('the wired worker port is NOT available (no process drives a Sales Navigator run yet)', async () => {
     expect(await controlTowerEngineDeps().worker!.available()).toBe(false);

@@ -49,6 +49,7 @@ import {
   claimRunLease, extensionLeaseOwner, isLeaseInstance, releaseRunLease, renewRunLease, type LeaseAnswer,
 } from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
+import { evaluateExecutionGovernance, type SalesNavGovernance } from '../../services/automationControlPlane/executionGovernance';
 import { consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
 
@@ -58,6 +59,8 @@ type ExtSession = { userId: string; orgId: string; expiresAt: number; hmacNonce?
 export interface SalesNavExtensionDeps {
   readonly auth?: (req: NextApiRequest, res: NextApiResponse) => Promise<{ session: ExtSession } | null>;
   readonly gate?: typeof salesNavRouteGate;
+  /** Fifth review finding 1 (B): the TPIG step at lease claim/renew, /next and /pages (default: TPIG's adapter). Tests only. */
+  readonly governance?: SalesNavGovernance;
   /** Round 30: the legal switch for /bind and /pages (default: the strict env read). Tests only. */
   readonly legalCleared?: typeof salesNavLegalCleared;
   readonly binding?: ExtensionMemberBindingPort;
@@ -289,7 +292,7 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
 
 // -- POST /runs/:id/next - the SHARED loop decision (loop.ts), signed for the extension ---------------------------
 const loopDeps = (deps: SalesNavExtensionDeps, store: SalesNavStoreDeps) =>
-  ({ store, gate: deps.gate, legalCleared: deps.legalCleared, screen: deps.screen, ingest: deps.ingest, now: deps.now });
+  ({ store, gate: deps.gate, governance: deps.governance, legalCleared: deps.legalCleared, screen: deps.screen, ingest: deps.ingest, now: deps.now });
 const refuse = (res: NextApiResponse, r: LoopRefusal) => res.status(r.http).json({ error: r.error, ...(r.extra ?? {}) });
 /**
  * The presented lease: the owner derived from the verified session AND the body's leaseInstance (S4-5), and the body's
@@ -432,6 +435,11 @@ export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, de
     if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
     return leaseAnswer(res, await releaseRunLease(a.ctx, runId, { owner, generation: gen }, a.store));
   }
+  // Fifth review finding 1 (B): taking or keeping a lease is CONTINUING work - the route gate AND TPIG, before the
+  // lease write. Closed -> 403 (no lease, no write); unreadable -> 503 (no write). Release is never governed.
+  const gov = await evaluateExecutionGovernance(a.ctx, 'extension', { gate: deps.gate, governance: deps.governance });
+  if (gov.decision === 'unreadable') return res.status(503).json({ error: 'GOVERNANCE_UNREADABLE', reason: gov.reason });
+  if (gov.decision !== 'open') return res.status(403).json({ error: 'GATE_CLOSED', reason: gov.reason });
   if (action === 'claim') return leaseAnswer(res, await claimRunLease(a.ctx, runId, { engine: 'extension', owner }, a.store));
   if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
   return leaseAnswer(res, await renewRunLease(a.ctx, runId, { owner, generation: gen }, a.store));

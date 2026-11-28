@@ -78,6 +78,7 @@ import { handoffRunLease } from '../../services/salesNav/runLease';
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ENV_KEYS = ['SALESNAV_EXTENSION_MIN_VERSION_ENFORCED', 'SALESNAV_EXTENSION_MIN_VERSION',
   'ENGAGEMENT_EXTENSION_WRITE_MIN_VERSION_ENFORCED', 'ENGAGEMENT_EXTENSION_WRITE_MIN_VERSION'];
@@ -149,7 +150,7 @@ async function snWorld(policy = ON) {
   const ingest = jest.fn(async () => ({ outcomes: [] }));
   const deps: SalesNavExtensionDeps = {
     auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n', product: 'salesnav' } }),
-    legalCleared: () => true, gate: async () => ({ allowed: true, reason: 'cleared' }), store, now: () => NOW,
+    legalCleared: () => true, gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never, store, now: () => NOW,
     secretFor: () => 'test-only-secret', ingest: ingest as never, screen: (async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 })) as never,
     heartbeat: async () => undefined, minVersion: policy,
   };

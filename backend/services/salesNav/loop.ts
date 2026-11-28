@@ -33,6 +33,7 @@ import {
 } from './contract';
 import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTally';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from './gate';
+import { evaluateExecutionGovernance, type SalesNavGovernance } from '../automationControlPlane/executionGovernance';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
   claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
@@ -49,6 +50,11 @@ export type BrowserRoute = 'extension' | 'rpa';
 export interface SalesNavLoopDeps {
   readonly store?: SalesNavStoreDeps;
   readonly gate?: typeof salesNavRouteGate;
+  /**
+   * Fifth review finding 1 (B): the TPIG step evaluated with the gate at EVERY execution path (/next, /pages)
+   * through evaluateExecutionGovernance. Default: TPIG's own adapter (closed while TPIG is 'off'). Tests only.
+   */
+  readonly governance?: SalesNavGovernance;
   /** Round 30: the legal switch checked by submitPage (default: the strict env read). Tests only. */
   readonly legalCleared?: typeof salesNavLegalCleared;
   readonly screen?: ScreenFn;
@@ -153,8 +159,13 @@ export async function decideNextPage(
     await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'member_mismatch', fence: lease }, store);
     return { kind: 'stop', status: 'refused', code: 'member_mismatch' };
   }
-  const gate = await (deps.gate ?? salesNavRouteGate)(ctx, input.route);
-  if (!gate.allowed) {
+  // Fifth review finding 1 (B): the route gate AND TPIG, at execution time. A DECIDED refusal closes the run (as the
+  // gate alone did); an UNREADABLE read refuses this request and writes NOTHING (B-Q6: a failed read is not a decision).
+  const gov = await evaluateExecutionGovernance(ctx, input.route, { gate: deps.gate, governance: deps.governance });
+  if (gov.decision === 'unreadable') {
+    return { kind: 'refusal', http: 503, error: 'GOVERNANCE_UNREADABLE', extra: { reason: gov.reason } };
+  }
+  if (gov.decision !== 'open') {
     await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed', fence: lease }, store);
     return { kind: 'stop', status: 'refused', code: 'gate_closed' };
   }
@@ -280,6 +291,15 @@ export async function submitPage(
   if (!commanded || !isCommandedPage(input.finalUrl, commanded.pageUrl, commanded.position)) {
     return closeWith('unknown', 'page_position_mismatch', 200, 'PAGE_POSITION_MISMATCH');
   }
+
+  // Fifth review finding 1 (B): the route gate AND TPIG before anything read is screened or ingested. A DECIDED
+  // refusal closes the run refused/gate_closed under the fence and ingests NOTHING; an UNREADABLE read refuses and
+  // writes nothing (the engine re-POSTs the same page; the single-flight claim below has not been taken).
+  const gov = await evaluateExecutionGovernance(ctx, input.route, { gate: deps.gate, governance: deps.governance });
+  if (gov.decision === 'unreadable') {
+    return { kind: 'refusal', http: 503, error: 'GOVERNANCE_UNREADABLE', extra: { reason: gov.reason } };
+  }
+  if (gov.decision !== 'open') return closeWith('refused', 'gate_closed', 403, 'GATE_CLOSED');
 
   // validate every lead (the landed original fromWire: never store a /sales/ URL or credentials)
   const capturedAt = now.toISOString();

@@ -17,6 +17,9 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     }
     if (name === 'salesnav_extraction_runs' && OPEN.includes(row.status)
       && t[name].some((r) => r.member_id === row.member_id && OPEN.includes(r.status) && r.id !== row.id)) return '23505';
+    // 20270315000080: one run per (company, submission key), in EVERY status
+    if (name === 'salesnav_extraction_runs' && row.submission_key != null
+      && t[name].some((r) => r !== row && r.id !== row.id && r.organization_id === row.organization_id && r.submission_key === row.submission_key)) return '23505:submission_key';
     return null;
   };
   /**
@@ -68,6 +71,9 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
           ...payload };
         if (name !== 'salesnav_extraction_runs') delete row.id;
         const v = violation(name, row);
+        if (v === '23505:submission_key') {
+          return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "salesnav_extraction_runs_submission_key_uq"' }, status: 409 };
+        }
         if (v) return { data: null, error: { code: v }, status: 409 };
         rows.push(row);
         return { data: returning ? [{ id: row.id }] : null, error: null, status: 201 };
@@ -83,7 +89,7 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
         for (const r of match) {
           const next = { ...r, ...payload };
           const v = violation(name, next);
-          if (v) return { data: null, error: { code: v }, status: 409, count: null };
+          if (v) return { data: null, error: { code: v.slice(0, 5) }, status: 409, count: null };
           Object.assign(r, payload, name === 'salesnav_extraction_runs' ? uncertainOnClear(r, next) : {});
         }
         return { data: null, error: null, status: 204, count: match.length };

@@ -11,6 +11,7 @@ import {
 import { verifyNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-a';
 const USER = 'user-a';
@@ -45,6 +46,7 @@ function env(opts: { granted?: number; gate?: boolean } = {}) {
   const deps: SalesNavExtensionDeps = {
     auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' } }),
     gate: async () => ({ allowed: opts.gate ?? true, reason: opts.gate === false ? 'tenant_flag_off:salesnav_extraction' : 'cleared' }),
+    governance: TPIG_PASS_THROUGH as never,
     // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
     legalCleared: () => true,
     store: { table: db.table, rpc, now: () => NOW },
@@ -327,13 +329,13 @@ describe('the SHARED loop (loop.ts), in-process as the RPA route calls it (89 R4
   it('a CANCEL stops the next page for a self-driving route: decideNextPage -> stop cancelled/user_cancelled', async () => {
     const e = await withRun();
     Object.assign(run0(e.db), { status: 'cancelled', status_code: 'user_cancelled', closed_at: 'x' });
-    const d = await loop.decideNextPage(ctx, e.runId, { route: 'extension', attestedMemberId: URN }, { store: e.deps.store, gate: e.deps.gate, now: () => NOW });
+    const d = await loop.decideNextPage(ctx, e.runId, { route: 'extension', attestedMemberId: URN }, { store: e.deps.store, gate: e.deps.gate, governance: TPIG_PASS_THROUGH as never, now: () => NOW });
     expect(d).toEqual({ kind: 'stop', status: 'cancelled', code: 'user_cancelled' });
     expect(e.rpc).not.toHaveBeenCalled();
   });
   it('a route cannot drive a run another route HOLDS (handoff holder), and nothing is consumed', async () => {
     const e = await withRun();
-    const d = await loop.decideNextPage(ctx, e.runId, { route: 'rpa', attestedMemberId: URN }, { store: e.deps.store, gate: e.deps.gate, now: () => NOW });
+    const d = await loop.decideNextPage(ctx, e.runId, { route: 'rpa', attestedMemberId: URN }, { store: e.deps.store, gate: e.deps.gate, governance: TPIG_PASS_THROUGH as never, now: () => NOW });
     expect(d).toMatchObject({ kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE', extra: { heldBy: 'extension' } });
     expect(e.rpc).not.toHaveBeenCalled();
     const s = await loop.submitPage(ctx, e.runId, { route: 'rpa', pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true,

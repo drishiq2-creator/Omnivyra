@@ -1,7 +1,26 @@
 # Contract: workflow submission to the Runtime Control Tower
 
-Owner: Agent B (AI Workflow / Orchestration integration). Status: **PROPOSAL, phase 1**. Nothing in this document is
-implemented. Base `9b3315b4e`, branch `wsB2/workflow-integration-20261129`. Line numbers refer to that base.
+Owner: Agent B (AI Workflow / Orchestration integration). Status: **IMPLEMENTED locally (phase 3, 2026-11-29)** on
+branch `wsB2/workflow-integration-20261129` (base `9b3315b4e`). Nothing applied, deployed or enabled. Section 0 line
+numbers refer to the base.
+
+### Phase 3: binding Control Tower decisions (they win over the phase-1 text below)
+
+| Decision | What is built |
+|---|---|
+| B-Q1 | 073/074/075 are APPLIED in Production. 020 and every 2027031x migration are applied nowhere. 080 sets `lock_timeout` 5 s and `statement_timeout` 60 s. |
+| B-Q2 | B owns `store.ts` (submission key lookup), `executionGovernance.ts` and `executionLifecycle.ts`. A owns only `driveRunUnderLease`. |
+| B-Q3 | A **final refusal never throws**: the step completes with `{ outcome: 'refused', reason }`. Only a retry-safe refusal throws `RetryableSubmissionError`. Retry-safe = `store_unreadable`, `entitlement_unavailable`, `run_already_open`, `idempotency_unavailable`, or `gate_closed` when every engine's reason is unreadable. No final refusal is dead-lettered. |
+| B-Q4 | Submit-only step (`bx_submit`). Suspend-and-callback (§2.3 b) is an owner option and is **not built**. |
+| B-Q5 | Activating the domain workflow runtime is an OWNER decision. The step is built and tested but inert in Production. |
+| B-Q6 | Unreadable governance, flag or ack refuses 503 `GOVERNANCE_UNREADABLE` and **writes nothing** at `/next`, `/pages`, lease claim/renew and resume. A DECIDED refusal still closes `refused/gate_closed` (`/next`, `/pages`) or refuses (lease, resume). |
+| B-Q7 | No per-lead metering. C's `decideEntitlement` is called with `units: 0` under `salesnav_run:<run id>`, at submission (before the run is created; the Control Tower chooses the run id first) and on resume. No mid-run check and no new code. |
+| B-Q8 | Option A: the legacy `POST /api/salesnav/runs` goes through the entry with `transport` ignored. The legacy 201 shape is kept, with `Deprecation: true` and a successor `Link`. A source pin proves `startSalesNavRun` has one caller. |
+| Interface 1 | **No `dispatchAssignment`** (§7 A is superseded). A's worker discovers assigned runs by polling the run row. |
+| Interface 2 | The only availability input is **D's read**. Engine selection consumes `EngineEligibilityRead.eligibilityFor({ organizationId, memberId, mode })` per engine (`EngineSelectionDeps.availability`). Until D's module is wired in `controlTowerWiring.ts`, the stand-in adapters make today's decisions over the existing ports (presence + binding; RPA login + worker + rpa_sessions), with the same detail tokens. |
+| Interface 3 | C's `decideEntitlement`: local `EntitlementPort`, production default `ENTITLEMENT_NOT_WIRED` (unavailable, so nothing new is created) until the integration wires C's module. |
+| Interface 4 | `evaluateExecutionGovernance` (route gate + TPIG) at `/next`, `/pages`, lease claim/renew and resume. A calls it before `claimRunLease` in the driver. |
+| Unchanged | No new run status (`EXECUTION-LIFECYCLE.md`). |
 Companion contract: `EXECUTION-LIFECYCLE.md` (the states a submitter is told about).
 
 Readers: Control Tower (reconciliation), A (worker dispatch), C (entitlement), D (availability), E (result schema),
@@ -335,7 +354,8 @@ control: re-adding a direct call must make it fail.
 
 ## 7. Interfaces needed from other agents
 
-**A (worker dispatch):**
+**A (worker dispatch):** *(phase 3: `dispatchAssignment` DROPPED; A polls the run row. Worker availability reaches B
+only through D's read. Still requested: governance before claim in the driver, and the manifest note.)*
 - `WorkerRuntimeAvailability` (exists as a port: `salesNavEngineSelection.ts:60`) as a real implementation. It answers
   true only when A's consumer is registered and running.
 - `dispatchAssignment(a: { runId; organizationId; engine: 'rpa'; selectedAt; executionMode }): Promise<'accepted' |
@@ -385,7 +405,9 @@ statement.
   - no person data.
 - `CREATE UNIQUE INDEX IF NOT EXISTS salesnav_extraction_runs_submission_key_uq ON salesnav_extraction_runs
   (organization_id, submission_key) WHERE submission_key IS NOT NULL`. It covers **all** statuses, which is the point.
-- No grants change (service_role only, RLS unchanged). Postcondition DO-block: the columns, the CHECKs and the index
+- Grants (phase 3, rule SNRUNS-GRANT): 020 left service_role only COLUMN-level INSERT/UPDATE on this table, so 080
+  grants service_role **INSERT** on the five columns and deliberately **no UPDATE** (the identity is written once).
+  Nothing goes to clients. RLS is unchanged. Postcondition DO-block: the columns, the CHECKs and the index
   exist, and the partial-index predicate is exact.
 - Rollback: drop the index and the columns (it loses data; the rollback pre-image says so).
 - Depends on 073 and 020 being applied first. NOT APPLIED anywhere. Applying it is its own owner ask. **Caution:** the

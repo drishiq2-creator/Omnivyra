@@ -99,16 +99,18 @@ async function world(opts: WorldOpts = {}) {
   const sessionsSeen: Array<{ organizationId: string; memberId: string }> = [];
   const engine = (over: Partial<EngineSelectionDeps> = {}): EngineSelectionDeps => ({
     gate: OPEN_GATE, governance: OPEN_GOV, store, rpaLoginDisabled: false,
+    // phase 3: C's entitlement stubbed ALLOWED (unit only)
+    entitlement: { decide: async () => ({ decision: 'allowed' as const }) },
     presence: extensionSessionsPresence(table, clock),
     worker: { available: async () => opts.worker !== false },
     sessions: { forMember: async (i) => { sessionsSeen.push(i); return i.organizationId === ORG && i.memberId === M1 && opts.playwrightSession ? { eligible: true, sessionRef: `rpa_sessions:linkedin:${M1}` } : { eligible: false, reason: 'no_session' }; } },
     ...over,
   });
   const extDeps = (over: Partial<SalesNavExtensionDeps> = {}): SalesNavExtensionDeps => ({
-    auth: async () => ({ session: SESSION }), gate: OPEN_GATE, legalCleared: () => true, store, screen: screen as never,
+    auth: async () => ({ session: SESSION }), gate: OPEN_GATE, governance: OPEN_GOV, legalCleared: () => true, store, screen: screen as never,
     ingest: ingest as never, secretFor: () => 'test-only-secret', now: clock, ...over,
   });
-  const loopDeps = (over: Record<string, unknown> = {}) => ({ store, gate: OPEN_GATE, legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock, ...over });
+  const loopDeps = (over: Record<string, unknown> = {}) => ({ store, gate: OPEN_GATE, governance: OPEN_GOV, legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock, ...over });
   const events: unknown[] = [];
   return {
     db, ext, store, quota, ingest, engine, extDeps, loopDeps, events, sessionsSeen, clock,

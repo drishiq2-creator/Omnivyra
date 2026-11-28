@@ -1,6 +1,18 @@
 # Contract: shared execution lifecycle (both engines; reported to workflows and to the customer)
 
-Owner: Agent B. Status: **PROPOSAL, phase 1**, not implemented. Base `9b3315b4e`. Companion: `WORKFLOW-SUBMISSION.md`.
+Owner: Agent B. Status: **IMPLEMENTED locally (phase 3, 2026-11-29)** in
+`backend/services/automationControlPlane/executionLifecycle.ts` (`lifecycleOf`, `toExecutionView`,
+`readExtractionExecution`, `lifecycleEvent`). The lifecycle is part of `GET /api/salesnav/extractions/:id` as
+`lifecycle`, `final`, `pauseKind` and `resumesAt`. Companion: `WORKFLOW-SUBMISSION.md`.
+
+Phase 3 notes:
+- The paused kinds follow A-Q3. A's "entitlement unavailable 5 times" ends in `paused_engine_unavailable/engine_offline`,
+  so it is reported `paused` / `engine_unavailable`.
+- **Auto-resume (A-Q4).** Only `paused_daily_cap` resumes on its own, through the quota at its next reservation.
+  `paused_engine_unavailable` and `auth_expired` are NEVER resumed automatically in this programme. A person, or a
+  workflow, calls `resumeExtraction`, which re-checks governance and entitlement.
+- **Plan quota (A-Q3).** C decided `units: 0`, so no mid-run plan quota exists. At submission or resume it is a
+  refusal (`entitlement_quota_exceeded`), never a run status.
 
 ## 1. Principle: no new run status
 
@@ -118,7 +130,7 @@ Control Tower functions B owns (submit, select, resume, cancel) and the governan
 | ExecutionView | Workflow step `bx_submit` (option (a), submit-only) | thread_runtime execution |
 |---|---|---|
 | Submission `refused`, retryable | throw `RetryableSubmissionError` | queue retry/backoff (before any side effect) |
-| Submission `refused`, final | throw `FinalSubmissionRefusal` | fails after retries (open question Q3: no "do not retry" ack) |
+| Submission `refused`, final | **completes** with `{ outcome: 'refused', reason }` (B-Q3, never throws) | the execution continues; nothing is dead-lettered |
 | Any run state | step completes | the execution continues to its next step; downstream reads `readExtractionExecution` by submission key |
 
 Option (b) (suspend and callback, needs orchestration approval) adds:

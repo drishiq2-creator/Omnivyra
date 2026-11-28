@@ -9,6 +9,7 @@ import { nextHandler, type SalesNavExtensionDeps } from '../../apiHandlers/sales
 import { bindSalesNavMember, isNeverStartedRun, startSalesNavRun, toRunStatusView } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-a';
 const USER = 'user-a';
@@ -38,7 +39,7 @@ async function staleClosed(kind: 'queued_never_selected' | 'legacy_running_reser
   if (!('runId' in r)) throw new Error('no run');
   if (kind === 'legacy_running_reserved') {
     const deps: SalesNavExtensionDeps = {
-      auth: async () => ({ session: SESSION }), gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true,
+      auth: async () => ({ session: SESSION }), gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never, legalCleared: () => true,
       store: { table: db.table, rpc: rpc as never, now: () => T0 }, screen: jest.fn() as never, ingest: jest.fn() as never,
       secretFor: () => 'test-only-secret', now: () => T0,
     };
