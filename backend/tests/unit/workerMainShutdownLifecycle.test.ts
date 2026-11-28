@@ -508,3 +508,66 @@ describe('open browsers are closed on shutdown', () => {
     expect(exits()).toEqual([0]);
   });
 });
+
+// Peer review (virality-38 reconciliation, 11-28): the hard-exit backstop had only a NEGATIVE test above.
+// Every real step is bounded by closeWithin, so the backstop fires only when a bound fails (a regression or
+// a starved event loop). Simulated faithfully: the REAL workerShutdown module, except that the
+// 'connection close' step never settles.
+describe('hard-exit backstop: a shutdown that never finishes still kills browsers and exits', () => {
+  // jest.doMock persists in the registry beyond isolateModules: scope it to the test that sets it.
+  afterEach(() => { jest.dontMock('../../workers/workerShutdown'); });
+
+  function loadMainWithHungConnectionClose(): void {
+    jest.isolateModules(() => {
+      jest.doMock('../../workers/workerShutdown', () => {
+        const actual = jest.requireActual('../../workers/workerShutdown');
+        return {
+          ...actual,
+          closeWithin: (label: string, ms: number, run: () => Promise<unknown>) => {
+            if (label === 'connection close') {
+              mockH.events.push('connection close:hung');
+              return new Promise(() => {});
+            }
+            return actual.closeWithin(label, ms, run);
+          },
+        };
+      });
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../workers/main');
+    });
+  }
+
+  it('the hard-exit timer fires: forceKillAllBrowsersSync exactly once, BEFORE the single exit(0)', async () => {
+    loadMainWithHungConnectionClose();
+    await settle();
+    signal('SIGTERM');
+    await settle();
+    // Drain (1000 ms) + post-drain steps complete; the connection close hangs forever.
+    await jest.advanceTimersByTimeAsync(1000 + 9_000);
+    expect(mockH.events).toContain('connection close:hung');   // the scenario exists
+    expect(exits()).toEqual([]);                                 // not yet: backstop is deadline + 10 s
+    expect(mockH.events).not.toContain('forceKillAllBrowsersSync');
+
+    await jest.advanceTimersByTimeAsync(1_100);
+    const kill = mockH.events.indexOf('forceKillAllBrowsersSync');
+    expect(kill).toBeGreaterThan(-1);
+    expect(mockH.events.filter((e) => e === 'forceKillAllBrowsersSync')).toHaveLength(1);
+    expect(kill).toBeLessThan(mockH.events.indexOf('exit:0'));
+    expect(exits()).toEqual([0]);
+
+    // Nothing later exits again or kills again.
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(exits()).toEqual([0]);
+    expect(mockH.events.filter((e) => e === 'forceKillAllBrowsersSync')).toHaveLength(1);
+  });
+
+  it('CONTROL: a normal drain never reaches the backstop, even after its time has passed', async () => {
+    await bootFully();
+    signal('SIGTERM');
+    await settle();
+    expect(exits()).toEqual([0]);
+    await jest.advanceTimersByTimeAsync(1000 + 10_000 + 5_000);
+    expect(mockH.events).not.toContain('forceKillAllBrowsersSync');
+    expect(exits()).toEqual([0]);
+  });
+});
