@@ -105,8 +105,13 @@ export async function resolveOutcomeUnknownAction(input: {
     .eq('id', input.actionId)
     .eq('organization_id', input.organizationId)
     .eq('status', String(row.status));
+  // Review2 S1-6: a lease with NULL expiry is lapsed (nothing can renew it, and
+  // the classifier calls it outcome_unknown): CAS on the exact lease id AND the
+  // expiry still being NULL; otherwise on the exact lease id AND it having expired.
   cas = leased
-    ? cas.eq('dispatch_lease_id', String(row.dispatch_lease_id)).lt('dispatch_lease_expires_at', resolvedAt)
+    ? row.dispatch_lease_expires_at == null
+      ? cas.eq('dispatch_lease_id', String(row.dispatch_lease_id)).is('dispatch_lease_expires_at', null)
+      : cas.eq('dispatch_lease_id', String(row.dispatch_lease_id)).lt('dispatch_lease_expires_at', resolvedAt)
     : row.skip_reason == null
       ? cas.is('dispatch_lease_id', null).is('skip_reason', null)
       : cas.is('dispatch_lease_id', null).eq('skip_reason', String(row.skip_reason));

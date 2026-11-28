@@ -188,6 +188,28 @@ export async function recoverAbandonedBrowserDispatches(options?: {
   return result;
 }
 
+/**
+ * Review2 S1-6: a lease with NULL dispatch_lease_expires_at can never become
+ * live again (nothing renews a NULL expiry) and `lt(expires, now)` never
+ * matches it, so such a row was invisible and unresolvable. "Lapsed" = expired
+ * OR no expiry at all. Two bounded reads (PostgREST has no NULL-aware lt),
+ * merged NULL-first then by expiry, capped at `limit`.
+ */
+async function selectLapsedLeases(
+  build: () => any,
+  nowIso: string,
+  limit: number,
+): Promise<{ data: Array<Record<string, unknown>> | null; error: { message: string } | null }> {
+  const [expired, unbounded] = await Promise.all([
+    build().lt('dispatch_lease_expires_at', nowIso).order('dispatch_lease_expires_at', { ascending: true }).limit(limit),
+    build().is('dispatch_lease_expires_at', null).limit(limit),
+  ]);
+  const error = expired?.error ?? unbounded?.error ?? null;
+  if (error) return { data: null, error };
+  const rows = [...((unbounded?.data ?? []) as Array<Record<string, unknown>>), ...((expired?.data ?? []) as Array<Record<string, unknown>>)];
+  return { data: rows.slice(0, limit), error: null };
+}
+
 export type ClaimedUnknownDispatch = {
   action_id: string;
   organization_id: string | null;
@@ -229,19 +251,16 @@ export async function listClaimedUnknownDispatches(options?: {
   const limit = Math.min(500, Math.max(1, options?.limit ?? 100));
   const nowIso = new Date().toISOString();
 
-  let query = supabase
-    .from('community_ai_actions')
-    .select('id, organization_id, platform, action_type, target_id, created_at, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, dispatch_acknowledged_at')
-    .eq('status', 'pending')
-    .eq('execution_mode', 'browser')
-    .not('dispatch_lease_id', 'is', null)      // claimed — the distinguishing fact
-    .lt('dispatch_lease_expires_at', nowIso)   // and no longer being worked on
-    .order('dispatch_lease_expires_at', { ascending: true })
-    .limit(limit);
-
-  if (options?.organizationId) query = query.eq('organization_id', options.organizationId);
-
-  const { data, error } = await query;
+  const { data, error } = await selectLapsedLeases(() => {
+    let query = supabase
+      .from('community_ai_actions')
+      .select('id, organization_id, platform, action_type, target_id, created_at, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, dispatch_acknowledged_at')
+      .eq('status', 'pending')
+      .eq('execution_mode', 'browser')
+      .not('dispatch_lease_id', 'is', null);      // claimed — the distinguishing fact
+    if (options?.organizationId) query = query.eq('organization_id', options.organizationId);
+    return query;
+  }, nowIso, limit);                              // and no longer being worked on
   if (error) {
     console.warn('[engagementDispatchRecovery] claimed-unknown listing failed:', error.message);
     return [];
@@ -290,17 +309,16 @@ export async function listExpiredServerLeases(options?: {
   limit?: number;
 }): Promise<ExpiredServerLease[]> {
   const limit = Math.min(500, Math.max(1, options?.limit ?? 100));
-  let query = supabase
-    .from('community_ai_actions')
-    .select('id, organization_id, platform, action_type, target_id, execution_mode, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at')
-    .eq('status', 'approved')
-    .in('dispatch_lease_holder_id', Array.from(SERVER_LEASE_HOLDERS))
-    .not('dispatch_lease_id', 'is', null)
-    .lt('dispatch_lease_expires_at', new Date().toISOString())
-    .order('dispatch_lease_expires_at', { ascending: true })
-    .limit(limit);
-  if (options?.organizationId) query = query.eq('organization_id', options.organizationId);
-  const { data, error } = await query;
+  const { data, error } = await selectLapsedLeases(() => {
+    let query = supabase
+      .from('community_ai_actions')
+      .select('id, organization_id, platform, action_type, target_id, execution_mode, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at')
+      .eq('status', 'approved')
+      .in('dispatch_lease_holder_id', Array.from(SERVER_LEASE_HOLDERS))
+      .not('dispatch_lease_id', 'is', null);
+    if (options?.organizationId) query = query.eq('organization_id', options.organizationId);
+    return query;
+  }, new Date().toISOString(), limit);
   if (error) {
     // A read failure is not "none": the caller reports it (see the admin route).
     throw new Error(`expired server-lease listing failed: ${error.message}`);
