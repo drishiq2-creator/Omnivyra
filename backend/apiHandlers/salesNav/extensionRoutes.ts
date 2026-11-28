@@ -116,6 +116,29 @@ async function reportOnlyOwnsRun(
   return true;
 }
 
+/**
+ * Review 2 S4-3: the lease of a run is taken, kept or given back ONLY by a session whose user has bound the run's OWN
+ * LinkedIn member (the same rule reportOnlyOwnsRun applies to a report-only session, here for EVERY session): user B
+ * of the same company, with another (or no) member bound, can neither claim nor renew user A's run. A second user
+ * bound to the SAME member is the same member owner, which is also what the Control Plane's extension eligibility
+ * accepts (salesNavEngineSelection.ts: any live session whose user is bound to the run's member). A missing run is
+ * left to the lease function's own 404.
+ */
+async function sessionMemberOwnsRun(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, runId: string, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<boolean> {
+  const run = await loadRun(a.ctx.organizationId, runId, a.store);
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!run) return true;
+  const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!member || run.member_id !== member) {
+    res.status(403).json({ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' });
+    return false;
+  }
+  return true;
+}
+
 const memberUrn = (id: string) => `urn:li:fsd_profile:${id}`;
 
 /**
@@ -309,14 +332,16 @@ export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!isLeaseInstance(instance)) return res.status(400).json({ error: 'LEASE_INSTANCE_REQUIRED' });
   const owner = extensionLeaseOwner(a.s, instance) as string;
   const gen = body(req).leaseGeneration;
+  if (action !== 'claim' && action !== 'renew' && action !== 'release') return res.status(400).json({ error: 'LEASE_ACTION_INVALID' });
+  // taking or keeping a lease is CONTINUING work: stopped by the legal switch like /bind and /pages - before any read
+  if (action !== 'release' && legalStop(res, deps)) return;
+  // S4-3: claim, renew AND release - only for a session whose user has bound the run's own member
+  if (!(await sessionMemberOwnsRun(a, runId, res, deps))) return;
   if (action === 'release') {
     if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
     if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
     return leaseAnswer(res, await releaseRunLease(a.ctx, runId, { owner, generation: gen }, a.store));
   }
-  if (action !== 'claim' && action !== 'renew') return res.status(400).json({ error: 'LEASE_ACTION_INVALID' });
-  // taking or keeping a lease is CONTINUING work: stopped by the legal switch like /bind and /pages
-  if (legalStop(res, deps)) return;
   if (action === 'claim') return leaseAnswer(res, await claimRunLease(a.ctx, runId, { engine: 'extension', owner }, a.store));
   if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
   return leaseAnswer(res, await renewRunLease(a.ctx, runId, { owner, generation: gen }, a.store));

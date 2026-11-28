@@ -220,3 +220,30 @@ describe('S4-5: the owner is the CLAIMANT (session + instance), so two loops of 
     expect(String(w.run().status)).toBe('completed');
   });
 });
+
+describe('S4-3: only a session whose user bound the run\'s own member may claim / renew / release its lease', () => {
+  const USER_B = 'user-b';
+  const asB = (w: W): SalesNavExtensionDeps => ({ ...w.extDeps, auth: async () => ({ session: { ...SESSION, userId: USER_B, hmacNonce: 'b' } }) });
+  it('user B of the SAME company (another member bound) can neither claim nor renew user A\'s run; control: user A can', async () => {
+    const w = await world();
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER_B }, 'extension', 'ACoAAAreviewTwoB0001', { table: w.db.table });
+    const claimB = await lease(w, 'claim', {}, asB(w));
+    expect(claimB._status).toBe(403);
+    expect(claimB._json).toEqual({ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' });
+    expect(w.run()).toMatchObject({ lease_owner: null, lease_generation: 0 });
+    // control: A claims; B still cannot renew (nor release) it, even presenting A's generation
+    expect((await lease(w, 'claim'))._json).toMatchObject({ outcome: 'claimed', leaseGeneration: 1 });
+    const renewB = await lease(w, 'renew', { leaseGeneration: 1 }, asB(w));
+    expect(renewB._status).toBe(403);
+    const releaseB = await lease(w, 'release', { leaseGeneration: 1 }, asB(w));
+    expect(releaseB._status).toBe(403);
+    expect(w.run()).toMatchObject({ lease_generation: 1 });
+    expect((await lease(w, 'renew', { leaseGeneration: 1 }))._json).toMatchObject({ outcome: 'renewed', leaseGeneration: 1 });
+  });
+  it('a user with NO member bound is refused too (never "unbound means allowed")', async () => {
+    const w = await world();
+    const r = await lease(w, 'claim', {}, asB(w));
+    expect(r._status).toBe(403);
+    expect(w.run().lease_generation).toBe(0);
+  });
+});
