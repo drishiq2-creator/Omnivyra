@@ -38,6 +38,25 @@ describe('reply matching: only the addressed extension answers', () => {
   });
 });
 
+describe('review 2 S4-10: the replies that can LEGITIMATELY answer an addressed message (the extension's own rule)', () => {
+  const T = 'OMNIVYRA_CLAIM_CODE_RESULT';
+  // extension shared/product.js answersPageProduct @ ext/ws3-control-plane-20261128: the combined source build answers
+  // ENGAGEMENT-addressed messages only, and replies product: 'combined' (REPLY_PRODUCT = PRODUCT)
+  it("an engagement-addressed wait accepts the combined build's reply (it does answer those)", () => {
+    expect(isReplyFor({ type: T, product: 'combined', data: { success: true } }, T, 'linkedin_engagement')).toBe(true);
+    expect(isReplyFor({ type: T, product: 'linkedin_engagement' }, T, 'linkedin_engagement')).toBe(true);
+  });
+  it("a salesnav-addressed wait accepts ONLY the Sales Navigator package (combined never answers it, so its reply is not one)", () => {
+    expect(isReplyFor({ type: T, product: 'combined' }, T, 'salesnav')).toBe(false);
+    expect(isReplyFor({ type: T, product: 'salesnav' }, T, 'salesnav')).toBe(true);
+  });
+  it('an engagement-addressed wait still refuses the Sales Navigator package, an unstamped and a non-string product', () => {
+    expect(isReplyFor({ type: T, product: 'salesnav' }, T, 'linkedin_engagement')).toBe(false);
+    expect(isReplyFor({ type: T }, T, 'linkedin_engagement')).toBe(false);
+    expect(isReplyFor({ type: T, product: ['combined'] }, T, 'linkedin_engagement')).toBe(false);
+  });
+});
+
 describe('the hook uses both (source pin)', () => {
   const src = readFileSync('hooks/useExtensionBridge.ts', 'utf8');
   it('redeemWithClaimCode posts the addressed message and waits for the addressed reply', () => {
