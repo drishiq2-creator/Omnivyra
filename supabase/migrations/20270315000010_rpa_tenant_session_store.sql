@@ -296,7 +296,7 @@ BEGIN
                CROSS JOIN LATERAL aclexplode(c.relacl) a
               WHERE c.oid = 'public.rpa_sessions'::regclass
                 AND a.grantee = 0) THEN
-    v_held := v_held || 'PUBLIC';
+    v_held := array_append(v_held, 'PUBLIC'::text);
   END IF;
   IF array_length(v_held, 1) IS NOT NULL THEN
     RAISE EXCEPTION 'rpa tenant session store postcondition: client privileges still held: %', array_to_string(v_held, '; ');

@@ -101,6 +101,8 @@ describe('20270315000010 static contract', () => {
     expect(post).toMatch(/aclexplode\(c\.relacl\)/);
     expect(post).toMatch(/c\.oid = 'public\.rpa_sessions'::regclass\s+AND a\.grantee = 0/);
     expect(post).not.toMatch(/information_schema\.role_table_grants/);
+    // text[] || 'PUBLIC' parses 'PUBLIC' as an ARRAY literal ("malformed array literal") on PG17.
+    expect(post).toContain("v_held := array_append(v_held, 'PUBLIC'::text);");
   });
 
   it('review2 S3-1: the rollback deletes ONLY provably content-free markers that share a pair, before its guard', () => {
