@@ -177,6 +177,9 @@ export const LEASE_REAPER_UNKNOWN_CODES: ReadonlySet<string> = new Set([
  *                                 alone cannot tell, so it is uncertain (fail safe)
  *   CONTENT_SCRIPT_ERROR          the content script threw while handling the op
  *   ALREADY_SUBMITTED             the tab had already acted on this command
+ * Review4 F-6: NO_RESULT (core/commandProcessor.js normalizeResult: the handler
+ *   RAN and returned nothing - a write may have clicked; released builds send
+ *   it without outcome_unknown).
  * Pre-click refusals (COMPOSER_NOT_FOUND, TARGET_NOT_ACTIONABLE,
  * SUBMIT_NOT_AVAILABLE, ...) are NOT here: they stay 'failed'.
  */
@@ -191,6 +194,7 @@ export const EXTENSION_UNCERTAIN_ERROR_CODES: ReadonlySet<string> = new Set([
   'TAB_UNREACHABLE',
   'CONTENT_SCRIPT_ERROR',
   'ALREADY_SUBMITTED',
+  'NO_RESULT',
 ]);
 
 /** W1: is an extension-reported outcome uncertain? (flag, or an uncertain error code) */

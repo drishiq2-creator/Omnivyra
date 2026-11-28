@@ -35,6 +35,7 @@ The server treats a `status: 'failed'` report as **uncertain** when EITHER
 | `TAB_UNREACHABLE` | (R3-1b) the message to the tab was rejected. Released builds also send it when the tab closed BEFORE the message was delivered; the code alone cannot tell the two apart, so it is treated as uncertain (fail safe: an operator resolves it) |
 | `CONTENT_SCRIPT_ERROR` | (R3-1b) the content script threw while handling the operation |
 | `ALREADY_SUBMITTED` | (R3-1b) the tab had already acted on this command |
+| `NO_RESULT` | (review 4 F-6, released builds) the handler RAN and returned nothing: a write may have clicked. New builds also send `outcome_unknown: true` with it for a write action |
 
 Pre-click refusals (`COMPOSER_NOT_FOUND`, `TARGET_NOT_ACTIONABLE`, `SUBMIT_NOT_AVAILABLE`, …) are definite: they stay
 `failed`. A new build should send `outcome_unknown: true` explicitly and may then use any code.
