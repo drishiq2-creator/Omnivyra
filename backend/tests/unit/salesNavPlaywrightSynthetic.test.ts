@@ -176,7 +176,7 @@ describe('driver + Playwright reader over the JSDOM page double (always runs)', 
     expect((await toRpa(rpaWorld)).outcome).toBe('handed_off');
     const page = jsdomPage(pages);
     const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
-    if (!reader.ok) throw new Error(reader.code);
+    if (reader.ok === false) throw new Error(reader.code);
     const d = await driveRunUnderLease(ctx, rpaWorld.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, rpaWorld.loopDeps);
     expect(d).toEqual({ stoppedBy: 'stop:completed', pagesSubmitted: 3, released: true });
     expect(page.visited).toEqual([...pages.keys()]);
@@ -192,7 +192,7 @@ describe('driver + Playwright reader over the JSDOM page double (always runs)', 
     await toRpa(w);
     const stops: unknown[] = [];
     const reader = createSalesNavPlaywrightReader({ page: jsdomPage(fixtures(3, 'urn:li:fsd_profile:ACoAAAintruderMem01')), actingMemberUrn: URN, urlKind: 'lead_list', onStop: (s) => stops.push(s) });
-    if (!reader.ok) throw new Error(reader.code);
+    if (reader.ok === false) throw new Error(reader.code);
     const d = await driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, w.loopDeps);
     expect(d.stoppedBy).toBe('refusal:PAGE_UNKNOWN');
     expect(w.run()).toMatchObject({ status: 'unknown' });
@@ -203,7 +203,7 @@ describe('driver + Playwright reader over the JSDOM page double (always runs)', 
     const w = await world();
     const page = jsdomPage(fixtures(3));
     const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
-    if (!reader.ok) throw new Error(reader.code);
+    if (reader.ok === false) throw new Error(reader.code);
     expect((await claimRunLease(ctx, w.runId, { engine: 'extension', owner: extensionLeaseOwner(SESSION, INSTANCE) as string }, w.store)).outcome).toBe('claimed');
     const d = await driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, w.loopDeps);
     expect(d).toEqual({ stoppedBy: 'lease:engine_not_selected', pagesSubmitted: 0, released: false });
@@ -256,7 +256,7 @@ describeChromium('REAL Chromium, synthetic pages served by the test (no network)
       const w = await world();
       await toRpa(w);
       const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
-      if (!reader.ok) throw new Error(reader.code);
+      if (reader.ok === false) throw new Error(reader.code);
       const d = await driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, w.loopDeps);
       expect(d).toEqual({ stoppedBy: 'stop:completed', pagesSubmitted: 2, released: true });
       expect(fulfilled).toEqual([...pages.keys()]);
