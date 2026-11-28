@@ -254,12 +254,22 @@ async function loadExtensionLivenessPlatforms(
     // platform yet". The extension_sessions row's last_seen is bumped
     // on every successful /api/extension/commands poll.
     const sinceHeartbeat = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-    const { data: aliveSessions } = await supabase
-      .from('extension_sessions')
-      .select('id, last_seen')
-      .eq('org_id', organizationId)
-      .gte('last_seen', sinceHeartbeat)
-      .limit(1);
+    // Agent D (2026-11-29, register D-Q3): only an ENGAGEMENT (or legacy, product NULL) heartbeat lights the inbox
+    // badges - a Sales Navigator-only package (product 'salesnav', from its signed token) runs no engagement work.
+    // Before 20270315000030 adds the column, the read falls back to today's (every row is legacy then).
+    const aliveRead = (withProduct: boolean) => {
+      let q = supabase
+        .from('extension_sessions')
+        .select('id, last_seen')
+        .eq('org_id', organizationId)
+        .gte('last_seen', sinceHeartbeat);
+      if (withProduct) q = q.or('product.is.null,product.eq.linkedin_engagement');
+      return q.limit(1);
+    };
+    let alive = await aliveRead(true);
+    const aliveErr = (alive as { error?: { code?: unknown } | null }).error;
+    if (aliveErr && (aliveErr.code === 'PGRST204' || aliveErr.code === '42703')) alive = await aliveRead(false);
+    const { data: aliveSessions } = alive;
     if ((aliveSessions ?? []).length > 0) {
       // Mark every browser-capable inbox platform connected. We don't
       // know which surfaces the extension has actually loaded into, but

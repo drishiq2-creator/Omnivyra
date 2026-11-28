@@ -1,12 +1,54 @@
 # SESSION-AVAILABILITY contract (extension heartbeat + operational health)
 
-Owner: Agent D (Runtime Control Tower programme). Status: **PHASE 1 PROPOSAL** - nothing below is implemented
-except where marked. Baseline: server 9b3315b4e, extension e94edbc. Readers: Agent B (engine eligibility),
+Owner: Agent D (Runtime Control Tower programme). Status: **PHASE 3 IMPLEMENTED (local, not pushed)** on the
+no-migration path decided in the register (D-Q1..Q4). Section 0 is the binding as-built record; sections 1-9 are the
+phase-1 analysis and proposal, kept for the evidence, and are superseded by section 0 where they differ. Baseline: server 9b3315b4e, extension e94edbc. Readers: Agent B (engine eligibility),
 Agent A (worker availability analogue), Agent C (entitlement is a separate input), Agent F (migration review).
 
 The one rule this contract exists for: **a heartbeat proves only that a signed, member-checked request arrived.
 It is not proof of provider (LinkedIn) authentication, of the bound member, or of eligibility.** Every consumer
 reads those as separate fields.
+
+## 0. As built (phase 3, 2026-11-29) - this section wins over the proposal below
+
+**Server (`C:/tmp/wsD2`)**
+- `backend/services/extensionHeartbeat.ts` - coalescing in memory (per table function; LRU 5 000) + a conditional
+  UPDATE on the existing writer's key (user, org, product) `.or(last_seen.is.null, last_seen.lte.<now-30s>,
+  expires_at.lt.<token expiry>)`; 0 rows -> existence select -> 'coalesced' or INSERT (tenant cap 200 new rows per
+  company per process-hour -> 'suppressed'); a 23505 on the deterministic token -> 'coalesced'. NO upsert by
+  session_token. The update no longer carries `.limit(1)`. Outcomes: updated | inserted | coalesced | suppressed |
+  legacy_fallback | failed. Never throws; callers unchanged (fire and forget).
+- Token expiry: the row's EXISTING `expires_at` (a +24 h placeholder nobody read) now records the signed token's
+  `expiresAt`. It only moves later inside the window (a flood alternating tokens cannot defeat coalescing); after the
+  window the writing token's expiry is recorded. **20270315000050 stays unused** - no column was needed (version is not
+  captured; `capability.version` is null = unknown; the route still enforces the minimum version).
+- `backend/services/sessionAvailability/windows.ts` - the one windows table; budget 60 + 10 + 30 = 100 < 120 s (tested).
+- `backend/services/sessionAvailability/heartbeatRows.ts` - THE heartbeat-row read (tenant-scoped, 500 cap +
+  `truncated`, column-missing fallback, zoneless = UTC).
+- `backend/services/sessionAvailability/sessionAvailability.ts` - `eligibilityFor({organizationId, memberId, mode})`
+  (D -> B, the only extension-engine input) and `readSessionAvailability({organizationId, memberId, mode|policy})`
+  (every heartbeat session with separate fields + ONE Playwright entry composing A's `WorkerAvailabilityPort` - local
+  interface, default `WORKER_AVAILABILITY_NOT_WIRED` until A's `workerHealthRuntimeAvailability()` lands - and the
+  tenant session port). Extension check order: online for the mode -> product 'salesnav' -> (unattended) known token
+  expiry > now + 15 min -> bound to exactly the member -> membership + company active NOW (checkExtensionMembership,
+  lazy import). Reasons: presence_unreadable | no_live_session | not_fresh_for_mode | product_not_salesnav |
+  token_expiring | token_expiry_unknown | binding_unreadable | member_mismatch | membership_revoked | membership_unknown.
+- **Change from the proposal (A-5):** `providerAuth` is REPORTED, never a gate. Gating on a recent `auth_expired`
+  would refuse the very resume that follows the customer signing in again (nothing can prove the new login before a
+  page read); the engine detects the login wall itself and pauses resumably. It is 'unknown' unless the member's latest
+  run proved it within 30 min (`page_accepted` / `auth_expired_report`); the heartbeat never sets it.
+- `salesNavEngineSelection.ts` - `extensionSessionsPresence` body only: an adapter over `readHeartbeatRows` (+ one
+  import line). B switches `evaluateEngineEligibility` / `unattendedPresence` to `eligibilityFor`.
+  Its now-dead `missingColumn` helper was removed (the only line outside the body, besides the import); `heartbeatIso`
+  stays exported there (tests import it) and is duplicated in heartbeatRows.ts - B may dedupe.
+- `platformHealthService.ts` (register D-Q3) - the alive-session read is `.or(product.is.null,
+  product.eq.linkedin_engagement)` with the PGRST204/42703 fallback.
+- 429 per-session limiting: DEFERRED (register). Lease renew / pause / close are never limited.
+
+**Extension (`C:/tmp/ext-wsD`)** - `background/serviceWorker.js` (POLL_TIMING, omvxPollCadence, single-flight
+`pollCommands`, `startupPoll`, alarms only if absent), `core/apiClient.js` (fetchCommands status + Retry-After; full
+jitter on the retry delay), `background/li15Worker.js` (Retry-After on signedPost, idle /runs/open status,
+`salesNavHoldsWork`). The v15 command poll is NOT gated (it keeps its own route-recheck rule).
 
 ---
 
