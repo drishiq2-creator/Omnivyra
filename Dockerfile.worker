@@ -82,6 +82,7 @@ COPY --from=builder /app/dist ./dist
 
 # Runtime assets required by worker execution that are not under dist/
 COPY templates ./templates
+COPY lib/salesnav ./lib/salesnav
 
 # Remove any accidentally-copied secrets
 RUN rm -f .env .env.local .env.production
