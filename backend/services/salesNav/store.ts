@@ -340,6 +340,12 @@ export function toRunStatusView(run: SalesNavRunRow, now: Date) {
     retryAfterAt: run.retry_after_at,
     startedAt: run.created_at,
     closedAt: run.closed_at,
+    // review 2 follow-up (extension doc/code mismatch 1): a page that may have been read is waiting for an operator
+    // reconcile (S4-2 / salesnav_run_lease_reconcile). The view says so without exposing the page index; resume is
+    // refused until then (reconciliation_required). Open runs, and an unknown/response_lost close, can carry it.
+    reconciliationRequired:
+      run.uncertain_page_index !== null && run.uncertain_page_index !== undefined
+      && (run.closed_at == null || (run.status === 'unknown' && run.status_code === 'response_lost')),
   };
 }
 

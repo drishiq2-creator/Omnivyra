@@ -229,6 +229,19 @@ describe('runs', () => {
     expect(toRunStatusView({ ...run, last_activity_at: '2026-11-21T11:00:00Z' }, NOW)).toMatchObject({ status: 'unknown', code: 'run_stale' });
   });
 
+  it('the status view flags a run waiting for reconciliation, without exposing the page index', async () => {
+    const { db, runId } = await started();
+    const run = await loadRun('org-a', runId, deps(db)) as any;
+    const paused = toRunStatusView({ ...run, status: 'auth_expired', status_code: 'checkpoint', uncertain_page_index: 7 }, NOW);
+    expect(paused.reconciliationRequired).toBe(true);
+    expect(Object.values(paused)).not.toContain(7);
+    const lost = toRunStatusView({ ...run, status: 'unknown', status_code: 'response_lost', closed_at: '2026-11-21T10:30:00Z', uncertain_page_index: 3 }, NOW);
+    expect(lost.reconciliationRequired).toBe(true);
+    // CONTROLS: no uncertain page; and a FINAL close (cancelled) whose uncertain page is informational only.
+    expect(toRunStatusView({ ...run, uncertain_page_index: null }, NOW).reconciliationRequired).toBe(false);
+    expect(toRunStatusView({ ...run, status: 'cancelled', status_code: 'user_cancelled', closed_at: '2026-11-21T10:30:00Z', uncertain_page_index: 3 }, NOW).reconciliationRequired).toBe(false);
+  });
+
   it('a runs-table read failure is store_unreadable, never "not found"', async () => {
     const { db, runId } = await started();
     const broken = { ...deps(db), table: (n: string) => (n === 'salesnav_extraction_runs' ? fakeDb({ failTable: n }).table(n) : db.table(n)) };

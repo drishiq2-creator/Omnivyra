@@ -34,7 +34,10 @@ export function gateMessage(reason: string): string {
 }
 
 /** What a run's status means to the user (statuses / codes: the shared contract's closed sets). */
-export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'>): string {
+export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { reconciliationRequired?: boolean }): string {
+  if (run.reconciliationRequired) {
+    return 'Stopped: a page may have been read but was not confirmed. It needs a review in Omnivyra before this list can continue.';
+  }
   switch (run.status) {
     case 'running': return 'Reading your list. Keep Chrome open with the Omnivyra extension signed in.';
     case 'queued': return 'Starting…';
@@ -236,7 +239,7 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
                 <div><dt className="text-gray-500">Not checked / not imported</dt><dd>{run.dropped}</dd></div>
               </dl>
               <div className="mt-4 flex gap-2">
-                {RESUMABLE.has(run.status) && (
+                {RESUMABLE.has(run.status) && !run.reconciliationRequired && (
                   <button type="button" onClick={() => { void act('resume'); }} className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700">Resume</button>
                 )}
                 {OPEN.has(run.status) && (

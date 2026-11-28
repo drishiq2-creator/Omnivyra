@@ -96,6 +96,29 @@ describe('the messages the page shows', () => {
     expect(runMessage({ status: 'refused', code: 'reader_version_unsupported' })).toMatch(/update the Omnivyra extension/);
     expect(runMessage({ status: 'unknown', code: 'run_stale' })).toMatch(/Stalled/);
   });
+  const startThenShow = async (run: Record<string, unknown>) => {
+    mockApiFetch
+      .mockResolvedValueOnce(json(200, setup()))
+      .mockResolvedValueOnce(json(201, { runId: 'run-1', kind: 'lead_list', canonicalUrl: 'x' }))
+      .mockResolvedValue(json(200, run));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    return screen.findByTestId('run-message');
+  };
+
+  it('a paused run waiting for reconciliation says so and offers NO Resume', async () => {
+    const msg = await startThenShow({ ...RUN, status: 'auth_expired', code: 'checkpoint', reconciliationRequired: true });
+    expect(msg).toHaveTextContent('needs a review in Omnivyra');
+    expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
+  });
+
+  it('CONTROL: the same paused run without a pending reconciliation offers Resume', async () => {
+    const msg = await startThenShow({ ...RUN, status: 'auth_expired', code: 'checkpoint', reconciliationRequired: false });
+    expect(msg).toHaveTextContent('LinkedIn signed you out');
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument();
+  });
+
   it('the legal switch and an unreadable flag are told apart', () => {
     expect(gateMessage('legal_not_cleared')).toMatch(/legal review/);
     expect(gateMessage('flag_unreadable:salesnav_extraction')).toMatch(/couldn't check/);

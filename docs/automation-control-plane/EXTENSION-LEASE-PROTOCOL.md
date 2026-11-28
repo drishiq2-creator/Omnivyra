@@ -28,10 +28,16 @@ JSON objects. Field names are exact and case-sensitive.
 
 - Generate it **once per extraction loop instance**, with `crypto.getRandomValues` (for example 16 random bytes as
   hex, which is 32 characters).
-- Keep it, together with the run id and the generation, in `chrome.storage.session` under one key per run (for
-  example `omvx_sn_lease:<runId>` → `{ instance, generation, expiresAt }`). A service-worker restart within the same
-  browser session then re-claims as the **same** claimant and gets `already_held`. It does not wait for its own
-  lease to lapse.
+- **Decided (Control Tower, 2026-11-28): the instance lives in worker memory only and is NEVER reused after a
+  service-worker restart.** A restarted worker claims with a fresh instance. Reusing it (the earlier draft of this
+  section suggested `chrome.storage.session`) would let a restarted worker re-claim as the same claimant
+  (`already_held`) while a page the dead worker reserved, and may have read, is still outstanding, and read that
+  page again. With a fresh instance the server refuses (`held_by_other`) until the old lease lapses, and a lapse with
+  a page reserved closes the run `unknown/response_lost` for reconciliation: a page is never read twice.
+- Consequence for MV3 (the worker is usually stopped between one-minute ticks): the client **releases the lease
+  after every recorded page** and claims again on the next tick with a new instance, so a lease is never held
+  across ticks (the generation advances by 2 per page; that is expected). Implemented in the extension at
+  `ext/ws3-run-lease-20261128` (1438369).
 - Never share one instance between two loops. Two loops with the same session and **different** instances are two
   holders: the second is refused (`held_by_other`) while the first one's lease is live. That is the protection.
   Reusing one instance in two loops defeats it.
@@ -196,13 +202,24 @@ every run is lease-managed, and a call without a lease is refused `LEASE_REQUIRE
 
 ## 9. Checklist for the extension change
 
-- [ ] Generate and store `leaseInstance` per loop (§1.1) in `chrome.storage.session`, together with `runId` and
-      `leaseGeneration`.
-- [ ] `claim` before the first `/next` of a run; `renew` on later ticks.
+- [ ] Generate `leaseInstance` per loop in worker memory only (§1.1); never persist or reuse it after a restart.
+- [ ] `claim` before `/next` on every tick; release after every recorded page (§1.1).
 - [ ] Send `leaseGeneration` + `leaseInstance` on `/next`, `/pages`, `/pause` and `/close` (not `/cancel`).
 - [ ] Renew every 30 s while working on a page (§4).
 - [ ] Handle every outcome in §2.1 and §2.2. On `LEASE_FENCED`, `lease_lost` or `lease_expired`, follow §5 exactly.
 - [ ] Release at the end of a run, only with no page reserved (§4).
 - [ ] Never log `leaseInstance` or the generation together with the session. Never send them to any other host.
 - [ ] Tests: a second loop with another instance is refused; a lost lease stops the loop with no `/pages` sent;
-      `already_held` after a service-worker restart; release refused while a page is reserved.
+      a restarted worker (fresh instance) is refused `held_by_other` and the page is never re-issued; release
+      refused while a page is reserved.
+
+## 10. Notes from the first client implementation (2026-11-28)
+
+- The run status view (`/status`, `/runs/open`, and the web page) now carries `reconciliationRequired: true` when a
+  page may have been read and is waiting for an operator reconcile (it does not expose the page index). Resume is
+  refused (`reconciliation_required`) until then; show a stopped state with no Resume.
+- 400 order: the route checks `LEASE_INSTANCE_REQUIRED` before `LEASE_ACTION_INVALID`.
+- On a run that is not `running`, `/next` answers `paused` / `stop` before any lease check (no fence needed to learn
+  that a run has stopped).
+- The extension's own `/pause` (for example `auth_expired`) sent while a page is reserved records that page as
+  uncertain (§S4-2): that run cannot be resumed until an operator reconciles it. This is by design.

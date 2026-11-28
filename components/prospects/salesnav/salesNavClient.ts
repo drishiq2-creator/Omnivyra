@@ -41,6 +41,8 @@ export interface SalesNavRunView {
   pagesRead: number; leadsRead: number; listTotal: number | null; added: number; updated: number;
   heldForReview: number; skippedAlreadyHave: number; dropped: number; notReadOverCap: number;
   retryAfterAt: string | null; startedAt: string; closedAt: string | null;
+  /** A page may have been read and is waiting for a review in Omnivyra; Resume is refused until then. */
+  reconciliationRequired?: boolean;
 }
 
 export async function getSalesNavSetup(companyId: string, transport = 'extension'): Promise<SalesNavSetup> {
