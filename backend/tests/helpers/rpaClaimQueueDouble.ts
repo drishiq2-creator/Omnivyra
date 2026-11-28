@@ -51,6 +51,8 @@ export function createRpaClaimRpc(rows: () => Row[]) {
         claim_expires_at: claimed ? iso(nowMs() + Number(args.p_lease_seconds) * 1000) : null,
         completed_at: null,
         release_count: 0,
+        // Workstream B: nullif(btrim(p_provider_account_id), '') as the SQL stores it
+        provider_account_id: typeof args.p_provider_account_id === 'string' && args.p_provider_account_id.trim() ? args.p_provider_account_id.trim() : null,
       };
       table.push(row);
       return { data: [{ accepted: true, queue_id: row.id, claim_token: row.claim_token }], error: null };
