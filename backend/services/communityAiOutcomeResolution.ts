@@ -4,7 +4,22 @@
  * stays <= 500 lines; it re-exports everything here, so callers are unchanged).
  */
 import { supabase } from '../db/supabaseClient';
+import { logAuditEvent } from './auditLoggingService';
+import { SERVER_LEASE_HOLDERS } from './communityAiActionLease';
 import { classifyPersistedCertainty } from './communityAiPersistedStatus';
+
+/**
+ * Review2 S1-2: an EXTENSION claim may still be executed by the extension after
+ * its lease lapsed (a tab that slept, a queued command), and the extension's
+ * late result is accepted on its exact lease (review F-4). An operator
+ * "not on the platform" (not_sent -> failed, or skipped) on such a row is only
+ * accepted once its lease has been expired for at least this long, so the
+ * operator's check of the platform cannot race the extension's own late send.
+ * 24 h = 1440 missed 60 s extension polls (EXTENSION_POLLING_INTERVAL_MS).
+ * A NULL expiry is measured from the row's updated_at. Server claims (scheduler
+ * / manual execute) are not affected: their runner is gone once the lease lapses.
+ */
+export const EXTENSION_NOT_SENT_MIN_EXPIRED_MS = 24 * 60 * 60 * 1000;
 
 /** What the operator verified on the platform. */
 export type OutcomeResolution = 'executed' | 'not_sent' | 'skipped';
@@ -16,7 +31,9 @@ export type ResolveOutcomeResult =
   | { status: 'invalid'; reason: string }
   | { status: 'not_found' }
   | { status: 'not_unknown'; send_certainty: string }
-  | { status: 'changed' };
+  | { status: 'changed' }
+  /** Review2 S1-2: not-sent on an extension claim before EXTENSION_NOT_SENT_MIN_EXPIRED_MS. */
+  | { status: 'too_early'; not_before: string | null };
 
 /**
  * Review F-3(a): the operator's resolution of ONE outcome-unknown row, after
@@ -48,7 +65,7 @@ export async function resolveOutcomeUnknownAction(input: {
 
   const { data: row, error } = await supabase
     .from('community_ai_actions')
-    .select('id, organization_id, status, skip_reason, execution_mode, execution_result, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, dispatch_acknowledged_at')
+    .select('id, organization_id, status, skip_reason, execution_mode, execution_result, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, dispatch_acknowledged_at, updated_at')
     .eq('id', input.actionId)
     .eq('organization_id', input.organizationId)
     .maybeSingle();
@@ -63,6 +80,19 @@ export async function resolveOutcomeUnknownAction(input: {
   if (leased && String(input.leaseId ?? '') !== String(row.dispatch_lease_id)) {
     // The operator must name the exact claim they inspected.
     return { status: 'changed' };
+  }
+  // Review2 S1-2: "not on the platform" on an extension claim waits out the cut-off.
+  const extensionHeld = leased && !SERVER_LEASE_HOLDERS.has(String(row.dispatch_lease_holder_id ?? ''));
+  const assertsNotSent = resolution === 'not_sent' || resolution === 'skipped';
+  const notSentCutoffIso = new Date(nowMs - EXTENSION_NOT_SENT_MIN_EXPIRED_MS).toISOString();
+  if (extensionHeld && assertsNotSent) {
+    const refMs = Date.parse(String(row.dispatch_lease_expires_at ?? row.updated_at ?? ''));
+    if (!Number.isFinite(refMs) || refMs > nowMs - EXTENSION_NOT_SENT_MIN_EXPIRED_MS) {
+      return {
+        status: 'too_early',
+        not_before: Number.isFinite(refMs) ? new Date(refMs + EXTENSION_NOT_SENT_MIN_EXPIRED_MS).toISOString() : null,
+      };
+    }
   }
   const previous = {
     status: row.status,
@@ -108,15 +138,95 @@ export async function resolveOutcomeUnknownAction(input: {
   // Review2 S1-6: a lease with NULL expiry is lapsed (nothing can renew it, and
   // the classifier calls it outcome_unknown): CAS on the exact lease id AND the
   // expiry still being NULL; otherwise on the exact lease id AND it having expired.
-  cas = leased
-    ? row.dispatch_lease_expires_at == null
-      ? cas.eq('dispatch_lease_id', String(row.dispatch_lease_id)).is('dispatch_lease_expires_at', null)
-      : cas.eq('dispatch_lease_id', String(row.dispatch_lease_id)).lt('dispatch_lease_expires_at', resolvedAt)
-    : row.skip_reason == null
+  // Review2 S1-2: an extension claim resolved as not-sent re-checks the cut-off in the CAS.
+  const cutoffApplies = extensionHeld && assertsNotSent;
+  if (leased) {
+    cas = cas.eq('dispatch_lease_id', String(row.dispatch_lease_id));
+    if (row.dispatch_lease_expires_at == null) {
+      cas = cas.is('dispatch_lease_expires_at', null);
+      if (cutoffApplies) cas = cas.lt('updated_at', notSentCutoffIso);
+    } else {
+      cas = cas.lt('dispatch_lease_expires_at', cutoffApplies ? notSentCutoffIso : resolvedAt);
+    }
+  } else {
+    cas = row.skip_reason == null
       ? cas.is('dispatch_lease_id', null).is('skip_reason', null)
       : cas.is('dispatch_lease_id', null).eq('skip_reason', String(row.skip_reason));
+  }
   const { data: written, error: writeError } = await cas.select('id').maybeSingle();
   if (writeError) throw new Error(`resolution write failed: ${writeError.message}`);
   if (!written) return { status: 'changed' };
   return { status: 'resolved', action_id: input.actionId, resolution, previous };
+}
+
+export type LateExtensionResult = {
+  /** The extension's reported outcome ('success' | 'failed'). */
+  reported_status: string;
+  confirmed: boolean;
+  platform_id: string | null;
+  error_code: string | null;
+};
+
+/**
+ * Review2 S1-2: an extension result that arrives for a row an operator already
+ * resolved. It is the extension's evidence of what it did, so it is never
+ * dropped: appended to execution_result.late_extension_results (the row's
+ * status is NOT changed and nothing is re-sent) and audited. A reported
+ * success on a row the operator called not-sent makes the row
+ * sent_unconfirmed (classifyPersistedCertainty), so nothing re-sends it.
+ * Only the reporter of the exact lease the operator resolved is accepted
+ * (execution_result.previous.lease_id + lease_holder). Never throws.
+ */
+export async function recordLateExtensionResultAfterResolution(input: {
+  row: { id: string; organization_id: string; status: string; execution_result: unknown; platform?: string | null; action_type?: string | null };
+  leaseId: string;
+  holderId: string;
+  result: LateExtensionResult;
+}): Promise<{ recorded: boolean; conflict: boolean; reason?: string }> {
+  const er = input.row.execution_result && typeof input.row.execution_result === 'object'
+    ? (input.row.execution_result as Record<string, any>)
+    : null;
+  if (!er || er.source !== OPERATOR_RESOLUTION_SOURCE) return { recorded: false, conflict: false, reason: 'not_operator_resolved' };
+  const prev = er.previous && typeof er.previous === 'object' ? er.previous : {};
+  if (!input.leaseId || String(prev.lease_id ?? '') !== input.leaseId || String(prev.lease_holder ?? '') !== input.holderId) {
+    return { recorded: false, conflict: false, reason: 'not_the_resolved_lease' };
+  }
+  const reportedSent = input.result.reported_status === 'success';
+  const conflict = reportedSent !== (input.row.status === 'executed');
+  const entry = { ...input.result, received_at: new Date().toISOString(), conflicts_with_resolution: conflict };
+  const prior = Array.isArray(er.late_extension_results) ? er.late_extension_results : [];
+  let recorded = false;
+  try {
+    const { data, error } = await supabase
+      .from('community_ai_actions')
+      .update({ execution_result: { ...er, late_extension_results: [...prior, entry].slice(-10) } })
+      .eq('id', input.row.id)
+      .eq('organization_id', input.row.organization_id)
+      .eq('status', input.row.status)
+      .select('id')
+      .maybeSingle();
+    recorded = !error && Boolean(data);
+  } catch {
+    recorded = false;
+  }
+  console.warn('COMMUNITY_AI_LATE_EXTENSION_RESULT_AFTER_OPERATOR_RESOLUTION', {
+    action_id: input.row.id, operator_status: input.row.status, reported_status: input.result.reported_status, conflict, recorded,
+  });
+  void logAuditEvent({
+    operation: 'UPDATE',
+    table: 'community_ai_actions',
+    companyId: input.row.organization_id,
+    userId: 'system:extension-late-result',
+    success: recorded,
+    errorMessage: conflict
+      ? 'LATE EXTENSION RESULT CONTRADICTS THE OPERATOR RESOLUTION - check the platform; nothing was re-sent'
+      : 'Late extension result after operator resolution (recorded as evidence; nothing re-sent)',
+    metadata: {
+      action_id: input.row.id, platform: input.row.platform ?? null, action_type: input.row.action_type ?? null,
+      operator_status: input.row.status, operator_resolution: er.resolution ?? null, lease_id: input.leaseId,
+      reported_status: input.result.reported_status, confirmed: input.result.confirmed,
+      platform_id: input.result.platform_id, error_code: input.result.error_code, conflict, recorded,
+    },
+  }).catch(() => {});
+  return { recorded, conflict };
 }

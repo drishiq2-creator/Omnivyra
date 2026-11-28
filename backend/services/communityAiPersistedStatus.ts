@@ -180,6 +180,13 @@ export function classifyPersistedCertainty(row: PersistedRowLike | null | undefi
     // R2 legacy: the old reaper labelled a claimed, unreported dispatch 'failed'.
     return 'outcome_unknown';
   }
+  if (
+    status !== 'executed' && er && er.source === 'operator_resolution' && Array.isArray(er.late_extension_results)
+    && (er.late_extension_results as Array<Record<string, unknown>>).some((r) => r && r.reported_status === 'success')
+  ) {
+    // Review2 S1-2: the extension reported a send AFTER an operator called the row not-sent.
+    return 'sent_unconfirmed';
+  }
   if (row.dispatch_lease_id != null && status !== 'skipped' && status !== 'failed') {
     const exp = Date.parse(String(row.dispatch_lease_expires_at ?? ''));
     // A lease that is set is never free: live = in flight, expired-unreleased = unknown.
