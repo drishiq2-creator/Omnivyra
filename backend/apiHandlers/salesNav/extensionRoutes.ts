@@ -103,7 +103,7 @@ async function authed(req: NextApiRequest, res: NextApiResponse, deps: SalesNavE
   // Sales Navigator package that never polls /api/extension/commands is still seen by the Control Tower. Fire-and-
   // forget (never blocks or fails the call); a report-only session (membership denied / unreadable) is not "alive".
   if (!reportOnly) {
-    void (deps.heartbeat ?? ((x: ExtSession) => recordExtensionHeartbeat(x, { table: deps.store?.table })))(s).catch(() => undefined);
+    void (deps.heartbeat ?? ((x: ExtSession) => recordExtensionHeartbeat(x, { table: deps.store?.table, now: deps.now })))(s).catch(() => undefined);
   }
   const store = storeDepsFor(deps.binding ?? activeExtensionBinding, { ...(deps.store ?? {}), ...(deps.now ? { now: deps.now } : {}) });
   return {
