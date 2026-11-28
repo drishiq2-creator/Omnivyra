@@ -21,6 +21,19 @@ import { classifyPersistedCertainty } from './communityAiPersistedStatus';
  */
 export const EXTENSION_NOT_SENT_MIN_EXPIRED_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Review4 F-1: the row's outcome was written from an EXTENSION report
+ * (pages/api/extension/action-result.ts persists execution_result.source =
+ * 'extension'; an uncertain one also carries response.outcome_unknown = true).
+ */
+export function isExtensionReportedOutcome(executionResult: unknown): boolean {
+  if (!executionResult || typeof executionResult !== 'object') return false;
+  const er = executionResult as Record<string, unknown>;
+  if (er.source === 'extension') return true;
+  const resp = er.response && typeof er.response === 'object' ? (er.response as Record<string, unknown>) : null;
+  return !!resp && resp.source === 'extension';
+}
+
 /** What the operator verified on the platform. */
 export type OutcomeResolution = 'executed' | 'not_sent' | 'skipped';
 const RESOLUTIONS: ReadonlySet<string> = new Set(['executed', 'not_sent', 'skipped']);
@@ -96,8 +109,22 @@ export async function resolveOutcomeUnknownAction(input: {
   }
   // Review2 S1-2: "not on the platform" on an extension claim waits out the cut-off.
   const extensionHeld = leased && !SERVER_LEASE_HOLDERS.has(String(row.dispatch_lease_holder_id ?? ''));
+  // Review4 F-1: an outcome the EXTENSION reported (W1 skipped / OUTCOME_UNKNOWN, or a pre-W1
+  // uncertain 'failed') has no lease left - the terminal persist cleared it - yet the extension
+  // handler that timed out / threw may still be acting in its tab. The same cut-off applies,
+  // measured from the row's updated_at (the terminal persist's stamp); the CAS re-checks it.
+  const extensionReported = !leased && isExtensionReportedOutcome(row.execution_result);
   const assertsNotSent = resolution === 'not_sent' || resolution === 'skipped';
   const notSentCutoffIso = new Date(nowMs - EXTENSION_NOT_SENT_MIN_EXPIRED_MS).toISOString();
+  if (extensionReported && assertsNotSent) {
+    const refMs = Date.parse(String(row.updated_at ?? ''));
+    if (!Number.isFinite(refMs) || refMs > nowMs - EXTENSION_NOT_SENT_MIN_EXPIRED_MS) {
+      return {
+        status: 'too_early',
+        not_before: Number.isFinite(refMs) ? new Date(refMs + EXTENSION_NOT_SENT_MIN_EXPIRED_MS).toISOString() : null,
+      };
+    }
+  }
   if (extensionHeld && assertsNotSent) {
     const refMs = Date.parse(String(row.dispatch_lease_expires_at ?? row.updated_at ?? ''));
     if (!Number.isFinite(refMs) || refMs > nowMs - EXTENSION_NOT_SENT_MIN_EXPIRED_MS) {
@@ -175,6 +202,8 @@ export async function resolveOutcomeUnknownAction(input: {
     cas = row.skip_reason == null
       ? cas.is('dispatch_lease_id', null).is('skip_reason', null)
       : cas.is('dispatch_lease_id', null).eq('skip_reason', String(row.skip_reason));
+    // Review4 F-1: an extension-reported outcome re-checks the cut-off in the CAS.
+    if (extensionReported && assertsNotSent) cas = cas.lt('updated_at', notSentCutoffIso);
   }
   const { data: written, error: writeError } = await cas.select('id').maybeSingle();
   if (writeError) throw new Error(`resolution write failed: ${writeError.message}`);

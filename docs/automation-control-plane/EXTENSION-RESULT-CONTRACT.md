@@ -35,9 +35,12 @@ The server treats a `status: 'failed'` report as **uncertain** when EITHER
 | `TAB_UNREACHABLE` | (R3-1b) the message to the tab was rejected. Released builds also send it when the tab closed BEFORE the message was delivered; the code alone cannot tell the two apart, so it is treated as uncertain (fail safe: an operator resolves it) |
 | `CONTENT_SCRIPT_ERROR` | (R3-1b) the content script threw while handling the operation |
 | `ALREADY_SUBMITTED` | (R3-1b) the tab had already acted on this command |
+| `NO_RESULT` | (review 4 F-6, released builds) the handler RAN and returned nothing: a write may have clicked. New builds also send `outcome_unknown: true` with it for a write action |
 
 Pre-click refusals (`COMPOSER_NOT_FOUND`, `TARGET_NOT_ACTIONABLE`, `SUBMIT_NOT_AVAILABLE`, …) are definite: they stay
-`failed`. A new build should send `outcome_unknown: true` explicitly and may then use any code.
+`failed`. Review 4 F-5: so is `TAB_NOT_DELIVERED` (`EXTENSION_DEFINITE_NOT_DELIVERED_CODE`). New builds send it with
+`clicked: false` when the submit message provably never reached the tab (no receiving end / no tab). Released builds
+send `TAB_UNREACHABLE` in that case, and `TAB_UNREACHABLE` stays uncertain. A new build should send `outcome_unknown: true` explicitly and may then use any code.
 
 No server code reads `submit_attempted_at` (the extension's comments mention it; the server neither stores nor
 consults it): uncertainty is decided ONLY by `outcome_unknown` and the codes above.
@@ -47,7 +50,11 @@ lost-response vocabulary; no new status) with `execution_result.response.outcome
 fields are cleared. The answer is `{ success: true, status: 'skipped', outcome_unknown: true,
 skip_reason: 'OUTCOME_UNKNOWN' }`. `classifyPersistedCertainty` reads the row as `outcome_unknown`: nothing
 re-sends it automatically (the bulk prior-send guard refuses the target, the RPA retry gate refuses it); an
-operator resolves it after checking the platform (`/api/super-admin/community-ai/resolve-outcome`).
+operator resolves it after checking the platform (`/api/super-admin/community-ai/resolve-outcome`). Review 4
+F-1: an operator "not on the platform" (`not_sent` / `skipped`) on such a row (its outcome came from the extension:
+`execution_result.source = 'extension'`) is refused `too_early` until 24 h after the row's `updated_at`, exactly as
+for an expired extension claim (`EXTENSION_NOT_SENT_MIN_EXPIRED_MS`): the extension handler that timed out may
+still act in its tab. The write re-checks it (CAS on `updated_at`). `executed` is not held.
 
 A failure is `failed` **only** when it carries none of the codes above and no `outcome_unknown: true`. A client
 that knows nothing reached the platform (target not found, a gate refused before any action) must send a
@@ -66,3 +73,16 @@ A result for a row an operator already resolved (on this reporter's exact lease)
 uncertain late report contradicts an operator's `not_sent` / `skipped` resolution (`conflicts_with_resolution:
 true`; the row classifies `outcome_unknown`, never re-sent, an operator may re-resolve it). The append is a CAS on
 the row's `updated_at`; a miss re-reads and retries once, so concurrent late reports cannot overwrite each other.
+
+## Released-build residual risk (review 4, recorded, not fixed server-side)
+
+The RELEASED extension line (`src/feat/split-packages-20261122`: `core/commandProcessor.js`
+`processCommandWithRetry`, `shared/resultContract.js` `isTransient`) treats `TIMEOUT` as transient for EVERY action,
+writes included, and retries up to `MAX_RETRIES` (3). `Promise.race` does not cancel the timed-out handler, so a
+write that timed out after it clicked can be executed again by the retry: a possible double post. This happens
+inside the extension, before the result is sent. The server cannot prevent it. The server only stores the final
+`TIMEOUT` as uncertain (skipped / `OUTCOME_UNKNOWN`), so nothing re-sends it again on top.
+
+The new build (review 3 E-1) treats `TIMEOUT` / `HANDLER_EXCEPTION` / `LEASE_LOST_OUTCOME_UNKNOWN` as terminal for a
+write (never retried) and sends `outcome_unknown: true`. **Mitigation: roll out the new extension build.** Until
+every installed extension runs it, a released build can still retry a timed-out write.
