@@ -32,6 +32,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireExtensionAuth } from '../../middleware/extensionAuthMiddleware';
 import { deriveExtensionHmacSecret } from '../../services/extensionSessionService';
+import { recordExtensionHeartbeat } from '../../services/extensionHeartbeat';
 import type { ingestLeadBatch } from '../../services/leadIngestion/orchestrator';
 import type { ScreenFn } from '../../services/prospectImportReview/screen';
 import { resolveDailyCap } from '../../services/salesNav/contract';
@@ -48,7 +49,8 @@ import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope 
 import { consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
 
-type ExtSession = { userId: string; orgId: string; expiresAt: number; hmacNonce?: string };
+/** The VERIFIED session (requireExtensionAuth). `product` is bound into the signed token at redeem (absent = legacy). */
+type ExtSession = { userId: string; orgId: string; expiresAt: number; hmacNonce?: string; product?: string };
 
 export interface SalesNavExtensionDeps {
   readonly auth?: (req: NextApiRequest, res: NextApiResponse) => Promise<{ session: ExtSession } | null>;
@@ -61,6 +63,8 @@ export interface SalesNavExtensionDeps {
   readonly ingest?: typeof ingestLeadBatch;
   readonly secretFor?: (s: ExtSession) => string | null;
   readonly now?: () => Date;
+  /** The heartbeat writer (default: extensionHeartbeat.recordExtensionHeartbeat over the store's table). Tests only. */
+  readonly heartbeat?: (s: ExtSession) => Promise<unknown>;
 }
 
 /** The route-reportable close pairs live in loop.ts (ONE allowlist for every browser route). */
@@ -89,10 +93,17 @@ async function authed(req: NextApiRequest, res: NextApiResponse, deps: SalesNavE
     : ((await requireExtensionAuth(req, res, { membership: mode })) as unknown as { session: ExtSession; membership?: 'active' | 'report-only' } | null);
   if (!a) return null;                                   // the middleware already answered
   const s = a.session;
+  const reportOnly = (a as { membership?: string }).membership === 'report-only';
+  // Agent E (2026-11-28): every signed call of an ACTIVE session is a heartbeat, with the session's product, so a
+  // Sales Navigator package that never polls /api/extension/commands is still seen by the Control Tower. Fire-and-
+  // forget (never blocks or fails the call); a report-only session (membership denied / unreadable) is not "alive".
+  if (!reportOnly) {
+    void (deps.heartbeat ?? ((x: ExtSession) => recordExtensionHeartbeat(x, { table: deps.store?.table })))(s).catch(() => undefined);
+  }
   const store = storeDepsFor(deps.binding ?? activeExtensionBinding, { ...(deps.store ?? {}), ...(deps.now ? { now: deps.now } : {}) });
   return {
     s, ctx: { organizationId: s.orgId, initiatedBy: s.userId }, store, now: (deps.now ?? (() => new Date()))(),
-    reportOnly: (a as { membership?: string }).membership === 'report-only',
+    reportOnly,
   };
 }
 

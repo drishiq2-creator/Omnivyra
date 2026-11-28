@@ -33,6 +33,9 @@ import { resolveAccountTier } from '@/backend/services/rpaWorker/rpaAccountTier'
 import { resolveCommunityAiPlatformPolicy, decideCommunityAiExecutionPolicy } from '@/backend/services/communityAiPlatformPolicyService';
 import { checkCommunityActionContactGovernance } from '@/backend/services/communityAiContactGovernanceGate';
 import { EXTENSION_BROWSER_INGESTION_SUSPENDED, SUSPENDED_COLLECTION_COMMANDS } from '@/backend/services/extensionIngestionSuspension';
+import { recordExtensionHeartbeat } from '@/backend/services/extensionHeartbeat';
+
+const heartbeatTable = (name: string) => supabase.from(name);
 
 const LEASE_TTL_SECONDS = 90; // longer than the extension's 30s handler timeout + retries
 
@@ -102,6 +105,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // package polls here only because redeem echoed product 'salesnav' ("this server filters by product"). Nothing
   // is read or claimed. Legacy (no product) and 'linkedin_engagement' sessions are unchanged.
   if (session.product === 'salesnav') {
+    // the Sales Navigator package is alive: its heartbeat (product 'salesnav') is what the Control Tower reads
+    void recordExtensionHeartbeat(session, { table: heartbeatTable });
     return res.status(200).json({ success: true, commands: [] });
   }
 
@@ -122,43 +127,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // the extension is alive and polling. Stamp extension_sessions.last_seen
   // so the platform-health badge can flip from 'unverified' to 'ok' as
   // soon as the extension is loaded — not only after a successful action.
-  // Best-effort: failures here must not block command dispatch.
-  //
-  // The table has no unique index on (user_id, org_id), so we can't use
-  // upsert-on-conflict. Pattern: UPDATE → if zero rows matched, INSERT.
-  void (async () => {
-    try {
-      const nowTs = new Date().toISOString();
-      const { data: updated } = await supabase
-        .from('extension_sessions')
-        .update({ last_seen: nowTs, updated_at: nowTs })
-        .eq('user_id', session.userId)
-        .eq('org_id', session.orgId)
-        .select('id')
-        .limit(1);
-
-      if (!updated || updated.length === 0) {
-        // No prior session row for this (user, org) — likely the first
-        // poll under DEV_EXTENSION_AUTH_BYPASS, where no real redeem ever
-        // ran. Insert a minimal heartbeat row so subsequent polls can
-        // UPDATE it cleanly.
-        const tokenForRow = `heartbeat:${session.userId}:${session.orgId}`;
-        await supabase.from('extension_sessions').insert({
-          user_id: session.userId,
-          org_id: session.orgId,
-          session_token: tokenForRow,
-          last_seen: nowTs,
-          expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-          created_at: nowTs,
-          updated_at: nowTs,
-        });
-      }
-    } catch (hbErr) {
-      // Heartbeat is opportunistic. If a constraint or race means we
-      // can't write, swallow — the command flow still works.
-      console.warn('[extension/commands] heartbeat write skipped:', (hbErr as Error)?.message);
-    }
-  })();
+  // Best-effort and fire-and-forget: it never blocks command dispatch.
+  // Agent E (2026-11-28): ONE writer (extensionHeartbeat.ts) records the
+  // session's PRODUCT (from the signed token) on the row, so the Control
+  // Tower can tell a Sales Navigator session from an engagement one.
+  void recordExtensionHeartbeat(session, { table: heartbeatTable });
 
   try {
     const nowIso = new Date().toISOString();

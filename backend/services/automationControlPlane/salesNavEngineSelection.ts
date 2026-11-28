@@ -60,27 +60,61 @@ export const TENANT_SESSIONS_UNAVAILABLE: TenantSessionEligibility = {
 export interface WorkerRuntimeAvailability { available(): Promise<boolean | 'unreadable'> }
 export const WORKER_RUNTIME_NOT_WIRED: WorkerRuntimeAvailability = { available: async () => false };
 
-/** Live extension sessions of the company: who, and which product build (null = not stated). */
+/**
+ * Live extension sessions of the company: who, which product package (null = not stated: a legacy session), and when
+ * its heartbeat was last seen (ISO; the unattended execution policy needs it to PROVE the session is online now).
+ */
 export interface ExtensionPresence {
-  liveSessions(organizationId: string): Promise<ReadonlyArray<{ readonly userId: string; readonly product: string | null }> | 'unreadable'>;
+  liveSessions(organizationId: string): Promise<ReadonlyArray<{
+    readonly userId: string; readonly product: string | null; readonly lastSeenAt?: string | null;
+  }> | 'unreadable'>;
 }
 
 /** A session is live when its heartbeat (extension_sessions.last_seen) is this recent (platformHealthService's window). */
 export const EXTENSION_LIVE_WINDOW_SECONDS = 600;
 
 /**
- * Default presence: extension_sessions heartbeats in the window. That table does NOT record the product the session
- * was redeemed for, so product is null and such a session is NOT eligible (product must be exactly 'salesnav').
+ * extension_sessions.last_seen is `timestamp WITHOUT time zone` holding the UTC wall time the heartbeat wrote (an ISO
+ * string with 'Z'; Postgres drops the offset). PostgREST returns it without a zone, which Date.parse would read as
+ * LOCAL time - so a zoneless value is read as UTC. Anything unparseable -> null (never "fresh").
+ */
+export function heartbeatIso(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const v = raw.trim().replace(' ', 'T');
+  const zoned = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(v) ? v : `${v}Z`;
+  const t = Date.parse(zoned);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+
+const missingColumn = (e: unknown) => {
+  const c = (e as { code?: unknown } | null)?.code;
+  return c === 'PGRST204' || c === '42703';
+};
+
+/**
+ * Default presence: extension_sessions heartbeats of THIS company in the window, with the product each heartbeat
+ * recorded (20270315000030; written by backend/services/extensionHeartbeat.ts from the SIGNED session token). Only a
+ * session whose product is exactly 'salesnav' can be eligible (evaluateEngineEligibility): a legacy (null) or
+ * 'linkedin_engagement' session is never counted as the Sales Navigator package. Until the column exists the read
+ * falls back to the pre-column select (product null -> never eligible, as before). A read failure is 'unreadable'.
  */
 export function extensionSessionsPresence(table: (n: string) => any = ownedDbTable, now: () => Date = () => new Date()): ExtensionPresence {
   return {
     async liveSessions(organizationId) {
       try {
         const since = new Date(now().getTime() - EXTENSION_LIVE_WINDOW_SECONDS * 1000).toISOString();
-        const r = await table('extension_sessions').select('user_id, last_seen').eq('org_id', organizationId).gte('last_seen', since).limit(50);
+        const read = (cols: string) => table('extension_sessions').select(cols).eq('org_id', organizationId)
+          .gte('last_seen', since).order('last_seen', { ascending: false }).limit(50);
+        let r = await read('user_id, last_seen, product');
+        if (r.error && missingColumn(r.error)) r = await read('user_id, last_seen');
         if (r.error || !Array.isArray(r.data)) return 'unreadable';
-        return (r.data as Array<{ user_id?: unknown }>).filter((x) => typeof x.user_id === 'string')
-          .map((x) => ({ userId: x.user_id as string, product: null }));
+        return (r.data as Array<{ user_id?: unknown; last_seen?: unknown; product?: unknown }>)
+          .filter((x) => typeof x.user_id === 'string')
+          .map((x) => ({
+            userId: x.user_id as string,
+            product: typeof x.product === 'string' ? x.product : null,
+            lastSeenAt: heartbeatIso(x.last_seen),
+          }));
       } catch {
         return 'unreadable';
       }
