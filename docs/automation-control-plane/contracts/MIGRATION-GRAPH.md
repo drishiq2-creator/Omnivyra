@@ -361,10 +361,63 @@ Cross-cutting:
 
 | Version | Owner | State reviewed | Verdict | Findings |
 |---|---|---|---|---|
-| 20270315000040 | Agent C | no file at 2026-11-29 (`C:/tmp/wsC2` @ e8f9ccb3e) | n/a | Review when committed |
+| 20270315000040 | Agent C | `20270315000040_usage_meter_claims.sql` + rollback at `C:/tmp/wsC2` commit **7dd28f01c** (branch wsC2/entitlement-20261129) | **NOT APPROVED. One BLOCKING (money) finding in the rollback; the forward file passes every check** | see "040 review" below |
 | 20270315000050 | Agent D | no file (`C:/tmp/wsD2` @ 6ac9c86f2) | n/a | Review when committed |
 | 20270315000070 | Agent A | no file (`C:/tmp/wsA2` @ 7d607abe2) | n/a | Review when committed |
 | 20270315000080 | Agent B | **uncommitted draft** `20270315000080_salesnav_run_submission_identity.sql` + rollback in `C:/tmp/wsB2` (read 2026-11-29) | **NOT APPROVED. One BLOCKING finding; fix it and re-submit** | see below |
+
+**040 review (Agent C, commit 7dd28f01c, read with `git show`; reviewed 2026-11-29):**
+
+Proven on local PG17. The chain R1 to R7 (run 5: the ten programme files plus 040, eleven in all) **PASSES**. For 040:
+re-apply is idempotent; the rollback equals the pre-image (twice); a re-apply after the rollback equals the post-image.
+The semantic and privilege proof is `C:/omnivyra-archive/tools/agentF/f-040-proof.sql`, with log `agentF-040-proof.log`
+in `C:/omnivyra-archive/evidence/agentF-20261129/`. The repo migration gate passes in `C:/tmp/wsC2`.
+
+- **Grants, both ways: OK.**
+  - anon and authenticated hold no table privilege, MAINTAIN included, and no column privilege.
+  - PUBLIC is absent from the table ACL.
+  - service_role holds exactly SELECT on the table.
+  - EXECUTE on both functions: service_role only, besides the owner.
+  - An `anon` call to `usage_claim_reserve` is refused with 42501.
+- **SECURITY DEFINER with `search_path = public, pg_temp` and a function-level `lock_timeout = 3s` pinned: OK** (both
+  functions).
+- **lock_timeout 5s and statement_timeout 60s for the DDL: OK.**
+- **Ordering: OK.** 040 depends only on `usage_meter_monthly` (with its `UNIQUE (organization_id, year, month)`) and on
+  `increment_usage_meter(uuid,int,int,bigint x5,numeric)`. Both are in the Production-derived baseline with exactly
+  that signature, and the preflight refuses otherwise. 040 shares no object with 020, 030 or 060. Version 040 sorts
+  before 060, and the two are independent in either order.
+- **Semantics proven:**
+  - reserve is idempotent per key (no second reservation);
+  - the quota holds, and held claims keep counting;
+  - release frees the slot;
+  - consume meters **exactly once** (the second call answers `already`, and the meter shows 1);
+  - check-only (units 0) records nothing;
+  - an invalid key is refused with 22023.
+  - Lock order is the meter row, then the claim, in both functions.
+- **F40-1 BLOCKING (money / evidence).** The rollback `DROP`s `usage_meter_claims` **with open claims inside it**. Proven:
+  it ran with 2 open (reserved/held) claims and the table was dropped. A `held` claim is an outcome-unknown unit: the
+  work may have been delivered and is not metered. Dropping it silently loses both the charge and the only record
+  that one is owed. Fix, following the house pattern (TPIG, 020): the rollback REFUSES while any row is `reserved` or
+  `held` and reports the count only. The operator settles them first (consume / release / hold resolution). A
+  `consumed`/`released` history row may be dropped, because the meter keeps consumed units (proven: the meter still
+  showed 2 after the rollback).
+- **F40-2 (must fix, minor).** The forward postcondition's table loop lists INSERT..TRIGGER but **not MAINTAIN**
+  (PG17), and it checks **no column-level** privilege. Add `MAINTAIN` when `server_version_num >= 170000`, and
+  `has_any_column_privilege` for anon/authenticated (SELECT/INSERT/UPDATE/REFERENCES), as 073 does. The live state is
+  correct (proven); only the proof is incomplete.
+- **F40-3 (question for Agent C).** `usage_claim_settle(..., 'consume')` on a `released` claim meters it without a
+  re-reserve (proven: `settled:consumed`). If `released` means "proven not done", a later consume contradicts it.
+  Metering is the honest outcome, but it should be logged or flagged so an operator sees the contradiction. Confirm
+  that this is intended.
+- **Observation (pre-existing, not a migration matter, reported to C).** `settleCommunityAction` calls
+  `logUsageEvent({ source_type: 'automation_execution' })` without a cost. `usageLedgerService.ts` (around line 319)
+  refuses cost-less non-exempt rows with a critical `pricing_missing` anomaly. The same call shape exists at base
+  9b3315b4e, so the usage_events row is probably never written either way.
+- Rollback runnability: OK. It is one transaction, sets lock/statement timeouts, has a postcondition, and leaves
+  `increment_usage_meter` untouched. A re-apply after the rollback is clean.
+
+**Verdict: NOT APPROVED until F40-1 (blocking) and F40-2 are fixed. F40-3 needs C's answer.** Agent F re-runs the
+chain and the 040 proof on the fixed commit.
 
 **080 review (draft as read on 2026-11-29):**
 - **B80-1 BLOCKING (correct sending / money: a workflow submission cannot be recorded).** The draft says "Grants:
