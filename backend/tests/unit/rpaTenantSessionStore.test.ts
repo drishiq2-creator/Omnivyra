@@ -202,7 +202,11 @@ describe('R1 tenant and provider-account isolation', () => {
 
   it('a ciphertext copied onto another tenant\'s row is refused (binding_mismatch)', async () => {
     await store.saveRpaSession(K(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
-    await store.saveRpaSession(K(ORG_B, ACCT_1), stateWith(SECRET_2), undefined, ACTOR);
+    // Review2 S3-4: the store refuses binding ACCT_1 to a second organization, so org B's
+    // own (validly sealed) row is seeded directly - the attack under test is the copy.
+    const sealedB = store.sealRpaSession(K(ORG_B, ACCT_1), stateWith(SECRET_2));
+    sessions().push({ id: 'row-b', organization_id: ORG_B, platform: 'linkedin', provider_account_id: ACCT_1,
+      storage_state: sealedB.envelope, encryption_key_id: sealedB.keyId, session_state: 'active', expires_at: null });
     expect((await store.restoreRpaSession(K(ORG_B, ACCT_1))).ok).toBe(true);
     findRow(ORG_B, ACCT_1)!.storage_state = JSON.parse(JSON.stringify(findRow(ORG_A, ACCT_1)!.storage_state));
     findRow(ORG_B, ACCT_1)!.encryption_key_id = findRow(ORG_A, ACCT_1)!.encryption_key_id;

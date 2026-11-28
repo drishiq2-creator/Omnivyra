@@ -31,7 +31,7 @@ describe('20270315000010 static contract', () => {
 
   it('extends rpa_sessions (no second session table) with guarded columns and a fail-safe default', () => {
     expect(mig).not.toMatch(/CREATE TABLE/i);
-    for (const c of ['provider_account_id text', 'encryption_key_id text', "session_state text NOT NULL DEFAULT 'reauth_required'", 'reauth_reason text', 'revoked_at timestamptz']) {
+    for (const c of ['provider_account_id text', 'encryption_key_id text', "session_state text NOT NULL DEFAULT 'reauth_required'", 'reauth_reason text', 'revoked_at timestamptz', 'bound_by_user_id uuid']) {
       expect(mig).toContain(`ALTER TABLE public.rpa_sessions ADD COLUMN IF NOT EXISTS ${c};`);
     }
   });
@@ -87,6 +87,13 @@ describe('20270315000010 static contract', () => {
     expect(mig).not.toMatch(/RAISE\s+(NOTICE|LOG|WARNING|INFO|DEBUG)/i);
     for (const e of mig.match(/RAISE EXCEPTION[^;]*;/g) ?? []) expect(e).not.toMatch(/storage_state->|cookie value/i);
     expect(mig).toContain('$post$');
+  });
+
+  it('review2 S3-4: one provider account is bound to at most one organization (partial unique index, postcondition, rollback)', () => {
+    expect(mig).toMatch(/CREATE UNIQUE INDEX IF NOT EXISTS uq_rpa_sessions_bound_account\s+ON public\.rpa_sessions \(platform, provider_account_id\)\s+WHERE session_state <> 'revoked' AND provider_account_id IS NOT NULL;/);
+    expect(mig).toContain("to_regclass('public.uq_rpa_sessions_bound_account') IS NULL");
+    expect(rb).toContain('DROP INDEX IF EXISTS public.uq_rpa_sessions_bound_account;');
+    expect(rb).toContain('DROP COLUMN IF EXISTS bound_by_user_id;');
   });
 
   it('review2 S3-8: the PUBLIC postcondition reads the ACL (aclexplode, grantee 0), not information_schema', () => {

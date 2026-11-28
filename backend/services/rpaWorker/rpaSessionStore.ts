@@ -9,6 +9,7 @@ import {
 } from '../../auth/encryptionKeyRing';
 import { ENCRYPTED_CREDENTIAL_PATTERN } from '../../security/credentialSafety';
 import { recordAuditEvent } from '../auditEventService';
+import { checkRpaSessionBinding } from './rpaSessionBinding';
 
 /**
  * RPA tenant session store (owner decision D2, 2026-11-28). Playwright's `storageState`
@@ -74,6 +75,8 @@ export type RpaSessionKey = {
 export type RpaSessionActor = {
   actorUserId?: string | null;
   source: string;
+  /** Review2 S3-4: the caller holds the org admin role (only for the saveRpaSession binding rule). */
+  actorIsAdmin?: boolean;
 };
 
 export const RPA_SESSION_ENVELOPE_FORMAT = 'omnivyra.rpa_session.v1';
@@ -383,6 +386,10 @@ export async function saveRpaSession(
 ): Promise<{ keyId: string }> {
   const k = normaliseRpaSessionKey(key);
   const now = new Date().toISOString();
+  // Review2 S3-4: never bind an account another organization holds, or overwrite
+  // another user's binding without the admin role (rpaSessionBinding). Fail closed.
+  const binding = await checkRpaSessionBinding(k, actor);
+  if (binding.ok === false) throw new Error(binding.code);
   const { envelope, keyId } = sealRpaSession(k, state);
 
   const { error } = await ownedDbTable('rpa_sessions').upsert(
@@ -400,10 +407,15 @@ export async function saveRpaSession(
       expires_at: metadata?.expires_at ?? null,
       // Saving verifies nothing: only a real verifier may stamp this.
       last_verified_at: metadata?.last_verified_at ?? null,
+      bound_by_user_id: actor.actorUserId ?? null,
       updated_at: now,
     },
     { onConflict: 'organization_id,platform,provider_account_id' },
   );
+  if (error && (error as { code?: string }).code === '23505') {
+    // uq_rpa_sessions_bound_account: another organization bound it concurrently.
+    throw new Error('RPA_SESSION_ACCOUNT_BOUND_TO_OTHER_ORG');
+  }
   if (error) {
     // The PostgREST message never carries row values for a write; keep it short anyway.
     throw new Error(`RPA_SESSION_PERSIST_FAILED:${String((error as { message?: string }).message ?? 'unknown').slice(0, 120)}`);

@@ -8,8 +8,9 @@
 --     rpa_sessions_reauth_reason_chk;
 --   * recreates uq_rpa_sessions_org_platform (organization_id, platform) and drops
 --     uq_rpa_sessions_org_platform_account;
+--   * drops uq_rpa_sessions_bound_account (review2 S3-4);
 --   * drops provider_account_id, encryption_key_id, session_state, reauth_reason,
---     revoked_at.
+--     revoked_at, bound_by_user_id.
 --
 -- NOT restored (by design):
 --   * the at-rest scrub. Plaintext was never copied anywhere and must not come back;
@@ -88,12 +89,14 @@ ALTER TABLE public.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_reauth_re
 CREATE UNIQUE INDEX IF NOT EXISTS uq_rpa_sessions_org_platform
   ON public.rpa_sessions (organization_id, platform);
 DROP INDEX IF EXISTS public.uq_rpa_sessions_org_platform_account;
+DROP INDEX IF EXISTS public.uq_rpa_sessions_bound_account;
 
 ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS provider_account_id;
 ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS encryption_key_id;
 ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS session_state;
 ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS reauth_reason;
 ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS revoked_at;
+ALTER TABLE public.rpa_sessions DROP COLUMN IF EXISTS bound_by_user_id;
 
 COMMENT ON TABLE public.rpa_sessions IS
   'Playwright storageState blobs per (org, platform). Seeded by the RPA '
@@ -103,9 +106,10 @@ DO $post$
 BEGIN
   IF to_regclass('public.uq_rpa_sessions_org_platform') IS NULL
      OR to_regclass('public.uq_rpa_sessions_org_platform_account') IS NOT NULL
+     OR to_regclass('public.uq_rpa_sessions_bound_account') IS NOT NULL
      OR EXISTS (SELECT 1 FROM information_schema.columns
                  WHERE table_schema = 'public' AND table_name = 'rpa_sessions'
-                   AND column_name IN ('provider_account_id', 'encryption_key_id', 'session_state', 'reauth_reason', 'revoked_at'))
+                   AND column_name IN ('provider_account_id', 'encryption_key_id', 'session_state', 'reauth_reason', 'revoked_at', 'bound_by_user_id'))
      OR EXISTS (SELECT 1 FROM pg_constraint
                  WHERE conrelid = 'public.rpa_sessions'::regclass
                    AND conname IN ('rpa_sessions_at_rest_chk', 'rpa_sessions_session_state_chk', 'rpa_sessions_reauth_reason_chk')) THEN
