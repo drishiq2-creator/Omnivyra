@@ -102,7 +102,11 @@ async function authed(req: NextApiRequest, res: NextApiResponse, deps: SalesNavE
   // Agent E (2026-11-28): every signed call of an ACTIVE session is a heartbeat, with the session's product, so a
   // Sales Navigator package that never polls /api/extension/commands is still seen by the Control Tower. Fire-and-
   // forget (never blocks or fails the call); a report-only session (membership denied / unreadable) is not "alive".
-  if (!reportOnly) {
+  // Round 30 legal stop: while SALESNAV_EXTENSION_LEGAL_CLEARED is not exactly 'true' NOTHING is written for these
+  // routes - no heartbeat either (presence is only read by a Control Tower that is itself stopped then).
+  let legal = false;
+  try { legal = (deps.legalCleared ?? salesNavLegalCleared)('extension') === true; } catch { legal = false; }
+  if (!reportOnly && legal) {
     void (deps.heartbeat ?? ((x: ExtSession) => recordExtensionHeartbeat(x, { table: deps.store?.table, now: deps.now })))(s).catch(() => undefined);
   }
   const store = storeDepsFor(deps.binding ?? activeExtensionBinding, { ...(deps.store ?? {}), ...(deps.now ? { now: deps.now } : {}) });

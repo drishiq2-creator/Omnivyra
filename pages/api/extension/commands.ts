@@ -34,6 +34,7 @@ import { resolveCommunityAiPlatformPolicy, decideCommunityAiExecutionPolicy } fr
 import { checkCommunityActionContactGovernance } from '@/backend/services/communityAiContactGovernanceGate';
 import { EXTENSION_BROWSER_INGESTION_SUSPENDED, SUSPENDED_COLLECTION_COMMANDS } from '@/backend/services/extensionIngestionSuspension';
 import { recordExtensionHeartbeat } from '@/backend/services/extensionHeartbeat';
+import { salesNavLegalCleared } from '@/backend/services/salesNav/gate';
 import { engagementWriteMinimumVersionPolicy, meetsMinimumVersion, readExtensionVersion } from '@/backend/services/extensionVersionPolicy';
 import { checkUsageBeforeExecution } from '@/backend/services/usageEnforcementService';
 
@@ -107,8 +108,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // package polls here only because redeem echoed product 'salesnav' ("this server filters by product"). Nothing
   // is read or claimed. Legacy (no product) and 'linkedin_engagement' sessions are unchanged.
   if (session.product === 'salesnav') {
-    // the Sales Navigator package is alive: its heartbeat (product 'salesnav') is what the Control Tower reads
-    void recordExtensionHeartbeat(session, { table: heartbeatTable });
+    // the Sales Navigator package is alive: its heartbeat (product 'salesnav') is what the Control Tower reads -
+    // written only while the Sales Navigator legal switch is exactly 'true' (round 30: nothing is written under the stop)
+    let snCleared = false;
+    try { snCleared = salesNavLegalCleared('extension') === true; } catch { snCleared = false; }
+    if (snCleared) void recordExtensionHeartbeat(session, { table: heartbeatTable });
     return res.status(200).json({ success: true, commands: [] });
   }
 

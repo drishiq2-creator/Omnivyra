@@ -166,6 +166,13 @@ describe('the Sales Navigator routes heartbeat on every signed call of an ACTIVE
     await flush();
     expect(e.ext.rows).toEqual([]);
   });
+  it('the Sales Navigator legal stop (switch not cleared): NO heartbeat is written (round 30: nothing is written)', async () => {
+    const e = env();
+    const c = call({});
+    await openRunHandler(c.req, c.res, { ...e.deps, legalCleared: () => false });
+    await flush();
+    expect(e.ext.rows).toEqual([]);
+  });
   it('a failing heartbeat never fails the call', async () => {
     const e = env();
     const c = call({});
