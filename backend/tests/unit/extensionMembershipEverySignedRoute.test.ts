@@ -527,7 +527,10 @@ describe('S-1: an outcome report for work already handed out is recorded after t
     const MEMBER_ID = 'ACwAAA1';
     const run = (over: Row = {}): Row => ({
       id: 'r1', organization_id: ORG, transport: 'extension', member_id: MEMBER_ID, status: 'running', active_route: 'extension',
-      next_page_index: 1, pending_page_index: null, pending_granted: null, ...over,
+      next_page_index: 1, pending_page_index: null, pending_granted: null,
+      // 20270315000020's column default: a run no lease was ever taken on (a LEGACY run - review 2 S4-1). The engine
+      // writes on a legacy run name lease_generation = 0, so a fixture row must carry the schema's default like the table.
+      lease_generation: 0, lease_owner: null, lease_expires_at: null, uncertain_page_index: null, ...over,
     });
     beforeEach(() => {
       mockDb.tables.salesnav_extraction_runs = [run()];
