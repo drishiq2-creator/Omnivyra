@@ -45,8 +45,11 @@
 --      cookie can sit on a revoked / reauth row).
 --   5. Unique key (organization_id, platform, provider_account_id) replaces
 --      uq_rpa_sessions_org_platform.
---   6. REVOKE ALL on rpa_sessions FROM PUBLIC, anon, authenticated (the same
---      narrowing 20270204000000 prepares; idempotent if that one is applied).
+--   6. REVOKE ALL on rpa_sessions FROM PUBLIC, anon, authenticated. The pre-image
+--      in this tree is 20260527_phase7_rpa_operations (no explicit grants: client
+--      roles hold the Supabase default privileges). A separate narrowing
+--      (20270204000000) exists only on another, unmerged branch - not in this
+--      tree; this REVOKE is idempotent if it is ever applied first.
 --      service_role keeps its grants. No functions, triggers or schedules.
 --   7. Postconditions (count-only messages).
 --

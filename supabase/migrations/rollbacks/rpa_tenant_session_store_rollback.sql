@@ -1,6 +1,9 @@
 -- ROLLBACK for 20270315000010_rpa_tenant_session_store.sql — STRUCTURE ONLY.
 --
--- Restores the pre-image of rpa_sessions' structure:
+-- Restores the pre-image of rpa_sessions' structure. The pre-image IN THIS TREE is
+-- 20260527_phase7_rpa_operations.sql (CREATE TABLE rpa_sessions, unique
+-- uq_rpa_sessions_org_platform, RLS + policy service_role_all, the table comment
+-- restored below) - the same shape supabase/_schema/baseline.sql records:
 --   * drops rpa_sessions_at_rest_chk, rpa_sessions_session_state_chk,
 --     rpa_sessions_reauth_reason_chk;
 --   * recreates uq_rpa_sessions_org_platform (organization_id, platform) and drops
@@ -12,8 +15,12 @@
 --   * the at-rest scrub. Plaintext was never copied anywhere and must not come back;
 --     invalidated rows stay markers and their organisations log in again.
 --   * client privileges. The REVOKE from PUBLIC/anon/authenticated is kept: re-granting
---     a credential table to client roles is never a rollback step (prod pre-image for
---     rpa_sessions is the 20270204000000 narrowing).
+--     a credential table to client roles is never a rollback step. (The privilege
+--     pre-image in this tree is 20260527_phase7_rpa_operations, which grants nothing
+--     explicitly: client roles held whatever the Supabase default privileges gave -
+--     D1 2026-11-10 found anon holding every table privilege. A separate narrowing,
+--     version 20270204000000, exists only on another, unmerged branch - it is NOT in
+--     this tree and is not a pre-image of anything here.)
 --   * audit_events rows written by the scrub (the record of what was invalidated).
 --
 -- REFUSES when the old key cannot hold the data: more than one row per
