@@ -428,12 +428,18 @@ export async function recordSalesNavPage(
 
 /** Park a running run in a resumable state. */
 export async function pauseSalesNavRun(
-  ctx: SalesNavCallerContext, input: { runId: string; status: SalesNavResumableStatus; code: string; retryAfterAt?: string | null },
+  ctx: SalesNavCallerContext,
+  input: {
+    runId: string; status: SalesNavResumableStatus; code: string; retryAfterAt?: string | null;
+    /** An engine's pause (the loop's cap pause, a route's reported auth_expired) applies only under its lease, or -
+     *  on a legacy run - only while the run is still unleased (LEGACY_UNLEASED). */
+    fence?: SalesNavEngineFence;
+  },
   deps: SalesNavStoreDeps = {},
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
   if (!isAllowedPause(input.status, input.code)) return 'code_not_allowed';
   const now = (deps.now ?? (() => new Date()))().toISOString();
-  return guardedUpdate(ctx.organizationId, input.runId, { status: 'running' }, {
+  return guardedUpdate(ctx.organizationId, input.runId, { status: 'running', fence: input.fence }, {
     status: input.status, status_code: input.code, retry_after_at: input.retryAfterAt ?? null,
     updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);

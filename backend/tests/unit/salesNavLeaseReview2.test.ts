@@ -133,3 +133,45 @@ describe('S4-1 rollout: lease enforcement is per run; legacy runs keep the pre-l
     expect(w.run()).toMatchObject({ status: 'completed', lease_generation: 0 });
   });
 });
+
+describe('S4-6: an unfenced caller cannot close (or pause) a lease-managed run', () => {
+  const other = (w: W): SalesNavExtensionDeps => ({ ...w.extDeps, auth: async () => ({ session: { ...SESSION, hmacNonce: 'other-tab' } }) });
+  it('/next with a wrong attestedMemberId from a NON-holder: refused at the lease, the run keeps RUNNING; control: the holder\'s mismatch closes it', async () => {
+    const w = await world();
+    await lease(w, 'claim');
+    const n = call({ attestedMemberId: 'urn:li:fsd_profile:ACoAAAsomeoneElse001', leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    await nextHandler(n.req, n.res, other(w));
+    expect(n.res._status).toBe(409);
+    expect(n.res._json.error).toBe('LEASE_FENCED');
+    expect(w.run()).toMatchObject({ status: 'running', status_code: null });
+    const stale = await decideNextPage(ctx, w.runId, { route: 'extension', attestedMemberId: 'nobody', lease: { owner: w.run().lease_owner, generation: 7 } }, w.loopDeps);
+    expect(stale).toMatchObject({ kind: 'refusal', error: 'LEASE_FENCED' });
+    expect(w.run().status).toBe('running');
+    // control: the live holder attesting a different member ends the run (the contract's member_mismatch close)
+    const mine = call({ attestedMemberId: 'urn:li:fsd_profile:ACoAAAsomeoneElse001', leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    await nextHandler(mine.req, mine.res, w.extDeps);
+    expect(mine.res._json).toMatchObject({ command: 'stop', code: 'member_mismatch' });
+    expect(w.run()).toMatchObject({ status: 'refused', status_code: 'member_mismatch' });
+  });
+  it('a route-reported close / pause from a NON-holder is refused; control: the holder closes; a legacy run keeps the pre-lease report', async () => {
+    const { closeHandler, pauseHandler } = await import('../../apiHandlers/salesNav/extensionRoutes');
+    const w = await world();
+    await lease(w, 'claim');
+    const c = call({ status: 'failed', code: 'transport_error', leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    await closeHandler(c.req, c.res, other(w));
+    expect(c.res._json.error).toBe('LEASE_FENCED');
+    const pz = call({ status: 'auth_expired', code: 'checkpoint' }, { id: w.runId });
+    await pauseHandler(pz.req, pz.res, w.extDeps);                 // no lease at all
+    expect(pz.res._json.error).toBe('LEASE_REQUIRED');
+    expect(w.run().status).toBe('running');
+    const mine = call({ status: 'failed', code: 'transport_error', leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    await closeHandler(mine.req, mine.res, w.extDeps);
+    expect(mine.res._json).toEqual({ closed: true });
+    expect(w.run()).toMatchObject({ status: 'failed', status_code: 'transport_error' });
+    // legacy run: today's build reports without a lease and it applies, exactly as before
+    const l = await world();
+    const lc = call({ status: 'failed', code: 'transport_error' }, { id: l.runId });
+    await closeHandler(lc.req, lc.res, l.extDeps);
+    expect(lc.res._json).toEqual({ closed: true });
+  });
+});

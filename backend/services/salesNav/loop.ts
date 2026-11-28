@@ -122,29 +122,31 @@ export async function decideNextPage(
   // a Cancel (or any close) STOPS the next page for every route
   if (run.status !== 'running') return { kind: 'stop', status: run.status, code: run.status_code };
 
-  if (canonicalMemberId(input.attestedMemberId) !== run.member_id) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'member_mismatch' }, store);
-    return { kind: 'stop', status: 'refused', code: 'member_mismatch' };
-  }
-  const gate = await (deps.gate ?? salesNavRouteGate)(ctx, input.route);
-  if (!gate.allowed) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed' }, store);
-    return { kind: 'stop', status: 'refused', code: 'gate_closed' };
-  }
-  const pageIndex = run.next_page_index;
-  const commanded = pageUrlFor(run.canonical_url, pageIndex);
-  if (!commanded) {
-    await closeSalesNavRun(ctx, { runId: run.id, status: 'failed', code: 'internal_error' }, store);
-    return { kind: 'stop', status: 'failed', code: 'internal_error' };
-  }
-  // the lease LAST before the cap is touched: the stops above only END work (safe for any caller of the route);
-  // a reservation, or a re-issue of one, is made only for the live holder at the presented generation. A LEGACY run
-  // (S4-1) is reserved under LEGACY_UNLEASED instead: applies only while the run is still unleased.
+  // Review 2 S4-6: on a lease-managed run the lease comes FIRST - before any decision that WRITES (the member-mismatch,
+  // gate and command closes below). The member-mismatch close is decided from the request BODY (attestedMemberId),
+  // so an unfenced caller (a lapsed or superseded holder, another instance) must not be able to trigger it: it is
+  // refused here and changes nothing. Every close below also carries the fence, so it applies only for the live
+  // holder. A legacy run (S4-1) keeps the pre-lease order; its closes carry LEGACY_UNLEASED.
   let lease: SalesNavEngineFence = LEGACY_UNLEASED;
   if (isLeaseManaged(run)) {
     const held = await leaseOrRefusal(ctx, run, input.lease, store);
     if (isRefusal(held)) return held;
     lease = held;
+  }
+  if (canonicalMemberId(input.attestedMemberId) !== run.member_id) {
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'member_mismatch', fence: lease }, store);
+    return { kind: 'stop', status: 'refused', code: 'member_mismatch' };
+  }
+  const gate = await (deps.gate ?? salesNavRouteGate)(ctx, input.route);
+  if (!gate.allowed) {
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed', fence: lease }, store);
+    return { kind: 'stop', status: 'refused', code: 'gate_closed' };
+  }
+  const pageIndex = run.next_page_index;
+  const commanded = pageUrlFor(run.canonical_url, pageIndex);
+  if (!commanded) {
+    await closeSalesNavRun(ctx, { runId: run.id, status: 'failed', code: 'internal_error', fence: lease }, store);
+    return { kind: 'stop', status: 'failed', code: 'internal_error' };
   }
 
   let granted: number;
@@ -158,7 +160,7 @@ export async function decideNextPage(
     const quota = await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested) }, store);
     if (quota.granted <= 0) {
       // ONLY the quota granting 0 pauses for the cap (never a computed 0)
-      await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap' }, store);
+      await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap', fence: lease }, store);
       return { kind: 'paused', status: 'paused_daily_cap', code: 'daily_cap', resumesAt: nextUtcMidnight(now) };
     }
     granted = Math.min(MAX_SALESNAV_PAGE, quota.granted);
@@ -331,9 +333,25 @@ export const ROUTE_REPORTABLE_CLOSES = [
 
 export type ReportResult = { readonly kind: 'ok' } | { readonly kind: 'already_closed' } | LoopRefusal;
 
+/**
+ * Review 2 S4-6: a ROUTE's stop report (pause / close) on a lease-managed run is accepted only from the holder of the
+ * presented lease - checked against the loaded row (no renew: stopping needs no more time) and then carried as the
+ * write's fence, so the database re-checks it atomically. A legacy run (S4-1) keeps the pre-lease behaviour; its
+ * write carries LEGACY_UNLEASED. A USER's Cancel (uiRoutes / the extension cancel) is not a route report: unfenced.
+ */
+function reportFence(run: SalesNavRunRow, lease: unknown, now: Date): SalesNavEngineFence | LoopRefusal {
+  if (!isLeaseManaged(run)) return LEGACY_UNLEASED;
+  if (!isRunLease(lease)) return { kind: 'refusal', http: 409, error: 'LEASE_REQUIRED' };
+  const exp = Date.parse(String(run.lease_expires_at ?? ''));
+  const held = run.lease_owner === lease.owner && Number(run.lease_generation) === lease.generation
+    && Number.isFinite(exp) && exp > now.getTime();
+  return held ? lease : { kind: 'refusal', http: 409, error: 'LEASE_FENCED', extra: { reason: 'lease_lost' } };
+}
+
 /** A route reports LinkedIn logged out / checkpoint: the run STOPS (auth_expired) and the user is told. */
 export async function reportPause(
-  ctx: SalesNavCallerContext, runId: string | undefined, input: { route: BrowserRoute; status: unknown; code: unknown },
+  ctx: SalesNavCallerContext, runId: string | undefined,
+  input: { route: BrowserRoute; status: unknown; code: unknown; lease?: unknown },
   deps: SalesNavLoopDeps = {},
 ): Promise<ReportResult> {
   const store = deps.store ?? {};
@@ -342,7 +360,9 @@ export async function reportPause(
   if (loaded.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE' };
   // a route reports ONLY auth_expired; the daily-cap pause is the server's (decideNextPage)
   if (input.status !== 'auth_expired') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
-  const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status: 'auth_expired', code: String(input.code) }, store);
+  const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
+  if (isRefusal(fence)) return fence;
+  const r = await pauseSalesNavRun(ctx, { runId: loaded.id, status: 'auth_expired', code: String(input.code), fence }, store);
   if (r === 'ok') return { kind: 'ok' };
   if (r === 'code_not_allowed') return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
   if (r === 'unreadable') return { kind: 'refusal', http: 503, error: 'STORE_UNREADABLE' };
@@ -352,7 +372,7 @@ export async function reportPause(
 /** A route reports a terminal outcome from the allowlist; the status comes from the matched pair, never a cast. */
 export async function reportClose(
   ctx: SalesNavCallerContext, runId: string | undefined,
-  input: { route: BrowserRoute; status: unknown; code: unknown; retryAfterAt?: unknown }, deps: SalesNavLoopDeps = {},
+  input: { route: BrowserRoute; status: unknown; code: unknown; retryAfterAt?: unknown; lease?: unknown }, deps: SalesNavLoopDeps = {},
 ): Promise<ReportResult> {
   const store = deps.store ?? {};
   const loaded = await runOrRefusal(ctx.organizationId, runId, store);
@@ -360,9 +380,11 @@ export async function reportClose(
   if (loaded.active_route !== input.route) return { kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE' };
   const pair = ROUTE_REPORTABLE_CLOSES.find(([s, c]) => s === input.status && c === input.code);
   if (!pair) return { kind: 'refusal', http: 422, error: 'CODE_NOT_ALLOWED' };
+  const fence = reportFence(loaded, input.lease, (deps.now ?? (() => new Date()))());
+  if (isRefusal(fence)) return fence;
   const r = await closeSalesNavRun(ctx, {
     runId: loaded.id, status: pair[0], code: pair[1],
-    retryAfterAt: typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null,
+    retryAfterAt: typeof input.retryAfterAt === 'string' ? input.retryAfterAt : null, fence,
   }, store);
   if (r === 'ok') return { kind: 'ok' };
   if (r === 'unreadable') return { kind: 'refusal', http: 503, error: 'STORE_UNREADABLE' };

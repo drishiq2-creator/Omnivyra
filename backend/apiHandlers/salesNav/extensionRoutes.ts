@@ -255,7 +255,7 @@ export async function pauseHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!a) return;
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
   const b = body(req);
-  return report(res, await reportPause(a.ctx, runIdOf(req), { route: 'extension', status: b.status, code: b.code }, loopDeps(deps, a.store)), { paused: true });
+  return report(res, await reportPause(a.ctx, runIdOf(req), { route: 'extension', status: b.status, code: b.code, lease: leaseOf(a.s, b) }, loopDeps(deps, a.store)), { paused: true });
 }
 
 export async function closeHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
@@ -265,7 +265,7 @@ export async function closeHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
   const b = body(req);
   return report(res, await reportClose(a.ctx, runIdOf(req),
-    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt }, loopDeps(deps, a.store)), { closed: true });
+    { route: 'extension', status: b.status, code: b.code, retryAfterAt: b.retryAfterAt, lease: leaseOf(a.s, b) }, loopDeps(deps, a.store)), { closed: true });
 }
 
 // -- POST /runs/:id/cancel (extension half) -----------------------------------------------------------------------
