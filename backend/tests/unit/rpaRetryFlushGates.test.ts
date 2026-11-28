@@ -203,6 +203,20 @@ describe('RPA retry flush gates (H-2)', () => {
     expect(tables.rpa_retry_queue[0].last_error).toBe('RPA_RETRY_ACTION_UNREADABLE');
   });
 
+  it('S-2: a row someone holds a dispatch lease on (e.g. a manual execute in flight) is not re-run', async () => {
+    seed({ status: 'approved', approved_at: '2026-11-01T00:00:00Z', dispatch_lease_id: 'manual-lease', dispatch_lease_holder_id: 'community_ai_manual_execute' });
+    await rpaSchedulerHooks.flushRetries();
+    expect(runRpaScript).not.toHaveBeenCalled();
+    expect(tables.rpa_retry_queue[0].last_error).toBe('RPA_RETRY_ACTION_LEASED');
+  });
+
+  it('S-2 CONTROL: the same row with its lease released runs', async () => {
+    seed({ status: 'approved', approved_at: '2026-11-01T00:00:00Z', dispatch_lease_id: null });
+    const out = await rpaSchedulerHooks.flushRetries();
+    expect(out.succeeded).toBe(1);
+    expect(runRpaScript).toHaveBeenCalledTimes(1);
+  });
+
   it('approved action: executed exactly once, retry row tombstoned (Phase C), a second flush runs nothing', async () => {
     seed({ status: 'failed', approved_at: '2026-11-01T00:00:00Z' });
     const first = await rpaSchedulerHooks.flushRetries();

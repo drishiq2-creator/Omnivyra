@@ -80,8 +80,11 @@ jest.mock('../../services/rbacService', () => ({ enforceRole: async () => ({ use
 jest.mock('../../services/rbac/communityAiCapabilities', () => ({
   COMMUNITY_AI_CAPABILITIES: { EXECUTE_ACTIONS: ['SUPER_ADMIN'] },
 }));
+// UPDATED (F-FU1, owner 2026-11-27): bulk-ai-reply now reads the switch via the
+// strict, fail-closed readBulkReplyEnabled instead of getControls.
 jest.mock('../../services/engagementGovernanceService', () => ({
-  getControls: async () => ({ bulk_reply_enabled: true, ai_suggestions_enabled: true }),
+  readBulkReplyEnabled: async () => true,
+  EngagementControlsUnreadableError: class EngagementControlsUnreadableError extends Error {},
 }));
 jest.mock('../../services/engagementAiAssistantService', () => ({
   generateReplySuggestions: async () => ({ suggested_replies: [{ text: 'Sending details now.' }] }),
@@ -147,8 +150,16 @@ describe('§3 per-platform dispatch mode is server-resolved', () => {
   });
 
   it('DM dispatch is browser-mode where supported, never silent API', () => {
-    for (const p of ['linkedin', 'facebook', 'instagram', 'twitter']) {
+    // UPDATED (FIX-3, owner 2026-11-27): only LinkedIn has a verified extension DM
+    // handler; facebook/instagram/twitter dm were pinned browser here, defending
+    // the defect (extension 1.5.1 refuses non-LinkedIn; no API DM path). They are
+    // now unsupported, with no mode at all.
+    for (const p of ['linkedin']) {
       expect((resolveEngagementCapability(p, 'dm') as { mode?: string }).mode).toBe('browser');
+    }
+    for (const p of ['facebook', 'instagram', 'twitter']) {
+      expect(resolveEngagementCapability(p, 'dm').status).toBe('unsupported');
+      expect((resolveEngagementCapability(p, 'dm') as { mode?: string }).mode).toBeUndefined();
     }
     for (const p of ['youtube', 'reddit']) {
       expect(resolveEngagementCapability(p, 'dm').status).toBe('unsupported');

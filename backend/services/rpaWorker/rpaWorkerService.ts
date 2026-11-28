@@ -267,7 +267,7 @@ export async function checkRpaRetryAuthorised(task: RpaTask): Promise<RpaRetryGa
   let row: Record<string, any> | null = null;
   try {
     const { data, error } = await ownedDbTable('community_ai_actions')
-      .select('id, organization_id, status, approved_at, platform, action_type, target_id')
+      .select('id, organization_id, status, approved_at, platform, action_type, target_id, dispatch_lease_id')
       .eq('id', task.action_id)
       .eq('organization_id', task.organization_id)
       .maybeSingle();
@@ -281,6 +281,13 @@ export async function checkRpaRetryAuthorised(task: RpaTask): Promise<RpaRetryGa
   }
   if (!RPA_RETRY_REEXECUTABLE_STATUSES.has(String(row.status ?? ''))) {
     return { ok: false, reason: 'RPA_RETRY_ACTION_NOT_RETRYABLE' };
+  }
+  // S-2: a row someone holds a dispatch lease on (the manual execute route,
+  // the scheduler, the extension) is theirs; a lease expired unreleased means
+  // the outcome is unknown. Either way: not re-run here (not terminal: the
+  // lease may be released). Read-side only; see execute.ts header.
+  if (row.dispatch_lease_id != null) {
+    return { ok: false, reason: 'RPA_RETRY_ACTION_LEASED' };
   }
   const decision = decideCommunityAiExecutionPolicy(resolution, {
     initiator: 'rpa_retry',
