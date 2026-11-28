@@ -25,6 +25,8 @@ import { pageUrlFor } from '../../services/salesNav/contract';
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
 import { nextHandler, pagesHandler, leaseHandler, type SalesNavExtensionDeps } from '../../apiHandlers/salesNav/extensionRoutes';
 import { createSalesNavPlaywrightReader, readerResultToPage, type ReaderPage } from '../../services/rpaWorker/salesNavPlaywrightReader';
+import { secureTargetDouble } from '../helpers/secureBrowserDouble';
+import { createSecureContext } from '../../services/browserSecurity/secureBrowserContext';
 import { loadSalesNavReaderScript } from '../../services/rpaWorker/salesNavReaderScript';
 import {
   __setBrowserRuntimeEnvForTests, launchBrowser, openBrowserCount, releaseBrowserResources,
@@ -151,10 +153,13 @@ async function driveAsExtension(w: W, pages: Map<string, string>): Promise<numbe
   return submitted;
 }
 
+/** The reader's own stop object (lib/salesnav/salesNavPageReader.js `stop`). */
+const stopOf = (outcome: string, code: string) => ({ ok: true, outcome, outcome_code: code, leads: [], has_next_page: null, list_total: null, reader_version: 'snr-1' });
+
 describe('the Playwright reader mapping is the extension\'s (pure)', () => {
   it.each([
-    [{ ok: true, outcome: 'unknown', outcome_code: 'PAGE_POSITION_MISMATCH', reader_version: 'snr-1' }, 'page_position_mismatch'],
-    [{ ok: true, outcome: 'unknown', outcome_code: 'PAGE_NOT_RECOGNISED', reader_version: 'snr-1' }, 'structure_unrecognised'],
+    [stopOf('unknown', 'PAGE_POSITION_MISMATCH'), 'page_position_mismatch'],
+    [stopOf('unknown', 'PAGE_NOT_RECOGNISED'), 'structure_unrecognised'],
     [{ ok: true, outcome: 'something_new', reader_version: 'snr-1' }, 'page_unconfirmed'],
   ])('%j -> unknown %s, no leads', (r, code) => {
     const stops: unknown[] = [];
@@ -164,17 +169,30 @@ describe('the Playwright reader mapping is the extension\'s (pure)', () => {
   // Agent E: these used to be submitted as unknown/page_unconfirmed (the driver had no pause/close channel); they are
   // now the extension's own /pause and /close (li15Worker.js snOutcomeCall), reported by the driver under its lease
   it.each([
-    [{ ok: true, outcome: 'auth_expired', outcome_code: 'LOGIN_OR_CHECKPOINT' }, LIST, { engineStop: 'pause', status: 'auth_expired', code: 'logged_out' }],
-    [{ ok: true, outcome: 'auth_expired' }, 'https://www.linkedin.com/checkpoint/challenge/x', { engineStop: 'pause', status: 'auth_expired', code: 'checkpoint' }],
-    [{ ok: true, outcome: 'rate_limited' }, LIST, { engineStop: 'close', status: 'rate_limited', code: 'site_rate_limit' }],
-    [{ ok: true, outcome: 'refused', outcome_code: 'MEMBER_MISMATCH' }, LIST, { engineStop: 'close', status: 'refused', code: 'member_mismatch' }],
-    [{ ok: true, outcome: 'refused', outcome_code: 'OFF_LIST' }, LIST, { engineStop: 'close', status: 'refused', code: 'url_not_allowed' }],
-    [null, LIST, { engineStop: 'close', status: 'failed', code: 'internal_error' }],
+    // the reader's own stop shape (salesNavPageReader.js stop()): no leads, no data, its version
+    [stopOf('auth_expired', 'LOGIN_OR_CHECKPOINT'), LIST, { engineStop: 'pause', status: 'auth_expired', code: 'logged_out' }],
+    [stopOf('auth_expired', 'LOGIN_OR_CHECKPOINT'), 'https://www.linkedin.com/checkpoint/challenge/x', { engineStop: 'pause', status: 'auth_expired', code: 'checkpoint' }],
+    [stopOf('rate_limited', 'LINKEDIN_RATE_NOTICE'), LIST, { engineStop: 'close', status: 'rate_limited', code: 'site_rate_limit' }],
+    [stopOf('refused', 'MEMBER_MISMATCH'), LIST, { engineStop: 'close', status: 'refused', code: 'member_mismatch' }],
+    [stopOf('refused', 'OFF_ALLOWLIST_REDIRECT'), LIST, { engineStop: 'close', status: 'refused', code: 'url_not_allowed' }],
+    [{ ok: false, code: 'PARAMS_OUT_OF_BOUNDS', message: 'x', reader_version: 'snr-1' }, LIST, { engineStop: 'close', status: 'failed', code: 'internal_error' }],
   ])('%j at %s -> the extension stop %j (never a page with leads)', (r, finalUrl, stop) => {
     expect(readerResultToPage(r as never, finalUrl, 0)).toMatchObject(stop);
   });
+  // Agent E (RESULT-REPORTING.md 4): an envelope that is not the reader's exact shape is NEVER trusted: unknown /
+  // page_unconfirmed, no stop and no leads - including shapes that used to be accepted loosely
+  it.each([
+    ['null', null],
+    ['a stop without its version', { ok: true, outcome: 'auth_expired', outcome_code: 'LOGIN_OR_CHECKPOINT', leads: [] }],
+    ['an outcome/code pair the reader never emits', { ...stopOf('refused', 'OFF_LIST') }],
+    ['a stop that carries leads', { ...stopOf('rate_limited', 'LINKEDIN_RATE_NOTICE'), leads: [{ lead_key: 'x' }] }],
+    ['an unknown reader failure code', { ok: false, code: 'SOMETHING', reader_version: 'snr-1' }],
+    ['an extra top-level key', { ...stopOf('rate_limited', 'LINKEDIN_RATE_NOTICE'), injected: true }],
+  ])('%s -> unknown/page_unconfirmed', (_n, r) => {
+    expect(readerResultToPage(r as never, LIST, 0)).toMatchObject({ outcome: 'unknown', unknownCode: 'page_unconfirmed', leads: [] });
+  });
   it('a missing reader script refuses BEFORE any run is driven (no reservation consumed)', () => {
-    expect(createSalesNavPlaywrightReader({ page: jsdomPage(new Map()), actingMemberUrn: URN, urlKind: 'lead_list', readerScript: () => null }))
+    expect(createSalesNavPlaywrightReader({ target: secureTargetDouble(jsdomPage(new Map())), actingMemberUrn: URN, urlKind: 'lead_list', readerScript: () => null }))
       .toEqual({ ok: false, code: 'RPA_SALESNAV_READER_MISSING' });
   });
 });
@@ -185,7 +203,7 @@ describe('driver + Playwright reader over the JSDOM page double (always runs)', 
     const rpaWorld = await world();
     expect((await toRpa(rpaWorld)).outcome).toBe('handed_off');
     const page = jsdomPage(pages);
-    const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
+    const reader = createSalesNavPlaywrightReader({ target: secureTargetDouble(page), actingMemberUrn: URN, urlKind: 'lead_list' });
     if (reader.ok === false) throw new Error(reader.code);
     const d = await driveRunUnderLease(ctx, rpaWorld.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, rpaWorld.loopDeps);
     expect(d).toEqual({ stoppedBy: 'stop:completed', pagesSubmitted: 3, released: true });
@@ -201,7 +219,7 @@ describe('driver + Playwright reader over the JSDOM page double (always runs)', 
     const w = await world();
     await toRpa(w);
     const stops: unknown[] = [];
-    const reader = createSalesNavPlaywrightReader({ page: jsdomPage(fixtures(3, 'urn:li:fsd_profile:ACoAAAintruderMem01')), actingMemberUrn: URN, urlKind: 'lead_list', onStop: (s) => stops.push(s) });
+    const reader = createSalesNavPlaywrightReader({ target: secureTargetDouble(jsdomPage(fixtures(3, 'urn:li:fsd_profile:ACoAAAintruderMem01'))), actingMemberUrn: URN, urlKind: 'lead_list', onStop: (s) => stops.push(s) });
     if (reader.ok === false) throw new Error(reader.code);
     const d = await driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, w.loopDeps);
     expect(d.stoppedBy).toBe('close:refused');
@@ -212,7 +230,7 @@ describe('driver + Playwright reader over the JSDOM page double (always runs)', 
   it('the driver never reads a run it does not hold: the extension holds it -> lease:engine_not_selected, nothing navigated', async () => {
     const w = await world();
     const page = jsdomPage(fixtures(3));
-    const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
+    const reader = createSalesNavPlaywrightReader({ target: secureTargetDouble(page), actingMemberUrn: URN, urlKind: 'lead_list' });
     if (reader.ok === false) throw new Error(reader.code);
     expect((await claimRunLease(ctx, w.runId, { engine: 'extension', owner: extensionLeaseOwner(SESSION, INSTANCE) as string }, w.store)).outcome).toBe('claimed');
     const d = await driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, w.loopDeps);
@@ -252,8 +270,13 @@ describeChromium('REAL Chromium, synthetic pages served by the test (no network)
     });
     let context: any = null;
     let page: any = null;
+    let secureTarget: any = null;
     try {
-      context = await (browser as any).newContext({ serviceWorkers: 'block' });
+      // Agent E: THE secure context (browserSecurity/createSecureContext: policy, route guard, CDP isolated world); the
+      // fixtures are a route registered AFTER it, so it runs first and falls back to the guard for anything else
+      const secure = await createSecureContext(browser, { purpose: 'salesnav_read' });
+      context = secure.context;
+      page = secure.page;
       await context.route('**/*', (route: any) => {
         const u = route.request().url();
         const html = pages.get(u);
@@ -261,11 +284,11 @@ describeChromium('REAL Chromium, synthetic pages served by the test (no network)
         aborted.push(u);
         return route.abort('blockedbyclient');
       });
-      page = await context.newPage();
+      secureTarget = secure.target;
 
       const w = await world();
       await toRpa(w);
-      const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
+      const reader = createSalesNavPlaywrightReader({ target: secureTarget, actingMemberUrn: URN, urlKind: 'lead_list' });
       if (reader.ok === false) throw new Error(reader.code);
       const d = await driveRunUnderLease(ctx, w.runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1' }, w.loopDeps);
       expect(d).toEqual({ stoppedBy: 'stop:completed', pagesSubmitted: 2, released: true });

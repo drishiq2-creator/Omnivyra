@@ -33,11 +33,13 @@ jest.mock('../../services/rpaWorker/rpaArtifactStore', () => ({
 // Workstream B: the runner verifies the page's logged-in account before any step; this suite classifies outcomes
 // AFTER that gate, so the identity verdict is 'match' here (the gate itself: rpaSessionIdentity.test.ts).
 jest.mock('../../services/rpaWorker/rpaSessionIdentity', () => ({
-  verifyRpaSessionIdentity: jest.fn(async () => ({ verdict: 'match' })),
+  RPA_IDENTITY_PROBED_PLATFORMS: new Set(['linkedin']),
+  verifyIdentityOnNeutralPage: jest.fn(async () => ({ verdict: 'match' })),
 }));
 
 import { runRpaScript, type RpaScript } from '../../services/rpaWorker/rpaPlaywrightRunner';
 import * as rpaEnv from '../../services/rpaWorker/rpaEnv';
+import { secureBrowserDouble } from '../helpers/secureBrowserDouble';
 
 const page = {
   goto: jest.fn(async () => undefined),
@@ -46,10 +48,8 @@ const page = {
   close: jest.fn(async () => undefined),
   keyboard: { insertText: jest.fn(async () => undefined) },
 };
-const launch = jest.fn(async () => ({
-  newContext: async () => ({ newPage: async () => page, close: async () => undefined }),
-  close: async () => undefined,
-}));
+// Agent E: the runner opens its page through browserSecurity/createSecureContext; the double adds those surfaces.
+const launch = jest.fn(async () => secureBrowserDouble(page).browser);
 
 const task = {
   tenant_id: 'org-1', organization_id: 'org-1', platform: 'linkedin', action_type: 'like' as const,

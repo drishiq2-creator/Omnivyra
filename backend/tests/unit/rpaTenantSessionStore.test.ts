@@ -12,6 +12,7 @@
  *
  * Every fixture is synthetic. No database, no network, no browser, no real site.
  */
+import { secureBrowserDouble } from '../helpers/secureBrowserDouble';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -112,7 +113,8 @@ jest.mock('../../services/rpaWorker/rpaArtifactStore', () => ({ saveRpaArtifact:
 // Workstream B: the runner verifies the page's logged-in account before any step; R4 here is about WHICH stored
 // state is handed to Playwright, so the identity verdict is 'match' (the gate itself: rpaSessionIdentity.test.ts).
 jest.mock('../../services/rpaWorker/rpaSessionIdentity', () => ({
-  verifyRpaSessionIdentity: jest.fn(async () => ({ verdict: 'match' })),
+  RPA_IDENTITY_PROBED_PLATFORMS: new Set(['linkedin']),
+  verifyIdentityOnNeutralPage: jest.fn(async () => ({ verdict: 'match' })),
 }));
 jest.mock('../../services/rpaWorker/rpaCancellationChecker', () => {
   class RpaCancelledError extends Error {}
@@ -366,8 +368,8 @@ describe('R4 restoration verifies identity before Playwright', () => {
     close: jest.fn(async () => undefined),
   });
   const browserWith = (p: ReturnType<typeof page>, contexts: unknown[]) => ({
-    newContext: jest.fn(async (opts: unknown) => { contexts.push(opts); return { newPage: async () => p, close: async () => undefined }; }),
-    close: async () => undefined,
+    // Agent E: the secure-context double (browserSecurity/createSecureContext surfaces); every newContext is recorded
+    ...secureBrowserDouble(p, { onNewContext: (opts) => contexts.push(opts) }).browser,
   });
   const task = (account?: string) => ({
     tenant_id: ORG_A, organization_id: ORG_A, platform: 'linkedin', action_type: 'like' as const,
@@ -383,7 +385,8 @@ describe('R4 restoration verifies identity before Playwright', () => {
     mockLaunch.mockResolvedValue(browserWith(page('https://www.linkedin.com/feed/'), contexts));
     const r = await runRpaScript(task(ACCT_2), SCRIPT);
     expect(r.success).toBe(true);
-    expect(contexts).toEqual([{ storageState: stateWith(SECRET_2) }]);
+    // exactly that state, in ONE policy-enforced context (service workers blocked, no downloads, no permissions)
+    expect(contexts).toEqual([{ storageState: stateWith(SECRET_2), serviceWorkers: 'block', acceptDownloads: false, permissions: [], bypassCSP: false, ignoreHTTPSErrors: false }]);
   });
 
   it('a task that names no provider account is refused before any browser launch (review2 S3-3: own code + metric)', async () => {
@@ -484,12 +487,13 @@ describe('R5 expiry, reauthentication-required and login wall', () => {
       goto: jest.fn(async () => undefined), waitForTimeout: jest.fn(async () => undefined),
       url: () => 'https://www.linkedin.com/authwall?trk=fake', screenshot: jest.fn(), close: jest.fn(async () => undefined),
     };
-    mockLaunch.mockResolvedValue({ newContext: async () => ({ newPage: async () => p, close: async () => undefined }), close: async () => undefined });
+    mockLaunch.mockResolvedValue(secureBrowserDouble(p).browser);
     const r = await runRpaScript(
       { tenant_id: ORG_A, organization_id: ORG_A, platform: 'linkedin', action_type: 'like', target_url: 'https://www.linkedin.com/feed/update/urn:li:activity:1/', action_id: 'act-1', provider_account_id: ACCT_1 },
       { targetUrl: 'https://www.linkedin.com/feed/update/urn:li:activity:1/', steps: [{ kind: 'click', selectors: [{ css: 'button.like' }] }] },
     );
-    expect(r).toEqual({ success: false, error: 'RPA_SESSION_LOGIN_WALL' });
+    // Agent E: terminal (a retry cannot succeed on a wiped session); the target was requested here (identity mocked)
+    expect(r).toEqual({ success: false, terminal: true, target_visited: true, error: 'RPA_SESSION_LOGIN_WALL' });
     expect(mockResolveSelector).not.toHaveBeenCalled();
     expect(findRow(ORG_A, ACCT_1)!.session_state).toBe('reauth_required');
     expect(findRow(ORG_A, ACCT_1)!.reauth_reason).toBe('login_wall');

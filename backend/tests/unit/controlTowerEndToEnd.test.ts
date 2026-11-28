@@ -23,6 +23,7 @@ import { claimRunLease, handoffRunLease, instanceLeaseOwner, workerLeaseOwner } 
 import { pageUrlFor } from '../../services/salesNav/contract';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { createSalesNavPlaywrightReader, type ReaderPage } from '../../services/rpaWorker/salesNavPlaywrightReader';
+import { secureTargetDouble } from '../helpers/secureBrowserDouble';
 import { loadSalesNavReaderScript } from '../../services/rpaWorker/salesNavReaderScript';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
@@ -180,7 +181,7 @@ async function driveAsExtension(w: W, runId: string, pages: Map<string, string>,
 }
 async function driveAsPlaywright(w: W, runId: string, pages: Map<string, string>, extra: Record<string, unknown> = {}, loop: Record<string, unknown> = {}) {
   const page = jsdomPage(pages);
-  const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
+  const reader = createSalesNavPlaywrightReader({ target: secureTargetDouble(page), actingMemberUrn: URN, urlKind: 'lead_list' });
   if (reader.ok === false) throw new Error(reader.code);
   const d = await driveRunUnderLease(ctx, runId, { engine: 'rpa', owner: WORKER, attestedMemberId: URN, readPage: reader.readPage, readerVersion: 'snr-1', ...extra }, w.loopDeps(loop));
   return { d, page };

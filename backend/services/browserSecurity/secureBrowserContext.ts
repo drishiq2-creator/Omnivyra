@@ -1,0 +1,197 @@
+import type { BrowserLaunchProxy } from '../browserRuntime/browserLauncher';
+import { startEgressProxy, type EgressProxyHandle, type EgressProxyOptions } from './egressProxy';
+import { createIsolatedEvaluator, type IsolatedEvaluator } from './isolatedPageEval';
+import {
+  isAllowedNavigation, isAllowedSubresourceHost, isIpLiteralHost, redactUrlsInText, type BrowsingPurpose,
+} from './navigationPolicy';
+
+/**
+ * Agent E (RESULT-REPORTING.md sections 3.1-3.3, 6): the ONLY way an automation page is opened, navigated and read.
+ *
+ *   secureLaunchOptions(purpose)  starts the egress proxy (egressProxy.ts) and returns the launch options that force
+ *                                 every connection through it (proxy + bypass '<-loopback>', no non-proxied UDP for
+ *                                 WebRTC, no QUIC). Passed to browserLauncher.launchBrowser's EXISTING proxy/extraArgs
+ *                                 options - the reconcile-scope launcher is not changed.
+ *   createSecureContext(browser)  ONE context per (organization, platform, provider account) and task / drive, never
+ *                                 persistent, never shared: service workers blocked, downloads off, no permissions;
+ *                                 a route guard (scheme / IP literal / host allow-list; main-frame navigations against
+ *                                 the NAVIGATION allow-list); WebSockets filtered; popups closed; every main-frame
+ *                                 navigation request recorded (redirect hops included) so the caller can check EVERY
+ *                                 hop; a CDP session for the isolated-world evaluator.
+ *   target.navigate(url)          the one sanctioned page.goto (scripts/check-outbound-ssrf.js allows `.goto(<var>)`
+ *                                 nowhere else). Never throws; it reports facts (hops, network URL, page URL, status)
+ *                                 and the caller decides.
+ * Nothing here logs a URL's query, a cookie, the storage state or page content.
+ */
+
+export interface SecureNavResult {
+  readonly kind: 'loaded' | 'failed';
+  /** Every main-frame navigation request of this navigation, in order (the commanded URL first, then redirect hops). */
+  readonly hops: readonly string[];
+  /** The final network response URL (history.pushState cannot change it), or null without a response. */
+  readonly networkUrl: string | null;
+  /** page.url() after the navigation. */
+  readonly pageUrl: string;
+  readonly status: number | null;
+  /** Redacted (origin + path only) error text of a failed navigation. */
+  readonly error?: string;
+}
+
+/** What a reader / identity check needs from a page. Doubles implement it in tests; production gets it from here. */
+export interface SecureBrowsingTarget {
+  isClosed(): boolean;
+  navigate(url: string, timeoutMs: number): Promise<SecureNavResult>;
+  readonly evaluator: IsolatedEvaluator;
+}
+
+export interface SecureLaunch {
+  readonly proxy: BrowserLaunchProxy;
+  readonly extraArgs: readonly string[];
+  readonly egress: EgressProxyHandle;
+}
+
+/** Chromium switches that keep traffic on the proxy (UNVERIFIED switch set on Chromium 147: the WebRTC test asserts it). */
+export const SECURE_BROWSER_ARGS: readonly string[] = Object.freeze([
+  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--disable-quic',
+]);
+
+/** Start the egress proxy for `purpose` and return the launch options that route every connection through it. */
+export async function secureLaunchOptions(
+  purpose: BrowsingPurpose, proxyOverrides: Partial<EgressProxyOptions> = {},
+): Promise<SecureLaunch> {
+  const egress = await startEgressProxy({ allowHost: (h) => isAllowedSubresourceHost(purpose, h), ...proxyOverrides });
+  return { proxy: { server: egress.server, bypass: '<-loopback>' }, extraArgs: SECURE_BROWSER_ARGS, egress };
+}
+
+/** PURE: may this request leave the browser? (the route guard's rule; the proxy re-checks every connection) */
+export function requestAllowed(purpose: BrowsingPurpose, url: string, mainFrameNavigation: boolean): boolean {
+  let u: URL;
+  try { u = new URL(url); } catch { return false; }
+  if (mainFrameNavigation) return isAllowedNavigation(purpose, url);
+  if (u.protocol === 'data:' || u.protocol === 'blob:') return true;
+  if (u.protocol !== 'https:' && u.protocol !== 'wss:') return false;
+  if (u.username || u.password || (u.port && u.port !== '443')) return false;
+  if (isIpLiteralHost(u.hostname)) return false;
+  return isAllowedSubresourceHost(purpose, u.hostname);
+}
+
+export interface SecureContextHandle {
+  readonly context: any;
+  readonly page: any;
+  readonly target: SecureBrowsingTarget;
+  /** Requests the route guard refused (host only - never a path or query). */
+  blockedHosts(): readonly string[];
+  close(): Promise<void>;
+}
+
+export interface CreateSecureContextOptions {
+  readonly purpose: BrowsingPurpose;
+  /** The restored session (Playwright storageState) of exactly one tenant + provider account, or undefined. */
+  readonly storageState?: unknown;
+  readonly evalDeadlineMs?: number;
+}
+
+const hostOf = (url: string) => { try { return new URL(url).hostname; } catch { return ''; } };
+const isMainFrameNav = (req: any, page: any): boolean => {
+  try { return req.isNavigationRequest() === true && page !== null && req.frame() === page.mainFrame(); } catch { return false; }
+};
+
+/** One isolated, policy-enforced context + page + isolated evaluator. Throws only when it cannot be built (fail closed). */
+export async function createSecureContext(browser: any, opts: CreateSecureContextOptions): Promise<SecureContextHandle> {
+  const purpose = opts.purpose;
+  const context = await browser.newContext({
+    ...(opts.storageState ? { storageState: opts.storageState } : {}),
+    serviceWorkers: 'block', acceptDownloads: false, permissions: [], bypassCSP: false, ignoreHTTPSErrors: false,
+  });
+  const blocked: string[] = [];
+  let page: any = null;
+  let hops: string[] = [];
+  try {
+    await context.route('**/*', (route: any) => {
+      const req = route.request();
+      const url = String(req.url());
+      const main = isMainFrameNav(req, page);
+      if (requestAllowed(purpose, url, main)) return route.continue();
+      if (blocked.length < 500) blocked.push(hostOf(url));
+      return route.abort('blockedbyclient');
+    });
+    if (typeof context.routeWebSocket === 'function') {
+      await context.routeWebSocket(() => true, (ws: any) => {
+        const url = String(ws.url());
+        if (requestAllowed(purpose, url, false)) return ws.connectToServer();
+        if (blocked.length < 500) blocked.push(hostOf(url));
+        return ws.close({ code: 1008, reason: 'blocked' });
+      });
+    }
+    context.on('request', (req: any) => { if (isMainFrameNav(req, page)) hops.push(String(req.url())); });
+    page = await context.newPage();
+    context.on('page', (p: any) => { if (p !== page) p.close().catch(() => undefined); });
+    const cdp = await context.newCDPSession(page);
+    const evaluator = createIsolatedEvaluator(cdp, {
+      deadlineMs: opts.evalDeadlineMs,
+      // a hung page (busy-loop, renderer stuck) is never reused
+      onDeadline: () => { page?.close().catch(() => undefined); },
+    });
+    const target: SecureBrowsingTarget = {
+      isClosed: () => { try { return page.isClosed() === true; } catch { return true; } },
+      evaluator,
+      async navigate(url: string, timeoutMs: number): Promise<SecureNavResult> {
+        hops = [];
+        let resp: any = null;
+        let error: string | undefined;
+        try {
+          // ssrf-ok: THE sanctioned automation navigation - every caller checks `url` against the navigation allow-list first, the route guard re-checks it, and every connection (redirect hops included) goes through the egress allow-list proxy
+          resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+        } catch (e) {
+          error = redactUrlsInText((e as Error)?.message ?? 'NAVIGATION_FAILED');
+        }
+        const chain: string[] = [];
+        try {
+          for (let r = resp?.request?.() ?? null; r; r = r.redirectedFrom()) chain.unshift(String(r.url()));
+        } catch { /* hops below still hold the chain */ }
+        const all = [...hops];
+        for (const c of chain) if (!all.includes(c)) all.push(c);
+        let pageUrl = '';
+        try { pageUrl = String(page.url()); } catch { pageUrl = ''; }
+        let networkUrl: string | null = null;
+        let status: number | null = null;
+        try { networkUrl = resp ? String(resp.url()) : null; status = resp ? Number(resp.status()) : null; } catch { networkUrl = null; }
+        return { kind: resp && !error ? 'loaded' : 'failed', hops: all, networkUrl, pageUrl, status, ...(error ? { error } : {}) };
+      },
+    };
+    return {
+      context, page, target,
+      blockedHosts: () => blocked.slice(),
+      async close() {
+        try { await cdp.detach?.(); } catch { /* gone */ }
+        try { await page?.close(); } catch { /* gone */ }
+        try { await context.close(); } catch { /* gone */ }
+      },
+    };
+  } catch (e) {
+    try { await context.close(); } catch { /* gone */ }
+    throw e;
+  }
+}
+
+/**
+ * PURE: the verdict on a finished navigation, for `purpose` and the commanded URL:
+ *   off_allowlist  a hop, the network URL or the page URL is off the navigation allow-list (nothing is read);
+ *   failed         no response / an error / HTTP >= 400 (the page was attempted: unconfirmed);
+ *   url_diverged   the page URL is not the network URL (history.pushState after landing): unconfirmed;
+ *   ok             finalUrl = the network URL.
+ */
+export function navigationVerdict(purpose: BrowsingPurpose, nav: SecureNavResult):
+  | { readonly verdict: 'ok'; readonly finalUrl: string }
+  | { readonly verdict: 'off_allowlist' | 'failed' | 'url_diverged' } {
+  const urls = [...nav.hops, ...(nav.networkUrl ? [nav.networkUrl] : [])];
+  if (urls.some((u) => !isAllowedNavigation(purpose, u))) return { verdict: 'off_allowlist' };
+  // a failed navigation leaves the page on Chromium's error page (chrome-error://...): that URL is not a hop, so it is
+  // judged only for a LOADED page
+  if (nav.kind !== 'loaded' || !nav.networkUrl || nav.status === null || nav.status >= 400) return { verdict: 'failed' };
+  if (!isAllowedNavigation(purpose, nav.pageUrl)) return { verdict: 'off_allowlist' };
+  const noHash = (u: string) => u.split('#')[0];
+  if (noHash(nav.pageUrl) !== noHash(nav.networkUrl)) return { verdict: 'url_diverged' };
+  return { verdict: 'ok', finalUrl: nav.networkUrl };
+}

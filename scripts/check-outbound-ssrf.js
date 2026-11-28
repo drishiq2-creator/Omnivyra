@@ -66,6 +66,19 @@ const ALLOWLIST = [
 // call entirely.)
 const KNOWN_OPEN = [];
 
+// Agent E (2026-11-29, RESULT-REPORTING.md 7): browser navigations `.goto(<variable>)` (the `browser-goto` patterns).
+// ENFORCED only in the files under the browser security boundary's ownership (Agent E); a hit anywhere else is
+// REPORT-ONLY (`node scripts/check-outbound-ssrf.js --browser-nav-report` lists them; the default run prints a count)
+// and never changes this guard's verdict - widening enforcement to other owners' files is their decision.
+const BROWSER_NAV_ENFORCED = [
+  'backend/services/browserSecurity/',
+  'backend/services/rpaWorker/salesNavPlaywrightReader.ts',
+  'backend/services/rpaWorker/salesNavReaderScript.ts',
+  'backend/services/rpaWorker/rpaSessionIdentity.ts',
+  'backend/services/rpaWorker/rpaPlaywrightRunner.ts',
+];
+const browserNavEnforced = (rel) => BROWSER_NAV_ENFORCED.some((p) => (p.endsWith('/') ? rel.startsWith(p) : rel === p));
+
 // Suppression comment token (with a required reason after the colon).
 const SUPPRESS_RE = /\/\/\s*ssrf-ok:/;
 
@@ -76,6 +89,9 @@ const PATTERNS = [
   { name: 'fetch', re: new RegExp(`(?<![.\\w])fetch\\s*\\(\\s*(${IDENT})\\s*[,)]`) },
   { name: 'axios', re: new RegExp(`\\baxios\\s*\\.\\s*(?:get|post|put|patch|delete|request|head)\\s*\\(\\s*(${IDENT})\\s*[,)]`) },
   { name: 'http.request', re: new RegExp(`\\bhttps?\\s*\\.\\s*request\\s*\\(\\s*(${IDENT})\\s*[,)]`) },
+  // Agent E: a browser navigation (Playwright page / frame .goto) to a dynamic URL. The match starts at the receiver
+  // (`page.goto`, `input.page.goto`) so the await / return context check sees the same prefix as for fetch.
+  { name: 'browser-goto', re: new RegExp(`(?<![\\w$.])(?:[A-Za-z_$][\\w$]*\\s*\\??\\.\\s*)+goto\\s*\\(\\s*(${IDENT})\\s*[,)]`) },
 ];
 
 // The same raw clients called with a TEMPLATE LITERAL first argument (the
@@ -84,6 +100,7 @@ const TEMPLATE_PATTERNS = [
   { name: 'fetch', re: /(?<![.\w])fetch\s*\(\s*`/ },
   { name: 'axios', re: /\baxios\s*\.\s*(?:get|post|put|patch|delete|request|head)\s*\(\s*`/ },
   { name: 'http.request', re: /\bhttps?\s*\.\s*(?:request|get)\s*\(\s*`/ },
+  { name: 'browser-goto', re: /(?<![\w$.])(?:[A-Za-z_$][\w$]*\s*\??\.\s*)+goto\s*\(\s*`/ },
 ];
 
 // STEP 3AH-91 (W2F-4): fetch ALIASES. The same outbound request, under
@@ -314,6 +331,7 @@ function main() {
 
   const violations = [];
   const knownHits = [];
+  const browserNavReport = [];
   let browserOnly = 0;
   for (const file of files) {
     if (isAllowlisted(file)) continue;
@@ -323,6 +341,7 @@ function main() {
     for (const v of scanSource(src)) {
       const rel = path.relative(ROOT, file).split(path.sep).join('/');
       const text = (lines[v.line - 1] || '').trim();
+      if (v.call === 'browser-goto' && !browserNavEnforced(rel)) { browserNavReport.push({ rel, line: v.line, arg: v.arg }); continue; }
       const known = KNOWN_OPEN.find((k) => k.file === rel && text.includes(k.contains));
       if (known) { known.hit = true; knownHits.push({ rel, line: v.line, known }); continue; }
       const reviewed = v.call === 'fetch-alias' && REVIEWED_ALIAS_CALLS.find((k) => k.file === rel && text.includes(k.contains));
@@ -339,6 +358,10 @@ function main() {
   const reviewedHits = REVIEWED_ALIAS_CALLS.filter((x) => x.hit).length;
   for (const k of REVIEWED_ALIAS_CALLS.filter((x) => !x.hit)) console.log(`WARN: reviewed alias call no longer matches — remove it: ${k.file} (${k.contains})`);
   console.log(`fetch aliases (W2F-4): alias / injected-fetch calls checked; ${reviewedHits} reviewed alias call site(s)`);
+  console.log(`browser navigations (Agent E): .goto(<variable>) enforced in ${BROWSER_NAV_ENFORCED.length} browser-security path(s); ${browserNavReport.length} report-only site(s) elsewhere (--browser-nav-report lists them)`);
+  if (process.argv.includes('--browser-nav-report')) {
+    for (const r of browserNavReport) console.log(`BROWSER-NAV REPORT-ONLY: ${r.rel}:${r.line} [goto(${r.arg})]`);
+  }
   if (violations.length === 0) {
     console.log(`RESULT: PASS — no raw dynamic-URL outbound calls outside the SSRF layer${knownHits.length ? ` (${knownHits.length} known open finding(s) tracked above)` : ''}.`);
     process.exit(0);
@@ -363,5 +386,5 @@ function main() {
 }
 
 // Export the detection core for unit tests; run as CLI when invoked directly.
-module.exports = { scanSource, templateHostIsFixed, isBrowserOnly, fetchAliases, REVIEWED_ALIAS_CALLS };
+module.exports = { scanSource, templateHostIsFixed, isBrowserOnly, fetchAliases, REVIEWED_ALIAS_CALLS, browserNavEnforced, BROWSER_NAV_ENFORCED };
 if (require.main === module) main();

@@ -1,0 +1,142 @@
+/**
+ * Agent E - navigation / sub-resource allow-lists, error redaction (browserSecurity/navigationPolicy.ts) and the
+ * `check:ssrf` extension that flags `.goto(<variable>)` (scripts/check-outbound-ssrf.js). PURE.
+ * Every refusal has an accepted CONTROL.
+ */
+import path from 'path';
+import {
+  isAllowedNavigation, isAllowedRpaTarget, isAllowedSubresourceHost, isIpLiteralHost, redactUrlsInText,
+  RPA_IDENTITY_PAGE, SALESNAV_IDENTITY_PAGE,
+} from '../../services/browserSecurity/navigationPolicy';
+import { navigationVerdict, requestAllowed } from '../../services/browserSecurity/secureBrowserContext';
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { scanSource } = require(path.join(__dirname, '..', '..', '..', 'scripts', 'check-outbound-ssrf.js'));
+
+const LIST = 'https://www.linkedin.com/sales/lists/people/4242';
+
+describe('main-frame navigation allow-list', () => {
+  it('CONTROLS: the commanded list / search, the identity pages and a sign-in redirect target are allowed', () => {
+    expect(isAllowedNavigation('salesnav_read', LIST)).toBe(true);
+    expect(isAllowedNavigation('salesnav_read', `${LIST}?page=2`)).toBe(true);
+    expect(isAllowedNavigation('salesnav_read', 'https://www.linkedin.com/sales/search/people?savedSearchId=1')).toBe(true);
+    expect(isAllowedNavigation('salesnav_read', SALESNAV_IDENTITY_PAGE)).toBe(true);
+    expect(isAllowedNavigation('salesnav_read', 'https://www.linkedin.com/checkpoint/challenge/x')).toBe(true);
+    expect(isAllowedNavigation('rpa_linkedin_action', RPA_IDENTITY_PAGE.linkedin)).toBe(true);
+    expect(isAllowedNavigation('rpa_linkedin_action', 'https://www.linkedin.com/feed/update/urn:li:activity:1/')).toBe(true);
+  });
+  it.each([
+    'http://www.linkedin.com/sales/lists/people/4242',
+    'https://127.0.0.1/sales/lists/people/4242',
+    'https://[::1]/sales/lists/people/4242',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://www.linkedin.com.evil.example/sales/lists/people/4242',
+    'https://user:pw@www.linkedin.com/sales/lists/people/4242',
+    'https://www.linkedin.com:8443/sales/lists/people/4242',
+    'https://www.linkedin.com/sales/company/123',
+    'https://www.linkedin.com/in/someone/',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'about:blank',
+  ])('%s is NOT an allowed Sales Navigator navigation', (url) => {
+    expect(isAllowedNavigation('salesnav_read', url)).toBe(false);
+  });
+  it('the RPA target list has no profile, no Sales Navigator and no other platform (control: a post)', () => {
+    expect(isAllowedRpaTarget('linkedin', 'https://www.linkedin.com/posts/someone_activity-1/')).toBe(true);
+    expect(isAllowedRpaTarget('linkedin', 'https://www.linkedin.com/in/someone/')).toBe(false);
+    expect(isAllowedRpaTarget('linkedin', LIST)).toBe(false);
+    expect(isAllowedRpaTarget('twitter', 'https://www.linkedin.com/feed/update/urn:li:activity:1/')).toBe(false);
+  });
+});
+
+describe('sub-resource hosts (route guard + proxy)', () => {
+  it('LinkedIn and *.licdn.com only; never an IP literal, never a look-alike (control: static.licdn.com)', () => {
+    expect(isAllowedSubresourceHost('salesnav_read', 'static.licdn.com')).toBe(true);
+    expect(isAllowedSubresourceHost('salesnav_read', 'www.linkedin.com')).toBe(true);
+    for (const h of ['licdn.com', 'evil-licdn.com', 'licdn.com.evil.example', '10.0.0.1', '[fd12::1]', 'metadata.google.internal', '']) {
+      expect(isAllowedSubresourceHost('salesnav_read', h)).toBe(false);
+    }
+    expect(isIpLiteralHost('[fd12::1]')).toBe(true);
+    expect(isIpLiteralHost('www.linkedin.com')).toBe(false);
+  });
+  it('requestAllowed: data/blob sub-resources pass, ws(s) to an allowed host passes, everything else is aborted', () => {
+    expect(requestAllowed('salesnav_read', 'https://static.licdn.com/a.js', false)).toBe(true);
+    expect(requestAllowed('salesnav_read', 'data:image/png;base64,AAAA', false)).toBe(true);
+    expect(requestAllowed('salesnav_read', 'wss://www.linkedin.com/realtime', false)).toBe(true);
+    expect(requestAllowed('salesnav_read', 'ws://www.linkedin.com/realtime', false)).toBe(false);
+    expect(requestAllowed('salesnav_read', 'https://127.0.0.1:9/x', false)).toBe(false);
+    expect(requestAllowed('salesnav_read', 'https://static.licdn.com:444/a.js', false)).toBe(false);
+    // a main-frame navigation uses the stricter NAVIGATION list (a licdn host is never a page)
+    expect(requestAllowed('salesnav_read', 'https://static.licdn.com/a.html', true)).toBe(false);
+    expect(requestAllowed('salesnav_read', LIST, true)).toBe(true);
+  });
+});
+
+describe('navigationVerdict: every hop', () => {
+  const nav = (over: Record<string, unknown> = {}) => ({ kind: 'loaded' as const, hops: [LIST], networkUrl: LIST, pageUrl: LIST, status: 200, ...over });
+  it('CONTROL: a clean navigation is ok with the NETWORK url as finalUrl', () => {
+    expect(navigationVerdict('salesnav_read', nav())).toEqual({ verdict: 'ok', finalUrl: LIST });
+  });
+  it('a redirect hop to an internal address / another host is off the allow-list (even when the final URL is fine)', () => {
+    expect(navigationVerdict('salesnav_read', nav({ hops: [LIST, 'https://10.0.0.1/x', LIST] }))).toEqual({ verdict: 'off_allowlist' });
+    expect(navigationVerdict('salesnav_read', nav({ kind: 'failed', hops: [LIST, 'https://127.0.0.1:9/'], networkUrl: null, status: null }))).toEqual({ verdict: 'off_allowlist' });
+  });
+  it('no response / HTTP error -> failed; pushState divergence -> url_diverged', () => {
+    expect(navigationVerdict('salesnav_read', nav({ kind: 'failed', networkUrl: null, status: null }))).toEqual({ verdict: 'failed' });
+    expect(navigationVerdict('salesnav_read', nav({ status: 500 }))).toEqual({ verdict: 'failed' });
+    expect(navigationVerdict('salesnav_read', nav({ pageUrl: `${LIST}?page=3` }))).toEqual({ verdict: 'url_diverged' });
+  });
+});
+
+describe('redactUrlsInText', () => {
+  it('cuts every URL to origin + path; first line; bounded (control: text without URLs is unchanged)', () => {
+    expect(redactUrlsInText('page.goto: net::ERR_FAILED at https://www.linkedin.com/sales/x?authToken=SECRET#frag\nCall log: ...'))
+      .toBe('page.goto: net::ERR_FAILED at https://www.linkedin.com/sales/x');
+    expect(redactUrlsInText('SELECTOR_NOT_FOUND')).toBe('SELECTOR_NOT_FOUND');
+    expect(redactUrlsInText('x'.repeat(500)).length).toBe(300);
+    expect(redactUrlsInText('a https://h.example/p?t=1 and wss://w.example/s#k end')).toBe('a https://h.example/p and wss://w.example/s end');
+  });
+});
+
+describe('check:ssrf flags browser navigations to a dynamic URL (Agent E)', () => {
+  it('flags page.goto(<variable>) and a member-expression receiver', () => {
+    expect(scanSource('async function f(page, url) {\n  await page.goto(url, { timeout: 1 });\n}')).toEqual([{ line: 2, call: 'browser-goto', arg: 'url' }]);
+    expect(scanSource('async function f(input, cmd) {\n  await input.page.goto(cmd.pageUrl);\n}')).toEqual([{ line: 2, call: 'browser-goto', arg: 'cmd.pageUrl' }]);
+    expect(scanSource('async function f(page, host) {\n  return page.goto(`https://${host}/x`);\n}')).toEqual([expect.objectContaining({ call: 'browser-goto' })]);
+  });
+  it('enforcement scope: the browser-security files are ENFORCED; other owners\' files are report-only (owner decision)', () => {
+    const { browserNavEnforced } = require(path.join(__dirname, '..', '..', '..', 'scripts', 'check-outbound-ssrf.js'));
+    expect(browserNavEnforced('backend/services/browserSecurity/secureBrowserContext.ts')).toBe(true);
+    expect(browserNavEnforced('backend/services/rpaWorker/rpaPlaywrightRunner.ts')).toBe(true);
+    expect(browserNavEnforced('backend/services/rpaWorker/salesNavPlaywrightReader.ts')).toBe(true);
+    expect(browserNavEnforced('backend/services/rpaWorker/redditRpaHandler.ts')).toBe(false);
+    expect(browserNavEnforced('backend/services/browserSecurityX/evil.ts')).toBe(false);
+  });
+  it('END-TO-END failing control: a planted page.goto(<variable>) in an ENFORCED file fails the whole-repo guard; removed, it passes', () => {
+    const fs = require('fs');
+    const { spawnSync } = require('child_process');
+    const repo = path.join(__dirname, '..', '..', '..');
+    const planted = path.join(repo, 'backend', 'services', 'browserSecurity', '__plantedGotoControl.ts');
+    fs.writeFileSync(planted, 'export async function planted(page: any, url: string) {\n  await page.goto(url);\n}\n');
+    try {
+      const red = spawnSync('node', [path.join(repo, 'scripts', 'check-outbound-ssrf.js')], { cwd: repo, encoding: 'utf8' });
+      expect(red.status).toBe(1);
+      expect(red.stdout).toContain('__plantedGotoControl.ts:2  [browser-goto(url)]');
+    } finally {
+      fs.unlinkSync(planted);
+    }
+    const green = spawnSync('node', [path.join(repo, 'scripts', 'check-outbound-ssrf.js'), '--browser-nav-report'], { cwd: repo, encoding: 'utf8' });
+    expect(green.status).toBe(0);
+    expect(green.stdout).toContain('RESULT: PASS');
+    expect(green.stdout).not.toMatch(/KNOWN OPEN/);
+    // the two pre-existing reddit navigations outside the enforced scope are REPORTED (findings), not passed silently
+    expect(green.stdout).toMatch(/BROWSER-NAV REPORT-ONLY: backend\/services\/rpaWorker\/redditRpaHandler\.ts:\d+/);
+    expect(green.stdout).toMatch(/BROWSER-NAV REPORT-ONLY: backend\/services\/networkExpansion\/rpaDiscoveryHandlers\/redditDiscoveryRpa\.ts:\d+/);
+  }, 300_000);
+  it('CONTROLS: a literal, a fixed-host template, an UPPER_SNAKE base and an ssrf-ok line are not flagged', () => {
+    expect(scanSource("async function f(page) {\n  await page.goto('about:blank');\n}")).toEqual([]);
+    expect(scanSource('async function f(page, id) {\n  await page.goto(`${BASE}/advertiser/${id}`);\n}')).toEqual([]);
+    expect(scanSource('const u = `https://fixed.example/x`;\nasync function f(page) {\n  await page.goto(u);\n}')).toEqual([]);
+    expect(scanSource('async function f(page, url) {\n  // ssrf-ok: test\n  await page.goto(url);\n}')).toEqual([]);
+  });
+});

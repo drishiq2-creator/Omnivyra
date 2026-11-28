@@ -16,6 +16,7 @@ import { handoffRunLease, workerLeaseOwner } from '../../services/salesNav/runLe
 import { pageUrlFor } from '../../services/salesNav/contract';
 import { bindSalesNavMember, resumeSalesNavRun, startSalesNavRun } from '../../services/salesNav/store';
 import { createSalesNavPlaywrightReader, type ReaderPage } from '../../services/rpaWorker/salesNavPlaywrightReader';
+import { secureTargetDouble } from '../helpers/secureBrowserDouble';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
 
@@ -103,7 +104,7 @@ describe('the ENGINE stops before opening the page: paused_engine_unavailable, n
     const w = await world();
     const visited: string[] = [];
     const page: ReaderPage = { isClosed: () => true, goto: async (u: string) => { visited.push(u); }, url: () => 'about:blank', evaluate: async () => null };
-    const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
+    const reader = createSalesNavPlaywrightReader({ target: secureTargetDouble(page), actingMemberUrn: URN, urlKind: 'lead_list' });
     if (reader.ok === false) throw new Error(reader.code);
     const d = await drive(w, reader.readPage);
     expect(d.stoppedBy).toBe('pause:paused_engine_unavailable');
@@ -150,7 +151,7 @@ describe('the Playwright reader over a JSDOM page: auth_expired from the reader 
       url: () => 'https://www.linkedin.com/checkpoint/challenge/abc',
       evaluate: async (expr: string) => win!.eval(expr),
     };
-    const reader = createSalesNavPlaywrightReader({ page, actingMemberUrn: URN, urlKind: 'lead_list' });
+    const reader = createSalesNavPlaywrightReader({ target: secureTargetDouble(page), actingMemberUrn: URN, urlKind: 'lead_list' });
     if (reader.ok === false) throw new Error(reader.code);
     const d = await drive(w, reader.readPage);
     expect(url).toContain('/sales/');

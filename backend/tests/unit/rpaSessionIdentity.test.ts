@@ -6,6 +6,11 @@
  * site, no real session (the store is stubbed; the wipe call is asserted).
  *
  * Every refusal is paired with a CONTROL that differs in one input (the logged-in member) and runs the steps.
+ *
+ * Agent E (2026-11-29): the identity is read through the isolated-world evaluator (browserSecurity/isolatedPageEval;
+ * the JSDOM window stands in for the world here - the isolation itself is proven against real Chromium in
+ * browserSecurityAdversarial.test.ts), on the NEUTRAL identity page BEFORE the target, and every identity refusal is
+ * terminal with target_visited: false (5th review finding 3).
  */
 import { JSDOM } from 'jsdom';
 
@@ -39,6 +44,9 @@ import {
 import { runRpaScript, type RpaScript } from '../../services/rpaWorker/rpaPlaywrightRunner';
 import { markRpaSessionReauthRequired } from '../../services/rpaWorker/rpaSessionStore';
 import { resolveSelector } from '../../services/rpaWorker/selectorResolver';
+import { createIsolatedEvaluator } from '../../services/browserSecurity/isolatedPageEval';
+import { RPA_IDENTITY_PAGE } from '../../services/browserSecurity/navigationPolicy';
+import { secureBrowserDouble, type SecureBrowserDouble } from '../helpers/secureBrowserDouble';
 
 const BOUND = 'ACoAAAboundMember0001';
 const OTHER = 'ACoAAAotherMember0002';
@@ -79,37 +87,50 @@ describe('PURE check', () => {
   });
 });
 
-describe('observe: THE reader evaluated on the synthetic page', () => {
+/** The isolated-world evaluator over a synthetic page (the double: the wrapped expression runs in its JSDOM window). */
+const evaluatorOf = (page: { evaluate: (s: string) => Promise<unknown> }) => createIsolatedEvaluator(secureBrowserCdp(page));
+function secureBrowserCdp(page: { evaluate: (s: string) => Promise<unknown> }) {
+  return {
+    async send(method: string, params: any = {}) {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      try { return { result: { value: await page.evaluate(params.expression) } }; } catch { return { exceptionDetails: {} }; }
+    },
+  };
+}
+
+describe('observe: THE reader evaluated (isolated-world evaluator) on the synthetic page', () => {
   it('reads exactly one Me member; two different Me members are unreadable (no single identity)', async () => {
-    expect(await observeRpaPageIdentity('linkedin', syntheticPage(meCode(urn(BOUND))))).toEqual({ kind: 'linkedin_member', memberUrn: urn(BOUND) });
-    expect(await observeRpaPageIdentity('linkedin', syntheticPage(meCode(urn(BOUND)) + meCode(urn(OTHER))))).toEqual({ kind: 'linkedin_member', memberUrn: null });
+    expect(await observeRpaPageIdentity('linkedin', evaluatorOf(syntheticPage(meCode(urn(BOUND)))))).toEqual({ kind: 'linkedin_member', memberUrn: urn(BOUND) });
+    expect(await observeRpaPageIdentity('linkedin', evaluatorOf(syntheticPage(meCode(urn(BOUND)) + meCode(urn(OTHER)))))).toEqual({ kind: 'linkedin_member', memberUrn: null });
   });
   it('the reader leaves no global on the page; a page that PRE-DEFINES the reader global (impersonation) is unreadable', async () => {
     const page = syntheticPage(meCode(urn(BOUND)));
-    expect(await observeRpaPageIdentity('linkedin', page)).toEqual({ kind: 'linkedin_member', memberUrn: urn(BOUND) });
+    expect(await observeRpaPageIdentity('linkedin', evaluatorOf(page))).toEqual({ kind: 'linkedin_member', memberUrn: urn(BOUND) });
     expect(await page.evaluate('typeof globalThis.omnivyraSalesNavReader + "/" + typeof globalThis.omnivyraProfileUrl')).toBe('undefined/undefined');
-    // the page itself is logged in as OTHER, and its own script defines a fake reader that claims BOUND
+    // the page is logged in as OTHER, and its own script defines a fake reader that claims BOUND
     const spoof = syntheticPage(meCode(urn(OTHER)));
     await spoof.evaluate(`window.omnivyraSalesNavReader = { readMemberUrn: function () { return ${JSON.stringify(urn(BOUND))}; } }`);
-    expect(await observeRpaPageIdentity('linkedin', spoof)).toEqual({ kind: 'linkedin_member', memberUrn: null });
-    expect(await verifyRpaSessionIdentity('linkedin', BOUND, spoof)).toMatchObject({ verdict: 'unreadable' });
+    expect(await observeRpaPageIdentity('linkedin', evaluatorOf(spoof))).toEqual({ kind: 'linkedin_member', memberUrn: null });
+    expect(await verifyRpaSessionIdentity('linkedin', BOUND, evaluatorOf(spoof))).toMatchObject({ verdict: 'unreadable' });
   });
-  it('a missing reader script or a throwing page is unreadable, never a match', async () => {
-    expect(await observeRpaPageIdentity('linkedin', syntheticPage(meCode(urn(BOUND))), () => null)).toEqual({ kind: 'linkedin_member', memberUrn: null });
-    expect(await observeRpaPageIdentity('linkedin', { evaluate: async () => { throw new Error('target closed'); } })).toEqual({ kind: 'linkedin_member', memberUrn: null });
-    expect(await verifyRpaSessionIdentity('linkedin', BOUND, syntheticPage('<div>no bootstrap</div>'))).toMatchObject({ verdict: 'unreadable' });
+  it('no evaluator (a raw page), a missing reader script, a throwing or oversized evaluation is unreadable, never a match', async () => {
+    expect(await observeRpaPageIdentity('linkedin', null)).toEqual({ kind: 'linkedin_member', memberUrn: null });
+    expect(await observeRpaPageIdentity('linkedin', evaluatorOf(syntheticPage(meCode(urn(BOUND)))), () => null)).toEqual({ kind: 'linkedin_member', memberUrn: null });
+    expect(await observeRpaPageIdentity('linkedin', evaluatorOf({ evaluate: async () => { throw new Error('target closed'); } }))).toEqual({ kind: 'linkedin_member', memberUrn: null });
+    expect(await observeRpaPageIdentity('linkedin', { evaluateJson: async () => ({ ok: true as const, json: JSON.stringify('x'.repeat(5000)) }) })).toEqual({ kind: 'linkedin_member', memberUrn: null });
+    expect(await verifyRpaSessionIdentity('linkedin', BOUND, evaluatorOf(syntheticPage('<div>no bootstrap</div>')))).toMatchObject({ verdict: 'unreadable' });
   });
 });
 
-describe('the REAL runner uses the restored session only for the bound account', () => {
-  const task = (platform = 'linkedin') => ({
+describe('the REAL runner: identity on the NEUTRAL page before the target (5th review finding 3)', () => {
+  const task = (platform = 'linkedin', target = FEED) => ({
     tenant_id: 'org-1', organization_id: 'org-1', platform, action_type: 'like' as const,
-    target_url: FEED, action_id: 'act-1', provider_account_id: BOUND,
+    target_url: target, action_id: 'act-1', provider_account_id: BOUND,
   });
   const LIKE: RpaScript = { targetUrl: FEED, steps: [{ kind: 'click', selectors: [{ css: 'button.like' } as any] }] };
-  const launchWith = (p: unknown) => mockLaunch.mockResolvedValue({
-    newContext: async () => ({ newPage: async () => p, close: async () => undefined }), close: async () => undefined,
-  });
+  let dbl: SecureBrowserDouble;
+  const launchWith = (p: unknown) => { dbl = secureBrowserDouble(p); mockLaunch.mockResolvedValue(dbl.browser); };
   beforeEach(() => {
     mockLaunch.mockReset();
     (markRpaSessionReauthRequired as jest.Mock).mockClear();
@@ -118,32 +139,52 @@ describe('the REAL runner uses the restored session only for the bound account',
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it('another member logged in -> RPA_SESSION_ACCOUNT_MISMATCH, the session is wiped fenced on the restored version, NO step runs', async () => {
+  it('another member logged in -> RPA_SESSION_ACCOUNT_MISMATCH, TERMINAL, target never requested, the session wiped fenced, NO step', async () => {
     launchWith(syntheticPage(meCode(urn(OTHER))));
     const r = await runRpaScript(task(), LIKE);
-    expect(r).toEqual({ success: false, error: 'RPA_SESSION_ACCOUNT_MISMATCH' });
+    expect(r).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_ACCOUNT_MISMATCH' });
+    expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
     expect(markRpaSessionReauthRequired).toHaveBeenCalledWith(
       { organizationId: 'org-1', platform: 'linkedin', providerAccountId: BOUND }, 'account_mismatch',
       { source: 'rpa_runner' }, { updatedAt: '2026-11-28T10:00:00.000Z' });
     expect(resolveSelector).not.toHaveBeenCalled();
+    // the identity read ran in an isolated world with universal access OFF
+    expect(dbl.worlds.length).toBeGreaterThan(0);
+    expect(dbl.worlds.every((w) => w.grantUniveralAccess === false)).toBe(true);
   });
-  it('CONTROL: the bound member logged in -> the steps run and the task succeeds; nothing is wiped', async () => {
+  it('CONTROL: the bound member logged in -> identity page, THEN the target; the steps run; nothing is wiped', async () => {
     launchWith(syntheticPage(meCode(urn(BOUND))));
     const r = await runRpaScript(task(), LIKE);
     expect(r.success).toBe(true);
+    expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin, FEED]);
     expect(resolveSelector).toHaveBeenCalled();
     expect(markRpaSessionReauthRequired).not.toHaveBeenCalled();
   });
-  it('no identity on the page -> RPA_SESSION_IDENTITY_UNREADABLE, nothing wiped, no step', async () => {
+  it('no identity on the page -> RPA_SESSION_IDENTITY_UNREADABLE, TERMINAL, target never requested, nothing wiped, no step', async () => {
     launchWith(syntheticPage('<div>nothing</div>'));
-    expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, error: 'RPA_SESSION_IDENTITY_UNREADABLE' });
+    expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_IDENTITY_UNREADABLE' });
+    expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
     expect(markRpaSessionReauthRequired).not.toHaveBeenCalled();
     expect(resolveSelector).not.toHaveBeenCalled();
   });
-  it('a platform with no identity probe never uses a restored session (RPA_SESSION_IDENTITY_UNVERIFIABLE)', async () => {
+  it('a platform with no identity probe is refused BEFORE any browser launch (TERMINAL, RPA_SESSION_IDENTITY_UNVERIFIABLE)', async () => {
     launchWith(syntheticPage(meCode(urn(BOUND)), 'https://x.example.invalid/status/1'));
-    expect(await runRpaScript(task('twitter'), { ...LIKE, targetUrl: 'https://x.example.invalid/status/1' }))
-      .toEqual({ success: false, error: 'RPA_SESSION_IDENTITY_UNVERIFIABLE' });
+    expect(await runRpaScript(task('twitter', 'https://x.example.invalid/status/1'), { ...LIKE, targetUrl: 'https://x.example.invalid/status/1' }))
+      .toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_IDENTITY_UNVERIFIABLE' });
+    expect(mockLaunch).not.toHaveBeenCalled();
     expect(resolveSelector).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['an internal address', 'http://10.0.0.5/'],
+    ['a file URL', 'file:///etc/passwd'],
+    ['a javascript URL', 'javascript:alert(1)'],
+    ['an IP literal over https', 'https://127.0.0.1/feed/update/x'],
+    ['another host', 'https://evil.example/feed/update/x'],
+    ['a LinkedIn PROFILE (a profile view would be recorded)', 'https://www.linkedin.com/in/someone/'],
+  ])('a target off the allow-list (%s) is refused BEFORE any launch (RPA_TARGET_URL_NOT_ALLOWED, terminal)', async (_n, url) => {
+    launchWith(syntheticPage(meCode(urn(BOUND))));
+    expect(await runRpaScript(task('linkedin', url), { ...LIKE, targetUrl: url }))
+      .toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_TARGET_URL_NOT_ALLOWED' });
+    expect(mockLaunch).not.toHaveBeenCalled();
   });
 });

@@ -1,7 +1,7 @@
 # RESULT-REPORTING contract: browser execution security, page-read result schema and validation
 
 Owner: Agent E (Browser execution security), Runtime Control Tower programme.
-Status: PHASE 1 PROPOSAL. Investigation and contract only. No product code has changed.
+Status: PHASE 3 IMPLEMENTED (2026-11-29) on `wsE2/browser-security-20261129`. The binding owner decisions (register "E (browser security)", E-Q1..E-Q6) and the as-built record are in section 12, which supersedes sections 1-11 where they differ.
 Baseline: `integration/sn-exec-20261128` @ 9b3315b4e (worktree `C:/tmp/wsE2`, branch `wsE2/browser-security-20261129`).
 Readers: A (worker dispatch) uses the validator and the secure-context factory. B (orchestration) consumes the
 outcome vocabulary. G (QA) owns the adversarial suite from section 9. F has nothing to do: no migration.
@@ -210,7 +210,7 @@ export function validatePageReadResult(
 | `connection_degree` | optional; integer 1..3 |
 | `saved_at` | optional; ISO-8601 ≤ 40 characters that parses |
 
-Strings must contain no C0 control characters other than space; whitespace is already collapsed by the reader. Any validation failure means the whole page is unconfirmed. Whole-page refusal is deliberately stricter than `fromWire`'s drop-one-lead policy, which stays unchanged for the extension route. B and G should know the routes differ here: the worker refuses the page, while the extension drops the bad lead.
+Strings must contain no C0 control characters other than space; whitespace is already collapsed by the reader. **SUPERSEDED by E-Q2 (section 12.2):** an envelope failure makes the whole page unconfirmed on BOTH engines; a single lead failing per-field validation is dropped and counted on BOTH engines by the shared `fromWire` in `submitPage`. The per-field table above documents what the reader emits; the binding per-lead rule is `fromWire`.
 
 ### 4.5 Outcome mapping (replaces `readerResultToPage`, `salesNavPlaywrightReader.ts:81-100`)
 | validated | to the driver | run effect (existing paths) |
@@ -308,13 +308,197 @@ Harness: a local HTTPS server with a self-signed CA trusted only by the test con
 - **R2: identity page markup** (UNVERIFIED). Neither `/feed/` nor `/sales/home` is proven to carry the voyager Me record that `readMemberUrn` needs. If they don't, every task is `unreadable` (terminal, safe, blocking).
 - **R3: CDP coupling.** `Page.createIsolatedWorld` is stable CDP, but the session is a second CDP client next to Playwright's. Playwright's own utility world keeps working (a different world name). An upgrade has to re-run 9.x.
 - **R4: proxy as a new component** in the worker: one more socket server, its own resource use, and its own failure mode. It is bounded per context and fails closed (`not_attempted`).
-- **R5: route divergence.** The worker refuses a whole page on one bad lead; the extension drops the lead. Pages get counted differently. B and G must report it.
+- **R5: route divergence.** RESOLVED by E-Q2: both engines use one envelope rule and one per-lead rule (section 12.2).
 - **R6:** the page itself still controls the DOM (section 1). This is accepted and stated.
 
 ## 11. Open questions (owner / Control Tower)
 - Q1: Approve CDP isolated worlds as the boundary (Chromium-only) and the in-process egress proxy as the decisive control? The alternative, a platform-level egress firewall on Railway, is not available to us (UNVERIFIED).
-- Q2: Whole-page refusal on one invalid lead (worker) vs drop-the-lead (extension): accept the divergence, or align the extension later?
+- Q2: DECIDED (E-Q2): envelope failure = whole page unknown on both engines; per-lead failure = dropped and counted on both.
 - Q3: The neutral identity pages: `/feed/` for runner actions and `/sales/home` for Sales Navigator. Does the owner accept one extra page load per task? It is not a profile view.
 - Q4: Who owns the `check:ssrf` scanner extension (7)? Who owns the `SESSION-STORE-ACTIVATION.md` edit?
 - Q5: Keep or drop the local authenticated-screenshot mirror (`rpaPlaywrightRunner.ts:265-270`)?
 - Q6: Migration: none needed. Escalate only if B wants `target_visited` persisted on the retry row.
+
+---
+
+## 12. Phase 3: as built (2026-11-29)
+
+### 12.1 Binding decisions applied (register "E (browser security)")
+- **E-Q1** CDP isolated world + in-process egress proxy + context policy + per-hop redirect check, failing closed: built as specified (12.3).
+- **E-Q2** engine equivalence: an envelope failure makes the whole page unknown/page_unconfirmed on both engines; a single bad lead is dropped and counted on both (12.2).
+- **E-Q3** one neutral page load per task for identity before the target. Runner: `RPA_IDENTITY_PAGE.linkedin` = `https://www.linkedin.com/feed/`. Sales Navigator: `SALESNAV_IDENTITY_PAGE` = `https://www.linkedin.com/sales/home`. Both UNVERIFIED live.
+- **E-Q4** `scripts/check-outbound-ssrf.js` flags `.goto(<variable>)` (owned by E). The `SESSION-STORE-ACTIVATION.md` update is F's.
+- **E-Q5** the local filesystem copy of authenticated-page screenshots is OFF by default. It is written only when `RPA_SCREENSHOT_DIR` is set explicitly; the signed-URL upload is unchanged.
+- **E-Q6** no migration; `target_visited` exists only in the RpaResult.
+
+### 12.2 Result validation: where each rule lives
+| Level | Rule | Module | Engines |
+|---|---|---|---|
+| isolated-world string | ONE JSON string, at most 256 KiB, checked in the world and again in Node. A non-string, an oversized value, an exception, a destroyed world or a deadline all mean unconfirmed | `browserSecurity/isolatedPageEval.ts` | worker (the extension has no CDP) |
+| parse | prototype keys (`__proto__`, `constructor`, `prototype`) refused at any depth; depth at most 6; at most 20,000 nodes | `pageReadResult.parseUntrustedJson` | worker; the HTTP path gets the same key and depth check inside `validatePageEnvelope` |
+| reader envelope | exact top-level keys; an accepted `reader_version`; closed outcome/code pairs; a stop carries no data; `leads.length <= min(reservation, 25)`; `source.page_index` equals the command; types of `has_next_page`, `list_total`, `skipped`. The member is re-checked in Node | `pageReadResult.validateReaderResultValue` / `validateWorkerReadJson` | worker |
+| submitPage envelope | outcome is `ok` or `unknown`; an unknown page carries no leads; for an ok page, leads is an array no longer than the reservation or 25; no prototype key; at most 256 KiB; `hasNextPage` is boolean or null; `listTotal` is null or a safe integer 0..10M | `pageReadResult.validatePageEnvelope` | **both. B must call it in `submitPage` (diff below)** |
+| per lead | dropped and counted (`rejected`) | the existing `ingestAdapter.fromWire` in `submitPage` | both (unchanged) |
+
+The worker passes the reader's leads to `submitPage` **unchanged**. Its validator never drops or rewrites a lead, so the per-lead behaviour of the two engines cannot drift.
+
+**Exact diff for B** (`backend/services/salesNav/loop.ts`, `submitPage`). B owns loop and store governance, so E did not edit it. Insert the check right after the `NO_RESERVATION` refusal, so that a replay, or a page with no reservation, is still refused before any close:
+
+```diff
+   if (run.pending_page_index !== pageIndex || typeof run.pending_granted !== 'number') {
+     return { kind: 'refusal', http: 409, error: 'NO_RESERVATION' };
+   }
++  // Agent E / register E-Q2: ONE envelope rule for both engines (browserSecurity/pageReadResult). A failure is never
++  // trusted: the page is recorded unknown/page_unconfirmed and nothing is ingested (per-lead problems stay fromWire's).
++  const envelope = validatePageEnvelope(
++    { outcome: input.outcome, leads: input.leads, hasNextPage: input.hasNextPage, listTotal: input.listTotal },
++    { maxLeads: run.pending_granted },
++  );
++  if (envelope.ok === false) return closeWith('unknown', 'page_unconfirmed', 200, 'PAGE_UNCONFIRMED');
+   const commanded = pageUrlFor(run.canonical_url, pageIndex);
+```
+
+Also add `import { validatePageEnvelope } from '../browserSecurity/pageReadResult';`.
+
+Effects to report to the owner:
+1. An outcome other than `ok` or `unknown` is no longer ingested as a read. Today anything that is not `'unknown'` falls through to ingest.
+2. A page with more leads than the reservation is now unknown instead of quota-sliced. A genuine reader never sends more, because it caps at `max_leads`, which equals the reservation.
+
+Tests for B: send each refusal case of the "validatePageEnvelope" block in `browserSecurityPageReadResult.test.ts` through `pagesHandler`. Each must give unknown/page_unconfirmed and must not call ingest. Control: the same body within the envelope is ingested.
+
+### 12.3 Modules (new directory `backend/services/browserSecurity/`, owned by E)
+| File | Contents |
+|---|---|
+| `navigationPolicy.ts` | purpose allow-lists (navigation, sub-resource, RPA target), the identity pages, `redactUrlsInText` |
+| `isolatedPageEval.ts` | `createIsolatedEvaluator(cdp)`: a fresh world per call with `grantUniveralAccess: false`; `JSON.stringify` and the size cap run inside the world; `Runtime.evaluate` timeout plus a Node deadline that calls `onDeadline` |
+| `pageReadResult.ts` | `parseUntrustedJson`, `validateReaderResultValue/Json`, `validateWorkerReadJson`, `validatePageEnvelope` |
+| `egressProxy.ts` | `startEgressProxy`: CONNECT only, port 443 only, host allow-list, IP literals refused. The proxy resolves the host itself, refuses it if ANY address is `isBlockedIp`, and connects to the address it checked |
+| `secureBrowserContext.ts` | `secureLaunchOptions(purpose)`: proxy, bypass `<-loopback>`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, `--disable-quic`. `createSecureContext`: one context with `serviceWorkers: 'block'`, no downloads, no permissions, a route guard, a WebSocket filter, popups closed, a main-frame hop recorder and the CDP evaluator; a deadline closes the page. `target.navigate`: THE sanctioned `goto`. `navigationVerdict` |
+| `salesNavReaderSession.ts` | **`openSalesNavReaderSession`: the ONLY Sales Navigator reader launch site** (for A) |
+
+### 12.4 For A (worker dispatch): the interface
+```ts
+openSalesNavReaderSession({ actingMemberUrn, urlKind, storageState, playwright?, navTimeoutMs?, evalDeadlineMs?, closeTimeoutMs?, onStop? })
+  -> { ok: true, readPage, readerVersion: 'snr-1', isAvailable(), diagnostics(), close() }
+   | { ok: false, code, targetVisited: false, identityPageVisited }
+```
+
+How A uses it:
+- **Opening.** Call it once per drive, with the restored session of exactly that (organization, linkedin, member). Pass `readPage` and `readerVersion` to `driveRunUnderLease`, and `isAvailable` as `engineAvailable`. Call `close()` in `finally`.
+- **Refusals.** Every refusal code comes **before any reservation and before any list page is opened**:
+  - `RPA_SESSION_LOGIN_WALL`, `RPA_SESSION_ACCOUNT_MISMATCH` and `RPA_SESSION_IDENTITY_UNREADABLE` map to auth_expired / logged_out, not attempted (A-Q3). On a mismatch or a login wall, A wipes the stored session with `markRpaSessionReauthRequired` on its restored version, as the runner does.
+  - `RPA_IDENTITY_PAGE_NOT_ALLOWED` and `RPA_IDENTITY_PAGE_UNCONFIRMED` are handled the same way: not attempted.
+  - `RPA_SALESNAV_READER_MISSING`, `RPA_EGRESS_GUARD_UNAVAILABLE`, `RPA_BROWSER_LAUNCH_FAILED` and `RPA_ISOLATION_UNAVAILABLE` mean the engine is unavailable: not attempted.
+- **EngineNotAttemptedError.** `readPage` throws it **only** when the page is already closed before anything was navigated. Every failure after navigation is a page outcome (unknown/page_unconfirmed, or a stop).
+- **Disallowed command.** A command that is not an allowed, positioned Sales Navigator URL returns close refused/url_not_allowed with `pageDisposition: 'not_attempted'`, because nothing was navigated.
+- **Bounded evaluate.** The default deadline is 10 s (`evalDeadlineMs`). A hung page is closed, and the next `isAvailable()` returns false.
+- **Accepted cross-owner edits A makes:**
+  - `rpaTaskQueue.ts:62` gets `&& !result.terminal`.
+  - `RpaResult` gets `target_visited?: boolean`.
+  - `validateTask` refuses `!isAllowedRpaTarget(task.platform, task.target_url)` with `RPA_TARGET_URL_NOT_ALLOWED`, not attempted. The runner already refuses such a target before launch, as terminal.
+
+### 12.5 For B: outcome vocabulary
+No new run status or code. Validation failures are unknown/page_unconfirmed. New runner errors:
+- **Terminal:** `RPA_TARGET_URL_NOT_ALLOWED`, `RPA_TARGET_REDIRECT_NOT_ALLOWED`, `RPA_IDENTITY_PAGE_NOT_ALLOWED`, `RPA_IDENTITY_PAGE_UNCONFIRMED`.
+- **Not attempted:** `RPA_EGRESS_GUARD_UNAVAILABLE`, `RPA_ISOLATION_UNAVAILABLE`.
+- **Now terminal, with `target_visited: false`:** `RPA_SESSION_ACCOUNT_MISMATCH`, `RPA_SESSION_IDENTITY_UNREADABLE`, `RPA_SESSION_IDENTITY_UNVERIFIABLE`, `RPA_SESSION_LOGIN_WALL`. A login wall on the target itself is terminal with `target_visited: true`.
+
+Show `RPA_SESSION_IDENTITY_UNVERIFIABLE` as "platform not supported for restored sessions".
+
+### 12.6 Activation note (F10; for F's SESSION-STORE-ACTIVATION.md)
+Every platform except `linkedin` is refused `RPA_SESSION_IDENTITY_UNVERIFIABLE`, terminal, **before any browser launch**. Through `rpaPlaywrightRunner` that covers facebook, instagram, twitter/x and reddit. LinkedIn targets are limited to `/feed/update/<id>` and `/posts/<slug>`; profiles (`/in/`) are refused. A platform is activated only once it has an identity probe, a neutral identity page and a target allow-list in `navigationPolicy.ts`.
+
+### 12.7 rpaPlaywrightRunner.ts (VIRALITY-38 RECONCILE SCOPE): every change
+1. Imports: `verifyRpaSessionIdentity` is replaced by `RPA_IDENTITY_PROBED_PLATFORMS` and `verifyIdentityOnNeutralPage`; `browserSecurity/navigationPolicy` and `browserSecurity/secureBrowserContext` are added.
+2. The lifecycle comment in the header is updated.
+3. New `RunnerResult` / `asResult` / `terminalBeforeTarget` helpers.
+4. `runRpaScript` refuses two cases before `rpaEnvReady`. Both are terminal with `target_visited: false`, and nothing is launched:
+   - a platform without an identity probe or identity page: `RPA_SESSION_IDENTITY_UNVERIFIABLE`;
+   - a target that fails `isAllowedRpaTarget`: `RPA_TARGET_URL_NOT_ALLOWED`.
+5. `secureLaunchOptions('rpa_linkedin_action')` runs before launch. A failure gives `RPA_EGRESS_GUARD_UNAVAILABLE`, not attempted.
+6. `launchBrowser({ purpose: 'rpa-script', playwright, proxy, extraArgs })`: the existing launch site, now with the proxy and switches. `browserLauncher.ts` is unchanged.
+7. `browser.newContext({ storageState })` is replaced by `createSecureContext(browser, { purpose, storageState })`. A failure gives `RPA_ISOLATION_UNAVAILABLE`, not attempted.
+8. Identity is verified on `RPA_IDENTITY_PAGE[platform]` (`verifyIdentityOnNeutralPage`, isolated world) **before** the target. A login wall wipes the session (login_wall); a mismatch wipes it (account_mismatch); an unreadable identity or an unconfirmed identity page is refused. All are terminal with `target_visited: false`. The old identity check on the target page (old :215-229) is removed.
+9. `page.goto(script.targetUrl)` is replaced by `handle.target.navigate` plus `navigationVerdict`. A hop off the allow-list gives `RPA_TARGET_REDIRECT_NOT_ALLOWED`, terminal. A failed navigation gives `RPA_TARGET_NAVIGATION_FAILED:<redacted>`, a definite failure as before.
+10. A login wall on the target is now `terminal: true, target_visited: true`.
+11. `platform_id` is capped at 200 characters.
+12. The local screenshot copy is written only when `RPA_SCREENSHOT_DIR` is set (E-Q5). The old default `tmp/rpa-screenshots` is removed.
+13. Error text passes through `redactUrlsInText` (both `unknownOutcome` and the catch path).
+14. `finally` also closes the egress proxy.
+
+Launch-site report for the reconcile scope:
+- One NEW `launchBrowser(` call site: `browserSecurity/salesNavReaderSession.ts`, the mandated only launch site for the Sales Navigator reader.
+- The runner's existing `launchBrowser(` call changed its arguments (proxy and extraArgs).
+- No `chromium.launch` or `launchPersistentContext` was added.
+- In tests, `browserSecurityAdversarial.test.ts` adds two `launchBrowser(` calls (the secure browser and the control browser).
+
+### 12.8 Other E-owned changes
+- `salesNavPlaywrightReader.ts`:
+  - needs a `SecureBrowsingTarget`; a raw page gives `RPA_ISOLATION_UNAVAILABLE`;
+  - refuses a disallowed command before navigation;
+  - checks every hop with `navigationVerdict`;
+  - runs the isolated evaluation `{ r, m }`, then `validateWorkerReadJson`, then `validatedToPage`.
+  - `readerResultToPage` is kept and now routes through the strict validator. A null result, a loose stop shape or an unknown code is now unknown/page_unconfirmed; before, such results were closed failed/internal_error or url_not_allowed.
+- `salesNavReaderScript.ts`: comments only; the reader bytes are unchanged.
+- `rpaSessionIdentity.ts`:
+  - `observeRpaPageIdentity` and `verifyRpaSessionIdentity` take an isolated evaluator, not a page;
+  - new `verifyIdentityOnNeutralPage`.
+- `scripts/check-outbound-ssrf.js`:
+  - new `browser-goto` patterns: `.goto(<identifier>)` and a dynamic-host template.
+  - **Enforced** only in `BROWSER_NAV_ENFORCED`: `backend/services/browserSecurity/**` and the four E-owned rpaWorker files.
+  - A hit anywhere else is **report-only**: `--browser-nav-report` lists them, and the default run prints a count. Report-only hits never change the verdict. `KNOWN_OPEN` stays empty, so the existing strict test (`sec91FSsrfScanner`: "no KNOWN OPEN") is unchanged and holds. Widening enforcement to other owners' files is their decision.
+  - The one sanctioned `goto` in `secureBrowserContext.ts` carries an `ssrf-ok` reason.
+- **FINDINGS for the Control Tower to raise with the owners.** Both are in the virality-38 reconcile scope; neither file is E's. Each navigates a caller-influenced URL with no navigation allow-list and no egress proxy:
+  - BROWSER-NAV-2: `backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts:54`, `await page.goto(input.source_url, ...)`;
+  - BROWSER-NAV-3: `backend/services/rpaWorker/redditRpaHandler.ts:49`, `await page.goto(task.target_url, ...)`.
+- `lib/salesnav/**`: **unchanged** (extension parity pin intact).
+
+### 12.9 Proof: the adversarial plan and how each test was migrated
+
+All of these pass, each with a failing control: the same attack succeeds against the unprotected path. Suite: `backend/tests/unit/browserSecurityAdversarial.test.ts`, real local Chromium 147 (build 1217, not installed by us). Pages are fulfilled from memory. The proxy's resolver is pinned to 127.0.0.1, which is always blocked. No site is ever contacted.
+
+| Plan | Test | Protected result | Failing control |
+|---|---|---|---|
+| 9.1 | Object.freeze replaced / Object.prototype polluted | the real leads; `({}).polluted` is undefined in the world | the main world returns the forged lead |
+| 9.2 | Document.prototype.querySelectorAll poisoned | the real rows | main world: the forged row |
+| 9.3 | JSON.parse forges the member | refused member_mismatch | main world: read |
+| 9.4 | accessor trap on the reader global | the real read | main world: the FAKE reader is called |
+| 9.5 | fake globals as plain values | the real read | main world: null (denied) |
+| 9.6 | Set.prototype.add forges the member | refused member_mismatch | main world: read |
+| 9.7 | 302 to 127.0.0.1 / metadata over http / another host / an allowed name that resolves internally | refused url_not_allowed (or unknown for the allowed name); the internal listener sees 0 connections | the unprotected 302 DOES reach the listener |
+| 9.8 | img / fetch / WebSocket / beacon / service worker (prototype bypass) / WebRTC | 0 TCP connections, 0 UDP packets, no SW registration | unprotected: the listener is reached, UDP = 4 packets, the SW registers |
+| 9.9 | history.pushState divergence | unknown/page_unconfirmed | without pushState the page is read |
+| 9.10 | 10,000 rows, a 5 MB name, an oversized evaluation, a 100-deep result | bounded: leads <= the reservation, name <= 200; oversized and too_deep are refused | small and shallow equivalents are accepted |
+| 9.11 | malformed rows | only well-formed leads; no /sales/ URL, bad degree or bad date | (clean rows are read; per-lead drop goes through fromWire, unchanged) |
+| 9.12 | page copies cookies / storage into the DOM | the HttpOnly session cookie appears nowhere in result or logs | the cookie IS in the context and the script DID run |
+| 9.13 | renderer busy-loop | unknown within the deadline; page closed | without the loop the page is read |
+| 9.14 | popup | closed | unprotected: the popup stays open |
+| 9.15-9.17 | runner: wrong account / unreadable / unverifiable / target off the list | `rpaSessionIdentity.test.ts` (browser double; the target-never-requested claim is asserted from the navigation log) | the bound member gives identity page THEN target, and the steps run |
+| 9.18 | two organizations | distinct contexts; A's cookie is absent in B | present in A |
+| 9.19 | parity with the extension-equivalent read | equal leads | a different fixture gives different leads |
+| launch site | `openSalesNavReaderSession` | a wrong member is refused; the list is never requested | the right member reads the list after the identity page |
+
+Mutation controls on `rpaPlaywrightRunner.ts`, each restored byte-identical from a copy, never git stash:
+- **M1:** navigating the target before identity: `rpaSessionIdentity.test.ts` gives 3 failed.
+- **M2:** identity refusals made non-terminal: 9 failed.
+
+Scanner control: a `page.goto(url)` planted in an enforced file makes the whole-repo guard FAIL; with it removed, the guard passes (`browserSecurityNavigationPolicy.test.ts`).
+
+**Stated limitation (found by 9.8).** Playwright's `serviceWorkers: 'block'` only overrides `navigator.serviceWorker.register` on the instance, in the main world, so a page can bypass it through `ServiceWorkerContainer.prototype.register`. It is kept as a convenience, not as a boundary. The egress proxy is the boundary: it refuses the worker script's fetch, and with it all traffic from any worker.
+
+**Migration map for the tests that existed at 9b3315b4e.** No assertion was dropped. Each was either restored against the new API or replaced by an equal or stronger one.
+
+| Original (file › test) | Now |
+|---|---|
+| rpaSessionIdentity › observe: one Me member / two Me members unreadable | same test, through the isolated evaluator, identical expectations |
+| › the page PRE-DEFINES the reader global, so it is unreadable (observe null + verify unreadable) | same test name, both exact assertions restored; isolation itself proven by Chromium 9.4 / 9.5 |
+| › missing reader / throwing page is unreadable, never a match | same test, plus: no evaluator, and an oversized result |
+| › another member: ACCOUNT_MISMATCH, fenced wipe, no step | same test; now also `terminal`, `target_visited: false`, only the identity page visited, isolated world with universal access off |
+| › CONTROL: the bound member runs, nothing wiped | same test; also asserts identity page THEN target |
+| › no identity: UNREADABLE | same; now terminal, target never requested |
+| › unverifiable platform never uses a restored session | same; now refused before any launch (`mockLaunch` not called) |
+| rpaTenantSessionStore › exactly that storageState | exact `toEqual` of the full context options: storageState plus the policy options |
+| › login wall: definite failure, wipe | same assertions, plus `terminal: true, target_visited: true` |
+| salesNavPlaywrightSynthetic › readerScript null gives READER_MISSING | same assertion (with the secure target) |
+| › pure mapping: stops | stops now carry the reader's exact shape (`stopOf`). The loose shapes the old table accepted (no version, OFF_LIST, null) moved to a new STRICTER test: unknown/page_unconfirmed, never a stop |
+| sec91FSsrfScanner › no KNOWN OPEN | **unchanged** (restored byte-identical from 9b3315b4e) |
