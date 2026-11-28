@@ -23,7 +23,7 @@ import { requireAdminRateLimit } from '../../../../backend/services/requestAcces
 import { requireCapability } from '../../../../backend/security/requireCapability';
 import { enforcePlatformWriteAuthority } from '../../../../backend/security/platformWriteAuthority';
 import { PUBLISH_RECOVERY_MANAGE } from '../../../../shared/contracts/security/SecurityCapabilities';
-import { insertAuditLogStrict, SYSTEM_USER_ID } from '../../../../backend/services/auditActorService';
+import { insertAuditLogStrict } from '../../../../backend/services/auditActorService';
 import { reconcileUncertainRunPage } from '../../../../backend/services/salesNav/pageReconciliation';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -60,7 +60,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (guard.ok !== true) return;
   // A WRITE across tenants: the capability alone is not platform authority.
   if (!(await enforcePlatformWriteAuthority(req, res, guard.principal, PUBLISH_RECOVERY_MANAGE, 'salesnav.reconcile_page'))) return;
-  const actorUserId = guard.principal.userId || SYSTEM_USER_ID;
+  // Workstream D review: the decision must name its operator. A principal without a user id is refused - never
+  // attributed to the system user (the strict audit row and the record would otherwise name no human).
+  const actorUserId = typeof guard.principal.userId === 'string' ? guard.principal.userId.trim() : '';
+  if (!actorUserId) return res.status(403).json({ error: 'OPERATOR_UNRESOLVED' });
 
   const note = String(body.note ?? '').trim().slice(0, 500);
   let auditWritten = false;
