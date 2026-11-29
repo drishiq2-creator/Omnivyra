@@ -38,6 +38,12 @@ export const OUTREACH_SAFEGUARD_ENV = 'OUTREACH_RECIPIENT_SAFEGUARD_ENFORCED';
 export const isOutreachSafeguardEnforced = (): boolean => process.env[OUTREACH_SAFEGUARD_ENV] === 'true';
 /** Ledger rows read per decision; more is refused (an unread row could be the in-flight one). */
 export const OUTREACH_HISTORY_CAP = 200;
+/**
+ * Review R-6: the most identities one recipient may resolve to (outreach_recipient_sends CHECK and the commit
+ * function use the same bound, 20270315000110). More is refused, never truncated: a dropped key could be the one an
+ * earlier send was recorded under.
+ */
+export const OUTREACH_MAX_RECIPIENT_KEYS = 64;
 const GOVERNED_ACTION_TYPES: ReadonlySet<string> = new Set(['dm']);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -133,7 +139,9 @@ async function resolveRecipient(org: string, channel: string, action: OutreachAc
 
 /** Certainty of each earlier reserved send (its action row). 'not_sent' = proven unsent: released, counts for nothing. */
 function priorState(row: Record<string, unknown> | undefined, nowMs: number): PriorSend['state'] | 'not_sent' {
-  if (!row) return 'not_sent';
+  // Review R-5: a reservation whose action row cannot be found is NOT proof of non-sending (no code path deletes
+  // community_ai_actions rows; a missing one is an anomaly). Fail safe: it may have been delivered.
+  if (!row) return 'uncertain';
   const c = classifyPersistedCertainty(row, nowMs);
   if (c === 'confirmed_sent') return 'sent';
   if (c === 'sent_unconfirmed' || c === 'outcome_unknown') return 'uncertain';
@@ -183,7 +191,8 @@ export async function checkOutreachSafeguard(
     const recipient = await resolveRecipient(org, channel, action, table);
     if (!recipient) return unavailable('recipient_unreadable');
     if (recipient.keys.size === 0) return unavailable('recipient_unresolved');
-    const keys = [...recipient.keys.keys()].sort().slice(0, 16);
+    if (recipient.keys.size > OUTREACH_MAX_RECIPIENT_KEYS) return unavailable('too_many_recipient_identities');
+    const keys = [...recipient.keys.keys()].sort();
 
     const ledger = await table('outreach_recipient_sends').select('action_id, message_hash, created_at')
       .eq('organization_id', org).eq('channel', channel).eq('decision', 'allowed').is('released_at', null)

@@ -282,6 +282,19 @@ describe('review F110-3: column-level privileges on the policy table', () => {
   });
 });
 
+describe('review R-6: the key bound is 64 in the function and the CHECK', () => {
+  const keysN = (n: number) => Array.from({ length: n }, () => hex(`n-${randomUUID()}`));
+  it('64 keys reserve; 65 are refused by the function (22023) and by the CHECK (23514)', async () => {
+    const org = newOrg();
+    expect((await commit(db, { org, keys: keysN(64) })).outcome).toBe('reserved');
+    await expect(commit(db, { org, keys: keysN(65) })).rejects.toMatchObject({ code: '22023' });
+    await expect(db.query(
+      `INSERT INTO public.outreach_recipient_sends (organization_id, channel, action_id, recipient_keys, message_hash, source, decision, code)
+       VALUES ($1, 'linkedin', gen_random_uuid(), $2::text[], $3, 'manual', 'allowed', 'ALLOWED')`, [org, keysN(65), HASH],
+    )).rejects.toMatchObject({ code: '23514' });
+  });
+});
+
 // Runs LAST: the rollback body executes inside a transaction that is always rolled back (BEGIN/COMMIT stripped).
 describe('review F110-2: the rollback refuses while any reservation is younger than the longest window', () => {
   const body = readFileSync(join(__dirname, '../../../supabase/migrations/rollbacks/outreach_recipient_safeguard_rollback.sql'), 'utf8')

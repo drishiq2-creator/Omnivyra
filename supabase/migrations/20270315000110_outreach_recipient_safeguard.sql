@@ -31,7 +31,8 @@
 --      lock per (org, channel, recipient key) - sorted, so no deadlock - it
 --      releases the reservations the caller proved unsent, records a refusal,
 --      or reserves the send ONLY IF no live reservation for any of the keys
---      appeared that the caller's decision did not see (conflict otherwise).
+--      appeared that the caller's decision did not see (conflict otherwise). At most 64 keys per decision
+--      (review R-6: the code refuses above that bound, never truncates).
 --      That is the atomic half: no read-then-insert window.
 --   4. Grants: REVOKE ALL FROM PUBLIC, anon, authenticated, service_role first
 --      (Supabase default privileges); service_role then gets SELECT on the
@@ -72,7 +73,7 @@ CREATE TABLE IF NOT EXISTS public.outreach_recipient_sends (
   recipient_keys     text[]      NOT NULL CONSTRAINT outreach_recipient_sends_keys_check
                        -- review F110-1: every ELEMENT is exactly 64 hex. array_to_string skips NULLs and a comma inside one
                        -- element would read as two keys, so: no NULL element, no comma in any element, then the join test.
-                       CHECK (cardinality(recipient_keys) BETWEEN 1 AND 16
+                       CHECK (cardinality(recipient_keys) BETWEEN 1 AND 64
                               AND array_position(recipient_keys, NULL) IS NULL
                               AND strpos(array_to_string(recipient_keys, ''), ',') = 0
                               AND array_to_string(recipient_keys, ',') ~ '^[0-9a-f]{64}(,[0-9a-f]{64})*$'),
@@ -155,7 +156,7 @@ DECLARE
 BEGIN
   IF p_organization_id IS NULL OR p_action_id IS NULL
      OR p_channel IS NULL OR p_channel !~ '^[a-z_]{2,32}$'
-     OR p_recipient_keys IS NULL OR cardinality(p_recipient_keys) NOT BETWEEN 1 AND 16
+     OR p_recipient_keys IS NULL OR cardinality(p_recipient_keys) NOT BETWEEN 1 AND 64
      -- review F110-1: each element on its own (a NULL element or a comma inside one never passes)
      OR EXISTS (SELECT 1 FROM unnest(p_recipient_keys) AS k WHERE k IS NULL OR k !~ '^[0-9a-f]{64}$')
      OR p_message_hash IS NULL OR p_message_hash !~ '^[0-9a-f]{64}$'
