@@ -175,7 +175,7 @@ describe('fallback path never deletes connector metadata', () => {
     expect(r.statusCode).toBe(200);
     expect(wipedIds()).toEqual(['sa-m']);
     expect(mockRevokeMetadata).not.toHaveBeenCalled();
-    expect(r.body).toMatchObject({ success: true, credentials_deleted: true });
+    expect(r.body).toMatchObject({ success: true, credentials_deleted: true, metadata_deleted: false });
   });
 
   it('CRITICAL: admin with a single owner -> owner rows wiped, revokeToken NOT called', async () => {
@@ -184,6 +184,7 @@ describe('fallback path never deletes connector metadata', () => {
     expect(r.statusCode).toBe(200);
     expect(wipedIds()).toEqual(['sa-o']);
     expect(mockRevokeMetadata).not.toHaveBeenCalled();
+    expect(r.body).toMatchObject({ success: true, credentials_deleted: true, metadata_deleted: false });
   });
 
   it("CRITICAL: read-error-shaped null with a different real connector (U1) -> U1's metadata untouched, only the caller's rows wiped", async () => {
@@ -207,6 +208,7 @@ describe('fallback path never deletes connector metadata', () => {
     expect(mockRevokeMetadata).toHaveBeenCalledWith(ORG, ORG, 'linkedin');
     expect(mockRevokeMetadata.mock.invocationCallOrder[0]).toBeGreaterThan(mockDisconnect.mock.invocationCallOrder[0]);
     expect(metadataStore).toEqual({});
+    expect(r.body).toMatchObject({ success: true, credentials_deleted: true, metadata_deleted: true });
   });
 });
 

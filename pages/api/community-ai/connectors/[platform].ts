@@ -141,13 +141,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // (getConnectorConnectedByUserId returns null on error too). In the latter case the row may belong
     // to ANOTHER user whose credentials were not wiped here; deleting it would strip their record and
     // disconnect authority while their tokens stay live. So the fallback never deletes metadata.
-    if (connectedBy != null) {
+    const metadataDeleted = connectedBy != null;
+    if (metadataDeleted) {
       await revokeToken(tenantId, organizationId, platform);
     }
     return res.status(200).json({
       success: true,
       message: 'Account disconnected',
       credentials_deleted: true,
+      // Additive: whether the connector metadata row was deleted (false on the owner-fallback path).
+      metadata_deleted: metadataDeleted,
       provider_revocation: outcomes.map((o) => ({ platform: o.platform, status: o.revocation.status })),
     });
   } catch (err: any) {
