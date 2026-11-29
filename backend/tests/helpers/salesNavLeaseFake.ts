@@ -118,8 +118,9 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
       if (db.t.salesnav_extraction_runs.some((o) => o !== r && o.member_id === r.member_id && OPEN.includes(o.status))) {
         return ans('member_has_open_run', gen(r), null, r.active_route);
       }
-      Object.assign(r, rec, { status: 'running', status_code: null, closed_at: null, uncertain_page_index: null,
-        lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1, last_activity_at: iso(clock().getTime()) });
+      // QA I-1 (owner rule D3): reopened PAUSED (resumable), never 'running' - only a customer resume executes it again
+      Object.assign(r, rec, { status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', closed_at: null, retry_after_at: null,
+        uncertain_page_index: null, lease_owner: null, lease_expires_at: null, lease_generation: gen(r) + 1, last_activity_at: iso(clock().getTime()) });
       return ans('reopened', gen(r), null, r.active_route);
     },
     // review 3 R3-3 (W3): the live holder stops with its reservation not attempted (follows the SQL branch for branch)

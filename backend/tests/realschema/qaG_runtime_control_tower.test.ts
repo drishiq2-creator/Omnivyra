@@ -84,7 +84,7 @@ const { decideNextPage } = require('../../services/salesNav/loop');
 const { createSalesNavDispatcher } = require('../../services/workerDispatch/salesNavDispatchLoop');
 const { workerIdentity } = require('../../services/workerDispatch/workerIdentity');
 const { decideEntitlement, settleEntitlement } = require('../../services/entitlement/entitlementDecision');
-const { submitSalesNavExtraction } = require('../../services/automationControlPlane/salesNavEngineSelection');
+const { submitSalesNavExtraction, resumeExtraction } = require('../../services/automationControlPlane/salesNavEngineSelection');
 const { recordExtensionHeartbeat } = require('../../services/extensionHeartbeat');
 /* eslint-enable @typescript-eslint/no-var-requires */
 
@@ -220,15 +220,64 @@ describe('Part 1 - 18. operator recovery never triggers an automatic resend', ()
     expect(reads).toEqual([]);
     expect(await row(a.runId)).toMatchObject({ status: 'paused_engine_unavailable', uncertain_page_index: null });
   }));
-  it('FINDING (characterised): confirmed_not_sent on an unknown/response_lost RPA run reopens it straight into the worker scan - the next poll re-reads the page with no customer resume', () => inRollback(async () => {
+  // QA I-1 FIXED (owner rule D3: "Operator resolution must not automatically trigger another send or extraction"):
+  // the reconcile reopens the run PAUSED (paused_engine_unavailable / lease_unconfirmed); the worker never picks it up;
+  // only the customer's resume (resumeExtraction: governance + entitlement re-checked) lets it run again.
+  const resumeDeps = (over: Record<string, unknown> = {}) => ({
+    gate: OPEN, governance: OPEN, entitlement: { decide: async () => ({ decision: 'allowed' }) },
+    store: { boundInCompany: async () => true }, ...over,
+  });
+  it('I-1: confirmed_not_sent on an unknown/response_lost RPA run reopens it PAUSED - not re-executed until the customer resumes it through the Control Tower', () => inRollback(async () => {
     await seedP1();
     const a = await lostRun();
     expect(await reconcile(a, 'confirmed_not_sent')).toMatchObject({ status: 'applied', outcome: 'reopened' });
-    expect(await row(a.runId)).toMatchObject({ status: 'running', active_route: 'rpa', engine_selection_reason: 'playwright_eligible', lease_owner: null });
+    expect(await row(a.runId)).toMatchObject({ status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', closed_at: null,
+      uncertain_page_index: null, lease_owner: null, next_page_index: 0, reconcile_resolution: 'confirmed_not_sent' });
     const reads: number[] = [];
-    await tick(dispatcher(okRead(reads), {}, 'bootqagr04').d);
-    // governance + entitlement ARE re-asked by the dispatcher before the claim; the page the operator confirmed unread is read
+    const x = dispatcher(okRead(reads), {}, 'bootqagr04');
+    await tick(x.d);
+    await tick(x.d);
+    expect(reads).toEqual([]);                     // the worker never picks it up
+    expect(await row(a.runId)).toMatchObject({ status: 'paused_engine_unavailable', lease_owner: null });
+    // a direct claim by any worker instance is refused too (claim requires 'running')
+    const w = `${workerLeaseOwner('qag-any', 'bootany001')}.ffffffffffff`;
+    expect((await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'rpa', $3, 60)`, [a.runId, ORG_P1, w])).rows[0]).toMatchObject({ outcome: 'run_not_running' });
+    // the customer's resume runs the Control Tower checks: governance closed -> nothing resumes
+    expect(await resumeExtraction(a.ctx, a.runId, resumeDeps({ governance: async () => ({ allowed: false, reason: 'tpig_agreement:not_evaluated' }) })))
+      .toMatchObject({ resumed: false, reason: 'gate_closed' });
+    // entitlement unavailable -> nothing resumes
+    expect(await resumeExtraction(a.ctx, a.runId, resumeDeps({ entitlement: { decide: async () => ({ decision: 'unavailable' }) } })))
+      .toMatchObject({ resumed: false, reason: 'entitlement_unavailable' });
+    await tick(x.d);
+    expect(reads).toEqual([]);
+    // governance open + entitlement allowed: resumed; only now the worker reads (from the confirmed-unread page)
+    expect(await resumeExtraction(a.ctx, a.runId, resumeDeps())).toMatchObject({ resumed: true, nextPageIndex: 0 });
+    await tick(x.d);
     expect(reads).toEqual([0, 1]);
+  }));
+  it('I-1: the same rule on an EXTENSION-route run - reopened paused; no extension instance can claim it until the customer resumes it', () => inRollback(async () => {
+    await seedP1();
+    const m = member();
+    const ctx = { organizationId: ORG_P1, initiatedBy: randomUUID() };
+    await bindSalesNavMember(ctx, 'extension', m);
+    const started = await startSalesNavRun(ctx, { transport: 'extension', url: LIST, queued: true });
+    const runId = started.runId as string;
+    expect(await selectRunEngine(ctx, runId, { engine: 'extension', reason: 'extension_eligible', detail: 'extension:live_bound_member' })).toMatchObject({ outcome: 'selected' });
+    const extA = `ext:${'a'.repeat(40)}`;
+    const extB = `ext:${'b'.repeat(40)}`;
+    const c = (await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'extension', $3, 60)`, [runId, ORG_P1, extA])).rows[0];
+    expect(c.outcome).toBe('claimed');
+    await q(`UPDATE public.salesnav_extraction_runs SET pending_page_index = 0, pending_granted = 25 WHERE id = $1 AND lease_owner = $2 AND lease_generation = $3`, [runId, extA, c.generation]);
+    await q(`UPDATE public.salesnav_extraction_runs SET lease_expires_at = now() - interval '1 second' WHERE id = $1`, [runId]);
+    expect((await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'extension', $3, 60)`, [runId, ORG_P1, extB])).rows[0]).toMatchObject({ outcome: 'reconciliation_required' });
+    expect(await row(runId)).toMatchObject({ status: 'unknown', status_code: 'response_lost', uncertain_page_index: 0 });
+    expect(await reconcile({ runId }, 'confirmed_not_sent')).toMatchObject({ status: 'applied', outcome: 'reopened' });
+    expect(await row(runId)).toMatchObject({ status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', active_route: 'extension', lease_owner: null });
+    for (const o of [extA, extB]) {
+      expect((await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'extension', $3, 60)`, [runId, ORG_P1, o])).rows[0]).toMatchObject({ outcome: 'run_not_running' });
+    }
+    expect(await resumeExtraction(ctx, runId, resumeDeps())).toMatchObject({ resumed: true, nextPageIndex: 0 });
+    expect((await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'extension', $3, 60)`, [runId, ORG_P1, extB])).rows[0]).toMatchObject({ outcome: 'claimed' });
   }));
 });
 

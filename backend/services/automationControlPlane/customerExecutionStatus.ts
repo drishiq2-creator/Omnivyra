@@ -248,7 +248,9 @@ export function describeRunExecution(run: RunExecutionInput): CustomerExecutionV
     case 'paused_daily_cap': return view('paused', "Paused for today's limit. It continues after midnight (UTC).");
     case 'auth_expired': return view('needs_action', 'Paused: LinkedIn signed you out (or asked for a check).', ['sign_in_linkedin']);
     // Workstream D / Agent E: the ENGINE stopped before opening the reserved page (lease unconfirmed / going offline);
-    // nothing was read on that page and the user resumes it (it continues at the same page)
+    // nothing was read on that page and the user resumes it (it continues at the same page). QA I-1 (owner rule D3):
+    // also the state an operator's reconcile 'confirmed_not_sent' reopens an unknown/response_lost run into - the
+    // customer is asked to Resume (governance + entitlement re-checked); it is never shown, or executed, as running
     case 'paused_engine_unavailable': return view('needs_action', engine === 'cloud_browser'
       ? "Paused: Omnivyra's managed browser stopped before reading. Nothing was read on that page."
       : 'Paused: the extension stopped before reading. Nothing was read on that page.', ['resume_run']);

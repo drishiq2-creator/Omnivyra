@@ -211,7 +211,8 @@ describe('extension disconnect and lease expiry', () => {
     expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'admin-1', pageIndex: 0, resolution: 'outcome_unknown' }, w.store)).toMatchObject({ outcome: 'kept_unknown' });
     expect(w.run().status).toBe('unknown');
     expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'admin-1', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'reopened', generation: 3 });
-    expect(w.run()).toMatchObject({ status: 'running', next_page_index: 0, lease_owner: null });
+    // QA I-1 (owner rule D3): reopened PAUSED - nothing reads it until the customer resumes it
+    expect(w.run()).toMatchObject({ status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', next_page_index: 0, lease_owner: null });
   });
   it('control: disconnect with NO page reserved -> handed off atomically and the worker continues from the SAME position', async () => {
     const w = await world();

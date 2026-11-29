@@ -206,13 +206,18 @@ describe('reconciliation: the only way an uncertain run reopens', () => {
     expect(await reconcile(run, ACTOR, 0, 'outcome_unknown')).toMatchObject({ outcome: 'kept_unknown' });
     expect(await row(run)).toMatchObject({ status: 'unknown', uncertain_page_index: 0 });
   }));
-  it('confirmed_not_sent reopens the run AT that page, lease free, generation + 1 (the old holder stays fenced)', () => inRollback(async () => {
+  it('confirmed_not_sent reopens the run AT that page PAUSED (QA I-1, owner rule D3), lease free, generation + 1 (the old holder stays fenced)', () => inRollback(async () => {
     await seedTenants();
     const run = await uncertainRun();
     expect(await reconcile(run, ACTOR, 0, 'confirmed_not_sent')).toMatchObject({ outcome: 'reopened', generation: '3' });
-    expect(await row(run)).toMatchObject({ status: 'running', status_code: null, closed_at: null, uncertain_page_index: null,
-      next_page_index: 0, lease_owner: null, lease_generation: '3' });
+    expect(await row(run)).toMatchObject({ status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', closed_at: null,
+      uncertain_page_index: null, next_page_index: 0, lease_owner: null, lease_generation: '3' });
     expect(await reserveWrite(run, EXT_A, 1)).toBe(0);
+    // nothing claims a paused run: an operator resolution never executes anything by itself
+    expect(await claim(run, 'rpa', WKR_1)).toMatchObject({ outcome: 'run_not_running' });
+    expect(await claim(run, 'extension', EXT_B)).toMatchObject({ outcome: 'run_not_running' });
+    // the customer's resume (store guarded update) - then the selected engine may claim it
+    await db.query(`UPDATE public.salesnav_extraction_runs SET status = 'running', status_code = NULL WHERE id = $1 AND status = 'paused_engine_unavailable'`, [run]);
     expect(await claim(run, 'extension', EXT_B)).toMatchObject({ outcome: 'claimed', generation: '4' });
   }));
   it('a run that is not unknown/response_lost is not reconcilable (other unknown codes are final)', () => inRollback(async () => {

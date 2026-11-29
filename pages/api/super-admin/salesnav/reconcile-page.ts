@@ -7,7 +7,8 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
  * Before this route salesnav_run_lease_reconcile had no caller and such a run stayed stranded. Body:
  *   { organization_id, run_id, page_index, expected_generation, resolution: 'confirmed_not_sent' | 'outcome_unknown', note }
  * The operator checks first (was the page read / were its leads imported?). Nothing is read from LinkedIn here and no
- * page is re-read: the existing SQL resolutions apply (reopened | kept_unknown | cleared | closed_unknown), tenant-
+ * page is re-read: the existing SQL resolutions apply (reopened - PAUSED, never running: QA I-1 / owner rule D3 |
+ * kept_unknown | cleared | closed_unknown), tenant-
  * scoped, and only on the exact state inspected - a compare-and-set on the run's generation (expected_generation) and
  * the exact uncertain page index.
  * SAME authority as community-AI resolve-outcome: PUBLISH_RECOVERY_MANAGE (step-up) + platform write authority, rate

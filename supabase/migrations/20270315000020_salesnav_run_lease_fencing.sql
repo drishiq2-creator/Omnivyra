@@ -42,7 +42,10 @@
 --     reservation outstanding is closed 'unknown' / 'response_lost' (EXISTING status + code - no new status),
 --     with uncertain_page_index recording the page, and is NEVER handed to another engine by claim or handoff.
 --     Only salesnav_run_lease_reconcile, with an actor and the explicit resolution 'confirmed_not_sent'
---     (the shared execution-safety vocabulary, communityAiPersistedStatus.ts), reopens it.
+--     (the shared execution-safety vocabulary, communityAiPersistedStatus.ts), reopens it - and (owner rule D3, QA I-1)
+--     it reopens it PAUSED (paused_engine_unavailable / lease_unconfirmed), never 'running': an operator's resolution
+--     must not trigger another read by itself. Only the customer's resume (resumeExtraction: governance + entitlement
+--     re-checked through the Control Tower) or a Control Tower re-selection executes it again.
 --   * a run with NO outstanding reservation and a lapsed (or no) lease is handed off atomically: one row lock,
 --     a compare-and-set on the generation the caller observed, generation + 1.
 --   * review 2 S4-2: a PAUSE or CLOSE of a lease-managed run that clears an outstanding reservation without the page
@@ -72,8 +75,8 @@
 -- plus the one new pair / open status) and rebuilds the one-open-run-per-member unique index with the new open status
 -- (a paused run keeps its member's slot, like 073's two pauses). The rollback restores 073's exact definitions and
 -- refuses while any run is in the new status. The only other transition added is the reconciliation reopen
--- unknown/response_lost -> running (closed_at cleared, 073 CHECK holds), which requires the recorded uncertain page and
--- an actor.
+-- unknown/response_lost -> paused_engine_unavailable / lease_unconfirmed (closed_at cleared, 073 CHECK holds; QA I-1,
+-- owner rule D3: never straight to 'running'), which requires the recorded uncertain page and an actor.
 --
 -- SECURITY. Every callable function (seven): SECURITY DEFINER, SET search_path = public, pg_temp, REVOKE ALL FROM PUBLIC, anon,
 -- authenticated, EXECUTE granted to service_role only; postconditions prove it both ways. The internal helper and
@@ -454,7 +457,10 @@ $$;
 -- 9. reconcile: the EXPLICIT decision about a page whose outcome is unknown --------------------------------------
 --    unknown/response_lost:
 --    'confirmed_not_sent'  an actor states the reserved page was provably NOT read: the run reopens at that page
---                          (unknown -> running), lease free, generation + 1 (the cap already spent stays spent).
+--                          PAUSED (unknown -> paused_engine_unavailable / lease_unconfirmed), lease free, generation + 1
+--                          (the cap already spent stays spent). QA I-1 / owner rule D3: an operator resolution never
+--                          executes anything by itself - no engine claims a paused run (claim requires 'running'); the
+--                          customer's resume (governance + entitlement re-checked) or a Control Tower re-selection does.
 --    'outcome_unknown'     the run stays unknown/response_lost (recorded no-op answer).
 --    paused (paused_daily_cap / auth_expired / paused_engine_unavailable) with an uncertain page (review 2 S4-2):
 --    'confirmed_not_sent'  the uncertain page is cleared; the run stays paused and may be resumed ('cleared').
@@ -518,8 +524,11 @@ BEGIN
     RETURN QUERY SELECT 'kept_unknown'::text, r.lease_generation, NULL::timestamptz, r.active_route; RETURN;
   END IF;
   BEGIN
+    -- QA I-1 (owner rule D3): reopened PAUSED and resumable, never 'running' - nothing executes it until the customer
+    -- resumes it through the Control Tower (or the Control Tower re-selects an engine)
     UPDATE public.salesnav_extraction_runs
-       SET status = 'running', status_code = NULL, closed_at = NULL, uncertain_page_index = NULL,
+       SET status = 'paused_engine_unavailable', status_code = 'lease_unconfirmed', closed_at = NULL,
+           retry_after_at = NULL, uncertain_page_index = NULL,
            lease_owner = NULL, lease_expires_at = NULL, lease_generation = r.lease_generation + 1,
            updated_at = now(), last_activity_at = now(), reconciled_by = p_actor, reconciled_at = now(),
              reconcile_resolution = p_resolution, reconciled_page_index = r.uncertain_page_index
@@ -778,6 +787,14 @@ BEGIN
      AND indexname = 'salesnav_extraction_runs_one_open_per_member'
      AND indexdef LIKE 'CREATE UNIQUE INDEX%(member_id) WHERE%paused_engine_unavailable%';
   IF v_n <> 1 THEN RAISE EXCEPTION 'SRL postcondition: the one-open-run index does not hold paused_engine_unavailable'; END IF;
+  -- QA I-1 (owner rule D3): the reconcile reopen lands PAUSED; no reconcile branch writes status 'running'
+  SELECT count(*) INTO v_n FROM pg_proc p
+   WHERE p.oid = to_regprocedure('public.salesnav_run_lease_reconcile(uuid, uuid, uuid, integer, text, bigint)')
+     AND p.prosrc ~ 'status = ''paused_engine_unavailable'', status_code = ''lease_unconfirmed'''
+     AND p.prosrc !~ 'SET status = ''running''';
+  IF v_n <> 1 THEN
+    RAISE EXCEPTION 'SRL postcondition: salesnav_run_lease_reconcile must reopen paused_engine_unavailable / lease_unconfirmed and never set running';
+  END IF;
   -- review 4 F-4: the single-flight submission claim exists and is an APPLICATION column (written by the store)
   IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
                   AND attname = 'page_submit_claimed_at' AND NOT attisdropped) THEN

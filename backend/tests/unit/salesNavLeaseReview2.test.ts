@@ -379,7 +379,7 @@ describe('S4-7: a reconciliation records WHO decided, WHEN, WHICH resolution, fo
     expect(typeof w.run().reconciled_at).toBe('string');
     w.advance(5);
     expect(await reconcileRunPage(ctx, w.runId, { expectedGeneration: Number(w.run().lease_generation), actor: 'op-2', pageIndex: 0, resolution: 'confirmed_not_sent' }, w.store)).toMatchObject({ outcome: 'reopened' });
-    expect(w.run()).toMatchObject({ status: 'running', uncertain_page_index: null, reconciled_by: 'op-2',
+    expect(w.run()).toMatchObject({ status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', uncertain_page_index: null, reconciled_by: 'op-2',
       reconcile_resolution: 'confirmed_not_sent', reconciled_page_index: 0 });
   });
   it('a refused reconciliation (no actor / wrong page) records nothing', async () => {

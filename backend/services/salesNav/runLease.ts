@@ -202,7 +202,12 @@ export function handoffRunLease(
   }, deps);
 }
 
-/** Only these two resolutions exist; 'confirmed_not_sent' is the one that reopens a run (mayAutoResend's class). */
+/**
+ * Only these two resolutions exist; 'confirmed_not_sent' is the one that reopens a run (mayAutoResend's class). QA I-1
+ * (owner rule D3): it reopens an unknown/response_lost run PAUSED (paused_engine_unavailable / lease_unconfirmed), never
+ * 'running' - an operator resolution does not trigger a read; the customer's resume (resumeExtraction: governance +
+ * entitlement) or a Control Tower re-selection does.
+ */
 export type PageResolution = Extract<SendCertainty, 'confirmed_not_sent' | 'outcome_unknown'>;
 
 export function reconcileRunPage(

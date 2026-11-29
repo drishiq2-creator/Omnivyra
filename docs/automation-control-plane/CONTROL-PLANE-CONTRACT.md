@@ -31,7 +31,8 @@ submit (Control Plane) --> queued --(engine selected)--> running --(pages)--> co
                              +--> cancelled (user)
 
 running + lease lapsed with a page reserved --> unknown / response_lost  (uncertain_page_index = that page)
-unknown / response_lost --(reconcile: actor + 'confirmed_not_sent')--> running at the same page
+unknown / response_lost --(reconcile: actor + 'confirmed_not_sent')--> paused_engine_unavailable / lease_unconfirmed
+   at the same page --(customer resume: governance + entitlement re-checked)--> running        (QA I-1, owner rule D3)
 
 lease-managed run paused with a page reserved --> paused, uncertain_page_index = that page   (review 2 S4-2)
    --(reconcile 'confirmed_not_sent')--> paused, page cleared --(resume)--> running
@@ -41,9 +42,15 @@ lease-managed run stale-closed with a page reserved --> unknown / response_lost 
 queued run idle for the stale window, member starts another run --> unknown / run_stale       (review 2 S4-9)
 ```
 
-The only new transition into `running` is the reconciliation reopen `unknown/response_lost → running`. It needs a
-recorded `uncertain_page_index`, the same page index, a non-null actor, and the explicit resolution
-`confirmed_not_sent`. Every other `unknown` code stays final. A paused run with an uncertain page cannot be
+The reconciliation reopen is `unknown/response_lost → paused_engine_unavailable / lease_unconfirmed` (an existing,
+resumable pause; no new status). It needs a recorded `uncertain_page_index`, the same page index, a non-null actor, and
+the explicit resolution `confirmed_not_sent`. It NEVER lands in `running` (QA I-1, owner rule D3: "Operator resolution
+must not automatically trigger another send or extraction. Any subsequent execution requires the normal Runtime Control
+Tower policy and authorisation"): no engine - worker or extension - can claim a paused run (`salesnav_run_lease_claim`
+requires `running`), so the page is read again only after the customer's resume (`resumeExtraction`: route gate + TPIG
+and entitlement re-checked) or a Control Tower re-selection. The same rule holds on both routes (the SQL does not branch
+on `active_route`), and a 020 postcondition proves the function never writes `running`. Every other `unknown` code
+stays final. A paused run with an uncertain page cannot be
 resumed: `resumeSalesNavRun` answers `reconciliation_required`, and the `uncertain_page` CHECK refuses `running`
 with an uncertain page for any writer. Every applied reconciliation is recorded on the run (S4-7): `reconciled_by`
 (the actor), `reconciled_at`, `reconcile_resolution`, `reconciled_page_index`. The last decision is the one kept.
@@ -63,7 +70,7 @@ All lease state changes go through six `SECURITY DEFINER` functions (`SET search
 | `salesnav_run_lease_release(run, org, owner, generation)` | holder, no reservation outstanding | clears the lease, `generation + 1` |
 | `salesnav_run_lease_handoff(run, org, expected_generation, from_owner, to_engine, to_owner, ttl)` | compare-and-set on `expected_generation`; lease free, lapsed, or held by `from_owner`; no reservation | changes `active_route` (and optionally the instance), `generation + 1` |
 | ″ | lapsed with a reservation | closes the run `unknown/response_lost`, `reconciliation_required` |
-| `salesnav_run_lease_reconcile(run, org, actor, page_index, resolution, expected_generation)` | see §2; review 3 R3-3: CAS on `expected_generation` (else `generation_mismatch`, nothing written) | `unknown/response_lost`: `reopened` (`generation + 1`) or `kept_unknown`; paused with an uncertain page: `cleared` or `closed_unknown` (`generation + 1`); records the decision. Operator route: `POST /api/super-admin/salesnav/reconcile-page` |
+| `salesnav_run_lease_reconcile(run, org, actor, page_index, resolution, expected_generation)` | see §2; review 3 R3-3: CAS on `expected_generation` (else `generation_mismatch`, nothing written) | `unknown/response_lost`: `reopened` (into `paused_engine_unavailable / lease_unconfirmed`, never `running`; `generation + 1`) or `kept_unknown`; paused with an uncertain page: `cleared` or `closed_unknown` (`generation + 1`); records the decision. Operator route: `POST /api/super-admin/salesnav/reconcile-page` |
 | `salesnav_run_lease_stop_not_attempted(run, org, owner, generation, page_index, status, code, retry_after_at)` | review 3 R3-3 / W3: the live holder at that generation, run `running`, `page_index` = its reservation | pauses (`auth_expired`) or closes (route-reportable terminal) with the reservation released and NOT recorded uncertain; lease released, `generation + 1` (`released_not_attempted`) |
 | `salesnav_run_select_engine(run, org, engine, reason, detail)` | open run, no live lease, no reservation | records the selection; `queued → running` when an engine is chosen |
 

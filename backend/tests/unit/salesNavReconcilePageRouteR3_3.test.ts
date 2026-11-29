@@ -106,7 +106,8 @@ describe('R3-3: operator reconciliation of an uncertain Sales Navigator page', (
     expect((await post(ok({ expected_generation: 2, resolution: 'outcome_unknown' }))).body).toMatchObject({ outcome: 'kept_unknown' });
     expect(run()).toMatchObject({ status: 'unknown', reconcile_resolution: 'outcome_unknown' });
     expect((await post(ok({ expected_generation: 2 }))).body).toMatchObject({ outcome: 'reopened', generation: 3 });
-    expect(run()).toMatchObject({ status: 'running', uncertain_page_index: null, closed_at: null });
+    // QA I-1 (owner rule D3): reopened PAUSED, never running
+    expect(run()).toMatchObject({ status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', uncertain_page_index: null, closed_at: null });
   });
 
   it('CAS: a stale expected_generation -> 409 RUN_CHANGED, nothing written, NOT_APPLIED audited; CONTROL: the current one applies', async () => {

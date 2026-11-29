@@ -15,8 +15,11 @@
 --
 -- Workstream D: restores 073's EXACT salesnav_extraction_runs_status_code and _closed_at CHECKs and 073's
 -- one-open-run-per-member index (the forward file widened them for 'paused_engine_unavailable'). REFUSES while ANY run
--- is in 'paused_engine_unavailable': 073 cannot represent it. Resume, cancel or reconcile those runs first (the
--- application code that writes the status must be reverted before that, or new ones keep appearing).
+-- is in 'paused_engine_unavailable': 073 cannot represent it. Resume or cancel those runs first (the application code
+-- that writes the status must be reverted before that, or new ones keep appearing). QA I-1 (owner rule D3): a
+-- reconcile 'confirmed_not_sent' of an unknown/response_lost run now REOPENS it in paused_engine_unavailable /
+-- lease_unconfirmed (never 'running'), so reconciling such runs before this rollback leaves them in that status -
+-- they too must be resumed (by the customer) or cancelled first; a paused run's reconcile ('cleared') keeps it paused.
 
 BEGIN;
 

@@ -5,7 +5,9 @@
  *
  * Tenant-scoped (organization_id), never reads LinkedIn and never re-reads the page: the operator states what they
  * verified, and the SQL function applies exactly the existing resolutions -
- *   unknown/response_lost  confirmed_not_sent -> reopened at that page (running) | outcome_unknown -> kept_unknown
+ *   unknown/response_lost  confirmed_not_sent -> reopened at that page PAUSED (paused_engine_unavailable /
+ *                          lease_unconfirmed - QA I-1, owner rule D3: never 'running'; nothing reads it until the
+ *                          customer resumes it through the Control Tower) | outcome_unknown -> kept_unknown
  *   paused + uncertain     confirmed_not_sent -> cleared (stays paused, resumable) | outcome_unknown -> closed_unknown
  * - and only on the exact run state the operator inspected: a compare-and-set on the run's lease_generation
  * (p_expected_generation) and the exact uncertain page index. The audit is written by the caller BEFORE the write

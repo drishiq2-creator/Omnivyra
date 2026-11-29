@@ -164,7 +164,7 @@ describe('S4-7: the reconciliation record', () => {
     const OTHER = '00000000-0000-4000-8000-00000000ac03';
     expect(await reconcile(run, 0, 'confirmed_not_sent', OTHER)).toMatchObject({ outcome: 'reopened' });
     r = await row(run);
-    expect(r).toMatchObject({ status: 'running', uncertain_page_index: null, reconciled_by: OTHER, reconcile_resolution: 'confirmed_not_sent', reconciled_page_index: 0 });
+    expect(r).toMatchObject({ status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', uncertain_page_index: null, reconciled_by: OTHER, reconcile_resolution: 'confirmed_not_sent', reconciled_page_index: 0 });
   }));
   it('the record is complete or absent, with a known resolution (CHECKs)', () => inRollback(async () => {
     await seedTenants();
