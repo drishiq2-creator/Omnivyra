@@ -46,6 +46,8 @@ The page is LinkedIn. We trust LinkedIn's servers to serve LinkedIn. We do not t
 
 **Explicit limit: no OS sandbox (security review, MEDIUM 1).** The worker runs Chromium with `chromiumSandbox: false` (`backend/services/browserRuntime/browserLauncher.ts:157-158`), and `Dockerfile.worker` has no `USER`, so the worker and every renderer run as **root**. A renderer exploit (a Chromium RCE served by an allowed page or an injected script) escapes everything this contract builds. The isolated world, the route guard and the egress proxy are in-browser or in-process controls, and they do not hold against it. The attacker would run as root in the worker container: they could read the worker's environment (Supabase service key, Redis URL, encryption keys), open raw sockets that bypass the proxy, and reach the Railway private network. The boundary in this contract stops page **scripts** and page **navigation**, not native code execution. Section 13 has the proposal that closes this (both files are in the virality-38 reconcile scope; E does not edit them).
 
+**This exposure is reachable TODAY, independent of this boundary.** `backend/services/ads/adsAcquisitionRunner.ts:41-45` launches an unsandboxed, root, **unproxied** Chromium (`launchBrowser({ purpose: 'ads-acquisition' })`, then a bare `browser.newContext()`) and browses the Ads Transparency site. It is scheduled from `backend/scheduler/cron.ts:870` and from the worker health server's operational trigger (`backend/workers/healthServer.ts:121`), when its flag is on. A renderer exploit served there runs as root in the worker with no proxy at all. Nothing in this contract touches that path (finding BROWSER-RT-1, section 12.10).
+
 Out of scope (inherent): **the DOM content itself is page-controlled.** No isolation stops LinkedIn's own page, or a script able to write the DOM, from rendering fake rows. The isolated world protects *our code*, not *the data*. That is why the logged-in **identity** is never taken from the DOM. It is read from the server's response bytes in Node (section 2.2, review MEDIUM 2). Lead **data** stays DOM-derived and is bounded as below. Data is bounded by the schema (section 4), the commanded-page check, the per-run repeat backstop (`loop.ts:292`) and the reservation cap. It is never trusted as identity: lead keys are member-scoped locators (`contract.ts:62-67`).
 
 ---
@@ -566,6 +568,15 @@ In `launchBrowser`, before `chromium.launch`:
 +    throw new BrowserRuntimeRefusedError('unsandboxed_root', opts.purpose);
 +  }
 ```
+- **Environment scrub (required with A).** Chromium is launched with an environment limited to `PATH`, `HOME`, `TMPDIR` and `LANG`, through Playwright's `env` launch option, so a compromised renderer or a browser child never inherits the worker's secrets (Supabase service key, Redis URL, encryption keys). `browserLauncher.ts` (`buildLaunchOptions`), proposed:
+```diff
++const BROWSER_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'LANG'] as const;
++const browserEnv = () => Object.fromEntries(BROWSER_ENV_KEYS.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k] as string]));
+   return {
+     headless: true,
++    env: browserEnv(),
+```
+  The soak test is item 5 of 13.4.
 - If user namespaces are unavailable on Railway, Chromium fails to start with `No usable sandbox!`. Then use the setuid helper (`chrome-sandbox`, owned by root with mode 4755; Playwright's headless shell does not ship it, so it must be added), or take Option B.
 - A seccomp profile is not needed for Option A: Chromium installs its own seccomp-bpf filter inside the sandbox. If Docker's default seccomp profile blocks `clone(CLONE_NEWUSER)` (it does unless the kernel allows unprivileged user namespaces), local soak runs need `--security-opt seccomp=unconfined` **only to measure**. Never ship that.
 
@@ -574,7 +585,7 @@ This is for when the sandbox cannot be enabled. The renderer is then still unsan
 - Run Chromium as a dedicated uid (`omnivyra-browser`), launched via `sudo -u` or a small setuid-less spawner. Install `iptables`/`nftables` rules: `-m owner --uid-owner omnivyra-browser` may only reach `127.0.0.1:<proxy port>`, and everything else is REJECTed.
 - This needs `CAP_NET_ADMIN` at container start. Railway does not grant it (UNVERIFIED), so Option B is feasible only on a runtime that does. It does **not** protect the worker env from a root renderer, because the env is readable from `/proc/<pid>/environ` of the same uid. The browser therefore must also run with a scrubbed env, which `launchBrowser` would pass through Playwright's `env` option: `{ PATH, HOME, TMPDIR, LANG }` only.
 
-### 13.3 Option C (complementary; do it with A or B): launcher-side mandatory proxy
+### 13.3 Option C (REQUIRED, together with A): launcher-side mandatory proxy
 In `browserLauncher.launchBrowser`, refuse a launch whose `purpose` is not on an explicit no-network list (`rpa-env-probe`, `creator-render-soak`) unless `opts.proxy` is set. The `check:ssrf` launch rule (section 12.10) is the static half of this. The runtime half belongs in the launcher:
 ```diff
 +const NO_NETWORK_PURPOSES = new Set(['rpa-env-probe', 'creator-render-soak']);
@@ -585,15 +596,24 @@ In `browserLauncher.launchBrowser`, refuse a launch whose `purpose` is not on an
 +    throw new BrowserRuntimeRefusedError('egress_proxy_required', opts.purpose);
 +  }
 ```
-Option C would break today's unproxied launches (`ads-acquisition`, `reddit-discovery`, `reddit-rpa`; section 12.10 findings) until their owners move to `secureLaunchOptions`. It is an owner decision.
+Option C is **REQUIRED alongside A**: the sandbox limits what a renderer exploit can do, while C limits where every browser can connect. It breaks today's unproxied launches (`ads-acquisition`, `reddit-discovery`, `reddit-rpa`; section 12.10 findings) until their owners move to `secureLaunchOptions`. The owner has to schedule that migration; it is not optional.
+
+### 13.3a What Option A still leaves (stated)
+Even with A, the env scrub and C in place:
+- **Two bugs still reach uid `omnivyra`.** A renderer exploit plus a sandbox escape (two bugs, the usual Chromium full chain) runs as the worker's own uid `omnivyra`. It is no longer root, but it can still read everything the worker process can (`/app`, the worker's open files) and signal the worker.
+- **Without the scrub, `/proc/<worker pid>/environ` is readable.** Same uid means the escaped process can read the worker's environment, secrets included, from procfs. The scrub only keeps secrets out of the browser's OWN env. Closing the procfs read needs the browser under a different uid (Option B's dedicated user) or `hidepid`, which Railway likely does not offer (UNVERIFIED).
+- **Without B or C, egress is unfiltered.** An escaped process opens raw sockets: the proxy is a cooperating in-process control and does not stop native code. Only B (kernel egress rules by uid) stops it. C only guarantees that every launch is configured to use the proxy.
 
 ### 13.4 How to test it in the Linux soak (`.github/workflows/browser-runtime-lifecycle.yml`, CI owner)
 New REQUIRED variant `sandboxed-nonroot`, run on the image built from the Option A Dockerfile:
 1. `docker run --rm $LIMITS --entrypoint id "$IMAGE"` must print `uid=10001(omnivyra)`.
-2. In the harness, assert `chrome://sandbox` via CDP (`Browser.getVersion`) or `--enable-logging=stderr`. Easier: in a launched page, evaluate nothing, and check `/proc/<renderer pid>/status`. It must show `NoNewPrivs: 1`, and the renderer's `/proc/<pid>/uid_map` must not be the identity map. A namespace-sandboxed renderer has its own user namespace.
-3. Failing control: the same harness with `chromiumSandbox: false` must show the renderer in the host user namespace (identity `uid_map`). If the sandboxed variant shows that too, the variant fails.
+2. **Sandbox check by `/proc`, not CDP.** `Browser.getVersion` says nothing about the sandbox, so that check is dropped. After a page has loaded, the harness lists the browser's renderer processes (`/proc/*/cmdline` containing `--type=renderer` and the launch's `--omnivyra-browser-id=<id>` marker) and, for each:
+   - reads `/proc/<pid>/uid_map`. The **identity map** (`0 0 4294967295`) means the renderer is in the HOST user namespace, so it is NOT sandboxed. A namespace-sandboxed renderer shows a non-identity map (its own user namespace);
+   - reads `/proc/<pid>/status` and expects `NoNewPrivs: 1`, plus `Seccomp: 2` (filter mode).
+3. **Failing control, required in the same run.** The same harness and image, launched with `chromiumSandbox: false`, must show the identity `uid_map` for its renderers. If the control does NOT show the identity map, the check itself is broken and the job fails. If the sandboxed variant shows the identity map, the variant fails.
 4. Launch/close cycles under `--pids-limit` as today, so the sandbox's extra processes are inside the pid budget.
-5. The Railway check is owner-run: deploy the image to a staging service and run `node -e "require('child_process').execSync('unshare -U true')"`. Exit 0 means user namespaces are available and Option A works there.
+5. **Env scrub check.** Read `/proc/<renderer pid>/environ` and `/proc/<browser pid>/environ`. Neither may contain any key except `PATH`, `HOME`, `TMPDIR` and `LANG`, and in particular no `SUPABASE_` / `REDIS_` / `ENCRYPTION_` key. Failing control: the same launch without the `env` option shows the worker's keys.
+6. The Railway check is owner-run: deploy the image to a staging service and run `node -e "require('child_process').execSync('unshare -U true')"`. Exit 0 means user namespaces are available and Option A works there.
 
 ### 12.11 Identity from the server's bytes (security review MEDIUM 2)
 | Where | Trusted source | DOM-derived member (isolated world) |
