@@ -119,7 +119,7 @@ import { assertValidBoltBlueprint } from '../../lib/shared/bolt/validateBoltBlue
 import { BoltError, BOLT_ERROR_CODES } from '../../lib/shared/bolt/boltErrorCodes';
 import { FORMAT_EXCLUSIVE_PLATFORMS } from '../../lib/shared/bolt/formatPlatformBinding';
 // Phase 6G-1 — canonical content↔platform assignment authority (derive, don't duplicate).
-import { filterPlatformsForFormat, getSupportedPlatformsForFormat } from '../../lib/shared/bolt/contentPlatformAssignment';
+import { filterPlatformsForFormat, getSupportedPlatformsForFormat, isValidPlatformFormatPair } from '../../lib/shared/bolt/contentPlatformAssignment';
 // CAMPAIGN-IMPL-003A: plan-request trims contribute to the same planner
 // diagnostics model (invalid pairs / no-eligible-platform dropped before planning).
 import { emitPlannerDrop } from './campaign/plannerMetrics';
@@ -410,7 +410,34 @@ async function runAiPlanCore(runId: string, campaignId: string, companyId: strin
   // FORMAT_EXCLUSIVE_PLATFORMS is imported from the shared authority
   // (lib/shared/bolt/formatPlatformBinding) so the planner enforces the exact
   // same binding the UI uses — the rationale above still applies.
+  // BOLT Text coerces media-typed requests to 'post' before planning (see the
+  // .map() in gatePlatformRequests below). The capability gate must judge the
+  // pair that is actually PLANNED, so the gate and the map share this one
+  // coercion — never the pre-coercion type.
+  const plannedRequestContentType = (contentType: string | undefined): string =>
+    !requiresMediaFlow && !isCombined && ['video', 'reel', 'carousel', 'slider', 'image', 'banner'].includes(String(contentType ?? '').toLowerCase())
+      ? 'post'
+      : (contentType ?? 'post');
+
+  // BOLT-CAP-1: BOLT Text / Creator pairs the capability authority refused
+  // before planning. Reported (log + planner drop metric) — never silently lost,
+  // never rerouted, never scheduled.
+  const capabilityPrevented: Array<{ platform: string; content_type: string; stage: 'format_derivation' | 'request_gate' | 'default_fallback' }> = [];
+
   const restrictPlatformsForFormat = (platforms: string[], contentType: string): string[] => {
+    // BOLT-CAP-1: BOLT Text / Creator enforce the SAME canonical assignment
+    // authority as Intelligent Mix, fail-closed: a format whose capability
+    // cannot be resolved (unknown format, podcast/audio) or a platform the
+    // registry does not know keeps NO platforms. There is no legacy
+    // FORMAT_EXCLUSIVE-only fall-through here — the authority subsumes it.
+    if (isCombined !== true) {
+      const planned = plannedRequestContentType(contentType);
+      const kept = filterPlatformsForFormat(platforms, planned);
+      for (const p of platforms) {
+        if (!kept.includes(p)) capabilityPrevented.push({ platform: String(p), content_type: String(planned), stage: 'format_derivation' });
+      }
+      return kept;
+    }
     // Phase 6G-1: Intelligent Mix enforces the FULL canonical assignment
     // authority at planning time — a format is kept only on platforms that can
     // actually run it (e.g. carousel→youtube dropped here, not at publish). This
@@ -423,7 +450,7 @@ async function runAiPlanCore(runId: string, campaignId: string, companyId: strin
       // attachment-required media keeps its existing routing (not newly dropped).
       if (capabilityFiltered.length > 0) return capabilityFiltered;
     }
-    // BOLT Text / Creator: unchanged (byte-identical legacy behavior).
+    // Intelligent Mix fall-through (unresolvable capability): legacy exclusive gate.
     const exclusive = FORMAT_EXCLUSIVE_PLATFORMS[String(contentType).toLowerCase()];
     if (!exclusive) return platforms;
     return platforms.filter((p) => exclusive.includes(String(p).toLowerCase()));
@@ -448,16 +475,32 @@ async function runAiPlanCore(runId: string, campaignId: string, companyId: strin
       : null;
   const rawPlatformRequests = (execConfig.platform_content_requests ?? formatDerivedRequests ?? defaultPlatformRequests) as Array<{ platform?: string; content_type?: string; count_per_week?: number }>;
   let assignmentPairsRemoved = 0;
-  const boltPlatformRequests = rawPlatformRequests
+  const gatePlatformRequests = (
+    requests: Array<{ platform?: string; content_type?: string; count_per_week?: number }>,
+    stage: 'request_gate' | 'default_fallback',
+  ) => requests
     // Text BOLT excludes video-first platforms; creator and combined campaigns keep them all
     .filter((r) => r && r.platform && (requiresMediaFlow || isCombined || !['youtube', 'tiktok'].includes(String(r.platform).toLowerCase())))
     // Defensive assignment gate. Even when platform_content_requests is supplied
     // directly by the caller (bypassing formatDerivedRequests), an invalid
     // {platform, content_type} pairing is dropped here so it never reaches the
     // planner. Phase 6G-1: Intelligent Mix uses the full capability authority
-    // (subsumes FORMAT_EXCLUSIVE); Text/Creator keep the legacy exclusive gate.
+    // (subsumes FORMAT_EXCLUSIVE). BOLT-CAP-1: Text/Creator use the same
+    // authority, fail-closed, judged on the PLANNED (post-coercion) type.
     .filter((r) => {
-      if (isCombined === true) {
+      if (isCombined !== true) {
+        const planned = plannedRequestContentType(r.content_type);
+        const ok = isValidPlatformFormatPair(r.platform, planned);
+        if (!ok) {
+          // Only the primary request gate feeds the CAMPAIGN-IMPL-003A
+          // shortfall arithmetic; default-fallback refusals are emitted below.
+          if (stage === 'request_gate') assignmentPairsRemoved += 1;
+          capabilityPrevented.push({ platform: String(r.platform), content_type: String(planned), stage });
+        }
+        return ok;
+      }
+      {
+        // Intelligent Mix (Phase 6G-1) — unchanged.
         const supported = getSupportedPlatformsForFormat(r.content_type);
         if (supported.length > 0) {
           const ok = supported.some((p) => p.toLowerCase() === String(r.platform).toLowerCase());
@@ -472,11 +515,10 @@ async function runAiPlanCore(runId: string, campaignId: string, companyId: strin
     })
     .map((r) => ({
       platform: r.platform,
-      content_type: !requiresMediaFlow && !isCombined && ['video', 'reel', 'carousel', 'slider', 'image', 'banner'].includes(String(r.content_type ?? '').toLowerCase())
-        ? 'post'
-        : (r.content_type ?? 'post'),
+      content_type: plannedRequestContentType(r.content_type),
       count_per_week: r.count_per_week ?? Math.max(1, Math.floor(parsedFreq / 2)),
     }));
+  const boltPlatformRequests = gatePlatformRequests(rawPlatformRequests, 'request_gate');
 
   if (isCombined === true) {
     // Phase 6G-1 observability — counts only, no business content.
@@ -499,8 +541,60 @@ async function runAiPlanCore(runId: string, campaignId: string, companyId: strin
     const droppedTotal = Math.max(0, rawPlatformRequests.length - boltPlatformRequests.length);
     const mode = isCombined ? 'mix' : requiresMediaFlow ? 'creator' : 'writer';
     if (assignmentPairsRemoved > 0) emitPlannerDrop('platform_blocked', assignmentPairsRemoved, mode);
+    // BOLT-CAP-1: pairs prevented while deriving requests from format_frequency
+    // never existed as requests, so droppedTotal cannot see them — count them.
+    const derivationPrevented = capabilityPrevented.filter((p) => p.stage === 'format_derivation').length;
+    if (derivationPrevented > 0) emitPlannerDrop('platform_blocked', derivationPrevented, mode);
     const noPlatform = Math.max(0, droppedTotal - assignmentPairsRemoved);
     if (noPlatform > 0) emitPlannerDrop('no_eligible_platform', noPlatform, mode);
+  }
+
+  // BOLT-CAP-1: Text / Creator must never fall back to an UNGATED default set.
+  // Legacy behaviour sent defaultPlatformRequests to the planner whenever the
+  // gated list was empty — re-introducing the very pairs the gate refused (or
+  // rerouting a refused format to another type). Now:
+  //   - the capability authority refused something and nothing survived →
+  //     clear refusal (FORMAT_PLATFORM_INCOMPATIBLE); nothing is planned;
+  //   - otherwise the default set goes through the SAME gate, and an empty
+  //     result is the same clear refusal.
+  // Intelligent Mix keeps its existing fallback unchanged.
+  let plannerPlatformRequests = boltPlatformRequests.length > 0 ? boltPlatformRequests : defaultPlatformRequests;
+  if (isCombined !== true) {
+    if (boltPlatformRequests.length === 0) {
+      plannerPlatformRequests = capabilityPrevented.length > 0 || rawPlatformRequests === defaultPlatformRequests
+        ? []
+        : gatePlatformRequests(defaultPlatformRequests, 'default_fallback');
+    }
+    const mode = requiresMediaFlow ? 'creator' : 'writer';
+    const fallbackRefused = capabilityPrevented.filter((p) => p.stage === 'default_fallback').length;
+    if (fallbackRefused > 0) emitPlannerDrop('platform_blocked', fallbackRefused, mode);
+    // Counts + (platform, content_type) pairs only — no business content.
+    console.log('[bolt/assignment-enforcement]', JSON.stringify({
+      campaign_id: campaignId,
+      surface: 'planner',
+      mode,
+      assignment_rules_checked: rawPlatformRequests.length,
+      invalid_platform_format_pairs_removed: assignmentPairsRemoved,
+      invalid_platform_format_pairs_prevented: capabilityPrevented.filter((p) => p.stage === 'format_derivation').length,
+      invalid_default_pairs_refused: fallbackRefused,
+      prevented_pairs: capabilityPrevented,
+      planned_pair_count: plannerPlatformRequests.length,
+    }));
+    if (plannerPlatformRequests.length === 0) {
+      throw new BoltError(
+        BOLT_ERROR_CODES.FORMAT_PLATFORM_INCOMPATIBLE,
+        capabilityPrevented.length > 0
+          ? `None of the selected formats can be published to the selected platforms (${capabilityPrevented.length} unsupported platform/format pair(s) refused before scheduling).`
+          : 'No platform/format pair could be planned for the selected platforms.',
+        {
+          details: {
+            mode,
+            pairs_refused: capabilityPrevented.length,
+            refused_pairs: capabilityPrevented.map((p) => ({ platform: p.platform, content_type: p.content_type, stage: p.stage })),
+          },
+        },
+      );
+    }
   }
 
   // Phase 6C-4A: Intelligent Mix (combined) is the extended-planning surface and
@@ -541,7 +635,7 @@ async function runAiPlanCore(runId: string, campaignId: string, companyId: strin
     action_expectation: execConfig.action_expectation ?? (themeTitle ? `Learn about ${String(themeTitle).slice(0, 80)}` : 'Learn and engage'),
     topic_continuity: execConfig.topic_continuity ?? 'One ongoing story',
     platforms: execConfig.platforms ?? configuredPlatforms.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(', '),
-    platform_content_requests: boltPlatformRequests.length > 0 ? boltPlatformRequests : defaultPlatformRequests,
+    platform_content_requests: plannerPlatformRequests,
     exclusive_campaigns: execConfig.exclusive_campaigns ?? 'No',
     key_messages: execConfig.key_messages ?? themeTitle ?? (typeof snapshot?.theme_or_description === 'string' ? snapshot.theme_or_description : 'Core value and expertise'),
     campaign_duration: durationWeeks,
