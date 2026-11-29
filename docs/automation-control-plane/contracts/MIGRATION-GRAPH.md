@@ -361,10 +361,10 @@ Cross-cutting:
 
 | Version | Owner | State reviewed | Verdict | Findings |
 |---|---|---|---|---|
-| 20270315000040 | Agent C | `20270315000040_usage_meter_claims.sql` + rollback at `C:/tmp/wsC2` commit **7dd28f01c** (branch wsC2/entitlement-20261129) | **NOT APPROVED. One BLOCKING (money) finding in the rollback; the forward file passes every check** | see "040 review" below |
+| 20270315000040 | Agent C | `20270315000040_usage_meter_claims.sql` + rollback; first review @ 7dd28f01c, **re-review @ 17db55c7f** (branch wsC2/entitlement-20261129) | **APPROVED @ 17db55c7f** (7dd28f01c was NOT APPROVED: F40-1) | see "040 review" + "040 re-review" below |
 | 20270315000050 | Agent D | no file (`C:/tmp/wsD2` @ 6ac9c86f2) | n/a | Review when committed |
 | 20270315000070 | Agent A | no file (`C:/tmp/wsA2` @ 7d607abe2) | n/a | Review when committed |
-| 20270315000080 | Agent B | **uncommitted draft** `20270315000080_salesnav_run_submission_identity.sql` + rollback in `C:/tmp/wsB2` (read 2026-11-29) | **NOT APPROVED. One BLOCKING finding; fix it and re-submit** | see below |
+| 20270315000080 | Agent B | `20270315000080_salesnav_run_submission_identity.sql` + rollback; first review = uncommitted draft, **re-review @ 83e6c38c2** (branch wsB2/workflow-integration-20261129) | **APPROVED @ 83e6c38c2** (the draft was NOT APPROVED: B80-1) | see "080 review" + "080 re-review" below |
 
 **040 review (Agent C, commit 7dd28f01c, read with `git show`; reviewed 2026-11-29):**
 
@@ -537,3 +537,67 @@ and no Docker. Tools (durable): `C:/omnivyra-archive/tools/agentF/f-migration-pr
   (backend 0/0; backend-tests 146/153, 0 net-new identities, 7 baselined errors resolved elsewhere, baseline not
   lowered in this change). gitleaks 8.30.1: no leaks (9b3315b4e..HEAD). The reconcile-scope check shows no
   scope file and no new launch site.
+
+### 040 re-review (Agent C, commit 17db55c7f), 2026-11-29: APPROVED
+- **F40-1 FIXED.** The rollback takes `ACCESS EXCLUSIVE` on the register, counts `reserved`/`held` claims and REFUSES
+  with the count only. Proven: with 2 open claims it refused, kept the table, and left both claims intact. After the
+  operator settled them it dropped the register, and the meter kept every consumed unit (2). The postcondition also
+  checks that `usage_meter_monthly` is untouched.
+- **F40-2 FIXED.** The forward postcondition now covers MAINTAIN (PG17+), column-level privileges both ways (clients
+  none; service_role reads every column and writes none) and PUBLIC through `aclexplode(coalesce(relacl,
+  acldefault))`.
+- **F40-3 ANSWERED.** Settle returns `prior_state`. Proven: a consume after a release reports
+  `settled:consumed:released`. The caller records the operator-visible anomaly (C's code; not a migration concern).
+- Note (informational): `usage_claim_settle`'s RETURNS TABLE gained a column. A `CREATE OR REPLACE` over a database
+  holding the 7dd28f01c shape would fail with "cannot change return type". That draft was never applied anywhere,
+  so this is no issue as long as no one applies an intermediate draft.
+- Chain run 8 (12 programme files incl. 040 @ 17db55c7f and 080 @ 83e6c38c2): **PASS**. CI order shows 0 programme
+  failures. For 040: idempotent re-apply; the rollback equals the pre-image (x2); re-apply equals the post-image. The
+  040 proof passes 32/32. Evidence: `migration-proof-*-run8-final.json` and `agentF-040-proof-final.log` in
+  `C:/omnivyra-archive/evidence/agentF-20261129/`.
+
+### 080 re-review (Agent B, commit 83e6c38c2), 2026-11-29: APPROVED
+- **B80-1 FIXED.** `GRANT INSERT (5 columns) TO service_role`, with UPDATE withheld on purpose (immutable submission
+  identity). Proven as service_role:
+  - INSERT naming all five columns works, and so does SELECT of them;
+  - UPDATE of `submission_key` / `execution_mode` is refused with 42501;
+  - UPDATE of an ordinary column (status) is still allowed (control).
+  - The postcondition checks INSERT and no-UPDATE per column.
+- **B80-2 FIXED.** The client postcondition reads the table and column ACLs through `aclexplode` (PUBLIC = grantee 0,
+  anon, authenticated), plus `has_column_privilege`. Proven: anon INSERT is refused and authenticated SELECT is refused.
+- **B80-3 FIXED.** The migration sets `lock_timeout 5s` and `statement_timeout 60s`, and the header notes the
+  pre-apply size check (D4 Q10 total / `pg_total_relation_size`).
+- **Semantics proven:**
+  - the same key in the same company gives 23505, including after the holding run is CLOSED (the key spans every status);
+  - the same key in another company is allowed;
+  - a workflow submission without its ids is refused 23514, and so is a malformed key;
+  - a key-less (pre-080 shape) insert is allowed;
+  - 060 is still enforced alongside it.
+- **Ordering: confirmed after 073 and 020.** The preflight requires 020's `engine_selection_reason`. It shares no object
+  with 074. It is independent of 040 and 060.
+- **B80-4 (new, found by this re-review, FIXED in Agent F's own 020 files):**
+  - **(a)** 020's column-grant block re-granted "every column now in the catalog". A **re-run of 020 with 080 applied**
+    first wiped 080's column grants, because a table-level REVOKE also revokes every column-level grant of that
+    privilege. Proven: service_role lost INSERT on `submission_key`. Before the fix it would also have granted
+    UPDATE on the immutable columns. 020 now:
+    - revokes the table-level privileges only while they are still held (the first apply);
+    - re-grants an **explicit** managed set (073's 33 columns plus `page_submit_claimed_at`);
+    - checks only that set in its postcondition.
+    Proven after the fix: a 020 re-run with 080 applied keeps service_role INSERT-yes / UPDATE-no on
+    `submission_key`.
+  - **(b)** 020's rollback ran **underneath** 080 (wrong order) and restored table-level UPDATE, so service_role could
+    UPDATE `submission_key`. Proven before the fix. The rollback now REFUSES while 080's `submission_key` column
+    exists, the same way 073 refuses while 074 exists. Proven: it refused and the lease columns were kept.
+- Chain run 8, and run 9 after the guard move (12 files): **PASS**. For 080: idempotent re-apply; the rollback equals the pre-image (x2); re-apply equals the
+  post-image. The 080 proof passes 20/20. The 020/060 data proof passes 52/52 again with the changed 020. Evidence:
+  `agentF-080-proof-final.log`, `agentF-data-proof-run3.log`.
+- The rollback loses the submission identity (documented by B). Roll 080 back **before** 020 (020 now enforces this).
+- Follow-through in Agent F's files:
+  - The 020 rollback's 080 check is a **separate** `$order_guard$` block, ahead of the lease-state `$guard$`, so the
+    S4-9 tests that execute the `$guard$` block alone still test lease state.
+  - The 020 catalog tests (`salesnav_lease_review2` S4-8, `salesnav_lease_review3` R3-6) now assert UPDATE (+INSERT)
+    on the **34 managed columns** instead of "every non-lease column", with a count control of 34. A later
+    migration's columns (080) carry their own grants.
+  - With 080 applied on the local chain: all 9 salesnav / control-tower real-schema suites pass, **174/174**.
+    Without 080: review2/3 pass 48/48.
+
