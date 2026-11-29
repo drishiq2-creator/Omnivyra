@@ -127,3 +127,33 @@ describe('20270315000010 static contract', () => {
     expect(rb).not.toMatch(/\bUPDATE\b|\bINSERT\b/);
   });
 });
+
+describe('20270315000010 Agent F phase 3 (2026-11-29): F-R1, F-R5, K3', () => {
+  const noPlain = /ADD CONSTRAINT rpa_sessions_no_plaintext_chk CHECK \(\s*COALESCE\(\s*jsonb_typeof\(storage_state\) = 'object'\s+AND storage_state->>'format' IN \('omnivyra\.rpa_session\.v1', 'omnivyra\.rpa_session\.invalidated',\s+'omnivyra\.rpa_session\.revoked'\)\s+AND NOT \(storage_state \? 'cookies'\)\s+AND NOT \(storage_state \? 'origins'\),\s+false\)\s*\);/;
+
+  it('F-R1: the rollback installs the no-plaintext guard BEFORE it drops the at-rest CHECK (no window)', () => {
+    expect(rb).toMatch(noPlain);
+    expect(rb.indexOf('ADD CONSTRAINT rpa_sessions_no_plaintext_chk')).toBeLessThan(rb.indexOf('DROP CONSTRAINT IF EXISTS rpa_sessions_at_rest_chk'));
+    expect(rb).toMatch(/conname = 'rpa_sessions_no_plaintext_chk' AND contype = 'c' AND convalidated/);
+    expect(rb).toMatch(/storage_state \? 'cookies' OR storage_state \? 'origins'/);
+  });
+
+  it('F-R1 CONTROL: the guard pattern rejects a copy that drops the cookies clause', () => {
+    expect(rb.replace("AND NOT (storage_state ? 'cookies')", '')).not.toMatch(noPlain);
+  });
+
+  it('F-R1: a re-apply of the forward file removes the interim guard (its at-rest CHECK is stronger)', () => {
+    expect(mig).toMatch(/DROP CONSTRAINT IF EXISTS rpa_sessions_no_plaintext_chk;\s+ALTER TABLE public\.rpa_sessions DROP CONSTRAINT IF EXISTS rpa_sessions_at_rest_chk;/);
+  });
+
+  it('F-R5: reauth_reason admits digits (containment_17a keeps its name) in BOTH the backfill and the CHECK', () => {
+    expect(mig).toMatch(/\(storage_state->>'reason'\) ~ '\^\[a-z0-9_\]\{1,40\}\$'/);
+    expect(mig).toMatch(/CHECK \(reauth_reason IS NULL OR reauth_reason ~ '\^\[a-z0-9_\]\{1,40\}\$'\)/);
+    expect(/^[a-z0-9_]{1,40}$/.test('containment_17a')).toBe(true);
+    expect(/^[a-z_]{1,40}$/.test('containment_17a')).toBe(false); // CONTROL: the old pattern dropped it
+  });
+
+  it('K3: the forward file bounds its locks and statements', () => {
+    expect(mig).toMatch(/BEGIN;\s+SET LOCAL lock_timeout = '5s';\s+SET LOCAL statement_timeout = '120s';/);
+  });
+});

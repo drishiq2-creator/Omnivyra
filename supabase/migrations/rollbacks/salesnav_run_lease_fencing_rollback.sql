@@ -20,6 +20,20 @@
 
 BEGIN;
 
+DO $order_guard$
+BEGIN
+  IF to_regclass('public.salesnav_extraction_runs') IS NULL THEN RETURN; END IF;
+  -- Agent F 080 review (B80-4, 2026-11-29): 20270315000080 (Agent B) requires this file's objects AND relies on its
+  -- column-level grants (service_role INSERT-only on the submission identity). Rolled back underneath it, this file's
+  -- table-level re-GRANT would silently give service_role UPDATE on those immutable columns (proven on local PG17).
+  -- Roll 080 back FIRST (reverse apply order), as 073 refuses while 074 exists.
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.salesnav_extraction_runs'::regclass
+              AND attname = 'submission_key' AND NOT attisdropped) THEN
+    RAISE EXCEPTION 'SRL rollback refused: 20270315000080 (submission identity) is still applied - roll it back first';
+  END IF;
+END
+$order_guard$;
+
 DO $guard$
 DECLARE v_n integer;
 BEGIN

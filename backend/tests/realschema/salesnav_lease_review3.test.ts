@@ -144,7 +144,7 @@ describe('R3-6: service_role cannot INSERT the lease columns (only their default
     expect(await row(rows[0].id)).toMatchObject({ lease_owner: null, lease_generation: '0', lease_expires_at: null, uncertain_page_index: null,
       engine_selection_reason: null, reconciled_by: null });
   }));
-  it('the catalog: no table-level INSERT / UPDATE for service_role; INSERT + UPDATE on every non-lease column; neither on a lease column', async () => {
+  it('the catalog: no table-level INSERT / UPDATE for service_role; INSERT + UPDATE on every 020-managed column; neither on a lease column', async () => {
     const { rows } = await db.query(`
       SELECT a.attname,
              has_column_privilege('service_role', 'public.salesnav_extraction_runs', a.attname, 'INSERT') AS i,
@@ -153,7 +153,12 @@ describe('R3-6: service_role cannot INSERT the lease columns (only their default
     const lease = new Set(LEASE_COLS.map(([c]) => c));
     expect(rows.filter((r) => lease.has(r.attname))).toHaveLength(11);
     expect(rows.filter((r) => lease.has(r.attname)).every((r) => r.i === false && r.u === false)).toBe(true);
-    expect(rows.filter((r) => !lease.has(r.attname)).every((r) => r.i === true && r.u === true)).toBe(true);
+    // B80-4 (Agent F, 2026-11-29): 020 grants an EXPLICIT managed set (073's 33 columns + page_submit_claimed_at). A
+    // later migration's columns carry that migration's own grants (20270315000080: INSERT-only, no UPDATE), so they
+    // are not "non-lease columns 020 must grant". CONTROL: all 34 managed columns are present.
+    const managed = new Set(['id', 'organization_id', 'transport', 'member_id', 'url_kind', 'canonical_url', 'status', 'status_code', 'next_page_index', 'vendor_cursor', 'active_route', 'pending_page_index', 'pending_granted', 'list_total', 'total_unreliable', 'last_has_next_page', 'pages_read', 'leads_read', 'accepted', 'rejected', 'created_count', 'updated_count', 'held_for_review', 'skipped_duplicates', 'dropped', 'quota_refused', 'seen_lead_keys', 'retry_after_at', 'initiated_by', 'created_at', 'updated_at', 'last_activity_at', 'closed_at', 'page_submit_claimed_at']);
+    expect(rows.filter((r) => managed.has(r.attname))).toHaveLength(34);
+    expect(rows.filter((r) => managed.has(r.attname)).every((r) => r.i === true && r.u === true)).toBe(true);
     expect((await db.query(`SELECT has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') i,
       has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE') u`)).rows[0]).toEqual({ i: false, u: false });
   });

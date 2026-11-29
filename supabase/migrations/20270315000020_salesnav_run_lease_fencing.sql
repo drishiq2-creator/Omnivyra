@@ -84,6 +84,11 @@
 -- ============================================================================
 
 BEGIN;
+-- K3 (Agent F, 2026-11-29): bound every lock wait and every statement, so an apply never queues behind live
+-- traffic for long (ACCESS EXCLUSIVE waiters block every later reader). SET LOCAL ends with this transaction,
+-- so re-running the file is unaffected (idempotence unchanged).
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
 
 DO $preflight$
 BEGIN
@@ -657,15 +662,35 @@ $$;
 --      migration also runs GRANT UPDATE (col), INSERT (col) ... TO service_role, every application write naming the
 --      column fails at RUNTIME with 42501 (this file's postcondition ran once, at apply time, and does not re-run).
 --      scripts/check-migration-quality.js flags such an ADD COLUMN without a matching GRANT (rule SNRUNS-GRANT).
+--      Agent F (080 review B80-4, 2026-11-29): the re-granted set is EXPLICIT - 073's 33 columns plus this file's one
+--      application-written column (page_submit_claimed_at) - not "every column the catalog holds now". A RE-RUN of this
+--      file after a later migration (20270315000080: INSERT-only, immutable submission identity) must not widen that
+--      migration's own column grants (proven on local PG17: the catalog-enumerated form granted UPDATE on
+--      submission_key). Columns added by later migrations are theirs to grant.
 DO $srl_column_grants$
 DECLARE
   v_cols text;
+  v_missing text;
+  v_managed text[] := ARRAY['id', 'organization_id', 'transport', 'member_id', 'url_kind', 'canonical_url', 'status',
+    'status_code', 'next_page_index', 'vendor_cursor', 'active_route', 'pending_page_index', 'pending_granted', 'list_total',
+    'total_unreliable', 'last_has_next_page', 'pages_read', 'leads_read', 'accepted', 'rejected', 'created_count',
+    'updated_count', 'held_for_review', 'skipped_duplicates', 'dropped', 'quota_refused', 'seen_lead_keys', 'retry_after_at',
+    'initiated_by', 'created_at', 'updated_at', 'last_activity_at', 'closed_at', 'page_submit_claimed_at'];
 BEGIN
-  REVOKE UPDATE, INSERT ON TABLE public.salesnav_extraction_runs FROM service_role;
-  SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) INTO v_cols
-    FROM pg_attribute a
-   WHERE a.attrelid = 'public.salesnav_extraction_runs'::regclass AND a.attnum > 0 AND NOT a.attisdropped
-     AND a.attname NOT IN ('lease_owner', 'lease_generation', 'lease_expires_at', 'uncertain_page_index', 'engine_selection_reason', 'engine_selection_detail', 'engine_selected_at', 'reconciled_by', 'reconciled_at', 'reconcile_resolution', 'reconciled_page_index');
+  SELECT string_agg(m, ', ') INTO v_missing FROM unnest(v_managed) m
+   WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = 'public.salesnav_extraction_runs'::regclass
+                      AND a.attname = m AND NOT a.attisdropped);
+  IF v_missing IS NOT NULL THEN
+    RAISE EXCEPTION 'SRL: managed column(s) missing from salesnav_extraction_runs: % - refusing to grant on an unknown shape', v_missing;
+  END IF;
+  -- A table-level REVOKE also revokes EVERY column-level grant of that privilege (PostgreSQL), so it would wipe a later
+  -- migration's column grants on a re-run (proven on local PG17: 080's INSERT-only grants). Revoke only while the
+  -- table-level privilege is still held (the first apply); a re-run finds it gone and only re-grants the managed set.
+  IF has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'UPDATE')
+     OR has_table_privilege('service_role', 'public.salesnav_extraction_runs', 'INSERT') THEN
+    REVOKE UPDATE, INSERT ON TABLE public.salesnav_extraction_runs FROM service_role;
+  END IF;
+  SELECT string_agg(quote_ident(m), ', ') INTO v_cols FROM unnest(v_managed) m;
   EXECUTE format('GRANT UPDATE (%s), INSERT (%s) ON TABLE public.salesnav_extraction_runs TO service_role', v_cols, v_cols);
 END
 $srl_column_grants$;
@@ -781,8 +806,15 @@ BEGIN
       IF has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'INSERT') THEN
         RAISE EXCEPTION 'SRL postcondition: service_role can INSERT lease column %', c;
       END IF;
-    ELSIF NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'UPDATE')
-       OR NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'INSERT') THEN
+    ELSIF c IN ('id', 'organization_id', 'transport', 'member_id', 'url_kind', 'canonical_url', 'status',
+                'status_code', 'next_page_index', 'vendor_cursor', 'active_route', 'pending_page_index', 'pending_granted',
+                'list_total', 'total_unreliable', 'last_has_next_page', 'pages_read', 'leads_read', 'accepted', 'rejected',
+                'created_count', 'updated_count', 'held_for_review', 'skipped_duplicates', 'dropped', 'quota_refused',
+                'seen_lead_keys', 'retry_after_at', 'initiated_by', 'created_at', 'updated_at', 'last_activity_at',
+                'closed_at', 'page_submit_claimed_at')
+      -- (B80-4: only the columns this file manages; a later migration's columns carry that migration's own grants)
+      AND (NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'UPDATE')
+       OR NOT has_column_privilege('service_role', 'public.salesnav_extraction_runs', c, 'INSERT')) THEN
       RAISE EXCEPTION 'SRL postcondition: service_role cannot UPDATE / INSERT column % (a new column needs GRANT UPDATE (%), INSERT (%) TO service_role)', c, c, c;
     END IF;
     FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP

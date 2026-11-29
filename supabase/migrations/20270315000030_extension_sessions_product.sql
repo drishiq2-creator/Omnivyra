@@ -36,6 +36,11 @@
 -- ============================================================================
 
 BEGIN;
+-- K3 (Agent F, 2026-11-29): bound every lock wait and every statement, so an apply never queues behind live
+-- traffic for long (ACCESS EXCLUSIVE waiters block every later reader). SET LOCAL ends with this transaction,
+-- so re-running the file is unaffected (idempotence unchanged).
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
 
 DO $preflight$
 BEGIN

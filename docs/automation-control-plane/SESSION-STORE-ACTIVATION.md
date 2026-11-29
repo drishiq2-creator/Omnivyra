@@ -95,6 +95,22 @@ operational while `RPA_LOGIN_DISABLED` is true.
      transaction.
    - Plaintext in backups, PITR and WAL only goes away when their retention runs out. Record that
      date.
+   - Agent F, 2026-11-29 (`RELEASE-READINESS-PLAN.md` section 3; owner decision D6):
+     - **Expected effect in Production.** The 4 Production rows (internal Omnivyra company) were already
+       overwritten by the 2026-11-10 containment, with marker reason `containment_17a`. 010 skips them
+       byte-for-byte, keeps `reauth_reason = 'containment_17a'` (F-R5: digits are now allowed), scrubs
+       **0** rows and writes **0** audit rows. This was proven locally on rows shaped like Production's
+       (`C:/omnivyra-archive/tools/agentF/f-migration-data-proof.sql`). D4 **Q7** proves it on Production:
+       count-only, needs owner approval. Any other Q7 result means the login block leaked: stop.
+     - The file now sets `lock_timeout 5s` and `statement_timeout 120s` (K3).
+     - **Secure deletion.** Run D4 **Q8** before and after. VACUUM reclaims space but does not zero it. For a
+       4-row table the owner may approve `VACUUM FULL public.rpa_sessions;` (milliseconds; nothing reads the
+       table while login is blocked).
+     - **Backups.** Production has PITR OFF and 7-day daily backups (read 2026-11-23), so every backup holding
+       the plaintext should have expired around 2026-11-17. The owner confirms this on the dashboard, and
+       confirms that no pre-2026-11-10 dump or offsite copy exists.
+     - **The real remedy is revocation at the provider** (sign out the sessions behind the 4 rows). Whether
+       that was done on 2026-11-10 is an open owner question.
 4. **Encryption key ring in both runtimes.** `ENCRYPTION_KEY` (and `ENCRYPTION_KEY_PREVIOUS`
    during a rotation) must be the same in the web runtime, which saves sessions, and the worker
    runtime, which restores them. Otherwise every restore is `undecryptable` and the account gets
@@ -120,6 +136,12 @@ operational while `RPA_LOGIN_DISABLED` is true.
    - It refuses while a pair still holds more than one envelope. In that case revoke the extra
      accounts with `rpaSessionStore.revokeRpaSession`, then run it again.
    - It never re-grants client privileges and doesn't undo the scrub.
+   - **F-R1 (Agent F, 2026-11-29): it never re-enables plaintext storage.** In the same transaction it
+     replaces the at-rest CHECK with `rpa_sessions_no_plaintext_chk`. `storage_state` must be a v1 envelope
+     or a content-free marker, and never carries `cookies` or `origins`. The CHECK is validated, and the
+     postcondition checks it. So pre-branch code that writes plaintext is refused at the database (23514).
+     A re-apply of 010 replaces the guard with the stronger at-rest CHECK. Proven locally: a plaintext insert
+     after the rollback is 23514, and a marker is admitted (control).
 9. **Live-provider checks are owner-run.** No test in this repository logs in to a real platform.
    The first real login and RPA task after activation are run by the owner and checked in
    Production.

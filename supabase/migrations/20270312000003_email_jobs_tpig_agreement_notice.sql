@@ -24,6 +24,7 @@
 BEGIN;
 
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
 
 DO $pre$
 DECLARE
@@ -36,9 +37,12 @@ BEGIN
     FROM pg_constraint c, regexp_matches(pg_get_constraintdef(c.oid), '''([a-z_]+)''', 'g') AS m
    WHERE c.conrelid = 'public.email_jobs'::regclass
      AND c.conname = 'email_jobs_job_type_check';
+  -- Agent F (2026-11-29, idempotence proof R6): a RE-RUN finds this file's own 8-value post-image; not drift.
   IF v IS DISTINCT FROM ARRAY['company_referral','inbound_signup_notice','invite','magic_link','reset',
-                              'team_invite_credentials','team_invite_magic_link']::text[] THEN
-    RAISE EXCEPTION 'tpig notice precondition: email_jobs_job_type_check is %, expected EXACTLY the 7 values of 20260639 (drift: stop and reconcile)', v;
+                              'team_invite_credentials','team_invite_magic_link']::text[]
+     AND v IS DISTINCT FROM ARRAY['company_referral','inbound_signup_notice','invite','magic_link','reset',
+                              'team_invite_credentials','team_invite_magic_link','tpig_agreement_notice']::text[] THEN
+    RAISE EXCEPTION 'tpig notice precondition: email_jobs_job_type_check is %, expected EXACTLY the 7 values of 20260639 (or this file''s own 8-value post-image on a re-run) (drift: stop and reconcile)', v;
   END IF;
   IF v_valid IS NOT TRUE THEN
     RAISE EXCEPTION 'tpig notice precondition: email_jobs_job_type_check is NOT VALIDATED - stop';
