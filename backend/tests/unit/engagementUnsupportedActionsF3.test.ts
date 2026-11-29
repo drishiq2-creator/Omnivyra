@@ -257,8 +257,10 @@ describe('FIX-3 §2 supported actions are unchanged', () => {
     ['linkedin', 'dm', 'browser', 'any'],
     ['facebook', 'reply', 'api', 'business'],
     ['instagram', 'reply', 'api', 'business'],
-    ['twitter', 'reply', 'api', 'any'],
-    ['x', 'reply', 'api', 'any'],
+    // UPDATED (E2, owner 2026-11-29): twitter/x reply removed from this list. It
+    // pinned X reply as api_verified/any, defending the M1 mismatch: self-serve X
+    // accepts a reply only when the author summoned the replying account, and
+    // Omnivyra cannot check that yet. The refusal is asserted in §3 below.
     ['facebook', 'like', 'api', 'business'],
     ['twitter', 'like', 'api', 'any'],
     ['youtube', 'reply', 'api', 'any'],
@@ -298,13 +300,28 @@ describe('FIX-3 §3 POST /api/engagement/reply refuses DMs on facebook / instagr
     expect(res.body?.code).not.toBe('ACTION_NOT_SUPPORTED');
   });
 
-  it.each(['facebook', 'instagram', 'twitter'])('control: comment reply on %s still dispatches in api mode', async (platform) => {
+  // UPDATED (E2, owner 2026-11-29): 'twitter' removed from this control (it is
+  // now refused, below); linkedin added so the control still spans three platforms.
+  it.each(['facebook', 'instagram', 'linkedin'])('control: comment reply on %s still dispatches in api mode', async (platform) => {
     const res = await postReply(platform, 'comment');
     expect(res.body?.code).not.toBe('ACTION_NOT_SUPPORTED');
     expect(executeActionMock).toHaveBeenCalledTimes(1);
     const action = executeActionMock.mock.calls[0][0] as Row;
     expect(action.action_type).toBe('reply');
     expect(action.execution_mode).toBe('api');
+  });
+
+  // E2 (owner 2026-11-29): X comment reply is refused fail-closed until a
+  // per-message "author summoned the account" eligibility check exists. The
+  // control above (facebook / instagram / linkedin) runs through the same harness.
+  it.each(['twitter', 'x'])('E2: comment reply on %s → 400 ACTION_NOT_SUPPORTED with the reason, executor never called', async (platform) => {
+    const res = await postReply(platform, 'comment');
+    expect(res.statusCode).toBe(400);
+    expect(res.body.code).toBe('ACTION_NOT_SUPPORTED');
+    expect(res.body.action).toBe('reply');
+    expect(res.body.error).toMatch(/mentioned or quoted/i);
+    expect(executeActionMock).not.toHaveBeenCalled();
+    expect(browserQueueWrites()).toEqual([]);
   });
 });
 

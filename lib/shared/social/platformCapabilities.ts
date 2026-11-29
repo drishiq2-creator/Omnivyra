@@ -27,6 +27,11 @@
  *   `contentCapability.ts` for the asset→capability mapping.
  */
 
+import type {
+  CapabilityDimensions,
+  CapabilityDimensionStatus,
+} from '../../engagementCapabilities';
+
 export type ContentCapability =
   | 'text'
   | 'writer'
@@ -59,6 +64,59 @@ export interface PlatformCapabilityConfig {
   requiresMediaForPublish: boolean;
   /** Human-readable explanation used in UI tooltips / API error messages. */
   notes?: string;
+  /**
+   * E2 (owner rule 2026-11-29): content capabilities the PROVIDER offers but
+   * Omnivyra cannot execute, declared with the five dimensions (provider
+   * capability, application approval, tenant permission, connector
+   * implementation, runtime availability; see lib/engagementCapabilities.ts)
+   * and a reason. A legitimate provider capability is kept here instead of
+   * being erased; it is NEVER also in `supportedContent`, which stays the sole
+   * EXECUTABLE list every consumer reads (validator, planner, picker).
+   */
+  disabledContent?: Partial<Record<ContentCapability, DisabledContentCapability>>;
+}
+
+/** A provider capability that is declared but disabled (not executable). */
+export interface DisabledContentCapability {
+  dimensions: CapabilityDimensions;
+  /** User-facing explanation of why it is disabled. */
+  reason: string;
+}
+
+const APP_NOT_RECORDED: CapabilityDimensionStatus = {
+  state: 'runtime_check',
+  reason:
+    'App review / access tier is not recorded in Omnivyra (EXT01-B §7); the provider enforces it when the call is made.',
+};
+const TENANT_AT_PUBLISH: CapabilityDimensionStatus = {
+  state: 'runtime_check',
+  reason: 'Checked at publish time: the tenant needs a connected account with a valid token.',
+};
+const REFUSED_BEFORE_DISPATCH: CapabilityDimensionStatus = {
+  state: 'unavailable',
+  reason: 'Refused before dispatch by the capability validator (not in supportedContent).',
+};
+
+function redditPublishDisabled(what: string): DisabledContentCapability {
+  return {
+    reason: `${what} are not implemented in Omnivyra: there is no Reddit submit adapter.`,
+    dimensions: {
+      provider_capability: {
+        state: 'available',
+        reason: 'POST /api/submit (kind self / link / image) with the submit scope (EXT01-C §8).',
+      },
+      application_approval: {
+        state: 'unknown',
+        reason: 'A Reddit Data API agreement for commercial use is not recorded (EXT01-C §8).',
+      },
+      tenant_permission: TENANT_AT_PUBLISH,
+      connector_implementation: { state: 'unavailable', reason: 'No Reddit submit adapter exists.' },
+      runtime_availability: {
+        state: 'unavailable',
+        reason: 'backend/adapters/platformAdapter.ts has no Reddit publish case.',
+      },
+    },
+  };
 }
 
 /** Derived: does this platform accept text-only payloads? Computed from
@@ -118,10 +176,53 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
     supportedContent: ['text', 'writer', 'image', 'video'],
     requiresMediaForPublish: false,
   },
+  // E2 (owner rule 2026-11-29; EXT01-C M7): 'video' and 'carousel' moved from
+  // the executable list to DISABLED declarations. facebookAdapter refuses both
+  // (a video, or more than one media item → MEDIA_WOULD_BE_STRIPPED), so while
+  // they were listed here the planner and the picker offered Facebook for
+  // formats that could only fail. The adapter refusals stay as the last line of
+  // defence (Instagram carousel precedent, owner decision 2026-09-18).
   facebook: {
     platform: 'facebook',
-    supportedContent: ['text', 'writer', 'image', 'video', 'carousel'],
+    supportedContent: ['text', 'writer', 'image'],
     requiresMediaForPublish: false,
+    notes:
+      'Facebook publishes text, a link or a single image; video and multi-image posts are not implemented in Omnivyra.',
+    disabledContent: {
+      video: {
+        reason: 'Facebook video publishing is not implemented in Omnivyra (the adapter refuses video rather than drop it).',
+        dimensions: {
+          provider_capability: {
+            state: 'unknown',
+            reason:
+              'Kept as a provider capability; the Page video (non-reel) guide was not fetched in EXT01-C §1. Reels are documented (POST /{page-id}/video_reels).',
+          },
+          application_approval: APP_NOT_RECORDED,
+          tenant_permission: TENANT_AT_PUBLISH,
+          connector_implementation: {
+            state: 'unavailable',
+            reason: 'facebookAdapter has no video upload; it returns MEDIA_WOULD_BE_STRIPPED.',
+          },
+          runtime_availability: REFUSED_BEFORE_DISPATCH,
+        },
+      },
+      carousel: {
+        reason: 'Facebook multi-image posts are not implemented in Omnivyra (the adapter refuses more than one media item).',
+        dimensions: {
+          provider_capability: {
+            state: 'unknown',
+            reason: 'Kept as a provider capability; the multi-photo post guide was not fetched in EXT01-C §1.',
+          },
+          application_approval: APP_NOT_RECORDED,
+          tenant_permission: TENANT_AT_PUBLISH,
+          connector_implementation: {
+            state: 'unavailable',
+            reason: 'facebookAdapter publishes at most one media item; more returns MEDIA_WOULD_BE_STRIPPED.',
+          },
+          runtime_availability: REFUSED_BEFORE_DISPATCH,
+        },
+      },
+    },
   },
   // 'carousel' REMOVED — owner decision, 2026-09-18.
   //
@@ -151,6 +252,22 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
     notes:
       'Instagram publishes a single image or video and requires media; ' +
       'multi-image carousel publishing is not implemented.',
+    // E2: the removed capability is declared, not erased (owner rule 2026-11-29).
+    disabledContent: {
+      carousel: {
+        reason: 'Instagram carousel publishing is not implemented in Omnivyra (no CAROUSEL container flow).',
+        dimensions: {
+          provider_capability: { state: 'available', reason: 'media_type=CAROUSEL, up to 20 items (EXT01-C §2).' },
+          application_approval: APP_NOT_RECORDED,
+          tenant_permission: TENANT_AT_PUBLISH,
+          connector_implementation: {
+            state: 'unavailable',
+            reason: 'instagramAdapter has no carousel container flow (owner decision 2026-09-18).',
+          },
+          runtime_availability: REFUSED_BEFORE_DISPATCH,
+        },
+      },
+    },
   },
   pinterest: {
     platform: 'pinterest',
@@ -170,10 +287,25 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
     requiresMediaForPublish: true,
     notes: 'YouTube only supports video content.',
   },
+  // E2 (owner rule 2026-11-29; EXT01-C M11): Reddit publishes NOTHING. There
+  // is no Reddit case in backend/adapters/platformAdapter.ts, so a Reddit row
+  // that passed this registry reached the dispatcher's default branch, threw,
+  // and came back PUBLISH_ERROR retryable:true — accepted, failed, retried.
+  // With an empty executable list the capability validator refuses it first
+  // (CAPABILITY_NOT_SUPPORTED, retryable:false, delivery:'not_sent') and the
+  // planner / picker never offer it. The provider capability is kept below.
+  // Reddit stays a registered platform (and an engagement platform).
   reddit: {
     platform: 'reddit',
-    supportedContent: ['text', 'writer', 'image'],
+    supportedContent: [],
     requiresMediaForPublish: false,
+    notes:
+      'Reddit publishing is not implemented in Omnivyra (no submit adapter; commercial use also needs a Reddit Data API agreement).',
+    disabledContent: {
+      text: redditPublishDisabled('Reddit text posts'),
+      writer: redditPublishDisabled('Reddit long-form text posts'),
+      image: redditPublishDisabled('Reddit image posts'),
+    },
   },
   whatsapp: {
     platform: 'whatsapp',

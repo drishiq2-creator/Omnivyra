@@ -17,7 +17,10 @@ describe('format × platform eligibility (capability ∩ exclusive ∩ blocklist
     // has no carousel container flow, so the pair could only fail at publish.
     // See instagramCarouselNotAdvertised.test.ts.
     const p = filterPlatformsForFormat(ALL, 'carousel');
-    expect(p.sort()).toEqual(['facebook', 'linkedin', 'pinterest']);
+    // UPDATED (E2, owner 2026-11-29): Facebook carousel is disabled (its adapter
+    // refuses multi-media, EXT01-C M7), so it is no longer eligible.
+    expect(p.sort()).toEqual(['linkedin', 'pinterest']);
+    expect(p).not.toContain('facebook');
     expect(p).not.toContain('instagram');
     expect(p).not.toContain('youtube');
     expect(p).not.toContain('whatsapp');

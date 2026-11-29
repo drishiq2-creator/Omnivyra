@@ -90,17 +90,23 @@ describe('6H-1 — fail closed', () => {
 
 describe('6H-1 — balanced rotation (no single-platform domination)', () => {
   test('video 1/week over 3 eligible spreads across weeks (Task 7 example)', () => {
-    // Restrict selection so video-eligible = [linkedin, facebook, youtube] in that order.
-    const r = buildWeeklyAssignments({ durationWeeks: 4, selectedPlatforms: ['linkedin', 'facebook', 'youtube'], formatFrequency: { video: 1 } });
+    // Restrict selection so video-eligible = [linkedin, x, youtube] in that order.
+    // UPDATED (E2, owner 2026-11-29): facebook replaced by x — Facebook video is
+    // now a disabled declaration (adapter refuses video, EXT01-C M7).
+    const r = buildWeeklyAssignments({ durationWeeks: 4, selectedPlatforms: ['linkedin', 'x', 'youtube'], formatFrequency: { video: 1 } });
     const seq = r.weekAssignments.map((w) => w.assignments.find((a) => a.format === 'video')!.platform);
-    expect(seq).toEqual(['linkedin', 'facebook', 'youtube', 'linkedin']); // weighted rotation
+    expect(seq).toEqual(['linkedin', 'x', 'youtube', 'linkedin']); // weighted rotation
     expect(new Set(seq).size).toBe(3); // all eligible used → no domination
   });
 
   test('multi-instance format spreads across eligible platforms within/over weeks', () => {
     const r = buildWeeklyAssignments({ durationWeeks: 2, selectedPlatforms: ['linkedin', 'facebook', 'instagram', 'pinterest'], formatFrequency: { carousel: 2 } });
     const used = new Set(flat(r).map((a) => a.platform));
-    expect(used.size).toBeGreaterThanOrEqual(3); // not all on one platform
+    // UPDATED (E2, owner 2026-11-29): carousel-eligible in this selection is now
+    // linkedin + pinterest only (Facebook carousel disabled, Instagram already
+    // removed), so "spread" means both eligible platforms are used.
+    expect(used.size).toBeGreaterThanOrEqual(2); // not all on one platform
+    expect([...used].sort()).toEqual(['linkedin', 'pinterest']);
   });
 });
 

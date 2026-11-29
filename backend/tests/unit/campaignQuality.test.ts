@@ -112,7 +112,9 @@ describe('individual dimensions', () => {
   it('platform fit: carousel still scores 100 on platforms that can publish it', () => {
     const a = assessCampaignQuality([
       asset({ content_type: 'carousel', platform: 'linkedin' }),
-      asset({ content_type: 'carousel', platform: 'facebook' }),
+      // UPDATED (E2, owner 2026-11-29): was facebook, whose carousel is now a
+      // disabled declaration (adapter refuses multi-media, EXT01-C M7).
+      asset({ content_type: 'carousel', platform: 'pinterest' }),
     ]);
     expect(dim(a, 'platform_fit').score).toBe(100);
   });

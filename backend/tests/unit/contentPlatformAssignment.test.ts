@@ -50,7 +50,9 @@ describe('6G-1 — getSupportedPlatformsForFormat (derived)', () => {
     // container flow exists in instagramAdapter, so planning the pair only
     // produced rows that failed at publish.
     const p = getSupportedPlatformsForFormat('carousel');
-    expect(p).toEqual(expect.arrayContaining(['linkedin', 'facebook', 'pinterest']));
+    // UPDATED (E2, owner 2026-11-29): Facebook carousel disabled (EXT01-C M7).
+    expect(p).toEqual(expect.arrayContaining(['linkedin', 'pinterest']));
+    expect(p).not.toContain('facebook');
     expect(p).not.toContain('instagram');
     expect(p).not.toContain('youtube');
     expect(p).not.toContain('x');
@@ -90,13 +92,17 @@ describe('6G-1 — filterPlatformsForFormat: never expands eligibility, preserve
     // Instagram is no longer carousel-valid, so the "all valid" pair for this
     // ordering check is linkedin + facebook. Order preservation is what is
     // under test here, not the membership itself.
-    expect(filterPlatformsForFormat(['linkedin', 'facebook'], 'carousel')).toEqual(['linkedin', 'facebook']);
+    // UPDATED (E2, owner 2026-11-29): Facebook is no longer carousel-valid; the
+    // all-valid pair for the ORDER check is now pinterest + linkedin.
+    expect(filterPlatformsForFormat(['pinterest', 'linkedin'], 'carousel')).toEqual(['pinterest', 'linkedin']);
   });
 
   test('an invalid entry is dropped and the rest keep their order', () => {
-    expect(filterPlatformsForFormat(['linkedin', 'instagram', 'facebook'], 'carousel')).toEqual([
+    // UPDATED (E2, owner 2026-11-29): facebook replaced by pinterest (Facebook
+    // carousel disabled); instagram is still the invalid entry being dropped.
+    expect(filterPlatformsForFormat(['linkedin', 'instagram', 'pinterest'], 'carousel')).toEqual([
       'linkedin',
-      'facebook',
+      'pinterest',
     ]);
   });
 });

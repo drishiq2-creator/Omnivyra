@@ -107,11 +107,15 @@ describe('resolveContentCapabilitySet', () => {
 });
 
 describe('filterConnectedPlatformsForContent — Post matrix', () => {
-  it('text-only Post: LinkedIn / X / Facebook / Threads / Reddit / WhatsApp active', () => {
+  // UPDATED (E2, owner 2026-11-29): Reddit removed from the active set — Reddit
+  // publishing is not implemented (no submit adapter, EXT01-C M11), so it is now
+  // a disabled declaration and hidden (with its reason) like any unsupported platform.
+  it('text-only Post: LinkedIn / X / Facebook / Threads / WhatsApp active', () => {
     const active = activeOn({ contentType: 'post' });
-    for (const key of ['linkedin', 'x', 'facebook', 'threads', 'reddit', 'whatsapp']) {
+    for (const key of ['linkedin', 'x', 'facebook', 'threads', 'whatsapp']) {
       expect(active.has(key)).toBe(true);
     }
+    expect(active.has('reddit')).toBe(false);
     // Image-first platforms hidden when no image is attached.
     expect(active.has('instagram')).toBe(false);
     expect(active.has('pinterest')).toBe(false);
@@ -171,11 +175,15 @@ describe('filterConnectedPlatformsForContent — Post matrix', () => {
 });
 
 describe('filterConnectedPlatformsForContent — Thread matrix', () => {
-  it('text-only Thread: LinkedIn / X / Facebook / Threads / Reddit / Blog active', () => {
+  // UPDATED (E2, owner 2026-11-29): Reddit removed from the active set — Reddit
+  // publishing is not implemented (no submit adapter, EXT01-C M11), so it is now
+  // a disabled declaration and hidden (with its reason) like any unsupported platform.
+  it('text-only Thread: LinkedIn / X / Facebook / Threads / Blog active', () => {
     const active = activeOn({ contentType: 'thread' });
-    for (const key of ['linkedin', 'x', 'facebook', 'threads', 'reddit', 'blog']) {
+    for (const key of ['linkedin', 'x', 'facebook', 'threads', 'blog']) {
       expect(active.has(key)).toBe(true);
     }
+    expect(active.has('reddit')).toBe(false);
     // Image-first platforms hidden when no image is attached.
     expect(active.has('instagram')).toBe(false);
     expect(active.has('pinterest')).toBe(false);

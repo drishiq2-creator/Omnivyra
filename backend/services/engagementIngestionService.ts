@@ -56,6 +56,14 @@ export type IngestCommentRow = {
   platform_created_at?: string | null;
   like_count?: number;
   reply_count?: number;
+  /**
+   * Provider fields kept for later decisions, destined for
+   * engagement_messages.raw_payload (post_comments has no such column, so
+   * toDbRow deliberately leaves it out). X: `{ x: { in_reply_to_user_id,
+   * conversation_id, author_id } }` — E2, needed by a future "author summoned
+   * the connected account" eligibility check.
+   */
+  raw_payload?: Record<string, unknown> | null;
 };
 
 // ---- Platform fetch (extracted from pages/api/social/comments.ts) ----
@@ -253,8 +261,23 @@ function normalizeTwitterComments(
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
       like_count: 0,
       reply_count: 0,
+      // E2: the reply-target fields xReplyQuery already requests. Recorded as
+      // given (null when absent), never inferred.
+      raw_payload: {
+        x: {
+          in_reply_to_user_id: idOrNull(c.in_reply_to_user_id),
+          conversation_id: idOrNull(c.conversation_id),
+          author_id: idOrNull(c.author_id),
+        },
+      },
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
+}
+
+function idOrNull(v: unknown): string | null {
+  if (typeof v === 'string' && v.trim()) return v;
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return null;
 }
 
 /**
@@ -663,6 +686,7 @@ async function syncToUnifiedEngagement(
       platform_created_at: r.platform_created_at ?? null,
       like_count: r.like_count ?? 0,
       reply_count: r.reply_count ?? 0,
+      raw_payload: r.raw_payload ?? null,
     }));
     const result = await syncFromPostComments(syncRows, context);
     if (result.errors > 0) {

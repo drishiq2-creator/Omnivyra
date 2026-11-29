@@ -135,7 +135,10 @@ describe('§3 per-platform dispatch mode is server-resolved', () => {
     ['linkedin', 'api', 'api_verified'],
     ['facebook', 'api', 'api_verified'],
     ['instagram', 'api', 'api_verified'],
-    ['twitter', 'api', 'api_verified'],
+    // UPDATED (E2, owner 2026-11-29): was ['twitter','api','api_verified'],
+    // defending the M1 mismatch (self-serve X accepts a reply only when the
+    // author summoned the replying account; Omnivyra cannot check that yet).
+    ['twitter', undefined, 'unsupported'],
     ['youtube', 'api', 'api_verified'],
     ['reddit', 'api', 'api_verified'],
     ['tiktok', undefined, 'unsupported'],
@@ -172,6 +175,18 @@ describe('§3 per-platform dispatch mode is server-resolved', () => {
     expect(r.sent).toBe(0);
     expect(r.outcomes.skipped_capability).toBe(1);
     expect(executeActionMock).not.toHaveBeenCalled();
+  });
+
+  // E2 (owner 2026-11-29): bulk X comment replies are skipped by the same
+  // matrix gate (fail closed). Control: a LinkedIn thread in the same batch
+  // reaches the executor once.
+  it('E2: an X comment reply is skipped_capability; a LinkedIn one in the same batch dispatches', async () => {
+    seed('X1', ORG, 'twitter'); actionable.add('X1');
+    seed('L1', ORG, 'linkedin'); actionable.add('L1');
+    const r = await bulkReplyThreads(ORG, ['X1', 'L1'], textFor, USER);
+    expect(r.outcomes.skipped_capability).toBe(1);
+    expect(executeActionMock).toHaveBeenCalledTimes(1);
+    expect((executeActionMock.mock.calls[0][0] as { platform?: string }).platform).toBe('linkedin');
   });
 });
 

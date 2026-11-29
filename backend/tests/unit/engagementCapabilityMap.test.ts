@@ -160,9 +160,14 @@ describe('engagementCapabilityMap', () => {
   });
 
   describe('resolveEngagementCapability', () => {
+    // UPDATED (E2, owner 2026-11-29): this probed the alias with X reply, which
+    // is now refused fail-closed (self-serve X accepts a reply only when the
+    // author summoned the account). The alias is probed with X like instead,
+    // and x.reply must resolve to the SAME refusal as twitter.reply.
     it('maps "x" to twitter for backward compatibility', () => {
-      const cap = resolveEngagementCapability('x', 'reply');
+      const cap = resolveEngagementCapability('x', 'like');
       expect(cap.status).toBe('api_verified');
+      expect(resolveEngagementCapability('x', 'reply')).toBe(resolveEngagementCapability('twitter', 'reply'));
     });
 
     it('returns unsupported with a reason for a totally unknown platform', () => {

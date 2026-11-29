@@ -96,7 +96,12 @@ describe('registry — Instagram does not advertise carousel', () => {
     expect(CONTENT_CAPABILITIES).toContain('carousel');
     // Platforms whose adapters do implement multi-image are untouched.
     expect(PLATFORM_CAPABILITY_REGISTRY.linkedin.supportedContent).toContain('carousel');
-    expect(PLATFORM_CAPABILITY_REGISTRY.facebook.supportedContent).toContain('carousel');
+    // UPDATED (E2, owner 2026-11-29): Facebook carousel is now a DISABLED
+    // declaration too — facebookAdapter refuses more than one media item
+    // (EXT01-C M7). It stays declared, not erased.
+    expect(PLATFORM_CAPABILITY_REGISTRY.facebook.supportedContent).not.toContain('carousel');
+    expect(PLATFORM_CAPABILITY_REGISTRY.facebook.disabledContent?.carousel).toBeDefined();
+    expect(PLATFORM_CAPABILITY_REGISTRY.instagram.disabledContent?.carousel).toBeDefined();
     expect(PLATFORM_CAPABILITY_REGISTRY.pinterest.supportedContent).toContain('carousel');
   });
 
@@ -135,7 +140,10 @@ describe('planning authority — carousel formats no longer route to Instagram',
   test('carousel still has somewhere to go — the format is not orphaned', () => {
     const supported = getSupportedPlatformsForFormat('carousel', CONNECTED);
     expect(supported.length).toBeGreaterThan(0);
-    expect(supported).toEqual(expect.arrayContaining(['linkedin', 'facebook']));
+    // UPDATED (E2, owner 2026-11-29): Facebook no longer advertises carousel
+    // (adapter refuses multi-media); LinkedIn and Pinterest still take it.
+    expect(supported).toEqual(expect.arrayContaining(['linkedin', 'pinterest']));
+    expect(supported).not.toContain('facebook');
   });
 });
 

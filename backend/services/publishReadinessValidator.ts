@@ -114,6 +114,10 @@ const ADAPTER_HAS_PUBLISH_PATH: Record<string, boolean> = {
   tiktok: true,
   pinterest: true,
   threads: false, // no canonical publish case → default-throws
+  // E2 (2026-11-29): no Reddit publish case either. Absent, the `=== false`
+  // check below let Reddit through to the content check (and, before E2's
+  // registry change, to the dispatcher's retryable default-throw).
+  reddit: false,
 };
 
 export interface PublishReadinessInput {
