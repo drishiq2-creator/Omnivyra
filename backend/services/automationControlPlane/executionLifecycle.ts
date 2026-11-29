@@ -21,7 +21,7 @@
  */
 import { SALESNAV_OPEN_STATUSES, SALESNAV_PAUSE_CODES, SALESNAV_STATUS_CODES, effectiveRunStatus, type SalesNavCallerContext } from '../salesNav/contract';
 import { activeExtensionBinding, storeDepsFor } from '../salesNav/memberBinding';
-import { loadRun, loadRunSubmission, findRunBySubmissionKey, toRunStatusView, type SalesNavRunRow, type SalesNavStoreDeps } from '../salesNav/store';
+import { closeSalesNavRun, loadRun, loadRunSubmission, findRunBySubmissionKey, toRunStatusView, type SalesNavRunRow, type SalesNavStoreDeps } from '../salesNav/store';
 import { emitOrchestrationEvent, type OrchestrationEvent, type OrchestrationEventName } from '../orchestration/orchestrationEventService';
 import {
   customerEngine, describeRunExecution, describeSubmitResult, type CustomerEngine, type CustomerExecutionView, type SubmitHttpAnswer,
@@ -159,6 +159,22 @@ export async function readExtractionExecution(
   if (found === 'unreadable' || found === 'unavailable') return 'unreadable';
   if (!found) return null;
   return toExecutionView(found, found, now);
+}
+
+/**
+ * Round 4 (WORKFLOW-SUBMISSION.md §2.5): THE Control Tower cancel for a workflow - closeSalesNavRun(cancelled /
+ * user_cancelled) with NO fence, exactly as the customer's Cancel (uiRoutes.cancelRunCore). Never governance-gated:
+ * stopping work is always allowed. A run that already ended is 'not_open' (its terminal state stands).
+ */
+export async function cancelExtraction(
+  ctx: SalesNavCallerContext, runId: string, deps: { readonly store?: SalesNavStoreDeps } = {},
+): Promise<'cancelled' | 'not_open' | 'unreadable' | 'not_found'> {
+  const store = storeDepsFor(activeExtensionBinding, deps.store ?? {});
+  const run = await loadRun(ctx.organizationId, runId, store);
+  if (run === 'unreadable') return 'unreadable';
+  if (!run) return 'not_found';
+  const r = await closeSalesNavRun(ctx, { runId, status: 'cancelled', code: 'user_cancelled' }, store);
+  return r === 'ok' ? 'cancelled' : r === 'unreadable' ? 'unreadable' : 'not_open';
 }
 
 // -- the HTTP answer for a submission (the new refusals; everything else is describeSubmitResult) --------------------

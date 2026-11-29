@@ -127,6 +127,22 @@ Control Tower functions B owns (submit, select, resume, cancel) and the governan
 
 ## 5. Mapping to the workflow step and thread_runtime
 
+**Round 4 (implemented, `WORKFLOW-SUBMISSION.md` "Round 4"): `await_result` (default)**
+
+| ExecutionView of the step's run | `bx_await` | thread_runtime execution |
+|---|---|---|
+| `pending` / `awaiting_action` / `running` / `paused` (any pauseKind), or `'unreadable'` | throws `StepAwaitingExternal` | `waiting` + marker checkpoint; queue entry acked, no retry |
+| `completed` | completes; `ctx.awaited = { runId, counts }`; `bx_result` (dependent) runs | `completed` |
+| `cancelled` / `refused` / `failed` (incl. rate_limited) / `outcome_unknown` (incl. stale open) | throws `StepTerminalOutcome` | `failed`, `terminal:bx_await:<lifecycle>:<code>` |
+| none (submission refused finally, or no run by key) | `StepTerminalOutcome` `refused` / `run_not_found` | `failed` |
+| not final and past `awaitTimeoutSeconds` from `startedAt` | `StepTerminalOutcome` `timeout` (run cancelled only with `onTimeout: fail_and_cancel_run`) | `failed` |
+
+`outcome_unknown` is never re-submitted: a new attempt needs a new workflow execution (new key) and a human decision.
+The table below is the phase-3 `submit_only` mapping, still valid for `completion: 'submit_only'`.
+
+**Phase 3 / `submit_only`:**
+
+
 | ExecutionView | Workflow step `bx_submit` (option (a), submit-only) | thread_runtime execution |
 |---|---|---|
 | Submission `refused`, retryable | throw `RetryableSubmissionError` | queue retry/backoff (before any side effect) |

@@ -66,6 +66,11 @@ import {
   createProductionBrowserExtractionHooks,
   type BrowserExtractionServiceDeps,
 } from './productionBrowserExtractionHooks';
+import {
+  installBrowserExtractionCompletionListener,
+  sweepSuspendedBrowserExtractions,
+} from './browserExtractionResumeService';
+import { registerSuspensionSweep } from '../../../recovery/stepSuspension';
 
 // ────────────────────────────────────────────────────────────────────
 // Telemetry
@@ -187,6 +192,11 @@ export function activateProductionDomainRuntime(
     if (install) {
       setDefaultWorkflowStepRegistry(registry);
       setDefaultQueueCheckpointContinuityCoordinator(continuityCoord);
+      // Round 4: browser_extraction await_result - the internal completion event listener and the suspended-step
+      // sweep (run on the distributed runtime's recovery tick). Only here: while this activation is not called
+      // (Production today) no listener exists, store emits are no-ops and no sweep runs.
+      installBrowserExtractionCompletionListener();
+      registerSuspensionSweep(() => sweepSuspendedBrowserExtractions());
     }
 
     telemetry.emit('production_domain_boot_completed', {

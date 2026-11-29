@@ -17,6 +17,7 @@ import { controlTowerEngineDeps } from '../../../../automationControlPlane/contr
 import {
   submitSalesNavExtraction, type ControlPlaneSubmitResult, type EngineSelectionDeps, type ExtractionSubmission,
 } from '../../../../automationControlPlane/salesNavEngineSelection';
+import { cancelExtraction, readExtractionExecution } from '../../../../automationControlPlane/executionLifecycle';
 import type {
   BrowserExtractionContext, BrowserExtractionServiceHooks, BrowserExtractionStepResult,
 } from '../domainWorkflowTypes';
@@ -34,6 +35,10 @@ export interface BrowserExtractionServiceDeps {
   submit?: typeof submitSalesNavExtraction;
   /** The Control Tower ports (default: controlTowerEngineDeps()). Tests only. */
   engine?: () => EngineSelectionDeps;
+  /** Round 4 (await_result): THE run read (default: readExtractionExecution by submission key). Tests only. */
+  read?: BrowserExtractionServiceHooks['read'];
+  /** Round 4 (timeout policy fail_and_cancel_run): THE Control Tower cancel (default: cancelExtraction). Tests only. */
+  cancelRun?: BrowserExtractionServiceHooks['cancelRun'];
 }
 
 /** The canonical workflow request for one step execution. Pure. */
@@ -67,5 +72,14 @@ export function createProductionBrowserExtractionHooks(input: { deps?: BrowserEx
       if (r.outcome === 'refused' && r.retryable === true) throw new RetryableSubmissionError(r.reason);
       return stepResultOf(r);
     },
+    // round 4: the await step reads the run THIS step execution submitted - by its submission key, never by a run
+    // id carried in a payload (pull is authoritative; an event or payload can only prompt a re-read)
+    read: input.deps?.read ?? (async (ctx) => {
+      const req = workflowSubmission(ctx);
+      return readExtractionExecution({ organizationId: ctx.companyId, initiatedBy: ctx.actingUserId },
+        { submission: { source: req.source, idempotencyKey: req.idempotencyKey } });
+    }),
+    cancelRun: input.deps?.cancelRun ?? (async (ctx, runId) =>
+      cancelExtraction({ organizationId: ctx.companyId, initiatedBy: ctx.actingUserId }, runId)),
   };
 }

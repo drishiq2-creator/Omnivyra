@@ -169,7 +169,7 @@ export interface ReconciliationServiceHooks {
 }
 
 // ────────────────────────────────────────────────────────────────────
-// Browser extraction (Runtime Control Tower, submit-only)
+// Browser extraction (Runtime Control Tower; submit_only | await_result)
 // ────────────────────────────────────────────────────────────────────
 
 export interface BrowserExtractionWorkflowParams {
@@ -184,6 +184,44 @@ export interface BrowserExtractionWorkflowParams {
   expectedProviderAccountId?: string;
   /** Logical workflow id (the campaign / lead-intelligence record that owns the workflow). Informational. */
   workflowId?: string;
+  /**
+   * Round 4. 'await_result' (DEFAULT): the workflow SUSPENDS after the submission until the extraction reaches a
+   * terminal outcome; steps that depend on the extraction run only after it completed. 'submit_only': the step
+   * completes once the canonical run is accepted (nothing waits for the extraction).
+   */
+  completion?: BrowserExtractionCompletion;
+  /** await_result only: how long to wait, from the run's creation. Default 86 400 s (24 h); 60 s .. 30 days. */
+  awaitTimeoutSeconds?: number;
+  /**
+   * await_result only: what a timeout does. 'fail' (DEFAULT): the step fails with outcome 'timeout' and the run is
+   * left alone. 'fail_and_cancel_run': the run is also cancelled through the Control Tower first.
+   */
+  onTimeout?: BrowserExtractionTimeoutPolicy;
+}
+
+export type BrowserExtractionCompletion = 'submit_only' | 'await_result';
+export type BrowserExtractionTimeoutPolicy = 'fail' | 'fail_and_cancel_run';
+
+/**
+ * What the await step observes of the run (structurally the Control Tower's ExecutionView, executionLifecycle.ts):
+ * ids, the lifecycle, the closed code and counts - never a lead, member, URL or user.
+ */
+export interface BrowserExtractionObservation {
+  readonly runId: string;
+  readonly lifecycle: string;
+  readonly final: boolean;
+  readonly pauseKind?: string | null;
+  readonly code: string | null;
+  readonly startedAt: string;
+  readonly counts: Readonly<Record<string, number>>;
+}
+
+/** The result reference handed to dependent steps: run id + lifecycle + counts. NO lead data. */
+export interface BrowserExtractionResultRef {
+  readonly runId: string;
+  readonly lifecycle: 'completed';
+  readonly code: string | null;
+  readonly counts: Readonly<Record<string, number>>;
 }
 
 /** What the submit step produced (set by the step; read by later steps of the SAME build only). */
@@ -205,6 +243,14 @@ export interface BrowserExtractionContext {
   stepId: string;
   /** Filled by the submit step: a FINAL refusal completes the step with this result (it never throws). */
   result: BrowserExtractionStepResult | null;
+  /** Round 4: the completion semantics (default 'await_result'). */
+  completion: BrowserExtractionCompletion;
+  awaitTimeoutSeconds: number;
+  onTimeout: BrowserExtractionTimeoutPolicy;
+  /** When an earlier attempt of the await step suspended: its first suspension time (from the checkpoint marker). */
+  suspendedSince: string | null;
+  /** Filled by the await step on a COMPLETED extraction (read by the dependent steps of the same build). */
+  awaited: BrowserExtractionResultRef | null;
 }
 
 export interface BrowserExtractionServiceHooks {
@@ -213,6 +259,20 @@ export interface BrowserExtractionServiceHooks {
    * throws ONLY for a retry-safe refusal (nothing was created), so the queue retries.
    */
   submit: (ctx: BrowserExtractionContext) => Promise<BrowserExtractionStepResult>;
+  /**
+   * await_result: read the run this step execution submitted (by its submission key). null = no such run;
+   * 'unreadable' = the store did not answer (NEVER "not found", NEVER a state). Required for await_result.
+   */
+  read?: (ctx: BrowserExtractionContext) => Promise<BrowserExtractionObservation | null | 'unreadable'>;
+  /** Cancel the run through the Control Tower (timeout policy 'fail_and_cancel_run'). */
+  cancelRun?: (ctx: BrowserExtractionContext, runId: string) => Promise<'cancelled' | 'not_open' | 'unreadable' | 'not_found'>;
+  /**
+   * The DEPENDENT step (bx_result): runs only after the extraction COMPLETED, with the result reference. At-least-once
+   * (checkpointed; a crash before its checkpoint re-runs it): key any side effect by ref.runId.
+   */
+  consume?: (ctx: BrowserExtractionContext, ref: BrowserExtractionResultRef) => Promise<void>;
+  /** Clock (tests). Default Date.now. */
+  now?: () => number;
 }
 
 // ────────────────────────────────────────────────────────────────────

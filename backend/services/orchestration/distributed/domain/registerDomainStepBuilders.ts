@@ -107,7 +107,7 @@ export function registerNoopDomainStepBuilders(registry: WorkflowStepRegistry): 
       campaign: { runPost: async () => {} },
       socialPublish: { runProviderPublish: async () => {} },
       reconciliation: { runReconcileRow: async () => {} },
-      browserExtraction: { submit: async () => ({ outcome: 'refused', runId: null, reason: 'noop' }) },
+      browserExtraction: { submit: async () => ({ outcome: 'refused', runId: null, reason: 'noop' }), read: async () => null },
     },
   });
 }

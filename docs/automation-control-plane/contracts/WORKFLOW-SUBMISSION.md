@@ -4,6 +4,39 @@ Owner: Agent B (AI Workflow / Orchestration integration). Status: **IMPLEMENTED 
 branch `wsB2/workflow-integration-20261129` (base `9b3315b4e`). Nothing applied, deployed or enabled. Section 0 line
 numbers refer to the base.
 
+### Round 4 (2026-11-29, branch `wsB3/workflow-await-20261129`, base `69eefa570`): suspend-and-callback IMPLEMENTED (wins over B-Q4 and §2.3 below)
+
+The Final Assurance directive replaced B-Q4: §2.3 (b) is built, on the EXISTING engine only. The domain workflow
+runtime stays DISABLED in Production (no builder registration, no activation call, no flag flipped), so all of it is
+inert there. No migration (slot 20270315000100 unused): the suspension state lives in existing columns.
+
+| Piece | Where (reused engine part) | What it does |
+|---|---|---|
+| Two semantics | `domain/browserExtractionWorkflowStepBuilder.ts` (`params.completion`) | `submit_only`: the step completes when the canonical run is accepted (today's behaviour). `await_result` (**default**): `bx_submit` + `bx_await` (both phase `persistence`) + `bx_result` (`finalize`, the dependent step, only when a `consume` hook is given). |
+| Suspension primitive | `recovery/stepSuspension.ts` (new) + `recovery/replayContinuationEngine.ts` | `bx_await` throws `StepAwaitingExternal` while the run is not final. The resumable engine treats it like a failure (not checkpointed, failFast: nothing after it runs). The replay engine then records a **marker checkpoint** (`thread_runtime_checkpoints.recovery_progress.awaitingExternal`: step id, run id, deadline; no person data) and moves the execution `running -> waiting` (existing legal transition). |
+| Decided non-success | same | `StepTerminalOutcome` -> execution `failed`, `failure_reason = terminal:bx_await:<outcome>:<code>` (`failed`, `refused`, `cancelled`, `outcome_unknown`, `timeout`, `run_not_found`). Never `completed`. |
+| Ack without retry | `distributed/distributedExecutionRunner.ts` | recovery statuses `suspended` / `terminal_failure` ack the queue entry `completed` (a retry would change nothing). |
+| Exactly-once resume | `recovery/stepSuspension.claimFromWaiting` + `persistence/supabaseExecutionStore.casExecutionStatus` | ONE conditional `UPDATE thread_runtime_executions SET execution_status=... WHERE execution_id=$1 AND execution_status='waiting'`. Called by the recovery coordinator when a claimed `execution_continuation` entry targets a suspended execution; a loser resumes nothing. Not retried (a retry after a lost response would see its own write). |
+| Correlation | 080 `workflow_execution_id` / `workflow_step_id` (run -> execution); submission key `${executionId}:bx_submit` (execution -> run) | The await step always re-reads the run by its submission key; a payload or event never carries a trusted run state. |
+| Internal completion events | `domain/browserExtractionRunEvents.ts` (new, no imports) + emit lines in `salesNav/store.ts` (`recordSalesNavPage` close/complete, `pauseSalesNavRun`, `closeSalesNavRun`, after the guarded update changed exactly one row) | In-process, server-side only. **No HTTP route** exists, so there is nothing to authenticate against a client. Integrity: the listener (`browserExtractionResumeService.onRunTransition`) re-reads the run, requires a workflow run of THIS company whose execution is suspended on `bx_await` on that run; the resume is the CAS. A forged / stray / duplicate event at most causes a read. No listener exists until the domain runtime is activated, so every emit is a no-op today. |
+| Wake-up | `browserExtractionResumeService.ts` (new) | Enqueues ONE `execution_continuation` into the existing thread_runtime queue (`dedupKey bx_resume:<execution>:<marker checkpoint>`, payload copied from the execution's own start entry). Paused runs (`needs_reconnect`, `engine_unavailable`, `scheduled_resume`) keep the step suspended (`kept_suspended:paused`). |
+| Reconciliation sweep | `sweepSuspendedBrowserExtractions` on the distributed runtime's EXISTING recovery tick (`startupDistributedRuntime.ts`, `registerSuspensionSweep`) | Wakes every suspended `bx_await` whose run is final, gone or past its deadline: covers SQL-side transitions (020 functions, lazy stale close), events emitted in another process, restarts. Registered only by `activateProductionDomainRuntime`; the tick runs only inside a started distributed runtime. No cron entry, no `ALWAYS_RUN_JOBS` key. |
+| Restart safety | `recovery/staleExecutionReconciler.ts` | A `waiting` execution with a marker (or an unreadable marker) is never reported stale: before this it was abandoned/reclaimed after 90 s and, after the retry budget, failed. |
+| Cancellation | `cancelBrowserExtractionWorkflow` + `executionLifecycle.cancelExtraction` (new, = `uiRoutes.cancelRunCore`'s close, never gated) | Workflow cancel: CAS `waiting -> failed` (`terminal:bx_await:cancelled:workflow_cancelled`) FIRST, then cancel the run through the Control Tower. Run cancelled: the normal wake-up; `bx_await` reads `cancelled` and fails terminal. |
+| Timeout | `params.awaitTimeoutSeconds` (default 86 400, 60 s .. 30 d) from the run's `created_at`; `params.onTimeout` `fail` (default: run left alone) / `fail_and_cancel_run` | Past the deadline the sweep wakes the step; it fails `timeout` (never success). |
+| Result reference | `ctx.awaited` / the `consume(ctx, ref)` hook | `{ runId, lifecycle: 'completed', code, counts }`: no lead, member, URL or user. |
+
+**Engine defects found and fixed on the way (orchestration-owned, each with a failing control on 69eefa570):**
+1. The runner never ran a freshly claimed execution: the claim took the lease, so `recoverExecution` saw it "not
+   stale" and returned `no_action_needed` (acked completed, no step ran). The runner now hands the claim's lease to
+   the coordinator (`claimedLeaseId`), which skips the staleness check and the second takeover and releases it.
+2. `bx_submit` carried an idempotency fingerprint; the governor records it BEFORE the step runs, so a
+   `RetryableSubmissionError` was "suppressed" on the queue retry and the step completed without a run. Removed; the
+   080 submission key + checkpoint remain its idempotency. `bx_await` / `bx_result` carry none for the same reason.
+3. The stale reconciler abandoned long `waiting` executions (see Restart safety).
+
+**Owner decisions (unchanged):** activating the domain runtime (B-Q5) also activates the listener and the sweep.
+
 ### Phase 3: binding Control Tower decisions (they win over the phase-1 text below)
 
 | Decision | What is built |
@@ -11,7 +44,7 @@ numbers refer to the base.
 | B-Q1 | 073/074/075 are APPLIED in Production. 020 and every 2027031x migration are applied nowhere. 080 sets `lock_timeout` 5 s and `statement_timeout` 60 s. |
 | B-Q2 | B owns `store.ts` (submission key lookup), `executionGovernance.ts` and `executionLifecycle.ts`. A owns only `driveRunUnderLease`. |
 | B-Q3 | A **final refusal never throws**: the step completes with `{ outcome: 'refused', reason }`. Only a retry-safe refusal throws `RetryableSubmissionError`. Retry-safe = `store_unreadable`, `entitlement_unavailable`, `run_already_open`, `idempotency_unavailable`, or `gate_closed` when every engine's reason is unreadable. No final refusal is dead-lettered. |
-| B-Q4 | Submit-only step (`bx_submit`). Suspend-and-callback (§2.3 b) is an owner option and is **not built**. |
+| B-Q4 | *(superseded by Round 4 above: suspend-and-callback is built; `submit_only` stays available.)* Submit-only step (`bx_submit`). |
 | B-Q5 | Activating the domain workflow runtime is an OWNER decision. The step is built and tested but inert in Production. |
 | B-Q6 | Unreadable governance, flag or ack refuses 503 `GOVERNANCE_UNREADABLE` and **writes nothing** at `/next`, `/pages`, lease claim/renew and resume. A DECIDED refusal still closes `refused/gate_closed` (`/next`, `/pages`) or refuses (lease, resume). |
 | B-Q7 | No per-lead metering. C's `decideEntitlement` is called with `units: 0` under `salesnav_run:<run id>`, at submission (before the run is created; the Control Tower chooses the run id first) and on resume. No mid-run check and no new code. |
