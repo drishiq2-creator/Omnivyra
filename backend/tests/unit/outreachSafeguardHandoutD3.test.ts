@@ -149,4 +149,50 @@ describe('outreach safeguard at the extension hand-out', () => {
   });
 });
 
+describe('review N-2: deterministic vs transient OUTREACH_SAFEGUARD_UNAVAILABLE at the hand-out', () => {
+  const GROUP_PT = '2-QklHR1JPVVA3MA';
+  function bigGroup(n: number) {
+    fakeDb.tables.engagement_threads.push({ id: '55555555-5555-4555-8555-555555555555', organization_id: ORG, platform_thread_id: GROUP_PT });
+    for (let i = 0; i < n; i += 1) {
+      fakeDb.tables.engagement_messages.push({
+        id: `m-big-${i}`, organization_id: ORG, thread_id: '55555555-5555-4555-8555-555555555555', platform: 'linkedin',
+        platform_message_id: `urn:li:msg:big-${i}`, direction: 'incoming', content: `hi ${i}`,
+        raw_payload: { sender_profile_url: `https://www.linkedin.com/in/big-${i}` }, author_id: null,
+        platform_created_at: new Date(clock - 100_000 - i).toISOString(), created_at: new Date(clock - 100_000 - i).toISOString(),
+      });
+    }
+  }
+
+  it('a deterministic reason (too_many_recipient_identities) is settled skipped once and never re-offered', async () => {
+    bigGroup(70);
+    const r = pendingDm({ target_id: `https://www.linkedin.com/messaging/thread/${GROUP_PT}/` });
+    setActionRow(r);
+    expect(await poll()).toEqual([]);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0]).toMatchObject({ actionId: r.id, expectedFromStatuses: ['pending'],
+      result: { status: 'skipped', reason: 'OUTREACH_SAFEGUARD_UNAVAILABLE', error: { reason: 'too_many_recipient_identities', deterministic: true } } });
+    expect(fakeDb.tables.community_ai_actions.find((x) => x.id === r.id)).toMatchObject({ status: 'skipped' });
+    expect(await poll()).toEqual([]);
+    expect(persisted).toHaveLength(1); // not decided again: it is no longer pending
+  });
+
+  it('a deterministic reason (invalid_request: a non-uuid row id) is settled skipped', async () => {
+    const r = pendingDm({ id: 'legacy-not-a-uuid' });
+    setActionRow(r);
+    expect(await poll()).toEqual([]);
+    expect(persisted[0]).toMatchObject({ actionId: 'legacy-not-a-uuid', result: { status: 'skipped', error: { reason: 'invalid_request' } } });
+  });
+
+  it('CONTROL: a transient reason (ledger unreadable) stays pending and is offered again once the store reads', async () => {
+    const r = pendingDm();
+    setActionRow(r);
+    fakeDb.failures.outreach_recipient_sends = { message: 'timeout' };
+    expect(await poll()).toEqual([]);
+    expect(persisted).toHaveLength(0);
+    expect(fakeDb.tables.community_ai_actions.find((x) => x.id === r.id)).toMatchObject({ status: 'pending', dispatch_lease_id: null });
+    delete fakeDb.failures.outreach_recipient_sends;
+    expect(await poll()).toEqual([r.id]);
+  });
+});
+
 export {};

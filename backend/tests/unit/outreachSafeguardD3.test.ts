@@ -23,7 +23,10 @@ jest.mock('../../db/writeOwner', () => {
 const audits: any[] = [];
 jest.mock('../../services/auditLoggingService', () => ({ logAuditEvent: async (e: unknown) => { audits.push(e); } }));
 
-import { checkOutreachSafeguard } from '../../services/outreachSafeguard/outreachSafeguard';
+import { checkOutreachSafeguard, outreachRefusalExecutionResult } from '../../services/outreachSafeguard/outreachSafeguard';
+import * as safeguardModule from '../../services/outreachSafeguard/outreachSafeguard';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { canonicalProfileUrl, normalizeOutreachText, outreachMessageHash, recipientKey } from '../../services/outreachSafeguard/outreachSafeguardPolicy';
 
 const ORG_A = '00000000-0000-4000-8000-0000000000a1';
@@ -379,6 +382,28 @@ describe('review R-6: no identity of the recipient is ever dropped', () => {
     expect(await check(groupDm('hello all'), 'manual'))
       .toMatchObject({ allowed: false, code: 'OUTREACH_SAFEGUARD_UNAVAILABLE', reason: 'too_many_recipient_identities' });
     expect(liveReservations(ORG_A)).toHaveLength(0);
+  });
+});
+
+describe('review N-2: every UNAVAILABLE reason is classified, and the executor follows the class', () => {
+  const src = readFileSync(join(__dirname, '../../services/outreachSafeguard/outreachSafeguard.ts'), 'utf8');
+  const reasons = [...new Set([...src.matchAll(/unavailable\('([a-z_]+)'\)/g)].map((m) => m[1]))];
+
+  it('every reason the module can return is in exactly one class (deterministic | transient)', () => {
+    const det = (safeguardModule as any).OUTREACH_UNAVAILABLE_DETERMINISTIC as Set<string>;
+    const tra = (safeguardModule as any).OUTREACH_UNAVAILABLE_TRANSIENT as Set<string>;
+    expect(reasons.length).toBeGreaterThanOrEqual(10);
+    for (const r of reasons) expect(Number(det.has(r)) + Number(tra.has(r))).toBe(1);
+  });
+
+  it('executor: a deterministic reason is terminal skipped; a transient one is retryable failed', async () => {
+    fakeDb.failures.outreach_recipient_sends = { message: 'timeout' };
+    const transient = await check(replyDm('x'), 'manual');
+    expect(transient).toMatchObject({ code: 'OUTREACH_SAFEGUARD_UNAVAILABLE', deterministic: false });
+    expect(outreachRefusalExecutionResult(transient as any)).toMatchObject({ status: 'failed' });
+    const det = await check({ ...replyDm('x'), id: 'not-a-uuid' }, 'manual');
+    expect(det).toMatchObject({ code: 'OUTREACH_SAFEGUARD_UNAVAILABLE', reason: 'invalid_request', deterministic: true });
+    expect(outreachRefusalExecutionResult(det as any)).toMatchObject({ status: 'skipped', reason: 'OUTREACH_SAFEGUARD_UNAVAILABLE' });
   });
 });
 
