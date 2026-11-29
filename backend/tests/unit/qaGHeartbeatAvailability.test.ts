@@ -157,9 +157,12 @@ describe('15. stale heartbeat data cannot establish eligibility', () => {
       const t = rowsTable([r]);
       expect(await workerHealthRuntimeAvailability({ table: t.table, now: () => T0 }).available()).toBe(false);
     });
-    it('NOTE (minor): a worker heartbeat up to 60 s in the FUTURE still counts as fresh (the extension tolerates only 5 s)', () => {
-      expect(isAvailableWorkerRow(wrow(-55) as never, T0.getTime())).toBe(true);
-      expect(isAvailableWorkerRow(wrow(-61) as never, T0.getTime())).toBe(false);
+    it('QA m-1 FIXED: a worker heartbeat is held to the extension\'s 5 s clock-skew tolerance (CLOCK_SKEW_TOLERANCE_SECONDS)', () => {
+      expect(isAvailableWorkerRow(wrow(-55) as never, T0.getTime())).toBe(false);
+      expect(isAvailableWorkerRow(wrow(-6) as never, T0.getTime())).toBe(false);
+      // CONTROL: within the tolerance it is fresh
+      expect(isAvailableWorkerRow(wrow(-5) as never, T0.getTime())).toBe(true);
+      expect(isAvailableWorkerRow(wrow(0) as never, T0.getTime())).toBe(true);
     });
   });
 });

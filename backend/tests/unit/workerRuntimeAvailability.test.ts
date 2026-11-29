@@ -13,6 +13,7 @@ import {
 } from '../../services/workerDispatch/workerRuntimeAvailability';
 import { salesNavWorkerDispatchEnabled } from '../../services/workerDispatch/dispatchFlag';
 import { sanitiseWorkerId, workerIdentity } from '../../services/workerDispatch/workerIdentity';
+import { CLOCK_SKEW_TOLERANCE_SECONDS } from '../../services/sessionAvailability/windows';
 
 const NOW = new Date('2026-11-29T12:00:00Z');
 const ready: WorkerAvailabilitySnapshot = { dispatchEnabled: true, draining: false, chromiumReady: true, readerReady: true, capacityTotal: 1, capacityFree: 1, activeDrives: 0 };
@@ -59,8 +60,11 @@ describe('the reader (WorkerRuntimeAvailability port)', () => {
     expect(await read([row()], true)).toBe('unreadable');
     expect(await workerHealthRuntimeAvailability({ table: () => { throw new Error('x'); } }).available()).toBe('unreadable');
   });
-  it('isAvailableWorkerRow refuses a heartbeat from the future (clock skew > 60 s)', () => {
+  it('isAvailableWorkerRow refuses a heartbeat from the future beyond the shared skew tolerance (QA m-1: 5 s, as the extension)', () => {
     expect(isAvailableWorkerRow(row({ heartbeat_at: new Date(NOW.getTime() + 120_000).toISOString() }), NOW.getTime())).toBe(false);
+    expect(isAvailableWorkerRow(row({ heartbeat_at: new Date(NOW.getTime() + (CLOCK_SKEW_TOLERANCE_SECONDS + 1) * 1000).toISOString() }), NOW.getTime())).toBe(false);
+    expect(isAvailableWorkerRow(row({ heartbeat_at: new Date(NOW.getTime() + CLOCK_SKEW_TOLERANCE_SECONDS * 1000).toISOString() }), NOW.getTime())).toBe(true);
+    expect(CLOCK_SKEW_TOLERANCE_SECONDS).toBe(5);
     expect(isAvailableWorkerRow(row(), NOW.getTime())).toBe(true);
   });
 });

@@ -17,6 +17,8 @@
 import { ownedDbTable } from '../../db/writeOwner';
 import { recordWorkerHeartbeat } from '../queueOperationsService';
 import type { WorkerRuntimeAvailability } from '../automationControlPlane/salesNavEngineSelection';
+// QA m-1: ONE clock-skew rule for every heartbeat - the same tolerance the extension heartbeat read applies
+import { CLOCK_SKEW_TOLERANCE_SECONDS } from '../sessionAvailability/windows';
 
 export const SALESNAV_WORKER_TYPE = 'salesnav_playwright' as const;
 /** A heartbeat older than this is not a live worker (3 beats of SALESNAV_WORKER_HEARTBEAT_MS). */
@@ -78,7 +80,8 @@ type Row = { status?: unknown; heartbeat_at?: unknown; metadata?: unknown };
 export function isAvailableWorkerRow(r: Row, nowMs: number): boolean {
   if (!r || r.status !== 'healthy') return false;
   const t = Date.parse(String(r.heartbeat_at ?? ''));
-  if (!Number.isFinite(t) || nowMs - t > SALESNAV_WORKER_FRESH_SECONDS * 1000 || t - nowMs > 60_000) return false;
+  if (!Number.isFinite(t) || nowMs - t > SALESNAV_WORKER_FRESH_SECONDS * 1000
+      || t - nowMs > CLOCK_SKEW_TOLERANCE_SECONDS * 1000) return false;
   const m = r.metadata as Record<string, unknown> | null;
   if (!m || typeof m !== 'object') return false;
   return m.schema === WORKER_AVAILABILITY_SCHEMA && m.draining === false && m.dispatch_enabled === true
