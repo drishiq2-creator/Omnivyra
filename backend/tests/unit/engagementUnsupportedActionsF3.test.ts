@@ -115,7 +115,13 @@ const executeActionMock = jest.fn(async (..._a: unknown[]) => ({
 jest.mock('../../services/communityAiActionExecutor', () => ({
   executeAction: (...a: unknown[]) => executeActionMock(...a),
 }));
-// NOTE: the capability map is deliberately NOT mocked — this suite is about the real matrix.
+// NOTE: the capability map is NOT replaced — this suite is about the real matrix.
+// UPDATED (E2 D-E2-1): it is wrapped in a SWITCHABLE proxy that defaults to the
+// LIVE matrix; only the 'D-E2-1 fixture' block below switches to the fixture
+// matrix (same specs, approval treated as verified) to keep dispatch coverage
+// for Facebook / Instagram replies, whose live approval is unverified.
+jest.mock('../../../lib/engagementCapabilities', () =>
+  require('../helpers/engagementCapabilityFixture').switchableEngagementCapabilitiesModule());
 jest.mock('../../services/responsePerformanceService', () => ({
   recordReplyPerformance: async () => undefined,
   incrementReplyLike: async () => undefined,
@@ -338,6 +344,49 @@ describe('FIX-3 §3 POST /api/engagement/reply refuses DMs on facebook / instagr
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// UPDATED (E2 D-E2-1): dispatch coverage for non-LinkedIn replies, on the
+// fixture matrix (approval verified; every other dimension as declared).
+describe('D-E2-1 fixture — Facebook / Instagram reply dispatch once approval is verified', () => {
+  const { setEngagementCapabilityMode } = require('../helpers/engagementCapabilityFixture');
+  beforeEach(() => setEngagementCapabilityMode('fixture'));
+  afterEach(() => setEngagementCapabilityMode('live'));
+
+  it.each(['facebook', 'instagram'])('comment reply on %s dispatches in api mode through the real route', async (platform) => {
+    const res = await postReply(platform, 'comment');
+    expect(res.body?.code).not.toBe('ACTION_NOT_SUPPORTED');
+    expect(executeActionMock).toHaveBeenCalledTimes(1);
+    const action = executeActionMock.mock.calls[0][0] as Row;
+    expect(action.action_type).toBe('reply');
+    expect(action.execution_mode).toBe('api');
+    expect(action.platform).toBe(platform);
+  });
+
+  it.each(['facebook', 'instagram'])('flip-control: %s reply keeps the business account_type constraint when approval is verified', (platform) => {
+    const cap = resolveEngagementCapability(platform, 'reply');
+    expect(cap.status).toBe('api_verified');
+    expect(cap.account_type).toBe('business');
+    expect(cap.mode).toBe('api');
+  });
+
+  it('flip-control: Facebook like keeps account_type business; Instagram like stays refused (no provider endpoint)', () => {
+    expect(resolveEngagementCapability('facebook', 'like')).toMatchObject({ status: 'api_verified', account_type: 'business' });
+    expect(resolveEngagementCapability('instagram', 'like')).toMatchObject({ status: 'unsupported', reason_code: 'PROVIDER_CAPABILITY_BLOCKED' });
+  });
+
+  it('DMs stay refused on the fixture too (approval is not what blocks them)', async () => {
+    const res = await postReply('facebook', 'dm');
+    expect(res.statusCode).toBe(400);
+    expect(res.body.code).toBe('ACTION_NOT_SUPPORTED');
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('D-E2-1 live — the switchable proxy defaults to the live matrix', () => {
+  it('outside the fixture block, Facebook reply is refused APP_APPROVAL_UNVERIFIED (control for the block above)', () => {
+    expect(resolveEngagementCapability('facebook', 'reply')).toMatchObject({ status: 'unsupported', reason_code: 'APP_APPROVAL_UNVERIFIED' });
+  });
+});
+
 describe('FIX-3 §4 POST /api/engagement/like refuses Instagram before dispatch', () => {
   it.each(['instagram', 'ig'])('like on %s → 400 ACTION_NOT_SUPPORTED, executor never called', async (platform) => {
     const res = await postLike(platform);

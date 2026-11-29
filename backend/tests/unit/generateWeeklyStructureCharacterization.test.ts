@@ -646,6 +646,11 @@ describe('E2 D-E2-1 — blueprint fallback on the LIVE registry', () => {
     const rows = (save as jest.Mock).mock.calls.flatMap((c: any[]) => c[2] as any[]);
     expect(outcome).toMatchObject({ success: true });
     expect(rows).toEqual([]);
+    // The drop is explained, never silent: drop_summary names the reason
+    // (generate-weekly-structure.ts planner diagnostics, ~2216-2257).
+    expect(outcome.planner_diagnostics?.drop_summary).toEqual(
+      expect.arrayContaining([expect.objectContaining({ reason: 'no_eligible_platform' })]),
+    );
     expect(validate({ platform: 'instagram', contentSignals: { contentType: 'image' }, payload: { hasText: true, mediaUrls: ['https://x/i.png'] } }))
       .toMatchObject({ ok: false, code: 'CAPABILITY_NOT_SUPPORTED', message: expect.stringMatching(/App approval not verified — Instagram/) });
   });

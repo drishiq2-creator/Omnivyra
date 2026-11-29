@@ -208,7 +208,7 @@ export type EngagementCapability = {
 export type DeclaredEngagementCapability = EngagementCapability &
   Required<Pick<EngagementCapability, 'executable' | 'dimensions' | 'blocked_by'>>;
 
-type CapabilitySpec = {
+export type CapabilitySpec = {
   dimensions: CapabilityDimensions;
   /** Dispatch route, applied only when the entry is executable. */
   mode?: 'api' | 'browser';
@@ -380,39 +380,39 @@ export type EngagementPlatform = (typeof ENGAGEMENT_PLATFORMS)[number];
 
 /** Defensively explicit — every (platform, action) pair is listed, including
  *  the unsupported ones, so the map is auditable at a glance. */
-export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
+export const ENGAGEMENT_CAPABILITY_SPECS: Record<
   EngagementPlatform,
-  Record<EngagementActionKey, DeclaredEngagementCapability>
+  Record<EngagementActionKey, CapabilitySpec>
 > = {
   linkedin: {
-    reply: declareCapability({
+    reply: {
       mode: 'api', account_type: 'any',
       dimensions: dims(
         APP_APPROVAL.linkedin,
         providerDocumented('w_member_social: "Post, comment and like posts" on behalf of a member (EXT01-C §3).'),
         { application_approval: APPROVAL_VERIFIED.linkedin_reply },
       ),
-    }),
-    like: declareCapability({
+    },
+    like: {
       mode: 'api', account_type: 'any',
       dimensions: dims(
         APP_APPROVAL.linkedin,
         providerDocumented('w_member_social covers likes for the member (EXT01-C §3).'),
         { application_approval: APPROVAL_VERIFIED.linkedin_like },
       ),
-    }),
+    },
     // DM via the Chrome extension's browser runtime — handler exists with
     // a post-condition (composer-clear + message-echo). mode:'browser' so
     // /api/extension/commands dispatches it via the extension rather than
     // a direct API call.
-    dm: declareCapability({
+    dm: {
       mode: 'browser', account_type: 'any',
       dimensions: dims(APP_APPROVAL.linkedin,
         providerDocumented('Sent by the browser extension on linkedin.com, not by a provider API (the Messages API is partner-only, EXT01-C §3).'),
         { application_approval: APPROVAL_NOT_REQUIRED('No provider API call is made: the DM is sent by the browser extension on linkedin.com.') },
       ),
-    }),
-    post_create: declareCapability({
+    },
+    post_create: {
       mode: 'api', account_type: 'any',
       // Verified at product level by published posts / articles.
       dimensions: dims(
@@ -420,21 +420,21 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
         providerDocumented('POST /rest/posts with w_member_social (EXT01-C §3).'),
         { application_approval: APPROVAL_VERIFIED.linkedin_share_product },
       ),
-    }),
+    },
   },
   facebook: {
-    reply: declareCapability({
+    reply: {
       mode: 'api', account_type: 'business',
       dimensions: dims(APP_APPROVAL.facebook, providerDocumented('POST /{comment-id}/comments with pages_manage_engagement (EXT01-C §1).')),
-    }),
-    like: declareCapability({
+    },
+    like: {
       mode: 'api', account_type: 'business',
       dimensions: dims(APP_APPROVAL.facebook, providerDocumented('POST /{comment-id}/likes with pages_manage_engagement (EXT01-C §1).')),
-    }),
+    },
     // FIX-3 (owner 2026-11-27): was api_verified/browser, but the extension
     // refuses non-LinkedIn platforms and there is no Messenger Platform API
     // path (no pages_messaging scope). No browser/RPA fallback.
-    dm: declareCapability({
+    dm: {
       reason: 'Facebook Messenger DM send is not supported: there is no verified Messenger API path and the browser extension does not support Facebook.',
       dimensions: dimsNotImplemented(APP_APPROVAL.facebook,
         { state: 'restricted', reason: 'Messenger Platform: the person must start the conversation; 24-hour window; App Review (EXT01-C §1).' },
@@ -443,29 +443,29 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
           runtime_availability: EXTENSION_REFUSES('Facebook'),
         },
       ),
-    }),
-    post_create: declareCapability({
+    },
+    post_create: {
       mode: 'api', account_type: 'business',
       dimensions: dims(APP_APPROVAL.facebook, providerDocumented('POST /{page_id}/feed with pages_manage_posts (EXT01-C §1).')),
-    }),
+    },
   },
   instagram: {
-    reply: declareCapability({
+    reply: {
       mode: 'api', account_type: 'business',
       dimensions: dims(APP_APPROVAL.instagram, providerDocumented('POST /{ig-comment-id}/replies with instagram_manage_comments; top-level comments only (EXT01-C §2).')),
-    }),
+    },
     // FIX-3 (owner 2026-11-27): the Instagram Graph API has no like endpoint
     // (IG Media exposes only like_count), so a like can never succeed.
-    like: declareCapability({
+    like: {
       reason: 'Instagram like is not supported: the Instagram Graph API has no endpoint to like a comment and exposes only a read-only like_count.',
       dimensions: dimsNotImplemented(APP_APPROVAL.instagram,
         providerUnavailable('IG Comment: "no endpoint to like or unlike a comment"; read-only like_count (EXT01-C §2).'),
       ),
-    }),
+    },
     // FIX-3 (owner 2026-11-27): was api_verified/browser, but the extension
     // refuses non-LinkedIn platforms and there is no Instagram Messaging API
     // path (no instagram_manage_messages scope). No browser/RPA fallback.
-    dm: declareCapability({
+    dm: {
       reason: 'Instagram Direct DM send is not supported: there is no verified Instagram Messaging API path and the browser extension does not support Instagram.',
       dimensions: dimsNotImplemented(APP_APPROVAL.instagram,
         { state: 'restricted', reason: 'Instagram Messaging: the person must message first; 24-hour window; Advanced Access (EXT01-C §2).' },
@@ -474,11 +474,11 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
           runtime_availability: EXTENSION_REFUSES('Instagram'),
         },
       ),
-    }),
-    post_create: declareCapability({
+    },
+    post_create: {
       mode: 'api', account_type: 'business',
       dimensions: dims(APP_APPROVAL.instagram, providerDocumented('POST /{IG_ID}/media then /media_publish (EXT01-C §2).')),
-    }),
+    },
   },
   twitter: {
     // E2 (owner 2026-11-29): was api_verified/any. The provider capability is
@@ -488,7 +488,7 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
     // in_reply_to_user_id in raw_payload.x for one), so eligibility is unknown
     // and every X reply is refused, fail closed. The executor-level guard is the
     // SN line's (BLOCKED-ON-SN-LINE), not this entry's.
-    reply: declareCapability({
+    reply: {
       reason:
         'X reply is refused: X only allows a reply when the post\'s author mentioned or quoted your connected account, and Omnivyra cannot yet check that for this message.',
       target_requirement: { requirement: 'author_mentioned_or_quoted_account', eligibility: 'unknown' },
@@ -497,15 +497,15 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
         reason:
           'Self-serve X API: "Replies are only permitted if the original post\'s author has explicitly summoned the replying account" — mentioned or quoted it (EXT01-C §4, X-MT).',
       }),
-    }),
-    like: declareCapability({
+    },
+    like: {
       mode: 'api', account_type: 'any',
       dimensions: dims(APP_APPROVAL.twitter, providerDocumented('POST /2/users/:id/likes with like.write (EXT01-C §4).')),
-    }),
+    },
     // FIX-3 (owner 2026-11-27): was api_verified/browser, but the extension
     // refuses non-LinkedIn platforms and there is no X DM API path (no dm.*
     // scopes). No browser/RPA fallback.
-    dm: declareCapability({
+    dm: {
       reason: 'X (Twitter) DM send is not supported: there is no verified X DM API path and the browser extension does not support X.',
       dimensions: dimsNotImplemented(APP_APPROVAL.twitter,
         providerDocumented('POST /2/dm_conversations/... with dm.write; explicit consent required for automated DMs (EXT01-C §4).'),
@@ -514,8 +514,8 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
           runtime_availability: EXTENSION_REFUSES('X'),
         },
       ),
-    }),
-    post_create: declareCapability({
+    },
+    post_create: {
       mode: 'api', account_type: 'any',
       // Verified by published tweets / threads (text). X media upload is a
       // separate endpoint whose access is not evidenced: the content registry
@@ -525,45 +525,45 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
         providerDocumented('POST /2/tweets (EXT01-C §4).'),
         { application_approval: APPROVAL_VERIFIED.x_publish_tweet },
       ),
-    }),
+    },
   },
   youtube: {
-    reply: declareCapability({
+    reply: {
       mode: 'api', account_type: 'any',
       dimensions: dims(APP_APPROVAL.youtube, providerDocumented('comments.insert with youtube.force-ssl (EXT01-C §5).')),
-    }),
-    like: declareCapability({
+    },
+    like: {
       reason: 'YouTube like on comments is not supported: the YouTube Data API comments resource has no like or rate method.',
       dimensions: dimsNotImplemented(APP_APPROVAL.youtube,
         providerUnavailable('The comments resource has list, insert, update, delete and setModerationStatus only (EXT01-C §5).'),
       ),
-    }),
-    dm: declareCapability({
+    },
+    dm: {
       reason: 'YouTube DM is not supported: the YouTube Data API has no messaging resource.',
       dimensions: dimsNotImplemented(APP_APPROVAL.youtube, providerUnavailable('No messaging resource in the Data API resource index (EXT01-C §5).')),
-    }),
-    post_create: declareCapability({
+    },
+    post_create: {
       mode: 'api', account_type: 'any',
       dimensions: dims(APP_APPROVAL.youtube, providerDocumented('videos.insert (EXT01-C §5).')),
-    }),
+    },
   },
   reddit: {
-    reply: declareCapability({
+    reply: {
       mode: 'api', account_type: 'any',
       dimensions: dims(APP_APPROVAL.reddit, providerDocumented('POST /api/comment with the submit scope; commercial use needs a Data API agreement (EXT01-C §8).')),
-    }),
-    like: declareCapability({
+    },
+    like: {
       mode: 'api', account_type: 'any',
       dimensions: dims(APP_APPROVAL.reddit, providerDocumented('POST /api/vote with the vote scope (EXT01-C §8).')),
-    }),
-    dm: declareCapability({
+    },
+    dm: {
       reason: 'Reddit DM send is not supported: Omnivyra has no Reddit messaging path and does not request the privatemessages scope.',
       dimensions: dimsNotImplemented(APP_APPROVAL.reddit,
         providerDocumented('POST /api/compose with the privatemessages scope (EXT01-C §8).'),
         { tenant_permission: { state: 'unavailable', reason: 'privatemessages is not requested at connect.' } },
       ),
-    }),
-    post_create: declareCapability({
+    },
+    post_create: {
       reason: 'Reddit publishing is not implemented: Omnivyra has no Reddit submit adapter (and commercial use needs a Reddit Data API agreement).',
       dimensions: dimsNotImplemented(APP_APPROVAL.reddit,
         providerDocumented('POST /api/submit with the submit scope (EXT01-C §8).'),
@@ -574,54 +574,77 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
           runtime_availability: { state: 'unavailable', reason: 'backend/adapters/platformAdapter.ts has no Reddit publish case.' },
         },
       ),
-    }),
+    },
   },
   // TikTok and Pinterest have real publish adapters but no engagement-inbox
   // actions today. They appear only in VERIFIED_PUBLISH_PLATFORMS, not in
   // VERIFIED_ENGAGEMENT_PLATFORMS (the inbox tabs list).
   tiktok: {
-    reply: declareCapability({
+    reply: {
       reason: 'TikTok comment reply is not supported: Omnivyra has no TikTok reply path, and the TikTok API documentation could not be verified.',
       dimensions: dimsNotImplemented(APP_APPROVAL.tiktok, TIKTOK_DOCS_UNREACHABLE),
-    }),
-    like: declareCapability({
+    },
+    like: {
       reason: 'TikTok like is not supported: Omnivyra has no TikTok like path, and the TikTok API documentation could not be verified.',
       dimensions: dimsNotImplemented(APP_APPROVAL.tiktok, TIKTOK_DOCS_UNREACHABLE),
-    }),
-    dm: declareCapability({
+    },
+    dm: {
       reason: 'TikTok DM is not supported: Omnivyra has no TikTok messaging path, and the TikTok API documentation could not be verified.',
       dimensions: dimsNotImplemented(APP_APPROVAL.tiktok, TIKTOK_DOCS_UNREACHABLE),
-    }),
+    },
     // TikTok publish stays api_verified on the direct publish adapter path
     // (backend/adapters/tiktokAdapter). Browser runtime post_create was
     // downgraded to unsupported separately in extension/shared/capabilityMap.js.
-    post_create: declareCapability({
+    post_create: {
       mode: 'api', account_type: 'any',
       dimensions: dims(APP_APPROVAL.tiktok, {
         state: 'available',
         reason: 'Rests on the implemented tiktokAdapter (Content Posting API); the provider docs could not be fetched in EXT01-C §6, so this is not doc-verified.',
       }),
-    }),
+    },
   },
   pinterest: {
-    reply: declareCapability({
+    reply: {
       reason: 'Pinterest comment reply is not supported: the Pinterest API v5 has no comment write endpoints.',
       dimensions: dimsNotImplemented(APP_APPROVAL.pinterest, providerUnavailable('No comment paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
-    }),
-    like: declareCapability({
+    },
+    like: {
       reason: 'Pinterest like is not supported: the Pinterest API v5 has no comment write endpoints.',
       dimensions: dimsNotImplemented(APP_APPROVAL.pinterest, providerUnavailable('No comment or reaction write paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
-    }),
-    dm: declareCapability({
+    },
+    dm: {
       reason: 'Pinterest DM is not supported: the Pinterest API v5 has no messaging endpoints.',
       dimensions: dimsNotImplemented(APP_APPROVAL.pinterest, providerUnavailable('No messaging or conversation paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
-    }),
-    post_create: declareCapability({
+    },
+    post_create: {
       mode: 'api', account_type: 'any',
       dimensions: dims(APP_APPROVAL.pinterest, providerDocumented('POST /v5/pins (EXT01-C §7).')),
-    }),
+    },
   },
 };
+
+/** Derive a matrix from specs (every entry through declareCapability). */
+export function buildEngagementCapabilityMatrix(
+  specs: Record<EngagementPlatform, Record<EngagementActionKey, CapabilitySpec>>,
+): Record<EngagementPlatform, Record<EngagementActionKey, DeclaredEngagementCapability>> {
+  const out = {} as Record<EngagementPlatform, Record<EngagementActionKey, DeclaredEngagementCapability>>;
+  for (const platform of ENGAGEMENT_PLATFORMS) {
+    const row = specs[platform];
+    out[platform] = {
+      reply: declareCapability(row.reply),
+      like: declareCapability(row.like),
+      dm: declareCapability(row.dm),
+      post_create: declareCapability(row.post_create),
+    };
+  }
+  return out;
+}
+
+/** The live matrix, derived from ENGAGEMENT_CAPABILITY_SPECS. */
+export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
+  EngagementPlatform,
+  Record<EngagementActionKey, DeclaredEngagementCapability>
+> = buildEngagementCapabilityMatrix(ENGAGEMENT_CAPABILITY_SPECS);
 
 /**
  * Comment moderation (hide) — DECLARED, not an action. Kept OUTSIDE
@@ -688,51 +711,72 @@ export const ENGAGEMENT_MODERATION_DECLARATIONS: Record<
   },
 };
 
-export function resolveEngagementCapability(
-  platform: string | null | undefined,
-  action: EngagementActionKey,
-): EngagementCapability {
-  const normalized = normalizePlatformSlug(platform) as EngagementPlatform;
-  const row = ENGAGEMENT_CAPABILITY_MATRIX[normalized];
-  if (!row) {
-    return {
+const INBOX_ACTION_KEYS: EngagementActionKey[] = ['reply', 'like', 'dm'];
+
+export interface EngagementCapabilityLookup {
+  matrix: Record<EngagementPlatform, Record<EngagementActionKey, DeclaredEngagementCapability>>;
+  resolveEngagementCapability(platform: string | null | undefined, action: EngagementActionKey): EngagementCapability;
+  /** Platforms that have at least one verified inbox-surface action (reply / like / dm). */
+  VERIFIED_ENGAGEMENT_PLATFORMS: readonly string[];
+  /** Platforms that have a verified post_create path. */
+  VERIFIED_PUBLISH_PLATFORMS: readonly string[];
+  isEngagementPlatformVerified(platform: string | null | undefined): boolean;
+  isPublishPlatformVerified(platform: string | null | undefined): boolean;
+}
+
+/**
+ * Lookups over one matrix. The module exports the lookup over the live
+ * matrix; tests may build one over a fixture matrix derived from the same
+ * specs, so the shape and the lookups cannot drift.
+ */
+export function createEngagementCapabilityLookup(
+  matrix: Record<EngagementPlatform, Record<EngagementActionKey, DeclaredEngagementCapability>>,
+): EngagementCapabilityLookup {
+  function resolveEngagementCapability(
+    platform: string | null | undefined,
+    action: EngagementActionKey,
+  ): EngagementCapability {
+    const normalized = normalizePlatformSlug(platform) as EngagementPlatform;
+    const row = matrix[normalized];
+    if (!row) {
+      return {
+        status: 'unsupported',
+        executable: false,
+        reason: `Platform "${platform}" is not a verified engagement surface.`,
+      };
+    }
+    return row[action] ?? {
       status: 'unsupported',
       executable: false,
-      reason: `Platform "${platform}" is not a verified engagement surface.`,
+      reason: `Action "${action}" is not supported on ${normalized}.`,
     };
   }
-  return row[action] ?? {
-    status: 'unsupported',
-    executable: false,
-    reason: `Action "${action}" is not supported on ${normalized}.`,
+  const VERIFIED_ENGAGEMENT_PLATFORMS: readonly string[] = ENGAGEMENT_PLATFORMS.filter((platform) =>
+    INBOX_ACTION_KEYS.some((action) => matrix[platform][action].status === 'api_verified'),
+  );
+  const VERIFIED_PUBLISH_PLATFORMS: readonly string[] = ENGAGEMENT_PLATFORMS.filter(
+    (platform) => matrix[platform].post_create.status === 'api_verified',
+  );
+  return {
+    matrix,
+    resolveEngagementCapability,
+    VERIFIED_ENGAGEMENT_PLATFORMS,
+    VERIFIED_PUBLISH_PLATFORMS,
+    isEngagementPlatformVerified: (platform) => VERIFIED_ENGAGEMENT_PLATFORMS.includes(normalizePlatformSlug(platform)),
+    isPublishPlatformVerified: (platform) => VERIFIED_PUBLISH_PLATFORMS.includes(normalizePlatformSlug(platform)),
   };
 }
 
-const INBOX_ACTION_KEYS: EngagementActionKey[] = ['reply', 'like', 'dm'];
+const LIVE_ENGAGEMENT_LOOKUP = createEngagementCapabilityLookup(ENGAGEMENT_CAPABILITY_MATRIX);
 
+export const resolveEngagementCapability = LIVE_ENGAGEMENT_LOOKUP.resolveEngagementCapability;
 /** Platforms that have at least one verified inbox-surface action
  *  (reply / like / dm). Used for capability gating; connected platform
  *  visibility is handled by company integrations. */
-export const VERIFIED_ENGAGEMENT_PLATFORMS: readonly string[] = ENGAGEMENT_PLATFORMS.filter(
-  (platform) =>
-    INBOX_ACTION_KEYS.some(
-      (action) => ENGAGEMENT_CAPABILITY_MATRIX[platform][action].status === 'api_verified',
-    ),
-);
-
+export const VERIFIED_ENGAGEMENT_PLATFORMS: readonly string[] = LIVE_ENGAGEMENT_LOOKUP.VERIFIED_ENGAGEMENT_PLATFORMS;
 /** Platforms that have a verified post_create path. Used to gate the publish
- *  route so TikTok/Pinterest publishing remains available even though they
- *  are not inbox-surface platforms. */
-export const VERIFIED_PUBLISH_PLATFORMS: readonly string[] = ENGAGEMENT_PLATFORMS.filter(
-  (platform) => ENGAGEMENT_CAPABILITY_MATRIX[platform].post_create.status === 'api_verified',
-);
-
-export function isEngagementPlatformVerified(platform: string | null | undefined): boolean {
-  const normalized = normalizePlatformSlug(platform);
-  return VERIFIED_ENGAGEMENT_PLATFORMS.includes(normalized);
-}
-
-export function isPublishPlatformVerified(platform: string | null | undefined): boolean {
-  const normalized = normalizePlatformSlug(platform);
-  return VERIFIED_PUBLISH_PLATFORMS.includes(normalized);
-}
+ *  route so a publish-only platform remains available even when it is not an
+ *  inbox-surface platform. */
+export const VERIFIED_PUBLISH_PLATFORMS: readonly string[] = LIVE_ENGAGEMENT_LOOKUP.VERIFIED_PUBLISH_PLATFORMS;
+export const isEngagementPlatformVerified = LIVE_ENGAGEMENT_LOOKUP.isEngagementPlatformVerified;
+export const isPublishPlatformVerified = LIVE_ENGAGEMENT_LOOKUP.isPublishPlatformVerified;
