@@ -28,7 +28,9 @@ async function world() {
   const store = { table: db.table, rpc: rpc as never, now: clock };
   const ingest = jest.fn(async ({ records }: any) => ({ outcomes: records.map(() => ({ ok: true, prospectOutcome: 'created' })) }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
-  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
+  // integration: B's execution governance runs at /next and /pages too (gate AND TPIG); open both, as the gate was
+  const OPEN_GATE = async () => ({ allowed: true, reason: 'cleared' });
+  const loopDeps = { store, gate: OPEN_GATE, governance: OPEN_GATE, legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST, queued: true }, { table: db.table, now: clock });
   if (!('runId' in r)) throw new Error('no run');
