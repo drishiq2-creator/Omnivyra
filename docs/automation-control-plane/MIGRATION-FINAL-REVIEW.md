@@ -179,3 +179,43 @@ SQL enforces two of the pairs (080 before 020; 074 before 073) and the paused-st
 - **F3-3 (registry metadata).** The round-4 slots 20270315000090 (A), 100 (B), 110 (D) were not registered; the
   020 and 040 notes do not mention the post-approval changes. Fixed in the registry commit of this round
   (metadata only). The 073/074/075 correction stays a separate proposal for cb.
+
+## 9. Round 4b re-review (Agent E finding E-1) and the column-completeness control (E-4)
+
+### 9.1 Per-sha verdicts
+
+Diff basis: `git diff <last approval> 69eefa570 -- <file> <rollback>`. For both files the only commit in the range is
+the QA fix named below (`git log c824d8394..69eefa570` / `17db55c7f..69eefa570` on the four paths).
+
+| Migration | State reviewed | Previous approval | Non-comment change | Verdict |
+|---|---|---|---|---|
+| 20270315000020 + rollback | `e0846f1e8` (= file at `69eefa570`) | `c824d8394` YES | reconcile reopen `running` -> `paused_engine_unavailable/lease_unconfirmed` (+ `retry_after_at = NULL`); one new postcondition. Rollback: comments only | **YES @ e0846f1e8** |
+| 20270315000040 + rollback | `7d1298f90` (= file at `69eefa570`) | `17db55c7f` YES | units-0 test `used + outstanding + 1 <= allowed_until`; one new postcondition. Rollback unchanged | **YES @ 7d1298f90** |
+
+### 9.2 Evidence (local throwaway PG17 only; `tpig-local-replay.py start C:/tmp/wsF3 C:/tmp/f3b-replay 55593`, stopped and removed afterwards)
+
+Tool `C:/omnivyra-archive/tools/agentF/f3b-020-040-rereview.sh`; log
+`C:/omnivyra-archive/evidence/agentF-20261129/agentF-f3b-020-040-rereview.log` (replay log
+`agentF-f3b-replay-start.log`, gap failures none). **37/37 CHECK OK, FAILS=0.** Catalog snapshot (columns + column ACLs,
+table ACL/RLS, constraints + validated, indexes, triggers, `salesnav_run_*` / `usage_claim_*` functions with body md5,
+secdef, config, ACL) of S_k: `6ba9b528505ea0bf062a7a9b6b05213f`.
+- **040:** re-run succeeds and equals S_k (idempotent). With one open (`reserved`) claim the rollback **refuses**
+  ("UMC rollback refused: 1 open claim"), changes nothing (snapshot = S_k) and the claim stays `reserved`. After a
+  `release` settle the rollback drops the register; re-apply equals S_k; units 0 at allowance 0 -> `quota_exceeded`.
+- **020:** before and after a **020 re-run with 080 applied**, service_role on `submission_key` = INSERT yes / UPDATE
+  no, `status` UPDATE yes (**B80-4 holds**); the re-run equals S_k. The 020 rollback **refuses while 080 is applied**
+  (no change). A run reconciled `confirmed_not_sent` reopens `paused_engine_unavailable/lease_unconfirmed`; after the
+  080 and 060 rollbacks the 020 rollback **refuses while that run exists** and keeps the lease columns; once the run is
+  resolved it runs and restores 073's exact CHECKs and index (md5 `9442f857...`, `6f9ea2d9...`, `cc05b397...`) and removes
+  the reconcile function. Re-applying 020 + 060 + 080 equals S_k, with 080's grants intact; final snapshot = S_k.
+
+### 9.3 E-4: column completeness with a failing control
+
+`backend/tests/realschema/salesnav_runs_column_completeness.test.ts` (commit `d3684d7b6`): every catalog column of
+`salesnav_extraction_runs` must be in MANAGED (34), LEASE (11) or SUBMISSION (080's 5, INSERT-only when present);
+non-vacuous (34 + 11 present). On the same replay (`W6_DB_URL=.../proof`), log
+`agentF-f3b-e4-completeness.log`:
+- green at S_k: **4 passed**;
+- **failing control:** `ALTER TABLE public.salesnav_extraction_runs ADD COLUMN f3_planted_extra text` -> **1 failed,
+  3 passed**, the failure names `"f3_planted_extra"`;
+- column dropped -> **4 passed** again.

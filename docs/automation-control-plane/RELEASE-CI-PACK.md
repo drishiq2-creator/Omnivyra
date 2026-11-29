@@ -26,7 +26,11 @@ git push https://github.com/drishiq2-creator/Omnivyra.git <FINAL_SHA>:refs/heads
 ```
 
 That push alone triggers `browser-runtime-lifecycle.yml` (push filter `ci-only/browser-runtime/**`: synthetic
-lifecycle soak + the `browser-security-adversarial` job). Then dispatch on the same ref:
+lifecycle soak + the `browser-security-adversarial` job). **The `browser-security-adversarial` job has never run**: it
+triggers only on workflow dispatch and on pushes to `ci-only/browser-runtime/**`, and neither has happened. Since round 4b
+(Agent E finding E-3, commit `884bec7cd`) it runs ten suites: the seven earlier ones plus `qaGMaliciousPageChromium`,
+`rpaSessionIdentity` and `browserSecurityCiWorkflow` (local: the two workflow pin suites pass 12/12 with the edit). Its
+first run on `<FINAL_SHA>` is therefore its first evidence. Then dispatch on the same ref:
 
 ```bash
 R=drishiq2-creator/Omnivyra; B=ci-only/browser-runtime/rct-final-20261129

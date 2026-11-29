@@ -16,6 +16,7 @@ in section 5); Q3m, Q4m, Q7c, Q12 and Q13 are Agent F's proposed replacements an
 | D4-6 | impact unknown | Q2, Q3, Q4, Q5 scan `community_ai_actions` / `community_ai_execution_metric_events` with JSONB or non-indexed predicates; their sizes are unrecorded. A 5 s timeout bounds them only if D4-2's prefix takes effect. | Run Q13 (sizes, catalog only) first; skip or narrow any query on a table above ~1M rows |
 | D4-7 | low | Q1 to Q6 have no identity row: an empty result cannot be told apart from "the read did not run read-only". | Add the `ident` CTE (as Q3m/Q4m do) when they are re-approved |
 | D4-8 | info | Q1/Q8/Q9/Q12/Q13 read catalog and statistics only. Q8 needs statistics visibility (`pg_stat_*` columns are visible to the read-only role per the 17A record's use of the same role; confirm on first run) | none |
+| D4-9 | **blocking for any execution** | D4-1 and D4-2 stay open (kept as written above): no runner exists today that sends `read_only: true`, proves the read-only identity, and applies the timeouts. An owner approval of a query is therefore **not executable** until the runner change in section 3 is written, reviewed (with a failing control: a query run without `read_only: true` must be refused by the runner), and recorded with its sha. | section 3, then per-query approvals |
 
 **Writes, locks, side effects (independent check, local throwaway PG17 at S_k and at S0, never Production).** Each
 query ran inside `BEGIN READ ONLY` with the timeouts, followed by a `pg_locks` probe of its own backend:
