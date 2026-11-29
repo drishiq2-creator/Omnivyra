@@ -41,6 +41,7 @@ import type {
   ExecutionLease,
   ExecutionRecord,
 } from '@/backend/services/threadRuntime/threadRuntimeTypes';
+import { readSuspensionMarker } from './stepSuspension';
 import type {
   StaleExecutionFinding,
   StaleExecutionReason,
@@ -178,6 +179,19 @@ export function createStaleExecutionReconciler(
       });
       const findings: StaleExecutionFinding[] = [];
       for (const exec of candidates) {
+        // Runtime Control Tower round 4: a step SUSPENDED on an external outcome is 'waiting' by design, for as long
+        // as the outcome takes - its heartbeat ages without being stale. Abandoning / reclaiming it would re-run (and
+        // after the retry budget FAIL) a healthy workflow. It is owned by the suspension sweep (deadline + lost
+        // completion events). An unreadable marker is NOT "not suspended": it is left alone too.
+        if (exec.executionStatus === 'waiting') {
+          const sus = await readSuspensionMarker(store, exec);
+          if (sus !== null) {
+            telemetry.emit('stale_execution_skipped', {
+              executionId: exec.executionId, reason: sus === 'unreadable' ? 'suspension_marker_unreadable' : 'suspended_awaiting_external',
+            });
+            continue;
+          }
+        }
         const lease = await store.currentLease(exec.executionId);
         const reasonInfo = reasonFromState({ exec, lease, nowMs });
         if (!reasonInfo) continue;

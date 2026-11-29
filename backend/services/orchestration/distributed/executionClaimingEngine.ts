@@ -266,6 +266,7 @@ export function createExecutionClaimingEngine(
           execution: execRecord,
           workerId: input.workerId,
           previousOwnerId,
+          leaseId: leaseOutcome.newLeaseId,
         },
       };
     },

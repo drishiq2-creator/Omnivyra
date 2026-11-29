@@ -59,6 +59,8 @@ import {
 import type {
   ExecutionRecord,
 } from '@/backend/services/threadRuntime/threadRuntimeTypes';
+import { getDefaultExecutionStore, type ExecutionStore } from '@/backend/services/threadRuntime/executionStore';
+import { suspendedResumeGate } from './stepSuspension';
 import type {
   ReplayContinuationResult,
   RestoredCheckpointState,
@@ -113,7 +115,9 @@ export type RecoveryStatus =
   | 'no_action_needed'      // not stale; nothing to recover
   | 'takeover_refused'      // lease still live or contention won by another worker
   | 'unrecoverable'         // checkpoint corrupted / retry exhausted
-  | 'failed';               // unexpected error inside the path
+  | 'failed'                // unexpected error inside the path
+  | 'suspended'             // round 4 (stepSuspension.ts): a step awaits an external outcome; execution 'waiting'
+  | 'terminal_failure';     // round 4: the outcome is decided and NOT a success; execution 'failed'
 
 export interface RecoveryExecutionResult {
   executionId: string;
@@ -141,6 +145,7 @@ export interface ExecutionRecoveryCoordinatorOptions {
   defaultLeaseDurationMs?: number;
   /** Default retry budget mirrored to the reconciler. Default 5. */
   maxRetryCount?: number;
+  executionStore?: ExecutionStore; // round 4: suspension marker + resume CAS (stepSuspension.ts)
 }
 
 export interface RecoverExecutionInput<TCtx> {
@@ -151,6 +156,11 @@ export interface RecoverExecutionInput<TCtx> {
   leaseDurationMs?: number;
   /** When true, skip the staleness check and unconditionally take over. */
   forceTakeover?: boolean;
+  /** Round 4: the runner's queue claim ALREADY holds this lease - skip the staleness check + second takeover
+   *  (before, a claimed fresh execution read "not stale" and no step ran); released when done. */
+  claimedLeaseId?: string | null;
+  /** Round 4: a continuation entry - a suspended execution resumes (CAS waiting -> running, exactly once). */
+  resumeSuspended?: boolean;
 }
 
 export interface SweepAndRecoverInput<TCtx> {
@@ -186,6 +196,7 @@ export function createExecutionRecoveryCoordinator(
   const telemetry = options?.telemetry ?? defaultTelemetrySink;
   const defaultLeaseDur = options?.defaultLeaseDurationMs ?? 60_000;
   const maxRetryCount = options?.maxRetryCount ?? 5;
+  const executionStoreOpt = options?.executionStore;
 
   async function getFreshExecution(executionId: string): Promise<ExecutionRecord | null> {
     return durable.get(executionId);
@@ -233,6 +244,7 @@ export function createExecutionRecoveryCoordinator(
           return result;
         }
         if (initial.executionStatus === 'completed') {
+          if (input.claimedLeaseId) await leaseGovernor.releaseLease(input.claimedLeaseId);
           const result = { ...baseResult, status: 'already_completed' as const,
             finalExecution: initial,
             durationMs: Date.now() - t0,
@@ -243,9 +255,24 @@ export function createExecutionRecoveryCoordinator(
           return result;
         }
 
-        // Step 2 — staleness detection (unless forceTakeover).
+        // Step 1b (round 4) — the runner's claim already owns the lease.
         let staleFinding: StaleExecutionFinding | null = null;
         let reconcileOutcome: StaleReconcileOutcome | null = null;
+        let leaseOutcome: LeaseRecoveryOutcome;
+        if (input.claimedLeaseId) {
+          const claimed = input.claimedLeaseId;
+          // THE exactly-once gate: only the caller that moves waiting -> running resumes a suspended workflow
+          const gate = await suspendedResumeGate(executionStoreOpt ?? getDefaultExecutionStore(), initial,
+            { resumeSuspended: input.resumeSuspended, stepIds: input.steps.map((st) => st.id) });
+          if (gate) {
+            await leaseGovernor.releaseLease(claimed);
+            telemetry.emit('recovery_coordinator_no_op', { executionId: input.executionId, reason: gate });
+            return { ...baseResult, status: 'no_action_needed', finalExecution: await getFreshExecution(input.executionId), durationMs: Date.now() - t0, details: [gate] };
+          }
+          leaseOutcome = { executionId: input.executionId, action: 'took_over', releasedLeaseIds: [],
+            takeoverWorkerId: input.workerId, newLeaseId: claimed, reason: 'held by the queue claim' };
+        } else {
+        // Step 2 — staleness detection (unless forceTakeover).
         if (!input.forceTakeover) {
           const findings = await reconciler.detect({ limit: 1000 });
           staleFinding = findings.find((f) => f.executionId === input.executionId) ?? null;
@@ -281,7 +308,7 @@ export function createExecutionRecoveryCoordinator(
         }
 
         // Step 3 — lease takeover.
-        const leaseOutcome = await leaseGovernor.takeoverForRecovery({
+        leaseOutcome = await leaseGovernor.takeoverForRecovery({
           executionId: input.executionId,
           workerId: input.workerId,
           durationMs: input.leaseDurationMs ?? defaultLeaseDur,
@@ -300,6 +327,7 @@ export function createExecutionRecoveryCoordinator(
           });
           return result;
         }
+        } // end: no queue-claimed lease
 
         // Step 4 — restore checkpoint chain.
         let restoredState: RestoredCheckpointState;
@@ -376,6 +404,10 @@ export function createExecutionRecoveryCoordinator(
             status = 'unrecoverable';
             details.push(`replay failed: ${replayResult.failureReason}`);
             break;
+          case 'suspended':
+            status = 'suspended'; details.push(`suspended: ${replayResult.suspension?.stepId} (marker ${replayResult.suspension?.checkpointId})`); break;
+          case 'terminal_failed':
+            status = 'terminal_failure'; details.push(`terminal outcome: ${replayResult.failureReason}`); break;
         }
 
         const result: RecoveryExecutionResult = {
@@ -387,7 +419,7 @@ export function createExecutionRecoveryCoordinator(
           details,
         };
 
-        if (status === 'recovered' || status === 'already_completed') {
+        if (status === 'recovered' || status === 'already_completed' || status === 'suspended') {
           telemetry.emit('recovery_coordinator_success', {
             executionId: input.executionId, status,
             durationMs: result.durationMs,

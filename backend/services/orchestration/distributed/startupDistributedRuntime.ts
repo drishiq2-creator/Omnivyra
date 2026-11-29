@@ -43,6 +43,7 @@ import type {
   WorkerCapability,
   WorkerKind,
 } from './distributedTypes';
+import { registeredSuspensionSweep } from '../recovery/stepSuspension';
 import type { RunnerStepBuilders } from './distributedExecutionRunner';
 import {
   getDefaultDurableQueueReplayCoordinator,
@@ -105,6 +106,8 @@ export interface StartupDistributedRuntimeOptions<TCtx> {
   staleSweepIntervalMs?: number;
   /** Recovery scheduling tick interval ms. Default 30_000. */
   recoveryTickIntervalMs?: number;
+  /** Round 4: the suspended-step sweep per recovery tick. Default: stepSuspension.registerSuspensionSweep's. */
+  suspensionSweep?: () => Promise<unknown>;
   /**
    * Phase 21J — durable queue replay tick interval ms. Default 60_000.
    * Used when ENABLE_DURABLE_DISTRIBUTED_RUNTIME=1 to periodically scan
@@ -327,6 +330,11 @@ export async function startDistributedRuntime<TCtx>(
           });
         }
       } catch { /* ignore */ }
+      // Round 4 (stepSuspension.ts): wake suspended steps whose outcome arrived without its event
+      try {
+        const sweep = options.suspensionSweep ?? registeredSuspensionSweep();
+        if (sweep) telemetry.emit('distributed_runtime_recovery_tick', { suspensionSweep: (await sweep()) as Record<string, unknown> });
+      } catch { /* ignore - the next tick retries */ }
       scheduleRecoveryTick();
     }, recoveryMs);
   }

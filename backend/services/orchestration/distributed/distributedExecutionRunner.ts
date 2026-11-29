@@ -162,6 +162,10 @@ export function createDistributedExecutionRunner(
       case 'recovered':
       case 'already_completed':
       case 'no_action_needed':
+      // Runtime Control Tower round 4: a suspended step (the execution is 'waiting') and a DECIDED non-success (the
+      // execution is 'failed' with its typed reason) consume the entry - a retry would change nothing.
+      case 'suspended':
+      case 'terminal_failure':
         return { outcome: 'completed', failureReason: null };
       case 'unrecoverable':
         return { outcome: 'failed', failureReason: result.details.join('; ') || 'unrecoverable' };
@@ -237,6 +241,11 @@ export function createDistributedExecutionRunner(
           workerId: input.workerId,
           steps, context,
           leaseDurationMs: input.leaseDurationMs,
+          // Runtime Control Tower round 4: the claim above already holds the lease (before this the coordinator saw
+          // a freshly claimed execution as "not stale" and ran none of its steps); a continuation entry may resume a
+          // suspended execution (compare-and-set, exactly once).
+          claimedLeaseId: claim.ownership.leaseId ?? null,
+          resumeSuspended: claim.queueEntry.kind === 'execution_continuation',
         });
 
         const ackDecision = mapOutcomeToAck(result);
