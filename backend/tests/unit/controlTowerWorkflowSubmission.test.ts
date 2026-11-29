@@ -81,6 +81,7 @@ type World = Awaited<ReturnType<typeof world>>;
 const wfCtx = (executionId = 'exec-1', url = LIST): BrowserExtractionContext => ({
   executionId, companyId: ORG, workflowId: 'campaign-7', provider: 'linkedin_sales_navigator', url, actingUserId: USER,
   expectedProviderAccountId: null, stepId: 'bx_submit', result: null,
+  completion: 'submit_only', awaitTimeoutSeconds: 86_400, onTimeout: 'fail', suspendedSince: null, awaited: null,
 });
 const hooksFor = (w: World) => createProductionBrowserExtractionHooks({ deps: { engine: () => w.deps } });
 const manual = (url = LIST, key: string | null = null): ExtractionSubmission => ({
@@ -180,12 +181,16 @@ describe('2. a retried workflow step returns the SAME run', () => {
     registry.register(createBrowserExtractionWorkflowStepBuilder({ serviceHooks: hooksFor(w) }) as never);
     const hydrated: any = {
       payload: { schemaVersion: 1, workflowType: 'browser_extraction', executionId: 'exec-9', companyId: ORG,
-        workflowParams: { subType: 'browser_extraction', provider: 'linkedin_sales_navigator', url: LIST, actingUserId: USER } },
+        // round 4: 'await_result' is the default; this test is about the submit step, so it asks for submit_only
+        workflowParams: { subType: 'browser_extraction', provider: 'linkedin_sales_navigator', url: LIST, actingUserId: USER, completion: 'submit_only' } },
       queueEntry: { queueEntryId: 'q-1' }, execution: { executionId: 'exec-9' }, restored: null,
     };
     const a = await registry.build<BrowserExtractionContext>(hydrated);
     expect(a.steps.map((s) => s.id)).toEqual(['bx_submit']);
-    expect(a.steps[0].idempotency).toEqual({ cls: 'node_insert', semanticParts: ['bx', ORG, 'exec-9', 'bx_submit'] });
+    // round 4: NO idempotency fingerprint - the governor records it BEFORE the step runs, so a retry-safe throw was
+    // "suppressed" on the queue retry (the step completed without a run). The 080 submission key (asserted below:
+    // same step -> same run) and the checkpoint are its idempotency. Failing control: workflowAwaitBrowserExtraction J.
+    expect(a.steps[0].idempotency).toBeUndefined();
     await a.steps[0].run(a.context);
     const b = await registry.build<BrowserExtractionContext>(hydrated);
     await b.steps[0].run(b.context);
@@ -235,7 +240,7 @@ describe('2. a retried workflow step returns the SAME run', () => {
       payload: { schemaVersion: 1, workflowType: 'browser_extraction', executionId: 'e', companyId: ORG, workflowParams: params },
       queueEntry: { queueEntryId: 'q' }, execution: { executionId: 'e' }, restored: null,
     });
-    const good = { subType: 'browser_extraction', provider: 'linkedin_sales_navigator', url: LIST, actingUserId: USER };
+    const good = { subType: 'browser_extraction', provider: 'linkedin_sales_navigator', url: LIST, actingUserId: USER, completion: 'submit_only' };
     await expect(b.build({ hydrated: hydrated({ ...good, transport: 'rpa' }) })).rejects.toThrow(/ENGINE_FIELD_FORBIDDEN/);
     await expect(b.build({ hydrated: hydrated({ ...good, engine: 'rpa' }) })).rejects.toThrow(/ENGINE_FIELD_FORBIDDEN/);
     await expect(b.build({ hydrated: hydrated(good) })).resolves.toMatchObject({ steps: [{ id: 'bx_submit' }] });

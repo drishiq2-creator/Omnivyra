@@ -15,6 +15,8 @@
  *    a status payload (toRunStatusView omits it).
  */
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
+// Round 4 (Agent B): the internal run-transition event (emit lines only; a no-op while the workflow runtime is off)
+import { emitRunTransition } from '../orchestration/distributed/domain/browserExtractionRunEvents';
 import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
   parseSalesNavUrl, resolveDailyCap, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
@@ -471,6 +473,7 @@ export async function recordSalesNavPage(
     const r = await guardedUpdate(ctx.organizationId, run.id, { status: 'running', nextPageIndex: run.next_page_index, fence: input.fence }, {
       status, status_code: code, closed_at: now, updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
     }, table);
+    if (r === 'ok') emitRunTransition(ctx.organizationId, run.id, status, code);
     return r === 'ok' ? { recorded: true, closed: { status, code } } : { recorded: false, reason: r === 'unreadable' ? 'store_unreadable' : r };
   };
 
@@ -515,6 +518,7 @@ export async function recordSalesNavPage(
   }
   const r = await guardedUpdate(ctx.organizationId, run.id, { status: 'running', nextPageIndex: run.next_page_index, fence: input.fence }, patch, table);
   if (r !== 'ok') return { recorded: false, reason: r === 'unreadable' ? 'store_unreadable' : r };
+  if (input.hasNextPage === false) emitRunTransition(ctx.organizationId, run.id, 'completed', String(patch.status_code));
   return {
     recorded: true,
     closed: input.hasNextPage === false ? { status: 'completed', code: String(patch.status_code) } : null,
@@ -534,10 +538,12 @@ export async function pauseSalesNavRun(
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
   if (!isAllowedPause(input.status, input.code)) return 'code_not_allowed';
   const now = (deps.now ?? (() => new Date()))().toISOString();
-  return guardedUpdate(ctx.organizationId, input.runId, { status: 'running', fence: input.fence }, {
+  const r = await guardedUpdate(ctx.organizationId, input.runId, { status: 'running', fence: input.fence }, {
     status: input.status, status_code: input.code, retry_after_at: input.retryAfterAt ?? null,
     updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
+  if (r === 'ok') emitRunTransition(ctx.organizationId, input.runId, input.status, input.code);
+  return r;
 }
 
 /**
@@ -583,10 +589,12 @@ export async function closeSalesNavRun(
 ): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
   if (!isAllowedClose(input.status, input.code)) return 'code_not_allowed';
   const now = (deps.now ?? (() => new Date()))().toISOString();
-  return guardedUpdate(ctx.organizationId, input.runId, { status: [...SALESNAV_OPEN_STATUSES], fence: input.fence }, {
+  const r = await guardedUpdate(ctx.organizationId, input.runId, { status: [...SALESNAV_OPEN_STATUSES], fence: input.fence }, {
     status: input.status, status_code: input.code, retry_after_at: input.retryAfterAt ?? null,
     closed_at: now, updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
+  if (r === 'ok') emitRunTransition(ctx.organizationId, input.runId, input.status, input.code);
+  return r;
 }
 
 // -- quota ------------------------------------------------------------------------------------------------------
