@@ -6,7 +6,8 @@
  *     'login_disabled' while owner decision #17 holds;
  *   - the execution policy is an input: missing mode = UNATTENDED (a proven-fresh heartbeat only), the customer's own
  *     POST passes 'interactive' and nothing can override it;
- *   - controlTowerEngineDeps wires governance / sessions / worker / presence (worker stays NOT available: no consumer).
+ *   - controlTowerEngineDeps wires governance / sessions / worker / D's availability / C's entitlement (W1; the
+ *     Playwright engine stays ineligible: RPA login disabled, and no dispatcher publishes a worker row).
  * The legal gate is stubbed OPEN only inside this file (SALESNAV_*_LEGAL_CLEARED is never set).
  */
 import * as tpigGov from '../../services/tpig/governanceService';
@@ -169,17 +170,21 @@ describe('the customer\'s POST is interactive, and nothing overrides it', () => 
 });
 
 describe('controlTowerEngineDeps: the production ports', () => {
-  it('governance, sessions, worker and presence are wired (an empty object meant every stand-in)', () => {
+  it('governance, sessions, worker, availability and entitlement are wired (an empty object meant every stand-in)', () => {
     const d = controlTowerEngineDeps();
     expect(typeof d.governance).toBe('function');
     expect(d.sessions).toBe(RPA_TENANT_SESSION_ELIGIBILITY);
-    expect(d.worker).toBe(WORKER_RUNTIME_NOT_WIRED);
-    expect(typeof d.presence?.liveSessions).toBe('function');
+    // W1 (integration): A's worker reader (not the NOT_WIRED constant), D's read per engine, C's entitlement
+    expect(d.worker).not.toBe(WORKER_RUNTIME_NOT_WIRED);
+    expect(typeof d.worker?.available).toBe('function');
+    expect(typeof d.availability?.extension?.eligibilityFor).toBe('function');
+    expect(typeof d.availability?.rpa?.eligibilityFor).toBe('function');
     expect(d.executionMode).toBeUndefined();
-    // phase 3: C's entitlement is NOT wired yet -> unavailable (no new run is created): fail closed
-    expect(d.entitlement).toBeDefined();
+    expect(typeof d.entitlement?.decide).toBe('function');
   });
-  it('the wired worker port is NOT available (no process drives a Sales Navigator run yet)', async () => {
-    expect(await controlTowerEngineDeps().worker!.available()).toBe(false);
+  it('the Playwright engine is NOT eligible in production defaults (owner #17: login disabled before anything is read)', async () => {
+    const d = controlTowerEngineDeps();
+    expect(await d.availability!.rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'unattended' }))
+      .toEqual({ eligible: false, reason: 'rpa_login_disabled' });
   });
 });

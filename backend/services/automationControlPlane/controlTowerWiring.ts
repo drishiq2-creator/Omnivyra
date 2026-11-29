@@ -7,33 +7,59 @@
  *   governance   tpigSalesNavGovernance()        TPIG's composer over its central decision (governanceTpig.ts). While
  *                                                TPIG_ENFORCEMENT_MODE is 'off' (its default) the decision is null and
  *                                                every engine is CLOSED ('tpig_agreement:not_evaluated').
- *   sessions     RPA_TENANT_SESSION_ELIGIBILITY  THE rpa_sessions implementation (rpaWorker/tenantSessionEligibility.ts).
- *                                                While RPA_LOGIN_DISABLED (owner decision #17) it answers
- *                                                'login_disabled' before any read; the selection stops earlier anyway.
- *   worker       WORKER_RUNTIME_NOT_WIRED        DELIBERATELY not available until Agent A's consumer lands (A polls the
- *                                                run row; D composes A's worker reader into the availability read).
- *   presence     extensionSessionsPresence       extension_sessions heartbeats in the window (D's body).
- *   availability (not set)                       Agent D's eligibilityFor read, per engine. Until the integration wires
- *                                                it here, selection uses the stand-in adapters over the ports above
- *                                                (the same decisions as before; salesNavEngineSelection.ts).
- *   entitlement  ENTITLEMENT_NOT_WIRED           Agent C's decideEntitlement. Until the integration wires it here it is
- *                                                UNAVAILABLE: no new run is created (fail closed, C's rule).
+ *   availability D's read, one answer per engine (contracts/SESSION-AVAILABILITY.md; register D -> B, B #2):
+ *                  extension  sessionAvailability.eligibilityFor   heartbeat online for the mode, product 'salesnav',
+ *                                                (unattended) token not expiring, bound to exactly this member,
+ *                                                membership active NOW.
+ *                  rpa        sessionAvailability.playwrightEligibilityFor   D's composition of A's worker reader
+ *                                                (workerHealthRuntimeAvailability: a fresh healthy worker_health row
+ *                                                only a RUNNING dispatcher publishes - none while
+ *                                                SALESNAV_WORKER_DISPATCH_ENABLED is not 'true'), the tenant session
+ *                                                (RPA_TENANT_SESSION_ELIGIBILITY) and the RPA login block (owner #17:
+ *                                                'rpa_login_disabled' before anything is read).
+ *   sessions / worker   the same two ports, kept on the deps for callers that read them directly.
+ *   entitlement  CONTROL_TOWER_ENTITLEMENT       C's decideSalesNavRunEntitlement (units 0, check only, C-O1). Never
+ *                                                throws; anything but 'allowed' refuses (unavailable fails CLOSED).
  *   gate         salesNavRouteGate               SALESNAV_<T>_LEGAL_CLEARED is not 'true': every submission stops.
  * The execution policy is NOT set here: it is the request's (ExtractionSubmission.requestedPolicy; only the manual
  * route may ask for 'interactive').
  */
 import { RPA_TENANT_SESSION_ELIGIBILITY } from '../rpaWorker/tenantSessionEligibility';
-import { tpigSalesNavGovernance } from './governanceTpig';
+import { decideSalesNavRunEntitlement } from '../entitlement/entitlementDecision';
 import {
-  ENTITLEMENT_NOT_WIRED, extensionSessionsPresence, WORKER_RUNTIME_NOT_WIRED, type EngineSelectionDeps,
-} from './salesNavEngineSelection';
+  eligibilityFor, playwrightEligibilityFor, type SessionAvailabilityDeps,
+} from '../sessionAvailability/sessionAvailability';
+import { workerHealthRuntimeAvailability } from '../workerDispatch/workerRuntimeAvailability';
+import { tpigSalesNavGovernance } from './governanceTpig';
+import type { EngineSelectionDeps, EntitlementPort, SalesNavAvailability } from './salesNavEngineSelection';
+
+const RUN_KEY_PREFIX = 'salesnav_run:';
+
+/** C's Sales Navigator run decision behind B's EntitlementPort (the key names the run; a malformed key -> unavailable). */
+export const CONTROL_TOWER_ENTITLEMENT: EntitlementPort = {
+  async decide(input) {
+    const key = typeof input?.requestKey === 'string' ? input.requestKey : '';
+    const runId = key.startsWith(RUN_KEY_PREFIX) ? key.slice(RUN_KEY_PREFIX.length) : '';
+    if (!runId || input.resource !== 'automation_executions' || input.units !== 0) return { decision: 'unavailable' };
+    return decideSalesNavRunEntitlement({ organizationId: input.organizationId, runId });
+  },
+};
+
+/** D's availability read as engine selection consumes it (one eligibility answer per engine). */
+export function controlTowerAvailability(deps: SessionAvailabilityDeps = {}): SalesNavAvailability {
+  return {
+    extension: { eligibilityFor: (i) => eligibilityFor(i, deps) },
+    rpa: { eligibilityFor: (i) => playwrightEligibilityFor(i, deps) },
+  };
+}
 
 export function controlTowerEngineDeps(): EngineSelectionDeps {
+  const worker = workerHealthRuntimeAvailability();
   return {
     governance: tpigSalesNavGovernance(),
     sessions: RPA_TENANT_SESSION_ELIGIBILITY,
-    worker: WORKER_RUNTIME_NOT_WIRED,
-    presence: extensionSessionsPresence(),
-    entitlement: ENTITLEMENT_NOT_WIRED,
+    worker,
+    availability: controlTowerAvailability({ worker, sessions: RPA_TENANT_SESSION_ELIGIBILITY }),
+    entitlement: CONTROL_TOWER_ENTITLEMENT,
   };
 }

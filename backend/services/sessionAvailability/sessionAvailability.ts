@@ -292,6 +292,24 @@ async function rpaAvailability(
 }
 
 /**
+ * D -> B, the Playwright engine's eligibility (integration W1): THE same composition readSessionAvailability reports
+ * for its one Playwright entry (A's worker reader + the tenant session + the RPA login block), as the single
+ * eligibility answer engine selection consumes. It does NOT read extension heartbeats, so an unreadable heartbeat
+ * store never decides the Playwright engine. Never throws.
+ */
+export async function playwrightEligibilityFor(
+  input: { organizationId: string; memberId: string; mode?: unknown }, deps: SessionAvailabilityDeps = {},
+): Promise<{ readonly eligible: true } | { readonly eligible: false; readonly reason: string }> {
+  try {
+    if (!input?.organizationId || !input.memberId) return { eligible: false, reason: 'session_unreadable' };
+    const e = await rpaAvailability({ organizationId: input.organizationId, memberId: input.memberId }, deps);
+    return e.eligibility.eligible ? { eligible: true } : { eligible: false, reason: e.eligibility.reason };
+  } catch {
+    return { eligible: false, reason: 'worker_unreadable' };
+  }
+}
+
+/**
  * The full availability picture for (organization, member, mode): every extension heartbeat session of the company
  * in the interactive window (each with its own separate fields and eligibility) followed by the ONE Playwright entry.
  * 'unreadable' only when the heartbeat store cannot be read (a failed read is never "no session").
