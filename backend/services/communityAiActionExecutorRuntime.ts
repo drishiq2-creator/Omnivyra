@@ -21,9 +21,17 @@ import {
   type CommunityAiExecutionInitiator,
   type CommunityAiPolicyFlag,
 } from './communityAiPlatformPolicyService';
-import { logUsageEvent } from './usageLedgerService';
-import { incrementUsageMeter } from './usageMeterService';
-import { checkUsageBeforeExecution } from './usageEnforcementService';
+import {
+  decideEntitlement,
+  communityActionRequestKey,
+  ENTITLEMENT_RESOURCE,
+  UNAVAILABLE_MESSAGE,
+  settleCommunityAction,
+  settlementForCommunityActionRow,
+  settlementForExecutionResult,
+  EntitlementUnavailableError,
+  ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS,
+} from './entitlement/entitlementDecision';
 import { ownedDbTable } from '../db/writeOwner';
 import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS, classifyResultCertainty, mayAutoResend } from './communityAiPersistedStatus';
 import { checkCommunityActionContactGovernance, contactGateAuditPayload } from './communityAiContactGovernanceGate';
@@ -102,31 +110,20 @@ const emitWebhook = async (
   }
 };
 
-const recordUsage = async (action: CommunityAiAction) => {
-  try {
-    await logUsageEvent({
-      organization_id: action.organization_id,
-      campaign_id: null,
-      user_id: null,
-      source_type: 'automation_execution',
-      provider_name: action.platform,
-      model_name: null,
-      model_version: null,
-      source_name: `${action.platform}:${action.action_type}`,
-      process_type: 'community_execution',
-      metadata: { action_id: action.id },
-    });
-  } catch (error: any) {
-    console.warn('COMMUNITY_AI_USAGE_LOG_FAILED', error?.message || error);
-  }
-  try {
-    await incrementUsageMeter({
-      organization_id: action.organization_id,
-      source_type: 'automation_execution',
-    });
-  } catch (error: any) {
-    console.warn('COMMUNITY_AI_USAGE_METER_FAILED', error?.message || error);
-  }
+/**
+ * ENTITLEMENT (Agent C, 2026-11-29): settle this action's canonical claim from the attempt's result - consume when
+ * it was (or may have been, unconfirmed) sent, hold when the outcome is unknown, release when provably not sent;
+ * 'dispatched' (in flight to the extension) settles nothing. Consume meters usage_meter_monthly exactly once
+ * (settleCommunityAction). Replaces the unkeyed incrementUsageMeter and the cost-less logUsageEvent the ledger always
+ * refused (critical pricing_missing anomaly, no row). Never throws.
+ */
+const recordUsage = async (action: CommunityAiAction, result: ExecutionResult) => {
+  await settleCommunityAction({
+    organizationId: action.organization_id,
+    actionId: action.id,
+    outcome: settlementForExecutionResult(result as any),
+    usage: { platform: action.platform ?? null, action_type: action.action_type ?? null },
+  });
 };
 
 /**
@@ -313,7 +310,145 @@ export async function persistExecutionResult(input: {
     });
   }
 
+  // ENTITLEMENT (Agent C, 2026-11-29): settle the canonical claim from what THIS terminal write stored (a non-terminal
+  // write - 'dispatched' re-pended - settles nothing). Idempotent; never throws; a failed settle leaves the claim
+  // counted for the sweep.
+  await settleCommunityAction({
+    organizationId: input.organizationId,
+    actionId: input.actionId,
+    outcome: settlementForCommunityActionRow({ status: finalStatus, skip_reason: skipReason ?? null, execution_result: update.execution_result }),
+    usage: { platform: input.rowHint?.platform ?? null, action_type: input.rowHint?.action_type ?? null },
+  });
+
   return { ok: true, current_status: updated.status };
+}
+
+/**
+ * PRE-SEND UNAVAILABLE (Agent C, 2026-11-29): a gate whose STORE could not be read before the send boundary (plan
+ * entitlement, contact governance) has not decided anything about the work - nothing was sent and nothing claimed. The
+ * work stays re-executable in its current status:
+ *  - a caller with a pre-send path (it passes `send_boundary`: the manual execute route, the scheduler) gets a throw
+ *    and releases its claim (503 retryable / the scheduler's bounded pre-send counter);
+ *  - any other caller gets a non-terminal 'blocked' result (response.pre_send_unavailable = gate) that executeAction
+ *    does NOT persist as terminal; it records the attempt and, after PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS consecutive
+ *    refusals of that gate, surfaces it: terminal 'failed' <CODE>_EXHAUSTED, sent:false (user-retryable), notified.
+ * Decisions stay terminal: quota_exceeded, CONTACT_SUPPRESSED, CONTACT_IDENTITY_UNRESOLVED.
+ */
+export type PreSendGate = 'entitlement' | 'contact_governance';
+const PRE_SEND_GATE_CODE: Record<PreSendGate, string> = {
+  entitlement: 'ENTITLEMENT_UNAVAILABLE',
+  contact_governance: 'CONTACT_GOVERNANCE_UNAVAILABLE',
+};
+const PRE_SEND_GATE_TEXT: Record<PreSendGate, string> = {
+  entitlement: 'the plan allowance could not be confirmed',
+  contact_governance: 'the contact-suppression check could not be completed',
+};
+export const PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS = ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS;
+
+/** Thrown before the send boundary for a caller with a pre-send path; carries the gate's code. */
+export class PreSendUnavailableError extends Error {
+  constructor(readonly gate: PreSendGate, readonly reason: string | null, message: string) {
+    super(`${PRE_SEND_GATE_CODE[gate]}${reason ? ` (${reason})` : ''}: ${message}`);
+    this.name = 'PreSendUnavailableError';
+  }
+  get code(): string { return PRE_SEND_GATE_CODE[this.gate]; }
+}
+
+/** The pre-send rule's answer at a gate: a throw (pre-send path) or the non-terminal result. */
+function preSendUnavailable(
+  gate: PreSendGate,
+  action: CommunityAiAction,
+  options: { source?: string; send_boundary?: { reached: boolean } } | undefined,
+  reason: string | null,
+  message: string,
+): ExecutionResult {
+  console.warn(`COMMUNITY_AI_${PRE_SEND_GATE_CODE[gate]}`, action.id, { reason, source: options?.source ?? null });
+  if (options?.send_boundary) {
+    if (gate === 'entitlement') throw new EntitlementUnavailableError((reason ?? 'invalid_request') as any, message);
+    throw new PreSendUnavailableError(gate, reason, message);
+  }
+  return {
+    ok: false,
+    status: 'blocked',
+    reason: PRE_SEND_GATE_CODE[gate],
+    error: { code: PRE_SEND_GATE_CODE[gate], message, reason, retryable: true },
+    response: { pre_send_unavailable: gate, ...(gate === 'entitlement' ? { entitlement_not_started: true } : {}) },
+  };
+}
+
+/**
+ * Record one pre-send 'unavailable' refusal of `gate` on the row (execution_result.<gate>_unavailable_attempts, the
+ * last reason and time), guarded on the row's CURRENT status (and our lease, when we hold one) so it never moves the
+ * row. At PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS it is surfaced: terminal 'failed' <CODE>_EXHAUSTED (nothing sent - a user
+ * may retry it) plus a notification. Never throws; a failed bookkeeping write leaves the row as it was.
+ */
+async function recordPreSendUnavailableAttempt(
+  gate: PreSendGate,
+  action: CommunityAiAction,
+  runResult: ExecutionResult,
+  correlationId: string,
+  leaseGuard?: { expectedLeaseId: string; expectedHolderId: string },
+): Promise<ExecutionResult> {
+  const field = `${gate}_unavailable_attempts`;
+  try {
+    const { data: row, error } = await ownedDbTable('community_ai_actions')
+      .select('id, status, execution_result')
+      .eq('id', action.id)
+      .eq('organization_id', action.organization_id)
+      .maybeSingle();
+    if (error || !row) return runResult;
+    const prior = row.execution_result && typeof row.execution_result === 'object' ? (row.execution_result as Record<string, any>) : {};
+    const attempts = (Number(prior[field]) || 0) + 1;
+    const reason = (runResult.error as { reason?: string } | undefined)?.reason ?? null;
+    if (attempts >= PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS) {
+      const exhausted: ExecutionResult = {
+        ok: false,
+        status: 'failed',
+        error: `${PRE_SEND_GATE_CODE[gate]}_EXHAUSTED`,
+        response: { source: gate, [field]: attempts, last_reason: reason, sent: false },
+      };
+      const written = await persistExecutionResult({
+        actionId: action.id,
+        organizationId: action.organization_id,
+        result: exhausted,
+        correlationId,
+        leaseGuard,
+        expectedFromStatuses: [String(row.status)],
+        rowHint: { platform: action.platform, action_type: action.action_type, target_id: action.target_id },
+      });
+      if (!written.ok) return runResult;
+      try {
+        await notifyCommunityAi({
+          tenant_id: action.tenant_id,
+          organization_id: action.organization_id,
+          action_id: action.id,
+          event_type: 'failed',
+          message: `Action on ${action.platform} not started: ${PRE_SEND_GATE_TEXT[gate]} ${attempts} times. Nothing was sent; retry it when the service is available.`,
+        });
+      } catch (e: any) {
+        console.warn('COMMUNITY_AI_NOTIFY_FAILED', e?.message || e);
+      }
+      return { ...exhausted, correlation_id: correlationId };
+    }
+    let q = ownedDbTable('community_ai_actions')
+      .update({
+        execution_result: {
+          ...prior,
+          [field]: attempts,
+          [`last_${gate}_unavailable_reason`]: reason,
+          [`last_${gate}_unavailable_at`]: new Date().toISOString(),
+        },
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', action.id)
+      .eq('organization_id', action.organization_id)
+      .eq('status', String(row.status));
+    if (leaseGuard) q = q.eq('dispatch_lease_id', leaseGuard.expectedLeaseId).eq('dispatch_lease_holder_id', leaseGuard.expectedHolderId);
+    await q.select('id').maybeSingle();
+    return { ...runResult, response: { ...(runResult.response as Record<string, unknown>), [field]: attempts } };
+  } catch {
+    return runResult;
+  }
 }
 
 export const executeAction = async (
@@ -420,6 +555,14 @@ export const executeAction = async (
 
   const runResult = await runExecution(action, approved, options);
   runResult.correlation_id = correlationId;
+  // PRE-SEND UNAVAILABLE (Agent C, 2026-11-29): an unreadable gate store (plan entitlement, contact governance) before
+  // the send boundary leaves the row as it is (re-executable, nothing claimed). The attempt is recorded on the row;
+  // after PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS consecutive refusals it is surfaced (terminal 'failed', user-retryable,
+  // notified) instead of retried silently.
+  const preSendGate = (runResult.response as { pre_send_unavailable?: PreSendGate } | undefined)?.pre_send_unavailable;
+  if (options?.persist && (preSendGate === 'entitlement' || preSendGate === 'contact_governance')) {
+    return recordPreSendUnavailableAttempt(preSendGate, action, runResult, correlationId, options?.lease_guard);
+  }
   // Echo automation-entry metadata back on the result. These are pure
   // pass-throughs: the execution pipeline behaves identically whether
   // auto or manual. UIs use auto_executed to badge the outcome; ops
@@ -619,12 +762,12 @@ const runExecution = async (
         error: { code: 'CONTACT_IDENTITY_UNRESOLVED', reason: contactGate.reason },
       };
     }
-    return {
-      ok: false,
-      status: 'skipped',
-      reason: 'CONTACT_GOVERNANCE_UNAVAILABLE',
-      error: { code: 'CONTACT_GOVERNANCE_UNAVAILABLE', reason: contactGate.reason },
-    };
+    // W-9 (Agent C, 2026-11-29): the governance STORE could not be read - that decides nothing about the recipient.
+    // Nothing was sent (before the send boundary), so the row stays re-executable: the pre-send rule (a throw for a
+    // caller with a pre-send path; otherwise a recorded, bounded, non-terminal refusal). Suppressed / unidentifiable
+    // stay terminal above.
+    return preSendUnavailable('contact_governance', action, options, contactGate.reason ?? null,
+      'The contact-suppression check could not be completed, so nothing was sent. Please try again shortly.');
   }
 
   const executionMode = await resolveExecutionMode(action);
@@ -685,17 +828,38 @@ const runExecution = async (
     ? playbookExecutionModeDecision((playbook as any)?.execution_modes, 'browser', 'system_fallback').allowed
     : options?.source === 'manual';
 
-  const enforcement = await checkUsageBeforeExecution({
-    organization_id: action.organization_id,
-    resource_key: 'automation_executions',
-    projected_increment: 1,
-  });
-  if (!enforcement.allowed) {
+  // ENTITLEMENT (Agent C, 2026-11-29): one unit for this action's canonical key, reserved before the send boundary
+  // (idempotent: a retry, the API->browser fallback, every chain step and the extension hand-out reuse it). FAIL-CLOSED:
+  // an unreadable plan / meter / claim store blocks the send (it used to answer "allowed").
+  const entitlementKey = communityActionRequestKey(action.id);
+  const entitlement = entitlementKey
+    ? await decideEntitlement({ organizationId: action.organization_id, resource: ENTITLEMENT_RESOURCE, requestKey: entitlementKey, units: 1 })
+    : null;
+  if (entitlement?.decision === 'quota_exceeded') {
+    // A DECISION: terminal, exactly like every plan-limit refusal before it.
     return {
       ok: false,
       status: 'blocked',
-      error: { code: 'PLAN_LIMIT_EXCEEDED', ...enforcement },
+      error: {
+        code: 'PLAN_LIMIT_EXCEEDED',
+        message: entitlement.message,
+        resource_key: ENTITLEMENT_RESOURCE,
+        limit: entitlement.limit,
+        current_usage: entitlement.used,
+        outstanding: entitlement.outstanding,
+        allowed_until: entitlement.allowedUntil,
+        resets_at: entitlement.periodEnd,
+      },
     };
+  }
+  if (!entitlement || entitlement.decision !== 'allowed') {
+    // NOT a decision: the allowance could not be confirmed. Nothing was sent (this is before the send boundary) and
+    // nothing was claimed, so the work must stay re-executable in its current status - never a terminal skip.
+    const reason = entitlement?.decision === 'unavailable' ? entitlement.reason : 'invalid_request';
+    const message = entitlement?.decision === 'unavailable' ? entitlement.message : UNAVAILABLE_MESSAGE;
+    // A caller with a pre-send path (send_boundary: manual execute route, scheduler) releases its claim on a throw;
+    // any other caller gets a non-terminal result that executeAction records and does NOT persist as terminal.
+    return preSendUnavailable('entitlement', action, options, reason, message);
   }
 
   // ── Send boundary: everything above is gates and reads; the switch below
@@ -778,7 +942,6 @@ const runExecution = async (
       }
     }
     await emitWebhook(action, result.status === 'executed' ? 'executed' : 'sent_unverified', webhook);
-    await recordUsage(action);
   } else if (result.status === 'failed') {
     if (notify) {
       try {
@@ -795,6 +958,7 @@ const runExecution = async (
     }
     await emitWebhook(action, 'failed', webhook);
   }
+  await recordUsage(action, result);
 
   return result;
 };

@@ -35,6 +35,7 @@
 import { supabase } from '../db/supabaseClient';
 import { logAuditEvent } from './auditLoggingService';
 import { SERVER_LEASE_HOLDERS } from './communityAiActionLease';
+import { settleCommunityAction } from './entitlement/entitlementDecision';
 
 /**
  * The extension's server-issued polling interval (see /api/extension/redeem and
@@ -159,6 +160,8 @@ export async function recoverAbandonedBrowserDispatches(options?: {
 
     if (Array.isArray(updated) && updated.length > 0) {
       result.released += 1;
+      // ENTITLEMENT (Agent C, 2026-11-29): never claimed = provably not sent -> release its plan reservation (if any).
+      await settleCommunityAction({ organizationId: String(row.organization_id ?? ''), actionId, outcome: 'release' });
       void logAuditEvent({
         operation: 'UPDATE',
         table: 'community_ai_actions',

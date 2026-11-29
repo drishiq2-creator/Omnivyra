@@ -51,6 +51,7 @@ import { persistExecutionResult, recordExecutionMetric } from '@/backend/service
 import { mirrorOutboundDmAction } from '@/backend/services/engagementOutboundMirrorService';
 import { recordLateExtensionResultAfterResolution } from '@/backend/services/communityAiOutcomeResolution';
 import { isUncertainExtensionReport, OUTCOME_UNKNOWN_SKIP_REASON } from '@/backend/services/communityAiPersistedStatus';
+import { settleCommunityAction, settleCommunityActionFromStoredRow, settlementForCommunityActionRow } from '@/backend/services/entitlement/entitlementDecision';
 
 type NormalizedResult = {
   success: boolean;
@@ -126,7 +127,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   try {
     const { data: existing, error: fetchError } = await supabase
       .from('community_ai_actions')
-      .select('id, organization_id, status, platform, action_type, target_id, suggested_text, final_text, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, idempotency_key, execution_result, execution_correlation_id, command_chain, command_chain_index, updated_at')
+      .select('id, organization_id, status, skip_reason, platform, action_type, target_id, suggested_text, final_text, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, idempotency_key, execution_result, execution_correlation_id, command_chain, command_chain_index, updated_at')
       .eq('id', commandId)
       .maybeSingle();
 
@@ -154,6 +155,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         },
       });
       if (late.recorded) {
+        // ENTITLEMENT (Agent C): the late evidence can change what the row says was sent (a success after an operator's
+        // "not sent" makes it sent_unconfirmed): settle from the STORED row as it is now - consumed at most once.
+        await settleCommunityActionFromStoredRow({ organizationId: session.orgId, actionId: commandId });
         return res.status(200).json({
           success: true, idempotent: true, status: existing.status, operator_resolved: true,
           late_result_recorded: true, conflicts_with_resolution: late.conflict,
@@ -161,13 +165,21 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
     }
 
-    // Idempotency replay: same key already recorded a terminal outcome.
-    if (idempotencyKey && existing.idempotency_key === idempotencyKey && TERMINAL_STATUSES.has(existing.status || '')) {
-      return res.status(200).json({ success: true, idempotent: true, status: existing.status });
-    }
-
-    // Idempotent no-op: command already in terminal state.
+    // Idempotency replay / idempotent no-op: the row is already terminal. ENTITLEMENT (Agent C): a duplicate or late
+    // report re-runs the settlement from the STORED row (idempotent - the claim is metered at most once), which repairs
+    // a crash between the terminal write and its settlement. The report itself changes nothing.
     if (TERMINAL_STATUSES.has(existing.status || '')) {
+      await settleCommunityAction({
+        organizationId: session.orgId,
+        actionId: commandId,
+        outcome: settlementForCommunityActionRow(existing as any),
+        usage: { platform: existing.platform ?? null, action_type: existing.action_type ?? null },
+      });
+      // Idempotency replay: same key already recorded a terminal outcome.
+      if (idempotencyKey && existing.idempotency_key === idempotencyKey) {
+        return res.status(200).json({ success: true, idempotent: true, status: existing.status });
+      }
+      // Idempotent no-op: command already in terminal state.
       return res.status(200).json({ success: true, idempotent: true, status: existing.status });
     }
 

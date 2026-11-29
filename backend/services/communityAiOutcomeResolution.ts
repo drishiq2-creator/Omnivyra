@@ -7,6 +7,7 @@ import { supabase } from '../db/supabaseClient';
 import { logAuditEvent } from './auditLoggingService';
 import { SERVER_LEASE_HOLDERS } from './communityAiActionLease';
 import { classifyPersistedCertainty } from './communityAiPersistedStatus';
+import { settleCommunityAction, settlementForCommunityActionRow } from './entitlement/entitlementDecision';
 
 /**
  * Review2 S1-2: an EXTENSION claim may still be executed by the extension after
@@ -91,7 +92,7 @@ export async function resolveOutcomeUnknownAction(input: {
 
   const { data: row, error } = await supabase
     .from('community_ai_actions')
-    .select('id, organization_id, status, skip_reason, execution_mode, execution_result, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, dispatch_acknowledged_at, updated_at')
+    .select('id, organization_id, status, skip_reason, platform, action_type, execution_mode, execution_result, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, dispatch_acknowledged_at, updated_at')
     .eq('id', input.actionId)
     .eq('organization_id', input.organizationId)
     .maybeSingle();
@@ -208,6 +209,14 @@ export async function resolveOutcomeUnknownAction(input: {
   const { data: written, error: writeError } = await cas.select('id').maybeSingle();
   if (writeError) throw new Error(`resolution write failed: ${writeError.message}`);
   if (!written) return { status: 'changed' };
+  // ENTITLEMENT (Agent C, 2026-11-29): settle the held claim from what the resolution stored ('executed' -> consumed,
+  // metered once; not sent / skipped -> released). Idempotent; never throws; the sweep repairs a failed settle.
+  await settleCommunityAction({
+    organizationId: input.organizationId,
+    actionId: input.actionId,
+    outcome: settlementForCommunityActionRow({ status, skip_reason: update.skip_reason, execution_result: update.execution_result }, nowMs),
+    usage: { platform: ((row as any).platform as string | null) ?? null, action_type: ((row as any).action_type as string | null) ?? null },
+  });
   return { status: 'resolved', action_id: input.actionId, resolution, previous };
 }
 

@@ -90,6 +90,10 @@ function from(t: string) {
   return builder(t);
 }
 
+// ENTITLEMENT (Agent C 2026-11-29): the hand-out decides the plan limit through entitlementDecision (fail-closed). Plan
+// entitlement is not under test here; before this change the real checkUsageBeforeExecution answered 'allowed' over
+// this suite's doubles (they carry no plan rows). The allow-all double keeps exactly that outcome, explicitly.
+jest.mock('../../services/entitlement/entitlementDecision', () => require('../helpers/entitlementDoubles').allowAllEntitlementModule());
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => from(t) } }));
 jest.mock('@/backend/db/supabaseClient', () => ({ supabase: { from: (t: string) => from(t) } }));
 
