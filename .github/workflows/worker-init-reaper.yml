@@ -14,7 +14,7 @@ on:
       - scripts/ci/worker-init-reaper/**
       - .github/workflows/worker-init-reaper.yml
   push:
-    branches: [fix/gi07-worker-init-reaper-20261128]
+    branches: [fix/gi07-worker-init-reaper-20261128, 'ci-only/browser-runtime/**']
   workflow_dispatch: {}
 
 permissions:
