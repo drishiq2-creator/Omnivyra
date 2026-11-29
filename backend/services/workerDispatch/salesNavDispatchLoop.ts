@@ -33,6 +33,7 @@ import {
 } from './salesNavDispatchPorts';
 import { publishWorkerAvailability, SALESNAV_WORKER_HEARTBEAT_MS, type HeartbeatWriter, type WorkerAvailabilitySnapshot } from './workerRuntimeAvailability';
 import type { WorkerIdentity } from './workerIdentity';
+import { evaluatePlaywrightProviderEvidence } from '../sessionAvailability/providerAuthEvidence';
 
 // -- tunables (bounded; out-of-range env falls back to the default) ------------------------------------------------
 
@@ -275,9 +276,18 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
       }
       return transient(c.id, `reader_${code}`);
     }
-    opened.session = o.session;
+    opened.session = o.session;            // closed by runOne's finally whatever is decided below
     backoff.delete(c.id);
-    return { kind: 'proceed', readPage: o.session.readPage, attestedMemberId: o.session.observedMemberId, readerVersion: o.session.readerVersion };
+    // Round 4 (owner rule; providerAuthEvidence.ts): the FIRST provider operation needs positive evidence of provider
+    // authentication AND of the bound account. The session's observed member is E's server-bytes identity on the
+    // neutral page (ok only on a match); it must be THIS run's member. Absent / unparseable / another account ->
+    // auth_expired/logged_out, not attempted (nothing reserved, the run resumes after the customer signs in). Never
+    // driven on, so a session is never used for a different provider account.
+    const evidence = evaluatePlaywrightProviderEvidence(o.session.observedMemberId, c.member_id);
+    if (evidence.ok !== true) {
+      return { kind: 'stop', reason: `reader_${(evidence as Extract<typeof evidence, { ok: false }>).reason}`, stop: authStop('logged_out') };
+    }
+    return { kind: 'proceed', readPage: o.session.readPage, attestedMemberId: evidence.memberId, readerVersion: o.session.readerVersion };
   };
 
   const runOne = async (c: DispatchCandidate): Promise<void> => {
