@@ -37,6 +37,7 @@ import { isDmMessageType } from '../../lib/engagement/messageRoles';
 import { createHash } from 'crypto';
 import { resolveEngagementAuthorIdentity, personIdentityMetadata } from './communityAiContactGovernanceGate';
 import { refusePriorOrInFlightSend } from './bulkEngagementPriorSendGuard';
+import { OUTREACH_REFUSAL_CODES, OUTREACH_UNAVAILABLE_CODE } from './outreachSafeguard/outreachSafeguardPolicy';
 
 const MAX_BULK_BATCH = 20;
 
@@ -83,6 +84,8 @@ export type BulkSendOutcome =
   | 'skipped_already_dispatched'
   /** Review F-6: an earlier send to this exact target has an unknown / unconfirmed outcome (or that state is unreadable). */
   | 'skipped_outcome_unknown'
+  /** Agent D outreach safeguard: the PERSON already has this message / an in-flight one / reached the frequency limit. */
+  | 'skipped_recipient_safeguard'
   | 'failed_dispatch';
 
 export async function sendReply(
@@ -230,6 +233,16 @@ export async function sendReply(
   // that is the simulation lane's status and must never count as sent again.
   const status = String(result.status ?? '');
   const dispatched = result.ok && (status === 'executed' || status === 'dispatched');
+  // Agent D: the executor's per-recipient outreach safeguard decided (refusal or unverifiable history): say so exactly.
+  const safeguardError = result.error && typeof result.error === 'object' ? (result.error as { code?: unknown; message?: unknown }) : null;
+  const safeguardCode = String(result.reason ?? safeguardError?.code ?? '');
+  if (!dispatched && (OUTREACH_REFUSAL_CODES.has(safeguardCode) || safeguardCode === OUTREACH_UNAVAILABLE_CODE)) {
+    return {
+      ok: false,
+      outcome: safeguardCode === OUTREACH_UNAVAILABLE_CODE ? 'skipped_outcome_unknown' : 'skipped_recipient_safeguard',
+      error: typeof safeguardError?.message === 'string' ? safeguardError.message : safeguardCode,
+    };
+  }
   if (!dispatched) {
     return {
       ok: false,
@@ -313,6 +326,7 @@ export async function bulkReplyThreads(
     skipped_capability: 0,
     skipped_already_dispatched: 0,
     skipped_outcome_unknown: 0,
+    skipped_recipient_safeguard: 0,
     skipped_no_message: 0,
     failed_generation: 0,
     failed_dispatch: 0,

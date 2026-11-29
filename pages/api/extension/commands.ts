@@ -32,6 +32,7 @@ import { recordExecutionMetric } from '@/backend/services/communityAiExecutionRe
 import { resolveAccountTier } from '@/backend/services/rpaWorker/rpaAccountTier';
 import { resolveCommunityAiPlatformPolicy, decideCommunityAiExecutionPolicy } from '@/backend/services/communityAiPlatformPolicyService';
 import { checkCommunityActionContactGovernance } from '@/backend/services/communityAiContactGovernanceGate';
+import { checkOutreachSafeguard, settleHandoutOutreachRefusal } from '@/backend/services/outreachSafeguard/outreachSafeguard';
 import { EXTENSION_BROWSER_INGESTION_SUSPENDED, SUSPENDED_COLLECTION_COMMANDS } from '@/backend/services/extensionIngestionSuspension';
 import { recordExtensionHeartbeat } from '@/backend/services/extensionHeartbeat';
 import { salesNavLegalCleared } from '@/backend/services/salesNav/gate';
@@ -326,6 +327,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           } else {
             console.warn('[extension/commands] contact governance unavailable; row left unclaimed:', row.id, contactGate.reason);
           }
+          continue;
+        }
+
+        // OUTREACH SAFEGUARD (Agent D, 2026-11-29): the per-recipient duplicate / frequency decision at the last point
+        // before the browser sends (a row the executor already reserved passes as the same send). A refusal is
+        // terminal ('skipped' + code, never re-offered); an unreadable store leaves the row unclaimed (provably unsent).
+        const outreach = await checkOutreachSafeguard({
+          action: { id: row.id, organization_id: session.orgId, platform: row.platform, action_type: row.action_type, target_id: row.target_id, suggested_text: row.suggested_text, metadata: null },
+          source: 'extension_handout', executionMode: 'browser',
+        });
+        if (outreach.allowed === false) {
+          await settleHandoutOutreachRefusal(row as { id: string; target_id?: string | null; execution_correlation_id?: string | null }, session.orgId, outreach);
           continue;
         }
       }
