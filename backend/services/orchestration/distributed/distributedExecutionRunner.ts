@@ -50,6 +50,10 @@ import {
   getDefaultDistributedWorkerCoordinator,
   type DistributedWorkerCoordinator,
 } from './distributedWorkerCoordinator';
+import {
+  getDefaultLeaseRecoveryGovernor,
+  type LeaseRecoveryGovernor,
+} from '@/backend/services/orchestration/recovery/leaseRecoveryGovernor';
 import type {
   QueueEntry,
   QueueEntryKind,
@@ -106,10 +110,11 @@ export interface RunnerStepBuilders<TCtx> {
    */
   readonly runsClaimedExecutions?: boolean;
   /**
-   * Round 4 R-2: per entry, after buildSteps - true only when the entry's builder opted in
-   * (WorkflowStepBuilder.runsClaimedExecutions). The registry bridge implements it; absent = the flag alone decides.
+   * Round 4 R-2 / N-1: per entry - true only when THE builder that built `steps` (this exact array) opted in
+   * (WorkflowStepBuilderOutput.runsClaimedExecutions). No shared state: a concurrent claim cannot change the answer.
+   * The registry bridge implements it; absent = the flag alone decides.
    */
-  readonly claimsEntry?: (input: { queueEntry: QueueEntry }) => boolean;
+  readonly claimsEntry?: (input: { queueEntry: QueueEntry; steps: readonly unknown[] }) => boolean;
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -155,6 +160,8 @@ export interface DistributedExecutionRunnerOptions {
   queue?: DistributedExecutionQueue;
   workerCoordinator?: DistributedWorkerCoordinator;
   telemetry?: RunnerTelemetrySink;
+  /** Round 4 N-1: releases a claim's lease the coordinator did not take over. Default: the shared governor. */
+  leaseGovernor?: LeaseRecoveryGovernor;
 }
 
 export function createDistributedExecutionRunner(
@@ -165,6 +172,12 @@ export function createDistributedExecutionRunner(
   const queue = options?.queue ?? getDefaultExecutionQueue();
   const workerCoord = options?.workerCoordinator ?? getDefaultDistributedWorkerCoordinator();
   const telemetry = options?.telemetry ?? defaultTelemetrySink;
+  const leaseGovernorOpt = options?.leaseGovernor;
+  // N-1: a claim's lease that nothing took over is released at once (it used to block re-claims until it expired)
+  const releaseClaimLease = async (claim: { ownership: import('./distributedTypes').ClaimOwnershipOutcome }) => {
+    const leaseId = claim.ownership.ok ? claim.ownership.leaseId : null;
+    if (leaseId) await (leaseGovernorOpt ?? getDefaultLeaseRecoveryGovernor()).releaseLease(leaseId);
+  };
   let stopRequested = false;
 
   function mapOutcomeToAck(result: RecoveryExecutionResult): {
@@ -237,6 +250,7 @@ export function createDistributedExecutionRunner(
         } catch (err) {
           // Build failure → ack as failed; queue retry policy handles backoff.
           const reason = (err as Error)?.message ?? 'build_failed';
+          await releaseClaimLease(claim);
           await queue.ack({
             queueEntryId: claim.queueEntry.queueEntryId,
             workerId: input.workerId,
@@ -250,7 +264,7 @@ export function createDistributedExecutionRunner(
         // Drive the recovery coordinator. Recovery coordinator manages
         // lifecycle + lease release internally.
         const handOver = input.builders.runsClaimedExecutions === true && steps.length > 0
-          && (input.builders.claimsEntry ? input.builders.claimsEntry({ queueEntry: claim.queueEntry }) === true : true);
+          && (input.builders.claimsEntry ? input.builders.claimsEntry({ queueEntry: claim.queueEntry, steps }) === true : true);
         const result = await recovery.recoverExecution<TCtx>({
           executionId: claim.queueEntry.executionId,
           workerId: input.workerId,
@@ -263,6 +277,8 @@ export function createDistributedExecutionRunner(
           claimedLeaseId: handOver ? claim.ownership.leaseId ?? null : null,
           resumeSuspended: handOver && claim.queueEntry.kind === 'execution_continuation',
         });
+        // not handed over: the coordinator never took the claim's lease (its own takeover is refused while it is live)
+        if (!handOver) await releaseClaimLease(claim);
 
         const ackDecision = mapOutcomeToAck(result);
         const acked = await queue.ack({

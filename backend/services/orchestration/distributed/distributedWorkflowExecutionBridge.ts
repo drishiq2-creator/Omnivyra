@@ -129,9 +129,10 @@ export function buildDistributedRunnerStepBuilders<TCtx>(
     queueEntryId: string;
     steps: import('@/backend/services/orchestration/recovery/replayContinuationEngine').ReplayableWorkflowStep<TCtx>[];
     context: TCtx;
-    /** round 4 R-2: the registered builder opted in to the claimed-lease hand-over (WorkflowStepBuilder.runsClaimedExecutions) */
-    optIn?: boolean;
   } | null = null;
+  // round 4 N-1: the step arrays whose BUILDER opted in (WorkflowStepBuilderOutput.runsClaimedExecutions), keyed by the
+  // exact array handed to the runner - no per-entry mutable slot that a concurrent claim could overwrite
+  const optedInSteps = new WeakSet<object>();
 
   async function dispatch(input: {
     queueEntry: import('./distributedTypes').QueueEntry;
@@ -201,8 +202,8 @@ export function buildDistributedRunnerStepBuilders<TCtx>(
         stepCount: out.steps.length,
         chainLength: hydrated.restored?.chain.length ?? 0,
       });
-      lastBuild = { queueEntryId, steps: out.steps, context: out.context,
-        optIn: registry.get(hydrated.payload.workflowType)?.runsClaimedExecutions === true };
+      if (out.runsClaimedExecutions === true) optedInSteps.add(out.steps);
+      lastBuild = { queueEntryId, steps: out.steps, context: out.context };
       return out;
     } catch (err) {
       telemetry.emit('workflow_execution_bridge_failed', {
@@ -222,7 +223,7 @@ export function buildDistributedRunnerStepBuilders<TCtx>(
     // round 4: steps from a REGISTERED builder - the runner may hand the claim's lease over (distributedExecutionRunner),
     // and (R-2) only for an entry whose builder OPTED IN; every other registry type keeps the 69eefa570 path
     runsClaimedExecutions: true,
-    claimsEntry: (input) => lastBuild?.queueEntryId === input.queueEntry.queueEntryId && lastBuild.optIn === true,
+    claimsEntry: (input) => optedInSteps.has(input.steps),
     async buildSteps(input) {
       const r = await dispatch({ queueEntry: input.queueEntry });
       return r.steps;

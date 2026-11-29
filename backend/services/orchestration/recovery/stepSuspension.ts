@@ -95,25 +95,45 @@ function markerOf(progress: unknown): AwaitingExternalMarker | null {
 }
 
 /**
- * The suspension marker of an execution that is 'waiting' on an external outcome: read from its NEWEST checkpoint by
- * takenAt (ties: the later listed). Round 4 R-4: replay_checkpoint_id is bumped best-effort after the checkpoint is
- * written, so it may lag - it is never trusted alone. null = not suspended on an external outcome; 'unreadable' =
- * the store did not answer (callers must NOT treat that as "not suspended").
+ * The suspension marker of an execution that is 'waiting' on an external outcome. null = not suspended on an external
+ * outcome; 'unreadable' = the store did not answer or the markers contradict each other (callers must NOT treat that
+ * as "not suspended").
+ *
+ * NO single checkpoint is trusted by position (round 4 R-4 / N-3): replay_checkpoint_id is bumped best-effort and
+ * takenAt comes from whichever worker's clock wrote it - the table has no monotonic per-execution sequence
+ * (20260808_thread_runtime_executions.sql: checkpoint_id text, taken_at = caller time). Instead every marker of a
+ * step that is still PENDING (not in any checkpoint's completed set) is considered:
+ *   - they must name ONE step, and at most one run id - else 'unreadable';
+ *   - the deadline is the EARLIEST one and suspendedAt the earliest, so clock skew can only bring a timeout forward,
+ *     never postpone it; runId is the non-null one; resume / lastObserved / checkpointId come from the newest by
+ *     takenAt (the resume settings are identical across re-suspensions; the checkpoint id only names the dedup key).
  */
 export async function readSuspensionMarker(
   store: Pick<ExecutionStore, 'getCheckpoint' | 'listCheckpoints'>, exec: Pick<ExecutionRecord, 'executionId' | 'executionStatus' | 'replayCheckpointId'>,
 ): Promise<{ checkpointId: string; marker: AwaitingExternalMarker } | null | 'unreadable'> {
   if (exec.executionStatus !== 'waiting') return null;
-  try {
-    const all = await store.listCheckpoints(exec.executionId);
-    let cp = all.length > 0 ? all[0] : null;
-    for (const c of all) if (cp && c.takenAt >= cp.takenAt) cp = c;
-    if (!cp) return null;
-    const marker = markerOf(cp.recoveryProgress);
-    return marker ? { checkpointId: cp.checkpointId, marker } : null;
-  } catch {
-    return 'unreadable';
+  let all;
+  try { all = await store.listCheckpoints(exec.executionId); } catch { return 'unreadable'; }
+  const completed = new Set<string>();
+  for (const c of all) for (const id of c.completedNodeOperationIds ?? []) completed.add(id);
+  const found: Array<{ checkpointId: string; takenAt: string; marker: AwaitingExternalMarker }> = [];
+  for (const c of all) {
+    const m = markerOf(c.recoveryProgress);
+    if (m && !completed.has(m.stepId)) found.push({ checkpointId: c.checkpointId, takenAt: c.takenAt, marker: m });
   }
+  if (found.length === 0) return null;
+  if (new Set(found.map((f) => f.marker.stepId)).size !== 1) return 'unreadable';
+  const runIds = new Set(found.map((f) => f.marker.ref.runId).filter((r): r is string => r !== null));
+  if (runIds.size > 1) return 'unreadable';
+  let newest = found[0];
+  for (const f of found) if (f.takenAt >= newest.takenAt) newest = f;
+  const deadlines = found.map((f) => f.marker.deadlineAt).filter((d): d is string => d !== null).sort();
+  const suspended = found.map((f) => f.marker.suspendedAt).sort();
+  return {
+    checkpointId: newest.checkpointId,
+    marker: { ...newest.marker, ref: { type: 'salesnav_run', runId: runIds.size ? [...runIds][0] : null },
+      deadlineAt: deadlines[0] ?? null, suspendedAt: suspended[0] },
+  };
 }
 
 /** A store that can compare-and-set the execution status atomically (SupabaseExecutionStore). */

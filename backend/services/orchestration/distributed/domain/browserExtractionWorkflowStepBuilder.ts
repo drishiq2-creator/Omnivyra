@@ -153,8 +153,6 @@ export function createBrowserExtractionWorkflowStepBuilder(
   return {
     workflowType: 'browser_extraction',
     name: builderName,
-    // R-2: opted in - no step carries a pre-recorded idempotency fingerprint (see the header), so a re-run is safe
-    runsClaimedExecutions: true,
     async build(input: WorkflowStepBuilderInput<BrowserExtractionContext>): Promise<WorkflowStepBuilderOutput<BrowserExtractionContext>> {
       const params = readParams(input.hydrated);
       const completion: BrowserExtractionCompletion = params.completion ?? 'await_result';
@@ -200,7 +198,8 @@ export function createBrowserExtractionWorkflowStepBuilder(
           });
         }
       }
-      return { steps, context: ctx };
+      // R-2 / N-1: opted in, WITH these steps - no step carries a pre-recorded idempotency fingerprint (see header)
+      return { steps, context: ctx, runsClaimedExecutions: true };
     },
   };
 }
