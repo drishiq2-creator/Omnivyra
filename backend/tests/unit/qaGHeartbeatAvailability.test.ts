@@ -16,7 +16,7 @@ const M1 = 'ACoAAAqaGhb000000001';
 const T0 = new Date('2026-11-29T12:00:00Z');
 const fresh = (): HeartbeatMemo => ({ writes: new Map(), orgInserts: new Map() });
 const sess = (over: Record<string, unknown> = {}) => ({ userId: USER, orgId: ORG, product: 'salesnav', expiresAt: T0.getTime() + 12 * 3600_000, ...over });
-const writes = (calls: Array<{ op: string; payload?: any }>) => calls.filter((c) => c.op === 'update' || c.op === 'insert');
+const writes = (calls: Array<{ op: string; payload?: any; filters: string[] }>) => calls.filter((c) => c.op === 'update' || c.op === 'insert');
 
 // =====================================================================================================================
 describe('14. heartbeat flooding is throttled', () => {
