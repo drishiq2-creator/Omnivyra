@@ -31,7 +31,7 @@ import { isAuthorSelf, stripSenderColonPrefix } from '../../../lib/engagement/me
 import {
   OUTREACH_SOURCES, OUTREACH_UNAVAILABLE_CODE, canonicalHandle, canonicalProfileUrl, decideOutreachSend, effectiveOutreachPolicy,
   outreachLookbackSeconds, outreachMessageHash, outreachRefusalMessage, recipientKey,
-  type OutreachAllowBasis, type OutreachRefusalCode, type OutreachSource, type PriorSend, type RecipientKeyKind,
+  type OutreachAllowBasis, type OutreachRefusalCode, type OutreachRuleDecision, type OutreachSource, type PriorSend, type RecipientKeyKind,
 } from './outreachSafeguardPolicy';
 
 export const OUTREACH_SAFEGUARD_ENV = 'OUTREACH_RECIPIENT_SAFEGUARD_ENFORCED';
@@ -217,10 +217,13 @@ export async function checkOutreachSafeguard(
       priors, policy, source: source, messageHash, followUpApproved: input.followUpApproved === true,
       lastInboundAtMs: lastInbound, nowMs,
     });
+    // explicit narrowing (the program is not strictNullChecks, so `allowed` alone does not discriminate)
+    const refusal = decision.allowed === false ? (decision as Extract<OutreachRuleDecision, { allowed: false }>) : null;
+    const basis = decision.allowed === true ? (decision as Extract<OutreachRuleDecision, { allowed: true }>).basis : null;
     const commit = await rpc('outreach_recipient_send_commit', {
       p_organization_id: org, p_channel: channel, p_action_id: actionId, p_recipient_keys: keys, p_message_hash: messageHash,
-      p_source: source, p_decision: decision.allowed ? 'allowed' : 'refused',
-      p_code: decision.allowed ? `ALLOWED_${decision.basis.toUpperCase()}` : decision.code,
+      p_source: source, p_decision: refusal ? 'refused' : 'allowed',
+      p_code: refusal ? refusal.code : `ALLOWED_${String(basis).toUpperCase()}`,
       p_seen_action_ids: [...new Set([...seen, ...released])], p_release_action_ids: [...new Set(released)], p_lookback_seconds: lookbackS,
     });
     const answer = commit as { data?: unknown; error?: unknown } | null;
@@ -236,8 +239,8 @@ export async function checkOutreachSafeguard(
       })).catch(() => {});
       return { allowed: false, code, message: outreachRefusalMessage(code, retryAfterMs), priorActionId, retryAfter: retryAfterMs != null ? new Date(retryAfterMs).toISOString() : null };
     };
-    if (!decision.allowed) return refuse(decision.code, decision.priorActionId, decision.retryAfterMs);
-    if (outcome === 'reserved') return { allowed: true, code: 'ALLOWED', basis: decision.basis };
+    if (refusal) return refuse(refusal.code, refusal.priorActionId, refusal.retryAfterMs);
+    if (outcome === 'reserved') return { allowed: true, code: 'ALLOWED', basis: basis as OutreachAllowBasis };
     if (outcome === 'already_reserved') return { allowed: true, code: 'ALLOWED_SAME_ACTION' };
     if (outcome === 'conflict') return refuse('RECIPIENT_SEND_IN_FLIGHT', row?.conflict_action_id ? String(row.conflict_action_id) : null, null);
     return unavailable('commit_failed');
