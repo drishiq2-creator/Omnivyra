@@ -324,18 +324,72 @@ export async function persistExecutionResult(input: {
 }
 
 /**
- * ENTITLEMENT: record one 'unavailable' refusal on the row (execution_result.entitlement_unavailable_attempts, the last
- * reason and time), guarded on the row's CURRENT status (and our lease, when we hold one) so it never moves the row.
- * At ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS the refusal is surfaced: terminal 'failed' (ENTITLEMENT_UNAVAILABLE_EXHAUSTED,
- * nothing sent - a user may retry it) plus a notification. Never throws; a failed bookkeeping write leaves the row as
- * it was (still re-executable).
+ * PRE-SEND UNAVAILABLE (Agent C, 2026-11-29): a gate whose STORE could not be read before the send boundary (plan
+ * entitlement, contact governance) has not decided anything about the work - nothing was sent and nothing claimed. The
+ * work stays re-executable in its current status:
+ *  - a caller with a pre-send path (it passes `send_boundary`: the manual execute route, the scheduler) gets a throw
+ *    and releases its claim (503 retryable / the scheduler's bounded pre-send counter);
+ *  - any other caller gets a non-terminal 'blocked' result (response.pre_send_unavailable = gate) that executeAction
+ *    does NOT persist as terminal; it records the attempt and, after PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS consecutive
+ *    refusals of that gate, surfaces it: terminal 'failed' <CODE>_EXHAUSTED, sent:false (user-retryable), notified.
+ * Decisions stay terminal: quota_exceeded, CONTACT_SUPPRESSED, CONTACT_IDENTITY_UNRESOLVED.
  */
-async function recordEntitlementUnavailableAttempt(
+export type PreSendGate = 'entitlement' | 'contact_governance';
+const PRE_SEND_GATE_CODE: Record<PreSendGate, string> = {
+  entitlement: 'ENTITLEMENT_UNAVAILABLE',
+  contact_governance: 'CONTACT_GOVERNANCE_UNAVAILABLE',
+};
+const PRE_SEND_GATE_TEXT: Record<PreSendGate, string> = {
+  entitlement: 'the plan allowance could not be confirmed',
+  contact_governance: 'the contact-suppression check could not be completed',
+};
+export const PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS = ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS;
+
+/** Thrown before the send boundary for a caller with a pre-send path; carries the gate's code. */
+export class PreSendUnavailableError extends Error {
+  constructor(readonly gate: PreSendGate, readonly reason: string | null, message: string) {
+    super(`${PRE_SEND_GATE_CODE[gate]}${reason ? ` (${reason})` : ''}: ${message}`);
+    this.name = 'PreSendUnavailableError';
+  }
+  get code(): string { return PRE_SEND_GATE_CODE[this.gate]; }
+}
+
+/** The pre-send rule's answer at a gate: a throw (pre-send path) or the non-terminal result. */
+function preSendUnavailable(
+  gate: PreSendGate,
+  action: CommunityAiAction,
+  options: { source?: string; send_boundary?: { reached: boolean } } | undefined,
+  reason: string | null,
+  message: string,
+): ExecutionResult {
+  console.warn(`COMMUNITY_AI_${PRE_SEND_GATE_CODE[gate]}`, action.id, { reason, source: options?.source ?? null });
+  if (options?.send_boundary) {
+    if (gate === 'entitlement') throw new EntitlementUnavailableError((reason ?? 'invalid_request') as any, message);
+    throw new PreSendUnavailableError(gate, reason, message);
+  }
+  return {
+    ok: false,
+    status: 'blocked',
+    reason: PRE_SEND_GATE_CODE[gate],
+    error: { code: PRE_SEND_GATE_CODE[gate], message, reason, retryable: true },
+    response: { pre_send_unavailable: gate, ...(gate === 'entitlement' ? { entitlement_not_started: true } : {}) },
+  };
+}
+
+/**
+ * Record one pre-send 'unavailable' refusal of `gate` on the row (execution_result.<gate>_unavailable_attempts, the
+ * last reason and time), guarded on the row's CURRENT status (and our lease, when we hold one) so it never moves the
+ * row. At PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS it is surfaced: terminal 'failed' <CODE>_EXHAUSTED (nothing sent - a user
+ * may retry it) plus a notification. Never throws; a failed bookkeeping write leaves the row as it was.
+ */
+async function recordPreSendUnavailableAttempt(
+  gate: PreSendGate,
   action: CommunityAiAction,
   runResult: ExecutionResult,
   correlationId: string,
   leaseGuard?: { expectedLeaseId: string; expectedHolderId: string },
 ): Promise<ExecutionResult> {
+  const field = `${gate}_unavailable_attempts`;
   try {
     const { data: row, error } = await ownedDbTable('community_ai_actions')
       .select('id, status, execution_result')
@@ -344,14 +398,14 @@ async function recordEntitlementUnavailableAttempt(
       .maybeSingle();
     if (error || !row) return runResult;
     const prior = row.execution_result && typeof row.execution_result === 'object' ? (row.execution_result as Record<string, any>) : {};
-    const attempts = (Number(prior.entitlement_unavailable_attempts) || 0) + 1;
+    const attempts = (Number(prior[field]) || 0) + 1;
     const reason = (runResult.error as { reason?: string } | undefined)?.reason ?? null;
-    if (attempts >= ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS) {
+    if (attempts >= PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS) {
       const exhausted: ExecutionResult = {
         ok: false,
         status: 'failed',
-        error: 'ENTITLEMENT_UNAVAILABLE_EXHAUSTED',
-        response: { source: 'entitlement', entitlement_unavailable_attempts: attempts, last_reason: reason, sent: false },
+        error: `${PRE_SEND_GATE_CODE[gate]}_EXHAUSTED`,
+        response: { source: gate, [field]: attempts, last_reason: reason, sent: false },
       };
       const written = await persistExecutionResult({
         actionId: action.id,
@@ -369,7 +423,7 @@ async function recordEntitlementUnavailableAttempt(
           organization_id: action.organization_id,
           action_id: action.id,
           event_type: 'failed',
-          message: `Action on ${action.platform} not started: the plan allowance could not be confirmed ${attempts} times. Nothing was sent; retry it when the service is available.`,
+          message: `Action on ${action.platform} not started: ${PRE_SEND_GATE_TEXT[gate]} ${attempts} times. Nothing was sent; retry it when the service is available.`,
         });
       } catch (e: any) {
         console.warn('COMMUNITY_AI_NOTIFY_FAILED', e?.message || e);
@@ -380,9 +434,9 @@ async function recordEntitlementUnavailableAttempt(
       .update({
         execution_result: {
           ...prior,
-          entitlement_unavailable_attempts: attempts,
-          last_entitlement_unavailable_reason: reason,
-          last_entitlement_unavailable_at: new Date().toISOString(),
+          [field]: attempts,
+          [`last_${gate}_unavailable_reason`]: reason,
+          [`last_${gate}_unavailable_at`]: new Date().toISOString(),
         },
         updated_at: new Date().toISOString(),
       })
@@ -391,7 +445,7 @@ async function recordEntitlementUnavailableAttempt(
       .eq('status', String(row.status));
     if (leaseGuard) q = q.eq('dispatch_lease_id', leaseGuard.expectedLeaseId).eq('dispatch_lease_holder_id', leaseGuard.expectedHolderId);
     await q.select('id').maybeSingle();
-    return { ...runResult, response: { ...(runResult.response as Record<string, unknown>), entitlement_unavailable_attempts: attempts } };
+    return { ...runResult, response: { ...(runResult.response as Record<string, unknown>), [field]: attempts } };
   } catch {
     return runResult;
   }
@@ -501,11 +555,13 @@ export const executeAction = async (
 
   const runResult = await runExecution(action, approved, options);
   runResult.correlation_id = correlationId;
-  // ENTITLEMENT (Agent C, 2026-11-29): an unconfirmable allowance before the send boundary leaves the row as it is
-  // (re-executable, nothing claimed). The attempt is recorded on the row; after ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS
-  // consecutive refusals it is surfaced (terminal 'failed', user-retryable, notified) instead of retried silently.
-  if (options?.persist && (runResult.response as { entitlement_not_started?: boolean } | undefined)?.entitlement_not_started === true) {
-    return recordEntitlementUnavailableAttempt(action, runResult, correlationId, options?.lease_guard);
+  // PRE-SEND UNAVAILABLE (Agent C, 2026-11-29): an unreadable gate store (plan entitlement, contact governance) before
+  // the send boundary leaves the row as it is (re-executable, nothing claimed). The attempt is recorded on the row;
+  // after PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS consecutive refusals it is surfaced (terminal 'failed', user-retryable,
+  // notified) instead of retried silently.
+  const preSendGate = (runResult.response as { pre_send_unavailable?: PreSendGate } | undefined)?.pre_send_unavailable;
+  if (options?.persist && (preSendGate === 'entitlement' || preSendGate === 'contact_governance')) {
+    return recordPreSendUnavailableAttempt(preSendGate, action, runResult, correlationId, options?.lease_guard);
   }
   // Echo automation-entry metadata back on the result. These are pure
   // pass-throughs: the execution pipeline behaves identically whether
@@ -706,12 +762,12 @@ const runExecution = async (
         error: { code: 'CONTACT_IDENTITY_UNRESOLVED', reason: contactGate.reason },
       };
     }
-    return {
-      ok: false,
-      status: 'skipped',
-      reason: 'CONTACT_GOVERNANCE_UNAVAILABLE',
-      error: { code: 'CONTACT_GOVERNANCE_UNAVAILABLE', reason: contactGate.reason },
-    };
+    // W-9 (Agent C, 2026-11-29): the governance STORE could not be read - that decides nothing about the recipient.
+    // Nothing was sent (before the send boundary), so the row stays re-executable: the pre-send rule (a throw for a
+    // caller with a pre-send path; otherwise a recorded, bounded, non-terminal refusal). Suppressed / unidentifiable
+    // stay terminal above.
+    return preSendUnavailable('contact_governance', action, options, contactGate.reason ?? null,
+      'The contact-suppression check could not be completed, so nothing was sent. Please try again shortly.');
   }
 
   const executionMode = await resolveExecutionMode(action);
@@ -801,17 +857,9 @@ const runExecution = async (
     // nothing was claimed, so the work must stay re-executable in its current status - never a terminal skip.
     const reason = entitlement?.decision === 'unavailable' ? entitlement.reason : 'invalid_request';
     const message = entitlement?.decision === 'unavailable' ? entitlement.message : UNAVAILABLE_MESSAGE;
-    console.warn('COMMUNITY_AI_ENTITLEMENT_UNAVAILABLE', action.id, { reason, source: options?.source ?? null });
-    // A caller with a pre-send path (send_boundary: manual execute route, scheduler) releases its claim on a throw.
-    if (options?.send_boundary) throw new EntitlementUnavailableError(reason, message);
-    // Any other caller: a non-terminal result; executeAction records the attempt and does NOT persist it as terminal.
-    return {
-      ok: false,
-      status: 'blocked',
-      reason: 'ENTITLEMENT_UNAVAILABLE',
-      error: { code: 'ENTITLEMENT_UNAVAILABLE', message, reason, retryable: true },
-      response: { entitlement_not_started: true },
-    };
+    // A caller with a pre-send path (send_boundary: manual execute route, scheduler) releases its claim on a throw;
+    // any other caller gets a non-terminal result that executeAction records and does NOT persist as terminal.
+    return preSendUnavailable('entitlement', action, options, reason, message);
   }
 
   // ── Send boundary: everything above is gates and reads; the switch below

@@ -254,3 +254,27 @@ describe('no stale command_chain survives a re-pend or a cancel', () => {
     expect(db.actions[0]).toMatchObject({ status: 'failed', command_chain: null, command_chain_index: 0 });
   });
 });
+
+describe('W-9 at hand-out: an unreadable contact-governance store leaves the row unclaimed (re-offered), a suppression is terminal', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const gate = require('../../services/communityAiContactGovernanceGate').checkCommunityActionContactGovernance as jest.Mock;
+  const allowed = async () => ({ allowed: true, reason: 'not_suppressed', checked: 1 });
+  beforeEach(() => { gate.mockReset(); gate.mockImplementation(allowed); });
+  afterAll(() => { gate.mockReset(); gate.mockImplementation(allowed); });
+  it('UNAVAILABLE: nothing handed out, the row stays pending + unclaimed (no terminal write); the next poll hands it out ONCE', async () => {
+    db.actions = [reply(A)];
+    gate.mockResolvedValueOnce({ allowed: false, code: 'CONTACT_GOVERNANCE_UNAVAILABLE', reason: 'suppression_store_unreadable' });
+    expect(await poll()).toEqual([]);
+    expect(db.actions[0]).toMatchObject({ status: 'pending', dispatch_lease_id: null });
+    expect(db.updates.filter((u) => u.status && u.status !== 'pending')).toEqual([]);
+    expect((await poll()).map((c) => c.id)).toEqual([A]);
+    expect(await poll()).toEqual([]); // claimed: never re-offered
+  });
+  it('CONTROL: a real suppression terminalizes the row as skipped CONTACT_SUPPRESSED and it is never offered', async () => {
+    db.actions = [reply(A)];
+    gate.mockResolvedValueOnce({ allowed: false, code: 'CONTACT_SUPPRESSED', reason: 'suppressed', store: 'contact_suppressions', identifierKind: 'linkedin' });
+    expect(await poll()).toEqual([]);
+    expect(db.actions[0]).toMatchObject({ status: 'skipped', skip_reason: 'CONTACT_SUPPRESSED' });
+    expect(await poll()).toEqual([]);
+  });
+});

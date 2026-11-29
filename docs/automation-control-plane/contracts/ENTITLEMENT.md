@@ -443,3 +443,17 @@ transient Supabase outage lost the action. Now:
   anomaly is gone, and nothing is priced (pricing HOLD). Writing a zero-cost `internal` row instead was rejected: it
   would add rows under action_key `auto_post` (charge_mode fixed_credits) that billing reconciliation reads as usage
   without a credit charge - a new billing signal under the HOLD.
+
+### 7.7 W-9: contact-governance `unavailable` follows the same pre-send rule (coordinator 2026-11-29)
+
+The executor's contact gate persisted `CONTACT_GOVERNANCE_UNAVAILABLE` (an unreadable suppression store, before the
+send boundary) as terminal `skipped`. It now uses the one pre-send rule of §7.5, generalised per gate
+(`preSendUnavailable` / `recordPreSendUnavailableAttempt` in communityAiActionExecutorRuntime.ts):
+- a caller with `send_boundary` gets `PreSendUnavailableError` (code `CONTACT_GOVERNANCE_UNAVAILABLE`) and releases;
+- any other caller gets a non-terminal result, the attempt is recorded (`execution_result.contact_governance_unavailable_attempts`,
+  `last_contact_governance_unavailable_reason` / `_at`), and after 5 in a row: terminal `failed`
+  `CONTACT_GOVERNANCE_UNAVAILABLE_EXHAUSTED`, `sent: false`, notified.
+- Unchanged and terminal: `CONTACT_SUPPRESSED` and `CONTACT_IDENTITY_UNRESOLVED`.
+- Hand-out: an unreadable store already leaves the row pending and unclaimed (re-offered next poll) - now pinned by a
+  test, with a suppression control (terminal skipped, never offered).
+- The manual execute route already answers 503 for it from its own gate before the executor (unchanged).

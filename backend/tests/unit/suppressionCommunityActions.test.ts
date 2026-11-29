@@ -282,7 +282,9 @@ describe('executor boundary (runExecution via executeAction)', () => {
     ])('%s unreadable -> skipped CONTACT_GOVERNANCE_UNAVAILABLE, no send', async (table, reason) => {
       db.failures[table] = { code: '42501', message: 'permission denied' };
       const r = await executeAction(action({ execution_mode: 'browser' }), true, { source: 'manual' });
-      expect(r).toMatchObject({ ok: false, status: 'skipped', reason: 'CONTACT_GOVERNANCE_UNAVAILABLE' });
+      // W-9 (Agent C 2026-11-29): an unreadable store is NOT a decision - a non-terminal 'blocked' (never persisted as a
+      // terminal skip; the row stays re-executable). Fail-closed is unchanged: nothing is sent.
+      expect(r).toMatchObject({ ok: false, status: 'blocked', reason: 'CONTACT_GOVERNANCE_UNAVAILABLE', response: { pre_send_unavailable: 'contact_governance' } });
       expect((r as any).error).toMatchObject({ code: 'CONTACT_GOVERNANCE_UNAVAILABLE', reason });
       expect(sideEffects()).toBe(0);
     });

@@ -298,3 +298,69 @@ describe('entitlement UNAVAILABLE is not a decision about the work', () => {
     expect(sim.sends).toBe(0);
   });
 });
+
+// W-9 (coordinator 2026-11-29): an unreadable CONTACT GOVERNANCE store before the send boundary is the same class as
+// entitlement 'unavailable' - at 17db55c7f the executor persisted it as terminal skipped and the action was lost.
+describe('contact governance UNAVAILABLE is not a decision about the recipient', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const gate = require('../../services/communityAiContactGovernanceGate').checkCommunityActionContactGovernance as jest.Mock;
+  const unavailableOnce = () => gate.mockResolvedValueOnce({ allowed: false, code: 'CONTACT_GOVERNANCE_UNAVAILABLE', reason: 'suppression_store_unreadable' });
+  // no queued answer may leak into another test: every test starts from the suite's default (allowed)
+  beforeEach(() => { gate.mockReset(); gate.mockImplementation(async () => ({ allowed: true })); });
+  afterAll(() => { gate.mockReset(); gate.mockImplementation(async () => ({ allowed: true })); });
+
+  it('a caller without a pre-send path: the row keeps its status, the attempt is recorded, recovery executes ONCE', async () => {
+    db.actions = [row({ status: 'approved' })];
+    unavailableOnce();
+    const out = await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true });
+    expect(out).toMatchObject({ ok: false, status: 'blocked', reason: 'CONTACT_GOVERNANCE_UNAVAILABLE' });
+    expect(theRow()).toMatchObject({ status: 'approved', skip_reason: null });
+    expect(theRow().execution_result).toMatchObject({ contact_governance_unavailable_attempts: 1, last_contact_governance_unavailable_reason: 'suppression_store_unreadable' });
+    expect(sim.sends).toBe(0);
+    const again = await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true }); // store back
+    expect(again).toMatchObject({ status: 'sent_unverified' });
+    expect(sim.sends).toBe(1);
+  });
+
+  it('a caller WITH a pre-send path (send_boundary: the route / scheduler) gets a throw before the boundary; the row is untouched', async () => {
+    db.actions = [row({ status: 'approved' })];
+    unavailableOnce();
+    const boundary = { reached: false };
+    await expect(executeAction(row({ status: 'approved' }) as any, true, { source: 'manual', persist: true, send_boundary: boundary }))
+      .rejects.toMatchObject({ name: 'PreSendUnavailableError', code: 'CONTACT_GOVERNANCE_UNAVAILABLE' });
+    expect(boundary.reached).toBe(false);
+    expect(theRow()).toMatchObject({ status: 'approved', skip_reason: null });
+    expect(sim.sends).toBe(0);
+  });
+
+  it('bounded: after 5 consecutive refusals it is SURFACED (failed CONTACT_GOVERNANCE_UNAVAILABLE_EXHAUSTED, sent:false, notified)', async () => {
+    db.actions = [row({ status: 'approved' })];
+    for (let i = 1; i <= 5; i++) {
+      unavailableOnce();
+      await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true });
+      if (i < 5) expect(theRow()).toMatchObject({ status: 'approved' });
+    }
+    expect(theRow()).toMatchObject({ status: 'failed' });
+    expect(theRow().execution_result).toMatchObject({ error: 'CONTACT_GOVERNANCE_UNAVAILABLE_EXHAUSTED', response: { contact_governance_unavailable_attempts: 5, sent: false } });
+    expect(notifyCommunityAi).toHaveBeenCalledWith(expect.objectContaining({ action_id: 'act-1', event_type: 'failed' }));
+    expect(sim.sends).toBe(0);
+  });
+
+  it('CONTROL: a real suppression stays TERMINAL (skipped CONTACT_SUPPRESSED), nothing sent, nothing recorded as retryable', async () => {
+    db.actions = [row({ status: 'approved' })];
+    gate.mockResolvedValueOnce({ allowed: false, code: 'CONTACT_SUPPRESSED', reason: 'suppressed', store: 'contact_suppressions' });
+    const out = await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true });
+    expect(out).toMatchObject({ ok: false, status: 'skipped', reason: 'CONTACT_SUPPRESSED' });
+    expect(theRow()).toMatchObject({ status: 'skipped', skip_reason: 'CONTACT_SUPPRESSED' });
+    expect(theRow().execution_result?.contact_governance_unavailable_attempts).toBeUndefined();
+    expect(sim.sends).toBe(0);
+  });
+
+  it('CONTROL: an unidentifiable recipient stays TERMINAL (skipped CONTACT_IDENTITY_UNRESOLVED)', async () => {
+    db.actions = [row({ status: 'approved' })];
+    gate.mockResolvedValueOnce({ allowed: false, code: 'CONTACT_IDENTITY_UNRESOLVED', reason: 'no_identity' });
+    await executeAction(row({ status: 'approved' }) as any, true, { source: 'auto', persist: true });
+    expect(theRow()).toMatchObject({ status: 'skipped', skip_reason: 'CONTACT_IDENTITY_UNRESOLVED' });
+    expect(sim.sends).toBe(0);
+  });
+});

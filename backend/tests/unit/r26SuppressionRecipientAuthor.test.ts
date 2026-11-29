@@ -276,7 +276,9 @@ describe('unresolvable identity fails CLOSED', () => {
   it('an unreadable engagement store is UNAVAILABLE (transient, fail-closed), never an allow', async () => {
     db.failures.engagement_messages = { code: '42501', message: 'permission denied' };
     const r = await executeAction(action(), true, { source: 'manual' });
-    expect(r).toMatchObject({ ok: false, status: 'skipped', reason: 'CONTACT_GOVERNANCE_UNAVAILABLE' });
+    // W-9 (Agent C 2026-11-29): an unreadable store is NOT a decision - a non-terminal 'blocked' (never persisted as a
+    // terminal skip; the row stays re-executable). Fail-closed is unchanged: nothing is sent.
+    expect(r).toMatchObject({ ok: false, status: 'blocked', reason: 'CONTACT_GOVERNANCE_UNAVAILABLE', response: { pre_send_unavailable: 'contact_governance' } });
     expect(sideEffects()).toBe(0);
   });
 
