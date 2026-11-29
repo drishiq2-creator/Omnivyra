@@ -7,8 +7,9 @@ import path from 'path';
  * evaluates exactly these bytes in the page (the extension vendors the same bytes, pinned by sha256 on both sides -
  * backend/tests/unit/salesNavPageReader.shared.test.ts).
  *
- * The script is EVALUATED (page.evaluate over CDP), not injected as a <script> tag: a page Content-Security-Policy
- * blocks an inline script tag but not a DevTools-protocol evaluation (unverified against the live site).
+ * The script is EVALUATED over CDP (Runtime.evaluate in an isolated world), not injected as a <script> tag: a page
+ * Content-Security-Policy blocks an inline script tag but not a DevTools-protocol evaluation (unverified against the
+ * live site).
  *
  * PACKAGING: tsconfig.worker.json compiles only the backend TypeScript, so lib/salesnav/*.js reaches the worker image
  * ONLY through `COPY lib/salesnav ./lib/salesnav` in Dockerfile.worker (Agent E, 2026-11-28; pinned by
@@ -47,11 +48,12 @@ export function loadSalesNavReaderScript(dirs: string[] = salesNavReaderDirs()):
  * A page-script expression that installs the reader, runs `call` (which sees the reader as `R`), and REMOVES the
  * reader's two globals again before returning, so they do not stay on the page.
  *
- * page.evaluate runs in the page's MAIN world, unlike the extension's isolated content script. So if the page already
- * defines either global (a page impersonating the reader), the expression answers null and runs nothing: the reader
- * would otherwise return early and the page's own object would answer. Every caller treats null as fail-closed
- * (identity unreadable; page unconfirmed). LIMIT: the page's own scripts still share that world and could tamper
- * with DOM built-ins. The extension avoids this with its isolated world; this worker path cannot.
+ * Agent E (RESULT-REPORTING.md section 2): the expression is evaluated ONLY in a fresh CDP ISOLATED WORLD
+ * (browserSecurity/isolatedPageEval.ts) - the same separation the extension's content script has - never in the
+ * page's main world, so page scripts cannot see or tamper with the reader, its globals or its built-ins. (In the
+ * main world the "already defined" guard below was bypassable with an accessor property; a fresh world has no page
+ * globals, so the guard is now only a harmless check.) Every caller treats null as fail-closed (identity unreadable;
+ * page unconfirmed).
  */
 export function readerExpression(script: string, call: string): string {
   return '(function () {\n'

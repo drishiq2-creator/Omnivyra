@@ -1,6 +1,12 @@
 import { canonicalMemberId } from '../salesNav/contract';
 import { loadSalesNavReaderScript, readerExpression } from './salesNavReaderScript';
 import { RPA_LINKEDIN_PLATFORM } from './rpaProviderAccountResolver';
+import { detectLoginWall } from './rpaLoginWall';
+import type { IsolatedEvalResult } from '../browserSecurity/isolatedPageEval';
+import { parseUntrustedJson } from '../browserSecurity/pageReadResult';
+import { isAllowedNavigation, type BrowsingPurpose } from '../browserSecurity/navigationPolicy';
+import { navigationVerdict, type SecureBrowsingTarget } from '../browserSecurity/secureBrowserContext';
+import { memberFromServerBytes, reconcileMember } from '../browserSecurity/serverIdentity';
 
 /**
  * Workstream B, SESSION-STORE-ACTIVATION prerequisite 1 (worker side): before a RESTORED session is used, the account
@@ -63,28 +69,86 @@ export function checkRpaSessionAccountIdentity(
   return UNVERIFIABLE;
 }
 
-type EvaluatingPage = { evaluate: (expression: string) => Promise<unknown> };
+/** What the identity read needs: the isolated-world evaluator (browserSecurity/isolatedPageEval). */
+type IdentityEvaluator = { evaluateJson: (expression: string) => Promise<IsolatedEvalResult> };
 
-/** Read the page's identity signal. Never throws; never interacts with the page. */
+/**
+ * Read the page's identity signal - in a CDP ISOLATED WORLD only (Agent E: a main-world read could be forged by page
+ * scripts). Never throws; never interacts with the page. No evaluator, a failed / oversized / malformed result -> no
+ * member (unreadable).
+ */
 export async function observeRpaPageIdentity(
-  platform: string, page: EvaluatingPage, readerScript: () => string | null = loadSalesNavReaderScript,
+  platform: string, evaluator: IdentityEvaluator | null | undefined, readerScript: () => string | null = loadSalesNavReaderScript,
 ): Promise<RpaPageIdentitySignal> {
   const p = typeof platform === 'string' ? platform.trim().toLowerCase() : '';
   if (p !== RPA_LINKEDIN_PLATFORM) return { kind: 'none' };
   const script = readerScript();
-  if (!script || !page || typeof page.evaluate !== 'function') return { kind: 'linkedin_member', memberUrn: null };
+  if (!script || !evaluator || typeof evaluator.evaluateJson !== 'function') return { kind: 'linkedin_member', memberUrn: null };
   try {
-    const v = await page.evaluate(readerExpression(script, 'R.readMemberUrn(document)'));
-    return { kind: 'linkedin_member', memberUrn: typeof v === 'string' ? v : null };
+    const res = await evaluator.evaluateJson(readerExpression(script, 'R.readMemberUrn(document)'));
+    if (res.ok === false) return { kind: 'linkedin_member', memberUrn: null };
+    const parsed = parseUntrustedJson(res.json, 1_024);
+    const v = parsed.ok ? parsed.value : null;
+    return { kind: 'linkedin_member', memberUrn: typeof v === 'string' && v.length <= 200 ? v : null };
   } catch {
     return { kind: 'linkedin_member', memberUrn: null };
   }
 }
 
-/** observe + check, for the runner. */
+/** observe + check. */
 export async function verifyRpaSessionIdentity(
-  platform: string, boundProviderAccountId: string, page: EvaluatingPage,
+  platform: string, boundProviderAccountId: string, evaluator: IdentityEvaluator | null | undefined,
+  readerScript: () => string | null = loadSalesNavReaderScript,
 ): Promise<RpaIdentityVerdict> {
   if (!RPA_IDENTITY_PROBED_PLATFORMS.has(String(platform ?? '').trim().toLowerCase())) return UNVERIFIABLE;
-  return checkRpaSessionAccountIdentity(platform, boundProviderAccountId, await observeRpaPageIdentity(platform, page));
+  return checkRpaSessionAccountIdentity(platform, boundProviderAccountId, await observeRpaPageIdentity(platform, evaluator, readerScript));
+}
+
+export type NeutralIdentityOutcome =
+  | RpaIdentityVerdict
+  | { readonly verdict: 'login_wall'; readonly code: 'RPA_SESSION_LOGIN_WALL' }
+  | { readonly verdict: 'navigation_refused'; readonly code: 'RPA_IDENTITY_PAGE_NOT_ALLOWED' }
+  | { readonly verdict: 'navigation_failed'; readonly code: 'RPA_IDENTITY_PAGE_UNCONFIRMED' };
+
+/**
+ * Agent E (5th review finding 3; register E-Q3): verify WHO is logged in on a NEUTRAL page of the provider - never on
+ * the target. One navigation to `identityPage` (RPA_IDENTITY_PAGE / SALESNAV_IDENTITY_PAGE), every hop checked
+ * against the purpose's navigation allow-list, a login wall detected from the final URL, then the identity read in
+ * an isolated world. The TARGET is never requested here; only a 'match' lets the caller go on to it.
+ */
+export async function verifyIdentityOnNeutralPage(
+  target: SecureBrowsingTarget, input: {
+    readonly platform: string; readonly boundProviderAccountId: string; readonly purpose: BrowsingPurpose;
+    readonly identityPage: string; readonly navTimeoutMs?: number; readonly readerScript?: () => string | null;
+  },
+): Promise<NeutralIdentityOutcome> {
+  if (!RPA_IDENTITY_PROBED_PLATFORMS.has(String(input.platform ?? '').trim().toLowerCase())) return UNVERIFIABLE;
+  if (!isAllowedNavigation(input.purpose, input.identityPage)) return { verdict: 'navigation_refused', code: 'RPA_IDENTITY_PAGE_NOT_ALLOWED' };
+  const nav = await target.navigate(input.identityPage, input.navTimeoutMs ?? 30_000);
+  const v = navigationVerdict(input.purpose, nav);
+  if (v.verdict === 'off_allowlist') return { verdict: 'navigation_refused', code: 'RPA_IDENTITY_PAGE_NOT_ALLOWED' };
+  const landed = nav.networkUrl ?? nav.pageUrl;
+  if (detectLoginWall(input.platform, { url: landed }).loginWall || detectLoginWall(input.platform, { url: nav.pageUrl }).loginWall) {
+    return { verdict: 'login_wall', code: 'RPA_SESSION_LOGIN_WALL' };
+  }
+  // review LOW 9: a TRANSPORT failure on the neutral page (no response, HTTP >= 400, a URL that changed under us, or a
+  // body that could not be read) is navigation_failed - retryable, the target was never visited. An identity that
+  // was READ and is wrong / absent stays terminal (mismatch / unreadable).
+  if (v.verdict !== 'ok') return { verdict: 'navigation_failed', code: 'RPA_IDENTITY_PAGE_UNCONFIRMED' };
+  if (nav.serverBytes?.readFailed === true) return { verdict: 'navigation_failed', code: 'RPA_IDENTITY_PAGE_UNCONFIRMED' };
+  // Agent E (review MEDIUM 2): the member is read from the SERVER's bytes (document body / voyager "me" responses) in
+  // Node; the DOM-derived member (isolated world) is untrusted and can only refuse: missing server identity or a DOM
+  // member that disagrees with it -> unreadable.
+  const readerScript = input.readerScript ?? loadSalesNavReaderScript;
+  const serverMember = memberFromServerBytes(nav.serverBytes, readerScript);
+  const dom = await observeRpaPageIdentity(input.platform, target.evaluator, readerScript);
+  const domMember = dom.kind === 'linkedin_member' ? dom.memberUrn : null;
+  // re-review LOW 1: the server naming ANOTHER account is a mismatch FIRST (-> the fenced wipe), before any DOM
+  // reconciliation - a forged DOM must never turn an account_mismatch wipe into a terminal unreadable with no wipe
+  if (serverMember) {
+    const serverVerdict = checkRpaSessionAccountIdentity(input.platform, input.boundProviderAccountId, { kind: 'linkedin_member', memberUrn: serverMember });
+    if (serverVerdict.verdict === 'mismatch') return serverVerdict;
+  }
+  const { member } = reconcileMember(serverMember, domMember);
+  return checkRpaSessionAccountIdentity(input.platform, input.boundProviderAccountId, { kind: 'linkedin_member', memberUrn: member });
 }

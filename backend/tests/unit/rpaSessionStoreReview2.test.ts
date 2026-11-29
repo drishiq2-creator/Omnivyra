@@ -97,6 +97,7 @@ jest.mock('../../services/rpaWorker/selectorResolver', () => ({ resolveSelector:
 const store = require('../../services/rpaWorker/rpaSessionStore');
 const saveRoute = require('../../../pages/api/rpa/auth/save-session').default;
 const { runRpaScript } = require('../../services/rpaWorker/rpaPlaywrightRunner');
+const { secureBrowserDouble } = require('../helpers/secureBrowserDouble');
 /* eslint-enable @typescript-eslint/no-var-requires */
 
 const ORG_A = '00000000-0000-0000-0000-0000000000a1';
@@ -251,10 +252,9 @@ describe('S3-5: a wipe is fenced on the session row version the caller observed'
       screenshot: jest.fn(async () => Buffer.from('')),
       close: jest.fn(async () => undefined),
     });
-    const browserWith = (p: unknown) => ({
-      newContext: jest.fn(async () => ({ newPage: async () => p, close: async () => undefined })),
-      close: jest.fn(async () => undefined),
-    });
+    // Agent E: the runner opens its page through browserSecurity/createSecureContext; the double adds those surfaces.
+    // The login wall is now seen on the NEUTRAL identity page, before the target (5th review finding 3).
+    const browserWith = (p: unknown) => secureBrowserDouble(p).browser;
     mockLaunch.mockResolvedValue(browserWith(pageAt('https://www.linkedin.com/login')));
     // While the run is on the page (old session), the user completes a fresh login.
     onGoto = async () => { await tick(); await store.saveRpaSession(K(ORG_A), FRESH, undefined, as('user-1')); };
