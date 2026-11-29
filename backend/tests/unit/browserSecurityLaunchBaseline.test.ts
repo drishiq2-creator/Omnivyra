@@ -367,7 +367,74 @@ if (requirement === 'fail') {
 const describeChromium = requirement === 'run' ? describe : describe.skip;
 // Both browsers get these, so the ONLY difference between protected and control is the baseline's proxy.
 const LNA_OFF = '--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights';
-const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
+
+/**
+ * Final-assurance LOW (Agent E): the real-browser tests must NEVER skip because the process is root - a root CI
+ * container would otherwise pass silently. PURE: as root they run under the audited opt-out (and assert the
+ * baseline's root behaviour, with the refusal as its control); as non-root, sandboxed. There is no skip outcome.
+ */
+type RealBrowserMode = 'sandboxed' | 'root_opt_out';
+function realBrowserMode(isRoot: boolean): RealBrowserMode {
+  return isRoot ? 'root_opt_out' : 'sandboxed';
+}
+/** PURE: the /proc environ check runs on EVERY Linux run (CI or not); off Linux it is skipped with a stated reason. */
+function procEnvironPlan(platform: NodeJS.Platform): { readonly run: true } | { readonly run: false; readonly reason: string } {
+  return platform === 'linux'
+    ? { run: true }
+    : { run: false, reason: `the /proc environ check needs Linux /proc (platform=${platform}); it runs in the Linux CI job. Launchability with the scrubbed env is still asserted here` };
+}
+/**
+ * The baseline a real-browser test launches with, for THIS process's uid. As root: built under the explicit opt-out,
+ * asserted to be the unsandboxed opt-out, the opt-out key asserted absent from the browser env, and the same purpose
+ * WITHOUT the opt-out asserted refused (control). `getuid` is injectable so the root path is proven on any machine.
+ */
+async function realBaselineFor(purpose: string, isRoot: boolean, getuid?: () => number) {
+  const base: Record<string, string | undefined> = { ...process.env };
+  delete base[UNSANDBOXED_ROOT_OPT_OUT_ENV];
+  const mode = realBrowserMode(isRoot);
+  const env = mode === 'root_opt_out' ? { ...base, [UNSANDBOXED_ROOT_OPT_OUT_ENV]: 'true' } : base;
+  const b = await buildBrowserLaunchBaseline({ purpose, env, ...(getuid ? { getuid } : {}) });
+  if (!b.ok) throw new Error(`baseline refused: ${(b as { code?: string }).code}`);
+  expect(b.launch.env[UNSANDBOXED_ROOT_OPT_OUT_ENV]).toBeUndefined();
+  if (mode === 'root_opt_out') {
+    expect(b.sandbox.kind).toBe('unsandboxed_root_opt_out');
+    expect(b.launch.chromiumSandbox).toBe(false);
+    const refused = await buildBrowserLaunchBaseline({ purpose, env: base, ...(getuid ? { getuid } : {}) });
+    expect(refused).toEqual({ ok: false, code: 'BROWSER_BASELINE_UNSANDBOXED_ROOT', purpose });
+  } else {
+    expect(b.launch.chromiumSandbox).toBe(true);
+  }
+  return b;
+}
+
+describe('real-browser block: never a silent pass (root / CI / platform)', () => {
+  it('every uid gets a RUN mode, never a skip (root -> the audited opt-out)', () => {
+    expect(realBrowserMode(true)).toBe('root_opt_out');
+    expect(realBrowserMode(false)).toBe('sandboxed');
+  });
+  it('CI=true + root: the root path really builds the opt-out baseline and proves its refusal control (simulated uid 0)', async () => {
+    const b = await realBaselineFor('html-to-pdf', true, () => 0);
+    expect(b.ok && b.launch.chromiumSandbox).toBe(false);
+    if (b.ok) await b.close();
+    // control: the non-root path under the same helper is sandboxed
+    const n = await realBaselineFor('html-to-pdf', false, () => 10001);
+    expect(n.ok && n.launch.chromiumSandbox).toBe(true);
+    if (n.ok) await n.close();
+  });
+  it('the /proc environ check runs on Linux whatever CI says; off Linux it states why', () => {
+    expect(procEnvironPlan('linux')).toEqual({ run: true });
+    const off = procEnvironPlan('win32');
+    expect(off.run).toBe(false);
+    expect((off as { reason: string }).reason).toMatch(/needs Linux \/proc/);
+  });
+  it('source pin: no uid-conditional skip remains in this file (control: the pattern matches the old form)', () => {
+    const src = fs.readFileSync(__filename, 'utf8');
+    const UID_SKIP = new RegExp(['is', '_?', 'root', '\\s*\\?\\s*it\\.skip'].join(''), 'i');
+    expect(UID_SKIP.test(['(is', 'Root ? it.skip : it)'].join(''))).toBe(true);
+    expect(UID_SKIP.test(src)).toBe(false);
+  });
+});
 
 describeChromium('real Chromium under the baseline (synthetic, loopback only)', () => {
   jest.setTimeout(90_000);
@@ -385,10 +452,10 @@ describeChromium('real Chromium under the baseline (synthetic, loopback only)', 
     return PW.chromium.launch({ headless: true, timeout: 60_000, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, ...extra, args: [...((extra.args as string[]) ?? []), LNA_OFF, `--omnivyra-baseline-test=${marker}`] });
   }
 
-  (isRoot ? it.skip : it)('render class (html-to-pdf): a remote <img> in setContent HTML never leaves; control: without the proxy it does', async () => {
+  it(`render class (html-to-pdf, mode=${realBrowserMode(IS_ROOT)}): a remote <img> in setContent HTML never leaves; control: without the proxy it does`, async () => {
     const html = `<!doctype html><html><body><img src="http://127.0.0.1:${port}/logo.png"><img src="https://127.0.0.1:${port}/x.png"></body></html>`;
-    const b = await buildBrowserLaunchBaseline({ purpose: 'html-to-pdf', env: process.env });
-    if (!b.ok) throw new Error(`baseline refused: ${(b as { code?: string }).code}`);
+    const b = await realBaselineFor('html-to-pdf', IS_ROOT);
+    if (!b.ok) throw new Error('unreachable: realBaselineFor throws on a refusal');
     let browser: any = null;
     try {
       browser = await launch({ chromiumSandbox: b.launch.chromiumSandbox, env: b.launch.env, proxy: b.launch.proxy, args: [...b.launch.extraArgs] }, randomUUID());
@@ -411,11 +478,11 @@ describeChromium('real Chromium under the baseline (synthetic, loopback only)', 
     } finally { await control.close().catch(() => undefined); }
   });
 
-  (isRoot ? it.skip : it)('the scrubbed env and the sandbox decision are launchable; on Linux the browser\'s /proc environ holds no secret (control: the default env does)', async () => {
+  it(`the scrubbed env and the sandbox decision are launchable (mode=${realBrowserMode(IS_ROOT)}); on Linux the browser's /proc environ holds no secret (control: the default env does)`, async () => {
     const SENTINEL_KEY = 'OMNIVYRA_BASELINE_SENTINEL_SECRET';
     process.env[SENTINEL_KEY] = 'baseline-sentinel-value';
-    const b = await buildBrowserLaunchBaseline({ purpose: 'rpa-env-probe', env: process.env });
-    if (!b.ok) throw new Error(`baseline refused: ${(b as { code?: string }).code}`);
+    const b = await realBaselineFor('rpa-env-probe', IS_ROOT);
+    if (!b.ok) throw new Error('unreachable: realBaselineFor throws on a refusal');
     expect(b.launch.env[SENTINEL_KEY]).toBeUndefined();
     const markerA = randomUUID();
     const markerB = randomUUID();
@@ -425,8 +492,10 @@ describeChromium('real Chromium under the baseline (synthetic, loopback only)', 
       scrubbed = await launch({ chromiumSandbox: b.launch.chromiumSandbox, env: b.launch.env, proxy: b.launch.proxy, args: [...b.launch.extraArgs] }, markerA);
       expect(scrubbed.isConnected()).toBe(true);
       await (await scrubbed.newPage()).setContent('<p>ok</p>');
-      if (process.platform !== 'linux') {
-        console.info('[browserSecurityLaunchBaseline] /proc environ check runs on Linux only (CI); launchability proven here');
+      const plan = procEnvironPlan(process.platform);
+      if (plan.run === false) {
+        // Never reached on Linux (procEnvironPlan('linux') is always run, pinned above), so CI on Linux cannot skip.
+        console.info(`[browserSecurityLaunchBaseline] /proc environ check SKIPPED: ${(plan as { reason: string }).reason}`);
         return;
       }
       inherited = await launch({ chromiumSandbox: b.launch.chromiumSandbox }, markerB);
