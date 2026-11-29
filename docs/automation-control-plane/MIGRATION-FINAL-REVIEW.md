@@ -233,7 +233,8 @@ rollback). Nothing committed in wsD3.
 
 | Migration | Sha | Verdict |
 |---|---|---|
-| 20270315000110 + `rollbacks/outreach_recipient_safeguard_rollback.sql` | `0c47442c6` | **YES**, with **F110-1 to be fixed in place before any apply** (it is applied nowhere) |
+| 20270315000110 + `rollbacks/outreach_recipient_safeguard_rollback.sql` | `0c47442c6` | YES with F110-1 open - **superseded** by the edit at `0453d1c7f` (10.5) |
+| 20270315000110 + rollback | **`0453d1c7f`** | **YES** (F110-1/2/3 closed; section 10.5) |
 
 ### 10.2 Checklist (memory `feedback_migration_review_checklist.md`)
 
@@ -292,3 +293,34 @@ Tool `C:/omnivyra-archive/tools/agentF/f3d-110-review.sh`, log
   any live reservation younger than the largest configured window (or 90 days).
 - **F110-3 (INFO).** The postcondition checks no column-level privilege on `outreach_recipient_policies` for
   `service_role` (the live state is correct: no column ACL exists).
+
+### 10.5 Round 4e re-review @ `0453d1c7f` (Agent D's in-place fix of F110-1/2/3; parent `0c47442c6`): **YES**
+
+`git diff 0c47442c6 0453d1c7f -- supabase/` touches only the migration and its rollback (plus D's real-schema test):
+- **F110-1 closed.** Table CHECK adds `array_position(recipient_keys, NULL) IS NULL AND
+  strpos(array_to_string(recipient_keys, ''), ',') = 0` before the join test; the function validates every element on
+  its own (`EXISTS (SELECT 1 FROM unnest(p_recipient_keys) k WHERE k IS NULL OR k !~ '^[0-9a-f]{64}$')`).
+- **F110-2 closed.** The rollback guard counts live reservations younger than `greatest(90 days, the largest window in
+  any policy row)` after locking BOTH tables ACCESS EXCLUSIVE; the message names the window.
+- **F110-3 closed.** The postcondition now proves, per column, service_role SELECT/INSERT/UPDATE on every policy column
+  and no column-level REFERENCES, and SELECT on every ledger column. (It enumerates columns through
+  `information_schema.columns`, which shows the applier only the columns it may see; the applier is the owner, so it
+  sees all. Not a finding.)
+- Nothing else changed (no grant, lock, timeout, function config or rollback-order change).
+
+Replay: throwaway local PG17, whole chain 20270312* .. 20270315000110 from `C:/tmp/wsD3` @ `0453d1c7f`
+(`tpig-local-replay.py start ... 55595`, no failed file; stopped and removed). Tool
+`C:/omnivyra-archive/tools/agentF/f3e-110-rereview.sh`, log `agentF-f3e-110-rereview.log` (replay
+`agentF-f3e-replay-start.log`): **44/44 CHECK OK, FAILS=0**.
+- forward + idempotent re-run == S110 `114cc97afb80317edcd502a4ae8b3675`; every grant check of 10.2 passes again,
+  including under the worst default ACL;
+- **F110-1 probes now refused:** a NULL element -> function 22023 and table CHECK `outreach_recipient_sends_keys_check`;
+  a comma-joined element -> the same two refusals; control: a clean two-key array is still admitted;
+- **F110-2:** with live reservations the rollback refuses (3 live) and changes nothing; a **31-day** and an **89-day**
+  live reservation now each **block** the rollback; control: at **91 days** (outside every window) it runs;
+- **F110-3:** service_role holds SELECT/INSERT/UPDATE on every policy column, no role holds a column-level REFERENCES
+  (or anon SELECT / authenticated UPDATE); **red control:** the migration's own `$verify$` block, extracted from the file
+  and run after a planted `GRANT REFERENCES (organization_id)`, RAISES "column-level REFERENCES on
+  outreach_recipient_policies" (rolled back; no grant left);
+- clean rollback == pre-image S0 `fc967abdf18dda8d7a3b649f9c2015cb`; re-apply == S110.
+- `check-migration-quality` in wsD3 @ `0453d1c7f`: OK (146 new valid).
