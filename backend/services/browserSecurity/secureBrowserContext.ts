@@ -104,6 +104,18 @@ export interface CreateSecureContextOptions {
 
 const hostOf = (url: string) => { try { return new URL(url).hostname; } catch { return ''; } };
 
+/**
+ * re-review LOW 3: a response whose body may be used as SERVER identity: LinkedIn's own API host ONLY
+ * (https://www.linkedin.com, default port) and the voyager "me" path - never another allowed host (*.licdn.com, a
+ * static CDN that could serve attacker-controlled JSON) and never linkedin.com without www.
+ */
+export function isVoyagerMeResponseUrl(url: string): boolean {
+  let u: URL;
+  try { u = new URL(url); } catch { return false; }
+  if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'www.linkedin.com' || u.port || u.username || u.password) return false;
+  return /^\/voyager\/api\/me(\/|$)/.test(u.pathname);
+}
+
 /** A service worker's main / imported script fetch (`Service-Worker: script`) or a request issued by a worker. */
 export function isServiceWorkerRequest(req: any): boolean {
   try {
@@ -176,7 +188,7 @@ export async function createSecureContext(browser: any, opts: CreateSecureContex
     context.on('response', (res: any) => {
       try {
         if (!meBodies || res.frame().page() !== page) return;
-        if (!/^\/voyager\/api\/me(\/|$)/.test(new URL(String(res.url())).pathname)) return;
+        if (!isVoyagerMeResponseUrl(String(res.url()))) return;
         meBodies.push(res.text().then((t: string) => (typeof t === 'string' && t.length <= SERVER_BYTES_MAX_CHARS ? t : null), () => null));
       } catch { /* a response without a frame (service worker) is never identity */ }
     });

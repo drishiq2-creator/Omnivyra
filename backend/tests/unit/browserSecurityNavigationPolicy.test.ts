@@ -8,7 +8,7 @@ import {
   isAllowedNavigation, isAllowedRpaTarget, isAllowedSubresourceHost, isIpLiteralHost, redactUrlsInText, REDACT_INPUT_MAX_CHARS,
   RPA_IDENTITY_PAGE, SALESNAV_IDENTITY_PAGE,
 } from '../../services/browserSecurity/navigationPolicy';
-import { guardVerdict, navigationVerdict, requestAllowed } from '../../services/browserSecurity/secureBrowserContext';
+import { guardVerdict, isVoyagerMeResponseUrl, navigationVerdict, requestAllowed } from '../../services/browserSecurity/secureBrowserContext';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { scanSource } = require(path.join(__dirname, '..', '..', '..', 'scripts', 'check-outbound-ssrf.js'));
@@ -100,6 +100,25 @@ describe('guardVerdict: every frame, one page (review MEDIUM 3)', () => {
     expect(guardVerdict('salesnav_read', req(LIST, { nav: true, owner: other }), page)).toBe(false);
     expect(guardVerdict('salesnav_read', req(LIST, { nav: true, noFrame: true }), page)).toBe(false);
     expect(guardVerdict('salesnav_read', req(LIST, { nav: true }), null)).toBe(false);
+  });
+});
+
+describe('isVoyagerMeResponseUrl (re-review LOW 3)', () => {
+  it('CONTROL: LinkedIn\'s own voyager "me" API is a server-identity source', () => {
+    expect(isVoyagerMeResponseUrl('https://www.linkedin.com/voyager/api/me')).toBe(true);
+    expect(isVoyagerMeResponseUrl('https://www.linkedin.com/voyager/api/me?x=1')).toBe(true);
+  });
+  it.each([
+    'https://static.licdn.com/voyager/api/me',
+    'https://media.licdn.com/voyager/api/me',
+    'https://linkedin.com/voyager/api/me',
+    'https://www.linkedin.com:8443/voyager/api/me',
+    'http://www.linkedin.com/voyager/api/me',
+    'https://www.linkedin.com/voyager/api/meX',
+    'https://www.linkedin.com/sales/voyager/api/me',
+    'https://evil.example/voyager/api/me',
+  ])('%s is NOT a server-identity source', (url) => {
+    expect(isVoyagerMeResponseUrl(url)).toBe(false);
   });
 });
 
