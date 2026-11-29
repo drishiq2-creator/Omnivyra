@@ -130,9 +130,9 @@ export function buildDistributedRunnerStepBuilders<TCtx>(
     steps: import('@/backend/services/orchestration/recovery/replayContinuationEngine').ReplayableWorkflowStep<TCtx>[];
     context: TCtx;
   } | null = null;
-  // round 4 N-1: the step arrays whose BUILDER opted in (WorkflowStepBuilderOutput.runsClaimedExecutions), keyed by the
-  // exact array handed to the runner - no per-entry mutable slot that a concurrent claim could overwrite
-  const optedInSteps = new WeakSet<object>();
+  // round 4 N-1 / M-2: the opt-in of the BUILDER that built a step (WorkflowStepBuilderOutput.runsClaimedExecutions)
+  // is carried ON each step object (markOptedIn) - no per-entry mutable slot a concurrent claim could overwrite, and
+  // it survives a caller copying / re-ordering the array; a foreign or re-created step carries no mark.
 
   async function dispatch(input: {
     queueEntry: import('./distributedTypes').QueueEntry;
@@ -202,7 +202,7 @@ export function buildDistributedRunnerStepBuilders<TCtx>(
         stepCount: out.steps.length,
         chainLength: hydrated.restored?.chain.length ?? 0,
       });
-      if (out.runsClaimedExecutions === true) optedInSteps.add(out.steps);
+      if (out.runsClaimedExecutions === true) for (const st of out.steps) markOptedIn(st);
       lastBuild = { queueEntryId, steps: out.steps, context: out.context };
       return out;
     } catch (err) {
@@ -223,7 +223,7 @@ export function buildDistributedRunnerStepBuilders<TCtx>(
     // round 4: steps from a REGISTERED builder - the runner may hand the claim's lease over (distributedExecutionRunner),
     // and (R-2) only for an entry whose builder OPTED IN; every other registry type keeps the 69eefa570 path
     runsClaimedExecutions: true,
-    claimsEntry: (input) => optedInSteps.has(input.steps),
+    claimsEntry: (input) => allStepsOptedIn(input.steps),
     async buildSteps(input) {
       const r = await dispatch({ queueEntry: input.queueEntry });
       return r.steps;
@@ -233,4 +233,22 @@ export function buildDistributedRunnerStepBuilders<TCtx>(
       return r.context;
     },
   };
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Round 4 M-2 — the per-step opt-in mark (set ONLY here)
+// ────────────────────────────────────────────────────────────────────
+
+/** Module-private, non-enumerable: a spread / JSON copy of a step drops it, so a re-created step is never trusted. */
+const OPTED_IN = Symbol('workflowBridge.runsClaimedExecutions');
+
+function markOptedIn(step: object): void {
+  if (!Object.prototype.hasOwnProperty.call(step, OPTED_IN)) {
+    Object.defineProperty(step, OPTED_IN, { value: true, enumerable: false, configurable: false, writable: false });
+  }
+}
+
+/** Fail closed: true only when there is at least one step and EVERY step was marked by an opted-in build. */
+export function allStepsOptedIn(steps: readonly unknown[]): boolean {
+  return steps.length > 0 && steps.every((st) => !!st && typeof st === 'object' && (st as Record<symbol, unknown>)[OPTED_IN] === true);
 }

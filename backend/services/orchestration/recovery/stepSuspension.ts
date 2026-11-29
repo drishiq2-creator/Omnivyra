@@ -96,21 +96,22 @@ function markerOf(progress: unknown): AwaitingExternalMarker | null {
 
 /**
  * The suspension marker of an execution that is 'waiting' on an external outcome. null = not suspended on an external
- * outcome; 'unreadable' = the store did not answer or the markers contradict each other (callers must NOT treat that
- * as "not suspended").
+ * outcome; 'unreadable' = the store did not answer (TRANSIENT: retry later; never "not suspended");
+ * 'contradictory' = the persisted markers contradict each other (PERMANENT - they never change: the sweep fails the
+ * execution terminal, failContradictedSuspension; never success, never a guess).
  *
  * NO single checkpoint is trusted by position (round 4 R-4 / N-3): replay_checkpoint_id is bumped best-effort and
  * takenAt comes from whichever worker's clock wrote it - the table has no monotonic per-execution sequence
  * (20260808_thread_runtime_executions.sql: checkpoint_id text, taken_at = caller time). Instead every marker of a
  * step that is still PENDING (not in any checkpoint's completed set) is considered:
- *   - they must name ONE step, and at most one run id - else 'unreadable';
+ *   - they must name ONE step, and at most one run id - else 'contradictory' (round 4 M-1);
  *   - the deadline is the EARLIEST one and suspendedAt the earliest, so clock skew can only bring a timeout forward,
  *     never postpone it; runId is the non-null one; resume / lastObserved / checkpointId come from the newest by
  *     takenAt (the resume settings are identical across re-suspensions; the checkpoint id only names the dedup key).
  */
 export async function readSuspensionMarker(
   store: Pick<ExecutionStore, 'getCheckpoint' | 'listCheckpoints'>, exec: Pick<ExecutionRecord, 'executionId' | 'executionStatus' | 'replayCheckpointId'>,
-): Promise<{ checkpointId: string; marker: AwaitingExternalMarker } | null | 'unreadable'> {
+): Promise<{ checkpointId: string; marker: AwaitingExternalMarker } | null | 'unreadable' | 'contradictory'> {
   if (exec.executionStatus !== 'waiting') return null;
   let all;
   try { all = await store.listCheckpoints(exec.executionId); } catch { return 'unreadable'; }
@@ -122,9 +123,9 @@ export async function readSuspensionMarker(
     if (m && !completed.has(m.stepId)) found.push({ checkpointId: c.checkpointId, takenAt: c.takenAt, marker: m });
   }
   if (found.length === 0) return null;
-  if (new Set(found.map((f) => f.marker.stepId)).size !== 1) return 'unreadable';
+  if (new Set(found.map((f) => f.marker.stepId)).size !== 1) return 'contradictory';
   const runIds = new Set(found.map((f) => f.marker.ref.runId).filter((r): r is string => r !== null));
-  if (runIds.size > 1) return 'unreadable';
+  if (runIds.size > 1) return 'contradictory';
   let newest = found[0];
   for (const f of found) if (f.takenAt >= newest.takenAt) newest = f;
   const deadlines = found.map((f) => f.marker.deadlineAt).filter((d): d is string => d !== null).sort();
@@ -207,9 +208,24 @@ export async function suspendedResumeGate(
   if (exec.executionStatus !== 'waiting') return `claimed_execution_not_runnable:${exec.executionStatus}`;
   const sus = await readSuspensionMarker(store, exec);
   if (sus === 'unreadable') return 'suspension_marker_unreadable';
+  if (sus === 'contradictory') return 'suspension_marker_contradictory';
   if (!sus) return 'claimed_execution_not_runnable:waiting_without_marker';
   if (!input.resumeSuspended) return `suspended: ${sus.marker.stepId} awaits ${sus.marker.ref.type}`;
   if (!input.stepIds.includes(sus.marker.stepId)) return `suspended: ${sus.marker.stepId} not in the built steps`;
   const claim = await claimFromWaiting(store, exec.executionId, 'running');
   return claim === 'claimed' ? null : `suspension_resume_not_claimed:${claim}`;
+}
+
+/** Round 4 M-1: the failure_reason of an execution whose persisted suspension markers contradict each other. */
+export const SUSPENSION_CONTRADICTION_REASON = 'terminal:suspension_contradiction';
+
+/**
+ * Round 4 M-1: a PERMANENT contradiction (readSuspensionMarker 'contradictory') would otherwise wedge the execution
+ * forever (the gate, the waker and the reconciler all leave a suspended execution alone). It is failed terminal with
+ * the same compare-and-set out of 'waiting' as a resume or a cancel, so of concurrent sweeps exactly one does it.
+ */
+export async function failContradictedSuspension(
+  store: ExecutionStore, executionId: string,
+): Promise<'claimed' | 'not_waiting' | 'unreadable'> {
+  return claimFromWaiting(store, executionId, 'failed', { failureReason: SUSPENSION_CONTRADICTION_REASON });
 }

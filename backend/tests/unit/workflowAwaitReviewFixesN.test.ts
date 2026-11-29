@@ -5,7 +5,7 @@
  *        browser_extraction, one non-opted type) - the browser_extraction execution runs (never stranded 'pending'),
  *        the other gets no hand-over; a claim's lease nothing took over is released at once.
  *   N-3  the suspension marker is not chosen by one checkpoint's position (worker clock skew): the earliest deadline
- *        wins, contradictory markers read 'unreadable', a completed step's marker is ignored.
+ *        wins, contradictory markers read 'contradictory', a completed step's marker is ignored.
  */
 import { readSuspensionMarker } from '../../services/orchestration/recovery/stepSuspension';
 import { createInMemoryExecutionStore } from '../../services/threadRuntime/executionStore';
@@ -90,17 +90,17 @@ describe('N-3. the marker is not picked by one checkpoint position', () => {
     expect(sus).toMatchObject({ marker: { stepId: 'bx_await', deadlineAt: '2026-11-30T10:00:00.000Z', ref: { runId: 'run-1' } } });
   });
 
-  it('contradictory markers (two pending steps, or two run ids) read unreadable - never a guess (RED on 24dfcc82e)', async () => {
+  it('contradictory markers (two pending steps, or two run ids) read contradictory (M-1: distinct from a transient unreadable) - never a guess (RED on 24dfcc82e)', async () => {
     const steps = await waitingWith([
       { takenAt: '2026-11-29T11:00:00.000Z', progress: marker({ stepId: 'bx_await' }) },
       { takenAt: '2026-11-29T12:00:00.000Z', progress: marker({ stepId: 'other_await' }) },
     ]);
-    expect(await readSuspensionMarker(steps.store, steps.exec)).toBe('unreadable');
+    expect(await readSuspensionMarker(steps.store, steps.exec)).toBe('contradictory');
     const runs = await waitingWith([
       { takenAt: '2026-11-29T11:00:00.000Z', progress: marker({ ref: { type: 'salesnav_run', runId: 'run-1' } }) },
       { takenAt: '2026-11-29T12:00:00.000Z', progress: marker({ ref: { type: 'salesnav_run', runId: 'run-2' } }) },
     ]);
-    expect(await readSuspensionMarker(runs.store, runs.exec)).toBe('unreadable');
+    expect(await readSuspensionMarker(runs.store, runs.exec)).toBe('contradictory');
   });
 
   it('failing control: the marker of a COMPLETED step is ignored, a single marker reads as-is', async () => {
