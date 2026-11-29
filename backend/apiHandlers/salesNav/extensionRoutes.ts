@@ -52,6 +52,9 @@ import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope 
 import { evaluateExecutionGovernance, type SalesNavGovernance } from '../../services/automationControlPlane/executionGovernance';
 import { consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
+import {
+  evaluateExtensionProviderEvidence, extensionAttestationRequired,
+} from '../../services/sessionAvailability/providerAuthEvidence';
 
 /** The VERIFIED session (requireExtensionAuth). `product` is bound into the signed token at redeem (absent = legacy). */
 type ExtSession = { userId: string; orgId: string; expiresAt: number; hmacNonce?: string; product?: string };
@@ -73,6 +76,11 @@ export interface SalesNavExtensionDeps {
   readonly heartbeat?: (s: ExtSession) => Promise<unknown>;
   /** The Sales Navigator minimum-version policy (default: the env read per request, OFF unless exactly 'true'). Tests only. */
   readonly minVersion?: MinimumVersionPolicy;
+  /**
+   * Round 4 (Agent A): is the /next `attestation` object MANDATORY on a lease-managed reservation? Default: the strict
+   * env read SALESNAV_EXTENSION_ATTESTATION_REQUIRED - REQUIRED unless exactly 'false' (fail-safe; 'false' = rollback). Tests only.
+   */
+  readonly attestationRequired?: boolean;
 }
 
 /** The route-reportable close pairs live in loop.ts (ONE allowlist for every browser route). */
@@ -308,6 +316,53 @@ const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({
   owner: b.leaseInstance === undefined ? null : extensionLeaseOwner(s, b.leaseInstance), generation: b.leaseGeneration,
 });
 
+/**
+ * Round 4 (Agent A, owner rule; EXTENSION-LEASE-PROTOCOL.md section 12): before a LEASE-MANAGED run's page is reserved
+ * (the reservation precedes the extension's navigation - its first provider operation), THIS /next must carry positive
+ * evidence of the signed-in LinkedIn member (providerAuthEvidence.evaluateExtensionProviderEvidence). A heartbeat, the
+ * /bind attestation, an earlier /next or the availability read never count - none of them is consulted here.
+ *
+ * Answers true when the handler may go on to decideNextPage; false after writing the answer. It acts ONLY where
+ * decideNextPage would reserve a NEW page: a lease-managed run, running, held by the extension, with no reservation
+ * outstanding for its next page (an outstanding one is a 'resubmit': nothing is navigated). Everything else - a legacy
+ * run (generation 0: unchanged, section 12.4), a paused / closed / foreign-route run, a missing run - is left to the loop.
+ *
+ *   evidence ok                         -> true (decideNextPage reserves as before)
+ *   another member positively attested  -> true: the loop's existing refused/member_mismatch close (nothing reserved)
+ *   no / malformed / stale evidence     -> the run PAUSES auth_expired/logged_out through the shared reportPause - fenced
+ *                                          by the presented lease (an unfenced caller is refused LEASE_* and changes
+ *                                          nothing), pageDisposition not_attempted - and the answer is
+ *                                          { command: 'paused', status: 'auth_expired', code: 'logged_out', reason }.
+ *                                          Nothing is reserved, no cap is spent. A closed or unreadable governance read
+ *                                          is left to the loop (its gate_closed close / 503 outranks an auth pause).
+ */
+async function providerEvidenceBeforeReservation(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
+  b: Record<string, unknown>,
+): Promise<boolean> {
+  const runId = runIdOf(req);
+  if (!runId) return true;
+  const run = await loadRun(a.ctx.organizationId, runId, a.store);
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (!run || !isLeaseManaged(run) || run.status !== 'running' || run.active_route !== 'extension') return true;
+  if (run.pending_page_index === run.next_page_index && typeof run.pending_granted === 'number') return true;   // resubmit
+  let required = true;
+  try { required = deps.attestationRequired ?? extensionAttestationRequired(); } catch { required = true; }
+  const verdict = evaluateExtensionProviderEvidence({ attestedMemberId: b.attestedMemberId, attestation: b.attestation }, run.member_id, { required });
+  if (verdict.ok === true) return true;
+  const refusal = (verdict as Extract<typeof verdict, { ok: false }>).reason;
+  if (refusal === 'provider_account_mismatch') return true;
+  const gov = await evaluateExecutionGovernance(a.ctx, 'extension', { gate: deps.gate, governance: deps.governance });
+  if (gov.decision !== 'open') return true;
+  const r = await reportPause(a.ctx, runId, {
+    route: 'extension', status: 'auth_expired', code: 'logged_out', lease: leaseOf(a.s, b), pageDisposition: 'not_attempted',
+  }, loopDeps(deps, a.store));
+  if (r.kind === 'refusal') { refuse(res, r as LoopRefusal); return false; }
+  if (r.kind === 'already_closed') return true;                     // the run moved meanwhile: the loop answers it
+  res.status(200).json({ command: 'paused', status: 'auth_expired', code: 'logged_out', reason: refusal });
+  return false;
+}
+
 export async function nextHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
@@ -315,6 +370,8 @@ export async function nextHandler(req: NextApiRequest, res: NextApiResponse, dep
   if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
   if (!(await versionAllowsLeaseManaged(a, req, res, deps, false))) return;
   const b = body(req);
+  // Round 4: no page is reserved for a lease-managed run without this request's provider evidence
+  if (!(await providerEvidenceBeforeReservation(a, req, res, deps, b))) return;
   const d = await decideNextPage(a.ctx, runIdOf(req), {
     route: 'extension', attestedMemberId: b.attestedMemberId, lease: leaseOf(a.s, b),
   }, loopDeps(deps, a.store));

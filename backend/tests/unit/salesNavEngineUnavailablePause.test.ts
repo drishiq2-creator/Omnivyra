@@ -60,7 +60,7 @@ async function claimAndReserve(w: W) {
   const l = call({ action: 'claim', leaseInstance: INSTANCE }, { id: w.runId });
   await leaseHandler(l.req, l.res, w.extDeps);
   expect(l.res._json).toMatchObject({ outcome: 'claimed', leaseGeneration: 1 });
-  const n = call({ attestedMemberId: URN, ...held() }, { id: w.runId });
+  const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, ...held() }, { id: w.runId });
   await nextHandler(n.req, n.res, w.extDeps);
   expect(n.res._json.command).toBe('read');
   expect(w.run().pending_page_index).toBe(0);
@@ -159,7 +159,7 @@ describe('a paused_engine_unavailable run is OPEN: it keeps the member slot, ans
     const open = await findOpenRun(ORG, M1, w.store);
     expect(open && open !== 'unreadable' ? open.id : null).toBe(w.runId);
     expect(await startSalesNavRun(ctx, { transport: 'extension', url: LIST2 }, { table: w.db.table, now: w.clock })).toMatchObject({ refused: 'run_already_open' });
-    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, w.extDeps);
     expect(n.res._json).toMatchObject({ command: 'paused', status: 'paused_engine_unavailable', code: 'lease_unconfirmed' });
     expect(await closeSalesNavRun(ctx, { runId: w.runId, status: 'cancelled', code: 'user_cancelled' }, w.store)).toBe('ok');

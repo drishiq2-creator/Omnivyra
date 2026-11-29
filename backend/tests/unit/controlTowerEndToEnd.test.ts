@@ -160,7 +160,7 @@ async function driveAsExtension(w: W, runId: string, pages: Map<string, string>,
   let submitted = 0;
   let last: any = null;
   for (let i = 0; i < 10; i += 1) {
-    const n = call({ attestedMemberId: member, leaseGeneration: gen, leaseInstance: instance }, { id: runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: member, leaseGeneration: gen, leaseInstance: instance }, { id: runId });
     await nextHandler(n.req, n.res, deps);
     last = n.res._json;
     if (last?.command !== 'read') break;
@@ -280,7 +280,7 @@ describe('2. both engines: mutually exclusive, never switched while an outcome i
     const s = await submit(w);
     const l = call({ action: 'claim', leaseInstance: 'inst-e2e-000001' }, { id: s.body.runId });
     await leaseHandler(l.req, l.res, w.extDeps());
-    const n = call({ attestedMemberId: URN, leaseGeneration: l.res._json.leaseGeneration, leaseInstance: 'inst-e2e-000001' }, { id: s.body.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: l.res._json.leaseGeneration, leaseInstance: 'inst-e2e-000001' }, { id: s.body.runId });
     await nextHandler(n.req, n.res, w.extDeps());
     expect(n.res._json.command).toBe('read');                    // page 0 reserved; the extension "dies" here
     const run = w.run(s.body.runId);
@@ -301,7 +301,7 @@ describe('2. both engines: mutually exclusive, never switched while an outcome i
     await leaseHandler(l.req, l.res, w.extDeps());
     const gen = l.res._json.leaseGeneration;
     const deps = w.extDeps();
-    const n = call({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: 'inst-e2e-000001' }, { id: s.body.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: 'inst-e2e-000001' }, { id: s.body.runId });
     await nextHandler(n.req, n.res, deps);
     const env = n.res._json.envelope;
     const script = loadSalesNavReaderScript()!;

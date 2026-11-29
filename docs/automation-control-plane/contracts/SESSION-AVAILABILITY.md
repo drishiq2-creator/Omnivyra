@@ -33,6 +33,9 @@ reads those as separate fields.
   expiry > now + 15 min -> bound to exactly the member -> membership + company active NOW (checkExtensionMembership,
   lazy import). Reasons: presence_unreadable | no_live_session | not_fresh_for_mode | product_not_salesnav |
   token_expiring | token_expiry_unknown | binding_unreadable | member_mismatch | membership_revoked | membership_unknown.
+- **Round 4 (2026-11-29, owner rule) - read with section 10:** `providerAuth` here stays REPORTED and is still not an
+  ASSIGNMENT gate; provider authentication is now an EXECUTION gate at each engine's first provider operation, from
+  evidence obtained for that operation (never from this read, never from a heartbeat).
 - **Change from the proposal (A-5):** `providerAuth` is REPORTED, never a gate. Gating on a recent `auth_expired`
   would refuse the very resume that follows the customer signing in again (nothing can prove the new login before a
   page read); the engine detects the login wall itself and pauses resumably. It is 'unknown' unless the member's latest
@@ -353,3 +356,24 @@ validator accepted a page read in the window), eligibility (derived) }`. A owns 
 - R-5 provider-auth derivation from run rows depends on `last_activity_at` semantics (store.ts); B/E must not read
   `observed_authenticated` as a guarantee - it is "seen recently".
 - R-6 1.6 double-poll is a code-reading inference; confirm with a trace before E-1/E-2 ship.
+
+## 10. Provider authentication at the execution boundary (Round 4, Agent A, 2026-11-29)
+
+The availability read answers "which engine could run this": connectivity, capability, membership, provider identity
+(the binding) and a REPORTED provider-auth observation. None of that is provider authentication for an operation, and
+the heartbeat least of all. The owner rule adds a second, separate check, which this read does not replace:
+
+- `backend/services/sessionAvailability/providerAuthEvidence.ts` holds the two pure evaluators,
+  `evaluateExtensionProviderEvidence({ attestedMemberId, attestation }, boundMember, { required })` and
+  `evaluatePlaywrightProviderEvidence(observedMemberId, boundMember)`. Results: `ok` | `provider_identity_absent` |
+  `provider_attestation_malformed` | `provider_attestation_stale` | `provider_attestation_absent` |
+  `provider_account_mismatch`. Window: `PROVIDER_ATTESTATION_MAX_AGE_MS` = 60 s (client-measured, monotonic).
+  Switch: `SALESNAV_EXTENSION_ATTESTATION_REQUIRED` - the attestation is REQUIRED unless the value is exactly `false`
+  (unset / any other value / a read error = required). Rollback = env `false` only; it never restores plaintext
+  session storage (EXTENSION-LEASE-PROTOCOL.md 12.3).
+- The extension route applies it before a lease-managed reservation. The Playwright dispatcher applies it after the
+  claim and before the first reservation (CONTROL-PLANE-CONTRACT.md section 8 has the stage map). Refusal:
+  `auth_expired / logged_out`, not attempted, nothing reserved; customer action `sign_in_linkedin`.
+- This does not contradict A-5. A-5 refused to gate ASSIGNMENT / RESUME on an OLD observation, because that would
+  block the resume after a re-login. The execution gate uses only evidence obtained for the operation itself, so the
+  resume that follows a new sign-in passes as soon as the engine observes it.

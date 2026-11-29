@@ -275,3 +275,29 @@ Enforcement is decided **per run**, from durable state in the row, never from wh
   already claimed) after **an extension release that speaks the lease protocol is the minimum supported build**,
   that is, when no supported build is left that sends `/next` without `leaseGeneration`. Until then, removing it would
   break Sales Navigator extraction for every existing client.
+
+## 8. Provider authentication is an EXECUTION precondition, not an assignment precondition (Round 4, 2026-11-29)
+
+Owner rule (supersedes "LinkedIn sign-in is reported but never blocks a run" wherever that is read as "an engine may
+start without it"): a request may exist while it waits for authentication; the run may be created, assigned and its
+lease claimed; but **no engine starts a provider operation without positive evidence of provider authentication AND
+of the bound provider account, obtained for that operation**. A heartbeat is never that evidence. A session is never
+used for a different provider account.
+
+| Stage | Extension engine | Playwright engine |
+|---|---|---|
+| request acceptance | `salesNavEngineSelection.submitSalesNavExtraction` -> `submitInner` (shape, membership, binding, idempotency, governance, entitlement) - no auth needed | same |
+| run (job) creation | `store.startSalesNavRun` (queued), called only from `submitInner` | same |
+| engine assignment | `evaluateEngineEligibility` + `recordSelection` -> `salesnav_run_select_engine` (availability is advisory: heartbeat, product, token, binding, membership) | same; needs the worker + an eligible tenant session (a stored session marked reauth_required is `session_session_invalid` -> not selected) |
+| lease claim | `extensionRoutes.leaseHandler` claim (run's own member, governance) - no auth evidence needed | `driveRunUnderLease` claim (`salesnav_run_lease_claim`), after the dispatcher's governance |
+| provider authentication | THIS `/next`'s `attestedMemberId` + `attestation` (REQUIRED by default; rollback env `SALESNAV_EXTENSION_ATTESTATION_REQUIRED=false` exactly - EXTENSION-LEASE-PROTOCOL.md 12.3; never a plaintext-session rollback) | E's identity probe on the NEUTRAL page (server bytes; `openSalesNavReaderSession` is ok only on a match) |
+| provider-account identity | `attestedMemberId` == run.member_id | `ReaderSession.observedMemberId` == run.member_id (`salesNavDispatchLoop.prepare`) |
+| execution authorisation (first provider op) | `extensionRoutes.providerEvidenceBeforeReservation`, then `decideNextPage` reserves | `prepare` -> `proceed`, then `decideNextPage` reserves -> `readPage` |
+| refusal | pause `auth_expired/logged_out` (not attempted, nothing reserved); a positively attested other member keeps `refused/member_mismatch` | pause `auth_expired/logged_out` (not attempted, nothing reserved), mismatch included (A-Q3) |
+
+Engine choice is unchanged: extension when eligible -> Playwright when eligible and authorised -> customer
+intervention. An engine known to be unauthenticated at assignment (Playwright's stored session) is passed over for the
+eligible alternative before anything runs, and the alternative still needs its own evidence. After assignment nothing
+switches automatically: an auth pause waits for the customer (a resubmission returns the same run on the same engine),
+and only a run whose page is `confirmed_not_sent` could ever be handed to another engine (`mayHandOffAutomatically`;
+automatic re-selection belongs to B, A-Q4 - not built). Tests: `backend/tests/unit/authEligibility*.test.ts`.
