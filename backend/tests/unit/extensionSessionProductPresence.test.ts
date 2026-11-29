@@ -37,7 +37,8 @@ describe('recordExtensionHeartbeat: the product from the verified session, one r
     expect(await recordExtensionHeartbeat({ userId: U1, orgId: ORG, product: 'salesnav' }, { table: t.table, now: () => later })).toBe('updated');
     expect(t.rows).toHaveLength(1);
     expect(t.rows[0].last_seen).toBe(later.toISOString());
-    expect(t.calls[2].filters).toEqual(['eq:user_id', 'eq:org_id', 'eq:product']);
+    // calls: [0] due-update (nothing), [1] existence select (none), [2] insert, [3] the later due-update
+    expect(t.calls[3].filters).toEqual(['eq:user_id', 'eq:org_id', 'eq:product', 'or']);
   });
   it('the engagement package of the SAME user gets its own row and never refreshes the salesnav row', async () => {
     const t = rowsTable([{ id: 's1', user_id: U1, org_id: ORG, product: 'salesnav', last_seen: ago(500) }]);
@@ -51,10 +52,12 @@ describe('recordExtensionHeartbeat: the product from the verified session, one r
       { id: 's1', user_id: U1, org_id: ORG, product: 'salesnav', last_seen: ago(900) },
     ]);
     expect(await recordExtensionHeartbeat({ userId: U1, orgId: ORG }, { table: t.table, now: () => NOW })).toBe('updated');
-    expect(await recordExtensionHeartbeat({ userId: U1, orgId: ORG, product: 'salesnav_admin' }, { table: t.table, now: () => NOW })).toBe('updated');
+    // Agent D: an unknown product IS the legacy key, written a moment ago -> coalesced (no second write)
+    expect(await recordExtensionHeartbeat({ userId: U1, orgId: ORG, product: 'salesnav_admin' }, { table: t.table, now: () => NOW })).toBe('coalesced');
     expect(t.rows.find((r) => r.id === 'l1')!.last_seen).toBe(NOW.toISOString());
     expect(t.rows.find((r) => r.id === 's1')!.last_seen).toBe(ago(900));
-    expect(t.calls[0].filters).toEqual(['eq:user_id', 'eq:org_id', 'is:product']);
+    expect(t.calls[0].filters).toEqual(['eq:user_id', 'eq:org_id', 'is:product', 'or']);
+    expect(t.calls).toHaveLength(1);                                   // the coalesced call did no I/O
   });
   it('tenant isolation: another company\'s row of the same user id is never touched', async () => {
     const t = rowsTable([{ id: 'b1', user_id: U1, org_id: ORG_B, product: 'salesnav', last_seen: ago(900) }]);

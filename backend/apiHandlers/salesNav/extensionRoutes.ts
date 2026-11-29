@@ -209,6 +209,12 @@ async function versionAllowsLeaseManaged(
     const run = await loadRun(a.ctx.organizationId, runId, a.store);
     if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
     if (!run || !isLeaseManaged(run)) return true;                     // legacy runs are unaffected
+    // fifth review F4: refuse by version ONLY the session whose user has bound the run's own member. A non-owner
+    // proceeds to the handler, whose lease fence refuses it exactly as with enforcement OFF (it cannot hold the
+    // lease: the claim is member-checked) - so enforcement ON adds no existence / lease-managed oracle.
+    const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
+    if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+    if (!member || run.member_id !== member) return true;
   }
   const refused = decision as Extract<typeof decision, { allowed: false }>;
   res.status(409).json({ error: EXTENSION_UPGRADE_REQUIRED, reason: refused.reason, minimumVersion: refused.minimumVersion });
@@ -305,8 +311,9 @@ const leaseOf = (s: ExtSession, b: Record<string, unknown>) => ({
 export async function nextHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
-  if (!(await versionAllowsLeaseManaged(a, req, res, deps, false))) return;
+  // fifth review F4: ownership FIRST - the version refusal must never tell a non-owner a lease-managed run exists
   if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
+  if (!(await versionAllowsLeaseManaged(a, req, res, deps, false))) return;
   const b = body(req);
   const d = await decideNextPage(a.ctx, runIdOf(req), {
     route: 'extension', attestedMemberId: b.attestedMemberId, lease: leaseOf(a.s, b),
@@ -343,8 +350,9 @@ export async function pagesHandler(req: NextApiRequest, res: NextApiResponse, de
   const a = await authed(req, res, deps);
   if (!a) return;
   if (legalStop(res, deps)) return;
-  if (!(await versionAllowsLeaseManaged(a, req, res, deps, false))) return;
+  // fifth review F4: ownership FIRST - the version refusal must never tell a non-owner a lease-managed run exists
   if (!(await legacyRunOwnedBySession(a, req, res, deps))) return;
+  if (!(await versionAllowsLeaseManaged(a, req, res, deps, false))) return;
   const b = body(req);
   const out = await submitPage(a.ctx, runIdOf(req), {
     route: 'extension', pageIndex: b.pageIndex, finalUrl: b.finalUrl, outcome: b.outcome, unknownCode: b.unknownCode,

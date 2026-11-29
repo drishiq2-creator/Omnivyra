@@ -44,6 +44,7 @@ import {
   asGateDecision, evaluateExecutionGovernance, isUnreadableGovernanceReason, type SalesNavGovernance as SalesNavGovernanceType,
 } from './executionGovernance';
 import { resolveSalesNavExecutionPolicy, unattendedPresence, type SalesNavExecutionMode } from './governanceExecutionPolicy';
+import { readHeartbeatRows } from '../sessionAvailability/heartbeatRows';
 
 /** The provider key the Control Plane accepts (TPIG's catalogue key is 'salesnav:linkedin_sales_navigator'). */
 export const SALESNAV_PROVIDER = 'linkedin_sales_navigator' as const;
@@ -101,11 +102,6 @@ export function heartbeatIso(raw: unknown): string | null {
   return Number.isFinite(t) ? new Date(t).toISOString() : null;
 }
 
-const missingColumn = (e: unknown) => {
-  const c = (e as { code?: unknown } | null)?.code;
-  return c === 'PGRST204' || c === '42703';
-};
-
 /**
  * Default presence: extension_sessions heartbeats of THIS company in the window, with the product each heartbeat
  * recorded (20270315000030; written by backend/services/extensionHeartbeat.ts from the SIGNED session token). Only a
@@ -114,22 +110,16 @@ const missingColumn = (e: unknown) => {
  * falls back to the pre-column select (product null -> never eligible, as before). A read failure is 'unreadable'.
  */
 export function extensionSessionsPresence(table: (n: string) => any = ownedDbTable, now: () => Date = () => new Date()): ExtensionPresence {
+  // Agent D (2026-11-29): an adapter over THE heartbeat-row read (sessionAvailability/heartbeatRows.ts). The Control
+  // Tower's extension eligibility moves to sessionAvailability.eligibilityFor (membership re-checked at read time,
+  // unattended token expiry, stale data never online); this port keeps its shape for its current callers.
   return {
     async liveSessions(organizationId) {
       try {
         const since = new Date(now().getTime() - EXTENSION_LIVE_WINDOW_SECONDS * 1000).toISOString();
-        const read = (cols: string) => table('extension_sessions').select(cols).eq('org_id', organizationId)
-          .gte('last_seen', since).order('last_seen', { ascending: false }).limit(50);
-        let r = await read('user_id, last_seen, product');
-        if (r.error && missingColumn(r.error)) r = await read('user_id, last_seen');
-        if (r.error || !Array.isArray(r.data)) return 'unreadable';
-        return (r.data as Array<{ user_id?: unknown; last_seen?: unknown; product?: unknown }>)
-          .filter((x) => typeof x.user_id === 'string')
-          .map((x) => ({
-            userId: x.user_id as string,
-            product: typeof x.product === 'string' ? x.product : null,
-            lastSeenAt: heartbeatIso(x.last_seen),
-          }));
+        const page = await readHeartbeatRows({ organizationId, sinceIso: since }, table);
+        if (page === 'unreadable') return 'unreadable';
+        return page.rows.map((x) => ({ userId: x.userId, product: x.product, lastSeenAt: x.lastSeenAt }));
       } catch {
         return 'unreadable';
       }
