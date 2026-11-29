@@ -32,7 +32,7 @@
  * because these paths run in more than one runtime.
  */
 
-import { Job } from 'bullmq';
+import { Job, UnrecoverableError } from 'bullmq';
 import { supabase } from '../../db/supabaseClient';
 import {
   getQueueJob,
@@ -731,7 +731,10 @@ async function processPublishJobInner(params: {
       await updateQueueJobStatus(jobId as string, 'failed', { error_message: tpigMessage, error_code: tpigUse.code });
       await updateScheduledPostOnFailure(scheduled_post_id, tpigMessage, undefined, tpigUse.code).catch(() => {});
       await createQueueJobLog(jobId as string, 'warn', tpigMessage, { platform: scheduledPost.platform, reason: tpigUse.reason });
-      const tpigBlocked: Error & { skipQueueStatusUpdate?: true } = new Error(tpigUse.code);
+      // A TPIG refusal (agreement not accepted / not evaluated) is DETERMINISTIC: retrying cannot change it.
+      // UnrecoverableError makes BullMQ stop at this attempt (matches virality-38 E2-B2, 76260f3c4, which also makes
+      // the delivery catch record RETRY_STATE_EXHAUSTED for an UnrecoverableError once both lines meet).
+      const tpigBlocked: Error & { skipQueueStatusUpdate?: true } = new UnrecoverableError(tpigUse.code);
       tpigBlocked.skipQueueStatusUpdate = true; // already persisted 'failed'; no BullMQ double-retry
       throw tpigBlocked;
     }
