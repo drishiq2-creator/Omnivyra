@@ -128,6 +128,8 @@ export function createBrowserExtractionWorkflowStepBuilder(
       throw new StepAwaitingExternal({
         ref: { type: 'salesnav_run', runId: d.runId }, lastObserved: d.observed, deadlineAt: d.deadlineAt,
         suspendedAt: c.suspendedSince ?? new Date(now()).toISOString(),
+        // R-3: everything a continuation needs - settings + ids only (no URL, no user): see resumePayloadFor
+        resume: { awaitTimeoutSeconds: c.awaitTimeoutSeconds, onTimeout: c.onTimeout, workflowId: c.workflowId },
       });
     }
     let detail = d.detail;
@@ -151,6 +153,8 @@ export function createBrowserExtractionWorkflowStepBuilder(
   return {
     workflowType: 'browser_extraction',
     name: builderName,
+    // R-2: opted in - no step carries a pre-recorded idempotency fingerprint (see the header), so a re-run is safe
+    runsClaimedExecutions: true,
     async build(input: WorkflowStepBuilderInput<BrowserExtractionContext>): Promise<WorkflowStepBuilderOutput<BrowserExtractionContext>> {
       const params = readParams(input.hydrated);
       const completion: BrowserExtractionCompletion = params.completion ?? 'await_result';
@@ -171,12 +175,16 @@ export function createBrowserExtractionWorkflowStepBuilder(
         awaitTimeoutSeconds: params.awaitTimeoutSeconds ?? BROWSER_EXTRACTION_AWAIT_DEFAULT_SECONDS,
         onTimeout: params.onTimeout ?? 'fail',
         suspendedSince: firstSuspension(input.hydrated, BROWSER_EXTRACTION_STEP_IDS.await),
+        resumed: params.resume === true,
         awaited: null,
       };
       const steps: ReplayableWorkflowStep<BrowserExtractionContext>[] = [{
         id: BROWSER_EXTRACTION_STEP_IDS.submit,
         phase: 'persistence',
         async run(c) {
+          // R-3: a continuation rebuilt from the suspension marker carries no list / user - its submit step is
+          // checkpointed as done; if it ever were not, nothing is submitted and the outcome is never success
+          if (c.resumed) throw new StepTerminalOutcome('outcome_unknown', 'resume_without_submission', null);
           c.result = await hooks.submit(c);
         },
       }];
@@ -218,10 +226,12 @@ function readParams(hydrated: HydratedQueuePayload): BrowserExtractionWorkflowPa
   if (raw.provider !== 'linkedin_sales_navigator') {
     throw new BrowserExtractionBuilderError('INVALID_PROVIDER', `unknown provider='${String(raw.provider)}'`);
   }
-  if (typeof raw.url !== 'string' || raw.url.length === 0 || raw.url.length > 4000) {
+  // R-3: a continuation payload rebuilt from the suspension marker (resumePayloadFor) has no list URL / user
+  const resumed = raw.resume === true;
+  if (!resumed && (typeof raw.url !== 'string' || raw.url.length === 0 || raw.url.length > 4000)) {
     throw new BrowserExtractionBuilderError('MISSING_FIELD', 'url required');
   }
-  if (typeof raw.actingUserId !== 'string' || raw.actingUserId.length === 0) {
+  if (!resumed && (typeof raw.actingUserId !== 'string' || raw.actingUserId.length === 0)) {
     throw new BrowserExtractionBuilderError('MISSING_FIELD', 'actingUserId required');
   }
   if (raw.completion !== undefined && raw.completion !== 'submit_only' && raw.completion !== 'await_result') {
@@ -238,12 +248,33 @@ function readParams(hydrated: HydratedQueuePayload): BrowserExtractionWorkflowPa
   return {
     subType: 'browser_extraction',
     provider: 'linkedin_sales_navigator',
-    url: raw.url,
-    actingUserId: raw.actingUserId,
+    url: resumed ? '' : raw.url as string,
+    actingUserId: resumed ? '' : raw.actingUserId as string,
+    resume: resumed ? true : undefined,
     expectedProviderAccountId: typeof raw.expectedProviderAccountId === 'string' ? raw.expectedProviderAccountId : undefined,
     workflowId: typeof raw.workflowId === 'string' ? raw.workflowId : undefined,
     completion: raw.completion as BrowserExtractionCompletion | undefined,
     awaitTimeoutSeconds: raw.awaitTimeoutSeconds as number | undefined,
     onTimeout: raw.onTimeout as BrowserExtractionTimeoutPolicy | undefined,
+  };
+}
+
+/**
+ * Round 4 R-3: the continuation payload for a suspended browser_extraction execution, rebuilt from the suspension
+ * marker's `resume` settings and the execution row - so waking a workflow never depends on a retained queue row.
+ * Only whitelisted settings are copied. null when the marker carries none (written before R-3).
+ */
+export function resumePayloadFor(
+  exec: { executionId: string; companyId: string; threadId: string | null },
+  resume: Readonly<Record<string, unknown>> | null,
+): Record<string, unknown> | null {
+  if (!resume) return null;
+  const params: Record<string, unknown> = { subType: 'browser_extraction', provider: 'linkedin_sales_navigator', completion: 'await_result', resume: true };
+  if (typeof resume.awaitTimeoutSeconds === 'number') params.awaitTimeoutSeconds = resume.awaitTimeoutSeconds;
+  if (resume.onTimeout === 'fail' || resume.onTimeout === 'fail_and_cancel_run') params.onTimeout = resume.onTimeout;
+  if (typeof resume.workflowId === 'string') params.workflowId = resume.workflowId;
+  return {
+    schemaVersion: 1, workflowType: 'browser_extraction', executionId: exec.executionId, companyId: exec.companyId,
+    ...(exec.threadId ? { threadId: exec.threadId } : {}), workflowParams: params,
   };
 }

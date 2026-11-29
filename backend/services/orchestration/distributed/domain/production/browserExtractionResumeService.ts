@@ -25,7 +25,7 @@ import { getDefaultExecutionStore, type ExecutionStore } from '@/backend/service
 import { getDefaultExecutionQueue, type DistributedExecutionQueue } from '../../distributedExecutionQueue';
 import { claimFromWaiting, readSuspensionMarker } from '../../../recovery/stepSuspension';
 import { cancelExtraction, readExtractionExecution } from '../../../../automationControlPlane/executionLifecycle';
-import { BROWSER_EXTRACTION_STEP_IDS } from '../browserExtractionWorkflowStepBuilder';
+import { BROWSER_EXTRACTION_STEP_IDS, resumePayloadFor } from '../browserExtractionWorkflowStepBuilder';
 import { setRunTransitionListener, type RunTransitionEvent } from '../browserExtractionRunEvents';
 
 /** The run as the waker needs it (ExecutionView fields). Ids, lifecycle and the 080 correlation only. */
@@ -93,15 +93,20 @@ async function wakeIfDue(
   if (!due) return `kept_suspended:${view === 'unreadable' ? 'unreadable' : view.lifecycle}`;
 
   const queue = deps.queue ?? getDefaultExecutionQueue();
-  const entries = await queue.listByExecution(executionId);
-  const original = entries
-    .filter((q) => (q.payload as { workflowType?: unknown } | null)?.workflowType === 'browser_extraction')
-    .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso))[0];
-  if (!original || !original.payload) return 'payload_missing';
+  // R-3: rebuilt from the marker + the execution row (no dependency on a retained queue row); a marker written before
+  // R-3 (no `resume`) falls back to the execution's own start entry while it is still retained
+  let payload = resumePayloadFor(exec, sus.marker.resume);
+  if (!payload) {
+    const original = (await queue.listByExecution(executionId))
+      .filter((q) => (q.payload as { workflowType?: unknown } | null)?.workflowType === 'browser_extraction')
+      .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso))[0];
+    payload = original?.payload ? { ...original.payload } : null;
+  }
+  if (!payload) return 'payload_missing';
   await queue.enqueue({
     executionId, companyId: exec.companyId, kind: 'execution_continuation',
     dedupKey: `bx_resume:${executionId}:${sus.checkpointId}`,
-    payload: { ...original.payload },
+    payload,
   });
   return 'resume_enqueued';
 }

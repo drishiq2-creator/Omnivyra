@@ -124,6 +124,12 @@ export interface WorkflowStepBuilder<TCtx = unknown> {
   name: string;
   /** Build the workflow. */
   build(input: WorkflowStepBuilderInput<TCtx>): Promise<WorkflowStepBuilderOutput<TCtx>>;
+  /**
+   * Round 4 R-2: OPT-IN to the runner's claimed-lease hand-over (a claimed execution runs its steps; a continuation may
+   * resume a suspension). Only a builder whose steps are safe to re-run after a pre-side-effect throw may set it
+   * (no idempotency fingerprint that is recorded before the step runs). Today: browser_extraction only.
+   */
+  readonly runsClaimedExecutions?: boolean;
 }
 
 // ────────────────────────────────────────────────────────────────────

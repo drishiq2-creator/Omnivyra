@@ -197,6 +197,8 @@ export interface BrowserExtractionWorkflowParams {
    * left alone. 'fail_and_cancel_run': the run is also cancelled through the Control Tower first.
    */
   onTimeout?: BrowserExtractionTimeoutPolicy;
+  /** Round 4 R-3: set ONLY on a continuation rebuilt from the suspension marker (no url / actingUserId then). */
+  resume?: true;
 }
 
 export type BrowserExtractionCompletion = 'submit_only' | 'await_result';
@@ -251,6 +253,8 @@ export interface BrowserExtractionContext {
   suspendedSince: string | null;
   /** Filled by the await step on a COMPLETED extraction (read by the dependent steps of the same build). */
   awaited: BrowserExtractionResultRef | null;
+  /** Round 4 R-3: built from a marker continuation (url / actingUserId are empty; the submit step must be done). */
+  resumed?: boolean;
 }
 
 export interface BrowserExtractionServiceHooks {
