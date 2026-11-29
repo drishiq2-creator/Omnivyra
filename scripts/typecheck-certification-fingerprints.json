@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-10-23",
+  "generated": "2026-11-29",
   "typescript": "6.0.3",
   "note": [
     "PB-011 per-error identity baseline for the backend certification surface.",
@@ -21,46 +21,12 @@
       "files": {}
     },
     "tsconfig.backend-tests.json": {
-      "total": 153,
+      "total": 146,
       "files": {
-        "backend/tests/integration/campaign_preemption_execution.test.ts": [
-          {
-            "code": "TS2339",
-            "message": "Property 'logId' does not exist on type 'PreemptionAttemptResult'.",
-            "count": 1
-          },
-          {
-            "code": "TS2339",
-            "message": "Property 'preemptedBlueprintStatus' does not exist on type 'PreemptionAttemptResult'.",
-            "count": 1
-          },
-          {
-            "code": "TS2339",
-            "message": "Property 'preemptedCampaignId' does not exist on type 'PreemptionAttemptResult'.",
-            "count": 1
-          },
-          {
-            "code": "TS2339",
-            "message": "Property 'preemptedExecutionStatus' does not exist on type 'PreemptionAttemptResult'.",
-            "count": 1
-          },
-          {
-            "code": "TS2339",
-            "message": "Property 'success' does not exist on type 'PreemptionAttemptResult'.",
-            "count": 1
-          }
-        ],
         "backend/tests/integration/campaign_tradeoff_engine.test.ts": [
           {
             "code": "TS2339",
             "message": "Property 'newDurationWeeks' does not exist on type 'TradeOffOption'.",
-            "count": 1
-          }
-        ],
-        "backend/tests/integration/communityAiTestHarness.ts": [
-          {
-            "code": "TS2322",
-            "message": "Type 'Mock<void, [key: string, value: string], any>' is not assignable to type '((name: string, value: string | number | readonly string[]) => NextApiResponse) & Mock<any, any, any>'.",
             "count": 1
           }
         ],
@@ -427,13 +393,6 @@
           {
             "code": "TS2322",
             "message": "Type '\"citations\"' is not assignable to type '\"search\"'.",
-            "count": 1
-          }
-        ],
-        "backend/tests/unit/onboard001rLifecycleAndReadiness.test.ts": [
-          {
-            "code": "TS2322",
-            "message": "Type '{ id: JourneyStageId; title: string; why: string; mandatory: boolean; skippable: boolean; dismissible: boolean; dependsOn: JourneyStageId[]; ... 7 more ...; overriddenAt?: string | null; }' is not assignable to type 'JourneyStageView'.",
             "count": 1
           }
         ],

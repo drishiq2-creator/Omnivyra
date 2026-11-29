@@ -164,4 +164,7 @@ jobs:
             backend/tests/unit/browserSecurityPageReadResult.test.ts \
             backend/tests/unit/browserSecurityIsolatedEval.test.ts \
             backend/tests/unit/browserSecurityServerIdentity.test.ts \
-            backend/tests/unit/salesNavPlaywrightSynthetic.test.ts
+            backend/tests/unit/salesNavPlaywrightSynthetic.test.ts \
+            backend/tests/unit/qaGMaliciousPageChromium.test.ts \
+            backend/tests/unit/rpaSessionIdentity.test.ts \
+            backend/tests/unit/browserSecurityCiWorkflow.test.ts

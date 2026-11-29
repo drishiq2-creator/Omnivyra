@@ -1,5 +1,7 @@
 # D4 — Proposed Production read plan (NOT APPROVED, NOT EXECUTED)
 
+**Round 4 (2026-11-29): use `D4-QUERY-APPROVAL-PACK.md` for approval.** It carries this file's SQL verbatim plus findings D4-1..D4-8 (the runner sends no `read_only:true` and cannot send the common block; Q7 false alarm; Q3/Q4 tenant-identifiable) and the replacements Q3m/Q4m/Q7c, Q12, Q13.
+
 Status: **prepared only** (owner D4, 2026-11-28: "Prepare the exact read-only SQL, scope, expected
 outputs and data-minimisation plan. Do not connect to Production or execute queries.")
 
