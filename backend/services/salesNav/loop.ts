@@ -72,7 +72,9 @@ export type NextDecision =
       readonly pageUrl: string; readonly position: SalesNavPagePosition; readonly maxLeads: number }
   /** R3-2 (W2): the caller's page is already reserved by it - re-POST the outcome it holds to /pages, never re-read. */
   | { readonly kind: 'resubmit'; readonly runId: string; readonly pageIndex: number }
-  | { readonly kind: 'paused'; readonly status: SalesNavRunStatus; readonly code: string | null; readonly resumesAt?: string }
+  | { readonly kind: 'paused'; readonly status: SalesNavRunStatus; readonly code: string | null; readonly resumesAt?: string;
+      /** Round 4 (R-7): why the provider-evidence hook paused the run (a closed vocabulary, never data). */
+      readonly reason?: string }
   | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null }
   | LoopRefusal;
 
@@ -130,6 +132,14 @@ export async function decideNextPage(
     route: BrowserRoute; attestedMemberId: unknown;
     /** The engine's run lease (owner + fencing generation). Required before anything is reserved or re-issued. */
     lease?: unknown;
+    /**
+     * Round 4 / review R-7 (provider authentication before the first provider operation): asked on THIS function's own
+     * read of the run, after the lease, member, governance and resubmit checks and immediately BEFORE a NEW page is
+     * reserved on a LEASE-MANAGED run - so "a new reservation" always implies "the evidence was checked" (no second
+     * read can disagree). null = evidence ok, reserve. A decision (a pause / a refusal) is returned as it is and
+     * nothing is reserved. A throw is treated as a refusal (503), never as "ok". Legacy runs are not asked.
+     */
+    providerEvidence?: (run: SalesNavRunRow) => Promise<NextDecision | null>;
   },
   deps: SalesNavLoopDeps = {},
 ): Promise<NextDecision> {
@@ -157,13 +167,21 @@ export async function decideNextPage(
     if (isRefusal(held)) return held;
     lease = held;
   }
-  if (canonicalMemberId(input.attestedMemberId) !== run.member_id) {
+  // R-7: with the provider-evidence hook, a lease-managed request that names NO member is not a mismatch for a NEW
+  // page - the hook pauses it (auth_expired, nothing reserved) on this same read. Everywhere else (a resubmit, a legacy
+  // run, no hook) it keeps today's refused/member_mismatch close.
+  const memberAbsent = canonicalMemberId(input.attestedMemberId) === null;
+  const deferAbsentToEvidence = memberAbsent && !!input.providerEvidence && isLeaseManaged(run);
+  const mismatchClose = async (): Promise<NextDecision> => {
     await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'member_mismatch', fence: lease }, store);
     return { kind: 'stop', status: 'refused', code: 'member_mismatch' };
-  }
+  };
+  if (canonicalMemberId(input.attestedMemberId) !== run.member_id && !deferAbsentToEvidence) return mismatchClose();
   // Fifth review finding 1 (B): the route gate AND TPIG, at execution time. A DECIDED refusal closes the run (as the
   // gate alone did); an UNREADABLE read refuses this request and writes NOTHING (B-Q6: a failed read is not a decision).
   const gov = await evaluateExecutionGovernance(ctx, input.route, { gate: deps.gate, governance: deps.governance });
+  // R-7: a deferred member-less request that will not reach a NEW reservation gets exactly today's answer
+  if (deferAbsentToEvidence && gov.decision !== 'open') return mismatchClose();
   if (gov.decision === 'unreadable') {
     return { kind: 'refusal', http: 503, error: 'GOVERNANCE_UNREADABLE', extra: { reason: gov.reason } };
   }
@@ -173,6 +191,7 @@ export async function decideNextPage(
   }
   const pageIndex = run.next_page_index;
   const commanded = pageUrlFor(run.canonical_url, pageIndex);
+  if (!commanded && deferAbsentToEvidence) return mismatchClose();
   if (!commanded) {
     await closeSalesNavRun(ctx, { runId: run.id, status: 'failed', code: 'internal_error', fence: lease }, store);
     return { kind: 'stop', status: 'failed', code: 'internal_error' };
@@ -180,12 +199,19 @@ export async function decideNextPage(
 
   // R3-2 (W2): the live holder (the renew above passed) asks for a page it has already reserved: never a second read
   if (isLeaseManaged(run) && run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
+    if (deferAbsentToEvidence) return mismatchClose();   // today's answer for a member-less resubmit
     return { kind: 'resubmit', runId: run.id, pageIndex };
   }
   let granted: number;
   if (run.pending_page_index === pageIndex && typeof run.pending_granted === 'number') {
     granted = run.pending_granted;                       // LEGACY run (S4-1): idempotent re-issue, NO second consume
   } else {
+    // R-7: a NEW reservation of a lease-managed run - the provider evidence on this very read, before anything is spent
+    if (input.providerEvidence && isLeaseManaged(run)) {
+      let stop: NextDecision | null;
+      try { stop = await input.providerEvidence(run); } catch { stop = { kind: 'refusal', http: 503, error: 'PROVIDER_EVIDENCE_UNAVAILABLE' }; }
+      if (stop) return stop;
+    }
     const ask = pageReservationRequest({
       pageIndex, listTotal: run.list_total, readSoFar: run.leads_read,
       lastHasNextPage: run.last_has_next_page, totalUnreliable: run.total_unreliable,
