@@ -34,6 +34,7 @@ written or sent); OUTAGE = fails closed for every caller of a live feature; n/a 
 | 010 session store | API-P writes **plaintext** `storage_state`: refused 23514 by `rpa_sessions_at_rest_chk`, but RPA login is 410 on API-P (owner #17), so unreachable | FC (RPA blocked) | FC until activation |
 | 314-001 retry claim | OK (unused) | FC (RPA retry flush; RPA disabled) | OK |
 | 315-001 reaper | the worker's reaper cron gets the new body: never fails a claimed dispatch (intended) | old body keeps R2 mislabelling | OK |
+| 110 outreach safeguard (Agent D) | OK (new objects; API-P/WRK-P never read them) | switch `OUTREACH_RECIPIENT_SAFEGUARD_ENFORCED` unset/not `'true'`: **no read at all** (`checkOutreachSafeguard` returns `ENFORCEMENT_OFF` first, `outreachSafeguard.ts:154`), so no effect. Switch `'true'` + migration missing: **every governed DM is refused `OUTREACH_SAFEGUARD_UNAVAILABLE`** (fail closed, nothing sent) | OK; with the switch on, per-recipient dedup / frequency limits apply |
 | TPIG 001..003 | OK (supersets of today's CHECKs) | `TPIG_ENFORCEMENT_MODE` off: nothing read; the Control Plane stays closed for Sales Navigator | needed before `observe`/`enforce` |
 
 Consequence: **today's Production code tolerates every programme migration** (apply-before-deploy is safe), and the
@@ -118,7 +119,9 @@ So the gate is **before the merge to `main`**, not just before the web promote.
 Exact order (each line is its own owner approval and broadcast):
 1. Re-verify the Supabase dashboard (CI pack section 3): "Deploy to production" OFF on the production project.
 2. D4 Q9, Q10 (and Q12 below) approved and run; results recorded "@ sha".
-3. Apply **314-010**, then **040**, then **020**, then **060**, then **080** (030 any time; it is tolerated).
+3. Apply **314-010**, then **040**, then **020**, then **060**, then **080** (030 any time; it is tolerated), and
+   **110** (round 4d; independent of the others) if the merge carries the outreach-safeguard code.
+   `OUTREACH_RECIPIENT_SAFEGUARD_ENFORCED` stays unset until the owner decides; with it unset 110 is inert.
    Today's Production code keeps working after each (2.1, left column), so these can go days ahead of the merge.
 4. Run the **deploy-readiness probe** (D4 Q12: all 15 required functions and the lease/submission columns exist).
    Any `false` -> stop.

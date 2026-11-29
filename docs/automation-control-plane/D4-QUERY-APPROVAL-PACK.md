@@ -443,6 +443,12 @@ ORDER BY c.relname
 
 ## 4. Order of use
 
+Round 4d: 20270315000110 (outreach safeguard) needs no D4 read (new objects only, no existing data). It is applied
+before the merge to `main` together with 314-010/040/020/060/080; Q12 does not cover it yet - add
+`('fn', 'public.outreach_recipient_send_commit')`, `('tab', 'public.outreach_recipient_sends')` and
+`('tab', 'public.outreach_recipient_policies')` to Q12's list when the merge carries D's code (Q12 then expects 26/26).
+
+
 Q13 first (sizes; catalog only) -> Q9, Q10 (020/060/080 applies) -> Q12 before the merge -> Q7c, Q8 (D6) -> Q1
 (315-001) -> Q11 (re-pair sizing) -> Q2, Q3m, Q4m, Q5 only if Q13 shows the tables are small -> Q6 only if the 314-001
 window moves.

@@ -107,7 +107,10 @@ Each step is its own owner approval, broadcast to all sessions, with the D4 read
 7. **20270315000001**, after D4 Q1 matches the local reference md5.
 8. **20270315000010**, then the owner's `VACUUM` step (D6 plan), then **20270314000001**. Not on the Control Tower
    critical path; they wait for `SESSION-STORE-ACTIVATION.md`.
-9. **20270312000001 -> 002 -> 003** (TPIG; owner D-1/D-4/counsel). Needed before any `TPIG_ENFORCEMENT_MODE` other than
+9. **20270315000110** (Agent D, outreach safeguard; round 4d): independent of every other file; apply it **before the
+   merge to `main`** that carries the outreach-safeguard code (a merge deploys the worker).
+   `OUTREACH_RECIPIENT_SAFEGUARD_ENFORCED` stays unset until the owner decides.
+10. **20270312000001 -> 002 -> 003** (TPIG; owner D-1/D-4/counsel). Needed before any `TPIG_ENFORCEMENT_MODE` other than
    `off` - and, because of the Control Plane rule above, before the Control Plane can open Sales Navigator at all.
 
 Steps 1 to 5 must all precede the integration web deploy (matrix section 3). Rollback order is the exact reverse;
@@ -219,3 +222,73 @@ non-vacuous (34 + 11 present). On the same replay (`W6_DB_URL=.../proof`), log
 - **failing control:** `ALTER TABLE public.salesnav_extraction_runs ADD COLUMN f3_planted_extra text` -> **1 failed,
   3 passed**, the failure names `"f3_planted_extra"`;
 - column dropped -> **4 passed** again.
+
+## 10. Round 4d: review of Agent D's 20270315000110_outreach_recipient_safeguard
+
+Reviewed at `C:/tmp/wsD3` `wsD3/outreach-dedup-20261129` @ **`0c47442c6`** (base `69eefa570`; the two files were added
+by `dd8db30d9`, `git diff 69eefa570 0c47442c6 -- supabase/ scripts/migrations/` = exactly the migration and its
+rollback). Nothing committed in wsD3.
+
+### 10.1 Verdict
+
+| Migration | Sha | Verdict |
+|---|---|---|
+| 20270315000110 + `rollbacks/outreach_recipient_safeguard_rollback.sql` | `0c47442c6` | **YES**, with **F110-1 to be fixed in place before any apply** (it is applied nowhere) |
+
+### 10.2 Checklist (memory `feedback_migration_review_checklist.md`)
+
+1. **Applied anywhere? No.** Without Production access: the file exists only from `dd8db30d9` on the wsD3 branch
+   (`git log --all`), it is absent from `origin/main` `d9d047ae8`, its version was allocated on 2026-11-29 (register
+   ROUND 4), every Production apply needs an owner-approved apply record and none in
+   `final-20261108/apply-*` names it, and its header says "NOT APPLIED ANYWHERE". It is edited in place until applied.
+2. **Views:** none.
+3. **Grants.** `REVOKE ALL ... FROM PUBLIC, anon, authenticated, service_role` on both tables and the function
+   **before** the grants. Proven both ways with `aclexplode(coalesce(acl, acldefault))` (PUBLIC included), column ACLs
+   and MAINTAIN, on the replay **and again under the worst default ACL** (an added `ALTER DEFAULT PRIVILEGES ... GRANT
+   ALL ON TABLES/FUNCTIONS TO anon, authenticated, service_role, PUBLIC` before a fresh apply): the non-owner ACL is
+   exactly `service_role` SELECT on the ledger; SELECT/INSERT/UPDATE on the policy table; EXECUTE on the function. No
+   column ACL, no MAINTAIN for any role, no PUBLIC. `anon` calling the function: permission denied; `service_role`
+   INSERT into the ledger or DELETE from the policies: permission denied. Its own postcondition covers the same,
+   including MAINTAIN on PG17 and `has_any_column_privilege`.
+4. **Renames:** none.
+5. **Function.** SECURITY DEFINER; `proconfig` exactly `{"search_path=public, pg_temp",lock_timeout=3s}` (pg_temp
+   LAST); every relation in the body is schema-qualified (`public.`), so the pin is defence in depth; no other
+   definition of the function exists (new name). `lock_timeout` also bounds the advisory-lock waits.
+6. **Silent no-ops:** explicit `BEGIN;`/`COMMIT;`, so the `SET LOCAL lock_timeout 5s / statement_timeout 60s` apply.
+- **Expand/contract closure: OK.** Pure EXPAND (two new tables, one new function); depends only on
+  `public.community_ai_actions` and `gen_random_uuid()` (both in the Production baseline); no dependency on any
+  2027031x programme file and none on it; its rollback needs nothing a later migration creates.
+- **check-migration-quality** in wsD3: OK (146 new valid, 0 violations); in wsF3 after the registry commit: OK.
+
+### 10.3 Replay (local throwaway PG17; whole chain 20270312* .. 20270315000110)
+
+`tpig-local-replay.py start C:/tmp/wsD3 C:/tmp/f3d-replay 55594` (no failed file; stopped and removed afterwards).
+Tool `C:/omnivyra-archive/tools/agentF/f3d-110-review.sh`, log
+`C:/omnivyra-archive/evidence/agentF-20261129/agentF-f3d-110-review.log`: **34/34 CHECK OK, FAILS=0**.
+- forward (in the chain) and an **idempotent re-run** == snapshot S110 `2710480f0a69719728bcd1207a2debea`;
+- rollback on an empty ledger removes exactly the three objects (== pre-image S0 `fc967abd...`); re-apply == S110;
+- behaviour: first send `reserved`; same action `already_reserved`; another action with an overlapping key it did not
+  see `conflict` (names the holder); one that saw it `reserved`; a refusal `refusal_recorded`; a malformed key 22023;
+- **rollback refusal:** with 5 live reservations it REFUSES ("ORS rollback refused: 5 live ...") and changes nothing
+  (snapshot equal, 6 ledger rows kept); after releasing the others and ageing the last to 31 days it runs, equals S0,
+  and the re-apply equals S110.
+
+### 10.4 Findings (for Agent D, via the Control Tower)
+
+- **F110-1 (LOW, correct-sending defence in depth; fix before apply).** The key check is on
+  `array_to_string(recipient_keys, ',')`, both in the table CHECK and in the function's argument check.
+  `array_to_string` skips NULL elements, and a comma inside one element is indistinguishable from a separator. Proven
+  (probes in the log):
+  - `ARRAY['<64 hex>', NULL]` is admitted;
+  - an element `'<key e>,<key f>'` is admitted as ONE key, and a later send to `<key f>` does **not** conflict with it
+    (`&&` compares whole elements).
+  Today's code always passes 64-hex sha256 elements, so the path needs a buggy or hostile `service_role` caller.
+  Proposed fix (both places): add `array_position(recipient_keys, NULL) IS NULL AND
+  strpos(array_to_string(recipient_keys, ''), ',') = 0` (function: the same on `p_recipient_keys`), plus a
+  postcondition/real-schema case for each probe.
+- **F110-2 (INFO, owner/D decision).** The rollback guard counts live reservations younger than **30 days**, but a
+  tenant's `duplicate_window_seconds` and `uncertain_hold_seconds` go up to **90 days** (7776000). A 31-to-90-day-old
+  reservation still protects a person for such a tenant, and the rollback drops it without refusing. Option: refuse on
+  any live reservation younger than the largest configured window (or 90 days).
+- **F110-3 (INFO).** The postcondition checks no column-level privilege on `outreach_recipient_policies` for
+  `service_role` (the live state is correct: no column ACL exists).
