@@ -3,7 +3,9 @@
  *
  *   GET  /api/salesnav/setup?companyId=&transport=   the ack text, whether it is acked, the gate, whether bound
  *   POST /api/salesnav/ack?companyId=                { transport, shownVersion, shownTextSha256 }
- *   POST /api/salesnav/runs?companyId=               { transport, url }          start a run
+ *   POST /api/salesnav/runs?companyId=               { url }  (DEPRECATED)       start a run THROUGH the Control Tower:
+ *                                                    the body's `transport` is IGNORED (fifth review finding 1);
+ *                                                    successor: POST /api/salesnav/extractions
  *   GET  /api/salesnav/runs/:id?companyId=                                       the status view
  *   POST /api/salesnav/runs/:id/resume?companyId=
  *   POST /api/salesnav/runs/:id/cancel?companyId=    (also accepted under extension auth - extensionRoutes.ts)
@@ -14,6 +16,16 @@
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireTenantAccess } from '../../security/TenantGuard';
+import { controlTowerEngineDeps } from '../../services/automationControlPlane/controlTowerWiring';
+import { lifecycleEvent, reportLifecycle, toExecutionView } from '../../services/automationControlPlane/executionLifecycle';
+import {
+  resumeExtraction, type ControlPlaneSubmitResult, type EngineSelectionDeps,
+} from '../../services/automationControlPlane/salesNavEngineSelection';
+import type { OrchestrationEvent } from '../../services/orchestration/orchestrationEventService';
+import { parseSalesNavUrl } from '../../services/salesNav/contract';
+import {
+  anyEngineLegallyCleared, idempotencyKeyOf, manualSubmission, submitManual, type ControlTowerRouteDeps,
+} from './controlTowerRoutes';
 import { SALESNAV_TRANSPORTS, type SalesNavTransport } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
@@ -21,7 +33,7 @@ import {
   ackCoversCurrentText, readLatestSalesNavAck, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
 } from '../../services/salesNav/restrictionAck';
 import {
-  closeSalesNavRun, loadRun, resumeSalesNavRun, startSalesNavRun, toRunStatusView, type SalesNavStoreDeps,
+  closeSalesNavRun, loadRun, loadRunSubmission, toRunStatusView, type SalesNavStoreDeps,
 } from '../../services/salesNav/store';
 
 export interface SalesNavUiDeps {
@@ -34,6 +46,10 @@ export interface SalesNavUiDeps {
   readonly binding?: ExtensionMemberBindingPort;
   readonly store?: SalesNavStoreDeps;
   readonly now?: () => Date;
+  /** The Control Tower entry + its ports (POST /runs, resume). Tests only. */
+  readonly submit?: ControlTowerRouteDeps['submit'];
+  readonly engine?: EngineSelectionDeps;
+  readonly emit?: (e: OrchestrationEvent) => Promise<void>;
 }
 
 const isTransport = (v: unknown): v is SalesNavTransport =>
@@ -120,30 +136,58 @@ export async function ackHandler(req: NextApiRequest, res: NextApiResponse, deps
   }
 }
 
-// -- POST /runs ---------------------------------------------------------------------------------------------------
+// -- POST /runs (DEPRECATED) -------------------------------------------------------------------------------------
+/**
+ * Fifth review finding 1 (B-Q8, option A): the legacy start goes through THE Control Tower entry
+ * (submitSalesNavExtraction) with the same canonical MANUAL request as POST /extractions. The body's `transport` is
+ * NOT read (an old client that sends one still works; it can no longer choose the engine), so the route gate AND
+ * TPIG decide, per engine, and the Control Tower selects. The legacy success shape is kept: 201 { runId, kind,
+ * canonicalUrl } (+ execution), with Deprecation / successor Link headers. A run may now be left waiting for the
+ * customer (queued) instead of starting at once; GET /runs/:id shows it as 'queued'.
+ */
+const LEGACY_REFUSAL: Record<string, [number, string]> = {
+  member_unresolved: [409, 'MEMBER_UNRESOLVED'], run_already_open: [409, 'RUN_ALREADY_OPEN'],
+  store_unreadable: [503, 'STORE_UNREADABLE'], provider_unsupported: [400, 'PROVIDER_UNSUPPORTED'],
+  entitlement_quota_exceeded: [403, 'PLAN_LIMIT_EXCEEDED'], entitlement_unavailable: [503, 'ENTITLEMENT_UNAVAILABLE'],
+  idempotency_unavailable: [503, 'IDEMPOTENCY_UNAVAILABLE'], idempotency_key_reused: [409, 'IDEMPOTENCY_KEY_REUSED'],
+  member_mismatch: [409, 'MEMBER_MISMATCH'], request_invalid: [400, 'REQUEST_INVALID'],
+  execution_policy_not_permitted: [400, 'REQUEST_INVALID'],
+};
+export function legacyStartAnswer(result: ControlPlaneSubmitResult, url: unknown): { status: number; body: Record<string, unknown> } {
+  if (result.outcome === 'refused') {
+    if (result.reason === 'gate_closed') {
+      const reasons = Object.values(result.gates ?? {});
+      return { status: 403, body: { error: 'GATE_CLOSED', reason: reasons.length && reasons.every((r) => r === 'legal_not_cleared') ? 'legal_not_cleared' : 'gate_closed' } };
+    }
+    if (result.reason.startsWith('url_')) return { status: 422, body: { error: 'URL_REFUSED', refused: result.reason.slice(4) } };
+    const [status, error] = LEGACY_REFUSAL[result.reason] ?? [503, 'SUBMIT_FAILED'];
+    return { status, body: { error } };
+  }
+  const parsed = parseSalesNavUrl(url);
+  const kind = 'refused' in parsed ? null : parsed.kind;
+  const canonicalUrl = 'refused' in parsed ? null : parsed.canonicalUrl;
+  return { status: result.idempotent ? 200 : 201, body: { runId: result.runId, kind, canonicalUrl, idempotent: result.idempotent, outcome: result.outcome } };
+}
+
 export async function startRunHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavUiDeps = {}) {
   if (!method(req, res, 'POST')) return;
   const companyId = companyIdOf(req);
   // ROUTE-AUTH-001: the primitive is INVOKED directly (provenance-checked by check-route-auth); deps only for tests
   const tenant = deps.requireTenant ? await deps.requireTenant(req, res, companyId) : await requireTenantAccess(req, res, companyId);
   if (!tenant) return;
+  res.setHeader('Deprecation', 'true');
+  res.setHeader('Link', '</api/salesnav/extractions>; rel="successor-version"');
+  // THE legal stop (as POST /extractions): after the tenant check, before the body is read, before any run can exist
+  if (!anyEngineLegallyCleared(deps.legalCleared)) return res.status(403).json({ ...SALESNAV_LEGAL_STOP_BODY });
   const b = body(req);
-  if (!isTransport(b.transport)) return res.status(400).json({ error: 'TRANSPORT_INVALID' });
-  const ctx = { organizationId: String(companyId), initiatedBy: tenant.userId };
-  // THE gate first: nothing about the list is even parsed for a closed route
-  const gate = await (deps.gate ?? salesNavRouteGate)(ctx, b.transport);
-  if (!gate.allowed) return res.status(403).json({ error: 'GATE_CLOSED', reason: gate.reason });
-  const started = await startSalesNavRun(ctx, { transport: b.transport, url: b.url }, routedStore(deps));
-  if ('runId' in started) {
-    return res.status(201).json({ runId: started.runId, kind: started.kind, canonicalUrl: started.canonicalUrl });
-  }
-  switch (started.refused) {
-    case 'member_unresolved': return res.status(409).json({ error: 'MEMBER_UNRESOLVED' });
-    case 'run_already_open': return res.status(409).json({ error: 'RUN_ALREADY_OPEN' });
-    case 'store_unreadable': return res.status(503).json({ error: 'STORE_UNREADABLE' });
-    case 'gate_closed': return res.status(403).json({ error: 'GATE_CLOSED', reason: 'gate_closed' });
-    default: return res.status(422).json({ error: 'URL_REFUSED', refused: started.refused });
-  }
+  // b.transport is deliberately NOT read: the Control Tower, never the customer, chooses the engine
+  const result = await submitManual(manualSubmission(String(companyId), tenant.userId, { url: b.url, provider: b.provider }, idempotencyKeyOf(req)), {
+    ...(deps.submit ? { submit: deps.submit } : {}),
+    engine: { ...(deps.engine ?? controlTowerEngineDeps()), store: routedStore(deps), ...(deps.binding ? { binding: deps.binding } : {}), ...(deps.gate ? { gate: deps.gate } : {}) },
+    ...(deps.emit ? { emit: deps.emit } : {}),
+  });
+  const out = legacyStartAnswer(result, b.url);
+  return res.status(out.status).json(out.body);
 }
 
 // -- GET /runs/:id --------------------------------------------------------------------------------------------------
@@ -170,11 +214,29 @@ export async function resumeRunHandler(req: NextApiRequest, res: NextApiResponse
   if (!tenant) return;
   const runId = q(req, 'id');
   if (!runId) return res.status(400).json({ error: 'RUN_ID_REQUIRED' });
-  const out = await resumeSalesNavRun({ organizationId: String(companyId), initiatedBy: tenant.userId }, { runId }, routedStore(deps));
+  // Fifth review finding 1 (B): THE Control Tower resume - the route gate AND TPIG for the run's engine, then C's
+  // entitlement, then the store's guarded resume. Closed -> 403, unreadable -> 503; nothing is written either way.
+  const ctx = { organizationId: String(companyId), initiatedBy: tenant.userId };
+  const store = routedStore(deps);
+  const out = await resumeExtraction(ctx, runId, {
+    ...(deps.engine ?? controlTowerEngineDeps()), store, ...(deps.binding ? { binding: deps.binding } : {}), ...(deps.gate ? { gate: deps.gate } : {}),
+  });
   // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back
-  if (!('reason' in out)) return res.status(200).json(out);
+  if (!('reason' in out)) {
+    // best-effort lifecycle event (never blocks the answer)
+    const run = await loadRun(ctx.organizationId, runId, store).catch(() => 'unreadable' as const);
+    const sub = run && run !== 'unreadable' ? await loadRunSubmission(ctx.organizationId, runId, store).catch(() => 'unreadable' as const) : 'unreadable';
+    if (run && run !== 'unreadable' && sub !== 'unreadable') {
+      reportLifecycle(lifecycleEvent(ctx.organizationId, toExecutionView(run, sub, (deps.now ?? (() => new Date()))()), { resumed: true }), deps.emit);
+    }
+    return res.status(200).json(out);
+  }
   if (out.reason === 'store_unreadable' || out.reason === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
   if (out.reason === 'run_not_found') return res.status(404).json({ error: 'RUN_NOT_FOUND' });
+  if (out.reason === 'governance_unreadable') return res.status(503).json({ error: 'GOVERNANCE_UNREADABLE' });
+  if (out.reason === 'entitlement_unavailable') return res.status(503).json({ error: 'ENTITLEMENT_UNAVAILABLE' });
+  if (out.reason === 'entitlement_quota_exceeded') return res.status(403).json({ error: 'PLAN_LIMIT_EXCEEDED' });
+  if (out.reason === 'gate_closed') return res.status(403).json({ error: 'GATE_CLOSED', reason: (out as { gate?: string }).gate ?? 'gate_closed' });
   return res.status(409).json({ error: 'RUN_NOT_RESUMABLE', reason: out.reason });
 }
 

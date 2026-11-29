@@ -11,6 +11,7 @@ import {
 import { verifyNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-a';
 const USER = 'user-a';
@@ -45,6 +46,7 @@ function env(opts: { granted?: number; gate?: boolean } = {}) {
   const deps: SalesNavExtensionDeps = {
     auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' } }),
     gate: async () => ({ allowed: opts.gate ?? true, reason: opts.gate === false ? 'tenant_flag_off:salesnav_extraction' : 'cleared' }),
+    governance: TPIG_PASS_THROUGH as never,
     // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
     legalCleared: () => true,
     store: { table: db.table, rpc, now: () => NOW },
@@ -184,9 +186,11 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     expect(retry.res._json.command).toBe('read');
     expect(e.rpc).toHaveBeenCalledTimes(2);                   // two consumes for one page: the owner-ruled direction
     const page = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 60, reader_version: 'snr-1',
-      attestedMemberId: URN, leads: Array.from({ length: 30 }, (_, i) => lead(`key00000${String(i).padStart(2, '0')}`)) }, { id: e.runId });
+      attestedMemberId: URN, leads: Array.from({ length: 25 }, (_, i) => lead(`key00000${String(i).padStart(2, '0')}`)) }, { id: e.runId });
     await pagesHandler(page.req, page.res, failing);
-    expect(e.ingest.mock.calls[0][0].records).toHaveLength(25);  // never more than ONE page's grant
+    expect(e.ingest).toHaveBeenCalledTimes(1);                       // at most ONE page ingested for two consumes
+    expect(e.ingest.mock.calls[0][0].records).toHaveLength(25);      // never more than ONE page's grant
+    // (E-Q2, 2026-11-29: a page with MORE leads than the grant is no longer sliced - it is unknown; see the /pages tests)
   });
   it('a paused run answers paused; a closed one answers stop', async () => {
     const e = await withRun();
@@ -230,12 +234,44 @@ describe('POST /runs/:id/pages', () => {
     expect(res._json.error).toBe('NO_RESERVATION');
     expect(e.ingest).not.toHaveBeenCalled();
   });
-  it('leads beyond the grant are quotaRefused and NOT ingested', async () => {
+  // BEHAVIOUR CHANGE (Agent E envelope rule, register E-Q2, applied by B 2026-11-29): a page with MORE leads than its
+  // reservation is no longer sliced to the grant - it is never trusted: unknown/page_unconfirmed, nothing ingested.
+  // (A genuine reader caps at max_leads = the reservation, so it never sends more.)
+  it('a page with MORE leads than the reservation -> unknown/page_unconfirmed, NOTHING ingested (was: sliced)', async () => {
     const e = await reserved({ granted: 1 });
     const { req, res } = page(e.runId);
     await pagesHandler(req, res, e.deps);
-    expect(res._json).toMatchObject({ accepted: 1, quotaRefused: 1 });
-    expect(e.ingest.mock.calls[0][0].records).toHaveLength(1);
+    expect(res._json).toMatchObject({ error: 'PAGE_UNCONFIRMED', closed: true, code: 'page_unconfirmed' });
+    expect(e.ingest).not.toHaveBeenCalled();
+    expect(run0(e.db)).toMatchObject({ status: 'unknown', status_code: 'page_unconfirmed' });
+  });
+  it('control: the same page within its reservation is ingested', async () => {
+    const e = await reserved({ granted: 25 });
+    const { req, res } = page(e.runId);
+    await pagesHandler(req, res, e.deps);
+    expect(res._status).toBe(200);
+    expect(e.ingest).toHaveBeenCalledTimes(1);
+  });
+  // BEHAVIOUR CHANGE (same rule): an outcome other than 'ok' / 'unknown' was ingested as a read; now it is never trusted
+  it.each(['garbage', 'OK', null, undefined, 'refused'])('outcome %p -> unknown/page_unconfirmed, NOTHING ingested (was: ingested)', async (outcome) => {
+    const e = await reserved();
+    const { req, res } = page(e.runId, { outcome });
+    await pagesHandler(req, res, e.deps);
+    expect(res._json).toMatchObject({ error: 'PAGE_UNCONFIRMED', code: 'page_unconfirmed' });
+    expect(e.ingest).not.toHaveBeenCalled();
+    expect(run0(e.db)).toMatchObject({ status: 'unknown', status_code: 'page_unconfirmed' });
+  });
+  it.each([
+    ['a prototype key in a lead', { leads: [JSON.parse('{"lead_key":"k1","__proto__":{"x":1}}')] }],
+    ['leads not an array', { leads: { 0: 'x' } }],
+    ['hasNextPage not boolean', { hasNextPage: 'yes' }],
+    ['listTotal negative', { listTotal: -1 }],
+  ])('envelope: %s -> unknown/page_unconfirmed, nothing ingested', async (_n, over) => {
+    const e = await reserved();
+    const { req, res } = page(e.runId, over);
+    await pagesHandler(req, res, e.deps);
+    expect(res._json).toMatchObject({ error: 'PAGE_UNCONFIRMED' });
+    expect(e.ingest).not.toHaveBeenCalled();
   });
   it('an outdated reader CLOSES the run refused/reader_version_unsupported (a9: tell the user to update)', async () => {
     const e = await reserved();
@@ -327,13 +363,13 @@ describe('the SHARED loop (loop.ts), in-process as the RPA route calls it (89 R4
   it('a CANCEL stops the next page for a self-driving route: decideNextPage -> stop cancelled/user_cancelled', async () => {
     const e = await withRun();
     Object.assign(run0(e.db), { status: 'cancelled', status_code: 'user_cancelled', closed_at: 'x' });
-    const d = await loop.decideNextPage(ctx, e.runId, { route: 'extension', attestedMemberId: URN }, { store: e.deps.store, gate: e.deps.gate, now: () => NOW });
+    const d = await loop.decideNextPage(ctx, e.runId, { route: 'extension', attestedMemberId: URN }, { store: e.deps.store, gate: e.deps.gate, governance: TPIG_PASS_THROUGH as never, now: () => NOW });
     expect(d).toEqual({ kind: 'stop', status: 'cancelled', code: 'user_cancelled' });
     expect(e.rpc).not.toHaveBeenCalled();
   });
   it('a route cannot drive a run another route HOLDS (handoff holder), and nothing is consumed', async () => {
     const e = await withRun();
-    const d = await loop.decideNextPage(ctx, e.runId, { route: 'rpa', attestedMemberId: URN }, { store: e.deps.store, gate: e.deps.gate, now: () => NOW });
+    const d = await loop.decideNextPage(ctx, e.runId, { route: 'rpa', attestedMemberId: URN }, { store: e.deps.store, gate: e.deps.gate, governance: TPIG_PASS_THROUGH as never, now: () => NOW });
     expect(d).toMatchObject({ kind: 'refusal', http: 409, error: 'RUN_NOT_HELD_BY_ROUTE', extra: { heldBy: 'extension' } });
     expect(e.rpc).not.toHaveBeenCalled();
     const s = await loop.submitPage(ctx, e.runId, { route: 'rpa', pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true,

@@ -6,6 +6,20 @@ out a second orchestration engine, queue, job table, scheduler, session registry
 
 Status: **built and tested locally only, on branch `wsA/control-tower-integration-20261128`.** Nothing has been
 applied, deployed or enabled.
+
+> **Corrections, 2026-11-29 (Agent B, phase 3; `contracts/WORKFLOW-SUBMISSION.md` §0 has the evidence).**
+> - **073/074/075 are APPLIED in Production** (release record SALESNAV-073-075, 2026-11-21). 020 and every
+>   2027031x migration are applied nowhere. Every programme migration that alters the runs table sets
+>   `lock_timeout` / `statement_timeout`.
+> - The durable workflow runtime is **inert in Production**: no production code registers a step builder
+>   (`registerDomainStepBuilders` is reached only from `activateProductionDomainRuntime`, whose only caller is a
+>   stress script). The worker's `wireDistributedRuntime` fails `NO_BUILDER` before its env gate and the error is
+>   logged. Activating it is an owner decision.
+> - `automation-tasks` HAS a producer, gated by `AUTOMATION_RUNTIME_ENABLED` (`orchestrator.ts:494-510`).
+> - The legacy `POST /api/salesnav/runs` no longer bypasses the Control Tower (section 3, item 4).
+> - Execution-time governance: the route gate AND TPIG are evaluated at lease claim/renew, `/next`, `/pages` and
+>   resume (`executionGovernance.ts`), not only at submission.
+> - A `browser_extraction` workflow step exists (section 2.1).
 - `SALESNAV_EXTENSION_LEGAL_CLEARED` and `SALESNAV_RPA_LEGAL_CLEARED` are not `'true'`, so every submission ends at the
   legal stop.
 - RPA login stays disabled.
@@ -19,7 +33,7 @@ The repo has no single generic "AI Workflow engine". It has the following parts,
 | Layer | What it is | Where |
 |---|---|---|
 | Durable workflow runtime | All queued work goes through one step registry (`registry.build(hydrated)`, "no alternate code path exists"). It covers a closed `WorkflowType` set: content, recovery, replay, topology, long-form, campaign, social publish and provider reconciliation. | `backend/services/orchestration/distributed/workflowStepRegistry.ts:14`, dispatch `:157`; `workflowExecutionTypes.ts:30`; domain builders `domain/registerDomainStepBuilders.ts:62-77`; engine `backend/services/threadRuntime/resumableWorkflowEngine.ts:64`; tables `thread_runtime_queue_entries` / `_workers` / `_executions` / `_leases` |
-| BullMQ topology | The named queues. The `automation-tasks` queue has a consumer but no producer yet (WS-6F). | `backend/queue/workerTopologyManifest.ts:61` (`QUEUE_TOPOLOGY`), `:89` |
+| BullMQ topology | The named queues. The `automation-tasks` queue has a consumer and a flag-gated producer (`AUTOMATION_RUNTIME_ENABLED`, `orchestrator.ts:494-510`; the manifest note at `:89` is stale - Agent A fixes it). | `backend/queue/workerTopologyManifest.ts:61` (`QUEUE_TOPOLOGY`), `:89` |
 | Cron / scheduler | Every recurring job is a `scheduleWorker` entry, gated per job. Jobs that run regardless of org activity are listed in `ALWAYS_RUN_JOBS`. | `backend/scheduler/cron.ts:448`; `backend/services/intentExecutionService.ts:151` |
 | Lead / campaign planning | Plans automation without running it ("No queues, no schedulers"). The executor is a stub. | `backend/services/leadIntelligenceOrchestration/orchestrator.ts:385`; `backend/services/automationExecution/index.ts:19`; `backend/queue/jobProcessors/automationTaskProcessor.ts:94` |
 | Orchestration events | The orchestration event vocabulary. It is fire-and-forget, never throws, and writes `capability_audit_log`. | `backend/services/orchestration/orchestrationEventService.ts:64`; `backend/security/audit/SecurityAuditService.ts:145` |
@@ -63,7 +77,14 @@ No adapter, route or orchestration step chooses an engine itself.
 
 ### 2.1 How an orchestration step will submit
 
-This is not built: no orchestration step submits a list today. When one does, it calls
+**Built (2026-11-29, Agent B), inert until the owner activates the domain runtime.** The `browser_extraction`
+workflow type (`workflowExecutionTypes.ts`, hydrator allowlist) has ONE submit-only step `bx_submit`
+(`domain/browserExtractionWorkflowStepBuilder.ts`, production hook `production/productionBrowserExtractionHooks.ts`).
+It calls the SAME `submitSalesNavExtraction` as the manual route with the canonical `ExtractionSubmission`
+(source `workflow`, policy `unattended`, key `${executionId}:bx_submit`), so a retried step returns the same run in any
+status (migration 20270315000080). A final refusal completes the step with the refused result; only a retry-safe one
+throws. Downstream steps read the run with `executionLifecycle.readExtractionExecution`. The original plan read: when
+one does, it calls
 `submitSalesNavExtraction(ctx, { provider, url }, controlTowerEngineDeps())`.
 - `ctx` is the tenant and the initiating user.
 - The step treats the returned `runId` as an external reference, the way a BOLT step treats its `run_id`.
@@ -75,7 +96,7 @@ only submit and poll; it would never execute pages.
 
 ### 2.2 Why salesnav runs are not thread_runtime executions
 
-The Sales Navigator run is an applied, CHECK-constrained job record (073) with page-level certainty fencing
+The Sales Navigator run is an applied (Production, 2026-11-21), CHECK-constrained job record (073) with page-level certainty fencing
 (`uncertain_page_index`, lease generation). thread_runtime cannot express that a page might have been read: a lost
 page response must end the run as `unknown`, never retry forward. Mirroring the run into thread_runtime would create
 two job records for one job, which `CONTROL-PLANE-CONTRACT.md:14` forbids. The run is therefore reported to
@@ -95,7 +116,10 @@ orchestration through events, not duplicated into it.
    - It submits the URL only, and shows the Control Tower's choice or the actions needed.
    - "Check again" resubmits the same list. The same run is re-evaluated (`salesNavEngineSelection.ts`, idempotent
      resubmit).
-   - The legacy `POST /api/salesnav/runs` and `GET /api/salesnav/runs/:id` are unchanged for existing clients.
+   - ~~The legacy `POST /api/salesnav/runs` and `GET /api/salesnav/runs/:id` are unchanged for existing clients.~~
+4. **(2026-11-29, fifth review finding 1)** The legacy `POST /api/salesnav/runs` goes through `submitSalesNavExtraction`
+   with the body's `transport` IGNORED (legacy 201 shape kept, `Deprecation` header). `startSalesNavRun` has exactly one
+   caller, the Control Tower entry (source-pinned). Resume goes through `resumeExtraction` (governance + entitlement).
 
 ## 4. Not operational yet, and why
 
@@ -124,6 +148,6 @@ These items are honest gaps, not done work. The fact that an interface exists do
    `transport: 'extension'`, a fixed value. The rpa gate needs its own acknowledgement, so once Playwright becomes
    eligible, that gate would refuse with `ack_missing` until the page records an rpa acknowledgement too. Recording
    one is blocked anyway: `/ack` refuses while that transport's legal switch is closed.
-6. **No orchestration step submits lists yet** (section 2.1). The orchestration event is written. Nothing consumes
+6. **The workflow step exists but nothing enqueues it, and the domain runtime is not active in Production** (section 2.1). The orchestration event is written. Nothing consumes
    it yet.
 7. **No production read was made.** Every statement about tables is from the repo's migrations and code.

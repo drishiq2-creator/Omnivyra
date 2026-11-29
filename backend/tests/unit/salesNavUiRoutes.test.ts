@@ -11,11 +11,14 @@ import {
 import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
+import { leaseRpc } from '../helpers/salesNavLeaseFake';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-a';
 const USER = 'user-a';
 const M1 = 'ACoAAArouteTest00001';
 const LIST = 'https://www.linkedin.com/sales/lists/people/123';
+const LIST2 = 'https://www.linkedin.com/sales/lists/people/124';
 const NOW = new Date('2026-11-21T12:00:00Z');
 
 function call(method: string, query: Record<string, string>, body?: unknown) {
@@ -36,8 +39,15 @@ function deps(db = fakeDb(), over: Partial<SalesNavUiDeps> = {}): SalesNavUiDeps
     // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
     legalCleared: () => true,
     readAck: async () => ({ consent_version: SALESNAV_RESTRICTION_ACK.version, granted_by: USER, granted_at: 'x' }),
-    store: { table: db.table, now: () => NOW },
+    store: { table: db.table, rpc: leaseRpc(db, null, () => NOW) as never, now: () => NOW },
     now: () => NOW,
+    // fifth review finding 1: POST /runs and resume go through the Control Tower. Its ports, stubbed for this unit
+    // suite: TPIG passes the gate's answer through, C's entitlement allows, the extension is live for the user.
+    engine: {
+      governance: TPIG_PASS_THROUGH as never, entitlement: { decide: async () => ({ decision: 'allowed' as const }) },
+      presence: { liveSessions: async () => [{ userId: USER, product: 'salesnav' }] }, emit: async () => undefined,
+    },
+    emit: async () => undefined,
     ...over,
   };
 }
@@ -150,17 +160,23 @@ describe('POST /runs (start)', () => {
     expect(res._status).toBe(code);
     expect(res._json.error).toBe(err);
   });
-  it('an unbound user -> 409 MEMBER_UNRESOLVED; a second open run -> 409 RUN_ALREADY_OPEN', async () => {
+  it('an unbound user -> 409 MEMBER_UNRESOLVED; a DIFFERENT list while one is open -> 409 RUN_ALREADY_OPEN; the same list -> the same run', async () => {
     const { req, res } = call('POST', { companyId: ORG }, { transport: 'extension', url: LIST });
     await startRunHandler(req, res, deps(fakeDb()));
     expect(res._json.error).toBe('MEMBER_UNRESOLVED');
     const db = await boundDb();
     const first = call('POST', { companyId: ORG }, { transport: 'extension', url: LIST });
     await startRunHandler(first.req, first.res, deps(db));
-    const second = call('POST', { companyId: ORG }, { transport: 'extension', url: LIST });
+    const second = call('POST', { companyId: ORG }, { transport: 'extension', url: LIST2 });
     await startRunHandler(second.req, second.res, deps(db));
     expect(second.res._status).toBe(409);
     expect(second.res._json.error).toBe('RUN_ALREADY_OPEN');
+    // phase 3 (through the Control Tower): the SAME list again is the SAME run (idempotent), never a second one
+    const same = call('POST', { companyId: ORG }, { transport: 'extension', url: LIST });
+    await startRunHandler(same.req, same.res, deps(db));
+    expect(same.res._status).toBe(200);
+    expect(same.res._json).toMatchObject({ runId: first.res._json.runId, idempotent: true });
+    expect(db.t.salesnav_extraction_runs).toHaveLength(1);
   });
   it('an unreadable binding store -> 503, never "unbound"', async () => {
     const { req, res } = call('POST', { companyId: ORG }, { transport: 'extension', url: LIST });

@@ -23,9 +23,10 @@ const playwrightNo: Partial<EngineSelectionDeps> = { rpaLoginDisabled: true };
 
 async function choose(mode: unknown, sessions: unknown, pw: Partial<EngineSelectionDeps>) {
   const presence = presenceOf(sessions);
-  const base: EngineSelectionDeps = { binding: binding as never, presence, ...pw };
-  const deps = withSalesNavExecutionPolicy(resolveSalesNavExecutionPolicy(mode), base, () => { throw new Error('default presence must not be used'); }, () => NOW);
-  return evaluateEngineEligibility(ctx, M1, gates, deps);
+  // phase 3 (Agent B): the policy is an ARGUMENT of the selection (the request's mode); the stand-in extension
+  // availability adapter applies the unattended rule itself, over the store's clock
+  const base: EngineSelectionDeps = { binding: binding as never, presence, store: { now: () => NOW }, ...pw };
+  return evaluateEngineEligibility(ctx, M1, gates, base, resolveSalesNavExecutionPolicy(mode).mode);
 }
 
 describe('mode resolution is closed (unknown -> the stricter unattended rule)', () => {

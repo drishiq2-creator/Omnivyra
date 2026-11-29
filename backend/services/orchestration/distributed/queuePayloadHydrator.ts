@@ -95,6 +95,8 @@ const VALID_WORKFLOW_TYPES = new Set<WorkflowType>([
   'content_generation', 'recovery', 'replay_continuation', 'topology_mutation',
   // Phase 24 domain types
   'long_form_generation', 'campaign_execution', 'social_publish', 'provider_reconciliation',
+  // Runtime Control Tower: the submit-only Sales Navigator step (browserExtractionWorkflowStepBuilder.ts)
+  'browser_extraction',
 ]);
 
 const VALID_IDEMPOTENCY_CLASSES = new Set([

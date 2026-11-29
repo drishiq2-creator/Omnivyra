@@ -36,11 +36,17 @@ async function world(over: Partial<EngineSelectionDeps> = {}) {
   await bindSalesNavMember(ctx, 'extension', M1, { table: db.table });
   const presence = { liveSessions: jest.fn(async () => [{ userId: USER, product: 'salesnav' as string | null }]) };
   // Agent E: missing executionMode is UNATTENDED now; these cases are the interactive rule (the customer's own submit)
-  const deps: EngineSelectionDeps = { gate: OPEN, governance: ALLOW_TPIG as never, presence, store, executionMode: 'interactive', ...over };
+  // phase 3: the policy is the REQUEST's (manual = interactive); C's entitlement stubbed ALLOWED (unit tests only)
+  const deps: EngineSelectionDeps = { gate: OPEN, governance: ALLOW_TPIG as never, presence, store, entitlement: { decide: async () => ({ decision: 'allowed' as const }) }, emit: async () => undefined, ...over };
   return { db, rpc, quota, store, presence, deps, runs: () => db.t.salesnav_extraction_runs };
 }
+/** The canonical MANUAL request (phase 3: ONE request shape for every submitter). */
+const req = (c: { organizationId: string; initiatedBy: string | null }, input: Record<string, unknown>) => ({
+  v: 1 as const, source: 'manual' as const, organizationId: c.organizationId, actingUserId: c.initiatedBy, workflow: null,
+  idempotencyKey: null, requestedPolicy: 'interactive' as const, ...input,
+}) as never;
 const submit = (w: Awaited<ReturnType<typeof world>>, url = LIST, c = ctx) =>
-  submitSalesNavExtraction(c, { provider: 'linkedin_sales_navigator', url }, w.deps);
+  submitSalesNavExtraction(req(c, { provider: 'linkedin_sales_navigator', url }), w.deps);
 
 describe('the legal stop: with SALESNAV_*_LEGAL_CLEARED not "true", every path is refused BEFORE any run exists', () => {
   const saved: Record<string, string | undefined> = {};
@@ -53,7 +59,7 @@ describe('the legal stop: with SALESNAV_*_LEGAL_CLEARED not "true", every path i
     if (v !== undefined) { process.env.SALESNAV_EXTENSION_LEGAL_CLEARED = v; process.env.SALESNAV_RPA_LEGAL_CLEARED = v; }
     const w = await world({ gate: undefined, governance: ALLOW_TPIG as never });
     const out = await submit(w);
-    expect(out).toEqual({ outcome: 'refused', reason: 'gate_closed', gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } });
+    expect(out).toEqual({ outcome: 'refused', reason: 'gate_closed', retryable: false, gates: { extension: 'legal_not_cleared', rpa: 'legal_not_cleared' } });
     expect(w.runs()).toHaveLength(0);
     expect(w.rpc.calls).toEqual([]);
     expect(w.quota).not.toHaveBeenCalled();
@@ -61,7 +67,7 @@ describe('the legal stop: with SALESNAV_*_LEGAL_CLEARED not "true", every path i
   });
   it('the DEFAULT governance (TPIG not evaluated) is CLOSED even when the gate is open - a missing decision never allows', async () => {
     const w = await world({ governance: undefined });
-    expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'gate_closed',
+    expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'gate_closed', retryable: false,
       gates: { extension: 'tpig_agreement:not_evaluated', rpa: 'tpig_agreement:not_evaluated' } });
     expect(w.runs()).toHaveLength(0);
     // the gate's own refusal still wins over TPIG
@@ -84,22 +90,22 @@ describe('the legal stop: with SALESNAV_*_LEGAL_CLEARED not "true", every path i
 describe('validation and identity (before any gate or run)', () => {
   it('an unsupported provider, a non-Sales-Navigator URL, a missing user or binding are refused and create nothing', async () => {
     const w = await world();
-    expect(await submitSalesNavExtraction(ctx, { provider: 'apollo', url: LIST }, w.deps)).toEqual({ outcome: 'refused', reason: 'provider_unsupported' });
-    expect(await submit(w, 'https://www.linkedin.com/in/someone')).toEqual({ outcome: 'refused', reason: 'url_not_sales_navigator' });
-    expect(await submit(w, 'http://www.linkedin.com/sales/lists/people/1')).toEqual({ outcome: 'refused', reason: 'url_not_https' });
-    expect(await submit(w, LIST, { organizationId: ORG, initiatedBy: null })).toEqual({ outcome: 'refused', reason: 'member_unresolved' });
-    expect(await submit(w, LIST, { organizationId: ORG, initiatedBy: 'unbound-user' })).toEqual({ outcome: 'refused', reason: 'member_unresolved' });
+    expect(await submitSalesNavExtraction(req(ctx, { provider: 'apollo', url: LIST }), w.deps)).toEqual({ outcome: 'refused', reason: 'provider_unsupported', retryable: false });
+    expect(await submit(w, 'https://www.linkedin.com/in/someone')).toEqual({ outcome: 'refused', reason: 'url_not_sales_navigator', retryable: false });
+    expect(await submit(w, 'http://www.linkedin.com/sales/lists/people/1')).toEqual({ outcome: 'refused', reason: 'url_not_https', retryable: false });
+    expect(await submit(w, LIST, { organizationId: ORG, initiatedBy: null })).toEqual({ outcome: 'refused', reason: 'member_unresolved', retryable: false });
+    expect(await submit(w, LIST, { organizationId: ORG, initiatedBy: 'unbound-user' })).toEqual({ outcome: 'refused', reason: 'member_unresolved', retryable: false });
     expect(w.runs()).toHaveLength(0);
   });
   it('tenant isolation: the same user id in ANOTHER company has no member there', async () => {
     const w = await world();
-    expect(await submit(w, LIST, { organizationId: 'org-b', initiatedBy: USER })).toEqual({ outcome: 'refused', reason: 'member_unresolved' });
+    expect(await submit(w, LIST, { organizationId: 'org-b', initiatedBy: USER })).toEqual({ outcome: 'refused', reason: 'member_unresolved', retryable: false });
     expect(w.runs()).toHaveLength(0);
   });
   it('an unreadable binding store is refused (never "unbound")', async () => {
     const w = await world();
     const broken = { ...w.deps, store: { ...w.store, table: (n: string) => (n === 'salesnav_member_bindings' ? fakeDb({ failTable: n }).table(n) : w.db.table(n)) } };
-    expect(await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST }, broken)).toEqual({ outcome: 'refused', reason: 'store_unreadable' });
+    expect(await submitSalesNavExtraction(req(ctx, { provider: 'linkedin_sales_navigator', url: LIST }), broken)).toEqual({ outcome: 'refused', reason: 'store_unreadable', retryable: true });
   });
 });
 
@@ -168,7 +174,7 @@ describe('engine selection (gate stubbed open)', () => {
   });
   it('the customer never chooses: an engine field in the submission is ignored', async () => {
     const w = await world();
-    const out = await submitSalesNavExtraction(ctx, { provider: 'linkedin_sales_navigator', url: LIST, engine: 'rpa', transport: 'rpa' } as never, w.deps);
+    const out = await submitSalesNavExtraction(req(ctx, { provider: 'linkedin_sales_navigator', url: LIST, engine: 'rpa', transport: 'rpa' }), w.deps);
     expect(out).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
   });
 });
@@ -180,7 +186,7 @@ describe('exactly ONE canonical run, idempotent on repeat submit', () => {
     const b = await submit(w);
     expect(b).toMatchObject({ outcome: 'existing_run', runId: (a as any).runId, engine: 'extension', reason: 'extension_eligible', idempotent: true });
     expect(w.runs()).toHaveLength(1);
-    expect(await submit(w, LIST2)).toEqual({ outcome: 'refused', reason: 'run_already_open' });
+    expect(await submit(w, LIST2)).toEqual({ outcome: 'refused', reason: 'run_already_open', retryable: true });
     expect(w.runs()).toHaveLength(1);
   });
   it('the same list with different tracking params canonicalises to the same run', async () => {

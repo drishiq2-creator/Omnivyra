@@ -71,6 +71,12 @@ jest.mock('../../db/writeOwner', () => {
   };
 });
 jest.mock('../../services/telemetry/telemetryDispatcher', () => ({ trackEvent: jest.fn() }));
+// Fifth review finding 1 (Agent B): /next and /pages now also evaluate TPIG (closed while TPIG is 'off'). This suite
+// proves the page pipeline on the real schema, not TPIG (controlPlaneGovernanceTpig.test.ts does): pass the REAL
+// gate's answer through, exactly as the unit suites do (backend/tests/helpers/tpigPassThrough.ts).
+jest.mock('../../services/automationControlPlane/governanceTpig', () => ({
+  tpigSalesNavGovernance: () => async (_c: unknown, _t: unknown, g: { allowed: boolean; reason: string }) => g,
+}));
 jest.mock('../../../lib/security/safeFetch', () => ({
   safeFetch: jest.fn(async (url: string) => { throw new Error(`unexpected egress from Sales Navigator ingestion: ${url}`); }),
 }));

@@ -9,6 +9,7 @@
 import { nextHandler, pagesHandler, type SalesNavExtensionDeps } from '../../apiHandlers/salesNav/extensionRoutes';
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
 const ORG = 'org-a';
 const OTHER_ORG = 'org-b';
@@ -38,7 +39,7 @@ async function pageWith(outcomes: (records: any[]) => Outcome[], leads: string[]
   }));
   const deps: SalesNavExtensionDeps = {
     auth: async () => ({ session: { userId: USER, orgId: org, expiresAt: 9e12, hmacNonce: 'n' } }),
-    gate: async () => ({ allowed: true, reason: 'cleared' }),
+    gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never,
     legalCleared: () => true,
     store: { table: db.table, rpc: (async (_f: string, a: any) => ({ data: [{ granted: a.p_count, consumed: a.p_count, remaining: 100 }], error: null, status: 200 })) as never, now: () => NOW },
     screen: (async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 })) as never,

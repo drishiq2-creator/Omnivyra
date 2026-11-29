@@ -169,6 +169,53 @@ export interface ReconciliationServiceHooks {
 }
 
 // ────────────────────────────────────────────────────────────────────
+// Browser extraction (Runtime Control Tower, submit-only)
+// ────────────────────────────────────────────────────────────────────
+
+export interface BrowserExtractionWorkflowParams {
+  subType: 'browser_extraction';
+  /** The only provider: LinkedIn Sales Navigator. */
+  provider: 'linkedin_sales_navigator';
+  /** The list / search URL (allowlisted and canonicalised by the Control Tower, never here). */
+  url: string;
+  /** The person on whose behalf the list is imported (their binding names the provider account). */
+  actingUserId: string;
+  /** Optional expectation of the provider account; it never selects it. */
+  expectedProviderAccountId?: string;
+  /** Logical workflow id (the campaign / lead-intelligence record that owns the workflow). Informational. */
+  workflowId?: string;
+}
+
+/** What the submit step produced (set by the step; read by later steps of the SAME build only). */
+export interface BrowserExtractionStepResult {
+  readonly outcome: 'refused' | 'engine_selected' | 'customer_intervention_required' | 'existing_run';
+  readonly runId: string | null;
+  readonly reason: string | null;
+}
+
+export interface BrowserExtractionContext {
+  executionId: string;
+  companyId: string;
+  workflowId: string | null;
+  provider: 'linkedin_sales_navigator';
+  url: string;
+  actingUserId: string;
+  expectedProviderAccountId: string | null;
+  /** The stable step id the submission key is derived from. */
+  stepId: string;
+  /** Filled by the submit step: a FINAL refusal completes the step with this result (it never throws). */
+  result: BrowserExtractionStepResult | null;
+}
+
+export interface BrowserExtractionServiceHooks {
+  /**
+   * Submit through THE Control Tower entry. Resolves with the result for a run that exists AND for a FINAL refusal;
+   * throws ONLY for a retry-safe refusal (nothing was created), so the queue retries.
+   */
+  submit: (ctx: BrowserExtractionContext) => Promise<BrowserExtractionStepResult>;
+}
+
+// ────────────────────────────────────────────────────────────────────
 // Step-builder utility return shape (re-exported for consistency)
 // ────────────────────────────────────────────────────────────────────
 
