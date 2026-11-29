@@ -15,6 +15,8 @@ import {
 } from './rpaRetryQueue';
 import { isBrowserWorkerRuntime, BROWSER_RUNTIME_REFUSED } from '../browserRuntime/browserRuntimeEnv';
 import { SYNTHETIC_PAGE_CHECK_PLATFORM, syntheticPageCheckHandler } from './syntheticPageCheckHandler';
+import { isAllowedRpaTarget } from '../browserSecurity/navigationPolicy';
+import { RPA_IDENTITY_PROBED_PLATFORMS } from './rpaSessionIdentity';
 import { withHeavyJobSlot } from '../../queue/bullmqClient';
 import {
   resolveCommunityAiPlatformPolicy,
@@ -79,6 +81,11 @@ export type RpaResult = {
    * nothing was executed. Always paired with not_attempted.
    */
   claim_lost?: boolean;
+  /**
+   * Agent E (RESULT-REPORTING 12.4, register E-Q6): whether the task's TARGET page was ever requested. Informational
+   * only (never persisted): false on every identity / session / allow-list refusal before the target.
+   */
+  target_visited?: boolean;
 };
 
 /**
@@ -418,6 +425,14 @@ const validateTask = (task: RpaTask) => {
   if (!task?.action_id) return { ok: false, error: 'ACTION_ID_REQUIRED' };
   if (task.action_type !== 'reply' && task.action_type !== 'like') {
     return { ok: false, error: 'ACTION_TYPE_NOT_SUPPORTED' };
+  }
+  // Agent E (RESULT-REPORTING 12.4, register cross-owner edit): on a platform the runner can actually execute (one
+  // with an identity probe and a navigation allow-list: linkedin), a target off E's allow-list is refused at accept
+  // time, not attempted (the runner also refuses it before launch, terminal). Every other platform is unchanged: the
+  // runner refuses it RPA_SESSION_IDENTITY_UNVERIFIABLE, terminal, before any launch. The synthetic pipeline check is
+  // not a probed platform and keeps its own loopback / data: target guard (syntheticPageCheckHandler).
+  if (RPA_IDENTITY_PROBED_PLATFORMS.has(normalizePlatform(task.platform)) && !isAllowedRpaTarget(task.platform, task.target_url)) {
+    return { ok: false, error: 'RPA_TARGET_URL_NOT_ALLOWED' };
   }
   return { ok: true };
 };

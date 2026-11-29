@@ -161,9 +161,11 @@ describe('direct path (browser worker): the account is the server\'s, carried to
   });
   it('LinkedIn: the user\'s bound member through THE binding port is the account', async () => {
     asWorker();
-    tables.community_ai_actions = [action(6, { platform: 'linkedin' })];
+    // W4 (integration): a LinkedIn task must name a target on E's navigation allow-list (validateTask refuses others)
+    const LI_POST = 'https://www.linkedin.com/feed/update/urn:li:activity:1';
+    tables.community_ai_actions = [action(6, { platform: 'linkedin', target_id: LI_POST })];
     tables.salesnav_member_bindings = [{ organization_id: ORG, user_id: USER, transport: 'extension', member_id: MEMBER }];
-    await executeRpaTask(task(6, { platform: 'linkedin' }));
+    await executeRpaTask(task(6, { platform: 'linkedin', target_url: LI_POST }));
     expect(handedAccounts()).toEqual([MEMBER]);
   });
   it('an unreadable binding refuses BEFORE any durable row (not attempted); control: readable -> executed', async () => {
