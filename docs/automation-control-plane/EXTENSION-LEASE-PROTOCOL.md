@@ -217,10 +217,12 @@ Rules:
 1  POST /runs/open                                   -> run (or none). status 'queued' -> nothing to do this tick
 2  have a stored { instance, generation } for run?   -> renew  (on 409: §5; on 200: keep going)
    else                                              -> claim  (on 409/403/404/503: per the tables; on 200: store)
-3  POST /runs/:id/next  {attestedMemberId, leaseGeneration, leaseInstance}
+3  read the signed-in member from an open LinkedIn tab NOW (section 12.2); none -> send no attestedMemberId
+   POST /runs/:id/next  {attestedMemberId, attestation, leaseGeneration, leaseInstance}
      read   -> verify the envelope exactly as today (snVerifyNext)
      resubmit -> re-POST the held outcome of `pageIndex` to /pages (§2.3); never re-read
-     paused -> stop this tick (do NOT release: the run continues later; let the lease lapse or renew next tick)
+     paused -> stop this tick (do NOT release: the run continues later; let the lease lapse or renew next tick).
+               status auth_expired: nothing was reserved - show "Sign in to LinkedIn, then press Resume" (section 12)
      stop   -> the run ended: release (§4), clear the stored lease
      409 LEASE_* -> §5
 4  pacing floor (EXTRACT.paceMs). If >= 30 s since the last successful lease call: renew
@@ -338,3 +340,69 @@ Why off: enforcing at deploy would refuse every released build at once (they sen
 Switch each on only after the new builds are distributed and telemetry shows the released ones are gone (rollout plan
 section 4, step 5). An unparseable threshold falls back to the default, never to "no minimum". The client shows the
 server error and does not act.
+
+## 12. Provider authentication before the first page (Round 4, Agent A, 2026-11-29)
+
+Owner rule: a run may exist while it waits for LinkedIn sign-in, and the extension may be assigned and may **claim**
+the lease. It may not start a provider operation - the extension's first one is navigating to a page, which it only
+ever does for a page `/next` reserved - unless the server has positive evidence of LinkedIn authentication AND of the
+run's bound member **for this request**. A heartbeat is never that evidence; neither is `/bind`, the stored binding,
+an earlier `/next`, nor the Control Tower's availability read.
+
+### 12.1 What the server requires (`extensionRoutes.ts` `providerEvidenceBeforeReservation`, `providerAuthEvidence.ts`)
+
+Applies only where `/next` would reserve a NEW page of a **lease-managed** run (running, held by the extension, no
+reservation outstanding for its next page). A `resubmit` (section 2.3) needs no `attestation` - nothing is navigated (the loop still checks `attestedMemberId` on every `/next`, as before).
+
+| `/next` body | Result |
+|---|---|
+| `attestedMemberId` = the run's member, and `attestation` absent (switch off) or valid | reservation as before (`read`) |
+| `attestedMemberId` absent / unparseable | `200 { command: 'paused', status: 'auth_expired', code: 'logged_out', reason: 'provider_identity_absent' }` - the run PAUSES (resumable), nothing reserved, no cap spent |
+| `attestation` sent and malformed (not exactly `{ source: 'linkedin_tab', observedAgeMs: <integer 0..60000> }`) | same pause, `reason: 'provider_attestation_malformed'` |
+| `attestation.observedAgeMs` > 60000 | same pause, `reason: 'provider_attestation_stale'` |
+| `attestation` absent while `SALESNAV_EXTENSION_ATTESTATION_REQUIRED` is exactly `true` | same pause, `reason: 'provider_attestation_absent'` |
+| `attestedMemberId` = ANOTHER member | unchanged: `{ command: 'stop', status: 'refused', code: 'member_mismatch' }` (the loop's close), nothing reserved |
+
+The pause is the shared `reportPause` under the presented lease (`pageDisposition: 'not_attempted'`), so a caller
+that does not hold the lease gets `409 LEASE_REQUIRED / LEASE_FENCED` and changes nothing. A closed / unreadable
+governance read is left to the loop (`gate_closed` close / 503), never turned into an auth pause. The customer sees
+`needs_action` with `sign_in_linkedin` ("Sign in to LinkedIn in Chrome, then press Resume"); Resume re-checks
+governance + entitlement, and the next `/next` must carry the evidence again.
+
+### 12.2 Client contract (the extension change - NOT made here; this agent does not edit the extension repo)
+
+In `background/li15Worker.js` `salesNavTick`, before step 3 of section 3:
+
+1. Read the signed-in member with the existing tab op `{ action: 'OMNIVYRA_LI15_OP', op: 'read_member' }` on the open
+   LinkedIn tab(s) (as `bindAccount` does) **in this tick**. Record `readAt = performance.now()` (monotonic) when the
+   answer arrives.
+2. Exactly one valid `acting_member_urn` -> send it as `attestedMemberId` (never the stored `omnivyra_li15_bound_member`
+   value) plus `attestation: { source: 'linkedin_tab', observedAgeMs: Math.round(performance.now() - readAt) }`
+   (an integer computed at send time, so the client's wall clock does not matter). Exactly these two keys.
+3. No tab, no readable member, or more than one member -> send the `/next` WITHOUT `attestedMemberId` and without
+   `attestation`. The server pauses the run `auth_expired` and nothing is reserved. Never substitute the stored member.
+4. A different member than the stored binding -> send what the tab says; the server closes `refused/member_mismatch`.
+5. On `{ command: 'paused', status: 'auth_expired' }` stop the tick, hold no page, show the sign-in prompt.
+6. `/pages` keeps sending `attestedMemberId` as today (the page's own member check, section 2.2); no `attestation` there.
+
+Extension tests to add (extension repo): the `/next` body carries the tab-read member and an integer `observedAgeMs`;
+a failed `read_member` sends no `attestedMemberId`; the stored binding is never sent as `attestedMemberId`.
+
+### 12.3 Activation order
+
+1. Ship an extension build implementing 12.2 (and make it the minimum, section 11).
+2. Set `SALESNAV_EXTENSION_ATTESTATION_REQUIRED=true` (strict: only the exact `true`). Until then an `attestedMemberId`
+   present in the request is accepted without `attestation`.
+3. Only then clear the extension legal switch. **Residual until step 2:** released lease builds (1.0.1 RC) send the
+   STORED member as `attestedMemberId`, which the server cannot tell from a fresh observation. For them the remaining
+   protections are the extension's pre-navigation wall check on an existing run tab (E-3 `snAuthWallBefore`), its
+   per-page member check, and the server's `/pages` member check. Owner decision: keep step 2 as an activation gate
+   (recommended), or make `required` the default now (every released lease build then pauses `auth_expired` at its
+   first `/next` - fail-safe, but the extension engine is unusable until the new build ships).
+
+### 12.4 Legacy runs (generation 0)
+
+Unchanged and fail-safe: `attestedMemberId` absent or another member closes the run `refused/member_mismatch` before
+anything is reserved (the pre-lease contract); the `attestation` object is not evaluated on them. Every run the
+Control Tower creates is lease-managed from engine selection on, so legacy runs are only rows started by
+pre-Control-Tower builds.
