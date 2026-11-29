@@ -35,6 +35,7 @@ import {
 import { ownedDbTable } from '../db/writeOwner';
 import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS, classifyResultCertainty, mayAutoResend } from './communityAiPersistedStatus';
 import { checkCommunityActionContactGovernance, contactGateAuditPayload } from './communityAiContactGovernanceGate';
+import { checkOutreachSafeguard, outreachRefusalExecutionResult } from './outreachSafeguard/outreachSafeguard';
 
 import { type CommunityAiAction, type ExecutionMode, type ResultStatus, type ExecutionResult, type MetricEventType, deriveAutoIdempotencyKey, recordExecutionMetric, TERMINAL_ROW_STATUSES, validateAction, requiresApproval, loadHistoryMetrics, resolveExecutionMode, recordManualSimulation, runApiExecution, runRpaExecution, prepareBrowserDispatch, buildDmCommandChain } from './communityAiActionExecutorContracts';
 
@@ -819,6 +820,15 @@ const runExecution = async (
     // rpa/browser mode without a permitting playbook before it gets here.
     return { ok: false, status: 'failed', error: 'PLAYBOOK_REQUIRED' };
   }
+
+  // OUTREACH SAFEGUARD (Agent D, 2026-11-29): one per-recipient duplicate / frequency decision for an outgoing DM,
+  // whatever created it (reply, bulk, auto, scheduler, execute route). Before entitlement and the send boundary; a
+  // refusal is terminal ('skipped' + code), an unreadable store fails closed ('failed', nothing sent).
+  const outreach = await checkOutreachSafeguard({
+    action, source: initiator, executionMode,
+    followUpApproved: (action.metadata as Record<string, unknown> | null | undefined)?.outreach_follow_up_approved === true,
+  });
+  if (outreach.allowed === false) return outreachRefusalExecutionResult(outreach) as ExecutionResult;
 
   // The API -> browser fallback is a SYSTEM-CHOSEN browser execution (B-1):
   // with a playbook it keeps the pre-Phase-C behaviour (allowed unless the
