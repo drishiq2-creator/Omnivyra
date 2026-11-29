@@ -55,6 +55,37 @@ S0 = API-P/WRK-P on today's schema. S1 = CAND with 314-010, 040, 020, 060, 080 (
 Cross-cutting: Sales Navigator sessions redeemed on S0 carry no product, so after S1 the Control Plane never selects
 the extension for them: **re-pair after S1** (D4 Q11 sizes it). Engagement sessions need no re-pair.
 
+### 2.4 Strict live-tab attestation (round 4c): server wsA3 `db23c99ff` x Sales Navigator 1.0.1 / 1.0.2
+
+Server: `wsA3/auth-eligibility-20261129` @ `db23c99ff` ("strict extension attestation is the fail-safe DEFAULT").
+`providerAuthEvidence.extensionAttestationRequired` is **required unless `SALESNAV_EXTENSION_ATTESTATION_REQUIRED` is
+exactly `'false'`** (unset, `''`, `'true'`, garbage or a throwing read all mean required). A **lease-managed** `/next`
+that carries `attestedMemberId` but no fresh, well-formed `attestation` is refused before `decideNextPage`: the run
+**pauses `auth_expired/logged_out`** (resumable, not failed), no reservation is written and no cap is spent; the answer
+is the existing `{ command: 'paused', status: 'auth_expired' }`.
+Extension: RC 2 `ext/rc-1.5.4-1.0.2-20261129` @ `9dc5569` = `e788c7b` (attest the LIVE tab member on /next, lease
+protocol 12.2) + the version bump; RC 1 `20d307be6` (1.0.1) does not send `attestation`.
+
+| Sales Navigator build | Server with `db23c99ff`, default (strict) | Same server, `SALESNAV_EXTENSION_ATTESTATION_REQUIRED='false'` |
+|---|---|---|
+| 1.0.0 (released line, legacy runs) | legacy runs (`lease_generation = 0`) are not lease-managed, so not affected by this rule; lease-managed runs are already `LEASE_REQUIRED` | same |
+| **1.0.1** (RC 1) | **the first lease-managed `/next` pauses the run `auth_expired`: extraction is blocked** (fail-safe; nothing reserved or spent; the popup prompts sign-in, which cannot help because the build never attests) | works (pre-`db23c99ff` behaviour) |
+| **1.0.2** (RC 2) | **works**: it attests the live tab member on `/next` | works |
+| Engagement 1.5.2 / 1.5.3 / 1.5.4 | not affected (Sales Navigator routes only) | not affected |
+
+- **Rollback** of the strict default = set the env to exactly `'false'` on the web runtime (owner action); it restores
+  the previous acceptance at once and never restores plaintext session storage.
+- **Release order: server first is safe.** While `SALESNAV_EXTENSION_LEGAL_CLEARED` is not `'true'` (recorded `false`
+  since 2026-11-26, `RELEASE-SALESNAV-LEGAL-STATE.md`), no Sales Navigator run is created and `/next` closes on the legal
+  gate before the attestation rule can matter, so deploying `db23c99ff` before 1.0.2 is distributed changes nothing for
+  any user. Distribute 1.0.2 (internal unpacked; Sales Navigator has no Web Store listing) before the legal switch is
+  ever cleared; until then 1.0.1 installs would pause at their first `/next`.
+- Version note: RC 2 consumes **1.5.4 / 1.0.2**, the numbers `RELEASE-READINESS-PLAN.md` 1.2 step 8 had reserved for a
+  rollback build. The rollback reserve moves to **1.5.5 / 1.0.3** (owner to confirm).
+- Package proof (Agent F round 4c): two builds byte-identical (linkedin-1.5.4 `947a9cbf...1f34`, salesnav-1.0.2
+  `73594c62...b490`); versus the RC 1 zips only `background/li15Worker.js`, `popupSalesNav.js` (e788c7b's two source
+  files) and `manifest.json` (version only) changed; permissions identical to the released `a75ba57`.
+
 ### 2.3 Rollback and recovery
 
 | Step to undo | How | Safe? | Data loss |
