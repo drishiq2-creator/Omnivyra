@@ -107,8 +107,14 @@ const URLISH = /(?:\b([a-z][a-z0-9+.-]*:)\/\/|(?<![\w.\/-])\/\/)?((?:[a-z0-9-]+\
  * (`/checkpoint/challenge/<token>`, `/sales/lead/<id>,<search>,<token>`) becomes `:redacted`. Then the first line, at
  * most `max` characters.
  */
+/** Input bound BEFORE the URL scan (re-review LOW 2): the URLISH scan is super-linear on long host-like runs. */
+export const REDACT_INPUT_MAX_CHARS = 2_000;
+
 export function redactUrlsInText(text: unknown, max = 300): string {
-  const first = String(text ?? '').split(/\r?\n/)[0];
+  // bound FIRST: only the first line, at most REDACT_INPUT_MAX_CHARS, is ever scanned (40k chars took 3.4 s before)
+  const raw = String(text ?? '');
+  const nl = raw.search(/\r?\n/);
+  const first = (nl >= 0 ? raw.slice(0, nl) : raw).slice(0, REDACT_INPUT_MAX_CHARS);
   const cut = first.replace(URLISH, (whole, scheme: string | undefined, host: string, p: string | undefined, q: string | undefined) => {
     if (!p && !q) return whole;
     const prefix = scheme ? `${scheme}//` : (whole.startsWith('//') ? '//' : '');

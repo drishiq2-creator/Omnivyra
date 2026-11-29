@@ -5,7 +5,7 @@
  */
 import path from 'path';
 import {
-  isAllowedNavigation, isAllowedRpaTarget, isAllowedSubresourceHost, isIpLiteralHost, redactUrlsInText,
+  isAllowedNavigation, isAllowedRpaTarget, isAllowedSubresourceHost, isIpLiteralHost, redactUrlsInText, REDACT_INPUT_MAX_CHARS,
   RPA_IDENTITY_PAGE, SALESNAV_IDENTITY_PAGE,
 } from '../../services/browserSecurity/navigationPolicy';
 import { guardVerdict, navigationVerdict, requestAllowed } from '../../services/browserSecurity/secureBrowserContext';
@@ -138,6 +138,20 @@ describe('redactUrlsInText', () => {
     expect(redactUrlsInText('https://www.linkedin.com/feed/update/urn:li:activity:7123456789012345678/')).toBe('https://www.linkedin.com/feed/update/urn:li:activity:7123456789012345678/');
     expect(redactUrlsInText('elementHandle.click: Target page, context or browser has been closed')).toBe('elementHandle.click: Target page, context or browser has been closed');
     expect(redactUrlsInText('net::ERR_TUNNEL_CONNECTION_FAILED')).toBe('net::ERR_TUNNEL_CONNECTION_FAILED');
+  });
+  it('re-review LOW 2: adversarial long inputs are bounded in TIME (the scan only ever sees <= 2,000 chars); control: the cap is real', () => {
+    const hostRun = 'a.'.repeat(20_000);                                 // 40k chars of host-like text
+    const pathRun = `https://${'a.'.repeat(5_000)}com/${'b'.repeat(30_000)}?q=1`;
+    const lineRun = 'x'.repeat(1_000_000);
+    for (const input of [hostRun, pathRun, lineRun, `${hostRun}\nsecond line`]) {
+      const t = Date.now();
+      const out = redactUrlsInText(input);
+      expect(Date.now() - t).toBeLessThan(250);
+      expect(out.length).toBeLessThanOrEqual(300);
+    }
+    // control: a URL entirely BEYOND the input cap is not scanned (and not emitted: the output is cut to 300 anyway)
+    expect(redactUrlsInText(`${'x '.repeat(1_100)}https://h.example/p?secret=1`)).not.toContain('secret');
+    expect(REDACT_INPUT_MAX_CHARS).toBe(2_000);
   });
 });
 
