@@ -72,7 +72,7 @@ type W = Awaited<ReturnType<typeof world>>;
 
 const lease = (gen: unknown) => (gen === null ? {} : { leaseGeneration: gen, leaseInstance: INSTANCE });
 async function next(w: W, gen: unknown = 1) {
-  const n = call({ attestedMemberId: URN, ...lease(gen) }, { id: w.runId });
+  const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, ...lease(gen) }, { id: w.runId });
   await nextHandler(n.req, n.res, w.extDeps);
   return n.res;
 }

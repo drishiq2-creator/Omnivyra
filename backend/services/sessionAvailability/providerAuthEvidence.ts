@@ -26,14 +26,14 @@ import { canonicalMemberId } from '../salesNav/contract';
 export const PROVIDER_ATTESTATION_MAX_AGE_MS = 60_000;
 
 /**
- * Strict env read (CLOSED by default, like every switch of this programme): only the exact 'true' makes the
- * `attestation` object MANDATORY on a lease-managed reservation. While it is not 'true' the object is validated
- * whenever it is sent, and attestedMemberId alone (present in THIS request, matching) is accepted - see
- * EXTENSION-LEASE-PROTOCOL.md section 12.3 for why, and the activation order (extension contract build first).
+ * FAIL-SAFE env read (Round 4 follow-up, Control Tower): the `attestation` object is MANDATORY on a lease-managed
+ * reservation UNLESS the switch is exactly 'false'. Unset, '', 'true', 'FALSE', '0', any other value, or a read that
+ * throws -> required. 'false' is the ROLLBACK only (an attestedMemberId present in THIS request, matching, is then
+ * accepted without the object; a sent object is still validated) - EXTENSION-LEASE-PROTOCOL.md section 12.3.
  */
 export const SALESNAV_EXTENSION_ATTESTATION_REQUIRED_ENV = 'SALESNAV_EXTENSION_ATTESTATION_REQUIRED';
 export function extensionAttestationRequired(env: Record<string, string | undefined> = process.env): boolean {
-  try { return env[SALESNAV_EXTENSION_ATTESTATION_REQUIRED_ENV] === 'true'; } catch { return false; }
+  try { return env[SALESNAV_EXTENSION_ATTESTATION_REQUIRED_ENV] !== 'false'; } catch { return true; }
 }
 
 export type ProviderEvidenceRefusal =

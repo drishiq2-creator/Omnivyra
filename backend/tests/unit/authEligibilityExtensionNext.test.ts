@@ -4,7 +4,7 @@
  * Owner rule: a request may exist while it waits for LinkedIn sign-in; the engine may be assigned and may claim the
  * lease; but no page is reserved (the extension navigates only to a reserved page) unless THIS /next carries the
  * signed-in member (attestedMemberId, the existing field) and - when sent, or when SALESNAV_EXTENSION_ATTESTATION_REQUIRED
- * is 'true' - a fresh tab observation { source: 'linkedin_tab', observedAgeMs <= 60000 }. A heartbeat never counts.
+ * is anything but exactly 'false' (the default) - a fresh tab observation { source: 'linkedin_tab', observedAgeMs <= 60000 }. A heartbeat never counts.
  *
  * REAL routes / loop / store over the shared fake 073 store and the lease double (salesNavLeaseFake follows
  * 20270315000020). Every refusal is paired with the CONTROL that passes (the evidence present). Failing control on
@@ -90,8 +90,8 @@ describe('CONTROL: with positive evidence the first page is reserved exactly as 
     expect(w.run()).toMatchObject({ status: 'running', pending_page_index: 0 });
     expect(w.quota).toHaveBeenCalledTimes(1);
   });
-  it('attestation not required (default): attestedMemberId alone, in THIS request, still reserves (released lease builds)', async () => {
-    const w = await world();
+  it('ROLLBACK only (attestationRequired false): attestedMemberId alone, in THIS request, reserves', async () => {
+    const w = await world({ attestationRequired: false });
     expect((await next(w, { attestedMemberId: URN, ...held }))._json).toMatchObject({ command: 'read' });
   });
 });

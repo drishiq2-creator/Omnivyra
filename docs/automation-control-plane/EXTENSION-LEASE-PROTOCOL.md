@@ -356,11 +356,11 @@ reservation outstanding for its next page). A `resubmit` (section 2.3) needs no 
 
 | `/next` body | Result |
 |---|---|
-| `attestedMemberId` = the run's member, and `attestation` absent (switch off) or valid | reservation as before (`read`) |
+| `attestedMemberId` = the run's member AND a valid `attestation` | reservation as before (`read`) |
+| `attestedMemberId` = the run's member, NO `attestation` | **default:** same pause, `reason: 'provider_attestation_absent'`; only with the rollback `SALESNAV_EXTENSION_ATTESTATION_REQUIRED=false` (exactly) is it accepted |
 | `attestedMemberId` absent / unparseable | `200 { command: 'paused', status: 'auth_expired', code: 'logged_out', reason: 'provider_identity_absent' }` - the run PAUSES (resumable), nothing reserved, no cap spent |
 | `attestation` sent and malformed (not exactly `{ source: 'linkedin_tab', observedAgeMs: <integer 0..60000> }`) | same pause, `reason: 'provider_attestation_malformed'` |
 | `attestation.observedAgeMs` > 60000 | same pause, `reason: 'provider_attestation_stale'` |
-| `attestation` absent while `SALESNAV_EXTENSION_ATTESTATION_REQUIRED` is exactly `true` | same pause, `reason: 'provider_attestation_absent'` |
 | `attestedMemberId` = ANOTHER member | unchanged: `{ command: 'stop', status: 'refused', code: 'member_mismatch' }` (the loop's close), nothing reserved |
 
 The pause is the shared `reportPause` under the presented lease (`pageDisposition: 'not_attempted'`), so a caller
@@ -385,20 +385,23 @@ In `background/li15Worker.js` `salesNavTick`, before step 3 of section 3:
 5. On `{ command: 'paused', status: 'auth_expired' }` stop the tick, hold no page, show the sign-in prompt.
 6. `/pages` keeps sending `attestedMemberId` as today (the page's own member check, section 2.2); no `attestation` there.
 
-Extension tests to add (extension repo): the `/next` body carries the tab-read member and an integer `observedAgeMs`;
-a failed `read_member` sends no `attestedMemberId`; the stored binding is never sent as `attestedMemberId`.
+Implemented on the local extension branch `ext/attest-live-tab-20261129` (from 20d307be6; tests
+`tests/attest.live-tab.test.js`): the `/next` body carries the tab-read member and an integer `observedAgeMs`; a failed
+`read_member` sends no `attestedMemberId` and extracts nothing; the stored binding is never sent as `attestedMemberId`.
 
-### 12.3 Activation order
+### 12.3 Default, rollback and activation order (Round 4 follow-up, Control Tower)
 
-1. Ship an extension build implementing 12.2 (and make it the minimum, section 11).
-2. Set `SALESNAV_EXTENSION_ATTESTATION_REQUIRED=true` (strict: only the exact `true`). Until then an `attestedMemberId`
-   present in the request is accepted without `attestation`.
-3. Only then clear the extension legal switch. **Residual until step 2:** released lease builds (1.0.1 RC) send the
-   STORED member as `attestedMemberId`, which the server cannot tell from a fresh observation. For them the remaining
-   protections are the extension's pre-navigation wall check on an existing run tab (E-3 `snAuthWallBefore`), its
-   per-page member check, and the server's `/pages` member check. Owner decision: keep step 2 as an activation gate
-   (recommended), or make `required` the default now (every released lease build then pauses `auth_expired` at its
-   first `/next` - fail-safe, but the extension engine is unusable until the new build ships).
+- **Default: REQUIRED, fail-safe.** `SALESNAV_EXTENSION_ATTESTATION_REQUIRED` makes the `attestation` object mandatory
+  unless it is EXACTLY `false`. Unset, empty, `true`, `FALSE`, `0`, any other value, or an env read that throws:
+  required. A refusal pauses the run `auth_expired/logged_out` (resumable, NOT failed), writes no reservation and spends
+  no cap; the `{ command: 'paused', status: 'auth_expired' }` answer tells the client to prompt sign-in.
+- **Rollback: set the env to exactly `false`** - an `attestedMemberId` present in this request (matching) is then
+  accepted without the object (a sent object is still validated). That is the ONLY rollback of this gate. Rolling back
+  never re-enables plaintext session storage or any other earlier storage path.
+- **Effect on released lease builds** (1.0.1 RC, which attest the STORED member and send no `attestation`): every
+  lease-managed run pauses `auth_expired` at its first `/next`, with nothing reserved, until the build implementing
+  12.2 ships (extension branch `ext/attest-live-tab-20261129`).
+- Order: ship that build (and make it the minimum, section 11) -> only then clear the extension legal switch.
 
 ### 12.4 Legacy runs (generation 0)
 

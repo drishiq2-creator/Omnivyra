@@ -70,7 +70,7 @@ type W = Awaited<ReturnType<typeof world>>;
 
 /** Today's extension build: no leaseGeneration, no leaseInstance (C:/omnivyra-extension li15Worker.js /next + /pages). */
 async function legacyNext(w: W, deps = w.extDeps) {
-  const n = call({ attestedMemberId: URN }, { id: w.runId });
+  const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
   await nextHandler(n.req, n.res, deps);
   return n.res;
 }
@@ -108,7 +108,7 @@ describe('S4-1 rollout: lease enforcement is per run; legacy runs keep the pre-l
     const p = await legacyPage(w);
     expect(p._json.error).toBe('LEASE_REQUIRED');
     expect(w.ingest).not.toHaveBeenCalled();
-    const held = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    const held = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
     await nextHandler(held.req, held.res, w.extDeps);
     expect(held.res._json.command).toBe('read');
   });
@@ -144,7 +144,7 @@ describe('S4-6: an unfenced caller cannot close (or pause) a lease-managed run',
   it('/next with a wrong attestedMemberId from a NON-holder: refused at the lease, the run keeps RUNNING; control: the holder\'s mismatch closes it', async () => {
     const w = await world();
     await lease(w, 'claim');
-    const n = call({ attestedMemberId: 'urn:li:fsd_profile:ACoAAAsomeoneElse001', leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: 'urn:li:fsd_profile:ACoAAAsomeoneElse001', leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
     await nextHandler(n.req, n.res, other(w));
     expect(n.res._status).toBe(409);
     expect(n.res._json.error).toBe('LEASE_FENCED');
@@ -153,7 +153,7 @@ describe('S4-6: an unfenced caller cannot close (or pause) a lease-managed run',
     expect(stale).toMatchObject({ kind: 'refusal', error: 'LEASE_FENCED' });
     expect(w.run().status).toBe('running');
     // control: the live holder attesting a different member ends the run (the contract's member_mismatch close)
-    const mine = call({ attestedMemberId: 'urn:li:fsd_profile:ACoAAAsomeoneElse001', leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    const mine = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: 'urn:li:fsd_profile:ACoAAAsomeoneElse001', leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
     await nextHandler(mine.req, mine.res, w.extDeps);
     expect(mine.res._json).toMatchObject({ command: 'stop', code: 'member_mismatch' });
     expect(w.run()).toMatchObject({ status: 'refused', status_code: 'member_mismatch' });
@@ -189,7 +189,7 @@ describe('S4-5: the owner is the CLAIMANT (session + instance), so two loops of 
     expect(second._status).toBe(409);
     expect(second._json).toEqual({ error: 'LEASE_REFUSED', outcome: 'held_by_other' });
     // and the second loop cannot drive the run with the first one's generation
-    const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: 'inst-bbbb0002' }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: 1, leaseInstance: 'inst-bbbb0002' }, { id: w.runId });
     await nextHandler(n.req, n.res, w.extDeps);
     expect(n.res._json).toMatchObject({ error: 'LEASE_FENCED', reason: 'lease_lost' });
     expect(w.quota).not.toHaveBeenCalled();
@@ -254,7 +254,7 @@ describe('S4-3: only a session whose user bound the run\'s own member may claim 
 });
 
 describe('S4-4: the TTL covers a slow page, renewals are activity, a same-owner re-claim is a renew', () => {
-  const held = (gen: number, over: Record<string, unknown> = {}) => ({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE, ...over });
+  const held = (gen: number, over: Record<string, unknown> = {}) => ({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE, ...over });
   it('the TTL is >= the reader’s longest page with >= 25% margin, and shorter than the stale window', () => {
     expect(SALESNAV_READER_MAX_PAGE_SECONDS).toBe(15 + 20 + 20 + 10 + 1 + 15);
     expect(SALESNAV_RUN_LEASE_TTL_SECONDS).toBeGreaterThanOrEqual(Math.ceil(SALESNAV_READER_MAX_PAGE_SECONDS * 1.25));
@@ -307,7 +307,7 @@ describe('S4-4: the TTL covers a slow page, renewals are activity, a same-owner 
 });
 
 describe('S4-2: a pause / close with a page reserved records the page as uncertain; resume waits for reconciliation', () => {
-  const held = (over: Record<string, unknown> = {}) => ({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE, ...over });
+  const held = (over: Record<string, unknown> = {}) => ({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE, ...over });
   async function reservedThenPaused(w: W) {
     const { pauseHandler } = await import('../../apiHandlers/salesNav/extensionRoutes');
     await lease(w, 'claim');
@@ -368,7 +368,7 @@ describe('S4-7: a reconciliation records WHO decided, WHEN, WHICH resolution, fo
     const { reconcileRunPage } = await import('../../services/salesNav/runLease');
     const w = await world();
     await lease(w, 'claim');
-    const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
     await nextHandler(n.req, n.res, w.extDeps);
     w.advance(SALESNAV_RUN_LEASE_TTL_SECONDS + 1);
     expect(await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: null }, w.store))
@@ -386,7 +386,7 @@ describe('S4-7: a reconciliation records WHO decided, WHEN, WHICH resolution, fo
     const { reconcileRunPage } = await import('../../services/salesNav/runLease');
     const w = await world();
     await lease(w, 'claim');
-    const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE }, { id: w.runId });
     await nextHandler(n.req, n.res, w.extDeps);
     w.advance(SALESNAV_RUN_LEASE_TTL_SECONDS + 1);
     await handoffRunLease(ctx, w.runId, { expectedGeneration: 1, fromOwner: null, toEngine: 'rpa', toOwner: null }, w.store);

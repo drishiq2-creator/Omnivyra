@@ -183,7 +183,7 @@ describe('Sales Navigator: lease-managed operations need the minimum build (enfo
     const w = await snWorld();
     expect((await claimWith(w, '1.0.1'))._status).toBe(200);
     const gen = w.run().lease_generation;
-    const n = call({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INST }, { id: w.runId }, '1.0.0');
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INST }, { id: w.runId }, '1.0.0');
     await nextHandler(n.req, n.res, w.deps);
     expect(n.res._status).toBe(409);
     expect(n.res._json.error).toBe('EXTENSION_UPGRADE_REQUIRED');
@@ -193,13 +193,13 @@ describe('Sales Navigator: lease-managed operations need the minimum build (enfo
     expect(p.res._json.error).toBe('EXTENSION_UPGRADE_REQUIRED');
     expect(w.ingest).not.toHaveBeenCalled();
     // CONTROL: the same /next from 1.0.1 reads
-    const ok = call({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INST }, { id: w.runId }, '1.0.1');
+    const ok = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INST }, { id: w.runId }, '1.0.1');
     await nextHandler(ok.req, ok.res, w.deps);
     expect(ok.res._json.command).toBe('read');
   });
   it('a LEGACY run (generation 0) is unaffected: /next from a build with no version still reads', async () => {
     const w = await snWorld();
-    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, w.deps);
     expect(n.res._json.command).toBe('read');
     expect(w.run().lease_generation).toBe(0);
@@ -219,7 +219,7 @@ describe('Sales Navigator: lease-managed operations need the minimum build (enfo
   it('a run whose engine the Control Plane SELECTED (lease-managed, no holder yet) is refused to an old build', async () => {
     const w = await snWorld();
     await handoffRunLease(ctx, w.runId, { expectedGeneration: 0, fromOwner: null, toEngine: 'extension', toOwner: null }, w.deps.store!);
-    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, w.deps);
     expect(n.res._json.error).toBe('EXTENSION_UPGRADE_REQUIRED');
   });
@@ -231,7 +231,7 @@ describe('Sales Navigator: lease-managed operations need the minimum build (enfo
       const other = { organizationId: ORG, initiatedBy: 'user-ver-other' };
       await bindSalesNavMember(other, 'extension', 'ACoAAAversionMem0002', { table: w.db.table });
       const deps: SalesNavExtensionDeps = { ...w.deps, auth: async () => ({ session: { userId: 'user-ver-other', orgId: ORG, expiresAt: 9e12, hmacNonce: 'n', product: 'salesnav' } }) };
-      const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: 'inst-other-0001' }, { id: w.runId }, '1.0.0');
+      const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: 1, leaseInstance: 'inst-other-0001' }, { id: w.runId }, '1.0.0');
       await nextHandler(n.req, n.res, deps);
       const p = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', leads: [{ lead_key: 'k1' }], reader_version: 'snr-1', attestedMemberId: URN, leaseGeneration: 1, leaseInstance: 'inst-other-0001' }, { id: w.runId }, '1.0.0');
       await pagesHandler(p.req, p.res, deps);

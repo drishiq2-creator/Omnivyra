@@ -78,7 +78,7 @@ export interface SalesNavExtensionDeps {
   readonly minVersion?: MinimumVersionPolicy;
   /**
    * Round 4 (Agent A): is the /next `attestation` object MANDATORY on a lease-managed reservation? Default: the strict
-   * env read SALESNAV_EXTENSION_ATTESTATION_REQUIRED (only 'true'). Tests only.
+   * env read SALESNAV_EXTENSION_ATTESTATION_REQUIRED - REQUIRED unless exactly 'false' (fail-safe; 'false' = rollback). Tests only.
    */
   readonly attestationRequired?: boolean;
 }
@@ -346,7 +346,7 @@ async function providerEvidenceBeforeReservation(
   if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
   if (!run || !isLeaseManaged(run) || run.status !== 'running' || run.active_route !== 'extension') return true;
   if (run.pending_page_index === run.next_page_index && typeof run.pending_granted === 'number') return true;   // resubmit
-  let required = false;
+  let required = true;
   try { required = deps.attestationRequired ?? extensionAttestationRequired(); } catch { required = true; }
   const verdict = evaluateExtensionProviderEvidence({ attestedMemberId: b.attestedMemberId, attestation: b.attestation }, run.member_id, { required });
   if (verdict.ok === true) return true;

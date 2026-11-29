@@ -61,7 +61,7 @@ async function claimAndReserve(w: W) {
   const l = call({ action: 'claim', leaseInstance: INSTANCE }, { id: w.runId });
   await leaseHandler(l.req, l.res, w.extDeps);
   expect(l.res._json).toMatchObject({ outcome: 'claimed', leaseGeneration: 1 });
-  const n = call({ attestedMemberId: URN, ...held() }, { id: w.runId });
+  const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, ...held() }, { id: w.runId });
   await nextHandler(n.req, n.res, w.extDeps);
   expect(n.res._json.command).toBe('read');
   expect(w.run().pending_page_index).toBe(0);
@@ -146,7 +146,7 @@ describe('R3-3 / W3: an engine-reported pause / close may say its reserved page 
   });
   it('a LEGACY run ignores the disposition (no lease, no trigger branch): plain pause', async () => {
     const w = await world();
-    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, w.extDeps);
     const r = await pause(w, { pageDisposition: 'not_attempted' });
     expect(r._json).toEqual({ paused: true });
@@ -176,7 +176,7 @@ describe('R3-8: a LEGACY run (generation 0) is driven only by a session bound to
     const w = await world();
     const depsB = await withUserB(w);
     const { pagesHandler } = await import('../../apiHandlers/salesNav/extensionRoutes');
-    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, depsB);
     expect(n.res._status).toBe(403);
     expect(n.res._json).toEqual({ error: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
@@ -196,7 +196,7 @@ describe('R3-8: a LEGACY run (generation 0) is driven only by a session bound to
   it('CONTROL: user A (bound to the run\'s member) drives and closes the same legacy run', async () => {
     const w = await world();
     await withUserB(w);
-    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, w.extDeps);
     expect(n.res._json).toMatchObject({ command: 'read', pageIndex: 0 });
     const c = call({ status: 'failed', code: 'transport_error' }, { id: w.runId });
@@ -208,7 +208,7 @@ describe('R3-8: a LEGACY run (generation 0) is driven only by a session bound to
     const w = await world();
     await bindSalesNavMember({ organizationId: ORG, initiatedBy: 'user-c' }, 'extension', M1, { table: w.db.table });
     const depsC = { ...w.extDeps, auth: async () => ({ session: { userId: 'user-c', orgId: ORG, expiresAt: 9e12, hmacNonce: 'nc' } }) } as SalesNavExtensionDeps;
-    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, depsC);
     expect(n.res._json).toMatchObject({ command: 'read' });
   });
@@ -246,7 +246,7 @@ describe('R3-9: a never-started queued run closed by the stale window says it NE
   });
   it('CONTROL: a run that STARTED (running, legacy, may have reserved) and went stale is not claimed as never started', async () => {
     const w = await world();
-    const n = call({ attestedMemberId: URN }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, w.extDeps);                   // page 0 reserved (cap consumed)
     expect(await startSalesNavRun(ctx, { transport: 'extension', url: LIST_B }, { table: w.db.table, now: () => late })).toMatchObject({ canonicalUrl: LIST_B });
     const row = w.db.t.salesnav_extraction_runs.find((r) => r.id === w.runId)!;

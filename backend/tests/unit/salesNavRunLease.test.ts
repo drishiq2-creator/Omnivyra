@@ -84,7 +84,7 @@ const synthReader = (pages: number): EngineReadPage => async (cmd) => ({
   leads: [lead(`keyP${cmd.pageIndex}0001`), lead(`keyP${cmd.pageIndex}0002`)],
 });
 async function extensionNext(w: W, gen: unknown) {
-  const n = call({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
+  const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
   await nextHandler(n.req, n.res, w.extDeps);
   return n.res;
 }
@@ -124,7 +124,7 @@ describe('fencing-token rejection on reserve (/next) and submit (/pages)', () =>
     const w = await world();
     await extensionLease(w, 'claim');
     const other = { ...w.extDeps, auth: async () => ({ session: { ...SESSION, hmacNonce: 'other-tab' } }) };
-    const n = call({ attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE, owner: EXT }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: 1, leaseInstance: INSTANCE, owner: EXT }, { id: w.runId });
     await nextHandler(n.req, n.res, other);
     expect(n.res._json).toMatchObject({ error: 'LEASE_FENCED', reason: 'lease_lost' });
     expect(w.quota).not.toHaveBeenCalled();

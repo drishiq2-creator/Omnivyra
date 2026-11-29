@@ -357,7 +357,7 @@ describe('17. both engines produce equivalent PI results for the same page', () 
     await leaseHandler({ method: 'POST', query: { id: a.runId }, body: { action: 'claim', leaseInstance: 'inst-qagpar01' }, headers: {} } as never, l, ext as never);
     const lease = { leaseInstance: 'inst-qagpar01', leaseGeneration: l._j.leaseGeneration };
     const n = mk();
-    await nextHandler({ method: 'POST', query: { id: a.runId }, body: { attestedMemberId: urn(a.member), ...lease }, headers: {} } as never, n, ext as never);
+    await nextHandler({ method: 'POST', query: { id: a.runId }, body: { attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: urn(a.member), ...lease }, headers: {} } as never, n, ext as never);
     const p = mk();
     await pagesHandler({ method: 'POST', query: { id: a.runId }, headers: {}, body: { pageIndex: 0, finalUrl: n._j.pageUrl ?? n._j.envelope?.pageUrl ?? n._j.page_url,
       outcome: 'ok', hasNextPage: false, listTotal: 2, leads, reader_version: 'snr-1', attestedMemberId: urn(a.member), ...lease } } as never, p, ext as never);

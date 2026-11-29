@@ -39,10 +39,11 @@ describe('extension evidence', () => {
       expect(ev(URN, a)).toEqual({ ok: false, reason: 'provider_attestation_malformed' });
     }
   });
-  it('the switch is strict: only the exact "true" requires the attestation', () => {
-    expect(extensionAttestationRequired({})).toBe(false);
-    for (const v of ['TRUE', ' true', '1', 'yes', 'false']) expect(extensionAttestationRequired({ [SALESNAV_EXTENSION_ATTESTATION_REQUIRED_ENV]: v })).toBe(false);
-    expect(extensionAttestationRequired({ [SALESNAV_EXTENSION_ATTESTATION_REQUIRED_ENV]: 'true' })).toBe(true);
+  it('the switch is FAIL-SAFE: required unless exactly "false"; a throwing read is required', () => {
+    expect(extensionAttestationRequired({})).toBe(true);
+    for (const v of ['', 'true', 'TRUE', 'FALSE', ' false', '0', 'no', 'garbage']) expect(extensionAttestationRequired({ [SALESNAV_EXTENSION_ATTESTATION_REQUIRED_ENV]: v })).toBe(true);
+    expect(extensionAttestationRequired({ [SALESNAV_EXTENSION_ATTESTATION_REQUIRED_ENV]: 'false' })).toBe(false);
+    expect(extensionAttestationRequired(new Proxy({}, { get: () => { throw new Error('env unreadable'); } }) as never)).toBe(true);
   });
 });
 

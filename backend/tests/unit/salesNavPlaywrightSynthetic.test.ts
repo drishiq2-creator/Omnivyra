@@ -131,7 +131,7 @@ async function driveAsExtension(w: W, pages: Map<string, string>): Promise<numbe
   const script = loadSalesNavReaderScript()!;
   let submitted = 0;
   for (let i = 0; i < 10; i += 1) {
-    const n = call({ attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE }, { id: w.runId });
     await nextHandler(n.req, n.res, extDeps);
     if (n.res._json?.command !== 'read') break;
     const env = n.res._json.envelope;

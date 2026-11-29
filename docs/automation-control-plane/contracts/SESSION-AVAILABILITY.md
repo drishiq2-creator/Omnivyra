@@ -368,7 +368,9 @@ the heartbeat least of all. The owner rule adds a second, separate check, which 
   `evaluatePlaywrightProviderEvidence(observedMemberId, boundMember)`. Results: `ok` | `provider_identity_absent` |
   `provider_attestation_malformed` | `provider_attestation_stale` | `provider_attestation_absent` |
   `provider_account_mismatch`. Window: `PROVIDER_ATTESTATION_MAX_AGE_MS` = 60 s (client-measured, monotonic).
-  Switch: `SALESNAV_EXTENSION_ATTESTATION_REQUIRED` (strict `true`; default off - EXTENSION-LEASE-PROTOCOL.md 12.3).
+  Switch: `SALESNAV_EXTENSION_ATTESTATION_REQUIRED` - the attestation is REQUIRED unless the value is exactly `false`
+  (unset / any other value / a read error = required). Rollback = env `false` only; it never restores plaintext
+  session storage (EXTENSION-LEASE-PROTOCOL.md 12.3).
 - The extension route applies it before a lease-managed reservation. The Playwright dispatcher applies it after the
   claim and before the first reservation (CONTROL-PLANE-CONTRACT.md section 8 has the stage map). Refusal:
   `auth_expired / logged_out`, not attempted, nothing reserved; customer action `sign_in_linkedin`.
