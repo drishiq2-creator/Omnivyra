@@ -37,7 +37,10 @@ async function world() {
   const store = { table: db.table, rpc: rpc as never, now: clock };
   const ingest = jest.fn(async ({ records }: any) => ({ outcomes: records.map(() => ({ ok: true, prospectOutcome: 'created' })) }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
-  const loopDeps = { store, gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
+  // integration: B's execution governance now runs at /next and /pages too (route gate AND TPIG); the world opens
+  // both, exactly as it opened the gate alone before the merge (TPIG itself is not under test here)
+  const OPEN_GATE = async () => ({ allowed: true, reason: 'cleared' });
+  const loopDeps = { store, gate: OPEN_GATE, governance: OPEN_GATE, legalCleared: () => true, screen: screen as never, ingest: ingest as never, now: clock };
   let n = 0;
   /** A run created + assigned exactly as the Control Tower does: queued start, then select_engine. */
   const assigned = async (org: string, engine: 'rpa' | 'extension' = 'rpa') => {
