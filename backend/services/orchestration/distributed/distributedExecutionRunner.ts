@@ -97,6 +97,14 @@ export interface BuildStepsInput {
 export interface RunnerStepBuilders<TCtx> {
   buildSteps: (input: BuildStepsInput) => Promise<ReplayableWorkflowStep<TCtx>[]>;
   buildContext: (input: BuildStepsInput) => Promise<TCtx>;
+  /**
+   * Round 4 gate: true ONLY on the registry bridge (distributedWorkflowExecutionBridge), i.e. when a REGISTERED
+   * builder built the steps. Only then does the runner hand the claim's lease to the recovery coordinator (so a
+   * claimed execution runs its steps / a continuation may resume a suspension). Absent (the boot no-op builders of
+   * the cron / nextjs_server processes, any caller-supplied builders): the 69eefa570 path exactly - the coordinator
+   * does its own staleness check and a freshly claimed execution is left untouched (no_action_needed).
+   */
+  readonly runsClaimedExecutions?: boolean;
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -236,16 +244,18 @@ export function createDistributedExecutionRunner(
 
         // Drive the recovery coordinator. Recovery coordinator manages
         // lifecycle + lease release internally.
+        const handOver = input.builders.runsClaimedExecutions === true && steps.length > 0;
         const result = await recovery.recoverExecution<TCtx>({
           executionId: claim.queueEntry.executionId,
           workerId: input.workerId,
           steps, context,
           leaseDurationMs: input.leaseDurationMs,
-          // Runtime Control Tower round 4: the claim above already holds the lease (before this the coordinator saw
-          // a freshly claimed execution as "not stale" and ran none of its steps); a continuation entry may resume a
-          // suspended execution (compare-and-set, exactly once).
-          claimedLeaseId: claim.ownership.leaseId ?? null,
-          resumeSuspended: claim.queueEntry.kind === 'execution_continuation',
+          // Round 4: the claim above already holds the lease (before this the coordinator saw a freshly claimed
+          // execution as "not stale" and ran none of its steps); a continuation may resume a suspension (CAS, once).
+          // GATED (handOver): only registry-built, non-empty steps - never the boot no-op builders, so a process
+          // without the activated domain runtime never runs, completes or fails an existing execution.
+          claimedLeaseId: handOver ? claim.ownership.leaseId ?? null : null,
+          resumeSuspended: handOver && claim.queueEntry.kind === 'execution_continuation',
         });
 
         const ackDecision = mapOutcomeToAck(result);

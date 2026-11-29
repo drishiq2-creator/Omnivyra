@@ -216,6 +216,8 @@ export function buildDistributedRunnerStepBuilders<TCtx>(
   }
 
   return {
+    // round 4: steps from a REGISTERED builder - the runner may hand the claim's lease over (distributedExecutionRunner)
+    runsClaimedExecutions: true,
     async buildSteps(input) {
       const r = await dispatch({ queueEntry: input.queueEntry });
       return r.steps;
