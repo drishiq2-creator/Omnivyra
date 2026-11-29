@@ -10,6 +10,7 @@
  * to a neutral sentence - it is never echoed.
  */
 import type { ControlPlaneSubmitResult } from './salesNavEngineSelection';
+import type { ExtensionIneligibleReason } from '../sessionAvailability/sessionAvailability';
 import { SALESNAV_LEGAL_STOP_BODY } from '../salesNav/gate';
 
 /** Who runs the list, in the customer's words. 'cloud_browser' is the Playwright engine ('rpa' internally). */
@@ -38,6 +39,9 @@ export type CustomerActionCode =
   | 'finish_open_run'
   | 'check_link'
   | 'contact_admin'       // not switched on / no agreement for the company
+  | 'sign_in_extension_again'   // QA I-2: the extension's sign-in expires soon / its expiry could not be checked
+  | 'open_chrome_extension'     // QA I-2: the extension has not checked in recently enough for this kind of run
+  | 'contact_admin_membership'  // QA I-2: the extension's account is not (or not provably) a member of the company
   | 'try_again';          // something could not be checked right now
 
 export interface CustomerAction { readonly code: CustomerActionCode; readonly text: string }
@@ -65,6 +69,9 @@ const ACTION_TEXT: Record<CustomerActionCode, string> = {
   finish_open_run: 'Finish or cancel the Sales Navigator extraction that is already open for your LinkedIn account.',
   check_link: 'Paste a Sales Navigator people search, saved search or lead list link.',
   contact_admin: 'Ask your Omnivyra administrator to switch Sales Navigator extraction on for your company.',
+  sign_in_extension_again: 'Sign in to the Omnivyra Sales Navigator extension again in Chrome (its sign-in is about to expire), then keep Chrome open.',
+  open_chrome_extension: 'Open Chrome with the Omnivyra Sales Navigator extension signed in, and keep Chrome open while your list is read.',
+  contact_admin_membership: 'Ask your Omnivyra administrator to check that your account still belongs to this company in Omnivyra.',
   try_again: 'Please try again in a moment.',
 };
 
@@ -126,6 +133,26 @@ const GATE_PRIORITY: GateCategory[] = ['notice_not_accepted', 'notice_changed', 
  * of `extension:<why>` / `playwright:<why>`). Playwright's reasons are Omnivyra's to fix (login disabled, no worker,
  * no tenant session) - they are not the customer's action and are not shown.
  */
+/**
+ * QA I-2: the customer action for EVERY extension availability reason (D's eligibilityFor) plus the selection's own
+ * 'unreadable' fallback (salesNavEngineSelection.evaluateEngineEligibility). A Record over the union: a new reason does
+ * not compile until it is given an action here (and the unit test walks EXTENSION_INELIGIBLE_REASONS at runtime).
+ */
+export const EXTENSION_REASON_ACTIONS: Readonly<Record<ExtensionIneligibleReason | 'unreadable', readonly CustomerActionCode[]>> = {
+  no_live_session: ['pair_extension'],
+  product_not_salesnav: ['pair_extension'],
+  member_mismatch: ['pair_extension', 'connect_linkedin'],
+  presence_unreadable: ['try_again'],
+  binding_unreadable: ['try_again'],
+  unreadable: ['try_again'],
+  token_expiring: ['sign_in_extension_again'],
+  token_expiry_unknown: ['sign_in_extension_again'],
+  not_fresh_for_mode: ['open_chrome_extension'],
+  membership_revoked: ['contact_admin_membership'],
+  membership_unknown: ['try_again', 'contact_admin_membership'],
+};
+const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+
 export function interventionActions(detail: unknown): CustomerActionCode[] {
   const tokens = (typeof detail === 'string' ? detail : '').split(',').map((t) => t.trim()).filter(Boolean);
   const out: CustomerActionCode[] = [];
@@ -133,9 +160,8 @@ export function interventionActions(detail: unknown): CustomerActionCode[] {
     if (t.startsWith('selection_not_recorded:')) { out.push('try_again'); continue; }
     if (!t.startsWith('extension:')) continue;
     const why = t.slice('extension:'.length);
-    if (why === 'no_live_session' || why === 'product_not_salesnav') out.push('pair_extension');
-    else if (why === 'member_mismatch') out.push('pair_extension', 'connect_linkedin');
-    else if (why === 'presence_unreadable' || why === 'binding_unreadable') out.push('try_again');
+    if (hasOwn(EXTENSION_REASON_ACTIONS, why)) out.push(...EXTENSION_REASON_ACTIONS[why as keyof typeof EXTENSION_REASON_ACTIONS]);
+    // anything else is a closed gate / governance reason (the extension's gate was closed, Playwright's open)
     else out.push(...GATE_ACTIONS[gateCategory(why)]);
   }
   return out;
@@ -151,6 +177,19 @@ function interventionMessage(detail: unknown): string {
   }
   if (d.includes('extension:no_live_session')) {
     return 'Needs your action: the Omnivyra Sales Navigator extension is not signed in and open in Chrome. Nothing is being read yet.';
+  }
+  // QA I-2: D's freshness / token / membership reasons (fixed sentences; no id is ever echoed)
+  if (d.includes('extension:token_expiring') || d.includes('extension:token_expiry_unknown')) {
+    return "Needs your action: the Omnivyra Sales Navigator extension's sign-in is about to expire (or could not be checked), so it cannot run this list now. Nothing is being read yet.";
+  }
+  if (d.includes('extension:not_fresh_for_mode')) {
+    return 'Needs your action: the Omnivyra Sales Navigator extension has not checked in recently enough to run this list. Nothing is being read yet.';
+  }
+  if (d.includes('extension:membership_revoked')) {
+    return 'Needs your action: the account signed in to the Omnivyra extension no longer belongs to this company. Nothing is being read yet.';
+  }
+  if (d.includes('extension:membership_unknown')) {
+    return "We couldn't confirm that the account signed in to the Omnivyra extension belongs to this company. Nothing is being read yet.";
   }
   if (d.includes('unreadable') || d.startsWith('selection_not_recorded')) {
     return "We couldn't check how to run this list right now. Nothing is being read yet.";

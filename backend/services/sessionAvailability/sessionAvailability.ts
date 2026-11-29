@@ -173,6 +173,11 @@ const RANK: Record<ExtensionIneligibleReason, number> = {
   token_expiry_unknown: 3, token_expiring: 3, member_mismatch: 4, binding_unreadable: 5,
   membership_revoked: 6, membership_unknown: 6,
 };
+/**
+ * QA I-2: every reason eligibilityFor can answer for the extension, at RUNTIME (RANK is a Record over the union, so a
+ * new reason does not compile until it is ranked - and then it is in this list, which the customer-action test walks).
+ */
+export const EXTENSION_INELIGIBLE_REASONS = Object.freeze(Object.keys(RANK)) as readonly ExtensionIneligibleReason[];
 
 // -- the read -------------------------------------------------------------------------------------------------------
 

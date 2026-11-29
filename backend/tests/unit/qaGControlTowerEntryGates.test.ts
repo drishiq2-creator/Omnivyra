@@ -16,7 +16,7 @@
  *   19 governance + legal gates on every submission path with the REAL defaults (legal flags unset, TPIG off)
  *   20 restricted provider operations blocked with the real defaults
  *   +  tenant isolation of the submission key and of the availability read
- *   +  D's reasons token_expiring / not_fresh_for_mode / membership_revoked have NO customer action (integrator gap)
+ *   +  D's reasons token_expiring / not_fresh_for_mode / membership_revoked map to a customer action (QA I-2, fixed)
  * Every refusal is paired with a control in which the one guarded condition is flipped and the work proceeds.
  */
 import * as selection from '../../services/automationControlPlane/salesNavEngineSelection';
@@ -387,13 +387,18 @@ describe('20. restricted provider operations stay blocked with the real defaults
 });
 
 // =====================================================================================================================
-describe('integrator-reported gap: D\'s ineligibility reasons without a customer action mapping', () => {
+describe('QA I-2 FIXED: D\'s ineligibility reasons each map to a customer action', () => {
   // These reasons are produced by sessionAvailability.eligibilityFor and land in engine_selection_detail as
-  // `extension:<reason>`. interventionActions maps unknown reasons through gateCategory -> 'unavailable' -> [] :
-  // the customer is told "Needs your action" with NO action to take.
-  it.each(['token_expiring', 'token_expiry_unknown', 'not_fresh_for_mode', 'membership_revoked', 'membership_unknown'])(
-    'CONFIRMED GAP: extension:%s yields NO customer action today', (reason) => {
-      expect(interventionActions(`extension:${reason},playwright:rpa_login_disabled`)).toEqual([]);
+  // `extension:<reason>`. They used to fall through gateCategory -> 'unavailable' -> [] ("Needs your action" with
+  // nothing to do); they are now explicit (customerExecutionStatus.EXTENSION_REASON_ACTIONS).
+  it.each([
+    ['token_expiring', ['sign_in_extension_again']],
+    ['token_expiry_unknown', ['sign_in_extension_again']],
+    ['not_fresh_for_mode', ['open_chrome_extension']],
+    ['membership_revoked', ['contact_admin_membership']],
+    ['membership_unknown', ['try_again', 'contact_admin_membership']],
+  ])('extension:%s yields a customer action (%j)', (reason, codes) => {
+      expect(interventionActions(`extension:${reason},playwright:rpa_login_disabled`)).toEqual(codes);
     });
   it('CONTROL: the reasons that ARE mapped give an action', () => {
     expect(interventionActions('extension:no_live_session')).toEqual(['pair_extension']);
