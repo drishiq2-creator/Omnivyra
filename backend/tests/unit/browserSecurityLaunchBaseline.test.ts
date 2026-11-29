@@ -12,7 +12,6 @@ import fs from 'fs';
 import http from 'http';
 import net from 'net';
 import path from 'path';
-import { randomUUID } from 'crypto';
 import * as egressModule from '../../services/browserSecurity/egressProxy';
 import {
   ADS_TRANSPARENCY_NAV_HOST, BASELINE_PROXY_BYPASS, BROWSER_ENV_KEYS, BROWSER_LAUNCH_PROFILES, UNSANDBOXED_ROOT_OPT_OUT_ENV,
@@ -348,114 +347,5 @@ describe('launch-site inventory (server code under backend/, lib/, pages/)', () 
   });
 });
 
-// ── Real local Chromium (already installed; nothing is installed) ─────────────────────────────────────────────────
-function localChromium(): any | null {
-  try {
-    const pw = require('playwright');
-    const p = pw.chromium.executablePath();
-    return p && fs.existsSync(p) ? pw : null;
-  } catch { return null; }
-}
-const PW = localChromium();
-const requirement = PW ? 'run' : process.env.CI === 'true' ? 'fail' : 'skip';
-if (requirement === 'skip') console.info('[browserSecurityLaunchBaseline] no local Chromium: the real-browser block is SKIPPED (local run, CI unset)');
-if (requirement === 'fail') {
-  describe('launch baseline: Chromium REQUIRED in CI', () => {
-    it('fails: CI=true but no Playwright Chromium is installed', () => { throw new Error('install Chromium (npx playwright install --with-deps chromium)'); });
-  });
-}
-const describeChromium = requirement === 'run' ? describe : describe.skip;
-// Both browsers get these, so the ONLY difference between protected and control is the baseline's proxy.
-const LNA_OFF = '--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights';
-const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
-
-describeChromium('real Chromium under the baseline (synthetic, loopback only)', () => {
-  jest.setTimeout(90_000);
-  let server: http.Server;
-  let port = 0;
-  let hits = 0;
-  beforeAll(async () => {
-    server = http.createServer((_req, res) => { hits += 1; res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(); });
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-    port = (server.address() as net.AddressInfo).port;
-  });
-  afterAll(async () => { await new Promise<void>((r) => server.close(() => r())); });
-
-  async function launch(extra: Record<string, unknown>, marker: string): Promise<any> {
-    return PW.chromium.launch({ headless: true, timeout: 60_000, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, ...extra, args: [...((extra.args as string[]) ?? []), LNA_OFF, `--omnivyra-baseline-test=${marker}`] });
-  }
-
-  (isRoot ? it.skip : it)('render class (html-to-pdf): a remote <img> in setContent HTML never leaves; control: without the proxy it does', async () => {
-    const html = `<!doctype html><html><body><img src="http://127.0.0.1:${port}/logo.png"><img src="https://127.0.0.1:${port}/x.png"></body></html>`;
-    const b = await buildBrowserLaunchBaseline({ purpose: 'html-to-pdf', env: process.env });
-    if (!b.ok) throw new Error(`baseline refused: ${(b as { code?: string }).code}`);
-    let browser: any = null;
-    try {
-      browser = await launch({ chromiumSandbox: b.launch.chromiumSandbox, env: b.launch.env, proxy: b.launch.proxy, args: [...b.launch.extraArgs] }, randomUUID());
-      const page = await browser.newPage();
-      const before = hits;
-      await page.setContent(html, { waitUntil: 'networkidle', timeout: 20_000 });
-      // A plain-HTTP navigation is answered BY THE PROXY (403, refused_method) or fails; it never reaches the listener.
-      const nav = await page.goto(`http://127.0.0.1:${port}/direct`, { timeout: 10_000 }).then((r: any) => r?.status() ?? null, () => 'failed');
-      expect([403, 'failed']).toContain(nav);
-      expect(hits).toBe(before);
-      expect(b.egress!.stats().refused).toBeGreaterThan(0);
-    } finally { await browser?.close().catch(() => undefined); await b.close(); }
-    // FAILING CONTROL: the same page with no proxy reaches the listener.
-    const control = await launch({}, randomUUID());
-    try {
-      const page = await control.newPage();
-      const before = hits;
-      await page.setContent(html, { waitUntil: 'networkidle', timeout: 20_000 });
-      expect(hits).toBeGreaterThan(before);
-    } finally { await control.close().catch(() => undefined); }
-  });
-
-  (isRoot ? it.skip : it)('the scrubbed env and the sandbox decision are launchable; on Linux the browser\'s /proc environ holds no secret (control: the default env does)', async () => {
-    const SENTINEL_KEY = 'OMNIVYRA_BASELINE_SENTINEL_SECRET';
-    process.env[SENTINEL_KEY] = 'baseline-sentinel-value';
-    const b = await buildBrowserLaunchBaseline({ purpose: 'rpa-env-probe', env: process.env });
-    if (!b.ok) throw new Error(`baseline refused: ${(b as { code?: string }).code}`);
-    expect(b.launch.env[SENTINEL_KEY]).toBeUndefined();
-    const markerA = randomUUID();
-    const markerB = randomUUID();
-    let scrubbed: any = null;
-    let inherited: any = null;
-    try {
-      scrubbed = await launch({ chromiumSandbox: b.launch.chromiumSandbox, env: b.launch.env, proxy: b.launch.proxy, args: [...b.launch.extraArgs] }, markerA);
-      expect(scrubbed.isConnected()).toBe(true);
-      await (await scrubbed.newPage()).setContent('<p>ok</p>');
-      if (process.platform !== 'linux') {
-        console.info('[browserSecurityLaunchBaseline] /proc environ check runs on Linux only (CI); launchability proven here');
-        return;
-      }
-      inherited = await launch({ chromiumSandbox: b.launch.chromiumSandbox }, markerB);
-      await (await inherited.newPage()).setContent('<p>ok</p>');
-      const environOf = (marker: string): string[] => {
-        const out: string[] = [];
-        for (const pid of fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n))) {
-          try {
-            if (!fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(`--omnivyra-baseline-test=${marker}`)) continue;
-            out.push(fs.readFileSync(`/proc/${pid}/environ`, 'utf8'));
-          } catch { /* gone or not readable */ }
-        }
-        return out;
-      };
-      const a = environOf(markerA);
-      const c = environOf(markerB);
-      expect(a.length).toBeGreaterThan(0);
-      for (const e of a) {
-        const keys = e.split('\0').filter(Boolean).map((kv) => kv.slice(0, kv.indexOf('=')));
-        expect(keys).not.toContain(SENTINEL_KEY);
-        expect(keys.filter((k) => /SUPABASE|REDIS|ENCRYPTION|SECRET|TOKEN|NODE_OPTIONS|LD_PRELOAD/.test(k))).toEqual([]);
-      }
-      expect(c.length).toBeGreaterThan(0);
-      expect(c.some((e) => e.includes(`${SENTINEL_KEY}=`))).toBe(true);
-    } finally {
-      delete process.env[SENTINEL_KEY];
-      await scrubbed?.close().catch(() => undefined);
-      await inherited?.close().catch(() => undefined);
-      await b.close();
-    }
-  });
-});
+// The real-Chromium block and its never-silent-pass controls live in browserSecurityLaunchBaselineChromium.test.ts
+// (split for the 500-line file guard; no assertion changed).
