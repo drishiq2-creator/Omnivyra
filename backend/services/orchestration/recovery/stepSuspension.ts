@@ -43,12 +43,18 @@ export interface AwaitingExternalMarker {
   readonly suspendedAt: string;
   /** After this the step resolves with a TIMEOUT outcome (never success). null = no deadline. */
   readonly deadlineAt: string | null;
+  /**
+   * Round 4 R-3: what a continuation needs to rebuild the suspended workflow - so a wake-up never depends on a
+   * retained queue row (the compactor prunes completed entries after 7 days; a wait may last 30). Opaque to the
+   * engine; written by the suspending step. Settings and ids only - never a lead, member, URL or user.
+   */
+  readonly resume: Readonly<Record<string, unknown>> | null;
 }
 
 /** Thrown by a step that must wait for an external outcome. */
 export class StepAwaitingExternal extends Error {
   readonly signal = 'awaiting_external' as const;
-  constructor(readonly marker: Omit<AwaitingExternalMarker, 'v' | 'suspendedAt' | 'stepId'> & { readonly suspendedAt?: string }) {
+  constructor(readonly marker: Omit<AwaitingExternalMarker, 'v' | 'suspendedAt' | 'stepId' | 'resume'> & { readonly suspendedAt?: string; readonly resume?: Readonly<Record<string, unknown>> | null }) {
     super(`step awaiting external outcome (${marker.ref.type}:${marker.ref.runId ?? 'none'}; observed ${marker.lastObserved})`);
     this.name = 'StepAwaitingExternal';
   }
@@ -84,24 +90,24 @@ function markerOf(progress: unknown): AwaitingExternalMarker | null {
     lastObserved: typeof r.lastObserved === 'string' ? r.lastObserved : 'unknown',
     suspendedAt: typeof r.suspendedAt === 'string' ? r.suspendedAt : new Date(0).toISOString(),
     deadlineAt: typeof r.deadlineAt === 'string' ? r.deadlineAt : null,
+    resume: r.resume && typeof r.resume === 'object' ? (r.resume as Record<string, unknown>) : null,
   };
 }
 
 /**
- * The suspension marker of an execution that is 'waiting' on an external outcome: read from its LATEST checkpoint
- * (replay_checkpoint_id, else the last listed). null = not suspended on an external outcome; 'unreadable' = the
- * store did not answer (callers must NOT treat that as "not suspended").
+ * The suspension marker of an execution that is 'waiting' on an external outcome: read from its NEWEST checkpoint by
+ * takenAt (ties: the later listed). Round 4 R-4: replay_checkpoint_id is bumped best-effort after the checkpoint is
+ * written, so it may lag - it is never trusted alone. null = not suspended on an external outcome; 'unreadable' =
+ * the store did not answer (callers must NOT treat that as "not suspended").
  */
 export async function readSuspensionMarker(
   store: Pick<ExecutionStore, 'getCheckpoint' | 'listCheckpoints'>, exec: Pick<ExecutionRecord, 'executionId' | 'executionStatus' | 'replayCheckpointId'>,
 ): Promise<{ checkpointId: string; marker: AwaitingExternalMarker } | null | 'unreadable'> {
   if (exec.executionStatus !== 'waiting') return null;
   try {
-    let cp = exec.replayCheckpointId ? await store.getCheckpoint(exec.replayCheckpointId) : null;
-    if (!cp) {
-      const all = await store.listCheckpoints(exec.executionId);
-      cp = all.length > 0 ? all[all.length - 1] : null;
-    }
+    const all = await store.listCheckpoints(exec.executionId);
+    let cp = all.length > 0 ? all[0] : null;
+    for (const c of all) if (cp && c.takenAt >= cp.takenAt) cp = c;
     if (!cp) return null;
     const marker = markerOf(cp.recoveryProgress);
     return marker ? { checkpointId: cp.checkpointId, marker } : null;
@@ -167,18 +173,21 @@ export async function claimFromWaiting(
 }
 
 /**
- * The recovery coordinator's gate for a QUEUE-CLAIMED execution that is 'waiting': null = proceed (not suspended,
- * or this caller won the resume compare-and-set); otherwise the no-op detail (left suspended / lost the CAS).
- * A suspended execution resumes only from a continuation entry and only through the step that suspended it (an
- * empty or suppressed build must never "complete" a workflow whose await step did not run).
+ * The recovery coordinator's gate for a QUEUE-CLAIMED execution: null = proceed; otherwise the no-op detail.
+ * Round 4 R-1: it proceeds ONLY from pending / running / recovering, or from 'waiting' WITH a suspension marker when
+ * this caller is a continuation that wins the resume compare-and-set. Every other status (failed - e.g. a workflow
+ * cancel or a timeout -, abandoned, waiting without a marker, anything unknown) is left alone: a claim never
+ * reopens a decided execution. A suspended execution resumes only through the step that suspended it (an empty or
+ * suppressed build must never "complete" a workflow whose await step did not run).
  */
 export async function suspendedResumeGate(
   store: ExecutionStore, exec: ExecutionRecord, input: { resumeSuspended?: boolean; stepIds: string[] },
 ): Promise<string | null> {
-  if (exec.executionStatus !== 'waiting') return null;
+  if (exec.executionStatus === 'pending' || exec.executionStatus === 'running' || exec.executionStatus === 'recovering') return null;
+  if (exec.executionStatus !== 'waiting') return `claimed_execution_not_runnable:${exec.executionStatus}`;
   const sus = await readSuspensionMarker(store, exec);
   if (sus === 'unreadable') return 'suspension_marker_unreadable';
-  if (!sus) return null;
+  if (!sus) return 'claimed_execution_not_runnable:waiting_without_marker';
   if (!input.resumeSuspended) return `suspended: ${sus.marker.stepId} awaits ${sus.marker.ref.type}`;
   if (!input.stepIds.includes(sus.marker.stepId)) return `suspended: ${sus.marker.stepId} not in the built steps`;
   const claim = await claimFromWaiting(store, exec.executionId, 'running');

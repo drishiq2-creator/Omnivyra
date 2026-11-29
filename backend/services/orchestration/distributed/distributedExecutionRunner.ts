@@ -105,6 +105,11 @@ export interface RunnerStepBuilders<TCtx> {
    * does its own staleness check and a freshly claimed execution is left untouched (no_action_needed).
    */
   readonly runsClaimedExecutions?: boolean;
+  /**
+   * Round 4 R-2: per entry, after buildSteps - true only when the entry's builder opted in
+   * (WorkflowStepBuilder.runsClaimedExecutions). The registry bridge implements it; absent = the flag alone decides.
+   */
+  readonly claimsEntry?: (input: { queueEntry: QueueEntry }) => boolean;
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -244,7 +249,8 @@ export function createDistributedExecutionRunner(
 
         // Drive the recovery coordinator. Recovery coordinator manages
         // lifecycle + lease release internally.
-        const handOver = input.builders.runsClaimedExecutions === true && steps.length > 0;
+        const handOver = input.builders.runsClaimedExecutions === true && steps.length > 0
+          && (input.builders.claimsEntry ? input.builders.claimsEntry({ queueEntry: claim.queueEntry }) === true : true);
         const result = await recovery.recoverExecution<TCtx>({
           executionId: claim.queueEntry.executionId,
           workerId: input.workerId,

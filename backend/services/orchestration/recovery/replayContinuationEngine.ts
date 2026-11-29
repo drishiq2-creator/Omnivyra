@@ -172,6 +172,7 @@ export function createReplayContinuationEngine(
       const marker: AwaitingExternalMarker = {
         v: 1, stepId: sig.stepId, ref: awaiting.marker.ref, lastObserved: awaiting.marker.lastObserved,
         suspendedAt: awaiting.marker.suspendedAt ?? nowIso, deadlineAt: awaiting.marker.deadlineAt,
+        resume: awaiting.marker.resume ?? null,
       };
       let checkpointId: string | null = null;
       try {

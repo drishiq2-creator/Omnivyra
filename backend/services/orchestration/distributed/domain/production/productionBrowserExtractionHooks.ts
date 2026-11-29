@@ -76,10 +76,10 @@ export function createProductionBrowserExtractionHooks(input: { deps?: BrowserEx
     // id carried in a payload (pull is authoritative; an event or payload can only prompt a re-read)
     read: input.deps?.read ?? (async (ctx) => {
       const req = workflowSubmission(ctx);
-      return readExtractionExecution({ organizationId: ctx.companyId, initiatedBy: ctx.actingUserId },
+      return readExtractionExecution({ organizationId: ctx.companyId, initiatedBy: ctx.actingUserId || null },
         { submission: { source: req.source, idempotencyKey: req.idempotencyKey } });
     }),
     cancelRun: input.deps?.cancelRun ?? (async (ctx, runId) =>
-      cancelExtraction({ organizationId: ctx.companyId, initiatedBy: ctx.actingUserId }, runId)),
+      cancelExtraction({ organizationId: ctx.companyId, initiatedBy: ctx.actingUserId || null }, runId)),
   };
 }

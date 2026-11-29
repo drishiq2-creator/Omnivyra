@@ -73,7 +73,7 @@ export async function controlTower() {
 export type CT = Awaited<ReturnType<typeof controlTower>>;
 
 // -- the EXISTING engine (fresh instances; the durable layer = store + queue, which survive a "restart") ------------
-export function engine(ct: CT, opts: { store?: ExecutionStore; queue?: DistributedExecutionQueue; clock: { ms: number }; submitOverride?: BrowserExtractionServiceHooks['submit'] }) {
+export function engine(ct: CT, opts: { store?: ExecutionStore; queue?: DistributedExecutionQueue; clock: { ms: number }; submitOverride?: BrowserExtractionServiceHooks['submit']; extraBuilders?: unknown[] }) {
   const store = opts.store ?? createInMemoryExecutionStore();
   setDefaultExecutionStore(store);
   const queue = opts.queue ?? createInMemoryExecutionQueue({ telemetry: quiet });
@@ -112,6 +112,7 @@ export function engine(ct: CT, opts: { store?: ExecutionStore; queue?: Distribut
   };
   const registry = createWorkflowStepRegistry({ telemetry: quiet });
   registry.register(createBrowserExtractionWorkflowStepBuilder({ serviceHooks: hooks }) as never);
+  for (const b of opts.extraBuilders ?? []) registry.register(b as never);
   const builders = buildDistributedRunnerStepBuilders({
     registry,
     hydrator: createQueuePayloadHydrator({ durableExecution: coord, checkpointRestoration: restoration, telemetry: quiet }),
@@ -151,6 +152,6 @@ export function engine(ct: CT, opts: { store?: ExecutionStore; queue?: Distribut
   }
   const status = async (id: string) => (await store.getExecution(id))!;
   const runOf = (executionId: string) => ct.runs().find((r) => r.workflow_execution_id === executionId)!;
-  return { store, queue, coord, reconciler, recovery, runner, pump, startWorkflow, status, runOf, consumed, submits, resumeDeps, listen, delivered };
+  return { store, queue, coord, reconciler, recovery, runner, builders, pump, startWorkflow, status, runOf, consumed, submits, resumeDeps, listen, delivered };
 }
 

@@ -351,19 +351,17 @@ export function createExecutionRecoveryCoordinator(
           return result;
         }
 
-        // Step 5 — transition to 'recovering' before resume so the workflow
-        // engine sees a valid lifecycle state. Use the FRESH status (after
-        // reconcile.apply may have transitioned to 'abandoned') instead of
-        // the stale `initial` snapshot. Tolerate illegal-transition errors
-        // — if a parallel recovery already moved the execution, the resume
-        // path will short-circuit on its own.
+        // Step 5 — transition to 'recovering' before resume (FRESH status, after reconcile.apply may have moved it to
+        // 'abandoned'). Illegal-transition errors are tolerated: a parallel recovery short-circuits on its own.
         const preTransition = await getFreshExecution(input.executionId);
         const freshStatus = preTransition?.executionStatus;
+        // round 4 R-1: a queue-claimed execution never goes failed/abandoned -> recovering (no reopening a decision)
+        if (input.claimedLeaseId && freshStatus !== 'pending' && freshStatus !== 'running' && freshStatus !== 'recovering') {
+          await leaseGovernor.releaseLease(input.claimedLeaseId);
+          return { ...baseResult, status: 'no_action_needed', finalExecution: preTransition, durationMs: Date.now() - t0, details: [`claimed_execution_not_runnable:${freshStatus}`] };
+        }
         try {
-          // Only transition into 'recovering' from statuses that legally allow
-          // it. running/recovering/completed/pending stay as-is — the resume
-          // engine will either short-circuit (completed) or run steps from
-          // the current state.
+          // Only from statuses that legally allow it; running/recovering/completed/pending stay as-is.
           if (freshStatus === 'abandoned' || freshStatus === 'failed' || freshStatus === 'waiting') {
             await durable.transition({ executionId: input.executionId, to: 'recovering' });
           }
