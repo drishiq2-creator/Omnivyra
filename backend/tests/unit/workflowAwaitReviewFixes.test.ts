@@ -88,8 +88,9 @@ describe('R-2. the hand-over is opt-in per builder', () => {
   const counter = (optIn: boolean) => {
     const ran = { n: 0 };
     const builder = {
-      workflowType: 'content_generation', name: `test_content_${optIn}`, ...(optIn ? { runsClaimedExecutions: true } : {}),
-      async build() { return { steps: [{ id: 'cg1', phase: 'generation', async run() { ran.n += 1; } }], context: {} }; },
+      workflowType: 'content_generation', name: `test_content_${optIn}`,
+      // N-1: the opt-in travels WITH the built steps (WorkflowStepBuilderOutput.runsClaimedExecutions)
+      async build() { return { steps: [{ id: 'cg1', phase: 'generation', async run() { ran.n += 1; } }], context: {}, ...(optIn ? { runsClaimedExecutions: true } : {}) }; },
     };
     return { ran, builder };
   };

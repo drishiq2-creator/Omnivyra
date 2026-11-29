@@ -46,7 +46,7 @@ async function world() {
   const queue = createInMemoryExecutionQueue({ telemetry: quiet });
   const workers = createDistributedWorkerCoordinator({ telemetry: quiet });
   const claiming = createExecutionClaimingEngine({ queue, workerCoordinator: workers, leaseGovernor: leaseRecovery, durableExecution: coord, telemetry: quiet });
-  const runner = createDistributedExecutionRunner({ claimingEngine: claiming, recoveryCoordinator: recovery, queue, workerCoordinator: workers, telemetry: quiet });
+  const runner = createDistributedExecutionRunner({ claimingEngine: claiming, recoveryCoordinator: recovery, queue, workerCoordinator: workers, leaseGovernor: leaseRecovery, telemetry: quiet } as never);
   await workers.register({ workerId: 'w1', workerKind: 'cron', capabilities: [{ name: 'recovery_scheduling' }] });
   const exec = await coord.start({ runtimeSessionId: 'rs', threadId: 't', companyId: ORG });
   await queue.enqueue({ executionId: exec.executionId, companyId: ORG, kind: 'execution_start',

@@ -93,7 +93,7 @@ export function engine(ct: CT, opts: { store?: ExecutionStore; queue?: Distribut
   });
   const workers = createDistributedWorkerCoordinator({ telemetry: quiet });
   const claiming = createExecutionClaimingEngine({ queue, workerCoordinator: workers, leaseGovernor: leaseRecovery, durableExecution: coord, telemetry: quiet });
-  const runner = createDistributedExecutionRunner({ claimingEngine: claiming, recoveryCoordinator: recovery, queue, workerCoordinator: workers, telemetry: quiet });
+  const runner = createDistributedExecutionRunner({ claimingEngine: claiming, recoveryCoordinator: recovery, queue, workerCoordinator: workers, leaseGovernor: leaseRecovery, telemetry: quiet } as never);
 
   const consumed: Array<{ executionId: string; ref: BrowserExtractionResultRef }> = [];
   const submits: string[] = [];
@@ -134,10 +134,10 @@ export function engine(ct: CT, opts: { store?: ExecutionStore; queue?: Distribut
   const delivered = async () => { const all = await Promise.all(deliveries.splice(0)); return all; };
 
   let workerSeq = 0;
-  async function pump(): Promise<void> {
+  async function pump(with_: { builders?: typeof builders; maxConcurrency?: number } = {}): Promise<void> {
     const workerId = `w-${++workerSeq}`;
     await workers.register({ workerId, workerKind: 'queue_worker', capabilities: [{ name: 'all' }] });
-    await runner.runLoop({ workerId, builders, maxIterations: 6, idleDelayMs: 0, maxConcurrency: 1 });
+    await runner.runLoop({ workerId, builders: with_.builders ?? builders, maxIterations: 6, idleDelayMs: 0, maxConcurrency: with_.maxConcurrency ?? 1 });
   }
   async function startWorkflow(params: Record<string, unknown> = {}, actingUserId = USER, url = LIST): Promise<string> {
     const exec = await coord.start({ runtimeSessionId: 'rs-await', threadId: 'thread-await', companyId: ORG });
