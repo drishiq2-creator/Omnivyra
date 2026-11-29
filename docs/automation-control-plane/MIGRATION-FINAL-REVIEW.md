@@ -234,7 +234,8 @@ rollback). Nothing committed in wsD3.
 | Migration | Sha | Verdict |
 |---|---|---|
 | 20270315000110 + `rollbacks/outreach_recipient_safeguard_rollback.sql` | `0c47442c6` | YES with F110-1 open - **superseded** by the edit at `0453d1c7f` (10.5) |
-| 20270315000110 + rollback | **`0453d1c7f`** | **YES** (F110-1/2/3 closed; section 10.5) |
+| 20270315000110 + rollback | `0453d1c7f` | YES (F110-1/2/3 closed; section 10.5) - **superseded** by `c09220078` (10.6) |
+| 20270315000110 + rollback | **`c09220078`** | **YES** (R-6 key bound 16 -> 64; section 10.6) |
 
 ### 10.2 Checklist (memory `feedback_migration_review_checklist.md`)
 
@@ -324,3 +325,32 @@ Replay: throwaway local PG17, whole chain 20270312* .. 20270315000110 from `C:/t
   outreach_recipient_policies" (rolled back; no grant left);
 - clean rollback == pre-image S0 `fc967abdf18dda8d7a3b649f9c2015cb`; re-apply == S110.
 - `check-migration-quality` in wsD3 @ `0453d1c7f`: OK (146 new valid).
+
+### 10.6 Round 4f re-review @ `c09220078` (R-6; parent `0453d1c7f`): **YES**
+
+- **Diff.** `git diff 0453d1c7f c09220078 -- supabase/`: the migration only (the rollback is byte-unchanged, so its
+  90-day guard is unchanged). Two code lines and one comment: `cardinality(recipient_keys) BETWEEN 1 AND 64` in the
+  table CHECK and `cardinality(p_recipient_keys) NOT BETWEEN 1 AND 64` in the function (both were 16). No grant, lock,
+  timeout, `search_path`/`proconfig`, postcondition or rollback change. (The module change, refuse above 64 instead of
+  truncating, is D's code, not reviewed here.)
+- **Replay.** Throwaway local PG17, whole chain 20270312* .. 20270315000110 from `C:/tmp/wsD3` @ `c09220078`
+  (`tpig-local-replay.py start ... 55596`, no failed file; stopped and removed).
+  - The full f3e set: **44/44** (`agentF-f3f-110-f3e-set.log`): forward + idempotent re-run == S110
+    `1dd15e2bffdfc8da32057b7e696a90f9`; grants both ways incl. the worst default ACL; F110-1 probes refused (function
+    22023, CHECK); F110-2 31- and 89-day reservations block the rollback, 91 days lets it run; F110-3 column grants both
+    ways with the red control; clean rollback == S0 `fc967abd...`; re-apply == S110.
+  - R-6 probes (`f3f-110-r6-probes.sh`, `agentF-f3f-110-r6-probes.log`): **12/12**. 64 keys accepted by the function
+    (`reserved`, 64 distinct keys stored) and by the CHECK; 65 keys refused by the function (22023) and by the CHECK
+    (23514 `outreach_recipient_sends_keys_check`). Concurrency: 3 rounds of two sessions committing 64-key decisions for
+    the same person with **opposite key orders**, overlapping in time (each holds its transaction 1.5 s): every round
+    exactly one `reserved` and one `conflict`, **no deadlock** (the function sorts the keys before locking).
+- **Lock footprint (note).** One 64-key decision holds **64 advisory locks** (75 locks in all in that transaction,
+  measured). `max_locks_per_transaction` is not a per-transaction cap: it sizes the SHARED lock table at
+  `max_locks_per_transaction x (max_connections + max_prepared_transactions)` slots (locally 64 x 100 = 6,400), and one
+  transaction may hold more than 64 while the table has room. 64 advisory locks therefore fit under the PostgreSQL
+  default (64) unless very many such decisions run at once alongside other lock-heavy work. **Supabase's Production
+  value is UNVERIFIED**: the repository holds no `max_locks_per_transaction` setting (`git grep` over the tree finds
+  none), so I assume the PostgreSQL default of 64 and Supabase's plan-sized `max_connections`. A read-only `SHOW
+  max_locks_per_transaction` would settle it (a D4-style catalog read; not proposed as blocking). Exhaustion would
+  surface as "out of shared memory" on the lock, which the caller treats as unavailable (fail closed, nothing sent).
+- `check-migration-quality` in wsD3 @ `c09220078`: OK (146 new valid).
