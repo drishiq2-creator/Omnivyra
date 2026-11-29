@@ -1,24 +1,46 @@
 /**
  * WORKER-DISPATCH: the ONE place the production ports of the Sales Navigator worker dispatch are wired (the Control
  * Tower's controlTowerWiring.ts pattern). backend/workers/main.ts loads this module ONLY when the process is the
- * browser worker (OMNIVYRA_BROWSER_RUNTIME=worker) AND SALESNAV_WORKER_DISPATCH_ENABLED is exactly 'true'.
+ * browser worker (OMNIVYRA_BROWSER_RUNTIME=worker) AND SALESNAV_WORKER_DISPATCH_ENABLED is exactly 'true' (default
+ * OFF: with the flag off this module is never imported).
  *
- * What is wired today, and why it is still NOT operational (each port fails closed on its own):
- *   sessions      RPA_TENANT_SESSION_ELIGIBILITY  real; answers login_disabled while RPA login is disabled (owner #17)
- *   governance    GOVERNANCE_NOT_WIRED            -> B's evaluateExecutionGovernance when it lands (one line)
- *   entitlement   ENTITLEMENT_NOT_WIRED           -> C's decideEntitlement when it lands (one line)
- *   readerSession READER_SESSION_NOT_WIRED        -> E's openSalesNavReaderSession when it lands (one line); until then
- *                                                 reader_ready is false, so the published row is 'degraded' and the
- *                                                 Control Tower never selects Playwright
- *   orgBlocked    rpa_queue_state BLOCKED          the existing per-org RPA brake
- *   heavySlot     withHeavyJobSlot                 the existing process-wide browser-heavy slot
- *   chromiumReady rpaEnvReady (memoized probe)     the existing Chromium readiness probe
+ * Wired at integration (W2). Each port fails closed on its own, so wiring opens nothing:
+ *   governance    B evaluateExecutionGovernance(ctx, 'rpa')   route gate + TPIG; legal flag false / TPIG off -> closed
+ *   entitlement   C decideSalesNavRunEntitlement (units 0)     unavailable -> release, 5 in a row -> engine_offline
+ *   sessions      RPA_TENANT_SESSION_ELIGIBILITY               login_disabled while RPA login is disabled (owner #17)
+ *   readerSession E openSalesNavReaderSession via salesNavReaderSessionPort (restore -> E's secure session; E's
+ *                 validator inside its readPage; login wall / mismatch wipe fenced on the restored version)
+ *   orgBlocked    rpa_queue_state BLOCKED                      the existing per-org RPA brake
+ *   heavySlot     withHeavyJobSlot                             the existing process-wide browser-heavy slot
+ *   chromiumReady rpaEnvReady (memoized probe)                 the existing Chromium readiness probe
+ * Still NOT operational: RPA_LOGIN_DISABLED (owner #17) stops every drive at the sessions port, the legal flags and
+ * TPIG keep governance closed, and the dispatch flag is OFF by default.
  */
 import { ownedDbTable } from '../../db/writeOwner';
 import { RPA_TENANT_SESSION_ELIGIBILITY } from '../rpaWorker/tenantSessionEligibility';
-import { ENTITLEMENT_NOT_WIRED, GOVERNANCE_NOT_WIRED, READER_SESSION_NOT_WIRED } from './salesNavDispatchPorts';
+import { evaluateExecutionGovernance } from '../automationControlPlane/executionGovernance';
+import { decideSalesNavRunEntitlement } from '../entitlement/entitlementDecision';
+import type { EntitlementPort, ExecutionGovernancePort } from './salesNavDispatchPorts';
+import { salesNavReaderSessionPort } from './salesNavReaderSessionPort';
 import { createSalesNavDispatcher, type SalesNavDispatcher } from './salesNavDispatchLoop';
 import { workerIdentity } from './workerIdentity';
+
+/** B's execution governance for the Playwright engine (the same decision /next, /pages and lease claim use). */
+export const DISPATCH_GOVERNANCE: ExecutionGovernancePort = async (ctx, engine) => {
+  const g = await evaluateExecutionGovernance(ctx, engine);
+  return g.decision === 'open' ? { decision: 'open' } : { decision: g.decision, reason: g.reason };
+};
+
+/** C's Sales Navigator run decision (units 0, C-O1), keyed by the run id in the canonical request key. */
+export const DISPATCH_ENTITLEMENT: EntitlementPort = async (input) => {
+  const key = typeof input?.requestKey === 'string' ? input.requestKey : '';
+  const runId = key.startsWith('salesnav_run:') ? key.slice('salesnav_run:'.length) : '';
+  if (!runId) return { decision: 'unavailable', reason: 'invalid_request' };
+  const d = await decideSalesNavRunEntitlement({ organizationId: input.organizationId, runId });
+  if (d.decision === 'allowed') return { decision: 'allowed' };
+  if (d.decision === 'quota_exceeded') return { decision: 'quota_exceeded', periodEnd: d.periodEnd };
+  return { decision: 'unavailable', reason: d.reason };
+};
 
 export function startSalesNavDispatch(): SalesNavDispatcher | null {
   const identity = workerIdentity();
@@ -30,9 +52,9 @@ export function startSalesNavDispatch(): SalesNavDispatcher | null {
     identity,
     table: ownedDbTable,
     sessions: RPA_TENANT_SESSION_ELIGIBILITY,
-    governance: GOVERNANCE_NOT_WIRED,
-    entitlement: ENTITLEMENT_NOT_WIRED,
-    readerSession: READER_SESSION_NOT_WIRED,
+    governance: DISPATCH_GOVERNANCE,
+    entitlement: DISPATCH_ENTITLEMENT,
+    readerSession: salesNavReaderSessionPort(),
     orgBlocked: async (org) => {
       const { getRpaQueueState } = await import('../rpaWorker/rpaQueueState');
       return (await getRpaQueueState(org)).status === 'BLOCKED';
