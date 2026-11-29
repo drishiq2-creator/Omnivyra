@@ -64,15 +64,12 @@ RUN apt-get update \
  && fc-cache -f \
  && rm -rf /var/lib/apt/lists/*
 
-# PID 1 init. Without one, node is PID 1 and every process orphaned inside the
-# container is re-parented to it. Chromium's zygote/renderer children are
-# orphaned whenever a browser exits or is force-killed (Playwright SIGKILLs the
-# browser's process group on a failed close); node only waits on children it
-# spawned itself, so those orphans stay as zombies, each holding a pid. Over a
-# long uptime they exhaust the container's pid/thread budget and Chromium's
-# fork()/pthread_create() fail ("Zygote could not fork", "Failed to start
-# BrowserThread:IO"). tini reaps every orphan and forwards SIGTERM/SIGINT to
-# node, so the worker's graceful shutdown is unchanged.
+# GI-07: an init process as PID 1. Node as PID 1 never reaps orphaned
+# descendants, so every Chromium launch/close left defunct helper processes
+# behind (Linux CI run 46031764526: ~2 per launch, 56 after one test run).
+# tini reaps them. Without -g it forwards SIGTERM/SIGINT/SIGHUP to its direct child
+# only, so the graceful drain in backend/workers/main.ts sees the same single
+# signal it does today, and tini exits with that child's exit status.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tini \
  && rm -rf /var/lib/apt/lists/*
@@ -102,5 +99,8 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
+# tini runs the base image's own entrypoint (docker-entrypoint.sh, which execs
+# the command), so the process chain under PID 1 is unchanged: node runs as
+# tini's direct child. Covered by .github/workflows/worker-init-reaper.yml.
+ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]
 CMD ["node", "dist/backend/workers/main.js"]

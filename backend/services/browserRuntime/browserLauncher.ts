@@ -31,6 +31,7 @@ import fs from 'fs';
 import path from 'path';
 import type { Browser } from 'playwright';
 import { BROWSER_RUNTIME_REFUSED, browserRuntimeDecision } from './browserRuntimeEnv';
+import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';
 
 /**
  * Chromium switches for the worker container. Each candidate was evaluated:
@@ -153,16 +154,16 @@ let envOverrideForTests: Record<string, string | undefined> | null = null;
 /** The exact options every launch uses. Exported so tests and the soak harness see the same thing. */
 export function buildLaunchOptions(id: string, opts: Omit<LaunchBrowserOptions, 'purpose' | 'playwright'> = {}): BrowserLaunchOptions {
   const timeout = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_LAUNCH_TIMEOUT_MS;
-  return {
+  // The three handleSIG* flags come from the ONE shared source
+  // (backend/services/playwrightLaunchOptions.ts, GI-NEW-1), applied last so
+  // nothing above can re-enable Playwright's own signal handlers.
+  return withWorkerSignalOwnership({
     headless: true,
     chromiumSandbox: false,
     timeout,
-    handleSIGINT: false,
-    handleSIGTERM: false,
-    handleSIGHUP: false,
     args: [...CONTAINER_CHROMIUM_ARGS, ...(opts.extraArgs ?? []), `${BROWSER_MARKER_SWITCH}${id}`],
     ...(opts.proxy ? { proxy: opts.proxy } : {}),
-  };
+  });
 }
 
 async function importPlaywright(): Promise<PlaywrightLike> {
@@ -195,7 +196,10 @@ export async function launchBrowser(opts: LaunchBrowserOptions): Promise<Browser
     throw new Error('PLAYWRIGHT_MODULE_MISSING_CHROMIUM');
   }
   const id = randomUUID();
-  const browser = await chromium.launch(buildLaunchOptions(id, opts));
+  // buildLaunchOptions already applies the flags; the wrap here is idempotent and
+  // keeps this direct launch visible to the signal-ownership scan
+  // (backend/tests/unit/playwrightSignalOwnership.test.ts).
+  const browser = await chromium.launch(withWorkerSignalOwnership(buildLaunchOptions(id, opts)));
   registry.set(id, { id, purpose: opts.purpose, browser, launchedAt: Date.now() });
   const b = browser as unknown as { on?: (event: string, fn: () => void) => unknown };
   if (typeof b.on === 'function') {

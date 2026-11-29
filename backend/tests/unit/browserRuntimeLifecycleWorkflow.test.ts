@@ -82,7 +82,10 @@ describe('Dockerfile.worker runtime', () => {
 
   it('the production stage installs tini and uses it as PID 1', () => {
     expect(prodStage.some((l) => /apt-get install .*\btini\b/.test(l))).toBe(true);
-    expect(prodStage).toContain('ENTRYPOINT ["/usr/bin/tini", "--"]');
+    // Reconciled with #476 (GI-07): tini runs the base image's docker-entrypoint.sh,
+    // which execs the CMD, so node is still tini's direct child (#476's harness
+    // proves this form in the real image).
+    expect(prodStage).toContain('ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]');
     expect(prodStage[prodStage.length - 1]).toBe('CMD ["node", "dist/backend/workers/main.js"]');
   });
 
