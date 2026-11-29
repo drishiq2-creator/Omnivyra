@@ -40,6 +40,8 @@ import type {
   CreatorScheduledRow,
 } from './types';
 import { ownedDbTable } from '../../db/writeOwner';
+// BOLT-CAP-1: the canonical capability authority (derive, don't duplicate).
+import { isValidPlatformFormatPair } from '../../../lib/shared/bolt/contentPlatformAssignment';
 
 import { inferBlueprintType, safeObject, deriveStructureFromTemplate, toArrayOfObjects, validateBlueprintAgainstTemplate, buildTemplateAlignmentInstruction, extractAnalyticsIntelligence, alignBlueprintToTemplate, normalizeCreatorAssetPayload, resolveTemplateForIntent, PLATFORM_RULES, adaptPackagingForPlatform, resolveContextPurposeKey, deriveArcStructureSchema, applyArcStructureToTemplate, MAX_CAROUSEL_COMPLETION_RETRIES, CarouselContentIncompleteError, CarouselQualityRejectedError, carouselBlueprintIsComplete, buildCompletionRetryDirective, buildReducedCarouselFromCompleteSlides, recordCarouselQualityOutcome, normalizeCarouselBlueprintShape } from './creatorExecutionEnginePrep';
 
@@ -738,6 +740,22 @@ export function createCreatorExecutionEngine(): CreatorExecutionEngine {
           verified: false,
           published: false,
           failure_reason: `Creator format "${normalizedContentType || row.contentType}" is guidance-only or unsupported and cannot be scheduled`,
+        };
+      }
+      // BOLT-CAP-1 sink gate: the canonical capability authority judges the
+      // PLANNED creator format on this row's platform before any insert. A
+      // refused pair is never inserted and never rerouted; it is returned per
+      // row through this engine's existing failed-result shape. Pure on this
+      // row's inputs; no tenant-shared state.
+      if (!isValidPlatformFormatPair(row.platform, normalizedContentType)) {
+        return {
+          scheduledPostId: null,
+          status: 'failed',
+          publish_source: 'unknown',
+          platform_id: null,
+          verified: false,
+          published: false,
+          failure_reason: `capability_unsupported: creator format "${normalizedContentType}" cannot be published to "${String(row.platform)}"`,
         };
       }
       const renderedOutput = await withRenderedMedia(output).catch(() => output);

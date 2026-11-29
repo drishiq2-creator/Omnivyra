@@ -180,16 +180,34 @@ describe('scheduleRenderedAutonomousPost (autonomous core)', () => {
 });
 
 describe('scheduleRenderedAutonomousRowById (render-complete entry point)', () => {
+  // UPDATED (BOLT-CAP-1): this fixture used instagram + carousel. The owner removed
+  // 'carousel' from Instagram's capabilities on 2026-09-18 (the adapter has no
+  // carousel container flow and refuses multi-media rows at publish), so that
+  // pair can only ever fail at publish and is now refused at this sink. The
+  // entry point under test is exercised with a SUPPORTED instagram pair, and
+  // the old pair is kept below as an explicit refusal.
   test('render_ready autonomous row schedules end-to-end', async () => {
     dbState.daily_content_plans_row = {
       id: 'plan-1', campaign_id: 'campaign-1', date: '2099-01-15', scheduled_time: '09:00',
-      platform: 'instagram', content_type: 'carousel', title: 'Launch', topic: 'Product launch',
+      platform: 'instagram', content_type: 'image', title: 'Launch', topic: 'Product launch',
       content: { ...RENDERED_CONTENT }, content_status: 'render_ready',
     };
     const result = await scheduleRenderedAutonomousRowById('plan-1');
     expect(result.status).toBe('scheduled');
     expect(result.scheduledPostId).toBe('sp-1');
     expect(captured.inserts.filter((i) => i.table === 'scheduled_posts')).toHaveLength(1);
+  });
+
+  test('BOLT-CAP-1: render_ready instagram carousel is refused at the sink, never inserted', async () => {
+    dbState.daily_content_plans_row = {
+      id: 'plan-1c', campaign_id: 'campaign-1', date: '2099-01-15', scheduled_time: '09:00',
+      platform: 'instagram', content_type: 'carousel', title: 'Launch', topic: 'Product launch',
+      content: { ...RENDERED_CONTENT }, content_status: 'render_ready',
+    };
+    const result = await scheduleRenderedAutonomousRowById('plan-1c');
+    expect(result.status).toBe('skipped');
+    expect(result.reason).toMatch(/^capability_unsupported/);
+    expect(captured.inserts.filter((i) => i.table === 'scheduled_posts')).toHaveLength(0);
   });
 
   test('video (attachment) row is skipped, never inserted', async () => {
