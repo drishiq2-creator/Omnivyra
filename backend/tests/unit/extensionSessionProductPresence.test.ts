@@ -17,6 +17,7 @@ import { openRunHandler, pauseHandler, type SalesNavExtensionDeps } from '../../
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { rowsTable, type Row } from '../helpers/controlTowerDoubles';
+import { heartbeatIso as heartbeatRowsIso } from '../../services/sessionAvailability/heartbeatRows';
 
 const ORG = 'org-a';
 const ORG_B = 'org-b';
@@ -102,6 +103,9 @@ describe('extensionSessionsPresence: product + heartbeat, this company only, in 
     expect(heartbeatIso('2026-11-28T11:59:30+00:00')).toBe('2026-11-28T11:59:30.000Z');
     expect(heartbeatIso('soon')).toBeNull();
     expect(heartbeatIso(null)).toBeNull();
+  });
+  it('W6: ONE heartbeatIso - the Control Tower export IS the heartbeat-row read function (no second copy)', () => {
+    expect(heartbeatIso).toBe(heartbeatRowsIso);
   });
   it('before the column exists: today\'s select (product null for every session); a read failure is unreadable', async () => {
     const t = rowsTable(rows(), { missingColumns: ['product'] });

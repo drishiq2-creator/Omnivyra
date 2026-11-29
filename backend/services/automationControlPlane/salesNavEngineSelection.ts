@@ -90,17 +90,10 @@ export interface ExtensionPresence {
 export const EXTENSION_LIVE_WINDOW_SECONDS = 600;
 
 /**
- * extension_sessions.last_seen is `timestamp WITHOUT time zone` holding the UTC wall time the heartbeat wrote (an ISO
- * string with 'Z'; Postgres drops the offset). PostgREST returns it without a zone, which Date.parse would read as
- * LOCAL time - so a zoneless value is read as UTC. Anything unparseable -> null (never "fresh").
+ * extension_sessions.last_seen (zoneless UTC wall time) -> ISO, or null. ONE implementation: D's heartbeat-row read
+ * (sessionAvailability/heartbeatRows.ts); re-exported here for existing importers (W6: the byte-identical copy removed).
  */
-export function heartbeatIso(raw: unknown): string | null {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
-  const v = raw.trim().replace(' ', 'T');
-  const zoned = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(v) ? v : `${v}Z`;
-  const t = Date.parse(zoned);
-  return Number.isFinite(t) ? new Date(t).toISOString() : null;
-}
+export { heartbeatIso } from '../sessionAvailability/heartbeatRows';
 
 /**
  * Default presence: extension_sessions heartbeats of THIS company in the window, with the product each heartbeat
