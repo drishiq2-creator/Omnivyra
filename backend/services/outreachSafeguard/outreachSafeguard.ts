@@ -60,7 +60,7 @@ export type OutreachActionInput = {
 export type OutreachSafeguardDecision =
   | { allowed: true; code: 'ENFORCEMENT_OFF' | 'NOT_GOVERNED' | 'ALLOWED_SAME_ACTION' | 'ALLOWED'; basis?: OutreachAllowBasis }
   | { allowed: false; code: OutreachRefusalCode; message: string; priorActionId: string | null; retryAfter: string | null }
-  | { allowed: false; code: typeof OUTREACH_UNAVAILABLE_CODE; reason: string; message: string };
+  | { allowed: false; code: typeof OUTREACH_UNAVAILABLE_CODE; reason: string; message: string; deterministic: boolean };
 
 export type OutreachSafeguardDeps = {
   table?: (name: string) => any;
@@ -76,8 +76,26 @@ const channelOf = (platform: unknown): string | null => {
   if (!p) return null;
   return p === 'x' ? 'twitter' : /^[a-z_]{2,32}$/.test(p) ? p : null;
 };
+/**
+ * Review N-2: every OUTREACH_SAFEGUARD_UNAVAILABLE reason is one of two kinds.
+ *   DETERMINISTIC - a property of the action / recipient that a retry of the SAME row cannot change: the row is
+ *     settled terminal ('skipped' + code + reason), never re-offered, and stops counting as in flight;
+ *   TRANSIENT - a store that could not be read or written right now: the row is left exactly as it was (unclaimed at
+ *     the hand-out, provably unsent; a retryable 'failed' in the executor).
+ * An unknown reason is TRANSIENT (never terminalize on a guess).
+ */
+export const OUTREACH_UNAVAILABLE_DETERMINISTIC: ReadonlySet<string> = new Set([
+  'invalid_request',              // org / action id not a uuid, or no usable channel: the row itself is malformed
+  'recipient_unresolved',         // no identity at all (no target, no metadata): nothing to coordinate on
+  'too_many_recipient_identities', // > OUTREACH_MAX_RECIPIENT_KEYS identities (R-6): refused, never truncated
+  'history_too_large',            // > OUTREACH_HISTORY_CAP live reservations for this person in the window
+]);
+export const OUTREACH_UNAVAILABLE_TRANSIENT: ReadonlySet<string> = new Set([
+  'ledger_unreadable', 'policy_unreadable', 'recipient_unreadable', 'prior_actions_unreadable', 'commit_failed', 'threw',
+]);
 const unavailable = (reason: string): OutreachSafeguardDecision =>
-  ({ allowed: false, code: OUTREACH_UNAVAILABLE_CODE, reason, message: outreachRefusalMessage(OUTREACH_UNAVAILABLE_CODE, null) });
+  ({ allowed: false, code: OUTREACH_UNAVAILABLE_CODE, reason, message: outreachRefusalMessage(OUTREACH_UNAVAILABLE_CODE, null),
+     deterministic: OUTREACH_UNAVAILABLE_DETERMINISTIC.has(reason) });
 
 type Resolved = { keys: Map<string, RecipientKeyKind>; inbound: Array<{ atMs: number; hash: string }> };
 
@@ -261,7 +279,10 @@ export async function checkOutreachSafeguard(
 /** The executor's answer for a refusal (persisted: refusal -> terminal 'skipped' + skip_reason code; unavailable -> 'failed'). */
 export function outreachRefusalExecutionResult(d: Extract<OutreachSafeguardDecision, { allowed: false }>) {
   if (d.code === OUTREACH_UNAVAILABLE_CODE) {
-    return { ok: false as const, status: 'failed' as const, error: { code: d.code, message: d.message, reason: d.reason } };
+    // review N-2: a deterministic reason is terminal (a retry of this row cannot change it); a transient one stays retryable
+    return d.deterministic
+      ? { ok: false as const, status: 'skipped' as const, reason: d.code, error: { code: d.code, message: d.message, reason: d.reason, deterministic: true } }
+      : { ok: false as const, status: 'failed' as const, error: { code: d.code, message: d.message, reason: d.reason, deterministic: false } };
   }
   return {
     ok: false as const, status: 'skipped' as const, reason: d.code,
@@ -270,15 +291,16 @@ export function outreachRefusalExecutionResult(d: Extract<OutreachSafeguardDecis
 }
 
 /**
- * Extension hand-out: a REFUSAL terminalizes the pending row as 'skipped' + skip_reason (auditable, never re-offered);
- * UNAVAILABLE leaves it unclaimed (provably unsent, offered again on the next poll). Never throws.
+ * Extension hand-out: a REFUSAL or a DETERMINISTIC unavailable reason terminalizes the pending row as 'skipped' + skip_reason
+ * (auditable, never re-offered); a TRANSIENT unavailable reason leaves it unclaimed (provably unsent, offered again).
+ * Never throws.
  */
 export async function settleHandoutOutreachRefusal(
   row: { id: string; target_id?: string | null; execution_correlation_id?: string | null },
   organizationId: string,
   d: Extract<OutreachSafeguardDecision, { allowed: false }>,
 ): Promise<void> {
-  if (d.code === OUTREACH_UNAVAILABLE_CODE) return;
+  if (d.code === OUTREACH_UNAVAILABLE_CODE && !d.deterministic) return; // transient: unclaimed, provably unsent, offered again
   try {
     const { persistExecutionResult } = await import('../communityAiExecutionResultService');
     const { randomUUID } = await import('crypto');

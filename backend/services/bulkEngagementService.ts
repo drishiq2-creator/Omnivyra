@@ -234,12 +234,13 @@ export async function sendReply(
   const status = String(result.status ?? '');
   const dispatched = result.ok && (status === 'executed' || status === 'dispatched');
   // Agent D: the executor's per-recipient outreach safeguard decided (refusal or unverifiable history): say so exactly.
-  const safeguardError = result.error && typeof result.error === 'object' ? (result.error as { code?: unknown; message?: unknown }) : null;
+  const safeguardError = result.error && typeof result.error === 'object' ? (result.error as { code?: unknown; message?: unknown; deterministic?: unknown }) : null;
   const safeguardCode = String(result.reason ?? safeguardError?.code ?? '');
   if (!dispatched && (OUTREACH_REFUSAL_CODES.has(safeguardCode) || safeguardCode === OUTREACH_UNAVAILABLE_CODE)) {
     return {
       ok: false,
-      outcome: safeguardCode === OUTREACH_UNAVAILABLE_CODE ? 'skipped_outcome_unknown' : 'skipped_recipient_safeguard',
+      // review N-2: a TRANSIENT unavailable (store unreadable) is "could not verify"; a DETERMINISTIC one is a safeguard refusal
+      outcome: safeguardCode === OUTREACH_UNAVAILABLE_CODE && safeguardError?.deterministic !== true ? 'skipped_outcome_unknown' : 'skipped_recipient_safeguard',
       error: typeof safeguardError?.message === 'string' ? safeguardError.message : safeguardCode,
     };
   }
