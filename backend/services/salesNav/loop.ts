@@ -34,8 +34,8 @@ import {
 import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTally';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from './gate';
 import { evaluateExecutionGovernance, type SalesNavGovernance } from '../automationControlPlane/executionGovernance';
-// Agent E's envelope rule (browserSecurity/pageReadResult.validatePageEnvelope) behind a local import until E integrates
-import { validatePageEnvelope } from '../automationControlPlane/pageEnvelope';
+// Agent E's envelope rule: THE one copy (register E-Q2; B's local stand-in removed at integration, W3)
+import { validatePageEnvelope } from '../browserSecurity/pageReadResult';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
   claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
