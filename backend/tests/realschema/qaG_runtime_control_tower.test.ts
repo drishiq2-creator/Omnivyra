@@ -456,10 +456,13 @@ describe('Part 2 - 12/13. entitlement under concurrency, separate sessions', () 
       const out = await Promise.all(cs.map((c) => decideEntitlement({ organizationId: org, resource: 'automation_executions', requestKey: key(), units: 1 }, { rpc: rpcOver(c), plan: planOf(4, 50) })));
       expect(out.filter((d: any) => d.decision === 'allowed')).toHaveLength(4);
       expect(out.filter((d: any) => d.decision === 'quota_exceeded')).toHaveLength(6);
-      // check-only (units 0, a Sales Navigator run): AT the allowance it is allowed (nothing is added) - by design (C-O1);
+      // check-only (units 0, a Sales Navigator run): QA m-2 - AT the allowance (6 used + outstanding = 6) the quota is
+      // EXHAUSTED and new work is refused (it used to be allowed); one unit of headroom (allowance 7) allows it;
       // OVER it (the plan lowered to 3 while 6 are used + outstanding) it refuses
       const at = await decideEntitlement({ organizationId: org, resource: 'automation_executions', requestKey: `salesnav_run:${randomUUID()}`, units: 0 }, { rpc: rpcOver(cs[0]), plan: planOf(4, 50) });
-      expect(at.decision).toBe('allowed');
+      expect(at.decision).toBe('quota_exceeded');
+      const below = await decideEntitlement({ organizationId: org, resource: 'automation_executions', requestKey: `salesnav_run:${randomUUID()}`, units: 0 }, { rpc: rpcOver(cs[0]), plan: planOf(7) });
+      expect(below.decision).toBe('allowed');
       const over = await decideEntitlement({ organizationId: org, resource: 'automation_executions', requestKey: `salesnav_run:${randomUUID()}`, units: 0 }, { rpc: rpcOver(cs[0]), plan: planOf(3) });
       expect(over.decision).toBe('quota_exceeded');
     } finally { await end(cs); }

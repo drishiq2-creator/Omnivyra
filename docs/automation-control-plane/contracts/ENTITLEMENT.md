@@ -173,7 +173,9 @@ attempt, lease or poll is never a new key.
 - A claim is accounted in the UTC month it was reserved (year/month on the claim); consume increments THAT month's
   meter row, so reservation and actual agree even across a month boundary.
 - `units: 0` (check-only) records nothing and meters nothing: used where the owner has not decided a meter unit
-  (Sales Navigator, §2.6 / O-1); it still fails closed on unavailable and refuses when the org is already over.
+  (Sales Navigator, §2.6 / O-1); it still fails closed on unavailable and (QA m-2) refuses once the quota is
+  EXHAUSTED: allowed only while `used + outstanding + 1 <= allowed_until` (the same capacity test as a units-1 reserve),
+  i.e. refused when `used + outstanding >= allowance` - not only when the org is already over. NULL = no limit.
 
 ### 2.4 Concurrency (migration 20270315000040 — necessary)
 

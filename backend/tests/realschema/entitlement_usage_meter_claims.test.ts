@@ -179,14 +179,30 @@ describe('usage_claim_settle - exactly once, completed work never lost', () => {
 });
 
 describe('usage_claim_reserve - check-only and unlimited', () => {
-  it('units 0 records nothing and refuses only when the org is already over', async () => {
+  it('units 0 records nothing; QA m-2: it refuses once the quota is EXHAUSTED (used + outstanding >= allowance)', async () => {
     const org = newOrg();
     expect(await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, 1)).toMatchObject({ decision: 'allowed', claim_state: null });
     expect(await claims(org)).toEqual([]);
     await reserve(db, org, key(), 1, 1);
-    expect((await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, 1)).decision).toBe('allowed'); // at, not over
+    // AT the allowance (0 used + 1 outstanding = 1): exhausted - new work is refused (it was allowed before m-2)
+    expect((await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, 1)).decision).toBe('quota_exceeded');
     await settle(db, org, key(), 'consume'); // unreserved consume: now 1 used + 1 reserved > 1
     expect((await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, 1)).decision).toBe('quota_exceeded');
+    expect((await claims(org)).filter((c: any) => String(c.request_key).startsWith('salesnav_run:'))).toEqual([]); // check-only recorded nothing
+  });
+  it('QA m-2 boundary, both sides: units 0 allowed at allowance - 1, refused at the allowance; units 1 unchanged', async () => {
+    const org = newOrg();
+    for (let i = 0; i < 2; i++) expect((await reserve(db, org, key(), 1, 3)).decision).toBe('allowed'); // 2 outstanding
+    // one below the allowance (2 < 3): a check-only question is allowed - and a units-1 reserve still fits
+    expect((await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, 3)).decision).toBe('allowed');
+    expect((await reserve(db, org, key(), 1, 3)).decision).toBe('allowed'); // 3 outstanding = the allowance
+    // AT the allowance: both refuse (units 1: 3 + 1 > 3, unchanged; units 0: exhausted)
+    expect((await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, 3)).decision).toBe('quota_exceeded');
+    expect((await reserve(db, org, key(), 1, 3)).decision).toBe('quota_exceeded');
+    // CONTROL: no limit (NULL) -> check-only allowed at any count; a fractional grace allowance (3.5) behaves as 3
+    expect((await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, null)).decision).toBe('allowed');
+    expect((await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, 3.5)).decision).toBe('quota_exceeded');
+    expect((await reserve(db, org, `salesnav_run:${randomUUID()}`, 0, 4)).decision).toBe('allowed');
   });
 
   it('NULL allowed_until = unlimited, still recorded (exactly-once metering for overage / no-plan orgs)', async () => {

@@ -27,7 +27,10 @@
 --   2. public.usage_claim_reserve(org, resource, request_key, units, allowed_until)
 --      -> exactly one row (decision, claim_state, newly_reserved, used,
 --      outstanding, period_year, period_month). units 0 = check only (records
---      nothing). The org's current-month meter row is locked FOR UPDATE first,
+--      nothing; QA m-2: it is allowed only while one more unit would still fit -
+--      used + outstanding + 1 <= allowed_until, i.e. refused once used +
+--      outstanding >= the allowance: an EXHAUSTED quota refuses new work even
+--      when the work itself is not metered). The org's current-month meter row is locked FOR UPDATE first,
 --      which serialises every reserve/settle of that org-month: concurrent
 --      requests cannot exceed allowed_until (NULL = unlimited).
 --   3. public.usage_claim_settle(org, resource, request_key, outcome)
@@ -160,9 +163,11 @@ BEGIN
      AND c.state IN ('reserved', 'held');
 
   IF p_units = 0 THEN
-    -- check only: nothing is recorded, nothing is metered
+    -- check only: nothing is recorded, nothing is metered. QA m-2: the SAME capacity test as a units-1 reserve
+    -- (would one more unit fit?) - at used + outstanding = allowance the quota is exhausted and new work is refused
+    -- (with an integer allowance this is exactly "refuse when used + outstanding >= allowance")
     RETURN QUERY SELECT
-      CASE WHEN p_allowed_until IS NULL OR (v_used + v_out) <= p_allowed_until THEN 'allowed' ELSE 'quota_exceeded' END,
+      CASE WHEN p_allowed_until IS NULL OR (v_used + v_out + 1) <= p_allowed_until THEN 'allowed' ELSE 'quota_exceeded' END,
       NULL::text, false, v_used, v_out, v_year, v_month;
     RETURN;
   END IF;
@@ -436,6 +441,13 @@ BEGIN
       RAISE EXCEPTION 'UMC postcondition: service_role must hold EXECUTE on %', f;
     END IF;
   END LOOP;
+
+  -- QA m-2: the check-only branch refuses an EXHAUSTED quota (the capacity test counts the unit it would need)
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid = to_regprocedure('public.usage_claim_reserve(uuid,text,text,integer,numeric)')
+                  AND prosrc LIKE '%IF p_units = 0 THEN%(v_used + v_out + 1) <= p_allowed_until THEN ''allowed''%'
+                  AND prosrc NOT LIKE '%(v_used + v_out) <= p_allowed_until%') THEN
+    RAISE EXCEPTION 'UMC postcondition: usage_claim_reserve units 0 must refuse when used + outstanding >= allowed_until';
+  END IF;
 
   SELECT count(*) INTO v_n FROM public.usage_meter_claims;
   RAISE NOTICE 'UMC: usage_meter_claims verified (state only, RLS on, no policy, service_role SELECT only, 2 functions service_role EXECUTE only); rows: %', v_n;
