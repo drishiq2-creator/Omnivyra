@@ -50,11 +50,15 @@ beforeEach(() => {
   enqueueOrThrowMock.mockImplementation(async (_q: unknown, _g: unknown, _n: unknown, _d: unknown, opts: any) => ({ id: opts.jobId }));
 });
 
-test('premises: instagram/reddit carousel unsupported, linkedin carousel + instagram image supported', () => {
+// Supported pairs stay supported under PR #484's D-E2-1 policy too (LinkedIn
+// all types; blog writer+image), so these controls hold on both trees.
+test('premises: instagram/reddit carousel unsupported, linkedin carousel/image/video + blog image supported', () => {
   expect(isValidPlatformFormatPair('instagram', 'carousel')).toBe(false);
   expect(isValidPlatformFormatPair('reddit', 'carousel')).toBe(false);
   expect(isValidPlatformFormatPair('linkedin', 'carousel')).toBe(true);
-  expect(isValidPlatformFormatPair('instagram', 'image')).toBe(true);
+  expect(isValidPlatformFormatPair('linkedin', 'image')).toBe(true);
+  expect(isValidPlatformFormatPair('linkedin', 'video')).toBe(true);
+  expect(isValidPlatformFormatPair('blog', 'image')).toBe(true);
 });
 
 test.each([
@@ -72,8 +76,8 @@ test.each([
 
 test.each([
   ['linkedin', 'carousel'],
-  ['facebook', 'carousel'],
-  ['instagram', 'image'],
+  ['linkedin', 'image'],
+  ['blog', 'image'],
   ['LinkedIn', 'infographic'],
 ])('supported %s:%s still enqueues (control)', async (platform, content_type) => {
   const handle = await enqueueBoltCreatorRowExecution(row({ platform, content_type }));

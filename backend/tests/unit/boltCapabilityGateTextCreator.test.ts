@@ -90,12 +90,18 @@ describe('premises — the chosen pairs are what the authority says on this tree
     expect(isValidPlatformFormatPair('x', 'carousel')).toBe(false);
     expect(isValidPlatformFormatPair('youtube', 'podcast')).toBe(false);
     expect(isValidPlatformFormatPair('myspace', 'post')).toBe(false);
+    expect(isValidPlatformFormatPair('instagram', 'pdf')).toBe(false);
+    expect(isValidPlatformFormatPair('youtube', 'image')).toBe(false);
   });
+  // Supported pairs are chosen to stay supported under PR #484's D-E2-1
+  // approval policy too (LinkedIn all types; X text/writer), so these controls
+  // hold on both trees.
   test('supported control pairs are accepted by the authority', () => {
     expect(isValidPlatformFormatPair('linkedin', 'carousel')).toBe(true);
     expect(isValidPlatformFormatPair('linkedin', 'post')).toBe(true);
     expect(isValidPlatformFormatPair('linkedin', 'image')).toBe(true);
-    expect(isValidPlatformFormatPair('instagram', 'image')).toBe(true);
+    expect(isValidPlatformFormatPair('linkedin', 'pdf')).toBe(true);
+    expect(isValidPlatformFormatPair('blog', 'image')).toBe(true);
     expect(isValidPlatformFormatPair('x', 'tweet')).toBe(true);
     expect(isValidPlatformFormatPair('x', 'post')).toBe(true);
   });
@@ -170,11 +176,14 @@ describe('BOLT Text — unsupported (platform, format) never reaches the planner
 });
 
 describe('BOLT Creator — carousel on a non-supporting platform never reaches the planner', () => {
-  test('format_frequency carousel+image on [instagram, linkedin]: carousel only on linkedin', async () => {
-    const reqs = await plannedRequests('c-cr-1', 'co-1', { format_frequency: { carousel: 3, image: 2 } }, ['instagram', 'linkedin'], CREATOR);
-    expect(pairs(reqs)).toEqual(['instagram:image', 'linkedin:carousel', 'linkedin:image']);
+  test('format_frequency carousel+pdf on [instagram, linkedin]: both formats only on linkedin', async () => {
+    const reqs = await plannedRequests('c-cr-1', 'co-1', { format_frequency: { carousel: 3, pdf: 2 } }, ['instagram', 'linkedin'], CREATOR);
+    expect(pairs(reqs)).toEqual(['linkedin:carousel', 'linkedin:pdf']);
+    // counts are not lost: every requested piece lands on the supported platform
     expect(reqs.filter((r) => r.content_type === 'carousel').reduce((n, r) => n + Number(r.count_per_week), 0)).toBe(3);
-    expect(emitPlannerDropMock).toHaveBeenCalledWith('platform_blocked', 1, 'creator');
+    expect(reqs.filter((r) => r.content_type === 'pdf').reduce((n, r) => n + Number(r.count_per_week), 0)).toBe(2);
+    // instagram:carousel and instagram:pdf are each reported, never silently lost
+    expect(emitPlannerDropMock.mock.calls).toEqual([['platform_blocked', 2, 'creator']]);
   });
 
   test('caller-supplied requests: reddit + x + instagram carousel removed, linkedin kept', async () => {
@@ -196,10 +205,13 @@ describe('BOLT Creator — carousel on a non-supporting platform never reaches t
     expect(pairs(reqs)).toEqual(['linkedin:image']);
   });
 
-  test('supported pairs still plan (control): carousel on linkedin + facebook', async () => {
-    const reqs = await plannedRequests('c-cr-4', 'co-1', { format_frequency: { carousel: 2 } }, ['linkedin', 'facebook'], CREATOR);
-    expect(pairs(reqs)).toEqual(['facebook:carousel', 'linkedin:carousel']);
-    expect(reqs.reduce((n, r) => n + Number(r.count_per_week), 0)).toBe(2);
+  // Uses only pairs supported on both trees (PR #484 disables facebook
+  // publishing): carousel on linkedin, image on linkedin + blog.
+  test('supported pairs still plan (control): carousel on linkedin, image on linkedin + blog', async () => {
+    const reqs = await plannedRequests('c-cr-4', 'co-1', { format_frequency: { carousel: 2, image: 2 } }, ['linkedin', 'blog'], CREATOR);
+    expect(pairs(reqs)).toEqual(['blog:image', 'linkedin:carousel', 'linkedin:image']);
+    expect(reqs.filter((r) => r.content_type === 'carousel').reduce((n, r) => n + Number(r.count_per_week), 0)).toBe(2);
+    expect(reqs.filter((r) => r.content_type === 'image').reduce((n, r) => n + Number(r.count_per_week), 0)).toBe(2);
   });
 
   test('all dropped (carousel, instagram only) → clear refusal, never rerouted to a default type', async () => {
@@ -244,9 +256,10 @@ describe('tenant isolation — validation uses only the requesting tenant\'s con
 
   test("tenant B's request naming a platform B did not connect is still judged on the pair only, never widened by A", async () => {
     await plannedRequests('c-tenA3', 'company-A', { format_frequency: { carousel: 1 } }, ['linkedin'], CREATOR);
-    const reqsB = await plannedRequests('c-tenB3', 'company-B', { format_frequency: { carousel: 1, image: 1 } }, ['instagram'], CREATOR);
-    // B gets only its own instagram image; no linkedin from A appears.
-    expect(pairs(reqsB)).toEqual(['instagram:image']);
+    // B connected only X: its carousel is refused (x:carousel unsupported) and
+    // only its own supported x:tweet remains; A's linkedin never appears for B.
+    const reqsB = await plannedRequests('c-tenB3', 'company-B', { format_frequency: { carousel: 1, tweet: 1 } }, ['x'], CREATOR);
+    expect(pairs(reqsB)).toEqual(['x:tweet']);
   });
 });
 

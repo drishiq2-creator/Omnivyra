@@ -138,7 +138,8 @@ describe('BOLT-CAP-1 — premises', () => {
     expect(isValidPlatformFormatPair('reddit', 'video')).toBe(false);
     expect(isValidPlatformFormatPair('instagram', 'carousel')).toBe(false);
     expect(isValidPlatformFormatPair('linkedin', 'video')).toBe(true);
-    expect(isValidPlatformFormatPair('instagram', 'reel')).toBe(true);
+    // Supported pairs stay supported under PR #484's D-E2-1 policy too.
+    expect(isValidPlatformFormatPair('linkedin', 'carousel')).toBe(true);
   });
 });
 
@@ -167,9 +168,12 @@ describe('BOLT-CAP-1 — scheduleCreatorAttachmentPost sink gate', () => {
     expect(inserts[0].payload).toMatchObject({ platform: 'linkedin', content_type: 'video' });
   });
 
-  test('supported reel on instagram schedules (control)', async () => {
-    const result = await call({});
+  test('supported carousel on linkedin schedules (control)', async () => {
+    const result = await call({ content_type: 'carousel', platform: 'linkedin', dbPlatform: 'linkedin', dbContentType: 'post' });
     expect(result.status).toBe('scheduled');
+    const inserts = captured.inserts.filter((i) => i.table === 'scheduled_posts');
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0].payload).toMatchObject({ platform: 'linkedin' });
   });
 
   test("tenant isolation: tenant A's supported row does not let tenant B's unsupported row insert", async () => {

@@ -285,7 +285,10 @@ describe('BOLT-CAP-1 — premises (authority on this tree)', () => {
     expect(isValidPlatformFormatPair('reddit', 'carousel')).toBe(false);
     expect(isValidPlatformFormatPair('linkedin', 'carousel')).toBe(true);
     expect(isValidPlatformFormatPair('linkedin', 'post')).toBe(true);
-    expect(isValidPlatformFormatPair('instagram', 'image')).toBe(true);
+    // Supported pairs stay supported under PR #484's D-E2-1 policy too.
+    expect(isValidPlatformFormatPair('linkedin', 'image')).toBe(true);
+    expect(isValidPlatformFormatPair('x', 'post')).toBe(true);
+    expect(isValidPlatformFormatPair('x', 'carousel')).toBe(false);
   });
 });
 
@@ -326,11 +329,11 @@ describe('BOLT-CAP-1 — AI execution_items without format_frequency', () => {
 
   it('supported AI items persist unchanged (control)', async () => {
     (getUnifiedCampaignBlueprint as jest.Mock).mockResolvedValue(aiBlueprint([
-      { content_type: 'post', selected_platforms: ['linkedin'], topics: ['Post One', 'Post Two'] },
-      { content_type: 'image', selected_platforms: ['instagram'], topics: ['Image One'] },
+      { content_type: 'post', selected_platforms: ['x'], topics: ['Post One', 'Post Two'] },
+      { content_type: 'image', selected_platforms: ['linkedin'], topics: ['Image One'] },
     ]));
-    const result: any = await generateWeeklyStructure({ ...base, eligible_platforms: ['linkedin', 'instagram'] });
-    expect(pairsOf(capturedRows())).toEqual(['instagram:image', 'linkedin:post', 'linkedin:post']);
+    const result: any = await generateWeeklyStructure({ ...base, eligible_platforms: ['linkedin', 'x'] });
+    expect(pairsOf(capturedRows())).toEqual(['linkedin:image', 'x:post', 'x:post']);
     const capDrops = (result.planner_diagnostics?.drop_events ?? []).filter((d: any) => /ai_execution_item/.test(String(d.detail ?? '')));
     expect(capDrops).toHaveLength(0);
   });
@@ -345,16 +348,16 @@ describe('BOLT-CAP-1 — AI execution_items without format_frequency', () => {
     expect(pairsOf(rowsA)).toEqual(['linkedin:carousel']);
     (saveWeekPlans as jest.Mock).mockClear();
 
-    // B: only instagram; its carousel must be dropped — A's linkedin is not available to B,
-    // and the B-only item is not reassigned to it.
+    // B: only X; its carousel must be dropped (x:carousel unsupported) — A's
+    // linkedin is not available to B, and the B-only item is not reassigned to it.
     (getUnifiedCampaignBlueprint as jest.Mock).mockResolvedValue(aiBlueprint([
-      { content_type: 'carousel', selected_platforms: ['instagram'], topics: ['B Carousel'] },
-      { content_type: 'image', selected_platforms: ['instagram'], topics: ['B Image'] },
+      { content_type: 'carousel', selected_platforms: ['x'], topics: ['B Carousel'] },
+      { content_type: 'post', selected_platforms: ['x'], topics: ['B Post'] },
     ]));
-    const resB: any = await generateWeeklyStructure({ ...base, companyId: 'co-B', eligible_platforms: ['instagram'] });
-    expect(pairsOf(capturedRows())).toEqual(['instagram:image']);
+    const resB: any = await generateWeeklyStructure({ ...base, companyId: 'co-B', eligible_platforms: ['x'] });
+    expect(pairsOf(capturedRows())).toEqual(['x:post']);
     expect(resB.planner_diagnostics.drop_events).toEqual(expect.arrayContaining([
-      expect.objectContaining({ content_type: 'carousel', platform: 'instagram', reason: 'no_eligible_platform' }),
+      expect.objectContaining({ content_type: 'carousel', platform: 'x', reason: 'no_eligible_platform' }),
     ]));
   });
 });
