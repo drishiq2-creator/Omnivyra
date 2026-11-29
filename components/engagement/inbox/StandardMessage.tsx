@@ -12,7 +12,7 @@
 import React from 'react';
 import PlatformIcon from '@/components/ui/PlatformIcon';
 import type { EngagementMessage } from '@/hooks/useEngagementMessages';
-import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
+import { resolveEngagementCapability, resolveModerationCapability } from '@/lib/engagementCapabilities';
 import {
   formatTimestamp,
   authorDisplay,
@@ -51,6 +51,10 @@ export const StandardMessage = React.memo(function StandardMessage({
   const msgPlatform = msg.platform ?? '';
   const likeCap = resolveEngagementCapability(msgPlatform, 'like');
   const replyCap = resolveEngagementCapability(msgPlatform, 'reply');
+  // T-10 (E2-B4): hide is presented from the registry and is ALWAYS disabled —
+  // presentation only, there is no hide handler or route. Title = the reason.
+  const hideCap = resolveModerationCapability(msgPlatform, 'hide');
+  const hideTitle = hideCap.reason ?? 'Hiding comments is not available.';
   const isPlaceholder = msg.is_placeholder === true;
   const likeDisabled = likeCap.status !== 'api_verified' || isSelfAuthor;
   const replyDisabled = replyCap.status !== 'api_verified' || isSelfAuthor;
@@ -147,6 +151,15 @@ export const StandardMessage = React.memo(function StandardMessage({
               className="text-xs text-slate-500 hover:text-blue-600 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Reply
+            </button>
+            <button
+              type="button"
+              disabled
+              aria-disabled="true"
+              title={hideTitle}
+              className="text-xs text-slate-500 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Hide
             </button>
           </div>
         </div>

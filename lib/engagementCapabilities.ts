@@ -711,6 +711,20 @@ export const ENGAGEMENT_MODERATION_DECLARATIONS: Record<
   },
 };
 
+/** Moderation lookup (hide). Unknown platform -> unsupported (fail closed).
+ *  Presentation only: no route performs a moderation action today. */
+export function resolveModerationCapability(
+  platform: string | null | undefined,
+  action: 'hide',
+): EngagementCapability {
+  const normalized = normalizePlatformSlug(platform) as EngagementPlatform;
+  return ENGAGEMENT_MODERATION_DECLARATIONS[normalized]?.[action] ?? {
+    status: 'unsupported',
+    executable: false,
+    reason: `Hiding comments is not supported on "${platform}".`,
+  };
+}
+
 const INBOX_ACTION_KEYS: EngagementActionKey[] = ['reply', 'like', 'dm'];
 
 export interface EngagementCapabilityLookup {

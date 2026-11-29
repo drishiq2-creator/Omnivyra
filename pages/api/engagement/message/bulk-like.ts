@@ -4,6 +4,15 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
  * POST /api/engagement/message/bulk-like
  * Like multiple messages. Accepts message_ids or thread_ids (resolves to latest message per thread).
  * Body: message_ids or thread_ids, organization_id
+ *
+ * Response: { success, liked, outcomes, refused }
+ *   - `success` / `liked` keep their existing meaning.
+ *   - T-10 (E2-B4, 2026-11-29), ADDITIVE: every item whose (platform, 'like')
+ *     is not executable in the capability matrix is refused BEFORE executeAction
+ *     (no provider call, no action row) and listed in `refused` as
+ *     { message_id, platform, outcome: 'skipped_capability', reason_code, error }
+ *     — the outcome bulkEngagementService uses. `outcomes` counts
+ *     { sent, skipped_capability }.
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -15,6 +24,8 @@ import { supabase } from '../../../../backend/db/supabaseClient';
 import { executeAction } from '../../../../backend/services/communityAiActionExecutor';
 import { listPlaybooks } from '../../../../backend/services/playbooks/playbookService';
 import { incrementReplyLike } from '../../../../backend/services/responsePerformanceService';
+import { resolveEngagementCapability } from '../../../../backend/services/engagementCapabilityMap';
+import { logAuditEvent } from '../../../../backend/services/auditLoggingService';
 
 const MAX_BATCH = 20;
 
@@ -124,7 +135,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         .in('id', threadIds);
       const validThreadIds = (threads ?? []).map((t: { id: string }) => t.id);
       if (validThreadIds.length === 0) {
-        return res.status(200).json({ success: true, liked: 0 });
+        return res.status(200).json({ success: true, liked: 0, outcomes: { sent: 0, skipped_capability: 0 }, refused: [] });
       }
       const { data: msgs } = await supabase
         .from('engagement_messages')
@@ -182,12 +193,41 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     };
 
     let liked = 0;
+    const outcomes = { sent: 0, skipped_capability: 0 };
+    const refused: Array<{
+      message_id: string;
+      platform: string;
+      outcome: 'skipped_capability';
+      reason_code: string | null;
+      error: string;
+    }> = [];
     for (const { id, platform } of messageIds) {
+      // T-10: the capability authority gates every item before dispatch —
+      // same resolution and outcome as bulkEngagementService (sendReply).
+      const capability = resolveEngagementCapability(platform, 'like');
+      if (capability.status !== 'api_verified') {
+        const error = capability.reason ?? `like is not supported on ${platform}.`;
+        void logAuditEvent({
+          operation: 'INSERT',
+          table: 'engagement_bulk_like_rejected',
+          companyId: organizationId,
+          userId: roleGate.userId ?? 'unknown',
+          success: false,
+          errorMessage: error,
+          metadata: { platform, action: 'like', message_id: id, code: 'ACTION_NOT_SUPPORTED', reason_code: capability.reason_code ?? null },
+        }).catch(() => {});
+        outcomes.skipped_capability += 1;
+        refused.push({ message_id: id, platform, outcome: 'skipped_capability', reason_code: capability.reason_code ?? null, error });
+        continue;
+      }
       const ok = await likeMessage(organizationId, id, platform, ctx);
-      if (ok) liked += 1;
+      if (ok) {
+        liked += 1;
+        outcomes.sent += 1;
+      }
     }
 
-    return res.status(200).json({ success: true, liked });
+    return res.status(200).json({ success: true, liked, outcomes, refused });
   } catch (err) {
     const msg = (err as Error)?.message ?? 'Failed';
     console.error('[engagement/message/bulk-like]', msg);

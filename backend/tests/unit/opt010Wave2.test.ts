@@ -296,7 +296,9 @@ describe('W2-7 bulk-like — batched prefetch, serial executeAction, tenant skip
     );
 
     expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual({ success: true, liked: 1 }); // m2 skipped (foreign org)
+    // UPDATED (T-10 E2-B4, 2026-11-29): the response gained ADDITIVE per-item
+    // capability fields (`outcomes`, `refused`); `success` / `liked` unchanged.
+    expect(res.body).toEqual({ success: true, liked: 1, outcomes: { sent: 1, skipped_capability: 0 }, refused: [] }); // m2 skipped (foreign org)
     expect(executeAction).toHaveBeenCalledTimes(1); // never fired for the skipped one
     expect(maxInFlight).toBe(1); // platform actions remained SERIAL
     expect(listPlaybooks).toHaveBeenCalledTimes(1); // loop-invariant, hoisted
