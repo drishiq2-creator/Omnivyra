@@ -53,7 +53,13 @@ jest.mock('../../services/userContextService', () => ({
 }));
 
 let mockConnectedBy: string | null = null;
-const mockRevokeMetadata = jest.fn(async (..._a: unknown[]) => null);
+/** The REAL connector metadata (community_ai_platform_tokens.connected_by_user_id) per platform. */
+let metadataStore: Record<string, string> = {};
+const mockRevokeMetadata = jest.fn(async (..._a: unknown[]) => {
+  const platform = String(_a[2]);
+  delete metadataStore[platform];
+  return null;
+});
 jest.mock('../../services/platformTokenService', () => ({
   revokeToken: (...a: unknown[]) => mockRevokeMetadata(...a),
   getConnectorConnectedByUserId: jest.fn(async () => mockConnectedBy),
@@ -86,6 +92,7 @@ beforeEach(() => {
   ownerLookupResult = null;
   selects.length = 0;
   mockConnectedBy = null;
+  metadataStore = {};
   mockAccess = { userId: 'admin-1', role: 'COMPANY_ADMIN' };
   mockRevokeMetadata.mockClear();
   mockDisconnect.mockClear();
@@ -102,7 +109,8 @@ describe('metadata missing: non-admin connecting user', () => {
     expect(r.statusCode).toBe(200);
     expect(wipedIds()).toEqual(['sa-m']);
     expect(wipeRead()?.filters).toContainEqual(['eq', 'user_id', 'member-1']);
-    expect(mockRevokeMetadata).toHaveBeenCalledWith(ORG, ORG, 'linkedin');
+    // Fallback path: connector metadata was never read, so it is never deleted (Agent G, 5447aa188).
+    expect(mockRevokeMetadata).not.toHaveBeenCalled();
   });
 
   it('CRITICAL: a non-owner non-admin still gets 403 and nothing is wiped', async () => {
@@ -153,6 +161,52 @@ describe('metadata missing: admin caller', () => {
     expect(r.statusCode).toBe(200);
     expect(wipeRead()?.filters).toContainEqual(['eq', 'user_id', 'admin-1']);
     expect(wipedIds()).toEqual([]);
+  });
+});
+
+// Agent G blocking finding on 5447aa188: getConnectorConnectedByUserId returns null on a read ERROR
+// too, so the fallback can run while a real metadata row exists for another user (U1). Deleting
+// metadata on the fallback path would strip U1's record and authority while U1's tokens stay live.
+describe('fallback path never deletes connector metadata', () => {
+  it('CRITICAL: non-admin row owner -> own rows wiped, revokeToken NOT called', async () => {
+    mockAccess = { userId: 'member-1', role: 'COMPANY_MEMBER' };
+    socialStore = [row('sa-m', 'member-1')];
+    const r = await del();
+    expect(r.statusCode).toBe(200);
+    expect(wipedIds()).toEqual(['sa-m']);
+    expect(mockRevokeMetadata).not.toHaveBeenCalled();
+    expect(r.body).toMatchObject({ success: true, credentials_deleted: true });
+  });
+
+  it('CRITICAL: admin with a single owner -> owner rows wiped, revokeToken NOT called', async () => {
+    socialStore = [row('sa-o', 'owner-1')];
+    const r = await del();
+    expect(r.statusCode).toBe(200);
+    expect(wipedIds()).toEqual(['sa-o']);
+    expect(mockRevokeMetadata).not.toHaveBeenCalled();
+  });
+
+  it("CRITICAL: read-error-shaped null with a different real connector (U1) -> U1's metadata untouched, only the caller's rows wiped", async () => {
+    metadataStore = { linkedin: 'U1' };       // the real connector row exists...
+    mockConnectedBy = null;                   // ...but its read failed and came back as null
+    mockAccess = { userId: 'member-1', role: 'COMPANY_MEMBER' };
+    socialStore = [row('sa-u1', 'U1'), row('sa-m', 'member-1')];
+    const r = await del();
+    expect(r.statusCode).toBe(200);
+    expect(wipedIds()).toEqual(['sa-m']);     // U1's credentials were not touched...
+    expect(metadataStore).toEqual({ linkedin: 'U1' }); // ...and neither is U1's record / authority
+    expect(mockRevokeMetadata).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL: connectedBy present -> revokeToken IS called, after the proven wipe', async () => {
+    metadataStore = { linkedin: 'owner-1' };
+    mockConnectedBy = 'owner-1';
+    socialStore = [row('sa-o', 'owner-1')];
+    const r = await del();
+    expect(r.statusCode).toBe(200);
+    expect(mockRevokeMetadata).toHaveBeenCalledWith(ORG, ORG, 'linkedin');
+    expect(mockRevokeMetadata.mock.invocationCallOrder[0]).toBeGreaterThan(mockDisconnect.mock.invocationCallOrder[0]);
+    expect(metadataStore).toEqual({});
   });
 });
 

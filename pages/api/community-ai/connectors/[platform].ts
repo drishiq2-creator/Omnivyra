@@ -136,7 +136,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         failures: unproven.map((o) => ({ platform: o.platform, reason: o.credentials_reason ?? 'unknown' })),
       });
     }
-    await revokeToken(tenantId, organizationId, platform);
+    // The metadata row is deleted only when it was READ (connectedBy present). On the owner fallback
+    // connectedBy is null, either because no row exists (nothing to delete) or because the read failed
+    // (getConnectorConnectedByUserId returns null on error too). In the latter case the row may belong
+    // to ANOTHER user whose credentials were not wiped here; deleting it would strip their record and
+    // disconnect authority while their tokens stay live. So the fallback never deletes metadata.
+    if (connectedBy != null) {
+      await revokeToken(tenantId, organizationId, platform);
+    }
     return res.status(200).json({
       success: true,
       message: 'Account disconnected',
