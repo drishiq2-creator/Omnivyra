@@ -217,7 +217,7 @@ only. Plaintext is never decrypted, copied or logged.
     `n_dead_tup = 0` and a recent `last_vacuum`.
 - **The real remediation for leaked cookies is revocation at the source**: the provider sessions behind those 4
   rows logged out or invalidated (for example LinkedIn "sign out of all sessions", or a password change). Posture A
-  on 2026-11-10 said "owner revokes sessions at source", but whether that was done is **not recorded**. This is an
+  on 2026-11-10 said "owner revokes sessions at source", but whether that was done is **not recorded**. [Round 4 correction: it IS recorded - the owner signed out of all sessions on Facebook, Instagram, LinkedIn and X on 2026-11-10; password changes deferred. See `RELEASE-D6-SESSION-WIPE-PLAN.md` section 3.] This is an
   open question for the owner.
 
 ### 3.8 Key ring and encryption recovery
@@ -264,7 +264,7 @@ Before each apply ask:
 
 ## 6. Open questions for the owner / Control Tower
 
-1. Was the LinkedIn (and other) provider session behind the 4 internal rows revoked at the source after
+1. [Answered by the record, round 4: yes, sign-out of all sessions on 2026-11-10; open = the deferred password rotation.] Was the LinkedIn (and other) provider session behind the 4 internal rows revoked at the source after
    2026-11-10?
 2. Does any database dump or offsite copy taken before 2026-11-10 07:00Z exist outside Supabase's 7-day backups?
 3. Which Engagement version is live on the Web Store listing `khlballmijciomdbigljpafliajdekbg` today: 1.5.2

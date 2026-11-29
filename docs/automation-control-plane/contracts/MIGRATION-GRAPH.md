@@ -36,7 +36,7 @@ read, it says so; the D4 count-only queries (Q7 to Q11) are the way to turn thos
 Consequences:
 
 - 20270315000020 and the new 20270315000060 ALTER a table that **is live in Production and holds rows**
-  (Sales Navigator is ON for the Omnivyra company). They are not greenfield migrations. Q9 and Q10 size the table.
+  (the Omnivyra company's Sales Navigator tenant flags are ON and the table is live; extraction itself is held by the legal switch: `../RELEASE-SALESNAV-LEGAL-STATE.md`). They are not greenfield migrations. Q9 and Q10 size the table.
 - The "edit in place until applied" rule holds for every programme file from 20270312000001 to 20270315000030.
   It does **not** hold for 073, 074 or 075.
 - Supabase GitHub integration on Production: "Deploy to production" was OFF at the owner's dashboard check on
@@ -93,7 +93,7 @@ Code dependencies at `9b3315b4e`. These decide the deploy order. The fail behavi
 | Migration | Code that needs it | If the code ships first |
 |---|---|---|
 | 20270314000010 | `extensionHandshakeStore.ts` (claim codes, request nonces) | **Every signed extension request answers 503 `REPLAY_STORE_UNAVAILABLE`** (`extensionSessionService.ts:198`), for both packages and the released builds too, and pairing fails. Fail-closed but a full extension outage. **Apply before the web deploy.** |
-| 20270315000020 | `store.ts`, `runLease.ts`, `loop.ts`, `pageReconciliation.ts`, the Sales Navigator routes and the super-admin reconcile route | The lease RPCs and the lease columns are missing, so Sales Navigator reserve, page and lease calls fail closed. Sales Navigator is ON for Omnivyra in Production, so this is an outage of a live feature. **Apply before the deploy.** |
+| 20270315000020 | `store.ts`, `runLease.ts`, `loop.ts`, `pageReconciliation.ts`, the Sales Navigator routes and the super-admin reconcile route | The lease RPCs and the lease columns are missing, so Sales Navigator reserve, page and lease calls fail closed. The table is live in Production (tenant flags ON for Omnivyra; extraction legally stopped), so the run reads, status and stop paths fail: an outage of a live feature. **Apply before the deploy.** |
 | 20270315000030 | heartbeat and presence read | Tolerated: the code falls back when the column is absent (030 header, "DEPLOY ORDER"). The product reads as unknown, so the extension is never selected for Sales Navigator. |
 | 20270315000010 | `rpaSessionStore.ts` (new columns) | RPA login stays blocked (owner #17, `rpaLoginBlock.ts`). Restores read `reauth_required`. No plaintext path opens. |
 | 20270314000001 | `rpaRetryQueue.ts` claim RPCs | The RPA retry flush fails closed (RPA is disabled anyway). |
