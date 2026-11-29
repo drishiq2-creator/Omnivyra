@@ -10,8 +10,11 @@ export async function recordWorkerHeartbeat(input: {
   failedCount?: number;
   lastError?: string | null;
   metadata?: Record<string, unknown>;
-}) {
-  await ownedDbTable('worker_health').upsert({
+}): Promise<{ error: { message: string; code?: string } | null }> {
+  // WORKER-DISPATCH 2.5 (Agent A, A-Q6): the upsert's own answer is RETURNED - a failed heartbeat write was silently
+  // dropped before, so a reader of worker_health could not tell "no worker" from "the writer never landed". Existing
+  // callers ignore the return value (unchanged for them); a THROWN error still propagates as before.
+  const r = await ownedDbTable('worker_health').upsert({
     worker_id: input.workerId,
     worker_type: input.workerType,
     queue_name: input.queueName ?? null,
@@ -24,6 +27,10 @@ export async function recordWorkerHeartbeat(input: {
     metadata: input.metadata ?? {},
     updated_at: new Date().toISOString(),
   }, { onConflict: 'worker_id,worker_type' });
+  const e = (r as { error?: { message?: unknown; code?: unknown } | null } | null)?.error;
+  if (!r) return { error: { message: 'worker_health upsert returned no result' } };
+  if (!e) return { error: null };
+  return { error: { message: String(e.message ?? 'worker_health upsert failed'), ...(typeof e.code === 'string' ? { code: e.code } : {}) } };
 }
 
 export async function captureQueueMetrics(input: {

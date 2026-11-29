@@ -545,7 +545,11 @@ export class EngineNotAttemptedError extends Error {
 export type EngineReadPage = (cmd: EnginePageCommand) => Promise<EnginePageRead | EngineStopReport>;
 
 export interface DriveResult {
-  /** Why the driver stopped: 'lease:<outcome>' | 'refusal:<ERROR>' | 'paused:<status>' | 'stop:<status>' | 'read_failed' | 'max_pages'. */
+  /**
+   * Why the driver stopped: 'lease:<outcome>' | 'refusal:<ERROR>' | 'paused:<status>' | 'stop:<status>' | 'read_failed'
+   * | 'max_pages' | 'yield' (WORKER-DISPATCH 2.9) | 'governance:<closed|unreadable>' (no lease was taken)
+   * | 'release:<reason>' (the engine's preparation released the lease, nothing attempted).
+   */
   readonly stoppedBy: string;
   /** Agent E: the engine's own stop, as the server APPLIED it (absent when the drive did not stop through one). */
   readonly engineStop?: { readonly kind: 'pause' | 'close'; readonly status: string; readonly code: string;
@@ -553,20 +557,67 @@ export interface DriveResult {
   readonly pagesSubmitted: number;
   /** Whether the driver gave its lease back (never after losing it: the lease is then not its to give). */
   readonly released: boolean;
+  /** WORKER-DISPATCH 2.4: why the engine's preparation stopped the drive before the first page (release / stop). */
+  readonly preparation?: string;
+}
+
+/**
+ * WORKER-DISPATCH 2.4: B's execution governance (route gate + TPIG), asked BEFORE the claim (register B #4). Anything
+ * but 'open' (closed, unreadable, a throw) takes NO lease: the run is left exactly as it was.
+ */
+export type DriveGovernance = () => Promise<{ readonly decision: 'open' } | { readonly decision: 'closed' | 'unreadable'; readonly reason: string }>;
+
+/**
+ * WORKER-DISPATCH 2.4: what the engine's preparation (entitlement, session eligibility, the browser session) decided,
+ * AFTER the claim and BEFORE the first reservation - so nothing it refuses ever spends a reservation or the cap.
+ *   proceed  drive the run with this reader and the member the engine OBSERVED on the page (never the row's own);
+ *   release  give the lease back, nothing attempted: the run stays dispatchable;
+ *   stop     an engine stop under the lease (reportPause / reportClose), e.g. auth_expired at claim.
+ */
+export type DrivePreparation =
+  | { readonly kind: 'proceed'; readonly readPage?: EngineReadPage; readonly attestedMemberId?: unknown; readonly readerVersion?: string }
+  | { readonly kind: 'release'; readonly reason: string }
+  | { readonly kind: 'stop'; readonly reason: string; readonly stop: EngineStopReport };
+
+/** Thrown into the read path when the page read overran its deadline: the page may have been read -> unknown. */
+export class ReadDeadlineExceededError extends Error {
+  constructor(readonly ms: number) { super(`page read exceeded ${ms} ms`); this.name = 'ReadDeadlineExceededError'; }
+}
+
+const realSleep = (ms: number) => new Promise<void>((r) => { const t = setTimeout(r, ms); if (typeof t.unref === 'function') t.unref(); });
+
+/** A read raced against its deadline. The read itself is not cancelled here: the engine closes its page (finally). */
+function withReadDeadline<T>(read: Promise<T>, ms: number | undefined): Promise<T> {
+  if (!ms || ms <= 0) return read;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ReadDeadlineExceededError(ms)), ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([read, deadline]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
 /**
  * Drive a run in-process (the Playwright worker's side; the extension drives the same decideNextPage / submitPage
  * over HTTP). Claim the lease, then per page: decideNextPage -> readPage -> submitPage, every step under the lease.
  * It STOPS on the first refusal - above all a LEASE_* refusal (lost, lapsed or superseded lease): it never re-claims
- * on its own and never continues a run it no longer holds. A read that throws is submitted as unknown
- * (page_unconfirmed): the page may have been read, so it is never retried.
+ * on its own and never continues a run it no longer holds. A read that throws (or overruns readDeadlineMs) is
+ * submitted as unknown (page_unconfirmed): the page may have been read, so it is never retried.
+ *
+ * WORKER-DISPATCH (Agent A, 2026-11-29), every addition optional and inert when absent:
+ *   governance   asked before the claim; not 'open' -> no lease at all;
+ *   afterClaim   the engine's preparation under the lease, before the first reservation (proceed | release | stop);
+ *   shouldYield  asked before every decideNextPage: true -> stop between pages, lease released, run dispatchable;
+ *   paceMs       waited after the 'read' decision, before the page is opened (extension parity: EXTRACT.paceMs 20 s),
+ *                then the lease is renewed: anything but 'renewed' -> pause paused_engine_unavailable/lease_unconfirmed,
+ *                not attempted (resumable, nothing uncertain);
+ *   readDeadlineMs  a read still running at the deadline is unknown/page_unconfirmed (never re-read).
  */
 export async function driveRunUnderLease(
   ctx: SalesNavCallerContext, runId: string,
   input: {
     /** The engine PROCESS identity (workerLeaseOwner). The drive claims as `<owner>.<instance>` (review 2 S4-5). */
-    engine: BrowserRoute; owner: string; attestedMemberId: unknown; readPage: EngineReadPage; maxPages?: number;
+    engine: BrowserRoute; owner: string; attestedMemberId?: unknown; readPage?: EngineReadPage; maxPages?: number;
     /** The engine's own page-reader version (sent with a read that failed; a page states its own). */
     readerVersion: string;
     /** This drive's instance id (default: a fresh random one per call), so two drives are two holders. */
@@ -576,6 +627,13 @@ export async function driveRunUnderLease(
      * false (or a throw) -> pause paused_engine_unavailable/engine_offline, pageDisposition 'not_attempted'.
      */
     engineAvailable?: () => boolean | Promise<boolean>;
+    governance?: DriveGovernance;
+    afterClaim?: (claim: { readonly lease: RunLease }) => Promise<DrivePreparation>;
+    shouldYield?: () => boolean;
+    paceMs?: number;
+    readDeadlineMs?: number;
+    /** Tests only: the pacing wait. */
+    sleep?: (ms: number) => Promise<void>;
   },
   deps: SalesNavLoopDeps = {},
 ): Promise<DriveResult> {
@@ -584,6 +642,13 @@ export async function driveRunUnderLease(
   // worker id + boot nonce) is a different owner and is refused while this one's lease is live
   const owner = instanceLeaseOwner(input.owner, input.instanceId);
   if (!owner) return { stoppedBy: 'lease:owner_invalid', pagesSubmitted: 0, released: false };
+  if (input.governance) {
+    let g: Awaited<ReturnType<DriveGovernance>>;
+    try { g = await input.governance(); } catch { g = { decision: 'unreadable', reason: 'governance_threw' }; }
+    if (!g || g.decision !== 'open') {
+      return { stoppedBy: `governance:${g?.decision === 'closed' ? 'closed' : 'unreadable'}`, pagesSubmitted: 0, released: false };
+    }
+  }
   const claimed = await claimRunLease(ctx, runId, { engine: input.engine, owner }, store);
   if ((claimed.outcome !== 'claimed' && claimed.outcome !== 'already_held') || typeof claimed.generation !== 'number') {
     return { stoppedBy: `lease:${claimed.outcome}`, pagesSubmitted: 0, released: false };
@@ -591,6 +656,7 @@ export async function driveRunUnderLease(
   const lease: RunLease = { owner, generation: claimed.generation };
   let pagesSubmitted = 0;
   let stoppedBy = 'max_pages';
+  let preparation: string | undefined;
   type StopOutcome = { stoppedBy: string; kind: 'pause' | 'close'; status: string; code: string; applied: boolean; pageDisposition: 'not_attempted' | null };
   let engineStop: StopOutcome | null = null;
   /** The extension's /pause and /close, in-process: the same allowlists, fenced by this drive's lease. */
@@ -606,14 +672,58 @@ export async function driveRunUnderLease(
     };
   };
   const view = (o: StopOutcome | null) => (o ? { kind: o.kind, status: o.status, code: o.code, applied: o.applied, pageDisposition: o.pageDisposition } : undefined);
-  for (let i = 0; i < (input.maxPages ?? 40); i += 1) {
-    const d = await decideNextPage(ctx, runId, { route: input.engine, attestedMemberId: input.attestedMemberId, lease }, deps);
+  const done = (released: boolean): DriveResult => ({
+    stoppedBy, pagesSubmitted, released, engineStop: view(engineStop),
+    ...(preparation ? { preparation } : {}),
+  });
+
+  // WORKER-DISPATCH 2.4: the engine's preparation, under the lease, before anything is reserved
+  let readPage = input.readPage;
+  let attestedMemberId = input.attestedMemberId;
+  let readerVersion = input.readerVersion;
+  let prepared = true;
+  if (input.afterClaim) {
+    let p: DrivePreparation;
+    try { p = await input.afterClaim({ lease }); } catch { p = { kind: 'release', reason: 'prepare_failed' }; }
+    if (p?.kind === 'proceed') {
+      if (p.readPage) readPage = p.readPage;
+      if (p.attestedMemberId !== undefined) attestedMemberId = p.attestedMemberId;
+      if (typeof p.readerVersion === 'string' && p.readerVersion) readerVersion = p.readerVersion;
+    } else if (p?.kind === 'stop' && isEngineStop(p.stop)) {
+      preparation = p.reason;
+      engineStop = await stopForEngine(p.stop);
+      stoppedBy = engineStop.stoppedBy;
+      prepared = false;
+    } else {
+      preparation = p?.kind === 'release' ? p.reason : 'prepare_invalid';
+      stoppedBy = `release:${preparation}`;
+      prepared = false;
+    }
+  }
+  if (prepared && !readPage) { preparation = 'reader_missing'; stoppedBy = 'release:reader_missing'; prepared = false; }
+
+  for (let i = 0; prepared && i < (input.maxPages ?? 40); i += 1) {
+    // WORKER-DISPATCH 2.9: between pages (nothing reserved yet) the engine may yield - the run stays dispatchable
+    let yieldNow = false;
+    try { yieldNow = input.shouldYield?.() === true; } catch { yieldNow = true; }
+    if (yieldNow) { stoppedBy = 'yield'; break; }
+    const d = await decideNextPage(ctx, runId, { route: input.engine, attestedMemberId, lease }, deps);
     if (d.kind === 'refusal') { stoppedBy = `refusal:${(d as LoopRefusal).error}`; break; }
     // R3-2: this driver submits every page it read before asking again, so a resubmit means it lost the outcome: stop
     // (the reservation stays outstanding; it is never re-read)
     if (d.kind === 'resubmit') { stoppedBy = `resubmit:${(d as { pageIndex: number }).pageIndex}`; break; }
     if (d.kind !== 'read') { stoppedBy = `${d.kind}:${(d as { status: string }).status}`; break; }
     const cmd = d as Extract<NextDecision, { kind: 'read' }>;
+    // WORKER-DISPATCH 2.6: the pacing floor, then the lease must still be ours BEFORE the page is opened
+    if (input.paceMs && input.paceMs > 0) {
+      await (input.sleep ?? realSleep)(input.paceMs);
+      const renewed = await renewRunLease(ctx, runId, lease, store);
+      if (renewed.outcome !== 'renewed') {
+        engineStop = await stopForEngine({ engineStop: 'pause', status: 'paused_engine_unavailable', code: 'lease_unconfirmed', pageDisposition: 'not_attempted' });
+        stoppedBy = engineStop.stoppedBy;
+        break;
+      }
+    }
     // Agent E: the engine itself stopping BEFORE the page is opened is an engine stop, not a page outcome
     let available = true;
     if (input.engineAvailable) { try { available = (await input.engineAvailable()) === true; } catch { available = false; } }
@@ -624,7 +734,10 @@ export async function driveRunUnderLease(
     }
     let page: Awaited<ReturnType<EngineReadPage>>;
     try {
-      page = await input.readPage({ runId: cmd.runId, pageIndex: cmd.pageIndex, pageUrl: cmd.pageUrl, position: cmd.position, maxLeads: cmd.maxLeads });
+      page = await withReadDeadline(
+        (readPage as EngineReadPage)({ runId: cmd.runId, pageIndex: cmd.pageIndex, pageUrl: cmd.pageUrl, position: cmd.position, maxLeads: cmd.maxLeads }),
+        input.readDeadlineMs,
+      );
     } catch (e) {
       if (e instanceof EngineNotAttemptedError) {
         engineStop = await stopForEngine({ engineStop: 'pause', status: 'paused_engine_unavailable', code: e.code, pageDisposition: 'not_attempted' });
@@ -633,9 +746,9 @@ export async function driveRunUnderLease(
       }
       await submitPage(ctx, runId, {
         route: input.engine, pageIndex: cmd.pageIndex, finalUrl: null, outcome: 'unknown', unknownCode: 'page_unconfirmed',
-        hasNextPage: null, listTotal: null, leads: [], readerVersion: input.readerVersion, attestedMemberId: input.attestedMemberId, lease,
+        hasNextPage: null, listTotal: null, leads: [], readerVersion, attestedMemberId, lease,
       }, deps);
-      stoppedBy = 'read_failed';
+      stoppedBy = e instanceof ReadDeadlineExceededError ? 'read_deadline' : 'read_failed';
       break;
     }
     if (isEngineStop(page)) {
@@ -643,15 +756,15 @@ export async function driveRunUnderLease(
       stoppedBy = engineStop.stoppedBy;
       break;
     }
-    const s = await submitPage(ctx, runId, { ...page, route: input.engine, pageIndex: cmd.pageIndex, attestedMemberId: input.attestedMemberId, lease }, deps);
+    const s = await submitPage(ctx, runId, { ...page, route: input.engine, pageIndex: cmd.pageIndex, attestedMemberId, lease }, deps);
     if (s.kind === 'refusal') { stoppedBy = `refusal:${(s as LoopRefusal).error}`; break; }
     pagesSubmitted += 1;
     const after = (s as Extract<SubmitResult, { kind: 'ok' }>).body.run as { status?: string } | null;
     if (after && after.status !== 'running') { stoppedBy = `stop:${after.status}`; break; }
   }
-  if (stoppedBy.startsWith('refusal:LEASE_')) return { stoppedBy, pagesSubmitted, released: false, engineStop: view(engineStop) };
+  if (stoppedBy.startsWith('refusal:LEASE_')) return done(false);
   // a not-attempted stop already gave the lease back (the SQL released it with the reservation: generation + 1)
-  if (engineStop?.pageDisposition === 'not_attempted') return { stoppedBy, pagesSubmitted, released: true, engineStop: view(engineStop) };
+  if (engineStop?.pageDisposition === 'not_attempted') return done(true);
   const rel = await releaseRunLease(ctx, runId, lease, store);
-  return { stoppedBy, pagesSubmitted, released: rel.outcome === 'released', engineStop: view(engineStop) };
+  return done(rel.outcome === 'released');
 }

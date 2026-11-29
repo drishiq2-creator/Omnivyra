@@ -1,15 +1,12 @@
 /**
  * WS-6C Phase 2 — Dedicated BullMQ queue for Automation task dispatch.
  *
- * INFRASTRUCTURE ONLY. This module declares the queue and its job policy.
- * It has NO producer and NO consumer: nothing enqueues, nothing drains, and
- * Automation execution remains impossible until WS-6D wires the processor and
- * worker, and a later phase adds the orchestrator enqueue.
- *
- * The queue is registered in `workerTopologyManifest.ts` as
- * `consumedVia: 'none' / status: 'DORMANT'`, and `workerTopologyParity` enforces
- * that its name appears in NEITHER bootstrap nor the shared registrar. Adding a
- * consumer therefore REQUIRES updating the manifest in the same change.
+ * This module declares the queue and its job policy. Topology (corrected
+ * 2026-11-29, Agent A; the manifest is the source of truth): the consumer is
+ * registered by registerSharedConsumers (WS-6E, `consumedVia: 'shared'`), and the
+ * producer is leadIntelligenceOrchestration/orchestrator.ts enqueueAutomationTask
+ * (WS-6F), gated AUTOMATION_RUNTIME_ENABLED (default OFF). The Sales Navigator
+ * worker dispatch does NOT use this queue (WORKER-DISPATCH.md).
  *
  * Automation summaries are built once, synchronously, by
  * `buildAutomationSummary` in leadIntelligenceOrchestration/orchestrator.ts.

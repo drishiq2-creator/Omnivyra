@@ -90,6 +90,9 @@ import {
   type ShutdownConsumer,
 } from './workerShutdown';
 import { closeAllBrowsers, forceKillAllBrowsersSync } from '../services/browserRuntime/browserLauncher';
+import { isBrowserWorkerRuntime } from '../services/browserRuntime/browserRuntimeEnv';
+import { salesNavWorkerDispatchEnabled } from '../services/workerDispatch/dispatchFlag';
+import type { SalesNavDispatcher } from '../services/workerDispatch/salesNavDispatchLoop';
 
 // ── Graceful shutdown — installed BEFORE any worker is constructed ────────────
 //
@@ -118,6 +121,11 @@ const runtimeStops: RuntimeStop[] = [];
  * signal that beats registration drains the inline workers only.
  */
 let sharedConsumers: SharedConsumerHandles = { workers: [], closeQueues: async () => {}, failures: [] };
+/**
+ * WORKER-DISPATCH (Agent A, 2026-11-29): the Sales Navigator Playwright consumer. Null unless this process is the
+ * browser worker AND SALESNAV_WORKER_DISPATCH_ENABLED is exactly 'true' (default OFF: the module is never loaded).
+ */
+let salesNavDispatch: SalesNavDispatcher | null = null;
 
 // Hand back every BOLT claim this process still holds. Graceful shutdown
 // CANNOT guarantee a multi-minute run completes, so the honest goal is to
@@ -161,6 +169,9 @@ const shutdownConsumers = (): ShutdownConsumer[] => [
   { name: 'lead-thread-recompute', close: () => leadThreadRecomputeWorker.close() },
   { name: 'conversation-memory-rebuild', close: () => conversationMemoryRebuildWorker.close() },
   ...sharedConsumers.workers.map((w) => ({ name: w.name, close: () => w.close() })),
+  // WORKER-DISPATCH 2.9: its runtime stop already stopped new claims; the drain waits for the active drives, each of
+  // which yields at its next page boundary (a read in flight finishes or, past the deadline, is force-killed)
+  ...(salesNavDispatch ? [{ name: 'salesnav-dispatch', close: () => (salesNavDispatch as SalesNavDispatcher).idle() }] : []),
 ];
 
 const shutdown = async (signal: string) => {
@@ -633,6 +644,22 @@ async function main(): Promise<void> {
     return;
   }
   sharedConsumers = registered;
+
+  // WORKER-DISPATCH (docs/automation-control-plane/contracts/WORKER-DISPATCH.md): the Sales Navigator Playwright
+  // consumer polls salesnav_extraction_runs for runs the Control Tower assigned to the rpa engine and drives each under
+  // its run lease. Browser worker only, flag strictly 'true' (default OFF). Non-fatal: a failure to start it must not
+  // stop the queue workers - and with no consumer no healthy worker_health row exists, so Playwright is never selected.
+  if (isBrowserWorkerRuntime() && salesNavWorkerDispatchEnabled()) {
+    try {
+      const { startSalesNavDispatch } = await import('../services/workerDispatch/salesNavDispatchWiring');
+      salesNavDispatch = startSalesNavDispatch();
+    } catch (err) {
+      console.error('[main] Sales Navigator dispatch failed to start (non-fatal):', err instanceof Error ? err.message : String(err));
+    }
+    const dispatch = salesNavDispatch;
+    if (dispatch) runtimeStops.push({ label: 'salesnav dispatch', stop: () => dispatch.stop() });
+    if (bootAbortedByShutdown('salesnav dispatch')) { dispatch?.stop(); return; }
+  }
 
   // Scheduler — runs the 10-min social-account token refresh (X tokens
   // expire in 2h) plus all other cron cycles. Co-located in the worker
