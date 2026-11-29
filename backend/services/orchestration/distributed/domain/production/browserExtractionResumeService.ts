@@ -23,7 +23,7 @@
  */
 import { getDefaultExecutionStore, type ExecutionStore } from '@/backend/services/threadRuntime/executionStore';
 import { getDefaultExecutionQueue, type DistributedExecutionQueue } from '../../distributedExecutionQueue';
-import { claimFromWaiting, readSuspensionMarker } from '../../../recovery/stepSuspension';
+import { claimFromWaiting, failContradictedSuspension, readSuspensionMarker } from '../../../recovery/stepSuspension';
 import { cancelExtraction, readExtractionExecution } from '../../../../automationControlPlane/executionLifecycle';
 import { BROWSER_EXTRACTION_STEP_IDS, resumePayloadFor } from '../browserExtractionWorkflowStepBuilder';
 import { setRunTransitionListener, type RunTransitionEvent } from '../browserExtractionRunEvents';
@@ -50,7 +50,7 @@ export interface BrowserExtractionResumeDeps {
 
 export type WakeOutcome =
   | 'resume_enqueued' | 'not_workflow' | 'run_not_found' | 'unreadable' | 'execution_not_found' | 'tenant_mismatch'
-  | 'not_suspended' | 'run_mismatch' | 'payload_missing' | `kept_suspended:${string}`;
+  | 'not_suspended' | 'run_mismatch' | 'payload_missing' | 'failed_contradiction' | `kept_suspended:${string}`;
 
 const SUBMIT = BROWSER_EXTRACTION_STEP_IDS.submit;
 const AWAIT = BROWSER_EXTRACTION_STEP_IDS.await;
@@ -85,6 +85,7 @@ async function wakeIfDue(
   if (exec.companyId !== organizationId) return 'tenant_mismatch';
   const sus = await readSuspensionMarker(store, exec);
   if (sus === 'unreadable') return 'unreadable';
+  if (sus === 'contradictory') return contradiction(store, executionId);
   if (!sus || sus.marker.stepId !== AWAIT) return 'not_suspended';
   if (view && view !== 'unreadable' && sus.marker.ref.runId && view.runId !== sus.marker.ref.runId) return 'run_mismatch';
   const nowMs = (deps.now ?? Date.now)();
@@ -111,6 +112,12 @@ async function wakeIfDue(
   return 'resume_enqueued';
 }
 
+/** M-1: a permanent marker contradiction fails the execution terminal (CAS out of 'waiting': exactly once). */
+async function contradiction(store: ExecutionStore, executionId: string): Promise<WakeOutcome> {
+  const r = await failContradictedSuspension(store, executionId);
+  return r === 'claimed' ? 'failed_contradiction' : r === 'unreadable' ? 'unreadable' : 'not_suspended';
+}
+
 /**
  * The reconciliation sweep: wake every suspended bx_await whose run is final / gone / past the deadline. Bounded.
  * Never throws (one failing execution never stops the sweep).
@@ -128,7 +135,8 @@ export async function sweepSuspendedBrowserExtractions(
     let out: WakeOutcome;
     try {
       const sus = await readSuspensionMarker(store, exec);
-      if (!sus || sus === 'unreadable' || sus.marker.stepId !== AWAIT) { out = sus === 'unreadable' ? 'unreadable' : 'not_suspended'; }
+      if (sus === 'contradictory') out = await contradiction(store, exec.executionId);
+      else if (!sus || sus === 'unreadable' || sus.marker.stepId !== AWAIT) { out = sus === 'unreadable' ? 'unreadable' : 'not_suspended'; }
       else {
         const view = await (deps.readBySubmission ?? defaultReadBySubmission)(exec.companyId, exec.executionId);
         out = await wakeIfDue(exec.companyId, exec.executionId, view, deps);

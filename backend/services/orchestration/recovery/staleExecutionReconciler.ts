@@ -187,7 +187,8 @@ export function createStaleExecutionReconciler(
           const sus = await readSuspensionMarker(store, exec);
           if (sus !== null) {
             telemetry.emit('stale_execution_skipped', {
-              executionId: exec.executionId, reason: sus === 'unreadable' ? 'suspension_marker_unreadable' : 'suspended_awaiting_external',
+              executionId: exec.executionId,
+              reason: sus === 'unreadable' ? 'suspension_marker_unreadable' : sus === 'contradictory' ? 'suspension_marker_contradictory' : 'suspended_awaiting_external',
             });
             continue;
           }
