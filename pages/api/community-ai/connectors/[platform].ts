@@ -36,7 +36,47 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const adminRoles = ['COMPANY_ADMIN', 'SUPER_ADMIN'];
   const isAdmin = adminRoles.includes(access.role);
   const connectedBy = await getConnectorConnectedByUserId(tenantId, organizationId, platform);
-  const isOwner = connectedBy != null && connectedBy === access.userId;
+  const key = platform.toLowerCase().trim();
+  const aliases = key === 'x' || key === 'twitter' ? ['x', 'twitter'] : [key];
+
+  // EXT01 E1 follow-up: the connect callbacks write the connector metadata row LAST, so a
+  // saveToken failure after a confirmed social_accounts write leaves credentials with no
+  // connected_by_user_id. Without a fallback those credentials could not be removed here
+  // (the connecting user is not "owner"; an admin's disconnect targeted the admin's own rows).
+  // Only when metadata is missing: derive the owner(s) from the active social_accounts rows
+  // themselves. Fail closed: a read failure is 500, never "no owners".
+  let fallbackOwners: string[] | null = null;
+  if (connectedBy == null) {
+    try {
+      const { data: ownerRows, error: ownerErr } = await supabase
+        .from('social_accounts')
+        .select('user_id')
+        .eq('company_id', organizationId)
+        .in('platform', aliases)
+        .eq('is_active', true);
+      // postgrest-js reports transport failures as { error: { code: '' }, status: 0 } and a blank
+      // response as { data: null, error: null }: neither is an empty owner list.
+      if (ownerErr || !Array.isArray(ownerRows)) {
+        console.error('[connectors/revoke] owner lookup failed:', ownerErr?.code ?? '', ownerErr?.message ?? 'no data');
+        return res.status(500).json({
+          error: 'Disconnect failed: the connected account owner could not be determined. Try again.',
+          code: 'CONNECTOR_OWNER_LOOKUP_FAILED',
+        });
+      }
+      fallbackOwners = Array.from(new Set(
+        (ownerRows as Array<{ user_id?: string | null }>).map((r) => r.user_id).filter((u): u is string => typeof u === 'string' && u.length > 0),
+      ));
+    } catch (lookupErr: any) {
+      console.error('[connectors/revoke] owner lookup threw:', lookupErr?.message);
+      return res.status(500).json({
+        error: 'Disconnect failed: the connected account owner could not be determined. Try again.',
+        code: 'CONNECTOR_OWNER_LOOKUP_FAILED',
+      });
+    }
+  }
+  const isOwner = connectedBy != null
+    ? connectedBy === access.userId
+    : (fallbackOwners ?? []).includes(access.userId);
 
   if (!isAdmin && !isOwner) {
     return res.status(403).json({
@@ -52,9 +92,26 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // user who CONNECTED the account, which is not the caller when an admin disconnects someone else's connector,
     // so the owner's rows in THIS company are the target (the old deactivateSocialAccount used the caller's id and
     // only flipped is_active, keeping the encrypted tokens). Rows are wiped, revoked where supported, audited.
-    const tokenOwner = connectedBy ?? access.userId;
-    const key = platform.toLowerCase().trim();
-    const aliases = key === 'x' || key === 'twitter' ? ['x', 'twitter'] : [key];
+    //
+    // Metadata present: unchanged (the recorded connector owner). Metadata missing: a non-admin
+    // owner targets only their own rows; an admin targets the single owner, refuses an ambiguous
+    // set (nothing wiped), and with no rows at all keeps the previous behaviour.
+    let tokenOwner: string;
+    if (connectedBy != null) {
+      tokenOwner = connectedBy;
+    } else if (!isAdmin) {
+      tokenOwner = access.userId;
+    } else if ((fallbackOwners ?? []).length === 1) {
+      tokenOwner = (fallbackOwners as string[])[0];
+    } else if ((fallbackOwners ?? []).length > 1) {
+      return res.status(409).json({
+        error: 'Disconnect refused: more than one user has this platform connected for this company and no connector owner is recorded. Nothing was disconnected.',
+        code: 'CONNECTOR_OWNER_AMBIGUOUS',
+        credentials_deleted: false,
+      });
+    } else {
+      tokenOwner = access.userId;
+    }
     const { data: rows, error: readErr } = await supabase
       .from('social_accounts')
       .select('id, platform, company_id, user_id')
