@@ -222,7 +222,7 @@ jest.mock('../../services/tpig/agreementCatalogue', () => {
   return { ...actual, getAgreementCatalogue: jest.fn(() => actual.getAgreementCatalogue()) };
 });
 
-import type { Job } from 'bullmq';
+import { UnrecoverableError, type Job } from 'bullmq';
 import { ORG, approvedCatalogue, ledgerAccepting, setTpigMode } from '../helpers/tpigGateHarness';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const ledger = require('../../services/tpig/integrationAgreementLedger');
@@ -276,11 +276,11 @@ function seedJob(id: string, scheduledPostId: string, overrides: Row = {}): Row 
   return row;
 }
 
-function job(id: string, scheduledPostId: string): Job<any> {
+function job(id: string, scheduledPostId: string, attemptsMade = 0): Job<any> {
   return {
     id,
     data: { scheduled_post_id: scheduledPostId, social_account_id: ACCOUNT, user_id: USER },
-    attemptsMade: 0,
+    attemptsMade,
     opts: { attempts: 3 },
   } as unknown as Job<any>;
 }
@@ -345,6 +345,59 @@ describe('publishProcessor - TPIG use gate', () => {
     await expect(processPublishJob(job('qj-1', 'sp-1'))).rejects.toThrow('TPIG_AGREEMENT_UNREADABLE');
     expect(platformCalls).toEqual([]);
     expect(qjob('qj-1').error_code).toBe('TPIG_AGREEMENT_UNREADABLE');
+  });
+
+  // E-2 (69eefa570 review): UNREADABLE is a transient read failure, so it must stay RETRYABLE; REQUIRED is terminal.
+  test('enforce, no acceptance: the refusal is an UnrecoverableError (BullMQ stops; deterministic)', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, []));
+    seedPost('sp-1');
+    seedJob('qj-1', 'sp-1');
+    const err = await processPublishJob(job('qj-1', 'sp-1')).then(() => null, (e) => e);
+    expect(err).toBeInstanceOf(UnrecoverableError);
+    expect(err.message).toBe('TPIG_AGREEMENT_REQUIRED');
+  });
+
+  test('enforce, ledger unreadable, NOT final: retryable plain Error; post keeps its status; no platform call', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockResolvedValue('unreadable');
+    seedPost('sp-1');
+    seedJob('qj-1', 'sp-1');
+    const err = await processPublishJob(job('qj-1', 'sp-1', 0)).then(() => null, (e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(UnrecoverableError);
+    expect(err.message).toBe('TPIG_AGREEMENT_UNREADABLE');
+    expect(platformCalls).toEqual([]);
+    expect(post('sp-1').status).toBe('scheduled'); // the claim was given back: the retry can run
+    expect(post('sp-1').error_code ?? null).not.toBe('TPIG_AGREEMENT_UNREADABLE');
+    expect(qjob('qj-1')).toMatchObject({ status: 'failed', error_code: 'TPIG_AGREEMENT_UNREADABLE' });
+  });
+
+  test('enforce, ledger unreadable then readable: the BullMQ retry publishes exactly once', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockResolvedValueOnce('unreadable');
+    seedPost('sp-1');
+    seedJob('qj-1', 'sp-1');
+    const first = await processPublishJob(job('qj-1', 'sp-1', 0)).then(() => null, (e) => e);
+    expect(first?.message).toBe('TPIG_AGREEMENT_UNREADABLE');
+    // Calling the processor again bypasses BullMQ, so assert BullMQ WOULD redeliver: not an UnrecoverableError,
+    // and the post was not marked failed in between.
+    expect(first).not.toBeInstanceOf(UnrecoverableError);
+    expect(post('sp-1').status).toBe('scheduled');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, 'all'));
+    await processPublishJob(job('qj-1', 'sp-1', 1));
+    expect(publishesFor('sp-1')).toBe(1);
+    expect(post('sp-1').status).toBe('published');
+  });
+
+  test('enforce, ledger unreadable on the FINAL attempt: post marked failed with TPIG_AGREEMENT_UNREADABLE', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockResolvedValue('unreadable');
+    seedPost('sp-1');
+    seedJob('qj-1', 'sp-1');
+    await expect(processPublishJob(job('qj-1', 'sp-1', 2))).rejects.toThrow('TPIG_AGREEMENT_UNREADABLE');
+    expect(platformCalls).toEqual([]);
+    expect(post('sp-1')).toMatchObject({ status: 'failed', error_code: 'TPIG_AGREEMENT_UNREADABLE' });
   });
 
   test('enforce, accepted: publishes (failing control for the refusal above)', async () => {

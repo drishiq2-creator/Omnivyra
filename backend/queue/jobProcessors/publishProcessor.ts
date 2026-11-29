@@ -727,10 +727,24 @@ async function processPublishJobInner(params: {
       providerKey: socialProviderKey(scheduledPost.platform) ?? '',
     });
     if (tpigUse.use === false) {
+      // TPIG_AGREEMENT_UNREADABLE is a TRANSIENT ledger read failure, not a decision: nothing was sent (this is
+      // before any platform call), so retrying is honest. It stays retryable: the job is marked failed for this
+      // delivery, the post keeps its status (the catch below gives the claim back) until the FINAL attempt, and a
+      // plain Error lets BullMQ retry. Only TPIG_AGREEMENT_REQUIRED (agreement not accepted) is deterministic.
+      const tpigTransient = tpigUse.code === 'TPIG_AGREEMENT_UNREADABLE';
       const tpigMessage = `Publish blocked: integration agreement not in force (${tpigUse.reason})`;
       await updateQueueJobStatus(jobId as string, 'failed', { error_message: tpigMessage, error_code: tpigUse.code });
-      await updateScheduledPostOnFailure(scheduled_post_id, tpigMessage, undefined, tpigUse.code).catch(() => {});
-      await createQueueJobLog(jobId as string, 'warn', tpigMessage, { platform: scheduledPost.platform, reason: tpigUse.reason });
+      if (!tpigTransient || isFinalAttempt) {
+        await updateScheduledPostOnFailure(scheduled_post_id, tpigMessage, undefined, tpigUse.code).catch(() => {});
+      }
+      await createQueueJobLog(jobId as string, 'warn', tpigMessage, {
+        platform: scheduledPost.platform, reason: tpigUse.reason, retryable: tpigTransient && !isFinalAttempt,
+      });
+      if (tpigTransient) {
+        const tpigUnreadable: Error & { skipQueueStatusUpdate?: true } = new Error(tpigUse.code);
+        tpigUnreadable.skipQueueStatusUpdate = true; // job already marked failed for this delivery
+        throw tpigUnreadable;
+      }
       // A TPIG refusal (agreement not accepted / not evaluated) is DETERMINISTIC: retrying cannot change it.
       // UnrecoverableError makes BullMQ stop at this attempt (matches virality-38 E2-B2, 76260f3c4, which also makes
       // the delivery catch record RETRY_STATE_EXHAUSTED for an UnrecoverableError once both lines meet).
