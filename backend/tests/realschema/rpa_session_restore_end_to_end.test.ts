@@ -118,7 +118,7 @@ describe('lifecycle on the real row: eligibility and the identity-mismatch wipe'
       expect(await open.forMember({ organizationId: ORG, memberId: MEMBER })).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${MEMBER}` });
       expect(await open.forMember({ organizationId: ORG_2, memberId: MEMBER })).toMatchObject({ eligible: false, reason: 'no_session' });
       expect(await rpaTenantSessionEligibility().forMember({ organizationId: ORG, memberId: MEMBER }))
-        .toEqual({ eligible: false, reason: 'unavailable', detail: 'rpa_login_disabled' });
+        .toEqual({ eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' });
       await q(`UPDATE public.rpa_sessions SET expires_at = now() - interval '1 minute' WHERE organization_id = $1`, [ORG]);
       expect(await open.forMember({ organizationId: ORG, memberId: MEMBER })).toEqual({ eligible: false, reason: 'session_invalid', detail: 'expired' });
     });
