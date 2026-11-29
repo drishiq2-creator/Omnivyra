@@ -89,23 +89,31 @@ describe('6G-1 — filterPlatformsForFormat: never expands eligibility, preserve
   test('no-capability format (podcast) → empty filter result', () => {
     expect(filterPlatformsForFormat(['linkedin', 'youtube'], 'podcast')).toEqual([]);
   });
+  // UPDATED (E2 final, 2026-11-29): re-pointed from 'carousel' to 'image'.
+  // Carousel now has a single eligible platform (LinkedIn), so an order check
+  // on it could not fail. Image has several eligible platforms, so a
+  // non-alphabetical valid-only list proves order is preserved, not re-sorted.
   test('valid-only input is returned unchanged (in order)', () => {
-    // Instagram is no longer carousel-valid, so the "all valid" pair for this
-    // ordering check is linkedin + facebook. Order preservation is what is
-    // under test here, not the membership itself.
-    // UPDATED (E2, owner 2026-11-29): Facebook is no longer carousel-valid; the
-    // all-valid pair for the ORDER check is now pinterest + linkedin.
-    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07); LinkedIn is the only carousel-valid platform, so order is checked
-    // on a valid-only list of one (and duplicates of it are not invented).
-    expect(filterPlatformsForFormat(['linkedin'], 'carousel')).toEqual(['linkedin']);
+    expect(filterPlatformsForFormat(['pinterest', 'linkedin', 'instagram'], 'image')).toEqual([
+      'pinterest',
+      'linkedin',
+      'instagram',
+    ]);
   });
 
   test('an invalid entry is dropped and the rest keep their order', () => {
-    // UPDATED (E2, owner 2026-11-29): facebook replaced by pinterest (Facebook
-    // carousel disabled); instagram is still the invalid entry being dropped.
-    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07): instagram and pinterest are both dropped.
-    expect(filterPlatformsForFormat(['linkedin', 'instagram', 'pinterest'], 'carousel')).toEqual([
+    // youtube and tiktok cannot publish an image; the three survivors keep
+    // their input (non-alphabetical) order.
+    expect(filterPlatformsForFormat(['youtube', 'pinterest', 'tiktok', 'facebook', 'linkedin'], 'image')).toEqual([
+      'pinterest',
+      'facebook',
       'linkedin',
     ]);
+  });
+
+  test('carousel resolves to LinkedIn only (Pinterest, Facebook and Instagram dropped)', () => {
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest and Facebook carousel are
+    // disabled declarations; Instagram carousel was removed 2026-09-18.
+    expect(filterPlatformsForFormat(['linkedin', 'instagram', 'pinterest', 'facebook'], 'carousel')).toEqual(['linkedin']);
   });
 });

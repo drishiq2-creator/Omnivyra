@@ -99,17 +99,25 @@ describe('6H-1 — balanced rotation (no single-platform domination)', () => {
     expect(new Set(seq).size).toBe(3); // all eligible used → no domination
   });
 
+  // UPDATED (E2 final, 2026-11-29): re-pointed to video, which has several
+  // eligible platforms here (linkedin, x, youtube), so "spread" is a real,
+  // failable claim. The carousel-only-LinkedIn fact is its own test below.
   test('multi-instance format spreads across eligible platforms within/over weeks', () => {
+    const r = buildWeeklyAssignments({ durationWeeks: 2, selectedPlatforms: ['linkedin', 'x', 'youtube'], formatFrequency: { video: 2 } });
+    const videos = flat(r).filter((a) => a.format === 'video');
+    expect(videos.length).toBe(4);
+    const used = new Set(videos.map((a) => a.platform));
+    expect(used.size).toBeGreaterThanOrEqual(2); // not all on one platform
+    for (const p of used) expect(['linkedin', 'x', 'youtube']).toContain(p);
+  });
+
+  test('carousel is planned on LinkedIn only (Facebook, Instagram, Pinterest carousel disabled)', () => {
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is a disabled
+    // declaration (pinterestAdapter publishes a single image; E1 b01a1bb07).
     const r = buildWeeklyAssignments({ durationWeeks: 2, selectedPlatforms: ['linkedin', 'facebook', 'instagram', 'pinterest'], formatFrequency: { carousel: 2 } });
-    const used = new Set(flat(r).map((a) => a.platform));
-    // UPDATED (E2, owner 2026-11-29): carousel-eligible in this selection is now
-    // linkedin + pinterest only (Facebook carousel disabled, Instagram already
-    // removed), so "spread" means both eligible platforms are used.
-    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07). Only LinkedIn is carousel-eligible in this selection now, so the
-    // truthful assertion is that every carousel lands there (none dropped to an
-    // ineligible platform) and none is silently lost.
-    expect([...used].sort()).toEqual(['linkedin']);
-    expect(flat(r).filter((a) => a.format === 'carousel').length).toBeGreaterThan(0);
+    const carousels = flat(r).filter((a) => a.format === 'carousel');
+    expect(carousels.length).toBeGreaterThan(0);
+    expect([...new Set(carousels.map((a) => a.platform))]).toEqual(['linkedin']);
   });
 });
 

@@ -252,7 +252,7 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
         expect(key).toBe(cfg.platform);
       }
     }
-    expect(count).toBeGreaterThanOrEqual(7); // FB video+carousel, IG carousel, Pinterest carousel, Reddit text+writer+image
+    expect(count).toBeGreaterThanOrEqual(8); // FB video+carousel, IG carousel, Pinterest carousel+video, Reddit text+writer+image
   });
 
   it('Facebook video and carousel: declared provider capabilities, connector disabled', () => {
@@ -275,9 +275,12 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
     const video = fb.disabledContent!.video!.dimensions.provider_capability;
     expect(video.state).toBe('available');
     expect(video.reason).toContain('https://developers.facebook.com/docs/video-api/guides/publishing');
+    expect(video.reason).toContain('fetched 2026-11-29');
+    expect(video.reason).not.toMatch(/v\d+\.\d/);
     const carousel = fb.disabledContent!.carousel!.dimensions.provider_capability;
     expect(carousel.state).toBe('available');
     expect(carousel.reason).toContain('https://developers.facebook.com/docs/graph-api/reference/page/photos');
+    expect(carousel.reason).not.toMatch(/v\d+\.\d/);
     for (const c of ['video', 'carousel'] as const) {
       expect(blockingDimensions(fb.disabledContent![c]!.dimensions)).toEqual(['connector_implementation', 'runtime_availability']);
     }
@@ -295,6 +298,26 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
     expect(decl!.dimensions.connector_implementation.reason).toMatch(/single image; multi-image would be stripped/);
     expect(platformSupportsCapability('pinterest', 'carousel')).toBe(false);
     expect(platformSupportsCapability('pinterest', 'image')).toBe(true); // control
+  });
+
+  it('Pinterest video: declared provider capability (video_id pin), connector not implemented; control: image executable', () => {
+    const decl = getPlatformCapability('pinterest')!.disabledContent?.video;
+    expect(decl).toBeDefined();
+    expect(decl!.dimensions.provider_capability.state).toBe('available');
+    expect(decl!.dimensions.provider_capability.reason).toMatch(/video_id/);
+    expect(decl!.dimensions.connector_implementation.state).toBe('unavailable');
+    expect(decl!.dimensions.connector_implementation.reason).toMatch(/not implemented/i);
+    expect(platformSupportsCapability('pinterest', 'video')).toBe(false);
+    expect(platformSupportsCapability('pinterest', 'image')).toBe(true); // control
+    const refused = validatePlatformContentCompatibility({
+      platform: 'pinterest', contentCapability: 'video', payload: { hasText: true, mediaUrls: ['https://x/v.mp4'] },
+    });
+    expect(refused.ok).toBe(false);
+    expect((refused as any).code).toBe('CAPABILITY_NOT_SUPPORTED');
+    const ok = validatePlatformContentCompatibility({
+      platform: 'pinterest', contentCapability: 'image', payload: { hasText: true, mediaUrls: ['https://x/i.png'] },
+    });
+    expect(ok.ok).toBe(true); // control
   });
 
   it('carousel planning: exactly LinkedIn remains (no format is orphaned)', () => {

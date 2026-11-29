@@ -195,7 +195,7 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
           provider_capability: {
             state: 'available',
             reason:
-              'POST /{page-id}/videos with pages_show_list, pages_read_engagement, pages_manage_posts (Graph API v27.0): https://developers.facebook.com/docs/video-api/guides/publishing',
+              'POST /{page-id}/videos with pages_show_list, pages_read_engagement, pages_manage_posts (Meta developer docs, fetched 2026-11-29): https://developers.facebook.com/docs/video-api/guides/publishing',
           },
           application_approval: APP_NOT_RECORDED,
           tenant_permission: TENANT_AT_PUBLISH,
@@ -212,7 +212,7 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
           provider_capability: {
             state: 'available',
             reason:
-              'Upload photos to /{page-id}/photos with published=false, then publish a multi-photo post with their ids on /{page-id}/feed (Graph API v27.0): https://developers.facebook.com/docs/graph-api/reference/page/photos',
+              'Upload photos to /{page-id}/photos with published=false, then publish a multi-photo post with their ids on /{page-id}/feed (Meta developer docs, fetched 2026-11-29): https://developers.facebook.com/docs/graph-api/reference/page/photos',
           },
           application_approval: APP_NOT_RECORDED,
           tenant_permission: TENANT_AT_PUBLISH,
@@ -292,6 +292,22 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
           connector_implementation: {
             state: 'unavailable',
             reason: 'Not implemented: adapter publishes a single image; multi-image would be stripped (MEDIA_WOULD_BE_STRIPPED).',
+          },
+          runtime_availability: REFUSED_BEFORE_DISPATCH,
+        },
+      },
+      video: {
+        reason: 'Pinterest video pins are not implemented in Omnivyra (the adapter publishes image pins only).',
+        dimensions: {
+          provider_capability: {
+            state: 'available',
+            reason: 'Upload via the /media endpoint, then POST /v5/pins with media_source source_type video_id (Pinterest OpenAPI spec, EXT01-C section 7 "Publish video: SUPPORTED").',
+          },
+          application_approval: APP_NOT_RECORDED,
+          tenant_permission: TENANT_AT_PUBLISH,
+          connector_implementation: {
+            state: 'unavailable',
+            reason: 'Not implemented: pinterestAdapter has no media upload or video_id pin path.',
           },
           runtime_availability: REFUSED_BEFORE_DISPATCH,
         },
