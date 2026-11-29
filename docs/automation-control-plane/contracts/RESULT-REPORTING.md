@@ -684,3 +684,6 @@ Nothing in this contract is active for Sales Navigator in Production until both 
 Tests (each with a control):
 - `browserSecurityEgressProxy.test.ts`: tries all addresses, upstream timeout closes the client, the transition ranges;
 - `rpaSessionIdentity.test.ts`: transient vs terminal, url_diverged.
+
+### 12.17 Re-review follow-ups
+- **LOW 1, mismatch before conflict.** When the SERVER member exists and differs from the bound/acting member, the result is the mismatch, checked **before** any DOM reconciliation. On a list page that is MEMBER_MISMATCH; on the neutral page it is `RPA_SESSION_ACCOUNT_MISMATCH`, which triggers the fenced wipe. A forged DOM can therefore never turn an account_mismatch wipe into a terminal UNREADABLE with no wipe. The conflict outcome remains only where the server IS the acting member but the DOM claims another. The 9.20/9.21 expectations moved to the stronger mismatch outcome. Test: server = another member, DOM forged to the bound one: mismatch plus the fenced wipe (`rpaSessionIdentity.test.ts`).

@@ -170,14 +170,25 @@ describe('the REAL runner: identity on the NEUTRAL page before the target (5th r
     expect(markRpaSessionReauthRequired).not.toHaveBeenCalled();
     expect(resolveSelector).not.toHaveBeenCalled();
   });
-  it('review MEDIUM 2: the served page names ANOTHER member but a page script rewrote the DOM to the bound one -> UNREADABLE (terminal), no step; control: the DOM alone claims the bound member', async () => {
+  it('review MEDIUM 2 + re-review LOW 1: the served page names ANOTHER member but a page script rewrote the DOM to the bound one -> ACCOUNT_MISMATCH and the FENCED WIPE (mismatch before conflict), no step; control: the DOM alone claims the bound member', async () => {
     const p = syntheticPage(meCode(urn(OTHER)));
     await p.evaluate(`document.querySelector('code').textContent = ${JSON.stringify(JSON.stringify({ data: { $type: 'com.linkedin.voyager.common.Me', dashEntityUrn: urn(BOUND), plainId: 1 }, included: [] }))}`);
     // FAILING CONTROL: a DOM-only read is fooled
     expect(await observeRpaPageIdentity('linkedin', evaluatorOf(p))).toEqual({ kind: 'linkedin_member', memberUrn: urn(BOUND) });
     launchWith(p);
-    expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_IDENTITY_UNREADABLE' });
+    expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_ACCOUNT_MISMATCH' });
+    expect(markRpaSessionReauthRequired).toHaveBeenCalledWith(
+      { organizationId: 'org-1', platform: 'linkedin', providerAccountId: BOUND }, 'account_mismatch',
+      { source: 'rpa_runner' }, { updatedAt: '2026-11-28T10:00:00.000Z' });
     expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
+    expect(resolveSelector).not.toHaveBeenCalled();
+  });
+  it('re-review LOW 1: the server names the BOUND member but the DOM was forged to another -> UNREADABLE (conflict), nothing wiped; control above: server = another -> wipe', async () => {
+    const p = syntheticPage(meCode(urn(BOUND)));
+    await p.evaluate(`document.querySelector('code').textContent = ${JSON.stringify(JSON.stringify({ data: { $type: 'com.linkedin.voyager.common.Me', dashEntityUrn: urn(OTHER), plainId: 1 }, included: [] }))}`);
+    launchWith(p);
+    expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_IDENTITY_UNREADABLE' });
+    expect(markRpaSessionReauthRequired).not.toHaveBeenCalled();
     expect(resolveSelector).not.toHaveBeenCalled();
   });
   it('review LOW 9: a TRANSPORT failure on the neutral page (HTTP 503) is RETRYABLE (not terminal), target never requested; control: a wrong account stays terminal', async () => {

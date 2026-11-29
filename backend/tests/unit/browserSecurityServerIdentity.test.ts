@@ -55,8 +55,10 @@ describe('validateWorkerReadJson with the server member', () => {
   it('CONTROL: server A, DOM A -> read', () => {
     expect(validateWorkerReadJson(JSON.stringify({ r: read, m: A }), { ...ctx, serverMember: A })).toMatchObject({ kind: 'read' });
   });
-  it('the DOM FORGED to the acting member while the server says another member -> MEMBER_MISMATCH (or conflict), never read', () => {
-    expect(validateWorkerReadJson(JSON.stringify({ r: read, m: A }), { ...ctx, serverMember: B })).toMatchObject({ kind: 'unknown', reason: 'member_conflict' });
+  it('the DOM FORGED to the acting member while the server says another member -> MEMBER_MISMATCH (re-review LOW 1: mismatch BEFORE conflict), never read', () => {
+    expect(validateWorkerReadJson(JSON.stringify({ r: read, m: A }), { ...ctx, serverMember: B })).toEqual({ kind: 'stop', outcome: 'refused', code: 'MEMBER_MISMATCH', readerVersion: 'snr-1' });
+    // the conflict outcome still exists where it belongs: the server IS the acting member but the DOM claims another
+    expect(validateWorkerReadJson(JSON.stringify({ r: read, m: B }), { ...ctx, serverMember: A })).toMatchObject({ kind: 'unknown', reason: 'member_conflict' });
     expect(validateWorkerReadJson(JSON.stringify({ r: read, m: B }), { ...ctx, serverMember: B })).toMatchObject({ kind: 'stop', code: 'MEMBER_MISMATCH' });
     // failing control: WITHOUT the server member, the forged DOM member alone would have been accepted
     expect(validateWorkerReadJson(JSON.stringify({ r: read, m: A }), ctx)).toMatchObject({ kind: 'read' });

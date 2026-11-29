@@ -477,12 +477,13 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     const s = await secure(new Map([[P0.pageUrl, html(fixture({ member: OTHER, body: forgeMe }))]]));
     const out = await s.reader.readPage(CMD);
     expect(out).not.toMatchObject({ outcome: 'ok' });
-    expect(out).toMatchObject({ outcome: 'unknown', unknownCode: 'page_unconfirmed', leads: [] });
+    // re-review LOW 1: the server names another member -> member_mismatch FIRST (not the softer 'conflict')
+    expect(out).toMatchObject({ engineStop: 'close', status: 'refused', code: 'member_mismatch' });
     // FAILING CONTROL: the DOM (even read from the isolated world) says the acting member - only the server bytes do not
     expect(await s.h.target.evaluator.evaluateJson(readerExpression(SCRIPT, 'R.readMemberUrn(document)'))).toEqual({ ok: true, json: JSON.stringify(URN) });
     await s.h.close();
   });
-  it('9.21 the neutral identity page forged in the DOM: openSalesNavReaderSession refuses UNREADABLE and never opens the list; control: the DOM claims the acting member', async () => {
+  it('9.21 the neutral identity page forged in the DOM: openSalesNavReaderSession refuses ACCOUNT_MISMATCH (mismatch before conflict) and never opens the list; control: the DOM claims the acting member', async () => {
     const requested: string[] = [];
     const fx: Fx = new Map([
       [SALESNAV_IDENTITY_PAGE, html(`<!doctype html><html><body>${meCode(OTHER)}${forgeMe}</body></html>`)],
@@ -502,7 +503,7 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
         },
       },
     });
-    expect(r).toEqual({ ok: false, code: 'RPA_SESSION_IDENTITY_UNREADABLE', targetVisited: false, identityPageVisited: true });
+    expect(r).toEqual({ ok: false, code: 'RPA_SESSION_ACCOUNT_MISMATCH', targetVisited: false, identityPageVisited: true });
     expect(requested).not.toContain(P0.pageUrl);
     // FAILING CONTROL: the same page's DOM, read in an isolated world, claims the acting member
     const c = await secure(fx);

@@ -181,8 +181,10 @@ export function validateWorkerReadJson(
   const acting = canonicalMemberId(ctx.actingMemberUrn);
   const server = ctx.serverMember ? canonicalMemberId(ctx.serverMember) : null;
   if (ctx.serverMember && !server) return unconfirmed('server_member_malformed', v.readerVersion);
-  if (server && shown && shown !== server) return unconfirmed('member_conflict', v.readerVersion);
+  // re-review LOW 1: a server member that is not the acting member is MEMBER_MISMATCH FIRST - a forged DOM must never
+  // turn a real account mismatch into a softer 'conflict' outcome
   if (server && server !== acting) return { kind: 'stop', outcome: 'refused', code: 'MEMBER_MISMATCH', readerVersion: v.readerVersion };
+  if (server && shown && shown !== server) return unconfirmed('member_conflict', v.readerVersion);
   if (!shown || !acting || shown !== acting) return { kind: 'stop', outcome: 'refused', code: 'MEMBER_MISMATCH', readerVersion: v.readerVersion };
   return v;
 }

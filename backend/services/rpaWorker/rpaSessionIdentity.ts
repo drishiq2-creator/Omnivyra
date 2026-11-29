@@ -143,6 +143,12 @@ export async function verifyIdentityOnNeutralPage(
   const serverMember = memberFromServerBytes(nav.serverBytes, readerScript);
   const dom = await observeRpaPageIdentity(input.platform, target.evaluator, readerScript);
   const domMember = dom.kind === 'linkedin_member' ? dom.memberUrn : null;
+  // re-review LOW 1: the server naming ANOTHER account is a mismatch FIRST (-> the fenced wipe), before any DOM
+  // reconciliation - a forged DOM must never turn an account_mismatch wipe into a terminal unreadable with no wipe
+  if (serverMember) {
+    const serverVerdict = checkRpaSessionAccountIdentity(input.platform, input.boundProviderAccountId, { kind: 'linkedin_member', memberUrn: serverMember });
+    if (serverVerdict.verdict === 'mismatch') return serverVerdict;
+  }
   const { member } = reconcileMember(serverMember, domMember);
   return checkRpaSessionAccountIdentity(input.platform, input.boundProviderAccountId, { kind: 'linkedin_member', memberUrn: member });
 }
