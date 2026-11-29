@@ -155,7 +155,10 @@ describe('filterConnectedPlatformsForContent — Post matrix', () => {
     // could only fail. See instagramCarouselNotAdvertised.test.ts.
     const active = activeOn({ contentType: 'post', attachedAssetTypes: ['carousel'] });
     expect(active.has('instagram')).toBe(false);
-    expect(active.has('pinterest')).toBe(true);
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is a disabled
+    // declaration (pinterestAdapter publishes a single image; E1 b01a1bb07 refuses
+    // 2+ media), so a carousel-class asset no longer activates Pinterest.
+    expect(active.has('pinterest')).toBe(false);
     expect(active.has('linkedin')).toBe(true);
     expect(active.has('facebook')).toBe(true);
   });
@@ -208,7 +211,10 @@ describe('filterConnectedPlatformsForContent — Thread matrix', () => {
     // Instagram no longer advertises.
     const active = activeOn({ contentType: 'thread', attachedAssetTypes: ['slider'] });
     expect(active.has('instagram')).toBe(false);
-    expect(active.has('pinterest')).toBe(true);
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is a disabled
+    // declaration (pinterestAdapter publishes a single image; E1 b01a1bb07 refuses
+    // 2+ media), so a carousel-class asset no longer activates Pinterest.
+    expect(active.has('pinterest')).toBe(false);
     expect(active.has('linkedin')).toBe(true);
   });
 

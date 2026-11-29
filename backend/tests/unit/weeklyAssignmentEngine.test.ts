@@ -105,8 +105,11 @@ describe('6H-1 — balanced rotation (no single-platform domination)', () => {
     // UPDATED (E2, owner 2026-11-29): carousel-eligible in this selection is now
     // linkedin + pinterest only (Facebook carousel disabled, Instagram already
     // removed), so "spread" means both eligible platforms are used.
-    expect(used.size).toBeGreaterThanOrEqual(2); // not all on one platform
-    expect([...used].sort()).toEqual(['linkedin', 'pinterest']);
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07). Only LinkedIn is carousel-eligible in this selection now, so the
+    // truthful assertion is that every carousel lands there (none dropped to an
+    // ineligible platform) and none is silently lost.
+    expect([...used].sort()).toEqual(['linkedin']);
+    expect(flat(r).filter((a) => a.format === 'carousel').length).toBeGreaterThan(0);
   });
 });
 

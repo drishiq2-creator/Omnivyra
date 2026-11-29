@@ -436,7 +436,8 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
       dimensions: dimsNotImplemented(
         providerDocumented('POST /api/submit with the submit scope (EXT01-C §8).'),
         {
-          application_approval: { state: 'unknown', reason: 'A Reddit Data API agreement for commercial use is not recorded (EXT01-C §8).' },
+          // Owner decision (2026-11-29): runtime_check, same as reply / like; the
+          // missing adapter and dispatch path are what disable post_create.
           connector_implementation: { state: 'unavailable', reason: 'No Reddit submit adapter exists.' },
           runtime_availability: { state: 'unavailable', reason: 'backend/adapters/platformAdapter.ts has no Reddit publish case.' },
         },

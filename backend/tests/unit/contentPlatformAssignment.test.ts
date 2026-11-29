@@ -51,8 +51,8 @@ describe('6G-1 — getSupportedPlatformsForFormat (derived)', () => {
     // produced rows that failed at publish.
     const p = getSupportedPlatformsForFormat('carousel');
     // UPDATED (E2, owner 2026-11-29): Facebook carousel disabled (EXT01-C M7).
-    expect(p).toEqual(expect.arrayContaining(['linkedin', 'pinterest']));
-    expect(p).not.toContain('facebook');
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07). Exactly LinkedIn remains.
+    expect(p).toEqual(['linkedin']);
     expect(p).not.toContain('instagram');
     expect(p).not.toContain('youtube');
     expect(p).not.toContain('x');
@@ -82,7 +82,8 @@ describe('6G-1 — filterPlatformsForFormat: never expands eligibility, preserve
     // Simulate a 6D-C/6D-D pre-ordered list for carousel.
     const ordered = ['youtube', 'linkedin', 'x', 'pinterest'];
     const out = filterPlatformsForFormat(ordered, 'carousel');
-    expect(out).toEqual(['linkedin', 'pinterest']); // order preserved, youtube/x dropped
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07).
+    expect(out).toEqual(['linkedin']); // youtube/x/pinterest dropped
     for (const p of out) expect(ordered).toContain(p); // never added
   });
   test('no-capability format (podcast) → empty filter result', () => {
@@ -94,15 +95,17 @@ describe('6G-1 — filterPlatformsForFormat: never expands eligibility, preserve
     // under test here, not the membership itself.
     // UPDATED (E2, owner 2026-11-29): Facebook is no longer carousel-valid; the
     // all-valid pair for the ORDER check is now pinterest + linkedin.
-    expect(filterPlatformsForFormat(['pinterest', 'linkedin'], 'carousel')).toEqual(['pinterest', 'linkedin']);
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07); LinkedIn is the only carousel-valid platform, so order is checked
+    // on a valid-only list of one (and duplicates of it are not invented).
+    expect(filterPlatformsForFormat(['linkedin'], 'carousel')).toEqual(['linkedin']);
   });
 
   test('an invalid entry is dropped and the rest keep their order', () => {
     // UPDATED (E2, owner 2026-11-29): facebook replaced by pinterest (Facebook
     // carousel disabled); instagram is still the invalid entry being dropped.
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07): instagram and pinterest are both dropped.
     expect(filterPlatformsForFormat(['linkedin', 'instagram', 'pinterest'], 'carousel')).toEqual([
       'linkedin',
-      'pinterest',
     ]);
   });
 });

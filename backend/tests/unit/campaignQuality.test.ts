@@ -114,7 +114,8 @@ describe('individual dimensions', () => {
       asset({ content_type: 'carousel', platform: 'linkedin' }),
       // UPDATED (E2, owner 2026-11-29): was facebook, whose carousel is now a
       // disabled declaration (adapter refuses multi-media, EXT01-C M7).
-      asset({ content_type: 'carousel', platform: 'pinterest' }),
+      // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07); only LinkedIn can publish a carousel.
+      asset({ content_type: 'carousel', platform: 'linkedin' }),
     ]);
     expect(dim(a, 'platform_fit').score).toBe(100);
   });

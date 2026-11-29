@@ -19,7 +19,8 @@ describe('format × platform eligibility (capability ∩ exclusive ∩ blocklist
     const p = filterPlatformsForFormat(ALL, 'carousel');
     // UPDATED (E2, owner 2026-11-29): Facebook carousel is disabled (its adapter
     // refuses multi-media, EXT01-C M7), so it is no longer eligible.
-    expect(p.sort()).toEqual(['linkedin', 'pinterest']);
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07).
+    expect(p.sort()).toEqual(['linkedin']);
     expect(p).not.toContain('facebook');
     expect(p).not.toContain('instagram');
     expect(p).not.toContain('youtube');

@@ -192,6 +192,19 @@ describe('E2 §4 documented-unsupported actions carry evidence-based reasons', (
     expect(cap.reason).toMatch(/not implemented/i);
   });
 
+  // E2 follow-up (coordinator 2026-11-29): application approval is runtime_check
+  // for every Reddit action (owner decision), so post_create stays disabled by
+  // the implementation / runtime dimensions only.
+  it('Reddit post_create: still not executable, and application approval is not what blocks it', () => {
+    const cap = ENGAGEMENT_CAPABILITY_MATRIX.reddit.post_create;
+    expect(cap.executable).toBe(false);
+    expect(cap.status).toBe('unsupported');
+    expect(cap.dimensions.application_approval.state).toBe('runtime_check');
+    expect(cap.dimensions.application_approval).toEqual(ENGAGEMENT_CAPABILITY_MATRIX.reddit.reply.dimensions.application_approval);
+    expect(cap.blocked_by).not.toContain('application_approval');
+    expect(cap.blocked_by).toEqual(['connector_implementation', 'runtime_availability']);
+  });
+
   it('control: an executable pair carries no refusal reason', () => {
     expect(ENGAGEMENT_CAPABILITY_MATRIX.linkedin.reply.reason).toBeUndefined();
   });
@@ -239,7 +252,7 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
         expect(key).toBe(cfg.platform);
       }
     }
-    expect(count).toBeGreaterThanOrEqual(6); // FB video+carousel, IG carousel, Reddit text+writer+image
+    expect(count).toBeGreaterThanOrEqual(7); // FB video+carousel, IG carousel, Pinterest carousel, Reddit text+writer+image
   });
 
   it('Facebook video and carousel: declared provider capabilities, connector disabled', () => {
@@ -252,6 +265,50 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
       expect(decl!.dimensions.connector_implementation.state).toBe('unavailable');
     }
     expect(fb.notes).toMatch(/video and multi-image posts are not implemented/i);
+  });
+
+  // E2 follow-up: both are documented in Meta's official Graph API v27.0 docs, so
+  // the provider dimension is available (with the doc URL); the implementation
+  // dimension is what disables them.
+  it('Facebook video / carousel: provider capability available, cited to the official doc', () => {
+    const fb = getPlatformCapability('facebook')!;
+    const video = fb.disabledContent!.video!.dimensions.provider_capability;
+    expect(video.state).toBe('available');
+    expect(video.reason).toContain('https://developers.facebook.com/docs/video-api/guides/publishing');
+    const carousel = fb.disabledContent!.carousel!.dimensions.provider_capability;
+    expect(carousel.state).toBe('available');
+    expect(carousel.reason).toContain('https://developers.facebook.com/docs/graph-api/reference/page/photos');
+    for (const c of ['video', 'carousel'] as const) {
+      expect(blockingDimensions(fb.disabledContent![c]!.dimensions)).toEqual(['connector_implementation', 'runtime_availability']);
+    }
+  });
+
+  // E2 follow-up: E1 (b01a1bb07) makes pinterestAdapter refuse 2+ media items
+  // (MEDIA_WOULD_BE_STRIPPED), so Pinterest carousel is a disabled declaration.
+  it('Pinterest carousel: declared provider capability, connector disabled; single image stays executable', () => {
+    const pin = getPlatformCapability('pinterest')!;
+    expect(pin.supportedContent).toEqual(['image']);
+    const decl = pin.disabledContent?.carousel;
+    expect(decl).toBeDefined();
+    expect(decl!.dimensions.provider_capability.state).toBe('available');
+    expect(decl!.dimensions.connector_implementation.state).toBe('unavailable');
+    expect(decl!.dimensions.connector_implementation.reason).toMatch(/single image; multi-image would be stripped/);
+    expect(platformSupportsCapability('pinterest', 'carousel')).toBe(false);
+    expect(platformSupportsCapability('pinterest', 'image')).toBe(true); // control
+  });
+
+  it('carousel planning: exactly LinkedIn remains (no format is orphaned)', () => {
+    expect(getSupportedPlatformsForFormat('carousel')).toEqual(['linkedin']);
+    expect(getSupportedPlatformsForContentType('carousel', Object.keys(PLATFORM_CAPABILITY_REGISTRY))).toEqual(['linkedin']);
+  });
+
+  it('Reddit content declarations: application approval is runtime_check, not a blocker', () => {
+    const reddit = getPlatformCapability('reddit')!;
+    for (const c of ['text', 'writer', 'image'] as const) {
+      const d = reddit.disabledContent![c]!.dimensions;
+      expect(d.application_approval.state).toBe('runtime_check');
+      expect(blockingDimensions(d)).toEqual(['connector_implementation', 'runtime_availability']);
+    }
   });
 
   it('control: Facebook text / writer / image stay executable', () => {

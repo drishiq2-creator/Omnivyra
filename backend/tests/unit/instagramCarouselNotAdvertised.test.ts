@@ -102,7 +102,9 @@ describe('registry — Instagram does not advertise carousel', () => {
     expect(PLATFORM_CAPABILITY_REGISTRY.facebook.supportedContent).not.toContain('carousel');
     expect(PLATFORM_CAPABILITY_REGISTRY.facebook.disabledContent?.carousel).toBeDefined();
     expect(PLATFORM_CAPABILITY_REGISTRY.instagram.disabledContent?.carousel).toBeDefined();
-    expect(PLATFORM_CAPABILITY_REGISTRY.pinterest.supportedContent).toContain('carousel');
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07).
+    expect(PLATFORM_CAPABILITY_REGISTRY.pinterest.supportedContent).not.toContain('carousel');
+    expect(PLATFORM_CAPABILITY_REGISTRY.pinterest.disabledContent?.carousel).toBeDefined();
   });
 
   test('the hidden-reason text is true of a carousel row, not just a media-less one', () => {
@@ -142,7 +144,8 @@ describe('planning authority — carousel formats no longer route to Instagram',
     expect(supported.length).toBeGreaterThan(0);
     // UPDATED (E2, owner 2026-11-29): Facebook no longer advertises carousel
     // (adapter refuses multi-media); LinkedIn and Pinterest still take it.
-    expect(supported).toEqual(expect.arrayContaining(['linkedin', 'pinterest']));
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07). Exactly LinkedIn remains.
+    expect(supported).toEqual(['linkedin']);
     expect(supported).not.toContain('facebook');
   });
 });

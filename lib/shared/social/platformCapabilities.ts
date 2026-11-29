@@ -105,10 +105,10 @@ function redditPublishDisabled(what: string): DisabledContentCapability {
         state: 'available',
         reason: 'POST /api/submit (kind self / link / image) with the submit scope (EXT01-C §8).',
       },
-      application_approval: {
-        state: 'unknown',
-        reason: 'A Reddit Data API agreement for commercial use is not recorded (EXT01-C §8).',
-      },
+      // Owner decision (2026-11-29): application approval is runtime_check for
+      // every platform action, Reddit included; the missing adapter is what
+      // disables this. (A commercial-use Data API agreement is still not recorded.)
+      application_approval: APP_NOT_RECORDED,
       tenant_permission: TENANT_AT_PUBLISH,
       connector_implementation: { state: 'unavailable', reason: 'No Reddit submit adapter exists.' },
       runtime_availability: {
@@ -193,9 +193,9 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
         reason: 'Facebook video publishing is not implemented in Omnivyra (the adapter refuses video rather than drop it).',
         dimensions: {
           provider_capability: {
-            state: 'unknown',
+            state: 'available',
             reason:
-              'Kept as a provider capability; the Page video (non-reel) guide was not fetched in EXT01-C §1. Reels are documented (POST /{page-id}/video_reels).',
+              'POST /{page-id}/videos with pages_show_list, pages_read_engagement, pages_manage_posts (Graph API v27.0): https://developers.facebook.com/docs/video-api/guides/publishing',
           },
           application_approval: APP_NOT_RECORDED,
           tenant_permission: TENANT_AT_PUBLISH,
@@ -210,8 +210,9 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
         reason: 'Facebook multi-image posts are not implemented in Omnivyra (the adapter refuses more than one media item).',
         dimensions: {
           provider_capability: {
-            state: 'unknown',
-            reason: 'Kept as a provider capability; the multi-photo post guide was not fetched in EXT01-C §1.',
+            state: 'available',
+            reason:
+              'Upload photos to /{page-id}/photos with published=false, then publish a multi-photo post with their ids on /{page-id}/feed (Graph API v27.0): https://developers.facebook.com/docs/graph-api/reference/page/photos',
           },
           application_approval: APP_NOT_RECORDED,
           tenant_permission: TENANT_AT_PUBLISH,
@@ -269,11 +270,33 @@ export const PLATFORM_CAPABILITY_REGISTRY: Record<string, PlatformCapabilityConf
       },
     },
   },
+  // E2 follow-up (2026-11-29): 'carousel' moved to a DISABLED declaration.
+  // pinterestAdapter publishes media_urls[0] only and (E1, b01a1bb07) refuses
+  // 2+ media with MEDIA_WOULD_BE_STRIPPED, so advertising carousel planned work
+  // that could only fail. The provider supports it (multiple_image_urls).
   pinterest: {
     platform: 'pinterest',
-    supportedContent: ['image', 'carousel'],
+    supportedContent: ['image'],
     requiresMediaForPublish: true,
-    notes: 'Pinterest requires an image or video pin.',
+    notes: 'Pinterest publishes a single image pin and requires an image; multi-image and video pins are not implemented in Omnivyra.',
+    disabledContent: {
+      carousel: {
+        reason: 'Pinterest multi-image pins are not implemented in Omnivyra (the adapter publishes a single image).',
+        dimensions: {
+          provider_capability: {
+            state: 'available',
+            reason: 'POST /v5/pins with media_source multiple_image_urls / multiple_image_base64 (Pinterest OpenAPI 5.32.0, EXT01-C §7).',
+          },
+          application_approval: APP_NOT_RECORDED,
+          tenant_permission: TENANT_AT_PUBLISH,
+          connector_implementation: {
+            state: 'unavailable',
+            reason: 'Not implemented: adapter publishes a single image; multi-image would be stripped (MEDIA_WOULD_BE_STRIPPED).',
+          },
+          runtime_availability: REFUSED_BEFORE_DISPATCH,
+        },
+      },
+    },
   },
   tiktok: {
     platform: 'tiktok',
