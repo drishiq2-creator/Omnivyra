@@ -167,3 +167,57 @@ describe('T-10 bulk-like tenant isolation', () => {
     expect(res.body.liked).toBe(1);
   });
 });
+
+describe('T-10 follow-up — missing platform fails closed; outcome counts add up', () => {
+  function seedRaw(id: string, platform: unknown) {
+    (db.engagement_messages ??= []).push({
+      id, organization_id: ORG_A, thread_id: `t_${id}`, platform, platform_message_id: `native:${id}`, post_comment_id: null,
+      platform_created_at: '2026-11-01T00:00:00Z',
+    });
+    (db.engagement_threads ??= []).push({ id: `t_${id}`, organization_id: ORG_A });
+  }
+
+  it.each([['null', null], ['empty', ''], ['blank', '   ']])('%s platform: refused skipped_capability PLATFORM_UNKNOWN; executor never called', async (_label, platform) => {
+    seedRaw('m_np', platform);
+    const res = await post({ message_ids: ['m_np'] });
+    expect(executeActionMock).not.toHaveBeenCalled();
+    expect(res.body.liked).toBe(0);
+    expect(res.body.refused).toEqual([
+      expect.objectContaining({ message_id: 'm_np', outcome: 'skipped_capability', reason_code: 'PLATFORM_UNKNOWN' }),
+    ]);
+    expect(res.body.refused[0].error).toMatch(/no platform/i);
+  });
+
+  it('an unrecognised platform is refused PLATFORM_UNKNOWN too', async () => {
+    seedRaw('m_ms', 'myspace');
+    const res = await post({ message_ids: ['m_ms'] });
+    expect(executeActionMock).not.toHaveBeenCalled();
+    expect(res.body.refused).toEqual([expect.objectContaining({ message_id: 'm_ms', reason_code: 'PLATFORM_UNKNOWN' })]);
+  });
+
+  it('mixed batch: sent + skipped_capability + failed equals the batch size', async () => {
+    seedRaw('m_li', 'linkedin');
+    seedRaw('m_fail', 'linkedin');
+    seedRaw('m_ig', 'instagram');
+    seedRaw('m_np', null);
+    executeActionMock.mockImplementation(async (action: any) =>
+      action.target_id === 'native:m_fail'
+        ? ({ ok: false, status: 'failed', error: 'provider said no' } as any)
+        : ({ ok: true, status: 'executed', platform_id: 'native-1' } as any));
+    const res = await post({ message_ids: ['m_li', 'm_fail', 'm_ig', 'm_np'] });
+    expect(res.body.outcomes).toEqual({ sent: 1, skipped_capability: 2, failed: 1 });
+    const { sent, skipped_capability, failed } = res.body.outcomes;
+    expect(sent + skipped_capability + failed).toBe(4);
+    expect(res.body.liked).toBe(1);
+    expect(executeActionMock).toHaveBeenCalledTimes(2); // only the two LinkedIn items reach the executor
+    executeActionMock.mockImplementation(async () => ({ ok: true, status: 'executed', platform_id: 'native-1' }) as any);
+  });
+
+  it('control: a LinkedIn item is still liked, counted as sent', async () => {
+    seedRaw('m_li', 'linkedin');
+    const res = await post({ message_ids: ['m_li'] });
+    expect(executeActionMock).toHaveBeenCalledTimes(1);
+    expect(res.body).toMatchObject({ success: true, liked: 1, outcomes: { sent: 1, skipped_capability: 0, failed: 0 }, refused: [] });
+  });
+});
+
