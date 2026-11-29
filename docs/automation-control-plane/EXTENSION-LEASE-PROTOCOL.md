@@ -349,7 +349,7 @@ ever does for a page `/next` reserved - unless the server has positive evidence 
 run's bound member **for this request**. A heartbeat is never that evidence; neither is `/bind`, the stored binding,
 an earlier `/next`, nor the Control Tower's availability read.
 
-### 12.1 What the server requires (`extensionRoutes.ts` `providerEvidenceBeforeReservation`, `providerAuthEvidence.ts`)
+### 12.1 What the server requires (`loop.ts` `decideNextPage` `providerEvidence` hook = `extensionRoutes.ts` `providerEvidenceHook`, `providerAuthEvidence.ts`; review R-7: evaluated on the SAME read that decides "new reservation", so a page recorded concurrently can never yield a reservation without evidence)
 
 Applies only where `/next` would reserve a NEW page of a **lease-managed** run (running, held by the extension, no
 reservation outstanding for its next page). A `resubmit` (section 2.3) needs no `attestation` - nothing is navigated (the loop still checks `attestedMemberId` on every `/next`, as before).

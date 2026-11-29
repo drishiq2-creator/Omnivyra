@@ -292,7 +292,7 @@ used for a different provider account.
 | lease claim | `extensionRoutes.leaseHandler` claim (run's own member, governance) - no auth evidence needed | `driveRunUnderLease` claim (`salesnav_run_lease_claim`), after the dispatcher's governance |
 | provider authentication | THIS `/next`'s `attestedMemberId` + `attestation` (REQUIRED by default; rollback env `SALESNAV_EXTENSION_ATTESTATION_REQUIRED=false` exactly - EXTENSION-LEASE-PROTOCOL.md 12.3; never a plaintext-session rollback) | E's identity probe on the NEUTRAL page (server bytes; `openSalesNavReaderSession` is ok only on a match) |
 | provider-account identity | `attestedMemberId` == run.member_id | `ReaderSession.observedMemberId` == run.member_id (`salesNavDispatchLoop.prepare`) |
-| execution authorisation (first provider op) | `extensionRoutes.providerEvidenceBeforeReservation`, then `decideNextPage` reserves | `prepare` -> `proceed`, then `decideNextPage` reserves -> `readPage` |
+| execution authorisation (first provider op) | `decideNextPage`'s `providerEvidence` hook (`extensionRoutes.providerEvidenceHook`) on the loop's OWN read, immediately before a NEW reservation (review R-7: one read decides both), then the fenced reservation | `prepare` -> `proceed`, then `decideNextPage` reserves -> `readPage` |
 | refusal | pause `auth_expired/logged_out` (not attempted, nothing reserved); a positively attested other member keeps `refused/member_mismatch` | pause `auth_expired/logged_out` (not attempted, nothing reserved), mismatch included (A-Q3) |
 
 Engine choice is unchanged: extension when eligible -> Playwright when eligible and authorised -> customer
