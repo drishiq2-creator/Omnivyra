@@ -867,6 +867,36 @@ export async function generateWeeklyStructure(body: GenerateWeeklyStructureInput
         reconciled: reconciled.map((r) => ({ type: r.content_type, count: r.count_per_week, slots: r.topic_slots?.length ?? 0 })),
       });
       executionItems = reconciled;
+    } else {
+      // BOLT-CAP-1: AI-provided execution_items with NO user format_frequency
+      // were kept unchecked — the synth and reconcile paths above both filter
+      // through the capability authority, this path did not. Apply the SAME
+      // authority (filterPlatformsForFormat), fail-closed: a platform that
+      // cannot run the format is removed, an item left with no platform is
+      // dropped. Nothing is rerouted. Every lost piece is recorded on the
+      // planner trace, which feeds drop_events / drop_summary (the
+      // reconciliation does not run on this path — planned is unknown).
+      executionItems = executionItems.flatMap((it) => {
+        const kept = filterPlatformsForFormat(it.selected_platforms, it.content_type);
+        const pieces = Math.max(1, Array.isArray(it.topic_slots) && it.topic_slots.length > 0 ? it.topic_slots.length : Number(it.count_per_week) || 1);
+        for (const p of it.selected_platforms) {
+          if (kept.includes(p)) continue;
+          for (let i = 0; i < pieces; i += 1) {
+            plannerTrace.drop({
+              content_type: String(it.content_type),
+              platform: String(p),
+              reason: kept.length === 0 ? 'no_eligible_platform' : 'platform_blocked',
+              stage: 'structure_generation',
+              detail: `ai_execution_item: ${String(it.content_type)} unsupported on ${String(p)}`,
+            });
+          }
+        }
+        if (kept.length === 0) {
+          console.log('[weekly-structure][skip-ai-item-no-eligible-platform]', { content_type: it.content_type, candidates: it.selected_platforms });
+          return [];
+        }
+        return [{ ...it, selected_platforms: kept }];
+      });
     }
 
     // ── BOLT "frequency is total" ────────────────────────────────────────────
