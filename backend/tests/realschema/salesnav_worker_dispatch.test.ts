@@ -123,7 +123,8 @@ function dispatcher(over: Record<string, unknown> = {}) {
     entitlement: async () => ({ decision: 'allowed' }),
     sessions: { forMember: async () => ({ eligible: true, sessionRef: 'rpa_sessions:linkedin:x' }) },
     readerSession: readerFor(unknownPage),
-    loopDeps: { gate: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true },
+    // integration: B's execution governance runs at /next and /pages (route gate AND TPIG); open both, as the gate was
+    loopDeps: { gate: async () => ({ allowed: true, reason: 'cleared' }), governance: async () => ({ allowed: true, reason: 'cleared' }), legalCleared: () => true },
     paceMs: 0, readDeadlineMs: 10_000, report: (r: unknown) => reports.push(r), log: () => {},
     ...over,
   });
