@@ -2,7 +2,9 @@
 -- Removes ONLY what that migration added: the commit function, the send ledger and the tenant policy table.
 -- community_ai_actions and every other object are untouched.
 --
--- REFUSES while the ledger holds a LIVE reservation younger than 30 days (decision 'allowed', not released): that row
+-- REFUSES while the ledger holds a LIVE reservation (decision 'allowed', not released) younger than the LONGEST window
+-- any tenant can configure - 90 days, or the largest window in an actual policy row if that is larger (review F110-2;
+-- the policy CHECKs cap every window at 90 days, the max() is defence in depth): that row
 -- is the only record that a message to that person was sent or may still be in flight; dropping it lets the next
 -- equivalent message through. Run only after OUTREACH_RECIPIENT_SAFEGUARD_ENFORCED is unset everywhere (the code then
 -- never reads these objects) and, if the refusal fires, after an explicit owner decision (export the counts first;
@@ -15,16 +17,25 @@ SET LOCAL statement_timeout = '60s';
 
 DO $guard$
 DECLARE
-  v_live bigint;
+  v_live   bigint;
+  v_window bigint := 7776000; -- 90 days: the largest window the policy CHECKs admit
+  v_policy bigint;
 BEGIN
   IF to_regclass('public.outreach_recipient_sends') IS NULL THEN
     RETURN; -- already rolled back: nothing to guard
   END IF;
   EXECUTE 'LOCK TABLE public.outreach_recipient_sends IN ACCESS EXCLUSIVE MODE';
+  IF to_regclass('public.outreach_recipient_policies') IS NOT NULL THEN
+    EXECUTE 'LOCK TABLE public.outreach_recipient_policies IN ACCESS EXCLUSIVE MODE';
+    EXECUTE $q$SELECT max(greatest(duplicate_window_seconds, frequency_window_seconds, min_gap_seconds, uncertain_hold_seconds))
+               FROM public.outreach_recipient_policies$q$ INTO v_policy;
+    v_window := greatest(v_window, coalesce(v_policy, 0));
+  END IF;
   EXECUTE $q$SELECT count(*) FROM public.outreach_recipient_sends
-             WHERE decision = 'allowed' AND released_at IS NULL AND created_at > now() - interval '30 days'$q$ INTO v_live;
+             WHERE decision = 'allowed' AND released_at IS NULL AND created_at > now() - make_interval(secs => $1)$q$
+    INTO v_live USING v_window;
   IF v_live > 0 THEN
-    RAISE EXCEPTION 'ORS rollback refused: % live reservation(s) younger than 30 days - owner decision required; nothing was dropped', v_live;
+    RAISE EXCEPTION 'ORS rollback refused: % live reservation(s) younger than the longest configurable window (% s) - owner decision required; nothing was dropped', v_live, v_window;
   END IF;
 END
 $guard$;

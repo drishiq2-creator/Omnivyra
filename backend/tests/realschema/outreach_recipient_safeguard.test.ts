@@ -18,6 +18,8 @@
  */
 import { Client } from 'pg';
 import { randomUUID, createHash } from 'crypto';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { db } from './setup';
 
 jest.mock('../../db/writeOwner', () => ({
@@ -238,6 +240,84 @@ describe('grants', () => {
       expect(by[r]).toMatchObject({ exec: false, sel: false, ins: false, psel: false, pdel: false });
     }
     expect(by.service_role).toMatchObject({ exec: true, sel: true, ins: false, psel: true, pdel: false });
+  });
+});
+
+describe('review F110-1: every key element is validated on its own', () => {
+  const insertKeys = (org: string, keys: (string | null)[]) => db.query(
+    `INSERT INTO public.outreach_recipient_sends (organization_id, channel, action_id, recipient_keys, message_hash, source, decision, code)
+     VALUES ($1, 'linkedin', gen_random_uuid(), $2::text[], $3, 'manual', 'allowed', 'ALLOWED')`, [org, keys, HASH]);
+  const e = () => hex(`e-${randomUUID()}`);
+
+  it('a NULL element is refused by the function (22023) and by the CHECK (23514)', async () => {
+    const org = newOrg();
+    await expect(commit(db, { org, keys: [e(), null as unknown as string] })).rejects.toMatchObject({ code: '22023' });
+    await expect(insertKeys(org, [e(), null])).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('one element holding "<key>,<key>" is refused by the function and by the CHECK', async () => {
+    const org = newOrg();
+    const glued = `${e()},${e()}`;
+    await expect(commit(db, { org, keys: [glued] })).rejects.toMatchObject({ code: '22023' });
+    await expect(insertKeys(org, [glued])).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('CONTROL: two separate well-formed elements are accepted by both', async () => {
+    const org = newOrg();
+    expect((await commit(db, { org, keys: [e(), e()] })).outcome).toBe('reserved');
+    await expect(insertKeys(org, [e(), e()])).resolves.toBeDefined();
+  });
+});
+
+describe('review F110-3: column-level privileges on the policy table', () => {
+  it('service_role holds SELECT / INSERT / UPDATE on every policy column and REFERENCES on none', async () => {
+    const { rows } = await db.query(`SELECT c.column_name,
+        has_column_privilege('service_role', 'public.outreach_recipient_policies', c.column_name, 'SELECT') AS s,
+        has_column_privilege('service_role', 'public.outreach_recipient_policies', c.column_name, 'INSERT') AS i,
+        has_column_privilege('service_role', 'public.outreach_recipient_policies', c.column_name, 'UPDATE') AS u,
+        has_column_privilege('service_role', 'public.outreach_recipient_policies', c.column_name, 'REFERENCES') AS r
+      FROM information_schema.columns c WHERE c.table_schema = 'public' AND c.table_name = 'outreach_recipient_policies'`);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.s && r.i && r.u && !r.r)).toBe(true);
+  });
+});
+
+// Runs LAST: the rollback body executes inside a transaction that is always rolled back (BEGIN/COMMIT stripped).
+describe('review F110-2: the rollback refuses while any reservation is younger than the longest window', () => {
+  const body = readFileSync(join(__dirname, '../../../supabase/migrations/rollbacks/outreach_recipient_safeguard_rollback.sql'), 'utf8')
+    .replace(/^BEGIN;$/m, '').replace(/^COMMIT;$/m, '');
+  async function tryRollback(ageDays: number | null): Promise<Error | null> {
+    await db.query('BEGIN');
+    try {
+      await db.query('DELETE FROM public.outreach_recipient_sends'); // only this transaction's view; rolled back below
+      if (ageDays != null) {
+        await db.query(
+          `INSERT INTO public.outreach_recipient_sends (organization_id, channel, action_id, recipient_keys, message_hash, source, decision, code, created_at)
+           VALUES ($1, 'linkedin', gen_random_uuid(), ARRAY[$2], $3, 'manual', 'allowed', 'ALLOWED', now() - make_interval(days => $4))`,
+          [newOrg(), hex(`rb-${randomUUID()}`), HASH, ageDays]);
+      }
+      await db.query(body);
+      return null;
+    } catch (err) {
+      return err as Error;
+    } finally {
+      await db.query('ROLLBACK');
+    }
+  }
+
+  it('a live reservation 60 days old blocks the rollback (31-90 day band)', async () => {
+    const err = await tryRollback(60);
+    expect(err?.message).toMatch(/ORS rollback refused: 1 live reservation/);
+  });
+
+  it('a live reservation 89 days old still blocks it', async () => {
+    expect((await tryRollback(89))?.message).toMatch(/ORS rollback refused/);
+  });
+
+  it('CONTROL: a reservation older than every window (95 days) does not block it (and nothing persisted: rolled back)', async () => {
+    expect(await tryRollback(95)).toBeNull();
+    const { rows } = await db.query(`SELECT to_regclass('public.outreach_recipient_sends') AS t`);
+    expect(rows[0].t).not.toBeNull();
   });
 });
 

@@ -70,7 +70,11 @@ CREATE TABLE IF NOT EXISTS public.outreach_recipient_sends (
   channel            text        NOT NULL CONSTRAINT outreach_recipient_sends_channel_check CHECK (channel ~ '^[a-z_]{2,32}$'),
   action_id          uuid        NOT NULL,
   recipient_keys     text[]      NOT NULL CONSTRAINT outreach_recipient_sends_keys_check
+                       -- review F110-1: every ELEMENT is exactly 64 hex. array_to_string skips NULLs and a comma inside one
+                       -- element would read as two keys, so: no NULL element, no comma in any element, then the join test.
                        CHECK (cardinality(recipient_keys) BETWEEN 1 AND 16
+                              AND array_position(recipient_keys, NULL) IS NULL
+                              AND strpos(array_to_string(recipient_keys, ''), ',') = 0
                               AND array_to_string(recipient_keys, ',') ~ '^[0-9a-f]{64}(,[0-9a-f]{64})*$'),
   message_hash       text        NOT NULL CONSTRAINT outreach_recipient_sends_hash_check CHECK (message_hash ~ '^[0-9a-f]{64}$'),
   source             text        NOT NULL CONSTRAINT outreach_recipient_sends_source_check
@@ -152,7 +156,8 @@ BEGIN
   IF p_organization_id IS NULL OR p_action_id IS NULL
      OR p_channel IS NULL OR p_channel !~ '^[a-z_]{2,32}$'
      OR p_recipient_keys IS NULL OR cardinality(p_recipient_keys) NOT BETWEEN 1 AND 16
-     OR array_to_string(p_recipient_keys, ',') !~ '^[0-9a-f]{64}(,[0-9a-f]{64})*$'
+     -- review F110-1: each element on its own (a NULL element or a comma inside one never passes)
+     OR EXISTS (SELECT 1 FROM unnest(p_recipient_keys) AS k WHERE k IS NULL OR k !~ '^[0-9a-f]{64}$')
      OR p_message_hash IS NULL OR p_message_hash !~ '^[0-9a-f]{64}$'
      OR p_source IS NULL OR p_source NOT IN ('manual', 'bulk', 'auto', 'scheduler', 'extension_handout', 'unknown')
      OR p_decision IS NULL OR p_decision NOT IN ('allowed', 'refused')
@@ -290,6 +295,24 @@ BEGIN
         RAISE EXCEPTION 'ORS postcondition: service_role must not hold % on outreach_recipient_policies', p;
       END IF;
     END LOOP;
+    -- review F110-3: column level, both ways - every policy column readable, insertable and updatable (the table
+    -- grant), and no column-level REFERENCES
+    FOREACH p IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE'] LOOP
+      SELECT count(*) INTO v_n FROM information_schema.columns c
+       WHERE c.table_schema = 'public' AND c.table_name = 'outreach_recipient_policies'
+         AND NOT has_column_privilege('service_role', 'public.outreach_recipient_policies', c.column_name, p);
+      IF v_n <> 0 THEN
+        RAISE EXCEPTION 'ORS postcondition: service_role lacks column-level % on % outreach_recipient_policies column(s)', p, v_n;
+      END IF;
+    END LOOP;
+    IF has_any_column_privilege('service_role', 'public.outreach_recipient_policies', 'REFERENCES') THEN
+      RAISE EXCEPTION 'ORS postcondition: service_role holds a column-level REFERENCES on outreach_recipient_policies';
+    END IF;
+    -- and the ledger: every column readable (read-only access is the whole grant)
+    SELECT count(*) INTO v_n FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'outreach_recipient_sends'
+       AND NOT has_column_privilege('service_role', 'public.outreach_recipient_sends', c.column_name, 'SELECT');
+    IF v_n <> 0 THEN RAISE EXCEPTION 'ORS postcondition: service_role cannot read % outreach_recipient_sends column(s)', v_n; END IF;
     IF NOT has_function_privilege('service_role',
          'public.outreach_recipient_send_commit(uuid, text, uuid, text[], text, text, text, text, uuid[], uuid[], integer)', 'EXECUTE') THEN
       RAISE EXCEPTION 'ORS postcondition: service_role must hold EXECUTE on outreach_recipient_send_commit';
