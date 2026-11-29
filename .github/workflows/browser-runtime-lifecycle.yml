@@ -115,3 +115,53 @@ jobs:
           path: out/
           retention-days: 14
           if-no-files-found: warn
+
+  # Agent E (RESULT-REPORTING.md 12.13; security review LOW-MEDIUM 5): the browser security adversarial plan against
+  # a REAL Chromium. CI=true makes a missing browser a FAILURE (chromiumRequirement), never a skip. The suites contact
+  # no site: every page is fulfilled from memory, the egress proxy's resolver is pinned to loopback in the test, and
+  # the control browser resolves no name. Same triggers as the soak (dispatch, ci-only/browser-runtime/** pushes).
+  browser-security-adversarial:
+    name: Browser security adversarial plan (real Chromium, synthetic pages)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install the Playwright Chromium (the suite FAILS without it under CI=true)
+        run: npx playwright install --with-deps chromium
+
+      # A throwaway encryption key generated per run (no literal key in the repository).
+      - name: Ephemeral test encryption key
+        run: echo "ENCRYPTION_KEY=$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")" >> "$GITHUB_ENV"
+
+      # Hermetic placeholders (as pi-verification.yml): they satisfy backend/tests/setupEnv.ts and reach nothing.
+      - name: Adversarial plan + browser-security units
+        env:
+          CI: 'true'
+          SUPABASE_URL: https://placeholder.supabase.co
+          SUPABASE_SERVICE_ROLE_KEY: ci-hermetic-placeholder-service-role-key
+          NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ci-hermetic-placeholder-anon-key
+          REDIS_URL: 'redis://localhost:6379'
+          OPENAI_API_KEY: 'sk-ci-hermetic-placeholder'
+        run: |
+          node ./node_modules/jest/bin/jest.js --runInBand --forceExit --ci --runTestsByPath \
+            backend/tests/unit/browserSecurityAdversarial.test.ts \
+            backend/tests/unit/browserSecurityEgressProxy.test.ts \
+            backend/tests/unit/browserSecurityNavigationPolicy.test.ts \
+            backend/tests/unit/browserSecurityPageReadResult.test.ts \
+            backend/tests/unit/browserSecurityIsolatedEval.test.ts \
+            backend/tests/unit/browserSecurityServerIdentity.test.ts \
+            backend/tests/unit/salesNavPlaywrightSynthetic.test.ts
