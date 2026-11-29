@@ -21,6 +21,17 @@ import { loadSalesNavReaderScript } from '../rpaWorker/salesNavReaderScript';
 
 export const SERVER_BYTES_MAX_CHARS = 8_000_000;
 const CODE_BLOCKS_MAX = 2_000;
+/**
+ * re-review LOW 4: the identity work is bounded BEFORE parsing and in time:
+ *   - a text is a candidate only if it is <= 2,000,000 chars (the reader's own per-block cap) AND mentions
+ *     'fsd_profile' (the reader's own pre-filter) - checked here, before any JSON.parse;
+ *   - at most IDENTITY_TOTAL_MAX_CHARS of candidate text in total (the rest is ignored: fail toward "no identity");
+ *   - the reader's readMemberUrn runs INSIDE the vm with a timeout (IDENTITY_EVAL_TIMEOUT_MS): a pathological body
+ *     can cost at most that much CPU, and a timeout is "no identity" (unreadable), never a member.
+ */
+export const IDENTITY_BLOCK_MAX_CHARS = 2_000_000;
+export const IDENTITY_TOTAL_MAX_CHARS = 4_000_000;
+export const IDENTITY_EVAL_TIMEOUT_MS = 1_000;
 
 export interface ServerIdentityBytes {
   /** The main document's response body (text), or null when it could not be read. */
@@ -54,7 +65,7 @@ export function codeBlocksOf(html: string): string[] {
 }
 
 type Reader = { readMemberUrn: (doc: unknown) => string | null };
-let cached: { src: string; reader: Reader } | null = null;
+let cached: { src: string; reader: Reader; sandbox: Record<string, unknown> } | null = null;
 
 /** THE reader, loaded into a vm context with no page: only its pure functions are used. */
 function readerOf(readerScript: () => string | null): Reader | null {
@@ -67,7 +78,7 @@ function readerOf(readerScript: () => string | null): Reader | null {
     vm.runInContext(src, sandbox, { timeout: 2_000 });
     const r = sandbox.omnivyraSalesNavReader as Reader | undefined;
     if (!r || typeof r.readMemberUrn !== 'function') return null;
-    cached = { src, reader: r };
+    cached = { src, reader: r, sandbox };
     return r;
   } catch {
     return null;
@@ -81,17 +92,34 @@ export function memberFromServerBytes(
   if (!bytes) return null;
   const reader = readerOf(readerScript);
   if (!reader) return null;
-  const texts = [
+  const all = [
     ...(typeof bytes.documentHtml === 'string' ? codeBlocksOf(bytes.documentHtml) : []),
-    ...(Array.isArray(bytes.meJson) ? bytes.meJson.filter((t) => typeof t === 'string' && t.length <= SERVER_BYTES_MAX_CHARS) : []),
+    ...(Array.isArray(bytes.meJson) ? bytes.meJson.filter((t) => typeof t === 'string') : []),
   ];
+  // bounded BEFORE parsing (re-review LOW 4)
+  const texts: string[] = [];
+  let total = 0;
+  for (const t of all) {
+    if (t.length > IDENTITY_BLOCK_MAX_CHARS || !t.includes('fsd_profile')) continue;
+    if (total + t.length > IDENTITY_TOTAL_MAX_CHARS) break;
+    total += t.length;
+    texts.push(t);
+  }
   if (texts.length === 0) return null;
-  const doc = { querySelectorAll: (sel: string) => (sel === 'code' ? texts.map((t) => ({ textContent: t })) : []) };
+  const sandbox = cached?.sandbox;
+  if (!sandbox) return null;
+  sandbox.__omnivyraIdentityTexts = texts;
   try {
-    const v = reader.readMemberUrn(doc);
+    // the reader's rule runs INSIDE the vm, under a CPU timeout
+    const v = vm.runInContext(
+      "omnivyraSalesNavReader.readMemberUrn({ querySelectorAll: function (s) { return s === 'code' ? __omnivyraIdentityTexts.map(function (t) { return { textContent: t }; }) : []; } })",
+      sandbox, { timeout: IDENTITY_EVAL_TIMEOUT_MS },
+    );
     return typeof v === 'string' ? v : null;
   } catch {
-    return null;
+    return null;                                              // a timeout or any error: no identity (fail closed)
+  } finally {
+    delete sandbox.__omnivyraIdentityTexts;
   }
 }
 

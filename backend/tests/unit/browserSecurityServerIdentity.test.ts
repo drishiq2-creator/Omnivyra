@@ -2,7 +2,7 @@
  * Agent E (security review MEDIUM 2) - the member read from the SERVER's bytes in Node (browserSecurity/serverIdentity)
  * and its reconciliation with the untrusted DOM-derived member. PURE. Every refusal has an accepted CONTROL.
  */
-import { codeBlocksOf, decodeHtmlEntities, memberFromServerBytes, reconcileMember } from '../../services/browserSecurity/serverIdentity';
+import { codeBlocksOf, decodeHtmlEntities, IDENTITY_BLOCK_MAX_CHARS, memberFromServerBytes, reconcileMember } from '../../services/browserSecurity/serverIdentity';
 import { validateWorkerReadJson } from '../../services/browserSecurity/pageReadResult';
 
 const A = 'urn:li:fsd_profile:ACoAAAboundMember0001';
@@ -35,6 +35,28 @@ describe('memberFromServerBytes: THE reader rule over the server bytes', () => {
   it('codeBlocksOf / decodeHtmlEntities', () => {
     expect(codeBlocksOf('<code a="1">&quot;x&quot;</code><CODE>&#x41;&#66;</CODE>')).toEqual(['"x"', 'AB']);
     expect(decodeHtmlEntities('&lt;&gt;&amp;&apos;&#39;&bogus;')).toBe("<>&''&bogus;");
+  });
+});
+
+describe('re-review LOW 4: the identity work is bounded before parsing and in time', () => {
+  it('a block over the per-block cap is ignored before JSON.parse; control: the same record under the cap is read', () => {
+    const padded = (n: number) => JSON.stringify({ data: { $type: 'com.linkedin.voyager.common.Me', dashEntityUrn: A }, pad: 'x'.repeat(n) });
+    expect(memberFromServerBytes({ documentHtml: null, meJson: [padded(IDENTITY_BLOCK_MAX_CHARS)] })).toBeNull();
+    expect(memberFromServerBytes({ documentHtml: null, meJson: [padded(1_000)] })).toBe(A);
+  });
+  it('blocks that never mention fsd_profile are skipped before parsing (thousands of large decoys cost no parse)', () => {
+    const decoy = JSON.stringify({ data: { $type: 'x', blob: 'y'.repeat(1_000_000) } });
+    const t = Date.now();
+    expect(memberFromServerBytes({ documentHtml: null, meJson: Array.from({ length: 50 }, () => decoy).concat([me(A)]) })).toBe(A);
+    expect(Date.now() - t).toBeLessThan(2_000);
+  });
+  it('a pathological body is bounded in TIME (the vm timeout): worst case well under the drive budget, answer null or a member, never a hang', () => {
+    // many deep candidate records, each mentioning fsd_profile, up to the total cap
+    const deep = (i: number) => `{"data":{"$type":"com.linkedin.voyager.common.Me","dashEntityUrn":"urn:li:fsd_profile:ACoAAAx${i}"},"included":[${'{"a":1},'.repeat(150_000)}{"a":1}]}`;
+    const t = Date.now();
+    const out = memberFromServerBytes({ documentHtml: null, meJson: Array.from({ length: 6 }, (_x, i) => deep(i)) });
+    expect(Date.now() - t).toBeLessThan(3_000);
+    expect(out === null || typeof out === 'string').toBe(true);
   });
 });
 
