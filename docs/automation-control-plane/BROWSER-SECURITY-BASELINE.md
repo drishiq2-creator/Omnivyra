@@ -81,7 +81,7 @@ in the worker image's CMD path; out of the baseline except that the soak harness
 | `backend/tests/unit/salesNavPlaywrightSynthetic.test.ts:269` | synthetic reader | fixtures |
 | `backend/tests/unit/browserLauncher.test.ts:100-279` | fake `chromium.launch` doubles | none |
 | `backend/tests/unit/rpaSessionIdentity.test.ts:36`, `rpaSessionStoreReview2.test.ts:86`, `rpaTenantSessionStore.test.ts:109` | `launchBrowser` mocked onto a double | none |
-| `backend/tests/unit/browserSecurityLaunchBaseline.test.ts` (new) | `PW.chromium.launch` with the baseline values, and a control without proxy | loopback only |
+| `backend/tests/unit/browserSecurityLaunchBaselineChromium.test.ts` (new; split from `browserSecurityLaunchBaseline.test.ts` in 3a7d3da8b) | `PW.chromium.launch` with the baseline values, and a control without proxy | loopback only |
 | `tests/auth/authTestHarness.ts:172` | auth E2E harness (outside `backend/`) | test env |
 
 ### 2.3 Reconciliation with PR #480 (GI-NEW-1, `fix/gi-new1-playwright-sigterm-20261128` @ 771ac1055)
