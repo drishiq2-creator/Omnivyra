@@ -24,7 +24,7 @@ const audits: any[] = [];
 jest.mock('../../services/auditLoggingService', () => ({ logAuditEvent: async (e: unknown) => { audits.push(e); } }));
 
 import { checkOutreachSafeguard } from '../../services/outreachSafeguard/outreachSafeguard';
-import { normalizeOutreachText, outreachMessageHash } from '../../services/outreachSafeguard/outreachSafeguardPolicy';
+import { canonicalProfileUrl, normalizeOutreachText, outreachMessageHash, recipientKey } from '../../services/outreachSafeguard/outreachSafeguardPolicy';
 
 const ORG_A = '00000000-0000-4000-8000-0000000000a1';
 const ORG_B = '00000000-0000-4000-8000-0000000000b1';
@@ -306,6 +306,79 @@ describe('A9 fail-closed and the switch', () => {
     } finally {
       if (prev === undefined) delete process.env.OUTREACH_RECIPIENT_SAFEGUARD_ENFORCED; else process.env.OUTREACH_RECIPIENT_SAFEGUARD_ENFORCED = prev;
     }
+  });
+});
+
+describe('review R-5: a prior whose action row is missing is NOT proven unsent', () => {
+  it('a reservation without its community_ai_actions row blocks the same text (PRIOR_SEND_OUTCOME_UNKNOWN) and is not released', async () => {
+    const first = replyDm('Sending those details across now.');
+    expect(await check(first, 'manual')).toMatchObject({ allowed: true });
+    // no setActionRow: the row the reservation points at is absent
+    advance(600);
+    expect(await check(replyDm('Sending those details across now.'), 'manual'))
+      .toMatchObject({ allowed: false, code: 'PRIOR_SEND_OUTCOME_UNKNOWN', priorActionId: first.id });
+    expect(fakeDb.tables.outreach_recipient_sends.find((r) => r.action_id === first.id && r.decision === 'allowed'))
+      .toMatchObject({ released_at: null });
+  });
+
+  it('CONTROL: the same prior with a present, proven-unsent row is released and does not block', async () => {
+    const first = replyDm('Sending those details across now.');
+    await check(first, 'manual');
+    deliver(first, 'failed', { execution_result: { source: 'extension', error: 'COMPOSER_NOT_FOUND', response: {} } });
+    advance(600);
+    expect(await check(replyDm('Sending those details across now.'), 'manual')).toMatchObject({ allowed: true });
+  });
+});
+
+describe('review R-6: no identity of the recipient is ever dropped', () => {
+  const GROUP = '44444444-4444-4444-8444-444444444444';
+  const GROUP_PT = '2-R1JPVVBUSFJFQUQ5OQ';
+  /** A group thread with `n` participants (each a distinct person the DM reaches). */
+  function groupThread(n: number): string[] {
+    fakeDb.tables.engagement_threads.push({ id: GROUP, organization_id: ORG_A, platform_thread_id: GROUP_PT });
+    const urls: string[] = [];
+    for (let i = 0; i < n; i += 1) {
+      const url = `https://www.linkedin.com/in/participant-${i}`;
+      urls.push(url);
+      fakeDb.tables.engagement_messages.push({
+        id: uuid(), organization_id: ORG_A, thread_id: GROUP, platform: 'linkedin', platform_message_id: `urn:li:msg:g-${i}`,
+        direction: 'incoming', content: `hello ${i}`, raw_payload: { sender_profile_url: url }, author_id: null,
+        platform_created_at: new Date(clock - 90_000_000 - i).toISOString(), created_at: new Date(clock - 90_000_000 - i).toISOString(),
+      });
+    }
+    return urls;
+  }
+  const groupDm = (text: string) => ({
+    id: uuid(), organization_id: ORG_A, platform: 'linkedin', action_type: 'dm',
+    target_id: `https://www.linkedin.com/messaging/thread/${GROUP_PT}/`, suggested_text: text, metadata: null,
+  });
+
+  it('20 identities: a prior send recorded under the LAST-sorting person key (rank >= 20) is still found', async () => {
+    const urls = groupThread(20);
+    const lastKey = urls.map((u) => recipientKey('linkedin', 'person_url', canonicalProfileUrl(u) as string)).sort().at(-1) as string;
+    const priorId = uuid();
+    const text = 'Sending those details across now.';
+    fakeDb.tables.outreach_recipient_sends.push({
+      id: uuid(), organization_id: ORG_A, channel: 'linkedin', action_id: priorId, recipient_keys: [lastKey],
+      message_hash: outreachMessageHash(ORG_A, text), source: 'manual', decision: 'allowed', code: 'ALLOWED_FIRST_CONTACT',
+      created_at: new Date(clock - 600_000).toISOString(), released_at: null, release_reason: null,
+    });
+    setActionRow({ id: priorId, organization_id: ORG_A, status: 'executed' });
+    expect(await check(groupDm(text), 'manual')).toMatchObject({ allowed: false, code: 'DUPLICATE_MESSAGE', priorActionId: priorId });
+  });
+
+  it('CONTROL: without that prior the same DM is allowed (all identities are reserved, none truncated)', async () => {
+    groupThread(20);
+    const a = groupDm('Sending those details across now.');
+    expect(await check(a, 'manual')).toMatchObject({ allowed: true });
+    expect(liveReservations(ORG_A)[0].recipient_keys.length).toBeGreaterThanOrEqual(20);
+  });
+
+  it('more than 64 identities is refused OUTREACH_SAFEGUARD_UNAVAILABLE, never truncated', async () => {
+    groupThread(70);
+    expect(await check(groupDm('hello all'), 'manual'))
+      .toMatchObject({ allowed: false, code: 'OUTREACH_SAFEGUARD_UNAVAILABLE', reason: 'too_many_recipient_identities' });
+    expect(liveReservations(ORG_A)).toHaveLength(0);
   });
 });
 
