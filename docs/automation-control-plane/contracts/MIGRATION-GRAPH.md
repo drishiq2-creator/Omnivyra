@@ -8,6 +8,11 @@ Written 2026-11-29, phase 1 (investigation only). No migration was edited, repla
 Every "applied" statement below names its evidence. Where the evidence is a session note and not a catalog
 read, it says so; the D4 count-only queries (Q7 to Q11) are the way to turn those notes into proof.
 
+**Round 4 (2026-11-29, @ 69eefa570):** the final review of all 12 programme files, the two post-approval changes
+(020 @ e0846f1e8, 040 @ 7d1298f90, both APPROVED), chain run 10 and findings F3-1..F3-3 are in
+`../MIGRATION-FINAL-REVIEW.md`. Deploy order and compatibility: `../RELEASE-COMPATIBILITY-MATRIX.md`. Round-4 slots
+20270315000090 (Agent A), 100 (Agent B), 110 (Agent D) are allocated by the ownership register.
+
 ## 1. Applied status (read this first)
 
 | Version | Object | On `origin/main` (d9d047ae8) | Applied in Production | Evidence |
