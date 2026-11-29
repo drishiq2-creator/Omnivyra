@@ -86,18 +86,24 @@ const channelOf = (platform: unknown): string | null => {
  */
 export const OUTREACH_UNAVAILABLE_DETERMINISTIC: ReadonlySet<string> = new Set([
   'invalid_request',              // org / action id not a uuid, or no usable channel: the row itself is malformed
-  'recipient_unresolved',         // no identity at all (no target, no metadata): nothing to coordinate on
+  // review M-3: only when the row has NO lookup input at all (no target_id, no metadata thread id / url): every store
+  // lookup in resolveRecipient keys off those inputs, so no later sync can ever give this row an identity
+  'recipient_unresolved',
   'too_many_recipient_identities', // > OUTREACH_MAX_RECIPIENT_KEYS identities (R-6): refused, never truncated
-  'history_too_large',            // > OUTREACH_HISTORY_CAP live reservations for this person in the window
 ]);
 export const OUTREACH_UNAVAILABLE_TRANSIENT: ReadonlySet<string> = new Set([
   'ledger_unreadable', 'policy_unreadable', 'recipient_unreadable', 'prior_actions_unreadable', 'commit_failed', 'threw',
+  // review M-3: the live-reservation count falls as the lookback window expires - a later retry can pass
+  'history_too_large',
+  // review M-3: there IS a lookup input but nothing resolved yet - a later metadata / thread sync can resolve it
+  // (unreachable today: any target or metadata thread id adds a key itself; kept so the class is never guessed)
+  'recipient_unresolved_retryable',
 ]);
 const unavailable = (reason: string): OutreachSafeguardDecision =>
   ({ allowed: false, code: OUTREACH_UNAVAILABLE_CODE, reason, message: outreachRefusalMessage(OUTREACH_UNAVAILABLE_CODE, null),
      deterministic: OUTREACH_UNAVAILABLE_DETERMINISTIC.has(reason) });
 
-type Resolved = { keys: Map<string, RecipientKeyKind>; inbound: Array<{ atMs: number; hash: string }> };
+type Resolved = { keys: Map<string, RecipientKeyKind>; inbound: Array<{ atMs: number; hash: string }>; lookupInputs: number };
 
 /** Every identity of the person this DM reaches + the person's own recent messages. null = a read failed. */
 async function resolveRecipient(org: string, channel: string, action: OutreachActionInput, table: (n: string) => any): Promise<Resolved | null> {
@@ -152,7 +158,7 @@ async function resolveRecipient(org: string, channel: string, action: OutreachAc
       if (!self && Number.isFinite(atMs)) inbound.push({ atMs, hash: outreachMessageHash(org, stripSenderColonPrefix(m.content)) });
     }
   }
-  return { keys, inbound };
+  return { keys, inbound, lookupInputs: threadCandidates.length + (target ? 1 : 0) };
 }
 
 /** Certainty of each earlier reserved send (its action row). 'not_sent' = proven unsent: released, counts for nothing. */
@@ -208,7 +214,7 @@ export async function checkOutreachSafeguard(
 
     const recipient = await resolveRecipient(org, channel, action, table);
     if (!recipient) return unavailable('recipient_unreadable');
-    if (recipient.keys.size === 0) return unavailable('recipient_unresolved');
+    if (recipient.keys.size === 0) return unavailable(recipient.lookupInputs === 0 ? 'recipient_unresolved' : 'recipient_unresolved_retryable');
     if (recipient.keys.size > OUTREACH_MAX_RECIPIENT_KEYS) return unavailable('too_many_recipient_identities');
     const keys = [...recipient.keys.keys()].sort();
 

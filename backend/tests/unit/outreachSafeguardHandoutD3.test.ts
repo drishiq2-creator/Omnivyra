@@ -57,6 +57,7 @@ jest.mock('../../services/auditLoggingService', () => ({ logAuditEvent: jest.fn(
 
 import commandsRoute from '../../../pages/api/extension/commands';
 import { checkOutreachSafeguard } from '../../services/outreachSafeguard/outreachSafeguard';
+import { recipientKey, outreachMessageHash } from '../../services/outreachSafeguard/outreachSafeguardPolicy';
 
 const THREAD_URL = 'https://www.linkedin.com/messaging/thread/2-SEFORE9VVQxMjM0/';
 let n = 0;
@@ -192,6 +193,33 @@ describe('review N-2: deterministic vs transient OUTREACH_SAFEGUARD_UNAVAILABLE 
     expect(fakeDb.tables.community_ai_actions.find((x) => x.id === r.id)).toMatchObject({ status: 'pending', dispatch_lease_id: null });
     delete fakeDb.failures.outreach_recipient_sends;
     expect(await poll()).toEqual([r.id]);
+  });
+});
+
+describe('review M-3 + lost-response at the hand-out', () => {
+  it('history_too_large is transient: the row stays pending and unclaimed, nothing is settled', async () => {
+    const key = recipientKey('linkedin', 'platform_thread', '2-SEFORE9VVQxMjM0');
+    for (let i = 0; i < 201; i += 1) {
+      fakeDb.tables.outreach_recipient_sends.push({
+        id: `l-${i}`, organization_id: ORG, channel: 'linkedin', action_id: `00000000-0000-4000-a000-${String(i).padStart(12, '0')}`,
+        recipient_keys: [key], message_hash: outreachMessageHash(ORG, `m${i}`), source: 'manual', decision: 'allowed',
+        code: 'ALLOWED_FIRST_CONTACT', created_at: new Date(clock - 60_000 - i).toISOString(), released_at: null, release_reason: null,
+      });
+    }
+    const r = pendingDm();
+    setActionRow(r);
+    expect(await poll()).toEqual([]);
+    expect(persisted).toHaveLength(0);
+    expect(fakeDb.tables.community_ai_actions.find((x) => x.id === r.id)).toMatchObject({ status: 'pending', dispatch_lease_id: null });
+  });
+
+  it('a row whose OWN outcome is unknown never reaches the safeguard: skipped/OUTCOME_UNKNOWN and an expired-lease pending row are not selected', async () => {
+    const unknown = pendingDm({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' });
+    const lapsed = pendingDm({ dispatch_lease_id: 'lease-old', dispatch_lease_expires_at: new Date(clock - 60_000).toISOString() });
+    setActionRow(unknown); setActionRow(lapsed);
+    expect(await poll()).toEqual([]);
+    expect(persisted).toHaveLength(0);
+    expect(fakeDb.queried).not.toContain('outreach_recipient_sends');
   });
 });
 
