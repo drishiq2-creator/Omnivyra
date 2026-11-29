@@ -387,7 +387,8 @@ describe('review R-6: no identity of the recipient is ever dropped', () => {
 
 describe('review N-2: every UNAVAILABLE reason is classified, and the executor follows the class', () => {
   const src = readFileSync(join(__dirname, '../../services/outreachSafeguard/outreachSafeguard.ts'), 'utf8');
-  const reasons = [...new Set([...src.matchAll(/unavailable\('([a-z_]+)'\)/g)].map((m) => m[1]))];
+  // every quoted reason inside an unavailable(...) call (a ternary names two)
+  const reasons = [...new Set([...src.matchAll(/unavailable\(([^;]*?)\);/g)].flatMap((m) => [...m[1].matchAll(/'([a-z_]+)'/g)].map((x) => x[1])))];
 
   it('every reason the module can return is in exactly one class (deterministic | transient)', () => {
     const det = (safeguardModule as any).OUTREACH_UNAVAILABLE_DETERMINISTIC as Set<string>;
@@ -404,6 +405,43 @@ describe('review N-2: every UNAVAILABLE reason is classified, and the executor f
     const det = await check({ ...replyDm('x'), id: 'not-a-uuid' }, 'manual');
     expect(det).toMatchObject({ code: 'OUTREACH_SAFEGUARD_UNAVAILABLE', reason: 'invalid_request', deterministic: true });
     expect(outreachRefusalExecutionResult(det as any)).toMatchObject({ status: 'skipped', reason: 'OUTREACH_SAFEGUARD_UNAVAILABLE' });
+  });
+});
+
+describe('review M-3: a reason that a later retry could change is TRANSIENT', () => {
+  const threadKey = () => recipientKey('linkedin', 'platform_thread', PLATFORM_THREAD);
+  function crowdLedger(n: number) {
+    for (let i = 0; i < n; i += 1) {
+      fakeDb.tables.outreach_recipient_sends.push({
+        id: uuid(), organization_id: ORG_A, channel: 'linkedin', action_id: uuid(), recipient_keys: [threadKey()],
+        message_hash: outreachMessageHash(ORG_A, `m${i}`), source: 'manual', decision: 'allowed', code: 'ALLOWED_FIRST_CONTACT',
+        created_at: new Date(clock - 60_000 - i).toISOString(), released_at: null, release_reason: null,
+      });
+    }
+  }
+
+  it('history_too_large (> 200 live reservations) is transient: the executor answer is retryable failed', async () => {
+    crowdLedger(201);
+    const d = await check(replyDm('hello'), 'manual');
+    expect(d).toMatchObject({ code: 'OUTREACH_SAFEGUARD_UNAVAILABLE', reason: 'history_too_large', deterministic: false });
+    expect(outreachRefusalExecutionResult(d as any)).toMatchObject({ status: 'failed' });
+  });
+
+  it('recipient_unresolved is deterministic ONLY with no lookup input at all (no target, no metadata thread)', async () => {
+    const d = await check({ ...replyDm('hello'), target_id: null, metadata: null }, 'manual');
+    expect(d).toMatchObject({ code: 'OUTREACH_SAFEGUARD_UNAVAILABLE', reason: 'recipient_unresolved', deterministic: true });
+    expect(outreachRefusalExecutionResult(d as any)).toMatchObject({ status: 'skipped' });
+  });
+});
+
+describe('lost-response: the safeguard never refuses an action over its OWN earlier send', () => {
+  it('an action already reserved, whose own row is now skipped / OUTCOME_UNKNOWN, answers ALLOWED_SAME_ACTION (no refusal row, no settle)', async () => {
+    const a = replyDm('Sending those details across now.');
+    await check(a, 'manual');
+    deliver(a, 'skipped', { skip_reason: 'OUTCOME_UNKNOWN' });
+    const before = fakeDb.tables.outreach_recipient_sends.length;
+    expect(await check(a, 'manual')).toMatchObject({ allowed: true, code: 'ALLOWED_SAME_ACTION' });
+    expect(fakeDb.tables.outreach_recipient_sends.length).toBe(before);
   });
 });
 
