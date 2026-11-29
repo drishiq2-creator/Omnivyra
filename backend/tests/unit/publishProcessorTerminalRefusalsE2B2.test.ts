@@ -329,6 +329,41 @@ describe('E2-B2 — readiness refusal (Step 4b) is terminal', () => {
   });
 });
 
+describe('E2-B2 — readiness refusal notifies the user exactly once', () => {
+  test('attempt 1 readiness refusal creates ONE post_publish_failed notification, no "sent" claim', async () => {
+    readiness = { ok: false, code: 'PLATFORM_UNSUPPORTED', message: 'Reddit is not ready for publishing', warnings: [] };
+    seedPost('sp-n');
+    seedJob('qj-n', 'sp-n');
+
+    await runAndCatch('qj-n', 'sp-n');
+
+    const calls = (createUserNotification as jest.Mock).mock.calls;
+    expect(calls).toHaveLength(1);
+    const n = calls[0][0];
+    expect(n).toMatchObject({
+      userId: USER,
+      type: 'post_publish_failed',
+      metadata: expect.objectContaining({ scheduled_post_id: 'sp-n', error_code: 'PLATFORM_UNSUPPORTED' }),
+    });
+    expect(n.message).toContain('Reddit is not ready for publishing');
+    expect(`${n.title} ${n.message}`).not.toMatch(/\bsent\b/i);
+  });
+
+  test('a re-delivery after exhaustion does not notify again', async () => {
+    readiness = { ok: false, code: 'PLATFORM_UNSUPPORTED', message: 'not ready', warnings: [] };
+    seedPost('sp-n2');
+    seedJob('qj-n2', 'sp-n2');
+    await runAndCatch('qj-n2', 'sp-n2');
+    expect(createUserNotification).toHaveBeenCalledTimes(1);
+    expect(qjob('qj-n2').retry_state).toBe('exhausted');
+
+    // Same job id delivered again (stalled re-delivery), refusal still in force.
+    const again = await runAndCatch('qj-n2', 'sp-n2');
+    expect(again).toBeUndefined(); // refused at Step 1, nothing re-run
+    expect(createUserNotification).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('E2-B2 — adapter retryable:false not-created refusal is terminal', () => {
   test('MEDIA_WOULD_BE_STRIPPED (retryable:false) throws UnrecoverableError; post failed; exhausted; user told on attempt 1', async () => {
     platformResult = {

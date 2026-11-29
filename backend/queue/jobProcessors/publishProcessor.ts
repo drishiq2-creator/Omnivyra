@@ -708,6 +708,19 @@ async function processPublishJobInner(params: {
       await createQueueJobLog(jobId as string, 'warn', 'Publish blocked: readiness validation failed', {
         code: pubReadiness.code, platform: scheduledPost.platform,
       });
+      // E2-B2: terminal, so this is the ONLY delivery that will report it (a
+      // re-delivery is refused at Step 1 once retry_state is 'exhausted') —
+      // tell the user now, once. Same helper/shape as the catch below. Best-effort.
+      await createUserNotification({
+        userId: user_id,
+        type: 'post_publish_failed',
+        title: 'Post failed to publish',
+        message: `Your ${scheduledPost.platform ?? 'social'} post couldn't be published: ${pubReadiness.message}`,
+        metadata: {
+          scheduled_post_id, platform: scheduledPost.platform, error_code: pubReadiness.code,
+          dedupe_key: `${scheduledPost.platform}|${pubReadiness.code}|${scheduled_post_id}`,
+        },
+      }).catch(() => {});
       // E2-B2: deterministic (same post + platform + config = same answer), so
       // TERMINAL: UnrecoverableError stops BullMQ's retries; retry_state -> 'exhausted'.
       const blockedError: any = new UnrecoverableError(pubReadiness.code);
