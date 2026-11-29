@@ -15,6 +15,14 @@
 
 import React from 'react';
 import type { PlatformHealth, EgressStatus, IngressStatus, ActionKey } from '@/hooks/useEngagementPlatformHealth';
+import { RPA_LOGIN_DISABLED } from '@/backend/services/rpaWorker/rpaLoginBlock';
+
+/**
+ * Release UI acceptance (2026-11-29): browser-automation sign-in is switched off in code (rpaLoginBlock.ts, owner
+ * decision #17; /api/rpa/auth/start|complete|save-session answer 410). The strip used to offer "Connect RPA" anyway,
+ * and the click ended in "Extension not loaded" - the wrong reason. While the block is on, the strip says why instead.
+ */
+export const RPA_LOGIN_DISABLED_NOTICE = 'RPA sign-in is turned off until encrypted session storage ships.';
 
 const PLATFORM_LABEL: Record<string, string> = {
   linkedin:  'LinkedIn',
@@ -206,7 +214,12 @@ export function PlatformHealthStrip({
             Not authenticated — admin configured but no live token
           </span>
         )}
-        {needsRpaSession && (
+        {needsRpaSession && RPA_LOGIN_DISABLED && (
+          <span className="ml-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5 bg-slate-100 text-slate-600 border border-slate-200 text-[11px]" data-testid="rpa-login-disabled">
+            {RPA_LOGIN_DISABLED_NOTICE}
+          </span>
+        )}
+        {needsRpaSession && !RPA_LOGIN_DISABLED && (
           <RpaConnectButton
             platform={selected.platform}
             organizationId={organizationId}
