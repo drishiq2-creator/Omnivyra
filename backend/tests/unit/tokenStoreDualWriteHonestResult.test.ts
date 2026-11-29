@@ -24,6 +24,8 @@ let relaxedResult: DbResult = { data: null, error: null };
 let insertResult: DbResult = { data: { id: 'acct-new' }, error: null };
 /** Result of the dualWrite UPDATE (first update call); later updates (setToken) succeed unless tokenWriteError. */
 let accountUpdateResult: DbResult = { error: null };
+/** Rows the dualWrite UPDATE reports via `.select('id')`; undefined = echo the matched id. */
+let accountUpdateRows: Row[] | undefined;
 let tokenWriteError: { message: string } | null = null;
 let insertThrows = false;
 let lookupCall = 0;
@@ -49,9 +51,16 @@ jest.mock('../../db/writeOwner', () => ({
         const isTokenWrite = Object.prototype.hasOwnProperty.call(payload, 'access_token');
         const isLifecycleReset = !isTokenWrite && !Object.prototype.hasOwnProperty.call(payload, 'is_active');
         return {
-          eq: () => Promise.resolve(
-            isTokenWrite ? { error: tokenWriteError } : isLifecycleReset ? { error: null } : accountUpdateResult,
-          ),
+          eq: (_col: string, id: string) => {
+            const base = isTokenWrite ? { error: tokenWriteError } : isLifecycleReset ? { error: null } : accountUpdateResult;
+            // Awaitable directly (setToken) AND chainable with .select('id') (the dualWrite UPDATE).
+            const p: any = Promise.resolve(base);
+            p.select = async () => ({
+              ...base,
+              data: base.error ? null : (accountUpdateRows ?? [{ id }]),
+            });
+            return p;
+          },
         };
       },
       insert: (payload: Row) => {
@@ -77,6 +86,7 @@ beforeEach(() => {
   relaxedResult = { data: null, error: null };
   insertResult = { data: { id: 'acct-new' }, error: null };
   accountUpdateResult = { error: null };
+  accountUpdateRows = undefined;
   tokenWriteError = null;
   insertThrows = false;
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -177,6 +187,48 @@ describe('UPDATE path (existing row)', () => {
     const r = await connect('reddit');
     expect(r).toMatchObject({ ok: false, reason: 'update_failed' });
     expect(tokenWrites()).toHaveLength(0);
+  });
+});
+
+describe('UPDATE path: confirmed row and token write (EXT01 E1 follow-up)', () => {
+  it('CRITICAL: an UPDATE that matches 0 rows (null error) is update_no_row and the token is not written', async () => {
+    strictResult = { data: { id: 'acct-1' }, error: null };
+    accountUpdateRows = [];
+    const r = await connect('linkedin');
+    expect(updates.some((u) => u.is_active === true)).toBe(true); // the update was attempted
+    expect(r).toMatchObject({ ok: false, reason: 'update_no_row' });
+    expect(tokenWrites()).toHaveLength(0);
+  });
+
+  it('CRITICAL: an UPDATE returning a row with no id (null error) is not success either', async () => {
+    strictResult = { data: { id: 'acct-1' }, error: null };
+    accountUpdateRows = [{}];
+    const r = await connect('linkedin');
+    expect(r).toMatchObject({ ok: false, reason: 'update_no_row' });
+    expect(tokenWrites()).toHaveLength(0);
+  });
+
+  it('CONTROL: an UPDATE that confirms the row id returns ok:true with THAT id', async () => {
+    strictResult = { data: { id: 'acct-1' }, error: null };
+    accountUpdateRows = [{ id: 'acct-1' }];
+    const r = await connect('linkedin');
+    expect(r).toEqual({ ok: true, socialAccountId: 'acct-1', op: 'update' });
+    expect(tokenWrites()).toHaveLength(1);
+  });
+
+  it('CRITICAL: a token write failure after a confirmed UPDATE is token_write_failed, never ok', async () => {
+    strictResult = { data: { id: 'acct-1' }, error: null };
+    tokenWriteError = { message: 'update failed' };
+    const r = await connect('reddit');
+    expect(tokenWrites()).toHaveLength(1); // setToken ran and its write failed
+    expect(r).toMatchObject({ ok: false, reason: 'token_write_failed' });
+  });
+
+  it('CONTROL: the same UPDATE with a successful token write is ok:true', async () => {
+    strictResult = { data: { id: 'acct-1' }, error: null };
+    tokenWriteError = null;
+    const r = await connect('reddit');
+    expect(r).toMatchObject({ ok: true, op: 'update' });
   });
 });
 

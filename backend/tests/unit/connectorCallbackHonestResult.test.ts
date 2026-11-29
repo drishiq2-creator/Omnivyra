@@ -25,7 +25,8 @@ jest.mock('../../auth/oauthCredentialResolver', () => ({
 }));
 const mockLogOAuthEvent = jest.fn();
 jest.mock('../../auth/oauthTelemetry', () => ({ logOAuthEvent: (...a: unknown[]) => mockLogOAuthEvent(...a), safeHost: () => 'localhost' }));
-jest.mock('../../services/platformTokenService', () => ({ saveToken: jest.fn(async () => undefined) }));
+const mockSaveToken = jest.fn(async (..._a: unknown[]) => undefined);
+jest.mock('../../services/platformTokenService', () => ({ saveToken: (...a: unknown[]) => mockSaveToken(...a) }));
 const mockDualWrite = jest.fn();
 jest.mock('../../auth/tokenStore', () => ({ dualWriteSocialAccount: (...a: unknown[]) => mockDualWrite(...a) }));
 jest.mock('../../auth/oauthScopePersistence', () => ({
@@ -56,6 +57,7 @@ beforeEach(() => {
   });
   fetchMock.mockClear();
   mockDualWrite.mockReset();
+  mockSaveToken.mockClear();
   mockSyncIg.mockClear();
   mockLogOAuthEvent.mockClear();
   jest.spyOn(console, 'info').mockImplementation(() => undefined);
@@ -107,6 +109,31 @@ describe.each(['meta', 'linkedin', 'reddit'])('/api/community-ai/connectors/%s/c
     const r = await callback(p);
     expect(String(r.redirect)).toMatch(/error=/);
     expect(String(r.redirect)).not.toMatch(/status=success/);
+  });
+});
+
+// EXT01 E1 follow-up: community_ai_platform_tokens.connected_by_user_id is disconnect
+// authority and selects whose social_accounts a disconnect wipes. saveToken is an upsert
+// with no pre-image, so it is written only AFTER a confirmed social_accounts write.
+describe.each(['meta', 'linkedin', 'reddit'])('%s: no leftover connector authority after a failed write', (p) => {
+  it('CRITICAL: a failed social_accounts write never calls saveToken (connected_by_user_id untouched)', async () => {
+    mockDualWrite.mockResolvedValue({ ok: false, reason: 'insert_failed', message: 'x' });
+    const r = await callback(p);
+    expect(mockDualWrite).toHaveBeenCalledTimes(1); // the failing write ran
+    expect(String(r.redirect)).toMatch(/error=/);
+    expect(mockSaveToken).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL: a confirmed write records the connector metadata for the session user, after the write', async () => {
+    mockDualWrite.mockResolvedValue({ ok: true, socialAccountId: 'acct-1', op: 'update' });
+    const r = await callback(p);
+    expect(String(r.redirect)).toMatch(/status=success/);
+    expect(mockSaveToken).toHaveBeenCalled();
+    for (const call of mockSaveToken.mock.calls) {
+      expect((call[3] as { connected_by_user_id?: string }).connected_by_user_id).toBe(USER_A);
+    }
+    // ordering: the first saveToken happened after the dual-write
+    expect(mockSaveToken.mock.invocationCallOrder[0]).toBeGreaterThan(mockDualWrite.mock.invocationCallOrder[0]);
   });
 });
 

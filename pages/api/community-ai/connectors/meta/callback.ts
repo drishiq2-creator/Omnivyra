@@ -190,15 +190,6 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       connected_by_user_id: access.userId,
     };
 
-    // Save to engagement layer (community_ai_platform_tokens).
-    // Launch gate (b3, 11-18): WhatsApp is NOT connected while it is disabled. Facebook and Instagram
-    // connect exactly as before; only the WhatsApp token save is skipped.
-    await Promise.all([
-      saveToken(tenantId, organizationId, 'facebook', tokenPayload),
-      saveToken(tenantId, organizationId, 'instagram', tokenPayload),
-      ...(isWhatsAppEnabled() ? [saveToken(tenantId, organizationId, 'whatsapp', tokenPayload)] : []),
-    ]);
-
     // Dual-write Facebook to publishing layer (social_accounts).
     // Instagram is intentionally NOT dual-written here — its row needs the IG
     // Business account ID as platform_user_id (not the FB user ID), and the IG
@@ -244,10 +235,25 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // Do NOT derive Instagram/Threads rows below: they would have no Facebook parent row.
       const message = constraint === 'social_accounts_facebook_token_chk'
         ? 'Facebook was not connected: the Facebook Page token was not obtained, so nothing was saved for publishing. ' +
-          'Connect through the Facebook publishing flow and select a Page. (Connection metadata was recorded; the account is not connected.)'
-        : 'Facebook was not connected: the account could not be saved. Connection metadata was recorded; the account is not connected. Please try again.';
+          'Connect through the Facebook publishing flow and select a Page. The account is not connected.'
+        : 'Facebook was not connected: the account could not be saved, and nothing was recorded. Please try again.';
       return res.redirect(`/community-ai/connectors?error=${encodeURIComponent(message)}`);
     }
+    // EXT01 E1 follow-up: the connector metadata row (community_ai_platform_tokens)
+    // is written only AFTER the social_accounts write is confirmed. Its
+    // connected_by_user_id is disconnect authority and picks whose tokens a
+    // disconnect wipes ([platform].ts); saveToken is an upsert that overwrites it
+    // and returns no pre-image, so a failed connect cannot cleanly undo it.
+    // Writing it last means a failed connect never changes it.
+    // Save to engagement layer (community_ai_platform_tokens).
+    // Launch gate (b3, 11-18): WhatsApp is NOT connected while it is disabled. Facebook and Instagram
+    // connect exactly as before; only the WhatsApp token save is skipped.
+    await Promise.all([
+      saveToken(tenantId, organizationId, 'facebook', tokenPayload),
+      saveToken(tenantId, organizationId, 'instagram', tokenPayload),
+      ...(isWhatsAppEnabled() ? [saveToken(tenantId, organizationId, 'whatsapp', tokenPayload)] : []),
+    ]);
+
 
     // Resolve the real Instagram Business account(s) from Pages and create
     // proper instagram + threads rows. Non-fatal: if the user has no IG-linked

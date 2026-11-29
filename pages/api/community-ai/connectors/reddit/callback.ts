@@ -157,13 +157,6 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const expiresAt =
       expiresIn > 0 ? new Date(Date.now() + expiresIn * 1000).toISOString() : null;
 
-    await saveToken(tenantId, organizationId, 'reddit', {
-      access_token: tokenData.access_token,
-      refresh_token: tokenData.refresh_token || null,
-      expires_at: expiresAt,
-      connected_by_user_id: access!.userId,
-    });
-
     const dualWrite = await dualWriteSocialAccount({
       userId: access!.userId,
       companyId: organizationId,
@@ -193,6 +186,19 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
       return res.redirect(`/community-ai/connectors?error=${encodeURIComponent('Reddit was not connected: the account could not be saved. Please try again.')}`);
     }
+    // EXT01 E1 follow-up: the connector metadata row (community_ai_platform_tokens)
+    // is written only AFTER the social_accounts write is confirmed. Its
+    // connected_by_user_id is disconnect authority and picks whose tokens a
+    // disconnect wipes ([platform].ts); saveToken is an upsert that overwrites it
+    // and returns no pre-image, so a failed connect cannot cleanly undo it.
+    // Writing it last means a failed connect never changes it.
+    await saveToken(tenantId, organizationId, 'reddit', {
+      access_token: tokenData.access_token,
+      refresh_token: tokenData.refresh_token || null,
+      expires_at: expiresAt,
+      connected_by_user_id: access!.userId,
+    });
+
 
     // Phase 0 — persist actually-granted scopes. Reddit returns `scope` as a
     // space-separated string on the token response.

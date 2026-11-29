@@ -209,7 +209,7 @@ export type DualWriteSocialAccountResult =
   | { ok: true; socialAccountId: string; op: 'insert' | 'update' }
   | {
       ok: false;
-      reason: 'lookup_failed' | 'update_failed' | 'insert_failed' | 'insert_constraint' | 'token_write_failed' | 'exception';
+      reason: 'lookup_failed' | 'update_failed' | 'update_no_row' | 'insert_failed' | 'insert_constraint' | 'token_write_failed' | 'exception';
       constraint?: string;
       message: string;
     };
@@ -349,18 +349,29 @@ export async function dualWriteSocialAccount(opts: {
       void scopeList;
       // The UPDATE's error used to be discarded, so a rejected reconnect still
       // reached setToken and the callback reported success. Read it.
-      const { error: updateError } = await ownedDbTable('social_accounts').update(updatePayload).eq('id', existing.id);
+      // `.select('id')` makes the UPDATE report the rows it matched: a null
+      // error with 0 rows (row deleted since the lookup, RLS, wrong id) is not
+      // a write, so it must not reach setToken or report ok:true.
+      const { data: updatedRows, error: updateError } = await ownedDbTable('social_accounts')
+        .update(updatePayload)
+        .eq('id', existing.id)
+        .select('id');
       if (updateError) {
         console.error('[dualWriteSocialAccount] account update failed:', platform, existing.id, updateError.code ?? '', updateError.message);
         return { ok: false, reason: 'update_failed', message: String(updateError.message ?? 'update failed') };
       }
+      const confirmedId = Array.isArray(updatedRows) ? (updatedRows[0] as { id?: string } | undefined)?.id : undefined;
+      if (!confirmedId) {
+        console.error('[dualWriteSocialAccount] account update matched no row:', platform, existing.id);
+        return { ok: false, reason: 'update_no_row', message: 'update matched no row' };
+      }
       try {
-        await setToken(existing.id, token);
+        await setToken(confirmedId, token);
       } catch (tokenErr: any) {
-        console.error('[dualWriteSocialAccount] token write failed:', platform, existing.id, tokenErr?.message);
+        console.error('[dualWriteSocialAccount] token write failed:', platform, confirmedId, tokenErr?.message);
         return { ok: false, reason: 'token_write_failed', message: String(tokenErr?.message ?? 'token write failed') };
       }
-      return { ok: true, socialAccountId: existing.id, op: 'update' };
+      return { ok: true, socialAccountId: confirmedId, op: 'update' };
     } else {
       const encrypted = encryptTokenColumns(token);
       const insertPayload: Record<string, unknown> = {

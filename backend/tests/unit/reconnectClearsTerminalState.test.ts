@@ -39,7 +39,10 @@ jest.mock('../../db/writeOwner', () => ({
       single: async () => ({ data: existingRow }),
       update: (payload: Record<string, unknown>) => {
         updates.push(payload);
-        return { eq: () => Promise.resolve({ error: null }) };
+        // The dualWrite UPDATE chains .select('id') (EXT01 E1); setToken awaits eq() directly.
+        return {
+          eq: (_c: string, id: string) => Object.assign(Promise.resolve({ error: null }), { select: async () => ({ data: [{ id }], error: null }) }),
+        };
       },
       insert: (payload: Record<string, unknown>) => {
         updates.push(payload);
