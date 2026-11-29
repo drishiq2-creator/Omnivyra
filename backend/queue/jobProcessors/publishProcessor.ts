@@ -32,7 +32,7 @@
  * because these paths run in more than one runtime.
  */
 
-import { Job } from 'bullmq';
+import { Job, UnrecoverableError } from 'bullmq';
 import { supabase } from '../../db/supabaseClient';
 import {
   getQueueJob,
@@ -230,7 +230,10 @@ export async function processPublishJob(job: Job<PublishJobData>): Promise<void>
       throw new Error(String(outcome.error));
     }
   } catch (deliveryError) {
-    await recordRetryStateForFailedDelivery(jobId as string, job);
+    // E2-B2: an UnrecoverableError is a deterministic refusal; BullMQ will not
+    // deliver it again, so the row must say 'exhausted', never 'awaiting_retry'
+    // (which the duplicate guards read as a live job forever).
+    await recordRetryStateForFailedDelivery(jobId as string, job, deliveryError instanceof UnrecoverableError);
     throw deliveryError;
   }
 }
@@ -309,8 +312,11 @@ async function recordUnreadableOrganization(
 async function recordRetryStateForFailedDelivery(
   jobId: string,
   job: Pick<Job<PublishJobData>, 'attemptsMade' | 'opts'>,
+  terminal = false,
 ): Promise<void> {
-  const retryState = retryStateAfterFailedDelivery(job.attemptsMade, job.opts?.attempts);
+  const retryState = terminal
+    ? RETRY_STATE_EXHAUSTED
+    : retryStateAfterFailedDelivery(job.attemptsMade, job.opts?.attempts);
   let outcome: Awaited<ReturnType<typeof recordQueueJobRetryState>>;
   try {
     outcome = await recordQueueJobRetryState(jobId, retryState);
@@ -702,7 +708,9 @@ async function processPublishJobInner(params: {
       await createQueueJobLog(jobId as string, 'warn', 'Publish blocked: readiness validation failed', {
         code: pubReadiness.code, platform: scheduledPost.platform,
       });
-      const blockedError: any = new Error(pubReadiness.code);
+      // E2-B2: deterministic (same post + platform + config = same answer), so
+      // TERMINAL: UnrecoverableError stops BullMQ's retries; retry_state -> 'exhausted'.
+      const blockedError: any = new UnrecoverableError(pubReadiness.code);
       blockedError.skipQueueStatusUpdate = true; // already persisted 'failed'; no BullMQ double-retry
       throw blockedError;
     }
@@ -1005,6 +1013,10 @@ async function processPublishJobInner(params: {
       );
 
       console.error(`❌ Post publish failed: ${platformError.user_message}`);
+      // E2-B2: a confirmed not-created refusal the adapter itself marks
+      // retryable:false (capability/validation/auth) is terminal; anything else
+      // keeps BullMQ's retry. Uncertain outcomes never reach this branch.
+      if (result.error?.retryable === false) throw new UnrecoverableError(platformError.user_message);
       throw new Error(platformError.user_message);
     }
   } catch (error: any) {
@@ -1099,7 +1111,7 @@ async function processPublishJobInner(params: {
       }
       // BETA-007 (RULE 5): on the FINAL failed attempt, push a user notification so a
       // failed publish reaches the NotificationBell (retries don't spam). Best-effort.
-      if (isFinalAttempt) {
+      if (isFinalAttempt || error instanceof UnrecoverableError) {
         await createUserNotification({
           userId: user_id,
           type: 'post_publish_failed',
