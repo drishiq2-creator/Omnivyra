@@ -24,6 +24,10 @@ function jobProblems(wf: any): string[] {
   if (run < 0) p.push('adversarial suite not run');
   if (install >= 0 && run >= 0 && install > run) p.push('Chromium installed AFTER the suites');
   if (run >= 0 && String(steps[run].env?.CI) !== 'true') p.push('suites not run with CI=true');
+  // Release round: the launch-baseline suites (Agent C) run in this job too - the real-Chromium one has no other CI home.
+  for (const suite of ['browserSecurityLaunchBaseline.test.ts', 'browserSecurityLaunchBaselineChromium.test.ts']) {
+    if (run >= 0 && !String(steps[run].run || '').includes(`backend/tests/unit/${suite}`)) p.push(`${suite} not run`);
+  }
   return p;
 }
 
@@ -52,5 +56,9 @@ describe('browser-security-adversarial CI job', () => {
     const gone = clone();
     delete gone.jobs['browser-security-adversarial'];
     expect(jobProblems(gone)).toEqual(['job missing']);
+    const noChromiumBaseline = clone();
+    const rs = noChromiumBaseline.jobs['browser-security-adversarial'].steps.find((s: any) => /browserSecurityAdversarial/.test(String(s.run || '')));
+    rs.run = String(rs.run).replace(/[^\n]*browserSecurityLaunchBaselineChromium\.test\.ts[^\n]*\n/, '');
+    expect(jobProblems(noChromiumBaseline)).toEqual(['browserSecurityLaunchBaselineChromium.test.ts not run']);
   });
 });
