@@ -285,7 +285,7 @@ export type ConformanceGap =
   | 'no_sandbox_switch';
 
 export interface ConformanceInput {
-  /** What the launch site passes to chromium.launch (Playwright LaunchOptions shape). */
+  /** What the launch site passes to Playwright's Chromium launch call (LaunchOptions shape). */
   readonly options: Readonly<Record<string, unknown>> | null | undefined;
   readonly platform?: NodeJS.Platform;
   /** The sandbox decision of this process (default: computed). An audited root opt-out downgrades sandbox_off. */
