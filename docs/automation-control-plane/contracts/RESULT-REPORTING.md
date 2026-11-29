@@ -515,6 +515,109 @@ Scanner control: a `page.goto(url)` planted in an enforced file makes the whole-
 
 ---
 
+### 12.10 check:ssrf browser-runtime rules (security review LOW 6) and FINDINGS
+- `browser-launch-no-proxy` flags a `launchBrowser(` call (including `(deps.launch ?? launchBrowser)(`) whose own argument object has no `proxy:`. It does not flag the no-network purposes `LAUNCH_PURPOSES_WITHOUT_PROXY` (`rpa-env-probe`, `creator-render-soak`).
+- `browser-context-outside` flags a `.newContext(` outside `createSecureContext`.
+- Both rules use the browser-goto scope rule: **enforced** in the browser-security paths, **report-only** elsewhere (`--browser-nav-report`). `KNOWN_OPEN` stays empty, and the `sec91FSsrfScanner` strict test is unchanged. `browserLauncher.ts` is unchanged; the launcher-side mandatory proxy is proposal 13.3.
+- Proof: unit cases, plus an end-to-end failing control (an unproxied launch and a bare `newContext` planted in an enforced file FAIL the guard).
+
+**FINDINGS** for the Control Tower to raise with the owners (all are outside E's ownership, and the reddit pair is in the virality-38 scope):
+| id | site | what |
+|---|---|---|
+| BROWSER-NAV-2 | `backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts:54` | `page.goto(input.source_url)`: no navigation allow-list |
+| BROWSER-NAV-3 | `backend/services/rpaWorker/redditRpaHandler.ts:49` | `page.goto(task.target_url)`: no navigation allow-list |
+| BROWSER-RT-1 | `backend/services/ads/adsAcquisitionRunner.ts:41`, `:45` | `launchBrowser({ purpose: 'ads-acquisition' })` without proxy; bare `newContext()` |
+| BROWSER-RT-2 | `backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts:50`, `:51` | unproxied launch; bare `newContext()` |
+| BROWSER-RT-3 | `backend/services/rpaWorker/redditRpaHandler.ts:44`, `:45` | unproxied launch; bare `newContext()` |
+
+### 12.11 Identity from the server's bytes (security review MEDIUM 2)
+| Where | Trusted source | DOM-derived member (isolated world) |
+|---|---|---|
+| neutral identity page (runner + `openSalesNavReaderSession`) | `memberFromServerBytes(nav.serverBytes)`: `<code>` bootstraps of the main document body plus voyager `me` response bodies captured with `context.on('response')` | refuse-only. A missing server member, or a disagreeing DOM member, makes the identity UNREADABLE |
+| each Sales Navigator list page | the same, per navigation | refuse-only. A disagreeing DOM member gives unknown/page_unconfirmed; a server member other than the acting member gives MEMBER_MISMATCH |
+
+The reader script runs in a Node `vm` context with no DOM and no page. It gets only a minimal document whose `querySelectorAll('code')` returns the server's texts, so the rule is the reader's (there is no second parser). Scripts in the served bytes never run. Proof:
+- `browserSecurityServerIdentity.test.ts` (pure);
+- adversarial 9.20 (a list page whose DOM is rewritten to the acting member is never read; the control shows the isolated-world DOM read IS fooled);
+- adversarial 9.21 (a forged identity page: `openSalesNavReaderSession` returns UNREADABLE and the list is never requested);
+- `rpaSessionIdentity.test.ts` "review MEDIUM 2" (the runner: UNREADABLE, terminal).
+
+UNVERIFIED live: whether LinkedIn inlines the `Me` bootstrap in the document, serves it as a voyager `me` XHR, or neither. With neither, identity is unreadable, which fails closed and is terminal.
+
+### 12.12 Every frame, one page (security review MEDIUM 3)
+- `guardVerdict` (`secureBrowserContext.ts`) applies the **navigation** allow-list to EVERY `isNavigationRequest()`, in the main frame and in every iframe. An iframe pointed at `/in/<profile>` (an allowed host, not an allowed navigation) is aborted (adversarial 9.22; the control: unprotected, the profile is requested).
+- Every request whose `req.frame().page()` is not THIS context's one page is aborted, so a popup's very first request never leaves (9.14 now asserts that the popup URL never appears in what left the browser). A request with no frame, such as a worker's, is aborted too.
+- **Inherent, stated:** a page script on an allowed page can always `fetch`/XHR any allowed host (`www.linkedin.com`, `*.licdn.com`) **with the session cookies**. The guard and the proxy allow those hosts by design, because the page needs them. A hostile script running on LinkedIn's page can therefore act as the logged-in member against LinkedIn's own API (read, view, message), whatever this boundary does. The boundary only guarantees that such traffic never leaves LinkedIn's hosts, and that **our** results never trust it: the identity comes from the server's bytes, and the data is bounded by the validator. The residual risk is accepted only because the worker visits LinkedIn's own pages, nothing else, read-only for Sales Navigator.
+
+### 12.13 The adversarial suite in CI (security review LOW-MEDIUM 5; for the CI owner)
+`browserSecurityAdversarial.test.ts` **fails** (it does not skip) when `CI=true` and no Playwright Chromium is installed (`chromiumRequirement`). Locally, without CI, it skips with a log line.
+
+**Status (updated 2026-11-29, Agent F round 4b, Agent E finding E-5):** the job below EXISTS in `.github/workflows/browser-runtime-lifecycle.yml` as `browser-security-adversarial` (added by Agent E in 6cadaecba; it also runs `salesNavPlaywrightSynthetic`, and since round 4b `qaGMaliciousPageChromium`, `rpaSessionIdentity` and `browserSecurityCiWorkflow`). It runs only on workflow dispatch and on pushes to `ci-only/browser-runtime/**`, and it has **never run** (no such push or dispatch has been made). `browserSecurityCiWorkflow.test.ts` pins its shape. The block below is the original proposal, kept for the record:
+```yaml
+  browser-security-adversarial:
+    name: Browser security adversarial plan (real Chromium, synthetic pages)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm ci --legacy-peer-deps
+      - name: Install the Playwright Chromium (the suite FAILS without it under CI=true)
+        run: npx playwright install --with-deps chromium
+      - name: Adversarial plan + browser-security units
+        env: { CI: 'true' }
+        run: >
+          node ./node_modules/jest/bin/jest.js --runInBand --ci
+          backend/tests/unit/browserSecurityAdversarial.test.ts backend/tests/unit/browserSecurityEgressProxy.test.ts
+          backend/tests/unit/browserSecurityNavigationPolicy.test.ts backend/tests/unit/browserSecurityPageReadResult.test.ts
+          backend/tests/unit/browserSecurityIsolatedEval.test.ts backend/tests/unit/browserSecurityServerIdentity.test.ts
+```
+- The suite contacts no site. Fixtures are fulfilled from memory, the proxy resolver is pinned to loopback, and the control browser resolves no name. It still needs no `--network none`.
+- Its triggers should include pull requests that touch `backend/services/browserSecurity/**`, `backend/services/rpaWorker/{salesNavPlaywrightReader,salesNavReaderScript,rpaSessionIdentity,rpaPlaywrightRunner}.ts` or `lib/salesnav/**`. That is an owner decision; today the workflow runs on dispatch and `ci-only/browser-runtime/**` only.
+- The Linux run also measures the sandbox variant of section 13.4 once Option A lands.
+
+### 12.14 Wiring (security review LOW 7)
+**Status (updated 2026-11-29 @ 69eefa570, Agent F round 4b, E-5): both pieces are now wired.** `submitPage` calls `validatePageEnvelope` (`backend/services/salesNav/loop.ts:38,296`, one envelope rule for both engines; a failure closes the page unknown/page_unconfirmed), and the worker dispatch reaches `openSalesNavReaderSession` through `workerDispatch/salesNavReaderSessionPort.ts` / `salesNavDispatchWiring.ts`, loaded only when `OMNIVYRA_BROWSER_RUNTIME=worker` AND `SALESNAV_WORKER_DISPATCH_ENABLED` is exactly `'true'` (default off; `backend/workers/main.ts:126`). Nothing is active for Sales Navigator in Production: the legal switch, TPIG off and the dispatch flag each keep it closed, and none of this code is deployed. The original text, kept for the record (it described the phase-3 head):
+
+Two pieces were built and tested but had **no production caller** at the phase-3 head:
+- `validatePageEnvelope` is not yet called by the shared `submitPage`. B wires it with the diff in 12.2, which the Control Tower has sent to B. Until then only the worker enforces the envelope; the extension path does not.
+- `openSalesNavReaderSession` is not yet called by the worker dispatch. A wires it per 12.4, and until then no Sales Navigator page is read by the worker at all.
+
+Nothing in this contract is active for Sales Navigator in Production until both land.
+
+### 12.15 Page-visible secrets in lead text; error-text redaction (security review LOW 8)
+- **Stated limit.** A hostile page can write any value it can read into a row's text: non-HttpOnly cookies such as `JSESSIONID` (LinkedIn's CSRF token, `ajax:<digits>`) and `localStorage`. That value then flows into `headline` / `title` / `company_name` / `location` (<= 300 characters each) and is stored as lead evidence. Adversarial 9.12 asserts this, so the limit cannot change silently.
+- What the boundary guarantees:
+  - the HttpOnly session cookie (`li_at`) is unreadable by page scripts **and by our own isolated world**;
+  - no cookie value reaches diagnostics, logs or error text;
+  - every field is bounded by the schema.
+- **Decision:** document the limit; do **not** add a worker-only rejection. Register E-Q2 binds both engines to ONE per-lead rule (`fromWire`), so a worker-only token filter would make the engines diverge.
+  - Proposal for the `ingestAdapter.fromWire` owner (shared, both engines): drop and count a text field whose value matches `/\bajax:\d{10,}\b/` or contains a run of 40 or more base64url characters with no whitespace. This is an owner decision because it changes stored evidence for both engines.
+- `redactUrlsInText` now also redacts URLs **without a scheme** (`host.tld/path`, `//host/path`). A token-like **path** segment (`/checkpoint/challenge/<token>`, `/sales/lead/<id>,<search>,<token>`) becomes `:redacted`. Route words, numeric ids and `urn:` segments are kept. Unit cases cover both, each with controls.
+
+### 12.16 Robustness fixes (security review LOW 9)
+- **Egress proxy.** Every resolved address is tried in order. Each address is checked first: any blocked one refuses the whole host. When an upstream connect errors or times out, the proxy moves to the next address. When none connects, the **client socket is closed** (502), not left hanging.
+- **IPv6 transition ranges.** `lib/security/ssrfGuard.isBlockedIp` (not E's file) does not cover NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/32`), documentation (`2001:db8::/32`), discard (`100::/64`) or site-local (`fec0::/10`). The proxy refuses them via `isBlockedEgressAddress`. The same ranges are **proposed to the ssrfGuard owner**, so `safeFetch` gets them too.
+- **Transient identity failure.** A transport failure on the neutral identity page (no response, HTTP >= 400, a URL that changed, or an unreadable body) is `RPA_IDENTITY_PAGE_UNCONFIRMED` with `target_visited: false` and **no `terminal` flag**. It is retryable, because only the neutral page is revisited. An identity that was READ and is wrong or absent stays terminal (`RPA_SESSION_ACCOUNT_MISMATCH`, `RPA_SESSION_IDENTITY_UNREADABLE`). For `openSalesNavReaderSession` the same code is a not-attempted refusal, so A retries on the next claim.
+- **`url_diverged` in the runner.** When the page URL changes after load (pushState), the steps run only if the new page is still an allowed action target. Otherwise the result is `RPA_TARGET_URL_DIVERGED`, a definite failure before anything is touched.
+
+Tests (each with a control):
+- `browserSecurityEgressProxy.test.ts`: tries all addresses, upstream timeout closes the client, the transition ranges;
+- `rpaSessionIdentity.test.ts`: transient vs terminal, url_diverged.
+
+### 12.17 Re-review follow-ups
+- **LOW 1, mismatch before conflict.** When the SERVER member exists and differs from the bound/acting member, the result is the mismatch, checked **before** any DOM reconciliation. On a list page that is MEMBER_MISMATCH; on the neutral page it is `RPA_SESSION_ACCOUNT_MISMATCH`, which triggers the fenced wipe. A forged DOM can therefore never turn an account_mismatch wipe into a terminal UNREADABLE with no wipe. The conflict outcome remains only where the server IS the acting member but the DOM claims another. The 9.20/9.21 expectations moved to the stronger mismatch outcome. Test: server = another member, DOM forged to the bound one: mismatch plus the fenced wipe (`rpaSessionIdentity.test.ts`).
+- **LOW 2, redaction cost.** `redactUrlsInText` cuts its input to the first line and at most `REDACT_INPUT_MAX_CHARS` (2,000) BEFORE the URL scan. The scan is super-linear on long host-like runs; 40k characters had taken 3.4 s on the event loop. A timing-bounded test covers 40k host-like characters, a 35k-character URL and a 1 MB line, each under 250 ms. Failing control: the same test against the previous implementation fails.
+- **LOW 3, voyager "me" capture.** Only `https://www.linkedin.com/voyager/api/me[...]` (default port) counts as server identity (`isVoyagerMeResponseUrl`). Another allowed host, such as a `*.licdn.com` CDN that could serve attacker-controlled JSON, `linkedin.com` without `www`, another port or http never does. Unit cases cover the accepted URL (control) and eight refused ones.
+- **LOW 4, bounded identity work.** Before any `JSON.parse`, a server text is a candidate only if it is <= 2,000,000 characters (the reader's per-block cap) and mentions `fsd_profile` (the reader's own pre-filter). Candidates total at most 4,000,000 characters. The reader's `readMemberUrn` then runs **inside the vm with a 1 s CPU timeout**, and a timeout is no identity (unreadable), never a member. Tests: an oversized block is ignored (control: the same record under the cap is read), 50 x 1 MB decoys are skipped, and a pathological body is bounded in time.
+- **Item 5, CI (reconcile-adjacent change).** The `browser-security-adversarial` job is now IN `.github/workflows/browser-runtime-lifecycle.yml` (created in this programme). It was appended; nothing else in the workflow changed.
+  - It installs Chromium with `npx playwright install --with-deps chromium`.
+  - It then runs the adversarial plan, the browser-security unit suites and `salesNavPlaywrightSynthetic` with `CI=true`, so a missing browser fails.
+  - Triggers are unchanged: dispatch and `ci-only/browser-runtime/**` pushes.
+  - `browserSecurityCiWorkflow.test.ts` pins the job: install before run, `CI=true`, no persisted credentials, no secrets. Failing controls are four copies with one defect each.
+
 ## 13. Proposal: OS-level containment of the worker's Chromium (security review MEDIUM 1)
 
 Owners: `Dockerfile.worker` and `backend/services/browserRuntime/browserLauncher.ts` belong to the virality-38 reconcile scope, the file owner and the product owner. **E does not edit either file.** The diffs below are proposals.
@@ -614,104 +717,3 @@ New REQUIRED variant `sandboxed-nonroot`, run on the image built from the Option
 4. Launch/close cycles under `--pids-limit` as today, so the sandbox's extra processes are inside the pid budget.
 5. **Env scrub check.** Read `/proc/<renderer pid>/environ` and `/proc/<browser pid>/environ`. Neither may contain any key except `PATH`, `HOME`, `TMPDIR` and `LANG`, and in particular no `SUPABASE_` / `REDIS_` / `ENCRYPTION_` key. Failing control: the same launch without the `env` option shows the worker's keys.
 6. The Railway check is owner-run: deploy the image to a staging service and run `node -e "require('child_process').execSync('unshare -U true')"`. Exit 0 means user namespaces are available and Option A works there.
-
-### 12.11 Identity from the server's bytes (security review MEDIUM 2)
-| Where | Trusted source | DOM-derived member (isolated world) |
-|---|---|---|
-| neutral identity page (runner + `openSalesNavReaderSession`) | `memberFromServerBytes(nav.serverBytes)`: `<code>` bootstraps of the main document body plus voyager `me` response bodies captured with `context.on('response')` | refuse-only. A missing server member, or a disagreeing DOM member, makes the identity UNREADABLE |
-| each Sales Navigator list page | the same, per navigation | refuse-only. A disagreeing DOM member gives unknown/page_unconfirmed; a server member other than the acting member gives MEMBER_MISMATCH |
-
-The reader script runs in a Node `vm` context with no DOM and no page. It gets only a minimal document whose `querySelectorAll('code')` returns the server's texts, so the rule is the reader's (there is no second parser). Scripts in the served bytes never run. Proof:
-- `browserSecurityServerIdentity.test.ts` (pure);
-- adversarial 9.20 (a list page whose DOM is rewritten to the acting member is never read; the control shows the isolated-world DOM read IS fooled);
-- adversarial 9.21 (a forged identity page: `openSalesNavReaderSession` returns UNREADABLE and the list is never requested);
-- `rpaSessionIdentity.test.ts` "review MEDIUM 2" (the runner: UNREADABLE, terminal).
-
-UNVERIFIED live: whether LinkedIn inlines the `Me` bootstrap in the document, serves it as a voyager `me` XHR, or neither. With neither, identity is unreadable, which fails closed and is terminal.
-
-### 12.12 Every frame, one page (security review MEDIUM 3)
-- `guardVerdict` (`secureBrowserContext.ts`) applies the **navigation** allow-list to EVERY `isNavigationRequest()`, in the main frame and in every iframe. An iframe pointed at `/in/<profile>` (an allowed host, not an allowed navigation) is aborted (adversarial 9.22; the control: unprotected, the profile is requested).
-- Every request whose `req.frame().page()` is not THIS context's one page is aborted, so a popup's very first request never leaves (9.14 now asserts that the popup URL never appears in what left the browser). A request with no frame, such as a worker's, is aborted too.
-- **Inherent, stated:** a page script on an allowed page can always `fetch`/XHR any allowed host (`www.linkedin.com`, `*.licdn.com`) **with the session cookies**. The guard and the proxy allow those hosts by design, because the page needs them. A hostile script running on LinkedIn's page can therefore act as the logged-in member against LinkedIn's own API (read, view, message), whatever this boundary does. The boundary only guarantees that such traffic never leaves LinkedIn's hosts, and that **our** results never trust it: the identity comes from the server's bytes, and the data is bounded by the validator. The residual risk is accepted only because the worker visits LinkedIn's own pages, nothing else, read-only for Sales Navigator.
-
-### 12.13 The adversarial suite in CI (security review LOW-MEDIUM 5; for the CI owner)
-`browserSecurityAdversarial.test.ts` **fails** (it does not skip) when `CI=true` and no Playwright Chromium is installed (`chromiumRequirement`). Locally, without CI, it skips with a log line.
-
-No workflow runs it today; `jest backend/tests` is wired to no workflow. Proposed change to `.github/workflows/browser-runtime-lifecycle.yml` (the soak workflow), a new job beside `lifecycle`:
-```yaml
-  browser-security-adversarial:
-    name: Browser security adversarial plan (real Chromium, synthetic pages)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
-        with: { node-version: '22' }
-      - run: npm ci --legacy-peer-deps
-      - name: Install the Playwright Chromium (the suite FAILS without it under CI=true)
-        run: npx playwright install --with-deps chromium
-      - name: Adversarial plan + browser-security units
-        env: { CI: 'true' }
-        run: >
-          node ./node_modules/jest/bin/jest.js --runInBand --ci
-          backend/tests/unit/browserSecurityAdversarial.test.ts backend/tests/unit/browserSecurityEgressProxy.test.ts
-          backend/tests/unit/browserSecurityNavigationPolicy.test.ts backend/tests/unit/browserSecurityPageReadResult.test.ts
-          backend/tests/unit/browserSecurityIsolatedEval.test.ts backend/tests/unit/browserSecurityServerIdentity.test.ts
-```
-- The suite contacts no site. Fixtures are fulfilled from memory, the proxy resolver is pinned to loopback, and the control browser resolves no name. It still needs no `--network none`.
-- Its triggers should include pull requests that touch `backend/services/browserSecurity/**`, `backend/services/rpaWorker/{salesNavPlaywrightReader,salesNavReaderScript,rpaSessionIdentity,rpaPlaywrightRunner}.ts` or `lib/salesnav/**`. That is an owner decision; today the workflow runs on dispatch and `ci-only/browser-runtime/**` only.
-- The Linux run also measures the sandbox variant of section 13.4 once Option A lands.
-
-### 12.10 check:ssrf browser-runtime rules (security review LOW 6) and FINDINGS
-- `browser-launch-no-proxy` flags a `launchBrowser(` call (including `(deps.launch ?? launchBrowser)(`) whose own argument object has no `proxy:`. It does not flag the no-network purposes `LAUNCH_PURPOSES_WITHOUT_PROXY` (`rpa-env-probe`, `creator-render-soak`).
-- `browser-context-outside` flags a `.newContext(` outside `createSecureContext`.
-- Both rules use the browser-goto scope rule: **enforced** in the browser-security paths, **report-only** elsewhere (`--browser-nav-report`). `KNOWN_OPEN` stays empty, and the `sec91FSsrfScanner` strict test is unchanged. `browserLauncher.ts` is unchanged; the launcher-side mandatory proxy is proposal 13.3.
-- Proof: unit cases, plus an end-to-end failing control (an unproxied launch and a bare `newContext` planted in an enforced file FAIL the guard).
-
-**FINDINGS** for the Control Tower to raise with the owners (all are outside E's ownership, and the reddit pair is in the virality-38 scope):
-| id | site | what |
-|---|---|---|
-| BROWSER-NAV-2 | `backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts:54` | `page.goto(input.source_url)`: no navigation allow-list |
-| BROWSER-NAV-3 | `backend/services/rpaWorker/redditRpaHandler.ts:49` | `page.goto(task.target_url)`: no navigation allow-list |
-| BROWSER-RT-1 | `backend/services/ads/adsAcquisitionRunner.ts:41`, `:45` | `launchBrowser({ purpose: 'ads-acquisition' })` without proxy; bare `newContext()` |
-| BROWSER-RT-2 | `backend/services/networkExpansion/rpaDiscoveryHandlers/redditDiscoveryRpa.ts:50`, `:51` | unproxied launch; bare `newContext()` |
-| BROWSER-RT-3 | `backend/services/rpaWorker/redditRpaHandler.ts:44`, `:45` | unproxied launch; bare `newContext()` |
-
-### 12.14 Not yet wired (security review LOW 7)
-Two pieces are built and tested but have **no production caller** at this head:
-- `validatePageEnvelope` is not yet called by the shared `submitPage`. B wires it with the diff in 12.2, which the Control Tower has sent to B. Until then only the worker enforces the envelope; the extension path does not.
-- `openSalesNavReaderSession` is not yet called by the worker dispatch. A wires it per 12.4, and until then no Sales Navigator page is read by the worker at all.
-
-Nothing in this contract is active for Sales Navigator in Production until both land.
-
-### 12.15 Page-visible secrets in lead text; error-text redaction (security review LOW 8)
-- **Stated limit.** A hostile page can write any value it can read into a row's text: non-HttpOnly cookies such as `JSESSIONID` (LinkedIn's CSRF token, `ajax:<digits>`) and `localStorage`. That value then flows into `headline` / `title` / `company_name` / `location` (<= 300 characters each) and is stored as lead evidence. Adversarial 9.12 asserts this, so the limit cannot change silently.
-- What the boundary guarantees:
-  - the HttpOnly session cookie (`li_at`) is unreadable by page scripts **and by our own isolated world**;
-  - no cookie value reaches diagnostics, logs or error text;
-  - every field is bounded by the schema.
-- **Decision:** document the limit; do **not** add a worker-only rejection. Register E-Q2 binds both engines to ONE per-lead rule (`fromWire`), so a worker-only token filter would make the engines diverge.
-  - Proposal for the `ingestAdapter.fromWire` owner (shared, both engines): drop and count a text field whose value matches `/\bajax:\d{10,}\b/` or contains a run of 40 or more base64url characters with no whitespace. This is an owner decision because it changes stored evidence for both engines.
-- `redactUrlsInText` now also redacts URLs **without a scheme** (`host.tld/path`, `//host/path`). A token-like **path** segment (`/checkpoint/challenge/<token>`, `/sales/lead/<id>,<search>,<token>`) becomes `:redacted`. Route words, numeric ids and `urn:` segments are kept. Unit cases cover both, each with controls.
-
-### 12.16 Robustness fixes (security review LOW 9)
-- **Egress proxy.** Every resolved address is tried in order. Each address is checked first: any blocked one refuses the whole host. When an upstream connect errors or times out, the proxy moves to the next address. When none connects, the **client socket is closed** (502), not left hanging.
-- **IPv6 transition ranges.** `lib/security/ssrfGuard.isBlockedIp` (not E's file) does not cover NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/32`), documentation (`2001:db8::/32`), discard (`100::/64`) or site-local (`fec0::/10`). The proxy refuses them via `isBlockedEgressAddress`. The same ranges are **proposed to the ssrfGuard owner**, so `safeFetch` gets them too.
-- **Transient identity failure.** A transport failure on the neutral identity page (no response, HTTP >= 400, a URL that changed, or an unreadable body) is `RPA_IDENTITY_PAGE_UNCONFIRMED` with `target_visited: false` and **no `terminal` flag**. It is retryable, because only the neutral page is revisited. An identity that was READ and is wrong or absent stays terminal (`RPA_SESSION_ACCOUNT_MISMATCH`, `RPA_SESSION_IDENTITY_UNREADABLE`). For `openSalesNavReaderSession` the same code is a not-attempted refusal, so A retries on the next claim.
-- **`url_diverged` in the runner.** When the page URL changes after load (pushState), the steps run only if the new page is still an allowed action target. Otherwise the result is `RPA_TARGET_URL_DIVERGED`, a definite failure before anything is touched.
-
-Tests (each with a control):
-- `browserSecurityEgressProxy.test.ts`: tries all addresses, upstream timeout closes the client, the transition ranges;
-- `rpaSessionIdentity.test.ts`: transient vs terminal, url_diverged.
-
-### 12.17 Re-review follow-ups
-- **LOW 1, mismatch before conflict.** When the SERVER member exists and differs from the bound/acting member, the result is the mismatch, checked **before** any DOM reconciliation. On a list page that is MEMBER_MISMATCH; on the neutral page it is `RPA_SESSION_ACCOUNT_MISMATCH`, which triggers the fenced wipe. A forged DOM can therefore never turn an account_mismatch wipe into a terminal UNREADABLE with no wipe. The conflict outcome remains only where the server IS the acting member but the DOM claims another. The 9.20/9.21 expectations moved to the stronger mismatch outcome. Test: server = another member, DOM forged to the bound one: mismatch plus the fenced wipe (`rpaSessionIdentity.test.ts`).
-- **LOW 2, redaction cost.** `redactUrlsInText` cuts its input to the first line and at most `REDACT_INPUT_MAX_CHARS` (2,000) BEFORE the URL scan. The scan is super-linear on long host-like runs; 40k characters had taken 3.4 s on the event loop. A timing-bounded test covers 40k host-like characters, a 35k-character URL and a 1 MB line, each under 250 ms. Failing control: the same test against the previous implementation fails.
-- **LOW 3, voyager "me" capture.** Only `https://www.linkedin.com/voyager/api/me[...]` (default port) counts as server identity (`isVoyagerMeResponseUrl`). Another allowed host, such as a `*.licdn.com` CDN that could serve attacker-controlled JSON, `linkedin.com` without `www`, another port or http never does. Unit cases cover the accepted URL (control) and eight refused ones.
-- **LOW 4, bounded identity work.** Before any `JSON.parse`, a server text is a candidate only if it is <= 2,000,000 characters (the reader's per-block cap) and mentions `fsd_profile` (the reader's own pre-filter). Candidates total at most 4,000,000 characters. The reader's `readMemberUrn` then runs **inside the vm with a 1 s CPU timeout**, and a timeout is no identity (unreadable), never a member. Tests: an oversized block is ignored (control: the same record under the cap is read), 50 x 1 MB decoys are skipped, and a pathological body is bounded in time.
-- **Item 5, CI (reconcile-adjacent change).** The `browser-security-adversarial` job is now IN `.github/workflows/browser-runtime-lifecycle.yml` (created in this programme). It was appended; nothing else in the workflow changed.
-  - It installs Chromium with `npx playwright install --with-deps chromium`.
-  - It then runs the adversarial plan, the browser-security unit suites and `salesNavPlaywrightSynthetic` with `CI=true`, so a missing browser fails.
-  - Triggers are unchanged: dispatch and `ci-only/browser-runtime/**` pushes.
-  - `browserSecurityCiWorkflow.test.ts` pins the job: install before run, `CI=true`, no persisted credentials, no secrets. Failing controls are four copies with one defect each.
