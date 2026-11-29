@@ -217,7 +217,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       .split(/[,\s]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    await dualWriteSocialAccount({
+    const dualWrite = await dualWriteSocialAccount({
       userId: access.userId,
       companyId: organizationId,
       platform: 'facebook',
@@ -226,6 +226,28 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       token: dualToken,
       permissions: grantedScopesList,
     });
+    // EXT01 E1-a: the social_accounts write can be rejected (CHECK, PostgREST
+    // error, transport failure). Report that, never `status=success`.
+    if (!dualWrite || dualWrite.ok !== true) {
+      const reason = dualWrite && dualWrite.ok === false ? dualWrite.reason : 'no_result';
+      const constraint = dualWrite && dualWrite.ok === false ? dualWrite.constraint : undefined;
+      logOAuthEvent({
+        event: 'oauth_failure',
+        provider: 'meta',
+        callback_host: callbackHost,
+        company_id: organizationId,
+        user_id: access.userId,
+        state_flow: 'community-ai',
+        failure_point: 'persistence_failed',
+        failure_detail: `social_account_write:${reason}${constraint ? `:${constraint}` : ''}`,
+      });
+      // Do NOT derive Instagram/Threads rows below: they would have no Facebook parent row.
+      const message = constraint === 'social_accounts_facebook_token_chk'
+        ? 'Facebook was not connected: the Facebook Page token was not obtained, so nothing was saved for publishing. ' +
+          'Connect through the Facebook publishing flow and select a Page. (Connection metadata was recorded; the account is not connected.)'
+        : 'Facebook was not connected: the account could not be saved. Connection metadata was recorded; the account is not connected. Please try again.';
+      return res.redirect(`/community-ai/connectors?error=${encodeURIComponent(message)}`);
+    }
 
     // Resolve the real Instagram Business account(s) from Pages and create
     // proper instagram + threads rows. Non-fatal: if the user has no IG-linked

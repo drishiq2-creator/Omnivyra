@@ -164,7 +164,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       connected_by_user_id: access!.userId,
     });
 
-    await dualWriteSocialAccount({
+    const dualWrite = await dualWriteSocialAccount({
       userId: access!.userId,
       companyId: organizationId,
       platform: 'reddit',
@@ -176,6 +176,23 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         expires_at: expiresAt || undefined,
       },
     });
+    // EXT01 E1-a: the social_accounts write can be rejected (CHECK, PostgREST
+    // error, transport failure). Report that, never `status=success`.
+    if (!dualWrite || dualWrite.ok !== true) {
+      const reason = dualWrite && dualWrite.ok === false ? dualWrite.reason : 'no_result';
+      const constraint = dualWrite && dualWrite.ok === false ? dualWrite.constraint : undefined;
+      logOAuthEvent({
+        event: 'oauth_failure',
+        provider: 'reddit',
+        callback_host: callbackHost,
+        company_id: organizationId,
+        user_id: access!.userId,
+        state_flow: 'community-ai',
+        failure_point: 'persistence_failed',
+        failure_detail: `social_account_write:${reason}${constraint ? `:${constraint}` : ''}`,
+      });
+      return res.redirect(`/community-ai/connectors?error=${encodeURIComponent('Reddit was not connected: the account could not be saved. Please try again.')}`);
+    }
 
     // Phase 0 — persist actually-granted scopes. Reddit returns `scope` as a
     // space-separated string on the token response.
