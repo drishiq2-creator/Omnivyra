@@ -133,14 +133,16 @@ describe('§3 per-platform dispatch mode is server-resolved', () => {
   // The blast radius of the change, stated as a test rather than prose.
   const REPLY_MODES: Array<[string, string | undefined, string]> = [
     ['linkedin', 'api', 'api_verified'],
-    ['facebook', 'api', 'api_verified'],
-    ['instagram', 'api', 'api_verified'],
+    // UPDATED (E2 D-E2-1): facebook / instagram / youtube / reddit reply app
+    // approval is unverified (owner D-E2-1), so they are unsupported.
+    ['facebook', undefined, 'unsupported'],
+    ['instagram', undefined, 'unsupported'],
     // UPDATED (E2, owner 2026-11-29): was ['twitter','api','api_verified'],
     // defending the M1 mismatch (self-serve X accepts a reply only when the
     // author summoned the replying account; Omnivyra cannot check that yet).
     ['twitter', undefined, 'unsupported'],
-    ['youtube', 'api', 'api_verified'],
-    ['reddit', 'api', 'api_verified'],
+    ['youtube', undefined, 'unsupported'],
+    ['reddit', undefined, 'unsupported'],
     ['tiktok', undefined, 'unsupported'],
     ['pinterest', undefined, 'unsupported'],
     ['whatsapp', undefined, 'unsupported'],

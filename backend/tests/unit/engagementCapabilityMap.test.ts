@@ -102,16 +102,25 @@ describe('engagementCapabilityMap', () => {
       }
     });
 
-    it('TikTok and Pinterest have verified post_create', () => {
-      expect(ENGAGEMENT_CAPABILITY_MATRIX.tiktok.post_create.status).toBe('api_verified');
-      expect(ENGAGEMENT_CAPABILITY_MATRIX.pinterest.post_create.status).toBe('api_verified');
+    // UPDATED (E2 D-E2-1): TikTok / Pinterest publish approval is unverified (no production
+    // success recorded), so post_create is refused APP_APPROVAL_UNVERIFIED.
+    it('TikTok and Pinterest post_create are refused until app approval is verified', () => {
+      for (const p of ['tiktok', 'pinterest'] as const) {
+        expect(ENGAGEMENT_CAPABILITY_MATRIX[p].post_create.status).toBe('unsupported');
+        expect(ENGAGEMENT_CAPABILITY_MATRIX[p].post_create.reason_code).toBe('APP_APPROVAL_UNVERIFIED');
+      }
+      expect(ENGAGEMENT_CAPABILITY_MATRIX.linkedin.post_create.status).toBe('api_verified'); // control
     });
 
-    it('Facebook and Instagram engagement actions require a business account', () => {
+    // UPDATED (E2 D-E2-1): Facebook / Instagram reply are refused (approval unverified), so
+    // no account_type route is exposed; the business-account requirement is
+    // recorded in the provider dimension instead.
+    it('Facebook and Instagram engagement actions are refused until approval is verified (no route exposed)', () => {
       for (const platform of ['facebook', 'instagram'] as const) {
         const reply = ENGAGEMENT_CAPABILITY_MATRIX[platform].reply;
-        expect(reply.status).toBe('api_verified');
-        expect(reply.account_type).toBe('business');
+        expect(reply.status).toBe('unsupported');
+        expect(reply.account_type).toBeUndefined();
+        expect(reply.reason_code).toBe('APP_APPROVAL_UNVERIFIED');
       }
     });
 
@@ -141,17 +150,16 @@ describe('engagementCapabilityMap', () => {
       expect(VERIFIED_ENGAGEMENT_PLATFORMS).not.toContain('pinterest');
     });
 
-    it('includes the six inbox platforms', () => {
-      for (const platform of ['linkedin', 'facebook', 'instagram', 'twitter', 'youtube', 'reddit']) {
-        expect(VERIFIED_ENGAGEMENT_PLATFORMS).toContain(platform);
-      }
+    // UPDATED (E2 D-E2-1): only LinkedIn keeps an approval-verified inbox action.
+    it('includes only LinkedIn (the only platform with an approval-verified inbox action)', () => {
+      expect([...VERIFIED_ENGAGEMENT_PLATFORMS]).toEqual(['linkedin']);
     });
   });
 
   describe('VERIFIED_PUBLISH_PLATFORMS', () => {
-    it('includes TikTok and Pinterest (publish-only platforms)', () => {
-      expect(VERIFIED_PUBLISH_PLATFORMS).toContain('tiktok');
-      expect(VERIFIED_PUBLISH_PLATFORMS).toContain('pinterest');
+    // UPDATED (E2 D-E2-1): publish approval is verified only for LinkedIn and X.
+    it('includes exactly LinkedIn and X (approval-verified publish)', () => {
+      expect([...VERIFIED_PUBLISH_PLATFORMS]).toEqual(['linkedin', 'twitter']);
     });
 
     it('excludes Reddit (post_create is stubbed)', () => {
@@ -164,9 +172,11 @@ describe('engagementCapabilityMap', () => {
     // is now refused fail-closed (self-serve X accepts a reply only when the
     // author summoned the account). The alias is probed with X like instead,
     // and x.reply must resolve to the SAME refusal as twitter.reply.
+    // UPDATED (E2 D-E2-1): X like is approval-unverified; the alias is probed with X publish.
     it('maps "x" to twitter for backward compatibility', () => {
-      const cap = resolveEngagementCapability('x', 'like');
+      const cap = resolveEngagementCapability('x', 'post_create');
       expect(cap.status).toBe('api_verified');
+      expect(resolveEngagementCapability('x', 'like')).toBe(resolveEngagementCapability('twitter', 'like'));
       expect(resolveEngagementCapability('x', 'reply')).toBe(resolveEngagementCapability('twitter', 'reply'));
     });
 
@@ -219,14 +229,17 @@ describe('engagementCapabilityMap', () => {
   describe('is*PlatformVerified helpers', () => {
     it('isEngagementPlatformVerified returns true only for inbox platforms', () => {
       expect(isEngagementPlatformVerified('linkedin')).toBe(true);
-      expect(isEngagementPlatformVerified('x')).toBe(true); // aliased to twitter
+      // UPDATED (E2 D-E2-1): X has no approval-verified inbox action any more.
+      expect(isEngagementPlatformVerified('x')).toBe(false); // aliased to twitter
       expect(isEngagementPlatformVerified('tiktok')).toBe(false);
       expect(isEngagementPlatformVerified('myspace')).toBe(false);
     });
 
-    it('isPublishPlatformVerified returns true for publish platforms including TikTok/Pinterest', () => {
-      expect(isPublishPlatformVerified('tiktok')).toBe(true);
-      expect(isPublishPlatformVerified('pinterest')).toBe(true);
+    // UPDATED (E2 D-E2-1): TikTok / Pinterest publish approval unverified.
+    it('isPublishPlatformVerified returns true only for approval-verified publish platforms', () => {
+      expect(isPublishPlatformVerified('tiktok')).toBe(false);
+      expect(isPublishPlatformVerified('pinterest')).toBe(false);
+      expect(isPublishPlatformVerified('x')).toBe(true);
       expect(isPublishPlatformVerified('linkedin')).toBe(true);
       expect(isPublishPlatformVerified('reddit')).toBe(false);
       expect(isPublishPlatformVerified('myspace')).toBe(false);

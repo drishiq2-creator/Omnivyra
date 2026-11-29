@@ -255,16 +255,13 @@ describe('FIX-3 §2 supported actions are unchanged', () => {
     ['linkedin', 'reply', 'api', 'any'],
     ['linkedin', 'like', 'api', 'any'],
     ['linkedin', 'dm', 'browser', 'any'],
-    ['facebook', 'reply', 'api', 'business'],
-    ['instagram', 'reply', 'api', 'business'],
+    // UPDATED (E2 D-E2-1): facebook/instagram/youtube/reddit reply, facebook/twitter like
+    // removed — their app approval is unverified (owner D-E2-1); asserted as
+    // APP_APPROVAL_UNVERIFIED refusals in capabilityStatusE2ApprovalD1.test.ts.
     // UPDATED (E2, owner 2026-11-29): twitter/x reply removed from this list. It
     // pinned X reply as api_verified/any, defending the M1 mismatch: self-serve X
     // accepts a reply only when the author summoned the replying account, and
     // Omnivyra cannot check that yet. The refusal is asserted in §3 below.
-    ['facebook', 'like', 'api', 'business'],
-    ['twitter', 'like', 'api', 'any'],
-    ['youtube', 'reply', 'api', 'any'],
-    ['reddit', 'reply', 'api', 'any'],
   ];
   it.each(SUPPORTED)('%s.%s stays api_verified mode=%s account_type=%s', (platform, action, mode, account) => {
     const cap = resolveEngagementCapability(platform, action);
@@ -273,9 +270,12 @@ describe('FIX-3 §2 supported actions are unchanged', () => {
     expect(cap.account_type).toBe(account);
   });
 
+  // UPDATED (E2 D-E2-1): only X publish is approval-verified among these; Facebook and
+  // Instagram publish are refused APP_APPROVAL_UNVERIFIED.
   it('post_create rows are untouched for the affected platforms', () => {
-    for (const p of ['facebook', 'instagram', 'twitter'] as const) {
-      expect(ENGAGEMENT_CAPABILITY_MATRIX[p].post_create).toMatchObject({ status: 'api_verified', mode: 'api' });
+    expect(ENGAGEMENT_CAPABILITY_MATRIX.twitter.post_create).toMatchObject({ status: 'api_verified', mode: 'api' });
+    for (const p of ['facebook', 'instagram'] as const) {
+      expect(ENGAGEMENT_CAPABILITY_MATRIX[p].post_create).toMatchObject({ status: 'unsupported', reason_code: 'APP_APPROVAL_UNVERIFIED' });
     }
   });
 });
@@ -302,7 +302,9 @@ describe('FIX-3 §3 POST /api/engagement/reply refuses DMs on facebook / instagr
 
   // UPDATED (E2, owner 2026-11-29): 'twitter' removed from this control (it is
   // now refused, below); linkedin added so the control still spans three platforms.
-  it.each(['facebook', 'instagram', 'linkedin'])('control: comment reply on %s still dispatches in api mode', async (platform) => {
+  // UPDATED (E2 D-E2-1): facebook / instagram reply are approval-unverified; LinkedIn is the
+  // control, and the two are asserted refused below through the same harness.
+  it.each(['linkedin'])('control: comment reply on %s still dispatches in api mode', async (platform) => {
     const res = await postReply(platform, 'comment');
     expect(res.body?.code).not.toBe('ACTION_NOT_SUPPORTED');
     expect(executeActionMock).toHaveBeenCalledTimes(1);
@@ -323,6 +325,16 @@ describe('FIX-3 §3 POST /api/engagement/reply refuses DMs on facebook / instagr
     expect(executeActionMock).not.toHaveBeenCalled();
     expect(browserQueueWrites()).toEqual([]);
   });
+
+  // E2 D-E2-1 (owner 2026-11-29): app approval unverified -> refused before dispatch.
+  it.each(['facebook', 'instagram', 'youtube', 'reddit'])('D-E2-1: comment reply on %s → 400 ACTION_NOT_SUPPORTED (app approval not verified), executor never called', async (platform) => {
+    const res = await postReply(platform, 'comment');
+    expect(res.statusCode).toBe(400);
+    expect(res.body.code).toBe('ACTION_NOT_SUPPORTED');
+    expect(res.body.error).toMatch(/App approval not verified/);
+    expect(executeActionMock).not.toHaveBeenCalled();
+    expect(browserQueueWrites()).toEqual([]);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -336,13 +348,23 @@ describe('FIX-3 §4 POST /api/engagement/like refuses Instagram before dispatch'
     expect(browserQueueWrites()).toEqual([]);
   });
 
-  it.each(['facebook', 'twitter', 'linkedin'])('control: like on %s still dispatches in api mode', async (platform) => {
+  // UPDATED (E2 D-E2-1): facebook / twitter like are approval-unverified; LinkedIn is the control.
+  it.each(['linkedin'])('control: like on %s still dispatches in api mode', async (platform) => {
     const res = await postLike(platform);
     expect(res.body?.code).not.toBe('ACTION_NOT_SUPPORTED');
     expect(executeActionMock).toHaveBeenCalledTimes(1);
     const action = executeActionMock.mock.calls[0][0] as Row;
     expect(action.action_type).toBe('like');
     expect(action.execution_mode).toBe('api');
+  });
+
+  // E2 D-E2-1 (owner 2026-11-29): app approval unverified -> refused before dispatch.
+  it.each(['facebook', 'twitter', 'reddit'])('D-E2-1: like on %s → 400 ACTION_NOT_SUPPORTED (app approval not verified), executor never called', async (platform) => {
+    const res = await postLike(platform);
+    expect(res.statusCode).toBe(400);
+    expect(res.body.code).toBe('ACTION_NOT_SUPPORTED');
+    expect(res.body.error).toMatch(/App approval not verified/);
+    expect(executeActionMock).not.toHaveBeenCalled();
   });
 });
 

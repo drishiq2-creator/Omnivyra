@@ -79,18 +79,25 @@ export const CAPABILITY_DIMENSIONS = [
 export type CapabilityDimension = (typeof CAPABILITY_DIMENSIONS)[number];
 
 /**
- *   available     — verified true for this entry.
- *   runtime_check — not decidable statically; enforced per request (the
- *                   tenant's token / connected account at send time, or the
- *                   provider's own refusal for an app tier Omnivyra does not
- *                   record). Not blocking at the registry level.
+ *   available     — true for this entry.
+ *   verified      — application_approval ONLY: the provider approval this
+ *                   operation needs is proven by recorded evidence (an approved
+ *                   app review, a granted product, or successful production use
+ *                   that proves the scope works). Requires `evidence`.
+ *   not_required  — application_approval ONLY: the operation makes no provider
+ *                   API call that needs app approval (e.g. browser-extension DM).
+ *   runtime_check — runtime_availability ONLY: decided per request by the live
+ *                   provider / runtime. It supplements, and never replaces,
+ *                   application or tenant authorisation (owner D-E2-1).
  *   restricted    — allowed only under a condition Omnivyra cannot check yet.
- *                   BLOCKING (fail closed) until a check exists.
- *   unavailable   — known false.                                  BLOCKING.
- *   unknown       — not established from evidence.                BLOCKING.
+ *   unavailable   — known false.
+ *   unknown       — not established from evidence.
+ * Anything not listed as non-blocking for its dimension BLOCKS (fail closed).
  */
 export type CapabilityDimensionState =
   | 'available'
+  | 'verified'
+  | 'not_required'
   | 'runtime_check'
   | 'restricted'
   | 'unavailable'
@@ -98,18 +105,63 @@ export type CapabilityDimensionState =
 
 export type CapabilityDimensionStatus = {
   state: CapabilityDimensionState;
-  /** Evidence / explanation. Required in practice for every blocking state. */
+  /** Explanation. Required in practice for every blocking state. */
   reason?: string;
+  /** Evidence reference; REQUIRED for application_approval 'verified'. */
+  evidence?: string;
 };
 
 export type CapabilityDimensions = Record<CapabilityDimension, CapabilityDimensionStatus>;
 
-const NON_BLOCKING_STATES: ReadonlySet<string> = new Set(['available', 'runtime_check']);
+/**
+ * Owner decision D-E2-1 (2026-11-29): unknown app approval is not approval, and
+ * a runtime provider check does not stand in for application or tenant
+ * authorisation. So each dimension has its own non-blocking set, and
+ * `runtime_check` is accepted only for runtime_availability.
+ */
+const NON_BLOCKING_BY_DIMENSION: Record<CapabilityDimension, ReadonlySet<string>> = {
+  provider_capability: new Set(['available']),
+  application_approval: new Set(['verified', 'not_required']),
+  tenant_permission: new Set(['available']),
+  connector_implementation: new Set(['available']),
+  runtime_availability: new Set(['available', 'runtime_check']),
+};
 
-/** Dimensions that disable an entry, in declaration order. Any state other than
- *  available / runtime_check (including an unrecognised one) blocks: fail closed. */
+function dimensionBlocks(d: CapabilityDimension, status: CapabilityDimensionStatus | undefined): boolean {
+  if (!status || !NON_BLOCKING_BY_DIMENSION[d].has(String(status.state))) return true;
+  // A 'verified' approval without an evidence reference is not verified.
+  if (status.state === 'verified' && !(typeof status.evidence === 'string' && status.evidence.trim())) return true;
+  return false;
+}
+
+/** Dimensions that disable an entry, in declaration order (fail closed). */
 export function blockingDimensions(dimensions: CapabilityDimensions): CapabilityDimension[] {
-  return CAPABILITY_DIMENSIONS.filter((d) => !NON_BLOCKING_STATES.has(String(dimensions?.[d]?.state)));
+  return CAPABILITY_DIMENSIONS.filter((d) => dimensionBlocks(d, dimensions?.[d]));
+}
+
+/** Machine-readable refusal code per blocking dimension. */
+export const CAPABILITY_REASON_CODES: Record<CapabilityDimension, string> = {
+  provider_capability: 'PROVIDER_CAPABILITY_BLOCKED',
+  application_approval: 'APP_APPROVAL_UNVERIFIED',
+  tenant_permission: 'TENANT_PERMISSION_MISSING',
+  connector_implementation: 'CONNECTOR_NOT_IMPLEMENTED',
+  runtime_availability: 'RUNTIME_UNAVAILABLE',
+};
+
+/** Which blocking dimension explains a refusal first: the most fundamental
+ *  (the provider cannot do it, Omnivyra has no code) before approval. */
+const REASON_PRIORITY: readonly CapabilityDimension[] = [
+  'provider_capability',
+  'connector_implementation',
+  'runtime_availability',
+  'tenant_permission',
+  'application_approval',
+];
+
+/** The blocking dimension that explains a refusal, or null when executable. */
+export function primaryBlockingDimension(dimensions: CapabilityDimensions): CapabilityDimension | null {
+  const blocked = new Set(blockingDimensions(dimensions));
+  return REASON_PRIORITY.find((d) => blocked.has(d)) ?? null;
 }
 
 /** X self-serve rule: a reply is accepted only when the original post's author
@@ -148,6 +200,8 @@ export type EngagementCapability = {
   blocked_by?: CapabilityDimension[];
   /** Set when the provider permits the action only for some targets. */
   target_requirement?: TargetRequirement;
+  /** Derived: CAPABILITY_REASON_CODES of the primary blocking dimension. */
+  reason_code?: string;
 };
 
 /** A registry entry: the dimensions and derived fields are always present. */
@@ -186,32 +240,89 @@ export function declareCapability(spec: CapabilitySpec): DeclaredEngagementCapab
       ...base,
     };
   }
-  const reason = spec.reason ?? spec.dimensions[blocked[0]].reason;
+  const primary = primaryBlockingDimension(spec.dimensions)!;
+  const reason = spec.reason ?? spec.dimensions[primary]?.reason;
   if (!reason) throw new Error('declareCapability: a disabled entry must carry a reason');
-  return { status: 'unsupported', reason, executable: false, ...base };
+  return { status: 'unsupported', reason, reason_code: CAPABILITY_REASON_CODES[primary], executable: false, ...base };
 }
 
 // Shared dimension values (wording kept in one place).
 const AVAILABLE: CapabilityDimensionStatus = { state: 'available' };
-const APP_NOT_RECORDED: CapabilityDimensionStatus = {
-  state: 'runtime_check',
-  reason:
-    'App review / access tier is not recorded in Omnivyra (EXT01-B §7); the provider enforces it when the call is made.',
-};
 const TENANT_AT_SEND: CapabilityDimensionStatus = {
-  state: 'runtime_check',
-  reason: 'Checked at send time: the tenant needs a connected account with a valid token.',
+  state: 'available',
+  reason: 'The scope is requested at connect (EXT01-B §3); the tenant\'s connected account and token are also checked at send time.',
 };
+
+/** Approval not recorded anywhere (EXT01-B §7). Owner D-E2-1: blocks. */
+const approvalUnverified = (what: string): CapabilityDimensionStatus => ({
+  state: 'unknown',
+  reason: `App approval not verified — ${what}: no approval, granted product or successful production use is recorded for this operation (EXT01-B §7; D-E2-1 evidence 2026-11-29), so it is disabled until it is verified.`,
+});
+
+/**
+ * Per-platform DEFAULT application approval for API operations: unverified.
+ * EXT01-B §7 found no recorded app mode, review status, access tier or
+ * approved product for any platform; operations proven by production use are
+ * verified per entry via APPROVAL_VERIFIED (D-E2-1 evidence, 2026-11-29).
+ */
+export const APP_APPROVAL: Record<EngagementPlatform, CapabilityDimensionStatus> = {
+  // Platform defaults: unverified. Operations proven by production use override
+  // this per entry with APPROVAL_VERIFIED (below).
+  linkedin: approvalUnverified('LinkedIn ("Share on LinkedIn", w_member_social)'),
+  facebook: approvalUnverified('Facebook (Meta App Review / Advanced Access for pages_manage_engagement and pages_manage_posts, and Business Verification)'),
+  instagram: approvalUnverified('Instagram (Meta App Review: instagram_manage_comments, instagram_content_publish)'),
+  twitter: approvalUnverified('X (paid / pay-per-use X API tier)'),
+  youtube: approvalUnverified('YouTube (Google OAuth verification of youtube.force-ssl / youtube.upload)'),
+  reddit: approvalUnverified('Reddit (Data API agreement for commercial use)'),
+  tiktok: approvalUnverified('TikTok (Content Posting API approval / audit)'),
+  pinterest: approvalUnverified('Pinterest (Standard access)'),
+};
+const APPROVAL_NOT_REQUIRED = (why: string): CapabilityDimensionStatus => ({ state: 'not_required', reason: why });
+
+/**
+ * D-E2-1 evidence (owner-approved read-only production aggregates, recorded
+ * 2026-11-29). A successful provider call in production proves the app had
+ * the access that operation needs at that date. Only the operations listed in
+ * the evidence file are verified; no expiry is applied (owner decision pending).
+ */
+export const APPROVAL_EVIDENCE_FILE =
+  'C:/omnivyra-archive/programme-20261103/completion-20261108/final-20261108/master-parallel-20261128/D-E2-1-APP-APPROVAL-EVIDENCE-20261129.md';
+
+function approvalVerifiedBy(row: string, proof: string, lastSuccess: string): CapabilityDimensionStatus {
+  return {
+    state: 'verified',
+    evidence: `${APPROVAL_EVIDENCE_FILE} row "${row}"`,
+    reason: `Verified by successful production use: ${proof}, last success ${lastSuccess} (recorded 2026-11-29).`,
+  };
+}
+
+/** Operation-level approval evidence. Anything not listed stays unverified. */
+export const APPROVAL_VERIFIED = {
+  // Approval is a product / scope state, not a per-media one: the "Share on
+  // LinkedIn" product (w_member_social) is proven by text publishes and covers
+  // every LinkedIn publish content type. Other dimensions still apply per type.
+  linkedin_share_product: {
+    state: 'verified',
+    evidence: `${APPROVAL_EVIDENCE_FILE} rows "linkedin | publish post" and "linkedin | publish article"`,
+    reason:
+      'Verified at product level ("Share on LinkedIn" / w_member_social) by successful production use: 7 posts with platform_post_id, 2 accounts, last success 2026-10-18; 3 articles, last success 2026-06-07 (recorded 2026-11-29). Proven by text publishes; approval is product-level, not per media type.',
+  },
+  linkedin_reply: approvalVerifiedBy('linkedin | engagement reply', '5 executed API replies, 1 org', '2026-04-27'),
+  linkedin_like: approvalVerifiedBy('linkedin | engagement like', '1 executed API like, 1 org', '2026-04-25'),
+  x_publish_tweet: approvalVerifiedBy('twitter/x | publish tweet', '1 tweet with platform_post_id, 1 account', '2026-06-03'),
+  x_publish_thread: approvalVerifiedBy('twitter/x | publish thread', '2 threads with platform_post_id, 1 account', '2026-05-25'),
+} as const satisfies Record<string, CapabilityDimensionStatus>;
 const NOT_IMPLEMENTED: CapabilityDimensionStatus = { state: 'unavailable', reason: 'Not implemented in Omnivyra.' };
 const NO_DISPATCH: CapabilityDimensionStatus = { state: 'unavailable', reason: 'No dispatch path exists.' };
 
 function dims(
+  approval: CapabilityDimensionStatus,
   provider: CapabilityDimensionStatus,
   over: Partial<Omit<CapabilityDimensions, 'provider_capability'>> = {},
 ): CapabilityDimensions {
   return {
     provider_capability: provider,
-    application_approval: over.application_approval ?? APP_NOT_RECORDED,
+    application_approval: over.application_approval ?? approval,
     tenant_permission: over.tenant_permission ?? TENANT_AT_SEND,
     connector_implementation: over.connector_implementation ?? AVAILABLE,
     runtime_availability: over.runtime_availability ?? AVAILABLE,
@@ -220,10 +331,11 @@ function dims(
 
 /** Provider documents it; Omnivyra has neither the code nor a dispatch path. */
 function dimsNotImplemented(
+  approval: CapabilityDimensionStatus,
   provider: CapabilityDimensionStatus,
   over: Partial<Omit<CapabilityDimensions, 'provider_capability'>> = {},
 ): CapabilityDimensions {
-  return dims(provider, { connector_implementation: NOT_IMPLEMENTED, runtime_availability: NO_DISPATCH, ...over });
+  return dims(approval, provider, { connector_implementation: NOT_IMPLEMENTED, runtime_availability: NO_DISPATCH, ...over });
 }
 
 const providerDocumented = (reason: string): CapabilityDimensionStatus => ({ state: 'available', reason });
@@ -275,11 +387,19 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
   linkedin: {
     reply: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('w_member_social: "Post, comment and like posts" on behalf of a member (EXT01-C §3).')),
+      dimensions: dims(
+        APP_APPROVAL.linkedin,
+        providerDocumented('w_member_social: "Post, comment and like posts" on behalf of a member (EXT01-C §3).'),
+        { application_approval: APPROVAL_VERIFIED.linkedin_reply },
+      ),
     }),
     like: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('w_member_social covers likes for the member (EXT01-C §3).')),
+      dimensions: dims(
+        APP_APPROVAL.linkedin,
+        providerDocumented('w_member_social covers likes for the member (EXT01-C §3).'),
+        { application_approval: APPROVAL_VERIFIED.linkedin_like },
+      ),
     }),
     // DM via the Chrome extension's browser runtime — handler exists with
     // a post-condition (composer-clear + message-echo). mode:'browser' so
@@ -287,31 +407,36 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
     // a direct API call.
     dm: declareCapability({
       mode: 'browser', account_type: 'any',
-      dimensions: dims(
+      dimensions: dims(APP_APPROVAL.linkedin,
         providerDocumented('Sent by the browser extension on linkedin.com, not by a provider API (the Messages API is partner-only, EXT01-C §3).'),
-        { application_approval: { state: 'available', reason: 'No provider API call is made on this path.' } },
+        { application_approval: APPROVAL_NOT_REQUIRED('No provider API call is made: the DM is sent by the browser extension on linkedin.com.') },
       ),
     }),
     post_create: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('POST /rest/posts with w_member_social (EXT01-C §3).')),
+      // Verified at product level by published posts / articles.
+      dimensions: dims(
+        APP_APPROVAL.linkedin,
+        providerDocumented('POST /rest/posts with w_member_social (EXT01-C §3).'),
+        { application_approval: APPROVAL_VERIFIED.linkedin_share_product },
+      ),
     }),
   },
   facebook: {
     reply: declareCapability({
       mode: 'api', account_type: 'business',
-      dimensions: dims(providerDocumented('POST /{comment-id}/comments with pages_manage_engagement (EXT01-C §1).')),
+      dimensions: dims(APP_APPROVAL.facebook, providerDocumented('POST /{comment-id}/comments with pages_manage_engagement (EXT01-C §1).')),
     }),
     like: declareCapability({
       mode: 'api', account_type: 'business',
-      dimensions: dims(providerDocumented('POST /{comment-id}/likes with pages_manage_engagement (EXT01-C §1).')),
+      dimensions: dims(APP_APPROVAL.facebook, providerDocumented('POST /{comment-id}/likes with pages_manage_engagement (EXT01-C §1).')),
     }),
     // FIX-3 (owner 2026-11-27): was api_verified/browser, but the extension
     // refuses non-LinkedIn platforms and there is no Messenger Platform API
     // path (no pages_messaging scope). No browser/RPA fallback.
     dm: declareCapability({
       reason: 'Facebook Messenger DM send is not supported: there is no verified Messenger API path and the browser extension does not support Facebook.',
-      dimensions: dimsNotImplemented(
+      dimensions: dimsNotImplemented(APP_APPROVAL.facebook,
         { state: 'restricted', reason: 'Messenger Platform: the person must start the conversation; 24-hour window; App Review (EXT01-C §1).' },
         {
           tenant_permission: { state: 'unavailable', reason: 'pages_messaging is not requested at connect.' },
@@ -321,19 +446,19 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
     }),
     post_create: declareCapability({
       mode: 'api', account_type: 'business',
-      dimensions: dims(providerDocumented('POST /{page_id}/feed with pages_manage_posts (EXT01-C §1).')),
+      dimensions: dims(APP_APPROVAL.facebook, providerDocumented('POST /{page_id}/feed with pages_manage_posts (EXT01-C §1).')),
     }),
   },
   instagram: {
     reply: declareCapability({
       mode: 'api', account_type: 'business',
-      dimensions: dims(providerDocumented('POST /{ig-comment-id}/replies with instagram_manage_comments; top-level comments only (EXT01-C §2).')),
+      dimensions: dims(APP_APPROVAL.instagram, providerDocumented('POST /{ig-comment-id}/replies with instagram_manage_comments; top-level comments only (EXT01-C §2).')),
     }),
     // FIX-3 (owner 2026-11-27): the Instagram Graph API has no like endpoint
     // (IG Media exposes only like_count), so a like can never succeed.
     like: declareCapability({
       reason: 'Instagram like is not supported: the Instagram Graph API has no endpoint to like a comment and exposes only a read-only like_count.',
-      dimensions: dimsNotImplemented(
+      dimensions: dimsNotImplemented(APP_APPROVAL.instagram,
         providerUnavailable('IG Comment: "no endpoint to like or unlike a comment"; read-only like_count (EXT01-C §2).'),
       ),
     }),
@@ -342,7 +467,7 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
     // path (no instagram_manage_messages scope). No browser/RPA fallback.
     dm: declareCapability({
       reason: 'Instagram Direct DM send is not supported: there is no verified Instagram Messaging API path and the browser extension does not support Instagram.',
-      dimensions: dimsNotImplemented(
+      dimensions: dimsNotImplemented(APP_APPROVAL.instagram,
         { state: 'restricted', reason: 'Instagram Messaging: the person must message first; 24-hour window; Advanced Access (EXT01-C §2).' },
         {
           tenant_permission: { state: 'unavailable', reason: 'instagram_manage_messages is not requested at connect.' },
@@ -352,7 +477,7 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
     }),
     post_create: declareCapability({
       mode: 'api', account_type: 'business',
-      dimensions: dims(providerDocumented('POST /{IG_ID}/media then /media_publish (EXT01-C §2).')),
+      dimensions: dims(APP_APPROVAL.instagram, providerDocumented('POST /{IG_ID}/media then /media_publish (EXT01-C §2).')),
     }),
   },
   twitter: {
@@ -367,7 +492,7 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
       reason:
         'X reply is refused: X only allows a reply when the post\'s author mentioned or quoted your connected account, and Omnivyra cannot yet check that for this message.',
       target_requirement: { requirement: 'author_mentioned_or_quoted_account', eligibility: 'unknown' },
-      dimensions: dims({
+      dimensions: dims(APP_APPROVAL.twitter, {
         state: 'restricted',
         reason:
           'Self-serve X API: "Replies are only permitted if the original post\'s author has explicitly summoned the replying account" — mentioned or quoted it (EXT01-C §4, X-MT).',
@@ -375,14 +500,14 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
     }),
     like: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('POST /2/users/:id/likes with like.write (EXT01-C §4).')),
+      dimensions: dims(APP_APPROVAL.twitter, providerDocumented('POST /2/users/:id/likes with like.write (EXT01-C §4).')),
     }),
     // FIX-3 (owner 2026-11-27): was api_verified/browser, but the extension
     // refuses non-LinkedIn platforms and there is no X DM API path (no dm.*
     // scopes). No browser/RPA fallback.
     dm: declareCapability({
       reason: 'X (Twitter) DM send is not supported: there is no verified X DM API path and the browser extension does not support X.',
-      dimensions: dimsNotImplemented(
+      dimensions: dimsNotImplemented(APP_APPROVAL.twitter,
         providerDocumented('POST /2/dm_conversations/... with dm.write; explicit consent required for automated DMs (EXT01-C §4).'),
         {
           tenant_permission: { state: 'unavailable', reason: 'dm.read / dm.write are not requested at connect.' },
@@ -392,52 +517,59 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
     }),
     post_create: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('POST /2/tweets (EXT01-C §4).')),
+      // Verified by published tweets / threads (text). X media upload is a
+      // separate endpoint whose access is not evidenced: the content registry
+      // keeps X image / video unverified.
+      dimensions: dims(
+        APP_APPROVAL.twitter,
+        providerDocumented('POST /2/tweets (EXT01-C §4).'),
+        { application_approval: APPROVAL_VERIFIED.x_publish_tweet },
+      ),
     }),
   },
   youtube: {
     reply: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('comments.insert with youtube.force-ssl (EXT01-C §5).')),
+      dimensions: dims(APP_APPROVAL.youtube, providerDocumented('comments.insert with youtube.force-ssl (EXT01-C §5).')),
     }),
     like: declareCapability({
       reason: 'YouTube like on comments is not supported: the YouTube Data API comments resource has no like or rate method.',
-      dimensions: dimsNotImplemented(
+      dimensions: dimsNotImplemented(APP_APPROVAL.youtube,
         providerUnavailable('The comments resource has list, insert, update, delete and setModerationStatus only (EXT01-C §5).'),
       ),
     }),
     dm: declareCapability({
       reason: 'YouTube DM is not supported: the YouTube Data API has no messaging resource.',
-      dimensions: dimsNotImplemented(providerUnavailable('No messaging resource in the Data API resource index (EXT01-C §5).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.youtube, providerUnavailable('No messaging resource in the Data API resource index (EXT01-C §5).')),
     }),
     post_create: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('videos.insert (EXT01-C §5).')),
+      dimensions: dims(APP_APPROVAL.youtube, providerDocumented('videos.insert (EXT01-C §5).')),
     }),
   },
   reddit: {
     reply: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('POST /api/comment with the submit scope; commercial use needs a Data API agreement (EXT01-C §8).')),
+      dimensions: dims(APP_APPROVAL.reddit, providerDocumented('POST /api/comment with the submit scope; commercial use needs a Data API agreement (EXT01-C §8).')),
     }),
     like: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('POST /api/vote with the vote scope (EXT01-C §8).')),
+      dimensions: dims(APP_APPROVAL.reddit, providerDocumented('POST /api/vote with the vote scope (EXT01-C §8).')),
     }),
     dm: declareCapability({
       reason: 'Reddit DM send is not supported: Omnivyra has no Reddit messaging path and does not request the privatemessages scope.',
-      dimensions: dimsNotImplemented(
+      dimensions: dimsNotImplemented(APP_APPROVAL.reddit,
         providerDocumented('POST /api/compose with the privatemessages scope (EXT01-C §8).'),
         { tenant_permission: { state: 'unavailable', reason: 'privatemessages is not requested at connect.' } },
       ),
     }),
     post_create: declareCapability({
       reason: 'Reddit publishing is not implemented: Omnivyra has no Reddit submit adapter (and commercial use needs a Reddit Data API agreement).',
-      dimensions: dimsNotImplemented(
+      dimensions: dimsNotImplemented(APP_APPROVAL.reddit,
         providerDocumented('POST /api/submit with the submit scope (EXT01-C §8).'),
         {
-          // Owner decision (2026-11-29): runtime_check, same as reply / like; the
-          // missing adapter and dispatch path are what disable post_create.
+          // D-E2-1: approval is APP_APPROVAL.reddit (unverified, same as reply /
+          // like); the missing adapter and dispatch path also disable it.
           connector_implementation: { state: 'unavailable', reason: 'No Reddit submit adapter exists.' },
           runtime_availability: { state: 'unavailable', reason: 'backend/adapters/platformAdapter.ts has no Reddit publish case.' },
         },
@@ -450,22 +582,22 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
   tiktok: {
     reply: declareCapability({
       reason: 'TikTok comment reply is not supported: Omnivyra has no TikTok reply path, and the TikTok API documentation could not be verified.',
-      dimensions: dimsNotImplemented(TIKTOK_DOCS_UNREACHABLE),
+      dimensions: dimsNotImplemented(APP_APPROVAL.tiktok, TIKTOK_DOCS_UNREACHABLE),
     }),
     like: declareCapability({
       reason: 'TikTok like is not supported: Omnivyra has no TikTok like path, and the TikTok API documentation could not be verified.',
-      dimensions: dimsNotImplemented(TIKTOK_DOCS_UNREACHABLE),
+      dimensions: dimsNotImplemented(APP_APPROVAL.tiktok, TIKTOK_DOCS_UNREACHABLE),
     }),
     dm: declareCapability({
       reason: 'TikTok DM is not supported: Omnivyra has no TikTok messaging path, and the TikTok API documentation could not be verified.',
-      dimensions: dimsNotImplemented(TIKTOK_DOCS_UNREACHABLE),
+      dimensions: dimsNotImplemented(APP_APPROVAL.tiktok, TIKTOK_DOCS_UNREACHABLE),
     }),
     // TikTok publish stays api_verified on the direct publish adapter path
     // (backend/adapters/tiktokAdapter). Browser runtime post_create was
     // downgraded to unsupported separately in extension/shared/capabilityMap.js.
     post_create: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims({
+      dimensions: dims(APP_APPROVAL.tiktok, {
         state: 'available',
         reason: 'Rests on the implemented tiktokAdapter (Content Posting API); the provider docs could not be fetched in EXT01-C §6, so this is not doc-verified.',
       }),
@@ -474,19 +606,19 @@ export const ENGAGEMENT_CAPABILITY_MATRIX: Record<
   pinterest: {
     reply: declareCapability({
       reason: 'Pinterest comment reply is not supported: the Pinterest API v5 has no comment write endpoints.',
-      dimensions: dimsNotImplemented(providerUnavailable('No comment paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.pinterest, providerUnavailable('No comment paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
     }),
     like: declareCapability({
       reason: 'Pinterest like is not supported: the Pinterest API v5 has no comment write endpoints.',
-      dimensions: dimsNotImplemented(providerUnavailable('No comment or reaction write paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.pinterest, providerUnavailable('No comment or reaction write paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
     }),
     dm: declareCapability({
       reason: 'Pinterest DM is not supported: the Pinterest API v5 has no messaging endpoints.',
-      dimensions: dimsNotImplemented(providerUnavailable('No messaging or conversation paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.pinterest, providerUnavailable('No messaging or conversation paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
     }),
     post_create: declareCapability({
       mode: 'api', account_type: 'any',
-      dimensions: dims(providerDocumented('POST /v5/pins (EXT01-C §7).')),
+      dimensions: dims(APP_APPROVAL.pinterest, providerDocumented('POST /v5/pins (EXT01-C §7).')),
     }),
   },
 };
@@ -506,25 +638,25 @@ export const ENGAGEMENT_MODERATION_DECLARATIONS: Record<
   linkedin: {
     hide: declareCapability({
       reason: 'Hiding a comment is not possible on LinkedIn: the Comments API has no hide method (Get, Batch Get, Create, Edit, Delete only).',
-      dimensions: dimsNotImplemented(providerUnavailable('Comments API methods: Get, Batch Get, Create, Edit, Delete; no hide (EXT01-C §3).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.linkedin, providerUnavailable('Comments API methods: Get, Batch Get, Create, Edit, Delete; no hide (EXT01-C §3).')),
     }),
   },
   facebook: {
     hide: declareCapability({
       reason: 'Hiding a Facebook comment is supported by the provider API but not implemented in Omnivyra.',
-      dimensions: dimsNotImplemented(providerDocumented('POST /{comment_id} is_hidden=true, Page comments only (EXT01-C §1).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.facebook, providerDocumented('POST /{comment_id} is_hidden=true, Page comments only (EXT01-C §1).')),
     }),
   },
   instagram: {
     hide: declareCapability({
       reason: 'Hiding an Instagram comment is supported by the provider API but not implemented in Omnivyra.',
-      dimensions: dimsNotImplemented(providerDocumented('POST /{ig-comment-id}?hide=true by the media owner (EXT01-C §2).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.instagram, providerDocumented('POST /{ig-comment-id}?hide=true by the media owner (EXT01-C §2).')),
     }),
   },
   twitter: {
     hide: declareCapability({
       reason: 'Hiding an X reply is supported by the provider API but not implemented in Omnivyra (it would need the tweet.moderate.write scope, which is not requested).',
-      dimensions: dimsNotImplemented(
+      dimensions: dimsNotImplemented(APP_APPROVAL.twitter,
         providerDocumented('PUT /2/tweets/:id/hidden with tweet.moderate.write, replies to own posts only (EXT01-C §4).'),
         { tenant_permission: { state: 'unavailable', reason: 'tweet.moderate.write is not requested at connect.' } },
       ),
@@ -533,25 +665,25 @@ export const ENGAGEMENT_MODERATION_DECLARATIONS: Record<
   youtube: {
     hide: declareCapability({
       reason: 'Hiding a YouTube comment is supported by the provider API but not implemented in Omnivyra.',
-      dimensions: dimsNotImplemented(providerDocumented('comments.setModerationStatus (heldForReview / rejected) by the channel owner (EXT01-C §5).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.youtube, providerDocumented('comments.setModerationStatus (heldForReview / rejected) by the channel owner (EXT01-C §5).')),
     }),
   },
   reddit: {
     hide: declareCapability({
       reason: 'Removing a Reddit comment is possible only for subreddit moderators and is not implemented in Omnivyra.',
-      dimensions: dimsNotImplemented({ state: 'restricted', reason: 'POST /api/remove (modposts scope) is a moderator action (EXT01-C §8).' }),
+      dimensions: dimsNotImplemented(APP_APPROVAL.reddit, { state: 'restricted', reason: 'POST /api/remove (modposts scope) is a moderator action (EXT01-C §8).' }),
     }),
   },
   tiktok: {
     hide: declareCapability({
       reason: 'Hiding a TikTok comment is not implemented in Omnivyra, and the TikTok API documentation could not be verified.',
-      dimensions: dimsNotImplemented(TIKTOK_DOCS_UNREACHABLE),
+      dimensions: dimsNotImplemented(APP_APPROVAL.tiktok, TIKTOK_DOCS_UNREACHABLE),
     }),
   },
   pinterest: {
     hide: declareCapability({
       reason: 'Hiding a comment is not possible on Pinterest: the Pinterest API v5 has no comment endpoints.',
-      dimensions: dimsNotImplemented(providerUnavailable('No comment paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
+      dimensions: dimsNotImplemented(APP_APPROVAL.pinterest, providerUnavailable('No comment paths in the Pinterest OpenAPI spec 5.32.0 (EXT01-C §7).')),
     }),
   },
 };

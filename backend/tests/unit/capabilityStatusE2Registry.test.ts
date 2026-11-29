@@ -39,6 +39,13 @@ import { getSupportedPlatformsForFormat } from '../../../lib/shared/bolt/content
 import { validatePlatformContentCompatibility } from '../../services/platformContentValidator';
 import { validatePublishReadiness } from '../../services/publishReadinessValidator';
 import { PipelineErrorCode } from '../../../lib/shared/pipelineErrorCodes';
+// UPDATED (E2 D-E2-1): the non-approval dimensions (provider / connector / runtime) are still
+// asserted on a fixture registry built from the same declarations with
+// approval verified, so a connector refusal stays distinguishable from an
+// approval refusal. The live registry is asserted alongside.
+import { platformCapabilityFixtureModule } from '../helpers/platformCapabilityFixture';
+
+const FIXTURE = platformCapabilityFixtureModule();
 
 const ACTIONS = ['reply', 'like', 'dm', 'post_create'] as const;
 const NON_BLOCKING = new Set(['available', 'runtime_check']);
@@ -81,13 +88,18 @@ describe('E2 §1 engagement matrix: every entry carries the five dimensions', ()
     }
   }
 
-  it('blockingDimensions: only available / runtime_check are non-blocking (fail closed)', () => {
+  // UPDATED (E2 D-E2-1): each dimension has its own non-blocking set; runtime_check passes
+  // only runtime_availability, and approval needs verified (+evidence) or
+  // not_required.
+  it('blockingDimensions: per-dimension non-blocking states (fail closed)', () => {
     const base = Object.fromEntries(CAPABILITY_DIMENSIONS.map((d) => [d, { state: 'available' }])) as any;
+    base.application_approval = { state: 'verified', evidence: 'test' };
     expect(blockingDimensions(base)).toEqual([]); // control
     for (const state of ['restricted', 'unavailable', 'unknown']) {
       expect(blockingDimensions({ ...base, provider_capability: { state, reason: 'r' } })).toEqual(['provider_capability']);
     }
-    expect(blockingDimensions({ ...base, tenant_permission: { state: 'runtime_check' } })).toEqual([]);
+    expect(blockingDimensions({ ...base, tenant_permission: { state: 'runtime_check' } })).toEqual(['tenant_permission']);
+    expect(blockingDimensions({ ...base, runtime_availability: { state: 'runtime_check' } })).toEqual([]);
     // An unrecognised state is blocking, never silently allowed.
     expect(blockingDimensions({ ...base, runtime_availability: { state: 'maybe' } })).toEqual(['runtime_availability']);
   });
@@ -105,24 +117,26 @@ describe('E2 §2 extension contract does not move', () => {
     }
   });
 
+  // UPDATED (E2 D-E2-1): approval-unverified pairs are now unsupported too (exact table).
   it('status per pair: only twitter.reply changes (api_verified -> unsupported)', () => {
     const statuses: Record<string, string> = {};
     for (const p of ENGAGEMENT_PLATFORMS) for (const a of ACTIONS) statuses[`${p}.${a}`] = ENGAGEMENT_CAPABILITY_MATRIX[p][a].status;
     expect(statuses).toEqual({
       'linkedin.reply': 'api_verified', 'linkedin.like': 'api_verified', 'linkedin.dm': 'api_verified', 'linkedin.post_create': 'api_verified',
-      'facebook.reply': 'api_verified', 'facebook.like': 'api_verified', 'facebook.dm': 'unsupported', 'facebook.post_create': 'api_verified',
-      'instagram.reply': 'api_verified', 'instagram.like': 'unsupported', 'instagram.dm': 'unsupported', 'instagram.post_create': 'api_verified',
-      'twitter.reply': 'unsupported', 'twitter.like': 'api_verified', 'twitter.dm': 'unsupported', 'twitter.post_create': 'api_verified',
-      'youtube.reply': 'api_verified', 'youtube.like': 'unsupported', 'youtube.dm': 'unsupported', 'youtube.post_create': 'api_verified',
-      'reddit.reply': 'api_verified', 'reddit.like': 'api_verified', 'reddit.dm': 'unsupported', 'reddit.post_create': 'unsupported',
-      'tiktok.reply': 'unsupported', 'tiktok.like': 'unsupported', 'tiktok.dm': 'unsupported', 'tiktok.post_create': 'api_verified',
-      'pinterest.reply': 'unsupported', 'pinterest.like': 'unsupported', 'pinterest.dm': 'unsupported', 'pinterest.post_create': 'api_verified',
+      'facebook.reply': 'unsupported', 'facebook.like': 'unsupported', 'facebook.dm': 'unsupported', 'facebook.post_create': 'unsupported',
+      'instagram.reply': 'unsupported', 'instagram.like': 'unsupported', 'instagram.dm': 'unsupported', 'instagram.post_create': 'unsupported',
+      'twitter.reply': 'unsupported', 'twitter.like': 'unsupported', 'twitter.dm': 'unsupported', 'twitter.post_create': 'api_verified',
+      'youtube.reply': 'unsupported', 'youtube.like': 'unsupported', 'youtube.dm': 'unsupported', 'youtube.post_create': 'unsupported',
+      'reddit.reply': 'unsupported', 'reddit.like': 'unsupported', 'reddit.dm': 'unsupported', 'reddit.post_create': 'unsupported',
+      'tiktok.reply': 'unsupported', 'tiktok.like': 'unsupported', 'tiktok.dm': 'unsupported', 'tiktok.post_create': 'unsupported',
+      'pinterest.reply': 'unsupported', 'pinterest.like': 'unsupported', 'pinterest.dm': 'unsupported', 'pinterest.post_create': 'unsupported',
     });
   });
 
-  it('derived platform lists are unchanged (X keeps like, so it stays an inbox platform)', () => {
-    expect([...VERIFIED_ENGAGEMENT_PLATFORMS]).toEqual(['linkedin', 'facebook', 'instagram', 'twitter', 'youtube', 'reddit']);
-    expect([...VERIFIED_PUBLISH_PLATFORMS]).toEqual(['linkedin', 'facebook', 'instagram', 'twitter', 'youtube', 'tiktok', 'pinterest']);
+  // UPDATED (E2 D-E2-1): only approval-verified platforms remain in the derived lists.
+  it('derived platform lists: only approval-verified platforms remain', () => {
+    expect([...VERIFIED_ENGAGEMENT_PLATFORMS]).toEqual(['linkedin']);
+    expect([...VERIFIED_PUBLISH_PLATFORMS]).toEqual(['linkedin', 'twitter']);
   });
 });
 
@@ -140,19 +154,25 @@ describe('E2 §3 X reply: provider-restricted, eligibility unknown -> refused (f
     const cap = ENGAGEMENT_CAPABILITY_MATRIX.twitter.reply;
     expect(cap.dimensions.provider_capability.state).toBe('restricted');
     expect(cap.dimensions.provider_capability.reason).toMatch(/summoned|mentioned or quoted/i);
-    expect(cap.blocked_by).toEqual(['provider_capability']);
+    // UPDATED (E2 D-E2-1): X approval for replies is also unverified; the provider
+    // restriction is still the primary reason.
+    expect(cap.blocked_by).toEqual(['provider_capability', 'application_approval']);
+    expect(cap.reason_code).toBe('PROVIDER_CAPABILITY_BLOCKED');
     expect(cap.target_requirement).toEqual({ requirement: 'author_mentioned_or_quoted_account', eligibility: 'unknown' });
   });
 
-  it('control: X like on the same platform stays executable in api mode', () => {
-    const cap = resolveEngagementCapability('x', 'like');
+  // UPDATED (E2 D-E2-1): X like is approval-unverified now; X publish is the same-platform control.
+  it('control: X publish on the same platform stays executable in api mode', () => {
+    const cap = resolveEngagementCapability('x', 'post_create');
     expect(cap.status).toBe('api_verified');
     expect(cap.mode).toBe('api');
   });
 
-  it('control: LinkedIn / Facebook / YouTube reply stay executable', () => {
-    for (const p of ['linkedin', 'facebook', 'youtube']) {
-      expect(resolveEngagementCapability(p, 'reply').status).toBe('api_verified');
+  // UPDATED (E2 D-E2-1): Facebook / YouTube reply are approval-unverified; LinkedIn is the control.
+  it('control: LinkedIn reply stays executable', () => {
+    expect(resolveEngagementCapability('linkedin', 'reply').status).toBe('api_verified');
+    for (const p of ['facebook', 'youtube']) {
+      expect(resolveEngagementCapability(p, 'reply').reason_code).toBe('APP_APPROVAL_UNVERIFIED');
     }
   });
 });
@@ -192,17 +212,16 @@ describe('E2 §4 documented-unsupported actions carry evidence-based reasons', (
     expect(cap.reason).toMatch(/not implemented/i);
   });
 
-  // E2 follow-up (coordinator 2026-11-29): application approval is runtime_check
-  // for every Reddit action (owner decision), so post_create stays disabled by
-  // the implementation / runtime dimensions only.
-  it('Reddit post_create: still not executable, and application approval is not what blocks it', () => {
+  // UPDATED (E2 D-E2-1): Reddit approval is unverified (same value as reply / like); the
+  // missing adapter is still the primary reason.
+  it('Reddit post_create: still not executable; approval unverified, connector the primary reason', () => {
     const cap = ENGAGEMENT_CAPABILITY_MATRIX.reddit.post_create;
     expect(cap.executable).toBe(false);
     expect(cap.status).toBe('unsupported');
-    expect(cap.dimensions.application_approval.state).toBe('runtime_check');
+    expect(cap.dimensions.application_approval.state).toBe('unknown');
     expect(cap.dimensions.application_approval).toEqual(ENGAGEMENT_CAPABILITY_MATRIX.reddit.reply.dimensions.application_approval);
-    expect(cap.blocked_by).not.toContain('application_approval');
-    expect(cap.blocked_by).toEqual(['connector_implementation', 'runtime_availability']);
+    expect(cap.blocked_by).toEqual(['application_approval', 'connector_implementation', 'runtime_availability']);
+    expect(cap.reason_code).toBe('CONNECTOR_NOT_IMPLEMENTED');
   });
 
   it('control: an executable pair carries no refusal reason', () => {
@@ -282,7 +301,10 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
     expect(carousel.reason).toContain('https://developers.facebook.com/docs/graph-api/reference/page/photos');
     expect(carousel.reason).not.toMatch(/v\d+\.\d/);
     for (const c of ['video', 'carousel'] as const) {
-      expect(blockingDimensions(fb.disabledContent![c]!.dimensions)).toEqual(['connector_implementation', 'runtime_availability']);
+      // UPDATED (E2 D-E2-1): approval is unverified too (live).
+      expect(blockingDimensions(fb.disabledContent![c]!.dimensions)).toEqual(['application_approval', 'connector_implementation', 'runtime_availability']);
+      // Fixture (approval verified): still blocked by the connector.
+      expect(blockingDimensions(FIXTURE.getPlatformCapability('facebook')!.disabledContent![c]!.dimensions)).toEqual(['connector_implementation', 'runtime_availability']);
     }
   });
 
@@ -290,14 +312,18 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
   // (MEDIA_WOULD_BE_STRIPPED), so Pinterest carousel is a disabled declaration.
   it('Pinterest carousel: declared provider capability, connector disabled; single image stays executable', () => {
     const pin = getPlatformCapability('pinterest')!;
-    expect(pin.supportedContent).toEqual(['image']);
+    // UPDATED (E2 D-E2-1): live Pinterest publishes nothing (approval unverified); the fixture
+    // (approval verified) keeps the single image executable.
+    expect(pin.supportedContent).toEqual([]);
+    expect(FIXTURE.getPlatformCapability('pinterest')!.supportedContent).toEqual(['image']);
     const decl = pin.disabledContent?.carousel;
     expect(decl).toBeDefined();
     expect(decl!.dimensions.provider_capability.state).toBe('available');
     expect(decl!.dimensions.connector_implementation.state).toBe('unavailable');
     expect(decl!.dimensions.connector_implementation.reason).toMatch(/single image; multi-image would be stripped/);
     expect(platformSupportsCapability('pinterest', 'carousel')).toBe(false);
-    expect(platformSupportsCapability('pinterest', 'image')).toBe(true); // control
+    expect(FIXTURE.platformSupportsCapability('pinterest', 'carousel')).toBe(false);
+    expect(FIXTURE.platformSupportsCapability('pinterest', 'image')).toBe(true); // control
   });
 
   it('Pinterest video: declared provider capability (video_id pin), connector not implemented; control: image executable', () => {
@@ -308,14 +334,16 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
     expect(decl!.dimensions.connector_implementation.state).toBe('unavailable');
     expect(decl!.dimensions.connector_implementation.reason).toMatch(/not implemented/i);
     expect(platformSupportsCapability('pinterest', 'video')).toBe(false);
-    expect(platformSupportsCapability('pinterest', 'image')).toBe(true); // control
+    expect(FIXTURE.platformSupportsCapability('pinterest', 'video')).toBe(false);
+    expect(FIXTURE.platformSupportsCapability('pinterest', 'image')).toBe(true); // control (UPDATED (E2 D-E2-1): fixture)
     const refused = validatePlatformContentCompatibility({
       platform: 'pinterest', contentCapability: 'video', payload: { hasText: true, mediaUrls: ['https://x/v.mp4'] },
     });
     expect(refused.ok).toBe(false);
     expect((refused as any).code).toBe('CAPABILITY_NOT_SUPPORTED');
+    // UPDATED (E2 D-E2-1): live control moved to LinkedIn image (Pinterest approval unverified).
     const ok = validatePlatformContentCompatibility({
-      platform: 'pinterest', contentCapability: 'image', payload: { hasText: true, mediaUrls: ['https://x/i.png'] },
+      platform: 'linkedin', contentCapability: 'image', payload: { hasText: true, mediaUrls: ['https://x/i.png'] },
     });
     expect(ok.ok).toBe(true); // control
   });
@@ -325,18 +353,25 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
     expect(getSupportedPlatformsForContentType('carousel', Object.keys(PLATFORM_CAPABILITY_REGISTRY))).toEqual(['linkedin']);
   });
 
-  it('Reddit content declarations: application approval is runtime_check, not a blocker', () => {
+  // UPDATED (E2 D-E2-1): Reddit approval is unverified; the fixture shows the connector
+  // still blocks when approval is verified.
+  it('Reddit content declarations: approval unverified (live); connector blocks even when verified (fixture)', () => {
     const reddit = getPlatformCapability('reddit')!;
     for (const c of ['text', 'writer', 'image'] as const) {
       const d = reddit.disabledContent![c]!.dimensions;
-      expect(d.application_approval.state).toBe('runtime_check');
-      expect(blockingDimensions(d)).toEqual(['connector_implementation', 'runtime_availability']);
+      expect(d.application_approval.state).toBe('unknown');
+      expect(blockingDimensions(d)).toEqual(['application_approval', 'connector_implementation', 'runtime_availability']);
+      const f = FIXTURE.getPlatformCapability('reddit')!.disabledContent![c]!.dimensions;
+      expect(blockingDimensions(f)).toEqual(['connector_implementation', 'runtime_availability']);
     }
   });
 
-  it('control: Facebook text / writer / image stay executable', () => {
+  // UPDATED (E2 D-E2-1): live Facebook publishes nothing (approval unverified); with approval
+  // verified (fixture) text / writer / image are executable.
+  it('control: Facebook text / writer / image executable once approval is verified (fixture); live refused', () => {
     for (const c of ['text', 'writer', 'image'] as const) {
-      expect(platformSupportsCapability('facebook', c)).toBe(true);
+      expect(FIXTURE.platformSupportsCapability('facebook', c)).toBe(true);
+      expect(platformSupportsCapability('facebook', c)).toBe(false);
     }
   });
 
@@ -344,7 +379,9 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
     expect(getSupportedPlatformsForFormat('video')).not.toContain('facebook');
     expect(getSupportedPlatformsForFormat('carousel')).not.toContain('facebook');
     expect(getSupportedPlatformsForFormat('video')).toContain('linkedin');
-    expect(getSupportedPlatformsForContentType('image', ['facebook', 'linkedin'])).toEqual(['facebook', 'linkedin']);
+    // UPDATED (E2 D-E2-1): live image planning is LinkedIn only; the fixture keeps both.
+    expect(getSupportedPlatformsForContentType('image', ['facebook', 'linkedin'])).toEqual(['linkedin']);
+    expect(FIXTURE.getSupportedPlatformsForContentType('image', ['facebook', 'linkedin'])).toEqual(['facebook', 'linkedin']);
   });
 
   it('validator refuses a Facebook video BEFORE the adapter, with the registry note (control: image ok)', () => {
@@ -354,8 +391,9 @@ describe('E2 §6 content registry: disabled provider capabilities are declared, 
     expect(refused.ok).toBe(false);
     expect((refused as any).code).toBe('CAPABILITY_NOT_SUPPORTED');
     expect((refused as any).message).toMatch(/not implemented/i);
+    // UPDATED (E2 D-E2-1): live control moved to LinkedIn image (Facebook approval unverified).
     const ok = validatePlatformContentCompatibility({
-      platform: 'facebook', contentCapability: 'image', payload: { hasText: true, mediaUrls: ['https://x/i.png'] },
+      platform: 'linkedin', contentCapability: 'image', payload: { hasText: true, mediaUrls: ['https://x/i.png'] },
     });
     expect(ok.ok).toBe(true);
   });

@@ -32,6 +32,16 @@
  * No network access and no credential is used anywhere in this file.
  */
 
+// UPDATED (E2 D-E2-1): owner decision D-E2-1 disables every content capability
+// whose app approval is unverified, so the LIVE registry now executes only
+// LinkedIn, X text / thread and blog. This suite tests planner / registry
+// MECHANICS, so it runs on a fixture registry built from the same declarations
+// and derivation with approval treated as verified (= the ac40eae33 set; see
+// backend/tests/helpers/platformCapabilityFixture.ts). The live executable set
+// is pinned in the last describe block of this file.
+jest.mock('../../../lib/shared/social/platformCapabilities', () =>
+  require('../helpers/platformCapabilityFixture').platformCapabilityFixtureModule());
+
 export {};
 
 jest.mock('@/config', () => ({ config: {}, getValidatedConfig: () => ({}) }));
@@ -233,5 +243,15 @@ describe('belt and braces — the adapter refusal is unchanged', () => {
     expect(result.error?.retryable).toBe(false);
     // Refused without creating any container.
     expect(mockPost).not.toHaveBeenCalled();
+  });
+});
+
+// UPDATED (E2 D-E2-1): live-registry pin (this suite otherwise runs on the fixture).
+describe('E2 D-E2-1 — live content registry pin', () => {
+  it('the suite ran on the fixture, and the LIVE executable set is exactly the approval-verified one', () => {
+    const fx = require('../helpers/platformCapabilityFixture');
+    const mocked = require('../../../lib/shared/social/platformCapabilities');
+    expect(fx.executableContent(mocked.PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.FIXTURE_EXECUTABLE_CONTENT]);
+    expect(fx.executableContent(fx.livePlatformCapabilities().PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.LIVE_EXECUTABLE_CONTENT]);
   });
 });

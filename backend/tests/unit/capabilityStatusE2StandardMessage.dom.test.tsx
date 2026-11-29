@@ -42,8 +42,11 @@ describe('E2 StandardMessage reflects the X reply restriction', () => {
     const reply = screen.getByRole('button', { name: /reply/i });
     expect(reply).toBeDisabled();
     expect(reply.getAttribute('title') ?? '').toMatch(/mentioned or quoted/i);
-    // X like is a different capability and stays executable.
-    expect(screen.getByRole('button', { name: /like/i })).not.toBeDisabled();
+    // UPDATED (E2 D-E2-1): X like app approval is unverified, so Like is
+    // disabled too, with the approval reason.
+    const like = screen.getByRole('button', { name: /like/i });
+    expect(like).toBeDisabled();
+    expect(like.getAttribute('title') ?? '').toMatch(/App approval not verified/);
   });
 
   it('control: LinkedIn Reply in the same component is enabled with no refusal title', () => {
@@ -51,5 +54,6 @@ describe('E2 StandardMessage reflects the X reply restriction', () => {
     const reply = screen.getByRole('button', { name: /reply/i });
     expect(reply).not.toBeDisabled();
     expect(reply.getAttribute('title')).toBeNull();
+    expect(screen.getByRole('button', { name: /like/i })).not.toBeDisabled(); // LinkedIn like verified
   });
 });
