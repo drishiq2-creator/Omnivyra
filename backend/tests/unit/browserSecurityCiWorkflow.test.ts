@@ -37,7 +37,7 @@ describe('browser-security-adversarial CI job', () => {
   it('is present and correct in the real workflow; the workflow still references no secret and keeps its triggers', () => {
     expect(jobProblems(wf)).toEqual([]);
     expect(src).not.toMatch(/secrets\./);
-    expect(wf.on.push).toEqual({ branches: ['ci-only/browser-runtime/**'] });
+    expect(wf.on.push).toEqual({ branches: ['ci-diag/**'] }); // ci-diag branch (tini A/B)
     expect(wf.permissions).toEqual({ contents: 'read' });
   });
   it('FAILING CONTROLS: each single defect is caught', () => {

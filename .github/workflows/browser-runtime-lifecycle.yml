@@ -18,11 +18,20 @@
 #   docker-init       docker --init, docker-init is PID 1                 - REQUIRED
 #   shm-small         --shm-size=16m, heavy page, launcher default args   - REQUIRED
 #   shm-small-noflag  same, WITHOUT --disable-dev-shm-usage               - experiment
+#   tini-direct       --entrypoint /usr/bin/tini, no docker-entrypoint.sh  - experiment (ci-diag)
 # compare-variants.js fails the job only when a REQUIRED variant fails, and writes the verdicts
 # of the PID-1 (zombie) and /dev/shm hypotheses to out/ab-verdict.json.
 #
-# Triggers: manual dispatch, and pushes to ci-only/browser-runtime/** only. Never on pull
-# requests or main pushes.
+# CI-DIAG BRANCH (tini A/B, virality-38's request): every variant runs REPS (default 5) times,
+# the variant order shuffled per repetition (recorded in out/order.txt). Each container is named
+# and kept until `docker inspect` has recorded State.OOMKilled + ExitCode (out/rep-N/<v>.inspect),
+# then removed. The harness runs with --browser-log: on any launch / cycle failure it records the
+# full error, Chromium's stderr (Playwright pw:browser log) and the cgroup memory.events +
+# pids.events. compare-variants.js prints the per-variant table (out/ab-repetitions.json).
+#
+# Triggers: manual dispatch, and pushes to ci-diag/** only (this diagnostic branch). Never on
+# pull requests or main pushes; ci-only/browser-runtime/** is deliberately NOT listed, so no
+# other workflow (worker-init-reaper.yml listens there) is triggered by the same push.
 
 name: Browser runtime lifecycle (synthetic)
 
@@ -33,9 +42,13 @@ on:
         description: 'Sequential launch/close cycles per main variant'
         required: false
         default: '200'
+      repetitions:
+        description: 'Repetitions of the whole variant set (order shuffled per repetition)'
+        required: false
+        default: '5'
   push:
     branches:
-      - 'ci-only/browser-runtime/**'
+      - 'ci-diag/**'
 
 permissions:
   contents: read
@@ -52,10 +65,11 @@ jobs:
   lifecycle:
     name: Chromium lifecycle soak in the worker image
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       IMAGE: omnivyra-worker-lifecycle:${{ github.sha }}
       CYCLES: ${{ github.event.inputs.cycles || '200' }}
+      REPS: ${{ github.event.inputs.repetitions || '5' }}
       # Shared resource limits for every variant.
       LIMITS: --network none --memory=3g --memory-swap=3g --pids-limit=1024 --cpus=2
     steps:
@@ -79,30 +93,60 @@ jobs:
             echo "OMNIVYRA_BROWSER_RUNTIME=$OMNIVYRA_BROWSER_RUNTIME"
             node -e "console.log(\"playwright\", require(\"playwright/package.json\").version)"
             ls dist/backend/services/browserRuntime/'
+          echo "--- tini --version (in the image)"
+          docker run --rm $LIMITS --entrypoint /usr/bin/tini "$IMAGE" --version || echo "tini --version: FAILED rc=$?"
+          echo "--- docker-init --version (the binary docker --init injects)"
+          docker run --rm $LIMITS --init --entrypoint /sbin/docker-init "$IMAGE" --version || echo "docker-init --version in container: FAILED rc=$?"
+          for d in docker-init /usr/libexec/docker/docker-init /usr/bin/docker-init; do
+            if command -v "$d" > /dev/null 2>&1; then echo "host $d: $("$d" --version 2>&1)"; break; fi
+          done
+          docker version --format 'docker server={{.Server.Version}} client={{.Client.Version}}' || true
+          uname -r
+          echo "host cgroup: $(stat -fc %T /sys/fs/cgroup)"
 
-      - name: Soak variants
+      - name: Soak variants (REPS repetitions, order shuffled per repetition)
         run: |
           mkdir -p out
           HARNESS=(-v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app)
-          MAIN_ARGS="--cycles=$CYCLES --concurrency=3,8 --rounds=3 --contexts=30 --crashes=5 --shutdowns=3"
-          SHM_ARGS="--scenarios=network,sequential --cycles=30 --heavy"
+          MAIN_ARGS="--cycles=$CYCLES --concurrency=3,8 --rounds=3 --contexts=30 --crashes=5 --shutdowns=3 --browser-log"
+          SHM_ARGS="--scenarios=network,sequential --cycles=30 --heavy --browser-log"
+          VARIANTS="no-init tini tini-direct docker-init shm-small shm-small-noflag"
+          REP=""
           run_variant() {
             local name="$1"; shift
+            local cname="soak-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$REP-$name"
             set +e
-            docker run --rm $LIMITS "${HARNESS[@]}" "$@" > "out/$name.log" 2> "out/$name.stderr"
+            # no --rm: the container is kept until State.OOMKilled / ExitCode are recorded
+            docker run --name "$cname" $LIMITS "${HARNESS[@]}" "$@" > "out/$REP/$name.log" 2> "out/$REP/$name.stderr"
             local rc=$?
+            docker inspect --format 'oom_killed={{.State.OOMKilled}} exit_code={{.State.ExitCode}} error={{json .State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$cname" > "out/$REP/$name.inspect" 2>&1
+            docker rm "$cname" > /dev/null 2>&1
             set -e
-            echo "$name exit=$rc" | tee -a out/exits.txt
+            echo "$REP $name exit=$rc $(cat "out/$REP/$name.inspect")" | tee -a out/exits.txt
           }
-          # node is PID 1 (no init)
-          run_variant no-init --entrypoint node "$IMAGE" /harness/lifecycle-soak.js --variant=no-init --out=/out/no-init.json $MAIN_ARGS
-          # image ENTRYPOINT: tini is PID 1
-          run_variant tini "$IMAGE" node /harness/lifecycle-soak.js --variant=tini --out=/out/tini.json $MAIN_ARGS
-          # docker --init: docker-init is PID 1
-          run_variant docker-init --init --entrypoint node "$IMAGE" /harness/lifecycle-soak.js --variant=docker-init --out=/out/docker-init.json $MAIN_ARGS
-          # small /dev/shm, with and without --disable-dev-shm-usage
-          run_variant shm-small --shm-size=16m "$IMAGE" node /harness/lifecycle-soak.js --variant=shm-small --out=/out/shm-small.json $SHM_ARGS
-          run_variant shm-small-noflag --shm-size=16m "$IMAGE" node /harness/lifecycle-soak.js --variant=shm-small-noflag --out=/out/shm-small-noflag.json $SHM_ARGS --drop-arg=--disable-dev-shm-usage
+          run_one() {
+            case "$1" in
+              # node is PID 1 (no init)
+              no-init) run_variant no-init --entrypoint node "$IMAGE" /harness/lifecycle-soak.js --variant=no-init --out=/out/$REP/no-init.json $MAIN_ARGS ;;
+              # image ENTRYPOINT: tini -> docker-entrypoint.sh -> node; tini is PID 1
+              tini) run_variant tini "$IMAGE" node /harness/lifecycle-soak.js --variant=tini --out=/out/$REP/tini.json $MAIN_ARGS ;;
+              # tini is PID 1 WITHOUT the docker-entrypoint.sh hop
+              tini-direct) run_variant tini-direct --entrypoint /usr/bin/tini "$IMAGE" -- node /harness/lifecycle-soak.js --variant=tini-direct --out=/out/$REP/tini-direct.json $MAIN_ARGS ;;
+              # docker --init: docker-init is PID 1
+              docker-init) run_variant docker-init --init --entrypoint node "$IMAGE" /harness/lifecycle-soak.js --variant=docker-init --out=/out/$REP/docker-init.json $MAIN_ARGS ;;
+              # small /dev/shm, with and without --disable-dev-shm-usage
+              shm-small) run_variant shm-small --shm-size=16m "$IMAGE" node /harness/lifecycle-soak.js --variant=shm-small --out=/out/$REP/shm-small.json $SHM_ARGS ;;
+              shm-small-noflag) run_variant shm-small-noflag --shm-size=16m "$IMAGE" node /harness/lifecycle-soak.js --variant=shm-small-noflag --out=/out/$REP/shm-small-noflag.json $SHM_ARGS --drop-arg=--disable-dev-shm-usage ;;
+              *) echo "unknown variant $1"; exit 2 ;;
+            esac
+          }
+          for r in $(seq 1 "$REPS"); do
+            REP="rep-$r"
+            mkdir -p "out/$REP"
+            ORDER="$(printf '%s\n' $VARIANTS | shuf | tr '\n' ' ')"
+            echo "$REP: $ORDER" | tee -a out/order.txt
+            for v in $ORDER; do run_one "$v"; done
+          done
 
       - name: Verdicts (fails only if a required variant failed)
         run: node scripts/browser-runtime/compare-variants.js out

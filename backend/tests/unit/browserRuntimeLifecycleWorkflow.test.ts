@@ -16,9 +16,10 @@ describe('browser-runtime-lifecycle workflow', () => {
   const src = read(WF_PATH);
   const wf = yaml.load(src);
 
-  it('triggers only on manual dispatch and ci-only/browser-runtime/** pushes', () => {
+  // ci-diag branch (tini A/B): the push trigger is ci-diag/** so no ci-only/browser-runtime/** workflow fires.
+  it('triggers only on manual dispatch and ci-diag/** pushes', () => {
     expect(Object.keys(wf.on).sort()).toEqual(['push', 'workflow_dispatch']);
-    expect(wf.on.push).toEqual({ branches: ['ci-only/browser-runtime/**'] });
+    expect(wf.on.push).toEqual({ branches: ['ci-diag/**'] });
     expect(wf.on.pull_request).toBeUndefined();
     expect(wf.on.pull_request_target).toBeUndefined();
   });
@@ -42,11 +43,12 @@ describe('browser-runtime-lifecycle workflow', () => {
   });
 
   it('runs the A/B variants and the verdict step', () => {
-    for (const v of ['no-init', 'tini', 'docker-init', 'shm-small', 'shm-small-noflag']) {
+    for (const v of ['no-init', 'tini', 'tini-direct', 'docker-init', 'shm-small', 'shm-small-noflag']) {
       expect(src).toContain(`--variant=${v} `);
     }
     expect(src).toMatch(/run_variant docker-init --init --entrypoint node/);
     expect(src).toMatch(/run_variant no-init --entrypoint node/);
+    expect(src).toContain('run_variant tini-direct --entrypoint /usr/bin/tini "$IMAGE" -- node ');
     expect(src).toContain('--drop-arg=--disable-dev-shm-usage');
     expect(src).toContain('node scripts/browser-runtime/compare-variants.js out');
   });

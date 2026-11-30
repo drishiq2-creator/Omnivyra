@@ -48,6 +48,14 @@
  * page + full-page screenshot, for the /dev/shm run) --drop-arg=<switch>
  * (launch WITHOUT one of the launcher's default switches, e.g.
  * --drop-arg=--disable-dev-shm-usage; uses the raw launch path) --selftest.
+ *
+ * DIAGNOSTICS (ci-diag tini A/B): --browser-log turns on Playwright's own
+ * browser-process log (DEBUG=pw:browser*: the launch command line, every
+ * Chromium stderr line as [pid=N][err], and the process exit code/signal) into
+ * an in-memory ring buffer; it is NOT echoed to stderr. Every launch is counted
+ * (summary.launches), and every launch failure and every failed sequential
+ * cycle records its full error text, the browser-log lines since that launch /
+ * cycle began, and /sys/fs/cgroup memory.events + pids.events at that moment.
  */
 const http = require('http');
 const fs = require('fs');
@@ -154,6 +162,82 @@ function cgroupFacts() {
   };
 }
 
+// ── failure diagnostics (browser log ring + cgroup events) ──────────────────
+/** Parse "key value" lines (cgroup v2 *.events files) into { key: number }. */
+function parseKeyValues(text) {
+  const o = {};
+  for (const line of String(text || '').split('\n')) {
+    const m = /^(\S+)\s+(-?\d+)\s*$/.exec(line.trim());
+    if (m) o[m[1]] = Number(m[2]);
+  }
+  return o;
+}
+function cgroupEvents(root = '/sys/fs/cgroup') {
+  const r = (f) => { const t = readText(path.join(root, f)); return t == null ? null : t.trim(); };
+  return {
+    memory_events: (() => { const t = r('memory.events'); return t == null ? null : parseKeyValues(t); })(),
+    pids_events: (() => { const t = r('pids.events'); return t == null ? null : parseKeyValues(t); })(),
+    memory_current: r('memory.current'),
+    memory_peak: r('memory.peak'),
+    pids_current: r('pids.current'),
+    pids_peak: r('pids.peak'),
+  };
+}
+
+const BROWSER_LOG_MAX_LINES = 20000;
+const BROWSER_LOG = { enabled: false, seq: 0, lines: [] };
+/** Append debug-module output lines to the ring; returns true when the chunk was a pw:browser log. */
+function captureBrowserLogChunk(ring, text) {
+  if (!/\bpw:browser\b/.test(text)) return false;
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    ring.seq += 1;
+    ring.lines.push({ seq: ring.seq, line: line.length > 600 ? `${line.slice(0, 600)}...` : line });
+  }
+  if (ring.lines.length > BROWSER_LOG_MAX_LINES) ring.lines.splice(0, ring.lines.length - BROWSER_LOG_MAX_LINES);
+  return true;
+}
+function browserLogMark() { return BROWSER_LOG.seq; }
+function browserLogSince(mark, max = 300) {
+  const lines = BROWSER_LOG.lines.filter((l) => l.seq > mark).map((l) => l.line);
+  return lines.length > max ? [`... ${lines.length - max} earlier lines dropped`, ...lines.slice(-max)] : lines;
+}
+/**
+ * Must run BEFORE playwright is required: its bundled `debug` reads DEBUG at load.
+ * pw:browser lines go to the ring only (a 200-cycle soak would otherwise write MBs of stderr).
+ */
+function installBrowserLogCapture() {
+  process.env.DEBUG = [process.env.DEBUG, 'pw:browser*'].filter(Boolean).join(',');
+  const orig = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => {
+    const text = typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    if (captureBrowserLogChunk(BROWSER_LOG, text)) {
+      const cb = rest.find((a) => typeof a === 'function');
+      if (cb) process.nextTick(cb);
+      return true;
+    }
+    return orig(chunk, ...rest);
+  };
+  BROWSER_LOG.enabled = true;
+}
+/** Children (shutdown/hardexit) keep their previous environment: no DEBUG noise in their stderr checks. */
+function childEnv() {
+  if (!BROWSER_LOG.enabled) return process.env;
+  const env = { ...process.env };
+  delete env.DEBUG;
+  return env;
+}
+async function failureDiag(mark, e) {
+  await sleep(300); // the browser's exit line ("<process did exit ...>") arrives asynchronously
+  return {
+    error_full: String((e && (e.stack || e.message)) || e).slice(0, 6000),
+    browser_log: BROWSER_LOG.enabled ? browserLogSince(mark) : null,
+    cgroup: cgroupEvents(),
+    at: new Date().toISOString(),
+  };
+}
+const LAUNCH_STATS = { total: 0, failed: 0, where: null, failures: [] };
+
 // ── loopback guard ──────────────────────────────────────────────────────────
 function isLoopbackUrl(url) {
   try {
@@ -208,15 +292,33 @@ function loadRuntime(opts) {
 function makeBrowserApi(rt, opts) {
   const drop = opts.dropArgs || [];
   const raw = drop.length > 0 || !rt.launcher;
+  const launch = async () => {
+    if (!raw) return rt.launcher.launchBrowser({ purpose: 'soak', playwright: rt.pw, proxy: DEAD_PROXY, timeoutMs: 30_000 });
+    const base = rt.launcher
+      ? rt.launcher.buildLaunchOptions(`raw-${process.pid}-${Date.now()}`, { proxy: DEAD_PROXY, timeoutMs: 30_000 })
+      : { headless: true, chromiumSandbox: false, timeout: 30_000, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+          args: ['--disable-dev-shm-usage', '--disable-gpu'], proxy: DEAD_PROXY };
+    return rt.pw.chromium.launch({ ...base, args: base.args.filter((a) => !drop.includes(a)) });
+  };
   return {
     mode: raw ? 'raw' : 'launcher',
+    /** Every launch is counted; a failed launch records its diagnostics (and re-throws unchanged). */
     async open() {
-      if (!raw) return rt.launcher.launchBrowser({ purpose: 'soak', playwright: rt.pw, proxy: DEAD_PROXY, timeoutMs: 30_000 });
-      const base = rt.launcher
-        ? rt.launcher.buildLaunchOptions(`raw-${process.pid}-${Date.now()}`, { proxy: DEAD_PROXY, timeoutMs: 30_000 })
-        : { headless: true, chromiumSandbox: false, timeout: 30_000, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
-            args: ['--disable-dev-shm-usage', '--disable-gpu'], proxy: DEAD_PROXY };
-      return rt.pw.chromium.launch({ ...base, args: base.args.filter((a) => !drop.includes(a)) });
+      LAUNCH_STATS.total += 1;
+      const n = LAUNCH_STATS.total;
+      const where = LAUNCH_STATS.where;
+      const mark = browserLogMark();
+      try {
+        return await launch();
+      } catch (e) {
+        LAUNCH_STATS.failed += 1;
+        const diag = await failureDiag(mark, e);
+        if (LAUNCH_STATS.failures.length < 20) {
+          LAUNCH_STATS.failures.push({ launch: n, where, error: String((e && e.message) || e).split('\n')[0], ...diag });
+        }
+        try { if (e && typeof e === 'object') e.soakDiag = diag; } catch { /* frozen error: diagnostics still in launches */ }
+        throw e;
+      }
     },
     /** The launcher's bounded release with an explicit bound (forcekill). */
     async releaseWithin(t, ms) {
@@ -334,7 +436,13 @@ async function scenarioSequential(api, site, ctx) {
   const perCycle = [];
   for (let i = 0; i < ctx.cycles; i++) {
     const t0 = Date.now();
-    try { await oneCycle(api, site, counters, ctx.heavy); } catch (e) { failures.push({ cycle: i, error: String(e.message || e).split('\n')[0] }); }
+    const mark = browserLogMark();
+    LAUNCH_STATS.where = `sequential:${i}`;
+    try { await oneCycle(api, site, counters, ctx.heavy); } catch (e) {
+      // diagnostics: the launch's own (if the launch failed), else this cycle's
+      const diag = (e && e.soakDiag) || await failureDiag(mark, e);
+      failures.push({ cycle: i, error: String(e.message || e).split('\n')[0], diag });
+    }
     const s = sample(`sequential:${i}`);
     s.cycle_ms = Date.now() - t0;
     perCycle.push(s);
@@ -532,7 +640,7 @@ async function scenarioHardExit(api, site, ctx) {
 
 function runChild(site, mode) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [__filename, `--child=${mode}`, `--server=${site.base}`], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    const child = spawn(process.execPath, [__filename, `--child=${mode}`, `--server=${site.base}`], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() });
     let out = ''; let err = ''; let ready = null;
     const timer = setTimeout(() => { child.kill('SIGKILL'); }, 60_000);
     child.stdout.on('data', (d) => {
@@ -629,6 +737,23 @@ function selftest() {
   assert.strictEqual(s.chromiumLive, 1);
   assert.strictEqual(s.chromiumRssKb, 100);
   assert.strictEqual(s.tasks, 11 + 30 + 1);
+  // cgroup v2 events parsing, and a fake cgroup root
+  assert.deepStrictEqual(parseKeyValues('low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\n'), { low: 0, high: 0, max: 12, oom: 1, oom_kill: 1 });
+  assert.deepStrictEqual(parseKeyValues('garbage\n\n'), {});
+  const cg = fs.mkdtempSync(path.join(os.tmpdir(), 'soak-cg-'));
+  fs.writeFileSync(path.join(cg, 'memory.events'), 'oom 0\noom_kill 0\n');
+  fs.writeFileSync(path.join(cg, 'pids.events'), 'max 3\n');
+  const ev = cgroupEvents(cg);
+  fs.rmSync(cg, { recursive: true, force: true });
+  assert.deepStrictEqual(ev.memory_events, { oom: 0, oom_kill: 0 });
+  assert.deepStrictEqual(ev.pids_events, { max: 3 });
+  assert.strictEqual(ev.memory_peak, null);
+  // browser-log ring: only pw:browser chunks are captured; RED control: other stderr passes through
+  const ring = { seq: 0, lines: [] };
+  assert.strictEqual(captureBrowserLogChunk(ring, '2026-11-30T00:00:00.000Z pw:browser [pid=7][err] boom\n'), true);
+  assert.strictEqual(captureBrowserLogChunk(ring, '[soak] sequential: ok (1 ms)\n'), false);
+  assert.deepStrictEqual(ring.lines.map((l) => l.line), ['2026-11-30T00:00:00.000Z pw:browser [pid=7][err] boom']);
+  assert.strictEqual(ring.seq, 1);
   console.log(JSON.stringify({ selftest: 'ok' }));
 }
 
@@ -668,6 +793,9 @@ async function main() {
   };
   let site = null;
   try {
+    if (opts['browser-log']) installBrowserLogCapture(); // before loadRuntime requires playwright
+    summary.browser_log_capture = BROWSER_LOG.enabled;
+    summary.cgroup_start = cgroupEvents();
     const rt = loadRuntime(opts);
     const api = makeBrowserApi(rt, opts);
     summary.playwright = rt.pwVersion;
@@ -681,6 +809,7 @@ async function main() {
     for (const name of scenarios) {
       if (!run[name]) throw new Error(`unknown scenario ${name}`);
       const t0 = Date.now();
+      LAUNCH_STATS.where = name;
       const r = await run[name](api, site, ctx);
       const results = Array.isArray(r) ? r : r.results;
       summary.scenarios[name] = { ms: Date.now() - t0, ok: results.every((c) => c.ok), checks: results,
@@ -699,6 +828,10 @@ async function main() {
   } finally {
     if (site) site.server.close();
   }
+  // Launch accounting + end-of-run cgroup events (oom / oom_kill / pids max counters), whatever the outcome.
+  summary.launches = { total: LAUNCH_STATS.total, failed: LAUNCH_STATS.failed, failures: LAUNCH_STATS.failures };
+  summary.cgroup_end = cgroupEvents();
+  summary.browser_log_lines = BROWSER_LOG.seq;
   summary.finished_at = new Date().toISOString();
   const json = JSON.stringify(summary, null, 2);
   if (opts.out) { fs.mkdirSync(path.dirname(opts.out), { recursive: true }); fs.writeFileSync(opts.out, json); }
@@ -709,4 +842,5 @@ async function main() {
 if (require.main === module) {
   main().catch((e) => { console.error(e); process.exit(2); });
 }
-module.exports = { parseStat, parseStatusField, isChromium, isLoopbackUrl, scanProcs };
+module.exports = { parseStat, parseStatusField, isChromium, isLoopbackUrl, scanProcs,
+  parseKeyValues, captureBrowserLogChunk, installBrowserLogCapture, makeBrowserApi, BROWSER_LOG, LAUNCH_STATS };
