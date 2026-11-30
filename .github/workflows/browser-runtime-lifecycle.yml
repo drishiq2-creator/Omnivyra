@@ -142,6 +142,15 @@ jobs:
       - name: Install the Playwright Chromium (the suite FAILS without it under CI=true)
         run: npx playwright install --with-deps chromium
 
+      # ubuntu-24.04 restricts unprivileged user namespaces with AppArmor, so a SANDBOXED Chromium aborts with
+      # "No usable sandbox!" (run 46348833239). The launch-baseline suite asserts a sandboxed launch, so the runner
+      # must permit it - this provisions the sandbox, it does not skip or weaken any test. Documented by Chromium:
+      # https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md
+      - name: Allow unprivileged user namespaces (Chromium sandbox on ubuntu-24.04)
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare --user --map-root-user true && echo "unprivileged user namespaces: available"
+
       # A throwaway encryption key generated per run (no literal key in the repository).
       - name: Ephemeral test encryption key
         run: echo "ENCRYPTION_KEY=$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")" >> "$GITHUB_ENV"

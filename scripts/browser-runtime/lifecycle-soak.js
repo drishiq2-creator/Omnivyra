@@ -298,9 +298,15 @@ async function scenarioNetwork(api, site, ctx) {
     check(results, 'red control: route allowlist aborts a non-loopback navigation', navErr !== null && counters.blocked > blockedBefore,
       { error: navErr, aborted: counters.blocked - blockedBefore });
 
+    // A fresh page for the subresource check: after the aborted navigation above, Chromium commits its own
+    // chrome-error:// page asynchronously, and a goto on the SAME page can be "interrupted by another navigation
+    // to chrome-error://chromewebdata/" (CI run 46348833239). The same routed context is used, so the check is
+    // unchanged: a non-loopback <img> on a loopback page must still be aborted by the route allow-list.
+    const subPage = await context.newPage();
     const subBefore = counters.blocked;
-    await goto(page, `${site.base}/external`);
+    await goto(subPage, `${site.base}/external`);
     await sleep(500);
+    await subPage.close().catch(() => undefined);
     check(results, 'red control: route allowlist aborts a non-loopback subresource', counters.blocked > subBefore,
       { aborted: counters.blocked - subBefore });
 
