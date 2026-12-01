@@ -96,6 +96,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // Load user's connected accounts (only if authenticated)
   const accountMap: Record<string, any> = {};
   const inactiveAccountMap: Record<string, any> = {};
+  // SH-6: the newest-first inactive row per platform, for token_health only. A parked account
+  // (recordRefreshOutcome: is_active=false) is never an active row; without this it read 'unknown'.
+  // Read with EXACTLY the active read's company/user scope. Display fields stay Threads-only.
+  const parkedAccountMap: Record<string, any> = {};
+  const noteInactive = (acc: any) => {
+    const normalizedPlatform = acc.platform === 'twitter' ? 'x' : acc.platform;
+    if (!parkedAccountMap[normalizedPlatform]) parkedAccountMap[normalizedPlatform] = acc;
+    if (normalizedPlatform === 'threads' && !inactiveAccountMap.threads) inactiveAccountMap.threads = acc;
+  };
 
   if (userId) {
     const baseSelect = 'id, platform, account_name, username, is_active, token_expires_at, platform_user_id, company_id, access_token, refresh_status';
@@ -118,16 +127,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const [{ data: inactiveScoped }, { data: inactiveLegacy }] = await Promise.all([
         supabase.from('social_accounts').select(baseSelect)
           .eq('user_id', userId).eq('is_active', false).eq('company_id', companyId)
-          .eq('platform', 'threads')
           .not('platform_user_id', 'like', 'planning_%'),
         supabase.from('social_accounts').select(baseSelect)
           .eq('user_id', userId).eq('is_active', false).is('company_id', null)
-          .eq('platform', 'threads')
           .not('platform_user_id', 'like', 'planning_%'),
       ]);
-      for (const acc of [...(inactiveScoped || []), ...(inactiveLegacy || [])]) {
-        if (!inactiveAccountMap.threads) inactiveAccountMap.threads = acc;
-      }
+      for (const acc of [...(inactiveScoped || []), ...(inactiveLegacy || [])]) noteInactive(acc);
     } else {
       const { data: accounts } = await supabase.from('social_accounts').select(baseSelect)
         .eq('user_id', userId).eq('is_active', true)
@@ -139,11 +144,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
       const { data: inactiveAccounts } = await supabase.from('social_accounts').select(baseSelect)
         .eq('user_id', userId).eq('is_active', false)
-        .eq('platform', 'threads')
         .not('platform_user_id', 'like', 'planning_%');
-      for (const acc of inactiveAccounts || []) {
-        if (!inactiveAccountMap.threads) inactiveAccountMap.threads = acc;
-      }
+      for (const acc of inactiveAccounts || []) noteInactive(acc);
     }
   }
 
@@ -237,9 +239,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // 'success' | 'failed' | 'requires_reconnect' | null (unknown).
       refresh_status: (acc?.refresh_status ?? null) as string | null,
       // SH-6: normalised health word next to the raw value (additive). A parked account is
-      // inactive (is_active=false), so read the inactive row too: otherwise it reads 'unknown'.
-      // (Only Threads loads an inactive row in this route today.)
-      token_health: tokenHealth((acc ?? inactiveAcc)?.refresh_status ?? null),
+      // inactive (is_active=false), so fall back to its inactive row on every platform.
+      token_health: tokenHealth((acc ?? parkedAccountMap[p.key] ?? null)?.refresh_status ?? null),
       account_name: acc?.account_name ?? inactiveAcc?.account_name ?? null,
       username: acc?.username ?? inactiveAcc?.username ?? null,
       token_expires_at: acc?.token_expires_at ?? inactiveAcc?.token_expires_at ?? null,
