@@ -75,11 +75,16 @@ export type PendingAction = TenantScoped & {
   requires_human_approval?: boolean;
   status: string;
   execution_result?: any;
+  skip_reason?: string | null;
+  /** skipped because the send may have happened (SENT_UNVERIFIED / OUTCOME_UNKNOWN) */
+  outcome_unknown?: boolean;
   scheduled_at?: string | null;
   execution_mode?: string | null;
   execution_modes_config?: {
     api_allowed: boolean;
     rpa_allowed: boolean;
+    /** Playbook browser (extension) flag; absent on playbooks saved before it existed. */
+    browser_allowed?: boolean;
     manual_only: boolean;
   } | null;
   playbook_id?: string | null;

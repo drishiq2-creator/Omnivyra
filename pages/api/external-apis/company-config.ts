@@ -24,6 +24,7 @@ import {
   validateFilterLimits,
 } from '../../../backend/services/companyApiConfigService';
 import { invalidateCompanyConfigCache } from '../../../backend/services/companyApiConfigCache';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 
 const PURPOSE_OPTIONS = [
   'trend_campaign_detection',
@@ -152,6 +153,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         ? parseInt(String(body.signal_limit), 10)
         : null;
     const enabled = body.enabled !== false;
+    // TPIG (Phase B, WS-C): an upsert that leaves the source ENABLED requires the custom-API agreement (THE central
+    // gate) before the write; disabling (enabled: false) and DELETE are never blocked. Mode 'off' (default) returns
+    // before any read.
+    if (enabled && await refuseIfNoIntegrationAgreement(res,
+      { organizationId: companyId, providerKey: 'custom_api:tenant_defined', entryPoint: 'external_api:enable' })) return;
 
     const row = {
       company_id: companyId,

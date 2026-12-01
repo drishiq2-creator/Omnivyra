@@ -30,6 +30,7 @@ import React from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
 import { isProspectImportUiEnabled } from '@/lib/prospects/import/prospectImportUi';
+import { isSalesNavUiEnabled } from '@/lib/prospects/salesnav/salesNavUi';
 import useSWR from 'swr';
 import { useCompanyContext } from '@/components/CompanyContext';
 import { apiFetch } from '@/lib/apiFetch';
@@ -114,6 +115,29 @@ export default function ProspectListPage() {
             <Link href="/lead-intelligence" className="mt-3 inline-block text-xs font-medium text-purple-600 hover:underline">
               ← Lead Intelligence workspace
             </Link>
+            {/* Round 30 / P0-3: the import route is reachable when the company already has prospects too, not only
+                from the empty state. Same switch as the empty-state link and the page itself. */}
+            {isProspectImportUiEnabled() ? (
+              <Link
+                href="/prospects/import"
+                className="ml-4 mt-3 inline-block text-xs font-medium text-purple-600 hover:underline"
+                data-testid="prospects-import-link"
+              >
+                Import prospects from a file →
+              </Link>
+            ) : null}
+            {/* Release UI acceptance: /prospects/salesnav had no link anywhere in the app. Same build switch as the page
+                itself (pages/prospects/salesnav.tsx), so the link never leads to a 404. Neutral words: the page says what
+                is and is not available (including the legal stop), never this link. */}
+            {isSalesNavUiEnabled() ? (
+              <Link
+                href="/prospects/salesnav"
+                className="ml-4 mt-3 inline-block text-xs font-medium text-purple-600 hover:underline"
+                data-testid="prospects-salesnav-link"
+              >
+                Sales Navigator →
+              </Link>
+            ) : null}
           </header>
 
           {selectedCompanyId ? <ImportReviewPanel companyId={selectedCompanyId} /> : null}

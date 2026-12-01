@@ -50,6 +50,10 @@ import {
   getDefaultDistributedWorkerCoordinator,
   type DistributedWorkerCoordinator,
 } from './distributedWorkerCoordinator';
+import {
+  getDefaultLeaseRecoveryGovernor,
+  type LeaseRecoveryGovernor,
+} from '@/backend/services/orchestration/recovery/leaseRecoveryGovernor';
 import type {
   QueueEntry,
   QueueEntryKind,
@@ -97,6 +101,20 @@ export interface BuildStepsInput {
 export interface RunnerStepBuilders<TCtx> {
   buildSteps: (input: BuildStepsInput) => Promise<ReplayableWorkflowStep<TCtx>[]>;
   buildContext: (input: BuildStepsInput) => Promise<TCtx>;
+  /**
+   * Round 4 gate: true ONLY on the registry bridge (distributedWorkflowExecutionBridge), i.e. when a REGISTERED
+   * builder built the steps. Only then does the runner hand the claim's lease to the recovery coordinator (so a
+   * claimed execution runs its steps / a continuation may resume a suspension). Absent (the boot no-op builders of
+   * the cron / nextjs_server processes, any caller-supplied builders): the 69eefa570 path exactly - the coordinator
+   * does its own staleness check and a freshly claimed execution is left untouched (no_action_needed).
+   */
+  readonly runsClaimedExecutions?: boolean;
+  /**
+   * Round 4 R-2 / N-1: per entry - true only when THE builder that built `steps` (this exact array) opted in
+   * (WorkflowStepBuilderOutput.runsClaimedExecutions). No shared state: a concurrent claim cannot change the answer.
+   * The registry bridge implements it; absent = the flag alone decides.
+   */
+  readonly claimsEntry?: (input: { queueEntry: QueueEntry; steps: readonly unknown[] }) => boolean;
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -142,6 +160,8 @@ export interface DistributedExecutionRunnerOptions {
   queue?: DistributedExecutionQueue;
   workerCoordinator?: DistributedWorkerCoordinator;
   telemetry?: RunnerTelemetrySink;
+  /** Round 4 N-1: releases a claim's lease the coordinator did not take over. Default: the shared governor. */
+  leaseGovernor?: LeaseRecoveryGovernor;
 }
 
 export function createDistributedExecutionRunner(
@@ -152,6 +172,12 @@ export function createDistributedExecutionRunner(
   const queue = options?.queue ?? getDefaultExecutionQueue();
   const workerCoord = options?.workerCoordinator ?? getDefaultDistributedWorkerCoordinator();
   const telemetry = options?.telemetry ?? defaultTelemetrySink;
+  const leaseGovernorOpt = options?.leaseGovernor;
+  // N-1: a claim's lease that nothing took over is released at once (it used to block re-claims until it expired)
+  const releaseClaimLease = async (claim: { ownership: import('./distributedTypes').ClaimOwnershipOutcome }) => {
+    const leaseId = claim.ownership.ok ? claim.ownership.leaseId : null;
+    if (leaseId) await (leaseGovernorOpt ?? getDefaultLeaseRecoveryGovernor()).releaseLease(leaseId);
+  };
   let stopRequested = false;
 
   function mapOutcomeToAck(result: RecoveryExecutionResult): {
@@ -162,6 +188,10 @@ export function createDistributedExecutionRunner(
       case 'recovered':
       case 'already_completed':
       case 'no_action_needed':
+      // Runtime Control Tower round 4: a suspended step (the execution is 'waiting') and a DECIDED non-success (the
+      // execution is 'failed' with its typed reason) consume the entry - a retry would change nothing.
+      case 'suspended':
+      case 'terminal_failure':
         return { outcome: 'completed', failureReason: null };
       case 'unrecoverable':
         return { outcome: 'failed', failureReason: result.details.join('; ') || 'unrecoverable' };
@@ -220,6 +250,7 @@ export function createDistributedExecutionRunner(
         } catch (err) {
           // Build failure → ack as failed; queue retry policy handles backoff.
           const reason = (err as Error)?.message ?? 'build_failed';
+          await releaseClaimLease(claim);
           await queue.ack({
             queueEntryId: claim.queueEntry.queueEntryId,
             workerId: input.workerId,
@@ -232,12 +263,22 @@ export function createDistributedExecutionRunner(
 
         // Drive the recovery coordinator. Recovery coordinator manages
         // lifecycle + lease release internally.
+        const handOver = input.builders.runsClaimedExecutions === true && steps.length > 0
+          && (input.builders.claimsEntry ? input.builders.claimsEntry({ queueEntry: claim.queueEntry, steps }) === true : true);
         const result = await recovery.recoverExecution<TCtx>({
           executionId: claim.queueEntry.executionId,
           workerId: input.workerId,
           steps, context,
           leaseDurationMs: input.leaseDurationMs,
+          // Round 4: the claim above already holds the lease (before this the coordinator saw a freshly claimed
+          // execution as "not stale" and ran none of its steps); a continuation may resume a suspension (CAS, once).
+          // GATED (handOver): only registry-built, non-empty steps - never the boot no-op builders, so a process
+          // without the activated domain runtime never runs, completes or fails an existing execution.
+          claimedLeaseId: handOver ? claim.ownership.leaseId ?? null : null,
+          resumeSuspended: handOver && claim.queueEntry.kind === 'execution_continuation',
         });
+        // not handed over: the coordinator never took the claim's lease (its own takeover is refused while it is live)
+        if (!handOver) await releaseClaimLease(claim);
 
         const ackDecision = mapOutcomeToAck(result);
         const acked = await queue.ack({

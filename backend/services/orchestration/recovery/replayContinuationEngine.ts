@@ -46,9 +46,22 @@ import {
   getDefaultCheckpointRestorationEngine,
   type CheckpointRestorationEngine,
 } from './checkpointRestorationEngine';
+import {
+  getDefaultExecutionCheckpointManager,
+  type ExecutionCheckpointManager,
+} from '@/backend/services/threadRuntime/executionCheckpointManager';
 import type {
   IdempotencyClass,
 } from '@/backend/services/threadRuntime/threadRuntimeTypes';
+import {
+  SUSPENSION_MARKER_KEY,
+  isAwaitingExternal,
+  isTerminalOutcome,
+  terminalFailureReason,
+  type AwaitingExternalMarker,
+  type StepAwaitingExternal,
+  type StepTerminalOutcome,
+} from './stepSuspension';
 import type {
   ReplayContinuationOutcome,
   ReplayContinuationResult,
@@ -99,6 +112,8 @@ export interface ReplayContinuationEngineOptions {
   checkpointRestorationEngine?: CheckpointRestorationEngine;
   coordinator?: DurableExecutionCoordinator;
   telemetry?: ReplayContinuationTelemetrySink;
+  /** Records the suspension marker checkpoint (stepSuspension.ts). Default: the shared checkpoint manager. */
+  checkpointManager?: ExecutionCheckpointManager;
 }
 
 export interface ReplayContinuationInput<TCtx> {
@@ -121,6 +136,88 @@ export function createReplayContinuationEngine(
   const restoration = options?.checkpointRestorationEngine ?? getDefaultCheckpointRestorationEngine();
   const coordinator = options?.coordinator ?? getDefaultDurableExecutionCoordinator();
   const telemetry = options?.telemetry ?? defaultTelemetrySink;
+  const checkpointsOpt = options?.checkpointManager;
+
+  /**
+   * Suspension: record the marker checkpoint (recovery_progress of the existing checkpoint table), then move the
+   * execution to 'waiting' (running -> waiting; recovering -> running -> waiting). Terminal: move it to 'failed'
+   * with the typed reason. Either way the runner acks the queue entry without retry.
+   */
+  async function settleSignal<TCtx>(
+    input: ReplayContinuationInput<TCtx>,
+    sig: { stepId: string; error: StepAwaitingExternal | StepTerminalOutcome },
+    workflowResult: { ranStepIds: string[]; skippedStepIds: string[] },
+    restoredState: RestoredCheckpointState | null,
+    duplicateSuppressions: number,
+    t0: number,
+  ): Promise<ReplayContinuationResult> {
+    const base = {
+      executionId: input.executionId,
+      ranStepCount: workflowResult.ranStepIds.length,
+      skippedStepCount: workflowResult.skippedStepIds.length,
+      duplicateSuppressions,
+      restoredState,
+    };
+    const fail = (reason: string): ReplayContinuationResult => {
+      const r: ReplayContinuationResult = { ...base, outcome: 'failed', failureReason: reason, durationMs: Date.now() - t0 };
+      telemetry.emit('replay_continuation_failure', { executionId: input.executionId, reason, stage: 'settle_signal', durationMs: r.durationMs });
+      return r;
+    };
+    if (isAwaitingExternal(sig.error)) {
+      const awaiting = sig.error;
+      const step = input.steps.find((x) => x.id === sig.stepId)!;
+      const done = new Set([...workflowResult.ranStepIds, ...workflowResult.skippedStepIds]);
+      const pending = input.steps.map((x) => x.id).filter((id) => !done.has(id));
+      const nowIso = new Date().toISOString();
+      const marker: AwaitingExternalMarker = {
+        v: 1, stepId: sig.stepId, ref: awaiting.marker.ref, lastObserved: awaiting.marker.lastObserved,
+        suspendedAt: awaiting.marker.suspendedAt ?? nowIso, deadlineAt: awaiting.marker.deadlineAt,
+        resume: awaiting.marker.resume ?? null,
+      };
+      let checkpointId: string | null = null;
+      try {
+        const cp = await (checkpointsOpt ?? getDefaultExecutionCheckpointManager()).capture({
+          executionId: input.executionId, phase: step.phase, newlyCompleted: [], pending,
+          recoveryProgress: { [SUSPENSION_MARKER_KEY]: marker },
+        });
+        checkpointId = cp.checkpointId;
+      } catch (err) {
+        // no durable marker -> no suspension (the queue retries the step; it re-reads and suspends again)
+        return fail(`suspension_marker_unwritable: ${(err as Error)?.message ?? 'unknown'}`);
+      }
+      try {
+        const cur = await coordinator.get(input.executionId);
+        if (cur?.executionStatus === 'recovering') await coordinator.transition({ executionId: input.executionId, to: 'running' });
+        await coordinator.transition({ executionId: input.executionId, to: 'waiting' });
+      } catch (err) {
+        return fail(`suspension_transition_failed: ${(err as Error)?.message ?? 'unknown'}`);
+      }
+      const r: ReplayContinuationResult = {
+        ...base, outcome: 'suspended', failureReason: null, durationMs: Date.now() - t0,
+        suspension: { stepId: sig.stepId, checkpointId },
+      };
+      telemetry.emit('replay_continuation_success', {
+        executionId: input.executionId, outcome: 'suspended', stepId: sig.stepId,
+        ref: marker.ref.type, deadlineAt: marker.deadlineAt, durationMs: r.durationMs,
+      });
+      return r;
+    }
+    const term = sig.error as StepTerminalOutcome;
+    const reason = terminalFailureReason(sig.stepId, term);
+    try {
+      await coordinator.transition({ executionId: input.executionId, to: 'failed', failureReason: reason });
+    } catch (err) {
+      return fail(`terminal_transition_failed: ${(err as Error)?.message ?? 'unknown'}`);
+    }
+    const r: ReplayContinuationResult = {
+      ...base, outcome: 'terminal_failed', failureReason: reason, durationMs: Date.now() - t0,
+      terminal: { stepId: sig.stepId, outcome: term.outcome, detail: term.detail },
+    };
+    telemetry.emit('replay_continuation_failure', {
+      executionId: input.executionId, reason, stage: 'terminal_outcome', durationMs: r.durationMs,
+    });
+    return r;
+  }
 
   return {
     async continue<TCtx>(input: ReplayContinuationInput<TCtx>): Promise<ReplayContinuationResult> {
@@ -194,8 +291,23 @@ export function createReplayContinuationEngine(
       // is detected. Suppressed steps still get checkpointed as "ran"
       // because semantically the work is done.
       let duplicateSuppressions = 0;
+      // Runtime Control Tower round 4: the FIRST suspension / terminal signal a step throws (stepSuspension.ts). The
+      // signal is re-thrown, so the resumable engine treats the step exactly like a failure: NOT checkpointed as
+      // completed and - failFast - nothing after it runs. Only the handling after resume() differs.
+      let signal: { stepId: string; error: StepAwaitingExternal | StepTerminalOutcome } | null = null;
+      const noteSignal = (stepId: string, err: unknown) => {
+        if (!signal && (isAwaitingExternal(err) || isTerminalOutcome(err))) signal = { stepId, error: err };
+      };
       const wrappedSteps: WorkflowStep<TCtx>[] = input.steps.map((step) => {
-        if (!step.idempotency) return step;
+        if (!step.idempotency) {
+          return {
+            id: step.id,
+            phase: step.phase,
+            async run(ctx: TCtx) {
+              try { await step.run(ctx); } catch (err) { noteSignal(step.id, err); throw err; }
+            },
+          };
+        }
         const idem = step.idempotency;
         return {
           id: step.id,
@@ -207,7 +319,9 @@ export function createReplayContinuationEngine(
                 cls: idem.cls,
                 semanticParts: idem.semanticParts,
               },
-              () => step.run(ctx),
+              async () => {
+                try { await step.run(ctx); } catch (err) { noteSignal(step.id, err); throw err; }
+              },
             );
             if (result.outcome === 'suppressed') {
               duplicateSuppressions += 1;
@@ -248,6 +362,12 @@ export function createReplayContinuationEngine(
           durationMs: result.durationMs,
         });
         return result;
+      }
+
+      // Runtime Control Tower round 4: a suspension or a decided non-success, signalled by the ONE step that failed.
+      const sig = signal as { stepId: string; error: StepAwaitingExternal | StepTerminalOutcome } | null;
+      if (sig && workflowResult.failedStepIds.length === 1 && workflowResult.failedStepIds[0].id === sig.stepId) {
+        return settleSignal(input, sig, workflowResult, restoredState, duplicateSuppressions, t0);
       }
 
       const failedCount = workflowResult.failedStepIds.length;

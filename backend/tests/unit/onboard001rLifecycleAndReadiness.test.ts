@@ -22,7 +22,8 @@ import {
 
 const stage = (over: Partial<JourneyStageView>): JourneyStageView => ({
   id: 'social_accounts', title: 'Social', why: 'w', mandatory: false, skippable: true,
-  dismissible: true, dependsOn: [], href: '#', status: 'pending', detail: null, ...over,
+  dismissible: true, dependsOn: [], href: '#', status: 'pending', detail: null,
+  estimatedMinutes: 1, dependencies: [], guidance: { unlocks: 'u', blockedWithout: 'b' }, ...over,
 });
 
 const journeyWith = (stages: JourneyStageView[], platformReady: boolean): OnboardingJourney => ({

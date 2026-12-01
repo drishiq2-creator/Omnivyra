@@ -130,6 +130,9 @@ jest.mock('../../auth/credentialEncryption', () => ({ requireEncryptionKey: () =
 jest.mock('../../services/communityAiPlatformPolicyService', () =>
   jest.requireActual('../helpers/communityAiPolicyMock').policyServiceMock(() => ({ execution_enabled: true, require_human_approval: false })));
 jest.mock('../../services/usageEnforcementService', () => ({ checkUsageBeforeExecution: async () => ({ allowed: true }) }));
+// ENTITLEMENT (Agent C 2026-11-29): the executor / hand-out now decide through entitlementDecision; plan entitlement is
+// not under test here - the allow-all double is the successor of the checkUsageBeforeExecution: allowed mock above.
+jest.mock('../../services/entitlement/entitlementDecision', () => require('../helpers/entitlementDoubles').allowAllEntitlementModule());
 jest.mock('../../services/usageLedgerService', () => ({ logUsageEvent: async () => undefined }));
 jest.mock('../../services/usageMeterService', () => ({ incrementUsageMeter: async () => undefined }));
 jest.mock('../../services/communityAiNotificationService', () => ({ notifyCommunityAi: async () => undefined }));
@@ -138,6 +141,9 @@ jest.mock('../../services/communityAiActionLogService', () => ({ logCommunityAiA
 jest.mock('../../services/platformTokenService', () => ({ getToken: async () => ({ access_token: 'tok' }) }));
 jest.mock('../../services/platformConnectors/linkedinConnector', () => ({
   executeAction: async (action: Row) => { sends.connector.push(action); return { success: true, platform_id: 'li-1' }; },
+}));
+jest.mock('../../services/playbooks/playbookService', () => ({
+  getPlaybookById: async () => ({ execution_modes: { rpa_allowed: true } }),
 }));
 jest.mock('../../services/rpaWorker/rpaWorkerService', () => ({
   executeRpaTask: async (task: Row) => { sends.rpa.push(task); return { success: true }; },
@@ -239,9 +245,11 @@ async function communityApiReply(): Promise<number> {
   return sends.connector.length;
 }
 
-/** Row 8: executeAction → runExecution → runRpaExecution → executeRpaTask. */
+/** Row 8: executeAction → runExecution → runRpaExecution → executeRpaTask.
+ *  Phase C: rpa needs a playbook that explicitly permits it, for every source,
+ *  so this path carries one (playbookService below). */
 async function communityRpaReply(): Promise<number> {
-  await executeAction(action({ execution_mode: 'rpa', target_id: HANDLE }), true, { source: 'manual' });
+  await executeAction(action({ execution_mode: 'rpa', target_id: HANDLE, playbook_id: 'pb-rpa' }), true, { source: 'manual' });
   return sends.rpa.length;
 }
 

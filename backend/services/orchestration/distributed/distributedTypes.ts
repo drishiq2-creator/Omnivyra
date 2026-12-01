@@ -110,7 +110,9 @@ export type ClaimResult =
   | { ok: false; reason: 'no_eligible_entry' | 'already_claimed' | 'execution_missing' | 'worker_ineligible' };
 
 export type ClaimOwnershipOutcome =
-  | { ok: true; execution: ExecutionRecord; workerId: string; previousOwnerId: string | null }
+  | { ok: true; execution: ExecutionRecord; workerId: string; previousOwnerId: string | null;
+      /** The execution lease this claim holds (Runtime Control Tower round 4: handed to the recovery coordinator). */
+      leaseId?: string | null }
   | { ok: false; reason: 'execution_missing' | 'already_owned' | 'lease_takeover_refused' | 'unknown' };
 
 // ────────────────────────────────────────────────────────────────────

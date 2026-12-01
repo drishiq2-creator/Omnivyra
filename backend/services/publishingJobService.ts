@@ -8,6 +8,7 @@ import { runWorkerSnapshotShadowHook } from './workerSnapshotShadowHook';
 import { recordAuditEvent } from './auditEventService';
 import { PublishingStateUnreadableError, readPublishingState } from './publishingStateUnreadable';
 import { randomUUID } from 'crypto';
+import { integrationUseDecision } from './tpig/integrationGate';
 
 export type PublishingJobStatus = 'queued' | 'processing' | 'published' | 'failed' | 'retrying' | 'cancelled' | 'dead_letter' | 'scheduled';
 export type PublishingFailureCategory = 'validation' | 'auth' | 'rate_limit' | 'provider' | 'timeout' | 'not_found' | 'unknown' | 'uncertain' | 'unsupported';
@@ -281,6 +282,17 @@ export async function executeClaimedPublishingJob(job: PublishingJob, workerId: 
   if (!job.locked_by || !job.locked_at) {
     console.error('[publishingJob] job passed to run without a claim identity (locked_by/locked_at); not run', { job_id: job.id, worker_id: workerId });
     return { success: false, notClaimed: true, message: 'This publishing job was not claimed by this run.' };
+  }
+
+  // TPIG (Phase B, WS-C) USE gate: a CMS publish/update/delete needs the provider agreement for the job's company in
+  // force (THE central gate; entry point integration:<provider>). 'enforce' + closed: NO provider call, NO attempt row;
+  // the job is dead-lettered with the TPIG reason ('validation': not retried, re-queueable after acceptance), nothing
+  // is deleted. Mode 'off' (default): reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: job.company_id, entryPoint: `integration:${job.provider}` });
+  if (tpigUse.use === false) {
+    const tpigMessage = `Integration agreement not in force (${tpigUse.reason}); nothing was sent to the CMS.`;
+    await markJobFailure(job, tpigMessage, 'validation');
+    return { success: false, message: tpigMessage };
   }
 
   const started = Date.now();

@@ -338,6 +338,42 @@ export class SupabaseExecutionStore implements ExecutionStore {
     });
   }
 
+  /**
+   * Runtime Control Tower round 4 (orchestration/recovery/stepSuspension.ts): ONE conditional UPDATE
+   * `... SET execution_status = to WHERE execution_id = $1 AND execution_status = from` - atomic in Postgres, so of N
+   * concurrent callers exactly one gets 'ok'. NOT retried: a retry after a lost response would read its own write as
+   * "someone else"; an error is 'unreadable' (the caller does nothing; an execution left 'running' without a lease
+   * is an orphan the stale reconciler already recovers). Never answers 'ok' without the row in the reply.
+   */
+  async casExecutionStatus(input: {
+    executionId: string; from: ExecutionStatus; to: ExecutionStatus;
+    patch?: { heartbeatAt?: string; failureReason?: string | null; completedAt?: string | null };
+  }): Promise<'ok' | 'not_in_expected_state' | 'unreadable'> {
+    if (!input.executionId) return 'unreadable';
+    const nowIso = new Date().toISOString();
+    const columns: Record<string, unknown> = { execution_status: input.to, updated_at: nowIso };
+    if (input.patch?.heartbeatAt !== undefined) columns.heartbeat_at = input.patch.heartbeatAt;
+    if (input.patch?.failureReason !== undefined) columns.failure_reason = input.patch.failureReason;
+    if (input.patch?.completedAt !== undefined) columns.completed_at = input.patch.completedAt;
+    try {
+      const { data, error } = await this.client
+        .from(this.tableName)
+        .update(columns)
+        .eq('execution_id', input.executionId)
+        .eq('execution_status', input.from)
+        .select('execution_id');
+      if (error || !Array.isArray(data)) {
+        this.telemetry.emit('execution_store_write_failure', { operation: 'casExecutionStatus', executionId: input.executionId, code: (error as { code?: string } | null)?.code ?? 'NO_ANSWER' });
+        return 'unreadable';
+      }
+      this.telemetry.emit('execution_store_write_success', { operation: 'casExecutionStatus', executionId: input.executionId, matched: data.length });
+      return data.length === 1 ? 'ok' : 'not_in_expected_state';
+    } catch (err) {
+      this.telemetry.emit('execution_store_write_failure', { operation: 'casExecutionStatus', executionId: input.executionId, error: (err as Error)?.message ?? 'unknown' });
+      return 'unreadable';
+    }
+  }
+
   async listExecutions(input: { companyId?: string; threadId?: string; status?: ExecutionStatus | ExecutionStatus[]; limit?: number }): Promise<ExecutionRecord[]> {
     const limit = Math.max(1, Math.min(1000, input.limit ?? 100));
     return this.withRetry('listExecutions', { companyId: input.companyId, threadId: input.threadId, statusFilter: input.status }, async () => {

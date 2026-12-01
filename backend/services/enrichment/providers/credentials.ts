@@ -36,6 +36,7 @@ import {
   getProviderCredentials,
   type CredentialMap,
 } from '../../integrationCredentialService';
+import { integrationUseDecision } from '../../tpig/integrationGate';
 
 /**
  * The credential key a provider's API key is stored under.
@@ -115,6 +116,17 @@ export function makeTenantCredentialPort(
     resolveCredentialState,
     // The executor's view: no readable credential → no call (fail closed). Unchanged behaviour.
     async resolveCredential(input) {
+      // TPIG (Phase B, WS-C) USE gate: the tenant's vendor key is handed to the executor only while the vendor's
+      // agreement is in force (THE central gate; lead_source:<provider> -> data_vendor:<provider>). A refusal is "no
+      // credential" (no provider call - the executor's existing fail-closed path), with the reason logged.
+      // Status REPORTING (resolveCredentialState) is not gated. Mode 'off' (default): reads nothing.
+      const tpigUse = await integrationUseDecision({
+        organizationId: input.organizationId, entryPoint: `lead_source:${String(input.providerId ?? '').trim()}`,
+      });
+      if (tpigUse.use === false) {
+        console.warn('[enrichment] vendor credential withheld', { provider: input.providerId, reason: tpigUse.reason });
+        return null;
+      }
       const state = await resolveCredentialState(input);
       return state.kind === 'present' ? state.value : null;
     },

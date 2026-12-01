@@ -14,7 +14,11 @@ import { INTEGRATION_CAPABILITIES } from './integrationCapabilities';
  * without the acknowledgement's own text-version checks (c6/7c, 2026-11-21). The acknowledgements are consent-ledger
  * values written only by their own services.
  */
-export const CONSENT_ACK_CAPABILITIES = ['tenant_data_controller_ack', 'salesnav_linkedin_restriction_ack'] as const;
+export const CONSENT_ACK_CAPABILITIES = [
+  'tenant_data_controller_ack', 'salesnav_linkedin_restriction_ack',
+  // TPIG Phase B (20270312000001): written ONLY by backend/services/tpig/integrationAgreementLedger.ts.
+  'tpig_general_agreement', 'tpig_provider_agreement',
+] as const;
 export const CONSENT_CAPABILITIES = [...INTEGRATION_CAPABILITIES, ...CONSENT_ACK_CAPABILITIES] as const;
 export type ConsentCapability = IntegrationCapability | (typeof CONSENT_ACK_CAPABILITIES)[number];
 

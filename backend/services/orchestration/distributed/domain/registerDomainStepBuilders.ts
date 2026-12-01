@@ -11,6 +11,7 @@
 
 import type { WorkflowStepRegistry } from '../workflowStepRegistry';
 import type {
+  BrowserExtractionServiceHooks,
   CampaignServiceHooks,
   LongFormServiceHooks,
   ReconciliationServiceHooks,
@@ -29,12 +30,17 @@ import {
 import {
   createProviderReconciliationWorkflowStepBuilder,
 } from './providerReconciliationWorkflowStepBuilder';
+import {
+  createBrowserExtractionWorkflowStepBuilder,
+} from './browserExtractionWorkflowStepBuilder';
 
 export interface DomainStepBuilderHooks {
   longForm: LongFormServiceHooks;
   campaign: CampaignServiceHooks;
   socialPublish: SocialPublishServiceHooks;
   reconciliation: ReconciliationServiceHooks;
+  /** Runtime Control Tower: the submit-only Sales Navigator step. Optional; registered when given. */
+  browserExtraction?: BrowserExtractionServiceHooks;
 }
 
 export interface RegisterDomainStepBuildersInput {
@@ -46,6 +52,7 @@ export interface RegisterDomainStepBuildersInput {
     campaign?: string;
     socialPublish?: string;
     reconciliation?: string;
+    browserExtraction?: string;
   };
 }
 
@@ -78,6 +85,13 @@ export function registerDomainStepBuilders(input: RegisterDomainStepBuildersInpu
     serviceHooks: hooks.reconciliation,
     name: builderNames?.reconciliation ?? 'real_provider_reconciliation_builder',
   }) as WorkflowStepBuilder);
+
+  if (hooks.browserExtraction) {
+    registry.register(createBrowserExtractionWorkflowStepBuilder({
+      serviceHooks: hooks.browserExtraction,
+      name: builderNames?.browserExtraction ?? 'real_browser_extraction_builder',
+    }) as WorkflowStepBuilder);
+  }
 }
 
 /**
@@ -93,6 +107,7 @@ export function registerNoopDomainStepBuilders(registry: WorkflowStepRegistry): 
       campaign: { runPost: async () => {} },
       socialPublish: { runProviderPublish: async () => {} },
       reconciliation: { runReconcileRow: async () => {} },
+      browserExtraction: { submit: async () => ({ outcome: 'refused', runId: null, reason: 'noop' }), read: async () => null },
     },
   });
 }

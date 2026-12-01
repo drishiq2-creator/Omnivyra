@@ -176,6 +176,16 @@ const ALWAYS_RUN_JOBS = new Set([
   // inactive-company gate ONLY — the 24h interval, usage overlay and admin
   // override still apply.
   'readinessSnapshot',
+  // Workstream D: the Community AI scheduler cron step. Listed here ONLY so the
+  // never-written activity gate cannot silently keep it from firing; it is OFF
+  // by default behind COMMUNITY_AI_SCHEDULER_CRON_ENABLED (exactly 'true'), and
+  // the usage overlay, admin override, interval and the scheduler's own
+  // platform-policy tick gate all still apply.
+  'communityAiScheduler',
+  // ENTITLEMENT (Agent C, 2026-11-29): the plan-claim settlement sweep. Settle-only (it never reserves, sends or
+  // re-sends) and inert until 20270315000040 is applied; listed so the never-written activity gate cannot keep a
+  // reserved-but-terminal claim counted forever. Interval, usage overlay and admin override still apply.
+  'entitlementSettlementSweep',
 ]);
 
 // Frequency tier → milliseconds

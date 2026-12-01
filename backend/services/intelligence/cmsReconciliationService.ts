@@ -45,6 +45,7 @@ import { ownedDbTable } from '../../db/writeOwner';
 import { recordComplianceAudit } from '../audit/complianceAuditService';
 import { getCmsAdapter, isCmsProvider } from '../cms/registry';
 import type { CmsProvider } from '../cms/types';
+import { integrationUseDecision } from '../tpig/integrationGate';
 
 export type CmsDriftKind =
   | 'update_drift'
@@ -215,6 +216,12 @@ export async function buildCmsReconciliationReport(companyId: string, provider?:
   for (const integration of integrations) {
     const cmsProvider = integration.type as CmsProvider;
     if (!isCmsProvider(cmsProvider)) continue;
+    // TPIG (Phase B, WS-C) USE gate: no CMS read while the agreement is not in force (skipped, reason logged).
+    const tpigUse = await integrationUseDecision({ organizationId: companyId, entryPoint: `integration:${cmsProvider}` });
+    if (tpigUse.use === false) {
+      console.warn('[cmsReconciliation] integration skipped', { company_id: companyId, integration_id: integration.id, reason: tpigUse.reason });
+      continue;
+    }
     const adapter = getCmsAdapter(cmsProvider);
     const ctx = {
       provider: cmsProvider,

@@ -37,7 +37,13 @@ export type WorkflowType =
   | 'long_form_generation'
   | 'campaign_execution'
   | 'social_publish'
-  | 'provider_reconciliation';
+  | 'provider_reconciliation'
+  // ── Runtime Control Tower (Agent B, 2026-11-29; contracts/WORKFLOW-SUBMISSION.md §4) ──
+  // Submit-only: ONE step that hands a Sales Navigator list to the Control Tower entry (submitSalesNavExtraction)
+  // and completes once a run exists. It never executes pages, never enqueues a job and never selects an engine.
+  // Deliberately NOT a DomainWorkflowType: the domain replay governor has no rule for it (the 080 submission key
+  // is its idempotency).
+  | 'browser_extraction';
 
 /** Phase 24 — subset of WorkflowType that represents real domain workflows. */
 export type DomainWorkflowType =
@@ -105,6 +111,13 @@ export interface WorkflowStepBuilderInput<TCtx> {
 export interface WorkflowStepBuilderOutput<TCtx> {
   steps: ReplayableWorkflowStep<TCtx>[];
   context: TCtx;
+  /**
+   * Round 4 R-2 / N-1: the builder that BUILT these steps opts in to the runner's claimed-lease hand-over (a claimed
+   * execution runs its steps; a continuation may resume a suspension). Returned WITH the steps, so the decision can
+   * never come from another entry's build. Only a builder whose steps are safe to re-run after a pre-side-effect
+   * throw may set it (no idempotency fingerprint recorded before the step runs). Today: browser_extraction only.
+   */
+  runsClaimedExecutions?: boolean;
 }
 
 /**

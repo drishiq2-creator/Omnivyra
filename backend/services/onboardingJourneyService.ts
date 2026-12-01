@@ -39,6 +39,7 @@ import { buildActivationReadiness } from './activationReadinessService';
 import { listCmsProviders } from './cms/registry';
 import type { ConnectionState } from './integrations/connectionState';
 import { logger } from './logger';
+import { SETTINGS_ROUTE_INTEGRATION_GOVERNANCE } from '../../lib/settings/canonicalRegistry';
 import {
   emitOnboardingEvent,
   resolveOnboardingCorrelationId,
@@ -54,7 +55,9 @@ export type JourneyStageId =
   | 'social_accounts'
   | 'website_cms'
   | 'google_analytics'
-  | 'google_search_console';
+  | 'google_search_console'
+  /** TPIG (Workstream H): present ONLY when TPIG_ONBOARDING_ENABLED === 'true' (see activeJourneyStages). */
+  | 'integration_governance';
 
 export type JourneyStageStatus =
   | 'not_started'
@@ -129,6 +132,38 @@ export const JOURNEY_STAGES: ReadonlyArray<JourneyStageDefinition> = [
 ];
 
 /**
+ * TPIG Workstream H (owner directive 2026-11-27, PREPARATION) — the general third-party integration governance
+ * acknowledgement. NOT part of JOURNEY_STAGES: it joins the journey only when TPIG_ONBOARDING_ENABLED is exactly
+ * 'true' (activeJourneyStages). Mandatory and never skippable/dismissible; its status comes ONLY from the central
+ * decision (decideGeneralAcknowledgement), never from a journey_state override. While the D-1 onboarding platform
+ * selection is unresolved it can never be completed. A declaration never authorises a provider.
+ */
+export const TPIG_JOURNEY_STAGE: JourneyStageDefinition = {
+  id: 'integration_governance', title: 'Acknowledge integration governance',
+  why: 'A Company Admin confirms how your company will use third-party integrations before they are connected.',
+  mandatory: true, skippable: false, dismissible: false, dependsOn: ['company'], href: SETTINGS_ROUTE_INTEGRATION_GOVERNANCE,
+};
+
+/** Exact-string flag: anything but 'true' leaves the journey exactly as it is today. */
+function tpigOnboardingFlag(env: Record<string, string | undefined> | undefined): boolean {
+  try {
+    return (env ?? process.env).TPIG_ONBOARDING_ENABLED === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The stage list in flow order. Flag off -> JOURNEY_STAGES itself (same array, unchanged). Flag on -> the TPIG stage
+ * is inserted directly after 'company' (its only dependency).
+ */
+export function activeJourneyStages(env?: Record<string, string | undefined>): ReadonlyArray<JourneyStageDefinition> {
+  if (!tpigOnboardingFlag(env)) return JOURNEY_STAGES;
+  const at = JOURNEY_STAGES.findIndex((s) => s.id === 'company') + 1;
+  return [...JOURNEY_STAGES.slice(0, at), TPIG_JOURNEY_STAGE, ...JOURNEY_STAGES.slice(at)];
+}
+
+/**
  * ONBOARD-005 §4 — deterministic setup guidance. Static per-stage copy (no AI):
  * what completing a stage UNLOCKS and what stays BLOCKED without it. Read-only
  * copy the progressive setup cards render; it never influences status.
@@ -170,6 +205,10 @@ const STAGE_GUIDANCE: Readonly<Record<JourneyStageId, StageGuidance>> = {
   google_search_console: {
     unlocks: 'The search queries you already rank for, as content-planning fuel.',
     blockedWithout: 'Search-query insights stay unavailable.',
+  },
+  integration_governance: {
+    unlocks: 'Your company’s acknowledgement of how third-party integrations are governed is on record.',
+    blockedWithout: 'Setup cannot finish until a Company Admin completes the acknowledgement.',
   },
 };
 
@@ -234,6 +273,8 @@ export interface JourneyStageView {
   guidance: StageGuidance;
   /** Set when status derives from a journey_state override. */
   overriddenAt?: string | null;
+  /** TPIG stage only (flag on): the central decision state and whether D-1 configuration is still pending. */
+  governance?: { state: string | null; configurationPending: boolean };
 }
 
 /** ONBOARD-001R §8 — the Platform Ready explanation (derived, not recomputed). */
@@ -275,6 +316,7 @@ const STAGE_EST_MINUTES: Readonly<Record<JourneyStageId, number>> = {
   website_cms: 5,
   google_analytics: 3,
   google_search_console: 3,
+  integration_governance: 3,
 };
 
 function humanizeMinutes(mins: number): string {
@@ -569,13 +611,67 @@ function applyOverride(
   return { status: override.status, overriddenAt: override.at };
 }
 
+/** TPIG stage input (shape of tpig/onboardingGuard TpigOnboardingRequirement). */
+export interface TpigStageRequirement {
+  mustComplete: boolean;
+  configurationPending: boolean;
+  state: string | null;
+}
+
+/**
+ * Flag ON only. Fails closed: no company, a missing requirement function or any throw -> the stage is not complete.
+ * The guard module (and through it the governance service) is loaded lazily so the flag-off path loads nothing new.
+ */
+async function resolveTpigStageRequirement(
+  companyId: string | null,
+  tpig: { env?: Record<string, string | undefined>; requirement?: (organizationId: string) => Promise<TpigStageRequirement> } | undefined,
+): Promise<TpigStageRequirement> {
+  const closed: TpigStageRequirement = { mustComplete: true, configurationPending: false, state: 'tenant_unresolved' };
+  if (!companyId) return closed;
+  try {
+    if (tpig?.requirement) return await tpig.requirement(companyId);
+    const guard = await import('./tpig/onboardingGuard');
+    const r = await guard.tpigOnboardingRequirement(companyId, { env: tpig?.env });
+    return { mustComplete: r.mustComplete, configurationPending: r.configurationPending, state: r.state };
+  } catch {
+    return { ...closed, state: 'unreadable' };
+  }
+}
+
+function tpigStageDetail(state: string | null): string {
+  switch (state) {
+    case 'withdrawn': return 'The acknowledgement was withdrawn — a Company Admin must acknowledge again.';
+    case 'superseded':
+    case 'text_changed': return 'A new version of the terms needs acknowledgement by a Company Admin.';
+    case 'unreadable': return 'The acknowledgement status could not be verified. Please try again.';
+    case 'draft_agreement':
+    case 'agreement_unavailable': return 'The terms are not yet available for acknowledgement.';
+    default: return 'A Company Admin needs to acknowledge the third-party integration terms.';
+  }
+}
+
 /**
  * Build the canonical journey for a user. Pure read — deterministic and
  * safe to call on every request (journey recovery §12).
  */
-export async function buildOnboardingJourney(userId: string): Promise<OnboardingJourney> {
+export async function buildOnboardingJourney(
+  userId: string,
+  opts?: {
+    /** TPIG (Workstream H): env override + injected requirement (tests). Unused while the flag is off. */
+    tpig?: {
+      env?: Record<string, string | undefined>;
+      requirement?: (organizationId: string) => Promise<TpigStageRequirement>;
+    };
+  },
+): Promise<OnboardingJourney> {
   const signals = await collectSignals(userId);
   const statuses = new Map<JourneyStageId, JourneyStageView>();
+  const stageDefs = activeJourneyStages(opts?.tpig?.env);
+  const tpigOn = stageDefs !== JOURNEY_STAGES;
+  // Read only when the flag is on (the governance modules are not even loaded otherwise).
+  const tpigRequirement: TpigStageRequirement | null = tpigOn
+    ? await resolveTpigStageRequirement(signals.companyId, opts?.tpig)
+    : null;
 
   const derive = (def: JourneyStageDefinition): JourneyStageView => {
     // Dependency gate: any unmet dependency → blocked.
@@ -646,9 +742,26 @@ export async function buildOnboardingJourney(userId: string): Promise<Onboarding
         derived = signals.gsc.done ? 'completed' : signals.gsc.anyRow ? 'in_progress' : 'pending';
         detail = signals.gsc.detail;
         break;
+      case 'integration_governance': {
+        const r = tpigRequirement;
+        if (!r || r.configurationPending) {
+          derived = 'pending';
+          detail = 'Configuration pending — the onboarding platform list has not been selected yet, so this step cannot be completed.';
+        } else if (!r.mustComplete) {
+          derived = 'completed';
+          detail = 'Acknowledged by a Company Admin.';
+        } else {
+          derived = 'pending';
+          detail = tpigStageDetail(r.state);
+        }
+        break;
+      }
     }
 
-    const { status: withOverride, overriddenAt } = applyOverride(derived, signals.overrides[def.id]);
+    // The TPIG stage is decided ONLY by the central decision: a journey_state override never lifts it.
+    const { status: withOverride, overriddenAt } = def.id === 'integration_governance'
+      ? { status: derived, overriddenAt: null }
+      : applyOverride(derived, signals.overrides[def.id]);
     // Blocked evaluation happens AFTER overrides: a stage whose dependencies
     // are unmet and that isn't resolved is blocked, never actionable.
     const status: JourneyStageStatus =
@@ -674,14 +787,17 @@ export async function buildOnboardingJourney(userId: string): Promise<Onboarding
       dependencies,
       guidance: STAGE_GUIDANCE[def.id],
       overriddenAt,
+      ...(def.id === 'integration_governance'
+        ? { governance: { state: tpigRequirement?.state ?? null, configurationPending: !tpigRequirement || tpigRequirement.configurationPending } }
+        : {}),
     };
   };
 
-  for (const def of JOURNEY_STAGES) {
+  for (const def of stageDefs) {
     statuses.set(def.id, derive(def));
   }
 
-  const stages = JOURNEY_STAGES.map((def) => statuses.get(def.id)!);
+  const stages = stageDefs.map((def) => statuses.get(def.id)!);
 
   const mandatoryComplete = stages
     .filter((s) => s.mandatory)

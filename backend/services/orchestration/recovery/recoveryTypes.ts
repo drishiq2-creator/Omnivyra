@@ -101,7 +101,12 @@ export type ReplayContinuationOutcome =
   | 'resumed'
   | 'already_completed'
   | 'duplicate_suppressed'
-  | 'failed';
+  | 'failed'
+  // Runtime Control Tower round 4 (stepSuspension.ts): a step waits for an external outcome - the execution is
+  // 'waiting' with a suspension marker; nothing after the step ran.
+  | 'suspended'
+  // a step's external outcome is DECIDED and is not a success - the execution is 'failed' with the typed reason.
+  | 'terminal_failed';
 
 export interface ReplayContinuationResult {
   executionId: string;
@@ -116,6 +121,10 @@ export interface ReplayContinuationResult {
   durationMs: number;
   /** Latest checkpoint state observed after the continuation. */
   restoredState: RestoredCheckpointState | null;
+  /** outcome 'suspended': the step that waits and the marker checkpoint recorded for it. */
+  suspension?: { stepId: string; checkpointId: string | null } | null;
+  /** outcome 'terminal_failed': the step and its decided outcome. */
+  terminal?: { stepId: string; outcome: string; detail: string | null } | null;
 }
 
 // ── Lease recovery ────────────────────────────────────────────────

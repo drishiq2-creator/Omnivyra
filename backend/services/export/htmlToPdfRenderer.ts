@@ -30,6 +30,13 @@ function resolveChromePath(): string | null {
   return null;
 }
 
+// DELIBERATELY NOT routed through backend/services/browserRuntime/browserLauncher.ts.
+// This renderer is served by the WEB app (pages/api/reports/[reportId].ts via
+// backend/apiHandlers/reports/reportIdShared.ts), not by the worker: on Vercel it
+// uses renderPdfWithServerlessChromium (@sparticuz/chromium), and in local dev this Playwright path
+// is what works. The launcher's runtime gate refuses everything except the worker
+// image, so routing this through it would break PDF export in local dev and the
+// non-serverless fallback. It keeps its own args and close-in-finally.
 async function renderPdfWithPlaywright(html: string): Promise<Buffer> {
   const { chromium } = await import('playwright');
   const launchArgs = [
@@ -42,12 +49,17 @@ async function renderPdfWithPlaywright(html: string): Promise<Buffer> {
   const chromePath = resolveChromePath();
   let browser;
   try {
+    // signal-ownership-exempt: web-only. This renderer's only callers are
+    // pages/api/reports/[reportId].ts and backend/apiHandlers/reports/reportIdShared.ts (via
+    // canonicalReportPipeline); the worker never imports it, so there is no worker drain for
+    // Playwright's default SIGTERM/SIGINT/SIGHUP handling to cut short (GI-NEW-1, register T-4).
     browser = await chromium.launch({
       headless: true,
       args: launchArgs,
     });
   } catch (error) {
     if (!chromePath) throw error;
+    // signal-ownership-exempt: web-only (see the note on the launch above).
     browser = await chromium.launch({
       executablePath: chromePath,
       headless: true,
@@ -161,6 +173,8 @@ async function renderPdfWithServerlessChromium(html: string): Promise<Buffer> {
     childEnv.FONTCONFIG_PATH = path.dirname(fonts.configPath);
   }
 
+  // signal-ownership-exempt: serverless only (isServerlessRuntime: VERCEL / AWS Lambda env), never the
+  // Railway worker, so no drain exists for Puppeteer's default SIGTERM handler to cut short.
   const browser = await puppeteer.launch({
     args: [...chromium.args, '--no-sandbox', '--disable-dev-shm-usage'],
     executablePath: await chromium.executablePath(),

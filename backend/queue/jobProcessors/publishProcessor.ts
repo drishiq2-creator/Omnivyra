@@ -32,7 +32,7 @@
  * because these paths run in more than one runtime.
  */
 
-import { Job } from 'bullmq';
+import { Job, UnrecoverableError } from 'bullmq';
 import { supabase } from '../../db/supabaseClient';
 import {
   getQueueJob,
@@ -58,6 +58,7 @@ import {
   PUBLISH_OUTCOME_UNCERTAIN_MESSAGE,
 } from '../publishOutcome';
 import { publishToPlatform } from '../../adapters/platformAdapter';
+import { integrationUseDecision, socialProviderKey } from '../../services/tpig/integrationGate';
 import { publishThread } from '../../services/threadRuntime/threadPublishOrchestrator';
 import { validatePublishReadiness } from '../../services/publishReadinessValidator';
 import { refreshDurableMediaBeforePublish } from '../../services/mediaReferenceResolver';
@@ -168,6 +169,7 @@ export async function processPublishJob(job: Job<PublishJobData>): Promise<void>
     },
     async () => processPublishJobInner({
       scheduled_post_id, social_account_id, user_id, jobId,
+      organizationId: resolvedOrgId,
       // Only the LAST BullMQ attempt notifies the user (avoids 3x retry spam — RULE 5).
       isFinalAttempt: ((job.attemptsMade ?? 0) + 1) >= (job.opts?.attempts ?? 1),
     }),
@@ -330,6 +332,8 @@ async function processPublishJobInner(params: {
   user_id: string;
   jobId: string | undefined;
   isFinalAttempt?: boolean;
+  /** The canonical owning tenant (social_accounts.company_id via resolvePublishingOrganization); TPIG gate input. */
+  organizationId?: string | null;
 }): Promise<void> {
   const { scheduled_post_id, social_account_id, user_id, jobId, isFinalAttempt } = params;
 
@@ -711,6 +715,42 @@ async function processPublishJobInner(params: {
         scheduled_post_id, platform: scheduledPost.platform,
         warnings: pubReadiness.warnings.map((w) => w.code),
       }, { dedupeKey: `${scheduledPost.platform}|warn` });
+    }
+
+    // Step 4b.2: TPIG (Phase B, WS-C) - USE of the connected account needs a current provider agreement for the
+    // owning tenant (THE central gate; platform -> social:<platform>). In 'enforce' a closed decision stops this
+    // publish BEFORE any platform call, exactly like a readiness block: the job and the post are marked failed with
+    // the recorded reason, nothing is deleted, and the account and its token are untouched. Mode 'off' (default)
+    // returns before any read, so this step is a no-op today.
+    const tpigUse = await integrationUseDecision({
+      organizationId: params.organizationId ?? null,
+      providerKey: socialProviderKey(scheduledPost.platform) ?? '',
+    });
+    if (tpigUse.use === false) {
+      // TPIG_AGREEMENT_UNREADABLE is a TRANSIENT ledger read failure, not a decision: nothing was sent (this is
+      // before any platform call), so retrying is honest. It stays retryable: the job is marked failed for this
+      // delivery, the post keeps its status (the catch below gives the claim back) until the FINAL attempt, and a
+      // plain Error lets BullMQ retry. Only TPIG_AGREEMENT_REQUIRED (agreement not accepted) is deterministic.
+      const tpigTransient = tpigUse.code === 'TPIG_AGREEMENT_UNREADABLE';
+      const tpigMessage = `Publish blocked: integration agreement not in force (${tpigUse.reason})`;
+      await updateQueueJobStatus(jobId as string, 'failed', { error_message: tpigMessage, error_code: tpigUse.code });
+      if (!tpigTransient || isFinalAttempt) {
+        await updateScheduledPostOnFailure(scheduled_post_id, tpigMessage, undefined, tpigUse.code).catch(() => {});
+      }
+      await createQueueJobLog(jobId as string, 'warn', tpigMessage, {
+        platform: scheduledPost.platform, reason: tpigUse.reason, retryable: tpigTransient && !isFinalAttempt,
+      });
+      if (tpigTransient) {
+        const tpigUnreadable: Error & { skipQueueStatusUpdate?: true } = new Error(tpigUse.code);
+        tpigUnreadable.skipQueueStatusUpdate = true; // job already marked failed for this delivery
+        throw tpigUnreadable;
+      }
+      // A TPIG refusal (agreement not accepted / not evaluated) is DETERMINISTIC: retrying cannot change it.
+      // UnrecoverableError makes BullMQ stop at this attempt (matches virality-38 E2-B2, 76260f3c4, which also makes
+      // the delivery catch record RETRY_STATE_EXHAUSTED for an UnrecoverableError once both lines meet).
+      const tpigBlocked: Error & { skipQueueStatusUpdate?: true } = new UnrecoverableError(tpigUse.code);
+      tpigBlocked.skipQueueStatusUpdate = true; // already persisted 'failed'; no BullMQ double-retry
+      throw tpigBlocked;
     }
 
     // Step 4c: Durable media refresh (Round-5 item 3) — parity with the

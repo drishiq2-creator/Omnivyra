@@ -19,6 +19,8 @@
 
 import './providers'; // side-effect: register provider lookups
 import { getScheduledPost } from '../../db/queries';
+import { integrationUseDecisionFor, socialProviderKey } from '../tpig/integrationGate';
+import { resolvePublishingOrganization } from '../creator/publishingOrganizationResolver';
 import { logPipelineEvent, type PipelineEvent } from '../../../lib/shared/observability';
 import { appendReconciliationSnapshot } from './snapshots';
 import { verifyPublishedPost } from './driftDetection';
@@ -26,7 +28,9 @@ import type { DriftAnalysis, ReconciliationSnapshot } from './types';
 
 export interface ReconcileRowResult {
   ran: boolean;
-  reason?: 'row_not_found' | 'no_platform_post_id' | 'no_social_account';
+  reason?: 'row_not_found' | 'no_platform_post_id' | 'no_social_account' | 'integration_agreement';
+  /** TPIG refusal reason (with reason 'integration_agreement'). */
+  detail?: string;
   analysis?: DriftAnalysis;
 }
 
@@ -42,6 +46,14 @@ export async function reconcileRow(input: { rowId: string }): Promise<ReconcileR
   if (!row) return { ran: false, reason: 'row_not_found' };
   if (!row.platform_post_id) return { ran: false, reason: 'no_platform_post_id' };
   if (!row.social_account_id) return { ran: false, reason: 'no_social_account' };
+  // TPIG (Phase B, WS-C) USE gate: the provider is queried with the account's token only while the agreement for the
+  // account's company is in force (company resolved server-side from the account; unresolvable -> closed). Mode 'off'
+  // (default): returns before the company is resolved - no read.
+  const tpigUse = await integrationUseDecisionFor({
+    providerKey: socialProviderKey(row.platform),
+    resolveOrganizationId: () => resolvePublishingOrganization({ socialAccountId: row.social_account_id }),
+  });
+  if (tpigUse.use === false) return { ran: false, reason: 'integration_agreement', detail: tpigUse.reason };
 
   const analysis = await verifyPublishedPost({
     rowId: row.id,

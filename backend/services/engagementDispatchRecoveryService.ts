@@ -34,6 +34,8 @@
 
 import { supabase } from '../db/supabaseClient';
 import { logAuditEvent } from './auditLoggingService';
+import { SERVER_LEASE_HOLDERS } from './communityAiActionLease';
+import { settleCommunityAction } from './entitlement/entitlementDecision';
 
 /**
  * The extension's server-issued polling interval (see /api/extension/redeem and
@@ -158,6 +160,8 @@ export async function recoverAbandonedBrowserDispatches(options?: {
 
     if (Array.isArray(updated) && updated.length > 0) {
       result.released += 1;
+      // ENTITLEMENT (Agent C, 2026-11-29): never claimed = provably not sent -> release its plan reservation (if any).
+      await settleCommunityAction({ organizationId: String(row.organization_id ?? ''), actionId, outcome: 'release' });
       void logAuditEvent({
         operation: 'UPDATE',
         table: 'community_ai_actions',
@@ -187,6 +191,28 @@ export async function recoverAbandonedBrowserDispatches(options?: {
   return result;
 }
 
+/**
+ * Review2 S1-6: a lease with NULL dispatch_lease_expires_at can never become
+ * live again (nothing renews a NULL expiry) and `lt(expires, now)` never
+ * matches it, so such a row was invisible and unresolvable. "Lapsed" = expired
+ * OR no expiry at all. Two bounded reads (PostgREST has no NULL-aware lt),
+ * merged NULL-first then by expiry, capped at `limit`.
+ */
+async function selectLapsedLeases(
+  build: () => any,
+  nowIso: string,
+  limit: number,
+): Promise<{ data: Array<Record<string, unknown>> | null; error: { message: string } | null }> {
+  const [expired, unbounded] = await Promise.all([
+    build().lt('dispatch_lease_expires_at', nowIso).order('dispatch_lease_expires_at', { ascending: true }).limit(limit),
+    build().is('dispatch_lease_expires_at', null).limit(limit),
+  ]);
+  const error = expired?.error ?? unbounded?.error ?? null;
+  if (error) return { data: null, error };
+  const rows = [...((unbounded?.data ?? []) as Array<Record<string, unknown>>), ...((expired?.data ?? []) as Array<Record<string, unknown>>)];
+  return { data: rows.slice(0, limit), error: null };
+}
+
 export type ClaimedUnknownDispatch = {
   action_id: string;
   organization_id: string | null;
@@ -194,6 +220,9 @@ export type ClaimedUnknownDispatch = {
   action_type: string | null;
   target_id: string | null;
   claimed_at: string | null;
+  /** Review F-3: the exact claim, which the operator names when resolving (CAS). */
+  lease_id: string | null;
+  holder: string | null;
   lease_expires_at: string | null;
   acknowledged: boolean;
   terminal: false;
@@ -215,8 +244,8 @@ export type ClaimedUnknownDispatch = {
  *   - they are NOT marked failed, because that would imply nothing was sent;
  *   - they are NOT retried, because that would risk sending twice.
  *
- * This function only lists them so an operator can decide. It performs no
- * writes of any kind.
+ * This function only lists them so an operator can decide (review F-3: and
+ * resolve each with resolveOutcomeUnknownAction). It performs no writes.
  */
 export async function listClaimedUnknownDispatches(options?: {
   organizationId?: string | null;
@@ -225,19 +254,16 @@ export async function listClaimedUnknownDispatches(options?: {
   const limit = Math.min(500, Math.max(1, options?.limit ?? 100));
   const nowIso = new Date().toISOString();
 
-  let query = supabase
-    .from('community_ai_actions')
-    .select('id, organization_id, platform, action_type, target_id, created_at, dispatch_lease_expires_at, dispatch_acknowledged_at')
-    .eq('status', 'pending')
-    .eq('execution_mode', 'browser')
-    .not('dispatch_lease_id', 'is', null)      // claimed — the distinguishing fact
-    .lt('dispatch_lease_expires_at', nowIso)   // and no longer being worked on
-    .order('dispatch_lease_expires_at', { ascending: true })
-    .limit(limit);
-
-  if (options?.organizationId) query = query.eq('organization_id', options.organizationId);
-
-  const { data, error } = await query;
+  const { data, error } = await selectLapsedLeases(() => {
+    let query = supabase
+      .from('community_ai_actions')
+      .select('id, organization_id, platform, action_type, target_id, created_at, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at, dispatch_acknowledged_at')
+      .eq('status', 'pending')
+      .eq('execution_mode', 'browser')
+      .not('dispatch_lease_id', 'is', null);      // claimed — the distinguishing fact
+    if (options?.organizationId) query = query.eq('organization_id', options.organizationId);
+    return query;
+  }, nowIso, limit);                              // and no longer being worked on
   if (error) {
     console.warn('[engagementDispatchRecovery] claimed-unknown listing failed:', error.message);
     return [];
@@ -250,6 +276,8 @@ export async function listClaimedUnknownDispatches(options?: {
     action_type: (r.action_type as string) ?? null,
     target_id: (r.target_id as string) ?? null,
     claimed_at: (r.created_at as string) ?? null,
+    lease_id: (r.dispatch_lease_id as string) ?? null,
+    holder: (r.dispatch_lease_holder_id as string) ?? null,
     lease_expires_at: (r.dispatch_lease_expires_at as string) ?? null,
     acknowledged: Boolean(r.dispatch_acknowledged_at),
     terminal: false as const,
@@ -257,15 +285,81 @@ export async function listClaimedUnknownDispatches(options?: {
   }));
 }
 
+
+export type ExpiredServerLease = {
+  action_id: string;
+  organization_id: string | null;
+  platform: string | null;
+  action_type: string | null;
+  target_id: string | null;
+  status: string | null;
+  execution_mode: string | null;
+  holder: string;
+  lease_id: string;
+  lease_expires_at: string | null;
+  /** A send may have happened (the claimant died mid-run): never re-claimed automatically. */
+  delivery: 'unknown';
+};
+
 /**
- * DELIBERATELY NOT HANDLED: an action that WAS claimed (dispatch_lease_id set)
- * but never reported a result. Its delivery state is unknown — the extension
- * may have posted the message and lost the callback. Auto-releasing it would
- * risk sending the same DM twice, which is the one outcome this whole design
- * exists to prevent. Those rows need an operator decision, not a timer.
+ * Review F-3(b), READ-ONLY: rows still held by an EXPIRED server claim (the
+ * scheduler or the manual execute route died mid-run and its
+ * quarantine/release never landed). Nothing re-claims them (every claimant
+ * requires dispatch_lease_id IS NULL), so without this listing they are
+ * invisible. An operator resolves each with resolveOutcomeUnknownAction.
  *
- * Related pre-existing behaviour worth knowing about: /api/extension/commands
- * re-offers rows whose dispatch_lease_expires_at has passed, so a claimed-then-
- * lost action can already be re-claimed after the 90s lease TTL. That is
- * outside this service and is reported as a finding rather than changed here.
+ * Review2 S1-3: every status a server claimant can claim, in any execution
+ * mode: the manual route claims pending / approved / scheduled
+ * (SERVER_CLAIMABLE_STATUSES), the scheduler approved. It used to list
+ * 'approved' only, so a manual-route claim on a pending row was invisible.
+ */
+export const SERVER_CLAIMABLE_STATUSES: readonly string[] = ['pending', 'approved', 'scheduled'];
+
+export async function listExpiredServerLeases(options?: {
+  organizationId?: string | null;
+  limit?: number;
+}): Promise<ExpiredServerLease[]> {
+  const limit = Math.min(500, Math.max(1, options?.limit ?? 100));
+  const { data, error } = await selectLapsedLeases(() => {
+    let query = supabase
+      .from('community_ai_actions')
+      .select('id, organization_id, status, platform, action_type, target_id, execution_mode, dispatch_lease_id, dispatch_lease_holder_id, dispatch_lease_expires_at')
+      .in('status', [...SERVER_CLAIMABLE_STATUSES])
+      .in('dispatch_lease_holder_id', Array.from(SERVER_LEASE_HOLDERS))
+      .not('dispatch_lease_id', 'is', null);
+    if (options?.organizationId) query = query.eq('organization_id', options.organizationId);
+    return query;
+  }, new Date().toISOString(), limit);
+  if (error) {
+    // A read failure is not "none": the caller reports it (see the admin route).
+    throw new Error(`expired server-lease listing failed: ${error.message}`);
+  }
+  return (data ?? []).map((r: Record<string, unknown>) => ({
+    action_id: String(r.id),
+    organization_id: (r.organization_id as string) ?? null,
+    platform: (r.platform as string) ?? null,
+    action_type: (r.action_type as string) ?? null,
+    target_id: (r.target_id as string) ?? null,
+    status: (r.status as string) ?? null,
+    execution_mode: (r.execution_mode as string) ?? null,
+    holder: String(r.dispatch_lease_holder_id),
+    lease_id: String(r.dispatch_lease_id),
+    lease_expires_at: (r.dispatch_lease_expires_at as string) ?? null,
+    delivery: 'unknown' as const,
+  }));
+}
+
+export {
+  OPERATOR_RESOLUTION_SOURCE,
+  resolveOutcomeUnknownAction,
+  type OutcomeResolution,
+  type ResolveOutcomeResult,
+} from './communityAiOutcomeResolution';
+
+/**
+ * Claimed-but-unreported actions are never released by a timer: an operator
+ * decides, per row, with resolveOutcomeUnknownAction. Since R3 nothing
+ * re-offers or re-claims a lapsed lease (every hand-out and claim requires
+ * dispatch_lease_id IS NULL), and since review F-4 a late result on the
+ * reporter's exact lease is still recorded by /api/extension/action-result.
  */

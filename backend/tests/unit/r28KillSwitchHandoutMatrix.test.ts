@@ -57,6 +57,10 @@ const from = (t: string) => {
 // Round 24D / G-7: contact governance (suppression) is its own boundary, pinned in
 // suppressionCommunity*.test.ts. This suite tests a different gate, so the
 // governance check is held at "allowed" here.
+// ENTITLEMENT (Agent C 2026-11-29): the hand-out decides the plan limit through entitlementDecision (fail-closed). Plan
+// entitlement is not under test here; before this change the real checkUsageBeforeExecution answered 'allowed' over
+// this suite's doubles (they carry no plan rows). The allow-all double keeps exactly that outcome, explicitly.
+jest.mock('../../services/entitlement/entitlementDecision', () => require('../helpers/entitlementDoubles').allowAllEntitlementModule());
 jest.mock('../../services/communityAiContactGovernanceGate', () => ({
   checkCommunityActionContactGovernance: jest.fn(async () => ({ allowed: true, reason: 'not_suppressed', checked: 1 })),
   contactGateAuditPayload: jest.fn(() => ({})),

@@ -1,5 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import type { EngagementPlaybook } from '../../lib/shared/playbookTypes';
+import {
+  applyBrowserAllowedChoice,
+  browserAllowedOptionsFor,
+  browserAllowedToChoice,
+  isBrowserAllowedChoice,
+} from './browserAllowedSetting';
+import { NEW_PLAYBOOK_BROWSER_ALLOWED } from '../../backend/services/communityAiExecutionModes';
 
 type PlaybookEditorProps = {
   playbook?: EngagementPlaybook | null;
@@ -48,6 +55,11 @@ const defaultPlaybook = (tenantId: string, organizationId: string): EngagementPl
   execution_modes: {
     api_allowed: true,
     rpa_allowed: false,
+    // Owner decision (item D): new playbooks start with browser (extension)
+    // execution OFF ("Not allowed": no explicit browser, no API -> browser
+    // fallback). A company admin (the only role that may save playbooks)
+    // enables it explicitly. The server applies the same default on create.
+    browser_allowed: NEW_PLAYBOOK_BROWSER_ALLOWED,
     manual_only: false,
   },
   conflict_policy: {
@@ -280,6 +292,25 @@ export default function PlaybookEditor({ playbook, onSave, onCancel }: PlaybookE
               }
             />
             RPA allowed
+          </label>
+          <label className="flex flex-col gap-1 text-xs">
+            Browser (extension)
+            <select
+              className="border rounded px-2 py-1 text-xs"
+              value={browserAllowedToChoice(draft.execution_modes.browser_allowed)}
+              onChange={(event) => {
+                const choice = event.target.value;
+                if (!isBrowserAllowedChoice(choice)) return;
+                setDraft({
+                  ...draft,
+                  execution_modes: applyBrowserAllowedChoice(draft.execution_modes, choice),
+                });
+              }}
+            >
+              {browserAllowedOptionsFor(!draft.id).map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
           </label>
           <label className="flex items-center gap-2 text-xs">
             <input

@@ -13,6 +13,9 @@
 
 jest.mock('../../services/rpaWorker/rpaSessionStore', () => ({
   loadRpaSession: jest.fn(async () => ({ cookies: [], origins: [] })),
+  // Review2 S3-5: the runner restores via restoreRpaSession (it keeps the row version for a fenced wipe).
+  restoreRpaSession: jest.fn(async () => ({ ok: true, state: { cookies: [], origins: [] }, keyId: '0123abcd', version: { updatedAt: '2026-11-28T00:00:00.000Z' } })),
+  markRpaSessionReauthRequired: jest.fn(async () => ({ credentials_deleted: true, session_state: 'reauth_required' })),
 }));
 const resolveSelector = jest.fn();
 const waitForAny = jest.fn();
@@ -27,9 +30,16 @@ jest.mock('../../services/rpaWorker/rpaCancellationChecker', () => {
 jest.mock('../../services/rpaWorker/rpaArtifactStore', () => ({
   saveRpaArtifact: jest.fn(async () => null),
 }));
+// Workstream B: the runner verifies the page's logged-in account before any step; this suite classifies outcomes
+// AFTER that gate, so the identity verdict is 'match' here (the gate itself: rpaSessionIdentity.test.ts).
+jest.mock('../../services/rpaWorker/rpaSessionIdentity', () => ({
+  RPA_IDENTITY_PROBED_PLATFORMS: new Set(['linkedin']),
+  verifyIdentityOnNeutralPage: jest.fn(async () => ({ verdict: 'match' })),
+}));
 
 import { runRpaScript, type RpaScript } from '../../services/rpaWorker/rpaPlaywrightRunner';
 import * as rpaEnv from '../../services/rpaWorker/rpaEnv';
+import { secureBrowserDouble } from '../helpers/secureBrowserDouble';
 
 const page = {
   goto: jest.fn(async () => undefined),
@@ -38,14 +48,14 @@ const page = {
   close: jest.fn(async () => undefined),
   keyboard: { insertText: jest.fn(async () => undefined) },
 };
-const launch = jest.fn(async () => ({
-  newContext: async () => ({ newPage: async () => page, close: async () => undefined }),
-  close: async () => undefined,
-}));
+// Agent E: the runner opens its page through browserSecurity/createSecureContext; the double adds those surfaces.
+const launch = jest.fn(async () => secureBrowserDouble(page).browser);
 
 const task = {
   tenant_id: 'org-1', organization_id: 'org-1', platform: 'linkedin', action_type: 'like' as const,
   target_url: 'https://www.linkedin.com/feed/update/urn:1', action_id: 'act-1',
+  // rpa_sessions is keyed by provider account (20270315000010); a task without one is refused.
+  provider_account_id: 'acct-1',
 };
 const LIKE: RpaScript = {
   targetUrl: task.target_url,

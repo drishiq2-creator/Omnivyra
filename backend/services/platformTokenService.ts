@@ -19,6 +19,7 @@ import { supabase } from '../db/supabaseClient';
 import { getToken as getTokenFromStore, isTokenExpiringSoon } from '../auth/tokenStore';
 import { refreshPlatformToken } from '../auth/tokenRefresh';
 import { normalizePlatform } from '../constants/platforms';
+import { communityProviderKey, integrationUseDecision } from './tpig/integrationGate';
 
 type TokenInput = {
   /** Accepted for back-compat with OAuth callbacks but no longer persisted
@@ -144,6 +145,16 @@ export const getToken = async (
   platform: string,
 ) => {
   const normalized = normalizePlatform(platform);
+
+  // TPIG (Phase B, WS-C) USE gate for every Community-AI connector USE (action executor, scheduler, Reddit listening):
+  // the connector agreement for the organization (community:<platform>, Meta platforms -> community:meta) must be in
+  // force (THE central gate). A refusal answers "no token" (callers' existing not-connected path), reason logged.
+  // Mode 'off' (default): reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: organization_id, providerKey: communityProviderKey(normalized) ?? '' });
+  if (tpigUse.use === false) {
+    console.warn('[platformTokenService] connector token withheld', { platform: normalized, reason: tpigUse.reason });
+    return null;
+  }
 
   const accountId = await resolveSocialAccountIdForOrg(organization_id, normalized);
   if (!accountId) return null;

@@ -14,6 +14,7 @@ import { requireCapability } from '../../../backend/security/requireCapability';
 import { INTEGRATION_MANAGE } from '../../../shared/contracts/security';
 import { listSendingDomains, registerSendingDomain } from '../../../backend/services/sendingDomains/sendingDomainService';
 import { gateSendingDomainSesCall } from '../../../backend/services/sendingDomains/sendingDomainRateLimit';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
 
@@ -53,6 +54,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse): Promise<void>
     res.status(200).json({ domains: listed.domains });
     return;
   }
+
+  // TPIG (Phase B, WS-C): registering a sending domain establishes the SES integration, so THE central
+  // integration-agreement gate runs for the capability-checked tenant before the SES rate gate and before
+  // registerSendingDomain (no SES call, nothing written on refusal). Mode 'off' (default) returns before any read.
+  if (await refuseIfNoIntegrationAgreement(res,
+    { organizationId, providerKey: 'sending_domain:ses', entryPoint: 'sending_domain:register' })) return;
 
   const gate = await gateSendingDomainSesCall(organizationId);
   if (gate.allowed !== true) {

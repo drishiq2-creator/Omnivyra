@@ -123,6 +123,8 @@ export async function processEngagementPollingJob(): Promise<EngagementPollingRe
         const refreshBudget = createRefreshBudget();
         for (const postId of postIds) {
           try {
+            // TPIG (Phase B, WS-C): ingestComments gates every USE itself (company derived from the post's own
+            // social account); a refusal comes back as a failed result with its reason and is skipped.
             const result = await ingestComments(postId, { refreshBudget });
             if (result.success) {
               ingested += result.ingested;

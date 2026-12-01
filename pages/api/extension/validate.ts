@@ -1,7 +1,8 @@
 import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { supabase } from '@/backend/db/supabaseClient';
 import { requireExtensionAuth } from '@/backend/middleware/extensionAuthMiddleware';
+import { withExtensionRawBody } from '@/backend/middleware/extensionRawBody';
+import { checkExtensionMembership } from '@/backend/services/extensionMembershipService';
 
 type SuccessResponse = {
   success: true;
@@ -54,21 +55,21 @@ async function handler(
   const isBypassSession = session.userId === '00000000-0000-4000-8000-000000000001';
 
   if (!isBypassSession) {
-    const { data: roleRow, error: roleError } = await supabase
-      .from('user_company_roles')
-      .select('company_id, status')
-      .eq('user_id', session.userId)
-      .eq('company_id', effectiveOrgId)
-      .eq('status', 'active')
-      .maybeSingle();
-
-    if (roleError) {
-      console.error('[api/extension/validate] role lookup failed:', roleError);
-      return res.status(500).json({ success: false, error: 'Failed to validate organization access', timestamp: Date.now() });
-    }
-
-    if (!roleRow?.company_id) {
-      return res.status(403).json({ success: false, error: 'Access denied to organization', timestamp: Date.now() });
+    // Item F: requireExtensionAuth already applied this rule for (session user, session org) and answered the same
+    // 403 body; effectiveOrgId equals session.orgId here (a mismatch was refused above), so this is a backstop.
+    // Phase E: the ONE extension membership rule (also applied at bootstrap and redeem): an active
+    // user_company_roles row AND an active company. The 403 body text is load-bearing: the extension's
+    // core/authBridge.js VALIDATE_DEAD_403 maps exactly 'Access denied to organization' to ORG_ACCESS_REVOKED.
+    const membership = await checkExtensionMembership(session.userId, effectiveOrgId);
+    // Review S-2: allow ONLY on ok === true; a definite denial is 403, anything else (lookup error, unexpected
+    // shape) is a transient 503 - never an allow.
+    const m = membership as { ok?: unknown; outcome?: unknown } | null | undefined;
+    if (m?.ok !== true) {
+      if (m?.ok === false && m.outcome === 'denied') {
+        return res.status(403).json({ success: false, error: 'Access denied to organization', timestamp: Date.now() });
+      }
+      // Transient: never a denial (the extension keeps its session on a non-403 failure).
+      return res.status(503).json({ success: false, error: 'Failed to validate organization access', timestamp: Date.now() });
     }
   }
 
@@ -86,4 +87,7 @@ async function handler(
 }
 
 // W0-1 (Gate A): canonical route pipeline — pass-through observability + request context.
-export default __createApiRoute(handler, { route: '/api/extension/validate' });
+// Phase E: the extension request signature covers the RAW body bytes - Next must not consume the stream;
+// withExtensionRawBody captures them and parses req.body exactly as the default parser did.
+export const config = { api: { bodyParser: false } };
+export default __createApiRoute(withExtensionRawBody(handler), { route: '/api/extension/validate' });

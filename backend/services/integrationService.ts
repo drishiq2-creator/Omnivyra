@@ -8,6 +8,7 @@ import { createWebsiteConnection, resolveWebsiteForCompany } from './websiteServ
 import {
   deleteConnectionCredentials,
   mergeConnectionConfig,
+  SECRET_CONFIG_KEYS,
   splitSecretConfig,
   upsertConnectionCredentials,
 } from './integrationCredentialService';
@@ -16,6 +17,8 @@ import { recordAuditEvent } from './auditEventService';
 import { constantTimeEqual } from '../security/constantTimeEqual';
 import { getCmsAdapter, isCmsProvider } from './cms/registry';
 import { ensureCanonicalConnectionForIntegration } from './cms/cmsConnectionNormalizationService';
+import { assertIntegrationAgreement } from './tpig/governanceService';
+import { integrationUseDecision } from './tpig/integrationGate';
 
 export type IntegrationType =
   | 'lead_webhook'
@@ -357,6 +360,11 @@ export async function createIntegration(
   config: Record<string, string>,
   options: { websiteId?: string | null; authType?: string } = {},
 ): Promise<Integration> {
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate before anything is written (website connection,
+  // credentials, integration row). The provider is resolved by the catalogue from the entry point
+  // integration:<type> (hubspot -> crm:hubspot, lead_webhook -> webhook:lead_webhook, CMS types -> cms:<type>); an
+  // unknown type has no provider and fails closed. Mode 'off' (default) returns before any read.
+  await assertIntegrationAgreement({ organizationId: companyId, entryPoint: `integration:${type}` });
   const normalizedConfig = normalizeIntegrationConfig(type, config);
   // Owner decision 1: a NEW lead webhook is 'signed' unless the caller explicitly asks for a compatibility mode.
   if (type === 'lead_webhook' && !normalizedConfig.signing_mode) normalizedConfig.signing_mode = 'signed';
@@ -398,6 +406,12 @@ export async function updateIntegration(
 ): Promise<Integration> {
   const existing = await getIntegration(id, companyId);
   if (!existing) throw new Error('Integration not found');
+  // TPIG (Phase B, WS-C): an update re-configures an established integration, so THE central gate is asserted before
+  // any write - EXCEPT a credential-ROTATION-only update (secrets changed, nothing else): rotating or replacing a
+  // secret must always work, even after the agreement was withdrawn, exactly like deleteIntegration (never gated).
+  if (!isCredentialRotationOnly(existing, updates)) {
+    await assertIntegrationAgreement({ organizationId: companyId, entryPoint: `integration:${existing.type}` });
+  }
 
   const payload: Record<string, unknown> = { updated_at: new Date().toISOString() };
   if (updates.name) payload.name = updates.name;
@@ -444,6 +458,29 @@ export async function updateIntegration(
     .single();
   if (error) throw new Error(error.message);
   return hydrateIntegration(data as Integration);
+}
+
+/**
+ * TPIG: true only for an update that changes SECRET config values and nothing else - no rename, no website move, and
+ * every non-secret config value identical to what is stored (after the same normalisation and redaction restore the
+ * write uses). Pure: no read. Anything else (a new endpoint, site, mode, activation) is not a rotation.
+ */
+export function isCredentialRotationOnly(
+  existing: Pick<Integration, 'type' | 'name' | 'config'>,
+  updates: { name?: string; config?: Record<string, string>; websiteId?: string | null },
+): boolean {
+  if (updates.websiteId !== undefined) return false;
+  if (updates.name !== undefined && updates.name !== existing.name) return false;
+  if (!updates.config || typeof updates.config !== 'object') return false;
+  const prev = (existing.config ?? {}) as Record<string, string>;
+  const next = normalizeIntegrationConfig(existing.type, restoreRedactedSecrets(updates.config, prev));
+  // Only keys that are STORED as credentials (splitSecretConfig / upsertConnectionCredentials: SECRET_CONFIG_KEYS)
+  // may differ. The broad redaction heuristic is NOT used here: it also matches non-secret keys such as auth_header
+  // (a header NAME), whose change must stay gated.
+  if (!Object.keys(next).some((k) => SECRET_CONFIG_KEYS.has(k))) return false;
+  const keys = new Set([...Object.keys(next), ...Object.keys(prev)].filter((k) => !SECRET_CONFIG_KEYS.has(k)));
+  for (const k of keys) if (String(next[k] ?? '') !== String(prev[k] ?? '')) return false;
+  return true;
 }
 
 function normalizeIntegrationConfig(
@@ -648,6 +685,11 @@ export async function validateIntegration(
 ): Promise<TestResult> {
   const integration = await getIntegration(id, companyId);
   if (!integration) return { success: false, message: 'Integration not found.' };
+  // TPIG (Phase B, WS-C) USE gate: a connection test calls the provider with the stored credentials (for a lead
+  // webhook it SENDS a signed test lead to the tenant URL), so the agreement must be in force (THE central gate)
+  // before anything is written or sent. Mode 'off' (default): reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: companyId, entryPoint: `integration:${integration.type}` });
+  if (tpigUse.use === false) return { success: false, message: `Integration agreement not in force (${tpigUse.reason}).`, code: tpigUse.code };
   const normalizedConfig = normalizeIntegrationConfig(integration.type, integration.config);
   if (JSON.stringify(normalizedConfig) !== JSON.stringify(integration.config)) {
     integration.config = normalizedConfig;
@@ -756,6 +798,13 @@ async function fetchWithTimeout(url: string, options: RequestInit, ms: number): 
 
 /** Send a lead to the configured lead_webhook integration */
 export async function sendLead(companyId: string, payload: LeadPayload): Promise<void> {
+  // TPIG (Phase B, WS-C) USE gate: delivering a lead to the tenant's webhook needs its agreement in force (THE
+  // central gate). In 'enforce' a refusal sends nothing (reason logged); mode 'off' (default) reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: companyId, entryPoint: 'integration:lead_webhook' });
+  if (tpigUse.use === false) {
+    console.warn('[integrations] lead webhook delivery skipped', { company_id: companyId, reason: tpigUse.reason });
+    return;
+  }
   const integration = await getActiveIntegration(companyId, 'lead_webhook');
   if (!integration) return;
   // Owner decision 3: HTTPS-only at SEND time too (a row stored before the write-time check may still say http://).
@@ -786,6 +835,9 @@ export async function publishBlog(
   preferType?: 'wordpress' | 'custom_blog_api'
 ): Promise<{ success: boolean; message: string }> {
   const type = preferType || 'wordpress';
+  // TPIG (Phase B, WS-C) USE gate (CMS publishing): nothing is published while the agreement is not in force.
+  const tpigUse = await integrationUseDecision({ organizationId: companyId, entryPoint: `integration:${type}` });
+  if (tpigUse.use === false) return { success: false, message: `Integration agreement not in force (${tpigUse.reason}).` };
   const integration = await getActiveIntegration(companyId, type);
   if (!integration) return { success: false, message: `No active ${type} integration found.` };
   // Enforcement: ensure the canonical connection exists before publishing.

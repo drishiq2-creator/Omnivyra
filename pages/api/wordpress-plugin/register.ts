@@ -4,6 +4,7 @@ import { supabase } from '../../../backend/db/supabaseClient';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { enforceRole, Role } from '../../../backend/services/rbacService';
 import { registerWordPressPlugin } from '../../../backend/services/wordpressPluginService';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
@@ -43,6 +44,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (connectionError) return res.status(503).json({ error: 'Connection lookup failed. Please try again.' });
     if (!connection) return res.status(404).json({ error: 'Connection not found' });
   }
+
+  // TPIG (Phase B, WS-C): THE central integration-agreement gate for the access-checked company before the plugin
+  // registration (and its nonce) is created. Mode 'off' (default) returns before any read.
+  if (await refuseIfNoIntegrationAgreement(res, { organizationId: companyId, ...{ providerKey: 'cms:wordpress_plugin', entryPoint: 'wordpress_plugin:connect' } })) return;
 
   const result = await registerWordPressPlugin({
     companyId,

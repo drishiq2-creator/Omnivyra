@@ -9,6 +9,7 @@ import {
   IntegrationValidationError,
   toPublicIntegration,
 } from '../../../backend/services/integrationService';
+import { tpigErrorResponse } from '../../../backend/services/tpig/governanceService';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   const id = typeof req.query.id === 'string' ? req.query.id : null;
@@ -52,6 +53,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(200).json({ integration: toPublicIntegration(integration) });
     } catch (err) {
       if (err instanceof IntegrationValidationError) return res.status(400).json({ error: err.message });
+      // TPIG (Phase B, WS-C): the central gate's refusal -> 403 INTEGRATION_AGREEMENT_REQUIRED / 503 UNREADABLE.
+      const tpig = tpigErrorResponse(err);
+      if (tpig) return res.status(tpig.status).json(tpig.body);
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Update failed' });
     }
   }

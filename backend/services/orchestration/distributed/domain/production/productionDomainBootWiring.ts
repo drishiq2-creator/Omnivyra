@@ -62,6 +62,15 @@ import {
 import {
   getAllDomainContinuityRules,
 } from './domainContinuityRules';
+import {
+  createProductionBrowserExtractionHooks,
+  type BrowserExtractionServiceDeps,
+} from './productionBrowserExtractionHooks';
+import {
+  installBrowserExtractionCompletionListener,
+  sweepSuspendedBrowserExtractions,
+} from './browserExtractionResumeService';
+import { registerSuspensionSweep } from '../../../recovery/stepSuspension';
 
 // ────────────────────────────────────────────────────────────────────
 // Telemetry
@@ -98,6 +107,8 @@ export interface ProductionDomainBootInput {
     campaign: CampaignServiceDeps;
     socialPublish: SocialPublishServiceDeps;
     reconciliation: ReconciliationServiceDeps;
+    /** Runtime Control Tower step. Optional: defaults to THE Control Tower entry with its production ports. */
+    browserExtraction?: BrowserExtractionServiceDeps;
   };
   /** Optional registry — defaults to creating a fresh one. */
   registry?: WorkflowStepRegistry;
@@ -135,6 +146,7 @@ export function activateProductionDomainRuntime(
     const campaignHooks = createProductionCampaignHooks({ deps: input.services.campaign });
     const publishHooks = createProductionSocialPublishHooks({ deps: input.services.socialPublish });
     const reconciliationHooks = createProductionReconciliationHooks({ deps: input.services.reconciliation });
+    const browserExtractionHooks = createProductionBrowserExtractionHooks({ deps: input.services.browserExtraction });
 
     // 2. Build / take the registry.
     const registry = input.registry ?? createWorkflowStepRegistry({ telemetry: { emit: () => {} } });
@@ -154,12 +166,14 @@ export function activateProductionDomainRuntime(
         campaign: campaignHooks,
         socialPublish: publishHooks,
         reconciliation: reconciliationHooks,
+        browserExtraction: browserExtractionHooks,
       },
       builderNames: {
         longForm: 'production_long_form_builder',
         campaign: 'production_campaign_builder',
         socialPublish: 'production_social_publish_builder',
         reconciliation: 'production_provider_reconciliation_builder',
+        browserExtraction: 'production_browser_extraction_builder',
       },
     });
 
@@ -178,6 +192,11 @@ export function activateProductionDomainRuntime(
     if (install) {
       setDefaultWorkflowStepRegistry(registry);
       setDefaultQueueCheckpointContinuityCoordinator(continuityCoord);
+      // Round 4: browser_extraction await_result - the internal completion event listener and the suspended-step
+      // sweep (run on the distributed runtime's recovery tick). Only here: while this activation is not called
+      // (Production today) no listener exists, store emits are no-ops and no sweep runs.
+      installBrowserExtractionCompletionListener();
+      registerSuspensionSweep(() => sweepSuspendedBrowserExtractions());
     }
 
     telemetry.emit('production_domain_boot_completed', {

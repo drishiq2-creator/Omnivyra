@@ -28,8 +28,9 @@ describe('activateProductionDomainRuntime', () => {
       installAsDefault: false,
       telemetry: { emit: () => {} },
     });
-    // 4 domain + 4 generic = 8 total registrations.
-    expect(result.registry.list().length).toBe(8);
+    // 4 domain + 4 generic + the Runtime Control Tower's browser_extraction (submit-only) = 9 registrations.
+    expect(result.registry.list().length).toBe(9);
+    expect(result.registry.get('browser_extraction')?.name).toBe('production_browser_extraction_builder');
     expect(result.registry.get('long_form_generation')).not.toBeNull();
     expect(result.registry.get('campaign_execution')).not.toBeNull();
     expect(result.registry.get('social_publish')).not.toBeNull();

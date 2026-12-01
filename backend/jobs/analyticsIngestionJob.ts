@@ -30,6 +30,7 @@ import {
   markPollFailed,
 } from '../services/analyticsNormalizationService';
 import { getLatestSnapshotsPerPlatform } from '../db/platformMetricsSnapshotStore';
+import { integrationUseDecision, socialProviderKey } from '../services/tpig/integrationGate';
 
 const SUPPORTED_GROWTH_PLATFORMS = [
   'linkedin', 'facebook', 'instagram', 'twitter', 'x', 'youtube', 'tiktok', 'threads', 'pinterest',
@@ -56,6 +57,17 @@ export async function runDailyGrowthIngestion(): Promise<void> {
 
   for (const account of accounts) {
     try {
+      // TPIG (Phase B, WS-C): USE of the account (reading its token, calling the provider) needs a current provider
+      // agreement for its owning company (THE central gate). In 'enforce' a closed decision skips this account with
+      // the reason logged; nothing is written or deleted. Mode 'off' (default) returns before any read.
+      const tpigUse = await integrationUseDecision({
+        organizationId: account.company_id ?? null,
+        providerKey: socialProviderKey(account.platform) ?? '',
+      });
+      if (tpigUse.use === false) {
+        console.warn(`[analyticsIngestion] growth skipped for account ${account.id}: ${tpigUse.reason}`);
+        continue;
+      }
       const token = await getToken(account.id);
       if (!token?.access_token) continue;
 
@@ -148,6 +160,20 @@ export async function runPendingPostPolls(batchSize = 50): Promise<void> {
       const accountId = poll.social_account_id;
       if (!accountId) {
         await markPollDone(poll.id);
+        continue;
+      }
+
+      // TPIG (Phase B, WS-C): USE of the account needs a current provider agreement for the poll's company (THE
+      // central gate). In 'enforce' a closed decision skips the provider call: the poll is recorded as a failed attempt
+      // (its existing bounded-retry bookkeeping) with the reason logged; no analytics row is written or deleted.
+      // Mode 'off' (default) returns before any read.
+      const tpigUse = await integrationUseDecision({
+        organizationId: poll.company_id ?? null,
+        providerKey: socialProviderKey(platform) ?? '',
+      });
+      if (tpigUse.use === false) {
+        console.warn(`[analyticsIngestion] poll ${poll.id} skipped: ${tpigUse.reason}`);
+        await markPollFailed(poll.id, attempts);
         continue;
       }
 

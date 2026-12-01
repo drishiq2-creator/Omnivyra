@@ -83,10 +83,16 @@ import {
   once,
   resolveDrainDeadlineMs,
   POST_DRAIN_STEP_TIMEOUT_MS,
+  BROWSER_CLOSE_STEP_TIMEOUT_MS,
+  BROWSER_CLOSE_GRACE_MS,
   runRuntimeStops,
   type RuntimeStop,
   type ShutdownConsumer,
 } from './workerShutdown';
+import { closeAllBrowsers, forceKillAllBrowsersSync } from '../services/browserRuntime/browserLauncher';
+import { isBrowserWorkerRuntime } from '../services/browserRuntime/browserRuntimeEnv';
+import { salesNavWorkerDispatchEnabled } from '../services/workerDispatch/dispatchFlag';
+import type { SalesNavDispatcher } from '../services/workerDispatch/salesNavDispatchLoop';
 
 // ── Graceful shutdown — installed BEFORE any worker is constructed ────────────
 //
@@ -115,6 +121,11 @@ const runtimeStops: RuntimeStop[] = [];
  * signal that beats registration drains the inline workers only.
  */
 let sharedConsumers: SharedConsumerHandles = { workers: [], closeQueues: async () => {}, failures: [] };
+/**
+ * WORKER-DISPATCH (Agent A, 2026-11-29): the Sales Navigator Playwright consumer. Null unless this process is the
+ * browser worker AND SALESNAV_WORKER_DISPATCH_ENABLED is exactly 'true' (default OFF: the module is never loaded).
+ */
+let salesNavDispatch: SalesNavDispatcher | null = null;
 
 // Hand back every BOLT claim this process still holds. Graceful shutdown
 // CANNOT guarantee a multi-minute run completes, so the honest goal is to
@@ -158,6 +169,9 @@ const shutdownConsumers = (): ShutdownConsumer[] => [
   { name: 'lead-thread-recompute', close: () => leadThreadRecomputeWorker.close() },
   { name: 'conversation-memory-rebuild', close: () => conversationMemoryRebuildWorker.close() },
   ...sharedConsumers.workers.map((w) => ({ name: w.name, close: () => w.close() })),
+  // WORKER-DISPATCH 2.9: its runtime stop already stopped new claims; the drain waits for the active drives, each of
+  // which yields at its next page boundary (a read in flight finishes or, past the deadline, is force-killed)
+  ...(salesNavDispatch ? [{ name: 'salesnav-dispatch', close: () => (salesNavDispatch as SalesNavDispatcher).idle() }] : []),
 ];
 
 const shutdown = async (signal: string) => {
@@ -177,6 +191,7 @@ const shutdown = async (signal: string) => {
   // release or connection close hangs (e.g. Redis unreachable).
   const hardExit = setTimeout(() => {
     console.error('[main] shutdown exceeded its budget — forcing exit');
+    forceKillAllBrowsersSync();
     process.exit(0);
   }, drainDeadlineMs + 10_000);
   if (typeof hardExit.unref === 'function') hardExit.unref();
@@ -198,7 +213,16 @@ const shutdown = async (signal: string) => {
   // and can hang when the backend is already gone. 3 × 3 s = 9 s fits inside
   // the 10 s hard-exit grace, so a normal shutdown finishes BEFORE the
   // backstop rather than relying on it.
-  await closeWithin('BOLT claim release', POST_DRAIN_STEP_TIMEOUT_MS, releaseHeldBoltClaims);
+  //
+  // Open Chromium browsers are closed (then force-killed) CONCURRENTLY with the
+  // claim release: the close touches no Redis/Postgres, so it adds nothing to
+  // the post-drain budget. After a clean drain the registry is normally empty;
+  // after a drain that hit its deadline this is what stops an in-flight job's
+  // browser from outliving the process.
+  await Promise.all([
+    closeWithin('BOLT claim release', POST_DRAIN_STEP_TIMEOUT_MS, releaseHeldBoltClaims),
+    closeWithin('browser close', BROWSER_CLOSE_STEP_TIMEOUT_MS, () => closeAllBrowsers(BROWSER_CLOSE_GRACE_MS)),
+  ]);
   // WS-1: the producer Queues opened by content-queues-init had no close
   // path at all — their Redis connections outlived every shutdown.
   await closeWithin('producer queue close', POST_DRAIN_STEP_TIMEOUT_MS, sharedConsumers.closeQueues);
@@ -231,6 +255,13 @@ const onSignal = once(shutdown);
 
 process.on('SIGTERM', () => { void onSignal('SIGTERM'); });
 process.on('SIGINT',  () => { void onSignal('SIGINT'); });
+// GI-NEW-1: Playwright launches pass handleSIGHUP:false (playwrightLaunchOptions.ts),
+// so nothing else listens for SIGHUP. Without this, Node's default SIGHUP action
+// kills the process WITHOUT running 'exit' listeners, and Playwright's exit
+// listener (the one that SIGKILLs each detached browser process group) never
+// runs, and neither do closeAllBrowsers / forceKillAllBrowsersSync above: the
+// browsers would be orphaned. SIGHUP takes the same drain + hard exit.
+process.on('SIGHUP',  () => { void onSignal('SIGHUP'); });
 
 /** True — and says so — when a shutdown signal arrived while main() was booting. */
 function bootAbortedByShutdown(step: string): boolean {
@@ -620,6 +651,22 @@ async function main(): Promise<void> {
     return;
   }
   sharedConsumers = registered;
+
+  // WORKER-DISPATCH (docs/automation-control-plane/contracts/WORKER-DISPATCH.md): the Sales Navigator Playwright
+  // consumer polls salesnav_extraction_runs for runs the Control Tower assigned to the rpa engine and drives each under
+  // its run lease. Browser worker only, flag strictly 'true' (default OFF). Non-fatal: a failure to start it must not
+  // stop the queue workers - and with no consumer no healthy worker_health row exists, so Playwright is never selected.
+  if (isBrowserWorkerRuntime() && salesNavWorkerDispatchEnabled()) {
+    try {
+      const { startSalesNavDispatch } = await import('../services/workerDispatch/salesNavDispatchWiring');
+      salesNavDispatch = startSalesNavDispatch();
+    } catch (err) {
+      console.error('[main] Sales Navigator dispatch failed to start (non-fatal):', err instanceof Error ? err.message : String(err));
+    }
+    const dispatch = salesNavDispatch;
+    if (dispatch) runtimeStops.push({ label: 'salesnav dispatch', stop: () => dispatch.stop() });
+    if (bootAbortedByShutdown('salesnav dispatch')) { dispatch?.stop(); return; }
+  }
 
   // Scheduler — runs the 10-min social-account token refresh (X tokens
   // expire in 2h) plus all other cron cycles. Co-located in the worker

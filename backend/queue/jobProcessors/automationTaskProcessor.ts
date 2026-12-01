@@ -11,10 +11,11 @@
  * `automationExecution` at all (so the builder is not reachable), and the unit
  * suite asserts the absence of that import.
  *
- * UNREACHABLE BY DESIGN. Nothing registers this processor. The queue is
- * DORMANT / consumedVia:'none' in workerTopologyManifest, and
- * workerTopologyParity enforces that 'automation-tasks' appears in neither
- * bootstrap nor the shared registrar. Worker registration is WS-6E.
+ * REGISTRATION (corrected 2026-11-29, Agent A): WS-6E registered this processor
+ * through registerSharedConsumers (workerTopologyManifest: consumedVia 'shared',
+ * consumer 'automation-tasks'), and WS-6F added the producer
+ * (leadIntelligenceOrchestration/orchestrator.ts enqueueAutomationTask), which is
+ * gated AUTOMATION_RUNTIME_ENABLED (default OFF). It still dispatches nothing.
  *
  * RETRY / DLQ. No custom retry framework: attempts and exponential backoff are
  * declared once on the queue (`automationTaskDefaults`), and exhaustion routes

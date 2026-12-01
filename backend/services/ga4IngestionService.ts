@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { integrationUseDecision } from './tpig/integrationGate';
 import { supabase } from '../db/supabaseClient';
 import { authorizeProviderCall, recordProviderUsage } from './providers/providerCostGovernor';
 import { isConversionEvent } from './conversionRegistry';
@@ -608,6 +609,12 @@ async function persistBehavioralBatch(input: {
 }
 
 export async function ingestGa4Data(input: Ga4IngestionInput): Promise<Ga4IngestionResult> {
+  // TPIG (Phase B, WS-C) USE gate: a GA4 import for the company needs its Google Analytics agreement in force (THE
+  // central gate) before any token, property or provider read. 'enforce' + closed: the run stops with the TPIG reason
+  // (the scheduler records it as that source's failure, like the governor block below); nothing is written or
+  // deleted. Mode 'off' (default): reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: input.companyId, providerKey: 'analytics:google_analytics' });
+  if (tpigUse.use === false) throw new Error(`integration_agreement_blocked:${tpigUse.reason}`);
   // Canonical governor gate (no provider bypass): honors kill-switch / dry-run.
   // GA4 is free → normally a pass-through; records the run for usage visibility.
   const gov = authorizeProviderCall({ providerId: 'ga4', organizationId: input.companyId });

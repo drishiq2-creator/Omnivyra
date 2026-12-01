@@ -4,6 +4,7 @@ import {
   getPlatformsWithTokensForOrg,
 } from '../platformTokenService';
 import { resolveEngagementCapability } from '../engagementCapabilityMap';
+import { checkRpaSessionRow, type RpaSessionReauthReason } from '../rpaWorker/rpaSessionStore';
 
 /**
  * Per-org platform-health resolver.
@@ -17,8 +18,15 @@ import { resolveEngagementCapability } from '../engagementCapabilityMap';
  *   - API connected     → community_ai_platform_tokens has an access_token
  *                         (+ social_accounts fallback, via
  *                          getPlatformsWithTokensForOrg).
- *   - RPA session       → rpa_sessions row exists for (org, platform) AND
- *                         expires_at is null or in the future.
+ *   - RPA session       → rpa_sessions row for (org, platform) that is a
+ *                         valid encrypted envelope, unexpired, decrypting
+ *                         with the current key and bound to this org +
+ *                         platform (checkRpaSessionRow — the worker's own
+ *                         test). A legacy plaintext, invalidated, expired,
+ *                         undecryptable or mis-bound row is NOT connected:
+ *                         rpa_session = 'reauth_required' (egress rpa
+ *                         stays 'no_session', which drives the re-login
+ *                         prompt in the strip).
  *   - Extension         → at least one `execution_success` metric event
  *                         in the last 30 days with execution_mode='browser'
  *                         for that platform. Absence → 'unverified'.
@@ -54,8 +62,17 @@ export type PlatformHealth = {
   egress: Record<ActionKey, PerActionEgress>;
   ingress: Record<IngressMechanism, IngressStatus>;
   overall: 'green' | 'orange' | 'red';
+  /** Stored RPA session state: 'connected' only for a usable encrypted
+   *  session; 'reauth_required' when a row exists but cannot be used;
+   *  review2 S3-7: 'unknown' when the sessions could not be read (a read
+   *  error is never reported as 'none'). */
+  rpa_session: RpaSessionHealth;
+  /** Non-secret reason when rpa_session is 'reauth_required'. */
+  rpa_session_reason: RpaSessionReauthReason | null;
   observed_at: string;
 };
+
+export type RpaSessionHealth = 'connected' | 'reauth_required' | 'none' | 'unknown';
 
 // Platforms that have an API connector for engagement actions.
 const API_CONNECTOR_PLATFORMS = new Set<string>([
@@ -101,26 +118,78 @@ function normalize(p: string): string {
 }
 
 /**
- * Fetch RPA session presence + freshness per platform for this org.
- * Returns set of normalized platforms with a session that isn't expired.
+ * Classify this org's stored RPA sessions per platform.
+ *
+ * Only the envelope's `format`, `alg` and `ciphertext` are selected (JSON
+ * projection) — a legacy plaintext row's cookies are never fetched here. A
+ * row counts as connected only when checkRpaSessionRow says so; that check
+ * decrypts the ciphertext (one AES-256-GCM open per row, a handful of rows
+ * per org) because only the GCM tag + binding check can tell a usable
+ * session from one sealed under a rotated key or copied from another tenant.
+ * The decrypted state is discarded inside the check and never logged.
+ *
+ * Tenant isolation: rows are filtered by organization_id AND each row's
+ * ciphertext must be bound to that same organization + platform + provider account.
  */
-async function loadRpaSessionPlatforms(organizationId: string): Promise<Set<string>> {
-  const out = new Set<string>();
+async function loadRpaSessionPlatforms(organizationId: string): Promise<{
+  connected: Set<string>;
+  reauth: Map<string, RpaSessionReauthReason>;
+  /** Review2 S3-7: the read failed - state unknown, NOT "no session". */
+  readFailed: boolean;
+}> {
+  const connected = new Set<string>();
+  const reauth = new Map<string, RpaSessionReauthReason>();
+  let readFailed = false;
   try {
-    const nowIso = new Date().toISOString();
-    const { data } = await supabase
+    const nowMs = Date.now();
+    const { data, error } = await supabase
       .from('rpa_sessions')
-      .select('platform, expires_at')
+      .select('platform, provider_account_id, session_state, encryption_key_id, expires_at, ss_format:storage_state->>format, ss_alg:storage_state->>alg, ss_ciphertext:storage_state->>ciphertext')
       .eq('organization_id', organizationId);
-    for (const row of (data || []) as Array<{ platform?: string; expires_at?: string | null }>) {
-      if (!row.platform) continue;
-      if (row.expires_at && row.expires_at < nowIso) continue;
-      out.add(normalize(row.platform));
+    if (error || (data != null && !Array.isArray(data))) {
+      return { connected, reauth, readFailed: true };
     }
+    type Row = {
+      platform?: string;
+      provider_account_id?: string | null;
+      session_state?: string | null;
+      encryption_key_id?: string | null;
+      expires_at?: string | null;
+      ss_format?: string | null;
+      ss_alg?: string | null;
+      ss_ciphertext?: string | null;
+    };
+    for (const row of (data || []) as Row[]) {
+      if (!row.platform) continue;
+      const platform = normalize(row.platform);
+      // One row per provider account: the platform is connected when ANY of this org's
+      // accounts holds a usable session. Each row is checked against its own
+      // (org, platform, account) key, so a row's ciphertext must be bound to it.
+      const verdict = checkRpaSessionRow(
+        {
+          storage_state: { format: row.ss_format, alg: row.ss_alg, ciphertext: row.ss_ciphertext },
+          expires_at: row.expires_at ?? null,
+          session_state: row.session_state ?? null,
+          encryption_key_id: row.encryption_key_id ?? null,
+          provider_account_id: row.provider_account_id ?? null,
+        },
+        {
+          organizationId,
+          // The ciphertext is bound to the stored (lower-cased) platform name.
+          platform: row.platform.toLowerCase(),
+          providerAccountId: row.provider_account_id ?? '',
+        },
+        nowMs,
+      );
+      if (verdict.status === 'connected') connected.add(platform);
+      else if (!reauth.has(platform)) reauth.set(platform, verdict.reason);
+    }
+    for (const p of Array.from(connected)) reauth.delete(p);
   } catch {
-    /* treat as absent */
+    // Review2 S3-7: a read failure is not "no session".
+    readFailed = true;
   }
-  return out;
+  return { connected, reauth, readFailed };
 }
 
 /**
@@ -185,12 +254,22 @@ async function loadExtensionLivenessPlatforms(
     // platform yet". The extension_sessions row's last_seen is bumped
     // on every successful /api/extension/commands poll.
     const sinceHeartbeat = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-    const { data: aliveSessions } = await supabase
-      .from('extension_sessions')
-      .select('id, last_seen')
-      .eq('org_id', organizationId)
-      .gte('last_seen', sinceHeartbeat)
-      .limit(1);
+    // Agent D (2026-11-29, register D-Q3): only an ENGAGEMENT (or legacy, product NULL) heartbeat lights the inbox
+    // badges - a Sales Navigator-only package (product 'salesnav', from its signed token) runs no engagement work.
+    // Before 20270315000030 adds the column, the read falls back to today's (every row is legacy then).
+    const aliveRead = (withProduct: boolean) => {
+      let q = supabase
+        .from('extension_sessions')
+        .select('id, last_seen')
+        .eq('org_id', organizationId)
+        .gte('last_seen', sinceHeartbeat);
+      if (withProduct) q = q.or('product.is.null,product.eq.linkedin_engagement');
+      return q.limit(1);
+    };
+    let alive = await aliveRead(true);
+    const aliveErr = (alive as { error?: { code?: unknown } | null }).error;
+    if (aliveErr && (aliveErr.code === 'PGRST204' || aliveErr.code === '42703')) alive = await aliveRead(false);
+    const { data: aliveSessions } = alive;
     if ((aliveSessions ?? []).length > 0) {
       // Mark every browser-capable inbox platform connected. We don't
       // know which surfaces the extension has actually loaded into, but
@@ -337,13 +416,17 @@ export async function getPlatformHealth(organizationId: string): Promise<Platfor
     if (normalized === 'instagram') connectedPlatforms.add('threads');
   }
   for (const p of connectedApi) connectedPlatforms.add(normalize(p));
-  for (const p of rpaSessions) connectedPlatforms.add(p);
+  for (const p of rpaSessions.connected) connectedPlatforms.add(p);
+  // A stored-but-unusable session keeps the platform visible so the strip
+  // can prompt for a fresh login; it never counts as a live connection.
+  for (const p of Array.from(rpaSessions.reauth.keys())) connectedPlatforms.add(p);
   for (const p of extVerified) connectedPlatforms.add(p);
 
   const out: PlatformHealth[] = [];
   for (const platform of Array.from(connectedPlatforms).sort()) {
     const apiConnected = connectedApi.map(normalize).includes(platform);
-    const rpaOk = rpaSessions.has(platform);
+    const rpaOk = rpaSessions.connected.has(platform);
+    const rpaReauthReason = rpaSessions.reauth.get(platform) ?? null;
     const extVerifiedFlag = extVerified.has(platform);
     const extConnectedFlag = extConnected.has(platform);
     const extOk = extVerifiedFlag || extConnectedFlag;
@@ -358,7 +441,10 @@ export async function getPlatformHealth(organizationId: string): Promise<Platfor
       api:              apiConnected && API_CONNECTOR_PLATFORMS.has(platform)
                          ? apiStatusFor(platform, action)
                          : 'none',
-      rpa:              rpaStatusFor(platform, action, rpaOk),
+      // Review2 S3-7: unreadable sessions -> 'unverified' (cannot prove), never 'no_session'.
+      rpa:              rpaSessions.readFailed && rpaStatusFor(platform, action, rpaOk) === 'no_session'
+                         ? 'unverified'
+                         : rpaStatusFor(platform, action, rpaOk),
       extension:        extensionStatusFor(platform, action, extVerifiedFlag, extConnectedFlag),
       publish_adapter:  publishAdapterStatusFor(platform, action),
     });
@@ -387,6 +473,8 @@ export async function getPlatformHealth(organizationId: string): Promise<Platfor
       egress,
       ingress,
       overall: scoreOverall(egress, ingress),
+      rpa_session: rpaOk ? 'connected' : rpaSessions.readFailed ? 'unknown' : rpaReauthReason ? 'reauth_required' : 'none',
+      rpa_session_reason: rpaOk ? null : rpaReauthReason,
       observed_at: new Date().toISOString(),
     });
   }

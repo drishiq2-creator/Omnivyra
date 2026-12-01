@@ -23,6 +23,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import { requireExtensionAuth } from '@/backend/middleware/extensionAuthMiddleware';
+import { withExtensionRawBody } from '@/backend/middleware/extensionRawBody';
 import { supabase } from '@/backend/db/supabaseClient';
 import { resolveEngagementCapability, CAPABILITY_MAP_VERSION } from '@/backend/services/engagementCapabilityMap';
 import { isCurrentlyDisabled } from '@/backend/services/extensionReliabilityService';
@@ -31,7 +32,14 @@ import { recordExecutionMetric } from '@/backend/services/communityAiExecutionRe
 import { resolveAccountTier } from '@/backend/services/rpaWorker/rpaAccountTier';
 import { resolveCommunityAiPlatformPolicy, decideCommunityAiExecutionPolicy } from '@/backend/services/communityAiPlatformPolicyService';
 import { checkCommunityActionContactGovernance } from '@/backend/services/communityAiContactGovernanceGate';
+import { checkOutreachSafeguard, settleHandoutOutreachRefusal } from '@/backend/services/outreachSafeguard/outreachSafeguard';
 import { EXTENSION_BROWSER_INGESTION_SUSPENDED, SUSPENDED_COLLECTION_COMMANDS } from '@/backend/services/extensionIngestionSuspension';
+import { recordExtensionHeartbeat } from '@/backend/services/extensionHeartbeat';
+import { salesNavLegalCleared } from '@/backend/services/salesNav/gate';
+import { engagementWriteMinimumVersionPolicy, meetsMinimumVersion, readExtensionVersion } from '@/backend/services/extensionVersionPolicy';
+import { decideEntitlement, communityActionRequestKey, ENTITLEMENT_RESOURCE } from '@/backend/services/entitlement/entitlementDecision';
+
+const heartbeatTable = (name: string) => supabase.from(name);
 
 const LEASE_TTL_SECONDS = 90; // longer than the extension's 30s handler timeout + retries
 
@@ -96,6 +104,19 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     return res.status(401).json({ success: false, error: 'INVALID_SESSION', reason: 'SESSION_MISSING_HMAC_NONCE' });
   }
 
+  // Phase E product filter. A session redeemed for the Sales Navigator package (product bound into the signed
+  // token by /api/extension/redeem) is handed NO command: everything this route offers is engagement work, and that
+  // package polls here only because redeem echoed product 'salesnav' ("this server filters by product"). Nothing
+  // is read or claimed. Legacy (no product) and 'linkedin_engagement' sessions are unchanged.
+  if (session.product === 'salesnav') {
+    // the Sales Navigator package is alive: its heartbeat (product 'salesnav') is what the Control Tower reads -
+    // written only while the Sales Navigator legal switch is exactly 'true' (round 30: nothing is written under the stop)
+    let snCleared = false;
+    try { snCleared = salesNavLegalCleared('extension') === true; } catch { snCleared = false; }
+    if (snCleared) void recordExtensionHeartbeat(session, { table: heartbeatTable });
+    return res.status(200).json({ success: true, commands: [] });
+  }
+
   const clientCapabilityVersion = String(req.headers['x-omnivyra-capability-version'] || '').trim();
   if (!clientCapabilityVersion) {
     return res.status(400).json({ success: false, error: 'MISSING_CAPABILITY_VERSION' });
@@ -113,43 +134,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // the extension is alive and polling. Stamp extension_sessions.last_seen
   // so the platform-health badge can flip from 'unverified' to 'ok' as
   // soon as the extension is loaded — not only after a successful action.
-  // Best-effort: failures here must not block command dispatch.
-  //
-  // The table has no unique index on (user_id, org_id), so we can't use
-  // upsert-on-conflict. Pattern: UPDATE → if zero rows matched, INSERT.
-  void (async () => {
-    try {
-      const nowTs = new Date().toISOString();
-      const { data: updated } = await supabase
-        .from('extension_sessions')
-        .update({ last_seen: nowTs, updated_at: nowTs })
-        .eq('user_id', session.userId)
-        .eq('org_id', session.orgId)
-        .select('id')
-        .limit(1);
-
-      if (!updated || updated.length === 0) {
-        // No prior session row for this (user, org) — likely the first
-        // poll under DEV_EXTENSION_AUTH_BYPASS, where no real redeem ever
-        // ran. Insert a minimal heartbeat row so subsequent polls can
-        // UPDATE it cleanly.
-        const tokenForRow = `heartbeat:${session.userId}:${session.orgId}`;
-        await supabase.from('extension_sessions').insert({
-          user_id: session.userId,
-          org_id: session.orgId,
-          session_token: tokenForRow,
-          last_seen: nowTs,
-          expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-          created_at: nowTs,
-          updated_at: nowTs,
-        });
-      }
-    } catch (hbErr) {
-      // Heartbeat is opportunistic. If a constraint or race means we
-      // can't write, swallow — the command flow still works.
-      console.warn('[extension/commands] heartbeat write skipped:', (hbErr as Error)?.message);
-    }
-  })();
+  // Best-effort and fire-and-forget: it never blocks command dispatch.
+  // Agent E (2026-11-28): ONE writer (extensionHeartbeat.ts) records the
+  // session's PRODUCT (from the signed token) on the row, so the Control
+  // Tower can tell a Sales Navigator session from an engagement one.
+  void recordExtensionHeartbeat(session, { table: heartbeatTable });
 
   try {
     const nowIso = new Date().toISOString();
@@ -165,11 +154,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     //   already have happened and no result was ever recorded. Those rows
     //   become `claimed / delivery unknown` and go to operator recovery.
     //
-    //   v1.3.9 cannot renew. Applying the strict rule to it would strand every
-    //   command 90s after claim, so it keeps the legacy behaviour until the
-    //   renewal-capable build is published. The capability is PROVEN by an
-    //   explicit request header, never inferred from the capability-map version
-    //   (which self-heals and therefore cannot identify a client build).
+    //   v1.3.9 cannot renew. Since R3 it gets the SAME strict rule (no legacy
+    //   re-offer of a lapsed lease): a v1.3.9 command that outlives its lease
+    //   stays claimed / delivery unknown, and its late result is still accepted
+    //   by /api/extension/action-result while the row carries its exact lease id
+    //   + holder (review F-4). The renewal capability is PROVEN by an explicit
+    //   request header, never inferred from the capability-map version (which
+    //   self-heals and therefore cannot identify a client build); it selects
+    //   only the renewal behaviour, never eligibility.
     const supportsRenewal = String(req.headers['x-omnivyra-dispatch-renewal'] || '').trim() === '1';
 
     let query = supabase
@@ -179,13 +171,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       .eq('status', 'pending')
       .eq('execution_mode', 'browser');
 
-    if (supportsRenewal) {
-      // Strict: only work that has NEVER been claimed is offered.
-      query = query.is('dispatch_lease_id', null);
-    } else {
-      // Legacy (v1.3.9): unclaimed, or claimed with a lapsed lease.
-      query = query.or(`dispatch_lease_expires_at.is.null,dispatch_lease_expires_at.lt.${nowIso}`);
-    }
+    // R3 (owner 11-28): ONE predicate for every client build. Only work that
+    // has NEVER been claimed is offered. A lapsed lease is not proof that the
+    // previous holder did not execute (the lost-response class), so it is never
+    // re-offered, whatever the client; the legacy v1.3.9 re-offer of
+    // `dispatch_lease_expires_at < now` was a second claim on work that may
+    // already be live. A legacy client whose command outlives its lease leaves
+    // the row claimed / delivery unknown (listClaimedUnknownDispatches) for an
+    // operator decision, exactly like a renewal-capable client that vanished.
+    // supportsRenewal now only selects the renewal behaviour, never eligibility.
+    query = query.is('dispatch_lease_id', null);
+    void supportsRenewal;
 
     const { data, error } = await query
       .order('created_at', { ascending: false })
@@ -217,6 +213,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // route) is handed out; unreadable or execution off hands out nothing.
     const policyResolution = await resolveCommunityAiPlatformPolicy();
 
+    // Agent E (2026-11-28): minimum extension version for WRITE commands (extensionVersionPolicy.ts). OFF unless
+    // ENGAGEMENT_EXTENSION_WRITE_MIN_VERSION_ENFORCED is exactly 'true'; then a build that states no version (every
+    // released build) or one below the minimum (default 1.5.3) is handed NO write command - the row stays unclaimed
+    // (provably unsent). Read-only inbox syncs are unchanged. Decided once per poll from the request header.
+    const writeVersion = meetsMinimumVersion(engagementWriteMinimumVersionPolicy(), readExtensionVersion(req));
+
     for (const row of data || []) {
       // ── Chain-aware step selection ────────────────────────────────────────
       // When the row carries a command_chain, dispatch the step at
@@ -244,11 +246,31 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       if (isCurrentlyDisabled(row.platform, topAction)) continue;
 
       if (!READ_ONLY_EXTENSION_ACTIONS.has(capabilityAction)) {
+        if (writeVersion.allowed === false) continue;
         const policyDecision = decideCommunityAiExecutionPolicy(policyResolution, {
           initiator: 'extension_handout',
           approved_at: ((row as any).approved_at as string | null) ?? null,
         });
         if (policyDecision.allowed === false) continue;
+
+        // ENTITLEMENT (Agent C, 2026-11-29): the PLAN LIMIT at hand-out is ONE durable reservation per canonical action
+        // (community_ai_action:<row id> - the executor's own key, so a row the executor already reserved is not reserved
+        // again, and every chain step / poll / re-offer reuses it). It replaces the per-poll `1 + writesHandedOut`
+        // projection, which reset every poll while nothing metered extension writes (fifth review, finding 2): the
+        // reservation counts until /action-result settles it from the row (consume = metered exactly once). FAIL-CLOSED:
+        // quota_exceeded or unavailable leaves the row UNCLAIMED (provably unsent); it is offered again later.
+        const entitlementKey = communityActionRequestKey(row.id);
+        const usage = entitlementKey
+          ? await decideEntitlement({ organizationId: session.orgId, resource: ENTITLEMENT_RESOURCE, requestKey: entitlementKey, units: 1 })
+          : null;
+        // unavailable is NOT a decision about the row: it stays pending and unclaimed (nothing sent, nothing claimed) and
+        // is offered again on the next poll; only the attempt is logged. quota_exceeded also leaves it unclaimed.
+        if (!usage || usage.decision !== 'allowed') {
+          if (!usage || usage.decision === 'unavailable') {
+            console.warn('[extension/commands] entitlement unavailable; row left unclaimed:', row.id, usage?.decision === 'unavailable' ? usage.reason : 'invalid_request');
+          }
+          continue;
+        }
 
         // Round 24D / G-7 — contact governance is re-checked at hand-out,
         // the last point before the browser sends: a recipient suppressed
@@ -305,6 +327,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           } else {
             console.warn('[extension/commands] contact governance unavailable; row left unclaimed:', row.id, contactGate.reason);
           }
+          continue;
+        }
+
+        // OUTREACH SAFEGUARD (Agent D, 2026-11-29): the per-recipient duplicate / frequency decision at the last point
+        // before the browser sends (a row the executor already reserved passes as the same send). A refusal is
+        // terminal ('skipped' + code, never re-offered); an unreadable store leaves the row unclaimed (provably unsent).
+        const outreach = await checkOutreachSafeguard({
+          action: { id: row.id, organization_id: session.orgId, platform: row.platform, action_type: row.action_type, target_id: row.target_id, suggested_text: row.suggested_text, metadata: null },
+          source: 'extension_handout', executionMode: 'browser',
+        });
+        if (outreach.allowed === false) {
+          await settleHandoutOutreachRefusal(row as { id: string; target_id?: string | null; execution_correlation_id?: string | null }, session.orgId, outreach);
           continue;
         }
       }
@@ -405,7 +439,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           updated_at: new Date().toISOString(),
         })
         .eq('id', row.id)
-        .eq('status', 'pending');
+        .eq('status', 'pending')
+        // R3: the atomic half of "never re-claim a claimed row" (the list
+        // filter above is only a read; this CAS is what a racing poll hits).
+        .is('dispatch_lease_id', null);
       update = priorExpiry == null
         ? update.is('dispatch_lease_expires_at', null)
         : update.eq('dispatch_lease_expires_at', priorExpiry);
@@ -573,4 +610,7 @@ async function handleAck(req: NextApiRequest, res: NextApiResponse) {
 }
 
 // W0-1 (Gate A): canonical route pipeline — pass-through observability + request context.
-export default __createApiRoute(handler, { route: '/api/extension/commands' });
+// Phase E: the extension request signature covers the RAW body bytes - Next must not consume the stream;
+// withExtensionRawBody captures them and parses req.body exactly as the default parser did.
+export const config = { api: { bodyParser: false } };
+export default __createApiRoute(withExtensionRawBody(handler), { route: '/api/extension/commands' });

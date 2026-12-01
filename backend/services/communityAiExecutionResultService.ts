@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { supabase } from '../db/supabaseClient';
 import { ownedDbTable } from '../db/writeOwner';
 import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RESPONSE_SKIP_REASONS } from './communityAiPersistedStatus';
+import { settleCommunityAction, settlementForCommunityActionRow } from './entitlement/entitlementDecision';
 
 type ExecutionMode = 'api' | 'rpa' | 'browser' | 'manual';
 type ResultStatus = 'executed' | 'sent_unverified' | 'dispatched' | 'failed' | 'skipped' | 'blocked';
@@ -154,6 +155,12 @@ export async function persistExecutionResult(input: {
   if (Array.isArray(input.command_chain) && input.command_chain.length > 0) {
     update.command_chain = input.command_chain;
     update.command_chain_index = 0;
+  } else if (result.status === 'dispatched') {
+    // Agent E (2026-11-28): a NEW browser dispatch without a chain re-pends the row. A chain (and its index) left on
+    // the row by an earlier dispatch - a DM chain the user cancelled, or one that failed mid-way - must not survive:
+    // the hand-out would emit that stale step (e.g. continue_thread) instead of this dispatch.
+    update.command_chain = null;
+    update.command_chain_index = 0;
   }
 
   if (TERMINAL_ROW_STATUSES.has(finalStatus)) {
@@ -242,6 +249,15 @@ export async function persistExecutionResult(input: {
       },
     });
   }
+
+  // ENTITLEMENT (Agent C, 2026-11-29): settle the canonical claim from what THIS terminal write stored (a non-terminal
+  // write settles nothing). Idempotent; never throws; a failed settle leaves the claim counted for the sweep.
+  await settleCommunityAction({
+    organizationId: input.organizationId,
+    actionId: input.actionId,
+    outcome: settlementForCommunityActionRow({ status: finalStatus, skip_reason: skipReason ?? null, execution_result: update.execution_result }),
+    usage: { platform: input.rowHint?.platform ?? null, action_type: input.rowHint?.action_type ?? null },
+  });
 
   return { ok: true, current_status: updated.status };
 }

@@ -54,7 +54,7 @@ function mockBuilder(table: string) {
     return { data: rows, error: null, count: rows.length };
   };
   Object.assign(b, {
-    select: chain, order: chain, gte: chain, lte: chain, lt: chain, gt: chain, neq: chain, not: chain, is: chain, limit: chain,
+    select: chain, order: chain, gte: chain, lte: chain, lt: chain, gt: chain, neq: chain, not: chain, is: chain, limit: chain, or: chain,
     eq: (c: string, v: unknown) => { rows = rows.filter((r) => r[c] === undefined || r[c] === v); return b; },
     in: chain,
     insert: (row: Row) => { op = 'insert'; mockDb.inserts.push({ table, row }); return b; },
@@ -99,6 +99,9 @@ jest.mock('../../services/playbooks/playbookService', () => ({
 jest.mock('../../services/playbooks/playbookValidator', () => ({ validateActionAgainstPlaybook: jest.fn(() => ({ allowed: true })) }));
 jest.mock('../../services/playbooks/playbookEvaluator', () => ({ evaluatePlaybookForEvent: jest.fn(() => null) }));
 jest.mock('../../services/usageEnforcementService', () => ({ checkUsageBeforeExecution: jest.fn(async () => ({ allowed: true })) }));
+// ENTITLEMENT (Agent C 2026-11-29): the executor / hand-out now decide through entitlementDecision; plan entitlement is
+// not under test here - the allow-all double is the successor of the checkUsageBeforeExecution: allowed mock above.
+jest.mock('../../services/entitlement/entitlementDecision', () => require('../helpers/entitlementDoubles').allowAllEntitlementModule());
 jest.mock('../../services/usageLedgerService', () => ({ logUsageEvent: jest.fn(async () => undefined) }));
 jest.mock('../../services/usageMeterService', () => ({ incrementUsageMeter: jest.fn(async () => undefined) }));
 jest.mock('../../services/platformTokenService', () => ({ getToken: jest.fn(async () => null) }));
@@ -260,6 +263,14 @@ describe('auto-rule evaluation tick', () => {
 
 // ── RPA retry flush (P-3 + D2 suppression, one gate) ─────────────────────────
 describe('RPA retry flush', () => {
+  // Phase C: only the browser worker runs the flush past the runtime gate.
+  const savedRuntime = process.env.OMNIVYRA_BROWSER_RUNTIME;
+  const savedVercel = process.env.VERCEL;
+  beforeAll(() => { process.env.OMNIVYRA_BROWSER_RUNTIME = 'worker'; delete process.env.VERCEL; });
+  afterAll(() => {
+    if (savedRuntime === undefined) delete process.env.OMNIVYRA_BROWSER_RUNTIME; else process.env.OMNIVYRA_BROWSER_RUNTIME = savedRuntime;
+    if (savedVercel !== undefined) process.env.VERCEL = savedVercel;
+  });
   const approvedFailedRow = (over: Row = {}): Row => ({
     id: 'act-rpa', organization_id: 'org-1', status: 'failed', approved_at: APPROVED_AT,
     platform: 'linkedin', action_type: 'reply', target_id: RPA_TASK.target_url, ...over,

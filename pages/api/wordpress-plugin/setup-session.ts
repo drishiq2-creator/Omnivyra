@@ -3,6 +3,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { enforceRole, Role } from '../../../backend/services/rbacService';
 import { createWordPressSetupSession } from '../../../backend/services/wordpressPluginSetupService';
+import { refuseIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
@@ -13,6 +14,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (!access) return;
   const role = await enforceRole({ req, res, companyId, allowedRoles: [Role.COMPANY_ADMIN, Role.SUPER_ADMIN] });
   if (!role) return;
+  // TPIG (Phase B, WS-C): no setup token is issued while the plugin agreement is not in force (central gate).
+  if (await refuseIfNoIntegrationAgreement(res, { organizationId: companyId, ...{ providerKey: 'cms:wordpress_plugin', entryPoint: 'wordpress_plugin:connect' } })) return;
   const result = await createWordPressSetupSession({
     companyId,
     websiteId: typeof website_id === 'string' ? website_id : null,

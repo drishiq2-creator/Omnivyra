@@ -1,26 +1,20 @@
 import type { CommunityAiAction } from '../communityAiActionExecutor';
-import type { PlatformConnector } from './baseConnector';
+import { connectorFailure, ProviderCallError, providerRequest, type PlatformConnector } from './baseConnector';
 
 const TWITTER_API = 'https://api.twitter.com/2';
 
 const requestJson = async (url: string, options: RequestInit, errorPrefix: string) => {
-  // ssrf-ok: url is a fixed api.twitter.com endpoint
-  const response = await fetch(url, options);
-  const text = await response.text();
-  let payload: any = null;
-  try {
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    payload = text || null;
-  }
-  if (!response.ok) {
-    const message =
-      typeof payload === 'string'
-        ? payload
-        : payload?.error || payload?.detail || `Twitter request failed (${response.status})`;
-    throw new Error(`${errorPrefix}: ${message}`);
-  }
-  return { status: response.status, data: payload };
+  // Review F-1: refusal (readable 4xx) vs outcome-unknown (see baseConnector).
+  const result = await providerRequest(url, options, { // ssrf-ok: url is a fixed api.twitter.com endpoint
+    describe: (payload, status) => {
+      const message =
+        typeof payload === 'string' && payload
+          ? payload
+          : payload?.error || payload?.detail || `Twitter request failed (${status})`;
+      return `${errorPrefix}: ${message}`;
+    },
+  });
+  return { status: result.status, data: result.data };
 };
 
 const extractTwitterId = (result: { data?: any } | null): string | null => {
@@ -39,7 +33,8 @@ const getUserId = async (authToken: string) => {
   );
   const userId = result?.data?.data?.id;
   if (!userId) {
-    throw new Error('Twitter user id missing');
+    // Provably pre-write: the lookup answered, no write has been issued.
+    throw new ProviderCallError('Twitter user id missing', false, null);
   }
   return userId as string;
 };
@@ -124,7 +119,7 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
     }
 
     return { success: false, error: 'ACTION_TYPE_NOT_SUPPORTED' };
-  } catch (error: any) {
-    return { success: false, error: error?.message || 'TWITTER_EXECUTION_FAILED' };
+  } catch (error: unknown) {
+    return connectorFailure(error, 'TWITTER_EXECUTION_FAILED');
   }
 };
