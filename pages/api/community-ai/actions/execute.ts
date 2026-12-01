@@ -411,12 +411,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
   if (!claimed) {
     // N-1: lost the CAS. Leased by someone else since our read -> ACTION_LEASED.
-    const { data: now } = await supabase
+    const { data: now, error: nowError } = await supabase
       .from('community_ai_actions')
       .select('id, status, dispatch_lease_id')
       .eq('id', actionId)
       .eq('organization_id', scope.organizationId)
       .maybeSingle();
+    // A failed re-read is not "not pending": nothing was claimed or executed, so an honest retryable 503.
+    if (nowError) {
+      console.error('[community-ai/execute] lost-claim re-read failed:', nowError.message);
+      return res.status(503).json({ error: 'ACTION_STATE_UNREADABLE', action_id: actionId });
+    }
     if (now && (now as any).dispatch_lease_id != null) {
       return res.status(409).json({ error: 'ACTION_LEASED', action_id: actionId });
     }

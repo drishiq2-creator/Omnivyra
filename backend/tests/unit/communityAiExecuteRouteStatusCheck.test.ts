@@ -34,6 +34,11 @@ const db = {
   writes: [] as Array<{ patch: Row; error: string | null; matched: number; eqs: Row }>,
   /** inject a failure for an UPDATE whose patch satisfies the predicate */
   failWhen: null as null | ((patch: Row) => boolean),
+  /** inject a failure for a plain READ (no patch) on community_ai_actions */
+  failReads: false,
+  /** the route's FIRST read (getCommunityAiActionById) returns this snapshot instead of the live row: the race
+   *  where another executor leases the row between our read and our claim */
+  staleFirstRead: null as null | Row,
 };
 
 const checkViolation = (patch: Row) =>
@@ -70,6 +75,7 @@ function actionsTable() {
     // From here to the return is synchronous: one UPDATE is atomic, exactly as
     // a single-row conditional UPDATE is in Postgres (READ COMMITTED re-check).
     const hits = db.actions.filter((r) => filters.every((f) => f(r)));
+    if (!patch && db.failReads) return { data: null, error: { code: '08006', message: 'injected read failure' } };
     if (patch) {
       const violation = checkViolation(patch);
       if (violation) {
@@ -112,6 +118,7 @@ jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => f
 
 jest.mock('../../db/communityAiActionStore', () => ({
   getCommunityAiActionById: jest.fn(async (id: string) => {
+    if (db.staleFirstRead && db.staleFirstRead.id === id) return { data: { ...db.staleFirstRead }, error: null };
     const hit = db.actions.find((r) => r.id === id);
     return hit ? { data: { ...hit }, error: null } : { data: null, error: new Error('nf') };
   }),
@@ -176,6 +183,8 @@ beforeEach(() => {
   db.actions = [];
   db.writes = [];
   db.failWhen = null;
+  db.failReads = false;
+  db.staleFirstRead = null;
   executeMock.mockImplementation(async (action: Row) => {
     await persist(action.id, { status: 'executed', execution_result: { ok: true } });
     return { ok: true, status: 'executed', execution_mode: 'api' };
@@ -267,6 +276,28 @@ describe('concurrency: exactly one run', () => {
     const res = await execute();
     expect(res.statusCode).toBe(409);
     expect(res.body).toMatchObject({ error: 'ACTION_LEASED' });
+    expect(executeMock).not.toHaveBeenCalled();
+    expect(theRow()).toMatchObject({ dispatch_lease_id: 'other', status: 'approved' });
+  });
+
+  it('CONTROL: lost the claim (leased between read and claim), re-read works: 409 ACTION_LEASED', async () => {
+    const live = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    db.staleFirstRead = row({ status: 'approved', approved_at: '2026-11-01T00:00:00Z' });
+    db.actions = [row({ status: 'approved', approved_at: '2026-11-01T00:00:00Z', dispatch_lease_id: 'other', dispatch_lease_holder_id: 'community_ai_scheduler', dispatch_lease_expires_at: live })];
+    const res = await execute();
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ error: 'ACTION_LEASED' });
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it('lost the claim and the re-read FAILS: 503 ACTION_STATE_UNREADABLE (never "not pending"), nothing runs', async () => {
+    const live = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    db.staleFirstRead = row({ status: 'approved', approved_at: '2026-11-01T00:00:00Z' });
+    db.actions = [row({ status: 'approved', approved_at: '2026-11-01T00:00:00Z', dispatch_lease_id: 'other', dispatch_lease_holder_id: 'community_ai_scheduler', dispatch_lease_expires_at: live })];
+    db.failReads = true;
+    const res = await execute();
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'ACTION_STATE_UNREADABLE' });
     expect(executeMock).not.toHaveBeenCalled();
     expect(theRow()).toMatchObject({ dispatch_lease_id: 'other', status: 'approved' });
   });
