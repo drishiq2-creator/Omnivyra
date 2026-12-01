@@ -236,8 +236,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // Canonical token-refresh health for publishing-permission evaluation:
       // 'success' | 'failed' | 'requires_reconnect' | null (unknown).
       refresh_status: (acc?.refresh_status ?? null) as string | null,
-      // SH-6: normalised health word next to the raw value (additive).
-      token_health: tokenHealth(acc?.refresh_status ?? null),
+      // SH-6: normalised health word next to the raw value (additive). A parked account is
+      // inactive (is_active=false), so read the inactive row too: otherwise it reads 'unknown'.
+      // (Only Threads loads an inactive row in this route today.)
+      token_health: tokenHealth((acc ?? inactiveAcc)?.refresh_status ?? null),
       account_name: acc?.account_name ?? inactiveAcc?.account_name ?? null,
       username: acc?.username ?? inactiveAcc?.username ?? null,
       token_expires_at: acc?.token_expires_at ?? inactiveAcc?.token_expires_at ?? null,
