@@ -393,6 +393,14 @@ function Section({ title, emptyMessage, platforms, onToggle, pendingKey }: Secti
                         Scope review
                       </span>
                     )}
+                    {p.readiness_snapshot?.scope_sufficiency === 'unknown' && (
+                      <span
+                        className="inline-block rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-50 text-amber-700"
+                        title="The provider did not report which scopes were granted; reconnect to verify"
+                      >
+                        Scope unconfirmed
+                      </span>
+                    )}
                     {consentAge != null && consentAge > 150 && (
                       <span className="inline-block rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-50 text-amber-700">
                         Consent {consentAge}d
