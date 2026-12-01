@@ -6,6 +6,16 @@
  * rotation, intelligence reorders only. No publishing/scheduler/generation.
  */
 
+// UPDATED (E2 D-E2-1): owner decision D-E2-1 disables every content capability
+// whose app approval is unverified, so the LIVE registry now executes only
+// LinkedIn, X text / thread and blog. This suite tests planner / registry
+// MECHANICS, so it runs on a fixture registry built from the same declarations
+// and derivation with approval treated as verified (= the ac40eae33 set; see
+// backend/tests/helpers/platformCapabilityFixture.ts). The live executable set
+// is pinned in the last describe block of this file.
+jest.mock('../../../lib/shared/social/platformCapabilities', () =>
+  require('../helpers/platformCapabilityFixture').platformCapabilityFixtureModule());
+
 import { buildWeeklyAssignments, type WeeklyAssignmentResult } from '@/lib/shared/bolt/weeklyAssignmentEngine';
 import { getSupportedPlatformsForFormat } from '@/lib/shared/bolt/contentPlatformAssignment';
 
@@ -90,17 +100,34 @@ describe('6H-1 — fail closed', () => {
 
 describe('6H-1 — balanced rotation (no single-platform domination)', () => {
   test('video 1/week over 3 eligible spreads across weeks (Task 7 example)', () => {
-    // Restrict selection so video-eligible = [linkedin, facebook, youtube] in that order.
-    const r = buildWeeklyAssignments({ durationWeeks: 4, selectedPlatforms: ['linkedin', 'facebook', 'youtube'], formatFrequency: { video: 1 } });
+    // Restrict selection so video-eligible = [linkedin, x, youtube] in that order.
+    // UPDATED (E2, owner 2026-11-29): facebook replaced by x — Facebook video is
+    // now a disabled declaration (adapter refuses video, EXT01-C M7).
+    const r = buildWeeklyAssignments({ durationWeeks: 4, selectedPlatforms: ['linkedin', 'x', 'youtube'], formatFrequency: { video: 1 } });
     const seq = r.weekAssignments.map((w) => w.assignments.find((a) => a.format === 'video')!.platform);
-    expect(seq).toEqual(['linkedin', 'facebook', 'youtube', 'linkedin']); // weighted rotation
+    expect(seq).toEqual(['linkedin', 'x', 'youtube', 'linkedin']); // weighted rotation
     expect(new Set(seq).size).toBe(3); // all eligible used → no domination
   });
 
+  // UPDATED (E2 final, 2026-11-29): re-pointed to video, which has several
+  // eligible platforms here (linkedin, x, youtube), so "spread" is a real,
+  // failable claim. The carousel-only-LinkedIn fact is its own test below.
   test('multi-instance format spreads across eligible platforms within/over weeks', () => {
+    const r = buildWeeklyAssignments({ durationWeeks: 2, selectedPlatforms: ['linkedin', 'x', 'youtube'], formatFrequency: { video: 2 } });
+    const videos = flat(r).filter((a) => a.format === 'video');
+    expect(videos.length).toBe(4);
+    const used = new Set(videos.map((a) => a.platform));
+    expect(used.size).toBeGreaterThanOrEqual(2); // not all on one platform
+    for (const p of used) expect(['linkedin', 'x', 'youtube']).toContain(p);
+  });
+
+  test('carousel is planned on LinkedIn only (Facebook, Instagram, Pinterest carousel disabled)', () => {
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is a disabled
+    // declaration (pinterestAdapter publishes a single image; E1 b01a1bb07).
     const r = buildWeeklyAssignments({ durationWeeks: 2, selectedPlatforms: ['linkedin', 'facebook', 'instagram', 'pinterest'], formatFrequency: { carousel: 2 } });
-    const used = new Set(flat(r).map((a) => a.platform));
-    expect(used.size).toBeGreaterThanOrEqual(3); // not all on one platform
+    const carousels = flat(r).filter((a) => a.format === 'carousel');
+    expect(carousels.length).toBeGreaterThan(0);
+    expect([...new Set(carousels.map((a) => a.platform))]).toEqual(['linkedin']);
   });
 });
 
@@ -152,5 +179,15 @@ describe('6H-1 — edge / determinism', () => {
   test('empty inputs degrade safely', () => {
     expect(buildWeeklyAssignments({ durationWeeks: 0, selectedPlatforms: SELECTED, formatFrequency: { post: 1 } }).weekAssignments).toEqual([]);
     expect(buildWeeklyAssignments({ durationWeeks: 4, selectedPlatforms: [], formatFrequency: { post: 1 } }).weekAssignments).toEqual([]);
+  });
+});
+
+// UPDATED (E2 D-E2-1): live-registry pin (this suite otherwise runs on the fixture).
+describe('E2 D-E2-1 — live content registry pin', () => {
+  it('the suite ran on the fixture, and the LIVE executable set is exactly the approval-verified one', () => {
+    const fx = require('../helpers/platformCapabilityFixture');
+    const mocked = require('../../../lib/shared/social/platformCapabilities');
+    expect(fx.executableContent(mocked.PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.FIXTURE_EXECUTABLE_CONTENT]);
+    expect(fx.executableContent(fx.livePlatformCapabilities().PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.LIVE_EXECUTABLE_CONTENT]);
   });
 });

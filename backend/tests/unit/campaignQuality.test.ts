@@ -1,6 +1,16 @@
 /**
  * CAMPAIGN-IMPL-005 — Campaign Quality Intelligence Engine (advisory).
  */
+
+// UPDATED (E2 D-E2-1): owner decision D-E2-1 disables every content capability
+// whose app approval is unverified, so the LIVE registry now executes only
+// LinkedIn, X text / thread and blog. This suite tests planner / registry
+// MECHANICS, so it runs on a fixture registry built from the same declarations
+// and derivation with approval treated as verified (= the ac40eae33 set; see
+// backend/tests/helpers/platformCapabilityFixture.ts). The live executable set
+// is pinned in the last describe block of this file.
+jest.mock('../../../lib/shared/social/platformCapabilities', () =>
+  require('../helpers/platformCapabilityFixture').platformCapabilityFixtureModule());
 import {
   assessCampaignQuality,
   BUYER_JOURNEY_STAGES,
@@ -112,7 +122,10 @@ describe('individual dimensions', () => {
   it('platform fit: carousel still scores 100 on platforms that can publish it', () => {
     const a = assessCampaignQuality([
       asset({ content_type: 'carousel', platform: 'linkedin' }),
-      asset({ content_type: 'carousel', platform: 'facebook' }),
+      // UPDATED (E2, owner 2026-11-29): was facebook, whose carousel is now a
+      // disabled declaration (adapter refuses multi-media, EXT01-C M7).
+      // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07); only LinkedIn can publish a carousel.
+      asset({ content_type: 'carousel', platform: 'linkedin' }),
     ]);
     expect(dim(a, 'platform_fit').score).toBe(100);
   });
@@ -198,5 +211,15 @@ describe('overall + recommendations', () => {
     const a = assessCampaignQuality(many);
     expect(a.asset_count).toBe(200);
     expect(a.dimensions).toHaveLength(9);
+  });
+});
+
+// UPDATED (E2 D-E2-1): live-registry pin (this suite otherwise runs on the fixture).
+describe('E2 D-E2-1 — live content registry pin', () => {
+  it('the suite ran on the fixture, and the LIVE executable set is exactly the approval-verified one', () => {
+    const fx = require('../helpers/platformCapabilityFixture');
+    const mocked = require('../../../lib/shared/social/platformCapabilities');
+    expect(fx.executableContent(mocked.PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.FIXTURE_EXECUTABLE_CONTENT]);
+    expect(fx.executableContent(fx.livePlatformCapabilities().PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.LIVE_EXECUTABLE_CONTENT]);
   });
 });

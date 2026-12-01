@@ -18,7 +18,13 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  *         dm:          { ... },
  *         post_create: { ... }
  *       }
- *     }
+ *     },
+ *     // T-10 (E2-B4, 2026-11-29), ADDITIVE: comment-moderation declarations,
+ *     // same entry shape as `matrix` (status, executable, reason, reason_code,
+ *     // dimensions, blocked_by). Presentation only — every entry is
+ *     // non-executable today and no route performs a hide. Kept out of
+ *     // `matrix` so its four action keys (the extension contract) do not move.
+ *     moderation: { [platform]: { hide: { ... } } }
  *   }
  */
 
@@ -28,6 +34,7 @@ import {
   VERIFIED_ENGAGEMENT_PLATFORMS,
   VERIFIED_PUBLISH_PLATFORMS,
 } from '../../../backend/services/engagementCapabilityMap';
+import { ENGAGEMENT_MODERATION_DECLARATIONS } from '../../../lib/engagementCapabilities';
 
 function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -41,6 +48,7 @@ function handler(req: NextApiRequest, res: NextApiResponse) {
     engagement_platforms: [...VERIFIED_ENGAGEMENT_PLATFORMS],
     publish_platforms: [...VERIFIED_PUBLISH_PLATFORMS],
     matrix: ENGAGEMENT_CAPABILITY_MATRIX,
+    moderation: ENGAGEMENT_MODERATION_DECLARATIONS,
   });
 }
 

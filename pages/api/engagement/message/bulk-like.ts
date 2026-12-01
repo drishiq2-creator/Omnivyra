@@ -4,6 +4,19 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
  * POST /api/engagement/message/bulk-like
  * Like multiple messages. Accepts message_ids or thread_ids (resolves to latest message per thread).
  * Body: message_ids or thread_ids, organization_id
+ *
+ * Response: { success, liked, outcomes, refused }
+ *   - `success` / `liked` keep their existing meaning.
+ *   - T-10 (E2-B4, 2026-11-29), ADDITIVE: every item whose (platform, 'like')
+ *     is not executable in the capability matrix is refused BEFORE executeAction
+ *     (no provider call, no action row) and listed in `refused` as
+ *     { message_id, platform, outcome: 'skipped_capability', reason_code, error }
+ *     — the outcome bulkEngagementService uses. A message with no (or an
+ *     unrecognised) platform is refused the same way with reason_code
+ *     PLATFORM_UNKNOWN: no platform is ever defaulted. `outcomes` counts
+ *     { sent, skipped_capability, failed } and sums to the batch size
+ *     (`failed` = reached likeMessage but did not succeed, e.g. no active
+ *     playbook or the executor answered !ok).
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -15,6 +28,8 @@ import { supabase } from '../../../../backend/db/supabaseClient';
 import { executeAction } from '../../../../backend/services/communityAiActionExecutor';
 import { listPlaybooks } from '../../../../backend/services/playbooks/playbookService';
 import { incrementReplyLike } from '../../../../backend/services/responsePerformanceService';
+import { resolveEngagementCapability } from '../../../../backend/services/engagementCapabilityMap';
+import { logAuditEvent } from '../../../../backend/services/auditLoggingService';
 
 const MAX_BATCH = 20;
 
@@ -52,7 +67,9 @@ async function likeMessage(
   const playbookId = ctx.playbookId;
   if (!playbookId) return false;
 
-  const normalizedPlatform = ((platform || 'linkedin').toLowerCase() === 'x') ? 'twitter' : (platform || 'linkedin');
+  // The caller has already refused a missing / unknown platform (fail closed);
+  // no default platform is ever substituted here.
+  const normalizedPlatform = platform.toLowerCase() === 'x' ? 'twitter' : platform;
   const result = await executeAction(
     {
       id: crypto.randomUUID(),
@@ -113,7 +130,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         .in('id', ids);
       messageIds = (msgs ?? []).map((m: { id: string; platform?: string }) => ({
         id: m.id,
-        platform: m.platform ?? 'linkedin',
+        platform: typeof m.platform === 'string' ? m.platform.trim() : '',
       }));
     } else if (Array.isArray(body.thread_ids) && body.thread_ids.length > 0) {
       const threadIds = body.thread_ids.slice(0, MAX_BATCH);
@@ -124,7 +141,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         .in('id', threadIds);
       const validThreadIds = (threads ?? []).map((t: { id: string }) => t.id);
       if (validThreadIds.length === 0) {
-        return res.status(200).json({ success: true, liked: 0 });
+        return res.status(200).json({ success: true, liked: 0, outcomes: { sent: 0, skipped_capability: 0, failed: 0 }, refused: [] });
       }
       const { data: msgs } = await supabase
         .from('engagement_messages')
@@ -137,7 +154,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         const msg = m as { id: string; thread_id: string; platform?: string };
         if (!seenThreads.has(msg.thread_id)) {
           seenThreads.add(msg.thread_id);
-          messageIds.push({ id: msg.id, platform: msg.platform ?? 'linkedin' });
+          messageIds.push({ id: msg.id, platform: typeof msg.platform === 'string' ? msg.platform.trim() : '' });
         }
       }
     } else {
@@ -182,12 +199,47 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     };
 
     let liked = 0;
+    const outcomes = { sent: 0, skipped_capability: 0, failed: 0 };
+    const refused: Array<{
+      message_id: string;
+      platform: string;
+      outcome: 'skipped_capability';
+      reason_code: string;
+      error: string;
+    }> = [];
     for (const { id, platform } of messageIds) {
+      // T-10: the capability authority gates every item before dispatch —
+      // same resolution and outcome as bulkEngagementService (sendReply).
+      const capability = platform ? resolveEngagementCapability(platform, 'like') : null;
+      if (!capability || capability.status !== 'api_verified') {
+        // An unknown platform resolves without a dimension, hence no reason_code.
+        const reasonCode = capability?.reason_code ?? 'PLATFORM_UNKNOWN';
+        const error = !platform
+          ? 'The message has no platform recorded, so it cannot be liked.'
+          : capability?.reason ?? `like is not supported on ${platform}.`;
+        void logAuditEvent({
+          operation: 'INSERT',
+          table: 'engagement_bulk_like_rejected',
+          companyId: organizationId,
+          userId: roleGate.userId ?? 'unknown',
+          success: false,
+          errorMessage: error,
+          metadata: { platform: platform || null, action: 'like', message_id: id, code: 'ACTION_NOT_SUPPORTED', reason_code: reasonCode },
+        }).catch(() => {});
+        outcomes.skipped_capability += 1;
+        refused.push({ message_id: id, platform, outcome: 'skipped_capability', reason_code: reasonCode, error });
+        continue;
+      }
       const ok = await likeMessage(organizationId, id, platform, ctx);
-      if (ok) liked += 1;
+      if (ok) {
+        liked += 1;
+        outcomes.sent += 1;
+      } else {
+        outcomes.failed += 1;
+      }
     }
 
-    return res.status(200).json({ success: true, liked });
+    return res.status(200).json({ success: true, liked, outcomes, refused });
   } catch (err) {
     const msg = (err as Error)?.message ?? 'Failed';
     console.error('[engagement/message/bulk-like]', msg);

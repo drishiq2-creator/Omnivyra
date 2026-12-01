@@ -32,6 +32,16 @@
  * No network access and no credential is used anywhere in this file.
  */
 
+// UPDATED (E2 D-E2-1): owner decision D-E2-1 disables every content capability
+// whose app approval is unverified, so the LIVE registry now executes only
+// LinkedIn, X text / thread and blog. This suite tests planner / registry
+// MECHANICS, so it runs on a fixture registry built from the same declarations
+// and derivation with approval treated as verified (= the ac40eae33 set; see
+// backend/tests/helpers/platformCapabilityFixture.ts). The live executable set
+// is pinned in the last describe block of this file.
+jest.mock('../../../lib/shared/social/platformCapabilities', () =>
+  require('../helpers/platformCapabilityFixture').platformCapabilityFixtureModule());
+
 export {};
 
 jest.mock('@/config', () => ({ config: {}, getValidatedConfig: () => ({}) }));
@@ -96,8 +106,15 @@ describe('registry — Instagram does not advertise carousel', () => {
     expect(CONTENT_CAPABILITIES).toContain('carousel');
     // Platforms whose adapters do implement multi-image are untouched.
     expect(PLATFORM_CAPABILITY_REGISTRY.linkedin.supportedContent).toContain('carousel');
-    expect(PLATFORM_CAPABILITY_REGISTRY.facebook.supportedContent).toContain('carousel');
-    expect(PLATFORM_CAPABILITY_REGISTRY.pinterest.supportedContent).toContain('carousel');
+    // UPDATED (E2, owner 2026-11-29): Facebook carousel is now a DISABLED
+    // declaration too — facebookAdapter refuses more than one media item
+    // (EXT01-C M7). It stays declared, not erased.
+    expect(PLATFORM_CAPABILITY_REGISTRY.facebook.supportedContent).not.toContain('carousel');
+    expect(PLATFORM_CAPABILITY_REGISTRY.facebook.disabledContent?.carousel).toBeDefined();
+    expect(PLATFORM_CAPABILITY_REGISTRY.instagram.disabledContent?.carousel).toBeDefined();
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07).
+    expect(PLATFORM_CAPABILITY_REGISTRY.pinterest.supportedContent).not.toContain('carousel');
+    expect(PLATFORM_CAPABILITY_REGISTRY.pinterest.disabledContent?.carousel).toBeDefined();
   });
 
   test('the hidden-reason text is true of a carousel row, not just a media-less one', () => {
@@ -135,7 +152,11 @@ describe('planning authority — carousel formats no longer route to Instagram',
   test('carousel still has somewhere to go — the format is not orphaned', () => {
     const supported = getSupportedPlatformsForFormat('carousel', CONNECTED);
     expect(supported.length).toBeGreaterThan(0);
-    expect(supported).toEqual(expect.arrayContaining(['linkedin', 'facebook']));
+    // UPDATED (E2, owner 2026-11-29): Facebook no longer advertises carousel
+    // (adapter refuses multi-media); LinkedIn and Pinterest still take it.
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07). Exactly LinkedIn remains.
+    expect(supported).toEqual(['linkedin']);
+    expect(supported).not.toContain('facebook');
   });
 });
 
@@ -222,5 +243,15 @@ describe('belt and braces — the adapter refusal is unchanged', () => {
     expect(result.error?.retryable).toBe(false);
     // Refused without creating any container.
     expect(mockPost).not.toHaveBeenCalled();
+  });
+});
+
+// UPDATED (E2 D-E2-1): live-registry pin (this suite otherwise runs on the fixture).
+describe('E2 D-E2-1 — live content registry pin', () => {
+  it('the suite ran on the fixture, and the LIVE executable set is exactly the approval-verified one', () => {
+    const fx = require('../helpers/platformCapabilityFixture');
+    const mocked = require('../../../lib/shared/social/platformCapabilities');
+    expect(fx.executableContent(mocked.PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.FIXTURE_EXECUTABLE_CONTENT]);
+    expect(fx.executableContent(fx.livePlatformCapabilities().PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.LIVE_EXECUTABLE_CONTENT]);
   });
 });

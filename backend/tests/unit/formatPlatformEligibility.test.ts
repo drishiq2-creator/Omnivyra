@@ -3,6 +3,16 @@
  * capability ∩ exclusive ∩ blocklist, not the blocklist-only leaf that let
  * carousel→YouTube / reel→WhatsApp / poll→X slip through.
  */
+
+// UPDATED (E2 D-E2-1): owner decision D-E2-1 disables every content capability
+// whose app approval is unverified, so the LIVE registry now executes only
+// LinkedIn, X text / thread and blog. This suite tests planner / registry
+// MECHANICS, so it runs on a fixture registry built from the same declarations
+// and derivation with approval treated as verified (= the ac40eae33 set; see
+// backend/tests/helpers/platformCapabilityFixture.ts). The live executable set
+// is pinned in the last describe block of this file.
+jest.mock('../../../lib/shared/social/platformCapabilities', () =>
+  require('../helpers/platformCapabilityFixture').platformCapabilityFixtureModule());
 import {
   filterPlatformsForFormat,
   getSupportedPlatformsForFormat,
@@ -17,7 +27,11 @@ describe('format × platform eligibility (capability ∩ exclusive ∩ blocklist
     // has no carousel container flow, so the pair could only fail at publish.
     // See instagramCarouselNotAdvertised.test.ts.
     const p = filterPlatformsForFormat(ALL, 'carousel');
-    expect(p.sort()).toEqual(['facebook', 'linkedin', 'pinterest']);
+    // UPDATED (E2, owner 2026-11-29): Facebook carousel is disabled (its adapter
+    // refuses multi-media, EXT01-C M7), so it is no longer eligible.
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is now a disabled declaration too — pinterestAdapter publishes a single image and refuses 2+ media (E1 b01a1bb07).
+    expect(p.sort()).toEqual(['linkedin']);
+    expect(p).not.toContain('facebook');
     expect(p).not.toContain('instagram');
     expect(p).not.toContain('youtube');
     expect(p).not.toContain('whatsapp');
@@ -101,5 +115,15 @@ describe('canonical authority is self-consistent across every format × platform
     expect(eligible).not.toContain('whatsapp');
     expect(eligible).not.toContain('x');
     expect(eligible).not.toContain('reddit');
+  });
+});
+
+// UPDATED (E2 D-E2-1): live-registry pin (this suite otherwise runs on the fixture).
+describe('E2 D-E2-1 — live content registry pin', () => {
+  it('the suite ran on the fixture, and the LIVE executable set is exactly the approval-verified one', () => {
+    const fx = require('../helpers/platformCapabilityFixture');
+    const mocked = require('../../../lib/shared/social/platformCapabilities');
+    expect(fx.executableContent(mocked.PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.FIXTURE_EXECUTABLE_CONTENT]);
+    expect(fx.executableContent(fx.livePlatformCapabilities().PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.LIVE_EXECUTABLE_CONTENT]);
   });
 });

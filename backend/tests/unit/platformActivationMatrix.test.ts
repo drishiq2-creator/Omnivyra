@@ -29,6 +29,16 @@
  * No mocks needed — the resolver is pure.
  */
 
+// UPDATED (E2 D-E2-1): owner decision D-E2-1 disables every content capability
+// whose app approval is unverified, so the LIVE registry now executes only
+// LinkedIn, X text / thread and blog. This suite tests planner / registry
+// MECHANICS, so it runs on a fixture registry built from the same declarations
+// and derivation with approval treated as verified (= the ac40eae33 set; see
+// backend/tests/helpers/platformCapabilityFixture.ts). The live executable set
+// is pinned in the last describe block of this file.
+jest.mock('../../../lib/shared/social/platformCapabilities', () =>
+  require('../helpers/platformCapabilityFixture').platformCapabilityFixtureModule());
+
 import {
   filterConnectedPlatformsForContent,
   VIDEO_ONLY_PLATFORM_KEYS,
@@ -107,11 +117,15 @@ describe('resolveContentCapabilitySet', () => {
 });
 
 describe('filterConnectedPlatformsForContent — Post matrix', () => {
-  it('text-only Post: LinkedIn / X / Facebook / Threads / Reddit / WhatsApp active', () => {
+  // UPDATED (E2, owner 2026-11-29): Reddit removed from the active set — Reddit
+  // publishing is not implemented (no submit adapter, EXT01-C M11), so it is now
+  // a disabled declaration and hidden (with its reason) like any unsupported platform.
+  it('text-only Post: LinkedIn / X / Facebook / Threads / WhatsApp active', () => {
     const active = activeOn({ contentType: 'post' });
-    for (const key of ['linkedin', 'x', 'facebook', 'threads', 'reddit', 'whatsapp']) {
+    for (const key of ['linkedin', 'x', 'facebook', 'threads', 'whatsapp']) {
       expect(active.has(key)).toBe(true);
     }
+    expect(active.has('reddit')).toBe(false);
     // Image-first platforms hidden when no image is attached.
     expect(active.has('instagram')).toBe(false);
     expect(active.has('pinterest')).toBe(false);
@@ -151,7 +165,10 @@ describe('filterConnectedPlatformsForContent — Post matrix', () => {
     // could only fail. See instagramCarouselNotAdvertised.test.ts.
     const active = activeOn({ contentType: 'post', attachedAssetTypes: ['carousel'] });
     expect(active.has('instagram')).toBe(false);
-    expect(active.has('pinterest')).toBe(true);
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is a disabled
+    // declaration (pinterestAdapter publishes a single image; E1 b01a1bb07 refuses
+    // 2+ media), so a carousel-class asset no longer activates Pinterest.
+    expect(active.has('pinterest')).toBe(false);
     expect(active.has('linkedin')).toBe(true);
     expect(active.has('facebook')).toBe(true);
   });
@@ -171,11 +188,15 @@ describe('filterConnectedPlatformsForContent — Post matrix', () => {
 });
 
 describe('filterConnectedPlatformsForContent — Thread matrix', () => {
-  it('text-only Thread: LinkedIn / X / Facebook / Threads / Reddit / Blog active', () => {
+  // UPDATED (E2, owner 2026-11-29): Reddit removed from the active set — Reddit
+  // publishing is not implemented (no submit adapter, EXT01-C M11), so it is now
+  // a disabled declaration and hidden (with its reason) like any unsupported platform.
+  it('text-only Thread: LinkedIn / X / Facebook / Threads / Blog active', () => {
     const active = activeOn({ contentType: 'thread' });
-    for (const key of ['linkedin', 'x', 'facebook', 'threads', 'reddit', 'blog']) {
+    for (const key of ['linkedin', 'x', 'facebook', 'threads', 'blog']) {
       expect(active.has(key)).toBe(true);
     }
+    expect(active.has('reddit')).toBe(false);
     // Image-first platforms hidden when no image is attached.
     expect(active.has('instagram')).toBe(false);
     expect(active.has('pinterest')).toBe(false);
@@ -200,7 +221,10 @@ describe('filterConnectedPlatformsForContent — Thread matrix', () => {
     // Instagram no longer advertises.
     const active = activeOn({ contentType: 'thread', attachedAssetTypes: ['slider'] });
     expect(active.has('instagram')).toBe(false);
-    expect(active.has('pinterest')).toBe(true);
+    // UPDATED (E2 follow-up, 2026-11-29): Pinterest carousel is a disabled
+    // declaration (pinterestAdapter publishes a single image; E1 b01a1bb07 refuses
+    // 2+ media), so a carousel-class asset no longer activates Pinterest.
+    expect(active.has('pinterest')).toBe(false);
     expect(active.has('linkedin')).toBe(true);
   });
 
@@ -281,5 +305,15 @@ describe('filterConnectedPlatformsForContent — back-compat', () => {
   it('unregistered platforms are still tracked separately', () => {
     const out = filterConnectedPlatformsForContent(['linkedin', 'something_made_up'], { contentType: 'post' });
     expect(out.unregistered.map((u) => u.platform)).toEqual(['something_made_up']);
+  });
+});
+
+// UPDATED (E2 D-E2-1): live-registry pin (this suite otherwise runs on the fixture).
+describe('E2 D-E2-1 — live content registry pin', () => {
+  it('the suite ran on the fixture, and the LIVE executable set is exactly the approval-verified one', () => {
+    const fx = require('../helpers/platformCapabilityFixture');
+    const mocked = require('../../../lib/shared/social/platformCapabilities');
+    expect(fx.executableContent(mocked.PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.FIXTURE_EXECUTABLE_CONTENT]);
+    expect(fx.executableContent(fx.livePlatformCapabilities().PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.LIVE_EXECUTABLE_CONTENT]);
   });
 });

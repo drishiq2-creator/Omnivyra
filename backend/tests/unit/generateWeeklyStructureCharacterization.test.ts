@@ -26,6 +26,16 @@
  * formatPlatformBinding), boltTextContentConfig, creatorGovernanceRegistry.
  */
 
+// UPDATED (E2 D-E2-1): owner decision D-E2-1 disables every content capability
+// whose app approval is unverified, so the LIVE registry now executes only
+// LinkedIn, X text / thread and blog. This suite tests planner / registry
+// MECHANICS, so it runs on a fixture registry built from the same declarations
+// and derivation with approval treated as verified (= the ac40eae33 set; see
+// backend/tests/helpers/platformCapabilityFixture.ts). The live executable set
+// is pinned in the last describe block of this file.
+jest.mock('../../../lib/shared/social/platformCapabilities', () =>
+  require('../helpers/platformCapabilityFixture').platformCapabilityFixtureModule());
+
 // ── DB mock: chainable builder, scripted per table ──
 type DbCall = { table: string; op: string; args: unknown[] };
 const dbLog: DbCall[] = [];
@@ -595,3 +605,54 @@ describe('Next handler adapter', () => {
     expect(res.body).toMatchObject({ error: 'campaignId and week (or weeks array) are required' });
   });
 });
+
+// UPDATED (E2 D-E2-1): live-registry pin (this suite otherwise runs on the fixture).
+describe('E2 D-E2-1 — live content registry pin', () => {
+  it('the suite ran on the fixture, and the LIVE executable set is exactly the approval-verified one', () => {
+    const fx = require('../helpers/platformCapabilityFixture');
+    const mocked = require('../../../lib/shared/social/platformCapabilities');
+    expect(fx.executableContent(mocked.PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.FIXTURE_EXECUTABLE_CONTENT]);
+    expect(fx.executableContent(fx.livePlatformCapabilities().PLATFORM_CAPABILITY_REGISTRY)).toEqual([...fx.LIVE_EXECUTABLE_CONTENT]);
+  });
+});
+
+// UPDATED (E2 D-E2-1): the golden master above runs on the fixture registry.
+// This separate test documents what the SAME fallback scenario does on the
+// LIVE registry, where Instagram publishing is disabled (approval unverified).
+describe('E2 D-E2-1 — blueprint fallback on the LIVE registry', () => {
+  // Characterization (observed 2026-11-29). On the fixture (golden master
+  // above) an instagram-only blueprint allocation plans 2 Instagram image rows.
+  // On the LIVE registry Instagram publishing is disabled (approval
+  // unverified), so the same request succeeds but plans NOTHING: the format
+  // has no eligible platform and is dropped (no hardcoded LinkedIn fallback).
+  it('instagram-only blueprint allocation + image format: succeeds but plans zero rows (Instagram approval unverified)', async () => {
+    let gen: any; let save: any; let bp: any; let validate: any;
+    jest.isolateModules(() => {
+      jest.unmock('../../../lib/shared/social/platformCapabilities');
+      ({ generateWeeklyStructure: gen } = require('../../../pages/api/campaigns/generate-weekly-structure'));
+      ({ saveWeekPlans: save } = require('../../services/executionPlannerService'));
+      ({ getUnifiedCampaignBlueprint: bp } = require('../../services/campaignBlueprintService'));
+      ({ validatePlatformContentCompatibility: validate } = require('../../services/platformContentValidator'));
+      // Guard: the isolated registry really is the live one (no Instagram publish).
+      expect(require('../../../lib/shared/social/platformCapabilities').PLATFORM_CAPABILITY_REGISTRY.instagram.supportedContent).toEqual([]);
+    });
+    bp.mockResolvedValue({ weeks: [{ ...SYNTH_BLUEPRINT.weeks[0], platform_allocation: { instagram: 2 } }] });
+    let outcome: any;
+    try {
+      outcome = await gen({ campaignId: 'camp-1', week: 1, format_frequency: { image: 2 } } as any);
+    } catch (e: any) {
+      outcome = { threw: e?.code ?? e?.message };
+    }
+    const rows = (save as jest.Mock).mock.calls.flatMap((c: any[]) => c[2] as any[]);
+    expect(outcome).toMatchObject({ success: true });
+    expect(rows).toEqual([]);
+    // The drop is explained, never silent: drop_summary names the reason
+    // (generate-weekly-structure.ts planner diagnostics, ~2216-2257).
+    expect(outcome.planner_diagnostics?.drop_summary).toEqual(
+      expect.arrayContaining([expect.objectContaining({ reason: 'no_eligible_platform' })]),
+    );
+    expect(validate({ platform: 'instagram', contentSignals: { contentType: 'image' }, payload: { hasText: true, mediaUrls: ['https://x/i.png'] } }))
+      .toMatchObject({ ok: false, code: 'CAPABILITY_NOT_SUPPORTED', message: expect.stringMatching(/App approval not verified — Instagram/) });
+  });
+});
+
