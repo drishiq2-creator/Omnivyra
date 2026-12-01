@@ -28,6 +28,7 @@ import {
 } from './controlTowerRoutes';
 import { SALESNAV_TRANSPORTS, type SalesNavTransport } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
+import { buildSalesNavReadiness, type SalesNavReadinessDeps } from '../../services/salesNav/readiness';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
 import {
   ackCoversCurrentText, readLatestSalesNavAck, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
@@ -42,6 +43,8 @@ export interface SalesNavUiDeps {
   /** Round 30: the legal switch for /ack (default: the strict env read). Tests only. */
   readonly legalCleared?: typeof salesNavLegalCleared;
   readonly readAck?: typeof readLatestSalesNavAck;
+  /** 2026-12-01 readiness (GET /setup): the switches / TPIG / login-block reads. Tests only. */
+  readonly readiness?: SalesNavReadinessDeps;
   readonly recordAck?: typeof recordSalesNavAck;
   readonly binding?: ExtensionMemberBindingPort;
   readonly store?: SalesNavStoreDeps;
@@ -87,6 +90,13 @@ export async function setupHandler(req: NextApiRequest, res: NextApiResponse, de
   const latest = await (deps.readAck ?? readLatestSalesNavAck)(ctx.organizationId, transport);
   const gate = await (deps.gate ?? salesNavRouteGate)(ctx, transport);
   const member = await store.memberFor!(ctx.organizationId, tenant.userId, transport);
+  const acked = latest === 'unreadable' ? null : ackCoversCurrentText(latest);
+  // 2026-12-01: what is and is not ready, per capability - no extra read, nothing switched; never "available"
+  const readiness = buildSalesNavReadiness({
+    extensionGate: transport === 'extension' ? gate : null,
+    noticeWordingStatus: SALESNAV_RESTRICTION_ACK.status,
+    noticeAccepted: acked,
+  }, deps.readiness);
   return res.status(200).json({
     transport,
     ack: {
@@ -96,9 +106,10 @@ export async function setupHandler(req: NextApiRequest, res: NextApiResponse, de
       status: SALESNAV_RESTRICTION_ACK.status,
     },
     // null = the ledger / binding could not be read: the UI must say so, never show "not acked" / "not bound"
-    acked: latest === 'unreadable' ? null : ackCoversCurrentText(latest),
+    acked,
     gate,
     bound: member === 'unreadable' ? null : member !== null,
+    readiness,
   });
 }
 
