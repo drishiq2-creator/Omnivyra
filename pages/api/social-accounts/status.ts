@@ -34,6 +34,26 @@ export const SUPPORTED_PLATFORMS = [
   { key: 'quora',          label: 'Quora',          authPath: null,                  category: 'community' },
 ];
 
+export type TokenHealth = 'ok' | 'retrying' | 'reconnect_required' | 'operator_attention' | 'unknown';
+
+/**
+ * SH-6: one honest health word for the UI/readiness from the stored refresh_status (the upper-case CHECK set written
+ * by recordRefreshOutcome). 'retrying' is still connected; anything unrecognised or absent is 'unknown', never 'ok'.
+ */
+export function tokenHealth(stored: string | null | undefined): TokenHealth {
+  switch (stored) {
+    case 'CONNECTED': return 'ok';
+    case 'TOKEN_EXPIRING':
+    case 'TOKEN_REFRESHING':
+    case 'TOKEN_EXPIRED':
+    case 'REFRESH_FAILED_RETRYABLE': return 'retrying';
+    case 'PROVIDER_REAUTH_REQUIRED': return 'reconnect_required';
+    case 'REFRESH_FAILED_FATAL':
+    case 'SCHEDULER_UNREACHABLE': return 'operator_attention';
+    default: return 'unknown';
+  }
+}
+
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
@@ -216,6 +236,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // Canonical token-refresh health for publishing-permission evaluation:
       // 'success' | 'failed' | 'requires_reconnect' | null (unknown).
       refresh_status: (acc?.refresh_status ?? null) as string | null,
+      // SH-6: normalised health word next to the raw value (additive).
+      token_health: tokenHealth(acc?.refresh_status ?? null),
       account_name: acc?.account_name ?? inactiveAcc?.account_name ?? null,
       username: acc?.username ?? inactiveAcc?.username ?? null,
       token_expires_at: acc?.token_expires_at ?? inactiveAcc?.token_expires_at ?? null,
