@@ -56,7 +56,7 @@ jest.mock('../../db/writeOwner', () => ({
         return lookupCall === 1 ? strictResult : relaxedResult;
       },
       single: async () => ({ data: { id: 'acct-new' }, error: null }),
-      update: (payload: Row) => { updates.push(payload); return { eq: () => Promise.resolve({ error: null }) }; },
+      update: (payload: Row) => { updates.push(payload); return { eq: (_c: string, id: string) => Object.assign(Promise.resolve({ error: null }), { select: async () => ({ data: [{ id }], error: null }) }) }; },
       insert: (payload: Row) => {
         inserts.push(payload);
         return { select: () => ({ single: async () => ({ data: { id: 'acct-new' }, error: null }) }) };

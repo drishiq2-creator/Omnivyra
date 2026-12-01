@@ -31,7 +31,8 @@ jest.mock('../../auth/oauthCredentialResolver', () => ({
 jest.mock('../../auth/oauthTelemetry', () => ({ logOAuthEvent: jest.fn(), safeHost: () => 'localhost' }));
 const mockSaveToken = jest.fn(async (..._a: unknown[]) => undefined);
 jest.mock('../../services/platformTokenService', () => ({ saveToken: (...a: unknown[]) => mockSaveToken(...a) }));
-const mockDualWrite = jest.fn(async (..._a: unknown[]) => undefined);
+// dualWriteSocialAccount now returns its outcome; callers redirect to an error unless ok:true (EXT01 E1-a).
+const mockDualWrite = jest.fn(async (..._a: unknown[]) => ({ ok: true as const, socialAccountId: 'acct-test', op: 'insert' as const }));
 jest.mock('../../auth/tokenStore', () => ({ dualWriteSocialAccount: (...a: unknown[]) => mockDualWrite(...a) }));
 jest.mock('../../auth/oauthScopePersistence', () => ({
   normaliseScopes: () => [], persistGrantedScopesByPlatformUser: jest.fn(async () => undefined),

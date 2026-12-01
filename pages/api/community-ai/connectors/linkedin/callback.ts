@@ -196,11 +196,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // — see backend/services/platformTokenService.ts. The actual access /
     // refresh tokens land in social_accounts via dualWriteSocialAccount, which
     // is the single source of truth post-consolidation.
-    await saveToken(tenantId, organizationId, 'linkedin', {
-      connected_by_user_id: access!.userId,
-    });
-
-    await dualWriteSocialAccount({
+    const dualWrite = await dualWriteSocialAccount({
       userId: access!.userId,
       companyId: organizationId,
       platform: 'linkedin',
@@ -213,6 +209,33 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         token_type: tokenData.token_type || 'Bearer',
       },
     });
+    // EXT01 E1-a: the social_accounts write can be rejected (CHECK, PostgREST
+    // error, transport failure). Report that, never `status=success`.
+    if (!dualWrite || dualWrite.ok !== true) {
+      const reason = dualWrite && dualWrite.ok === false ? dualWrite.reason : 'no_result';
+      const constraint = dualWrite && dualWrite.ok === false ? dualWrite.constraint : undefined;
+      logOAuthEvent({
+        event: 'oauth_failure',
+        provider: 'linkedin',
+        callback_host: callbackHost,
+        company_id: organizationId,
+        user_id: access!.userId,
+        state_flow: 'community-ai',
+        failure_point: 'persistence_failed',
+        failure_detail: `social_account_write:${reason}${constraint ? `:${constraint}` : ''}`,
+      });
+      return res.redirect(`/community-ai/connectors?error=${encodeURIComponent('LinkedIn was not connected: the account could not be saved. Please try again.')}`);
+    }
+    // EXT01 E1 follow-up: the connector metadata row (community_ai_platform_tokens)
+    // is written only AFTER the social_accounts write is confirmed. Its
+    // connected_by_user_id is disconnect authority and picks whose tokens a
+    // disconnect wipes ([platform].ts); saveToken is an upsert that overwrites it
+    // and returns no pre-image, so a failed connect cannot cleanly undo it.
+    // Writing it last means a failed connect never changes it.
+    await saveToken(tenantId, organizationId, 'linkedin', {
+      connected_by_user_id: access!.userId,
+    });
+
 
     // G5.5: Audit log
     console.info('[connector_audit]', JSON.stringify({ user_id: access!.userId, company_id: organizationId, platform: 'linkedin', action: 'connect', linkedin_sub: linkedinSub, linkedin_name: linkedinName }));

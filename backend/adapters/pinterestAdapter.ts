@@ -27,6 +27,7 @@ import axios from 'axios';
 import type { PublishResult } from './platformAdapterTypes';
 import { formatContentForPlatform } from '../utils/contentFormatter';
 import { config } from '@/config';
+import { PipelineErrorCode } from '../../lib/shared/pipelineErrorCodes';
 
 interface ScheduledPost {
   id: string;
@@ -118,6 +119,30 @@ export async function publishToPinterest(
     };
   }
 
+  // EXT01 E1-b: this adapter builds ONE image pin from the first media URL. A
+  // multi-image post used to publish only the first image and report success
+  // (and used the second media URL as the pin's destination link). Multi-image pins are
+  // not implemented here, so the honest outcome is a refusal, made BEFORE any
+  // Pinterest API call so no board is looked up or created as a side effect.
+  // Not retryable: retrying cannot add a flow that does not exist. Same code the
+  // Instagram, Facebook, LinkedIn and X adapters return. No OAuth scope change.
+  const mediaUrls = Array.isArray(post.media_urls)
+    ? post.media_urls.filter((url): url is string => typeof url === 'string' && url.trim().length > 0)
+    : [];
+  if (mediaUrls.length > 1) {
+    return {
+      success: false,
+      error: {
+        code: PipelineErrorCode.MEDIA_WOULD_BE_STRIPPED,
+        message:
+          `This post has ${mediaUrls.length} media items, but Pinterest multi-image publishing is not ` +
+          `implemented here; publishing would have posted only the first and dropped ${mediaUrls.length - 1}. ` +
+          `Nothing was published. Split it into separate pins, or reduce it to a single image.`,
+        retryable: false,
+      },
+    };
+  }
+
   try {
     // Format content for Pinterest
     const formattedContent = formatContentForPlatform('pinterest', post.content, {
@@ -129,15 +154,16 @@ export async function publishToPinterest(
 
     const pSettings = (post.publish_settings && typeof post.publish_settings === 'object'
       ? (post.publish_settings as any).pinterest : null) || {};
-    const imageUrl = post.media_urls[0];
+    const imageUrl = mediaUrls[0];
     // A STABLE board (configured name), not the per-post title — the old default
     // (post.title) spawned a new board for every pin.
     const boardName = String(pSettings.board_name || '').trim() || 'Marketing';
     const pinTitle = (post.title || formattedContent.text).substring(0, 100);
     const pinDescription = formattedContent.text;
-    // Real destination link from the campaign settings; the old media_urls[1]
-    // fallback was fragile (that slot is rarely a link).
-    const destinationLink = String(pSettings.link || '').trim() || post.media_urls[1] || '';
+    // Real destination link from the campaign settings only. A media URL is never
+    // used as the pin's link (the old second-media-slot fallback published a pin
+    // linking to another image).
+    const destinationLink = String(pSettings.link || '').trim();
 
     // Get or create board
     const boardId = await getOrCreateBoard(boardName, 'Pins from Virality Platform', token);

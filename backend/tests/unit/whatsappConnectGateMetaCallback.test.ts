@@ -31,7 +31,8 @@ jest.mock('../../auth/tokenStore', () => ({
   setToken: jest.fn(async () => undefined),
   markSocialAccountNeedsReauth: jest.fn(async () => undefined),
   encryptTokenColumns: () => ({ access_token: 'enc', refresh_token: null }),
-  dualWriteSocialAccount: jest.fn(async () => undefined),
+  // Returns its outcome since EXT01 E1-a; callers redirect to an error unless ok:true.
+  dualWriteSocialAccount: jest.fn(async () => ({ ok: true as const, socialAccountId: 'acct-test', op: 'insert' as const })),
 }));
 jest.mock('../../auth/refreshLock', () => ({ withRefreshLock: async (_k: string, fn: () => unknown) => fn() }));
 jest.mock('../../auth/oauthScopePersistence', () => ({

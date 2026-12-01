@@ -199,9 +199,32 @@ export async function setToken(socialAccountId: string, token: TokenObject): Pro
 }
 
 /**
+ * Outcome of dualWriteSocialAccount. Callers MUST branch on `ok` before
+ * reporting a connection as successful: a rejected write (e.g. the Facebook
+ * `social_accounts_facebook_token_chk` CHECK on a first connect without a Page
+ * token, any PostgREST error, a transport failure that postgrest-js returns as
+ * `{ error: { code: '' }, status: 0 }`) means no usable social_accounts row.
+ * `message` is a DB/driver message only: never a token.
+ */
+export type DualWriteSocialAccountResult =
+  | { ok: true; socialAccountId: string; op: 'insert' | 'update' }
+  | {
+      ok: false;
+      reason: 'lookup_failed' | 'update_failed' | 'update_no_row' | 'insert_failed' | 'insert_constraint' | 'token_write_failed' | 'exception';
+      constraint?: string;
+      message: string;
+    };
+
+/** `violates check constraint "name"` -> name (PostgreSQL 23514 message shape). */
+function parseConstraintName(message: string | undefined): string | undefined {
+  const m = /constraint\s+"([^"]+)"/.exec(String(message ?? ''));
+  return m ? m[1] : undefined;
+}
+
+/**
  * Dual-write: upsert a social_accounts row from the community-ai connector flow.
  * Call this after saveToken() so connecting once covers both publishing and engagement.
- * Non-fatal — errors are logged but do not throw.
+ * Never throws; returns what actually happened (see DualWriteSocialAccountResult).
  */
 export async function dualWriteSocialAccount(opts: {
   userId: string;
@@ -211,7 +234,7 @@ export async function dualWriteSocialAccount(opts: {
   accountName: string | null;
   token: TokenObject;
   permissions?: string[];
-}): Promise<void> {
+}): Promise<DualWriteSocialAccountResult> {
   const { userId, companyId, platform, platformUserId, accountName, token, permissions } = opts;
   // TPIG (Phase B, WS-C) persistence backstop: this is the shared seam where a connector flow establishes a social
   // account, so THE central gate is asserted here, OUTSIDE the non-fatal try below (a refusal must never be swallowed
@@ -246,7 +269,7 @@ export async function dualWriteSocialAccount(opts: {
           platform,
           error.message,
         );
-        return;
+        return { ok: false, reason: 'lookup_failed', message: String(error.message ?? 'lookup failed') };
       }
       existing = data ? { id: data.id } : null;
     }
@@ -283,7 +306,7 @@ export async function dualWriteSocialAccount(opts: {
           platform,
           relaxed.error.message,
         );
-        return;
+        return { ok: false, reason: 'lookup_failed', message: String(relaxed.error.message ?? 'lookup failed') };
       }
       if (relaxed.data?.id) {
         existing = { id: relaxed.data.id };
@@ -331,8 +354,31 @@ export async function dualWriteSocialAccount(opts: {
       // entire OAuth callback chain (LinkedIn / X / YouTube / etc.) that
       // was failing the insert.
       void scopeList;
-      await ownedDbTable('social_accounts').update(updatePayload).eq('id', existing.id);
-      await setToken(existing.id, token);
+      // The UPDATE's error used to be discarded, so a rejected reconnect still
+      // reached setToken and the callback reported success. Read it.
+      // `.select('id')` makes the UPDATE report the rows it matched: a null
+      // error with 0 rows (row deleted since the lookup, RLS, wrong id) is not
+      // a write, so it must not reach setToken or report ok:true.
+      const { data: updatedRows, error: updateError } = await ownedDbTable('social_accounts')
+        .update(updatePayload)
+        .eq('id', existing.id)
+        .select('id');
+      if (updateError) {
+        console.error('[dualWriteSocialAccount] account update failed:', platform, existing.id, updateError.code ?? '', updateError.message);
+        return { ok: false, reason: 'update_failed', message: String(updateError.message ?? 'update failed') };
+      }
+      const confirmedId = Array.isArray(updatedRows) ? (updatedRows[0] as { id?: string } | undefined)?.id : undefined;
+      if (!confirmedId) {
+        console.error('[dualWriteSocialAccount] account update matched no row:', platform, existing.id);
+        return { ok: false, reason: 'update_no_row', message: 'update matched no row' };
+      }
+      try {
+        await setToken(confirmedId, token);
+      } catch (tokenErr: any) {
+        console.error('[dualWriteSocialAccount] token write failed:', platform, confirmedId, tokenErr?.message);
+        return { ok: false, reason: 'token_write_failed', message: String(tokenErr?.message ?? 'token write failed') };
+      }
+      return { ok: true, socialAccountId: confirmedId, op: 'update' };
     } else {
       const encrypted = encryptTokenColumns(token);
       const insertPayload: Record<string, unknown> = {
@@ -349,11 +395,39 @@ export async function dualWriteSocialAccount(opts: {
       };
       // See comment above — permissions column doesn't exist on
       // social_accounts. Do not include scopeList in the insert.
-      const { data: inserted } = await ownedDbTable('social_accounts').insert(insertPayload).select('id').single();
-      if (inserted?.id) await setToken(inserted.id, token);
+      //
+      // The INSERT's error used to be discarded. The live CHECK
+      // social_accounts_facebook_token_chk rejects a first Facebook connect with
+      // no page_access_token, and the callback then reported success with no row.
+      // A null error with no id is not success either (postgrest-js can return
+      // `{ data: null, error: null }` for a blank response).
+      const { data: inserted, error: insertError } = await ownedDbTable('social_accounts')
+        .insert(insertPayload)
+        .select('id')
+        .single();
+      if (insertError) {
+        const constraint = insertError.code === '23514' ? parseConstraintName(insertError.message) : undefined;
+        console.error('[dualWriteSocialAccount] account insert failed:', platform, insertError.code ?? '', insertError.message);
+        if (insertError.code === '23514') {
+          return { ok: false, reason: 'insert_constraint', ...(constraint ? { constraint } : {}), message: String(insertError.message ?? 'check violation') };
+        }
+        return { ok: false, reason: 'insert_failed', message: String(insertError.message ?? 'insert failed') };
+      }
+      if (!inserted?.id) {
+        console.error('[dualWriteSocialAccount] account insert returned no row id:', platform);
+        return { ok: false, reason: 'insert_failed', message: 'insert returned no row id' };
+      }
+      try {
+        await setToken(inserted.id, token);
+      } catch (tokenErr: any) {
+        console.error('[dualWriteSocialAccount] token write failed:', platform, inserted.id, tokenErr?.message);
+        return { ok: false, reason: 'token_write_failed', message: String(tokenErr?.message ?? 'token write failed') };
+      }
+      return { ok: true, socialAccountId: inserted.id, op: 'insert' };
     }
   } catch (err: any) {
-    console.warn('[dualWriteSocialAccount] non-fatal error:', platform, err?.message);
+    console.warn('[dualWriteSocialAccount] write threw:', platform, err?.message);
+    return { ok: false, reason: 'exception', message: String(err?.message ?? 'exception') };
   }
 }
 
