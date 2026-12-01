@@ -24,13 +24,22 @@ jest.mock('../../db/supabaseClient', () => ({
   supabase: {
     from: (table: string) => {
       const preds: Array<(r: Row) => boolean> = [];
+      let sort: { col: string; asc: boolean } | null = null;
       const c: any = {
+        order: (col: string, o?: { ascending?: boolean }) => { sort = { col, asc: o?.ascending !== false }; return c; },
         select: () => c,
         eq: (k: string, v: unknown) => { preds.push((r) => r[k] === v); return c; },
         is: (k: string, v: unknown) => { preds.push((r) => r[k] === v); return c; },
         not: () => c,
         then: (res: any, rej: any) => Promise.resolve({
-          data: table === 'social_accounts' ? mockRows.social_accounts.filter((r) => preds.every((p) => p(r))) : [],
+          data: table === 'social_accounts'
+            ? (() => {
+              const out = mockRows.social_accounts.filter((r) => preds.every((p) => p(r)));
+              const srt = sort;
+              if (srt) out.sort((x, y) => (String(x[srt.col]) < String(y[srt.col]) ? -1 : String(x[srt.col]) > String(y[srt.col]) ? 1 : 0) * (srt.asc ? 1 : -1));
+              return out;
+            })()
+            : [],
           error: null,
         }).then(res, rej),
       };
@@ -159,6 +168,28 @@ describe('F2 /api/social-accounts/status token_health', () => {
       mockRows.social_accounts = [acct({ id: 'sa-yt-old', is_active: false, refresh_status: 'PROVIDER_REAUTH_REQUIRED' })];
       // Only Threads ever reported 'disconnected' from an inactive row; other platforms keep 'not_connected'.
       expect(yt(await call(CO_A))).toMatchObject({ connection_status: 'not_connected', social_account_id: null, account_name: null });
+    });
+  });
+
+  describe('newest parked row wins (inactive read ordered by updated_at desc)', () => {
+    const older = { id: 'sa-yt-old', is_active: false, refresh_status: 'PROVIDER_REAUTH_REQUIRED', updated_at: '2026-01-01T00:00:00Z' };
+    const newer = { id: 'sa-yt-new', is_active: false, refresh_status: 'REFRESH_FAILED_FATAL', updated_at: '2026-06-01T00:00:00Z' };
+    it('two parked rows on one platform, OLDER stored first: the newest one decides token_health', async () => {
+      mockRows.social_accounts = [acct(older), acct(newer)];
+      expect(yt(await call(CO_A)).token_health).toBe('operator_attention');
+    });
+    it('same on the user-scoped (no company) path', async () => {
+      mockRows.social_accounts = [acct({ ...older, company_id: null }), acct({ ...newer, company_id: null })];
+      expect(yt(await call('not-a-uuid')).token_health).toBe('operator_attention');
+    });
+    it('control: newest stored first already -> unchanged answer', async () => {
+      mockRows.social_accounts = [acct(newer), acct(older)];
+      expect(yt(await call(CO_A)).token_health).toBe('operator_attention');
+    });
+    it("tenant: company B's NEWER parked row never wins for company A (paired)", async () => {
+      mockRows.social_accounts = [acct(older), acct({ ...newer, id: 'sa-yt-B', company_id: CO_B })];
+      expect(yt(await call(CO_A)).token_health).toBe('reconnect_required');
+      expect(yt(await call(CO_B)).token_health).toBe('operator_attention');
     });
   });
 });
