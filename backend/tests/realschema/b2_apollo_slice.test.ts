@@ -260,7 +260,8 @@ describe('B2 — provider evidence reaches canonical through the assertion path'
     await inRollback(async () => {
       const acc = await newAccount(ORG_A, { domain: 'example.com' });
       // Another source observed 5100 LATER than this Apollo call will be recorded.
-      await seedOtherEvidence(ORG_A, acc, 'crm', '5100', '2026-12-01T00:00:00Z');
+      // Relative to the real clock: the fixed '2026-12-01T00:00:00Z' stopped being "later" on 2026-12-01 (PR #485 CI).
+      await seedOtherEvidence(ORG_A, acc, 'crm', '5100', new Date(Date.now() + 60 * 60 * 1000).toISOString());
       await db.query('UPDATE public.prospect_accounts SET employee_count=5100 WHERE id=$1', [acc]);
 
       fetchMock.mockResolvedValue(ok({ organization: { estimated_num_employees: 4200 } }));
