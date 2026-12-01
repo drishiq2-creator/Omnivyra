@@ -6,13 +6,6 @@
  * via environment variable. Prod should not carry optimistic defaults.
  */
 
-const envRaw = (name: string): string | undefined => {
-  if (typeof process !== 'undefined' && process.env && process.env[name]) {
-    return process.env[name] as string;
-  }
-  return undefined;
-};
-
 const toBool = (value: string | undefined, fallback: boolean): boolean => {
   if (value == null) return fallback;
   const normalized = value.trim().toLowerCase();
@@ -26,5 +19,8 @@ const toBool = (value: string | undefined, fallback: boolean): boolean => {
  * driven sends). Not shipped today — keep the scaffolding in the repo but
  * gated off so users don't see surfaces that imply non-existent capability.
  */
+// UAT-001: a LITERAL `process.env.NEXT_PUBLIC_…` reference. Next.js inlines only literal references into the
+// browser bundle; the dynamic lookup-by-name this used before is always undefined in the browser, so the flag
+// could never turn on client-side (and server/client renders could disagree). Keep it literal.
 export const isBrowserAssistRuntimeEnabled = (): boolean =>
-  toBool(envRaw('NEXT_PUBLIC_FEATURE_BROWSER_ASSIST'), false);
+  toBool(process.env.NEXT_PUBLIC_FEATURE_BROWSER_ASSIST, false);
