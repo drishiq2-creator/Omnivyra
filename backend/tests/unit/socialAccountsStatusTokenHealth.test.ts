@@ -126,4 +126,39 @@ describe('F2 /api/social-accounts/status token_health', () => {
   it('tokenHealth maps PROVIDER_REAUTH_REQUIRED to reconnect_required (pure mapping)', () => {
     expect(statusRoute.tokenHealth('PROVIDER_REAUTH_REQUIRED')).toBe('reconnect_required');
   });
+
+  describe('parked accounts on ANY platform (inactive read is platform-generic, company-scoped like the active read)', () => {
+    it('a parked (inactive) YouTube row in company A reads reconnect_required, not unknown', async () => {
+      mockRows.social_accounts = [acct({ id: 'sa-yt-parked', is_active: false, refresh_status: 'PROVIDER_REAUTH_REQUIRED' })];
+      const row = yt(await call(CO_A));
+      expect(row.connected).toBe(false); // scenario exists: no active row, only the parked one
+      expect(row.token_health).toBe('reconnect_required');
+    });
+    it('a parked (inactive) LinkedIn row reads its real health on the user-scoped path (no company id)', async () => {
+      mockRows.social_accounts = [acct({ id: 'sa-li-parked', platform: 'linkedin', company_id: null, is_active: false, refresh_status: 'REFRESH_FAILED_FATAL' })];
+      const row = (await call('not-a-uuid')).accounts.find((a: any) => a.platform_key === 'linkedin');
+      expect(row.connected).toBe(false);
+      expect(row.token_health).toBe('operator_attention');
+    });
+    it("tenant: company A never receives company B's parked row; B receives its own (paired)", async () => {
+      mockRows.social_accounts = [acct({ id: 'sa-yt-B', company_id: CO_B, is_active: false, refresh_status: 'PROVIDER_REAUTH_REQUIRED' })];
+      const a = yt(await call(CO_A));
+      expect(a.token_health).toBe('unknown');
+      expect(a.social_account_id).toBeNull();
+      expect(JSON.stringify(a)).not.toContain('sa-yt-B');
+      const b = yt(await call(CO_B));
+      expect(b.token_health).toBe('reconnect_required');
+    });
+    it('control: an ACTIVE row still wins over a parked one, and non-Threads display fields are unchanged', async () => {
+      mockRows.social_accounts = [
+        acct({ id: 'sa-yt-live', refresh_status: 'REFRESH_FAILED_FATAL' }),
+        acct({ id: 'sa-yt-old', is_active: false, refresh_status: 'PROVIDER_REAUTH_REQUIRED' }),
+      ];
+      const live = yt(await call(CO_A));
+      expect(live).toMatchObject({ connected: true, connection_status: 'connected', social_account_id: 'sa-yt-live', token_health: 'operator_attention' });
+      mockRows.social_accounts = [acct({ id: 'sa-yt-old', is_active: false, refresh_status: 'PROVIDER_REAUTH_REQUIRED' })];
+      // Only Threads ever reported 'disconnected' from an inactive row; other platforms keep 'not_connected'.
+      expect(yt(await call(CO_A))).toMatchObject({ connection_status: 'not_connected', social_account_id: null, account_name: null });
+    });
+  });
 });
