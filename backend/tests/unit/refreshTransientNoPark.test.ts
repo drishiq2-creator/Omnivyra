@@ -20,6 +20,7 @@ const mockDb: { accounts: Row[]; roles: Row[]; updates: Array<{ id: unknown; pat
 const mockAxiosPost = jest.fn();
 const mockMarkNeedsReauth = jest.fn();
 const mockGetToken = jest.fn();
+const mockSetToken = jest.fn();
 
 jest.mock('@/config', () => ({ config: {} }));
 jest.mock('axios', () => ({ __esModule: true, default: { post: (...a: any[]) => mockAxiosPost(...a), get: jest.fn() }, post: (...a: any[]) => mockAxiosPost(...a), get: jest.fn() }));
@@ -29,7 +30,7 @@ jest.mock('../../auth/refreshLock', () => ({ withRefreshLock: async (_k: string,
 jest.mock('../../auth/refreshAccountResolver', () => ({ buildXRefreshLockKey: () => 'k' }));
 jest.mock('../../auth/tokenStore', () => ({
   getToken: (...a: any[]) => mockGetToken(...a),
-  setToken: jest.fn(async () => undefined),
+  setToken: (...a: any[]) => mockSetToken(...a),
   markSocialAccountNeedsReauth: (...a: any[]) => mockMarkNeedsReauth(...a),
 }));
 jest.mock('../../db/writeOwner', () => ({
@@ -76,7 +77,7 @@ jest.mock('../../db/writeOwner', () => ({
 }));
 
 /* eslint-disable @typescript-eslint/no-var-requires */
-const { refreshExpiringSocialAccountsForCompany } = require('../../auth/tokenRefreshFlows');
+const { refreshExpiringSocialAccountsForCompany, refreshPlatformToken } = require('../../auth/tokenRefreshFlows');
 const timeoutMod = require('../../auth/oauthRefreshTimeout');
 const { buildReadinessSignals } = require('../../../lib/readiness/buildReadinessSignals');
 /* eslint-enable @typescript-eslint/no-var-requires */
@@ -96,6 +97,8 @@ beforeEach(() => {
   mockAxiosPost.mockReset();
   mockMarkNeedsReauth.mockReset();
   mockGetToken.mockReset();
+  mockSetToken.mockReset();
+  mockSetToken.mockImplementation(async () => undefined);
   mockGetToken.mockImplementation(async (id: string) => ({ access_token: `at-${id}`, refresh_token: `rt-${id}` }));
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -219,5 +222,72 @@ describe('F2 readiness: stored (upper-case) refresh_status reaches the permissio
   it('controls: CONNECTED and REFRESH_FAILED_RETRYABLE (still connected, retrying) are not permission issues', () => {
     expect(signals('CONNECTED')).toMatchObject({ permissionIssueCount: 0, publishReadyCount: 1 });
     expect(signals('REFRESH_FAILED_RETRYABLE')).toMatchObject({ permissionIssueCount: 0, publishReadyCount: 1 });
+  });
+});
+
+describe('F2 rotating-refresh race: invalid_grant parks only if the REJECTED refresh token is still the stored one', () => {
+  // Non-X refreshers take no refresh lock. Two overlapping refreshes of one rotating-token account (TikTok, Pinterest):
+  // the winner rotates the refresh token, the loser presents the old one and gets invalid_grant. That is not a dead
+  // credential, and parking it disconnected a healthy account.
+  const store: Record<string, { access_token: string; refresh_token: string }> = {};
+  const tok0 = { access_token: 'at-0', refresh_token: 'rt-0' };
+  beforeEach(() => {
+    mockDb.accounts = [ytRow({ id: 'acct-T', platform: 'tiktok' })];
+    store['acct-T'] = { ...tok0 };
+    mockGetToken.mockImplementation(async (id: string) => (store[id] ? { ...store[id] } : null));
+    mockSetToken.mockImplementation(async (id: string, t: any) => { store[id] = { access_token: t.access_token, refresh_token: t.refresh_token }; });
+  });
+  const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const parked = () => patchesFor('acct-T').some((p) => p.is_active === false);
+
+  it('R1 race: winner rotates rt-0 -> rt-1, loser gets invalid_grant for rt-0 -> NOT parked, nothing recorded as invalid_grant', async () => {
+    let n = 0;
+    mockAxiosPost.mockImplementation(async () => {
+      n += 1;
+      if (n === 1) { await delay(5); return { data: { data: { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 7200 } } }; }
+      await delay(30);
+      throw axiosErr({ status: 400, data: { error: 'invalid_grant' } });
+    });
+    const [a, b] = await Promise.all([refreshPlatformToken('tiktok', 'acct-T', { ...tok0 }), refreshPlatformToken('tiktok', 'acct-T', { ...tok0 })]);
+    expect(mockAxiosPost).toHaveBeenCalledTimes(2); // scenario exists: both refreshes reached the provider
+    expect([a?.access_token, b?.access_token]).toContain('at-1');
+    expect(store['acct-T'].refresh_token).toBe('rt-1');
+    expect(parked()).toBe(false);
+    expect(patchesFor('acct-T').some((p) => p.last_refresh_error === 'invalid_grant')).toBe(false);
+    expect(patchesFor('acct-T').some((p) => p.refresh_status === 'CONNECTED')).toBe(true);
+  });
+
+  it('R2 control (no rotation): invalid_grant for the token that is STILL stored parks at once', async () => {
+    mockAxiosPost.mockRejectedValue(axiosErr({ status: 400, data: { error: 'invalid_grant' } }));
+    await refreshPlatformToken('tiktok', 'acct-T', { ...tok0 });
+    expect(parked()).toBe(true);
+    expect(patchesFor('acct-T')).toEqual([expect.objectContaining({ refresh_status: 'PROVIDER_REAUTH_REQUIRED', last_refresh_error: 'invalid_grant' })]);
+  });
+
+  it('R3: the stored token cannot be re-read -> UNKNOWN, so not parked; recorded as a transient failure', async () => {
+    mockAxiosPost.mockRejectedValue(axiosErr({ status: 400, data: { error: 'invalid_grant' } }));
+    mockGetToken.mockImplementation(async () => { throw new Error('db down'); });
+    await refreshPlatformToken('tiktok', 'acct-T', { ...tok0 });
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    expect(parked()).toBe(false);
+    expect(patchesFor('acct-T')).toEqual([expect.objectContaining({ refresh_status: 'REFRESH_FAILED_RETRYABLE', last_refresh_error: 'refresh_returned_no_token' })]);
+  });
+
+  it('R3b: getToken answers null (its read/decrypt-failure value) -> UNKNOWN, not parked', async () => {
+    mockAxiosPost.mockRejectedValue(axiosErr({ status: 400, data: { error: 'invalid_grant' } }));
+    mockGetToken.mockImplementation(async () => null);
+    await refreshPlatformToken('tiktok', 'acct-T', { ...tok0 });
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    expect(parked()).toBe(false);
+  });
+
+  it("R4 tenant: a rotation on company B's account never excuses company A's rejected token", async () => {
+    mockDb.accounts = [ytRow({ id: 'acct-T', platform: 'tiktok' }), ytRow({ id: 'acct-TB', platform: 'tiktok', company_id: CO_B })];
+    store['acct-TB'] = { access_token: 'at-B9', refresh_token: 'rt-B9' }; // B rotated; A did not
+    mockAxiosPost.mockRejectedValue(axiosErr({ status: 400, data: { error: 'invalid_grant' } }));
+    await refreshPlatformToken('tiktok', 'acct-T', { ...tok0 });
+    expect(parked()).toBe(true);
+    expect(mockGetToken.mock.calls.every((c) => c[0] === 'acct-T')).toBe(true);
+    expect(patchesFor('acct-TB')).toEqual([]);
   });
 });

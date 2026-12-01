@@ -8,14 +8,14 @@ export {};
 
 type Row = Record<string, any>;
 const mockRows: { social_accounts: Row[] } = { social_accounts: [] };
-const mockUser: { id: string | null } = { id: null };
+const mockUser: { id: string | null; role: string } = { id: null, role: 'COMPANY_ADMIN' };
 
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: any) => h }));
 jest.mock('../../services/supabaseAuthService', () => ({
   getSupabaseUserFromRequest: async () => ({ user: mockUser.id ? { id: mockUser.id } : null }),
 }));
 jest.mock('../../services/rbacService', () => ({
-  getUserRole: async () => ({ role: 'COMPANY_ADMIN' }),
+  getUserRole: async () => ({ role: mockUser.role }),
   isPlatformSuperAdmin: async () => false,
 }));
 jest.mock('../../auth/tokenRefresh', () => ({ refreshExpiringSocialAccountsForCompany: jest.fn(async () => undefined) }));
@@ -61,6 +61,7 @@ const yt = (body: any) => body.accounts.find((a: any) => a.platform_key === 'you
 
 beforeEach(() => {
   mockUser.id = 'u-1';
+  mockUser.role = 'COMPANY_ADMIN';
   mockRows.social_accounts = [];
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
@@ -70,7 +71,6 @@ describe('F2 /api/social-accounts/status token_health', () => {
     ['CONNECTED', 'ok'],
     ['REFRESH_FAILED_RETRYABLE', 'retrying'],
     ['TOKEN_EXPIRED', 'retrying'],
-    ['PROVIDER_REAUTH_REQUIRED', 'reconnect_required'],
     ['REFRESH_FAILED_FATAL', 'operator_attention'],
     ['something-new', 'unknown'],
   ])('stored %s -> token_health %s (raw refresh_status kept)', async (stored, health) => {
@@ -88,16 +88,42 @@ describe('F2 /api/social-accounts/status token_health', () => {
     expect(yt(await call(CO_A)).token_health).toBe('unknown');
   });
 
-  it('tenant: company B\'s rejected account never colours company A\'s health, and vice versa (paired)', async () => {
+  it('tenant: company B\'s failing account never colours company A\'s health, and vice versa (paired)', async () => {
     mockRows.social_accounts = [
       acct({ id: 'sa-A', company_id: CO_A, refresh_status: 'CONNECTED' }),
-      acct({ id: 'sa-B', company_id: CO_B, refresh_status: 'PROVIDER_REAUTH_REQUIRED' }),
+      acct({ id: 'sa-B', company_id: CO_B, refresh_status: 'REFRESH_FAILED_FATAL' }),
     ];
     const a = yt(await call(CO_A));
     expect(a.social_account_id).toBe('sa-A');
     expect(a.token_health).toBe('ok');
     const b = yt(await call(CO_B));
     expect(b.social_account_id).toBe('sa-B');
+    expect(b.token_health).toBe('operator_attention');
+  });
+
+  // A PARKED account is inactive (recordRefreshOutcome sets is_active=false with PROVIDER_REAUTH_REQUIRED), so it is
+  // never an active row. This route loads an inactive row only for Threads; that row must carry its health.
+  // Threads is listed only for SUPER_ADMIN callers (HIDE_FROM_COMPANY_ADMIN).
+  const threads = (body: any) => body.accounts.find((a: any) => a.platform_key === 'threads');
+  it('a parked (inactive) Threads account reads reconnect_required, not unknown', async () => {
+    mockUser.role = 'SUPER_ADMIN';
+    mockRows.social_accounts = [acct({ id: 'sa-th-A', platform: 'threads', is_active: false, refresh_status: 'PROVIDER_REAUTH_REQUIRED' })];
+    const row = threads(await call(CO_A));
+    expect(row.connection_status).toBe('disconnected'); // scenario exists: the inactive row reached the response
+    expect(row.social_account_id).toBe('sa-th-A');
+    expect(row.token_health).toBe('reconnect_required');
+  });
+  it('tenant: company B\'s parked Threads row never reaches company A (paired)', async () => {
+    mockUser.role = 'SUPER_ADMIN';
+    mockRows.social_accounts = [acct({ id: 'sa-th-B', platform: 'threads', company_id: CO_B, is_active: false, refresh_status: 'PROVIDER_REAUTH_REQUIRED' })];
+    const a = threads(await call(CO_A));
+    expect(a.social_account_id).toBeNull();
+    expect(a.token_health).toBe('unknown');
+    const b = threads(await call(CO_B));
+    expect(b.social_account_id).toBe('sa-th-B');
     expect(b.token_health).toBe('reconnect_required');
+  });
+  it('tokenHealth maps PROVIDER_REAUTH_REQUIRED to reconnect_required (pure mapping)', () => {
+    expect(statusRoute.tokenHealth('PROVIDER_REAUTH_REQUIRED')).toBe('reconnect_required');
   });
 });

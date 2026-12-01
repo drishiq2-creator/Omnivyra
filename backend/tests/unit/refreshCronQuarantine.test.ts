@@ -23,7 +23,9 @@
  *     connected and campaigns kept allocating slots to it.
  *
  * These tests pin the missing half: terminal rejection parks the account and is
- * counted as an error so the run is visible. They also pin the cases that must
+ * counted as an error so the run is visible. (Parking here is X only. For non-X
+ * platforms the cron caller no longer parks - WP F2 / SH-6 - and parking lives in
+ * recordRefreshOutcome; see refreshTransientNoPark.test.ts.) They also pin the cases that must
  * NOT park, because parking a healthy or merely non-refreshable account would
  * disconnect working integrations.
  */
