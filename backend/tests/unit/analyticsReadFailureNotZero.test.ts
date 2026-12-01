@@ -297,3 +297,74 @@ describe('F1 job guard: an ingester that resolves an empty object is treated as 
     expect(job.__norm.markPollDone).toHaveBeenCalledWith('poll-A');
   });
 });
+
+describe('F1 round 2: a valid 2xx with NONE of the requested metrics is "not returned", never zeros', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const ing = require('../../services/platformAnalyticsIngester');
+  it('LinkedIn post {} rejects; control: one metric present resolves', async () => {
+    routes = [{ match: 'socialActions', status: 200, body: {} }];
+    await expect(ing.ingestLinkedInPost('urn:li:share:A1', 'tok-A')).rejects.toThrow(/not returned/);
+    routes = [{ match: 'socialActions', status: 200, body: { commentsSummary: { totalFirstLevelComments: 3 } } }];
+    await expect(ing.ingestLinkedInPost('urn:li:share:A1', 'tok-A')).resolves.toMatchObject({ comments: 3, likes: 0 });
+  });
+  it.each([
+    ['instagram', 'ingestInstagramPost', 'graph.instagram.com', 'likes_count', 'likes'],
+    ['facebook', 'ingestFacebookPost', 'graph.facebook.com', 'post_reach', 'reach'],
+    ['threads', 'ingestThreadsPost', 'graph.threads.net', 'likes', 'likes'],
+  ])('%s insights {data:[]} rejects; control: one metric present resolves', async (_p, fn, host, metric, field) => {
+    routes = [{ match: host, status: 200, body: { data: [] } }];
+    await expect(ing[fn]('post-1', 'tok-A')).rejects.toThrow(/not returned/);
+    routes = [{ match: host, status: 200, body: { data: [{ name: metric, values: [{ value: 4 }] }] } }];
+    await expect(ing[fn]('post-1', 'tok-A')).resolves.toMatchObject({ [field]: 4 });
+  });
+  it('TikTok growth with no user rejects; control: follower_count present resolves', async () => {
+    routes = [{ match: 'open.tiktokapis.com/v2/user/info', status: 200, body: { data: {} } }];
+    await expect(ing.ingestTikTokGrowth('tok-A', 9)).rejects.toThrow(/not returned/);
+    routes = [{ match: 'open.tiktokapis.com/v2/user/info', status: 200, body: { data: { user: { follower_count: 12 } } } }];
+    await expect(ing.ingestTikTokGrowth('tok-A', 9)).resolves.toMatchObject({ followers: 12, follower_gain: 3 });
+  });
+
+  describe('growth never writes follower_gain = 0 - previous', () => {
+    const acct = { id: 'acct-L', company_id: CO_A, platform: 'linkedin', platform_user_id: 'li-1', user_id: 'user-A' };
+    beforeEach(() => {
+      snapshots.getLatestSnapshotsPerPlatform.mockImplementation(async (co: string) => (co === CO_A ? [{ platform: 'linkedin', followers: 50 }] : []));
+    });
+    it('LinkedIn growth {} with a previous snapshot of 50: no snapshot written (was followers 0, gain -50)', async () => {
+      mockState.accounts = [acct];
+      routes = [{ match: 'networkSizes', status: 200, body: {} }];
+      await runDailyGrowthIngestion();
+      expect(fetchCalls).toHaveLength(1);
+      expect(norm.upsertGrowthSnapshot).not.toHaveBeenCalled();
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('growth failed for account acct-L'))).toBe(true);
+    });
+    it('control: LinkedIn growth 60 vs previous 50 writes gain 10', async () => {
+      mockState.accounts = [acct];
+      routes = [{ match: 'networkSizes', status: 200, body: { firstDegreeSize: 60 } }];
+      await runDailyGrowthIngestion();
+      expect(norm.upsertGrowthSnapshot.mock.calls[0][0].growth).toMatchObject({ followers: 60, follower_gain: 10 });
+    });
+    it('YouTube growth with a hidden subscriber count: no NaN / negative snapshot', async () => {
+      mockState.accounts = [{ ...acct, id: 'acct-Y2', platform: 'youtube', platform_user_id: 'ch-2' }];
+      routes = [{ match: 'youtube/v3/channels', status: 200, body: { items: [{ id: 'ch-2', statistics: { hiddenSubscriberCount: true, viewCount: '5' } }] } }];
+      await runDailyGrowthIngestion();
+      expect(norm.upsertGrowthSnapshot).not.toHaveBeenCalled();
+    });
+  });
+
+  it('tenant: company A Instagram {data:[]} and company B Instagram with metrics -> only B written, only A failed', async () => {
+    mockState.polls = [
+      poll({ platform: 'instagram', platform_post_id: 'ig-post-A' }),
+      poll({ id: 'poll-B', scheduled_post_id: 'sp-B', social_account_id: 'acct-B', platform: 'instagram', platform_post_id: 'ig-post-B', company_id: CO_B, user_id: 'user-B' }),
+    ];
+    routes = [
+      { match: 'ig-post-A', status: 200, body: { data: [] } },
+      { match: 'ig-post-B', status: 200, body: { data: [{ name: 'reach', values: [{ value: 8 }] }] } },
+    ];
+    await runPendingPostPolls();
+    expect(norm.upsertPostAnalytics).toHaveBeenCalledTimes(1);
+    expect(norm.upsertPostAnalytics.mock.calls[0][0]).toMatchObject({ scheduled_post_id: 'sp-B', user_id: 'user-B' });
+    expect(norm.upsertPostAnalytics.mock.calls[0][0].metrics).toMatchObject({ platform_post_id: 'ig-post-B', reach: 8 });
+    expect(norm.markPollFailed.mock.calls).toEqual([['poll-A', 1]]);
+    expect(norm.markPollDone.mock.calls).toEqual([['poll-B']]);
+  });
+});
