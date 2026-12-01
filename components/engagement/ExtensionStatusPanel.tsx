@@ -144,7 +144,11 @@ export function ExtensionStatusPanel({
     try {
       await onConnect();
     } catch (err) {
-      setConnectError(err instanceof Error && err.message ? err.message : 'The extension could not be connected. Please try again.');
+      const message = err instanceof Error ? err.message : '';
+      // A timeout means the extension never answered: say what to do, not the internal message name.
+      setConnectError(/timed out/i.test(message)
+        ? 'The extension did not respond. Check that "Omnivyra for LinkedIn" is installed and enabled in this Chrome profile, reload this page, then press Connect extension again.'
+        : message || 'The extension could not be connected. Please try again.');
     }
   };
   // In the pairing-only view an unreachable extension is usually simply not installed in this browser: say that,
@@ -179,6 +183,23 @@ export function ExtensionStatusPanel({
             </span>
           </div>
           <p className="mt-2 text-sm text-slate-600">{description}</p>
+          {pairingOnly ? (
+            <ol data-testid="pairing-steps" className="mt-2 list-decimal space-y-0.5 pl-5 text-xs text-slate-600">
+              {error ? (
+                <>
+                  <li>Install the &quot;Omnivyra for LinkedIn&quot; extension in this Chrome profile and make sure it is enabled.</li>
+                  <li>Reload this page, then press Connect extension.</li>
+                </>
+              ) : authenticated ? (
+                <li>Reload any LinkedIn tab that was open before you connected, so it picks up the connection.</li>
+              ) : (
+                <>
+                  <li>Press Connect extension.</li>
+                  <li>When the status shows Connected, reload any open LinkedIn tabs.</li>
+                </>
+              )}
+            </ol>
+          ) : null}
           {pairingOnly ? <p className="mt-1 text-xs text-slate-500">{PAIRING_SCOPE_NOTE}</p> : null}
           {connectError ? <p role="alert" className="mt-2 text-sm text-red-700">{connectError}</p> : null}
           <div className="mt-3 flex flex-wrap gap-3 text-xs text-slate-500">

@@ -63,6 +63,8 @@ export interface InboxHeaderBrowserAssist {
 export interface InboxHeaderPlatformConnections {
   /** Platforms whose account was parked after the provider rejected its credential (not connected, not hidden). */
   reconnectPlatforms: string[];
+  /** Platforms kept visible (LinkedIn) although no account is connected for this company. */
+  notConnectedPlatforms?: string[];
   /** The connected-platform read failed: the tabs below are NOT the company's real platform list. */
   error: string | null;
   onRetry: () => void;
@@ -193,6 +195,18 @@ export const InboxHeader = React.memo(function InboxHeader({
           </span>
           <a href="/social-platforms" className="rounded-full bg-amber-900 px-3 py-1 text-xs font-medium text-white hover:bg-amber-800">
             Reconnect
+          </a>
+        </div>
+      ) : null}
+
+      {platformConnections && (platformConnections.notConnectedPlatforms ?? []).length > 0 ? (
+        <div data-testid="platform-not-connected" className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-800">
+          <span>
+            {(platformConnections.notConnectedPlatforms ?? []).map((p) => getPlatformLabel(p) || p).join(', ')}
+            {' '}is not connected for this company. Connect an account to see and answer its conversations here.
+          </span>
+          <a href="/social-platforms" className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-800">
+            Connect
           </a>
         </div>
       ) : null}
