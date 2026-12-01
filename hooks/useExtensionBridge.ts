@@ -171,6 +171,44 @@ async function redeemWithClaimCode(claimCode: string, product?: ExtensionProduct
  * the Sales Navigator page pairs product 'salesnav'). Pairing only redeems a session - it never starts extraction.
  * Standalone (no polling), so a page can pair without mounting the whole bridge.
  */
+/** What ONE product's extension reports about itself (its own GET_EXTENSION_STATUS; never a token or secret). */
+export type ProductExtensionStatus =
+  | { detected: false }
+  | {
+    detected: true;
+    version: string | null;
+    runtimeId: string | null;
+    auth: { isAuthenticated: boolean; orgId: string | null; userId: string | null };
+    /** Why the extension was signed out ({ code, at }), or null. */
+    signedOut: { code?: string | null; at?: number | null } | null;
+  };
+
+/**
+ * 2026-12-01: ask exactly ONE product's extension for its status (installation, version, Omnivyra sign-in, why it was
+ * signed out). The request is addressed to `product`, so only that package answers (commandCenterBridge.js product
+ * filter) and only its reply counts (isReplyFor). No answer within the timeout = not detected in this Chrome profile.
+ * Read-only: nothing is redeemed, started or read from any provider page.
+ */
+export async function requestProductExtensionStatus(product: ExtensionProduct, timeoutMs = RESPONSE_TIMEOUT_MS): Promise<ProductExtensionStatus> {
+  const responsePromise = waitForWindowMessage<ExtensionStatus & { signedOut?: { code?: string | null; at?: number | null } | null }>(
+    'OMNIVYRA_EXTENSION_STATUS_RESPONSE', timeoutMs, product,
+  );
+  window.postMessage({ type: 'OMNIVYRA_EXTENSION_STATUS_REQUEST', product }, window.location.origin);
+  let s: ExtensionStatus & { signedOut?: { code?: string | null; at?: number | null } | null };
+  try { s = await responsePromise; } catch { return { detected: false }; }
+  return {
+    detected: true,
+    version: typeof s?.version === 'string' ? s.version : null,
+    runtimeId: typeof s?.runtimeId === 'string' ? s.runtimeId : null,
+    auth: {
+      isAuthenticated: s?.auth?.isAuthenticated === true,
+      orgId: typeof s?.auth?.orgId === 'string' ? s.auth.orgId : null,
+      userId: typeof s?.auth?.userId === 'string' ? s.auth.userId : null,
+    },
+    signedOut: s?.signedOut && typeof s.signedOut === 'object' ? s.signedOut : null,
+  };
+}
+
 export async function pairExtensionWithClaimCode(organizationId: string, product?: ExtensionProduct) {
   const claimCode = await fetchClaimCode(organizationId);
   return redeemWithClaimCode(claimCode, product);

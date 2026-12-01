@@ -34,6 +34,24 @@ export interface SalesNavSetup {
   gate: { allowed: boolean; reason: string };
   /** null = the binding could not be read (never "not connected"). */
   bound: boolean | null;
+  /** 2026-12-01 (backend/services/salesNav/readiness.ts). Absent from an older server: the page says "couldn't check". */
+  readiness?: SalesNavReadiness;
+}
+
+export type SalesNavReadinessReason =
+  | 'legal_not_cleared' | 'tenant_flag_off' | 'notice_not_accepted' | 'gate_not_checked' | 'governance_off'
+  | 'provider_agreement_draft' | 'provider_agreement_unavailable' | 'browser_login_disabled';
+
+export interface SalesNavEngineReadiness { status: 'unavailable' | 'decided_at_submission'; reasons: SalesNavReadinessReason[] }
+
+export interface SalesNavReadiness {
+  providerAuthorisation: { extension: boolean; playwright: boolean };
+  customerAgreement: {
+    notice: { wordingStatus: string; accepted: boolean | null };
+    providerAgreement: 'approved' | 'draft' | 'unavailable';
+    governanceMode: 'off' | 'observe' | 'enforce';
+  };
+  engines: { chrome: SalesNavEngineReadiness; playwright: SalesNavEngineReadiness };
 }
 
 export interface SalesNavRunView {

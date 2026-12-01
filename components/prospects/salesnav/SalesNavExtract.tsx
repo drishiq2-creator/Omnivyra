@@ -24,6 +24,7 @@ import {
   type SalesNavSetup,
 } from './salesNavClient';
 import SalesNavStoppedState from './SalesNavStoppedState';
+import SalesNavReadinessPanel from './SalesNavReadinessPanel';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
 import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/services/salesNav/contract';
 
@@ -187,8 +188,17 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   }
   if (!setup) return <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-500">Loading…</section>;
 
-  // THE legal stop first: it outranks every other state, including an acknowledgement nobody has given yet.
-  if (!setup.gate.allowed && setup.gate.reason === 'legal_not_cleared') return <SalesNavStoppedState />;
+  // THE legal stop first: it outranks every other state, including an acknowledgement nobody has given yet. Still no
+  // acknowledgement, list input or Extract - but (owner 2026-12-01) the readiness of each capability is shown, and
+  // Omnivyra's own extension sign-in is testable. Linking a LinkedIn account / extraction / messaging stay stopped.
+  if (!setup.gate.allowed && setup.gate.reason === 'legal_not_cleared') {
+    return (
+      <div className="space-y-6">
+        <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} />
+        <SalesNavStoppedState />
+      </div>
+    );
+  }
 
   const needsAck = setup.acked !== true;
   return (

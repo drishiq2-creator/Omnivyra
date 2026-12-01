@@ -57,7 +57,10 @@ describe('pairing the Sales Navigator extension from the Sales Navigator page', 
     expect(await screen.findByRole('alert')).toHaveTextContent("couldn't sign in");
     expect(mockApiFetch).toHaveBeenCalledTimes(1);
   });
-  it('control: a connected account shows no pairing button; under the LEGAL stop there is none either (stopped state only)', async () => {
+  // Owner 2026-12-01: under the LEGAL stop the setup panel's pairing (`pair-extension`) stays absent; the readiness
+  // panel offers Omnivyra sign-in instead (r31SalesNavReadinessPanel.dom.test.tsx). The only message the page posts
+  // by itself under the stop is the read-only status request addressed to salesnav - never a claim code.
+  it('control: a connected account shows no pairing button; under the LEGAL stop the setup pairing is absent and nothing is redeemed unasked', async () => {
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ bound: true })));
     const { unmount } = render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByTestId('connection')).toHaveTextContent('connected');
@@ -68,7 +71,9 @@ describe('pairing the Sales Navigator extension from the Sales Navigator page', 
     await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(2));
     expect(screen.queryByTestId('pair-extension')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
-    expect(posted).toHaveLength(0);
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted).toEqual([{ type: 'OMNIVYRA_EXTENSION_STATUS_REQUEST', product: 'salesnav' }]);
+    expect(posted.some((m) => m.type === 'OMNIVYRA_CLAIM_CODE')).toBe(false);
     void realPost;
   });
 });

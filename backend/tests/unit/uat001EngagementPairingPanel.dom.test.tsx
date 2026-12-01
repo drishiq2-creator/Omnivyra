@@ -129,9 +129,15 @@ describe('UAT-001 Engagement Center extension pairing', () => {
 });
 
 describe('UAT-001 Sales Navigator stopped page', () => {
-  it('says where extension sign-in went, and still offers no pairing or extraction', () => {
+  // Revised by the owner 2026-12-01: the extension's Omnivyra sign-in IS testable under the stop (from the readiness
+  // panel, r31SalesNavReadinessPanel.dom.test.tsx); reading LinkedIn and extraction are not. The stopped state itself
+  // still renders no control.
+  it('says the extension can be signed in to Omnivyra but reads nothing from LinkedIn, and renders no control itself', () => {
     render(<SalesNavStoppedState importEnabled={false} />);
-    expect(screen.getByTestId('salesnav-extension-note')).toHaveTextContent(/cannot be signed in while this is switched off/);
+    const note = screen.getByTestId('salesnav-extension-note');
+    expect(note).toHaveTextContent(/can still sign the Omnivyra Sales Navigator extension in to Omnivyra/);
+    expect(note).toHaveTextContent(/reads nothing from LinkedIn while this is switched off/);
+    expect(note).not.toHaveTextContent(/cannot be signed in/);
     expect(screen.queryByRole('button')).not.toBeInTheDocument();
   });
 });

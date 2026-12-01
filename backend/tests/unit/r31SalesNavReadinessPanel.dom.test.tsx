@@ -1,0 +1,155 @@
+/**
+ * @jest-environment jsdom
+ *
+ * Owner 2026-12-01: under the Sales Navigator legal stop the page shows the REAL readiness of each capability and lets
+ * the customer test Omnivyra's own extension sign-in - and nothing else:
+ *   - the extension rows come from a status request ADDRESSED to product 'salesnav'; only that package's reply counts;
+ *   - pairing redeems a claim code for 'salesnav' only; no Sales Navigator route is called (no /bind, /ack, /runs);
+ *   - LinkedIn account connection, extraction and both engines are shown "Not available" with reasons, never "Ready";
+ *   - no acknowledgement, list input or Extract under the stop (round 30 P0-1 unchanged);
+ *   - CONTROL: a signed-in extension for THIS company shows Ready for pairing/connectivity (the "action needed"
+ *     assertions are not vacuous), and a session for ANOTHER company is not treated as signed in.
+ */
+import React from 'react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import '@testing-library/jest-dom';
+
+const mockApiFetch = jest.fn();
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { default: SalesNavReadinessPanel } = require('../../../components/prospects/salesnav/SalesNavReadinessPanel');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { default: SalesNavExtract } = require('../../../components/prospects/salesnav/SalesNavExtract');
+
+const COMPANY = '11111111-2222-4333-8444-555555555555';
+const OTHER = '99999999-2222-4333-8444-555555555555';
+const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' };
+const STOP_READINESS = {
+  providerAuthorisation: { extension: false, playwright: false },
+  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft', governanceMode: 'off' },
+  engines: {
+    chrome: { status: 'unavailable', reasons: ['legal_not_cleared', 'governance_off', 'provider_agreement_draft'] },
+    playwright: { status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'] },
+  },
+};
+const stopSetup = { transport: 'extension', ack: ACK, acked: false, gate: { allowed: false, reason: 'legal_not_cleared' }, bound: false, readiness: STOP_READINESS };
+const ext = (orgId: string | null, isAuthenticated: boolean, signedOut: unknown = null) =>
+  ({ detected: true, version: '1.0.2', runtimeId: 'r', auth: { isAuthenticated, orgId, userId: 'u' }, signedOut });
+const tone = (id: string) => screen.getByTestId(`readiness-${id}`).getAttribute('data-tone');
+
+describe('SalesNavReadinessPanel under the legal stop', () => {
+  it('extension not detected: install is the action; nothing is offered to pair; every provider capability Not available', async () => {
+    const probe = jest.fn(async () => ({ detected: false }));
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={probe} />);
+    await waitFor(() => expect(tone('extension')).toBe('action'));
+    expect(probe).toHaveBeenCalledWith('salesnav');
+    expect(tone('pairing')).toBe('unavailable');
+    expect(screen.queryByTestId('readiness-pair')).toBeNull();
+    for (const id of ['account', 'agreement', 'authorisation', 'chrome', 'playwright']) expect(tone(id)).toBe('unavailable');
+    expect(within(screen.getByTestId('readiness-playwright')).getByText(/managed browser is switched off/)).toBeInTheDocument();
+    expect(within(screen.getByTestId('readiness-chrome')).getByText(/not completed its legal review/)).toBeInTheDocument();
+    expect(screen.getByTestId('salesnav-readiness')).not.toHaveTextContent(/\bReady\b/);
+  });
+
+  it('installed but not signed in: pairing is offered for product salesnav; success re-checks; no LinkedIn account step', async () => {
+    const probe = jest.fn()
+      .mockResolvedValueOnce(ext(null, false, { code: 'SIGNED_OUT', at: 1 }))
+      .mockResolvedValueOnce(ext(COMPANY, true));
+    const pair = jest.fn(async () => ({ success: true }));
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={probe} pair={pair} />);
+    await waitFor(() => expect(tone('pairing')).toBe('action'));
+    expect(screen.getByTestId('readiness-signed-out')).toHaveTextContent('signed out from its own menu');
+    expect(within(screen.getByTestId('readiness-extension')).getByText(/version 1\.0\.2/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await waitFor(() => expect(pair).toHaveBeenCalledWith(COMPANY, 'salesnav'));
+    expect(await screen.findByRole('status')).toHaveTextContent('Nothing was read from LinkedIn');
+    await waitFor(() => expect(tone('pairing')).toBe('ready'));
+    expect(tone('connectivity')).toBe('ready');
+    expect(tone('membership')).toBe('ready');
+    expect(tone('account')).toBe('unavailable');                       // still stopped after pairing
+    expect(tone('chrome')).toBe('unavailable');
+  });
+
+  it('CONTROL: a session for ANOTHER company is not "signed in here" - the action is to sign in for this company', async () => {
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={async () => ext(OTHER, true)} />);
+    await waitFor(() => expect(tone('pairing')).toBe('action'));
+    expect(screen.getByTestId('readiness-pair')).toHaveTextContent('for this company');
+    expect(tone('connectivity')).toBe('action');
+  });
+
+  it('membership removed: the membership row says so and is an action, not "Ready"', async () => {
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={async () => ext(null, false, { code: 'MEMBERSHIP_REMOVED' })} />);
+    await waitFor(() => expect(tone('membership')).toBe('action'));
+    expect(screen.getByTestId('readiness-membership')).toHaveTextContent('Company Admin');
+  });
+
+  it('a failed pairing is an alert, and nothing reports signed in', async () => {
+    const pair = jest.fn(async () => { throw new Error('timeout'); });
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={async () => ext(null, false)} pair={pair} />);
+    fireEvent.click(await screen.findByTestId('readiness-pair'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Is it installed');
+    expect(tone('pairing')).toBe('action');
+  });
+
+  it('an older server without readiness: provider rows say "couldn\'t check", never Ready or Not available', async () => {
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={undefined} bound={null} probe={async () => ({ detected: false })} />);
+    await waitFor(() => expect(tone('extension')).toBe('action'));
+    for (const id of ['account', 'agreement', 'authorisation', 'chrome', 'playwright']) expect(tone(id)).toBe('unknown');
+  });
+
+  it('CONTROL: decided_at_submission is "Information", never "Ready"', async () => {
+    const r = { ...STOP_READINESS, providerAuthorisation: { extension: true, playwright: true },
+      engines: { chrome: { status: 'decided_at_submission', reasons: [] }, playwright: { status: 'decided_at_submission', reasons: [] } } };
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={r} bound={true} probe={async () => ext(COMPANY, true)} />);
+    await waitFor(() => expect(tone('chrome')).toBe('info'));
+    expect(tone('playwright')).toBe('info');
+    expect(tone('authorisation')).toBe('ready');                       // the legal switch IS a cleared fact here
+  });
+});
+
+describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () => {
+  let posted: any[] = [];
+  beforeEach(() => {
+    mockApiFetch.mockReset(); posted = [];
+    (global as any).fetch = jest.fn(async () => ({ ok: true, status: 200, json: async () => ({ success: true, data: { claim_code: 'CLAIM-1' } }) }));
+    jest.spyOn(window, 'postMessage').mockImplementation(((msg: any) => { posted.push(msg); }) as never);
+  });
+  afterEach(() => { (window.postMessage as any).mockRestore?.(); });
+  const reply = (data: unknown) => act(async () => { window.dispatchEvent(new MessageEvent('message', { data, source: window })); });
+
+  it('shows readiness + the stopped explanation; no Accept, list input or Extract; the status probe is addressed to salesnav only', async () => {
+    mockApiFetch.mockResolvedValue(json(200, stopSetup));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    expect(await screen.findByTestId('salesnav-readiness')).toBeInTheDocument();
+    expect(screen.getByTestId('salesnav-stopped')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByTestId('ack-text')).toBeNull();
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]).toEqual({ type: 'OMNIVYRA_EXTENSION_STATUS_REQUEST', product: 'salesnav' });
+    // an engagement / combined reply is not the Sales Navigator extension
+    await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'linkedin_engagement', data: { success: true, version: '1.5.4', auth: { isAuthenticated: true, orgId: COMPANY } } });
+    await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'combined', data: { success: true, version: '1.5.1', auth: { isAuthenticated: true, orgId: COMPANY } } });
+    expect(tone('extension')).toBe('unknown');                          // still waiting for THE salesnav reply
+    await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav', data: { success: true, version: '1.0.2', auth: { isAuthenticated: false } } });
+    await waitFor(() => expect(tone('extension')).toBe('ready'));
+    expect(tone('pairing')).toBe('action');
+  });
+
+  it('pairing from the stopped page: a claim code for salesnav only; the only API calls are setup reads (no /bind, /ack, /runs)', async () => {
+    mockApiFetch.mockResolvedValue(json(200, stopSetup));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    await waitFor(() => expect(posted).toHaveLength(1));
+    await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav', data: { success: true, version: '1.0.2', auth: { isAuthenticated: false } } });
+    fireEvent.click(await screen.findByTestId('readiness-pair'));
+    await waitFor(() => expect(posted.some((m) => m.type === 'OMNIVYRA_CLAIM_CODE')).toBe(true));
+    expect(posted.find((m) => m.type === 'OMNIVYRA_CLAIM_CODE')).toEqual({ type: 'OMNIVYRA_CLAIM_CODE', product: 'salesnav', data: { claim_code: 'CLAIM-1' } });
+    await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'salesnav', data: { success: true } });
+    expect(await screen.findByRole('status')).toHaveTextContent('signed in to Omnivyra for this company');
+    expect((global as any).fetch).toHaveBeenCalledWith('/api/extension/bootstrap', expect.objectContaining({ method: 'POST' }));
+    expect(mockApiFetch.mock.calls.map((c) => c[0]).every((u: string) => u.startsWith('/api/salesnav/setup'))).toBe(true);
+  });
+});

@@ -1,0 +1,140 @@
+/**
+ * Owner 2026-12-01: the Sales Navigator page shows each capability's REAL readiness (readiness.ts via GET /setup).
+ *   - under the legal stop every engine is 'unavailable' and names legal_not_cleared; the managed browser also names
+ *     the hard login block; TPIG off and a draft agreement are named for both;
+ *   - nothing is ever "available": with every known blocker cleared the answer is 'decided_at_submission' (CONTROL:
+ *     proves the 'unavailable' assertions are not vacuous);
+ *   - an unreadable gate / catalogue is never cleared;
+ *   - the repository's real Sales Navigator agreement is a DRAFT today (pins the current state, so an accidental
+ *     'approved' commit is noticed);
+ *   - GET /setup carries `readiness` with NO extra read (the gate and ack readers are called exactly once each).
+ */
+import { buildSalesNavReadiness, salesNavProviderAgreementStatus } from '../../services/salesNav/readiness';
+import { setupHandler, type SalesNavUiDeps } from '../../apiHandlers/salesNav/uiRoutes';
+import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { fakeDb } from '../helpers/salesNavFakeDb';
+
+const STOP = { allowed: false, reason: 'legal_not_cleared' };
+const OPEN = { allowed: true, reason: 'cleared' };
+const notice = { noticeWordingStatus: 'placeholder', noticeAccepted: false };
+
+describe('buildSalesNavReadiness', () => {
+  it('legal stop (switches unset): both engines unavailable, legal first; Playwright also names the login block', () => {
+    const r = buildSalesNavReadiness({ extensionGate: STOP, ...notice }, { env: {}, rpaLoginDisabled: true, providerAgreement: () => 'draft' });
+    expect(r.providerAuthorisation).toEqual({ extension: false, playwright: false });
+    expect(r.engines.chrome).toEqual({ status: 'unavailable', reasons: ['legal_not_cleared', 'governance_off', 'provider_agreement_draft'] });
+    expect(r.engines.playwright).toEqual({
+      status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'],
+    });
+    expect(r.customerAgreement).toEqual({ notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft', governanceMode: 'off' });
+  });
+
+  it("only the exact 'true' clears a legal switch ('TRUE', '1', ' true' do not)", () => {
+    for (const v of ['TRUE', '1', ' true', 'yes', '']) {
+      const r = buildSalesNavReadiness({ extensionGate: OPEN, ...notice },
+        { env: { SALESNAV_EXTENSION_LEGAL_CLEARED: v, SALESNAV_RPA_LEGAL_CLEARED: v }, rpaLoginDisabled: false, providerAgreement: () => 'approved' });
+      expect(r.providerAuthorisation).toEqual({ extension: false, playwright: false });
+      expect(r.engines.chrome.reasons).toContain('legal_not_cleared');
+    }
+  });
+
+  it('CONTROL: every known blocker cleared -> decided_at_submission with no reasons (never "available")', () => {
+    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' };
+    const r = buildSalesNavReadiness({ extensionGate: OPEN, noticeWordingStatus: 'final', noticeAccepted: true },
+      { env, rpaLoginDisabled: false, providerAgreement: () => 'approved' });
+    expect(r.engines.chrome).toEqual({ status: 'decided_at_submission', reasons: [] });
+    expect(r.engines.playwright).toEqual({ status: 'decided_at_submission', reasons: [] });
+    expect(JSON.stringify(r)).not.toMatch(/"available"/);
+  });
+
+  it('the route gate reasons map to the closed set; an unreadable or missing gate is never cleared', () => {
+    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'observe' };
+    const reasonsFor = (gate: { allowed: boolean; reason: string } | null) =>
+      buildSalesNavReadiness({ extensionGate: gate, ...notice }, { env, rpaLoginDisabled: true, providerAgreement: () => 'approved' }).engines.chrome.reasons;
+    expect(reasonsFor({ allowed: false, reason: 'tenant_flag_off:salesnav_extraction' })).toEqual(['tenant_flag_off']);
+    expect(reasonsFor({ allowed: false, reason: 'ack_missing' })).toEqual(['notice_not_accepted']);
+    expect(reasonsFor({ allowed: false, reason: 'ack_text_changed' })).toEqual(['notice_not_accepted']);
+    expect(reasonsFor({ allowed: false, reason: 'flag_unreadable:salesnav_extraction' })).toEqual(['gate_not_checked']);
+    expect(reasonsFor({ allowed: false, reason: 'something_new' })).toEqual(['gate_not_checked']);
+    expect(reasonsFor(null)).toEqual(['gate_not_checked']);
+    expect(reasonsFor(OPEN)).toEqual([]);                                  // control
+  });
+
+  it('an unregistered agreement / unreadable catalogue is provider_agreement_unavailable, never approved', () => {
+    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' };
+    const r = buildSalesNavReadiness({ extensionGate: OPEN, ...notice }, { env, rpaLoginDisabled: true, providerAgreement: () => 'unavailable' });
+    expect(r.engines.chrome).toEqual({ status: 'unavailable', reasons: ['provider_agreement_unavailable'] });
+  });
+
+  it('the repository Sales Navigator agreement is a DRAFT today, so the default readiness can never open an engine', () => {
+    expect(salesNavProviderAgreementStatus()).toBe('draft');
+    const r = buildSalesNavReadiness({ extensionGate: OPEN, ...notice },
+      { env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, rpaLoginDisabled: false });
+    expect(r.engines.chrome.reasons).toEqual(['provider_agreement_draft']);
+  });
+
+  it('the deployed login block is on: by default the managed browser always names it', () => {
+    const r = buildSalesNavReadiness({ extensionGate: OPEN, ...notice },
+      { env: { SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, providerAgreement: () => 'approved' });
+    expect(r.engines.playwright).toEqual({ status: 'unavailable', reasons: ['browser_login_disabled'] });
+  });
+});
+
+describe('GET /setup carries readiness', () => {
+  function call(query: Record<string, string>) {
+    const res: any = { _status: 0, _json: undefined as any, _headers: {} as Record<string, string> };
+    res.status = (c: number) => { res._status = c; return res; };
+    res.json = (b: unknown) => { res._json = b; return res; };
+    res.setHeader = (k: string, v: string) => { res._headers[k] = v; };
+    return { req: { method: 'GET', query } as any, res };
+  }
+
+  it('under the legal stop: 200 with the stop in the gate AND in readiness; one gate read, one ack read, nothing else', async () => {
+    const db = fakeDb();
+    const gate = jest.fn(async () => STOP);
+    const readAck = jest.fn(async () => null);
+    const deps: SalesNavUiDeps = {
+      requireTenant: (async () => ({ userId: 'user-a' })) as never,
+      gate, readAck,
+      store: { table: db.table } as never,
+      readiness: { env: {}, rpaLoginDisabled: true, providerAgreement: () => 'draft' },
+    };
+    const { req, res } = call({ companyId: 'org-a', transport: 'extension' });
+    await setupHandler(req, res, deps);
+    expect(res._status).toBe(200);
+    expect(res._json.gate).toEqual(STOP);
+    expect(res._json.readiness.engines.chrome.status).toBe('unavailable');
+    expect(res._json.readiness.engines.chrome.reasons[0]).toBe('legal_not_cleared');
+    expect(res._json.readiness.engines.playwright.reasons).toContain('browser_login_disabled');
+    expect(res._json.readiness.customerAgreement.notice).toEqual({ wordingStatus: SALESNAV_RESTRICTION_ACK.status, accepted: false });
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(readAck).toHaveBeenCalledTimes(1);
+  });
+
+  it('an unreadable ack ledger stays null in readiness too (never "not accepted")', async () => {
+    const db = fakeDb();
+    const deps: SalesNavUiDeps = {
+      requireTenant: (async () => ({ userId: 'user-a' })) as never,
+      gate: async () => STOP, readAck: async () => 'unreadable' as const,
+      store: { table: db.table } as never,
+      readiness: { env: {}, rpaLoginDisabled: true, providerAgreement: () => 'draft' },
+    };
+    const { req, res } = call({ companyId: 'org-a' });
+    await setupHandler(req, res, deps);
+    expect(res._json.acked).toBeNull();
+    expect(res._json.readiness.customerAgreement.notice.accepted).toBeNull();
+  });
+
+  it('a non-extension transport: the chrome row is not computed from that transport gate (gate_not_checked, never cleared)', async () => {
+    const db = fakeDb();
+    const deps: SalesNavUiDeps = {
+      requireTenant: (async () => ({ userId: 'user-a' })) as never,
+      gate: async () => OPEN, readAck: async () => null,
+      store: { table: db.table } as never,
+      readiness: { env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, rpaLoginDisabled: true, providerAgreement: () => 'approved' },
+    };
+    const { req, res } = call({ companyId: 'org-a', transport: 'rpa' });
+    await setupHandler(req, res, deps);
+    expect(res._json.readiness.engines.chrome).toEqual({ status: 'unavailable', reasons: ['gate_not_checked'] });
+  });
+});

@@ -1,0 +1,122 @@
+/**
+ * Sales Navigator INTEGRATION READINESS (owner 2026-12-01: "display the actual integration readiness status; do not
+ * represent an unavailable capability as operational").
+ *
+ * PURE and READ-ONLY: it composes what the server already knows WITHOUT a new database read and without changing any
+ * switch - the legal switches (gate.ts), the managed-browser login block (rpaLoginBlock.ts, owner decision #17), the
+ * TPIG mode and the repository's provider-agreement status (TPIG catalogue), and the extension route gate the setup
+ * route has just evaluated.
+ *
+ * It NEVER says an engine is available. An engine is either 'unavailable' (with every reason this module can prove)
+ * or 'decided_at_submission' (no blocker is known here; the Runtime Control Tower decides when a list is submitted,
+ * after the per-company agreement, flags, worker and session reads this module deliberately does not make).
+ */
+import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
+import { getAgreementCatalogue, resolveAgreement, resolveProvider } from '../tpig/agreementCatalogue';
+import { tpigEnforcementMode, type TpigEnforcementMode } from '../tpig/governanceService';
+import { SALESNAV_TPIG_PROVIDER_KEY } from '../tpig/salesNavTpigCondition';
+import type { SalesNavGateDecision } from './contract';
+import { salesNavLegalCleared } from './gate';
+
+/** Closed set: the UI maps each to fixed words. */
+export type SalesNavReadinessReason =
+  | 'legal_not_cleared'              // SALESNAV_<T>_LEGAL_CLEARED is not exactly 'true'
+  | 'tenant_flag_off'                // the company's Sales Navigator flags are off
+  | 'notice_not_accepted'            // the LinkedIn notice is not accepted at its current version
+  | 'gate_not_checked'               // the route gate could not be read (never "allowed")
+  | 'governance_off'                 // TPIG mode is off: the Control Tower never opens an engine
+  | 'provider_agreement_draft'       // the Sales Navigator integration agreement is a draft (cannot be accepted)
+  | 'provider_agreement_unavailable' // no agreement text is registered / the catalogue could not be read
+  | 'browser_login_disabled';        // managed-browser (Playwright) logins are hard-disabled (decision #17)
+
+export interface SalesNavEngineReadiness {
+  readonly status: 'unavailable' | 'decided_at_submission';
+  readonly reasons: readonly SalesNavReadinessReason[];
+}
+
+export interface SalesNavReadiness {
+  /** Has Omnivyra authorised Sales Navigator use per route (the legal switches)? */
+  readonly providerAuthorisation: { readonly extension: boolean; readonly playwright: boolean };
+  readonly customerAgreement: {
+    /** The LinkedIn notice's wording status ('placeholder' until counsel) and whether this company accepted it. */
+    readonly notice: { readonly wordingStatus: string; readonly accepted: boolean | null };
+    /** The TPIG Sales Navigator integration agreement text, as registered in the repository. */
+    readonly providerAgreement: 'approved' | 'draft' | 'unavailable';
+    readonly governanceMode: TpigEnforcementMode;
+  };
+  readonly engines: { readonly chrome: SalesNavEngineReadiness; readonly playwright: SalesNavEngineReadiness };
+}
+
+export interface SalesNavReadinessInput {
+  /** The extension route gate (salesNavRouteGate for transport 'extension'), or null when it was not evaluated. */
+  readonly extensionGate: SalesNavGateDecision | null;
+  readonly noticeWordingStatus: string;
+  readonly noticeAccepted: boolean | null;
+}
+
+export interface SalesNavReadinessDeps {
+  readonly env?: Record<string, string | undefined>;
+  readonly rpaLoginDisabled?: boolean;
+  /** Tests only: the provider agreement status (default: the repository catalogue). */
+  readonly providerAgreement?: () => 'approved' | 'draft' | 'unavailable';
+}
+
+export function salesNavProviderAgreementStatus(): 'approved' | 'draft' | 'unavailable' {
+  try {
+    const c = getAgreementCatalogue();
+    const p = resolveProvider(c, SALESNAV_TPIG_PROVIDER_KEY);
+    const a = p ? resolveAgreement(c, p.agreementId) : null;
+    if (!a) return 'unavailable';
+    return a.status === 'approved' ? 'approved' : 'draft';
+  } catch {
+    return 'unavailable';                              // a catalogue that cannot be read is never "approved"
+  }
+}
+
+function gateReasons(gate: SalesNavGateDecision | null): SalesNavReadinessReason[] {
+  if (!gate) return ['gate_not_checked'];
+  if (gate.allowed === true) return [];
+  const r = String(gate.reason ?? '');
+  if (r === 'legal_not_cleared') return ['legal_not_cleared'];
+  if (r.startsWith('tenant_flag_off')) return ['tenant_flag_off'];
+  if (r === 'ack_missing' || r === 'ack_text_changed') return ['notice_not_accepted'];
+  return ['gate_not_checked'];                         // flag_unreadable / ack_unreadable / anything unknown
+}
+
+export function buildSalesNavReadiness(input: SalesNavReadinessInput, deps: SalesNavReadinessDeps = {}): SalesNavReadiness {
+  const env = deps.env ?? process.env;
+  const extensionLegal = salesNavLegalCleared('extension', env);
+  const playwrightLegal = salesNavLegalCleared('rpa', env);
+  const mode = tpigEnforcementMode(env);
+  const agreement = (deps.providerAgreement ?? salesNavProviderAgreementStatus)();
+  const loginDisabled = deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED;
+
+  const governance: SalesNavReadinessReason[] = [];
+  if (mode === 'off') governance.push('governance_off');
+  if (agreement === 'draft') governance.push('provider_agreement_draft');
+  if (agreement === 'unavailable') governance.push('provider_agreement_unavailable');
+
+  // The extension gate already reports legal_not_cleared first; keep the legal reason even if the gate was not read.
+  const chrome = Array.from(new Set<SalesNavReadinessReason>([
+    ...(extensionLegal ? [] : ['legal_not_cleared' as const]),
+    ...gateReasons(input.extensionGate),
+    ...governance,
+  ]));
+  const playwright = Array.from(new Set<SalesNavReadinessReason>([
+    ...(playwrightLegal ? [] : ['legal_not_cleared' as const]),
+    ...(loginDisabled !== false ? ['browser_login_disabled' as const] : []),
+    ...governance,
+  ]));
+  const engine = (reasons: SalesNavReadinessReason[]): SalesNavEngineReadiness =>
+    ({ status: reasons.length ? 'unavailable' : 'decided_at_submission', reasons });
+
+  return {
+    providerAuthorisation: { extension: extensionLegal, playwright: playwrightLegal },
+    customerAgreement: {
+      notice: { wordingStatus: input.noticeWordingStatus, accepted: input.noticeAccepted },
+      providerAgreement: agreement,
+      governanceMode: mode,
+    },
+    engines: { chrome: engine(chrome), playwright: engine(playwright) },
+  };
+}
