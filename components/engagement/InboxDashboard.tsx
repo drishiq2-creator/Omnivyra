@@ -18,6 +18,7 @@ import { useEngagementInbox } from '@/hooks/useEngagementInbox';
 import { usePlatformCounts } from '@/hooks/usePlatformCounts';
 import { useWorkQueue } from '@/hooks/useWorkQueue';
 import { useCompanyIntegrations } from '@/hooks/useCompanyIntegrations';
+import { buildEngagementTabPlatforms } from '@/lib/engagement/engagementTabPlatforms';
 import { useEngagementMessages } from '@/hooks/useEngagementMessages';
 import { useReply } from '@/hooks/useReply';
 import {
@@ -114,7 +115,17 @@ function InboxDashboardComponent({
     loading: workQueueLoading,
     refresh: refreshWorkQueue,
   } = useWorkQueue(organizationId);
-  const { platforms: integrations } = useCompanyIntegrations(organizationId);
+  const {
+    platforms: integrations,
+    reconnectPlatforms: reconnectIntegrations,
+    error: integrationsError,
+    refresh: refreshIntegrations,
+  } = useCompanyIntegrations(organizationId);
+  // UAT-001: parked platforms are shown with a "reconnect" notice instead of silently disappearing.
+  const reconnectPlatformSlugs = useMemo(
+    () => Array.from(new Set(reconnectIntegrations.map((integration) => normalizePlatform(integration.platform)).filter(Boolean))),
+    [reconnectIntegrations]
+  );
   const connectedPlatformSlugs = useMemo(
     () => Array.from(
       new Set(
@@ -331,6 +342,16 @@ function InboxDashboardComponent({
       })),
     };
   }, [needsResponseQueueItems, postThreads]);
+  // UAT-001: LinkedIn is the Engagement Center's primary platform - it always has a tab, even when it is not
+  // connected or needs reconnecting, so it never silently disappears. Connected counts stay honest (connected only).
+  const { slugs: tabPlatformSlugs, state: tabConnectionState } = useMemo(
+    () => buildEngagementTabPlatforms({
+      connected: connectedPlatformSlugs,
+      reconnect: reconnectPlatformSlugs,
+      readFailed: Boolean(integrationsError),
+    }),
+    [connectedPlatformSlugs, reconnectPlatformSlugs, integrationsError]
+  );
   const actionableThreads = queueCounts.needsResponse;
   const connectedPlatformsCount = connectedPlatformSlugs.length;
   const connectedPlatformSet = useMemo(
@@ -680,6 +701,12 @@ function InboxDashboardComponent({
   return (
     <div className={`flex h-full flex-col ${className}`}>
       <InboxHeader
+        platformConnections={{
+          reconnectPlatforms: reconnectPlatformSlugs,
+          notConnectedPlatforms: Object.keys(tabConnectionState).filter((slug) => tabConnectionState[slug] === 'not_connected'),
+          error: integrationsError,
+          onRetry: () => { void refreshIntegrations(); },
+        }}
         queueStats={{
           activeQueueFilter,
           actionableThreads,
@@ -748,7 +775,8 @@ function InboxDashboardComponent({
           selectedPlatform,
           onSelectPlatform: handleSelectPlatform,
           workQueue: clientWorkQueue as typeof workQueue,
-          platforms: connectedPlatformSlugs,
+          platforms: tabPlatformSlugs,
+          connectionState: tabConnectionState,
           loading: countsLoading || workQueueLoading,
         }}
         platformHealth={{

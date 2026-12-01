@@ -101,6 +101,11 @@ export interface PlatformTabsProps {
   workQueue?: { platforms: PlatformWorkItem[] };
   /** Configured platform slugs for company. When provided, only these + All shown. When empty [], only All. */
   platforms?: string[];
+  /**
+   * UAT-001: platforms shown as a tab although they are not connected - 'reconnect' (the provider rejected the saved
+   * sign-in) or 'not_connected'. The tab carries a visible badge so it never reads as a working connection.
+   */
+  connectionState?: Record<string, 'reconnect' | 'not_connected'>;
   loading?: boolean;
   className?: string;
 }
@@ -111,6 +116,7 @@ export const PlatformTabs = React.memo(function PlatformTabs({
   onSelectPlatform,
   workQueue,
   platforms: integratedPlatforms,
+  connectionState,
   loading = false,
   className = '',
 }: PlatformTabsProps) {
@@ -141,6 +147,14 @@ export const PlatformTabs = React.memo(function PlatformTabs({
               >
                 {slug && slug !== 'all' ? <PlatformIcon platform={slug} size={14} /> : null}
                 <span>{label}</span>
+                {connectionState?.[slug] ? (
+                  <span
+                    data-testid={`tab-connection-${slug}`}
+                    className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+                  >
+                    {connectionState[slug] === 'reconnect' ? 'Reconnect' : 'Not connected'}
+                  </span>
+                ) : null}
                 {c.thread_count > 0 && (
                   <span className="text-xs text-slate-500">({c.thread_count})</span>
                 )}

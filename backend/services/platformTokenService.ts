@@ -187,26 +187,18 @@ export const getToken = async (
 export async function getPlatformsWithTokensForOrg(
   organization_id: string,
 ): Promise<string[]> {
-  const platforms = new Set<string>();
-
-  const { data: roleRows } = await ownedDbTable('user_company_roles')
-    .select('user_id')
-    .eq('company_id', organization_id)
-    .eq('status', 'active');
-  const userIds = (roleRows ?? []).map((r: { user_id: string }) => r.user_id).filter(Boolean);
+  const userIds = await activeOrgUserIds(organization_id);
   if (userIds.length === 0) return [];
 
-  const { data: saRows } = await ownedDbTable('social_accounts')
+  const { data: saRows, error } = await ownedDbTable('social_accounts')
     .select('platform')
     .in('user_id', userIds)
     .eq('is_active', true)
     .or(`company_id.eq.${organization_id},company_id.is.null`)
     .not('access_token', 'is', null);
-  for (const r of saRows ?? []) {
-    if (r.platform) platforms.add(normalizePlatform(r.platform));
-  }
-
-  return Array.from(platforms).sort();
+  // UAT-001: a failed read is not "no platforms connected" - throw so callers answer an error, not an empty list.
+  if (error) throw new Error(`social_accounts read failed: ${error.message}`);
+  return platformSet(saRows);
 }
 
 /**
@@ -218,26 +210,56 @@ export async function getPlatformsWithTokensForOrg(
 export async function getPlatformsWithActiveSocialAccountsForOrg(
   organization_id: string,
 ): Promise<string[]> {
-  const platforms = new Set<string>();
-
-  const { data: roleRows } = await ownedDbTable('user_company_roles')
-    .select('user_id')
-    .eq('company_id', organization_id)
-    .eq('status', 'active');
-  const userIds = (roleRows ?? []).map((r: { user_id: string }) => r.user_id).filter(Boolean);
+  const userIds = await activeOrgUserIds(organization_id);
   if (userIds.length === 0) return [];
 
-  const { data: saRows } = await ownedDbTable('social_accounts')
+  const { data: saRows, error } = await ownedDbTable('social_accounts')
     .select('platform')
     .in('user_id', userIds)
     .eq('is_active', true)
     .or(`company_id.eq.${organization_id},company_id.is.null`)
     .not('platform_user_id', 'like', 'planning_%');
+  if (error) throw new Error(`social_accounts read failed: ${error.message}`);
+  return platformSet(saRows);
+}
 
-  for (const r of saRows ?? []) {
+/**
+ * UAT-001: platforms whose account was PARKED for reconnection - markSocialAccountNeedsReauth sets is_active=false
+ * and keeps the stored credential, whereas a user disconnect (DELETE /api/accounts/[platform]) also clears
+ * access_token. So "inactive + credential still stored" is exactly "needs reconnect", never "user disconnected".
+ * Callers subtract the active platforms (another user of the org may still have that platform connected).
+ */
+export async function getPlatformsNeedingReconnectForOrg(
+  organization_id: string,
+): Promise<string[]> {
+  const userIds = await activeOrgUserIds(organization_id);
+  if (userIds.length === 0) return [];
+
+  const { data: saRows, error } = await ownedDbTable('social_accounts')
+    .select('platform')
+    .in('user_id', userIds)
+    .eq('is_active', false)
+    .or(`company_id.eq.${organization_id},company_id.is.null`)
+    .not('access_token', 'is', null)
+    .not('platform_user_id', 'like', 'planning_%');
+  if (error) throw new Error(`social_accounts read failed: ${error.message}`);
+  return platformSet(saRows);
+}
+
+async function activeOrgUserIds(organization_id: string): Promise<string[]> {
+  const { data: roleRows, error } = await ownedDbTable('user_company_roles')
+    .select('user_id')
+    .eq('company_id', organization_id)
+    .eq('status', 'active');
+  if (error) throw new Error(`user_company_roles read failed: ${error.message}`);
+  return (roleRows ?? []).map((r: { user_id: string }) => r.user_id).filter(Boolean);
+}
+
+function platformSet(rows: Array<{ platform?: string | null }> | null): string[] {
+  const platforms = new Set<string>();
+  for (const r of rows ?? []) {
     if (r.platform) platforms.add(normalizePlatform(r.platform));
   }
-
   return Array.from(platforms).sort();
 }
 

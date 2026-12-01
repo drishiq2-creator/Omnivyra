@@ -4,8 +4,11 @@
  *
  * OPT-005 Phase 1: backed by SWR — shared cache entry per org (this data
  * changes only on connect/disconnect; TTL-bounded staleness accepted, same
- * as the OPT-002 assessment). Public signature unchanged; error → [] parity
- * with the previous hand-rolled hook.
+ * as the OPT-002 assessment). On error, `platforms` stays [] AND `error` is
+ * set - callers must render the error, never treat [] as "nothing connected".
+ *
+ * UAT-001: `reconnectPlatforms` = platforms parked for reconnection (the
+ * provider rejected the saved credential), so they are shown, not hidden.
  */
 
 import { useCallback } from 'react';
@@ -46,6 +49,7 @@ function errorMessage(error: unknown, fallback: string): string {
 
 export function useCompanyIntegrations(organizationId: string): {
   platforms: CompanyIntegration[];
+  reconnectPlatforms: CompanyIntegration[];
   loading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
@@ -57,20 +61,24 @@ export function useCompanyIntegrations(organizationId: string): {
       }).toString()}`
     : null;
 
-  const { data, error, isValidating, mutate } = useSWR<{ platforms?: string[] }>(key);
+  const { data, error, isValidating, mutate } = useSWR<{ platforms?: string[]; reconnect_platforms?: string[] }>(key);
 
   const refresh = useCallback(async () => {
     await mutate();
   }, [mutate]);
 
-  const list = !error && Array.isArray(data?.platforms) ? data.platforms : [];
-  const platforms: CompanyIntegration[] = list.map((p: string) => ({
+  const toIntegration = (p: string): CompanyIntegration => ({
     platform: (p || '').toLowerCase().trim(),
     label: PLATFORM_LABELS[(p || '').toLowerCase().trim()] || p || 'Unknown',
-  }));
+  });
+  const list = !error && Array.isArray(data?.platforms) ? data.platforms : [];
+  const platforms: CompanyIntegration[] = list.map(toIntegration);
+  const reconnectList = !error && Array.isArray(data?.reconnect_platforms) ? data.reconnect_platforms : [];
+  const reconnectPlatforms: CompanyIntegration[] = reconnectList.map(toIntegration);
 
   return {
     platforms,
+    reconnectPlatforms,
     loading: isValidating,
     error: error ? errorMessage(error, 'Failed to fetch integrations') : null,
     refresh,
