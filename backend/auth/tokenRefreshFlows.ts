@@ -408,7 +408,7 @@ export async function refreshPlatformToken(
   try {
     // This call's own note (AsyncLocalStorage): an overlapping refresh of the same
     // account can neither read nor set it.
-    const { result: refreshed, timedOut } = await runWithRefreshNote(() => refresher(socialAccountId, currentToken));
+    const { result: refreshed, timedOut, providerError } = await runWithRefreshNote(() => refresher(socialAccountId, currentToken));
     if (refreshed) {
       await safeRecord(socialAccountId, 'success', null);
       return refreshed;
@@ -416,6 +416,13 @@ export async function refreshPlatformToken(
     if (timedOut) {
       // D2 policy: recorded as a timeout, which never consumes the reauth ceiling.
       await safeRecord(socialAccountId, 'failed', REFRESH_TIMEOUT_ERROR);
+      return null;
+    }
+    if (providerError) {
+      // SH-6: the provider's own structural verdict, noted by the refresher's catch. The
+      // recorder classifies it: invalid_grant -> PROVIDER_REAUTH_REQUIRED + park at once;
+      // invalid_client -> REFRESH_FAILED_FATAL (operator alert, no park).
+      await safeRecord(socialAccountId, 'failed', providerError);
       return null;
     }
     // The refresher swallowed its own provider error and returned null, so the
@@ -615,14 +622,12 @@ export async function refreshExpiringSocialAccountsForCompany(
           if (refreshed?.access_token) {
             summary.refreshed++;
           } else {
-            // A refresh token EXISTED and still produced nothing — the provider
-            // rejected it. Same terminal condition as the X branch above, so the
-            // same treatment, platform-agnostically.
+            // SH-6: null is NOT proof of rejection. refreshPlatformToken returns null for a
+            // timeout, a 5xx/network error, an empty body AND invalid_grant, and has already
+            // recorded which via recordRefreshOutcome, the one place that parks (at once on a
+            // structural invalid_grant, after RETRY_CEILING on repeated transient failure).
+            // Parking here too disconnected live accounts on one bad provider response.
             summary.errors++;
-            await markSocialAccountNeedsReauth(
-              acc.id,
-              `${acc.platform} refresh: rejected with a stored refresh credential`,
-            );
           }
         }
       } catch (err: any) {
