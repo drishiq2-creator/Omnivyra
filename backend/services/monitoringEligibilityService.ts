@@ -24,6 +24,9 @@ export const ELIGIBILITY_BLOCKER_CODES = [
   'consent_not_active',
   'consent_stale',
   'scope_insufficient',
+  // SH-8: the grant is UNKNOWN (granted_scopes NULL). Blocks exactly like scope_insufficient (fail closed),
+  // but does not claim a scope is missing.
+  'scope_unknown',
   'no_ready_source',
   'platform_unknown',
 ] as const;
@@ -79,7 +82,10 @@ export function evaluateMonitoringEligibility(
   const required = LISTENING_SCOPE_REQUIREMENTS[normalised] ?? [];
   const missing = required.filter((s) => !platformRow.granted_scopes.includes(s));
   if (missing.length > 0) {
-    blockers.push({ code: 'scope_insufficient', detail: missing.join(',') });
+    blockers.push({
+      code: platformRow.granted_scopes_known === false ? 'scope_unknown' : 'scope_insufficient',
+      detail: missing.join(','),
+    });
   }
 
   const hasReadySource = aggregate.listening_sources.some((s) => {

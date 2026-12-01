@@ -28,6 +28,7 @@ export const HEALTH_FINDING_CODES = [
   'consent_stale',
   'consent_approaching_stale',
   'revoked_scope_warning',
+  'scope_evidence_unknown',
   'orphan_capability',
   'invalid_source',
   'pending_capability_no_consent',
@@ -103,7 +104,15 @@ function findingsForPlatform(p: PlatformAggregate): HealthFinding[] {
   if (listenRow?.enabled && p.is_connected) {
     const required = LISTENING_SCOPE_REQUIREMENTS[p.platform] ?? [];
     const missing = required.filter((s) => !p.granted_scopes.includes(s));
-    if (missing.length > 0) {
+    if (missing.length > 0 && p.granted_scopes_known === false) {
+      // SH-8: no evidence of the grant is not evidence of a revoked scope. Still a warning (fail closed).
+      out.push({
+        code: 'scope_evidence_unknown',
+        severity: 'warning',
+        platform: p.platform,
+        detail: `granted scopes were not reported by the provider; reconnect to record them (required: ${missing.join(', ')})`,
+      });
+    } else if (missing.length > 0) {
       out.push({
         code: 'revoked_scope_warning',
         severity: 'warning',

@@ -55,6 +55,11 @@ export type PlatformAggregate = {
   platform: string;
   is_connected: boolean;
   granted_scopes: string[];
+  /**
+   * SH-8: false when social_accounts.granted_scopes is NULL (the provider never said what was granted) or there is
+   * no connection. granted_scopes is then [] for compatibility, but it means UNKNOWN, not "granted nothing".
+   */
+  granted_scopes_known: boolean;
   scope_version_hash: string | null;
   granted_scopes_recorded_at: string | null;
   capabilities: PlatformCapabilitySnapshot[];
@@ -280,6 +285,7 @@ export async function buildCapabilityAggregate(
     const sa = socialByPlatform.get(platform) ?? null;
     const isConnected = sa !== null;
     const grantedScopes = Array.isArray(sa?.granted_scopes) ? (sa!.granted_scopes as string[]) : [];
+    const grantedScopesKnown = Array.isArray(sa?.granted_scopes);
 
     const platformCaps = capabilitiesByPlatform.get(platform) ?? [];
     const platformConsents = consentsByPlatform.get(platform) ?? [];
@@ -339,6 +345,7 @@ export async function buildCapabilityAggregate(
       platform,
       is_connected: isConnected,
       granted_scopes: grantedScopes,
+      granted_scopes_known: grantedScopesKnown,
       scope_version_hash: sa?.scope_version_hash ?? null,
       granted_scopes_recorded_at: sa?.granted_scopes_recorded_at ?? null,
       capabilities: caps,
