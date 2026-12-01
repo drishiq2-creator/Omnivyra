@@ -149,7 +149,7 @@ describe('a heartbeat alone cannot establish authentication', () => {
     const binding: ExtensionMemberBindingPort = {
       path: 'salesnav_member_bindings', memberFor: async () => M1, boundInCompany: async () => true, bind: async () => ({ reason: 'store_unreadable' }) as never,
     };
-    const av = await eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'interactive' }, {
+    const av = await eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'interactive' }, {
       table: hb.table, now: () => T0, binding, membership: async () => ({ ok: true }) as never,
       providerAuth: async () => ({ state: 'unknown', observedAt: null, source: null }),
     });

@@ -94,7 +94,7 @@ describe('W1 availability: the extension engine is decided by D\'s eligibilityFo
     extEligibility.mockResolvedValue({ eligible: true, userId: USER, session: {} });
     const w = await world();
     expect(await submit(w.deps)).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
-    expect(extEligibility).toHaveBeenCalledWith({ organizationId: ORG, memberId: M1, mode: 'unattended' }, expect.anything());
+    expect(extEligibility).toHaveBeenCalledWith({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' }, expect.anything());   // P0-5
   });
 
   it('D ineligible (a D-only reason) -> its reason in the detail; Playwright answers rpa_login_disabled (owner #17)', async () => {
@@ -109,7 +109,7 @@ describe('W1 availability: the extension engine is decided by D\'s eligibilityFo
 describe('W1 availability: the Playwright engine is D\'s composition of A\'s worker reader', () => {
   const sessionsOk = { forMember: jest.fn(async () => ({ eligible: true as const, sessionRef: 'rpa_sessions:linkedin:m' })) };
   const read = (deps: Parameters<typeof controlTowerAvailability>[0]) =>
-    controlTowerAvailability(deps).rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'unattended' });
+    controlTowerAvailability(deps).rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' });
 
   it('worker available + tenant session eligible + login allowed (test only) -> eligible', async () => {
     expect(await read({ worker: { available: async () => true }, sessions: sessionsOk, rpaLoginDisabled: false })).toEqual({ eligible: true });

@@ -261,11 +261,15 @@ const RUN_COLUMNS = 'id, organization_id, transport, member_id, url_kind, canoni
   + 'retry_after_at, created_at, last_activity_at, closed_at, active_route, pending_page_index, pending_granted, '
   // 20270315000020: the run lease (fencing) and the Control Plane's recorded engine choice
   + 'lease_owner, lease_generation, lease_expires_at, uncertain_page_index, engine_selection_reason, '
-  + 'engine_selection_detail, engine_selected_at';
+  + 'engine_selection_detail, engine_selected_at, '
+  // P0-5: the run's user (073; written by startSalesNavRun) - the lease and legacy driving are bound to it
+  + 'initiated_by';
 
 export interface SalesNavRunRow {
   readonly id: string;
   readonly organization_id: string;
+  /** The Omnivyra user who owns the run (073 initiated_by; null on a run created without a user). P0-5. */
+  readonly initiated_by?: string | null;
   readonly transport: SalesNavTransport;
   readonly member_id: string;
   readonly url_kind: SalesNavUrlKind;

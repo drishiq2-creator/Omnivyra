@@ -87,6 +87,34 @@ describe('the legal stop: with SALESNAV_*_LEGAL_CLEARED not "true", every path i
   });
 });
 
+describe('P0-5: the extension engine is eligible only for a live session of THE RUN\'S OWN USER (stand-in adapter)', () => {
+  const gates = { extension: { allowed: true, reason: 'cleared' }, rpa: { allowed: false, reason: 'legal_not_cleared' } };
+  it('CONTROL: user A\'s own live salesnav session, bound to the run\'s member -> extension', async () => {
+    const w = await world();
+    expect(await evaluateEngineEligibility(ctx, M1, gates, w.deps, 'interactive')).toMatchObject({ engine: 'extension', reason: 'extension_eligible' });
+  });
+  it('user B, bound to the SAME member, is the only live session for user A\'s run -> NOT the extension (session_user_mismatch)', async () => {
+    const w = await world();
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER2 }, 'extension', M1, { table: w.db.table });
+    w.presence.liveSessions.mockResolvedValue([{ userId: USER2, product: 'salesnav' }]);
+    // the scenario exists: user B's session IS eligible for user B's own run
+    expect(await evaluateEngineEligibility({ organizationId: ORG, initiatedBy: USER2 }, M1, gates, w.deps, 'interactive')).toMatchObject({ engine: 'extension' });
+    expect(await evaluateEngineEligibility(ctx, M1, gates, w.deps, 'interactive'))
+      .toMatchObject({ engine: null, reason: 'customer_intervention_required', detail: 'extension:session_user_mismatch,playwright:legal_not_cleared' });
+  });
+  it('a run with no user (initiatedBy null) -> NOT the extension (run_user_unknown), no presence read', async () => {
+    const w = await world();
+    expect(await evaluateEngineEligibility({ organizationId: ORG, initiatedBy: null }, M1, gates, w.deps, 'interactive'))
+      .toMatchObject({ engine: null, detail: 'extension:run_user_unknown,playwright:legal_not_cleared' });
+    expect(w.presence.liveSessions).not.toHaveBeenCalled();
+  });
+  it('the run user\'s session of ANOTHER company is not counted (presence is read for the run\'s org only)', async () => {
+    const w = await world();
+    await evaluateEngineEligibility(ctx, M1, gates, w.deps, 'interactive');
+    expect(w.presence.liveSessions).toHaveBeenCalledWith(ORG);
+  });
+});
+
 describe('validation and identity (before any gate or run)', () => {
   it('an unsupported provider, a non-Sales-Navigator URL, a missing user or binding are refused and create nothing', async () => {
     const w = await world();
@@ -123,9 +151,18 @@ describe('engine selection (gate stubbed open)', () => {
     const w = await world();
     await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER2 }, 'extension', M2, { table: w.db.table });
     w.presence.liveSessions.mockResolvedValue([{ userId: USER2, product: 'salesnav' }]);
+    // P0-5: another user's session is never a candidate (its member is not even consulted)
     expect(await submit(w)).toMatchObject({ outcome: 'customer_intervention_required',
-      detail: 'extension:member_mismatch,playwright:rpa_login_disabled' });
+      detail: 'extension:session_user_mismatch,playwright:rpa_login_disabled' });
     expect(w.runs()[0]).toMatchObject({ status: 'queued', engine_selection_reason: 'customer_intervention_required' });
+  });
+  it('ACCOUNT MISMATCH: the run user\'s OWN live session is bound to a different member -> member_mismatch', async () => {
+    const w = await world();
+    const binding = { path: 'salesnav_member_bindings', memberFor: async (_o: string, u: string) => (u === USER ? M2 : null),
+      boundInCompany: async () => true, bind: async () => ({ reason: 'store_unreadable' }) } as never;
+    const r = await evaluateEngineEligibility(ctx, M1, { extension: { allowed: true, reason: 'cleared' }, rpa: { allowed: false, reason: 'legal_not_cleared' } },
+      { presence: w.presence, binding, store: w.store }, 'interactive');
+    expect(r).toMatchObject({ engine: null, detail: 'extension:member_mismatch,playwright:legal_not_cleared' });
   });
   it('a live session of ANOTHER product (or an unstated one) is not eligible: product must be exactly salesnav', async () => {
     const w = await world();
@@ -170,7 +207,7 @@ describe('engine selection (gate stubbed open)', () => {
     const forMember = jest.fn(async () => ({ eligible: false as const, reason: 'no_session' as const }));
     await evaluateEngineEligibility(ctx, M1, { extension: { allowed: false, reason: 'x' }, rpa: { allowed: true, reason: 'cleared' } },
       { rpaLoginDisabled: false, worker: { available: async () => true }, sessions: { forMember } });
-    expect(forMember).toHaveBeenCalledWith({ organizationId: ORG, memberId: M1 });
+    expect(forMember).toHaveBeenCalledWith({ organizationId: ORG, memberId: M1, userId: USER });   // P0-5: the run's user
   });
   it('the customer never chooses: an engine field in the submission is ignored', async () => {
     const w = await world();
