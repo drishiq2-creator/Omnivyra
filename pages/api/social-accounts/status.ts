@@ -127,10 +127,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const [{ data: inactiveScoped }, { data: inactiveLegacy }] = await Promise.all([
         supabase.from('social_accounts').select(baseSelect)
           .eq('user_id', userId).eq('is_active', false).eq('company_id', companyId)
-          .not('platform_user_id', 'like', 'planning_%'),
+          .not('platform_user_id', 'like', 'planning_%')
+          .order('updated_at', { ascending: false }),
         supabase.from('social_accounts').select(baseSelect)
           .eq('user_id', userId).eq('is_active', false).is('company_id', null)
-          .not('platform_user_id', 'like', 'planning_%'),
+          .not('platform_user_id', 'like', 'planning_%')
+          .order('updated_at', { ascending: false }),
       ]);
       for (const acc of [...(inactiveScoped || []), ...(inactiveLegacy || [])]) noteInactive(acc);
     } else {
@@ -144,7 +146,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
       const { data: inactiveAccounts } = await supabase.from('social_accounts').select(baseSelect)
         .eq('user_id', userId).eq('is_active', false)
-        .not('platform_user_id', 'like', 'planning_%');
+        .not('platform_user_id', 'like', 'planning_%')
+        .order('updated_at', { ascending: false });
       for (const acc of inactiveAccounts || []) noteInactive(acc);
     }
   }
