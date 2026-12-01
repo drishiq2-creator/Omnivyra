@@ -5,7 +5,11 @@ import { normalizePlatform } from '../constants/platforms';
 export type ScopePersistInput = {
   socialAccountId: string;
   platform: string;
-  grantedScopes: string[];
+  /**
+   * SH-8 / LI-11: null = the provider did not say (UNKNOWN). Callers must never substitute the requested set,
+   * and never `[]` (which reads as "granted nothing"). Stored as granted_scopes NULL with a NULL hash.
+   */
+  grantedScopes: string[] | null;
 };
 
 function parseScopes(raw: string | string[] | null | undefined, delimiter: RegExp): string[] {
@@ -58,10 +62,12 @@ export function computeScopeVersionHash(scopes: string[]): string {
  */
 export async function persistGrantedScopes(
   input: ScopePersistInput,
-): Promise<{ persisted: boolean; scope_version_hash: string }> {
+): Promise<{ persisted: boolean; scope_version_hash: string | null }> {
   const normalisedPlatform = normalizePlatform(input.platform);
-  const scopes = [...new Set(input.grantedScopes.map((s) => s.trim()).filter(Boolean))].sort();
-  const hash = computeScopeVersionHash(scopes);
+  const scopes = input.grantedScopes === null
+    ? null
+    : [...new Set(input.grantedScopes.map((s) => s.trim()).filter(Boolean))].sort();
+  const hash = scopes === null ? null : computeScopeVersionHash(scopes);
   const recordedAt = new Date().toISOString();
 
   try {
@@ -107,7 +113,8 @@ export async function persistGrantedScopesByPlatformUser(input: {
   companyId: string | null;
   platform: string;
   platformUserId?: string | null;
-  grantedScopes: string[];
+  /** null = UNKNOWN (see ScopePersistInput). */
+  grantedScopes: string[] | null;
 }): Promise<{ persisted: boolean; social_account_id: string | null }> {
   const platform = normalizePlatform(input.platform);
   let query = ownedDbTable('social_accounts')
