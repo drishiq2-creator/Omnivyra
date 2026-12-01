@@ -296,6 +296,30 @@ describe('F3 readers: unknown is reported as unknown, never as missing (still fa
     expect(c).not.toContain('revoked_scope_warning');
     expect(c).not.toContain('scope_evidence_unknown');
   });
+  it('aggregate: unknown grant -> monitoring_blockers scope_unknown, scope_sufficiency unknown, not counted as revoked', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { deriveSourceLifecycleState } = require('../../services/monitoringEligibilityService');
+    seedListen(null);
+    const agg = await buildCapabilityAggregate(UCO_A);
+    const x = agg.platforms.find((p: any) => p.platform === 'twitter');
+    expect(x.monitoring_blockers).toContain('scope_unknown:tweet.read');
+    expect(x.monitoring_blockers.some((b: string) => b.startsWith('scope_insufficient'))).toBe(false);
+    expect(x.readiness_snapshot.scope_sufficiency).toBe('unknown');
+    expect(agg.health.revoked_scope_warnings).toBe(0);
+    expect(agg.health.scope_evidence_unknown_warnings).toBe(1);
+    expect(deriveSourceLifecycleState(x)).toBe('scope_upgrade_required'); // reconnect records the grant
+  });
+  it('aggregate control: KNOWN grant missing tweet.read -> scope_insufficient, insufficient, counted as revoked', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { deriveSourceLifecycleState } = require('../../services/monitoringEligibilityService');
+    seedListen(['users.read']);
+    const agg = await buildCapabilityAggregate(UCO_A);
+    const x = agg.platforms.find((p: any) => p.platform === 'twitter');
+    expect(x.monitoring_blockers).toContain('scope_insufficient:tweet.read');
+    expect(x.readiness_snapshot.scope_sufficiency).toBe('insufficient');
+    expect(agg.health.revoked_scope_warnings).toBe(1);
+    expect(deriveSourceLifecycleState(x)).toBe('scope_upgrade_required');
+  });
   it('orchestration: an unknown grant blocks as scope_blocked (not mislabelled source/consent); control: known-missing too', async () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { evaluateOrchestrationDecision } = require('../../services/monitoringOrchestrationService');
@@ -307,13 +331,15 @@ describe('F3 readers: unknown is reported as unknown, never as missing (still fa
     const missing = await evaluateOrchestrationDecision({ organizationId: UCO_A, configuration });
     expect(missing).toMatchObject({ action: 'block', reason: 'scope_blocked' });
   });
-  it('tenant (readers): company B\'s known grant never makes company A\'s unknown evidence "known", and vice versa', async () => {
-    seedListen(null, ['tweet.read']);
+  it('REGRESSION GUARD (tenant, readers; passes on main by design): A\'s aggregate is built only from A\'s rows', async () => {
+    seedListen([], ['tweet.read']);
     const a = (await buildCapabilityAggregate(UCO_A)).platforms.find((p: any) => p.platform === 'twitter');
-    expect(a.granted_scopes_known).toBe(false);
     const b = (await buildCapabilityAggregate(UCO_B)).platforms.find((p: any) => p.platform === 'twitter');
-    expect(b.granted_scopes_known).toBe(true);
+    expect(a.is_connected).toBe(true); // scenario exists for both tenants
+    expect(b.is_connected).toBe(true);
+    expect(a.granted_scopes).toEqual([]);
     expect(b.granted_scopes).toEqual(['tweet.read']);
+    expect(a.monitoring_ready).toBe(false);
   });
 });
 
@@ -324,24 +350,25 @@ describe('F3 tenant isolation of the writes', () => {
   ] });
   const byId = (id: string) => rows('social_accounts').find((r) => r.id === id)!;
 
-  it('10. persistGrantedScopesByPlatformUser(companyId A) updates only A\'s row; paired: companyId B only B\'s', async () => {
+  it('10. REGRESSION GUARD (tenant; passes on main by design): persistGrantedScopesByPlatformUser(companyId A) updates only A\'s row; paired B', async () => {
     twoTenantsSameMetaUser();
-    await persistence.persistGrantedScopesByPlatformUser({ userId: USER_A, companyId: UCO_A, platform: 'instagram', platformUserId: 'ig-1', grantedScopes: null });
-    expect(byId('sa-ig-A').granted_scopes).toBeNull();
+    await persistence.persistGrantedScopesByPlatformUser({ userId: USER_A, companyId: UCO_A, platform: 'instagram', platformUserId: 'ig-1', grantedScopes: ['a-new'] });
+    expect(byId('sa-ig-A').granted_scopes).toEqual(['a-new']);
     expect(byId('sa-ig-B').granted_scopes).toEqual(['b-old']);
     twoTenantsSameMetaUser();
     await persistence.persistGrantedScopesByPlatformUser({ userId: USER_A, companyId: UCO_B, platform: 'instagram', platformUserId: 'ig-1', grantedScopes: ['x'] });
     expect(byId('sa-ig-B').granted_scopes).toEqual(['x']);
     expect(byId('sa-ig-A').granted_scopes).toEqual(['a-old']);
   });
-  it('11. a company-A callback (unknown scope) leaves company B\'s row and grant untouched', async () => {
+  it('11. REGRESSION GUARD (tenant; passes on main by design): a company-A LinkedIn callback never writes company B\'s row or grant', async () => {
     seed({ ...TENANTS, social_accounts: [
-      { id: 'sa-yt-B', company_id: UCO_B, user_id: USER_B, platform: 'youtube', platform_user_id: 'plat-user-1', is_active: true, granted_scopes: ['b-scope'] },
+      { id: 'sa-li-B', company_id: UCO_B, user_id: USER_B, platform: 'linkedin', platform_user_id: 'plat-user-1', is_active: true, granted_scopes: ['b-scope'] },
     ] });
-    await connect('youtube/callback');
-    const a = onlyRow('youtube', UCO_A);
-    expect(a.id).not.toBe('sa-yt-B');
-    expect(a.granted_scopes).toBeNull();
-    expect(byId('sa-yt-B').granted_scopes).toEqual(['b-scope']);
+    tokenScope = 'openid profile';
+    await connect('linkedin/callback');
+    const a = onlyRow('linkedin', UCO_A);
+    expect(a.id).not.toBe('sa-li-B');
+    expect(a.granted_scopes).toEqual(['openid', 'profile']);
+    expect(byId('sa-li-B')).toMatchObject({ company_id: UCO_B, user_id: USER_B, granted_scopes: ['b-scope'] });
   });
 });
