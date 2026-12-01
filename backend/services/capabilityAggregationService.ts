@@ -75,7 +75,8 @@ export type PlatformAggregate = {
   monitoring_blockers: string[];
   readiness_snapshot: {
     consent_freshness_score: number;
-    scope_sufficiency: 'sufficient' | 'insufficient' | 'not_required';
+    /** SH-8: 'unknown' = the grant was never reported (granted_scopes NULL); never shown as insufficient. */
+    scope_sufficiency: 'sufficient' | 'insufficient' | 'unknown' | 'not_required';
     source_ready: boolean;
     orchestration_eligible: boolean;
   };
@@ -102,6 +103,8 @@ export type CapabilityAggregate = {
   health: {
     stale_consents: number;
     revoked_scope_warnings: number;
+    /** SH-8: listen-enabled platforms whose grant is UNKNOWN (not counted as revoked). Additive. */
+    scope_evidence_unknown_warnings: number;
     orphan_capabilities: number;
     invalid_sources: number;
   };
@@ -150,6 +153,8 @@ function evaluateMonitoringReady(args: {
   platform: string;
   activeConsentAgeDays: number | null;
   hasReadySource: boolean;
+  /** SH-8: false when granted_scopes is NULL (unknown evidence). */
+  grantedScopesKnown: boolean;
 }): { ready: boolean; blockers: string[] } {
   const blockers: string[] = [];
   if (!args.isConnected) blockers.push('oauth_not_connected');
@@ -168,7 +173,8 @@ function evaluateMonitoringReady(args: {
   const required = LISTENING_SCOPE_REQUIREMENTS[args.platform] ?? [];
   const missing = required.filter((s) => !args.grantedScopes.includes(s));
   if (missing.length > 0) {
-    blockers.push(`scope_insufficient:${missing.join(',')}`);
+    // SH-8: unknown evidence still blocks (fail closed) but never claims a scope is missing.
+    blockers.push(`${args.grantedScopesKnown ? 'scope_insufficient' : 'scope_unknown'}:${missing.join(',')}`);
   }
 
   if (!args.hasReadySource && args.isConnected) {
@@ -184,6 +190,7 @@ function readinessSnapshot(args: {
   requiredScopes: string[];
   missingScopes: string[];
   hasReadySource: boolean;
+  grantedScopesKnown: boolean;
 }): PlatformAggregate['readiness_snapshot'] {
   const consentFreshnessScore = args.activeConsentAgeDays == null
     ? 0
@@ -192,7 +199,8 @@ function readinessSnapshot(args: {
     consent_freshness_score: consentFreshnessScore,
     scope_sufficiency: args.requiredScopes.length === 0
       ? 'not_required'
-      : args.missingScopes.length === 0 ? 'sufficient' : 'insufficient',
+      : args.missingScopes.length === 0 ? 'sufficient'
+        : args.grantedScopesKnown ? 'insufficient' : 'unknown',
     source_ready: args.hasReadySource,
     orchestration_eligible: args.blockers.length === 0,
   };
@@ -332,6 +340,7 @@ export async function buildCapabilityAggregate(
       platform,
       activeConsentAgeDays: listenRowAge,
       hasReadySource,
+      grantedScopesKnown,
     });
     const readiness = readinessSnapshot({
       blockers: eligibility.blockers,
@@ -339,6 +348,7 @@ export async function buildCapabilityAggregate(
       requiredScopes,
       missingScopes,
       hasReadySource,
+      grantedScopesKnown,
     });
 
     platforms.push({
@@ -372,12 +382,15 @@ export async function buildCapabilityAggregate(
   // Revoked scope warning: a capability requires a scope that's missing from
   // the latest granted_scopes for its platform.
   let revokedScopeWarnings = 0;
+  let scopeEvidenceUnknownWarnings = 0;
   for (const platformRow of platforms) {
     const listenRow = platformRow.capabilities.find((c) => c.capability === 'listen');
     if (!listenRow || !listenRow.enabled) continue;
     const required = LISTENING_SCOPE_REQUIREMENTS[platformRow.platform] ?? [];
     const missing = required.filter((s) => !platformRow.granted_scopes.includes(s));
-    if (missing.length > 0) revokedScopeWarnings += 1;
+    // SH-8: unknown evidence is not a revoked scope; counted separately.
+    if (missing.length > 0 && platformRow.granted_scopes_known === false) scopeEvidenceUnknownWarnings += 1;
+    else if (missing.length > 0) revokedScopeWarnings += 1;
   }
 
   // Invalid source: status is 'active' but underlying integration is gone.
@@ -407,6 +420,7 @@ export async function buildCapabilityAggregate(
     health: {
       stale_consents: staleConsents,
       revoked_scope_warnings: revokedScopeWarnings,
+      scope_evidence_unknown_warnings: scopeEvidenceUnknownWarnings,
       orphan_capabilities: orphanCapabilities,
       invalid_sources: invalidSources,
     },

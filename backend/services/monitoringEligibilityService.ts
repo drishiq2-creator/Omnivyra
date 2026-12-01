@@ -181,8 +181,9 @@ export function deriveSourceLifecycleState(
   if (listen.status === 'revoked') return 'revoked';
   if (!listen.enabled) return 'consent_required';
 
+  // SH-8: an unknown grant needs the same remedy (reconnect records the grant).
   const scopeBlocker = platform.monitoring_blockers.find((b) =>
-    b.startsWith('scope_insufficient'),
+    b.startsWith('scope_insufficient') || b.startsWith('scope_unknown'),
   );
   if (scopeBlocker) return 'scope_upgrade_required';
 
