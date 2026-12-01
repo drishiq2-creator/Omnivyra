@@ -13,7 +13,8 @@
  */
 import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
 import { getAgreementCatalogue, resolveAgreement, resolveProvider } from '../tpig/agreementCatalogue';
-import { tpigEnforcementMode, type TpigEnforcementMode } from '../tpig/governanceService';
+// review M-4: the TPIG mode is used for the governance_off reason only; it is internal posture, never sent to tenants
+import { tpigEnforcementMode } from '../tpig/governanceService';
 import { SALESNAV_TPIG_PROVIDER_KEY } from '../tpig/salesNavTpigCondition';
 import type { SalesNavGateDecision } from './contract';
 import { salesNavLegalCleared } from './gate';
@@ -42,7 +43,6 @@ export interface SalesNavReadiness {
     readonly notice: { readonly wordingStatus: string; readonly accepted: boolean | null };
     /** The TPIG Sales Navigator integration agreement text, as registered in the repository. */
     readonly providerAgreement: 'approved' | 'draft' | 'unavailable';
-    readonly governanceMode: TpigEnforcementMode;
   };
   readonly engines: { readonly chrome: SalesNavEngineReadiness; readonly playwright: SalesNavEngineReadiness };
 }
@@ -115,7 +115,6 @@ export function buildSalesNavReadiness(input: SalesNavReadinessInput, deps: Sale
     customerAgreement: {
       notice: { wordingStatus: input.noticeWordingStatus, accepted: input.noticeAccepted },
       providerAgreement: agreement,
-      governanceMode: mode,
     },
     engines: { chrome: engine(chrome), playwright: engine(playwright) },
   };

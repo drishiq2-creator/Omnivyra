@@ -166,16 +166,14 @@ async function redeemWithClaimCode(claimCode: string, product?: ExtensionProduct
   return await responsePromise;
 }
 
-/**
- * Pair (sign in) an Omnivyra extension for the company: a one-time claim code, addressed to `product` when given (S4-10:
- * the Sales Navigator page pairs product 'salesnav'). Pairing only redeems a session - it never starts extraction.
- * Standalone (no polling), so a page can pair without mounting the whole bridge.
- */
 /** What ONE product's extension reports about itself (its own GET_EXTENSION_STATUS; never a token or secret). */
 export type ProductExtensionStatus =
   | { detected: false }
+  /** I-2: the extension answered but could not report its state (e.g. its background worker failed): never "not signed in". */
+  | { detected: true; readable: false }
   | {
     detected: true;
+    readable: true;
     version: string | null;
     runtimeId: string | null;
     auth: { isAuthenticated: boolean; orgId: string | null; userId: string | null };
@@ -196,8 +194,11 @@ export async function requestProductExtensionStatus(product: ExtensionProduct, t
   window.postMessage({ type: 'OMNIVYRA_EXTENSION_STATUS_REQUEST', product }, window.location.origin);
   let s: ExtensionStatus & { signedOut?: { code?: string | null; at?: number | null } | null };
   try { s = await responsePromise; } catch { return { detected: false }; }
+  // I-2: the bridge answers { success: false, message } when the worker could not answer - that is not a state
+  if (!s || (s as { success?: unknown }).success !== true) return { detected: true, readable: false };
   return {
     detected: true,
+    readable: true,
     version: typeof s?.version === 'string' ? s.version : null,
     runtimeId: typeof s?.runtimeId === 'string' ? s.runtimeId : null,
     auth: {
@@ -209,6 +210,11 @@ export async function requestProductExtensionStatus(product: ExtensionProduct, t
   };
 }
 
+/**
+ * Pair (sign in) an Omnivyra extension for the company: a one-time claim code, addressed to `product` when given (S4-10:
+ * the Sales Navigator page pairs product 'salesnav'). Pairing only redeems a session - it never starts extraction.
+ * Standalone (no polling), so a page can pair without mounting the whole bridge.
+ */
 export async function pairExtensionWithClaimCode(organizationId: string, product?: ExtensionProduct) {
   const claimCode = await fetchClaimCode(organizationId);
   return redeemWithClaimCode(claimCode, product);

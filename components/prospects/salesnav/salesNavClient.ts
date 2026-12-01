@@ -49,7 +49,6 @@ export interface SalesNavReadiness {
   customerAgreement: {
     notice: { wordingStatus: string; accepted: boolean | null };
     providerAgreement: 'approved' | 'draft' | 'unavailable';
-    governanceMode: 'off' | 'observe' | 'enforce';
   };
   engines: { chrome: SalesNavEngineReadiness; playwright: SalesNavEngineReadiness };
 }

@@ -26,7 +26,8 @@ describe('buildSalesNavReadiness', () => {
     expect(r.engines.playwright).toEqual({
       status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'],
     });
-    expect(r.customerAgreement).toEqual({ notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft', governanceMode: 'off' });
+    expect(r.customerAgreement).toEqual({ notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' });
+    expect(JSON.stringify(r)).not.toMatch(/governanceMode|"off"|observe|enforce/);   // review M-4: TPIG mode is never sent
   });
 
   it("only the exact 'true' clears a legal switch ('TRUE', '1', ' true' do not)", () => {

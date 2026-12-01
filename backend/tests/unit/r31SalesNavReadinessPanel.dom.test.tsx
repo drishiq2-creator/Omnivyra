@@ -28,7 +28,7 @@ const json = (status: number, body: unknown) => ({ ok: status >= 200 && status <
 const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' };
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft', governanceMode: 'off' },
+  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
   engines: {
     chrome: { status: 'unavailable', reasons: ['legal_not_cleared', 'governance_off', 'provider_agreement_draft'] },
     playwright: { status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'] },
@@ -36,7 +36,7 @@ const STOP_READINESS = {
 };
 const stopSetup = { transport: 'extension', ack: ACK, acked: false, gate: { allowed: false, reason: 'legal_not_cleared' }, bound: false, readiness: STOP_READINESS };
 const ext = (orgId: string | null, isAuthenticated: boolean, signedOut: unknown = null) =>
-  ({ detected: true, version: '1.0.2', runtimeId: 'r', auth: { isAuthenticated, orgId, userId: 'u' }, signedOut });
+  ({ detected: true, readable: true, version: '1.0.3', runtimeId: 'r', auth: { isAuthenticated, orgId, userId: 'u' }, signedOut });
 const tone = (id: string) => screen.getByTestId(`readiness-${id}`).getAttribute('data-tone');
 
 describe('SalesNavReadinessPanel under the legal stop', () => {
@@ -61,13 +61,14 @@ describe('SalesNavReadinessPanel under the legal stop', () => {
     render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={probe} pair={pair} />);
     await waitFor(() => expect(tone('pairing')).toBe('action'));
     expect(screen.getByTestId('readiness-signed-out')).toHaveTextContent('signed out from its own menu');
-    expect(within(screen.getByTestId('readiness-extension')).getByText(/version 1\.0\.2/)).toBeInTheDocument();
+    expect(within(screen.getByTestId('readiness-extension')).getByText(/version 1\.0\.3/)).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('readiness-pair'));
     await waitFor(() => expect(pair).toHaveBeenCalledWith(COMPANY, 'salesnav'));
     expect(await screen.findByRole('status')).toHaveTextContent('Nothing was read from LinkedIn');
-    await waitFor(() => expect(tone('pairing')).toBe('ready'));
-    expect(tone('connectivity')).toBe('ready');
-    expect(tone('membership')).toBe('ready');
+    await waitFor(() => expect(tone('pairing')).toBe('reported'));
+    expect(tone('connectivity')).toBe('reported');
+    expect(tone('membership')).toBe('reported');
+    expect(screen.getByTestId('readiness-pairing-status')).toHaveTextContent('Reported by extension');
     expect(tone('account')).toBe('unavailable');                       // still stopped after pairing
     expect(tone('chrome')).toBe('unavailable');
   });
@@ -91,6 +92,36 @@ describe('SalesNavReadinessPanel under the legal stop', () => {
     fireEvent.click(await screen.findByTestId('readiness-pair'));
     expect(await screen.findByRole('alert')).toHaveTextContent('Is it installed');
     expect(tone('pairing')).toBe('action');
+  });
+
+  it('review I-2: an extension that answers but cannot report its state is "couldn\'t check" - never "not signed in", no sign-in offered', async () => {
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={async () => ({ detected: true, readable: false })} />);
+    await waitFor(() => expect(tone('extension')).toBe('ready'));       // it IS installed: it answered as salesnav (probe done)
+    expect(tone('pairing')).toBe('unknown');
+    expect(tone('connectivity')).toBe('unknown');
+    expect(screen.queryByTestId('readiness-pair')).toBeNull();
+    expect(screen.getByTestId('readiness-pairing')).not.toHaveTextContent('not signed in');
+  });
+
+  it('review I-4: sign-out is described as LOCAL only - never as revoking the session on Omnivyra\'s servers', async () => {
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={async () => ext(COMPANY, true)} />);
+    const row = await screen.findByTestId('readiness-revocation');
+    expect(row).toHaveTextContent('from this browser');
+    expect(row).toHaveTextContent("does not revoke the session on Omnivyra's servers");
+    expect(row).toHaveTextContent("Revoking an extension session on Omnivyra's servers is not available yet");
+  });
+
+  it('review M-3: an account linked BEFORE the stop is acknowledged, still Not available', async () => {
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={true} probe={async () => ({ detected: false })} />);
+    await waitFor(() => expect(tone('extension')).toBe('action'));
+    expect(tone('account')).toBe('unavailable');
+    expect(screen.getByTestId('readiness-account-earlier')).toHaveTextContent('linked earlier is on record but is not used');
+  });
+
+  it('review M-5: a PARTIAL readiness object renders "couldn\'t check" rows instead of crashing', async () => {
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={{ engines: {} } as never} bound={null} probe={async () => ({ detected: false })} />);
+    await waitFor(() => expect(tone('extension')).toBe('action'));
+    for (const id of ['agreement', 'authorisation', 'chrome', 'playwright']) expect(tone(id)).toBe('unknown');
   });
 
   it('an older server without readiness: provider rows say "couldn\'t check", never Ready or Not available', async () => {
@@ -137,6 +168,16 @@ describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () =
     await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav', data: { success: true, version: '1.0.2', auth: { isAuthenticated: false } } });
     await waitFor(() => expect(tone('extension')).toBe('ready'));
     expect(tone('pairing')).toBe('action');
+  });
+
+  it('review I-2 through the REAL bridge: a salesnav reply with success:false (worker could not answer) is "couldn\'t check", not "not signed in"', async () => {
+    mockApiFetch.mockResolvedValue(json(200, stopSetup));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    await waitFor(() => expect(posted).toHaveLength(1));
+    await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav', data: { success: false, message: 'Extension context invalidated.' } });
+    await waitFor(() => expect(tone('extension')).toBe('ready'));
+    expect(tone('pairing')).toBe('unknown');
+    expect(screen.queryByTestId('readiness-pair')).toBeNull();
   });
 
   it('pairing from the stopped page: a claim code for salesnav only; the only API calls are setup reads (no /bind, /ack, /runs)', async () => {

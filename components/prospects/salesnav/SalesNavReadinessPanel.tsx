@@ -18,12 +18,14 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { pairExtensionWithClaimCode, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
 
-type Tone = 'ready' | 'action' | 'unavailable' | 'unknown' | 'info';
+/** 'reported': what the EXTENSION says about itself (its cached state) - Omnivyra has not re-checked it for this page. */
+type Tone = 'ready' | 'reported' | 'action' | 'unavailable' | 'unknown' | 'info';
 const TONE_LABEL: Record<Tone, string> = {
-  ready: 'Ready', action: 'Action needed', unavailable: 'Not available', unknown: "Couldn't check", info: 'Information',
+  ready: 'Ready', reported: 'Reported by extension', action: 'Action needed', unavailable: 'Not available', unknown: "Couldn't check", info: 'Information',
 };
 const TONE_CLASS: Record<Tone, string> = {
   ready: 'bg-green-50 text-green-800 border-green-200',
+  reported: 'bg-green-50 text-green-800 border-green-200',
   action: 'bg-amber-50 text-amber-800 border-amber-200',
   unavailable: 'bg-gray-100 text-gray-700 border-gray-200',
   unknown: 'bg-amber-50 text-amber-800 border-amber-200',
@@ -112,12 +114,18 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
   }
 
   const checking = ext === null;
-  const detected = ext?.detected === true ? ext : null;
+  const answered = ext?.detected === true ? ext : null;
+  // I-2: an extension that answered but could not report its state is "couldn't check" - never "not signed in".
+  const detected = answered && answered.readable === true ? answered : null;
+  const unreadable = !!answered && answered.readable === false;
   const signedInHere = !!detected && detected.auth.isAuthenticated && detected.auth.orgId === companyId;
   const signedInElsewhere = !!detected && detected.auth.isAuthenticated && detected.auth.orgId !== companyId;
   const signedOutCode = detected?.signedOut?.code ?? null;
   const signedOutText = signedOutCode ? SIGNED_OUT_TEXT[signedOutCode] ?? null : null;
-  const authorised = readiness?.providerAuthorisation.extension === true;
+  const authorised = readiness?.providerAuthorisation?.extension === true;
+  // M-5: a partial readiness object (older / newer server) is treated as not read, never as a crash
+  const agreement = readiness?.customerAgreement;
+  const notice = agreement?.notice;
 
   const pairButton = (label: string) => (
     <button type="button" disabled={pairing} onClick={() => { void signIn(); }} data-testid="readiness-pair"
@@ -145,9 +153,9 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
         {/* 1. installation + product identification */}
         {checking ? (
           <Row id="extension" title="Sales Navigator extension" tone="unknown"><p>Checking this Chrome profile…</p></Row>
-        ) : detected ? (
+        ) : answered ? (
           <Row id="extension" title="Sales Navigator extension" tone="ready">
-            <p>The Omnivyra Sales Navigator extension is installed in this Chrome profile{detected.version ? ` (version ${detected.version})` : ''} and answered as the Sales Navigator product.</p>
+            <p>The Omnivyra Sales Navigator extension is installed in this Chrome profile{detected?.version ? ` (version ${detected.version})` : ''} and answered as the Sales Navigator product.</p>
           </Row>
         ) : (
           <Row id="extension" title="Sales Navigator extension" tone="action">
@@ -159,10 +167,12 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
         {/* 2. pairing + Omnivyra session */}
         {checking ? (
           <Row id="pairing" title="Signed in to Omnivyra" tone="unknown"><p>Checking…</p></Row>
+        ) : unreadable ? (
+          <Row id="pairing" title="Signed in to Omnivyra" tone="unknown"><p>The extension answered but couldn&apos;t report whether it is signed in. Reload this tab, then press Check again.</p></Row>
         ) : !detected ? (
           <Row id="pairing" title="Signed in to Omnivyra" tone="unavailable"><p>Install the extension first.</p></Row>
         ) : signedInHere ? (
-          <Row id="pairing" title="Signed in to Omnivyra" tone="ready"><p>The extension holds an Omnivyra session for this company.</p></Row>
+          <Row id="pairing" title="Signed in to Omnivyra" tone="reported"><p>The extension reports an Omnivyra session for this company.</p></Row>
         ) : (
           <Row id="pairing" title="Signed in to Omnivyra" tone="action">
             <p>{signedInElsewhere ? 'The extension is signed in for a different company.' : 'The extension is not signed in to Omnivyra.'}</p>
@@ -175,25 +185,28 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
         )}
 
         {/* 3. tenant membership validation */}
-        <Row id="membership" title="Company membership" tone={signedOutCode && MEMBERSHIP_STOP.has(signedOutCode) ? 'action' : signedInHere ? 'ready' : 'info'}>
+        <Row id="membership" title="Company membership" tone={signedOutCode && MEMBERSHIP_STOP.has(signedOutCode) ? 'action' : signedInHere ? 'reported' : 'info'}>
           {signedOutCode && MEMBERSHIP_STOP.has(signedOutCode)
             ? <p>{SIGNED_OUT_TEXT[signedOutCode]} Ask a Company Admin to restore access, then sign in again.</p>
-            : <p>Omnivyra checks that you belong to this company when the extension signs in, and again each time the extension re-validates its session.{signedInHere ? ' The current session passed that check.' : ''}</p>}
+            : <p>Omnivyra checks that you belong to this company when the extension signs in, and again each time the extension re-validates its session.{signedInHere ? ' The extension reports a session that passed that check when it signed in.' : ''}</p>}
         </Row>
 
         {/* 4. connectivity / health */}
-        <Row id="connectivity" title="Connection to Omnivyra" tone={signedInHere ? 'ready' : detected ? 'action' : 'unavailable'}>
-          <p>{signedInHere
-            ? 'The extension answered this page and holds a valid Omnivyra session.'
-            : detected ? 'The extension answered this page but has no Omnivyra session for this company.'
-              : 'No extension answered this page.'}</p>
+        <Row id="connectivity" title="Connection to Omnivyra" tone={unreadable ? 'unknown' : signedInHere ? 'reported' : detected ? 'action' : 'unavailable'}>
+          <p>{unreadable
+            ? "The extension answered this page but couldn't report its connection."
+            : signedInHere
+              ? 'The extension answered this page and reports an Omnivyra session for this company. Omnivyra re-checks that session and your membership on every call the extension makes; this page does not re-check it.'
+              : detected ? 'The extension answered this page but has no Omnivyra session for this company.'
+                : 'No extension answered this page.'}</p>
           {!authorised && <p className="text-gray-500">While Sales Navigator is switched off, Omnivyra does not record the extension&apos;s background check-ins.</p>}
         </Row>
 
         {/* 5. session revocation */}
         <Row id="revocation" title="Ending the session" tone="info">
-          <p>To end this extension&apos;s Omnivyra session, open the extension and choose Sign out. Removing a person from this company also ends their extension session the next time it checks in.</p>
-          <p className="text-gray-500">Ending an extension session from this page is not available yet.</p>
+          <p>Sign out in the extension removes its session, signing key and linked LinkedIn account from this browser. It does not revoke the session on Omnivyra&apos;s servers: the session stays valid there until it expires (12 hours).</p>
+          <p>Removing a person from this company stops their extension at its next call, because Omnivyra re-checks membership on every call.</p>
+          <p className="text-gray-500">Revoking an extension session on Omnivyra&apos;s servers is not available yet.</p>
         </Row>
 
         {/* 6. LinkedIn account connection */}
@@ -202,6 +215,7 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
         ) : !authorised ? (
           <Row id="account" title="LinkedIn account connection" tone="unavailable">
             <p>Linking a LinkedIn account reads it from a LinkedIn page, so it stays off until Omnivyra completes its legal review. Nothing is read or linked.</p>
+            {bound === true && <p data-testid="readiness-account-earlier">A LinkedIn account linked earlier is on record but is not used while this is switched off.</p>}
           </Row>
         ) : bound === true ? (
           <Row id="account" title="LinkedIn account connection" tone="ready"><p>A LinkedIn account is linked for you.</p></Row>
@@ -212,21 +226,21 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
         )}
 
         {/* 7. customer agreement */}
-        {!readiness ? (
+        {!agreement || !notice ? (
           <Row id="agreement" title="Customer agreement" tone="unknown"><p>Couldn&apos;t check.</p></Row>
         ) : (
-          <Row id="agreement" title="Customer agreement" tone={!NOTICE_FINAL.has(readiness.customerAgreement.notice.wordingStatus) || readiness.customerAgreement.providerAgreement !== 'approved' ? 'unavailable' : readiness.customerAgreement.notice.accepted ? 'ready' : 'action'}>
-            {!NOTICE_FINAL.has(readiness.customerAgreement.notice.wordingStatus)
+          <Row id="agreement" title="Customer agreement" tone={!NOTICE_FINAL.has(notice.wordingStatus) || agreement.providerAgreement !== 'approved' ? 'unavailable' : notice.accepted ? 'ready' : 'action'}>
+            {!NOTICE_FINAL.has(notice.wordingStatus)
               ? <p>The LinkedIn customer notice is a draft awaiting legal review, so it cannot be accepted yet.</p>
-              : <p>{readiness.customerAgreement.notice.accepted === true ? 'Your company has accepted the LinkedIn notice.' : readiness.customerAgreement.notice.accepted === null ? "We couldn't check whether your company accepted the LinkedIn notice." : 'Your company has not accepted the LinkedIn notice yet.'}</p>}
-            {readiness.customerAgreement.providerAgreement !== 'approved' && (
-              <p>{READINESS_REASON_TEXT[readiness.customerAgreement.providerAgreement === 'draft' ? 'provider_agreement_draft' : 'provider_agreement_unavailable']}</p>
+              : <p>{notice.accepted === true ? 'Your company has accepted the LinkedIn notice.' : notice.accepted === null ? "We couldn't check whether your company accepted the LinkedIn notice." : 'Your company has not accepted the LinkedIn notice yet.'}</p>}
+            {agreement.providerAgreement !== 'approved' && (
+              <p>{READINESS_REASON_TEXT[agreement.providerAgreement === 'draft' ? 'provider_agreement_draft' : 'provider_agreement_unavailable']}</p>
             )}
           </Row>
         )}
 
         {/* 8. provider authorisation */}
-        {!readiness ? (
+        {!readiness?.providerAuthorisation ? (
           <Row id="authorisation" title="Provider authorisation" tone="unknown"><p>Couldn&apos;t check.</p></Row>
         ) : authorised ? (
           <Row id="authorisation" title="Provider authorisation" tone="ready"><p>Omnivyra has cleared Sales Navigator use through the extension.</p></Row>
@@ -238,8 +252,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
 
         {/* 9 + 10. execution engines: "unavailable" with reasons, or decided at submission - never "Ready" */}
         {([['chrome', 'Chrome extension execution'], ['playwright', "Omnivyra managed browser (Playwright)"]] as const).map(([k, title]) => {
-          const e = readiness?.engines[k];
-          if (!e) return <Row key={k} id={k} title={title} tone="unknown"><p>Couldn&apos;t check.</p></Row>;
+          const e = readiness?.engines?.[k];
+          if (!e || !Array.isArray(e.reasons)) return <Row key={k} id={k} title={title} tone="unknown"><p>Couldn&apos;t check.</p></Row>;
           if (e.status === 'unavailable') return <Row key={k} id={k} title={title} tone="unavailable"><Reasons reasons={e.reasons} /></Row>;
           return <Row key={k} id={k} title={title} tone="info"><p>No blocker is known here. Omnivyra checks this engine when you submit a list.</p></Row>;
         })}
