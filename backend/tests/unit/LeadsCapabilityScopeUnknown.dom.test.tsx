@@ -68,3 +68,29 @@ describe('LeadsCapabilityStatusPanel: scope blocker labels', () => {
     expect(String(fetchWithAuth.mock.calls[0][0])).toContain(`companyId=${CO_A}`);
   });
 });
+
+describe('LeadsCapabilityStatusPanel: scope_sufficiency badge', () => {
+  const withSufficiency = (scope_sufficiency: string) => ({
+    ...bucket('twitter', []),
+    readiness_snapshot: { consent_freshness_score: 100, scope_sufficiency, source_ready: true, orchestration_eligible: false },
+  });
+  const renderWith = async (sufficiency: string) => {
+    render(<LeadsCapabilityStatusPanel companyId={CO_A} fetchWithAuth={fetchFor({ [CO_A]: [withSufficiency(sufficiency) as any] })} />);
+    await screen.findByText('X'); // scenario exists: the platform row rendered
+  };
+  it("'unknown' shows the distinct \"Scope unconfirmed\" badge, not \"Scope review\"", async () => {
+    await renderWith('unknown');
+    expect(screen.getByText('Scope unconfirmed')).toBeInTheDocument();
+    expect(screen.queryByText('Scope review')).not.toBeInTheDocument();
+  });
+  it("control: 'insufficient' keeps the original \"Scope review\" badge", async () => {
+    await renderWith('insufficient');
+    expect(screen.getByText('Scope review')).toBeInTheDocument();
+    expect(screen.queryByText('Scope unconfirmed')).not.toBeInTheDocument();
+  });
+  it("control: 'sufficient' shows no scope badge", async () => {
+    await renderWith('sufficient');
+    expect(screen.queryByText('Scope review')).not.toBeInTheDocument();
+    expect(screen.queryByText('Scope unconfirmed')).not.toBeInTheDocument();
+  });
+});
