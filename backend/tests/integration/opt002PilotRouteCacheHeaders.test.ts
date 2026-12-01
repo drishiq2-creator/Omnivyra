@@ -57,6 +57,7 @@ jest.mock('../../services/userContextService', () => ({
 jest.mock('../../services/platformTokenService', () => ({
   getPlatformsWithActiveSocialAccountsForOrg: jest.fn(),
   getPlatformsWithTokensForOrg: jest.fn(),
+  getPlatformsNeedingReconnectForOrg: jest.fn(),
 }));
 jest.mock('../../services/leadIntelligence/leadIntelligenceReadService', () => ({
   getLeadStats: jest.fn(),
@@ -75,6 +76,7 @@ import { resolveAuthenticatedUser } from '../../services/authResolver';
 import { buildOnboardingJourney } from '../../services/onboardingJourneyService';
 import { enforceCompanyAccess, resolveUserContext } from '../../services/userContextService';
 import {
+  getPlatformsNeedingReconnectForOrg,
   getPlatformsWithActiveSocialAccountsForOrg,
   getPlatformsWithTokensForOrg,
 } from '../../services/platformTokenService';
@@ -88,6 +90,7 @@ const enforceAccessMock = enforceCompanyAccess as jest.Mock;
 const resolveUserContextMock = resolveUserContext as jest.Mock;
 const activePlatformsMock = getPlatformsWithActiveSocialAccountsForOrg as jest.Mock;
 const tokenPlatformsMock = getPlatformsWithTokensForOrg as jest.Mock;
+const reconnectPlatformsMock = getPlatformsNeedingReconnectForOrg as jest.Mock;
 const leadStatsMock = getLeadStats as jest.Mock;
 
 /** Deny the way the real enforceCompanyAccess does: write the response, resolve null. */
@@ -304,6 +307,7 @@ describe('GET /api/engagement/integrations — P3 STANDARD (60 s)', () => {
     enforceAccessMock.mockResolvedValue({ userId: 'user-1' });
     tokenPlatformsMock.mockResolvedValue(['linkedin']);
     activePlatformsMock.mockResolvedValue(['x']);
+    reconnectPlatformsMock.mockResolvedValue([]);
     const res = createMockRes();
     await integrationsHandler(
       createApiRequestMock({ query: { organization_id: 'company-1' } }),

@@ -5,6 +5,11 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  * Returns connected social platforms for the company.
  * Source of truth is connected accounts only, matching Company Admin's
  * "Connected" state. Configured-but-not-connected platforms stay hidden.
+ *
+ * UAT-001: also returns `reconnect_platforms` - platforms whose account was parked
+ * after the provider rejected its credential - so the Engagement Center shows
+ * "reconnect needed" instead of the platform silently disappearing. A failed read
+ * answers 503 INTEGRATIONS_UNREADABLE, never an empty (= "nothing connected") list.
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -12,9 +17,26 @@ import { setPrivateCache, CACHE_TTL } from '../../../lib/platform/httpCache';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { normalizePlatform } from '../../../utils/platformIcons';
 import {
+  getPlatformsNeedingReconnectForOrg,
   getPlatformsWithActiveSocialAccountsForOrg,
   getPlatformsWithTokensForOrg,
 } from '../../../backend/services/platformTokenService';
+
+/** Normalise and expand derived platforms (Meta -> its family; Instagram -> Threads), de-duplicated and sorted. */
+function expandPlatforms(raw: string[]): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .flatMap((platform) => {
+          const normalized = normalizePlatform(platform);
+          if (normalized === 'meta') return ['facebook', 'instagram', 'threads', 'whatsapp'];
+          return normalized ? [normalized] : [];
+        })
+        .flatMap((platform) => platform === 'instagram' ? ['instagram', 'threads'] : [platform])
+        .filter(Boolean)
+    )
+  ).sort();
+}
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -37,31 +59,29 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     });
     if (!access) return;
 
-    const [tokenPlatforms, activeSocialPlatforms] = await Promise.all([
-      getPlatformsWithTokensForOrg(companyId).catch(() => [] as string[]),
-      getPlatformsWithActiveSocialAccountsForOrg(companyId).catch(() => [] as string[]),
-    ]);
+    let tokenPlatforms: string[];
+    let activeSocialPlatforms: string[];
+    let parkedPlatforms: string[];
+    try {
+      [tokenPlatforms, activeSocialPlatforms, parkedPlatforms] = await Promise.all([
+        getPlatformsWithTokensForOrg(companyId),
+        getPlatformsWithActiveSocialAccountsForOrg(companyId),
+        getPlatformsNeedingReconnectForOrg(companyId),
+      ]);
+    } catch (readErr) {
+      // A failed read is not "nothing connected": say so, so the page can show an error instead of hiding platforms.
+      console.error('[engagement/integrations] platform read failed:', (readErr as Error)?.message);
+      return res.status(503).json({ error: 'INTEGRATIONS_UNREADABLE' });
+    }
 
-    const platforms = Array.from(
-      new Set(
-        [
-          ...activeSocialPlatforms,
-          ...tokenPlatforms,
-        ]
-          .flatMap((platform) => {
-            const normalized = normalizePlatform(platform);
-            if (normalized === 'meta') return ['facebook', 'instagram', 'threads', 'whatsapp'];
-            return normalized ? [normalized] : [];
-          })
-          .flatMap((platform) => platform === 'instagram' ? ['instagram', 'threads'] : [platform])
-          .filter(Boolean)
-      )
-    ).sort();
+    const platforms = expandPlatforms([...activeSocialPlatforms, ...tokenPlatforms]);
+    const connected = new Set(platforms);
+    const reconnect_platforms = expandPlatforms(parkedPlatforms).filter((p) => !connected.has(p));
 
     // OPT-002: P3 private, STANDARD (60 s). TTL-only invalidation — connect/
     // disconnect happen on other URIs; the consumer never refetches after them.
     setPrivateCache(res, CACHE_TTL.STANDARD);
-    return res.status(200).json({ platforms });
+    return res.status(200).json({ platforms, reconnect_platforms });
   } catch (err) {
     console.error('[engagement/integrations]', err);
     return res.status(500).json({

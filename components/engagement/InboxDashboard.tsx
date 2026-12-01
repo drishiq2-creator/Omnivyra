@@ -114,7 +114,17 @@ function InboxDashboardComponent({
     loading: workQueueLoading,
     refresh: refreshWorkQueue,
   } = useWorkQueue(organizationId);
-  const { platforms: integrations } = useCompanyIntegrations(organizationId);
+  const {
+    platforms: integrations,
+    reconnectPlatforms: reconnectIntegrations,
+    error: integrationsError,
+    refresh: refreshIntegrations,
+  } = useCompanyIntegrations(organizationId);
+  // UAT-001: parked platforms are shown with a "reconnect" notice instead of silently disappearing.
+  const reconnectPlatformSlugs = useMemo(
+    () => Array.from(new Set(reconnectIntegrations.map((integration) => normalizePlatform(integration.platform)).filter(Boolean))),
+    [reconnectIntegrations]
+  );
   const connectedPlatformSlugs = useMemo(
     () => Array.from(
       new Set(
@@ -680,6 +690,11 @@ function InboxDashboardComponent({
   return (
     <div className={`flex h-full flex-col ${className}`}>
       <InboxHeader
+        platformConnections={{
+          reconnectPlatforms: reconnectPlatformSlugs,
+          error: integrationsError,
+          onRetry: () => { void refreshIntegrations(); },
+        }}
         queueStats={{
           activeQueueFilter,
           actionableThreads,

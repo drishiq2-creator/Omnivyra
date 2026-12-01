@@ -6,8 +6,12 @@
  *   - "Refresh Workspace" button
  *   - Secondary priority filters (Needs Response, Platforms, Visible threads)
  *     visible only when activeQueueFilter !== 'People Reacted'
- *   - Browser-assist panel cluster (gated by browserAssistEnabled feature flag):
- *     ExtensionStatusPanel, LinkedInOperationsPanel, BrowserOperationsPanel
+ *   - ExtensionStatusPanel: ALWAYS shown (UAT-001) - pairing-only view (status + Connect / Refresh) while the
+ *     browser-assist flag is off; full per-platform grid when it is on
+ *   - Browser-assist panels (gated by browserAssistEnabled feature flag):
+ *     LinkedInOperationsPanel, BrowserOperationsPanel
+ *   - Platform connection notice (UAT-001): platforms that need reconnecting, or an
+ *     explicit "couldn't load" when the connected-platform read failed
  *   - PlatformTabs + PlatformHealthStrip
  *
  * Pure presentational. NO data fetching, NO business logic. All data
@@ -27,6 +31,7 @@ import { LinkedInOperationsPanel } from '@/components/engagement/LinkedInOperati
 import { BrowserOperationsPanel } from '@/components/engagement/BrowserOperationsPanel';
 import { PlatformTabs } from '@/components/engagement/PlatformTabs';
 import { PlatformHealthStrip } from '@/components/engagement/PlatformHealthStrip';
+import { getPlatformLabel } from '@/utils/platformIcons';
 
 // Composite prop shapes — pass-through types that mirror what the
 // underlying panels consume. Defined locally as `any`-equivalent
@@ -54,8 +59,18 @@ export interface InboxHeaderBrowserAssist {
   browserOpsPanel: BrowserOpsPanelData;
 }
 
+/** UAT-001: connection state the tabs cannot show on their own. */
+export interface InboxHeaderPlatformConnections {
+  /** Platforms whose account was parked after the provider rejected its credential (not connected, not hidden). */
+  reconnectPlatforms: string[];
+  /** The connected-platform read failed: the tabs below are NOT the company's real platform list. */
+  error: string | null;
+  onRetry: () => void;
+}
+
 export interface InboxHeaderProps {
   queueStats: InboxHeaderQueueStats;
+  platformConnections?: InboxHeaderPlatformConnections;
   browserAssist: InboxHeaderBrowserAssist;
   platformTabs: PlatformTabsData;
   platformHealth: PlatformHealthData;
@@ -66,6 +81,7 @@ export interface InboxHeaderProps {
 
 export const InboxHeader = React.memo(function InboxHeader({
   queueStats,
+  platformConnections,
   browserAssist,
   platformTabs,
   platformHealth,
@@ -141,14 +157,18 @@ export const InboxHeader = React.memo(function InboxHeader({
           </div>
         )}
 
-        {/* Browser-assist runtime surfaces are gated by a hard-off feature
+        {/* UAT-001: the extension pairing panel is always shown - pairing is how the LinkedIn engagement extension
+            is connected, and hiding it left pairing invisible. While the browser-assist flag is off it renders the
+            pairing-only view (no per-platform browser-assist grid). */}
+        <ExtensionStatusPanel {...browserAssist.extensionPanel} showPlatformGrid={browserAssist.enabled} />
+
+        {/* Browser-assist runtime surfaces stay gated by a hard-off feature
             flag. They describe capabilities (DM / messaging / Sales Navigator
-            / Recruiter capture) that require a Chrome extension that does not
-            ship today. Kept in the tree behind the flag so the architecture
-            is preserved without misleading production users. */}
+            / Recruiter capture) that are not available today. Kept in the tree
+            behind the flag so the architecture is preserved without misleading
+            production users. */}
         {browserAssist.enabled && (
           <>
-            <ExtensionStatusPanel {...browserAssist.extensionPanel} />
             {browserAssist.hasLinkedInConnection ? (
               <LinkedInOperationsPanel {...browserAssist.linkedinPanel} />
             ) : null}
@@ -156,6 +176,26 @@ export const InboxHeader = React.memo(function InboxHeader({
           </>
         )}
       </div>
+
+      {platformConnections?.error ? (
+        <div role="alert" className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
+          <span>We couldn&apos;t load your connected platforms, so the platform list below may be incomplete.</span>
+          <button type="button" onClick={platformConnections.onRetry} className="rounded-full border border-red-200 bg-white px-3 py-1 text-xs font-medium text-red-900 hover:bg-red-100">
+            Retry
+          </button>
+        </div>
+      ) : null}
+      {platformConnections && platformConnections.reconnectPlatforms.length > 0 ? (
+        <div role="status" className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <span>
+            {platformConnections.reconnectPlatforms.map((p) => getPlatformLabel(p) || p).join(', ')}
+            {platformConnections.reconnectPlatforms.length === 1 ? ' needs' : ' need'} to be reconnected: the platform stopped accepting the saved sign-in.
+          </span>
+          <a href="/social-platforms" className="rounded-full bg-amber-900 px-3 py-1 text-xs font-medium text-white hover:bg-amber-800">
+            Reconnect
+          </a>
+        </div>
+      ) : null}
 
       <PlatformTabs {...platformTabs} className={`${platformTabs.className ?? ''} mt-4`.trim()} />
 

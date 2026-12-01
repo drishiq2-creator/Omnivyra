@@ -25,6 +25,12 @@ export default function SalesNavStoppedState({ importEnabled = isProspectImportU
           leads, lead lists and searches. This is switched off while LinkedIn&apos;s terms are under legal review,
           and there is no date for it to return.
         </p>
+        {/* UAT-001: say where the extension sign-in went, instead of it silently disappearing. Pairing is not offered. */}
+        <p className="mt-2 text-sm text-amber-900" data-testid="salesnav-extension-note">
+          The Omnivyra Sales Navigator browser extension cannot be signed in while this is switched off; sign-in will
+          appear on this page if Sales Navigator is enabled. The Omnivyra for LinkedIn extension is separate and is
+          connected from the Engagement Center.
+        </p>
       </section>
 
       <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="salesnav-import-path">
