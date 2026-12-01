@@ -32,7 +32,7 @@ function resetDbState() {
     daily_content_plans_row: null,
     campaign_row: { id: 'campaign-1', user_id: 'user-1', company_id: 'company-1' },
     company_user_row: { user_id: 'user-1' },
-    social_accounts_rows: [{ id: 'acc-1', platform: 'instagram' }],
+    social_accounts_rows: [{ id: 'acc-1', platform: 'instagram' }, { id: 'acc-2', platform: 'linkedin' }],
     scheduled_posts_insert: { data: { id: 'sp-1' }, error: null },
     scheduled_posts_existing: { data: { id: 'sp-existing' }, error: null },
   };
@@ -123,10 +123,10 @@ describe('scheduleRenderedAutonomousPost (autonomous core)', () => {
       attachedContent: { ...RENDERED_CONTENT },
       userId: 'user-1',
       campaignId: 'campaign-1',
-      platform: 'instagram',
+      platform: 'linkedin',
       socialAccountId: 'acc-1',
-      dbPlatform: 'instagram',
-      dbContentType: 'feed_post',
+      dbPlatform: 'linkedin',
+      dbContentType: 'post',
     });
 
     expect(result.status).toBe('scheduled');
@@ -151,10 +151,10 @@ describe('scheduleRenderedAutonomousPost (autonomous core)', () => {
       attachedContent: { ...RENDERED_CONTENT, rendered_asset: { urls: [] } },
       userId: 'user-1',
       campaignId: 'campaign-1',
-      platform: 'instagram',
+      platform: 'linkedin',
       socialAccountId: 'acc-1',
-      dbPlatform: 'instagram',
-      dbContentType: 'feed_post',
+      dbPlatform: 'linkedin',
+      dbContentType: 'post',
     });
     expect(result.status).toBe('skipped');
     expect(result.reason).toBe('no_rendered_media');
@@ -167,10 +167,10 @@ describe('scheduleRenderedAutonomousPost (autonomous core)', () => {
       attachedContent: { ...RENDERED_CONTENT, creator_lifecycle_state: 'scheduled', scheduled_post_id: 'sp-prev' },
       userId: 'user-1',
       campaignId: 'campaign-1',
-      platform: 'instagram',
+      platform: 'linkedin',
       socialAccountId: 'acc-1',
-      dbPlatform: 'instagram',
-      dbContentType: 'feed_post',
+      dbPlatform: 'linkedin',
+      dbContentType: 'post',
     });
     expect(result.status).toBe('already_scheduled');
     expect(result.scheduledPostId).toBe('sp-prev');
@@ -180,16 +180,37 @@ describe('scheduleRenderedAutonomousPost (autonomous core)', () => {
 });
 
 describe('scheduleRenderedAutonomousRowById (render-complete entry point)', () => {
+  // UPDATED (BOLT-CAP-1): this fixture used instagram + carousel. The owner removed
+  // 'carousel' from Instagram's capabilities on 2026-09-18 (the adapter has no
+  // carousel container flow and refuses multi-media rows at publish), so that
+  // pair can only ever fail at publish and is now refused at this sink. The
+  // entry point under test is exercised with linkedin + image, a pair that stays
+  // supported under the D-E2-1 approval policy too (PR #484 disables Instagram
+  // publishing entirely), and the old pair is kept below as an explicit refusal.
+  // The core tests above were re-pointed from instagram + image to linkedin +
+  // image for the same reason; their assertions are unchanged.
   test('render_ready autonomous row schedules end-to-end', async () => {
     dbState.daily_content_plans_row = {
       id: 'plan-1', campaign_id: 'campaign-1', date: '2099-01-15', scheduled_time: '09:00',
-      platform: 'instagram', content_type: 'carousel', title: 'Launch', topic: 'Product launch',
+      platform: 'linkedin', content_type: 'image', title: 'Launch', topic: 'Product launch',
       content: { ...RENDERED_CONTENT }, content_status: 'render_ready',
     };
     const result = await scheduleRenderedAutonomousRowById('plan-1');
     expect(result.status).toBe('scheduled');
     expect(result.scheduledPostId).toBe('sp-1');
     expect(captured.inserts.filter((i) => i.table === 'scheduled_posts')).toHaveLength(1);
+  });
+
+  test('BOLT-CAP-1: render_ready instagram carousel is refused at the sink, never inserted', async () => {
+    dbState.daily_content_plans_row = {
+      id: 'plan-1c', campaign_id: 'campaign-1', date: '2099-01-15', scheduled_time: '09:00',
+      platform: 'instagram', content_type: 'carousel', title: 'Launch', topic: 'Product launch',
+      content: { ...RENDERED_CONTENT }, content_status: 'render_ready',
+    };
+    const result = await scheduleRenderedAutonomousRowById('plan-1c');
+    expect(result.status).toBe('skipped');
+    expect(result.reason).toMatch(/^capability_unsupported/);
+    expect(captured.inserts.filter((i) => i.table === 'scheduled_posts')).toHaveLength(0);
   });
 
   test('video (attachment) row is skipped, never inserted', async () => {
@@ -207,7 +228,7 @@ describe('scheduleRenderedAutonomousRowById (render-complete entry point)', () =
   test('not-yet-rendered autonomous row is skipped (eligibility), no insert', async () => {
     dbState.daily_content_plans_row = {
       id: 'plan-3', campaign_id: 'campaign-1', date: '2099-01-15', scheduled_time: '09:00',
-      platform: 'instagram', content_type: 'image',
+      platform: 'linkedin', content_type: 'image',
       content: { creator_lifecycle_state: 'render_failed' }, content_status: 'render_failed',
     };
     const result = await scheduleRenderedAutonomousRowById('plan-3');

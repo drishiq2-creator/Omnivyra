@@ -28,6 +28,8 @@ import {
   normalizeCreatorAsset,
   type CanonicalAssetKey,
 } from './intelligence/canonical/creatorAssetRegistry';
+import { isValidPlatformFormatPair } from '../../../lib/shared/bolt/contentPlatformAssignment';
+import { BoltError, BOLT_ERROR_CODES } from '../../../lib/shared/bolt/boltErrorCodes';
 
 export type BoltCreatorRowPayload = {
   run_id?: string | null;
@@ -101,6 +103,20 @@ export type BoltCreatorRowHandle = {
 export async function enqueueBoltCreatorRowExecution(
   payload: BoltCreatorRowPayload,
 ): Promise<BoltCreatorRowHandle> {
+  // BOLT-CAP-1: last in-scope point before a creator row can be auto-scheduled
+  // (auto_schedule_on_render). A (platform, format) pair the canonical
+  // capability authority rejects — including an unknown platform or a format
+  // with no resolvable capability — is refused BEFORE the enqueue side effect,
+  // so it can never be rendered-and-scheduled. The pair is judged on this
+  // row's own payload only (no shared or cross-tenant state). The caller
+  // records the refusal as a per-row failure; nothing is rerouted.
+  if (!isValidPlatformFormatPair(payload.platform, payload.content_type)) {
+    throw new BoltError(
+      BOLT_ERROR_CODES.FORMAT_PLATFORM_INCOMPATIBLE,
+      `Creator format "${String(payload.content_type)}" cannot be published to platform "${String(payload.platform)}"; row refused before scheduling.`,
+      { details: { platform: payload.platform, content_type: payload.content_type, daily_plan_id: payload.daily_plan_id } },
+    );
+  }
   const queueName = resolveQueueNameForContentType(payload.content_type);
   const queue: Queue = getContentQueue(queueName);
   const attemptsCfg = CONTENT_QUEUE_CONFIG[queueName]?.attempts ?? 2;

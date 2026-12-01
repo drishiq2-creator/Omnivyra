@@ -41,6 +41,8 @@ import {
 // diagnostics model — every drop here emits planner.item.dropped{reason} through
 // the HARDEN-001 observability registry (fail-safe).
 import { emitPlannerDrop, emitLifecycleTransition } from './campaign/plannerMetrics';
+// BOLT-CAP-1: the canonical capability authority (derive, don't duplicate).
+import { isValidPlatformFormatPair } from '../../lib/shared/bolt/contentPlatformAssignment';
 // CAMPAIGN-IMPL-006B: expose the optimized strategic campaign context to the text
 // prompt via the EXISTING additional_guidance slot (item.extra_instruction).
 import { buildStrategicContextString } from '../../lib/shared/campaign/campaignOptimizer';
@@ -623,6 +625,8 @@ async function executeBlockScheduleRuntime(
 
     let blockScheduled = 0;
     let blockSkipped = 0;
+    // BOLT-CAP-1: rows of this card the capability authority refused at the sink.
+    const capabilityRefusedRows: Array<{ platform: string; contentType: string; reason: string }> = [];
 
     // Process this single activity card (inline, no inner loop)
     {
@@ -916,6 +920,20 @@ async function executeBlockScheduleRuntime(
         const postStatus = draftOnly ? 'draft' : 'scheduled';
 
         const rowContentType = String(row.content_type || 'post').toLowerCase();
+        // BOLT-CAP-1 sink gate: the canonical capability authority judges the
+        // row's PLANNED (platform, content_type) — before toDbContentType maps
+        // it to a platform-native type — and a refused pair is never inserted,
+        // never rerouted. Reported per row (activity_results + skipped_platforms
+        // + planner platform_blocked). Pure on this row; no tenant-shared state.
+        if (!isValidPlatformFormatPair(platform, rowContentType)) {
+          const reason = `capability_unsupported: "${rowContentType}" cannot be published to "${platform}"`;
+          console.warn('[block-processor] SKIP row — capability authority refused pair', { platform, contentType: rowContentType, rowId: row.id, topic });
+          emitPlannerDrop('platform_blocked', 1, 'weekly');
+          capabilityRefusedRows.push({ platform, contentType: rowContentType, reason });
+          if (!skippedPlatforms.includes(platform)) skippedPlatforms.push(platform);
+          blockSkipped++;
+          continue;
+        }
         const variantKey     = `${platform}::${rowContentType}`;
         // R3-P2 canonical resolution: workspace copy first (verbatim — the
         // workspace already produced platform-native copy; adapting it again
@@ -1221,6 +1239,19 @@ async function executeBlockScheduleRuntime(
         platforms: card.rows.map(r => r.platform),
         status: 'succeeded',
         scheduledCount: blockScheduled,
+      });
+    }
+    // BOLT-CAP-1: one 'skipped' result per refused row, with its reason. Pushed
+    // AFTER the success entry so the card's scheduled rows are still reported.
+    for (const refused of capabilityRefusedRows) {
+      activityResults.push({
+        cardIndex: cardIdx + 1,
+        contentType: refused.contentType,
+        topic: card.topic,
+        platforms: [refused.platform],
+        status: 'skipped',
+        error: refused.reason,
+        scheduledCount: 0,
       });
     }
 

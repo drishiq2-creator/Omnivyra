@@ -10,6 +10,14 @@
  *   - autoScheduleReadyCreatorRowById: end-to-end on a ready row; skips
  *     non-attachment (autonomous) rows; skips when no social account; skips
  *     when the row isn't eligible — never throwing, never inserting on skip.
+ *
+ * UPDATED (BOLT-CAP-1): fixtures were instagram + reel. creatorRowScheduler
+ * now gates every insert on the capability authority, and PR #484's D-E2-1
+ * policy disables Instagram publishing, so on the merged tree those rows are
+ * (correctly) refused. Fixtures now use linkedin + video, an uploaded
+ * attachment format supported on both trees. Assertions are unchanged; the
+ * autonomous-image skip test keeps instagram because it asserts its own
+ * not_attachment_format reason, which is decided before any capability check.
  */
 
 const captured = {
@@ -33,7 +41,7 @@ function resetDbState() {
     daily_content_plans_row: null,
     campaign_row: { id: 'campaign-1', user_id: 'user-1', company_id: 'company-1' },
     company_user_row: { user_id: 'user-1' },
-    social_accounts_rows: [{ id: 'acc-1', platform: 'instagram' }],
+    social_accounts_rows: [{ id: 'acc-1', platform: 'instagram' }, { id: 'acc-2', platform: 'linkedin' }],
     scheduled_posts_insert: { data: { id: 'sp-1' }, error: null },
     scheduled_posts_existing: { data: { id: 'sp-existing' }, error: null },
   };
@@ -109,7 +117,7 @@ const ROW = {
   scheduled_time: '09:00',
   topic: 'Product launch',
   title: 'Launch',
-  content_type: 'reel',
+  content_type: 'video',
 };
 
 beforeEach(() => {
@@ -126,10 +134,10 @@ describe('scheduleCreatorAttachmentPost (shared core)', () => {
       attachedContent: { ...READY_CONTENT },
       userId: 'user-1',
       campaignId: 'campaign-1',
-      platform: 'instagram',
+      platform: 'linkedin',
       socialAccountId: 'acc-1',
-      dbPlatform: 'instagram',
-      dbContentType: 'reel',
+      dbPlatform: 'linkedin',
+      dbContentType: 'video',
     });
 
     expect(result.status).toBe('scheduled');
@@ -156,10 +164,10 @@ describe('scheduleCreatorAttachmentPost (shared core)', () => {
       attachedContent: { ...READY_CONTENT, creator_lifecycle_state: 'scheduled', scheduled_post_id: 'sp-prev' },
       userId: 'user-1',
       campaignId: 'campaign-1',
-      platform: 'instagram',
+      platform: 'linkedin',
       socialAccountId: 'acc-1',
-      dbPlatform: 'instagram',
-      dbContentType: 'reel',
+      dbPlatform: 'linkedin',
+      dbContentType: 'video',
     });
 
     expect(result.status).toBe('already_scheduled');
@@ -176,10 +184,10 @@ describe('scheduleCreatorAttachmentPost (shared core)', () => {
       attachedContent: { ...READY_CONTENT },
       userId: 'user-1',
       campaignId: 'campaign-1',
-      platform: 'instagram',
+      platform: 'linkedin',
       socialAccountId: 'acc-1',
-      dbPlatform: 'instagram',
-      dbContentType: 'reel',
+      dbPlatform: 'linkedin',
+      dbContentType: 'video',
     });
 
     expect(result.status).toBe('scheduled');
@@ -197,10 +205,10 @@ describe('scheduleCreatorAttachmentPost (shared core)', () => {
       attachedContent: { ...READY_CONTENT },
       userId: 'user-1',
       campaignId: 'campaign-1',
-      platform: 'instagram',
+      platform: 'linkedin',
       socialAccountId: 'acc-1',
-      dbPlatform: 'instagram',
-      dbContentType: 'reel',
+      dbPlatform: 'linkedin',
+      dbContentType: 'video',
     });
 
     expect(result.status).toBe('error');
@@ -217,8 +225,8 @@ describe('autoScheduleReadyCreatorRowById (post-upload entry point)', () => {
       campaign_id: 'campaign-1',
       date: '2099-01-15',
       scheduled_time: '09:00',
-      platform: 'instagram',
-      content_type: 'reel',
+      platform: 'linkedin',
+      content_type: 'video',
       title: 'Launch',
       topic: 'Product launch',
       content: { ...READY_CONTENT },
@@ -246,7 +254,7 @@ describe('autoScheduleReadyCreatorRowById (post-upload entry point)', () => {
   test('not-yet-uploaded row is skipped (eligibility gate), no insert', async () => {
     dbState.daily_content_plans_row = {
       id: 'plan-3', campaign_id: 'campaign-1', date: '2099-01-15', scheduled_time: '09:00',
-      platform: 'instagram', content_type: 'reel',
+      platform: 'linkedin', content_type: 'video',
       content: { creator_lifecycle_state: 'awaiting_media_upload' }, content_status: 'awaiting_media_upload',
     };
     const result = await autoScheduleReadyCreatorRowById('plan-3');
@@ -258,7 +266,7 @@ describe('autoScheduleReadyCreatorRowById (post-upload entry point)', () => {
     dbState.social_accounts_rows = [];
     dbState.daily_content_plans_row = {
       id: 'plan-4', campaign_id: 'campaign-1', date: '2099-01-15', scheduled_time: '09:00',
-      platform: 'instagram', content_type: 'reel',
+      platform: 'linkedin', content_type: 'video',
       content: { ...READY_CONTENT }, content_status: 'ready_for_schedule',
     };
     const result = await autoScheduleReadyCreatorRowById('plan-4');

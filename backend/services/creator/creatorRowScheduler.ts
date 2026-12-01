@@ -45,6 +45,8 @@ import {
 } from '../../../lib/shared/creatorLifecycleStateMachine';
 import { resolveVideoForPlatform, readCreatorVideoAsset } from '../../../lib/shared/creatorVideoResolution';
 import { buildAutonomousScheduleDiagnostic } from './creatorScheduleDrift';
+// BOLT-CAP-1: the canonical capability authority (derive, don't duplicate).
+import { isValidPlatformFormatPair } from '../../../lib/shared/bolt/contentPlatformAssignment';
 
 /**
  * Read the per-video YouTube visibility the user picked at upload from the
@@ -220,6 +222,22 @@ async function scheduleCreatorRowPost(input: {
     : null;
   if (existingState === CREATOR_LIFECYCLE_STATES.SCHEDULED || existingScheduledPostId) {
     return { status: 'already_scheduled', scheduledPostId: existingScheduledPostId };
+  }
+
+  // BOLT-CAP-1 sink gate. The canonical capability authority judges the row's
+  // PLANNED creator format (normalizeCreatorFormat(row.content_type), before
+  // toDbContentType maps it) on its platform. A refused pair is never inserted
+  // and never rerouted; the row's lifecycle is left untouched and the refusal
+  // is returned per row as 'skipped' with a reason. Covers uploaded (pending-
+  // upload) videos and rendered autonomous rows alike — this is their single
+  // shared insert seam. Pure on this row's inputs; no tenant-shared state.
+  if (!isValidPlatformFormatPair(platform, rowContentType)) {
+    console.warn('[creator-row-scheduler] capability authority refused pair', { platform, content_type: rowContentType, daily_plan_id: row.id });
+    return {
+      status: 'skipped',
+      scheduledPostId: null,
+      reason: `capability_unsupported: "${rowContentType}" cannot be published to "${platform}"`,
+    };
   }
 
   const mediaUrls = variant.mediaUrls.map((u) => String(u || '').trim()).filter(Boolean);

@@ -50,6 +50,9 @@ import { type PlatformNormalizer, buildPlatformAliasMap, normalizePlatform, toDb
 
 
 import { queueBoltContentJobs, processCreatorStructuredSchedule, ScheduleEligibilityError } from './structuredPlanSchedulerExecWeeklyA';
+// BOLT-CAP-1: the canonical capability authority (derive, don't duplicate).
+import { isValidPlatformFormatPair } from '../../lib/shared/bolt/contentPlatformAssignment';
+import { emitPlannerDrop } from './campaign/plannerMetrics';
 
 async function scheduleStructuredPlanRuntime(
   plan: StructuredPlan,
@@ -679,9 +682,37 @@ async function scheduleStructuredPlanRuntime(
   // Use effectiveUserId so legacy paths don't fail on null user_id
   const campaignWithUser = { ...campaign, user_id: effectiveUserId };
 
-  const { scheduledPosts, skippedPlatforms } = hasDailyPlans
+  // BOLT-CAP-1 sink gate (fallback daily-plan path; reached when the block
+  // processor threw or generateContent is off). The capability authority
+  // judges each row's PLANNED pair — derived exactly as scheduleFromDailyPlans
+  // does (normalize(platform), content_type || 'post') — BEFORE toDbContentType
+  // maps it to a platform-native type the authority cannot read. Refused rows
+  // are never handed to the builder (so never inserted, never rerouted) and are
+  // reported per row in the log and through skipped_platforms. Rows whose
+  // platform does not normalize are left to the builder's existing skip.
+  // The execution-jobs / legacy / allocation builders derive their content
+  // type internally (structuredPlanSchedulerModel), so they are NOT gated
+  // here — see the BOLT-CAP-1 report.
+  const capabilityRefusedPlatforms: string[] = [];
+  const gatedDailyPlans = hasDailyPlans
+    ? (dailyPlans as DailyPlanRow[]).filter((row) => {
+        const p = normalize(String(row.platform || '').trim().toLowerCase());
+        if (!p) return true;
+        const ct = String(row.content_type || 'post').trim().toLowerCase();
+        if (isValidPlatformFormatPair(p, ct)) return true;
+        console.warn('[structuredPlanScheduler] SKIP row — capability authority refused pair', {
+          campaign_id: campaignId, daily_plan_id: (row as { id?: unknown }).id ?? null, platform: p, content_type: ct,
+          reason: `capability_unsupported: "${ct}" cannot be published to "${p}"`,
+        });
+        emitPlannerDrop('platform_blocked', 1, 'weekly');
+        if (!capabilityRefusedPlatforms.includes(p)) capabilityRefusedPlatforms.push(p);
+        return false;
+      })
+    : dailyPlans;
+
+  const { scheduledPosts, skippedPlatforms: builderSkippedPlatforms } = hasDailyPlans
     ? scheduleFromDailyPlans(
-        dailyPlans as DailyPlanRow[],
+        gatedDailyPlans as DailyPlanRow[],
         campaignWithUser,
         accountMap,
         campaignId,
@@ -702,6 +733,8 @@ async function scheduleStructuredPlanRuntime(
     : useLegacy
     ? scheduleFromLegacy(plan.weeks, campaignWithUser, accountMap, campaignId, normalize)
     : scheduleFromAllocation(plan.weeks, campaignWithUser, accountMap, campaignId, normalize, typeMapByPlatform, options?.eligiblePlatforms, options?.frequencyPerWeek);
+  const skippedPlatforms = [...builderSkippedPlatforms];
+  for (const p of capabilityRefusedPlatforms) if (!skippedPlatforms.includes(p)) skippedPlatforms.push(p);
 
   if (scheduledPosts.length === 0) {
     return {
@@ -787,6 +820,13 @@ async function scheduleStructuredPlanRuntime(
   // fall back to per-row inserts so the successful rows still land and
   // only the colliding rows are skipped. This is the retry-safe insert
   // contract the spec calls for.
+  // BOLT-CAP-1b (open follow-up): rows built by scheduleFromExecutionJobs /
+  // scheduleFromLegacy / scheduleFromAllocation reach this insert WITHOUT a
+  // capability check. Their content_type is already toDbContentType-mapped
+  // (e.g. instagram image → 'feed_post', youtube carousel → 'short'), which the
+  // capability authority cannot judge correctly, so they cannot be gated here.
+  // The fix belongs in structuredPlanSchedulerModel.ts on the PRE-mapping type.
+  // Only the daily-plan branch is gated (BOLT-CAP-1, above).
   let insertedPosts: Array<{ id: string; user_id: string; social_account_id: string; scheduled_for: string }> = [];
   const { data: bulkInsertedPosts, error: insertError } = await ownedDbTable('scheduled_posts')
     .insert(postsToInsert)
