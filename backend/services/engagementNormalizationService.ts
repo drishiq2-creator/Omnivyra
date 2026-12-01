@@ -196,6 +196,12 @@ export type PostCommentRowForSync = {
   platform_created_at?: string | null;
   like_count?: number;
   reply_count?: number;
+  /**
+   * Provider fields for engagement_messages.raw_payload (e.g. X reply target:
+   * `{ x: { in_reply_to_user_id, conversation_id, author_id } }`). Taken only
+   * from THIS row; absent means null, as before.
+   */
+  raw_payload?: Record<string, unknown> | null;
 };
 
 /**
@@ -258,6 +264,7 @@ export async function syncFromPostComments(
       message_type: 'comment',
       parent_message_id: null,
       content: row.content,
+      raw_payload: row.raw_payload ?? null,
       like_count: row.like_count ?? 0,
       reply_count: row.reply_count ?? 0,
       platform_created_at: row.platform_created_at ?? null,
