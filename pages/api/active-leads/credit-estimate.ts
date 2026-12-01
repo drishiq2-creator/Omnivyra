@@ -94,6 +94,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (aggregate.health.revoked_scope_warnings > 0) {
       readinessWarnings.push(`${aggregate.health.revoked_scope_warnings} scope warning(s) — monitoring may surface fewer signals.`);
     }
+    // SH-8: unknown scope evidence is not a revoked scope, but it must not go silent either.
+    if ((aggregate.health.scope_evidence_unknown_warnings ?? 0) > 0) {
+      readinessWarnings.push(`${aggregate.health.scope_evidence_unknown_warnings} platform(s) with scope evidence unknown — the provider did not report the granted scopes; reconnect to verify before scheduling.`);
+    }
   } catch (err) {
     // Readiness derivation is advisory; estimate still returned on failure.
     console.warn('[credit-estimate] readiness derivation failed:', (err as Error)?.message);

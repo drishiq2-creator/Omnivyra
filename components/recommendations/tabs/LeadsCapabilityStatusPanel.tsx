@@ -55,7 +55,7 @@ type PlatformBucket = {
   health?: { severity: HealthSeverity; codes: string[] } | null;
   readiness_snapshot?: {
     consent_freshness_score: number;
-    scope_sufficiency: 'sufficient' | 'insufficient' | 'not_required';
+    scope_sufficiency: 'sufficient' | 'insufficient' | 'unknown' | 'not_required';
     source_ready: boolean;
     orchestration_eligible: boolean;
   };
@@ -130,6 +130,8 @@ function blockerLabel(blocker: string): string {
   if (blocker === 'no_active_consent' || blocker === 'consent_not_active') return 'No active consent';
   if (blocker === 'consent_stale') return 'Consent stale';
   if (blocker.startsWith('scope_insufficient')) return 'Scope insufficient';
+  // SH-8: the grant was never reported by the provider (unknown, not missing). Still a blocker.
+  if (blocker.startsWith('scope_unknown')) return 'Scope not confirmed by provider; reconnect to verify';
   if (blocker === 'no_ready_source') return 'No ready source';
   return blocker;
 }
