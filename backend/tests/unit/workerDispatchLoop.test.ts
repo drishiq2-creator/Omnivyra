@@ -208,6 +208,17 @@ describe('A-Q3 outcome mapping', () => {
     expect(a.row()).toMatchObject({ status: 'auth_expired', status_code: 'logged_out', uncertain_page_index: null });
     expect(opened).toEqual([]);                                         // no browser for an ineligible session
   });
+  it('P0-5: the session is asked for the run owner (initiated_by) - never member-only', async () => {
+    const w = await world();
+    const a = await w.assigned(ORG_A);
+    const seen: Array<Record<string, unknown>> = [];
+    const { d } = dispatcher(w, { sessions: { forMember: async (input: Record<string, unknown>) => { seen.push(input); return { eligible: true as const, sessionRef: 'rpa_sessions:linkedin:x' }; } } });
+    await d.tick(); await d.idle();
+    expect(seen.length).toBeGreaterThan(0);
+    const owner = (a.row() as { initiated_by?: string | null }).initiated_by;
+    expect(typeof owner === 'string' && owner.length > 0).toBe(true);    // CONTROL: the fixture run has a user
+    for (const input of seen) expect(input).toMatchObject({ organizationId: ORG_A, userId: owner });
+  });
   it('session store unreadable is transient (release), never auth_expired', async () => {
     const w = await world();
     const a = await w.assigned(ORG_A);

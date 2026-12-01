@@ -256,7 +256,8 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
     }
 
     let s: Awaited<ReturnType<TenantSessionEligibility['forMember']>>;
-    try { s = await deps.sessions.forMember({ organizationId: c.organization_id, memberId: c.member_id }); } catch { s = { eligible: false, reason: 'unreadable' }; }
+    // P0-5: the run's OWN user - another user's stored login for the same member is never used.
+    try { s = await deps.sessions.forMember({ organizationId: c.organization_id, memberId: c.member_id, userId: c.initiated_by }); } catch { s = { eligible: false, reason: 'unreadable' }; }
     if (!s || s.eligible !== true) {
       const reason = s && 'reason' in s ? s.reason : 'unreadable';
       if (reason === 'no_session' || reason === 'session_invalid') {
