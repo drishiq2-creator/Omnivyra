@@ -253,7 +253,8 @@ describe('every token / social-account persistence caller is gated (keyed from t
 // (aliases included) must be preceded by a central-gate call INSIDE ITS OWN enclosing function, or that function must
 // be allow-listed here with its reason. A gate elsewhere in the same file exempts nothing.
 const USE_ALLOWLIST: Record<string, string> = {
-  'backend/auth/tokenRefreshFlows.ts::refreshExpiringSocialAccountsForCompany>anon@567': 'token REFRESH - renewing access must always work',
+  'backend/auth/tokenRefreshFlows.ts::refreshExpiringSocialAccountsForCompany>anon@591': 'token REFRESH - renewing access must always work',
+  'backend/auth/tokenRefreshFlows.ts::refreshPlatformToken': 'token REFRESH - re-reads the stored refresh token to tell a rotation race from a provider rejection (WP F2); renewing access must always work',
   'backend/auth/metaAuthService.ts::getSocialAccountAuthContext': 'Meta token read/refresh behind getValidAccessToken; every getValidAccessToken caller is gated (scanned)',
   'backend/services/tenantCredentialDisconnect.ts::disconnectSocialAccounts': 'DISCONNECT - removing access must always work',
   'backend/adapters/platformAdapter.ts::publishToPlatform': 'the publish adapter itself; every publishToPlatform caller is gated or internal-only (scanned)',
