@@ -9,6 +9,7 @@ import { syncInstagramAndThreadsFromMeta } from '../../../../backend/services/me
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { encryptTokenColumns, setToken } from '../../../../backend/auth/tokenStore';
 import { persistGrantedScopesByPlatformUser, normaliseScopes } from '../../../../backend/auth/oauthScopePersistence';
+import { fetchMetaGrantedPermissions } from '../../../../backend/auth/metaGrantedPermissions';
 import { logOAuthEvent, safeHost } from '../../../../backend/auth/oauthTelemetry';
 import { describeProviderError } from '../../../../backend/auth/safeErrorLog';
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
@@ -380,12 +381,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     // Phase 0 — persist actually-granted scopes on every social_accounts row
     // produced from this Meta connection (Threads via Page + IG Business +
-    // Threads-from-IG, if present). Meta scope is comma-separated.
-    const grantedMetaScopes = normaliseScopes(
-      String(tokenData.scope || longLivedData.scope || ''),
-      'comma',
-    );
-    if (grantedMetaScopes.length > 0) {
+    // Threads-from-IG, if present). META-04: /me/permissions is the evidence; a
+    // token-response `scope` (comma-separated) only as a fallback when present;
+    // else UNKNOWN (null). Always written: skipping the write when nothing was
+    // readable left a PREVIOUS connection's grant in place as stale evidence.
+    const igTokenScope = tokenData.scope || longLivedData.scope;
+    const grantedMetaScopes = (await fetchMetaGrantedPermissions(accessToken))
+      ?? (igTokenScope ? normaliseScopes(String(igTokenScope), 'comma') : null);
+    {
       await persistGrantedScopesByPlatformUser({
         userId,
         companyId: companyId || null,
