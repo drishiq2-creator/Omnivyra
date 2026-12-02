@@ -3,7 +3,7 @@
  * be up to CLAIM_CODE_TTL_SECONDS old, so redeem checks the watermarks as of the start of that window.
  */
 process.env.EXTENSION_SESSION_SECRET = 'test-extension-session-secret-not-production';
-const mockRev: { verdict: 'active' | 'revoked' | 'unreadable'; seen: any[] } = { verdict: 'active', seen: [] };
+const mockRev: { verdict: 'active' | 'revoked' | 'user_missing' | 'unreadable'; seen: any[] } = { verdict: 'active', seen: [] };
 jest.mock('@/backend/services/extensionSessionRevocation', () => ({
   checkExtensionSessionRevocation: async (s: any) => { mockRev.seen.push(s); return mockRev.verdict; },
   supabaseRevocationPorts: () => ({}),
@@ -42,6 +42,13 @@ describe('redeem honours revocation watermarks (G-5)', () => {
     const r = await redeem();
     expect(r).toMatchObject({ status: 409, body: { error: 'PAIRING_RECENTLY_REVOKED', retry_after_seconds: 60 } });
     expect(JSON.stringify(r.body)).not.toMatch(/session_token|hmac_secret/);
+    expect(mockRedeemed).toHaveLength(0);
+  });
+  it('the user the code was issued to no longer exists -> 403 PAIRING_USER_INVALID (permanent, NOT "retry in 60 s"), code not consumed', async () => {
+    mockRev.verdict = 'user_missing';
+    const r = await redeem();
+    expect(r).toMatchObject({ status: 403, body: { error: 'PAIRING_USER_INVALID' } });
+    expect(r.body.retry_after_seconds).toBeUndefined();
     expect(mockRedeemed).toHaveLength(0);
   });
   it('an unreadable revocation store -> 503 retryable, the code is NOT consumed', async () => {

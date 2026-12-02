@@ -206,6 +206,10 @@ describe('Agent G conditions on ab12e4df6', () => {
     const p = supabaseRevocationPorts(from({ extension_session_revocations: { data: [{ revoked_before: '2026-12-02T10:00:00Z', user_id: U1, product: 'salesnav' }], error: null, status: 200 } }));
     expect(await p.strongestWatermark(ORG, U1, null)).toBe(Date.parse('2026-12-02T10:00:00Z'));
   });
+  it('G-8 (pure): a deleted user is the distinct verdict user_missing', async () => {
+    expect(await checkExtensionSessionRevocation({ orgId: ORG, userId: U1, product: 'salesnav', issuedAtMs: 1 },
+      { strongestWatermark: async () => null, userRevokedAfter: async () => 'no_user' })).toBe('user_missing');
+  });
   it('G-8: a token whose user was deleted is revoked (sign-out), not 503 forever', async () => {
     store.deleted.add(U1);
     expect(await call(mint())).toMatchObject({ status: 401, body: { reason: 'SESSION_REVOKED' } });
@@ -226,6 +230,25 @@ ${createHash('sha256').update(body).digest('hex')}`).digest('hex');
     const res: any = { status: () => res, json: () => res, setHeader: () => res };
     await withExtensionRawBody(async (rq: any, rs: any) => { const a = await requireExtensionAuth(rq, rs, { membership: 'report-outcome' }); reason = a?.reportOnlyReason; })(req, res);
     expect(reason).toBe('session_revoked');
+  });
+  it('G-7b: a client-supplied issue time in a HEADER is ignored too', async () => {
+    const t = mint();
+    revoke({ user: U1 });
+    const path = '/api/extension/validate'; const body = '{}';
+    const ts = String(Math.floor(Date.now() / 1000)); const nonce = randomBytes(16).toString('hex');
+    const sig = createHmac('sha256', t.secret).update(`POST
+${path}
+${ts}
+${nonce}
+${createHash('sha256').update(body).digest('hex')}`).digest('hex');
+    const req: any = Readable.from([Buffer.from(body)]);
+    const later = String(Date.now() + 3600_000);
+    Object.assign(req, { method: 'POST', url: path, query: { issuedAt: later }, headers: { authorization: `Bearer ${t.token}`, 'content-type': 'application/json',
+      'x-omnivyra-timestamp': ts, 'x-omnivyra-nonce': nonce, 'x-omnivyra-signature': sig, 'x-omnivyra-issued-at': later, 'x-issued-at': later, issuedat: later } });
+    const out = { status: 0 };
+    const res: any = { status: (c: number) => { out.status = c; return res; }, json: () => res, setHeader: () => res };
+    await withExtensionRawBody(async (rq: any, rs: any) => { const a = await requireExtensionAuth(rq, rs); if (a) rs.status(200).json({}); })(req, res);
+    expect(out.status).toBe(401);
   });
   it('G-7b: a client-supplied issue time (header / body) is ignored - only the SIGNED token counts', async () => {
     const t = mint();

@@ -126,6 +126,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const codeIssuedAtMs = Date.now() - CLAIM_CODE_TTL_SECONDS * 1000;
     const revocation = await redeemRevocationCheck({ orgId: bound.orgId, userId: bound.userId, product: product ?? null, issuedAtMs: codeIssuedAtMs });
     if (revocation === 'unreadable') return res.status(503).json({ success: false, error: 'SESSION_REVOCATION_LOOKUP_ERROR', retryable: true });
+    if (revocation === 'user_missing') {
+      // permanent for this code: the user it was issued to no longer exists (never "retry in 60 s")
+      return res.status(403).json({ success: false, error: 'PAIRING_USER_INVALID' });
+    }
     if (revocation === 'revoked') {
       return res.status(409).json({ success: false, error: 'PAIRING_RECENTLY_REVOKED', retry_after_seconds: CLAIM_CODE_TTL_SECONDS });
     }

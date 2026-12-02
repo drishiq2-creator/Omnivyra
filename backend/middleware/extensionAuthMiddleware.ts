@@ -203,7 +203,7 @@ export async function requireExtensionAuth(
   // OUTCOME REPORT for work this session already holds is still recorded as 'report-only' (the same S-1 rule as a
   // membership denial: refusing it would lose the outcome of a send that may already have happened) - it authorises
   // nothing new. OWNER DECISION pending: whether a definite revocation should refuse even outcome reports.
-  let revocation: 'active' | 'revoked' | 'unreadable';
+  let revocation: 'active' | 'revoked' | 'user_missing' | 'unreadable';
   try {
     revocation = await checkExtensionSessionRevocation(
       { orgId: session.orgId, userId: session.userId, product: session.product ?? null, issuedAtMs: sessionIssuedAt(session) },
@@ -216,9 +216,9 @@ export async function requireExtensionAuth(
   if (revocation !== 'active') {
     if (options.membership === 'report-outcome' && isReportOutcomeRequest(path, req.body)) {
       console.warn('[extensionAuth] outcome report accepted from a revoked/unverifiable session', { path, orgId: session.orgId, revocation });
-      return { session, membership: 'report-only', reportOnlyReason: revocation === 'revoked' ? 'session_revoked' : 'revocation_unreadable' };
+      return { session, membership: 'report-only', reportOnlyReason: revocation === 'unreadable' ? 'revocation_unreadable' : 'session_revoked' };
     }
-    if (revocation === 'revoked') {
+    if (revocation === 'revoked' || revocation === 'user_missing') {
       res.status(401).json({ success: false, error: 'INVALID_SESSION', reason: 'SESSION_REVOKED' });
       return null;
     }

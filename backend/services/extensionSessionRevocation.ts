@@ -14,7 +14,8 @@
  */
 import type { ExtensionProduct } from './extensionSessionService';
 
-export type RevocationVerdict = 'active' | 'revoked' | 'unreadable';
+/** 'user_missing': the token's user row no longer exists (permanent - never 'retry later'). */
+export type RevocationVerdict = 'active' | 'revoked' | 'user_missing' | 'unreadable';
 
 export interface RevocationPorts {
   /** the newest revoked_before (ms) applicable to (org, user|ALL, product|ALL); null = none; 'absent' = table missing. */
@@ -33,8 +34,9 @@ export async function checkExtensionSessionRevocation(
     [w, u] = await Promise.all([ports.strongestWatermark(s.orgId, s.userId, s.product ?? null), ports.userRevokedAfter(s.userId)]);
   } catch { return 'unreadable'; }
   if (w === 'unreadable' || u === 'unreadable') return 'unreadable';
-  // G-8: a token whose user no longer exists is definitely dead: revoked (the extension signs out), not 503 forever
-  if (u === 'no_user') return 'revoked';
+  // G-8: a token whose user no longer exists is definitely dead (the middleware signs it out, not 503 forever); a
+  // distinct verdict so redeem can refuse it permanently instead of "recently revoked, retry in 60 s"
+  if (u === 'no_user') return 'user_missing';
   // strictly-before: a token issued in the same millisecond as the revocation is refused too (revocation wins ties)
   if (typeof w === 'number' && s.issuedAtMs <= w) return 'revoked';
   if (typeof u === 'number' && s.issuedAtMs <= u) return 'revoked';
