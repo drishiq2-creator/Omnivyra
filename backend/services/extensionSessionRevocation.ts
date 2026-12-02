@@ -1,0 +1,78 @@
+/**
+ * Server-side extension session revocation (EXTENSION-SESSION-REVOCATION-DESIGN.md; owner priority 1, 2026-12-02).
+ * Extension tokens stay STATELESS: revocation is a WATERMARK - "tokens issued before T are refused" - checked in
+ * requireExtensionAuth after the signature and before the membership check. Two watermark sources:
+ *   1. public.extension_session_revocations (migration 20270316000030): per company, optionally narrowed to one user
+ *      and/or one product (NULL = all). Written by POST /api/extension-sessions/revoke (self, or a Company Admin for
+ *      one user / the whole company) - forward-only (a newer revocation never moves the watermark back).
+ *   2. public.users.session_revoked_after: the EXISTING web "sign out everywhere" / force-logout / password-change /
+ *      recovery-login epoch (lifecycleGovernance.revokeAllAccessForUser). Honouring it here makes those revoke the
+ *      user's extension sessions too, with no extra write.
+ * A token issued at or after every applicable watermark is unaffected (re-pairing after a revocation works).
+ * Before the migration is applied the table is absent (42P01 / PGRST205): only source 2 applies (never a lockout,
+ * never a silent "not revoked" for a real read error). Any other read failure is 'unreadable' (fail closed upstream).
+ */
+import type { ExtensionProduct } from './extensionSessionService';
+
+export type RevocationVerdict = 'active' | 'revoked' | 'unreadable';
+
+export interface RevocationPorts {
+  /** the newest revoked_before (ms) applicable to (org, user|ALL, product|ALL); null = none; 'absent' = table missing. */
+  readonly strongestWatermark: (orgId: string, userId: string, product: ExtensionProduct | null) => Promise<number | null | 'absent' | 'unreadable'>;
+  /** users.session_revoked_after (ms) for the user; null = never revoked. */
+  readonly userRevokedAfter: (userId: string) => Promise<number | null | 'unreadable'>;
+}
+
+export async function checkExtensionSessionRevocation(
+  s: { orgId: string; userId: string; product?: ExtensionProduct | null; issuedAtMs: number }, ports: RevocationPorts,
+): Promise<RevocationVerdict> {
+  if (!Number.isFinite(s.issuedAtMs)) return 'unreadable';
+  let w: number | null | 'absent' | 'unreadable';
+  let u: number | null | 'unreadable';
+  try {
+    [w, u] = await Promise.all([ports.strongestWatermark(s.orgId, s.userId, s.product ?? null), ports.userRevokedAfter(s.userId)]);
+  } catch { return 'unreadable'; }
+  if (w === 'unreadable' || u === 'unreadable') return 'unreadable';
+  // strictly-before: a token issued in the same millisecond as the revocation is refused too (revocation wins ties)
+  if (typeof w === 'number' && s.issuedAtMs <= w) return 'revoked';
+  if (typeof u === 'number' && s.issuedAtMs <= u) return 'revoked';
+  return 'active';
+}
+
+type QueryFn = (table: string) => any;
+interface Res { data: unknown; error: unknown; status?: number }
+const ok = (r: Res) => !r?.error && (r?.status === undefined || (r.status >= 200 && r.status < 300));
+const missing = (r: Res) => { const c = (r?.error as { code?: unknown } | null)?.code; return c === '42P01' || c === 'PGRST205'; };
+const ms = (v: unknown): number | null => {
+  if (typeof v !== 'string' || !v) return null;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? NaN : t;
+};
+
+export function supabaseRevocationPorts(from: QueryFn): RevocationPorts {
+  return {
+    async strongestWatermark(orgId, userId, product) {
+      const r = (await from('extension_session_revocations').select('revoked_before, user_id, product')
+        .eq('organization_id', orgId)) as Res;
+      if (missing(r)) return 'absent';
+      if (!ok(r) || !Array.isArray(r.data)) return 'unreadable';
+      let best: number | null = null;
+      for (const x of r.data as Array<{ revoked_before?: unknown; user_id?: unknown; product?: unknown }>) {
+        const forUser = x.user_id === null || x.user_id === userId;
+        const forProduct = x.product === null || x.product === product;
+        if (!forUser || !forProduct) continue;
+        const t = ms(x.revoked_before);
+        if (t === null || Number.isNaN(t)) return 'unreadable';          // a malformed row is never "no revocation"
+        if (best === null || t > best) best = t;
+      }
+      return best;
+    },
+    async userRevokedAfter(userId) {
+      const r = (await from('users').select('session_revoked_after').eq('id', userId).limit(2)) as Res;
+      if (!ok(r) || !Array.isArray(r.data) || r.data.length > 1) return 'unreadable';
+      if (r.data.length === 0) return 'unreadable';                      // the token names a user that does not exist
+      const t = ms((r.data[0] as { session_revoked_after?: unknown }).session_revoked_after);
+      return t === null ? null : Number.isNaN(t) ? 'unreadable' : t;
+    },
+  };
+}

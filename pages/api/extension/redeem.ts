@@ -65,6 +65,7 @@ import {
   deriveExtensionHmacSecret,
   generateHmacNonce,
   isExtensionProduct,
+  EXTENSION_SESSION_LIFETIME_MS,
   type ExtensionProduct,
 } from '@/backend/services/extensionSessionService';
 import { checkExtensionMembership, extensionMembershipDeniedBody } from '@/backend/services/extensionMembershipService';
@@ -117,7 +118,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(403).json(extensionMembershipDeniedBody(membership as { reason: string; platformAdminWithoutMembership?: true }));
     }
 
-    expiresAt = Date.now() + 12 * 60 * 60 * 1000; // 12 h
+    const issuedAt = Date.now();
+    expiresAt = issuedAt + EXTENSION_SESSION_LIFETIME_MS; // 12 h
     const hmacNonce = generateHmacNonce();
     // Session token carries the hmacNonce so every future request can
     // re-derive the secret server-side without DB lookup. Minted BEFORE the
@@ -128,6 +130,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       expiresAt,
       hmacNonce,
       ...(product ? { product } : {}),
+      issuedAt,                                   // signed: lets a server-side revocation watermark refuse it
     });
     hmacSecret = deriveExtensionHmacSecret({
       userId: bound.userId,

@@ -19,6 +19,9 @@ import { createHash, createHmac, randomBytes } from 'crypto';
 
 const mockNonces = new Set<string>();
 const mockState = { rpcDown: false };
+// Server-side revocation is exercised in extensionSessionRevocation.test.ts; here nothing is revoked.
+jest.mock('../../services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
+jest.mock('@/backend/services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
 jest.mock('../../db/supabaseClient', () => ({
   supabase: {
     rpc: async (fn: string, a: any) => {
