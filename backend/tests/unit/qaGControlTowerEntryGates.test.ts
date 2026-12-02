@@ -179,7 +179,7 @@ describe('4-5. engine selection through D\'s REAL availability composition', () 
     const r = await submitSalesNavExtraction(manual(), w.deps);
     expect(r).toMatchObject({ outcome: 'engine_selected', engine: 'rpa', reason: 'playwright_eligible' });
     expect(w.runs()[0]).toMatchObject({ status: 'running', active_route: 'rpa', engine_selection_reason: 'playwright_eligible' });
-    expect(w.sessions.forMember).toHaveBeenCalledWith({ organizationId: ORG, memberId: M1 });
+    expect(w.sessions.forMember).toHaveBeenCalledWith({ organizationId: ORG, memberId: M1, userId: USER });   // P0-5
   });
   it('5. extension preferred over Playwright when BOTH are eligible', async () => {
     const w = await world({ heartbeats: [hb({})], rpa: { worker: true, session: true, loginDisabled: false } });
@@ -381,7 +381,7 @@ describe('20. restricted provider operations stay blocked with the real defaults
   });
   it('the production wiring never selects Playwright today, even with a live worker and a tenant session row', async () => {
     const deps = controlTowerEngineDeps();
-    const r = await deps.availability!.rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'unattended' });
+    const r = await deps.availability!.rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' });
     expect(r).toEqual({ eligible: false, reason: 'rpa_login_disabled' });
   });
 });

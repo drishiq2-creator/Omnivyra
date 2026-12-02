@@ -65,9 +65,10 @@ export function salesNavReaderSessionPort(deps: SalesNavReaderSessionPortDeps = 
     async ready() {
       try { return !!readerScript(); } catch { return false; }
     },
-    async open({ organizationId, memberId, urlKind }) {
+    async open({ organizationId, memberId, urlKind, userId }) {
       const member = canonicalMemberId(memberId);
       if (!organizationId || !member) return { ok: false, code: 'no_session' };
+      if (typeof userId !== 'string' || !userId) return { ok: false, code: 'no_session' };   // P0-5: no run user
       const kind = readerUrlKind(urlKind);
       if (!kind) return { ok: false, code: 'reader_missing' };
       const key: RpaSessionKey = { organizationId, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: member };
@@ -78,6 +79,9 @@ export function salesNavReaderSessionPort(deps: SalesNavReaderSessionPortDeps = 
         const reason = restored && restored.ok === false ? restored.reason : 'read_failed';
         return { ok: false, code: reason === 'read_failed' ? 'env_not_ready' : reason === 'not_found' ? 'no_session' : 'session_invalid' };
       }
+      // P0-5: the login restored HERE must be the run user's own (a rebind by another user after the eligibility
+      // check is caught on the row actually opened). Refused before any browser launch; nothing is wiped.
+      if (restored.boundByUserId !== userId) return { ok: false, code: 'no_session' };
 
       let r: OpenSalesNavReaderSessionResult;
       try {

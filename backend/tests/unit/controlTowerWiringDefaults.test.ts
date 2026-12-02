@@ -184,7 +184,7 @@ describe('controlTowerEngineDeps: the production ports', () => {
   });
   it('the Playwright engine is NOT eligible in production defaults (owner #17: login disabled before anything is read)', async () => {
     const d = controlTowerEngineDeps();
-    expect(await d.availability!.rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'unattended' }))
+    expect(await d.availability!.rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' }))
       .toEqual({ eligible: false, reason: 'rpa_login_disabled' });
   });
 });

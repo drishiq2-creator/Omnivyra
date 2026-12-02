@@ -50,7 +50,9 @@ export type ReaderSessionFailure =
 export interface ReaderSessionPort {
   /** Can this process open a reader session at all (reader script, isolation, egress guard)? Published as reader_ready. */
   ready(): Promise<boolean>;
-  open(input: { organizationId: string; memberId: string; urlKind: string }): Promise<
+  /** P0-5: userId = the run's user (initiated_by). The restored login must have been bound by that user; it is
+   *  checked on the SAME row whose state is opened (no gap between an eligibility read and the restore). */
+  open(input: { organizationId: string; memberId: string; urlKind: string; userId: string | null }): Promise<
     | { readonly ok: true; readonly session: ReaderSession }
     | { readonly ok: false; readonly code: ReaderSessionFailure }>;
 }

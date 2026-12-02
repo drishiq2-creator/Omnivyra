@@ -16,9 +16,10 @@
  *   eligibility       DERIVED here, never stored.
  *
  * The extension engine is eligible for (organization, member, mode) only when ONE heartbeat session is, in this order:
- *   online for the mode's window (stale / future / unparseable data never qualifies) -> product exactly 'salesnav' ->
- *   (unattended) its token expires more than 15 min from now, and the expiry is known -> its user is bound to exactly
- *   this member -> its membership is active now.
+ *   its user IS the run's user (P0-5: another Omnivyra user's browser never executes the run, even when bound to the
+ *   same member; an unknown run user is 'run_user_unknown') -> online for the mode's window (stale / future /
+ *   unparseable data never qualifies) -> product exactly 'salesnav' -> (unattended) its token expires more than 15 min
+ *   from now, and the expiry is known -> its user is bound to exactly this member -> its membership is active now.
  * The Playwright entry composes Agent A's worker-availability reader (WorkerAvailabilityPort: same shape A codes to)
  * with the tenant session eligibility (rpaWorker/tenantSessionEligibility.ts) and the RPA login block.
  *
@@ -52,7 +53,8 @@ export const WORKER_AVAILABILITY_NOT_WIRED: WorkerAvailabilityPort = { available
 
 /** Tenant Playwright session eligibility (structurally salesNavEngineSelection.TenantSessionEligibility). */
 export interface TenantSessionPort {
-  forMember(input: { organizationId: string; memberId: string }): Promise<
+  /** P0-5: `userId` is the run's user; the session must be that user's own (missing -> ineligible). */
+  forMember(input: { organizationId: string; memberId: string; userId?: string | null }): Promise<
     | { readonly eligible: true; readonly sessionRef: string }
     | { readonly eligible: false; readonly reason: string }>;
 }
@@ -85,7 +87,7 @@ export type Connectivity = 'online' | 'stale' | 'offline' | 'unknown' | 'unreada
 export type ExtensionIneligibleReason =
   | 'presence_unreadable' | 'no_live_session' | 'not_fresh_for_mode' | 'product_not_salesnav'
   | 'token_expiring' | 'token_expiry_unknown' | 'binding_unreadable' | 'member_mismatch'
-  | 'membership_revoked' | 'membership_unknown';
+  | 'membership_revoked' | 'membership_unknown' | 'session_user_mismatch' | 'run_user_unknown';
 export type RpaIneligibleReason =
   | 'rpa_login_disabled' | 'worker_unavailable' | 'worker_unreadable' | `session_${string}`;
 
@@ -172,6 +174,9 @@ const RANK: Record<ExtensionIneligibleReason, number> = {
   presence_unreadable: 99, no_live_session: 0, not_fresh_for_mode: 1, product_not_salesnav: 2,
   token_expiry_unknown: 3, token_expiring: 3, member_mismatch: 4, binding_unreadable: 5,
   membership_revoked: 6, membership_unknown: 6,
+  // P0-5: another user's session ranks below every reason of the run user's OWN session (that one is actionable);
+  // run_user_unknown is answered before any session is evaluated
+  session_user_mismatch: 0.5, run_user_unknown: 98,
 };
 /**
  * QA I-2: every reason eligibilityFor can answer for the extension, at RUNTIME (RANK is a Record over the union, so a
@@ -184,7 +189,7 @@ export const EXTENSION_INELIGIBLE_REASONS = Object.freeze(Object.keys(RANK)) as 
 interface Evaluated { readonly entry: EngineAvailability; readonly reason: ExtensionIneligibleReason | null }
 
 async function evaluateExtensionSessions(
-  input: { organizationId: string; memberId: string; mode: AvailabilityMode }, deps: SessionAvailabilityDeps,
+  input: { organizationId: string; memberId: string; userId: string | null; mode: AvailabilityMode }, deps: SessionAvailabilityDeps,
 ): Promise<{ evaluated: Evaluated[]; truncated: boolean } | 'unreadable'> {
   const now = (deps.now ?? (() => new Date()))();
   const table = deps.table ?? deps.store?.table ?? ownedDbTable;
@@ -217,6 +222,9 @@ async function evaluateExtensionSessions(
         eligibility: reason ? { eligible: false, reason } : { eligible: true, reason: 'extension_eligible' },
       } as EngineAvailability,
     });
+    // P0-5: only the run user's OWN session is a candidate (no binding or membership of another user is read)
+    if (!input.userId) { evaluated.push(done('run_user_unknown', {})); continue; }
+    if (row.userId !== input.userId) { evaluated.push(done('session_user_mismatch', {})); continue; }
     if (conn.state !== 'online') { evaluated.push(done('not_fresh_for_mode', {})); continue; }
     if (product !== 'salesnav') { evaluated.push(done('product_not_salesnav', {})); continue; }
     const exp = tokenExpiryAllows(row.tokenExpiresAt, input.mode, now);
@@ -244,12 +252,15 @@ async function evaluateExtensionSessions(
  * Never throws; an unreadable presence (or a truncated page with no eligible session) is 'presence_unreadable'.
  */
 export async function eligibilityFor(
-  input: { organizationId: string; memberId: string; mode: unknown }, deps: SessionAvailabilityDeps = {},
+  input: { organizationId: string; memberId: string; userId?: string | null; mode: unknown }, deps: SessionAvailabilityDeps = {},
 ): Promise<ExtensionEligibility> {
   try {
     if (!input?.organizationId || !input.memberId) return { eligible: false, reason: 'presence_unreadable', sessions: 0 };
+    // P0-5: the run's user is REQUIRED - never "any user bound to the member"
+    const userId = typeof input.userId === 'string' && input.userId ? input.userId : null;
+    if (!userId) return { eligible: false, reason: 'run_user_unknown', sessions: 0 };
     const mode = resolveAvailabilityMode(input.mode);
-    const r = await evaluateExtensionSessions({ organizationId: input.organizationId, memberId: input.memberId, mode }, deps);
+    const r = await evaluateExtensionSessions({ organizationId: input.organizationId, memberId: input.memberId, userId, mode }, deps);
     if (r === 'unreadable') return { eligible: false, reason: 'presence_unreadable', sessions: 0 };
     const ok = r.evaluated.find((e) => e.reason === null);
     if (ok) return { eligible: true, userId: ok.entry.userId as string, session: ok.entry };
@@ -264,7 +275,7 @@ export async function eligibilityFor(
 
 /** The Playwright entry: A's worker reader + the tenant session for the member + the RPA login block. */
 async function rpaAvailability(
-  input: { organizationId: string; memberId: string }, deps: SessionAvailabilityDeps,
+  input: { organizationId: string; memberId: string; userId?: string | null }, deps: SessionAvailabilityDeps,
 ): Promise<EngineAvailability> {
   const base = {
     engine: 'rpa' as const, userId: null, lastSeenAt: null, membership: 'not_applicable' as const, tokenExpiresAt: null,
@@ -280,7 +291,7 @@ async function rpaAvailability(
   if (!loginDisabled) {
     const sessions = deps.sessions ?? rpaTenantSessionEligibility({ table: deps.table ?? deps.store?.table, rpaLoginDisabled: deps.rpaLoginDisabled });
     let s: Awaited<ReturnType<TenantSessionPort['forMember']>>;
-    try { s = await sessions.forMember({ organizationId: input.organizationId, memberId: input.memberId }); } catch { s = { eligible: false, reason: 'unreadable' }; }
+    try { s = await sessions.forMember({ organizationId: input.organizationId, memberId: input.memberId, userId: input.userId ?? null }); } catch { s = { eligible: false, reason: 'unreadable' }; }
     if (s && s.eligible === true) identity = { memberId: input.memberId, matches: true };
     else {
       sessionReason = `session_${s && 'reason' in s ? s.reason : 'unreadable'}`;
@@ -303,11 +314,11 @@ async function rpaAvailability(
  * store never decides the Playwright engine. Never throws.
  */
 export async function playwrightEligibilityFor(
-  input: { organizationId: string; memberId: string; mode?: unknown }, deps: SessionAvailabilityDeps = {},
+  input: { organizationId: string; memberId: string; userId?: string | null; mode?: unknown }, deps: SessionAvailabilityDeps = {},
 ): Promise<{ readonly eligible: true } | { readonly eligible: false; readonly reason: string }> {
   try {
     if (!input?.organizationId || !input.memberId) return { eligible: false, reason: 'session_unreadable' };
-    const e = await rpaAvailability({ organizationId: input.organizationId, memberId: input.memberId }, deps);
+    const e = await rpaAvailability({ organizationId: input.organizationId, memberId: input.memberId, userId: input.userId ?? null }, deps);
     return e.eligibility.eligible ? { eligible: true } : { eligible: false, reason: e.eligibility.reason };
   } catch {
     return { eligible: false, reason: 'worker_unreadable' };
@@ -320,12 +331,13 @@ export async function playwrightEligibilityFor(
  * 'unreadable' only when the heartbeat store cannot be read (a failed read is never "no session").
  */
 export async function readSessionAvailability(
-  input: { organizationId: string; memberId: string; mode?: unknown; policy?: { mode?: unknown } }, deps: SessionAvailabilityDeps = {},
+  input: { organizationId: string; memberId: string; userId?: string | null; mode?: unknown; policy?: { mode?: unknown } }, deps: SessionAvailabilityDeps = {},
 ): Promise<ReadonlyArray<EngineAvailability> | 'unreadable'> {
   try {
     if (!input?.organizationId || !input.memberId) return 'unreadable';
     const mode = resolveAvailabilityMode(input.mode ?? input.policy?.mode);
-    const r = await evaluateExtensionSessions({ organizationId: input.organizationId, memberId: input.memberId, mode }, deps);
+    const userId = typeof input.userId === 'string' && input.userId ? input.userId : null;
+    const r = await evaluateExtensionSessions({ organizationId: input.organizationId, memberId: input.memberId, userId, mode }, deps);
     if (r === 'unreadable') return 'unreadable';
     const rpa = await rpaAvailability(input, deps);
     return [...r.evaluated.map((e) => e.entry), rpa];

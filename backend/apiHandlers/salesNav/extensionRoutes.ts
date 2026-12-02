@@ -151,12 +151,22 @@ async function reportOnlyOwnsRun(
 }
 
 /**
+ * P0-5: the run's OWN user. The session's user must be the user who owns the run (073 initiated_by); a run with no
+ * recorded user is owned by nobody (fail closed). Never "another user bound to the same member".
+ */
+function sessionUserOwnsRun(a: NonNullable<Awaited<ReturnType<typeof authed>>>, run: { initiated_by?: string | null }): 'owned' | 'other_user' | 'owner_unknown' {
+  const owner = typeof run.initiated_by === 'string' && run.initiated_by ? run.initiated_by : null;
+  if (!owner) return 'owner_unknown';
+  return typeof a.s.userId === 'string' && a.s.userId && a.s.userId === owner ? 'owned' : 'other_user';
+}
+
+/**
  * Review 2 S4-3: the lease of a run is taken, kept or given back ONLY by a session whose user has bound the run's OWN
  * LinkedIn member (the same rule reportOnlyOwnsRun applies to a report-only session, here for EVERY session): user B
- * of the same company, with another (or no) member bound, can neither claim nor renew user A's run. A second user
- * bound to the SAME member is the same member owner, which is also what the Control Plane's extension eligibility
- * accepts (salesNavEngineSelection.ts: any live session whose user is bound to the run's member). A missing run is
- * left to the lease function's own 404.
+ * of the same company, with another (or no) member bound, can neither claim nor renew user A's run.
+ * P0-5: AND the session's user must be the run's own user - a second user bound to the SAME member is refused
+ * (run_not_owned_by_session_user; a run with no recorded user: run_owner_unknown), matching the Control Plane's
+ * extension eligibility (only the run user's own live session). A missing run is left to the lease function's own 404.
  */
 async function sessionMemberOwnsRun(
   a: NonNullable<Awaited<ReturnType<typeof authed>>>, runId: string, res: NextApiResponse, deps: SalesNavExtensionDeps,
@@ -170,6 +180,11 @@ async function sessionMemberOwnsRun(
     res.status(403).json({ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' });
     return false;
   }
+  const user = sessionUserOwnsRun(a, run);
+  if (user !== 'owned') {
+    res.status(403).json({ error: 'LEASE_REFUSED', outcome: user === 'owner_unknown' ? 'run_owner_unknown' : 'run_not_owned_by_session_user' });
+    return false;
+  }
   return true;
 }
 
@@ -179,6 +194,7 @@ async function sessionMemberOwnsRun(
  * Before this, user B of the same company could /next, /pages, /pause or /close user A's legacy run by its id. A
  * lease-managed run is bound already: its lease was claimed through sessionMemberOwnsRun and every engine call is
  * fenced to that claimant. A missing run id / run is left to the handler's own 400 / 404.
+ * P0-5: and only by the run's OWN user (same rule as the lease): another user bound to the same member is refused.
  */
 async function legacyRunOwnedBySession(
   a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
@@ -192,6 +208,11 @@ async function legacyRunOwnedBySession(
   if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
   if (!member || run.member_id !== member) {
     res.status(403).json({ error: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    return false;
+  }
+  const user = sessionUserOwnsRun(a, run);
+  if (user !== 'owned') {
+    res.status(403).json({ error: user === 'owner_unknown' ? 'RUN_OWNER_UNKNOWN' : 'RUN_NOT_OWNED_BY_SESSION_USER' });
     return false;
   }
   return true;

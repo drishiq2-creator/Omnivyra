@@ -350,7 +350,7 @@ function classifyRow(row: RpaSessionRowInput, key: RpaSessionKey, nowMs: number)
 }
 
 const ROW_COLUMNS =
-  'organization_id, platform, provider_account_id, session_state, encryption_key_id, expires_at, storage_state, updated_at';
+  'organization_id, platform, provider_account_id, session_state, encryption_key_id, expires_at, storage_state, updated_at, bound_by_user_id';
 
 /**
  * Review2 S3-5: the version of the session row a caller acted on (its updated_at,
@@ -360,7 +360,10 @@ const ROW_COLUMNS =
 export type RpaSessionObservedVersion = { updatedAt: string | null };
 
 export type RpaSessionRestore =
-  | { ok: true; state: PlaywrightStorageState; keyId: string; version: RpaSessionObservedVersion }
+  | { ok: true; state: PlaywrightStorageState; keyId: string; version: RpaSessionObservedVersion;
+      /** P0-5: the Omnivyra user who bound this stored login (null = unknown binder). Callers that act for a run's
+       *  user compare it to that user AT RESTORE TIME (the row read here is the one whose state is used). */
+      boundByUserId: string | null }
   | { ok: false; reason: RpaSessionReauthReason | 'not_found' | 'read_failed' };
 
 /**
@@ -388,7 +391,9 @@ export async function restoreRpaSession(key: RpaSessionKey, nowMs: number = Date
       return { ok: false, reason: r.reason };
     }
     const updatedAt = (data as { updated_at?: unknown }).updated_at;
-    return { ok: true, state: r.state, keyId: r.keyId, version: { updatedAt: typeof updatedAt === 'string' ? updatedAt : null } };
+    const binder = (data as { bound_by_user_id?: unknown }).bound_by_user_id;
+    return { ok: true, state: r.state, keyId: r.keyId, version: { updatedAt: typeof updatedAt === 'string' ? updatedAt : null },
+      boundByUserId: typeof binder === 'string' && binder ? binder : null };
   } catch {
     return { ok: false, reason: 'read_failed' };
   }

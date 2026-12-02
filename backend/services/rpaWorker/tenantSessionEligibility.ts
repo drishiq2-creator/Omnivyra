@@ -17,10 +17,15 @@ import { checkRpaSessionRow, type RpaSessionReauthReason } from './rpaSessionSto
  *      (the port's own reason since Agent E 2026-11-28; it was 'unavailable', which also meant "no source")
  *      TODAY THIS IS ALWAYS THE ANSWER: RPA_LOGIN_DISABLED is true, so no session can be eligible, whatever is stored.
  *   2. the member id is not a canonical LinkedIn member -> 'no_session', detail 'member_invalid'
+ *      P0-5: no run user (the Omnivyra user who owns the run) -> 'no_session', detail 'user_missing' (fail closed)
  *   3. the row for (organization, 'linkedin', member) - read by ALL THREE key columns (tenant match is the query, and
  *      checkRpaSessionRow re-checks the row's own columns):
  *        read error                                   -> 'unreadable'  (a failed read is never "no session")
  *        no row                                       -> 'no_session'
+ *        P0-5: the row was bound by ANOTHER user, or its binder is unknown (bound_by_user_id null)
+ *                                                     -> 'no_session', detail 'bound_by_other_user' (the session is
+ *                                                        never lent to another user's run; checked before the row's
+ *                                                        own validity, so nothing about it is reported)
  *        reauth_required / revoked / expired / undecryptable / bound elsewhere
  *                                                     -> 'session_invalid', detail = the store's reauth reason
  *   4. otherwise                                      -> eligible, sessionRef 'rpa_sessions:linkedin:<member>' (an
@@ -37,7 +42,8 @@ export type RpaSessionEligibilityAnswer =
       readonly eligible: false;
       readonly reason: 'login_disabled' | 'no_session' | 'session_invalid' | 'unreadable';
       /** Why, in the store's own vocabulary (never a secret). Extra to the port's shape; the port ignores it. */
-      readonly detail: 'rpa_login_disabled' | 'member_invalid' | 'read_failed' | 'not_found' | RpaSessionReauthReason;
+      readonly detail: 'rpa_login_disabled' | 'member_invalid' | 'user_missing' | 'read_failed' | 'not_found'
+        | 'bound_by_other_user' | RpaSessionReauthReason;
     };
 
 export interface RpaTenantSessionEligibilityDeps {
@@ -47,10 +53,10 @@ export interface RpaTenantSessionEligibilityDeps {
   readonly nowMs?: () => number;
 }
 
-const ROW_COLUMNS = 'organization_id, platform, provider_account_id, session_state, encryption_key_id, expires_at, storage_state';
+const ROW_COLUMNS = 'organization_id, platform, provider_account_id, session_state, encryption_key_id, expires_at, storage_state, bound_by_user_id';
 
 export function rpaTenantSessionEligibility(deps: RpaTenantSessionEligibilityDeps = {}): {
-  forMember(input: { organizationId: string; memberId: string }): Promise<RpaSessionEligibilityAnswer>;
+  forMember(input: { organizationId: string; memberId: string; userId?: string | null }): Promise<RpaSessionEligibilityAnswer>;
 } {
   return {
     async forMember(input) {
@@ -58,6 +64,9 @@ export function rpaTenantSessionEligibility(deps: RpaTenantSessionEligibilityDep
       const org = typeof input?.organizationId === 'string' ? input.organizationId.trim() : '';
       const member = canonicalMemberId(input?.memberId);
       if (!org || !member) return { eligible: false, reason: 'no_session', detail: 'member_invalid' };
+      // P0-5: the session must be the RUN USER's own login - an unknown run user is never eligible
+      const user = typeof input?.userId === 'string' ? input.userId.trim() : '';
+      if (!user) return { eligible: false, reason: 'no_session', detail: 'user_missing' };
       const key = { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: member };
       let row: Record<string, unknown> | null;
       try {
@@ -73,6 +82,9 @@ export function rpaTenantSessionEligibility(deps: RpaTenantSessionEligibilityDep
         return { eligible: false, reason: 'unreadable', detail: 'read_failed' };
       }
       if (!row) return { eligible: false, reason: 'no_session', detail: 'not_found' };
+      if (typeof row.bound_by_user_id !== 'string' || row.bound_by_user_id !== user) {
+        return { eligible: false, reason: 'no_session', detail: 'bound_by_other_user' };
+      }
       const status = checkRpaSessionRow(row as Parameters<typeof checkRpaSessionRow>[0], key, (deps.nowMs ?? Date.now)());
       if (status.status !== 'connected') return { eligible: false, reason: 'session_invalid', detail: status.reason };
       return { eligible: true, sessionRef: `rpa_sessions:${RPA_LINKEDIN_PLATFORM}:${member}` };
