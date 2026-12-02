@@ -268,7 +268,7 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
     }
 
     let o: Awaited<ReturnType<ReaderSessionPort['open']>>;
-    try { o = await readerSession.open({ organizationId: c.organization_id, memberId: c.member_id, urlKind: c.url_kind }); } catch { o = { ok: false, code: 'launch_failed' }; }
+    try { o = await readerSession.open({ organizationId: c.organization_id, memberId: c.member_id, urlKind: c.url_kind, userId: c.initiated_by ?? null }); } catch { o = { ok: false, code: 'launch_failed' }; }
     if (!o || o.ok !== true) {
       const code: ReaderSessionFailure = o && o.ok === false ? o.code : 'launch_failed';
       if (AUTH_SESSION_FAILURES.has(code)) {

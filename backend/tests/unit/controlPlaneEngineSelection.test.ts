@@ -250,4 +250,18 @@ describe('exactly ONE canonical run, idempotent on repeat submit', () => {
     expect(w.runs()).toHaveLength(1);
     expect(w.runs()[0].status).toBe('running');
   });
+  it('P0-5 (review finding 1): ANOTHER user resubmitting adopts the run but eligibility is evaluated for the RUN\'S user', async () => {
+    const w = await world();
+    const ctx2 = { organizationId: ORG, initiatedBy: USER2 };
+    await bindSalesNavMember(ctx2, 'extension', M1, { table: w.db.table });          // USER2 bound to the same member
+    w.presence.liveSessions.mockResolvedValue([]);
+    const first = await submit(w);                                                   // USER's run, no live session
+    expect(first).toMatchObject({ outcome: 'customer_intervention_required' });
+    expect(w.runs()[0].initiated_by).toBe(USER);                                     // CONTROL: the run is USER's
+    w.presence.liveSessions.mockResolvedValue([{ userId: USER2, product: 'salesnav' }]);   // only USER2 is live
+    const second = await submit(w, LIST, ctx2);
+    expect((second as any).runId).toBe((first as any).runId);                       // the same run was adopted
+    expect(second).not.toMatchObject({ engine: 'extension' });                       // never USER2's session
+    expect(w.runs()[0].status).toBe('queued');
+  });
 });

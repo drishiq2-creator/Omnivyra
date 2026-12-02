@@ -219,6 +219,19 @@ describe('A-Q3 outcome mapping', () => {
     expect(typeof owner === 'string' && owner.length > 0).toBe(true);    // CONTROL: the fixture run has a user
     for (const input of seen) expect(input).toMatchObject({ organizationId: ORG_A, userId: owner });
   });
+  it('P0-5 (review finding 2): the reader session is OPENED for the run owner too (binder re-checked on restore)', async () => {
+    const w = await world();
+    const a = await w.assigned(ORG_A);
+    const seen: Array<Record<string, unknown>> = [];
+    const { d } = dispatcher(w, { readerSession: { ready: async () => true,
+      open: async (i: Record<string, unknown>) => { seen.push(i); return { ok: false as const, code: 'no_session' as const }; } } });
+    await d.tick(); await d.idle();
+    const owner = (a.row() as { initiated_by?: string | null }).initiated_by;
+    expect(typeof owner === 'string' && owner.length > 0).toBe(true);    // CONTROL: the fixture run has a user
+    expect(seen.length).toBeGreaterThan(0);
+    for (const input of seen) expect(input).toMatchObject({ organizationId: ORG_A, userId: owner });
+    expect(a.row()).toMatchObject({ status: 'auth_expired' });           // another user's login is never used
+  });
   it('session store unreadable is transient (release), never auth_expired', async () => {
     const w = await world();
     const a = await w.assigned(ORG_A);

@@ -519,8 +519,12 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
     const ent = await entitlementRefusal(ctx.organizationId, theRun.id, deps);
     if (ent) return refuse(ent);
   }
-  // 8. choose under the request's execution policy, and record it on the run
-  const choice = await evaluateEngineEligibility(ctx, member, gates, deps, policy.mode);
+  // 8. choose under the request's execution policy, and record it on the run. P0-5: eligibility is evaluated for the
+  //    RUN'S user (theRun.initiated_by), never the submitter's: an adopted run (same-list reuse, idempotency key,
+  //    concurrent winner) may belong to another user of the same member, and that user's session must not be chosen.
+  //    A run with no recorded user evaluates with userId null -> run_user_unknown (fails closed).
+  const runOwner = typeof theRun.initiated_by === 'string' && theRun.initiated_by ? theRun.initiated_by : null;
+  const choice = await evaluateEngineEligibility({ ...ctx, initiatedBy: runOwner }, member, gates, deps, policy.mode);
   return recordSelection(ctx, theRun, choice, idempotent, store);
 }
 
