@@ -56,6 +56,8 @@ describe('POST /api/extension-sessions/revoke', () => {
     expect((await post({ organization_id: ORG, scope: 'company', reason: 'suspected leak' })).status).toBe(200);
     expect(mockRpc.calls[1].a).toMatchObject({ p_user_id: null, p_product: null, p_reason: 'suspected leak' });
     expect(mockAudit[1]).toMatchObject({ severity: 'warning' });
+    // G-7a: admin scopes require an admin role AND refuse the platform super-admin cross-tenant bypass
+    expect(mockTenant.seenOptions).toMatchObject({ noPlatformBypass: true, requireRoleIn: expect.arrayContaining(['COMPANY_ADMIN']) });
   });
   it('another company: refused by the tenant guard (no cross-tenant revocation, no platform bypass)', async () => {
     mockTenant.result = null;

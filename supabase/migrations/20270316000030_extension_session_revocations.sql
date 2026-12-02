@@ -28,6 +28,10 @@ BEGIN
   IF to_regclass('public.extension_sessions') IS NULL THEN
     RAISE EXCEPTION 'ESR preflight: public.extension_sessions missing';
   END IF;
+  -- G-3: the heartbeat expiry needs extension_sessions.product (20270315000030); without it every revoke would fail
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.extension_sessions'::regclass AND attname = 'product' AND NOT attisdropped) THEN
+    RAISE EXCEPTION 'ESR preflight: extension_sessions.product missing - apply 20270315000030 first';
+  END IF;
 END $$;
 
 CREATE TABLE IF NOT EXISTS public.extension_session_revocations (
@@ -68,11 +72,15 @@ BEGIN
   RETURNING revoked_before INTO v_out;
 
   -- presence: a revoked extension is no longer a live engine (its heartbeat row expires now)
+  -- G-2: a product-specific revoke also expires LEGACY product-less heartbeats (they can act as either product).
+  -- G-4: valid_expiry requires expires_at > created_at; a row whose created_at is ahead of this clock gets the
+  -- smallest valid expiry instead of aborting the whole revocation.
   UPDATE public.extension_sessions s
-     SET expires_at = LEAST(coalesce(s.expires_at, v_at), v_at)
+     SET expires_at = GREATEST(LEAST(coalesce(s.expires_at, v_at), v_at), coalesce(s.created_at, v_at) + interval '1 millisecond')
    WHERE s.org_id = p_organization_id
      AND (p_user_id IS NULL OR s.user_id = p_user_id)
-     AND (p_product IS NULL OR s.product = p_product);
+     AND (p_product IS NULL OR s.product IS NULL OR s.product = p_product)
+     AND s.expires_at > v_at;
   RETURN v_out;
 END;
 $fn$;

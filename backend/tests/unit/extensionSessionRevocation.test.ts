@@ -37,18 +37,18 @@ const U1 = 'user-1';
 
 // ------------------------------------------------------------------ revocation store (in memory, design semantics)
 type Rev = { org: string; user: string | null; product: string | null; at: number };
-const store = { revs: [] as Rev[], userEpoch: new Map<string, number>(), down: false, absent: false };
+const store = { revs: [] as Rev[], userEpoch: new Map<string, number>(), deleted: new Set<string>(), down: false, absent: false };
 const memPorts: RevocationPorts = {
   strongestWatermark: async (org, user, product) => {
     if (store.down) return 'unreadable';
     if (store.absent) return 'absent';
-    const hits = store.revs.filter((r) => r.org === org && (r.user === null || r.user === user) && (r.product === null || r.product === product));
+    const hits = store.revs.filter((r) => r.org === org && (r.user === null || r.user === user) && (r.product === null || product === null || r.product === product));
     return hits.length ? Math.max(...hits.map((h) => h.at)) : null;
   },
-  userRevokedAfter: async (user) => (store.down ? 'unreadable' : store.userEpoch.get(user) ?? null),
+  userRevokedAfter: async (user) => (store.down ? 'unreadable' : store.deleted.has(user) ? 'no_user' : store.userEpoch.get(user) ?? null),
 };
 beforeEach(() => {
-  store.revs = []; store.userEpoch.clear(); store.down = false; store.absent = false; mockMembership.ok = true; mockNonces.clear();
+  store.revs = []; store.userEpoch.clear(); store.deleted.clear(); store.down = false; store.absent = false; mockMembership.ok = true; mockNonces.clear();
   setExtensionRevocationPortsForTests(memPorts as any);
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -187,9 +187,50 @@ describe('supabaseRevocationPorts', () => {
     expect(await supabaseRevocationPorts(from({ extension_session_revocations: { data: null, error: { message: 'x' } } })).strongestWatermark(ORG, U1, null)).toBe('unreadable');
     expect(await supabaseRevocationPorts(from({ extension_session_revocations: { data: [{ revoked_before: 'garbage', user_id: null, product: null }], error: null, status: 200 } })).strongestWatermark(ORG, U1, null)).toBe('unreadable');
   });
-  it('users.session_revoked_after: null -> never; a missing user or an error -> unreadable', async () => {
+  it('users.session_revoked_after: null -> never; a deleted user -> no_user; an error -> unreadable', async () => {
     expect(await supabaseRevocationPorts(from({ users: { data: [{ session_revoked_after: null }], error: null, status: 200 } })).userRevokedAfter(U1)).toBeNull();
-    expect(await supabaseRevocationPorts(from({ users: { data: [], error: null, status: 200 } })).userRevokedAfter(U1)).toBe('unreadable');
+    expect(await supabaseRevocationPorts(from({ users: { data: [], error: null, status: 200 } })).userRevokedAfter(U1)).toBe('no_user');
     expect(await supabaseRevocationPorts(from({ users: { data: null, error: { message: 'x' } } })).userRevokedAfter(U1)).toBe('unreadable');
+  });
+});
+
+describe('Agent G conditions on ab12e4df6', () => {
+  it('G-2: a product revoke also revokes a LEGACY product-less token (it can act as either product); CONTROL: before the revoke it works', async () => {
+    const t = mint({ product: undefined });
+    expect((await call(t)).status).toBe(200);
+    revoke({ user: U1, product: 'salesnav' });
+    expect((await call(t)).status).toBe(401);
+  });
+  it('G-2 (port): a product-less token matches product-specific rows', async () => {
+    const from = (answers: Record<string, any>) => (tb: string) => { const q: any = new Proxy({}, { get(_x, prop) { if (prop === 'then') return (res: any) => Promise.resolve(answers[tb]).then(res); return () => q; } }); return q; };
+    const p = supabaseRevocationPorts(from({ extension_session_revocations: { data: [{ revoked_before: '2026-12-02T10:00:00Z', user_id: U1, product: 'salesnav' }], error: null, status: 200 } }));
+    expect(await p.strongestWatermark(ORG, U1, null)).toBe(Date.parse('2026-12-02T10:00:00Z'));
+  });
+  it('G-8: a token whose user was deleted is revoked (sign-out), not 503 forever', async () => {
+    store.deleted.add(U1);
+    expect(await call(mint())).toMatchObject({ status: 401, body: { reason: 'SESSION_REVOKED' } });
+  });
+  it('G-6: a revoked session reporting an outcome is report-only WITH reason session_revoked', async () => {
+    const t = mint();
+    revoke({ user: U1 });
+    let reason: string | undefined;
+    const path = '/api/extension/action-result';
+    const ts = String(Math.floor(Date.now() / 1000)); const nonce = randomBytes(16).toString('hex'); const body = '{"command_id":"c1"}';
+    const sig = createHmac('sha256', t.secret).update(`POST
+${path}
+${ts}
+${nonce}
+${createHash('sha256').update(body).digest('hex')}`).digest('hex');
+    const req: any = Readable.from([Buffer.from(body)]);
+    Object.assign(req, { method: 'POST', url: path, query: {}, headers: { authorization: `Bearer ${t.token}`, 'content-type': 'application/json', 'x-omnivyra-timestamp': ts, 'x-omnivyra-nonce': nonce, 'x-omnivyra-signature': sig } });
+    const res: any = { status: () => res, json: () => res, setHeader: () => res };
+    await withExtensionRawBody(async (rq: any, rs: any) => { const a = await requireExtensionAuth(rq, rs, { membership: 'report-outcome' }); reason = a?.reportOnlyReason; })(req, res);
+    expect(reason).toBe('session_revoked');
+  });
+  it('G-7b: a client-supplied issue time (header / body) is ignored - only the SIGNED token counts', async () => {
+    const t = mint();
+    revoke({ user: U1 });
+    const out = await call(t, '/api/extension/validate', JSON.stringify({ issuedAt: Date.now() + 3600_000, issued_at: Date.now() + 3600_000 }));
+    expect(out.status).toBe(401);
   });
 });

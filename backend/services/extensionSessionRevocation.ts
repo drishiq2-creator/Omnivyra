@@ -19,8 +19,8 @@ export type RevocationVerdict = 'active' | 'revoked' | 'unreadable';
 export interface RevocationPorts {
   /** the newest revoked_before (ms) applicable to (org, user|ALL, product|ALL); null = none; 'absent' = table missing. */
   readonly strongestWatermark: (orgId: string, userId: string, product: ExtensionProduct | null) => Promise<number | null | 'absent' | 'unreadable'>;
-  /** users.session_revoked_after (ms) for the user; null = never revoked. */
-  readonly userRevokedAfter: (userId: string) => Promise<number | null | 'unreadable'>;
+  /** users.session_revoked_after (ms) for the user; null = never revoked; 'no_user' = the user row is gone. */
+  readonly userRevokedAfter: (userId: string) => Promise<number | null | 'unreadable' | 'no_user'>;
 }
 
 export async function checkExtensionSessionRevocation(
@@ -28,11 +28,13 @@ export async function checkExtensionSessionRevocation(
 ): Promise<RevocationVerdict> {
   if (!Number.isFinite(s.issuedAtMs)) return 'unreadable';
   let w: number | null | 'absent' | 'unreadable';
-  let u: number | null | 'unreadable';
+  let u: number | null | 'unreadable' | 'no_user';
   try {
     [w, u] = await Promise.all([ports.strongestWatermark(s.orgId, s.userId, s.product ?? null), ports.userRevokedAfter(s.userId)]);
   } catch { return 'unreadable'; }
   if (w === 'unreadable' || u === 'unreadable') return 'unreadable';
+  // G-8: a token whose user no longer exists is definitely dead: revoked (the extension signs out), not 503 forever
+  if (u === 'no_user') return 'revoked';
   // strictly-before: a token issued in the same millisecond as the revocation is refused too (revocation wins ties)
   if (typeof w === 'number' && s.issuedAtMs <= w) return 'revoked';
   if (typeof u === 'number' && s.issuedAtMs <= u) return 'revoked';
@@ -59,7 +61,9 @@ export function supabaseRevocationPorts(from: QueryFn): RevocationPorts {
       let best: number | null = null;
       for (const x of r.data as Array<{ revoked_before?: unknown; user_id?: unknown; product?: unknown }>) {
         const forUser = x.user_id === null || x.user_id === userId;
-        const forProduct = x.product === null || x.product === product;
+        // G-2: a product-specific revocation also covers a LEGACY product-less token (redeem still mints them for
+        // older builds): such a token can act as either product, so it must not survive a revoke of one of them.
+        const forProduct = x.product === null || product === null || x.product === product;
         if (!forUser || !forProduct) continue;
         const t = ms(x.revoked_before);
         if (t === null || Number.isNaN(t)) return 'unreadable';          // a malformed row is never "no revocation"
@@ -70,7 +74,7 @@ export function supabaseRevocationPorts(from: QueryFn): RevocationPorts {
     async userRevokedAfter(userId) {
       const r = (await from('users').select('session_revoked_after').eq('id', userId).limit(2)) as Res;
       if (!ok(r) || !Array.isArray(r.data) || r.data.length > 1) return 'unreadable';
-      if (r.data.length === 0) return 'unreadable';                      // the token names a user that does not exist
+      if (r.data.length === 0) return 'no_user';                         // the token names a user that no longer exists
       const t = ms((r.data[0] as { session_revoked_after?: unknown }).session_revoked_after);
       return t === null ? null : Number.isNaN(t) ? 'unreadable' : t;
     },

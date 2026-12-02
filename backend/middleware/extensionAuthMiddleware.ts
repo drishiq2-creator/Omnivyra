@@ -102,12 +102,14 @@ export function isReportOutcomeRequest(path: string, body: unknown): boolean {
 export type ExtensionAuthOptions = { membership?: 'required' | 'report-outcome' };
 /** 'active': membership holds. 'report-only': only an outcome report for work this session already holds. */
 export type ExtensionAuthMembership = 'active' | 'report-only';
+/** Why a session is report-only (G-6: routes report SESSION_REVOKED, not MEMBERSHIP_INACTIVE, for a revocation). */
+export type ExtensionReportOnlyReason = 'membership_inactive' | 'session_revoked' | 'revocation_unreadable';
 
 export async function requireExtensionAuth(
   req: NextApiRequest,
   res: NextApiResponse,
   options: ExtensionAuthOptions = {},
-): Promise<{ session: ExtensionSessionPayload; membership: ExtensionAuthMembership } | null> {
+): Promise<{ session: ExtensionSessionPayload; membership: ExtensionAuthMembership; reportOnlyReason?: ExtensionReportOnlyReason } | null> {
   // Dev bypass — short-circuit the entire HMAC/session chain when the
   // operator opts in via env. Refuses to run in production no matter what
   // the env says, so a stray flag in a deployed env can't disable auth.
@@ -214,7 +216,7 @@ export async function requireExtensionAuth(
   if (revocation !== 'active') {
     if (options.membership === 'report-outcome' && isReportOutcomeRequest(path, req.body)) {
       console.warn('[extensionAuth] outcome report accepted from a revoked/unverifiable session', { path, orgId: session.orgId, revocation });
-      return { session, membership: 'report-only' };
+      return { session, membership: 'report-only', reportOnlyReason: revocation === 'revoked' ? 'session_revoked' : 'revocation_unreadable' };
     }
     if (revocation === 'revoked') {
       res.status(401).json({ success: false, error: 'INVALID_SESSION', reason: 'SESSION_REVOKED' });
@@ -255,7 +257,7 @@ export async function requireExtensionAuth(
       console.warn('[extensionAuth] outcome report accepted without an active membership', {
         path, orgId: session.orgId, reason: String(m?.reason ?? 'UNREADABLE'),
       });
-      return { session, membership: 'report-only' };
+      return { session, membership: 'report-only', reportOnlyReason: 'membership_inactive' };
     }
     console.error('[extensionAuth] report-outcome requested on a route outside the allowlist - refused as usual', path);
   }

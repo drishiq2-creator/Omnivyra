@@ -102,6 +102,10 @@ async function mockRpc(fn: string, args: Record<string, any>) {
   return { data: null, error: null };
 }
 
+// Server-side revocation (a separate, explicit act) is exercised in extensionSessionRevocation.test.ts; this suite is
+// about MEMBERSHIP, so nothing is revoked here.
+jest.mock('../../services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
+jest.mock('@/backend/services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => mockFrom(t), rpc: (f: string, a: any) => mockRpc(f, a) } }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 // Browser ingestion is suspended in production (R-3, refused before auth). Lifted HERE so the ingest routes' auth
@@ -329,7 +333,7 @@ describe('F(2)/(3): pairing while suspended, and after reactivation', () => {
     expect((await redeem(early.body.data.claim_code)).statusCode).toBe(200); // the refused code was not consumed
   });
 
-  it('reactivated: a NEW pairing works, and the OLD (unexpired) session works again (decision: no revocation list)', async () => {
+  it('reactivated: a NEW pairing works, and the OLD (unexpired) session works again - suspension is not a revocation (an explicit revoke is: extensionSessionRevocation.test.ts)', async () => {
     const old = await pair();
     mockDb.companies.set(ORG, 'suspended');
     expect((await ROUTES[0][1](old)).statusCode).toBe(403);
