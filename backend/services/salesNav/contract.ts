@@ -157,6 +157,14 @@ export function parseSalesNavUrl(raw: unknown):
   return { ok: false, refused: 'unsupported_kind' };
 }
 
+/** Package F: the PI source type of a run, from its URL kind (salesnav_extraction_runs.url_kind, immutable per run). */
+export type SalesNavSourceType = 'saved_lead_list' | 'authorised_search_result';
+export function salesNavSourceType(kind: SalesNavUrlKind): SalesNavSourceType | null {
+  if (kind === 'lead_list') return 'saved_lead_list';
+  if (kind === 'people_search' || kind === 'saved_search') return 'authorised_search_result';
+  return null;
+}
+
 /** How a loaded page states its position: the `page` query parameter, 1-based; ABSENT means page 1. */
 export interface SalesNavPagePosition { readonly param: 'page'; readonly value: string }
 

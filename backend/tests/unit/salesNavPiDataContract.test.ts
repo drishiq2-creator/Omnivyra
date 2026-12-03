@@ -194,14 +194,14 @@ async function harness() {
   } as SalesNavLoopDeps;
   return { db, pi, deps, store };
 }
-async function runOnePage(h: Awaited<ReturnType<typeof harness>>, org: string, member: string, route: 'extension' | 'rpa', leads: unknown[]) {
+async function runOnePage(h: Awaited<ReturnType<typeof harness>>, org: string, member: string, route: 'extension' | 'rpa', leads: unknown[], hasNextPage = false) {
   const ctx = { organizationId: org, initiatedBy: USER };
   await bindSalesNavMember(ctx, route, member, h.store);
   const started = await startSalesNavRun(ctx, { transport: route, url: REFERENCE_LIST }, h.store);
   if (!('runId' in started)) throw new Error(`no run: ${JSON.stringify(started)}`);
   const next = await decideNextPage(ctx, started.runId, { route, attestedMemberId: member }, h.deps);
   expect(next.kind).toBe('read');                                                   // scenario: a reservation exists
-  const page = { route, pageIndex: 0, finalUrl: REFERENCE_LIST, outcome: 'ok', hasNextPage: false, listTotal: leads.length,
+  const page = { route, pageIndex: 0, finalUrl: REFERENCE_LIST, outcome: 'ok', hasNextPage, listTotal: hasNextPage ? null : leads.length,
     leads, readerVersion: 'snr-1', attestedMemberId: member };
   const r = await submitPage(ctx, started.runId, page, h.deps);
   return { runId: started.runId, r, page, ctx };
@@ -240,13 +240,22 @@ describe('Chrome first, then Playwright, on the SAME reference list (synthetic):
     for (const p of h.pi.persons) expect(h.pi.contributions.filter((c) => c.personId === p.id && c.role === 'originating')).toHaveLength(1);
   });
 
-  it('safe re-import: the same Playwright page submitted again ingests nothing and says so', async () => {
+  it('safe re-import: the same page submitted again ingests nothing and says so (run still reading)', async () => {
     const h = await harness();
     await runOnePage(h, ORG, M1, 'extension', three);
-    const pw = await runOnePage(h, ORG, M1, 'rpa', three);
+    const pw = await runOnePage(h, ORG, M1, 'rpa', [...three, wire('KEYe2e000005')], true);   // more pages follow
+    expect(h.pi.ingest).toHaveBeenCalledTimes(2);
     const again = await submitPage(pw.ctx, pw.runId, pw.page, h.deps);
     expect(again).toMatchObject({ kind: 'ok', body: { recorded: false, reason: 'page_already_recorded' } });
-    expect(h.pi.ingest).toHaveBeenCalledTimes(1);                                     // the Chrome page only; the PW page was all duplicates
+    expect(h.pi.ingest).toHaveBeenCalledTimes(2);                                     // nothing re-ingested
+    expect(h.pi.persons).toHaveLength(4);
+  });
+  it('safe re-import: a page of a FINISHED run submitted again is refused and ingests nothing', async () => {
+    const h = await harness();
+    const chrome = await runOnePage(h, ORG, M1, 'extension', three);
+    const again = await submitPage(chrome.ctx, chrome.runId, chrome.page, h.deps);
+    expect(again).toMatchObject({ kind: 'refusal', error: 'RUN_NOT_RUNNING' });
+    expect(h.pi.ingest).toHaveBeenCalledTimes(1);
   });
 
   it('tenant isolation: another company reading the same leads gets its OWN records; company A is untouched', async () => {

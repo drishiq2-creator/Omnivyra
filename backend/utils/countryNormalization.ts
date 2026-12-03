@@ -162,3 +162,53 @@ export function countriesEquivalent(
   const b = canonicalCountryKey(right);
   return a !== null && b !== null && a === b;
 }
+
+/**
+ * Codes ICU still names but that are NOT the jurisdiction's ISO 3166-1 alpha-2 code: exceptional / transitional
+ * reservations and withdrawn codes that share a name with the real code ("UK" -> United Kingdom = GB; "SU" -> Russia
+ * = RU; "DD" -> Germany = DE) and supranational or user-assigned groupings. Excluded so that a NAME resolves to the one assigned code.
+ */
+const NON_ASSIGNED_CODES: ReadonlySet<string> = new Set(['UK', 'SU', 'FX', 'EU', 'EZ', 'UN', 'QO', 'ZZ', 'AC', 'CP', 'DG', 'EA', 'IC', 'TA', 'CQ', 'XA', 'XB',
+  // withdrawn ISO codes ICU still names after their successor (DD -> Germany, YU / CS -> Serbia, ZR -> Congo - Kinshasa ...)
+  'AN', 'BU', 'CS', 'DD', 'DY', 'HV', 'NH', 'RH', 'TP', 'VD', 'YD', 'YU', 'ZR']);
+
+let nameToCodeCache: Map<string, string | null> | null = null;
+
+/** Canonical name -> its single assigned alpha-2 code (null when two assigned codes share one name: never guess). */
+function nameToCode(): Map<string, string | null> {
+  if (nameToCodeCache) return nameToCodeCache;
+  const map = new Map<string, string | null>();
+  for (let first = 65; first <= 90; first += 1) {
+    for (let second = 65; second <= 90; second += 1) {
+      const code = String.fromCharCode(first) + String.fromCharCode(second);
+      if (NON_ASSIGNED_CODES.has(code)) continue;
+      const name = regionNameForCode(code);
+      if (!name) continue;
+      map.set(name, map.has(name) ? null : code);
+    }
+  }
+  nameToCodeCache = map;
+  return map;
+}
+
+/**
+ * The ISO 3166-1 alpha-2 code for a country representation (an alpha-2 code in any case, or a canonical English
+ * country name), or null when it cannot be placed EXACTLY - the same equality-only rule as canonicalCountryKey (no
+ * substring, prefix or fuzzy matching). Used where a column takes the CODE (unified_persons.country_code, CHECK
+ * ^[A-Z]{2}$). Without ICU region data it abstains (null): a wrong code is worse than none.
+ */
+export function countryCodeOf(value: string | null | undefined): string | null {
+  const raw = String(value ?? '').normalize('NFKC').trim();
+  if (!raw) return null;
+  if (knownCountryNames().size === 0) return null;
+  if (/^[A-Za-z]{2}$/.test(raw)) {
+    const code = raw.toUpperCase();
+    if (NON_ASSIGNED_CODES.has(code)) {
+      const name = regionNameForCode(code);
+      return name ? nameToCode().get(name) ?? null : null;
+    }
+    return regionNameForCode(code) ? code : null;
+  }
+  const name = normalizeCountryText(raw);
+  return name ? nameToCode().get(name) ?? null : null;
+}
