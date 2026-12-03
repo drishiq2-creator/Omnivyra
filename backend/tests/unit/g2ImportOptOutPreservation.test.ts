@@ -47,11 +47,14 @@ function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boole
       ? { id: null, canonicalId: 'g-1', legacyRecorded: false, legacyError: 'legacy_write_failed', complete: false }
       : { id: 'l-1', canonicalId: 'g-1', legacyRecorded: true, legacyError: null, complete: true };
   });
-  const isSuppressed = jest.fn(async (companyId: string, channel: string, target: string) => {
+  // The answer shape as the tests read it. Malformed answers (readAnswer) are deliberately loose, so every field is
+  // `unknown`: the type only declares which keys a test may read (backend-tests typecheck, PR #494).
+  type SuppressionReadAnswer = { suppressed?: unknown; reason?: unknown; store?: unknown };
+  const isSuppressed = jest.fn(async (companyId: string, channel: string, target: string): Promise<SuppressionReadAnswer> => {
     // The real service's fail-closed shapes: a read it could not complete answers suppressed:true with a
     // `*_failclosed` reason, or (defensively) the call itself rejects.
     if (opts.readThrows) throw new Error('governance read exploded');
-    if (opts.readAnswer) return opts.readAnswer();
+    if (opts.readAnswer) return opts.readAnswer() as SuppressionReadAnswer;
     if (opts.readFailsClosed) return { suppressed: true, reason: 'governance_lookup_failed_failclosed', store: 'canonical' };
     const hit = [...store.values()].find((e) => e.active && e.companyId === companyId && (e.channel === '*' || e.channel === channel) && e.target === norm(target));
     // Seeded rows default to the LEGACY store (a suppression_entries row), like the dsar/legal_hold rows of today.
