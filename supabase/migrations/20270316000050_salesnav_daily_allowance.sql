@@ -105,7 +105,7 @@ $preflight$;
 
 -- 1. the CENTRAL POLICY (Super Admin). Effective-dated and append-only: the row with the latest effective_from <= now()
 --    for (provider, product, category) is in force; none -> the built-in owner default (150 / 200; free 0 / 0).
-CREATE TABLE public.salesnav_allowance_policy (
+CREATE TABLE IF NOT EXISTS public.salesnav_allowance_policy (   -- the preflight already refused existing objects
   provider             text        NOT NULL CONSTRAINT salesnav_allowance_policy_provider CHECK (provider = 'linkedin'),
   product              text        NOT NULL CONSTRAINT salesnav_allowance_policy_product CHECK (product = 'sales_navigator'),
   eligibility_category text        NOT NULL
@@ -128,7 +128,7 @@ COMMENT ON TABLE public.salesnav_allowance_policy IS
   'authorises nothing.';
 
 -- 2. the COMPANY (Super Admin): subscription entitlement (NULL = none set) and suspension. Current state, one row.
-CREATE TABLE public.salesnav_company_allowance (
+CREATE TABLE IF NOT EXISTS public.salesnav_company_allowance (   -- the preflight already refused existing objects
   organization_id   uuid        NOT NULL
     CONSTRAINT salesnav_company_allowance_org_fk REFERENCES public.companies (id) ON DELETE CASCADE,
   provider          text        NOT NULL CONSTRAINT salesnav_company_allowance_provider CHECK (provider = 'linkedin'),
@@ -148,7 +148,7 @@ COMMENT ON TABLE public.salesnav_company_allowance IS
 
 -- 3. the ACCOUNT: verified eligibility (system / Super Admin), allocation (Company Admin, 0..200; NULL = the policy
 --    default), suspension. Current state, one row per (company, member). No row = unverified = 0.
-CREATE TABLE public.salesnav_account_allowance (
+CREATE TABLE IF NOT EXISTS public.salesnav_account_allowance (   -- the preflight already refused existing objects
   organization_id       uuid        NOT NULL
     CONSTRAINT salesnav_account_allowance_org_fk REFERENCES public.companies (id) ON DELETE CASCADE,
   member_id             text        NOT NULL
@@ -175,7 +175,7 @@ COMMENT ON TABLE public.salesnav_account_allowance IS
   'the policy max in salesnav_allowance_limits) and suspension. No row / unverified / linkedin_free = 0.';
 
 -- 4. the COMPANY COUNT per (company, UTC day)
-CREATE TABLE public.salesnav_company_allowance_usage (
+CREATE TABLE IF NOT EXISTS public.salesnav_company_allowance_usage (   -- the preflight already refused existing objects
   organization_id uuid        NOT NULL
     CONSTRAINT salesnav_company_allowance_usage_org_fk REFERENCES public.companies (id) ON DELETE CASCADE,
   usage_day       date        NOT NULL,
@@ -189,7 +189,7 @@ COMMENT ON TABLE public.salesnav_company_allowance_usage IS
   'salesnav_allowance_reserve (atomic with 074''s member count, all-or-nothing).';
 
 -- 5. the RESERVATION LEDGER: one immutable row per granted key
-CREATE TABLE public.salesnav_allowance_reservations (
+CREATE TABLE IF NOT EXISTS public.salesnav_allowance_reservations (   -- the preflight already refused existing objects
   organization_id uuid        NOT NULL
     CONSTRAINT salesnav_allowance_reservations_org_fk REFERENCES public.companies (id) ON DELETE CASCADE,
   reservation_key text        NOT NULL
@@ -203,14 +203,14 @@ CREATE TABLE public.salesnav_allowance_reservations (
   created_at      timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT salesnav_allowance_reservations_pkey PRIMARY KEY (organization_id, reservation_key)
 );
-CREATE INDEX salesnav_allowance_reservations_day_idx
+CREATE INDEX IF NOT EXISTS salesnav_allowance_reservations_day_idx
   ON public.salesnav_allowance_reservations (organization_id, usage_day, member_id);
 COMMENT ON TABLE public.salesnav_allowance_reservations IS
   'Idempotency ledger: the ORIGINAL grant per (company, reservation key). The same key never charges twice. '
   'Immutable (INSERT + SELECT only). Reconciled against both counters by salesnav_allowance_reconcile.';
 
 -- 6. the CONFIGURATION AUDIT (append-only; written only by the SECURITY DEFINER trigger below)
-CREATE TABLE public.salesnav_allowance_config_audit (
+CREATE TABLE IF NOT EXISTS public.salesnav_allowance_config_audit (   -- the preflight already refused existing objects
   id           bigint      GENERATED ALWAYS AS IDENTITY CONSTRAINT salesnav_allowance_config_audit_pkey PRIMARY KEY,
   config_table text        NOT NULL CONSTRAINT salesnav_allowance_config_audit_table
     CHECK (config_table IN ('salesnav_allowance_policy', 'salesnav_company_allowance', 'salesnav_account_allowance')),
@@ -222,7 +222,7 @@ CREATE TABLE public.salesnav_allowance_config_audit (
   old_value    jsonb       NULL,
   new_value    jsonb       NULL
 );
-CREATE INDEX salesnav_allowance_config_audit_org_idx ON public.salesnav_allowance_config_audit (organization_id, changed_at);
+CREATE INDEX IF NOT EXISTS salesnav_allowance_config_audit_org_idx ON public.salesnav_allowance_config_audit (organization_id, changed_at);
 COMMENT ON TABLE public.salesnav_allowance_config_audit IS
   'Append-only history of every Sales Navigator allowance configuration change: who (actor_id, actor_role), when, '
   'old -> new. Written only by salesnav_allowance_config_audit_trg (SECURITY DEFINER); service_role reads only.';
