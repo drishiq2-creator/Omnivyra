@@ -28,6 +28,7 @@ import {
   useBrowserAssistEffects,
 } from '@/hooks/useBrowserAssist';
 import { useInboxOrchestrator } from '@/hooks/useInboxOrchestrator';
+import { InboxSyncNoticeCard } from '@/components/engagement/inbox/InboxSyncNoticeCard';
 import type { InboxThread } from '@/hooks/useEngagementInbox';
 import { normalizePlatform } from '@/utils/platformIcons';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
@@ -521,6 +522,9 @@ function InboxDashboardComponent({
     syncableBrowserPlatforms,
     getBrowserActionPlatform,
     handleLike,
+    hasLinkedInConnection,
+    linkedInConnectionUnknown: Boolean(integrationsError),
+    syncLinkedInNow,
   });
   const { runPlatformSyncAndRefresh, handleRefresh } = orchestrator;
   const {
@@ -542,6 +546,8 @@ function InboxDashboardComponent({
     showNoActivityState,
     showAllCaughtUpState,
     conversationEmptyState,
+    inboxSyncNotice,
+    handleInboxSyncNoticeAction,
   } = orchestrator.emptyState;
 
   const queueEmptyState = useMemo(() => {
@@ -583,22 +589,10 @@ function InboxDashboardComponent({
 
     if (showSyncUnverifiedState) {
       return (
-        <div className="mx-auto w-full max-w-sm rounded-2xl border border-amber-200 bg-amber-50 p-5 text-center">
-          <h3 className="text-base font-semibold text-amber-950">
-            Checking latest messages
-          </h3>
-          <p className="mt-2 text-sm leading-6 text-amber-900">
-            {platformSyncTrust.message
-              || 'Omnivyra is refreshing the browser inbox before showing the queue.'}
-          </p>
-          <button
-            type="button"
-            onClick={handleRefresh}
-            className="mt-4 rounded-full bg-amber-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-amber-800"
-          >
-            Check latest messages
-          </button>
-        </div>
+        <InboxSyncNoticeCard
+          notice={inboxSyncNotice}
+          onAction={() => { void handleInboxSyncNoticeAction(); }}
+        />
       );
     }
 
@@ -616,10 +610,10 @@ function InboxDashboardComponent({
     return undefined;
   }, [
     error,
+    handleInboxSyncNoticeAction,
     handleRefresh,
     hasBlockingError,
-    platformSyncTrust.message,
-    platformSyncTrust.status,
+    inboxSyncNotice,
     router,
     showAllCaughtUpState,
     showNoActivityState,
