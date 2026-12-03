@@ -32,7 +32,7 @@ import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
 import { rpaTenantSessionEligibility } from '../rpaWorker/tenantSessionEligibility';
 import { ownedDbTable } from '../../db/writeOwner';
 import { emitOrchestrationEvent, type OrchestrationEvent } from '../orchestration/orchestrationEventService';
-import { parseSalesNavUrl, type SalesNavCallerContext, type SalesNavGateDecision } from '../salesNav/contract';
+import { parseSubmittedSalesNavUrl, type SalesNavCallerContext, type SalesNavGateDecision } from '../salesNav/contract';
 import { salesNavRouteGate } from '../salesNav/gate';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../salesNav/memberBinding';
 import { selectRunEngine, type EngineSelectionReason, type LeaseEngine } from '../salesNav/runLease';
@@ -413,7 +413,8 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
   // 1. shape (nothing read)
   const bad = shapeRefusal(req);
   if (bad) return refuse(bad);
-  const parsed = parseSalesNavUrl(req.url);
+  // owner 2026-12-04: a SUBMITTED link carries only known parameters (the shared client/server parser)
+  const parsed = parseSubmittedSalesNavUrl(req.url);
   if ('refused' in parsed) return refuse(`url_${parsed.refused}`);
   if (!req.organizationId || typeof req.actingUserId !== 'string' || !req.actingUserId) return refuse('member_unresolved');
   const ctx: SalesNavCallerContext = { organizationId: req.organizationId, initiatedBy: req.actingUserId };

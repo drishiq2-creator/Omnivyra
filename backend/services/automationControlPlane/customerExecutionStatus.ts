@@ -253,6 +253,10 @@ function describeRefusal(reason: string, gates?: Record<string, string>): Submit
     const cat = GATE_PRIORITY.find((c) => cats.includes(c)) ?? 'unavailable';
     return refused(cat === 'unreadable' ? 503 : 403, 'GATE_CLOSED', GATE_MESSAGE[cat], GATE_ACTIONS[cat], { reason: cat });
   }
+  if (reason === 'url_unsupported_parameter') {
+    return refused(422, 'URL_REFUSED', 'That link has a parameter Omnivyra does not accept. Sales Navigator lead list links may carry only '
+      + 'sortCriteria and sortOrder; search links only query and savedSearchId. Copy the link again from Sales Navigator, or remove the extra part.', ['check_link']);
+  }
   if (reason.startsWith('url_')) return refused(422, 'URL_REFUSED', 'That is not a Sales Navigator people search, saved search or lead list link.', ['check_link']);
   switch (reason) {
     case 'provider_unsupported': return refused(400, 'PROVIDER_UNSUPPORTED', 'Only LinkedIn Sales Navigator links can be extracted here.', ['check_link']);

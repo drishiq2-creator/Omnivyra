@@ -16,7 +16,7 @@
  * the review says plainly that an accepted request is not an import.
  */
 import React, { useMemo, useState } from 'react';
-import { parseSalesNavUrl, type SalesNavUrlKind } from '@/backend/services/salesNav/contract';
+import { parseSubmittedSalesNavUrl, type SalesNavUrlKind } from '@/backend/services/salesNav/contract';
 import type { SalesNavEligibility } from '../salesNavClient';
 import { blockerText, disabledSubmitReason, OWNER_LABEL, STATE_TEXT, type RequestReadinessStateCode } from './requestReadinessText';
 
@@ -26,6 +26,7 @@ export const URL_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
   not_linkedin: 'That link is not on linkedin.com.',
   not_sales_navigator: 'That is a LinkedIn link, but not a Sales Navigator one (Sales Navigator links contain /sales/).',
   unsupported_kind: 'Only Sales Navigator people searches, saved searches and lead lists can be requested. Account lists and other pages are not supported.',
+  unsupported_parameter: 'Lead list links may carry only sortCriteria and sortOrder; search links only query and savedSearchId. Copy the link again from Sales Navigator, or remove the extra part.',
 });
 
 export const KIND_TEXT: Readonly<Record<SalesNavUrlKind, string>> = Object.freeze({
@@ -37,7 +38,10 @@ export const KIND_TEXT: Readonly<Record<SalesNavUrlKind, string>> = Object.freez
 /** Client-side check with THE contract allowlist (the server repeats it). */
 export function validateListUrl(raw: string): { ok: true; kind: SalesNavUrlKind } | { ok: false; error: string } | null {
   if (!raw.trim()) return null;
-  const p = parseSalesNavUrl(raw.trim());
+  const p = parseSubmittedSalesNavUrl(raw.trim());
+  if ('refused' in p && p.refused === 'unsupported_parameter') {
+    return { ok: false, error: `That link has a part Omnivyra does not accept: ${(p.parameters ?? []).join(', ')}. ${URL_ERROR_TEXT.unsupported_parameter}` };
+  }
   // `in`, not `p.ok`: tsconfig is "strict": false, so a boolean discriminant does not narrow the union
   if ('refused' in p) return { ok: false, error: URL_ERROR_TEXT[p.refused] ?? URL_ERROR_TEXT.not_a_url };
   return { ok: true, kind: p.kind };

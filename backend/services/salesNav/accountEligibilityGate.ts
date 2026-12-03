@@ -40,7 +40,11 @@ export interface MemberSubscriptionEligibilityPort {
 }
 /** The earlier name of the port (kept for readers). */
 export type SubscriptionVerifier = MemberSubscriptionEligibilityPort;
-/** No mechanism: every member is unverified (fail closed). THE production default. */
+/**
+ * THE production default: no seat-evidence storage wired yet, so no record -> every member is unverified (fail
+ * closed). Owner 2026-12-04: the mechanism is Super-Admin seat evidence (seatEvidence.ts); at integration this port
+ * is backed by seatEvidenceSubscriptionPort(<Agent C 050 store>) - the gate does not change.
+ */
 export const NO_SUBSCRIPTION_VERIFIER: MemberSubscriptionEligibilityPort = {
   readMemberSubscriptionEligibility: async () => ({ state: 'unverified', mechanism: null }),
 };
