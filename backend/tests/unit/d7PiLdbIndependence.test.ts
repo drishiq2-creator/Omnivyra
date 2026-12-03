@@ -1,8 +1,10 @@
 /**
- * D-7 decouple (owner decision 2026-12-03): /manual and /crm stop requiring PI_LDB_SCHEMA_READY. That is only safe if
- * their whole write path - including G-2's suppression step, identity, accounts, the prospect, provenance, duplicate
- * parking and the lead_intelligence projection - never reads or writes an object that ONLY the PI-LDB migrations
- * 20270211000000..07 create. Those migrations are not applied in production.
+ * D-7 decouple (owner decision 2026-12-03): /manual and /crm stop requiring PI_LDB_SCHEMA_READY. The routes must then
+ * be correct whatever the switch says and whatever schema an environment has, so their whole write path - including
+ * G-2's suppression step, identity, accounts, the prospect, provenance, duplicate parking and the lead_intelligence
+ * projection - must never reach an object that ONLY the PI-LDB migrations 20270211000000..07 create unless that
+ * write is gated by the switch. (Production: those migrations were applied on 2026-11-21; the switch is not on. Any
+ * environment without them - a fresh or rebuilt database - must still work.)
  *
  * A TRIPWIRE DATABASE: `backend/db/writeOwner` (the single DB seam this path uses: ownedDbTable / ownedDbRpc) is
  * replaced by a permissive fake that answers every query successfully and RECORDS every table, selected column,

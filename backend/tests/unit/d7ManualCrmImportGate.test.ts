@@ -4,7 +4,8 @@
  * the CSV route uses (`resolveProspectImportGate`), not a second one.
  *
  * DECOUPLED (owner decision 2026-12-03): /manual and /crm require ONLY the tenant's prospect_import flag - NOT the
- * PI-LDB schema switch (PI_LDB_SCHEMA_READY is unset in production; turning it on needs migrations 20270211000000..07).
+ * PI-LDB schema switch (PI_LDB_SCHEMA_READY is unset in production: migrations 20270211000000..07 were applied on
+ * 2026-11-21, but the switch has not been turned on).
  * /csv keeps the schema requirement. Same helper, one flag-evaluation path; see d7PiLdbIndependence.test.ts for the
  * evidence that the manual/crm write path touches no PI-LDB-only object.
  *

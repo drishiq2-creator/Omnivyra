@@ -12,9 +12,10 @@
  * /crm (D-7, owner decision 2026-12-03: prospect_import controls bulk import of any kind). One helper, not one per route.
  *
  * DECOUPLED (owner decision 2026-12-03): /manual and /crm pass `{ requireSchemaReady: false }`, which skips step 2
- * ONLY - steps 1 and 3 (and every fail-closed rule) are the same code path. Production has PI_LDB_SCHEMA_READY unset
- * (turning it on needs 20270211000000..07), and the manual/crm write path touches no object only those migrations
- * create (evidence: d7PiLdbIndependence.test.ts), so requiring the switch there would only close them for everyone.
+ * ONLY - steps 1 and 3 (and every fail-closed rule) are the same code path. The manual/crm write path touches no
+ * object that only 20270211000000..07 create (evidence: d7PiLdbIndependence.test.ts), so the switch says nothing
+ * about whether they can run. Those migrations were applied to Production on 2026-11-21; the switch is simply not
+ * turned on yet, and requiring it here would only close /manual and /crm for everyone until it is.
  * The wizard routes and /csv keep the default (true): the wizard's mapping profiles ARE PI-LDB objects.
  */
 import { evaluateFeatureFlag } from '../featureFlagService';
