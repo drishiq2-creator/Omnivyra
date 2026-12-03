@@ -450,6 +450,15 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
       expect(t.store.get(key(ORG_A, '*', EMAIL))).toEqual(before);
     });
 
+    it.each(['dsar', 'unsubscribe'])('a suppressed answer that names NO store (reason %p) is not trusted to cover -> the opt-out is written', async (reason) => {
+      const t = load({ readAnswer: () => ({ suppressed: true, reason }) });
+      expect(await t.isSuppressed(ORG_A, '*', EMAIL)).toEqual({ suppressed: true, reason });   // scenario: no `store` key
+      const r = await ingest(t.orch, ORG_A, [row({ emailOptOut: 'yes' })]);
+      expect(r.outcomes[0].ok).toBe(true);
+      expect(t.addSuppression).toHaveBeenCalledWith(expect.objectContaining({ channel: 'email', target: EMAIL }));
+      expect(r.outcomes[0].suppressionsPreserved).toBeUndefined();
+    });
+
     it('canonical dnc_channel on the SAME channel covers that channel (control for the channel-specific DNC)', async () => {
       const t = load();
       t.store.set(key(ORG_A, 'email', EMAIL), { companyId: ORG_A, channel: 'email', target: EMAIL, reason: 'dnc_channel', active: true, metadata: {}, createdAt: 'seeded', store: 'canonical' });
