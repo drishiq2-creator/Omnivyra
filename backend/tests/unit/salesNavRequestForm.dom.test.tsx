@@ -237,3 +237,18 @@ describe('L-1 (G): a run closed by the ACCOUNT gate says the account cause, keye
     expect(screen.getByTestId('run-message')).toHaveTextContent('no longer connected to your Omnivyra account');
   });
 });
+
+describe('owner 2026-12-04: the link carries only known parameters (the shared parser)', () => {
+  it('an unknown parameter is a clear validation error naming it; submit stays closed', () => {
+    renderForm(OPEN_ELIGIBILITY);
+    typeUrl(`${REF_SHAPE}&utm_source=mail`);
+    expect(screen.getByRole('alert')).toHaveTextContent('utm_source');
+    expect(screen.getByRole('alert')).toHaveTextContent('sortCriteria');
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+  });
+  it('CONTROL: the reference shape (sortCriteria + sortOrder) is accepted', () => {
+    renderForm(OPEN_ELIGIBILITY);
+    typeUrl(REF_SHAPE);
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeEnabled();
+  });
+});

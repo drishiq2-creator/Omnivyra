@@ -353,3 +353,13 @@ describe('10. PI ingestion and secret isolation', () => {
     expect(everything).not.toContain('rpa_sessions:linkedin');
   });
 });
+
+describe('owner 2026-12-04 (3a): a managed-browser run needs NO LinkedIn tab and NO extension heartbeat', () => {
+  it('no extension session anywhere: selected for Playwright on the bound account + its own managed session, and completed', async () => {
+    const w = await world();                     // presence answers [] (no tab, no heartbeat); the extension is never asked again
+    expect(w.run()).toMatchObject({ active_route: 'rpa', engine_selection_reason: 'playwright_eligible' });
+    const { d } = await w.drive(fixtures(2));
+    expect(d).toMatchObject({ stoppedBy: 'stop:completed', pagesSubmitted: 2 });
+    expect(w.ingest).toHaveBeenCalledTimes(2);
+  });
+});
