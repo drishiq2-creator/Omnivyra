@@ -368,6 +368,45 @@ describe('M-1: the rollback REFUSES while it would discard company settings or r
     expect((await rollbackWith([SETTING], 'yes')).code).toBe('P0001');
   });
 
+  // G delta1 N-4: near misses of the ack are refused (exact, case- and space-sensitive)
+  it.each([['Discard-company-caps'], ['discard-company-caps '], [' discard-company-caps'], ['DISCARD-COMPANY-CAPS']])(
+    'a NEAR-MISS ack %j -> still refused', async (ack) => {
+      const r = await rollbackWith([SETTING], ack);
+      expect(r.code).toBe('P0001');
+      expect(r.after).toEqual({ a: true, b: true, c: true });
+    });
+
+  // G delta1 N-1: a consume that commits WHILE the rollback is checking must be seen (the guard locks both tables
+  // before counting), never silently dropped with the tables.
+  it('a consume in flight when the rollback starts: the rollback WAITS for it, sees it and is refused', async () => {
+    const c1 = new Client({ connectionString: url });
+    await c1.connect();
+    try {
+      await c1.query('BEGIN');
+      const today = (await c1.query(`SELECT ${todayUtc} AS d`)).rows[0].d;
+      expect((await c1.query('SELECT * FROM public.salesnav_consume_member_company_quota($1, $2, $3::date, $4, $5)', [ORG_A, M1, today, 7, 150])).rows[0])
+        .toMatchObject({ granted: 7 });                        // scenario: an uncommitted consume of 7 for TODAY
+      await db.query('BEGIN');
+      try {
+        await db.query('SAVEPOINT rb');
+        let settled = false;
+        const pending = db.query(body).then(() => 'ok', (e: { code?: string }) => e.code ?? 'error').then((c) => { settled = true; return c; });
+        await new Promise((r) => setTimeout(r, 300));
+        expect(settled).toBe(false);                           // the guard's LOCK waits for the consume's transaction
+        await c1.query('COMMIT');
+        expect(await pending).toBe('P0001');                  // and then counts the committed 7
+        await db.query('ROLLBACK TO SAVEPOINT rb');
+        expect(await exists()).toEqual({ a: true, b: true, c: true });
+      } finally {
+        await db.query('ROLLBACK');
+      }
+    } finally {
+      await c1.end().catch(() => undefined);
+    }
+    expect(await companyConsumed(ORG_A)).toBeNull();           // DAY is not today: the 7 is on today's row ...
+    expect((await db.query(`SELECT consumed FROM public.salesnav_company_daily_quota WHERE organization_id = $1 AND usage_day = ${todayUtc}`, [ORG_A])).rows[0].consumed).toBe(7);
+  });
+
   it('control: empty tables -> the rollback drops everything', async () => {
     expect(await rollbackWith([])).toMatchObject({ code: 'ok', after: { a: false, b: false, c: false } });
   });

@@ -153,18 +153,41 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
   it('the quota FUNCTION missing (PGRST202) -> stop refused/quota_unreadable, NOT paused_daily_cap; nothing reserved', async () => {
     const e = await withRun();
     const missing = jest.fn(async () => ({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 }));
-    const deps = { ...e.deps, store: { ...e.deps.store, rpc: missing as never } };
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: missing as never, sleep: async () => {} } as never };
     const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(req, res, deps);
-    expect(missing).toHaveBeenCalledTimes(1);                 // scenario: the reservation WAS attempted
+    expect(missing).toHaveBeenCalledTimes(2);                 // scenario: attempted, and the miss CONFIRMED (N-3)
     expect(res._json).toEqual({ command: 'stop', status: 'refused', code: 'quota_unreadable' });
     expect(run0(e.db)).toMatchObject({ status: 'refused', status_code: 'quota_unreadable', pending_page_index: null });
+  });
+  // G delta1 N-3: a transient miss (stale PostgREST schema cache right after the apply) never closes the run
+  it('ONE miss then success -> the page is read; the run is NOT closed', async () => {
+    const e = await withRun();
+    const rpc = jest.fn()
+      .mockResolvedValueOnce({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 })
+      .mockResolvedValueOnce({ data: [{ granted: 25, consumed: 25, remaining: 125 }], error: null, status: 200 });
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: rpc as never, sleep: async () => {} } as never };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(res._json).toMatchObject({ command: 'read', pageIndex: 0, maxLeads: 25 });
+    expect(run0(e.db)).toMatchObject({ status: 'running', pending_page_index: 0, pending_granted: 25 });
+  });
+  it('ONE miss then another error -> the old fail-closed pause (paused_daily_cap), NOT closed', async () => {
+    const e = await withRun();
+    const rpc = jest.fn()
+      .mockResolvedValueOnce({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 })
+      .mockResolvedValueOnce({ data: null, error: { code: '57014', message: 'timeout' }, status: 500 });
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: rpc as never, sleep: async () => {} } as never };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(res._json).toMatchObject({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap' });
   });
   it.each([
     ['42883 (undefined_function, direct pg)', { data: null, error: { code: '42883', message: 'function does not exist' }, status: 404 }],
   ])('the quota function missing as %s -> refused/quota_unreadable too', async (_l, answer) => {
     const e = await withRun();
-    const deps = { ...e.deps, store: { ...e.deps.store, rpc: (async () => answer) as never } };
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: (async () => answer) as never, sleep: async () => {} } as never };
     const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(req, res, deps);
     expect(run0(e.db)).toMatchObject({ status: 'refused', status_code: 'quota_unreadable' });

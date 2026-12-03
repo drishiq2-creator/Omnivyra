@@ -91,9 +91,10 @@ describe('reserveSalesNavQuota consumes the member AND company counts in ONE dat
       ? { data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 }
       : { data: [{ granted: 25, consumed: 25, remaining: 125 }], error: null, status: 200 }));
     // scenario exists: the combined function IS what is asked for
-    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25 }, deps(db, { rpc })))
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25 }, deps(db, { rpc, sleep: async () => {} } as never)))
       .toEqual({ granted: 0, remaining: 0, unavailable: 'quota_function_unavailable' });
-    expect(rpc.mock.calls.map((c) => c[0])).toEqual([COMBINED]);
+    // the miss is CONFIRMED by one retry of the same function (G delta1 N-3) - still never the 074 function
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual([COMBINED, COMBINED]);
   });
 
   // G review I-1: the missing function is told apart from "the limit is reached" (the loop closes the run
@@ -101,10 +102,53 @@ describe('reserveSalesNavQuota consumes the member AND company counts in ONE dat
   it.each([
     ['PGRST202', { code: 'PGRST202', message: 'Could not find the function' }, 404],
     ['42883', { code: '42883', message: 'function does not exist' }, 404],
-  ])('a missing function (%s) is reported as unavailable', async (_l, error, status) => {
+  ])('a missing function (%s), CONFIRMED by a second miss, is reported as unavailable', async (_l, error, status) => {
     const db = await bound();
     expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 5 },
-      deps(db, { rpc: async () => ({ data: null, error, status }) }))).toEqual({ granted: 0, remaining: 0, unavailable: 'quota_function_unavailable' });
+      deps(db, { rpc: async () => ({ data: null, error, status }), sleep: async () => {} } as never))).toEqual({ granted: 0, remaining: 0, unavailable: 'quota_function_unavailable' });
+  });
+
+  // G delta1 N-3: a TRANSIENT miss (PostgREST's schema cache is stale right after the apply) must not close runs.
+  describe('N-3: one miss is confirmed by ONE retry after a short (injectable) delay', () => {
+    const MISS = { data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 };
+    it('one miss, then success -> the retry\'s grant is used; NOT unavailable', async () => {
+      const db = await bound();
+      const sleep = jest.fn(async () => {});
+      const rpc = jest.fn()
+        .mockResolvedValueOnce(MISS)
+        .mockResolvedValueOnce({ data: [{ granted: 25, consumed: 25, remaining: 125 }], error: null, status: 200 });
+      expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25 }, deps(db, { rpc, sleep } as never)))
+        .toEqual({ granted: 25, remaining: 125 });
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(sleep).toHaveBeenCalledTimes(1);
+      const ms = (sleep.mock.calls[0] as unknown[])[0] as number;
+      expect(ms).toBeGreaterThanOrEqual(500);
+      expect(ms).toBeLessThanOrEqual(1000);
+    });
+    it('two misses -> unavailable (the absence is confirmed)', async () => {
+      const db = await bound();
+      const sleep = jest.fn(async () => {});
+      const rpc = jest.fn(async () => MISS);
+      expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25 }, deps(db, { rpc, sleep } as never)))
+        .toEqual({ granted: 0, remaining: 0, unavailable: 'quota_function_unavailable' });
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(sleep).toHaveBeenCalledTimes(1);
+    });
+    it('one miss, then another error -> a plain refusal (granted 0, NOT unavailable: the old pause)', async () => {
+      const db = await bound();
+      const rpc = jest.fn().mockResolvedValueOnce(MISS).mockResolvedValueOnce({ data: null, error: { code: '57014', message: 't' }, status: 500 });
+      expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25 }, deps(db, { rpc, sleep: async () => {} } as never)))
+        .toEqual({ granted: 0, remaining: 0 });
+    });
+    it('control: no miss -> no retry, no delay', async () => {
+      const db = await bound();
+      const sleep = jest.fn(async () => {});
+      const rpc = jest.fn(async () => ({ data: [{ granted: 5, consumed: 5, remaining: 145 }], error: null, status: 200 }));
+      expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 5 }, deps(db, { rpc, sleep } as never)))
+        .toEqual({ granted: 5, remaining: 145 });
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+    });
   });
 
   it.each([
@@ -309,6 +353,52 @@ describe('20270316000040 salesnav_company_daily_cap: file, rollback, reservation
     expect(rb).toMatch(/FROM public\.salesnav_company_daily_cap_setting/);
     expect(rb).toMatch(/consumed > 0/);
     expect(guard).toBeLessThan(rb.indexOf('DROP FUNCTION'));     // the guard runs before anything is dropped
+  });
+
+  // G delta1 N-4: the rollback's DATA CHECK is pinned OFFLINE (no database), so removing or weakening it fails here
+  // too, not only in the real-schema suite. Each pin is one behaviour of the guard block, read from the file as written.
+  describe('N-4: the rollback guard, offline', () => {
+    const rb = read(RB).replace(/--[^\n]*/g, '');
+    const block = (/DO \$guard\$[\s\S]*?\$guard\$;/.exec(rb) ?? [''])[0];
+    const flat = block.replace(/\s+/g, ' ');
+
+    it('the guard block exists and runs before every DROP', () => {
+      expect(block.length).toBeGreaterThan(0);
+      expect(rb.indexOf('DO $guard$')).toBeLessThan(rb.indexOf('DROP '));
+    });
+
+    it('N-1: both tables are LOCKED (ACCESS EXCLUSIVE) before anything is counted, and before the ack short-circuit', () => {
+      const lock = flat.search(/LOCK TABLE public\.salesnav_company_daily_cap_setting, public\.salesnav_company_daily_quota IN ACCESS EXCLUSIVE MODE/);
+      expect(lock).toBeGreaterThan(-1);
+      expect(lock).toBeLessThan(flat.indexOf('count(*)'));
+      expect(lock).toBeLessThan(flat.indexOf("current_setting('omnivyra.sncc_rollback_ack', true)"));
+      expect(rb).toMatch(/SET LOCAL lock_timeout = '5s';[\s\S]*DO \$guard\$/);   // the wait is bounded
+    });
+
+    it('every setting row counts (no filter); recent usage = consumed > 0 for today or yesterday (UTC)', () => {
+      expect(flat).toMatch(/SELECT count\(\*\) INTO v_settings FROM public\.salesnav_company_daily_cap_setting;/);
+      expect(flat).toMatch(/SELECT count\(\*\) INTO v_recent FROM public\.salesnav_company_daily_quota q WHERE q\.consumed > 0 AND q\.usage_day >= \(now\(\) AT TIME ZONE 'UTC'\)::date - 1;/);
+    });
+
+    it('it REFUSES when either count is non-zero', () => {
+      expect(flat).toMatch(/IF v_settings > 0 OR v_recent > 0 THEN RAISE EXCEPTION 'SNCC rollback REFUSED/);
+    });
+
+    it('the ack is an EXACT, case- and space-sensitive match (no lower/trim/like)', () => {
+      expect(flat).toMatch(/IF coalesce\(current_setting\('omnivyra\.sncc_rollback_ack', true\), ''\) = 'discard-company-caps' THEN/);
+      expect(flat).not.toMatch(/lower\(|upper\(|btrim\(|trim\(|ILIKE|LIKE/i);
+      // a pure re-statement of the comparison, applied to the near misses G named, as a guard on the pin itself
+      const exact = (v: string) => v === 'discard-company-caps';
+      for (const near of ['Discard-company-caps', 'discard-company-caps ', ' discard-company-caps', 'yes', '']) expect(exact(near)).toBe(false);
+      expect(exact('discard-company-caps')).toBe(true);
+    });
+
+    it('N-2: the header documents the forms that work when the file is run AS WRITTEN (it runs its own BEGIN)', () => {
+      const raw = read(RB);
+      expect(raw).toMatch(/SET omnivyra\.sncc_rollback_ack = 'discard-company-caps';/);
+      expect(raw).toMatch(/PGOPTIONS='-c omnivyra\.sncc_rollback_ack=discard-company-caps'/);
+      expect(raw).not.toMatch(/--\s+SET LOCAL omnivyra\.sncc_rollback_ack/);   // the form that cannot work is gone
+    });
   });
 
   it('the version is reserved in version order, by virality-82', () => {
