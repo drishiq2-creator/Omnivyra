@@ -26,7 +26,7 @@ interface Entry { companyId: string; channel: string; target: string; reason: st
 const norm = (t: string) => t.trim().toLowerCase();
 const key = (c: string, ch: string, t: string) => `${c}|${ch}|${norm(t)}`;
 
-function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boolean; readFailsClosed?: boolean; readThrows?: boolean } = {}) {
+function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boolean; readFailsClosed?: boolean; readThrows?: boolean; readAnswer?: () => unknown } = {}) {
   jest.resetModules();
   process.env.ENABLE_LEAD_INGESTION = 'true';
   const log: string[] = [];
@@ -51,6 +51,7 @@ function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boole
     // The real service's fail-closed shapes: a read it could not complete answers suppressed:true with a
     // `*_failclosed` reason, or (defensively) the call itself rejects.
     if (opts.readThrows) throw new Error('governance read exploded');
+    if (opts.readAnswer) return opts.readAnswer();
     if (opts.readFailsClosed) return { suppressed: true, reason: 'governance_lookup_failed_failclosed', store: 'canonical' };
     const hit = [...store.values()].find((e) => e.active && e.companyId === companyId && (e.channel === '*' || e.channel === channel) && e.target === norm(target));
     return hit ? { suppressed: true, reason: hit.reason } : { suppressed: false };
@@ -386,6 +387,19 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
       // CONTROL: the same failing read never touches a row with no opt-out.
       const c = load({ readFailsClosed: true });
       expect((await ingest(c.orch, ORG_A, [row({})])).outcomes[0].ok).toBe(true);
+    });
+
+    it.each([
+      ['undefined', () => undefined],
+      ['an empty object', () => ({})],
+      ['suppressed as a string', () => ({ suppressed: 'false' })],
+    ])('a MALFORMED read answer (%s) -> row refused, never read as "absent"', async (_l, answer) => {
+      const t = load({ readAnswer: answer });
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(t.isSuppressed).toHaveBeenCalled();                                          // scenario: the read happened
+      expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'suppression_write_failed' });
+      expect(t.addSuppression).not.toHaveBeenCalled();
+      expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
     });
 
     it('the existing-state read THROWS -> row refused, never read as "absent"', async () => {
