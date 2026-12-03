@@ -66,10 +66,10 @@ export const DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE = 150;
 export const SALESNAV_ACCOUNT_DAILY_CEILING = 200;
 /** The ONE unit the allowance counts: leads reserved for import. Search pages and profile views are not this unit. */
 export const SALESNAV_ALLOWANCE_UNIT = 'imported_lead' as const;
-export const SALESNAV_ELIGIBILITY_CATEGORIES = ['unverified', 'linkedin_free', 'sales_navigator'] as const;
-export type SalesNavEligibilityCategory = (typeof SALESNAV_ELIGIBILITY_CATEGORIES)[number];
+/** G-3 (owner decision 2026-12-04): the ONLY subscription-eligibility mechanism - Super Admin seat evidence. */
+export const SALESNAV_ELIGIBILITY_MECHANISM = 'super_admin_seat_evidence' as const;
 /** Why the database granted 0 (salesnav_allowance_reserve.refusal). Only 'exhausted' is today's limit. */
-export const SALESNAV_ALLOWANCE_REFUSALS = ['exhausted', 'not_owner', 'company_suspended', 'account_suspended', 'not_eligible', 'free_account'] as const;
+export const SALESNAV_ALLOWANCE_REFUSALS = ['exhausted', 'not_owner', 'company_suspended', 'account_suspended', 'not_eligible', 'eligibility_expired'] as const;
 export type SalesNavAllowanceRefusal = (typeof SALESNAV_ALLOWANCE_REFUSALS)[number];
 
 /** A run id (uuid in the database); the same charset the popup accepts. */

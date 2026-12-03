@@ -514,7 +514,7 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
     expect(sql).toMatch(/CHECK \(unit = 'imported_lead'\)/);
   });
   it('RLS on and REVOKE ALL from every client role AND service_role before the grants; postconditions both ways', () => {
-    expect((sql.match(/ENABLE ROW LEVEL SECURITY/g) ?? []).length).toBe(6);
+    expect((sql.match(/ENABLE ROW LEVEL SECURITY/g) ?? []).length).toBe(7);   // G-3 added salesnav_account_eligibility
     expect(sql).not.toMatch(/FORCE ROW LEVEL SECURITY/);
     expect(sql).toMatch(/REVOKE ALL ON TABLE[\s\S]*FROM PUBLIC, anon, authenticated, authenticator, service_role;/);
     expect(sql.indexOf('REVOKE ALL ON TABLE')).toBeLessThan(sql.indexOf('GRANT SELECT, INSERT ON TABLE public.salesnav_allowance_policy'));
@@ -578,10 +578,11 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
     expect(replay).toMatch(/v_lim\.refusal IS NOT NULL/);
     expect(sql).toMatch(/CONSTRAINT salesnav_allowance_reservations_pkey PRIMARY KEY \(organization_id, reservation_key, usage_day\)/);
   });
-  it('G-5: the rollback locks in the reserve's order - usage, then reservations, then config and audit', () => {
+  it('G-5: the rollback locks in the reserve order - usage, then reservations, then config and audit', () => {
     const lock = rb.slice(rb.indexOf('LOCK TABLE'), rb.indexOf('IN ACCESS EXCLUSIVE MODE'));
     const order = ['salesnav_company_allowance_usage', 'salesnav_allowance_reservations', 'salesnav_account_eligibility',
-      'salesnav_account_allowance', 'salesnav_company_allowance', 'salesnav_allowance_policy', 'salesnav_allowance_config_audit'].map((t) => lock.indexOf(`public.${t}`));
+      'salesnav_account_allowance', 'salesnav_company_allowance', 'salesnav_allowance_policy', 'salesnav_allowance_config_audit']
+      .map((t) => lock.search(new RegExp(`public\.${t}(?![a-z_])`)));   // whole names (company_allowance is a prefix of _usage)
     expect(order.every((i) => i > 0)).toBe(true);
     expect([...order].sort((x, y) => x - y)).toEqual(order);
   });

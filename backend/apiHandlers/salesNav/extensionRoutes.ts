@@ -316,7 +316,7 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
   // AGGREGATE allowance (sum of eligible allocations, capped by the entitlement; was the 300/600 ceiling),
   // company_remaining_today = company_cap - the company's count, remaining_today = the STRICTEST. Unreadable -> every
   // allowance figure null (never a default, never a full cap). ADDITIVE: allowance_refusal only when the database says
-  // why the account gets 0 (not_eligible | free_account | account_suspended | company_suspended | not_owner).
+  // why the account gets 0 (not_eligible | eligibility_expired | account_suspended | company_suspended | not_owner).
   let cap: number | null = null;
   let memberRemaining: number | null = null;
   let companyRemaining: number | null = null;

@@ -1,0 +1,68 @@
+/**
+ * G-4: the minimal Super Admin SEAT-EVIDENCE tool (owner decision 2026-12-04: Super Admin seat evidence is the
+ * Sales Navigator subscription mechanism). Nothing else writes eligibility, so without this no account can read.
+ *
+ *   GET  /api/super-admin/salesnav-seat-evidence?companyId=<uuid>
+ *        -> { members: [{ memberId, state, verifiedAt, expiresAt, evidenceRef, dailyAllocation, suspended }] }
+ *   POST /api/super-admin/salesnav-seat-evidence
+ *        { companyId, memberId, action: 'record' | 'renew' | 'revoke', evidenceRef?, expiresAt? }
+ *        -> { ok: true, eligibility: { state, mechanism, verifiedAt, expiresAt } }
+ *
+ * Super Admin ONLY, resolved on the SERVER from the session (G-2, allowanceActor.resolveAllowanceActor over the
+ * existing role lookup); a role anywhere in the request is ignored. memberId is the opaque canonical LinkedIn id (no
+ * names: this is a trusted Omnivyra surface, but no person data is needed). Every write is audited by the database.
+ * Acceptance of seat evidence is NOT provider authorisation: the legal stops and TPIG still decide first.
+ */
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { requireAdminRateLimit } from '../../services/requestAccessService';
+import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
+import {
+  listSeatEligibility, readMemberSubscriptionEligibility, recordSeatEvidence, revokeSeatEvidence,
+} from '../../services/salesNav/allowancePolicy';
+import { canonicalMemberId } from '../../services/salesNav/contract';
+import type { SalesNavStoreDeps } from '../../services/salesNav/store';
+
+export interface SeatEvidenceDeps extends AllowanceActorDeps {
+  readonly store?: SalesNavStoreDeps;
+  readonly rateLimit?: (req: NextApiRequest, res: NextApiResponse) => Promise<boolean>;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STATUS: Record<string, number> = { FORBIDDEN: 403, INVALID: 400, OUT_OF_BOUNDS: 400, NOT_OWNED: 404, NO_RECORD: 409, UNREADABLE: 503, WRITE_FAILED: 503 };
+
+export async function seatEvidenceHandler(req: NextApiRequest, res: NextApiResponse, deps: SeatEvidenceDeps = {}) {
+  if (req.method !== 'GET' && req.method !== 'POST') return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
+  const limited = deps.rateLimit ?? ((q: NextApiRequest, r: NextApiResponse) => requireAdminRateLimit(q, r, 'rl:super-admin:salesnav-seat-evidence', 30, 60));
+  if (!(await limited(req, res))) return;
+  const store = deps.store ?? {};
+  const body = (req.method === 'POST' && req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const companyId = String((req.method === 'GET' ? req.query?.companyId : body.companyId) ?? '').trim();
+  if (!UUID.test(companyId)) return res.status(400).json({ error: 'COMPANY_REQUIRED' });
+
+  const actor = await resolveAllowanceActor(req, res, { organizationId: companyId }, deps);
+  if (!actor) return;                                                   // 401 / 403 / 503 already answered
+  if (actor.role !== 'super_admin') return res.status(403).json({ error: 'SUPER_ADMIN_REQUIRED' });
+
+  if (req.method === 'GET') {
+    const members = await listSeatEligibility(companyId, store);
+    if (members === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+    return res.status(200).json({ members });
+  }
+
+  const memberId = canonicalMemberId(body.memberId);
+  if (!memberId) return res.status(400).json({ error: 'INVALID_MEMBER' });
+  const action = body.action;
+  let r;
+  if (action === 'record' || action === 'renew') {
+    r = await recordSeatEvidence(actor, {
+      organizationId: companyId, memberId, evidenceRef: body.evidenceRef as string, expiresAt: body.expiresAt as string,
+      mustExist: action === 'renew',
+    }, store);
+  } else if (action === 'revoke') {
+    r = await revokeSeatEvidence(actor, { organizationId: companyId, memberId }, store);
+  } else {
+    return res.status(400).json({ error: 'INVALID_ACTION' });
+  }
+  if (r.ok !== true) return res.status(STATUS[r.error] ?? 500).json({ error: r.error });
+  return res.status(200).json({ ok: true, eligibility: await readMemberSubscriptionEligibility(companyId, memberId, store) });
+}

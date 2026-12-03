@@ -6,29 +6,24 @@
  * through a SECURITY DEFINER trigger - who, role, when, old -> new):
  *   central policy (default / max per provider, product, eligibility category; effective-dated)   Super Admin
  *   company entitlement (daily, NULL = none) and company suspension                              Super Admin
- *   account eligibility (the VERIFIED category: unverified | linkedin_free | sales_navigator)      system verifier / Super Admin
+ *   seat evidence (eligibility: record / renew / revoke, a REFERENCE + expiry; G-3)              Super Admin
  *   account allocation (0 .. the policy max, never above the absolute 200)                        Company Admin of the OWNING company / Super Admin
  *   account suspension                                                                            Company Admin of the OWNING company / Super Admin
  * A Company Admin can never mark an account eligible: an allocation is capacity, not permission. None of these
  * overrides a legal stop, TPIG, provider authorisation or a provider restriction (decided elsewhere, first).
  *
- * The ACTOR is the caller's resolved identity (route wiring decides who is a Super Admin / Company Admin with the
- * platform's existing role checks); this module trusts the role it is given and checks the tenant itself.
+ * G-2: the ACTOR must be SERVER-RESOLVED (allowanceActor.resolveAllowanceActor: the session through the platform's
+ * existing role lookup). A caller-supplied or hand-built actor is refused (FORBIDDEN) by every writer here.
  * Every failure is a closed error word; a read failure is never "allowed".
  */
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import {
-  canonicalMemberId, DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, SALESNAV_ACCOUNT_DAILY_CEILING, type SalesNavEligibilityCategory,
+  canonicalMemberId, DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ELIGIBILITY_MECHANISM,
 } from './contract';
 import type { SalesNavStoreDeps } from './store';
+import { isResolvedAllowanceActor, type ResolvedAllowanceActor } from './allowanceActor';
 
-export type AllowanceRole = 'super_admin' | 'company_admin' | 'system';
-export interface AllowanceActor {
-  readonly userId: string;
-  readonly role: AllowanceRole;
-  /** A Company Admin's own company (required for role company_admin). */
-  readonly organizationId?: string;
-}
+type AllowanceActor = ResolvedAllowanceActor;
 export type AllowanceResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly error: 'FORBIDDEN' | 'OUT_OF_BOUNDS' | 'NOT_OWNED' | 'INVALID' | 'UNREADABLE' | 'WRITE_FAILED' };
@@ -38,6 +33,11 @@ const PRODUCT = 'sales_navigator';
 const POLICY = 'salesnav_allowance_policy';
 const COMPANY = 'salesnav_company_allowance';
 const ACCOUNT = 'salesnav_account_allowance';
+const ELIGIBILITY = 'salesnav_account_eligibility';
+/** salesnav_account_eligibility_evidence_ref: a REFERENCE (ticket / document id) - no spaces, no '@', <= 200. */
+const EVIDENCE_REF = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,199}$/;
+/** salesnav_account_eligibility_expiry_bound. */
+export const MAX_SEAT_EVIDENCE_DAYS = 400;
 const OWNER = 'salesnav_member_owner';
 /** The database bound on a company entitlement (salesnav_company_allowance_entitlement_bounds). */
 export const MAX_SALESNAV_COMPANY_ENTITLEMENT = 100_000;
@@ -46,8 +46,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type DbResult = { data?: unknown; error?: unknown };
 const fail = (error: Extract<AllowanceResult, { ok: false }>['error']): AllowanceResult => ({ ok: false, error });
 const isInt = (v: unknown, lo: number, hi: number): v is number => typeof v === 'number' && Number.isInteger(v) && v >= lo && v <= hi;
-const okActor = (a: AllowanceActor | null | undefined): a is AllowanceActor =>
-  !!a && typeof a.userId === 'string' && UUID.test(a.userId) && ['super_admin', 'company_admin', 'system'].includes(a.role);
+/** G-2: only an actor minted by resolveAllowanceActor (server-resolved, frozen) - never a caller-supplied object. */
+const okActor = (a: unknown): a is AllowanceActor =>
+  isResolvedAllowanceActor(a) && typeof a.userId === 'string' && UUID.test(a.userId) && (a.role === 'super_admin' || a.role === 'company_admin');
 const rows = (r: DbResult): Array<Record<string, unknown>> | null => (r.error || !Array.isArray(r.data) ? null : r.data as Array<Record<string, unknown>>);
 const stamp = (actor: AllowanceActor) => ({ updated_by: actor.userId, actor_role: actor.role });
 
@@ -95,7 +96,7 @@ async function writeAccount(org: string, member: string, patch: Record<string, u
       ? await table(ACCOUNT).update({ ...patch, ...stamp(actor) }).eq('organization_id', org).eq('member_id', member)
         .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
       : await table(ACCOUNT).insert({ organization_id: org, member_id: member, provider: PROVIDER, product: PRODUCT,
-        eligibility_category: 'unverified', ...patch, ...stamp(actor) }) as DbResult;
+        ...patch, ...stamp(actor) }) as DbResult;
     return r.error ? fail('WRITE_FAILED') : { ok: true };
   } catch { return fail('WRITE_FAILED'); }
 }
@@ -175,24 +176,136 @@ export async function setAccountAllocation(
   return writeAccount(input.organizationId, member, { daily_allocation: input.dailyAllocation }, actor, deps);
 }
 
-/** The verifier (system) / Super Admin: the account's VERIFIED eligibility category. Never a Company Admin. */
-export async function recordAccountEligibility(
+// -- G-3: Super Admin SEAT EVIDENCE (the only eligibility mechanism) ----------------------------------------------------
+
+export type SubscriptionEligibilityState = 'verified' | 'unverified' | 'expired' | 'unreadable';
+export interface MemberSubscriptionEligibility {
+  readonly state: SubscriptionEligibilityState;
+  readonly mechanism: typeof SALESNAV_ELIGIBILITY_MECHANISM | null;
+  readonly verifiedAt: string | null;
+  readonly expiresAt: string | null;
+}
+
+/**
+ * THE eligibility read (Agent B's gate calls it for the RUN's member - keep the name and shape). 'verified' ONLY for an
+ * unrevoked seat-evidence record whose expiry is after now; no record or a revoked one -> 'unverified'; expired ->
+ * 'expired'; a failed read or a malformed record (NULL / unknown mechanism, unparseable dates) -> 'unreadable', never
+ * verified. Mirrors salesnav_allowance_limits, which decides the same in the database for every reservation.
+ */
+export async function readMemberSubscriptionEligibility(org: string, memberId: string, deps: SalesNavStoreDeps = {}): Promise<MemberSubscriptionEligibility> {
+  const unreadable: MemberSubscriptionEligibility = { state: 'unreadable', mechanism: null, verifiedAt: null, expiresAt: null };
+  const unverified: MemberSubscriptionEligibility = { state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null };
+  const member = canonicalMemberId(memberId);
+  if (typeof org !== 'string' || !org || !member) return unverified;
+  const table = deps.table ?? ownedDbTable;
+  let r: Array<Record<string, unknown>> | null;
+  try {
+    r = rows(await table(ELIGIBILITY).select('mechanism, verified_at, expires_at, revoked_at')
+      .eq('organization_id', org).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
+  } catch { r = null; }
+  if (!r) return unreadable;
+  const row = r[0];
+  if (!row) return unverified;
+  if (row.revoked_at !== null && row.revoked_at !== undefined) return unverified;
+  if (row.mechanism !== SALESNAV_ELIGIBILITY_MECHANISM) return unreadable;
+  const verifiedAt = typeof row.verified_at === 'string' ? Date.parse(row.verified_at) : Number.NaN;
+  const expiresAt = typeof row.expires_at === 'string' ? Date.parse(row.expires_at) : Number.NaN;
+  if (!Number.isFinite(verifiedAt) || !Number.isFinite(expiresAt) || expiresAt <= verifiedAt) return unreadable;
+  const now = (deps.now ?? (() => new Date()))().getTime();
+  return {
+    state: expiresAt > now ? 'verified' : 'expired',
+    mechanism: SALESNAV_ELIGIBILITY_MECHANISM,
+    verifiedAt: new Date(verifiedAt).toISOString(), expiresAt: new Date(expiresAt).toISOString(),
+  };
+}
+
+/**
+ * Super Admin: record (or renew) seat evidence for (company, member) - a REFERENCE to the evidence (never the evidence
+ * or personal data) and an expiry after now, within 400 days. verified_by / updated_by are the RESOLVED actor; the
+ * database stamps verified_at from its own clock and audits the change. Renewing clears a revoke.
+ */
+export async function recordSeatEvidence(
   actor: AllowanceActor,
-  input: { organizationId: string; memberId: string; category: SalesNavEligibilityCategory },
+  input: { organizationId: string; memberId: string; evidenceRef: string; expiresAt: string; mustExist?: boolean },
   deps: SalesNavStoreDeps = {},
-): Promise<AllowanceResult> {
-  if (!okActor(actor) || (actor.role !== 'system' && actor.role !== 'super_admin')) return fail('FORBIDDEN');
-  if (!['unverified', 'linkedin_free', 'sales_navigator'].includes(input.category)) return fail('INVALID');
+): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' }> {
+  if (!okActor(actor) || actor.role !== 'super_admin') return fail('FORBIDDEN');
   const member = canonicalMemberId(input.memberId);
-  if (!member) return fail('INVALID');
+  if (!member || typeof input.organizationId !== 'string' || !input.organizationId) return fail('INVALID');
+  if (typeof input.evidenceRef !== 'string' || !EVIDENCE_REF.test(input.evidenceRef)) return fail('INVALID');
+  const now = (deps.now ?? (() => new Date()))();
+  const exp = typeof input.expiresAt === 'string' ? Date.parse(input.expiresAt) : Number.NaN;
+  if (!Number.isFinite(exp) || exp <= now.getTime() || exp > now.getTime() + MAX_SEAT_EVIDENCE_DAYS * 86400_000) return fail('INVALID');
   const owned = await owns(input.organizationId, member, deps);
   if (owned === 'unreadable') return fail('UNREADABLE');
   if (!owned) return fail('NOT_OWNED');
+  const table = deps.table ?? ownedDbTable;
+  const patch = {
+    mechanism: SALESNAV_ELIGIBILITY_MECHANISM, verified_by: actor.userId, evidence_ref: input.evidenceRef,
+    verified_at: now.toISOString(), expires_at: new Date(exp).toISOString(), revoked_at: null, revoked_by: null, ...stamp(actor),
+  };
+  try {
+    const existing = rows(await table(ELIGIBILITY).select('member_id').eq('organization_id', input.organizationId).eq('member_id', member)
+      .eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
+    if (!existing) return fail('UNREADABLE');
+    if (input.mustExist && !existing.length) return { ok: false, error: 'NO_RECORD' };
+    const r = existing.length
+      ? await table(ELIGIBILITY).update(patch).eq('organization_id', input.organizationId).eq('member_id', member)
+        .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
+      : await table(ELIGIBILITY).insert({ organization_id: input.organizationId, member_id: member, provider: PROVIDER, product: PRODUCT, ...patch }) as DbResult;
+    return r.error ? fail('WRITE_FAILED') : { ok: true };
+  } catch { return fail('WRITE_FAILED'); }
+}
+
+/** Super Admin: revoke seat evidence (the record stays, revoked; the member is ineligible at once). */
+export async function revokeSeatEvidence(
+  actor: AllowanceActor, input: { organizationId: string; memberId: string }, deps: SalesNavStoreDeps = {},
+): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' }> {
+  if (!okActor(actor) || actor.role !== 'super_admin') return fail('FORBIDDEN');
+  const member = canonicalMemberId(input.memberId);
+  if (!member || typeof input.organizationId !== 'string' || !input.organizationId) return fail('INVALID');
+  const table = deps.table ?? ownedDbTable;
   const now = (deps.now ?? (() => new Date()))().toISOString();
-  return writeAccount(input.organizationId, member, {
-    eligibility_category: input.category,
-    eligibility_verified_at: input.category === 'unverified' ? null : now,
-  }, actor, deps);
+  try {
+    const existing = rows(await table(ELIGIBILITY).select('member_id').eq('organization_id', input.organizationId).eq('member_id', member)
+      .eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
+    if (!existing) return fail('UNREADABLE');
+    if (!existing.length) return { ok: false, error: 'NO_RECORD' };
+    const r = await table(ELIGIBILITY).update({ revoked_at: now, revoked_by: actor.userId, ...stamp(actor) })
+      .eq('organization_id', input.organizationId).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult;
+    return r.error ? fail('WRITE_FAILED') : { ok: true };
+  } catch { return fail('WRITE_FAILED'); }
+}
+
+/** For the Super Admin panel: every member the company OWNS with its eligibility state, expiry, reference, allocation. */
+export async function listSeatEligibility(org: string, deps: SalesNavStoreDeps = {}): Promise<Array<{
+  memberId: string; state: SubscriptionEligibilityState; verifiedAt: string | null; expiresAt: string | null;
+  evidenceRef: string | null; dailyAllocation: number | null; suspended: boolean;
+}> | 'unreadable'> {
+  const table = deps.table ?? ownedDbTable;
+  let owners: Array<Record<string, unknown>> | null; let accounts: Array<Record<string, unknown>> | null;
+  let elig: Array<Record<string, unknown>> | null;
+  try {
+    owners = rows(await table(OWNER).select('member_id').eq('organization_id', org));
+    accounts = rows(await table(ACCOUNT).select('member_id, daily_allocation, suspended').eq('organization_id', org));
+    elig = rows(await table(ELIGIBILITY).select('member_id, evidence_ref').eq('organization_id', org));
+  } catch { return 'unreadable'; }
+  if (!owners || !accounts || !elig) return 'unreadable';
+  const out = [];
+  for (const o of owners) {
+    const memberId = String(o.member_id);
+    const e = await readMemberSubscriptionEligibility(org, memberId, deps);
+    if (e.state === 'unreadable') return 'unreadable';
+    const acct = accounts.find((a) => a.member_id === memberId);
+    const ref = elig.find((x) => x.member_id === memberId)?.evidence_ref;
+    out.push({
+      memberId, state: e.state, verifiedAt: e.verifiedAt, expiresAt: e.expiresAt,
+      evidenceRef: e.state === 'unverified' ? null : typeof ref === 'string' ? ref : null,
+      dailyAllocation: typeof acct?.daily_allocation === 'number' ? acct.daily_allocation : null,
+      suspended: acct?.suspended === true,
+    });
+  }
+  return out;
 }
 
 /** Company Admin (own company) / Super Admin: suspend or resume one account's activity (0 while suspended). */

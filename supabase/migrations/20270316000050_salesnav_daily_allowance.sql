@@ -6,9 +6,11 @@
 --                 LOCAL implementation: applying it anywhere is a SEPARATE owner approval.
 --
 -- POLICY (owner, 2026-12-03):
---  - a free LinkedIn account: 0, never extracts (hard rule here, not configurable);
+--  - eligibility = Super Admin SEAT EVIDENCE only (owner decision 2026-12-04, G review G-3): a record per (company,
+--    member) with mechanism 'super_admin_seat_evidence', verified_by, an evidence REFERENCE, verified_at and expires_at;
+--  - a free LinkedIn account has no seat evidence: 0, never extracts;
 --  - an eligible Sales Navigator account: default 150 per UTC day; ABSOLUTE per-account ceiling 200 (CHECK);
---  - an account whose eligibility is not verified ('unverified', or no row): 0 (fail closed);
+--  - no record, a revoked record or expires_at <= now(): 0 (fail closed); nothing reports verified without a valid one;
 --  - the Super Admin sets the central policy (default and max per provider / product / eligibility category) within
 --    the approved bounds (CHECK 0 <= default <= max <= 200; the free category's max is 0), effective-dated;
 --  - the Company Admin sets per-account allocations within [0 .. the policy max] (the database applies least());
@@ -42,7 +44,7 @@
 -- calling 074's salesnav_consume_daily_quota during a rolling deploy, or another company the same day after a
 -- transfer); drift < 0 is impossible by construction and is a defect.
 --
--- CONFIGURATION AUDIT: every INSERT / UPDATE / DELETE on the three configuration tables writes one append-only row to
+-- CONFIGURATION AUDIT: every INSERT / UPDATE / DELETE on the four configuration tables writes one append-only row to
 -- salesnav_allowance_config_audit (who = updated_by, role, when, old -> new as jsonb) through a SECURITY DEFINER
 -- trigger; service_role can only READ the audit (it cannot forge, edit or delete history).
 --
@@ -52,7 +54,8 @@
 -- apply, then deploy off-peak with every Sales Navigator transport paused (the legal stop is in force today) until the
 -- old instances are gone. Revoking 074's EXECUTE would close the window but stop every old process; NOT done here.
 --
--- Additive only: six new tables, five new functions, two triggers. 074 objects are NOT changed.
+-- Additive only: seven new tables, six new functions (three of them trigger functions), seven triggers. 074 objects are
+-- NOT changed. The service writes these with a SERVER-RESOLVED actor (G-2: allowanceActor.ts), never a caller's role.
 -- No person data: organization id, opaque canonical member id (074), counts, actor uuids.
 -- ============================================================================
 BEGIN;
@@ -64,6 +67,7 @@ BEGIN
   IF to_regclass('public.salesnav_allowance_policy') IS NOT NULL
      OR to_regclass('public.salesnav_company_allowance') IS NOT NULL
      OR to_regclass('public.salesnav_account_allowance') IS NOT NULL
+     OR to_regclass('public.salesnav_account_eligibility') IS NOT NULL
      OR to_regclass('public.salesnav_company_allowance_usage') IS NOT NULL
      OR to_regclass('public.salesnav_allowance_reservations') IS NOT NULL
      OR to_regclass('public.salesnav_allowance_config_audit') IS NOT NULL
@@ -138,7 +142,7 @@ CREATE TABLE IF NOT EXISTS public.salesnav_company_allowance (   -- the prefligh
   suspended         boolean     NOT NULL DEFAULT false,
   effective_from    timestamptz NOT NULL DEFAULT now(),
   updated_by        uuid        NOT NULL,
-  actor_role        text        NOT NULL CONSTRAINT salesnav_company_allowance_actor CHECK (actor_role IN ('super_admin', 'system')),
+  actor_role        text        NOT NULL CONSTRAINT salesnav_company_allowance_actor CHECK (actor_role = 'super_admin'),
   updated_at        timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT salesnav_company_allowance_pkey PRIMARY KEY (organization_id, provider, product)
 );
@@ -146,8 +150,8 @@ COMMENT ON TABLE public.salesnav_company_allowance IS
   'Sales Navigator company entitlement (daily, NULL = none) and suspension, set by a Super Admin. The company '
   'allowance is the sum of its eligible accounts'' allocations, capped by entitlement_daily when set.';
 
--- 3. the ACCOUNT: verified eligibility (system / Super Admin), allocation (Company Admin, 0..200; NULL = the policy
---    default), suspension. Current state, one row per (company, member). No row = unverified = 0.
+-- 3. the ACCOUNT: allocation (Company Admin of the owning company / Super Admin, 0..200; NULL = the policy default) and
+--    suspension. Current state, one row per (company, member). It carries NO eligibility: that is 3b, seat evidence.
 CREATE TABLE IF NOT EXISTS public.salesnav_account_allowance (   -- the preflight already refused existing objects
   organization_id       uuid        NOT NULL
     CONSTRAINT salesnav_account_allowance_org_fk REFERENCES public.companies (id) ON DELETE CASCADE,
@@ -155,24 +159,51 @@ CREATE TABLE IF NOT EXISTS public.salesnav_account_allowance (   -- the prefligh
     CONSTRAINT salesnav_account_allowance_member_canonical CHECK (member_id ~ '^ACoAA[A-Za-z0-9_-]{10,80}$'),
   provider              text        NOT NULL CONSTRAINT salesnav_account_allowance_provider CHECK (provider = 'linkedin'),
   product               text        NOT NULL CONSTRAINT salesnav_account_allowance_product CHECK (product = 'sales_navigator'),
-  eligibility_category  text        NOT NULL DEFAULT 'unverified'
-    CONSTRAINT salesnav_account_allowance_category CHECK (eligibility_category IN ('unverified', 'linkedin_free', 'sales_navigator')),
-  eligibility_verified_at timestamptz NULL,
   daily_allocation      integer     NULL
     CONSTRAINT salesnav_account_allowance_allocation_bounds CHECK (daily_allocation IS NULL OR (daily_allocation >= 0 AND daily_allocation <= 200)),
   suspended             boolean     NOT NULL DEFAULT false,
   effective_from        timestamptz NOT NULL DEFAULT now(),
   updated_by            uuid        NOT NULL,
   actor_role            text        NOT NULL
-    CONSTRAINT salesnav_account_allowance_actor CHECK (actor_role IN ('super_admin', 'company_admin', 'system')),
+    CONSTRAINT salesnav_account_allowance_actor CHECK (actor_role IN ('super_admin', 'company_admin')),
   updated_at            timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT salesnav_account_allowance_pkey PRIMARY KEY (organization_id, member_id, provider, product),
-  -- a 'sales_navigator' category must carry when it was verified
-  CONSTRAINT salesnav_account_allowance_verified CHECK (eligibility_category <> 'sales_navigator' OR eligibility_verified_at IS NOT NULL)
+  CONSTRAINT salesnav_account_allowance_pkey PRIMARY KEY (organization_id, member_id, provider, product)
 );
 COMMENT ON TABLE public.salesnav_account_allowance IS
-  'Sales Navigator per-account eligibility (verified category), allocation (0..200, NULL = policy default; capped by '
-  'the policy max in salesnav_allowance_limits) and suspension. No row / unverified / linkedin_free = 0.';
+  'Sales Navigator per-account allocation (0..200, NULL = policy default; capped by the policy max in '
+  'salesnav_allowance_limits) and suspension. Eligibility is NOT here: salesnav_account_eligibility (seat evidence).';
+
+-- 3b. ELIGIBILITY (owner decision 2026-12-04, G-3): Super Admin SEAT EVIDENCE is the only subscription mechanism. One
+--     record per (company, member): who verified it, a REFERENCE to the evidence (never the evidence or personal data),
+--     when, and until when (expires_at NOT NULL, after verified_at, within 400 days). Revoked or expired = INELIGIBLE.
+--     verified_at / revoked_at / updated_at are the SERVER's clock (trigger), never the caller's.
+CREATE TABLE IF NOT EXISTS public.salesnav_account_eligibility (   -- the preflight already refused existing objects
+  organization_id uuid        NOT NULL
+    CONSTRAINT salesnav_account_eligibility_org_fk REFERENCES public.companies (id) ON DELETE CASCADE,
+  member_id       text        NOT NULL
+    CONSTRAINT salesnav_account_eligibility_member_canonical CHECK (member_id ~ '^ACoAA[A-Za-z0-9_-]{10,80}$'),
+  provider        text        NOT NULL CONSTRAINT salesnav_account_eligibility_provider CHECK (provider = 'linkedin'),
+  product         text        NOT NULL CONSTRAINT salesnav_account_eligibility_product CHECK (product = 'sales_navigator'),
+  mechanism       text        NOT NULL
+    CONSTRAINT salesnav_account_eligibility_mechanism CHECK (mechanism = 'super_admin_seat_evidence'),
+  verified_by     uuid        NOT NULL,
+  evidence_ref    text        NOT NULL
+    CONSTRAINT salesnav_account_eligibility_evidence_ref CHECK (evidence_ref ~ '^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,199}$'),
+  verified_at     timestamptz NOT NULL DEFAULT now(),
+  expires_at      timestamptz NOT NULL,
+  revoked_at      timestamptz NULL,
+  revoked_by      uuid        NULL,
+  updated_by      uuid        NOT NULL,
+  actor_role      text        NOT NULL CONSTRAINT salesnav_account_eligibility_actor CHECK (actor_role = 'super_admin'),
+  updated_at      timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT salesnav_account_eligibility_pkey PRIMARY KEY (organization_id, member_id, provider, product),
+  CONSTRAINT salesnav_account_eligibility_expiry CHECK (expires_at > verified_at),
+  CONSTRAINT salesnav_account_eligibility_expiry_bound CHECK (expires_at <= verified_at + interval '400 days'),
+  CONSTRAINT salesnav_account_eligibility_revoke_pair CHECK ((revoked_at IS NULL) = (revoked_by IS NULL))
+);
+COMMENT ON TABLE public.salesnav_account_eligibility IS
+  'Sales Navigator subscription eligibility by Super Admin SEAT EVIDENCE (the only mechanism). Eligible only while '
+  'unrevoked and unexpired. evidence_ref is a reference (ticket / document id), never the evidence or personal data.';
 
 -- 4. the COMPANY COUNT per (company, UTC day)
 CREATE TABLE IF NOT EXISTS public.salesnav_company_allowance_usage (   -- the preflight already refused existing objects
@@ -201,7 +232,8 @@ CREATE TABLE IF NOT EXISTS public.salesnav_allowance_reservations (   -- the pre
   requested       integer     NOT NULL CONSTRAINT salesnav_allowance_reservations_requested CHECK (requested >= 1 AND requested <= 200),
   granted         integer     NOT NULL CONSTRAINT salesnav_allowance_reservations_granted CHECK (granted >= 1 AND granted <= requested),
   created_at      timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT salesnav_allowance_reservations_pkey PRIMARY KEY (organization_id, reservation_key)
+  -- G-6: per usage day (a key from another day is not a replay)
+  CONSTRAINT salesnav_allowance_reservations_pkey PRIMARY KEY (organization_id, reservation_key, usage_day)
 );
 CREATE INDEX IF NOT EXISTS salesnav_allowance_reservations_day_idx
   ON public.salesnav_allowance_reservations (organization_id, usage_day, member_id);
@@ -213,7 +245,8 @@ COMMENT ON TABLE public.salesnav_allowance_reservations IS
 CREATE TABLE IF NOT EXISTS public.salesnav_allowance_config_audit (   -- the preflight already refused existing objects
   id           bigint      GENERATED ALWAYS AS IDENTITY CONSTRAINT salesnav_allowance_config_audit_pkey PRIMARY KEY,
   config_table text        NOT NULL CONSTRAINT salesnav_allowance_config_audit_table
-    CHECK (config_table IN ('salesnav_allowance_policy', 'salesnav_company_allowance', 'salesnav_account_allowance')),
+    CHECK (config_table IN ('salesnav_allowance_policy', 'salesnav_company_allowance', 'salesnav_account_allowance',
+                           'salesnav_account_eligibility')),
   operation    text        NOT NULL CONSTRAINT salesnav_allowance_config_audit_op CHECK (operation IN ('INSERT', 'UPDATE', 'DELETE')),
   organization_id uuid     NULL,
   actor_id     uuid        NULL,
@@ -236,6 +269,34 @@ AS $fn$
 BEGIN
   NEW.effective_from := now();
   NEW.updated_at := now();
+  RETURN NEW;
+END
+$fn$;
+
+-- eligibility: verified_at is stamped on a (re)record - a new reference or expiry - which also clears a revoke; revoked_at
+-- is stamped when revoked_by is set. Both from the server clock.
+CREATE FUNCTION public.salesnav_eligibility_stamp_trg() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $fn$
+BEGIN
+  NEW.updated_at := now();
+  IF TG_OP = 'INSERT' OR NEW.evidence_ref IS DISTINCT FROM OLD.evidence_ref OR NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
+    NEW.verified_at := now();
+    IF TG_OP = 'UPDATE' AND NEW.revoked_by IS NOT DISTINCT FROM OLD.revoked_by THEN
+      NEW.revoked_at := NULL; NEW.revoked_by := NULL;
+    END IF;
+  ELSE
+    NEW.verified_at := OLD.verified_at;
+  END IF;
+  IF NEW.revoked_by IS NOT NULL AND (TG_OP = 'INSERT' OR OLD.revoked_by IS NULL) THEN
+    NEW.revoked_at := now();
+  ELSIF NEW.revoked_by IS NULL THEN
+    NEW.revoked_at := NULL;
+  ELSE
+    NEW.revoked_at := OLD.revoked_at;
+  END IF;
   RETURN NEW;
 END
 $fn$;
@@ -268,11 +329,16 @@ CREATE TRIGGER salesnav_company_allowance_audit AFTER INSERT OR UPDATE OR DELETE
   FOR EACH ROW EXECUTE FUNCTION public.salesnav_allowance_config_audit_trg();
 CREATE TRIGGER salesnav_account_allowance_audit AFTER INSERT OR UPDATE OR DELETE ON public.salesnav_account_allowance
   FOR EACH ROW EXECUTE FUNCTION public.salesnav_allowance_config_audit_trg();
+CREATE TRIGGER salesnav_account_eligibility_stamp BEFORE INSERT OR UPDATE ON public.salesnav_account_eligibility
+  FOR EACH ROW EXECUTE FUNCTION public.salesnav_eligibility_stamp_trg();
+CREATE TRIGGER salesnav_account_eligibility_audit AFTER INSERT OR UPDATE OR DELETE ON public.salesnav_account_eligibility
+  FOR EACH ROW EXECUTE FUNCTION public.salesnav_allowance_config_audit_trg();
 
 -- RLS: enabled, NOT forced (the table owner runs migrations and the DEFINER trigger), the house service_role policy
 ALTER TABLE public.salesnav_allowance_policy ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.salesnav_company_allowance ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.salesnav_account_allowance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.salesnav_account_eligibility ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.salesnav_company_allowance_usage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.salesnav_allowance_reservations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.salesnav_allowance_config_audit ENABLE ROW LEVEL SECURITY;
@@ -281,6 +347,8 @@ CREATE POLICY salesnav_allowance_policy_service_role ON public.salesnav_allowanc
 CREATE POLICY salesnav_company_allowance_service_role ON public.salesnav_company_allowance
   FOR ALL TO service_role USING (auth.role() = 'service_role') WITH CHECK (auth.role() = 'service_role');
 CREATE POLICY salesnav_account_allowance_service_role ON public.salesnav_account_allowance
+  FOR ALL TO service_role USING (auth.role() = 'service_role') WITH CHECK (auth.role() = 'service_role');
+CREATE POLICY salesnav_account_eligibility_service_role ON public.salesnav_account_eligibility
   FOR ALL TO service_role USING (auth.role() = 'service_role') WITH CHECK (auth.role() = 'service_role');
 CREATE POLICY salesnav_company_allowance_usage_service_role ON public.salesnav_company_allowance_usage
   FOR ALL TO service_role USING (auth.role() = 'service_role') WITH CHECK (auth.role() = 'service_role');
@@ -291,7 +359,7 @@ CREATE POLICY salesnav_allowance_config_audit_service_role ON public.salesnav_al
 
 -- REVOKE ALL (not a list: PG17 adds MAINTAIN) from every client role AND service_role, then grant only what is used.
 REVOKE ALL ON TABLE public.salesnav_allowance_policy, public.salesnav_company_allowance, public.salesnav_account_allowance,
-  public.salesnav_company_allowance_usage, public.salesnav_allowance_reservations, public.salesnav_allowance_config_audit
+  public.salesnav_account_eligibility, public.salesnav_company_allowance_usage, public.salesnav_allowance_reservations, public.salesnav_allowance_config_audit
   FROM PUBLIC, anon, authenticated, authenticator, service_role;
 REVOKE ALL ON SEQUENCE public.salesnav_allowance_config_audit_id_seq FROM PUBLIC, anon, authenticated, authenticator, service_role;
 -- the policy is append-only (a change is a new effective-dated row; history is never edited)
@@ -299,6 +367,8 @@ GRANT SELECT, INSERT ON TABLE public.salesnav_allowance_policy TO service_role;
 -- company / account: current state, changed in place (every change audited); no DELETE (suspend instead)
 GRANT SELECT, INSERT, UPDATE ON TABLE public.salesnav_company_allowance TO service_role;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.salesnav_account_allowance TO service_role;
+-- eligibility: record / renew / revoke in place (audited); no DELETE (revoke instead, history kept)
+GRANT SELECT, INSERT, UPDATE ON TABLE public.salesnav_account_eligibility TO service_role;
 -- the company count: written by the reserve function (INVOKER) only; no DELETE (a deleted row hands back a full day)
 GRANT SELECT, INSERT, UPDATE ON TABLE public.salesnav_company_allowance_usage TO service_role;
 -- the ledger: immutable
@@ -309,11 +379,11 @@ GRANT SELECT ON TABLE public.salesnav_allowance_config_audit TO service_role;
 -- 7. the EFFECTIVE LIMITS for one (company, member) now: the single source of truth for the reserve and /status
 CREATE FUNCTION public.salesnav_allowance_limits(p_organization_id uuid, p_member_id text)
 RETURNS TABLE (
-  eligibility_category text,     -- 'unverified' when there is no account row
+  eligibility          text,     -- 'verified' | 'expired' | 'unverified' (no record, or revoked) - seat evidence only
   member_allowance     integer,  -- 0..200
   company_allowance    integer,  -- the aggregate, capped by the entitlement
   entitlement_daily    integer,  -- NULL = none set
-  refusal              text      -- NULL, or why member_allowance is 0: not_owner | company_suspended | account_suspended | not_eligible | free_account
+  refusal              text      -- NULL, or why member_allowance is 0: not_owner | company_suspended | account_suspended | not_eligible | eligibility_expired
 )
 LANGUAGE plpgsql
 STABLE
@@ -322,7 +392,7 @@ SET search_path = pg_catalog, public, pg_temp
 AS $fn$
 DECLARE
   v_sn_default integer; v_sn_max integer;
-  v_company record; v_acct record; v_owned boolean;
+  v_company record; v_acct record; v_elig record; v_owned boolean;
   v_sum bigint; v_member integer; v_company_allow integer; v_refusal text := NULL; v_cat text;
 BEGIN
   IF p_organization_id IS NULL OR p_member_id IS NULL OR p_member_id !~ '^ACoAA[A-Za-z0-9_-]{10,80}$' THEN
@@ -341,29 +411,41 @@ BEGIN
     FROM public.salesnav_company_allowance c
    WHERE c.organization_id = p_organization_id AND c.provider = 'linkedin' AND c.product = 'sales_navigator';
 
-  -- the aggregate: every account the company OWNS (073), eligible and not suspended, at its effective allocation
+  -- the aggregate: every account the company OWNS (073) with VALID seat evidence (unrevoked, unexpired), not
+  -- suspended, at its effective allocation (no allocation row = the policy default)
   SELECT coalesce(sum(least(coalesce(a.daily_allocation, v_sn_default), v_sn_max, 200)), 0) INTO v_sum
-    FROM public.salesnav_account_allowance a
-    JOIN public.salesnav_member_owner o ON o.member_id = a.member_id AND o.organization_id = a.organization_id
-   WHERE a.organization_id = p_organization_id AND a.provider = 'linkedin' AND a.product = 'sales_navigator'
-     AND a.eligibility_category = 'sales_navigator' AND NOT a.suspended;
+    FROM public.salesnav_account_eligibility e
+    JOIN public.salesnav_member_owner o ON o.member_id = e.member_id AND o.organization_id = e.organization_id
+    LEFT JOIN public.salesnav_account_allowance a
+      ON a.organization_id = e.organization_id AND a.member_id = e.member_id AND a.provider = e.provider AND a.product = e.product
+   WHERE e.organization_id = p_organization_id AND e.provider = 'linkedin' AND e.product = 'sales_navigator'
+     AND e.mechanism = 'super_admin_seat_evidence' AND e.revoked_at IS NULL AND e.expires_at > now()
+     AND NOT coalesce(a.suspended, false);
   v_company_allow := CASE WHEN coalesce(v_company.suspended, false) THEN 0
                           WHEN v_company.entitlement_daily IS NOT NULL THEN least(v_sum, v_company.entitlement_daily)::integer
                           ELSE least(v_sum, 1000000)::integer END;
 
   SELECT EXISTS (SELECT 1 FROM public.salesnav_member_owner o
                   WHERE o.member_id = p_member_id AND o.organization_id = p_organization_id) INTO v_owned;
-  SELECT a.eligibility_category, a.daily_allocation, a.suspended INTO v_acct
+  SELECT a.daily_allocation, a.suspended INTO v_acct
     FROM public.salesnav_account_allowance a
    WHERE a.organization_id = p_organization_id AND a.member_id = p_member_id
      AND a.provider = 'linkedin' AND a.product = 'sales_navigator';
-  v_cat := coalesce(v_acct.eligibility_category, 'unverified');
+  -- G-3: eligible ONLY with a seat-evidence record that is unrevoked and unexpired NOW. A missing record, a NULL or
+  -- other mechanism, a revoke or expires_at <= now() is INELIGIBLE (0).
+  SELECT e.mechanism, e.expires_at, e.revoked_at INTO v_elig
+    FROM public.salesnav_account_eligibility e
+   WHERE e.organization_id = p_organization_id AND e.member_id = p_member_id
+     AND e.provider = 'linkedin' AND e.product = 'sales_navigator';
+  v_cat := CASE WHEN v_elig.mechanism IS DISTINCT FROM 'super_admin_seat_evidence' OR v_elig.revoked_at IS NOT NULL THEN 'unverified'
+                WHEN v_elig.expires_at IS NULL OR v_elig.expires_at <= now() THEN 'expired'
+                ELSE 'verified' END;
 
   IF NOT v_owned THEN v_refusal := 'not_owner';
   ELSIF coalesce(v_company.suspended, false) THEN v_refusal := 'company_suspended';
   ELSIF coalesce(v_acct.suspended, false) THEN v_refusal := 'account_suspended';
-  ELSIF v_cat = 'linkedin_free' THEN v_refusal := 'free_account';
-  ELSIF v_cat <> 'sales_navigator' THEN v_refusal := 'not_eligible';
+  ELSIF v_cat = 'expired' THEN v_refusal := 'eligibility_expired';
+  ELSIF v_cat <> 'verified' THEN v_refusal := 'not_eligible';
   END IF;
   v_member := CASE WHEN v_refusal IS NOT NULL THEN 0
                    ELSE least(coalesce(v_acct.daily_allocation, v_sn_default), v_sn_max, 200) END;
@@ -391,7 +473,7 @@ RETURNS TABLE (
   company_allowance integer,
   company_consumed  integer,
   company_remaining integer,
-  refusal           text       -- NULL on a grant/replay; exhausted | not_owner | company_suspended | account_suspended | not_eligible | free_account
+  refusal           text       -- NULL on a grant/replay; exhausted | not_owner | company_suspended | account_suspended | not_eligible | eligibility_expired
 )
 LANGUAGE plpgsql
 SECURITY INVOKER
@@ -429,20 +511,30 @@ BEGIN
    WHERE q.organization_id = p_organization_id AND q.usage_day = p_usage_day
      FOR UPDATE;
 
-  -- IDEMPOTENCY: the same key again returns the ORIGINAL grant and charges nothing
-  SELECT r.member_id, r.unit, r.granted, r.usage_day INTO v_prior
-    FROM public.salesnav_allowance_reservations r
-   WHERE r.organization_id = p_organization_id AND r.reservation_key = p_reservation_key;
+  -- IDEMPOTENCY: the same key, on the SAME usage day, returns the ORIGINAL grant and charges nothing. A key used for
+  -- another member or unit (on any day) is an error. G-6: a key from ANOTHER day is not a replay (it is reserved afresh
+  -- for this day), and a replay re-checks the account / company state NOW: a suspended, revoked or expired account
+  -- replays nothing (granted 0 with the refusal), so a stale grant can never outlive a suspension.
+  PERFORM 1 FROM public.salesnav_allowance_reservations r
+   WHERE r.organization_id = p_organization_id AND r.reservation_key = p_reservation_key
+     AND (r.member_id IS DISTINCT FROM p_member_id OR r.unit IS DISTINCT FROM p_unit);
   IF FOUND THEN
-    IF v_prior.member_id IS DISTINCT FROM p_member_id OR v_prior.unit IS DISTINCT FROM p_unit THEN
-      RAISE EXCEPTION 'salesnav_allowance_reserve: reservation key reused for another member or unit' USING ERRCODE = '22023';
-    END IF;
+    RAISE EXCEPTION 'salesnav_allowance_reserve: reservation key reused for another member or unit' USING ERRCODE = '22023';
+  END IF;
+  SELECT r.granted INTO v_prior
+    FROM public.salesnav_allowance_reservations r
+   WHERE r.organization_id = p_organization_id AND r.reservation_key = p_reservation_key AND r.usage_day = p_usage_day;
+  IF FOUND THEN
     SELECT * INTO v_lim FROM public.salesnav_allowance_limits(p_organization_id, p_member_id);
     SELECT d.consumed INTO v_mc FROM public.salesnav_daily_quota d
      WHERE d.member_id = p_member_id AND d.usage_day = p_usage_day;
     v_mc := coalesce(v_mc, 0);
     v_mr := greatest(0, v_lim.member_allowance - v_mc);
     v_cr := greatest(0, v_lim.company_allowance - v_cc);
+    IF v_lim.refusal IS NOT NULL THEN
+      RETURN QUERY SELECT 0, false, 0, v_lim.member_allowance, v_mc, v_mr, v_lim.company_allowance, v_cc, v_cr, v_lim.refusal;
+      RETURN;
+    END IF;
     RETURN QUERY SELECT v_prior.granted, true, least(v_mr, v_cr), v_lim.member_allowance, v_mc, v_mr,
                         v_lim.company_allowance, v_cc, v_cr, NULL::text;
     RETURN;
@@ -492,7 +584,7 @@ $fn$;
 -- 9. /status: limits + today's counts, read only (no locks, no writes)
 CREATE FUNCTION public.salesnav_allowance_status(p_organization_id uuid, p_member_id text, p_usage_day date)
 RETURNS TABLE (
-  eligibility_category text, member_allowance integer, member_consumed integer, member_remaining integer,
+  eligibility text, member_allowance integer, member_consumed integer, member_remaining integer,
   company_allowance integer, company_consumed integer, company_remaining integer, refusal text
 )
 LANGUAGE plpgsql
@@ -508,7 +600,7 @@ BEGIN
   SELECT q.consumed INTO v_cc FROM public.salesnav_company_allowance_usage q
    WHERE q.organization_id = p_organization_id AND q.usage_day = p_usage_day;
   v_mc := coalesce(v_mc, 0); v_cc := coalesce(v_cc, 0);
-  RETURN QUERY SELECT v_lim.eligibility_category, v_lim.member_allowance, v_mc, greatest(0, v_lim.member_allowance - v_mc),
+  RETURN QUERY SELECT v_lim.eligibility, v_lim.member_allowance, v_mc, greatest(0, v_lim.member_allowance - v_mc),
                       v_lim.company_allowance, v_cc, greatest(0, v_lim.company_allowance - v_cc), v_lim.refusal;
 END
 $fn$;
@@ -555,6 +647,7 @@ REVOKE ALL ON FUNCTION public.salesnav_allowance_reserve(uuid, text, date, integ
 REVOKE ALL ON FUNCTION public.salesnav_allowance_status(uuid, text, date) FROM PUBLIC, anon, authenticated, authenticator, service_role;
 REVOKE ALL ON FUNCTION public.salesnav_allowance_reconcile(uuid, date) FROM PUBLIC, anon, authenticated, authenticator, service_role;
 REVOKE ALL ON FUNCTION public.salesnav_allowance_stamp_trg() FROM PUBLIC, anon, authenticated, authenticator, service_role;
+REVOKE ALL ON FUNCTION public.salesnav_eligibility_stamp_trg() FROM PUBLIC, anon, authenticated, authenticator, service_role;
 REVOKE ALL ON FUNCTION public.salesnav_allowance_config_audit_trg() FROM PUBLIC, anon, authenticated, authenticator, service_role;
 GRANT EXECUTE ON FUNCTION public.salesnav_allowance_limits(uuid, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.salesnav_allowance_reserve(uuid, text, date, integer, text, text) TO service_role;
@@ -570,6 +663,7 @@ DECLARE
     'salesnav_allowance_policy',        '["INSERT","SELECT"]'::jsonb,
     'salesnav_company_allowance',       '["INSERT","SELECT","UPDATE"]'::jsonb,
     'salesnav_account_allowance',       '["INSERT","SELECT","UPDATE"]'::jsonb,
+    'salesnav_account_eligibility',     '["INSERT","SELECT","UPDATE"]'::jsonb,
     'salesnav_company_allowance_usage', '["INSERT","SELECT","UPDATE"]'::jsonb,
     'salesnav_allowance_reservations',  '["INSERT","SELECT"]'::jsonb,
     'salesnav_allowance_config_audit',  '["SELECT"]'::jsonb);
@@ -661,7 +755,8 @@ BEGIN
   END LOOP;
 
   -- the trigger functions: nobody but the owner may EXECUTE them; the audit writer is DEFINER with a pinned path
-  FOREACH f IN ARRAY ARRAY['public.salesnav_allowance_stamp_trg()', 'public.salesnav_allowance_config_audit_trg()'] LOOP
+  FOREACH f IN ARRAY ARRAY['public.salesnav_allowance_stamp_trg()', 'public.salesnav_eligibility_stamp_trg()',
+                           'public.salesnav_allowance_config_audit_trg()'] LOOP
     v_fn := to_regprocedure(f);
     IF v_fn IS NULL THEN RAISE EXCEPTION 'SNDA postcondition: % is missing', f; END IF;
     SELECT array_agg(DISTINCT coalesce(r2.rolname, 'PUBLIC')) INTO v_leaked
@@ -679,16 +774,26 @@ BEGIN
   END IF;
   SELECT count(*) INTO v_n FROM pg_trigger tg
    WHERE NOT tg.tgisinternal AND tg.tgname IN ('salesnav_allowance_policy_audit', 'salesnav_company_allowance_audit',
-         'salesnav_account_allowance_audit', 'salesnav_company_allowance_stamp', 'salesnav_account_allowance_stamp')
+         'salesnav_account_allowance_audit', 'salesnav_company_allowance_stamp', 'salesnav_account_allowance_stamp',
+         'salesnav_account_eligibility_stamp', 'salesnav_account_eligibility_audit')
      AND tg.tgenabled = 'O';
-  IF v_n <> 5 THEN RAISE EXCEPTION 'SNDA postcondition: expected 5 enabled triggers, found %', v_n; END IF;
+  IF v_n <> 7 THEN RAISE EXCEPTION 'SNDA postcondition: expected 7 enabled triggers, found %', v_n; END IF;
+  -- G-3: the eligibility record's CHECKs are in the database
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'salesnav_account_eligibility_mechanism'
+                  AND pg_get_constraintdef(oid) = 'CHECK ((mechanism = ''super_admin_seat_evidence''::text))') THEN
+    RAISE EXCEPTION 'SNDA postcondition: the eligibility mechanism must be super_admin_seat_evidence only';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'salesnav_account_eligibility_expiry'
+                  AND pg_get_constraintdef(oid) = 'CHECK ((expires_at > verified_at))') THEN
+    RAISE EXCEPTION 'SNDA postcondition: expires_at must be after verified_at';
+  END IF;
 
   -- 074 untouched: its function still exists with its own signature
   IF to_regprocedure('public.salesnav_consume_daily_quota(uuid, text, date, integer, integer)') IS NULL THEN
     RAISE EXCEPTION 'SNDA postcondition: 074 salesnav_consume_daily_quota must still exist';
   END IF;
 
-  RAISE NOTICE 'SNDA: salesnav_daily_allowance verified - 6 tables RLS on (1 service_role policy each), client roles hold nothing, service_role exact grants, bounds in CHECKs, 4 functions INVOKER with EXECUTE service_role only, audit DEFINER trigger, 074 untouched.';
+  RAISE NOTICE 'SNDA: salesnav_daily_allowance verified - 7 tables RLS on (1 service_role policy each), client roles hold nothing, service_role exact grants, bounds in CHECKs, 4 functions INVOKER with EXECUTE service_role only, audit DEFINER trigger, 074 untouched.';
 END
 $verify$;
 

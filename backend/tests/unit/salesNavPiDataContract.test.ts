@@ -49,7 +49,7 @@ describe('location: separate country / region / city through the EXISTING countr
     ['London, United Kingdom', { countryCode: 'GB', region: null, city: null, confidence: 'low' }],   // city OR region: ambiguous
     ['Karnataka, India', { countryCode: 'IN', region: null, city: null, confidence: 'low' }],
     ['Germany', { countryCode: 'DE', region: null, city: null, confidence: 'low' }],
-    ['London, UK', { countryCode: 'GB', region: null, city: null, confidence: 'low' }],                // UK is not GB's code
+    ['London, UK', { countryCode: null, region: null, city: null, confidence: 'none' }],               // G-1: a 2-letter code never sets a country
     ['San Francisco Bay Area, California, United States', { countryCode: 'US', region: 'California', city: null, confidence: 'low' }],
     ['Greater London Area', { countryCode: null, region: null, city: null, confidence: 'none' }],
     ['Atlantis', { countryCode: null, region: null, city: null, confidence: 'none' }],

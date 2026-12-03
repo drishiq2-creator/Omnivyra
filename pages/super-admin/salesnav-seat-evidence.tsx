@@ -1,0 +1,103 @@
+/**
+ * /super-admin/salesnav-seat-evidence
+ *
+ * G-4 (owner decision 2026-12-04): the minimal Super Admin panel for Sales Navigator SEAT EVIDENCE - the only way an
+ * account becomes eligible. Per company: every linked LinkedIn member (opaque id), its eligibility state, expiry and
+ * evidence reference; record / renew (a reference + an expiry) and revoke. The server resolves the Super Admin role
+ * from the session; this page sends no role. Seat evidence is NOT provider authorisation: legal stops still apply.
+ */
+
+import React, { useCallback, useState } from 'react';
+import Head from 'next/head';
+import { apiFetch } from '../../lib/apiFetch';
+
+type Member = {
+  memberId: string; state: 'verified' | 'unverified' | 'expired' | 'unreadable'; verifiedAt: string | null;
+  expiresAt: string | null; evidenceRef: string | null; dailyAllocation: number | null; suspended: boolean;
+};
+const STATE_COLOR: Record<Member['state'], string> = { verified: '#16794a', unverified: '#666', expired: '#9a6b00', unreadable: '#9a1f1f' };
+const API = '/api/super-admin/salesnav-seat-evidence';
+
+export default function SalesNavSeatEvidencePage() {
+  const [companyId, setCompanyId] = useState('');
+  const [members, setMembers] = useState<Member[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [ref, setRef] = useState<Record<string, string>>({});
+  const [days, setDays] = useState<Record<string, string>>({});
+
+  const load = useCallback(async () => {
+    setError(null);
+    try {
+      const res = await apiFetch(`${API}?companyId=${encodeURIComponent(companyId.trim())}`);
+      const json = await res.json();
+      if (!res.ok) { setMembers(null); setError(json.error ?? `HTTP ${res.status}`); return; }   // never "no members" on a failure
+      setMembers(json.members ?? []);
+    } catch (e) { setMembers(null); setError((e as Error)?.message ?? 'load failed'); }
+  }, [companyId]);
+
+  const act = async (memberId: string, action: 'record' | 'renew' | 'revoke') => {
+    setBusy(memberId); setError(null);
+    try {
+      const d = Number(days[memberId] ?? '30');
+      const expiresAt = new Date(Date.now() + (Number.isFinite(d) ? d : 30) * 86400_000).toISOString();
+      const res = await apiFetch(API, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ companyId: companyId.trim(), memberId, action, evidenceRef: ref[memberId] ?? '', expiresAt }),
+      });
+      const json = await res.json();
+      if (!res.ok) setError(`${memberId}: ${json.error ?? `HTTP ${res.status}`}`);
+      await load();
+    } catch (e) { setError((e as Error)?.message ?? 'action failed'); }
+    finally { setBusy(null); }
+  };
+
+  return (
+    <div style={{ maxWidth: 1000, margin: '0 auto', padding: 24, fontFamily: 'system-ui, sans-serif' }}>
+      <Head><title>Sales Navigator Seat Evidence</title></Head>
+      <h1 style={{ fontSize: 22 }}>Sales Navigator seat evidence</h1>
+      <p style={{ color: '#666', marginTop: 4 }}>
+        Record the evidence that a linked LinkedIn account holds a Sales Navigator seat. Enter a reference to the evidence
+        (a ticket or document id) - never the evidence itself or personal data. Eligibility ends at the expiry or on revoke.
+        This is not LinkedIn provider authorisation.
+      </p>
+      <div style={{ display: 'flex', gap: 8, margin: '12px 0' }}>
+        <input placeholder="Company id (uuid)" value={companyId} onChange={(e) => setCompanyId(e.target.value)}
+          style={{ flex: 1, padding: '6px 8px', borderRadius: 6, border: '1px solid #ccc' }} />
+        <button onClick={load} disabled={!companyId.trim()} style={{ padding: '6px 12px', borderRadius: 6 }}>Load members</button>
+      </div>
+      {error && <p style={{ color: '#9a1f1f' }}>Error: {error}</p>}
+      {members && members.length === 0 && <p>This company has no linked Sales Navigator accounts.</p>}
+      {members && members.length > 0 && (
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+          <thead><tr style={{ textAlign: 'left', borderBottom: '1px solid #ddd' }}>
+            <th>Member (LinkedIn id)</th><th>State</th><th>Expires</th><th>Reference</th><th>Allocation</th><th>Evidence ref / days</th><th />
+          </tr></thead>
+          <tbody>
+            {members.map((m) => (
+              <tr key={m.memberId} style={{ borderBottom: '1px solid #f0f0f0' }}>
+                <td style={{ fontFamily: 'monospace' }}>{m.memberId}</td>
+                <td style={{ color: STATE_COLOR[m.state], fontWeight: 600 }}>{m.state}{m.suspended ? ' (suspended)' : ''}</td>
+                <td>{m.expiresAt ? new Date(m.expiresAt).toLocaleString() : '-'}</td>
+                <td>{m.evidenceRef ?? '-'}</td>
+                <td>{m.dailyAllocation ?? 'default'}</td>
+                <td>
+                  <input placeholder="TICKET-123" value={ref[m.memberId] ?? ''} onChange={(e) => setRef((r) => ({ ...r, [m.memberId]: e.target.value }))}
+                    style={{ width: 120, padding: '3px 6px' }} />
+                  <input type="number" min={1} max={400} value={days[m.memberId] ?? '30'} onChange={(e) => setDays((d) => ({ ...d, [m.memberId]: e.target.value }))}
+                    style={{ width: 60, padding: '3px 6px', marginLeft: 4 }} />
+                </td>
+                <td style={{ whiteSpace: 'nowrap' }}>
+                  <button disabled={busy === m.memberId} onClick={() => act(m.memberId, m.state === 'unverified' ? 'record' : 'renew')}>
+                    {m.state === 'unverified' ? 'Record' : 'Renew'}
+                  </button>{' '}
+                  <button disabled={busy === m.memberId || m.state === 'unverified'} onClick={() => act(m.memberId, 'revoke')}>Revoke</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}

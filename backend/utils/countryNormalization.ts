@@ -212,3 +212,15 @@ export function countryCodeOf(value: string | null | undefined): string | null {
   const name = normalizeCountryText(raw);
   return name ? nameToCode().get(name) ?? null : null;
 }
+
+/**
+ * G-1 (review of b332bae16): a full country NAME only - never a 2-letter code. Free text such as a location is
+ * full of codes that are NOT countries ("CA" California, "PA" Pennsylvania, "IN" Indiana), so callers that parse free
+ * text must use this, not countryCodeOf. Same exact-equality rule; null when it cannot be placed.
+ */
+export function countryCodeOfName(value: string | null | undefined): string | null {
+  const raw = String(value ?? '').normalize('NFKC').trim();
+  if (!raw || /^[A-Za-z]{2}$/.test(raw) || knownCountryNames().size === 0) return null;
+  const name = normalizeCountryText(raw);
+  return name ? nameToCode().get(name) ?? null : null;
+}

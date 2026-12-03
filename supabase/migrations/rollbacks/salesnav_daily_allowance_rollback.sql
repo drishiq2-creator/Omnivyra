@@ -5,7 +5,7 @@
 --
 -- ORDER: deploy code that no longer calls salesnav_allowance_reserve / salesnav_allowance_status FIRST. Code that still
 -- calls them grants 0 once the functions are gone (fail-closed: every Sales Navigator read stops), never more.
--- LOSSY: the central policy, every company entitlement / suspension, every account eligibility / allocation /
+-- LOSSY: the central policy, every company entitlement / suspension, every seat-evidence record, every allocation /
 -- suspension, the configuration AUDIT HISTORY, the reservation ledger and today's company counts are erased. A
 -- re-apply starts every account as 'unverified' (0). Run it with every Sales Navigator transport switched OFF.
 --
@@ -30,14 +30,18 @@ DO $guard$
 DECLARE v_config bigint := 0; v_audit bigint := 0; v_recent_res bigint := 0; v_recent_use bigint := 0;
 BEGIN
   -- lock first (held to COMMIT), so nothing can be reserved or configured between the count and the DROPs
+  -- G-5: in the RESERVE's order (usage, then reservations, then the configuration it reads, then the audit), so a
+  -- rollback and an in-flight reservation queue instead of deadlocking
   IF to_regclass('public.salesnav_allowance_policy') IS NOT NULL
      AND to_regclass('public.salesnav_company_allowance') IS NOT NULL
      AND to_regclass('public.salesnav_account_allowance') IS NOT NULL
+     AND to_regclass('public.salesnav_account_eligibility') IS NOT NULL
      AND to_regclass('public.salesnav_company_allowance_usage') IS NOT NULL
      AND to_regclass('public.salesnav_allowance_reservations') IS NOT NULL
      AND to_regclass('public.salesnav_allowance_config_audit') IS NOT NULL THEN
-    LOCK TABLE public.salesnav_allowance_policy, public.salesnav_company_allowance, public.salesnav_account_allowance,
-      public.salesnav_company_allowance_usage, public.salesnav_allowance_reservations, public.salesnav_allowance_config_audit
+    LOCK TABLE public.salesnav_company_allowance_usage, public.salesnav_allowance_reservations,
+      public.salesnav_account_eligibility, public.salesnav_account_allowance, public.salesnav_company_allowance,
+      public.salesnav_allowance_policy, public.salesnav_allowance_config_audit
       IN ACCESS EXCLUSIVE MODE;
   END IF;
   IF coalesce(current_setting('omnivyra.snda_rollback_ack', true), '') = 'discard-sn-allowance' THEN
@@ -52,6 +56,9 @@ BEGIN
   END IF;
   IF to_regclass('public.salesnav_account_allowance') IS NOT NULL THEN
     v_config := v_config + (SELECT count(*) FROM public.salesnav_account_allowance);
+  END IF;
+  IF to_regclass('public.salesnav_account_eligibility') IS NOT NULL THEN
+    v_config := v_config + (SELECT count(*) FROM public.salesnav_account_eligibility);
   END IF;
   IF to_regclass('public.salesnav_allowance_config_audit') IS NOT NULL THEN
     SELECT count(*) INTO v_audit FROM public.salesnav_allowance_config_audit;
@@ -76,17 +83,19 @@ DROP FUNCTION IF EXISTS public.salesnav_allowance_reserve(uuid, text, date, inte
 DROP FUNCTION IF EXISTS public.salesnav_allowance_limits(uuid, text);
 DROP TABLE IF EXISTS public.salesnav_allowance_reservations;
 DROP TABLE IF EXISTS public.salesnav_company_allowance_usage;
+DROP TABLE IF EXISTS public.salesnav_account_eligibility;
 DROP TABLE IF EXISTS public.salesnav_account_allowance;
 DROP TABLE IF EXISTS public.salesnav_company_allowance;
 DROP TABLE IF EXISTS public.salesnav_allowance_policy;
 DROP TABLE IF EXISTS public.salesnav_allowance_config_audit;
 DROP FUNCTION IF EXISTS public.salesnav_allowance_config_audit_trg();
 DROP FUNCTION IF EXISTS public.salesnav_allowance_stamp_trg();
+DROP FUNCTION IF EXISTS public.salesnav_eligibility_stamp_trg();
 
 DO $verify$
 DECLARE t text;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['salesnav_allowance_policy', 'salesnav_company_allowance', 'salesnav_account_allowance',
+  FOREACH t IN ARRAY ARRAY['salesnav_allowance_policy', 'salesnav_company_allowance', 'salesnav_account_allowance', 'salesnav_account_eligibility',
                            'salesnav_company_allowance_usage', 'salesnav_allowance_reservations', 'salesnav_allowance_config_audit'] LOOP
     IF to_regclass('public.' || t) IS NOT NULL THEN RAISE EXCEPTION 'SNDA rollback postcondition: % still exists', t; END IF;
   END LOOP;
@@ -95,7 +104,8 @@ BEGIN
      OR to_regprocedure('public.salesnav_allowance_status(uuid, text, date)') IS NOT NULL
      OR to_regprocedure('public.salesnav_allowance_reconcile(uuid, date)') IS NOT NULL
      OR to_regprocedure('public.salesnav_allowance_config_audit_trg()') IS NOT NULL
-     OR to_regprocedure('public.salesnav_allowance_stamp_trg()') IS NOT NULL THEN
+     OR to_regprocedure('public.salesnav_allowance_stamp_trg()') IS NOT NULL
+     OR to_regprocedure('public.salesnav_eligibility_stamp_trg()') IS NOT NULL THEN
     RAISE EXCEPTION 'SNDA rollback postcondition: a salesnav_allowance function still exists';
   END IF;
   IF to_regprocedure('public.salesnav_consume_daily_quota(uuid, text, date, integer, integer)') IS NULL
