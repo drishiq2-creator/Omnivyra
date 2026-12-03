@@ -199,3 +199,6 @@ export const tpigProviderPlatform = (providerKey: string): string => `tpig:${pro
 export function authorityDeclaration(legalCompanyName: string): string {
   return `I confirm that I am authorised to accept this agreement and bind ${legalCompanyName} to its applicable terms.`;
 }
+
+/** Round 32 A2 - RED stub (tests first). */
+export function isPlaceholderAgreement(_a: Pick<AgreementVersion, 'title' | 'sections'>): boolean { return false; }
