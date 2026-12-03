@@ -200,32 +200,57 @@ export function parseOptOutValue(value: unknown, field: string): boolean {
 }
 
 /**
- * G-2 (review C-2) - fragments that mark a key as an opt-out of some kind, matched
- * against the key lower-cased with spaces, '_' and '-' removed. Small and explicit
- * on purpose: 'emailoptout' / 'phoneoptout' are covered by 'optout', and
- * 'optedout' catches Salesforce's HasOptedOutOfEmail.
+ * G-2 (review C-2, delta D1-1) - fragments that mark a key as an opt-out of some
+ * kind, matched against the NORMALISED key (see `normalizeKeyForScreen`). Small
+ * and explicit on purpose: 'emailoptout' / 'phoneoptout' are covered by 'optout';
+ * 'optedout' catches Salesforce's HasOptedOutOfEmail; 'donot' catches the
+ * standard Salesforce / Dynamics DoNotCall, DoNotEmail, DoNotPhone,
+ * DoNotBulkEmail and donotsms (and do_not_contact).
  */
-const OPT_OUT_KEY_FRAGMENTS = ['optout', 'optedout', 'unsubscribe', 'donotcontact', 'consentwithdrawn', 'dnc'] as const;
+const OPT_OUT_KEY_FRAGMENTS = ['optout', 'optedout', 'unsubscribe', 'donot', 'consentwithdrawn', 'dnc'] as const;
 
 /**
- * G-2 (review C-2) - the first key of `raw` that LOOKS like an opt-out but is not
- * one of the four exact fields, or null. A variant spelling (opt_out, OptOut,
- * Unsubscribed, do_not_contact, DNC, ...) would otherwise be silently ignored and
- * the person imported as contactable, so every caller REFUSES on a hit.
+ * G-2 (delta, SAFE DEFAULT pending an owner decision) - INVERTED-POLARITY keys:
+ * a consent or opt-in field (GDPR_Consent, marketing_consent, email_opt_in,
+ * OptIn) whose FALSE means "opted out". This import never reads a value as
+ * consent and cannot read it as an opt-out either, so such a key is refused
+ * rather than ignored. Over-blocks on purpose; the owner may relax it.
+ */
+const CONSENT_KEY_FRAGMENTS = ['consent', 'optin'] as const;
+
+/** Lower-case, with spaces, '_', '-', '.' and '/' removed: Opt.Out, opt/out and opt_out all read 'optout'. */
+const normalizeKeyForScreen = (key: string): string => key.toLowerCase().replace(/[\s_\-./]+/g, '');
+
+/** Why a key is refused, or null when it is not. The four exact fields are never refused. */
+function screenKey(key: string): 'opt_out' | 'consent' | null {
+  if ((CONTACT_PREFERENCE_FIELDS as readonly string[]).includes(key)) return null;
+  const normalized = normalizeKeyForScreen(key);
+  if (OPT_OUT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return 'opt_out';
+  if (CONSENT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return 'consent';
+  return null;
+}
+
+/**
+ * G-2 (review C-2) - the first key of `raw` that LOOKS like an opt-out (or a
+ * consent / opt-in, see above) but is not one of the four exact fields, or null.
+ * A variant spelling (opt_out, OptOut, Unsubscribed, DoNotCall, DNC, ...) would
+ * otherwise be silently ignored and the person imported as contactable, so every
+ * caller REFUSES on a hit.
  */
 export function findUnsupportedOptOutKey(raw: Record<string, unknown> | null | undefined): string | null {
   if (!raw || typeof raw !== 'object') return null;
   for (const key of Object.keys(raw)) {
-    if ((CONTACT_PREFERENCE_FIELDS as readonly string[]).includes(key)) continue;
-    const normalized = key.toLowerCase().replace(/[\s_-]+/g, '');
-    if (OPT_OUT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return key;
+    if (screenKey(key)) return key;
   }
   return null;
 }
 
 /** The refusal text: names the key and the four accepted fields. */
 export function unsupportedOptOutKeyMessage(key: string): string {
-  return `'${key}' looks like an opt-out field but is not one this import accepts - use exactly one of ${CONTACT_PREFERENCE_FIELDS.join(', ')}`;
+  const accepted = CONTACT_PREFERENCE_FIELDS.join(', ');
+  return screenKey(key) === 'consent'
+    ? `'${key}' is a consent / opt-in field, which is not supported by this import - record opt-outs using exactly one of ${accepted}`
+    : `'${key}' looks like an opt-out field but is not one this import accepts - use exactly one of ${accepted}`;
 }
 
 /**
