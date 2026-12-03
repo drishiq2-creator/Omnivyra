@@ -53,6 +53,28 @@ export interface MonitorModel {
   readonly canCancel: boolean;
 }
 
+/** A run closed refused/gate_closed records no finer cause on the row: say so without blaming the company switch. */
+export const GATE_CLOSED_GENERIC = 'Stopped: a required check closed while this list was being read (for example the LinkedIn account, '
+  + "the agreement or Omnivyra's authorisation). Nothing more is read.";
+
+/**
+ * G L-1: the ACCOUNT gate's causes, keyed on the account refusal reason (setup.eligibility.readiness.account.refusal -
+ * the live account read; the run row itself only records gate_closed). null = not an account cause.
+ */
+export function accountGateMessage(reason: string | null | undefined): string | null {
+  switch (reason) {
+    case 'subscription_unverified': case 'subscription_expired': case 'subscription_unreadable':
+      return 'Stopped: Omnivyra could not verify an active Sales Navigator subscription for the LinkedIn account this list was read with. Nothing more is read.';
+    case 'member_not_owned': case 'identity_mismatch': case 'account_not_connected': case 'identity_unreadable':
+      return 'Stopped: the LinkedIn account this list was read with is no longer connected to your Omnivyra account. Nothing more is read.';
+    case 'member_departed': case 'company_inactive': case 'membership_unreadable':
+      return 'Stopped: your membership of this company in Omnivyra has ended (or could not be confirmed), so nothing more is read.';
+    case 'free_linkedin_account':
+      return 'Stopped: the LinkedIn account this list was read with is not eligible for Sales Navigator extraction. Nothing more is read.';
+    default: return null;
+  }
+}
+
 const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
 const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
@@ -78,6 +100,7 @@ export function runMessage(run: Pick<MonitorRunInput, 'status' | 'code'> & { rec
       if (run.code === 'reader_version_unsupported') return 'Stopped: please update the Omnivyra extension, then start again.';
       if (run.code === 'member_mismatch') return 'Stopped: a different LinkedIn account is signed in than the one connected.';
       if (run.code === 'url_not_allowed') return 'Stopped: LinkedIn redirected away from the list.';
+      if (run.code === 'gate_closed') return GATE_CLOSED_GENERIC;
       return 'Stopped: extraction is not enabled for your company right now.';
     case 'unknown': return run.code === 'run_stale'
       ? 'Stalled: no page arrived for two minutes. Is Chrome open with the extension signed in?'
@@ -101,9 +124,11 @@ function phaseOf(run: MonitorRunInput): MonitorPhase {
   }
 }
 
-export function buildMonitorModel(run: MonitorRunInput): MonitorModel {
+export function buildMonitorModel(run: MonitorRunInput, opts: { accountRefusal?: string | null } = {}): MonitorModel {
   const phase = phaseOf(run);
-  const detail = phase === 'waiting' && run.execution?.message ? run.execution.message
+  const accountCause = run.status === 'refused' && run.code === 'gate_closed' ? accountGateMessage(opts.accountRefusal) : null;
+  const detail = accountCause ? accountCause
+    : phase === 'waiting' && run.execution?.message ? run.execution.message
     : phase === 'accepted' ? (run.status === 'running'
       ? 'Omnivyra has started your request. No page has been read yet; the counts below update as pages are read.'
       : 'Omnivyra accepted your request and is starting it. Nothing has been read or imported yet.')

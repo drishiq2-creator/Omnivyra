@@ -7,7 +7,7 @@
 
 export type RequestBlockerCode =
   | 'user_unknown' | 'membership_unreadable' | 'member_departed' | 'company_inactive'
-  | 'identity_unreadable' | 'account_not_connected' | 'identity_mismatch'
+  | 'identity_unreadable' | 'account_not_connected' | 'member_not_owned' | 'identity_mismatch'
   | 'free_linkedin_account' | 'subscription_expired' | 'subscription_unreadable' | 'subscription_unverified'
   | 'integration_unreadable' | 'integration_not_enabled' | 'integration_suspended' | 'notice_not_accepted'
   | 'consent_withdrawn' | 'agreement_superseded' | 'agreement_unreadable' | 'agreement_pending'
@@ -38,6 +38,7 @@ export const BLOCKER_TEXT: Readonly<Record<RequestBlockerCode, BlockerText>> = O
   company_inactive: { why: "This company's Omnivyra account is not active.", next: 'Contact Omnivyra support.', owner: 'omnivyra' },
   identity_unreadable: { why: "We couldn't check which Sales Navigator account is connected.", next: 'Press "Check again" in a moment.', owner: 'omnivyra' },
   account_not_connected: { why: 'No Sales Navigator account is connected for you yet.', next: 'Sign in the Omnivyra Sales Navigator extension in Chrome and open Sales Navigator as yourself.', owner: 'you' },
+  member_not_owned: { why: 'The Sales Navigator account this request would use is no longer connected to your Omnivyra account.', next: 'Sign in the Sales Navigator extension again with the LinkedIn account you want to use, then press "Check again".', owner: 'you' },
   identity_mismatch: { why: 'A different LinkedIn account is signed in than the one connected to Omnivyra.', next: 'Sign in to LinkedIn in Chrome as the account you connected, or connect this one instead.', owner: 'you' },
   free_linkedin_account: { why: 'The connected LinkedIn account does not have Sales Navigator. Free LinkedIn accounts cannot be used.', next: 'Connect a LinkedIn account with an active Sales Navigator subscription.', owner: 'you' },
   subscription_expired: { why: 'The Sales Navigator subscription of the connected account has expired.', next: 'Renew the Sales Navigator subscription with LinkedIn, then press "Check again".', owner: 'you' },

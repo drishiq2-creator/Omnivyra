@@ -18,6 +18,14 @@
  *
  * Subscription verification: NO_SUBSCRIPTION_VERIFIER is the default and the production wiring - there is no
  * authorised mechanism today, so every member is 'unverified' and the gate is CLOSED (fails closed, shown honestly).
+ *
+ * G C-1 (review of ddec72542): WHICH member. Where a run exists the caller puts the RUN's member on the context
+ * (GovernedContext.runMemberId: lease claim/renew, /next, /pages, resume, the worker dispatcher; the submission puts
+ * the member it resolved). The gate then requires THIS user, in THIS company, to have bound exactly that member
+ * (else 'member_not_owned') and reads THAT member's subscription eligibility - so a rebind mid-run never lets an old
+ * run continue under the new member's eligibility. Without a run member it falls back to the bound member.
+ * ONE source for the subscription: MemberSubscriptionEligibilityPort.readMemberSubscriptionEligibility(org, member),
+ * so Agent C's per-account eligibility record can back it later without changing this gate.
  */
 import type { SalesNavCallerContext, SalesNavGateDecision, SalesNavTransport } from './contract';
 import {
@@ -26,12 +34,19 @@ import {
 import { activeExtensionBinding, type ExtensionMemberBindingPort } from './memberBinding';
 import type { SalesNavStoreDeps } from './store';
 
-/** The per-member subscription verifier (an authorised mechanism; none exists today). Never given a credential. */
-export interface SubscriptionVerifier {
-  verify(input: { readonly organizationId: string; readonly memberId: string }): Promise<SubscriptionEvidence>;
+/** THE one read of a member's Sales Navigator subscription eligibility (an authorised mechanism; none exists today). */
+export interface MemberSubscriptionEligibilityPort {
+  readMemberSubscriptionEligibility(organizationId: string, memberId: string): Promise<SubscriptionEvidence>;
 }
+/** The earlier name of the port (kept for readers). */
+export type SubscriptionVerifier = MemberSubscriptionEligibilityPort;
 /** No mechanism: every member is unverified (fail closed). THE production default. */
-export const NO_SUBSCRIPTION_VERIFIER: SubscriptionVerifier = { verify: async () => ({ state: 'unverified', mechanism: null }) };
+export const NO_SUBSCRIPTION_VERIFIER: MemberSubscriptionEligibilityPort = {
+  readMemberSubscriptionEligibility: async () => ({ state: 'unverified', mechanism: null }),
+};
+
+/** A governance context that may name the RUN's member (G C-1). Structurally a SalesNavCallerContext. */
+export type GovernedContext = SalesNavCallerContext & { readonly runMemberId?: string | null };
 
 /** Membership + company state NOW, as a signal (structurally extensionMembershipService's decision). */
 export type MembershipReader = (userId: string, organizationId: string) => Promise<MembershipSignal>;
@@ -56,7 +71,7 @@ export interface AccountGateDeps {
   readonly membership?: MembershipReader;
   readonly binding?: ExtensionMemberBindingPort;
   readonly store?: SalesNavStoreDeps;
-  readonly subscription?: SubscriptionVerifier;
+  readonly subscription?: MemberSubscriptionEligibilityPort;
   /** Tests only: the authorised mechanisms (default: AUTHORISED_SUBSCRIPTION_MECHANISMS, empty). */
   readonly authorisedMechanisms?: readonly string[];
   readonly now?: () => Date;
@@ -67,20 +82,26 @@ export type AccountGateAnswer =
   | { readonly eligible: false; readonly reason: string; readonly subscription: SubscriptionSignal | null };
 
 /** The account decision for (company, user). Never throws; anything unexpected is 'unreadable'. */
-export async function checkAccountEligibility(organizationId: string, userId: string | null, deps: AccountGateDeps = {}): Promise<AccountGateAnswer> {
+export async function checkAccountEligibility(
+  organizationId: string, userId: string | null, deps: AccountGateDeps = {}, runMemberId: string | null = null,
+): Promise<AccountGateAnswer> {
   try {
     if (typeof userId !== 'string' || !userId) return { eligible: false, reason: 'user_unknown', subscription: null };
     const membership = await (deps.membership ?? extensionMembershipSignal)(userId, organizationId).catch(() => 'unreadable' as const);
-    let identity: 'bound' | 'unbound' | 'unreadable' = 'unreadable';
+    let identity: 'bound' | 'unbound' | 'not_owned' | 'unreadable' = 'unreadable';
     let member: string | null = null;
     if (membership === 'active') {
       const m = await (deps.binding ?? activeExtensionBinding).memberFor(organizationId, userId, deps.store ?? {}).catch(() => 'unreadable' as const);
-      identity = m === 'unreadable' ? 'unreadable' : m ? 'bound' : 'unbound';
-      member = typeof m === 'string' && m !== 'unreadable' ? m : null;
+      const bound = typeof m === 'string' && m !== 'unreadable' ? m : null;
+      const runMember = typeof runMemberId === 'string' && runMemberId ? runMemberId : null;
+      if (m === 'unreadable') identity = 'unreadable';
+      // G C-1: the RUN's member must be the one THIS user has bound here; its own eligibility is what is read
+      else if (runMember) { if (bound === runMember) { identity = 'bound'; member = runMember; } else identity = 'not_owned'; }
+      else if (bound) { identity = 'bound'; member = bound; } else identity = 'unbound';
     }
     let subscription: SubscriptionSignal | null = null;
     if (member) {
-      const raw = await (deps.subscription ?? NO_SUBSCRIPTION_VERIFIER).verify({ organizationId, memberId: member })
+      const raw = await (deps.subscription ?? NO_SUBSCRIPTION_VERIFIER).readMemberSubscriptionEligibility(organizationId, member)
         .catch(() => ({ state: 'unreadable' as const }));
       subscription = normaliseSubscription(raw, (deps.now ?? (() => new Date()))(), deps.authorisedMechanisms);
     }
@@ -108,7 +129,7 @@ export function withAccountEligibility(inner: Governance, deps: AccountGateDeps 
     let d: SalesNavGateDecision;
     try { d = await inner(ctx, transport, gate); } catch { d = { allowed: false, reason: 'tpig_agreement:unreadable' }; }
     if (!d || d.allowed !== true) return d ?? { allowed: false, reason: 'tpig_agreement:unreadable' };
-    const a = await checkAccountEligibility(ctx?.organizationId, ctx?.initiatedBy ?? null, deps);
+    const a = await checkAccountEligibility(ctx?.organizationId, ctx?.initiatedBy ?? null, deps, (ctx as GovernedContext)?.runMemberId ?? null);
     if (a.eligible === true) return d;
     return { allowed: false, reason: `account_eligibility:${READ_FAILURES.has(a.reason) ? 'unreadable' : a.reason}` };
   };

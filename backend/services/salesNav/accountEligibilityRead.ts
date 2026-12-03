@@ -184,7 +184,7 @@ export async function readSalesNavEligibility(
   if (user && member) {
     const i = { organizationId: org, userId: user, memberId: member };
     const [s, c, p, used] = await Promise.all([
-      safe(() => (deps.subscription ?? NO_SUBSCRIPTION_VERIFIER).verify({ organizationId: org, memberId: member as string }), { state: 'unreadable' as const }),
+      safe(() => (deps.subscription ?? NO_SUBSCRIPTION_VERIFIER).readMemberSubscriptionEligibility(org, member as string), { state: 'unreadable' as const }),
       safe(() => (deps.chrome ? deps.chrome(i) : chromeSignal(i, deps, table)), 'unreadable' as ChromeSessionSignal),
       safe(() => (deps.managed ? deps.managed(i) : managedSignal(i, deps, table)), 'unreadable' as ManagedSessionSignal),
       safe(() => consumedToday(member as string, store), 'unreadable' as const),

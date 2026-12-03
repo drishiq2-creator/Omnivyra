@@ -29,7 +29,8 @@
 
 export type MembershipSignal = 'active' | 'departed' | 'company_inactive' | 'unreadable';
 export type OAuthSignal = 'connected' | 'not_connected' | 'unreadable' | 'not_checked';
-export type ProviderIdentitySignal = 'bound' | 'unbound' | 'mismatch' | 'unreadable';
+/** 'not_owned' (G C-1): the RUN's member is not the member this user has bound in this company (a rebind, an unbind). */
+export type ProviderIdentitySignal = 'bound' | 'unbound' | 'mismatch' | 'not_owned' | 'unreadable';
 export type SubscriptionState = 'verified' | 'unverified' | 'free_account' | 'expired' | 'unreadable';
 export type ChromeSessionSignal =
   | 'ready' | 'not_connected' | 'stale' | 'wrong_product' | 'revoked' | 'identity_mismatch' | 'membership_revoked'
@@ -106,7 +107,7 @@ export function normaliseSubscription(
 /** Why the ACCOUNT is not eligible (closed set; the UI maps each to fixed words). Order = report order. */
 export const ACCOUNT_REFUSALS = [
   'user_unknown', 'membership_unreadable', 'member_departed', 'company_inactive',
-  'identity_unreadable', 'account_not_connected', 'identity_mismatch',
+  'identity_unreadable', 'account_not_connected', 'member_not_owned', 'identity_mismatch',
   'free_linkedin_account', 'subscription_expired', 'subscription_unreadable', 'subscription_unverified',
 ] as const;
 export type AccountRefusal = (typeof ACCOUNT_REFUSALS)[number];
@@ -132,6 +133,7 @@ export function accountRefusal(s: Pick<SalesNavEligibilitySignals, 'omnivyraUser
   if (s.companyMembership !== 'active') return 'company_inactive';
   if (s.providerIdentity === 'unreadable') return 'identity_unreadable';
   if (s.providerIdentity === 'unbound') return 'account_not_connected';
+  if (s.providerIdentity === 'not_owned') return 'member_not_owned';
   if (s.providerIdentity !== 'bound') return 'identity_mismatch';
   const sub = s.subscription?.state;
   if (sub === 'free_account') return 'free_linkedin_account';
@@ -243,7 +245,7 @@ export function toAccountReadinessSignal(s: SalesNavEligibilitySignals, legalSto
   let association: AccountAssociationView;
   if (s.companyMembership === 'departed') association = { state: 'refused', reason: 'departed_member' };
   else if (s.providerIdentity === 'unreadable' || s.companyMembership === 'unreadable') association = { state: 'unknown' };
-  else if (s.providerIdentity === 'mismatch' || s.chromeSession === 'identity_mismatch') association = { state: 'refused', reason: 'identity_mismatch' };
+  else if (s.providerIdentity === 'mismatch' || s.providerIdentity === 'not_owned' || s.chromeSession === 'identity_mismatch') association = { state: 'refused', reason: 'identity_mismatch' };
   else if (s.providerIdentity === 'unbound') association = legalStop ? { state: 'unavailable_legal_stop' } : { state: 'not_associated' };
   else if (s.chromeSession === 'revoked') association = { state: 'refused', reason: 'revoked' };
   else association = { state: 'associated', accountLabel: null };
@@ -252,7 +254,7 @@ export function toAccountReadinessSignal(s: SalesNavEligibilitySignals, legalSto
   if (s.agreement === 'withdrawn') subscription = { state: 'not_eligible', reason: 'consent_withdrawn' };
   else if (s.subscription.state === 'free_account') subscription = { state: 'not_eligible', reason: 'free_account' };
   else if (s.subscription.state === 'expired') subscription = { state: 'not_eligible', reason: 'subscription_expired' };
-  else if (s.providerIdentity === 'mismatch') subscription = { state: 'not_eligible', reason: 'identity_mismatch' };
+  else if (s.providerIdentity === 'mismatch' || s.providerIdentity === 'not_owned') subscription = { state: 'not_eligible', reason: 'identity_mismatch' };
   else if (s.subscription.state === 'unreadable') subscription = { state: 'unknown' };
   else if (s.subscription.state === 'verified' && s.subscription.verifiedAt) subscription = { state: 'verified', verifiedAt: s.subscription.verifiedAt };
   else if (s.providerIdentity !== 'bound') subscription = { state: 'not_yet_verifiable', reason: 'no_account_associated' };

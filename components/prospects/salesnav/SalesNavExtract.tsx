@@ -258,7 +258,7 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
           {run ? (
             <>
               {/* round 32: the run monitor - a queued run waiting for the customer shows the Control Tower's words */}
-              <SalesNavRunMonitor run={run} allowance={setup.eligibility?.allowance} onResume={() => { void act('resume'); }} onCancel={() => { void act('cancel'); }}>
+              <SalesNavRunMonitor run={run} allowance={setup.eligibility?.allowance} accountRefusal={setup.eligibility?.readiness?.account?.refusal ?? null} onResume={() => { void act('resume'); }} onCancel={() => { void act('cancel'); }}>
                 <ExecutionPanel execution={run.execution} showMessage={false} pairing={pairing} onPair={() => { void pair(); }}
                   onCheckAgain={submitted && waitingForCustomer(run) ? () => { void start(submitted.url); } : null} checking={starting} />
               </SalesNavRunMonitor>

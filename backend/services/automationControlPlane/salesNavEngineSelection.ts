@@ -462,9 +462,11 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
   }
 
   // 5. the gates, per engine, BEFORE any run exists (route gate + TPIG: THE execution governance)
+  //    G C-1: the account gate evaluates the member this submission resolved
+  const govCtx = { ...ctx, runMemberId: member } as SalesNavCallerContext;
   const gates = {
-    extension: asGateDecision(await evaluateExecutionGovernance(ctx, 'extension', deps)),
-    rpa: asGateDecision(await evaluateExecutionGovernance(ctx, 'rpa', deps)),
+    extension: asGateDecision(await evaluateExecutionGovernance(govCtx, 'extension', deps)),
+    rpa: asGateDecision(await evaluateExecutionGovernance(govCtx, 'rpa', deps)),
   };
   if (!gates.extension.allowed && !gates.rpa.allowed) {
     return refuse('gate_closed', { extension: gates.extension.reason, rpa: gates.rpa.reason });
@@ -547,7 +549,7 @@ export async function resumeExtraction(
   if (run === 'unreadable') return { resumed: false, reason: 'store_unreadable' };
   if (!run) return { resumed: false, reason: 'run_not_found' };
   if (run.active_route !== 'extension' && run.active_route !== 'rpa') return { resumed: false, reason: 'gate_closed', gate: 'not_browser_run' };
-  const gov = await evaluateExecutionGovernance(ctx, run.active_route, deps);
+  const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, run.active_route, deps);
   if (gov.decision === 'unreadable') return { resumed: false, reason: 'governance_unreadable', gate: gov.reason };
   if (gov.decision !== 'open') return { resumed: false, reason: 'gate_closed', gate: gov.reason };
   const ent = await entitlementRefusal(ctx.organizationId, run.id, deps);

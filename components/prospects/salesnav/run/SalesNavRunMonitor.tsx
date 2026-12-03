@@ -13,16 +13,18 @@ const TONE: Record<string, string> = {
   outcome_unknown: 'text-red-700', needs_review: 'text-amber-800', not_started: 'text-gray-800',
 };
 
-export default function SalesNavRunMonitor({ run, allowance, onResume, onCancel, children }: {
+export default function SalesNavRunMonitor({ run, allowance, accountRefusal, onResume, onCancel, children }: {
   run: MonitorRunInput;
   /** Remaining daily allowance (setup.eligibility.allowance); null = couldn't check. */
   allowance: { dailyLimit: number; remaining: number } | null | undefined;
+  /** The live account refusal (setup.eligibility.readiness.account.refusal): words for a run the account gate closed. */
+  accountRefusal?: string | null;
   onResume: () => void;
   onCancel: () => void;
   /** The Control Tower's execution panel (engine choice / needs your action), rendered under the reason. */
   children?: React.ReactNode;
 }) {
-  const m = buildMonitorModel(run);
+  const m = buildMonitorModel(run, { accountRefusal });
   return (
     <div className="space-y-3" data-testid="run-monitor" data-phase={m.phase}>
       <div>

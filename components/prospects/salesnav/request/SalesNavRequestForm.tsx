@@ -55,7 +55,10 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
   const [url, setUrl] = useState('');
   const [reviewing, setReviewing] = useState(false);
   const parsed = useMemo(() => validateListUrl(url), [url]);
-  const readiness = eligibility?.readiness;
+  // G I-1: only a WELL-FORMED readiness counts; anything else is "couldn't check" (closed), never a crash or open
+  const raw = eligibility?.readiness as Partial<NonNullable<SalesNavEligibility['readiness']>> | null | undefined;
+  const readiness = raw && Array.isArray(raw.blockers) && typeof raw.canSubmit === 'boolean' && Array.isArray(raw.states)
+    && raw.account && typeof raw.account.eligible === 'boolean' ? (raw as SalesNavEligibility['readiness']) : undefined;
   const blockers = readiness ? readiness.blockers : [];
   const gatesOpen = !!readiness && readiness.canSubmit === true && blockers.length === 0;
   const urlOk = !!parsed && parsed.ok === true;

@@ -293,7 +293,8 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
 
   const runOne = async (c: DispatchCandidate): Promise<void> => {
     const startedAt = now().toISOString();
-    const ctx: SalesNavCallerContext = { organizationId: c.organization_id, initiatedBy: c.initiated_by };
+    // G C-1: the RUN's member rides on the context, so the account gate evaluates THAT member (never a rebind's)
+    const ctx: SalesNavCallerContext & { readonly runMemberId: string } = { organizationId: c.organization_id, initiatedBy: c.initiated_by, runMemberId: c.member_id };
     const opened: { session: ReaderSession | null } = { session: null };
     let generation: number | null = null;
     let result: DriveResult;

@@ -38,7 +38,7 @@ import {
 } from '../../services/extensionVersionPolicy';
 import type { ingestLeadBatch } from '../../services/leadIngestion/orchestrator';
 import type { ScreenFn } from '../../services/prospectImportReview/screen';
-import { resolveDailyCap } from '../../services/salesNav/contract';
+import { resolveDailyCap, type SalesNavCallerContext } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import {
   decideNextPage, isLeaseManaged, reportClose, reportPause, submitPage,
@@ -170,22 +170,22 @@ function sessionUserOwnsRun(a: NonNullable<Awaited<ReturnType<typeof authed>>>, 
  */
 async function sessionMemberOwnsRun(
   a: NonNullable<Awaited<ReturnType<typeof authed>>>, runId: string, res: NextApiResponse, deps: SalesNavExtensionDeps,
-): Promise<boolean> {
+): Promise<{ runMemberId: string | null } | null> {
   const run = await loadRun(a.ctx.organizationId, runId, a.store);
-  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
-  if (!run) return true;
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return null; }
+  if (!run) return { runMemberId: null };
   const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
-  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return null; }
   if (!member || run.member_id !== member) {
     res.status(403).json({ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' });
-    return false;
+    return null;
   }
   const user = sessionUserOwnsRun(a, run);
   if (user !== 'owned') {
     res.status(403).json({ error: 'LEASE_REFUSED', outcome: user === 'owner_unknown' ? 'run_owner_unknown' : 'run_not_owned_by_session_user' });
-    return false;
+    return null;
   }
-  return true;
+  return { runMemberId: run.member_id };
 }
 
 /**
@@ -501,7 +501,8 @@ export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, de
   // a lease is the lease-managed protocol itself: claim / renew need the minimum build (release only stops work)
   if (action !== 'release' && !(await versionAllowsLeaseManaged(a, req, res, deps, true))) return;
   // S4-3: claim, renew AND release - only for a session whose user has bound the run's own member
-  if (!(await sessionMemberOwnsRun(a, runId, res, deps))) return;
+  const owns = await sessionMemberOwnsRun(a, runId, res, deps);
+  if (!owns) return;
   if (action === 'release') {
     if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
     if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
@@ -509,7 +510,10 @@ export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, de
   }
   // Fifth review finding 1 (B): taking or keeping a lease is CONTINUING work - the route gate AND TPIG, before the
   // lease write. Closed -> 403 (no lease, no write); unreadable -> 503 (no write). Release is never governed.
-  const gov = await evaluateExecutionGovernance(a.ctx, 'extension', { gate: deps.gate, governance: deps.governance });
+  // G C-1: the account gate evaluates the RUN's member (its ownership by this user + its own eligibility)
+  const gov = await evaluateExecutionGovernance({ ...a.ctx, runMemberId: owns.runMemberId } as SalesNavCallerContext, 'extension', {
+    gate: deps.gate, governance: deps.governance, store: a.store, binding: deps.binding,
+  });
   if (gov.decision === 'unreadable') return res.status(503).json({ error: 'GOVERNANCE_UNREADABLE', reason: gov.reason });
   if (gov.decision !== 'open') return res.status(403).json({ error: 'GATE_CLOSED', reason: gov.reason });
   if (action === 'claim') return leaseAnswer(res, await claimRunLease(a.ctx, runId, { engine: 'extension', owner }, a.store));
