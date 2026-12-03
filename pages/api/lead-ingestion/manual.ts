@@ -111,11 +111,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // D-7 (owner decision 2026-12-03): `prospect_import` is the control for bulk
   // import of ANY kind, not only the CSV feature - this route accepts the same
   // MAX_BATCH_SIZE records per call as /csv, so it resolves the SAME helper /csv
-  // uses (lead-ingestion gate + PI-LDB schema + this tenant's own
+  // uses (lead-ingestion gate + this tenant's own
   // `prospect_import` flag; fails closed). Same response contract as /csv: a
   // closed lead-ingestion gate still answers LEAD_INGESTION_DISABLED, a closed
   // import gate answers PROSPECT_IMPORT_DISABLED.
-  const gate = await resolveProspectImportGate(companyId);
+  // DECOUPLED (owner decision 2026-12-03): this route needs ONLY the tenant's prospect_import flag - not the
+  // PI-LDB schema switch, which /csv keeps. Same helper and the same flag read; see prospectImportGate.ts.
+  const gate = await resolveProspectImportGate(companyId, { requireSchemaReady: false });
   if (!gate.allowed) {
     if (gate.reason.startsWith('ingestion:')) {
       return res.status(404).json({

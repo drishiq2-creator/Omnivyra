@@ -10,6 +10,12 @@
  *
  * Callers: the wizard's mapping routes, and every bulk ingestion route - /csv (round 30B, decision 6) and /manual and
  * /crm (D-7, owner decision 2026-12-03: prospect_import controls bulk import of any kind). One helper, not one per route.
+ *
+ * DECOUPLED (owner decision 2026-12-03): /manual and /crm pass `{ requireSchemaReady: false }`, which skips step 2
+ * ONLY - steps 1 and 3 (and every fail-closed rule) are the same code path. Production has PI_LDB_SCHEMA_READY unset
+ * (turning it on needs 20270211000000..07), and the manual/crm write path touches no object only those migrations
+ * create (evidence: d7PiLdbIndependence.test.ts), so requiring the switch there would only close them for everyone.
+ * The wizard routes and /csv keep the default (true): the wizard's mapping profiles ARE PI-LDB objects.
  */
 import { evaluateFeatureFlag } from '../featureFlagService';
 import { isPiLdbSchemaReady } from '../leadIntelligence/piLdbSchemaReady';
@@ -36,11 +42,13 @@ export async function resolveProspectImportGate(
     ingestionGate?: typeof resolveLeadIngestionGate;
     schemaReady?: () => boolean;
     evaluate?: typeof evaluateFeatureFlag;
+    /** Default TRUE. False skips the PI-LDB schema switch (step 2) only - see the header. */
+    requireSchemaReady?: boolean;
   } = {},
 ): Promise<ProspectImportGateDecision> {
   const ingestion = await (deps.ingestionGate ?? resolveLeadIngestionGate)(organizationId);
   if (!ingestion.allowed) return { allowed: false, reason: `ingestion:${ingestion.reason}` };
-  if (!(deps.schemaReady ?? isPiLdbSchemaReady)()) return { allowed: false, reason: 'schema_not_ready' };
+  if (deps.requireSchemaReady !== false && !(deps.schemaReady ?? isPiLdbSchemaReady)()) return { allowed: false, reason: 'schema_not_ready' };
   try {
     const result = await (deps.evaluate ?? evaluateFeatureFlag)({
       organizationId: String(organizationId),
