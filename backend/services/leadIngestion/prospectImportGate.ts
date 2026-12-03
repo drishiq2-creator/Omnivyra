@@ -7,6 +7,9 @@
  *   3. the tenant's own `prospect_import` flag (featureFlagService; no row = OFF), flipped per pilot company with
  *      that service's activation/rollback audit.
  * Who turns it on: the owner, per pilot company, after the 0000..0007 apply (the ask goes to the owner via cb).
+ *
+ * Callers: the wizard's mapping routes, and every bulk ingestion route - /csv (round 30B, decision 6) and /manual and
+ * /crm (D-7, owner decision 2026-12-03: prospect_import controls bulk import of any kind). One helper, not one per route.
  */
 import { evaluateFeatureFlag } from '../featureFlagService';
 import { isPiLdbSchemaReady } from '../leadIntelligence/piLdbSchemaReady';

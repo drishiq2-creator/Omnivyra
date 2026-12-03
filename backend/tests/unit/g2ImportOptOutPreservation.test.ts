@@ -134,7 +134,7 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
     expect((await t.isSuppressed(ORG_A, 'email', EMAIL)).suppressed).toBe(true);
     expect((await t.isSuppressed(ORG_A, 'phone', PHONE)).suppressed).toBe(true);
     for (const call of t.addSuppression.mock.calls) {
-      expect(call[0]).toMatchObject({ companyId: ORG_A, channel: '*', reason: 'unsubscribe', metadata: { source: 'csv_import' } });
+      expect(call[0]).toMatchObject({ companyId: ORG_A, channel: '*', reason: 'unsubscribe', metadata: { source: `${source}_import` } });
     }
   });
 

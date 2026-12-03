@@ -31,7 +31,11 @@
  */
 
 import { ingestSourceRecord } from '../prospectIdentity/ingestionBoundary';
-import { resolveUnifiedPerson, type IdentityConflictError } from '../identityResolutionService';
+import { resolveUnifiedPerson, normalizeEmail, normalizePhone, type IdentityConflictError } from '../identityResolutionService';
+// G-2: opt-outs carried by an import are recorded through the ONE existing
+// suppression engine (canonical contact_governance_records + legacy mirror).
+// Only `addSuppression` is imported: the ingestion path never releases one.
+import { addSuppression, type SuppressionReason } from '../execution/suppressionService';
 
 const isIdentityConflict = (e: unknown): e is IdentityConflictError =>
   (e as { name?: unknown } | null)?.name === 'IdentityConflictError';
@@ -364,6 +368,24 @@ export async function ingestNormalizedRecord(
 
   const invalid = validateNormalizedRecord(record);
   if (invalid) return fail(externalId, 'validation_failed', invalid);
+
+  // ── CONTACT RESTRICTIONS (G-2) ──────────────────────────────────────────
+  // BEFORE identity, the first write of the chain, so a restriction that
+  // cannot be recorded leaves nothing behind: no person, no prospect, no
+  // evidence. An opted-out person is never imported as contactable. Placed
+  // ahead of identity rather than just ahead of the prospect (the design's
+  // minimum) because `addSuppression` anchors on the address, not the person,
+  // so it needs nothing identity produces.
+  //
+  // ONE-WAY: only a TRUE value writes. A false or absent value is the source
+  // saying nothing, so an existing restriction - this tenant's, from any path -
+  // is never released, overwritten or bypassed by an import.
+  let suppressionsRecorded = 0;
+  if (record.contactPreferences) {
+    const restricted = await recordSourceRestrictions(record);
+    if (restricted.ok === false) return fail(externalId, 'suppression_write_failed', restricted.error);
+    suppressionsRecorded = restricted.count;
+  }
 
   // ── IDENTITY ────────────────────────────────────────────────────────────
   // Resolved FIRST so the evidence can be stored already linked to its person.
@@ -811,7 +833,74 @@ export async function ingestNormalizedRecord(
     duplicatesParked,
     duplicatesAlreadyOpen,
     ...(identityReview ? { identityReview } : {}),
+    ...(suppressionsRecorded ? { suppressionsRecorded } : {}),
   };
+}
+
+/**
+ * G-2 - record the contact restrictions a source row carried, through the
+ * existing suppressionService. One write per (channel, address):
+ *   optOut            -> '*'     on the email and the phone, reason unsubscribe
+ *   consentWithdrawn  -> '*'     on the email and the phone, reason consent_withdrawn
+ *   emailOptOut       -> 'email' on the email,               reason unsubscribe
+ *   phoneOptOut       -> 'phone' on the phone,               reason unsubscribe
+ *
+ * FAILS CLOSED. A restriction with no address to anchor it to, a write that
+ * throws, and a write `addSuppression` reports as incomplete (legacy mirror
+ * refused) all refuse the record. The canonical write is idempotent on its
+ * key and the legacy one upserts, so a retry or a re-import converges on the
+ * same rows instead of adding one per import.
+ *
+ * The tenant is the record's own, which the batch has already proven equals
+ * the verified tenant. Errors carry a code, never the database message, which
+ * can quote the address.
+ */
+async function recordSourceRestrictions(
+  record: NormalizedIngestionRecord,
+): Promise<{ ok: true; count: number } | { ok: false; error: Error }> {
+  const prefs = record.contactPreferences ?? {};
+  const email = normalizeEmail(record.person?.email ?? null);
+  const phone = normalizePhone(record.person?.phone ?? null);
+  const writes = new Map<string, { channel: string; target: string; reason: SuppressionReason }>();
+  const add = (channel: string, target: string, reason: SuppressionReason) =>
+    writes.set(`${channel}|${target}|${reason}`, { channel, target, reason });
+
+  for (const [wanted, reason] of [[prefs.optOut, 'unsubscribe'], [prefs.consentWithdrawn, 'consent_withdrawn']] as const) {
+    if (wanted !== true) continue;
+    if (!email && !phone) return { ok: false, error: new Error('an all-channel opt-out has no email or phone to record it against') };
+    if (email) add('*', email, reason);
+    if (phone) add('*', phone, reason);
+  }
+  if (prefs.emailOptOut === true) {
+    if (!email) return { ok: false, error: new Error('an email opt-out has no email address to record it against') };
+    add('email', email, 'unsubscribe');
+  }
+  if (prefs.phoneOptOut === true) {
+    if (!phone) return { ok: false, error: new Error('a phone opt-out has no phone number to record it against') };
+    add('phone', phone, 'unsubscribe');
+  }
+
+  let count = 0;
+  for (const w of writes.values()) {
+    try {
+      const written = await addSuppression({
+        companyId: record.organizationId,
+        channel: w.channel,
+        target: w.target,
+        reason: w.reason,
+        actor: null,
+        metadata: { source: `${record.source}_import` },
+      });
+      if (written?.complete !== true) {
+        return { ok: false, error: new Error(`the suppression was not recorded completely (${written?.legacyError ?? 'incomplete'})`) };
+      }
+    } catch (e) {
+      const code = (e as { code?: unknown } | null)?.code;
+      return { ok: false, error: new Error(`the suppression write failed (${typeof code === 'string' && code ? code : (e as Error)?.name ?? 'error'})`) };
+    }
+    count += 1;
+  }
+  return { ok: true, count };
 }
 
 /**

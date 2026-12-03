@@ -117,6 +117,18 @@ export interface ManualLeadInput {
   companyCountryCode?: string | null;
   companyRegion?: string | null;
   companyCity?: string | null;
+
+  // ── G-2 contact restrictions (round 30B design section 2) ─────────────────
+  // A STRICT yes/no each (see `parseOptOutValue`): true, yes, y, 1, "opted out",
+  // "unsubscribed" / false, no, n, 0, empty. Any other value refuses the record -
+  // it is never guessed. A true value is recorded as a suppression through the
+  // existing suppressionService before the person is written; a false or absent
+  // value is NOT consent and never releases an existing restriction.
+  /** Do not contact on any channel. */
+  optOut?: boolean | string | number | null;
+  emailOptOut?: boolean | string | number | null;
+  phoneOptOut?: boolean | string | number | null;
+  consentWithdrawn?: boolean | string | number | null;
 }
 
 /**
@@ -134,6 +146,7 @@ const MANUAL_INPUT_FIELD_SET = {
   annualRevenue: true, revenueBand: true, foundedYear: true, technologies: true,
   fundingStage: true, lastFundingAt: true, companyCountryCode: true, companyRegion: true,
   companyCity: true, description: true,
+  optOut: true, emailOptOut: true, phoneOptOut: true, consentWithdrawn: true,
 } as const satisfies Record<keyof ManualLeadInput, true>;
 
 export const MANUAL_INPUT_FIELDS: readonly (keyof ManualLeadInput)[] =
@@ -157,6 +170,46 @@ const trimmed = (v: unknown): string | null => {
   const t = v.trim();
   return t.length ? t : null;
 };
+
+/** G-2 - the opt-out fields, in the order they are parsed. */
+export const CONTACT_PREFERENCE_FIELDS = ['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn'] as const;
+type ContactPreferenceField = (typeof CONTACT_PREFERENCE_FIELDS)[number];
+
+const OPT_OUT_TRUE = new Set(['true', 'yes', 'y', '1', 'opted out', 'unsubscribed']);
+const OPT_OUT_FALSE = new Set(['false', 'no', 'n', '0', '']);
+
+/**
+ * G-2 - a STRICT yes/no. Booleans, the numbers 1 / 0, and the listed tokens
+ * (case-insensitive, surrounding and repeated inner whitespace ignored) only.
+ * Anything else THROWS: a value the platform cannot read as yes or no is never
+ * guessed, because guessing "no" would import an opted-out person as
+ * contactable. The value itself is not echoed (it is row content).
+ */
+export function parseOptOutValue(value: unknown, field: string): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (value === 1) return true;
+    if (value === 0) return false;
+  } else if (typeof value === 'string') {
+    const token = value.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (OPT_OUT_TRUE.has(token)) return true;
+    if (OPT_OUT_FALSE.has(token)) return false;
+  }
+  throw new ManualInputError(`'${field}' is not a yes/no value`, field);
+}
+
+/**
+ * G-2 - the record's contact restrictions, or null when it carries none that
+ * are true (so a record without any keeps its exact previous shape).
+ */
+function contactPreferencesOf(input: ManualLeadInput): NormalizedIngestionRecord['contactPreferences'] {
+  const out: Partial<Record<ContactPreferenceField, boolean>> = {};
+  for (const field of CONTACT_PREFERENCE_FIELDS) {
+    if (parseOptOutValue(input[field], field)) out[field] = true;
+  }
+  return Object.keys(out).length ? out : null;
+}
 
 function assertMetadata(metadata: Record<string, unknown>): void {
   for (const key of Object.keys(metadata)) {
@@ -235,6 +288,9 @@ export function validateManualInput(input: ManualLeadInput): void {
   if (input.countryCode != null && trimmed(input.countryCode) && !normalizeCountryCode(input.countryCode)) {
     throw new ManualInputError(`'${String(input.countryCode)}' is not an ISO 3166-1 alpha-2 country code`, 'countryCode');
   }
+
+  // G-2 - a malformed opt-out value refuses the record (throws).
+  for (const field of CONTACT_PREFERENCE_FIELDS) parseOptOutValue(input[field], field);
 }
 
 /**
@@ -328,6 +384,8 @@ export function toNormalizedManualRecord(input: ManualLeadInput): NormalizedInge
       }
       : null,
     observedAt: trimmed(input.observedAt),
+    // G-2 - spread only when present, so a record without restrictions is unchanged.
+    ...(() => { const p = contactPreferencesOf(input); return p ? { contactPreferences: p } : {}; })(),
     // A human typed this. Its reference is operator free text, so a conflict
     // with an existing person is refused rather than attached (contracts.ts).
     operatorAsserted: true,

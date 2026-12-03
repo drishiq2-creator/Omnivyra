@@ -1,7 +1,8 @@
 import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
-import { ingestLeadBatch, isLeadIngestionEnabled, resolveLeadIngestionGate, MAX_BATCH_SIZE } from '../../../backend/services/leadIngestion/orchestrator';
+import { ingestLeadBatch, isLeadIngestionEnabled, MAX_BATCH_SIZE } from '../../../backend/services/leadIngestion/orchestrator';
+import { resolveProspectImportGate } from '../../../backend/services/leadIngestion/prospectImportGate';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { trackEvent } from '../../../backend/services/telemetry/telemetryDispatcher';
@@ -106,11 +107,26 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // have ingestion enabled; only a verified admin of THIS tenant learns its
   // state. The global kill switch above stays first because it is free and
   // leaks nothing.
-  const gate = await resolveLeadIngestionGate(companyId);
+  //
+  // D-7 (owner decision 2026-12-03): `prospect_import` is the control for bulk
+  // import of ANY kind, not only the CSV feature - this route accepts the same
+  // MAX_BATCH_SIZE records per call as /csv, so it resolves the SAME helper /csv
+  // uses (lead-ingestion gate + PI-LDB schema + this tenant's own
+  // `prospect_import` flag; fails closed). Same response contract as /csv: a
+  // closed lead-ingestion gate still answers LEAD_INGESTION_DISABLED, a closed
+  // import gate answers PROSPECT_IMPORT_DISABLED.
+  const gate = await resolveProspectImportGate(companyId);
   if (!gate.allowed) {
+    if (gate.reason.startsWith('ingestion:')) {
+      return res.status(404).json({
+        error: 'Lead ingestion is not enabled.',
+        code: 'LEAD_INGESTION_DISABLED',
+        reason: gate.reason.slice('ingestion:'.length),
+      });
+    }
     return res.status(404).json({
-      error: 'Lead ingestion is not enabled.',
-      code: 'LEAD_INGESTION_DISABLED',
+      error: 'Prospect import is not enabled.',
+      code: 'PROSPECT_IMPORT_DISABLED',
       reason: gate.reason,
     });
   }

@@ -169,6 +169,28 @@ export interface NormalizedIngestionRecord {
    * provider source changes.
    */
   operatorAsserted?: boolean;
+  /**
+   * G-2 (round 30B design section 2) - contact restrictions the SOURCE carried for this
+   * person: an opt-out / unsubscribe / consent-withdrawn column on an import row.
+   * Booleans only, never free text. PRESENT ONLY when at least one is true, so a
+   * record without any keeps its exact previous shape.
+   *
+   * ONE-WAY. A true value makes the orchestrator record a suppression through
+   * the existing suppressionService BEFORE the person or the prospect is
+   * written; a false or absent value means "the source said nothing", and is
+   * never read as consent or as a release of an existing restriction.
+   */
+  contactPreferences?: NormalizedContactPreferences | null;
+}
+
+/** G-2 - see `NormalizedIngestionRecord.contactPreferences`. */
+export interface NormalizedContactPreferences {
+  /** Do not contact on any channel. */
+  optOut?: boolean;
+  emailOptOut?: boolean;
+  phoneOptOut?: boolean;
+  /** Consent withdrawn - recorded as consent_withdrawn on every channel. */
+  consentWithdrawn?: boolean;
 }
 
 /** What an adapter returns per record: what the provider said, and what we understood. */
@@ -242,7 +264,14 @@ export type IngestionRejection =
    * continues. It is deliberately distinct from the classified reasons - an
    * operator seeing this is looking at a bug, not at bad input.
    */
-  | 'unexpected_failure';
+  | 'unexpected_failure'
+  /**
+   * G-2 - the record carried an opt-out and the suppression could not be
+   * recorded completely (the write threw, the legacy mirror refused it, or the
+   * opted-out channel has no address to anchor it to). Nothing else was
+   * written: an opted-out person is never imported as contactable.
+   */
+  | 'suppression_write_failed';
 
 /** The outcome of ONE record. A batch is a list of these — never a single verdict. */
 export interface IngestionRecordOutcome {
@@ -310,6 +339,11 @@ export interface IngestionRecordOutcome {
   /** Present only when `!ok`. */
   rejection?: IngestionRejection;
   error?: string;
+  /**
+   * G-2 - how many suppressions this record's opt-out values recorded (one per
+   * channel and address). A count only; present only when at least one was.
+   */
+  suppressionsRecorded?: number;
   /** Present only with `rejection: 'identity_conflict'`. Ids and a reason only. */
   identityConflict?: {
     reason: 'external_key_contact_mismatch' | 'phone_match_email_mismatch' | 'role_address_name_mismatch';
