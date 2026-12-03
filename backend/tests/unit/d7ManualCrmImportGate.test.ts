@@ -198,6 +198,71 @@ describe.each(ROUTES)('/api/lead-ingestion/%s - the per-company prospect_import 
   });
 });
 
+describe('D3-1 source pin: ONLY /manual and /crm may skip the PI-LDB schema switch', () => {
+  const fs = require('fs') as typeof import('fs');
+  const path = require('path') as typeof import('path');
+  const repo = path.join(__dirname, '../../..');
+  const ROOTS = ['backend', 'pages', 'lib', 'shared', 'components', 'hooks'];
+  const isTestPath = (rel: string) => /(^|\/)(tests?|__tests__|__mocks__)\//.test(rel) || /\.(test|spec)\.[tj]sx?$/.test(rel);
+  const sources = (): string[] => ROOTS.flatMap((root) => {
+    const dir = path.join(repo, root);
+    if (!fs.existsSync(dir)) return [];
+    return (fs.readdirSync(dir, { recursive: true }) as string[])
+      .map((f) => `${root}/${String(f).replace(/\\/g, '/')}`)
+      .filter((rel) => /\.(ts|tsx)$/.test(rel) && !rel.endsWith('.d.ts') && !isTestPath(rel) && !rel.includes('node_modules/'));
+  });
+  const GATE = 'backend/services/leadIngestion/prospectImportGate.ts';
+  const ALLOWED = ['pages/api/lead-ingestion/manual.ts', 'pages/api/lead-ingestion/crm.ts'];
+  const code = (rel: string) => fs.readFileSync(path.join(repo, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+
+  /** The argument text of every `resolveProspectImportGate(` call in `src` (balanced parentheses). */
+  const callArgs = (src: string): string[] => {
+    const out: string[] = [];
+    let i = src.indexOf('resolveProspectImportGate(');
+    while (i !== -1) {
+      let depth = 0; let j = i + 'resolveProspectImportGate'.length;
+      for (; j < src.length; j++) {
+        if (src[j] === '(') depth++;
+        else if (src[j] === ')') { depth--; if (depth === 0) break; }
+      }
+      out.push(src.slice(i + 'resolveProspectImportGate('.length, j));
+      i = src.indexOf('resolveProspectImportGate(', j);
+    }
+    return out;
+  };
+  const topLevelArgCount = (args: string) => {
+    let depth = 0; let n = args.trim() ? 1 : 0;
+    for (const ch of args) { if ('([{'.includes(ch)) depth++; else if (')]}'.includes(ch)) depth--; else if (ch === ',' && depth === 0) n++; }
+    return n;
+  };
+
+  it('the scan sees the real callers (scenario exists): csv, manual, crm and the two wizard mapping routes', () => {
+    const callers = sources().filter((rel) => rel !== GATE && code(rel).includes('resolveProspectImportGate('));
+    expect(callers).toEqual(expect.arrayContaining([
+      'pages/api/lead-ingestion/csv.ts', ...ALLOWED,
+      'pages/api/lead-ingestion/mapping-approval.ts', 'pages/api/lead-ingestion/mapping-proposal.ts',
+    ]));
+  });
+
+  it('`requireSchemaReady` appears in NO non-test source except the gate itself and the two allowed routes', () => {
+    const users = sources().filter((rel) => code(rel).includes('requireSchemaReady'));
+    expect(users.sort()).toEqual([GATE, ...ALLOWED].sort());
+  });
+
+  it('every OTHER caller passes exactly one argument (no options object, not even through a variable)', () => {
+    const offenders: string[] = [];
+    for (const rel of sources()) {
+      if (rel === GATE || ALLOWED.includes(rel)) continue;
+      for (const args of callArgs(code(rel))) if (topLevelArgCount(args) !== 1) offenders.push(`${rel}: resolveProspectImportGate(${args})`);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it('CONTROL: the two allowed routes DO pass the option (so the scan can see one)', () => {
+    for (const rel of ALLOWED) expect(callArgs(code(rel)).some((a) => topLevelArgCount(a) === 2 && a.includes('requireSchemaReady: false'))).toBe(true);
+  });
+});
+
 describe('/csv CONTROL: the csv route still requires PI_LDB_SCHEMA_READY (unchanged by the decouple)', () => {
   const callCsv = async () => {
     const r: Partial<Res> = { _status: 0, _json: {} };
