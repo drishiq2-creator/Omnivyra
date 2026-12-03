@@ -209,7 +209,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
 
         {/* 5. session revocation */}
         <Row id="revocation" title="Ending the session" tone="info">
-          <p>Sign out in the extension removes its session, signing key and linked LinkedIn account from this browser. It does not revoke the session on Omnivyra&apos;s servers: the session stays valid there until it expires (12 hours).</p>
+          <p>There are two ways to end a session. Sign out in the extension&apos;s own menu ends it in this browser only: the extension deletes its session, signing key and linked LinkedIn account, but Omnivyra&apos;s servers are not told, so that session would stay valid there until it expires (12 hours).</p>
+          <p>Sign out my extension sessions (below) ends them on Omnivyra&apos;s servers: every call they make is refused, each extension signs out at its next server call (about a minute), and pairing again is blocked for 60 seconds.</p>
           <p>Removing a person from this company stops their extension at its next call, because Omnivyra re-checks membership on every call.</p>
           {/* D5: server-side revocation through POST /api/extension-sessions/revoke */}
           <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
