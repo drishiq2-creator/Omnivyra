@@ -226,3 +226,6 @@ export function isPlaceholderAgreement(a: Pick<AgreementVersion, 'title' | 'sect
   if (parts.every((x) => !String(x).trim())) return true;               // nothing to accept is a placeholder too
   return parts.some((x) => PLACEHOLDER_MARKERS.some((re) => re.test(String(x))));
 }
+
+/** Round 32 F1(b) - RED stub (tests first). */
+export function registrationDraftFindings(_raw: { status?: string; title?: string; sections?: ReadonlyArray<{ heading?: string; body?: string }> }): string[] { return []; }

@@ -69,7 +69,7 @@ function serve(routes: Record<string, unknown>) {
 const step = (id: string) => screen.getByTestId(`onboarding-step-${id}`);
 const status = (id: string) => step(id).getAttribute('data-status');
 
-beforeEach(() => { mockApiFetch.mockReset(); });
+beforeEach(() => { mockApiFetch.mockReset(); try { window.sessionStorage.clear(); } catch { /* none */ } });
 
 describe('under the legal/provider stop (TPIG surface off)', () => {
   it('nine steps with honest reasons; no accept anywhere; submission closed', async () => {
@@ -169,6 +169,110 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     await act(async () => { fireEvent.click(screen.getByTestId('sn-agreement-accept')); });
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBe(keys[1]);
+  });
+
+  // ---- F7 (G) + Control Tower refinement: the idempotency key covers ONE in-flight attempt ----------------------
+  /** A tiny server ledger: accept by key (replay = same key), withdraw, and a governance view of the NEWEST row. */
+  function ledgerServer(opts: { loseFirstAccept?: boolean; hideUntilSecondAccept?: boolean; alwaysReplayWithdrawn?: boolean } = {}) {
+    const rows: Array<{ id: string; key: string; revoked: boolean; visible: boolean }> = [];
+    const keys: string[] = [];
+    let n = 0;
+    let agreementReads = 0;
+    const newest = () => [...rows].reverse().find((r) => r.visible) ?? null;
+    const view = () => {
+      const r = newest();
+      return r ? decision(r.revoked ? 'withdrawn' : 'current', { consentRecordId: r.id }) : decision('required');
+    };
+    const entry = (r: { id: string; revoked: boolean }) => ({ consentRecordId: r.id, kind: 'provider', providerKey: SN, providerName: 'x', integrationName: 'x', version: 'synthetic-sn-1', status: r.revoked ? 'withdrawn' : 'current', acceptedAt: '2027-03-02T10:00:00.000Z', timezone: 'UTC', fingerprint: SHA, documentAvailable: true, withdrawn: r.revoked, withdrawnAt: r.revoked ? '2027-03-03T10:00:00.000Z' : null });
+    if (opts.alwaysReplayWithdrawn) rows.push({ id: '66666666-6666-4666-8666-666666666666', key: 'old-key', revoked: true, visible: true });
+    serve({
+      'GET /api/salesnav/setup': json(200, noticeOkSetup),
+      'GET /api/integration-governance/agreements': () => { agreementReads += 1; return json(200, agreementsBody(agreement(), view())); },
+      'GET /api/integration-governance/history': () => json(200, historyBody([...rows].reverse().filter((r) => r.visible).map(entry))),
+      'POST /api/integration-governance/accept': (_u: string, init: { body: string }) => {
+        const key = JSON.parse(init.body).idempotencyKey as string;
+        keys.push(key);
+        if (opts.alwaysReplayWithdrawn) return json(200, { consentRecordId: rows[0].id, documentId: 'd', replayed: true });
+        const prior = rows.find((r) => r.key === key);
+        if (prior) { prior.visible = true; return json(200, { consentRecordId: prior.id, documentId: 'd', replayed: true }); }
+        n += 1;
+        const row = { id: `77777777-7777-4777-8777-${String(n).padStart(12, '0')}`, key, revoked: false, visible: !(opts.hideUntilSecondAccept && n === 1) };
+        rows.push(row);
+        if (opts.loseFirstAccept && n === 1) return json(503, { error: 'x' });          // recorded, answer lost
+        return json(201, { consentRecordId: row.id, documentId: 'd', replayed: false });
+      },
+      'POST /api/integration-governance/withdraw': (_u: string, init: { body: string }) => {
+        const id = JSON.parse(init.body).consentRecordId;
+        const r = rows.find((x) => x.id === id && !x.revoked);
+        if (!r) return json(404, { error: 'Not found', code: 'not_found_or_already_withdrawn' });
+        r.revoked = true;
+        return json(200, { outcome: 'withdrawn' });
+      },
+    });
+    return { rows, keys, reads: () => agreementReads };
+  }
+  async function openAndFill() {
+    await waitFor(() => expect(screen.queryByTestId('onboarding-step-agreement_accepted-action')).not.toBeNull());
+    fireEvent.click(screen.getByTestId('onboarding-step-agreement_accepted-action'));
+    await screen.findByTestId('sn-agreement-panel');
+    fireEvent.change(screen.getByTestId('sn-agreement-legal-name'), { target: { value: 'Synthetic Co Ltd' } });
+    fireEvent.change(screen.getByTestId('sn-agreement-your-name'), { target: { value: 'Ada Admin' } });
+    fireEvent.click(screen.getByTestId('sn-agreement-authority-confirm'));
+  }
+  const clickAccept = async () => { await act(async () => { fireEvent.click(screen.getByTestId('sn-agreement-accept')); }); };
+
+  it('F7(a): unknown answer, CLOSE the panel, reopen, accept -> the same key -> exactly ONE acceptance row; governance re-read after unknown', async () => {
+    const srv = ledgerServer({ loseFirstAccept: true, hideUntilSecondAccept: true });
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    const readsBefore = srv.reads();
+    await clickAccept();
+    expect(await screen.findByTestId('sn-agreement-error')).toHaveTextContent(/couldn.t confirm/i);
+    await waitFor(() => expect(srv.reads()).toBeGreaterThan(readsBefore));       // governance reloaded after 'unknown'
+    fireEvent.click(screen.getByText('Close'));                                   // the panel unmounts
+    expect(screen.queryByTestId('sn-agreement-panel')).toBeNull();
+    await openAndFill();                                                          // a NEW panel instance
+    await clickAccept();
+    expect(srv.keys).toHaveLength(2);
+    expect(srv.keys[1]).toBe(srv.keys[0]);
+    expect(srv.rows).toHaveLength(1);
+    await waitFor(() => expect(status('agreement_accepted')).toBe('complete'));
+  });
+
+  it('F7(b): accept, withdraw, accept the SAME version again -> a NEW key and a NEW active row; shown accepted only from that row', async () => {
+    const srv = ledgerServer();
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    await clickAccept();
+    await waitFor(() => expect(status('agreement_accepted')).toBe('complete'));
+    const first = srv.rows[0].id;
+    await act(async () => { fireEvent.click(screen.getByTestId(`sn-agreement-withdraw-${first}`)); });
+    await waitFor(() => expect(status('agreement_accepted')).toBe('action_needed'));
+    await openAndFill();
+    await clickAccept();
+    expect(srv.keys).toHaveLength(2);
+    expect(srv.keys[1]).not.toBe(srv.keys[0]);
+    expect(srv.rows).toHaveLength(2);
+    expect(srv.rows[0].revoked).toBe(true);
+    expect(srv.rows[1].revoked).toBe(false);
+    await waitFor(() => expect(status('agreement_accepted')).toBe('complete'));
+    expect(screen.getByTestId(`sn-agreement-withdraw-${srv.rows[1].id}`)).toBeInTheDocument();
+    (window.confirm as jest.Mock).mockRestore?.();
+  });
+
+  it("F7(c): a 'replayed' answer pointing at a WITHDRAWN row is never shown as accepted; the next attempt uses a fresh key", async () => {
+    const srv = ledgerServer({ alwaysReplayWithdrawn: true });
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await waitFor(() => expect(status('agreement_accepted')).toBe('action_needed'));
+    await openAndFill();
+    await clickAccept();
+    expect(await screen.findByTestId('sn-agreement-error')).toHaveTextContent(/withdrawn/i);
+    expect(status('agreement_accepted')).toBe('action_needed');
+    expect(screen.queryByText(/The acceptance was recorded/)).toBeNull();
+    await clickAccept();
+    expect(srv.keys).toHaveLength(2);
+    expect(srv.keys[1]).not.toBe(srv.keys[0]);
   });
 
   it('a member (server says not admin) gets "Ask a Company Admin", which calls the existing request route; no accept form', async () => {

@@ -63,6 +63,7 @@ import { composeSalesNavWithTpig } from '../../services/tpig/salesNavTpigConditi
 import { registerSignedDocumentUrlProvider } from '../../services/tpig/documentUrlProvider';
 import { __resetPostCommitHooksForTests } from '../../services/tpig/postCommitHooks';
 import { salesNavProviderAgreementStatus } from '../../services/salesNav/readiness';
+import { salesNavLegalCleared, salesNavLegalSwitch } from '../../services/salesNav/gate';
 
 /** SYNTHETIC Sales Navigator agreement (test fixture only - not agreement wording). */
 const snAgreement = (version = 'synthetic-sn-1', over: Record<string, unknown> = {}) => ({
@@ -157,7 +158,26 @@ describe('1. authorised acceptance records the A3 evidence on the existing ledge
     expect(h.entries[0]).toMatchObject({ status: 'current', version: 'synthetic-sn-1', fingerprint: a.textSha256, acceptedByName: 'Ada Admin' });
   });
 
-  it('6. acceptance never opens the Sales Navigator legal stop', async () => {
+  it('6. acceptance never opens the Sales Navigator legal stop (the REAL switch, the real env)', async () => {
+    const switches = (['extension', 'rpa'] as const).map((t) => salesNavLegalSwitch(t));
+    const before = switches.map((k) => process.env[k]);
+    for (const k of switches) delete process.env[k];
+    try {
+      expect(salesNavLegalCleared('extension')).toBe(false);            // CONTROL: closed before
+      const r = await acceptAs(ADMIN_A, ORG_A);
+      expect(r.statusCode).toBe(201);
+      // after a real acceptance through the route: the real switches, read from the real process.env, stay closed
+      expect(switches.map((k) => process.env[k])).toEqual([undefined, undefined]);
+      expect(salesNavLegalCleared('extension')).toBe(false);
+      expect(salesNavLegalCleared('rpa')).toBe(false);
+      // CONTROL: the function does open on the exact owner value, so the closed answers above are not vacuous
+      expect(salesNavLegalCleared('extension', { [switches[0]]: 'true' })).toBe(true);
+    } finally {
+      switches.forEach((k, i) => { if (before[i] === undefined) delete process.env[k]; else process.env[k] = before[i]; });
+    }
+  });
+
+  it('6b. the composed decision keeps the legal refusal first', async () => {
     await acceptAs(ADMIN_A, ORG_A);
     const d = await decide();
     expect(d.allowed).toBe(true);
@@ -230,6 +250,33 @@ describe('4. withdrawal invalidates (and keeps the evidence)', () => {
     expect(mockDb.tables.consent_records).toHaveLength(1);
     expect(mockDb.tables.integration_agreement_documents).toHaveLength(1);
   });
+  it('withdrawal changes ONLY revoked_at/revoked_by: acceptance metadata and the document are byte-unchanged', async () => {
+    const r = await acceptAs(ADMIN_A, ORG_A);
+    const consentBefore = JSON.stringify(mockDb.tables.consent_records[0]);
+    const docBefore = JSON.stringify(mockDb.tables.integration_agreement_documents[0]);
+    mockUser = ADMIN_A;
+    expect((await call(withdrawHandler, 'POST', { companyId: ORG_A }, { consentRecordId: r.body!.consentRecordId })).statusCode).toBe(200);
+    const after = { ...mockDb.tables.consent_records[0] };
+    expect(after.revoked_at).toEqual(expect.any(String));
+    expect(after.revoked_by).toBe(ADMIN_A);
+    expect(JSON.stringify({ ...after, revoked_at: null, revoked_by: null })).toBe(consentBefore);
+    expect(JSON.stringify(mockDb.tables.integration_agreement_documents[0])).toBe(docBefore);
+  });
+  it('the fake ledger refuses what the real append-only triggers refuse (so the test above is not vacuous)', async () => {
+    const r = await acceptAs(ADMIN_A, ORG_A);
+    const id = r.body!.consentRecordId;
+    const meta = await mockDb.table('consent_records').update({ metadata: {} }).eq('id', id).select('id') as unknown as { error: unknown };
+    expect(meta.error).toBeTruthy();
+    const doc = await mockDb.table('integration_agreement_documents').update({ accepted_text: 'x' }).eq('consent_record_id', id).select('id') as unknown as { error: unknown };
+    expect(doc.error).toBeTruthy();
+    const del = await (mockDb.table('consent_records') as unknown as { delete: () => { eq: (c: string, v: unknown) => Promise<{ error: unknown }> } }).delete().eq('id', id);
+    expect(del.error).toBeTruthy();
+    expect(mockDb.tables.consent_records).toHaveLength(1);
+    expect(mockDb.tables.consent_records[0].metadata).not.toEqual({});
+    // CONTROL: the permitted one-way withdrawal still works
+    const ok = await mockDb.table('consent_records').update({ revoked_at: new Date().toISOString(), revoked_by: ADMIN_A }).eq('id', id).select('id') as unknown as { error: unknown };
+    expect(ok.error).toBeNull();
+  });
   it('a member cannot withdraw (403) and the acceptance stays current', async () => {
     const r = await acceptAs(ADMIN_A, ORG_A);
     mockUser = MEMBER_A;
@@ -250,13 +297,34 @@ describe('4. withdrawal invalidates (and keeps the evidence)', () => {
 
 describe('5. a placeholder agreement is never a valid instrument', () => {
   const PLACEHOLDERS: Array<[string, Record<string, unknown>]> = [
-    ['[DRAFT FIXTURE] marker', { sections: [{ heading: '[DRAFT FIXTURE] Placeholder', body: 'It states no terms.' }] }],
-    ['PLACEHOLDER word in body', { sections: [{ heading: 'Terms', body: 'PLACEHOLDER text to be replaced.' }] }],
-    ['pending counsel marker', { sections: [{ heading: 'Terms', body: 'Wording PENDING COUNSEL review.' }] }],
+    ['[DRAFT FIXTURE] marker', { sections: [{ heading: '[DRAFT FIXTURE] Stand-in', body: 'It states no terms.' }] }],
+    ['NOT AGREEMENT TEXT sentinel', { sections: [{ heading: 'Terms', body: 'NOT AGREEMENT TEXT - for tests.' }] }],
     ['not counsel-approved header', { title: 'DRAFT, NOT COUNSEL-APPROVED Sales Navigator agreement' }],
-    ['TODO in a section', { sections: [{ heading: 'Terms', body: 'TODO: write the terms.' }] }],
-    ['lorem ipsum', { sections: [{ heading: 'Terms', body: 'Lorem ipsum dolor sit amet.' }] }],
+    ['dedicated sentinel', { sections: [{ heading: 'Terms', body: 'Fees: [[OMNIVYRA-PLACEHOLDER]]' }] }],
+    // F2: normalised before matching (NFKC, zero-width / soft hyphen removed, NBSP and runs of spaces collapsed)
+    ['NBSP inside a sentinel', { sections: [{ heading: 'Terms', body: 'NOT\u00a0AGREEMENT\u00a0TEXT' }] }],
+    ['double spaces inside a sentinel', { sections: [{ heading: 'Terms', body: 'NOT  AGREEMENT   TEXT' }] }],
+    ['zero-width inside a sentinel', { sections: [{ heading: 'Terms', body: '[DRAFT\u200b FIXTURE]' }] }],
+    ['soft hyphen inside a sentinel', { sections: [{ heading: 'Terms', body: 'NOT COUN\u00adSEL-APPROVED' }] }],
+    ['fullwidth sentinel (NFKC)', { sections: [{ heading: 'Terms', body: '\uff3b\uff3bOMNIVYRA-PLACEHOLDER\uff3d\uff3d' }] }],
+    ['hyphenated DRAFT-FIXTURE', { sections: [{ heading: 'Terms', body: '[DRAFT-FIXTURE] text' }] }],
+    ['whitespace-only (NBSP / zero-width) text', { title: '\u00a0', sections: [{ heading: '\u200b', body: '\u200b' }] }],
   ];
+  // G's real legal clauses (evidence 02-marker-probe): ordinary words in counsel text must NEVER block a provider at runtime
+  const REAL_LEGAL: Array<[string, string]> = [
+    ['"placeholder" in a data-processing clause', 'Customer shall not insert placeholder or fictitious records into the Service.'],
+    ['"TBD" as a defined acronym', '"TBD" means Transfer Batch Descriptor as set out in Schedule 2.'],
+    ['"TODO" as a product name', 'The TODO list feature is excluded from this agreement.'],
+    ['"pending counsel review" in a dispute clause', 'Any notice pending counsel review by either party shall be deemed served.'],
+    ['"lorem ipsum" quoted as an example', 'Sample text such as lorem ipsum is not Customer Data.'],
+  ];
+  it.each(REAL_LEGAL)('F1: real legal text with %s is NOT a placeholder at runtime, and can be accepted', async (_n, body) => {
+    const real = snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body }] });
+    expect(isPlaceholderAgreement(parseAgreement(real as never))).toBe(false);
+    mockCat = buildCat(real);
+    expect((await acceptAs(ADMIN_A, ORG_A, real)).statusCode).toBe(201);
+    expect((await decide()).state).toBe('current');
+  });
   it.each(PLACEHOLDERS)('%s, even marked approved: refused (409 agreement_placeholder), never decided allowed, text withheld', async (_n, over) => {
     const ph = snAgreement('synthetic-sn-1', over);
     mockCat = buildCat(ph);
@@ -272,10 +340,23 @@ describe('5. a placeholder agreement is never a valid instrument', () => {
     const p = (view.body!.providers as Array<Record<string, any>>).find((x) => x.key === SN)!;
     expect(p.agreement).toMatchObject({ placeholder: true, text: null, textSha256: null });
   });
-  it('a placeholder that somehow has a ledger acceptance is still never allowed', async () => {
-    await acceptAs(ADMIN_A, ORG_A);                                    // accepted under the real synthetic text
-    mockCat = buildCat(snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: 'PLACEHOLDER' }] }));
-    expect((await decide()).allowed).toBe(false);
+  it('F5: a ledger acceptance of the SAME text hash is still never allowed when that text carries a sentinel', async () => {
+    const ph = snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: 'Terms [[OMNIVYRA-PLACEHOLDER]]' }] });
+    const parsed = parseAgreement(ph as never);
+    mockCat = buildCat(ph);
+    // an acceptance row for EXACTLY this version + hash (as if written before the guard existed)
+    mockDb.tables.consent_records.push({
+      id: '55555555-5555-4555-8555-555555555555', organization_id: ORG_A, platform: `tpig:${SN}`, capability: 'tpig_provider_agreement',
+      consent_version: parsed.version, granted_by: ADMIN_A, granted_at: '2027-03-02T10:00:00.000Z', revoked_at: null, revoked_by: null,
+      scope_snapshot: ['page_transfer'], metadata: { agreement_status: 'approved', agreement_id: parsed.agreementId, text_sha256: parsed.textSha256 },
+    });
+    expect(await decide()).toMatchObject({ allowed: false, state: 'draft_agreement' });
+    // CONTROL: the identical catalogue entry and row with ONLY the placeholder flag cleared is current
+    // (so the refusal above is the placeholder rule, not text_changed / superseded / required)
+    const cat = mockCat as { agreements: Map<string, Record<string, unknown>> };
+    const a = cat.agreements.get(parsed.agreementId)!;
+    cat.agreements.set(parsed.agreementId, { ...a, placeholder: false });
+    expect(await decide()).toMatchObject({ allowed: true, state: 'current' });
   });
   it('governance: a placeholder with an otherwise MATCHING approved acceptance row is still draft_agreement', () => {
     const row = (a: ReturnType<typeof parseAgreement>) => ({
@@ -283,14 +364,14 @@ describe('5. a placeholder agreement is never a valid instrument', () => {
       revoked_at: null, scope_snapshot: ['page_transfer'],
       metadata: { agreement_status: 'approved', agreement_id: a.agreementId, text_sha256: a.textSha256 },
     });
-    const ph = parseAgreement(snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: 'PLACEHOLDER' }] }) as never);
+    const ph = parseAgreement(snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: '[[OMNIVYRA-PLACEHOLDER]]' }] }) as never);
     expect(decideFromRows({ agreement: ph, providerKey: SN, rows: [row(ph)], now: new Date() })).toMatchObject({ allowed: false, state: 'draft_agreement' });
     // CONTROL: the same row shape for a real (synthetic) text is current
     const ok = parseAgreement(snAgreement() as never);
     expect(decideFromRows({ agreement: ok, providerKey: SN, rows: [row(ok)], now: new Date() })).toMatchObject({ allowed: true, state: 'current' });
   });
   it('request: a member cannot route a placeholder agreement to the admins (409); CONTROL: a real text can be requested', async () => {
-    mockCat = buildCat(snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: 'TBD' }] }));
+    mockCat = buildCat(snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: 'NOT AGREEMENT TEXT' }] }));
     mockUser = MEMBER_A;
     const r = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: SN });
     expect(r.statusCode).toBe(409);
