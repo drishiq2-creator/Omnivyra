@@ -265,16 +265,18 @@ describe('4. withdrawal invalidates (and keeps the evidence)', () => {
   it('the fake ledger refuses what the real append-only triggers refuse (so the test above is not vacuous)', async () => {
     const r = await acceptAs(ADMIN_A, ORG_A);
     const id = r.body!.consentRecordId;
-    const meta = await mockDb.table('consent_records').update({ metadata: {} }).eq('id', id).select('id') as unknown as { error: unknown };
+    type Q = { update: (p: Record<string, unknown>) => Q; delete: () => Q; eq: (c: string, v: unknown) => Q; select: (c: string) => Q } & PromiseLike<{ error: unknown }>;
+    const t = (name: string) => mockDb.table(name) as unknown as Q;
+    const meta = await t('consent_records').update({ metadata: {} }).eq('id', id).select('id');
     expect(meta.error).toBeTruthy();
-    const doc = await mockDb.table('integration_agreement_documents').update({ accepted_text: 'x' }).eq('consent_record_id', id).select('id') as unknown as { error: unknown };
+    const doc = await t('integration_agreement_documents').update({ accepted_text: 'x' }).eq('consent_record_id', id).select('id');
     expect(doc.error).toBeTruthy();
-    const del = await (mockDb.table('consent_records') as unknown as { delete: () => { eq: (c: string, v: unknown) => Promise<{ error: unknown }> } }).delete().eq('id', id);
+    const del = await t('consent_records').delete().eq('id', id);
     expect(del.error).toBeTruthy();
     expect(mockDb.tables.consent_records).toHaveLength(1);
     expect(mockDb.tables.consent_records[0].metadata).not.toEqual({});
     // CONTROL: the permitted one-way withdrawal still works
-    const ok = await mockDb.table('consent_records').update({ revoked_at: new Date().toISOString(), revoked_by: ADMIN_A }).eq('id', id).select('id') as unknown as { error: unknown };
+    const ok = await t('consent_records').update({ revoked_at: new Date().toISOString(), revoked_by: ADMIN_A }).eq('id', id).select('id');
     expect(ok.error).toBeNull();
   });
   it('a member cannot withdraw (403) and the acceptance stays current', async () => {
