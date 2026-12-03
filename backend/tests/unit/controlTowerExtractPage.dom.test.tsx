@@ -6,7 +6,7 @@
  * do and "Check again" (a resubmit of the same list); the legal stop from the submit shows the stopped state.
  */
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
@@ -50,6 +50,28 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
     expect(outside(screen.queryAllByRole('radio'))).toHaveLength(0);
     expect(screen.queryAllByRole('radio').map((r) => (r as HTMLInputElement).value).sort()).toEqual(['both', 'linkedin_engagement', 'salesnav']);
     expect(screen.queryByText(/transport|playwright|rpa/i)).toBeNull();
+    // G delta-1 D2: INSIDE the section too - a non-admin sees no combobox at all there
+    expect(within(sessions).queryAllByRole('combobox')).toHaveLength(0);
+    // every radio is a revoke product choice: this company's group, inside the "Which extension" fieldset
+    for (const r of screen.queryAllByRole('radio') as HTMLInputElement[]) {
+      expect(r.name).toBe(`revoke-product-${COMPANY}`);
+      expect(r.closest('fieldset')?.querySelector('legend')?.textContent).toBe('Which extension');
+    }
+  });
+
+  it('G delta-1 D2: an admin sees exactly ONE combobox in Extension sessions - the "Person" picker - and none elsewhere', async () => {
+    mockApiFetch.mockImplementation(async (u: string) => (String(u).startsWith('/api/company/users')
+      ? json(200, { users: [{ user_id: 'bbbbbbbb-2222-4333-8444-555555555555', name: 'Bob', email: 'bob@example.com', status: 'active' }] })
+      : json(200, SETUP)));
+    render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin />);
+    await screen.findByRole('button', { name: 'Extract' });
+    const sessions = screen.getByTestId('extension-sessions');
+    const person = await within(sessions).findByRole('combobox', { name: 'Person' });
+    expect(screen.queryAllByRole('combobox')).toEqual([person]);
+    for (const r of screen.queryAllByRole('radio') as HTMLInputElement[]) {
+      expect(r.name).toBe(`revoke-product-${COMPANY}`);
+      expect(r.closest('fieldset')?.querySelector('legend')?.textContent).toBe('Which extension');
+    }
   });
 
   it('Extract posts { url } only to /api/salesnav/extractions and shows the engine chosen and why', async () => {

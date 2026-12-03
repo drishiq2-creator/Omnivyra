@@ -130,7 +130,8 @@ describe('F-3: success needs success === true', () => {
 
 describe('F-4: a revoke in flight across a company switch', () => {
   const companies = [{ company_id: A, name: 'Acme' }, { company_id: B, name: 'Beta' }];
-  async function startThenMaybeSwitch(switchCompany: boolean) {
+  const REVOKED = json(200, { success: true, scope: 'self', revoked_before: TS });
+  async function startThenMaybeSwitch(switchCompany: boolean, answer: unknown = REVOKED) {
     let release: (v: unknown) => void = () => {};
     serve(setup(OPEN), () => new Promise((r) => { release = r; }));
     mockCompany = { selectedCompanyId: A, companies, userRole: 'CONTENT_CREATOR', isAdmin: false };
@@ -143,7 +144,7 @@ describe('F-4: a revoke in flight across a company switch', () => {
       view.rerender(<SalesNavPage />);
       await screen.findByTestId('revoke-self');                          // B's controls are mounted
     }
-    await act(async () => { release(json(200, { success: true, scope: 'self', revoked_before: TS })); });
+    await act(async () => { release(answer); });
   }
   it("the result is shown labelled with the ORIGINAL company, and B's controls show no result", async () => {
     await startThenMaybeSwitch(true);
@@ -152,8 +153,24 @@ describe('F-4: a revoke in flight across a company switch', () => {
     expect(note).toHaveTextContent('Done. Your Sales Navigator and LinkedIn Engagement extension sessions in this company were revoked.');
     expect(note).not.toHaveTextContent('Beta');
     expect(screen.queryByTestId('revoke-result')).toBeNull();
+    expect(note).not.toHaveTextContent('safe to repeat');                 // control for the unknown case below
     fireEvent.click(within(note).getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByTestId('revoke-carried')).toBeNull();
+  });
+  it('G delta-1: a carried UNKNOWN result says exactly how to retry, labelled with its company', async () => {
+    await startThenMaybeSwitch(true, json(503, { error: 'Network unreachable' }));
+    const note = await screen.findByTestId('revoke-carried');
+    expect(note).toHaveAttribute('role', 'alert');
+    expect(note).toHaveTextContent('Revocation for Acme:');
+    expect(note).toHaveTextContent('state is unknown');
+    expect(note).toHaveTextContent('To retry, select Acme again and repeat the revocation; it is safe to repeat.');
+    expect(note).not.toHaveTextContent(/Done\./);
+  });
+  it('CONTROL a carried REFUSAL (403) has no retry instruction', async () => {
+    await startThenMaybeSwitch(true, json(403, { error: 'Tenant access denied', code: 'NOT_A_MEMBER' }));
+    const note = await screen.findByTestId('revoke-carried');
+    expect(note).toHaveTextContent('Nothing was revoked.');
+    expect(note).not.toHaveTextContent('safe to repeat');
   });
   it('CONTROL no switch: the result is shown in the controls, nothing is carried', async () => {
     await startThenMaybeSwitch(false);
@@ -162,7 +179,10 @@ describe('F-4: a revoke in flight across a company switch', () => {
   });
 });
 
-describe("F-5: the admin controls follow the server's role set exactly", () => {
+// G delta-1 F5-a: the role SET equals the server's, but a legacy platform super-admin session gets a SYNTHETIC
+// SUPER_ADMIN for every company (company-profile mode=list legacy branch; CompanyContext user.userId
+// 'legacy_super_admin'). The server refuses that session (BRIDGE_NOT_TENANT), so its admin controls are hidden.
+describe("F-5: the admin controls follow the server's role set (a synthetic legacy super-admin role excluded)", () => {
   it('REVOKE_ADMIN_ROLES equals ADMIN_ROLES in pages/api/extension-sessions/revoke.ts', () => {
     const src = readFileSync(path.join(__dirname, '../../../pages/api/extension-sessions/revoke.ts'), 'utf8');
     const m = src.match(/const ADMIN_ROLES = \[([^\]]*)\] as const;/);
@@ -183,6 +203,24 @@ describe("F-5: the admin controls follow the server's role set exactly", () => {
     await screen.findByTestId('revoke-self');
     expect(!!screen.queryByTestId('revoke-admin')).toBe(shown);
   });
+  it.each([
+    ['legacy platform super-admin (synthetic SUPER_ADMIN): hidden', 'legacy_super_admin', false],
+    ['CONTROL a real member whose role is SUPER_ADMIN: shown', 'aaaaaaaa-2222-4333-8444-555555555555', true],
+  ])('page: %s', async (_n, userId, shown) => {
+    serve(setup(OPEN));
+    mockCompany = { selectedCompanyId: A, companies: [], userRole: 'SUPER_ADMIN', isAdmin: true, user: { userId } };
+    render(<SalesNavPage />);
+    await screen.findByTestId('revoke-self');
+    expect(!!screen.queryByTestId('revoke-admin')).toBe(shown);
+  });
+  it.each([
+    [{ userRole: 'SUPER_ADMIN', userId: 'legacy_super_admin' }, false],
+    [{ userRole: 'SUPER_ADMIN', userId: 'u-1' }, true],
+    [{ userRole: 'ADMIN', userId: null }, true],
+    [{ userRole: 'CONTENT_ARCHITECT', userId: 'content_architect' }, false],
+  ])('canSeeRevokeAdminControls(%p) = %p', (who, expected) => {
+    expect(client.canSeeRevokeAdminControls(who)).toBe(expected);
+  });
 });
 
 describe('F-6: only active members can be picked', () => {
@@ -202,6 +240,20 @@ describe('F-6: only active members can be picked', () => {
     expect(within(select).getByText('Bob (bob@example.com)')).toBeInTheDocument();   // control
     expect(within(select).queryByText(/Invited/)).toBeNull();
     expect(within(select).queryByText(/Gone/)).toBeNull();
+  });
+  it("G delta-1: a missing or empty status is ACTIVE (the server's `row.status || 'active'`)", async () => {
+    mockApiFetch.mockImplementation(async () => json(200, { users: [
+      { user_id: BOB, email: 'bob@example.com', name: 'Bob' },
+      { user_id: 'eeeeeeee-2222-4333-8444-555555555555', email: 'eve@example.com', name: 'Eve', status: '' },
+      { user_id: 'ffffffff-2222-4333-8444-555555555555', email: 'nul@example.com', name: 'Nul', status: null },
+      { user_id: 'cccccccc-2222-4333-8444-555555555555', email: 'inv@example.com', name: 'Invited', status: 'invited' },
+    ] }));
+    render(<Controls companyId={A} isCompanyAdmin />);
+    const select = await screen.findByTestId('revoke-user-select');
+    expect(within(select).getByText('Bob (bob@example.com)')).toBeInTheDocument();
+    expect(within(select).getByText('Eve (eve@example.com)')).toBeInTheDocument();
+    expect(within(select).getByText('Nul (nul@example.com)')).toBeInTheDocument();
+    expect(within(select).queryByText(/Invited/)).toBeNull();                  // control
   });
   it('no active members: says so (a successful read), not an error', async () => {
     mockApiFetch.mockImplementation(async () => json(200, { users: [{ user_id: BOB, name: 'Bob', status: 'invited' }] }));
