@@ -24,9 +24,10 @@ import {
 } from '../../services/salesNav/contract';
 import { bindSalesNavMember, reserveSalesNavQuota, startSalesNavRun, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import {
-  recordAccountEligibility, setAccountAllocation, setAccountSuspended, setCentralPolicy, setCompanyAllowance,
-  type AllowanceActor,
+  readMemberSubscriptionEligibility, recordSeatEvidence, revokeSeatEvidence, setAccountAllocation, setAccountSuspended,
+  setCentralPolicy, setCompanyAllowance,
 } from '../../services/salesNav/allowancePolicy';
+import { resolveAllowanceActor, type ResolvedAllowanceActor } from '../../services/salesNav/allowanceActor';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
 
@@ -110,7 +111,7 @@ describe('reserveSalesNavQuota: ONE idempotent database call, the key and the un
     expect(rpc).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['not_eligible', 'free_account', 'account_suspended', 'company_suspended', 'not_owner'])(
+  it.each(['not_eligible', 'eligibility_expired', 'account_suspended', 'company_suspended', 'not_owner'])(
     'a refusal that is not today\'s limit (%s) -> granted 0, NO retry, the refusal is returned', async (refusal) => {
       const db = await bound();
       const rpc = jest.fn(async () => row({ granted: 0, remaining: 0, refusal }));
@@ -250,7 +251,7 @@ describe('/next: the reservation key is the (run, page); a lost response never c
     expect(e.rpc.used()).toBe(25);                              // ... charged ONCE (the ledger replayed the second)
   });
 
-  it.each(['not_eligible', 'free_account', 'account_suspended', 'company_suspended'])(
+  it.each(['not_eligible', 'eligibility_expired', 'account_suspended', 'company_suspended'])(
     'an allowance refusal (%s) CLOSES the run refused/gate_closed - never paused_daily_cap (no "resume tomorrow")', async (refusal) => {
       const e = await routeEnv({ refusal });
       const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
@@ -306,81 +307,170 @@ describe('/status maps the allowance onto its UNCHANGED field names', () => {
   });
 });
 
-// -- the configuration service (Super Admin / Company Admin / system), audited by the database ----------------------
-describe('allowancePolicy: roles, bounds, tenant', () => {
-  const SUPER: AllowanceActor = { userId: '00000000-0000-4000-8000-00000000aaaa', role: 'super_admin' };
-  const ADMIN_A: AllowanceActor = { userId: '00000000-0000-4000-8000-00000000bbbb', role: 'company_admin', organizationId: 'org-a' };
-  const SYSTEM: AllowanceActor = { userId: '00000000-0000-4000-8000-00000000cccc', role: 'system' };
+// -- the configuration service: SERVER-RESOLVED actors only (G-2), seat evidence (G-3) ----------------------------------
+const SUPER_ID = '00000000-0000-4000-8000-00000000aaaa';
+const ADMIN_ID = '00000000-0000-4000-8000-00000000bbbb';
+function reqFor() { return { method: 'POST', query: {}, body: {}, headers: {} } as any; }
+function resFor() { const r: any = { _status: 0, _json: undefined }; r.status = (c: number) => { r._status = c; return r; }; r.json = (b: unknown) => { r._json = b; return r; }; return r; }
+/** The resolver with the EXISTING role lookup doubled (getUserCompanyRole: session -> SUPER_ADMIN / company role). */
+async function actorAs(role: 'SUPER_ADMIN' | 'COMPANY_ADMIN' | 'CONTENT_CREATOR' | null, org: string, userId = role === 'SUPER_ADMIN' ? SUPER_ID : ADMIN_ID) {
+  return resolveAllowanceActor(reqFor(), resFor(), { organizationId: org }, { userCompanyRole: async () => ({ role, userId }) });
+}
+
+describe('G-2: the actor is resolved on the SERVER from the session; a caller-supplied role is refused', () => {
+  it('the resolver maps the session\'s platform / company role; anything else is no actor (403), no session is 401', async () => {
+    expect(await actorAs('SUPER_ADMIN', 'org-a')).toMatchObject({ role: 'super_admin', userId: SUPER_ID });
+    expect(await actorAs('COMPANY_ADMIN', 'org-a')).toMatchObject({ role: 'company_admin', userId: ADMIN_ID, organizationId: 'org-a' });
+    const res = resFor();
+    expect(await resolveAllowanceActor(reqFor(), res, { organizationId: 'org-a' }, { userCompanyRole: async () => ({ role: 'CONTENT_CREATOR' as never, userId: ADMIN_ID }) })).toBeNull();
+    expect(res._status).toBe(403);
+    const anon = resFor();
+    expect(await resolveAllowanceActor(reqFor(), anon, { organizationId: 'org-a' }, { userCompanyRole: async () => ({ role: null, userId: null }) })).toBeNull();
+    expect(anon._status).toBe(401);
+    const thrown = resFor();
+    expect(await resolveAllowanceActor(reqFor(), thrown, { organizationId: 'org-a' }, { userCompanyRole: async () => { throw new Error('db'); } })).toBeNull();
+    expect(thrown._status).toBe(503);
+  });
+  it('the role in the request BODY is ignored: a Company Admin claiming super_admin resolves as company_admin', async () => {
+    const req = { ...reqFor(), body: { role: 'super_admin', actor: { role: 'super_admin' } } };
+    const a = await resolveAllowanceActor(req, resFor(), { organizationId: 'org-a' }, { userCompanyRole: async () => ({ role: 'COMPANY_ADMIN' as never, userId: ADMIN_ID }) });
+    expect(a?.role).toBe('company_admin');
+  });
+  it('FORGED role: a hand-built { role: super_admin } object is refused by EVERY writer', async () => {
+    const db = fakeDb();
+    await bindSalesNavMember(A, 'extension', M1, deps(db));
+    const forged = { userId: SUPER_ID, role: 'super_admin', organizationId: 'org-a' } as unknown as ResolvedAllowanceActor;
+    const until = new Date(NOW.getTime() + 30 * 86400_000).toISOString();
+    expect(await setCentralPolicy(forged, { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await setCompanyAllowance(forged, { organizationId: 'org-a', entitlementDaily: 10 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await setAccountAllocation(forged, { organizationId: 'org-a', memberId: M1, dailyAllocation: 10 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await setAccountSuspended(forged, { organizationId: 'org-a', memberId: M1, suspended: true }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await recordSeatEvidence(forged, { organizationId: 'org-a', memberId: M1, evidenceRef: 'TICKET-1', expiresAt: until }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await revokeSeatEvidence(forged, { organizationId: 'org-a', memberId: M1 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(db.t.salesnav_allowance_policy).toHaveLength(0);
+    expect(db.t.salesnav_account_eligibility).toHaveLength(0);
+    // control: the SAME call with a server-resolved Super Admin is accepted
+    expect(await setCentralPolicy(await actorAs('SUPER_ADMIN', 'org-a'), { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: true });
+  });
+  it('a resolved actor cannot be re-labelled (frozen): mutating its role does not upgrade it', async () => {
+    const a = await actorAs('COMPANY_ADMIN', 'org-a');
+    expect(() => { (a as any).role = 'super_admin'; }).toThrow();
+    expect(a!.role).toBe('company_admin');
+  });
+});
+
+describe('allowancePolicy: roles, bounds, tenant (server-resolved actors)', () => {
   async function owned() { const db = fakeDb(); await bindSalesNavMember(A, 'extension', M1, deps(db)); return db; }
 
   it('central policy: Super Admin only, within 0 <= default <= max <= 200; free max must be 0', async () => {
     const db = fakeDb();
-    expect(await setCentralPolicy(ADMIN_A, { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    const SUPER = await actorAs('SUPER_ADMIN', 'org-a');
+    const ADMIN_A = await actorAs('COMPANY_ADMIN', 'org-a');
+    expect(await setCentralPolicy(ADMIN_A!, { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
     for (const bad of [{ defaultDaily: 150, maxDaily: 201 }, { defaultDaily: 160, maxDaily: 150 }, { defaultDaily: -1, maxDaily: 10 }, { defaultDaily: 1.5, maxDaily: 10 }]) {
-      expect(await setCentralPolicy(SUPER, { category: 'sales_navigator', ...bad }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+      expect(await setCentralPolicy(SUPER!, { category: 'sales_navigator', ...bad }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
     }
-    expect(await setCentralPolicy(SUPER, { category: 'linkedin_free', defaultDaily: 0, maxDaily: 5 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
-    expect(db.t.salesnav_allowance_policy ?? []).toHaveLength(0);
-    expect(await setCentralPolicy(SUPER, { category: 'sales_navigator', defaultDaily: 120, maxDaily: 180 }, deps(db))).toEqual({ ok: true });
-    expect(db.t.salesnav_allowance_policy[0]).toMatchObject({ provider: 'linkedin', product: 'sales_navigator', eligibility_category: 'sales_navigator',
-      default_daily: 120, max_daily: 180, updated_by: SUPER.userId, actor_role: 'super_admin' });
+    expect(await setCentralPolicy(SUPER!, { category: 'linkedin_free', defaultDaily: 0, maxDaily: 5 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    expect(await setCentralPolicy(SUPER!, { category: 'sales_navigator', defaultDaily: 120, maxDaily: 180 }, deps(db))).toEqual({ ok: true });
+    expect(db.t.salesnav_allowance_policy[0]).toMatchObject({ default_daily: 120, max_daily: 180, updated_by: SUPER_ID, actor_role: 'super_admin' });
   });
 
   it('allocation: Company Admin of the OWNING company only, 0..the policy max', async () => {
     const db = await owned();
-    expect(await setAccountAllocation({ ...ADMIN_A, organizationId: 'org-b' }, { organizationId: 'org-a', memberId: M1, dailyAllocation: 10 }, deps(db)))
-      .toEqual({ ok: false, error: 'FORBIDDEN' });                                        // another company's admin
-    expect(await setAccountAllocation({ ...ADMIN_A, organizationId: 'org-b' }, { organizationId: 'org-b', memberId: M1, dailyAllocation: 10 }, deps(db)))
-      .toEqual({ ok: false, error: 'NOT_OWNED' });                                        // a member org-b does not own
-    expect(await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 201 }, deps(db)))
-      .toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });                                    // above the absolute ceiling
-    expect(await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 200 }, deps(db)))
-      .toEqual({ ok: true });                                                             // control: the default policy max is 200
-    await setCentralPolicy(SUPER, { category: 'sales_navigator', defaultDaily: 120, maxDaily: 180 }, deps(db));
-    expect(await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 190 }, deps(db)))
-      .toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });                                    // above the Super Admin's max
-    const r = db.t.salesnav_account_allowance.find((x: any) => x.member_id === M1);
-    expect(r).toMatchObject({ organization_id: 'org-a', daily_allocation: 200, updated_by: ADMIN_A.userId, actor_role: 'company_admin' });
-  });
-
-  it('an allocation never grants eligibility: a new row starts unverified', async () => {
-    const db = await owned();
-    await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 50 }, deps(db));
-    expect(db.t.salesnav_account_allowance[0].eligibility_category).toBe('unverified');
-  });
-
-  it('eligibility: the system (verifier) or a Super Admin only; never a Company Admin', async () => {
-    const db = await owned();
-    expect(await recordAccountEligibility(ADMIN_A, { organizationId: 'org-a', memberId: M1, category: 'sales_navigator' }, deps(db)))
-      .toEqual({ ok: false, error: 'FORBIDDEN' });
-    expect(await recordAccountEligibility(SYSTEM, { organizationId: 'org-a', memberId: M1, category: 'sales_navigator' }, deps(db))).toEqual({ ok: true });
-    const r = db.t.salesnav_account_allowance[0];
-    expect(r).toMatchObject({ eligibility_category: 'sales_navigator', actor_role: 'system' });
-    expect(typeof r.eligibility_verified_at).toBe('string');
-    // an allocation change afterwards keeps the verified category (only the allocation column is written)
-    await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 40 }, deps(db));
-    expect(db.t.salesnav_account_allowance[0]).toMatchObject({ eligibility_category: 'sales_navigator', daily_allocation: 40 });
+    const ADMIN_A = await actorAs('COMPANY_ADMIN', 'org-a');
+    const ADMIN_B = await actorAs('COMPANY_ADMIN', 'org-b');
+    expect(await setAccountAllocation(ADMIN_B!, { organizationId: 'org-a', memberId: M1, dailyAllocation: 10 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await setAccountAllocation(ADMIN_B!, { organizationId: 'org-b', memberId: M1, dailyAllocation: 10 }, deps(db))).toEqual({ ok: false, error: 'NOT_OWNED' });
+    expect(await setAccountAllocation(ADMIN_A!, { organizationId: 'org-a', memberId: M1, dailyAllocation: 201 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    expect(await setAccountAllocation(ADMIN_A!, { organizationId: 'org-a', memberId: M1, dailyAllocation: 200 }, deps(db))).toEqual({ ok: true });
+    await setCentralPolicy((await actorAs('SUPER_ADMIN', 'org-a'))!, { category: 'sales_navigator', defaultDaily: 120, maxDaily: 180 }, deps(db));
+    expect(await setAccountAllocation(ADMIN_A!, { organizationId: 'org-a', memberId: M1, dailyAllocation: 190 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    expect(db.t.salesnav_account_allowance[0]).toMatchObject({ organization_id: 'org-a', daily_allocation: 200, updated_by: ADMIN_ID, actor_role: 'company_admin' });
   });
 
   it('company entitlement / suspension: Super Admin only, bounded', async () => {
     const db = fakeDb();
-    expect(await setCompanyAllowance(ADMIN_A, { organizationId: 'org-a', entitlementDaily: 500 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
-    expect(await setCompanyAllowance(SUPER, { organizationId: 'org-a', entitlementDaily: -1 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
-    expect(await setCompanyAllowance(SUPER, { organizationId: 'org-a', entitlementDaily: 300, suspended: true }, deps(db))).toEqual({ ok: true });
+    const SUPER = await actorAs('SUPER_ADMIN', 'org-a');
+    expect(await setCompanyAllowance((await actorAs('COMPANY_ADMIN', 'org-a'))!, { organizationId: 'org-a', entitlementDaily: 500 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await setCompanyAllowance(SUPER!, { organizationId: 'org-a', entitlementDaily: -1 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    expect(await setCompanyAllowance(SUPER!, { organizationId: 'org-a', entitlementDaily: 300, suspended: true }, deps(db))).toEqual({ ok: true });
     expect(db.t.salesnav_company_allowance[0]).toMatchObject({ organization_id: 'org-a', entitlement_daily: 300, suspended: true, actor_role: 'super_admin' });
   });
 
   it('account suspension: the owning Company Admin or a Super Admin', async () => {
     const db = await owned();
-    expect(await setAccountSuspended({ ...ADMIN_A, organizationId: 'org-b' }, { organizationId: 'org-a', memberId: M1, suspended: true }, deps(db)))
-      .toEqual({ ok: false, error: 'FORBIDDEN' });
-    expect(await setAccountSuspended(ADMIN_A, { organizationId: 'org-a', memberId: M1, suspended: true }, deps(db))).toEqual({ ok: true });
-    expect(db.t.salesnav_account_allowance[0]).toMatchObject({ suspended: true, eligibility_category: 'unverified' });
+    expect(await setAccountSuspended((await actorAs('COMPANY_ADMIN', 'org-b'))!, { organizationId: 'org-a', memberId: M1, suspended: true }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await setAccountSuspended((await actorAs('COMPANY_ADMIN', 'org-a'))!, { organizationId: 'org-a', memberId: M1, suspended: true }, deps(db))).toEqual({ ok: true });
+    expect(db.t.salesnav_account_allowance[0]).toMatchObject({ suspended: true });
   });
 
   it('a write failure is reported, never ok', async () => {
     const db = fakeDb({ failTable: 'salesnav_allowance_policy' });
-    expect(await setCentralPolicy(SUPER, { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: false, error: 'WRITE_FAILED' });
+    expect(await setCentralPolicy((await actorAs('SUPER_ADMIN', 'org-a'))!, { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: false, error: 'WRITE_FAILED' });
+  });
+});
+
+describe('G-3: Super Admin SEAT EVIDENCE is the only eligibility; readMemberSubscriptionEligibility', () => {
+  async function owned() { const db = fakeDb(); await bindSalesNavMember(A, 'extension', M1, deps(db)); return db; }
+  const inDays = (d: number) => new Date(NOW.getTime() + d * 86400_000).toISOString();
+
+  it('no record -> unverified (nothing reports verified without a valid record)', async () => {
+    const db = await owned();
+    expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toEqual({ state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null });
+  });
+  it('a Super Admin records seat evidence -> verified, with mechanism, verifiedAt, expiresAt; verified_by is the RESOLVED actor', async () => {
+    const db = await owned();
+    const SUPER = await actorAs('SUPER_ADMIN', 'org-a');
+    expect(await recordSeatEvidence(SUPER!, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-SEAT-2026-0042', expiresAt: inDays(30) }, deps(db))).toEqual({ ok: true });
+    expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toEqual({
+      state: 'verified', mechanism: 'super_admin_seat_evidence', verifiedAt: NOW.toISOString(), expiresAt: inDays(30) });
+    expect(db.t.salesnav_account_eligibility[0]).toMatchObject({ verified_by: SUPER_ID, updated_by: SUPER_ID, actor_role: 'super_admin', evidence_ref: 'SN-SEAT-2026-0042', revoked_at: null });
+  });
+  it('a Company Admin can never record seat evidence', async () => {
+    const db = await owned();
+    expect(await recordSeatEvidence((await actorAs('COMPANY_ADMIN', 'org-a'))!, { organizationId: 'org-a', memberId: M1, evidenceRef: 'X-1', expiresAt: inDays(30) }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(db.t.salesnav_account_eligibility).toHaveLength(0);
+  });
+  it('expiry: an expired record reads "expired" (never verified); renew makes it verified again', async () => {
+    const db = await owned();
+    const SUPER = (await actorAs('SUPER_ADMIN', 'org-a'))!;
+    await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-1', expiresAt: inDays(1) }, deps(db));
+    const later = { ...deps(db), now: () => new Date(NOW.getTime() + 2 * 86400_000) };
+    expect((await readMemberSubscriptionEligibility('org-a', M1, later)).state).toBe('expired');
+    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-2', expiresAt: inDays(60) }, later)).toEqual({ ok: true });
+    expect((await readMemberSubscriptionEligibility('org-a', M1, later)).state).toBe('verified');
+    expect(db.t.salesnav_account_eligibility).toHaveLength(1);                                   // renewed in place (audited)
+  });
+  it('revoke -> unverified', async () => {
+    const db = await owned();
+    const SUPER = (await actorAs('SUPER_ADMIN', 'org-a'))!;
+    await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-1', expiresAt: inDays(30) }, deps(db));
+    expect(await revokeSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1 }, deps(db))).toEqual({ ok: true });
+    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).state).toBe('unverified');
+    expect(db.t.salesnav_account_eligibility[0]).toMatchObject({ revoked_by: SUPER_ID });
+  });
+  it('bounds: the evidence is a REFERENCE (no spaces, no @, <= 200), expiry after now and within 400 days; member owned', async () => {
+    const db = await owned();
+    const SUPER = (await actorAs('SUPER_ADMIN', 'org-a'))!;
+    for (const ref of ['', ' ', 'has space', 'someone@example.com', 'x'.repeat(201), 'line\nbreak']) {
+      expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: ref, expiresAt: inDays(30) }, deps(db))).toEqual({ ok: false, error: 'INVALID' });
+    }
+    for (const exp of [NOW.toISOString(), inDays(-1), inDays(401), 'not a date']) {
+      expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-1', expiresAt: exp }, deps(db))).toEqual({ ok: false, error: 'INVALID' });
+    }
+    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-b', memberId: M1, evidenceRef: 'SN-1', expiresAt: inDays(30) }, deps(db))).toEqual({ ok: false, error: 'NOT_OWNED' });
+    expect(db.t.salesnav_account_eligibility).toHaveLength(0);
+  });
+  it('a malformed or unreadable record is "unreadable" (never verified); another company sees unverified', async () => {
+    const db = await owned();
+    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(fakeDb({ failTable: 'salesnav_account_eligibility' })))).state).toBe('unreadable');
+    db.t.salesnav_account_eligibility.push({ organization_id: 'org-a', member_id: M1, provider: 'linkedin', product: 'sales_navigator',
+      mechanism: null, verified_at: NOW.toISOString(), expires_at: inDays(30), revoked_at: null });
+    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).state).toBe('unreadable');   // NULL mechanism
+    db.t.salesnav_account_eligibility[0].mechanism = 'super_admin_seat_evidence';
+    db.t.salesnav_account_eligibility[0].expires_at = 'garbage';
+    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).state).toBe('unreadable');
+    expect((await readMemberSubscriptionEligibility('org-b', M1, deps(db))).state).toBe('unverified');
   });
 });
 
@@ -462,5 +552,37 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
     expect(rb.indexOf('$guard$;')).toBeLessThan(rb.indexOf('DROP FUNCTION'));
     expect(rb).toMatch(/074 must be untouched/);
     expect(rb).toMatch(/PGOPTIONS='-c omnivyra\.snda_rollback_ack=discard-sn-allowance'/);
+  });
+  it('G-3: the eligibility record - mechanism CHECK (seat evidence only), verified_by, evidence_ref, verified_at, expires_at > verified_at', () => {
+    const t = sql.slice(sql.indexOf('CREATE TABLE IF NOT EXISTS public.salesnav_account_eligibility'), sql.indexOf('COMMENT ON TABLE public.salesnav_account_eligibility'));
+    expect(t).toMatch(/mechanism\s+text\s+NOT NULL[\s\S]*CHECK \(mechanism = 'super_admin_seat_evidence'\)/);
+    expect(t).toMatch(/verified_by\s+uuid\s+NOT NULL/);
+    expect(t).toMatch(/evidence_ref\s+text\s+NOT NULL/);
+    expect(t).toMatch(/verified_at\s+timestamptz\s+NOT NULL/);
+    expect(t).toMatch(/expires_at\s+timestamptz\s+NOT NULL/);
+    expect(t).toMatch(/CHECK \(expires_at > verified_at\)/);
+    // the account row no longer carries a self-declared eligibility category
+    const acct = sql.slice(sql.indexOf('CREATE TABLE IF NOT EXISTS public.salesnav_account_allowance'), sql.indexOf('COMMENT ON TABLE public.salesnav_account_allowance'));
+    expect(acct).not.toMatch(/eligibility_category/);
+  });
+  it('G-3: limits count an account eligible ONLY with an unrevoked, unexpired seat-evidence record', () => {
+    const lim = sql.slice(sql.indexOf('CREATE FUNCTION public.salesnav_allowance_limits'), sql.indexOf('CREATE FUNCTION public.salesnav_allowance_reserve'));
+    expect(lim).toMatch(/mechanism = 'super_admin_seat_evidence'/);
+    expect(lim).toMatch(/revoked_at IS NULL/);
+    expect(lim).toMatch(/expires_at > now\(\)/);
+  });
+  it('G-6: a replay is per usage day, and re-checks the account / company state', () => {
+    const body = sql.slice(sql.indexOf('CREATE FUNCTION public.salesnav_allowance_reserve'), sql.indexOf('CREATE FUNCTION public.salesnav_allowance_status'));
+    expect(body).toMatch(/r\.reservation_key = p_reservation_key AND r\.usage_day = p_usage_day/);
+    const replay = body.slice(body.indexOf('IF FOUND THEN'), body.indexOf('RETURN;', body.indexOf('IF FOUND THEN')) + 200);
+    expect(replay).toMatch(/v_lim\.refusal IS NOT NULL/);
+    expect(sql).toMatch(/CONSTRAINT salesnav_allowance_reservations_pkey PRIMARY KEY \(organization_id, reservation_key, usage_day\)/);
+  });
+  it('G-5: the rollback locks in the reserve's order - usage, then reservations, then config and audit', () => {
+    const lock = rb.slice(rb.indexOf('LOCK TABLE'), rb.indexOf('IN ACCESS EXCLUSIVE MODE'));
+    const order = ['salesnav_company_allowance_usage', 'salesnav_allowance_reservations', 'salesnav_account_eligibility',
+      'salesnav_account_allowance', 'salesnav_company_allowance', 'salesnav_allowance_policy', 'salesnav_allowance_config_audit'].map((t) => lock.indexOf(`public.${t}`));
+    expect(order.every((i) => i > 0)).toBe(true);
+    expect([...order].sort((x, y) => x - y)).toEqual(order);
   });
 });

@@ -9,7 +9,9 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
   const t: Record<string, Row[]> = { salesnav_member_owner: [], salesnav_member_bindings: [], salesnav_extraction_runs: [], salesnav_daily_quota: [],
     // 20270316000050 (round32 Package G, the revised allowance): the configuration tables the admin service writes
     // (the counters, ledger and audit are written only inside the database functions, faked through rpc)
-    salesnav_allowance_policy: [], salesnav_company_allowance: [], salesnav_account_allowance: [] };
+    salesnav_allowance_policy: [], salesnav_company_allowance: [], salesnav_account_allowance: [],
+    // G-3: Super Admin seat evidence (the ONLY eligibility record)
+    salesnav_account_eligibility: [] };
   let seq = 0;
   const violation = (name: string, row: Row, self?: Row): string | null => {
     if (name === 'salesnav_member_owner' && t[name].some((r) => r.member_id === row.member_id)) return '23505';
@@ -22,6 +24,8 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
       && t[name].some((r) => r.member_id === row.member_id && OPEN.includes(r.status) && r.id !== row.id)) return '23505';
     // 20270316000050: the configuration primary keys
     if (name === 'salesnav_account_allowance' && t[name].some((r) => r !== row && r !== self && r.organization_id === row.organization_id
+      && r.member_id === row.member_id && r.provider === row.provider && r.product === row.product)) return '23505';
+    if (name === 'salesnav_account_eligibility' && t[name].some((r) => r !== row && r !== self && r.organization_id === row.organization_id
       && r.member_id === row.member_id && r.provider === row.provider && r.product === row.product)) return '23505';
     if (name === 'salesnav_company_allowance' && t[name].some((r) => r !== row && r !== self && r.organization_id === row.organization_id
       && r.provider === row.provider && r.product === row.product)) return '23505';

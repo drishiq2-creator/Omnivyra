@@ -17,7 +17,7 @@ import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/st
 import { salesNavSourceType, SALESNAV_SOURCE, parseSalesNavUrl } from '../../services/salesNav/contract';
 import { fromWire, toBatchRecord, translateSalesNavLead } from '../../services/salesNav/ingestAdapter';
 import { normalizeSalesNavLocation } from '../../services/salesNav/location';
-import { countryCodeOf } from '../../utils/countryNormalization';
+import { countryCodeOf, countryCodeOfName } from '../../utils/countryNormalization';
 import { makeScreen } from '../../services/prospectImportReview/screen';
 import { PERSON_ATTRIBUTE_COLUMNS } from '../../services/prospectIdentity/attributes';
 import { getLeadSourceAdapter } from '../../services/leadIngestion/registry';
@@ -56,6 +56,21 @@ describe('location: separate country / region / city through the EXISTING countr
     ['Somewhere, Unitedd States', { countryCode: null, region: null, city: null, confidence: 'none' }], // no fuzzy match
     ['Suite 5, 10 Main St, United States', { countryCode: null, region: null, city: null, confidence: 'none' }], // digits
     ['A, B, C, India', { countryCode: 'IN', region: null, city: null, confidence: 'low' }],             // >3 parts: country only
+    // G-1 (review of b332bae16): a US state CODE or NAME is never a country - only a full country NAME, last part
+    ['Los Angeles, CA', { countryCode: null, region: null, city: null, confidence: 'none' }],          // not Canada
+    ['Pittsburgh, PA', { countryCode: null, region: null, city: null, confidence: 'none' }],           // not Panama
+    ['Indianapolis, IN', { countryCode: null, region: null, city: null, confidence: 'none' }],         // not India
+    ['Atlanta, Georgia', { countryCode: null, region: null, city: null, confidence: 'none' }],         // the US state, not the country
+    ['Los Angeles, California', { countryCode: null, region: null, city: null, confidence: 'none' }],
+    ['India', { countryCode: 'IN', region: null, city: null, confidence: 'low' }],
+    ['IN', { countryCode: null, region: null, city: null, confidence: 'none' }],                       // a bare code: never
+    ['Austin, TX, US', { countryCode: null, region: null, city: null, confidence: 'none' }],           // a code in the last part: never
+    // controls
+    ['London, England, United Kingdom', { countryCode: 'GB', region: 'England', city: 'London', confidence: 'high' }],
+    ['Toronto, Ontario, Canada', { countryCode: 'CA', region: 'Ontario', city: 'Toronto', confidence: 'high' }],
+    ['Tbilisi, Georgia', { countryCode: null, region: null, city: null, confidence: 'none' }],        // indistinguishable from the US state: null
+    ['Georgia', { countryCode: null, region: null, city: null, confidence: 'none' }],                 // same: a US state name is never a country
+    ['Tbilisi, Tbilisi, Georgia', { countryCode: 'GE', region: 'Tbilisi', city: 'Tbilisi', confidence: 'high' }], // 3 parts: the country slot
   ])('%s', (text, want) => {
     expect(normalizeSalesNavLocation(text)).toEqual({ original: text, ...want });
   });
@@ -71,6 +86,11 @@ describe('location: separate country / region / city through the EXISTING countr
     expect(countryCodeOf('the United Kingdom')).toBe('GB');
     expect(countryCodeOf('UK')).toBe('GB');
     for (const v of ['United', 'States', 'Narnia', 'QQ', 'ZZ', '', null]) expect(countryCodeOf(v as never)).toBeNull();
+  });
+  it('G-1: countryCodeOfName takes a full country NAME only - never a 2-letter code', () => {
+    expect(countryCodeOfName('United States')).toBe('US');
+    expect(countryCodeOfName('the United Kingdom')).toBe('GB');
+    for (const v of ['US', 'us', 'CA', 'PA', 'IN', 'GB', 'UK', '', null]) expect(countryCodeOfName(v as never)).toBeNull();
   });
   it('the adapter claims only derived fields; the original stays in the raw evidence (its hash input unchanged)', () => {
     const hi = translateSalesNavLead(toBatchRecord(lead(wire('KEYloc00001')), 'extension'), ORG);
