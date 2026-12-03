@@ -570,3 +570,14 @@ describe('submitPage marks a run-ending refusal EXPLICITLY (89 R4): extra.closed
     expect(r.extra?.closed).toBeUndefined();
   });
 });
+
+// Mutation U6 (G delta2): at the handler a failed read and "none" both give run: null, so the store's own answer is
+// pinned here - a failed read is 'unreadable', never a confirmed "no closed run".
+describe('findRecentlyClosedRun: a failed read is "unreadable", never null', () => {
+  it('read failure -> "unreadable"; control: readable with nothing closed -> null', async () => {
+    const { findRecentlyClosedRun } = await import('../../services/salesNav/store');
+    const failing = { table: (n: string) => fakeDb({ failTable: n }).table(n), now: () => NOW };
+    expect(await findRecentlyClosedRun(ORG, M1, failing)).toBe('unreadable');
+    expect(await findRecentlyClosedRun(ORG, M1, { table: fakeDb().table, now: () => NOW })).toBeNull();
+  });
+});
