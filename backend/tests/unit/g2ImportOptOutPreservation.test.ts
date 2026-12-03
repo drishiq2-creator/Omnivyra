@@ -21,7 +21,7 @@ const ORG_B = '00000000-0000-4000-8000-0000000000bb';
 const EMAIL = 'dana@example.com';
 const PHONE = '+15550100000';
 
-interface Entry { companyId: string; channel: string; target: string; reason: string; active: boolean; metadata: Record<string, unknown>; createdAt?: string }
+interface Entry { companyId: string; channel: string; target: string; reason: string; active: boolean; metadata: Record<string, unknown>; createdAt?: string; store?: 'canonical' | 'legacy' }
 
 const norm = (t: string) => t.trim().toLowerCase();
 const key = (c: string, ch: string, t: string) => `${c}|${ch}|${norm(t)}`;
@@ -41,7 +41,7 @@ function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boole
     const channel = input.channel ?? '*';
     store.set(key(input.companyId, channel, input.target), {
       companyId: input.companyId, channel, target: norm(input.target), reason: input.reason, active: true, metadata: input.metadata ?? {},
-      createdAt: `written-${++writeSeq}`,
+      createdAt: `written-${++writeSeq}`, store: 'canonical',
     });
     return opts.suppressionIncomplete
       ? { id: null, canonicalId: 'g-1', legacyRecorded: false, legacyError: 'legacy_write_failed', complete: false }
@@ -54,7 +54,8 @@ function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boole
     if (opts.readAnswer) return opts.readAnswer();
     if (opts.readFailsClosed) return { suppressed: true, reason: 'governance_lookup_failed_failclosed', store: 'canonical' };
     const hit = [...store.values()].find((e) => e.active && e.companyId === companyId && (e.channel === '*' || e.channel === channel) && e.target === norm(target));
-    return hit ? { suppressed: true, reason: hit.reason } : { suppressed: false };
+    // Seeded rows default to the LEGACY store (a suppression_entries row), like the dsar/legal_hold rows of today.
+    return hit ? { suppressed: true, reason: hit.reason, store: hit.store ?? 'legacy' } : { suppressed: false };
   });
   const releaseSuppression = jest.fn(async (companyId: string, channel: string, target: string) => {
     const e = store.get(key(companyId, channel, target));
@@ -170,7 +171,7 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
     const t = load();
     await ingest(t.orch, ORG_A, [row({ consentWithdrawn: '1' })]);
     expect(t.addSuppression).toHaveBeenCalledWith(expect.objectContaining({ reason: 'consent_withdrawn', channel: '*' }));
-    expect((await t.isSuppressed(ORG_A, 'email', EMAIL))).toEqual({ suppressed: true, reason: 'consent_withdrawn' });
+    expect((await t.isSuppressed(ORG_A, 'email', EMAIL))).toMatchObject({ suppressed: true, reason: 'consent_withdrawn' });
   });
 
   it('suppression write FAILS -> record refused suppression_write_failed; no prospect, no provenance, no identity', async () => {
@@ -361,7 +362,7 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
 
     it('a TEMPORARY restriction (deferred) does not stand in for an opt-out -> the opt-out is still recorded', async () => {
       const t = load();
-      t.store.set(key(ORG_A, '*', EMAIL), { ...DSAR, reason: 'deferred', metadata: {} });
+      t.store.set(key(ORG_A, '*', EMAIL), { ...DSAR, reason: 'deferred', metadata: {}, store: 'canonical' });
       expect((await t.isSuppressed(ORG_A, '*', EMAIL)).reason).toBe('deferred');          // scenario exists
       await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
       expect(t.addSuppression).toHaveBeenCalledWith(expect.objectContaining({ channel: '*', target: EMAIL, reason: 'unsubscribe' }));
@@ -408,6 +409,81 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
       expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'suppression_write_failed' });
       expect(t.addSuppression).not.toHaveBeenCalled();
       expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
+    });
+  });
+  describe('C-1: only an OBJECTION or do-not-contact covers an import opt-out (allow-list)', () => {
+    const seed = (t: ReturnType<typeof load>, reason: string, store: 'canonical' | 'legacy') =>
+      t.store.set(key(ORG_A, '*', EMAIL), { companyId: ORG_A, channel: '*', target: EMAIL, reason, active: true, metadata: { origin: 'seed' }, createdAt: 'seeded', store });
+
+    it.each([
+      ['canonical bounce_hard (a broken address a correction fixes)', 'bounce_hard', 'canonical'],
+      ['canonical invalid_contact (our data is wrong, not their refusal)', 'invalid_contact', 'canonical'],
+      ['legacy bounce', 'bounce', 'legacy'],
+      ['an UNKNOWN canonical type', 'some_future_type', 'canonical'],
+      ['an UNKNOWN legacy reason', 'some_future_reason', 'legacy'],
+    ] as const)('existing %s -> the opt-out is STILL written', async (_l, reason, store) => {
+      const t = load();
+      seed(t, reason, store);
+      expect(await t.isSuppressed(ORG_A, '*', EMAIL)).toMatchObject({ suppressed: true, reason, store });   // scenario exists
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(r.outcomes[0].ok).toBe(true);
+      expect(t.addSuppression).toHaveBeenCalledWith(expect.objectContaining({ companyId: ORG_A, channel: '*', target: EMAIL, reason: 'unsubscribe' }));
+      expect(r.outcomes[0].suppressionsPreserved).toBeUndefined();
+    });
+
+    it.each([
+      ['canonical unsubscribe', 'unsubscribe', 'canonical'],
+      ['canonical consent_withdrawn', 'consent_withdrawn', 'canonical'],
+      ['canonical complaint', 'complaint', 'canonical'],
+      ['canonical dnc_permanent', 'dnc_permanent', 'canonical'],
+      ['legacy dsar (erasure)', 'dsar', 'legacy'],
+      ['legacy legal_hold', 'legal_hold', 'legacy'],
+      ['legacy manual (explicit do-not-contact)', 'manual', 'legacy'],
+      ['legacy unsubscribe', 'unsubscribe', 'legacy'],
+    ] as const)('CONTROL: existing %s -> preserved untouched, nothing written for it', async (_l, reason, store) => {
+      const t = load();
+      seed(t, reason, store);
+      const before = { ...t.store.get(key(ORG_A, '*', EMAIL)) };
+      const r = await ingest(t.orch, ORG_A, [row({ emailOptOut: 'yes' })]);
+      expect(r.outcomes[0]).toMatchObject({ ok: true, suppressionsPreserved: 1 });
+      expect(t.addSuppression).not.toHaveBeenCalled();
+      expect(t.store.get(key(ORG_A, '*', EMAIL))).toEqual(before);
+    });
+
+    it('canonical dnc_channel on the SAME channel covers that channel (control for the channel-specific DNC)', async () => {
+      const t = load();
+      t.store.set(key(ORG_A, 'email', EMAIL), { companyId: ORG_A, channel: 'email', target: EMAIL, reason: 'dnc_channel', active: true, metadata: {}, createdAt: 'seeded', store: 'canonical' });
+      const r = await ingest(t.orch, ORG_A, [row({ emailOptOut: 'yes' })]);
+      expect(r.outcomes[0]).toMatchObject({ ok: true, suppressionsPreserved: 1 });
+      expect(t.addSuppression).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('C-2: a variant opt-out key is REFUSED, never silently ignored', () => {
+    it.each([
+      'opt_out', 'OptOut', 'optout', 'Opt-Out', 'opt out', 'email_opt_out', 'EmailOptOut', 'phone_opt_out',
+      'unsubscribed', 'unsubscribe', 'Unsubscribed', 'doNotContact', 'do_not_contact', 'Do Not Contact', 'DoNotContact',
+      'consent_withdrawn', 'ConsentWithdrawn', 'dnc', 'DNC', 'HasOptedOutOfEmail', 'Unsubscribed from all email',
+    ])('key %p -> row refused, the key and the four accepted fields named; nothing written or created', async (k) => {
+      const t = load();
+      const r = await ingest(t.orch, ORG_A, [row({ [k]: true })]);
+      expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'normalization_failed' });
+      expect(r.outcomes[0].error).toContain(`'${k}'`);
+      for (const f of ['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn']) expect(r.outcomes[0].error).toContain(f);
+      expect(t.addSuppression).not.toHaveBeenCalled();
+      expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
+    });
+
+    it.each(['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn'])('CONTROL: the exact field %p is accepted', async (f) => {
+      const t = load();
+      expect((await ingest(t.orch, ORG_A, [row({ [f]: 'yes' })])).outcomes[0].ok).toBe(true);
+    });
+
+    it('CONTROL: an unrelated extra column is still accepted (and, on csv, reported as ignored)', async () => {
+      const t = load();
+      const r = await ingest(t.orch, ORG_A, [row({ Notes: 'met at a conference', 'Lead Owner': 'sam' })]);
+      expect(r.outcomes[0].ok).toBe(true);
+      if (source === 'csv') expect(r.outcomes[0].ignoredColumns).toEqual(['Notes', 'Lead Owner']);
     });
   });
 });

@@ -120,6 +120,23 @@ describe.each(ROUTES)('/api/lead-ingestion/%s - the per-company prospect_import 
     expect(res._json.reason).toBe('schema_not_ready');
   });
 
+  it('F-5: schema_not_ready does NOT tell a company that HOLDS prospect_import that import "is not enabled"', async () => {
+    delete process.env.PI_LDB_SCHEMA_READY;
+    // scenario: this company's flag is ON - only the platform switch is off
+    evaluateFeatureFlag.mockResolvedValue({ enabled: true, reason: 'flag_enabled_full_rollout' });
+    const res = await call();
+    expect(res._status).toBe(404);
+    expect(res._json).toEqual({
+      error: "Prospect import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.",
+      code: 'PROSPECT_IMPORT_DISABLED',
+      reason: 'schema_not_ready',
+    });
+    // CONTROL: a closed company flag still answers the plain "not enabled" message.
+    process.env.PI_LDB_SCHEMA_READY = 'true';
+    evaluateFeatureFlag.mockResolvedValue({ enabled: false, reason: 'no_flag_row' });
+    expect((await call())._json.error).toBe('Prospect import is not enabled.');
+  });
+
   it('tenant lead-ingestion gate closed -> the EXISTING LEAD_INGESTION_DISABLED contract, flag never read', async () => {
     tenantIngestionAllowed = false;
     const res = await call();
