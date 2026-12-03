@@ -74,6 +74,62 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
     }
   });
 
+  /**
+   * G delta-2 (E1 aria-pressed toggles, E2 a checkbox engine toggle): EVERY interactive element in Extension sessions is
+   * on an allowlist - buttons by exact accessible name, radios by product value, the one admin combobox "Person" - and
+   * nothing else (no checkbox, textbox, switch or focusable widget). Page-wide: no checkbox once the ack is accepted.
+   */
+  const SESSION_BUTTONS = new Set([
+    'Sign out my extension sessions', "Revoke a user's extension sessions", 'Revoke all extension sessions in this company',
+    'Confirm', 'Cancel', 'Try again', 'Retry',
+  ]);
+  const INTERACTIVE = 'button, input, select, textarea, a[href], [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="textbox"], [role="slider"], [role="tab"], [role="menuitem"], [tabindex], [contenteditable="true"]';
+  function assertSessionsAllowlist(admin: boolean) {
+    const sessions = screen.getByTestId('extension-sessions');
+    for (const el of Array.from(sessions.querySelectorAll<HTMLElement>(INTERACTIVE))) {
+      const tag = el.tagName.toLowerCase();
+      const type = (el as HTMLInputElement).type;
+      if (tag === 'button') {
+        expect(el.getAttribute('role')).toBeNull();
+        expect(el.hasAttribute('aria-pressed')).toBe(false);
+        expect(SESSION_BUTTONS.has((el.textContent ?? '').trim())).toBe(true);
+      } else if (tag === 'input' && type === 'radio') {
+        expect(['both', 'salesnav', 'linkedin_engagement']).toContain((el as HTMLInputElement).value);
+        expect((el as HTMLInputElement).name).toBe(`revoke-product-${COMPANY}`);
+        expect(el.closest('fieldset')?.querySelector('legend')?.textContent).toBe('Which extension');
+      } else if (tag === 'select') {
+        expect(admin).toBe(true);
+        expect(el.getAttribute('aria-label')).toBe('Person');
+      } else {
+        throw new Error(`unexpected interactive element in Extension sessions: <${tag}${type ? ` type=${type}` : ''}> ${el.outerHTML.slice(0, 120)}`);
+      }
+    }
+    expect(within(sessions).queryAllByRole('checkbox')).toHaveLength(0);
+    expect(within(sessions).queryAllByRole('textbox')).toHaveLength(0);
+    expect(within(sessions).queryAllByRole('switch')).toHaveLength(0);
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0);              // page-wide, ack accepted
+  }
+  it.each([false, true])('G delta-2: Extension sessions holds only allowlisted controls (admin=%p), also with the dialog open', async (admin) => {
+    mockApiFetch.mockImplementation(async (u: string) => (String(u).startsWith('/api/company/users')
+      ? json(200, { users: [{ user_id: 'bbbbbbbb-2222-4333-8444-555555555555', name: 'Bob', email: 'bob@example.com', status: 'active' }] })
+      : json(200, SETUP)));
+    render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin={admin} />);
+    await screen.findByRole('button', { name: 'Extract' });
+    const sessions = screen.getByTestId('extension-sessions');
+    if (admin) await within(sessions).findByRole('combobox', { name: 'Person' });
+    // control: the expected buttons ARE there (the allowlist is not vacuous)
+    const names = within(sessions).getAllByRole('button').map((b) => b.textContent?.trim()).sort();
+    expect(names).toEqual((admin
+      ? ['Sign out my extension sessions', "Revoke a user's extension sessions", 'Revoke all extension sessions in this company']
+      : ['Sign out my extension sessions']).sort());
+    expect(within(sessions).getAllByRole('radio')).toHaveLength(3);
+    assertSessionsAllowlist(admin);
+    fireEvent.click(within(sessions).getByRole('button', { name: 'Sign out my extension sessions' }));
+    await within(sessions).findByRole('dialog');
+    expect(within(sessions).getByRole('button', { name: 'Confirm' })).toBeInTheDocument();
+    assertSessionsAllowlist(admin);
+  });
+
   it('Extract posts { url } only to /api/salesnav/extractions and shows the engine chosen and why', async () => {
     mockApiFetch
       .mockResolvedValueOnce(json(200, SETUP))

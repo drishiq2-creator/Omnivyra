@@ -3,7 +3,8 @@
  *
  * Uses the EXISTING POST /api/extension-sessions/revoke (no second mechanism) through extensionSessionRevokeClient:
  *   - everyone: "Sign out my extension sessions" (scope self);
- *   - Company Admins (CompanyContext.isAdmin, passed in by the page): one member (scope user, picked from the existing
+ *   - Company Admins (the page passes canSeeRevokeAdminControls(userRole, user.userId) - the revoke route's role set
+ *     minus the synthetic legacy super-admin role): one member (scope user, picked from the existing
  *     GET /api/company/users) or the whole company (scope company). Hiding them is a convenience only: the server
  *     re-checks the role and a 403 renders as a plain sentence;
  *   - one product choice for every action: Sales Navigator, LinkedIn Engagement, or both (product omitted);
@@ -130,7 +131,7 @@ async function loadMembers(companyId: string): Promise<Member[] | null> {
 
 export interface ExtensionSessionRevokeControlsProps {
   companyId: string;
-  /** CompanyContext.isAdmin for the selected company. Display only: the server is the authority. */
+  /** canSeeRevokeAdminControls for the selected company (computed by the page). Display only: the server is the authority. */
   isCompanyAdmin: boolean;
 }
 

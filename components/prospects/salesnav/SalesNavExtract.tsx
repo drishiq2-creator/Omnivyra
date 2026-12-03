@@ -80,7 +80,7 @@ export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { rec
 export const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
 export const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
-/** isCompanyAdmin: CompanyContext.isAdmin (display only - D5 revoke controls; the server re-checks the role). */
+/** isCompanyAdmin: the page's canSeeRevokeAdminControls (display only - D5 revoke controls; the server re-checks the role). */
 export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: { companyId: string; isCompanyAdmin?: boolean }) {
   const [setup, setSetup] = useState<SalesNavSetup | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);

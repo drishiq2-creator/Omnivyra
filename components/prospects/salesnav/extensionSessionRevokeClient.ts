@@ -31,6 +31,11 @@ export function isRevokeAdminRole(role: string | null | undefined): boolean {
  * SYNTHETIC 'SUPER_ADMIN' for every company, with CompanyContext user.userId 'legacy_super_admin'. It is no membership,
  * and the revoke route refuses that session (BRIDGE_NOT_TENANT), so its admin controls are hidden. This is the only
  * synthetic role identified on this client; any other role is still re-checked by the server (403 rendered plainly).
+ *
+ * Who rewrites which role (G delta-2): the SERVER (company-profile mode=list, normalizeListRole, index.ts:234) rewrites
+ * only 'ADMIN' to 'COMPANY_ADMIN'. The CLIENT's normalizeCompanyRole (CompanyContext.tsx:86-93) rewrites 'ADMIN' and
+ * 'SUPER_ADMIN' to 'COMPANY_ADMIN' on the normal (Supabase session) path. The legacy cookie path
+ * (loadContentArchitectContext) stores roles raw, which is how a synthetic 'SUPER_ADMIN' reaches userRole.
  */
 export const LEGACY_SUPER_ADMIN_USER_ID = 'legacy_super_admin';
 export function canSeeRevokeAdminControls(who: { userRole: string | null | undefined; userId: string | null | undefined }): boolean {

@@ -182,6 +182,9 @@ describe('F-4: a revoke in flight across a company switch', () => {
 // G delta-1 F5-a: the role SET equals the server's, but a legacy platform super-admin session gets a SYNTHETIC
 // SUPER_ADMIN for every company (company-profile mode=list legacy branch; CompanyContext user.userId
 // 'legacy_super_admin'). The server refuses that session (BRIDGE_NOT_TENANT), so its admin controls are hidden.
+// On the normal path the CLIENT's normalizeCompanyRole (CompanyContext.tsx:86-93) rewrites SUPER_ADMIN (and ADMIN) to
+// COMPANY_ADMIN - the server's company-profile list only rewrites ADMIN - so the "real member whose role is
+// SUPER_ADMIN" control below is a unit-level control of canSeeRevokeAdminControls, not a path the context produces.
 describe("F-5: the admin controls follow the server's role set (a synthetic legacy super-admin role excluded)", () => {
   it('REVOKE_ADMIN_ROLES equals ADMIN_ROLES in pages/api/extension-sessions/revoke.ts', () => {
     const src = readFileSync(path.join(__dirname, '../../../pages/api/extension-sessions/revoke.ts'), 'utf8');

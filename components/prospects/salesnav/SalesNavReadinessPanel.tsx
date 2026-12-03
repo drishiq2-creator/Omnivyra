@@ -84,7 +84,7 @@ export interface SalesNavReadinessPanelProps {
   readiness: SalesNavReadiness | undefined;
   /** setup.bound (null = could not be read). */
   bound: boolean | null;
-  /** CompanyContext.isAdmin: shows the Company Admin revoke controls (display only; the server re-checks the role). */
+  /** canSeeRevokeAdminControls (from the page): shows the Company Admin revoke controls (display only; the server re-checks the role). */
   isCompanyAdmin?: boolean;
   /** Tests only. */
   probe?: typeof requestProductExtensionStatus;
