@@ -4,7 +4,8 @@
  *
  *   POST /api/salesnav/bind                 { memberId }   the extension ATTESTS the logged-in member (b3: path 2)
  *   POST /api/salesnav/runs/open            {}             the user's open run, or { run: null }
- *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run }
+ *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run,
+ *                                                            member_remaining_today, company_remaining_today, company_cap }
  *   POST /api/salesnav/runs/:id/next        { attestedMemberId }   the SERVER decides; the 'read' answer is SIGNED
  *   POST /api/salesnav/runs/:id/pages       { pageIndex, finalUrl, outcome, ... leads, reader_version, attestedMemberId }
  *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code, pageDisposition? }
@@ -50,7 +51,7 @@ import {
 } from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { evaluateExecutionGovernance, type SalesNavGovernance } from '../../services/automationControlPlane/executionGovernance';
-import { consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { companyQuotaToday, consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
 import {
   evaluateExtensionProviderEvidence, extensionAttestationRequired,
@@ -309,19 +310,27 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
   const gate = await (deps.gate ?? salesNavRouteGate)(a.ctx, 'extension');
   const member = await a.store.memberFor!(a.ctx.organizationId, a.s.userId, 'extension');
   const cap = resolveDailyCap(undefined);
-  let remaining: number | null = null;
+  let memberRemaining: number | null = null;
+  let companyRemaining: number | null = null;
+  let companyCap: number | null = null;
   let run: ReturnType<typeof toRunStatusView> | null = null;
   if (typeof member === 'string') {
     const used = await consumedToday(member, a.store);
     // unreadable -> null, NEVER shown as a full cap
-    remaining = used === 'unreadable' ? null : Math.max(0, cap - used);
+    memberRemaining = used === 'unreadable' ? null : Math.max(0, cap - used);
+    // section 6.1: the company-wide ceiling (every member and engine of the company together)
+    const company = await companyQuotaToday(a.ctx.organizationId, a.store);
+    if (company !== 'unreadable') { companyCap = company.cap; companyRemaining = Math.max(0, company.cap - company.consumed); }
     const open = await findOpenRun(a.ctx.organizationId, member, a.store);
     if (open && open !== 'unreadable') run = toRunStatusView(open, a.now);
   }
+  // the STRICTEST limit is what can be read; either count unreadable -> null (never the other figure, never a full cap)
+  const remaining = memberRemaining === null || companyRemaining === null ? null : Math.min(memberRemaining, companyRemaining);
   return res.status(200).json({
     enabled: gate.allowed, gateReason: gate.reason,
     bound: member === 'unreadable' ? null : member !== null,
     remaining_today: remaining, cap, run,
+    member_remaining_today: memberRemaining, company_remaining_today: companyRemaining, company_cap: companyCap,
   });
 }
 

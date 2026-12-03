@@ -1,7 +1,8 @@
 /**
  * Sales Navigator SHARED CONTRACT - the server-side store (c6). Implements the contract's member binding, run
  * lifecycle and quota reservation against migrations 073 (salesnav_member_owner / salesnav_member_bindings /
- * salesnav_extraction_runs) and 074 (salesnav_consume_daily_quota). Route owners (a9 extension, 89 RPA, c6 API
+ * salesnav_extraction_runs), 074 (salesnav_daily_quota) and 20270316000040 (salesnav_consume_member_company_quota:
+ * the member cap AND the company-wide ceiling, consumed atomically). Route owners (a9 extension, 89 RPA, c6 API
  * vendors) CALL these; they never write the tables.
  *
  * Rules held here, for every transport:
@@ -19,7 +20,7 @@ import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import { emitRunTransition } from '../orchestration/distributed/domain/browserExtractionRunEvents';
 import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
-  parseSalesNavUrl, resolveDailyCap, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
+  parseSalesNavUrl, resolveCompanyDailyCap, resolveDailyCap, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
   type SalesNavCallerContext, type SalesNavResumableStatus, type SalesNavRunStatus, type SalesNavTerminalStatus,
   type SalesNavTransport, type SalesNavUrlKind, type SalesNavUrlRefusal,
 } from './contract';
@@ -27,7 +28,14 @@ import {
 const OWNER = 'salesnav_member_owner';
 const BINDINGS = 'salesnav_member_bindings';
 const RUNS = 'salesnav_extraction_runs';
-const CONSUME = 'salesnav_consume_daily_quota';
+/**
+ * 20270316000040 (section 6.1): consumes the 074 per-member count AND the company-wide count in ONE transaction, the
+ * strictest remaining winning. The member-only 074 function is NOT a fallback: it cannot see the company ceiling, so a
+ * missing combined function (migration not applied) grants 0 like any other error.
+ */
+const CONSUME = 'salesnav_consume_member_company_quota';
+const COMPANY_QUOTA = 'salesnav_company_daily_quota';
+const COMPANY_CAP_SETTING = 'salesnav_company_daily_cap_setting';
 /** 073's bound on seen_lead_keys. */
 export const MAX_SEEN_LEAD_KEYS = 10_000;
 
@@ -604,11 +612,12 @@ export async function closeSalesNavRun(
 // -- quota ------------------------------------------------------------------------------------------------------
 
 /**
- * Reserve up to `requested` reads of the member's daily cap. The member must be bound for the transport by a user of
- * the company; the database additionally requires the company to OWN it (074). All-or-nothing per call, so a refusal
- * with some remaining is retried ONCE with exactly that. ANY error grants 0 (never "unknown means allow").
- * The cap: the company setting via resolveDailyCap - no setting store exists yet, so it is the default 150 (an
- * ABSENT setting is the default by rule; an UNREADABLE one would refuse).
+ * Reserve up to `requested` reads of the member's daily cap AND the company's daily ceiling (section 6.1), in one
+ * atomic database call. The member must be bound for the transport by a user of the company; the database additionally
+ * requires the company to OWN it (074). All-or-nothing per call, so a refusal with some remaining (the STRICTEST of the
+ * two remainders) is retried ONCE with exactly that. ANY error grants 0 (never "unknown means allow").
+ * The member cap: resolveDailyCap - no member setting store exists yet, so it is the default 150. The company ceiling
+ * is read by the database itself (setting 1..600, absent = 300), in the same transaction as the consume.
  */
 export async function reserveSalesNavQuota(
   ctx: SalesNavCallerContext,
@@ -698,6 +707,23 @@ export async function findOpenRun(org: string, member: string, deps: SalesNavSto
     .in('status', [...SALESNAV_OPEN_STATUSES]).limit(1));
   if (!rows) return 'unreadable';
   return (rows[0] as unknown as SalesNavRunRow | undefined) ?? null;
+}
+
+/**
+ * The company's count today (UTC) and its ceiling (the setting, or the default 300 when no row): for display only -
+ * the reservation decides in the database. Either read failing -> 'unreadable', never the default or a full ceiling.
+ */
+export async function companyQuotaToday(org: string, deps: SalesNavStoreDeps = {}): Promise<{ consumed: number; cap: number } | 'unreadable'> {
+  const table = deps.table ?? ownedDbTable;
+  const day = utcDay((deps.now ?? (() => new Date()))());
+  let used: Array<Record<string, unknown>> | null; let setting: Array<Record<string, unknown>> | null;
+  try {
+    used = rowsOf(await table(COMPANY_QUOTA).select('consumed').eq('organization_id', org).eq('usage_day', day).limit(1));
+    setting = rowsOf(await table(COMPANY_CAP_SETTING).select('daily_cap').eq('organization_id', org).limit(1));
+  } catch { return 'unreadable'; }
+  if (!used || !setting) return 'unreadable';
+  const c = used[0]?.consumed;
+  return { consumed: typeof c === 'number' ? c : 0, cap: resolveCompanyDailyCap(setting[0]?.daily_cap) };
 }
 
 /** Today's (UTC) consumed count for a member the CALLER has bound: a number (0 when no row), or 'unreadable'. */

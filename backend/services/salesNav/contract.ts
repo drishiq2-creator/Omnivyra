@@ -54,6 +54,23 @@ export function resolveDailyCap(companySetting: unknown): number {
   return n;
 }
 
+/**
+ * COMPANY-WIDE daily ceiling (section 6.1, owner-approved 2026-12-03): every member and engine of one company together,
+ * per UTC day. Default 300, configurable per company by a platform admin, HARD MAX 600. The strictest of the member cap
+ * and this ceiling wins. The database is the authority (20270316000040 salesnav_consume_member_company_quota reads the
+ * setting itself, CHECK 1..600); these constants mirror it for display. Internal ceilings only: they authorise nothing,
+ * and any provider restriction takes precedence.
+ */
+export const DEFAULT_SALESNAV_COMPANY_DAILY_CAP = 300;
+export const MAX_SALESNAV_COMPANY_DAILY_CAP = 600;
+
+/** The company's effective ceiling: an integer setting in 1..600 is honoured; anything else is the default 300. */
+export function resolveCompanyDailyCap(companySetting: unknown): number {
+  const n = typeof companySetting === 'number' ? companySetting : Number.NaN;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_SALESNAV_COMPANY_DAILY_CAP) return DEFAULT_SALESNAV_COMPANY_DAILY_CAP;
+  return n;
+}
+
 // -- 1. the lead (wire shape) ------------------------------------------------------------------------------------
 // FIELD POLICY (owner via b3, 2026-11-20): a route maps ONLY what the Sales Navigator page actually SHOWS (name,
 // title, company, location, ...). INDUSTRY, REVENUE and other firmographics are NOT extracted or inferred here -
