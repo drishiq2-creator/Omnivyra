@@ -279,3 +279,104 @@ describe('arguments and privileges', () => {
     }
   });
 });
+
+describe('L-4: a count row that cannot be read is an EXCEPTION, never a skipped limit (least() ignores NULL)', () => {
+  // A BEFORE INSERT trigger that swallows the insert leaves NO row to lock: the locked read returns NULL. Without the
+  // guard, least(member_remaining, NULL) = member_remaining and the company count is silently skipped.
+  async function withSwallowingTrigger(table: string, body: () => Promise<void>): Promise<void> {
+    await db.query('BEGIN');
+    try {
+      await db.query(`CREATE FUNCTION pg_temp.sncc_swallow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`);
+      await db.query(`CREATE TRIGGER sncc_swallow BEFORE INSERT ON public.${table} FOR EACH ROW EXECUTE FUNCTION pg_temp.sncc_swallow()`);
+      await body();
+    } finally {
+      await db.query('ROLLBACK');
+    }
+  }
+
+  it('no company row -> the consume RAISES (nothing granted)', async () => {
+    await withSwallowingTrigger('salesnav_company_daily_quota', async () => {
+      // scenario: the company row really is absent and cannot be created
+      expect((await db.query('SELECT count(*)::int n FROM public.salesnav_company_daily_quota WHERE organization_id = $1', [ORG_A])).rows[0].n).toBe(0);
+      expect(await codeOf(consume(db, ORG_A, M1, 1))).toBe('P0001');
+    });
+  });
+
+  it('no member row -> the consume RAISES (nothing granted)', async () => {
+    await withSwallowingTrigger('salesnav_daily_quota', async () => {
+      expect(await codeOf(consume(db, ORG_A, M1, 1))).toBe('P0001');
+    });
+  });
+
+  it('control: with the rows creatable, the same consume is granted', async () => {
+    await db.query('BEGIN');
+    try {
+      expect((await consume(db, ORG_A, M1, 1)).rows[0]).toMatchObject({ granted: 1 });
+    } finally {
+      await db.query('ROLLBACK');
+    }
+  });
+});
+
+describe('M-1: the rollback REFUSES while it would discard company settings or recent usage', () => {
+  // The rollback file's own statements, run inside an outer transaction that is ALWAYS rolled back (the shared CI
+  // database keeps its objects). BEGIN/COMMIT are stripped; everything else is executed as written.
+  const fs = require('fs') as typeof import('fs');
+  const path = require('path') as typeof import('path');
+  const body = (fs.readFileSync(path.join(process.cwd(), 'supabase/migrations/rollbacks/salesnav_company_daily_cap_rollback.sql'), 'utf8') as string)
+    .replace(/--[^\n]*/g, '').replace(/^\s*BEGIN;\s*$/m, '').replace(/^\s*COMMIT;\s*$/m, '');
+  const todayUtc = `(now() AT TIME ZONE 'UTC')::date`;
+  const exists = async () => (await db.query(`SELECT to_regclass('public.salesnav_company_daily_quota') IS NOT NULL a,
+      to_regclass('public.salesnav_company_daily_cap_setting') IS NOT NULL b,
+      to_regprocedure('public.salesnav_consume_member_company_quota(uuid, text, date, integer, integer)') IS NOT NULL c`)).rows[0];
+
+  async function rollbackWith(setup: string[], ack?: string): Promise<{ code: string; message: string; after: Record<string, boolean> }> {
+    await db.query('BEGIN');
+    try {
+      await db.query('DELETE FROM public.salesnav_company_daily_quota');
+      await db.query('DELETE FROM public.salesnav_company_daily_cap_setting');
+      for (const s of setup) await db.query(s, s.includes('$1') ? [ORG_A] : []);
+      if (ack !== undefined) await db.query(`SELECT set_config('omnivyra.sncc_rollback_ack', $1, true)`, [ack]);
+      await db.query('SAVEPOINT rb');
+      let code = 'ok'; let message = '';
+      try { await db.query(body); } catch (e) { code = (e as { code?: string }).code ?? 'error'; message = String((e as Error).message); await db.query('ROLLBACK TO SAVEPOINT rb'); }
+      return { code, message, after: await exists() };
+    } finally {
+      await db.query('ROLLBACK');
+    }
+  }
+  const SETTING = `INSERT INTO public.salesnav_company_daily_cap_setting (organization_id, daily_cap) VALUES ($1, 50)`;
+  const usage = (dayExpr: string, n: number) =>
+    `INSERT INTO public.salesnav_company_daily_quota (organization_id, usage_day, consumed) VALUES ($1, ${dayExpr}, ${n})`;
+
+  it('a company SETTING exists -> refused, nothing dropped', async () => {
+    const r = await rollbackWith([SETTING]);
+    expect(r.code).toBe('P0001');
+    expect(r.message).toMatch(/sncc_rollback_ack/);
+    expect(r.after).toEqual({ a: true, b: true, c: true });
+  });
+
+  it("TODAY's (UTC) usage > 0 -> refused", async () => {
+    expect((await rollbackWith([usage(todayUtc, 5)])).code).toBe('P0001');
+  });
+
+  it("YESTERDAY's (UTC) usage > 0 -> refused", async () => {
+    expect((await rollbackWith([usage(`${todayUtc} - 1`, 5)])).code).toBe('P0001');
+  });
+
+  it('a WRONG acknowledgement value -> still refused', async () => {
+    expect((await rollbackWith([SETTING], 'yes')).code).toBe('P0001');
+  });
+
+  it('control: empty tables -> the rollback drops everything', async () => {
+    expect(await rollbackWith([])).toMatchObject({ code: 'ok', after: { a: false, b: false, c: false } });
+  });
+
+  it('control: only OLD usage (3 days ago) and a zero row today -> the rollback proceeds', async () => {
+    expect(await rollbackWith([usage(`${todayUtc} - 3`, 40), usage(todayUtc, 0)])).toMatchObject({ code: 'ok', after: { a: false, b: false, c: false } });
+  });
+
+  it("the explicit acknowledgement 'discard-company-caps' -> proceeds despite a setting and today's usage", async () => {
+    expect(await rollbackWith([SETTING, usage(todayUtc, 5)], 'discard-company-caps')).toMatchObject({ code: 'ok', after: { a: false, b: false, c: false } });
+  });
+});

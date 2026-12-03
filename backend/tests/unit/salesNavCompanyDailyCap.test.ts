@@ -92,8 +92,29 @@ describe('reserveSalesNavQuota consumes the member AND company counts in ONE dat
       : { data: [{ granted: 25, consumed: 25, remaining: 125 }], error: null, status: 200 }));
     // scenario exists: the combined function IS what is asked for
     expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25 }, deps(db, { rpc })))
-      .toEqual({ granted: 0, remaining: 0 });
+      .toEqual({ granted: 0, remaining: 0, unavailable: 'quota_function_unavailable' });
     expect(rpc.mock.calls.map((c) => c[0])).toEqual([COMBINED]);
+  });
+
+  // G review I-1: the missing function is told apart from "the limit is reached" (the loop closes the run
+  // refused/quota_unreadable instead of pausing it for today's limit).
+  it.each([
+    ['PGRST202', { code: 'PGRST202', message: 'Could not find the function' }, 404],
+    ['42883', { code: '42883', message: 'function does not exist' }, 404],
+  ])('a missing function (%s) is reported as unavailable', async (_l, error, status) => {
+    const db = await bound();
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 5 },
+      deps(db, { rpc: async () => ({ data: null, error, status }) }))).toEqual({ granted: 0, remaining: 0, unavailable: 'quota_function_unavailable' });
+  });
+
+  it.each([
+    ['a timeout', { code: '57014', message: 'canceling statement' }, 500],
+    ['an exception from the function (L-4 guard)', { code: 'P0001', message: 'x' }, 400],
+    ['no code', { message: 'down' }, 500],
+  ])('control: %s is a plain refusal (granted 0, NOT "unavailable")', async (_l, error, status) => {
+    const db = await bound();
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 5 },
+      deps(db, { rpc: async () => ({ data: null, error, status }) }))).toEqual({ granted: 0, remaining: 0 });
   });
 });
 
@@ -123,6 +144,28 @@ describe('companyQuotaToday: the company count and ceiling, fail-closed', () => 
     const broken = deps(db, { table: (n: string) => (n === t ? fakeDb({ failTable: n }).table(n) : db.table(n)) });
     expect(await companyQuotaToday('org-a', broken)).toBe('unreadable');
     expect(await companyQuotaToday('org-a', deps(db))).toEqual({ consumed: 0, cap: 300 });   // control
+  });
+
+  // G review L-3: a row whose consumed is not an integer is not "0 used" - it is unreadable
+  it.each([['a string', 'abc'], ['null', null], ['a numeric string', '45'], ['a fraction', 4.5], ['NaN', Number.NaN]])(
+    'a company row with consumed = %s -> "unreadable", never 0', async (_l, v) => {
+      const db = fakeDb();
+      db.t.salesnav_company_daily_quota.push({ organization_id: 'org-a', usage_day: DAY, consumed: v });
+      expect(db.t.salesnav_company_daily_quota).toHaveLength(1);          // scenario: the row IS there
+      expect(await companyQuotaToday('org-a', deps(db))).toBe('unreadable');
+    });
+
+  it('control: an integer consumed is read; NO row is 0', async () => {
+    const db = fakeDb();
+    expect(await companyQuotaToday('org-a', deps(db))).toEqual({ consumed: 0, cap: 300 });
+    db.t.salesnav_company_daily_quota.push({ organization_id: 'org-a', usage_day: DAY, consumed: 45 });
+    expect(await companyQuotaToday('org-a', deps(db))).toEqual({ consumed: 45, cap: 300 });
+  });
+
+  it('a malformed setting value (not an integer) -> "unreadable" too, never the default', async () => {
+    const db = fakeDb();
+    db.t.salesnav_company_daily_cap_setting.push({ organization_id: 'org-a', daily_cap: 'lots' });
+    expect(await companyQuotaToday('org-a', deps(db))).toBe('unreadable');
   });
 });
 
@@ -237,6 +280,35 @@ describe('20270316000040 salesnav_company_daily_cap: file, rollback, reservation
     expect(rb).toMatch(/DROP TABLE IF EXISTS public\.salesnav_company_daily_quota/);
     expect(rb).toMatch(/DROP TABLE IF EXISTS public\.salesnav_company_daily_cap_setting/);
     expect(rb).not.toMatch(/salesnav_consume_daily_quota\(|salesnav_daily_quota\b/);
+  });
+
+  it('L-4: a missing company or member row is an EXCEPTION before least() (least ignores NULL)', () => {
+    const guard = /IF v_cc IS NULL OR v_mc IS NULL THEN\s+RAISE EXCEPTION/.exec(sql);
+    expect(guard).not.toBeNull();
+    expect(guard!.index).toBeLessThan(sql.indexOf('v_mr := greatest(0, p_cap - v_mc);'));
+  });
+
+  it('I-4: postconditions pin RLS ENABLED and NOT FORCED (as 074) and the policy expressions', () => {
+    expect(sql).toMatch(/relforcerowsecurity/);
+    expect(sql).toMatch(/row level security must NOT be FORCED/);
+    expect(sql).not.toMatch(/FORCE ROW LEVEL SECURITY/);
+    expect(sql).toMatch(/v_qual IS DISTINCT FROM/);
+  });
+
+  it('L-1: the header documents the rolling-deploy bypass by 074-only callers', () => {
+    const raw = read(join(dir, FILE));
+    expect(raw).toMatch(/ROLLING DEPLOY/);
+    expect(raw).toMatch(/salesnav_consume_daily_quota/);
+  });
+
+  it('M-1: the rollback REFUSES while settings or recent usage exist, unless explicitly acknowledged', () => {
+    const rb = read(RB).replace(/--[^\n]*/g, '');
+    const guard = rb.indexOf("current_setting('omnivyra.sncc_rollback_ack', true)");
+    expect(guard).toBeGreaterThan(-1);
+    expect(rb).toMatch(/'discard-company-caps'/);
+    expect(rb).toMatch(/FROM public\.salesnav_company_daily_cap_setting/);
+    expect(rb).toMatch(/consumed > 0/);
+    expect(guard).toBeLessThan(rb.indexOf('DROP FUNCTION'));     // the guard runs before anything is dropped
   });
 
   it('the version is reserved in version order, by virality-82', () => {

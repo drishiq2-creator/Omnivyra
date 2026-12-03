@@ -147,6 +147,35 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     expect(res._json).toEqual({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap', resumesAt: '2026-11-22T00:00:00.000Z' });
     expect(run0(e.db)).toMatchObject({ status: 'paused_daily_cap', pending_page_index: null });
   });
+  // G review I-1 (20270316000040): the combined quota function MISSING (migration not applied) is not "today's limit".
+  // 073/020's CHECK fixes paused_daily_cap to code daily_cap, so no new pause code can be added without editing an
+  // applied CHECK; the honest EXISTING code is refused/quota_unreadable (allowed by 073 and 020, unused until now).
+  it('the quota FUNCTION missing (PGRST202) -> stop refused/quota_unreadable, NOT paused_daily_cap; nothing reserved', async () => {
+    const e = await withRun();
+    const missing = jest.fn(async () => ({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 }));
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: missing as never } };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(missing).toHaveBeenCalledTimes(1);                 // scenario: the reservation WAS attempted
+    expect(res._json).toEqual({ command: 'stop', status: 'refused', code: 'quota_unreadable' });
+    expect(run0(e.db)).toMatchObject({ status: 'refused', status_code: 'quota_unreadable', pending_page_index: null });
+  });
+  it.each([
+    ['42883 (undefined_function, direct pg)', { data: null, error: { code: '42883', message: 'function does not exist' }, status: 404 }],
+  ])('the quota function missing as %s -> refused/quota_unreadable too', async (_l, answer) => {
+    const e = await withRun();
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: (async () => answer) as never } };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(run0(e.db)).toMatchObject({ status: 'refused', status_code: 'quota_unreadable' });
+  });
+  it('control: any OTHER quota error keeps today\'s fail-closed pause (granted 0 -> paused_daily_cap)', async () => {
+    const e = await withRun();
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: (async () => ({ data: null, error: { code: '57014', message: 'timeout' }, status: 500 })) as never } };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(res._json).toMatchObject({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap' });
+  });
   it('a DIFFERENT logged-in member -> stop refused/member_mismatch, and the run is closed', async () => {
     const e = await withRun();
     const { req, res } = call({ attestedMemberId: 'urn:li:fsd_profile:ACoAAAextTest000099' }, { id: e.runId });
