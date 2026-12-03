@@ -215,8 +215,8 @@ export const OMNIVYRA_PLACEHOLDER_SENTINEL = '[[OMNIVYRA-PLACEHOLDER]]' as const
 export function normaliseAgreementText(s: unknown): string {
   return String(s ?? '')
     .normalize('NFKC')
-    .replace(/[​-‍⁠﻿­]/g, '')
-    .replace(/[\s   ]+/g, ' ')
+    .replace(/[\u200B-\u200D\u2060\uFEFF\u00AD]/g, '')
+    .replace(/[\s\u00A0\u2007\u202F]+/g, ' ')
     .toUpperCase()
     .trim();
 }
