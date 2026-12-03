@@ -245,12 +245,13 @@ export function findUnsupportedOptOutKey(raw: Record<string, unknown> | null | u
   return null;
 }
 
-/** The refusal text: names the key and the four accepted fields. */
+/**
+ * The refusal text: names the key and the four accepted fields. Says "MAY be",
+ * never "is": the screen deliberately over-matches (TodoNotes contains 'donot'),
+ * so it must not tell the operator their column is something it is not.
+ */
 export function unsupportedOptOutKeyMessage(key: string): string {
-  const accepted = CONTACT_PREFERENCE_FIELDS.join(', ');
-  return screenKey(key) === 'consent'
-    ? `'${key}' is a consent / opt-in field, which is not supported by this import - record opt-outs using exactly one of ${accepted}`
-    : `'${key}' looks like an opt-out field but is not one this import accepts - use exactly one of ${accepted}`;
+  return `Column '${key}' may be an opt-out or consent field and is not supported by this import. Use one of: ${CONTACT_PREFERENCE_FIELDS.join(', ')}, or rename the column.`;
 }
 
 /**
