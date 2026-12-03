@@ -16,6 +16,9 @@ process.env.EXTENSION_SESSION_SECRET = 'test-extension-session-secret-not-produc
 delete process.env.DEV_EXTENSION_AUTH_BYPASS;
 
 const ingested: Record<string, unknown>[] = [];
+// Server-side revocation is exercised in extensionSessionRevocation.test.ts; here nothing is revoked.
+jest.mock('../../services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
+jest.mock('@/backend/services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
 jest.mock('../../services/extensionEventIngestionService', () => ({
   ingestExtensionEvent: async (input: Record<string, unknown>) => { ingested.push(input); return { id: 'evt-1' }; },
 }));

@@ -59,12 +59,15 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { peekClaimCode, redeemClaimCode } from '@/backend/services/extensionClaimCodeService';
+import { peekClaimCode, redeemClaimCode, CLAIM_CODE_TTL_SECONDS } from '@/backend/services/extensionClaimCodeService';
+import { checkExtensionSessionRevocation, supabaseRevocationPorts } from '@/backend/services/extensionSessionRevocation';
+import { supabase as revocationDb } from '@/backend/db/supabaseClient';
 import {
   issueExtensionSessionToken,
   deriveExtensionHmacSecret,
   generateHmacNonce,
   isExtensionProduct,
+  EXTENSION_SESSION_LIFETIME_MS,
   type ExtensionProduct,
 } from '@/backend/services/extensionSessionService';
 import { checkExtensionMembership, extensionMembershipDeniedBody } from '@/backend/services/extensionMembershipService';
@@ -117,7 +120,22 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(403).json(extensionMembershipDeniedBody(membership as { reason: string; platformAdminWithoutMembership?: true }));
     }
 
-    expiresAt = Date.now() + 12 * 60 * 60 * 1000; // 12 h
+    // G-5: the claim code may be up to CLAIM_CODE_TTL_SECONDS old; a revocation in that window must not be bypassed by
+    // redeeming a pre-revocation code into a fresh (post-watermark) token. Conservative: treat the code as issued at
+    // the start of its TTL (a person who has just revoked waits at most one TTL to pair again).
+    const codeIssuedAtMs = Date.now() - CLAIM_CODE_TTL_SECONDS * 1000;
+    const revocation = await redeemRevocationCheck({ orgId: bound.orgId, userId: bound.userId, product: product ?? null, issuedAtMs: codeIssuedAtMs });
+    if (revocation === 'unreadable') return res.status(503).json({ success: false, error: 'SESSION_REVOCATION_LOOKUP_ERROR', retryable: true });
+    if (revocation === 'user_missing') {
+      // permanent for this code: the user it was issued to no longer exists (never "retry in 60 s")
+      return res.status(403).json({ success: false, error: 'PAIRING_USER_INVALID' });
+    }
+    if (revocation === 'revoked') {
+      return res.status(409).json({ success: false, error: 'PAIRING_RECENTLY_REVOKED', retry_after_seconds: CLAIM_CODE_TTL_SECONDS });
+    }
+
+    const issuedAt = Date.now();
+    expiresAt = issuedAt + EXTENSION_SESSION_LIFETIME_MS; // 12 h
     const hmacNonce = generateHmacNonce();
     // Session token carries the hmacNonce so every future request can
     // re-derive the secret server-side without DB lookup. Minted BEFORE the
@@ -128,6 +146,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       expiresAt,
       hmacNonce,
       ...(product ? { product } : {}),
+      issuedAt,                                   // signed: lets a server-side revocation watermark refuse it
     });
     hmacSecret = deriveExtensionHmacSecret({
       userId: bound.userId,
@@ -191,3 +210,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
 // W0-1 (Gate A): canonical route pipeline — pass-through observability + request context.
 export default __createApiRoute(handler, { route: '/api/extension/redeem' });
+
+/** G-5: the redeem-time revocation read (the same watermark ports the signed-request middleware uses). */
+async function redeemRevocationCheck(s: { orgId: string; userId: string; product: ExtensionProduct | null; issuedAtMs: number }) {
+  try {
+    return await checkExtensionSessionRevocation(s, supabaseRevocationPorts((t: string) => revocationDb.from(t)));
+  } catch {
+    return 'unreadable' as const;
+  }
+}
