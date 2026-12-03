@@ -155,10 +155,15 @@ describe('reserveSalesNavQuota consumes the member AND company counts in ONE dat
     ['a timeout', { code: '57014', message: 'canceling statement' }, 500],
     ['an exception from the function (L-4 guard)', { code: 'P0001', message: 'x' }, 400],
     ['no code', { message: 'down' }, 500],
-  ])('control: %s is a plain refusal (granted 0, NOT "unavailable")', async (_l, error, status) => {
+  ])('control: %s is a plain refusal (granted 0, NOT "unavailable"), the RPC called EXACTLY once', async (_l, error, status) => {
     const db = await bound();
+    // G delta2 T-1: a 57014 can arrive after the consume committed - a retry would charge the cap twice
+    const rpc = jest.fn(async () => ({ data: null, error, status }));
+    const sleep = jest.fn(async () => {});
     expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 5 },
-      deps(db, { rpc: async () => ({ data: null, error, status }) }))).toEqual({ granted: 0, remaining: 0 });
+      deps(db, { rpc, sleep } as never))).toEqual({ granted: 0, remaining: 0 });
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
   });
 });
 

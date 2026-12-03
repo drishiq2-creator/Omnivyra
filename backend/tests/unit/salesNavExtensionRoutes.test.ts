@@ -118,6 +118,101 @@ describe('POST /runs/open and /status', () => {
     await statusHandler(r2.req, r2.res, failing);
     expect(r2.res._json.remaining_today).toBeNull();
   });
+
+  // G delta2: /status showed OPEN runs only, so a run the server CLOSED (e.g. refused/quota_unreadable) was never shown
+  // and the popup's label for it was dead. With no open run, the member's most recent run CLOSED within 24 h is shown,
+  // in the same view (status + code). Field names unchanged.
+  describe('status: the most recent run closed within 24 h, when no run is open', () => {
+    const hoursAgo = (h: number) => new Date(NOW.getTime() - h * 3600_000).toISOString();
+    const closeAt = (row: Record<string, unknown>, h: number, status = 'refused', code = 'quota_unreadable') =>
+      Object.assign(row, { status, status_code: code, closed_at: hoursAgo(h), last_activity_at: hoursAgo(h), updated_at: hoursAgo(h) });
+    async function status(deps: SalesNavExtensionDeps) { const { req, res } = call({}); await statusHandler(req, res, deps); return res._json; }
+
+    it('a run closed refused/quota_unreadable 1 h ago is returned (status + code)', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 1);
+      const j = await status(e.deps);
+      expect(j.run).toMatchObject({ runId: e.runId, status: 'refused', code: 'quota_unreadable' });
+      expect(Object.keys(j).sort()).toEqual(['bound', 'cap', 'company_cap', 'company_remaining_today', 'enabled', 'gateReason',
+        'member_remaining_today', 'remaining_today', 'run'].sort());                     // no new field names
+    });
+
+    it('a run closed 25 h ago is NOT returned', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 25);
+      expect((await status(e.deps)).run).toBeNull();
+    });
+
+    it('of two runs closed within 24 h, the MOST RECENT is returned', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 2, 'completed', 'no_next_page');
+      e.db.t.salesnav_extraction_runs.push({ ...run0(e.db), id: 'run-newer' });
+      closeAt(e.db.t.salesnav_extraction_runs[1], 1);
+      closeAt(run0(e.db), 3, 'completed', 'no_next_page');                              // the older one, inserted first
+      expect((await status(e.deps)).run).toMatchObject({ runId: 'run-newer', status: 'refused', code: 'quota_unreadable' });
+    });
+
+    it('an OPEN run wins over a run closed 1 h ago', async () => {
+      const e = await withRun();
+      e.db.t.salesnav_extraction_runs.push({ ...run0(e.db), id: 'run-closed' });
+      closeAt(e.db.t.salesnav_extraction_runs[1], 1);
+      expect(run0(e.db).status).toBe('running');                                       // scenario: both exist
+      expect((await status(e.deps)).run).toMatchObject({ runId: e.runId, status: 'running' });
+    });
+
+    it('another member\'s or another company\'s closed run is never shown', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 1);
+      run0(e.db).member_id = 'ACoAAAextTest000077';
+      expect((await status(e.deps)).run).toBeNull();
+      run0(e.db).member_id = M1; run0(e.db).organization_id = 'org-other';
+      expect((await status(e.deps)).run).toBeNull();
+    });
+
+    // A read failure is never shown as a run, and never invents one. With no new field allowed, it is run: null (the
+    // payload's other fields are unaffected) - the same as today's open-run read failure.
+    it('the CLOSED-run read failing -> run: null, everything else unchanged', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 1);
+      const failingClosedRead = (n: string) => {
+        const b = e.db.table(n);
+        if (n !== 'salesnav_extraction_runs') return b;
+        const failing = fakeDb({ failTable: n }).table(n);
+        // the builder chains return the RAW builder, so re-wrap every chained call (else the proxy is bypassed)
+        const proxy: any = new Proxy(b, { get: (t, p) => (p === 'gte' ? () => failing
+          : typeof (t as any)[p] === 'function' ? (...a: unknown[]) => { const r = (t as any)[p](...a); return r === t ? proxy : r; } : (t as any)[p]) });
+        return proxy;
+      };
+      const j = await status({ ...e.deps, store: { ...e.deps.store, table: failingClosedRead } });
+      expect(j.run).toBeNull();
+      expect(j).toMatchObject({ enabled: true, bound: true, remaining_today: 150, cap: 150 });
+      expect((await status(e.deps)).run).toMatchObject({ status: 'refused' });         // control: readable -> shown
+    });
+
+    it('the OPEN-run read failing -> run: null; the closed run is NOT consulted (it could hide an open one)', async () => {
+      const e = await withRun();
+      e.db.t.salesnav_extraction_runs.push({ ...run0(e.db), id: 'run-closed' });
+      closeAt(e.db.t.salesnav_extraction_runs[1], 1);
+      const failingOpenRead = (n: string) => {
+        const b = e.db.table(n);
+        if (n !== 'salesnav_extraction_runs') return b;
+        const failing = fakeDb({ failTable: n }).table(n);
+        // the builder chains return the RAW builder, so re-wrap every chained call (else the proxy is bypassed)
+        const proxy: any = new Proxy(b, { get: (t, p) => (p === 'in' ? () => failing
+          : typeof (t as any)[p] === 'function' ? (...a: unknown[]) => { const r = (t as any)[p](...a); return r === t ? proxy : r; } : (t as any)[p]) });
+        return proxy;
+      };
+      expect((await status({ ...e.deps, store: { ...e.deps.store, table: failingOpenRead } })).run).toBeNull();
+    });
+
+    it('control (old behaviour): no run at all -> run: null; a running run -> shown as before', async () => {
+      const none = env();
+      await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: none.db.table });
+      expect((await status(none.deps)).run).toBeNull();
+      const e = await withRun();
+      expect((await status(e.deps)).run).toMatchObject({ runId: e.runId, status: 'running' });
+    });
+  });
 });
 
 describe('POST /runs/:id/next - the server decides, the answer is signed', () => {
@@ -194,10 +289,15 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
   });
   it('control: any OTHER quota error keeps today\'s fail-closed pause (granted 0 -> paused_daily_cap)', async () => {
     const e = await withRun();
-    const deps = { ...e.deps, store: { ...e.deps.store, rpc: (async () => ({ data: null, error: { code: '57014', message: 'timeout' }, status: 500 })) as never } };
+    // 57014 (statement_timeout) can arrive AFTER the consume committed: a retry would charge the cap twice (G delta2 T-1)
+    const rpc = jest.fn(async () => ({ data: null, error: { code: '57014', message: 'timeout' }, status: 500 }));
+    const sleep = jest.fn(async () => {});
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: rpc as never, sleep } as never };
     const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(req, res, deps);
     expect(res._json).toMatchObject({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap' });
+    expect(rpc).toHaveBeenCalledTimes(1);                     // EXACTLY once: only a "function missing" is re-checked
+    expect(sleep).not.toHaveBeenCalled();
   });
   it('a DIFFERENT logged-in member -> stop refused/member_mismatch, and the run is closed', async () => {
     const e = await withRun();
