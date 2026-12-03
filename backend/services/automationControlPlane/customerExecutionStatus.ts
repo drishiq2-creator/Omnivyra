@@ -150,6 +150,9 @@ export const EXTENSION_REASON_ACTIONS: Readonly<Record<ExtensionIneligibleReason
   not_fresh_for_mode: ['open_chrome_extension'],
   membership_revoked: ['contact_admin_membership'],
   membership_unknown: ['try_again', 'contact_admin_membership'],
+  // P0-5: the only live session is another user's - the run's user must pair their OWN extension
+  session_user_mismatch: ['pair_extension'],
+  run_user_unknown: ['try_again'],
 };
 const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
 

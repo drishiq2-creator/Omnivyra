@@ -44,6 +44,9 @@ const SECRET = 'SYNTHETIC-REALSCHEMA-COOKIE-VALUE';
 const STATE = { cookies: [{ name: 'synthetic_sess', value: SECRET, domain: '.example.invalid', path: '/' }], origins: [] };
 const K = (org = ORG) => ({ organizationId: org, platform: 'linkedin', providerAccountId: MEMBER });
 const ACTOR = { actorUserId: null, source: 'realschema_test' };
+/** P0-5: the run user the eligibility read is asked for; the row's binder is set to it (bound_by_user_id has no FK). */
+const RUN_USER = '0eda0896-0000-4000-8000-0000000000a1';
+const bindTo = (user: string | null, org = ORG) => q(`UPDATE public.rpa_sessions SET bound_by_user_id = $1 WHERE organization_id = $2`, [user, org]);
 const q = (sql: string, params: unknown[] = []) => db.query(sql, params);
 const rowOf = async (org = ORG) => (await q(
   `SELECT organization_id, platform, provider_account_id, session_state, encryption_key_id, reauth_reason, storage_state, storage_state::text AS raw, updated_at
@@ -115,12 +118,17 @@ describe('lifecycle on the real row: eligibility and the identity-mismatch wipe'
     await inRollback(async () => {
       await tenants();
       await store.saveRpaSession(K(), STATE, { expires_at: new Date(Date.now() + 3_600_000).toISOString() }, ACTOR);
-      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER })).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${MEMBER}` });
-      expect(await open.forMember({ organizationId: ORG_2, memberId: MEMBER })).toMatchObject({ eligible: false, reason: 'no_session' });
-      expect(await rpaTenantSessionEligibility().forMember({ organizationId: ORG, memberId: MEMBER }))
+      // P0-5: a row with no binder is nobody's session; bound to the run user it is eligible for that user only
+      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER })).toEqual({ eligible: false, reason: 'no_session', detail: 'bound_by_other_user' });
+      await bindTo(RUN_USER);
+      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER })).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${MEMBER}` });
+      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: '0eda0896-0000-4000-8000-0000000000a2' }))
+        .toEqual({ eligible: false, reason: 'no_session', detail: 'bound_by_other_user' });
+      expect(await open.forMember({ organizationId: ORG_2, memberId: MEMBER, userId: RUN_USER })).toMatchObject({ eligible: false, reason: 'no_session' });
+      expect(await rpaTenantSessionEligibility().forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER }))
         .toEqual({ eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' });
       await q(`UPDATE public.rpa_sessions SET expires_at = now() - interval '1 minute' WHERE organization_id = $1`, [ORG]);
-      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER })).toEqual({ eligible: false, reason: 'session_invalid', detail: 'expired' });
+      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER })).toEqual({ eligible: false, reason: 'session_invalid', detail: 'expired' });
     });
   });
 
@@ -142,7 +150,8 @@ describe('lifecycle on the real row: eligibility and the identity-mismatch wipe'
       expect(row).toMatchObject({ session_state: 'reauth_required', reauth_reason: 'account_mismatch', encryption_key_id: null });
       expect(row.raw).not.toContain(SECRET);
       expect(await store.restoreRpaSession(K())).toMatchObject({ ok: false });
-      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER })).toMatchObject({ eligible: false, reason: 'session_invalid' });
+      await bindTo(RUN_USER);
+      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER })).toMatchObject({ eligible: false, reason: 'session_invalid' });
     });
   });
 });

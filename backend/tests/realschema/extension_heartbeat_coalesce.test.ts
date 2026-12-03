@@ -82,22 +82,22 @@ describe('the availability read over real rows', () => {
     await recordExtensionHeartbeat(session(), { table, now: () => t0, memo: fresh() });
     const page = await readHeartbeatRows({ organizationId: ORG_A, sinceIso: new Date(t0.getTime() - 600_000).toISOString(), product: 'salesnav' }, table);
     expect(page !== 'unreadable' && page.rows.map((r) => r.userId)).toEqual([U1]);
-    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, mode: 'unattended' }, deps(new Date(t0.getTime() + 5000)))).toMatchObject({ eligible: true, userId: U1 });
+    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, userId: U1, mode: 'unattended' }, deps(new Date(t0.getTime() + 5000)))).toMatchObject({ eligible: true, userId: U1 });
     const later = new Date(t0.getTime() + 180_000);
-    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, mode: 'unattended' }, deps(later))).toMatchObject({ eligible: false, reason: 'not_fresh_for_mode' });
-    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, mode: 'interactive' }, deps(later))).toMatchObject({ eligible: true });
+    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, userId: U1, mode: 'unattended' }, deps(later))).toMatchObject({ eligible: false, reason: 'not_fresh_for_mode' });
+    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, userId: U1, mode: 'interactive' }, deps(later))).toMatchObject({ eligible: true });
   }));
   it('a token expiring in 10 minutes is refused unattended (control: interactive accepts the same row)', () => inRollback(async () => {
     await seedTenants();
     const t0 = new Date();
     await recordExtensionHeartbeat(session({ expiresAt: t0.getTime() + 10 * 60_000 }), { table, now: () => t0, memo: fresh() });
-    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, mode: 'unattended' }, deps(t0))).toMatchObject({ eligible: false, reason: 'token_expiring' });
-    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, mode: 'interactive' }, deps(t0))).toMatchObject({ eligible: true });
+    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, userId: U1, mode: 'unattended' }, deps(t0))).toMatchObject({ eligible: false, reason: 'token_expiring' });
+    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, userId: U1, mode: 'interactive' }, deps(t0))).toMatchObject({ eligible: true });
   }));
   it('another company\'s fresh row never counts (tenant isolation)', () => inRollback(async () => {
     await seedTenants();
     const t0 = new Date();
     await recordExtensionHeartbeat(session({ orgId: ORG_B, userId: U2 }), { table, now: () => t0, memo: fresh() });
-    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, mode: 'interactive' }, deps(t0))).toEqual({ eligible: false, reason: 'no_live_session', sessions: 0 });
+    expect(await eligibilityFor({ organizationId: ORG_A, memberId: M1, userId: U1, mode: 'interactive' }, deps(t0))).toEqual({ eligible: false, reason: 'no_live_session', sessions: 0 });
   }));
 });

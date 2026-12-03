@@ -69,11 +69,11 @@ describe('E: only an identity MATCH on the neutral page creates the page reader'
 });
 
 describe('A\'s port: E\'s verdict becomes the dispatcher\'s evidence', () => {
-  const restore = jest.fn(async () => ({ ok: true, state: {}, keyId: 'k', version: { updatedAt: 'v' } }));
+  const restore = jest.fn(async () => ({ ok: true, state: {}, keyId: 'k', version: { updatedAt: 'v' }, boundByUserId: 'u-pin' }));
   const port = () => salesNavReaderSessionPort({ restore: restore as never, wipe: jest.fn(async () => ({ wiped: true })) as never, readerScript: () => '/* r */' });
   it('CONTROL: match -> a session whose observedMemberId is the bound member', async () => {
     verify.mockResolvedValue({ verdict: 'match' });
-    const r = await port().open({ organizationId: 'org-pin', memberId: URN, urlKind: 'lead_list' });
+    const r = await port().open({ organizationId: 'org-pin', memberId: URN, urlKind: 'lead_list', userId: 'u-pin' });
     expect(r).toMatchObject({ ok: true, session: { observedMemberId: MEMBER } });
   });
   it.each([
@@ -82,7 +82,7 @@ describe('A\'s port: E\'s verdict becomes the dispatcher\'s evidence', () => {
     ['RPA_SESSION_IDENTITY_UNREADABLE', 'session_invalid'],
   ])('%s -> no session (%s): the dispatcher pauses auth_expired, nothing is ever read', async (code, failure) => {
     verify.mockResolvedValue({ verdict: 'x', code });
-    expect(await port().open({ organizationId: 'org-pin', memberId: URN, urlKind: 'lead_list' })).toEqual({ ok: false, code: failure });
+    expect(await port().open({ organizationId: 'org-pin', memberId: URN, urlKind: 'lead_list', userId: 'u-pin' })).toEqual({ ok: false, code: failure });
     expect(makeReader).not.toHaveBeenCalled();
   });
 });

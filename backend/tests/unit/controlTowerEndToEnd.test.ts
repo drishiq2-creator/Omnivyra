@@ -99,7 +99,7 @@ async function world(opts: WorldOpts = {}) {
     outcomes: records.map((_r: unknown, i: number) => ({ externalId: 'x', ok: true, prospectId: `p-${i}`, prospectOutcome: 'created', provenanceOutcome: 'created' })),
   }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
-  const sessionsSeen: Array<{ organizationId: string; memberId: string }> = [];
+  const sessionsSeen: Array<{ organizationId: string; memberId: string; userId?: string | null }> = [];
   const engine = (over: Partial<EngineSelectionDeps> = {}): EngineSelectionDeps => ({
     gate: OPEN_GATE, governance: OPEN_GOV, store, rpaLoginDisabled: false,
     // phase 3: C's entitlement stubbed ALLOWED (unit only)
@@ -223,7 +223,7 @@ describe('1. automatic engine selection', () => {
     expect(w.run(s.body.runId)).toMatchObject({ active_route: 'rpa', engine_selection_reason: 'playwright_eligible' });
     const { d } = await driveAsPlaywright(w, s.body.runId, fixtures(2));
     expect(d).toMatchObject({ stoppedBy: 'stop:completed', pagesSubmitted: 2, released: true });
-    expect(w.sessionsSeen).toEqual([{ organizationId: ORG, memberId: M1 }]);
+    expect(w.sessionsSeen).toEqual([{ organizationId: ORG, memberId: M1, userId: USER }]);   // P0-5: the run's user
   });
   it('a STALE heartbeat (older than the 600 s window) is not "available": Playwright instead', async () => {
     const w = await world({ playwrightSession: true });
@@ -322,12 +322,13 @@ describe('2. both engines: mutually exclusive, never switched while an outcome i
 
 // ===================================================================================================================
 describe('3. account identity: a mismatch refuses', () => {
-  it('the only live extension belongs to a user bound to ANOTHER member: not the extension (member_mismatch)', async () => {
+  it('the only live extension belongs to ANOTHER user (bound to another member): not the extension (P0-5 session_user_mismatch)', async () => {
     const w = await world({ playwrightSession: false, bindOtherUser: USER_OTHER });
     await extensionOnline(w, { ...SESSION, userId: USER_OTHER });
     const s = await submit(w);
     expect(s.body.execution.state).toBe('needs_action');
-    expect(w.run(s.body.runId).engine_selection_detail).toContain('extension:member_mismatch');
+    // P0-5: another user's session is never a candidate, so its member is not even consulted
+    expect(w.run(s.body.runId).engine_selection_detail).toContain('extension:session_user_mismatch');
   });
   it('the extension attests ANOTHER member on /next: the run is refused member_mismatch and nothing is read', async () => {
     const w = await world();

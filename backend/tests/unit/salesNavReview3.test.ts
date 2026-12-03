@@ -204,13 +204,29 @@ describe('R3-8: a LEGACY run (generation 0) is driven only by a session bound to
     expect(c.res._json).toEqual({ closed: true });
     expect(w.run()).toMatchObject({ status: 'failed', status_code: 'transport_error' });
   });
-  it('CONTROL: a second user bound to the SAME member is the same member owner (accepted, as for the lease)', async () => {
+  it('P0-5: a second user bound to the SAME member is NOT the run\'s user - refused 403, nothing reserved (control: user A above)', async () => {
     const w = await world();
     await bindSalesNavMember({ organizationId: ORG, initiatedBy: 'user-c' }, 'extension', M1, { table: w.db.table });
     const depsC = { ...w.extDeps, auth: async () => ({ session: { userId: 'user-c', orgId: ORG, expiresAt: 9e12, hmacNonce: 'nc' } }) } as SalesNavExtensionDeps;
     const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
     await nextHandler(n.req, n.res, depsC);
-    expect(n.res._json).toMatchObject({ command: 'read' });
+    expect(n.res._status).toBe(403);
+    expect(n.res._json).toEqual({ error: 'RUN_NOT_OWNED_BY_SESSION_USER' });
+    expect(w.quota).not.toHaveBeenCalled();
+    expect(w.run().pending_page_index ?? null).toBeNull();
+    // control: the run's own user drives it
+    const a = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
+    await nextHandler(a.req, a.res, w.extDeps);
+    expect(a.res._json).toMatchObject({ command: 'read' });
+  });
+  it('P0-5: a legacy run with NO recorded user is driven by nobody (RUN_OWNER_UNKNOWN), even the member\'s binder', async () => {
+    const w = await world();
+    (w.run() as Record<string, unknown>).initiated_by = null;
+    const n = call({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN }, { id: w.runId });
+    await nextHandler(n.req, n.res, w.extDeps);
+    expect(n.res._status).toBe(403);
+    expect(n.res._json).toEqual({ error: 'RUN_OWNER_UNKNOWN' });
+    expect(w.quota).not.toHaveBeenCalled();
   });
 });
 

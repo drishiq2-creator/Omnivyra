@@ -43,17 +43,19 @@ const ORG_A = '00000000-0000-0000-0000-00000000e0a1';
 const ORG_B = '00000000-0000-0000-0000-00000000e0b2';
 const M1 = 'ACoAAAeligibleMember01';
 const M2 = 'ACoAAAeligibleMember02';
+const USER_A = 'user-a';
+const USER_B = 'user-b';
 const STATE = { cookies: [{ name: 'synthetic', value: 'SYNTHETIC-ELIGIBILITY-VALUE', domain: '.example.invalid', path: '/' }], origins: [] };
 
 function activeRow(org: string, member: string, over: Row = {}): Row {
   const { envelope, keyId } = sealRpaSession({ organizationId: org, platform: 'linkedin', providerAccountId: member }, STATE);
   return {
     organization_id: org, platform: 'linkedin', provider_account_id: member, session_state: 'active',
-    encryption_key_id: keyId, expires_at: null, storage_state: envelope, ...over,
+    encryption_key_id: keyId, expires_at: null, storage_state: envelope, bound_by_user_id: USER_A, ...over,
   };
 }
 const open = rpaTenantSessionEligibility({ rpaLoginDisabled: false });
-const ask = (org: string, member: string) => open.forMember({ organizationId: org, memberId: member });
+const ask = (org: string, member: string, userId: string | null = USER_A) => open.forMember({ organizationId: org, memberId: member, userId });
 
 beforeEach(() => { mockRows.length = 0; mockFail.read = false; });
 
@@ -123,6 +125,37 @@ describe('lifecycle and binding (block lifted in the test only)', () => {
     mockRows.push(activeRow(ORG_A, M1));
     mockFail.read = true;
     expect(await ask(ORG_A, M1)).toEqual({ eligible: false, reason: 'unreadable', detail: 'read_failed' });
+  });
+});
+
+describe("P0-5: only the RUN USER's own session is eligible (bound_by_user_id), never another user's for the same member", () => {
+  it("CONTROL: the session user A bound, asked for user A's run -> eligible", async () => {
+    mockRows.push(activeRow(ORG_A, M1));
+    expect(await ask(ORG_A, M1, USER_A)).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${M1}` });
+  });
+  it("the session user A bound, asked for user B's run (same org, same member) -> no_session/bound_by_other_user", async () => {
+    mockRows.push(activeRow(ORG_A, M1));
+    expect(await ask(ORG_A, M1, USER_B)).toEqual({ eligible: false, reason: 'no_session', detail: 'bound_by_other_user' });
+  });
+  it("a session whose binder is unknown (bound_by_user_id null) is nobody's -> bound_by_other_user (fail closed)", async () => {
+    mockRows.push(activeRow(ORG_A, M1, { bound_by_user_id: null }));
+    expect(await ask(ORG_A, M1, USER_A)).toEqual({ eligible: false, reason: 'no_session', detail: 'bound_by_other_user' });
+  });
+  it.each([[null], [undefined], [''], ['   ']])('a missing run user (%p) -> no_session/user_missing, before any read', async (user) => {
+    mockRows.push(activeRow(ORG_A, M1));
+    mockFail.read = true;                       // proves nothing is read: a read would answer 'unreadable'
+    expect(await open.forMember({ organizationId: ORG_A, memberId: M1, userId: user as never }))
+      .toEqual({ eligible: false, reason: 'no_session', detail: 'user_missing' });
+  });
+  it("through engine selection: user B's run never selects Playwright on user A's session; control: user A's run does", async () => {
+    mockRows.push(activeRow(ORG_A, M1));
+    const gates = { extension: { allowed: false, reason: 'legal_not_cleared' }, rpa: { allowed: true, reason: 'cleared' } };
+    const deps = { rpaLoginDisabled: false, worker: { available: async () => true }, sessions: open };
+    const b = await evaluateEngineEligibility({ organizationId: ORG_A, initiatedBy: USER_B }, M1, gates, deps);
+    expect(b).toMatchObject({ engine: null, reason: 'customer_intervention_required' });
+    expect(b.detail).toContain('playwright:session_no_session');
+    expect(await evaluateEngineEligibility({ organizationId: ORG_A, initiatedBy: USER_A }, M1, gates, deps)).toMatchObject({ engine: 'rpa', reason: 'playwright_eligible' });
+    expect((await evaluateEngineEligibility({ organizationId: ORG_A, initiatedBy: null }, M1, gates, deps)).engine).toBeNull();
   });
 });
 

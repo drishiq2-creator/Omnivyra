@@ -253,6 +253,33 @@ describe('S4-3: only a session whose user bound the run\'s own member may claim 
   });
 });
 
+describe('P0-5: the lease is taken, kept or given back only by THE RUN\'S OWN USER (never another user bound to the same member)', () => {
+  const USER_C = 'user-c';
+  const asC = (w: W): SalesNavExtensionDeps => ({ ...w.extDeps, auth: async () => ({ session: { ...SESSION, userId: USER_C, hmacNonce: 'c' } }) });
+  it('user C, bound to the SAME member as user A, cannot claim user A\'s run; control: user A claims it', async () => {
+    const w = await world();
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER_C }, 'extension', M1, { table: w.db.table });
+    expect(w.run()).toMatchObject({ initiated_by: USER, member_id: M1 });          // the scenario: same member, other user
+    const claimC = await lease(w, 'claim', {}, asC(w));
+    expect(claimC._status).toBe(403);
+    expect(claimC._json).toEqual({ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_user' });
+    expect(w.run()).toMatchObject({ lease_owner: null, lease_generation: 0 });
+    // control: the run's own user claims; user C can then neither renew nor release it
+    expect((await lease(w, 'claim'))._json).toMatchObject({ outcome: 'claimed', leaseGeneration: 1 });
+    expect((await lease(w, 'renew', { leaseGeneration: 1 }, asC(w)))._status).toBe(403);
+    expect((await lease(w, 'release', { leaseGeneration: 1 }, asC(w)))._status).toBe(403);
+    expect(w.run()).toMatchObject({ lease_generation: 1 });
+  });
+  it('a run with NO recorded user (initiated_by null) is leased by nobody - run_owner_unknown (fail closed)', async () => {
+    const w = await world();
+    (w.run() as Record<string, unknown>).initiated_by = null;
+    const r = await lease(w, 'claim');
+    expect(r._status).toBe(403);
+    expect(r._json).toEqual({ error: 'LEASE_REFUSED', outcome: 'run_owner_unknown' });
+    expect(w.run()).toMatchObject({ lease_owner: null, lease_generation: 0 });
+  });
+});
+
 describe('S4-4: the TTL covers a slow page, renewals are activity, a same-owner re-claim is a renew', () => {
   const held = (gen: number, over: Record<string, unknown> = {}) => ({ attestation: { source: 'linkedin_tab', observedAgeMs: 0 }, attestedMemberId: URN, leaseGeneration: gen, leaseInstance: INSTANCE, ...over });
   it('the TTL is >= the reader’s longest page with >= 25% margin, and shorter than the stale window', () => {

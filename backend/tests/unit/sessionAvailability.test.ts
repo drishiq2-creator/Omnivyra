@@ -47,7 +47,7 @@ function deps(rows: Row[], over: Partial<SessionAvailabilityDeps> = {}) {
   return { d, ext, membership };
 }
 const elig = (rows: Row[], mode: string, over: Partial<SessionAvailabilityDeps> = {}) =>
-  eligibilityFor({ organizationId: ORG, memberId: M1, mode }, deps(rows, over).d);
+  eligibilityFor({ organizationId: ORG, memberId: M1, userId: U1, mode }, deps(rows, over).d);
 
 describe('the eligible baseline (the scenario every refusal below changes by one input)', () => {
   it.each([['interactive'], ['unattended']])('%s: a fresh salesnav session of the bound user, active membership -> eligible', async (mode) => {
@@ -74,7 +74,7 @@ describe('stale heartbeat data cannot establish eligibility', () => {
   });
   it('a stale heartbeat of the bound member never wins over "no session": the membership is not even asked', async () => {
     const { d, membership } = deps([row({ last_seen: pg(ago(300)) })]);
-    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'unattended' }, d)).toMatchObject({ eligible: false });
+    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, userId: U1, mode: 'unattended' }, d)).toMatchObject({ eligible: false });
     expect(membership).not.toHaveBeenCalled();
   });
 });
@@ -83,9 +83,9 @@ describe('revocation, membership and company changes take effect AT READ', () =>
   it('the SAME heartbeat row: active -> eligible; then the member is removed -> membership_revoked on the next read', async () => {
     let decision: any = { ok: true };
     const { d } = deps([row()], { membership: async () => decision });
-    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'interactive' }, d)).toMatchObject({ eligible: true });
+    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, userId: U1, mode: 'interactive' }, d)).toMatchObject({ eligible: true });
     decision = { ok: false, outcome: 'denied', reason: 'NOT_A_MEMBER' };
-    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'interactive' }, d)).toEqual({ eligible: false, reason: 'membership_revoked', sessions: 1 });
+    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, userId: U1, mode: 'interactive' }, d)).toEqual({ eligible: false, reason: 'membership_revoked', sessions: 1 });
   });
   it('a suspended company (denied by the company-status half of the rule) is revoked too', async () => {
     expect(await elig([row()], 'interactive', { membership: async () => ({ ok: false, outcome: 'denied', reason: 'COMPANY_SUSPENDED' }) as any }))
@@ -99,12 +99,12 @@ describe('revocation, membership and company changes take effect AT READ', () =>
   });
   it('the check is for the heartbeating user in THIS company (the verified organization), never another', async () => {
     const { d, membership } = deps([row()]);
-    await eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'interactive' }, d);
+    await eligibilityFor({ organizationId: ORG, memberId: M1, userId: U1, mode: 'interactive' }, d);
     expect(membership).toHaveBeenCalledWith(U1, ORG);
   });
   it('the fields stay separate: connectivity is still "online" while eligibility is refused for membership', async () => {
     const { d } = deps([row()], { membership: async () => ({ ok: false, outcome: 'denied', reason: 'NOT_A_MEMBER' }) as any });
-    const all = await readSessionAvailability({ organizationId: ORG, memberId: M1, mode: 'interactive' }, d);
+    const all = await readSessionAvailability({ organizationId: ORG, memberId: M1, userId: U1, mode: 'interactive' }, d);
     expect(Array.isArray(all) && all[0]).toMatchObject({
       engine: 'extension', connectivity: 'online', membership: 'revoked', providerIdentity: { memberId: M1, matches: true },
       eligibility: { eligible: false, reason: 'membership_revoked' },
@@ -148,12 +148,50 @@ describe('product, identity, tenant', () => {
   });
   it('an unreadable store is presence_unreadable, never "no session"', async () => {
     const d = { ...deps([]).d, table: rowsTable([], { fail: true }).table };
-    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'interactive' }, d)).toMatchObject({ eligible: false, reason: 'presence_unreadable' });
-    expect(await readSessionAvailability({ organizationId: ORG, memberId: M1, mode: 'interactive' }, d)).toBe('unreadable');
+    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, userId: U1, mode: 'interactive' }, d)).toMatchObject({ eligible: false, reason: 'presence_unreadable' });
+    expect(await readSessionAvailability({ organizationId: ORG, memberId: M1, userId: U1, mode: 'interactive' }, d)).toBe('unreadable');
   });
   it('a truncated page with no eligible session is presence_unreadable (never a false member_mismatch)', async () => {
     const many = Array.from({ length: 501 }, (_, i) => row({ user_id: `other-${i}`, last_seen: pg(ago(20)) }));
     expect(await elig(many, 'interactive')).toMatchObject({ eligible: false, reason: 'presence_unreadable' });
+  });
+});
+
+describe('P0-5: only the RUN USER\'s own session is eligible (D\'s production read)', () => {
+  const ask = (rows: Row[], userId: string | null | undefined, over: Partial<SessionAvailabilityDeps> = {}) =>
+    eligibilityFor({ organizationId: ORG, memberId: M1, userId, mode: 'interactive' }, deps(rows, over).d);
+  const sameMember = bindings({ [U1]: M1, [U2]: M1 });
+  it('CONTROL: user U1\'s own fresh session, bound to M1, for U1\'s run -> eligible', async () => {
+    expect(await ask([row()], U1, { binding: sameMember })).toMatchObject({ eligible: true, userId: U1 });
+  });
+  it('user U2, bound to the SAME member, is the only live session for U1\'s run -> session_user_mismatch, U2 is never read', async () => {
+    const d = deps([row({ user_id: U2 })], { binding: sameMember });
+    // the scenario exists: U2's session IS eligible for U2's own run
+    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, userId: U2, mode: 'interactive' }, d.d)).toMatchObject({ eligible: true, userId: U2 });
+    d.membership.mockClear();
+    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, userId: U1, mode: 'interactive' }, d.d))
+      .toEqual({ eligible: false, reason: 'session_user_mismatch', sessions: 1 });
+    expect(d.membership).not.toHaveBeenCalled();
+  });
+  it('the run user\'s OWN stale session is the reason reported over another user\'s fresh one (the actionable one)', async () => {
+    const r = await eligibilityFor({ organizationId: ORG, memberId: M1, userId: U1, mode: 'unattended' },
+      deps([row({ user_id: U2 }), row({ last_seen: pg(ago(300)) })], { binding: sameMember }).d);
+    expect(r).toMatchObject({ eligible: false, reason: 'not_fresh_for_mode' });
+  });
+  it.each([[null], [undefined], ['']])('a missing run user (%p) -> run_user_unknown, nothing read', async (u) => {
+    const ext = rowsTable([row()], { fail: true });         // a read would answer presence_unreadable
+    expect(await ask([row()], u as never, { table: ext.table })).toEqual({ eligible: false, reason: 'run_user_unknown', sessions: 0 });
+  });
+  it('readSessionAvailability with no run user lists the sessions, none eligible (fail closed)', async () => {
+    const all = await readSessionAvailability({ organizationId: ORG, memberId: M1, mode: 'interactive' }, deps([row()]).d);
+    expect(Array.isArray(all) && all[0]).toMatchObject({ engine: 'extension', eligibility: { eligible: false, reason: 'run_user_unknown' } });
+  });
+  it('Playwright: the run user is passed to the tenant session port', async () => {
+    const forMember = jest.fn(async () => ({ eligible: true as const, sessionRef: 'rpa-1' }));
+    const { playwrightEligibilityFor } = await import('../../services/sessionAvailability/sessionAvailability');
+    expect(await playwrightEligibilityFor({ organizationId: ORG, memberId: M1, userId: U1 },
+      { rpaLoginDisabled: false, worker: { available: async () => true }, sessions: { forMember } })).toEqual({ eligible: true });
+    expect(forMember).toHaveBeenCalledWith({ organizationId: ORG, memberId: M1, userId: U1 });
   });
 });
 
@@ -181,7 +219,7 @@ describe('provider authentication is unknown unless proven; the heartbeat never 
 
 describe('readSessionAvailability composes the worker-availability port (A) for the Playwright entry', () => {
   const read = (over: Partial<SessionAvailabilityDeps>) =>
-    readSessionAvailability({ organizationId: ORG, memberId: M1, mode: 'unattended' }, deps([row()], over).d);
+    readSessionAvailability({ organizationId: ORG, memberId: M1, userId: U1, mode: 'unattended' }, deps([row()], over).d);
   const rpaOf = async (over: Partial<SessionAvailabilityDeps>) => {
     const all = await read(over);
     return Array.isArray(all) ? all.find((e) => e.engine === 'rpa') : all;
@@ -207,7 +245,7 @@ describe('readSessionAvailability composes the worker-availability port (A) for 
       .toMatchObject({ eligibility: { reason: 'session_no_session' }, providerIdentity: { matches: false } });
   });
   it('the extension entries come first, each with its own fields; the read lists the stale one as stale, not online', async () => {
-    const all = await readSessionAvailability({ organizationId: ORG, memberId: M1, mode: 'unattended' },
+    const all = await readSessionAvailability({ organizationId: ORG, memberId: M1, userId: U1, mode: 'unattended' },
       deps([row(), row({ user_id: U2, last_seen: pg(ago(300)) })], { binding: bindings({ [U1]: M1, [U2]: M1 }) }).d);
     expect(Array.isArray(all) && all.map((e) => [e.engine, e.userId, e.connectivity, e.eligibility.eligible])).toEqual([
       ['extension', U1, 'online', true], ['extension', U2, 'stale', false], ['rpa', null, 'offline', false],
