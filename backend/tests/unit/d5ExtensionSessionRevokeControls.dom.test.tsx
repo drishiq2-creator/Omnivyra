@@ -193,7 +193,11 @@ describe('success', () => {
     const s = await screen.findByTestId('revoke-result');
     expect(s).toHaveAttribute('role', 'status');
     expect(s).toHaveTextContent('Done. Your Sales Navigator extension sessions in this company were revoked.');
-    expect(s).toHaveTextContent(`Sessions issued before ${TS} are refused at their next server call.`);
+    // G F-7: local time with the zone; the ISO value stays in the title
+    const { formatRevokedBefore } = require('../../../components/prospects/salesnav/extensionSessionRevokeClient');
+    expect(s).toHaveTextContent(`Sessions issued before ${formatRevokedBefore(TS)} are refused at their next server call.`);
+    expect(s).not.toHaveTextContent(TS);
+    expect(screen.getByTestId('revoke-result-time')).toHaveAttribute('title', TS);
   });
 
   it('company: names the whole company', async () => {
