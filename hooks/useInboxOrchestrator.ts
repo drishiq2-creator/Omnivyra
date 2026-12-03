@@ -35,6 +35,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type MutableRefObject,
   type Dispatch,
@@ -56,6 +57,13 @@ import {
 } from '@/components/engagement/inbox/helpers';
 import { getRecommendedThread } from '@/components/engagement/threadQueueModel';
 import { BROWSER_SYNC_SUSPENDED, BROWSER_SYNC_SUSPENDED_NOTICE } from '@/lib/engagement/browserSyncSuspension';
+import {
+  deriveInboxSyncNotice,
+  LinkedInSyncError,
+  type LinkedInConnectionState,
+  type OfficialApiCheckState,
+} from '@/lib/engagement/inboxSyncNotice';
+import type { LinkedInSyncResult } from '@/hooks/useLinkedInEngagementWorkspace';
 import type { InboxThread } from '@/hooks/useEngagementInbox';
 
 // =====================================================================
@@ -125,6 +133,12 @@ export interface UseInboxOrchestratorDeps {
   // Engagement actions defined in component (handleLike kept there to
   // avoid scope creep — it's not in the user's listed extraction set)
   handleLike: (messageId: string, platform: string) => void;
+
+  // Empty-queue notice while browser collection is suspended: LinkedIn connection state (from
+  // linkedInConnectionFromList - 'loading'/'unknown' are never "not connected") and the official-API comment check
+  // (POST /api/engagement/linkedin/sync). Optional; without syncLinkedInNow no check is offered.
+  linkedInConnection?: LinkedInConnectionState;
+  syncLinkedInNow?: () => Promise<LinkedInSyncResult | null>;
 }
 
 // =====================================================================
@@ -166,6 +180,8 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     syncableBrowserPlatforms,
     getBrowserActionPlatform,
     handleLike,
+    linkedInConnection = 'unknown',
+    syncLinkedInNow,
   } = deps;
 
   // ── Recommendation state ──
@@ -614,6 +630,79 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
   const showNoActivityState = !loading && !hasBlockingError && !authorFilter && !showSyncUnverifiedState && !hasAnyThreads;
   const showAllCaughtUpState = !loading && !hasBlockingError && !authorFilter && !showSyncUnverifiedState && hasAnyThreads && !hasActionRequired;
 
+  // ── Inbox sync notice (what the empty queue says instead of a perpetual "Checking latest messages") ──
+  const [officialApiCheck, setOfficialApiCheck] = useState<OfficialApiCheckState>({ status: 'not_run' });
+  // L-3: the last result belongs to one org. Reset on a switch; currentOrgRef lets an in-flight check see that the
+  // org changed under it and drop its result.
+  const currentOrgRef = useRef(organizationId);
+  currentOrgRef.current = organizationId;
+  useEffect(() => {
+    setOfficialApiCheck({ status: 'not_run' });
+  }, [organizationId]);
+  // L-4: a ref, not state - two clicks in the same render both see the pre-'running' state.
+  const officialCheckInFlightOrgRef = useRef<string | null>(null);
+  const inboxSyncNotice = useMemo(
+    () => deriveInboxSyncNotice({
+      suspended: BROWSER_SYNC_SUSPENDED,
+      trust: platformSyncTrust,
+      linkedInConnection,
+      officialApiCheck,
+      officialApiCheckAvailable: Boolean(syncLinkedInNow),
+    }),
+    [linkedInConnection, officialApiCheck, platformSyncTrust, syncLinkedInNow]
+  );
+
+  // While suspended the only real check is the official-API comment fetch; the browser sync path is never used.
+  // Otherwise the notice action is the ordinary refresh + browser inbox check.
+  const handleInboxSyncNoticeAction = useCallback(async () => {
+    if (!BROWSER_SYNC_SUSPENDED) {
+      await handleRefresh();
+      return;
+    }
+    if (!inboxSyncNotice.action || inboxSyncNotice.action.disabled || !syncLinkedInNow) return;
+    const checkOrg = organizationId;
+    if (officialCheckInFlightOrgRef.current === checkOrg) return;
+    officialCheckInFlightOrgRef.current = checkOrg;
+    setOfficialApiCheck({ status: 'running' });
+    let outcome: OfficialApiCheckState;
+    try {
+      const result = await syncLinkedInNow();
+      outcome = result
+        ? {
+            status: 'done',
+            processedPosts: result.processedPosts,
+            ingestedComments: result.ingestedComments,
+            failedPosts: result.failedPosts,
+          }
+        // syncNow returns null only when it did not send anything (LinkedIn not enabled / no org).
+        : { status: 'failed', message: 'The LinkedIn check did not run.' };
+    } catch (checkError) {
+      // L-1: only a refusal before any work is a failure. A lost response, a 5xx partway or anything unexpected
+      // may have stored comments, so the result is unknown.
+      outcome = checkError instanceof LinkedInSyncError && checkError.outcome === 'refused'
+        ? { status: 'failed', message: checkError.message }
+        : { status: 'unknown' };
+    } finally {
+      if (officialCheckInFlightOrgRef.current === checkOrg) officialCheckInFlightOrgRef.current = null;
+    }
+    // L-3: the org changed while the check ran - this result is not about the inbox on screen.
+    if (currentOrgRef.current !== checkOrg) return;
+    setOfficialApiCheck(outcome);
+    void refresh();
+    void refreshCounts();
+    void refreshWorkQueue();
+    void refreshLinkedInOverview();
+  }, [
+    handleRefresh,
+    inboxSyncNotice.action,
+    organizationId,
+    refresh,
+    refreshCounts,
+    refreshLinkedInOverview,
+    refreshWorkQueue,
+    syncLinkedInNow,
+  ]);
+
   const conversationEmptyState = useMemo(() => {
     if (hasBlockingError) {
       return {
@@ -629,10 +718,8 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     }
     if (showSyncUnverifiedState) {
       return {
-        title: 'Checking latest messages',
-        description:
-          platformSyncTrust.message
-          || 'Omnivyra is refreshing the browser inbox before showing the queue.',
+        title: inboxSyncNotice.title,
+        description: inboxSyncNotice.description,
       };
     }
     if (showAllCaughtUpState) {
@@ -647,8 +734,8 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     };
   }, [
     hasBlockingError,
-    platformSyncTrust.message,
-    platformSyncTrust.status,
+    inboxSyncNotice.description,
+    inboxSyncNotice.title,
     showAllCaughtUpState,
     showNoActivityState,
     showSyncUnverifiedState,
@@ -784,6 +871,8 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
       showNoActivityState,
       showAllCaughtUpState,
       conversationEmptyState,
+      inboxSyncNotice,
+      handleInboxSyncNoticeAction,
     },
   };
 }

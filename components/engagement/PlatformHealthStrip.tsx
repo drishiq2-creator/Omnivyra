@@ -16,6 +16,7 @@
 import React from 'react';
 import type { PlatformHealth, EgressStatus, IngressStatus, ActionKey } from '@/hooks/useEngagementPlatformHealth';
 import { RPA_LOGIN_DISABLED } from '@/backend/services/rpaWorker/rpaLoginBlock';
+import { BROWSER_SYNC_SUSPENDED } from '@/lib/engagement/browserSyncSuspension';
 
 /**
  * Release UI acceptance (2026-11-29): browser-automation sign-in is switched off in code (rpaLoginBlock.ts, owner
@@ -260,11 +261,11 @@ export function PlatformHealthStrip({
         <span className="font-medium">Ingress:</span>
         {(['polling', 'webhook', 'extension_events'] as const).map((key) => {
           const status = selected.ingress[key];
-          const badge = INGRESS_BADGE[status];
+          const badge = ingressBadge(key, status);
           return (
-            <span key={key} className="inline-flex items-center gap-1">
+            <span key={key} className="inline-flex items-center gap-1" data-testid={`ingress-${key}`}>
               <span className="capitalize">{key.replace('_', ' ')}:</span>
-              <span className={`inline-block rounded px-1.5 py-0.5 ${badge.cls}`}>
+              <span className={`inline-block rounded px-1.5 py-0.5 ${badge.cls}`} title={badge.title}>
                 {badge.text}
               </span>
             </span>
@@ -273,6 +274,35 @@ export function PlatformHealthStrip({
       </div>
     </div>
   );
+}
+
+/**
+ * Ingress badges say what is true, not what the platform is capable of (2026-12-03):
+ *   - extension events: browser collection is suspended (R-3), so never "active" while it is;
+ *   - polling: the health service reports a static capability, not an observed run, and the engagementPolling cron
+ *     never fires under the intent gate. What the inbox can promise is a manual check, so the badge says
+ *     "manual only"; DMs are not polled.
+ */
+function ingressBadge(
+  key: 'polling' | 'webhook' | 'extension_events',
+  status: IngressStatus,
+): { cls: string; text: string; title?: string } {
+  if (key === 'extension_events' && BROWSER_SYNC_SUSPENDED) {
+    return {
+      cls: 'bg-amber-100 text-amber-800',
+      text: 'suspended',
+      title: 'Browser collection is suspended. Nothing collected in the browser is stored.',
+    };
+  }
+  if (key === 'polling' && status === 'active') {
+    return {
+      cls: 'bg-slate-100 text-slate-600',
+      text: 'manual only',
+      title: 'Comments on posts published through Omnivyra are fetched from the official API when someone runs a check. '
+        + 'Automatic server polling is not confirmed. Direct messages are not polled.',
+    };
+  }
+  return INGRESS_BADGE[status];
 }
 
 /**
