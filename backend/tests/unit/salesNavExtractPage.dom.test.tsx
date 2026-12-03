@@ -8,6 +8,7 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
+import { closedEligibility, OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 
 const mockApiFetch = jest.fn();
 jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
@@ -18,7 +19,7 @@ const { default: SalesNavExtract, gateMessage, runMessage } = require('../../../
 const COMPANY = '11111111-2222-4333-8444-555555555555';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER - pending legal review. LinkedIn may restrict…', status: 'placeholder' };
-const setup = (over: Record<string, unknown> = {}) => ({ transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true, ...over });
+const setup = (over: Record<string, unknown> = {}) => ({ transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true, eligibility: OPEN_ELIGIBILITY, ...over });
 const RUN = { runId: 'run-1', transport: 'extension', urlKind: 'lead_list', status: 'running', code: null, pagesRead: 1, leadsRead: 25,
   listTotal: 60, added: 20, updated: 1, heldForReview: 2, skippedAlreadyHave: 2, dropped: 0, notReadOverCap: 0, retryAfterAt: null,
   startedAt: '2026-11-21T10:00:00Z', closedAt: null };
@@ -65,7 +66,7 @@ describe('SalesNavExtract', () => {
       .mockResolvedValue(json(200, RUN));
     render(<SalesNavExtract companyId={COMPANY} />);
     fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: ' https://www.linkedin.com/sales/lists/people/123 ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
     expect(await screen.findByTestId('run-message')).toHaveTextContent('Reading your list');
     const [url, init] = mockApiFetch.mock.calls[1];
     // Runtime Control Tower (owner 2026-11-28): the URL goes to the Control Tower; the customer sends NO transport
@@ -75,15 +76,42 @@ describe('SalesNavExtract', () => {
     expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
   });
 
+  it('round 32: an UNVERIFIED subscription keeps Extract disabled with the reason; nothing is posted (control: open gates post)', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ eligibility: closedEligibility(['subscription_unverified']) })));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(screen.getByTestId('submit-disabled-reason')).toHaveTextContent('Omnivyra has not verified a Sales Navigator subscription');
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    expect(screen.queryByRole('button', { name: 'Confirm extraction' })).toBeNull();
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('round 32: a setup WITHOUT eligibility (older server) keeps Extract disabled - never open by default', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ eligibility: undefined })));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+  });
+
+  it('a link that is not a Sales Navigator list is refused BEFORE submit, in plain words; nothing is posted', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup()));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://x' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('not on linkedin.com');
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ['URL_REFUSED', 422, 'not a Sales Navigator'],
     ['MEMBER_UNRESOLVED', 409, 'Connect your LinkedIn account first'],
     ['RUN_ALREADY_OPEN', 409, 'already open'],
-  ])('a %s refusal reads as plain words', async (code, status, text) => {
+  ])('a %s refusal from the SERVER reads as plain words', async (code, status, text) => {
     mockApiFetch.mockResolvedValueOnce(json(200, setup())).mockResolvedValueOnce(json(status, { error: code }));
     render(<SalesNavExtract companyId={COMPANY} />);
-    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://x' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(text);
   });
 });
@@ -104,7 +132,7 @@ describe('the messages the page shows', () => {
       .mockResolvedValue(json(200, run));
     render(<SalesNavExtract companyId={COMPANY} />);
     fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
     return screen.findByTestId('run-message');
   };
 

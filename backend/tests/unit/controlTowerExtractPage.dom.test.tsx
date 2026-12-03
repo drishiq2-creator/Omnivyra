@@ -8,6 +8,7 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
+import { OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 
 const mockApiFetch = jest.fn();
 jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
@@ -20,7 +21,7 @@ const COMPANY = '11111111-2222-4333-8444-555555555555';
 const LIST = 'https://www.linkedin.com/sales/lists/people/123';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' };
-const SETUP = { transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true };
+const SETUP = { transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true, eligibility: OPEN_ELIGIBILITY };
 const COUNTS = { urlKind: 'lead_list', code: null, pagesRead: 0, leadsRead: 0, listTotal: null, added: 0, updated: 0, heldForReview: 0,
   skippedAlreadyHave: 0, dropped: 0, notReadOverCap: 0, retryAfterAt: null, startedAt: '2026-11-28T10:00:00Z', closedAt: null };
 const RUNNING = { state: 'running', engine: 'extension', actions: [],
@@ -34,7 +35,7 @@ beforeEach(() => mockApiFetch.mockReset());
 async function extract() {
   render(<SalesNavExtract companyId={COMPANY} />);
   fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: LIST } });
-  fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
 }
 
 describe('the Control Tower picks the engine - the customer only submits a URL', () => {
@@ -171,7 +172,9 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
       .mockResolvedValueOnce(json(201, { runId: 'run-1', idempotent: false, execution: RUNNING }))
       .mockResolvedValue(json(200, { runId: 'run-1', status: 'running', ...COUNTS, execution: RUNNING }));
     await extract();
-    expect(await screen.findByTestId('run-message')).toHaveTextContent('Reading your list');
+    // round 32 (C3): a running run that has read no page yet is "started, nothing read" - acceptance is not success
+    expect(await screen.findByTestId('run-message')).toHaveTextContent('No page has been read yet');
+    expect(screen.getByTestId('run-phase')).toHaveTextContent('Request accepted - nothing has been read yet');
     expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
   });
 

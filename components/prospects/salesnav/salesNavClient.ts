@@ -36,6 +36,31 @@ export interface SalesNavSetup {
   bound: boolean | null;
   /** 2026-12-01 (backend/services/salesNav/readiness.ts). Absent from an older server: the page says "couldn't check". */
   readiness?: SalesNavReadiness;
+  /**
+   * Round 32 (backend/services/salesNav/accountEligibilityRead.ts): the account signals + the saved-list request
+   * readiness for THIS user. Absent (an older server) = "couldn't check": the request form keeps submit CLOSED.
+   */
+  eligibility?: SalesNavEligibility;
+}
+
+/** The request readiness the server computed (accountEligibility.evaluateRequestReadiness). Codes only - no ids. */
+export interface SalesNavEligibility {
+  signals: {
+    omnivyraUser: string; companyMembership: string; linkedinOAuth: string; providerIdentity: string;
+    subscription: { state: string; mechanism: string | null; verifiedAt: string | null; expiresAt: string | null };
+    chromeSession: string; managedBrowserSession: string; agreement: string;
+    providerAuthorisation: { extension: boolean; playwright: boolean }; integration: string;
+  };
+  readiness: {
+    states: string[]; blockers: string[]; canSubmit: boolean;
+    account: { eligible: boolean; refusal: string | null };
+    engines: { chrome: { ready: boolean; why?: string }; managedBrowser: { ready: boolean; why?: string } };
+  };
+  /** null = could not be read, or no account is associated (never "plenty"). */
+  allowance: { dailyLimit: number; usedToday: number; remaining: number } | null;
+  accountReadiness: { association: { state: string; reason?: string }; subscription: { state: string; reason?: string; verifiedAt?: string } };
+  subscriptionVerification: { mechanism: 'none' | 'authorised' };
+  quantityLimit: 'not_supported';
 }
 
 export type SalesNavReadinessReason =

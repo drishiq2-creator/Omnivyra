@@ -13,11 +13,13 @@
  *               a throwing port). NEVER a decision: callers refuse the request and WRITE NOTHING (B-Q6).
  *
  * Stopping work (pause, close, cancel, lease release) is never governed: it is always allowed.
- * Imports only the gate and the TPIG adapter, so salesNav/loop.ts can use it without pulling engine selection.
+ * Imports only the gate, the TPIG adapter and the account gate, so salesNav/loop.ts can use it without pulling engine
+ * selection.
  */
 import type { SalesNavCallerContext, SalesNavGateDecision, SalesNavTransport } from '../salesNav/contract';
 import { salesNavRouteGate } from '../salesNav/gate';
 import { tpigSalesNavGovernance } from './governanceTpig';
+import { withAccountEligibility } from '../salesNav/accountEligibilityGate';
 
 /** The TPIG step (structurally governanceTpig's adapter): given the provider gate's answer, the composed decision. */
 export type SalesNavGovernance = (ctx: SalesNavCallerContext, transport: SalesNavTransport, gate: SalesNavGateDecision) => Promise<SalesNavGateDecision>;
@@ -26,6 +28,16 @@ export type ExecutionGovernanceDecision =
   | { readonly decision: 'open'; readonly reason: string }
   | { readonly decision: 'closed'; readonly reason: string }
   | { readonly decision: 'unreadable'; readonly reason: string };
+
+/**
+ * Round 32 (Agent B): THE production governance step - TPIG, then the ACCOUNT gate (salesNav/accountEligibilityGate.ts:
+ * membership now -> the user's own bound member -> Sales Navigator subscription, 'unverified' = closed). The default
+ * of every path that does not inject its own step (lease, /next, /pages, resume, the worker dispatcher) and the
+ * Control Tower wiring (controlTowerWiring.ts). A closed provider gate / TPIG decision is returned unchanged.
+ */
+export function salesNavProductionGovernance(): SalesNavGovernance {
+  return withAccountEligibility(tpigSalesNavGovernance());
+}
 
 export interface ExecutionGovernanceDeps {
   readonly gate?: typeof salesNavRouteGate;
@@ -50,7 +62,7 @@ export async function evaluateExecutionGovernance(
     return { decision: isUnreadableGovernanceReason(reason) ? 'unreadable' : 'closed', reason };
   }
   let d: SalesNavGateDecision;
-  try { d = await (deps.governance ?? tpigSalesNavGovernance())(ctx, engine, g); } catch { d = { allowed: false, reason: 'tpig_agreement:unreadable' }; }
+  try { d = await (deps.governance ?? salesNavProductionGovernance())(ctx, engine, g); } catch { d = { allowed: false, reason: 'tpig_agreement:unreadable' }; }
   if (d && d.allowed === true) return { decision: 'open', reason: typeof d.reason === 'string' ? d.reason : 'cleared' };
   const reason = typeof d?.reason === 'string' && d.reason ? d.reason : 'tpig_agreement:unreadable';
   return { decision: isUnreadableGovernanceReason(reason) ? 'unreadable' : 'closed', reason };

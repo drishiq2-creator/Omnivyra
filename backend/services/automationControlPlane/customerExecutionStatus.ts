@@ -96,7 +96,8 @@ export function engineMessage(engine: CustomerEngine | null): string | null {
 // -- the gate's closed reasons, as customer categories -------------------------------------------------------------
 
 /** A customer-safe category for a gate / governance reason (gate.ts, TPIG composer). Unknown -> 'unavailable'. */
-export type GateCategory = 'legal_not_cleared' | 'notice_not_accepted' | 'notice_changed' | 'not_enabled' | 'agreement_missing' | 'unreadable' | 'unavailable';
+export type GateCategory = 'legal_not_cleared' | 'notice_not_accepted' | 'notice_changed' | 'not_enabled' | 'agreement_missing'
+  | 'subscription_unverified' | 'account_not_eligible' | 'unreadable' | 'unavailable';
 
 export function gateCategory(reason: unknown): GateCategory {
   const r = typeof reason === 'string' ? reason : '';
@@ -106,6 +107,10 @@ export function gateCategory(reason: unknown): GateCategory {
   if (r.startsWith('tenant_flag_off')) return 'not_enabled';
   if (r === 'tpig_agreement:unreadable') return 'unreadable';
   if (r.startsWith('tpig_agreement')) return 'agreement_missing';
+  // round 32: the account gate (salesNav/accountEligibilityGate.ts) - its read failures end ':unreadable' (above)
+  if (r === 'account_eligibility:unreadable') return 'unreadable';
+  if (r === 'account_eligibility:subscription_unverified') return 'subscription_unverified';
+  if (r.startsWith('account_eligibility:')) return 'account_not_eligible';
   if (r.startsWith('flag_unreadable') || r === 'ack_unreadable' || r === 'gate_unreadable') return 'unreadable';
   return 'unavailable';
 }
@@ -116,15 +121,21 @@ const GATE_MESSAGE: Record<GateCategory, string> = {
   notice_changed: 'The LinkedIn notice has changed. Please read and accept it again.',
   not_enabled: 'Sales Navigator extraction is not switched on for your company yet.',
   agreement_missing: 'Sales Navigator extraction is not available for your company yet: the agreement Omnivyra needs for it is not in place.',
+  subscription_unverified: 'Sales Navigator extraction is not available for your LinkedIn account yet: Omnivyra has not verified a Sales Navigator subscription for it, so nothing is read.',
+  account_not_eligible: 'Sales Navigator extraction is not available for your LinkedIn account: it is not eligible (for example a free LinkedIn account, an expired subscription, a different connected account, or you are no longer a member of this company).',
   unreadable: "We couldn't check whether extraction is enabled right now.",
   unavailable: 'Sales Navigator extraction is not available right now.',
 };
 const GATE_ACTIONS: Record<GateCategory, CustomerActionCode[]> = {
   legal_not_cleared: [], notice_not_accepted: ['accept_notice'], notice_changed: ['accept_notice'],
   not_enabled: ['contact_admin'], agreement_missing: ['contact_admin'], unreadable: ['try_again'], unavailable: [],
+  subscription_unverified: ['contact_admin'], account_not_eligible: ['contact_admin'],
 };
 /** The most actionable category first: what the customer can fix beats what only Omnivyra can. */
-const GATE_PRIORITY: GateCategory[] = ['notice_not_accepted', 'notice_changed', 'unreadable', 'not_enabled', 'agreement_missing', 'unavailable', 'legal_not_cleared'];
+const GATE_PRIORITY: GateCategory[] = [
+  'notice_not_accepted', 'notice_changed', 'unreadable', 'not_enabled', 'agreement_missing', 'account_not_eligible', 'subscription_unverified',
+  'unavailable', 'legal_not_cleared',
+];
 
 // -- the engine_selection_detail tokens, as actions ----------------------------------------------------------------
 

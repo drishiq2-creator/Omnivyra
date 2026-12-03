@@ -11,6 +11,7 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
+import { OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '../../services/salesNav/contract';
 import { describeRunExecution } from '../../services/automationControlPlane/customerExecutionStatus';
 
@@ -23,7 +24,7 @@ const { default: SalesNavExtract, runMessage, OPEN, RESUMABLE } = require('../..
 const COMPANY = '11111111-2222-4333-8444-555555555555';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' };
-const setup = () => ({ transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true });
+const setup = () => ({ transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true, eligibility: OPEN_ELIGIBILITY });
 const RUN = { runId: 'run-1', urlKind: 'lead_list', status: 'running', code: null, pagesRead: 1, leadsRead: 25,
   listTotal: 60, added: 20, updated: 1, heldForReview: 2, skippedAlreadyHave: 2, dropped: 0, notReadOverCap: 0, retryAfterAt: null,
   startedAt: '2026-11-21T10:00:00Z', closedAt: null };
@@ -37,7 +38,7 @@ async function startThenShow(run: Record<string, unknown>) {
     .mockResolvedValue(json(200, run));
   render(<SalesNavExtract companyId={COMPANY} />);
   fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
   return screen.findByTestId('run-message');
 }
 
