@@ -203,29 +203,76 @@ export function authorityDeclaration(legalCompanyName: string): string {
   return `I confirm that I am authorised to accept this agreement and bind ${legalCompanyName} to its applicable terms.`;
 }
 
+// ── Placeholder / draft detection (round 32 A2; G conditions F1, F2) ─────────────────────────────────────────────
+
+/** The dedicated sentinel for a deliberately incomplete agreement text. It never occurs in real legal prose. */
+export const OMNIVYRA_PLACEHOLDER_SENTINEL = '[[OMNIVYRA-PLACEHOLDER]]' as const;
+
 /**
- * Round 32 A2 (owner: "never use the existing empty or placeholder agreement as a valid instrument"). A text that
- * carries a placeholder / draft marker is NOT agreement wording, whatever its declared status. parseAgreement already
- * refuses EMPTY headings and bodies; this catches the non-empty stand-ins (the repository's draft fixtures, a pasted
- * "DRAFT, NOT COUNSEL-APPROVED" proposal, TODO / TBD / lorem ipsum). A placeholder can never be accepted
- * (acceptanceService: agreement_placeholder), never decides allowed (governanceService: draft_agreement) and its text
- * is never served (agreementHistoryService). Counsel-approved text simply does not contain these markers.
+ * Normalise before matching (F2): NFKC (fullwidth -> ASCII), remove zero-width characters and soft hyphens, turn NBSP and
+ * every other whitespace run into one space, upper-case.
  */
-export const PLACEHOLDER_MARKERS: readonly RegExp[] = Object.freeze([
-  /\[\s*DRAFT FIXTURE/i,
-  /\bPLACEHOLDER\b/i,
-  /\bNOT AGREEMENT TEXT\b/i,
-  /\bPENDING COUNSEL\b/i,
-  /\bNOT\s+COUNSEL[-\s]APPROVED\b/i,
-  /\bLOREM IPSUM\b/i,
-  /\bTODO\b/,
-  /\bTBD\b/,
-]);
-export function isPlaceholderAgreement(a: Pick<AgreementVersion, 'title' | 'sections'>): boolean {
-  const parts = [a?.title ?? '', ...(Array.isArray(a?.sections) ? a.sections.flatMap((x) => [x?.heading ?? '', x?.body ?? '']) : [])];
-  if (parts.every((x) => !String(x).trim())) return true;               // nothing to accept is a placeholder too
-  return parts.some((x) => PLACEHOLDER_MARKERS.some((re) => re.test(String(x))));
+export function normaliseAgreementText(s: unknown): string {
+  return String(s ?? '')
+    .normalize('NFKC')
+    .replace(/[​-‍⁠﻿­]/g, '')
+    .replace(/[\s   ]+/g, ' ')
+    .toUpperCase()
+    .trim();
 }
 
-/** Round 32 F1(b) - RED stub (tests first). */
-export function registrationDraftFindings(_raw: { status?: string; title?: string; sections?: ReadonlyArray<{ heading?: string; body?: string }> }): string[] { return []; }
+/**
+ * RUNTIME markers (F1a): explicit sentinels ONLY. Ordinary words ("placeholder records", a defined term "TBD", "pending
+ * counsel review") are legitimate legal prose and must never block a provider for every tenant at runtime; they are
+ * caught at REGISTRATION instead (registrationDraftFindings + tpigAgreementRegistration.test.ts, where a human fixes the
+ * file). Matched against normaliseAgreementText output.
+ */
+export const PLACEHOLDER_SENTINELS: readonly RegExp[] = Object.freeze([
+  /\[ ?DRAFT[ -]FIXTURE/,
+  /\bNOT AGREEMENT TEXT\b/,
+  /\bNOT COUNSEL[- ]APPROVED\b/,
+  /\[\[ ?OMNIVYRA-PLACEHOLDER ?\]\]/,
+]);
+
+function agreementParts(a: { title?: unknown; sections?: unknown } | null | undefined): string[] {
+  const secs = Array.isArray(a?.sections) ? a!.sections as Array<{ heading?: unknown; body?: unknown }> : [];
+  return [a?.title, ...secs.flatMap((x) => [x?.heading, x?.body])].map((x) => String(x ?? ''));
+}
+
+/**
+ * Round 32 A2 (owner: "never use the existing empty or placeholder agreement as a valid instrument"). True when the text
+ * is empty after normalisation or carries an explicit sentinel. A placeholder can never be accepted
+ * (acceptanceService: agreement_placeholder), never decides allowed (governanceService: draft_agreement) and its text is
+ * never served (agreementHistoryService).
+ */
+export function isPlaceholderAgreement(a: Pick<AgreementVersion, 'title' | 'sections'>): boolean {
+  const parts = agreementParts(a).map(normaliseAgreementText);
+  // no agreement wording at all: every section BODY is empty once invisible characters are removed
+  const bodies = (Array.isArray(a?.sections) ? a.sections : []).map((x) => normaliseAgreementText(x?.body));
+  if (bodies.every((x) => !x)) return true;
+  return parts.some((x) => PLACEHOLDER_SENTINELS.some((re) => re.test(x)));
+}
+
+/** REGISTRATION-only draft words (F1b): reported for a human to fix before an approved text ships; never a runtime rule. */
+export const REGISTRATION_DRAFT_WORDS: readonly RegExp[] = Object.freeze([
+  /\bTODO\b/, /\bTBD\b/, /\bPLACE-?HOLDER\b/, /\bPENDING COUNSEL\b/, /\bLOREM IPSUM\b/,
+]);
+
+/**
+ * F1b: what is wrong with an APPROVED agreement source before it can be registered: a sentinel, a draft word, or an
+ * unresolved "[...]" choice. A draft source answers [] (drafts are refused at runtime anyway).
+ */
+export function registrationDraftFindings(raw: { status?: unknown; title?: unknown; sections?: unknown }): string[] {
+  if (raw?.status !== 'approved') return [];
+  const out: string[] = [];
+  for (const part of agreementParts(raw)) {
+    const n = normaliseAgreementText(part);
+    for (const re of [...PLACEHOLDER_SENTINELS, ...REGISTRATION_DRAFT_WORDS]) {
+      const m = n.match(re);
+      if (m) out.push(`draft marker "${m[0]}"`);
+    }
+    for (const m of part.match(/\[[^\]\n]{1,200}\]/g) ?? []) out.push(`unresolved choice ${m}`);
+  }
+  return Array.from(new Set(out));
+}
+

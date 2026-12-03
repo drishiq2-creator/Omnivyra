@@ -86,7 +86,7 @@ export async function loadSalesNavHistory(companyId: string): Promise<HistoryLoa
   return { state: 'ok', audience: body.audience === 'company_admin' ? 'company_admin' : 'member', entries };
 }
 
-export type WriteOutcome = { outcome: 'done' } | { outcome: 'refused'; code: string | null; status: number } | { outcome: 'unknown' };
+export type WriteOutcome = { outcome: 'done'; replayed?: boolean; consentRecordId?: string | null } | { outcome: 'refused'; code: string | null; status: number } | { outcome: 'unknown' };
 
 async function post(path: string, companyId: string, payload: Record<string, unknown>): Promise<WriteOutcome> {
   let r: Response;
@@ -98,7 +98,13 @@ async function post(path: string, companyId: string, payload: Record<string, unk
     return { outcome: 'unknown' };
   }
   const body = await readJson(r);
-  if (r.ok) return { outcome: 'done' };
+  if (r.ok) {
+    return {
+      outcome: 'done',
+      replayed: body?.replayed === true,
+      consentRecordId: typeof body?.consentRecordId === 'string' ? body.consentRecordId : null,
+    };
+  }
   // 5xx (including apiFetch's synthetic 503 for a lost request) = we cannot see what happened
   if (r.status >= 500) return { outcome: 'unknown' };
   return { outcome: 'refused', code: body && typeof body.code === 'string' ? body.code : null, status: r.status };
@@ -146,4 +152,58 @@ export const refusalText = (code: string | null | undefined): string =>
 
 export function newIdempotencyKey(): string {
   try { return `sn-ui-${crypto.randomUUID()}`; } catch { return `sn-ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`; }
+}
+
+// -- F7: the idempotency key covers ONE in-flight acceptance attempt -------------------------------------------------
+//
+// Created at the click, persisted (sessionStorage, with an in-memory fallback) until a DEFINITE answer, so a lost answer
+// retried after the panel was closed and reopened (or the tab reloaded) replays the SAME attempt and can never record a
+// second acceptance. Cleared on success, on a definite refusal, and on withdrawal, so a DELIBERATE later re-acceptance of
+// the same version gets a new key (a stale key would make the server answer 'replayed' with the WITHDRAWN row).
+// The slot also names the newest withdrawn acceptance, so a withdrawal made elsewhere starts a new slot.
+
+const memorySlots = new Map<string, string>();
+const SLOT_PREFIX = 'omnivyra:sn-agreement-attempt:';
+
+export interface AttemptSlot {
+  companyId: string;
+  version: string;
+  textSha256: string;
+  /** The newest withdrawn acceptance id the server reported, or null. */
+  withdrawnConsentId: string | null;
+}
+const slotName = (s: AttemptSlot) => `${SLOT_PREFIX}${s.companyId}:${s.version}:${s.textSha256}:${s.withdrawnConsentId ?? 'none'}`;
+
+function readSlot(name: string): string | null {
+  try { const v = window.sessionStorage.getItem(name); if (v) return v; } catch { /* storage unavailable */ }
+  return memorySlots.get(name) ?? null;
+}
+
+/** The key of the attempt in flight for this slot, or a new one (persisted before the request is sent). */
+export function attemptKey(slot: AttemptSlot): string {
+  const name = slotName(slot);
+  const existing = readSlot(name);
+  if (existing) return existing;
+  const key = newIdempotencyKey();
+  memorySlots.set(name, key);
+  try { window.sessionStorage.setItem(name, key); } catch { /* memory fallback holds it */ }
+  return key;
+}
+
+/** A definite answer for this slot: forget the attempt. */
+export function clearAttempt(slot: AttemptSlot): void {
+  const name = slotName(slot);
+  memorySlots.delete(name);
+  try { window.sessionStorage.removeItem(name); } catch { /* none */ }
+}
+
+/** A withdrawal for this company: forget EVERY pending attempt of the company. */
+export function clearCompanyAttempts(companyId: string): void {
+  const prefix = `${SLOT_PREFIX}${companyId}:`;
+  for (const k of Array.from(memorySlots.keys())) if (k.startsWith(prefix)) memorySlots.delete(k);
+  try {
+    const names: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) { const k = window.sessionStorage.key(i); if (k && k.startsWith(prefix)) names.push(k); }
+    for (const k of names) window.sessionStorage.removeItem(k);
+  } catch { /* none */ }
 }

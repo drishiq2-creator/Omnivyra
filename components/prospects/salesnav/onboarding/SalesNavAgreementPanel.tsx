@@ -7,12 +7,15 @@
  *   echoes the version + fingerprint SHOWN, so a changed text is refused as stale.
  * - Accept is offered only when the SERVER says the viewer is a Company Admin; the service and the database check it
  *   again. The authority declaration is the server's own wording with the legal company name filled in.
- * - One idempotency key per opened form: a retry after a lost answer can never record a second acceptance.
+ * - One idempotency key per in-flight ATTEMPT (onboardingClient attemptKey), persisted across panel remounts until a
+ *   definite answer: a retry after a lost answer can never record a second acceptance, and a deliberate re-acceptance
+ *   after a withdrawal always gets a new key. Accepted is shown only from the server's re-read decision.
  * - Nothing here touches the Sales Navigator legal stop: acceptance is not LinkedIn's permission.
  */
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  acceptSalesNavAgreement, newIdempotencyKey, refusalText, type HistoryLoad, type SnHistoryEntry, withdrawSalesNavAgreement,
+  acceptSalesNavAgreement, attemptKey, clearAttempt, clearCompanyAttempts, refusalText, type AttemptSlot, type HistoryLoad,
+  type SnHistoryEntry, withdrawSalesNavAgreement,
 } from './onboardingClient';
 import type { SnAgreementView } from './onboardingSteps';
 
@@ -28,22 +31,22 @@ export interface SalesNavAgreementPanelProps {
   canAccept: boolean;
   /** Already accepted at this version (decision current): show the text, no form. */
   alreadyAccepted: boolean;
-  onAccepted: () => void | Promise<void>;
+  /** The newest WITHDRAWN acceptance id the server reports (decision state 'withdrawn'), or null. */
+  withdrawnConsentId: string | null;
+  /** Re-read the server state after a 'done' answer; resolves true ONLY when the server now shows this version accepted. */
+  onAccepted: () => Promise<boolean>;
+  /** Re-read the server state after an answer we could not see. */
+  onUnknown: () => void | Promise<void>;
   onClose: () => void;
 }
 
-export function SalesNavAgreementPanel({ companyId, agreement, authorityDeclaration, canAccept, alreadyAccepted, onAccepted, onClose }: SalesNavAgreementPanelProps) {
+export function SalesNavAgreementPanel({ companyId, agreement, authorityDeclaration, canAccept, alreadyAccepted, withdrawnConsentId, onAccepted, onUnknown, onClose }: SalesNavAgreementPanelProps) {
   const [legalName, setLegalName] = useState('');
   const [yourName, setYourName] = useState('');
   const [timezone, setTimezone] = useState(defaultTimezone);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // one key per opened form AND per shown version: a retry reuses it, a new version gets a new one
-  const keyRef = useRef<{ version: string; key: string } | null>(null);
-  if (!keyRef.current || keyRef.current.version !== `${agreement.version}:${agreement.textSha256}`) {
-    keyRef.current = { version: `${agreement.version}:${agreement.textSha256}`, key: newIdempotencyKey() };
-  }
 
   const presentable = agreement.status === 'approved' && agreement.placeholder !== true && !!agreement.text && !!agreement.textSha256;
   const declaration = useMemo(() => authorityDeclaration
@@ -54,19 +57,29 @@ export function SalesNavAgreementPanel({ companyId, agreement, authorityDeclarat
 
   async function accept() {
     if (!ready || !agreement.textSha256) return;
+    const slot: AttemptSlot = { companyId, version: agreement.version, textSha256: agreement.textSha256, withdrawnConsentId };
     setBusy(true); setError(null);
     const out = await acceptSalesNavAgreement(companyId, {
       shownVersion: agreement.version, shownTextSha256: agreement.textSha256, legalCompanyName: legalName.trim(),
       authorityConfirmed: true, acceptedByName: yourName.trim(), timezone: timezone.trim(),
-      requestedScopes: agreement.scopes, idempotencyKey: keyRef.current!.key,
+      requestedScopes: agreement.scopes, idempotencyKey: attemptKey(slot),
     });
     setBusy(false);
-    if (out.outcome === 'done') { await onAccepted(); return; }
     if (out.outcome === 'unknown') {
+      // keep the attempt (a retry replays it, even from a reopened panel) and re-read what the server holds
       setError("We couldn't confirm whether the acceptance was recorded. Check the agreement history below, or press Accept again: a retry cannot record it twice.");
+      await onUnknown();
       return;
     }
-    setError(refusalText(out.code));
+    clearAttempt(slot);                                          // a definite answer ends this attempt
+    if (out.outcome === 'refused') { setError(refusalText(out.code)); return; }
+    // 'done': shown as accepted ONLY when the re-read server decision says so (a 'replayed' answer may name a
+    // withdrawn row - fail closed)
+    if (!(await onAccepted())) {
+      setError(out.replayed
+        ? 'That matched an earlier acceptance which has since been withdrawn, so nothing new was recorded. Press Accept again to record a new acceptance.'
+        : "The server answered, but your company's acceptance is not showing as current. Reload to check the history.");
+    }
   }
 
   if (!presentable) {
@@ -150,7 +163,7 @@ export function SalesNavAgreementHistory({ companyId, history, canWithdraw, onCh
     setBusy(e.consentRecordId); setError(null);
     const out = await withdrawSalesNavAgreement(companyId, e.consentRecordId);
     setBusy(null);
-    if (out.outcome === 'done') { await onChanged(); return; }
+    if (out.outcome === 'done') { clearCompanyAttempts(companyId); await onChanged(); return; }
     setError(out.outcome === 'unknown'
       ? "We couldn't confirm whether the withdrawal was recorded. Reload to check the history."
       : refusalText(out.code));

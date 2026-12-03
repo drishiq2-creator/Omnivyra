@@ -53,10 +53,11 @@ export default function SalesNavOnboardingChecklist({
   const [panelOpen, setPanelOpen] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const loadServer = useCallback(async () => {
+  const loadServer = useCallback(async (): Promise<GovernanceLoad> => {
     const [s, g] = await Promise.all([loadSetupState(companyId), loadGovernance(companyId)]);
     setSetup(s); setGov(g);
     setHistory(g.state.surface === 'enabled' ? await loadSalesNavHistory(companyId) : null);
+    return g;
   }, [companyId]);
   const checkExtension = useCallback(async () => {
     setExt(null);
@@ -139,14 +140,23 @@ export default function SalesNavOnboardingChecklist({
             authorityDeclaration={gov.authorityDeclaration}
             canAccept={serverAdmin}
             alreadyAccepted={g?.decision?.allowed === true && g?.decision?.acceptedVersion === agreement.version}
-            onAccepted={async () => { setPanelOpen(false); setNotice({ ok: true, text: 'The acceptance was recorded for your company.' }); await loadServer(); }}
+            withdrawnConsentId={g?.decision?.state === 'withdrawn' ? g.decision.consentRecordId : null}
+            onAccepted={async () => {
+              // F7(c): accepted is shown ONLY from the server's re-read decision for THIS version
+              const fresh = await loadServer();
+              const d = fresh.state.surface === 'enabled' ? fresh.state.decision : null;
+              const ok = !!d && d.allowed === true && d.acceptedVersion === agreement.version;
+              if (ok) { setPanelOpen(false); setNotice({ ok: true, text: 'The acceptance was recorded for your company.' }); }
+              return ok;
+            }}
+            onUnknown={async () => { await loadServer(); }}
             onClose={() => setPanelOpen(false)}
           />
         </div>
       )}
       {g && (
         <SalesNavAgreementHistory companyId={companyId} history={history}
-          canWithdraw={serverAdmin && history?.state === 'ok' && history.audience === 'company_admin'} onChanged={loadServer} />
+          canWithdraw={serverAdmin && history?.state === 'ok' && history.audience === 'company_admin'} onChanged={async () => { await loadServer(); }} />
       )}
     </section>
   );

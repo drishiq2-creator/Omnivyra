@@ -308,7 +308,7 @@ describe('5. a placeholder agreement is never a valid instrument', () => {
     ['soft hyphen inside a sentinel', { sections: [{ heading: 'Terms', body: 'NOT COUN\u00adSEL-APPROVED' }] }],
     ['fullwidth sentinel (NFKC)', { sections: [{ heading: 'Terms', body: '\uff3b\uff3bOMNIVYRA-PLACEHOLDER\uff3d\uff3d' }] }],
     ['hyphenated DRAFT-FIXTURE', { sections: [{ heading: 'Terms', body: '[DRAFT-FIXTURE] text' }] }],
-    ['whitespace-only (NBSP / zero-width) text', { title: '\u00a0', sections: [{ heading: '\u200b', body: '\u200b' }] }],
+    ['no text: zero-width / soft-hyphen / NBSP-only section bodies', { sections: [{ heading: 'Terms', body: '\u200b\u00ad' }, { heading: 'More', body: '\u2060\u00a0\u200b' }] }],
   ];
   // G's real legal clauses (evidence 02-marker-probe): ordinary words in counsel text must NEVER block a provider at runtime
   const REAL_LEGAL: Array<[string, string]> = [
