@@ -52,12 +52,13 @@ jest.mock('../../services/tpig/agreementCatalogue', () => {
 
 import acceptHandler from '../../../pages/api/integration-governance/accept';
 import withdrawHandler from '../../../pages/api/integration-governance/withdraw';
+import requestHandler from '../../../pages/api/integration-governance/request';
 import historyHandler from '../../../pages/api/integration-governance/history';
 import agreementsHandler from '../../../pages/api/integration-governance/agreements';
 import {
   AGREEMENT_SOURCES, isPlaceholderAgreement, loadAgreementCatalogue, parseAgreement,
 } from '../../services/tpig/agreementCatalogue';
-import { decideIntegrationAgreement } from '../../services/tpig/governanceService';
+import { decideFromRows, decideIntegrationAgreement } from '../../services/tpig/governanceService';
 import { composeSalesNavWithTpig } from '../../services/tpig/salesNavTpigCondition';
 import { registerSignedDocumentUrlProvider } from '../../services/tpig/documentUrlProvider';
 import { __resetPostCommitHooksForTests } from '../../services/tpig/postCommitHooks';
@@ -197,6 +198,7 @@ describe('3. a version change requires re-acceptance (supersession)', () => {
     expect(stale.statusCode).toBe(409);
     expect(stale.body).toMatchObject({ code: 'stale_text' });
 
+    await new Promise((res) => setTimeout(res, 5));               // distinct granted_at (see section 4)
     const again = await acceptAs(ADMIN_A, ORG_A, v2);
     expect(again.statusCode).toBe(201);
     expect(await decide()).toMatchObject({ allowed: true, state: 'current', acceptedVersion: 'synthetic-sn-2' });
@@ -239,6 +241,8 @@ describe('4. withdrawal invalidates (and keeps the evidence)', () => {
     const r = await acceptAs(ADMIN_A, ORG_A);
     mockUser = ADMIN_A;
     await call(withdrawHandler, 'POST', { companyId: ORG_A }, { consentRecordId: r.body!.consentRecordId });
+    // the fake ledger stamps granted_at in milliseconds; Postgres orders two transactions apart, so do the same here
+    await new Promise((res) => setTimeout(res, 5));
     expect((await acceptAs(ADMIN_A, ORG_A)).statusCode).toBe(201);
     expect((await decide()).state).toBe('current');
   });
@@ -272,6 +276,29 @@ describe('5. a placeholder agreement is never a valid instrument', () => {
     await acceptAs(ADMIN_A, ORG_A);                                    // accepted under the real synthetic text
     mockCat = buildCat(snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: 'PLACEHOLDER' }] }));
     expect((await decide()).allowed).toBe(false);
+  });
+  it('governance: a placeholder with an otherwise MATCHING approved acceptance row is still draft_agreement', () => {
+    const row = (a: ReturnType<typeof parseAgreement>) => ({
+      id: '44444444-4444-4444-8444-444444444444', consent_version: a.version, granted_by: ADMIN_A, granted_at: '2027-03-02T10:00:00.000Z',
+      revoked_at: null, scope_snapshot: ['page_transfer'],
+      metadata: { agreement_status: 'approved', agreement_id: a.agreementId, text_sha256: a.textSha256 },
+    });
+    const ph = parseAgreement(snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: 'PLACEHOLDER' }] }) as never);
+    expect(decideFromRows({ agreement: ph, providerKey: SN, rows: [row(ph)], now: new Date() })).toMatchObject({ allowed: false, state: 'draft_agreement' });
+    // CONTROL: the same row shape for a real (synthetic) text is current
+    const ok = parseAgreement(snAgreement() as never);
+    expect(decideFromRows({ agreement: ok, providerKey: SN, rows: [row(ok)], now: new Date() })).toMatchObject({ allowed: true, state: 'current' });
+  });
+  it('request: a member cannot route a placeholder agreement to the admins (409); CONTROL: a real text can be requested', async () => {
+    mockCat = buildCat(snAgreement('synthetic-sn-1', { sections: [{ heading: 'Terms', body: 'TBD' }] }));
+    mockUser = MEMBER_A;
+    const r = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: SN });
+    expect(r.statusCode).toBe(409);
+    expect(r.body).toMatchObject({ code: 'agreement_not_approved' });
+    expect(mockDb.tables.integration_agreement_requests).toHaveLength(0);
+    mockCat = buildCat();
+    const ok = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: SN });
+    expect(ok.statusCode).toBe(201);
   });
   it('CONTROL: synthetic, non-placeholder text is not flagged and is accepted', async () => {
     expect(isPlaceholderAgreement(parseAgreement(snAgreement() as never))).toBe(false);

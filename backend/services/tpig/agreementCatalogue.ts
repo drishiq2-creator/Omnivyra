@@ -53,6 +53,8 @@ export interface AgreementVersion {
   /** The exact accepted text and its fingerprint. */
   text: string;
   textSha256: string;
+  /** Round 32: carries a placeholder / draft marker (isPlaceholderAgreement) - never a valid instrument. */
+  placeholder: boolean;
 }
 
 export interface TransitionPolicy {
@@ -121,6 +123,7 @@ export function parseAgreement(raw: RawAgreement): AgreementVersion {
     title: raw.title, sections: raw.sections.map((s) => ({ heading: s.heading, body: s.body })),
     scopes: Array.isArray(raw.scopes) ? raw.scopes.filter((x) => typeof x === 'string') : [],
     text, textSha256: sha256Hex(text),
+    placeholder: isPlaceholderAgreement(raw),
   };
 }
 
@@ -200,5 +203,26 @@ export function authorityDeclaration(legalCompanyName: string): string {
   return `I confirm that I am authorised to accept this agreement and bind ${legalCompanyName} to its applicable terms.`;
 }
 
-/** Round 32 A2 - RED stub (tests first). */
-export function isPlaceholderAgreement(_a: Pick<AgreementVersion, 'title' | 'sections'>): boolean { return false; }
+/**
+ * Round 32 A2 (owner: "never use the existing empty or placeholder agreement as a valid instrument"). A text that
+ * carries a placeholder / draft marker is NOT agreement wording, whatever its declared status. parseAgreement already
+ * refuses EMPTY headings and bodies; this catches the non-empty stand-ins (the repository's draft fixtures, a pasted
+ * "DRAFT, NOT COUNSEL-APPROVED" proposal, TODO / TBD / lorem ipsum). A placeholder can never be accepted
+ * (acceptanceService: agreement_placeholder), never decides allowed (governanceService: draft_agreement) and its text
+ * is never served (agreementHistoryService). Counsel-approved text simply does not contain these markers.
+ */
+export const PLACEHOLDER_MARKERS: readonly RegExp[] = Object.freeze([
+  /\[\s*DRAFT FIXTURE/i,
+  /\bPLACEHOLDER\b/i,
+  /\bNOT AGREEMENT TEXT\b/i,
+  /\bPENDING COUNSEL\b/i,
+  /\bNOT\s+COUNSEL[-\s]APPROVED\b/i,
+  /\bLOREM IPSUM\b/i,
+  /\bTODO\b/,
+  /\bTBD\b/,
+]);
+export function isPlaceholderAgreement(a: Pick<AgreementVersion, 'title' | 'sections'>): boolean {
+  const parts = [a?.title ?? '', ...(Array.isArray(a?.sections) ? a.sections.flatMap((x) => [x?.heading ?? '', x?.body ?? '']) : [])];
+  if (parts.every((x) => !String(x).trim())) return true;               // nothing to accept is a placeholder too
+  return parts.some((x) => PLACEHOLDER_MARKERS.some((re) => re.test(String(x))));
+}

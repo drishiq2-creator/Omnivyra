@@ -46,6 +46,7 @@ export function acceptRefusalStatus(code: AcceptRefusal): number {
       return 403;
     case 'stale_text':
     case 'agreement_not_approved':
+    case 'agreement_placeholder':
     case 'agreement_unavailable':
     case 'platform_selection_unresolved':
     case 'idempotency_conflict':

@@ -31,6 +31,8 @@ const STOP_READINESS = {
   },
 };
 const stopSetup = { transport: 'extension', ack: { version: 'p0', textSha256: SHA, text: 'PLACEHOLDER', status: 'placeholder' }, acked: false, gate: { allowed: false, reason: 'legal_not_cleared' }, bound: false, readiness: STOP_READINESS };
+/** The LinkedIn notice is final and acknowledged (step 4 also needs it); everything else still under the stop. */
+const noticeOkSetup = { ...stopSetup, ack: { ...stopSetup.ack, status: 'final' }, acked: true };
 const paired = { detected: true, readable: true, version: '1.0.6', runtimeId: 'r', auth: { isAuthenticated: true, orgId: COMPANY, userId: 'u' }, signedOut: null };
 
 const agreement = (over: Record<string, unknown> = {}) => ({
@@ -108,7 +110,7 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     let accepted = false;
     const acceptCalls: Array<Record<string, unknown>> = [];
     serve({
-      'GET /api/salesnav/setup': json(200, stopSetup),
+      'GET /api/salesnav/setup': json(200, noticeOkSetup),
       'GET /api/integration-governance/agreements': () => json(200, agreementsBody(agreement(), decision(accepted ? 'current' : 'required'))),
       'GET /api/integration-governance/history': () => json(200, historyBody(accepted ? [{ consentRecordId: CONSENT, kind: 'provider', providerKey: SN, providerName: 'LinkedIn Sales Navigator', integrationName: 'x', version: 'synthetic-sn-1', status: 'current', acceptedAt: '2027-03-02T10:00:00.000Z', timezone: 'Europe/London', fingerprint: SHA, documentAvailable: true, withdrawn: false, withdrawnAt: null, acceptedByName: 'Ada Admin', legalCompanyName: 'Synthetic Co Ltd' }] : [])),
       'POST /api/integration-governance/accept': (_u: string, init: { body: string }) => { acceptCalls.push(JSON.parse(init.body)); accepted = true; return json(201, { consentRecordId: CONSENT, documentId: 'x', replayed: false }); },
@@ -205,7 +207,7 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     const withdrawCalls: unknown[] = [];
     const entry = () => ({ consentRecordId: CONSENT, kind: 'provider', providerKey: SN, providerName: 'LinkedIn Sales Navigator', integrationName: 'x', version: 'synthetic-sn-1', status: withdrawn ? 'withdrawn' : 'current', acceptedAt: '2027-03-02T10:00:00.000Z', timezone: 'Europe/London', fingerprint: SHA, documentAvailable: true, withdrawn, withdrawnAt: withdrawn ? '2027-03-03T10:00:00.000Z' : null });
     serve({
-      'GET /api/salesnav/setup': json(200, stopSetup),
+      'GET /api/salesnav/setup': json(200, noticeOkSetup),
       'GET /api/integration-governance/agreements': () => json(200, agreementsBody(agreement(), decision(withdrawn ? 'withdrawn' : 'current'))),
       'GET /api/integration-governance/history': () => json(200, historyBody([entry()])),
       'POST /api/integration-governance/withdraw': (_u: string, init: { body: string }) => { withdrawCalls.push(JSON.parse(init.body)); withdrawn = true; return json(200, { outcome: 'withdrawn' }); },
@@ -219,6 +221,19 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     await waitFor(() => expect(status('agreement_accepted')).toBe('action_needed'));
     expect(within(step('agreement_accepted')).getByText(/withdrew/i)).toBeInTheDocument();
     confirm.mockRestore();
+  });
+
+  it('an accepted agreement with the LinkedIn notice still a draft is not complete (both are needed)', async () => {
+    serve({
+      'GET /api/salesnav/setup': json(200, stopSetup),
+      'GET /api/integration-governance/agreements': json(200, agreementsBody(agreement(), decision('current'))),
+      'GET /api/integration-governance/history': json(200, historyBody()),
+    });
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await waitFor(() => expect(status('agreement_presented')).toBe('complete'));
+    expect(status('agreement_accepted')).toBe('unavailable');
+    expect(within(step('agreement_accepted')).getByText(/accepted version synthetic-sn-1/)).toBeInTheDocument();
+    expect(within(step('agreement_accepted')).getByText(/LinkedIn notice is a draft/)).toBeInTheDocument();
   });
 
   it('CONTROL: every mandatory signal green -> submission step open', async () => {
