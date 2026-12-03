@@ -173,6 +173,8 @@ export interface ImportOutcome {
   error?: string;
   /** G-2: suppressions this row's opt-out values recorded (a count only). */
   suppressionsRecorded?: number;
+  /** G-2: opt-outs already in force and left untouched (a count only). */
+  suppressionsPreserved?: number;
 }
 
 /** Plain-language labels for the contract's rejection reasons. */

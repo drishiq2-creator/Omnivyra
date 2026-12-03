@@ -344,6 +344,12 @@ export interface IngestionRecordOutcome {
    * channel and address). A count only; present only when at least one was.
    */
   suppressionsRecorded?: number;
+  /**
+   * G-2 - how many of this record's opt-out values were already covered by a
+   * standing restriction, which was left exactly as it was (never rewritten).
+   * A count only; present only when at least one was.
+   */
+  suppressionsPreserved?: number;
   /** Present only with `rejection: 'identity_conflict'`. Ids and a reason only. */
   identityConflict?: {
     reason: 'external_key_contact_mismatch' | 'phone_match_email_mismatch' | 'role_address_name_mismatch';

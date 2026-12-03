@@ -34,8 +34,17 @@ import { ingestSourceRecord } from '../prospectIdentity/ingestionBoundary';
 import { resolveUnifiedPerson, normalizeEmail, normalizePhone, type IdentityConflictError } from '../identityResolutionService';
 // G-2: opt-outs carried by an import are recorded through the ONE existing
 // suppression engine (canonical contact_governance_records + legacy mirror).
-// Only `addSuppression` is imported: the ingestion path never releases one.
-import { addSuppression, type SuppressionReason } from '../execution/suppressionService';
+// `isSuppressed` (the read every send path uses) and `addSuppression` only:
+// the ingestion path never releases one.
+import { addSuppression, isSuppressed, type SuppressionReason } from '../execution/suppressionService';
+
+/**
+ * G-2 - verdicts that do NOT stand in for an opt-out. A deferment is "not now"
+ * and a campaign exclusion is scoped to one purpose: either can lapse or be
+ * lifted while the person's opt-out must hold, so the opt-out is still
+ * recorded behind them. Every other real verdict is a standing restriction.
+ */
+const NON_STANDING_VERDICTS: ReadonlySet<string> = new Set(['deferred', 'campaign_exclusion']);
 
 const isIdentityConflict = (e: unknown): e is IdentityConflictError =>
   (e as { name?: unknown } | null)?.name === 'IdentityConflictError';
@@ -381,10 +390,12 @@ export async function ingestNormalizedRecord(
   // saying nothing, so an existing restriction - this tenant's, from any path -
   // is never released, overwritten or bypassed by an import.
   let suppressionsRecorded = 0;
+  let suppressionsPreserved = 0;
   if (record.contactPreferences) {
     const restricted = await recordSourceRestrictions(record);
     if (restricted.ok === false) return fail(externalId, 'suppression_write_failed', restricted.error);
     suppressionsRecorded = restricted.count;
+    suppressionsPreserved = restricted.preserved;
   }
 
   // ── IDENTITY ────────────────────────────────────────────────────────────
@@ -834,6 +845,7 @@ export async function ingestNormalizedRecord(
     duplicatesAlreadyOpen,
     ...(identityReview ? { identityReview } : {}),
     ...(suppressionsRecorded ? { suppressionsRecorded } : {}),
+    ...(suppressionsPreserved ? { suppressionsPreserved } : {}),
   };
 }
 
@@ -851,13 +863,22 @@ export async function ingestNormalizedRecord(
  * key and the legacy one upserts, so a retry or a re-import converges on the
  * same rows instead of adding one per import.
  *
+ * NEVER OVERWRITES. `addSuppression` upserts the legacy row on (tenant,
+ * channel, address), so writing over an existing restriction would rewrite its
+ * reason, metadata and author (a dsar becoming an unsubscribe). Each write is
+ * therefore preceded by `isSuppressed` for the same tenant, channel and
+ * address: a standing restriction already in force on that channel or on '*'
+ * is LEFT EXACTLY AS IT IS and counted as preserved. A read that could not
+ * complete - the service's `*_failclosed` answers, a malformed answer, or a
+ * throw - refuses the record; it is never read as "nothing there".
+ *
  * The tenant is the record's own, which the batch has already proven equals
  * the verified tenant. Errors carry a code, never the database message, which
  * can quote the address.
  */
 async function recordSourceRestrictions(
   record: NormalizedIngestionRecord,
-): Promise<{ ok: true; count: number } | { ok: false; error: Error }> {
+): Promise<{ ok: true; count: number; preserved: number } | { ok: false; error: Error }> {
   const prefs = record.contactPreferences ?? {};
   const email = normalizeEmail(record.person?.email ?? null);
   const phone = normalizePhone(record.person?.phone ?? null);
@@ -881,7 +902,24 @@ async function recordSourceRestrictions(
   }
 
   let count = 0;
+  let preserved = 0;
   for (const w of writes.values()) {
+    // ── READ BEFORE WRITE: an existing restriction is never rewritten ──
+    let existing: Awaited<ReturnType<typeof isSuppressed>>;
+    try {
+      existing = await isSuppressed(record.organizationId, w.channel, w.target);
+    } catch (e) {
+      return { ok: false, error: new Error(`the existing suppression state could not be read (${(e as Error)?.name ?? 'error'})`) };
+    }
+    if (existing?.suppressed === true) {
+      const reason = typeof existing.reason === 'string' ? existing.reason : '';
+      if (!reason || reason.endsWith('_failclosed')) {
+        return { ok: false, error: new Error(`the existing suppression state could not be read (${reason || 'no_reason'})`) };
+      }
+      if (!NON_STANDING_VERDICTS.has(reason)) { preserved += 1; continue; }
+    } else if (existing?.suppressed !== false) {
+      return { ok: false, error: new Error('the existing suppression state could not be read (malformed_answer)') };
+    }
     try {
       const written = await addSuppression({
         companyId: record.organizationId,
@@ -900,7 +938,7 @@ async function recordSourceRestrictions(
     }
     count += 1;
   }
-  return { ok: true, count };
+  return { ok: true, count, preserved };
 }
 
 /**
