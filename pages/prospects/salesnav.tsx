@@ -10,6 +10,8 @@ import Link from 'next/link';
 import type { GetServerSideProps } from 'next';
 import { useCompanyContext } from '@/components/CompanyContext';
 import SalesNavExtract from '@/components/prospects/salesnav/SalesNavExtract';
+import { RevokeResultCarryOver } from '@/components/prospects/salesnav/ExtensionSessionRevokeControls';
+import { canSeeRevokeAdminControls } from '@/components/prospects/salesnav/extensionSessionRevokeClient';
 import { isSalesNavUiEnabled } from '@/lib/prospects/salesnav/salesNavUi';
 
 /** Default OFF: the page does not exist until NEXT_PUBLIC_SALESNAV_UI_ENABLED=true. */
@@ -17,7 +19,9 @@ export const getServerSideProps: GetServerSideProps = async () =>
   (isSalesNavUiEnabled() ? { props: {} } : { notFound: true });
 
 export default function SalesNavExtractPage() {
-  const { selectedCompanyId } = useCompanyContext();
+  // G F-5 / delta-1: the revoke route's role set, minus the synthetic legacy super-admin role (display only; the server
+  // re-checks the membership role)
+  const { selectedCompanyId, userRole, companies, user } = useCompanyContext();
   return (
     <>
       <Head><title>Sales Navigator | Omnivyra</title></Head>
@@ -30,12 +34,15 @@ export default function SalesNavExtractPage() {
             <h1 className="mt-2 text-2xl font-bold text-gray-900">Sales Navigator</h1>
             <Link href="/prospects" className="mt-3 inline-block text-xs font-medium text-purple-600 hover:underline">← Prospects</Link>
           </header>
+          {/* G F-4: OUTSIDE the per-company key, so a revoke that finishes after a company switch is still reported,
+              labelled with the company it was for */}
+          <RevokeResultCarryOver companies={Array.isArray(companies) ? companies : []} />
           {!selectedCompanyId ? (
             <div className="rounded-2xl border border-gray-200 bg-white p-10 text-center text-sm text-gray-500">
               Select a company first.
             </div>
           ) : (
-            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} />
+            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} isCompanyAdmin={canSeeRevokeAdminControls({ userRole, userId: user?.userId })} />
           )}
         </div>
       </main>

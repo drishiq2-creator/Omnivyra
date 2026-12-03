@@ -17,6 +17,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { pairExtensionWithClaimCode, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
+import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
+import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 
 /** 'reported': what the EXTENSION says about itself (its cached state) - Omnivyra has not re-checked it for this page. */
 type Tone = 'ready' | 'reported' | 'action' | 'unavailable' | 'unknown' | 'info';
@@ -82,12 +84,14 @@ export interface SalesNavReadinessPanelProps {
   readiness: SalesNavReadiness | undefined;
   /** setup.bound (null = could not be read). */
   bound: boolean | null;
+  /** canSeeRevokeAdminControls (from the page): shows the Company Admin revoke controls (display only; the server re-checks the role). */
+  isCompanyAdmin?: boolean;
   /** Tests only. */
   probe?: typeof requestProductExtensionStatus;
   pair?: typeof pairExtensionWithClaimCode;
 }
 
-export default function SalesNavReadinessPanel({ companyId, readiness, bound, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode }: SalesNavReadinessPanelProps) {
+export default function SalesNavReadinessPanel({ companyId, readiness, bound, isCompanyAdmin = false, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode }: SalesNavReadinessPanelProps) {
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);   // null = checking
   const [pairing, setPairing] = useState(false);
   const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
@@ -104,7 +108,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
       const r = await pair(companyId, 'salesnav');
       setPairNote(r?.success
         ? { ok: true, text: 'The Sales Navigator extension is signed in to Omnivyra for this company. Nothing was read from LinkedIn.' }
-        : { ok: false, text: "The Sales Navigator extension couldn't sign in. Please try again." });
+        // D5 item 3: a refusal after a revocation is said in its own words; no code keeps the existing message
+        : { ok: false, text: pairingRefusalText(r) ?? "The Sales Navigator extension couldn't sign in. Please try again." });
     } catch {
       setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
     } finally {
@@ -206,7 +211,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
         <Row id="revocation" title="Ending the session" tone="info">
           <p>Sign out in the extension removes its session, signing key and linked LinkedIn account from this browser. It does not revoke the session on Omnivyra&apos;s servers: the session stays valid there until it expires (12 hours).</p>
           <p>Removing a person from this company stops their extension at its next call, because Omnivyra re-checks membership on every call.</p>
-          <p className="text-gray-500">Revoking an extension session on Omnivyra&apos;s servers is not available yet.</p>
+          {/* D5: server-side revocation through POST /api/extension-sessions/revoke */}
+          <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
         </Row>
 
         {/* 6. LinkedIn account connection */}
