@@ -52,7 +52,12 @@ export interface SalesNavStoreDeps {
   readonly boundInCompany?: (org: string, transport: SalesNavTransport, member: string) => Promise<boolean | 'unreadable'>;
   readonly rpc?: (fn: string, args: Record<string, unknown>) => PromiseLike<DbResult>;
   readonly now?: () => Date;
+  /** The delay before re-checking a missing quota function (G delta1 N-3). Default: a real timer. Tests inject. */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
+
+/** G delta1 N-3: how long to wait before confirming a "function not found" (PostgREST reloads its schema cache). */
+export const QUOTA_FUNCTION_RECHECK_MS = 750;
 
 const errCode = (r: DbResult): string | null =>
   (r.error && typeof r.error === 'object' ? String((r.error as { code?: unknown }).code ?? '') : '') || null;
@@ -649,8 +654,19 @@ export async function reserveSalesNavQuota(
     const r = await rpc(CONSUME, {
       p_organization_id: ctx.organizationId, p_member_id: member, p_usage_day: day, p_count: count, p_cap: cap,
     });
-    if (functionMissing(r as DbResult)) { unavailable = true; return null; }
-    const rows = rowsOf(r as DbResult);
+    let answer = r as DbResult;
+    if (functionMissing(answer)) {
+      // G delta1 N-3: a single miss may be a STALE schema cache right after the apply. Confirm it once, after a short
+      // delay, before the loop closes the run; only a CONFIRMED absence is "unavailable". Any other second answer is
+      // used as it is (a grant, or a plain refusal = the old fail-closed pause).
+      const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
+      await sleep(QUOTA_FUNCTION_RECHECK_MS);
+      answer = await rpc(CONSUME, {
+        p_organization_id: ctx.organizationId, p_member_id: member, p_usage_day: day, p_count: count, p_cap: cap,
+      }) as DbResult;
+      if (functionMissing(answer)) { unavailable = true; return null; }
+    }
+    const rows = rowsOf(answer);
     const row = rows?.[0];
     if (!row || !Number.isInteger(row.granted) || !Number.isInteger(row.remaining)) return null;
     return { granted: row.granted as number, remaining: row.remaining as number };
