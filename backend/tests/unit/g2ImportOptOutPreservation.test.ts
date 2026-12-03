@@ -21,16 +21,19 @@ const ORG_B = '00000000-0000-4000-8000-0000000000bb';
 const EMAIL = 'dana@example.com';
 const PHONE = '+15550100000';
 
-interface Entry { companyId: string; channel: string; target: string; reason: string; active: boolean; metadata: Record<string, unknown> }
+interface Entry { companyId: string; channel: string; target: string; reason: string; active: boolean; metadata: Record<string, unknown>; createdAt?: string }
 
 const norm = (t: string) => t.trim().toLowerCase();
 const key = (c: string, ch: string, t: string) => `${c}|${ch}|${norm(t)}`;
 
-function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boolean } = {}) {
+function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boolean; readFailsClosed?: boolean; readThrows?: boolean } = {}) {
   jest.resetModules();
   process.env.ENABLE_LEAD_INGESTION = 'true';
   const log: string[] = [];
   const store = new Map<string, Entry>();
+  // Every write stamps a NEW created time, like a row being rewritten, so a byte-identical check can tell
+  // "left alone" from "rewritten with the same reason".
+  let writeSeq = 0;
 
   const addSuppression = jest.fn(async (input: { companyId: string; channel?: string; target: string; reason: string; metadata?: Record<string, unknown> }) => {
     log.push('suppression');
@@ -38,12 +41,17 @@ function load(opts: { suppressionThrows?: boolean; suppressionIncomplete?: boole
     const channel = input.channel ?? '*';
     store.set(key(input.companyId, channel, input.target), {
       companyId: input.companyId, channel, target: norm(input.target), reason: input.reason, active: true, metadata: input.metadata ?? {},
+      createdAt: `written-${++writeSeq}`,
     });
     return opts.suppressionIncomplete
       ? { id: null, canonicalId: 'g-1', legacyRecorded: false, legacyError: 'legacy_write_failed', complete: false }
       : { id: 'l-1', canonicalId: 'g-1', legacyRecorded: true, legacyError: null, complete: true };
   });
   const isSuppressed = jest.fn(async (companyId: string, channel: string, target: string) => {
+    // The real service's fail-closed shapes: a read it could not complete answers suppressed:true with a
+    // `*_failclosed` reason, or (defensively) the call itself rejects.
+    if (opts.readThrows) throw new Error('governance read exploded');
+    if (opts.readFailsClosed) return { suppressed: true, reason: 'governance_lookup_failed_failclosed', store: 'canonical' };
     const hit = [...store.values()].find((e) => e.active && e.companyId === companyId && (e.channel === '*' || e.channel === channel) && e.target === norm(target));
     return hit ? { suppressed: true, reason: hit.reason } : { suppressed: false };
   });
@@ -300,6 +308,92 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
       const keys = [...t.store.keys()].sort();
       await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
       expect([...t.store.keys()].sort()).toEqual(keys);
+    });
+  });
+  describe('an import never OVERWRITES an existing opt-out (read before write)', () => {
+    const DSAR: Entry = { companyId: ORG_A, channel: '*', target: EMAIL, reason: 'dsar', active: true, metadata: { origin: 'dsar', ticket: 'D-1' }, createdAt: '2026-01-01T00:00:00.000Z' };
+    const seedDsar = (t: ReturnType<typeof load>) => t.store.set(key(ORG_A, '*', EMAIL), { ...DSAR, metadata: { ...DSAR.metadata } });
+
+    it('existing dsar row + import optOut=true -> the row is byte-identical (reason, metadata, created time), counted as preserved', async () => {
+      const t = load();
+      seedDsar(t);
+      expect(t.store.get(key(ORG_A, '*', EMAIL))).toEqual(DSAR);                         // scenario exists
+      expect((await t.isSuppressed(ORG_A, '*', EMAIL)).suppressed).toBe(true);
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(r.outcomes[0].ok).toBe(true);
+      expect(t.store.get(key(ORG_A, '*', EMAIL))).toEqual(DSAR);                         // untouched
+      expect(t.addSuppression.mock.calls.some((c) => c[0].channel === '*' && norm(c[0].target) === EMAIL)).toBe(false);
+      expect(r.outcomes[0].suppressionsPreserved).toBe(1);
+      // the phone had no restriction, so it IS written: preservation is per (channel, address), not per row
+      expect(r.outcomes[0].suppressionsRecorded).toBe(1);
+      expect(t.store.get(key(ORG_A, '*', PHONE))).toMatchObject({ reason: 'unsubscribe', metadata: { source: `${source}_import` } });
+    });
+
+    it('CONTROL: no existing row -> written, nothing counted as preserved', async () => {
+      const t = load();
+      expect(t.store.size).toBe(0);                                                       // scenario: nothing there
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(t.store.get(key(ORG_A, '*', EMAIL))).toMatchObject({ reason: 'unsubscribe', createdAt: expect.stringMatching(/^written-/) });
+      expect(r.outcomes[0].suppressionsPreserved).toBeUndefined();
+      expect(r.outcomes[0].suppressionsRecorded).toBe(2);
+    });
+
+    it('a wider existing restriction (*) covers a narrower import (emailOptOut) -> preserved, not rewritten', async () => {
+      const t = load();
+      seedDsar(t);
+      const r = await ingest(t.orch, ORG_A, [row({ emailOptOut: 'yes' })]);
+      expect(r.outcomes[0]).toMatchObject({ ok: true, suppressionsPreserved: 1 });
+      expect(t.addSuppression).not.toHaveBeenCalled();
+      expect(t.store.get(key(ORG_A, '*', EMAIL))).toEqual(DSAR);
+    });
+
+    it('a NARROWER existing restriction (email only) does not cover an all-channel import -> * is written, the email row untouched', async () => {
+      const t = load();
+      const EMAIL_ONLY: Entry = { ...DSAR, channel: 'email', reason: 'manual', metadata: { origin: 'operator' } };
+      t.store.set(key(ORG_A, 'email', EMAIL), { ...EMAIL_ONLY, metadata: { ...EMAIL_ONLY.metadata } });
+      expect((await t.isSuppressed(ORG_A, 'email', EMAIL)).suppressed).toBe(true);        // scenario exists
+      expect((await t.isSuppressed(ORG_A, '*', EMAIL)).suppressed).toBe(false);           // ... and does not cover '*'
+      await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(t.store.get(key(ORG_A, '*', EMAIL))).toMatchObject({ reason: 'unsubscribe' });
+      expect(t.store.get(key(ORG_A, 'email', EMAIL))).toEqual(EMAIL_ONLY);
+    });
+
+    it('a TEMPORARY restriction (deferred) does not stand in for an opt-out -> the opt-out is still recorded', async () => {
+      const t = load();
+      t.store.set(key(ORG_A, '*', EMAIL), { ...DSAR, reason: 'deferred', metadata: {} });
+      expect((await t.isSuppressed(ORG_A, '*', EMAIL)).reason).toBe('deferred');          // scenario exists
+      await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(t.addSuppression).toHaveBeenCalledWith(expect.objectContaining({ channel: '*', target: EMAIL, reason: 'unsubscribe' }));
+    });
+
+    it("another tenant's restriction does not count as preserved here -> A's opt-out is written", async () => {
+      const t = load();
+      t.store.set(key(ORG_B, '*', EMAIL), { ...DSAR, companyId: ORG_B });
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(r.outcomes[0].suppressionsPreserved).toBeUndefined();
+      expect(t.store.get(key(ORG_A, '*', EMAIL))).toMatchObject({ reason: 'unsubscribe' });
+      expect(t.store.get(key(ORG_B, '*', EMAIL))).toEqual({ ...DSAR, companyId: ORG_B });
+    });
+
+    it('the existing-state read FAILS CLOSED -> row refused suppression_write_failed; nothing written, nothing created', async () => {
+      const t = load({ readFailsClosed: true });
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(t.isSuppressed).toHaveBeenCalled();                                          // scenario: the read happened
+      expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'suppression_write_failed' });
+      expect(t.addSuppression).not.toHaveBeenCalled();
+      expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
+      expect(t.resolveUnifiedPerson).not.toHaveBeenCalled();
+      // CONTROL: the same failing read never touches a row with no opt-out.
+      const c = load({ readFailsClosed: true });
+      expect((await ingest(c.orch, ORG_A, [row({})])).outcomes[0].ok).toBe(true);
+    });
+
+    it('the existing-state read THROWS -> row refused, never read as "absent"', async () => {
+      const t = load({ readThrows: true });
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'suppression_write_failed' });
+      expect(t.addSuppression).not.toHaveBeenCalled();
+      expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
     });
   });
 });
