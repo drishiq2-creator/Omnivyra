@@ -31,6 +31,9 @@ const lists: { tokens: string[]; active: string[] } = { tokens: [], active: [] }
 jest.mock('../../services/platformTokenService', () => ({
   getPlatformsWithTokensForOrg: async () => lists.tokens,
   getPlatformsWithActiveSocialAccountsForOrg: async () => lists.active,
+  // W-2: the integration line's platformHealthService also reads these two (none here)
+  getPlatformsNeedingReconnectForOrg: async () => [],
+  getPlatformsIntegrationUnavailableForOrg: async () => [],
 }));
 
 import { getPlatformHealth } from '../../services/platformHealth/platformHealthService';

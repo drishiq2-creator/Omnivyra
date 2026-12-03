@@ -286,12 +286,15 @@ export function classifyBridgeRead(
   const status = statusResult.status === 'fulfilled' ? statusResult.value : null;
   if (!status || (status as { success?: unknown }).success !== true) return { kind: 'unreachable', status: null, auth: null };
   const auth = authResult.status === 'fulfilled' ? authResult.value : null;
+  const reason = status.signedOut && typeof status.signedOut === 'object' ? status.signedOut.code : null;
   if (!auth || typeof auth !== 'object' || typeof auth.error === 'string' || auth.pending === true) {
+    // W-3: a definite sign-out reason (SESSION_REVOKED, SIGNED_OUT, ...) is believed even when the auth reply could
+    // not be produced - the extension recorded WHY it stopped, so "keep the last known session" would be wrong.
+    if (reason) return { kind: 'ok', status, auth: { isAuthenticated: false, orgId: null, userId: null } };
     return { kind: 'auth_unknown', status, auth: null };
   }
   const wasSignedIn = previous?.auth?.isAuthenticated === true
     && !!previous.status?.runtimeId && previous.status.runtimeId === status.runtimeId;
-  const reason = status.signedOut && typeof status.signedOut === 'object' ? status.signedOut.code : null;
   if (wasSignedIn && auth.isAuthenticated !== true && !reason) return { kind: 'unconfirmed_signout', status, auth };
   return { kind: 'ok', status, auth };
 }
@@ -332,7 +335,15 @@ async function readExtensionOnce(): Promise<[PromiseSettledResult<ExtensionStatu
   return [st, au];
 }
 
-export function useExtensionBridge(configuredPlatforms: string[]) {
+/** Tests only: the bounded re-read schedule and the one-read function (both default to the real ones). */
+export interface ExtensionBridgeTestOptions {
+  retryDelaysMs?: readonly number[];
+  readOnce?: () => Promise<[PromiseSettledResult<ExtensionStatus>, PromiseSettledResult<ExtensionAuthState>]>;
+}
+
+export function useExtensionBridge(configuredPlatforms: string[], testOptions?: ExtensionBridgeTestOptions) {
+  const retryDelaysMs = testOptions?.retryDelaysMs ?? BRIDGE_RETRY_DELAYS_MS;
+  const readOnce = testOptions?.readOnce ?? readExtensionOnce;
   const [status, setStatus] = useState<ExtensionStatus | null>(null);
   const [auth, setAuth] = useState<ExtensionAuthState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -373,18 +384,18 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
 
   /** One settled read (with the bounded re-read schedule), applied unless a newer read already landed. */
   const readAndApply = useCallback(async (
-    delays: readonly number[] = BRIDGE_RETRY_DELAYS_MS,
+    delays: readonly number[] = retryDelaysMs,
     accept?: (r: BridgeRead) => boolean,
   ) => {
     const seq = ++readSeqRef.current;
     // UAT-01: nothing shown yet (first detection) - show each answer at once ("not detected") while the bounded
     // re-reads continue, so a missing extension is not a 30-second spinner and a late bridge is still found.
     const firstDetection = lastGoodRef.current === null;
-    const r = await readExtensionWithRetry(readExtensionOnce, lastGoodRef.current, delays, accept, realSleep,
+    const r = await readExtensionWithRetry(readOnce, lastGoodRef.current, delays, accept, realSleep,
       firstDetection ? (partial) => { if (lastGoodRef.current === null) applyRead(seq, partial); } : undefined);
     applyRead(seq, r);
     return r;
-  }, [applyRead]);
+  }, [applyRead, retryDelaysMs, readOnce]);
 
   /**
    * Background refresh (mount, focus, visibility, 60 s): throttled and shared (runSharedPoll). It never flips the

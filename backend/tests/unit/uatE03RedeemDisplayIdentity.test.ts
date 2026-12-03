@@ -41,3 +41,14 @@ it.each(['companies', 'users'])('a failed %s read is null for that name only (ne
 it('a client that throws is null, not an exception', async () => {
   await expect(redeemDisplayIdentity(USER, ORG, { from: () => { throw new Error('x'); } })).resolves.toEqual({ company_name: null, user_name: null });
 });
+
+it('W-5: a slow database never delays the redeem - past the bound the names are null', async () => {
+  const slow = { from: () => ({ select: () => ({ eq: () => ({ maybeSingle: () => new Promise((r) => setTimeout(() => r({ data: { name: 'late' }, error: null }), 2000)) }) }) }) };
+  const t0 = Date.now();
+  expect(await redeemDisplayIdentity(USER, ORG, slow, 100)).toEqual({ company_name: null, user_name: null });
+  expect(Date.now() - t0).toBeLessThan(1000);
+});
+it('W-5 CONTROL: inside the bound the names arrive', async () => {
+  const quick = { from: (t: string) => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: t === 'companies' ? { name: 'Omnivyra' } : { name: 'K' }, error: null }) }) }) }) };
+  expect(await redeemDisplayIdentity(USER, ORG, quick, 100)).toEqual({ company_name: 'Omnivyra', user_name: 'K' });
+});

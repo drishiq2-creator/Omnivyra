@@ -1,4 +1,4 @@
-import { VERIFIED_ENGAGEMENT_PLATFORMS } from '@/lib/engagementCapabilities';
+import { ENGAGEMENT_PLATFORMS } from '@/lib/engagementCapabilities';
 
 /**
  * UAT-001: which platform tabs the Engagement Center shows, and which of them are not working connections.
@@ -13,19 +13,25 @@ export type EngagementTabConnectionState = 'reconnect' | 'not_connected' | 'supp
 export const ALWAYS_SHOWN_ENGAGEMENT_PLATFORMS = ['linkedin'] as const;
 
 /**
- * UAT-05 / UAT-06 (owner 2026-12-03): the tabs are reconciled with the canonical registry
- * (lib/engagementCapabilities.ts VERIFIED_ENGAGEMENT_PLATFORMS: platforms with at least one verified reply / like / DM
- * action - LinkedIn, Facebook, Instagram, X, YouTube, Reddit) AND the company's real connected accounts:
- *   - a registry platform with no connected account gets a tab labelled "Not connected"
- *     ('supported_not_connected'). The page offers NO connect action for it (only the always-shown platform's
- *     'not_connected' feeds the Connect notice), because the Engagement Center cannot vouch for that platform's
- *     connect flow;
- *   - a connected platform OUTSIDE the registry (Pinterest, TikTok, Threads, WhatsApp: no verified inbox action)
- *     keeps its tab but is labelled 'connected_no_inbox', so it never reads as a working inbox;
- *   - a platform that is neither connected nor in the registry (e.g. TikTok) gets no tab.
- * When the platform read failed nothing is labelled "not connected" (the page shows the load error instead).
+ * UAT-05 / UAT-06 (owner 2026-12-03): the tabs reconcile the canonical platform registry with the company's REAL
+ * connected accounts. Two separate questions, deliberately NOT answered by VERIFIED_ENGAGEMENT_PLATFORMS (that set is
+ * about app approval - the integration line empties it until approval is evidenced - not about whether an inbox exists):
+ *
+ *   REGISTRY_TAB_PLATFORMS  which platforms get a tab even without an account: the canonical ENGAGEMENT_PLATFORMS,
+ *                           minus ENGAGEMENT_PLATFORMS_NOT_CONFIGURED (TikTok: not configured, owner 2026-12-03).
+ *                           A registry platform with no connected account is labelled 'supported_not_connected'
+ *                           ("Not connected") and gets NO connect action (only the always-shown platform's
+ *                           'not_connected' feeds the page's Connect notice);
+ *   INBOX_CAPABLE_PLATFORMS which platforms the Engagement inbox can actually READ today: the platforms with a comment
+ *                           normaliser in backend/services/engagementIngestionService.ts (LinkedIn - also the browser
+ *                           path - Facebook, Instagram, X, YouTube, Reddit). A connected platform outside it (Pinterest,
+ *                           TikTok, Threads, WhatsApp) keeps its tab, labelled 'connected_no_inbox'.
+ * A platform neither connected nor in the registry tab set gets no tab. When the platform read failed (or listState is
+ * not 'ready') nothing is labelled "not connected" and no registry tab is added.
  */
-const REGISTRY_INBOX_PLATFORMS: ReadonlySet<string> = new Set(VERIFIED_ENGAGEMENT_PLATFORMS);
+export const INBOX_CAPABLE_PLATFORMS: ReadonlySet<string> = new Set(['linkedin', 'facebook', 'instagram', 'twitter', 'youtube', 'reddit']);
+export const ENGAGEMENT_PLATFORMS_NOT_CONFIGURED: ReadonlySet<string> = new Set(['tiktok']);
+const REGISTRY_TAB_PLATFORMS: readonly string[] = ENGAGEMENT_PLATFORMS.filter((p) => !ENGAGEMENT_PLATFORMS_NOT_CONFIGURED.has(p));
 
 export function buildEngagementTabPlatforms(input: {
   connected: string[];
@@ -40,7 +46,7 @@ export function buildEngagementTabPlatforms(input: {
 }): { slugs: string[]; state: Record<string, EngagementTabConnectionState> } {
   const readFailed = input.readFailed || (input.listState !== undefined && input.listState !== 'ready');
   const connected = new Set(input.connected);
-  const registry = readFailed ? [] : Array.from(REGISTRY_INBOX_PLATFORMS);
+  const registry = readFailed ? [] : [...REGISTRY_TAB_PLATFORMS];
   const slugs = Array.from(new Set([...input.connected, ...input.reconnect, ...ALWAYS_SHOWN_ENGAGEMENT_PLATFORMS, ...registry]));
   const state: Record<string, EngagementTabConnectionState> = {};
   for (const slug of input.reconnect) if (!connected.has(slug)) state[slug] = 'reconnect';
@@ -53,7 +59,7 @@ export function buildEngagementTabPlatforms(input: {
     }
   }
   for (const slug of input.connected) {
-    if (!REGISTRY_INBOX_PLATFORMS.has(slug)) state[slug] = 'connected_no_inbox';
+    if (!INBOX_CAPABLE_PLATFORMS.has(slug)) state[slug] = 'connected_no_inbox';
   }
   return { slugs, state };
 }

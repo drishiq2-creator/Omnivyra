@@ -230,10 +230,31 @@ async function redeemRevocationCheck(s: { orgId: string; userId: string; product
  * Read for the claim's own (user, org) only - the pair the server just authorised - from companies.name and
  * users.name (email when there is no name). Each read is independent and best effort.
  */
+export const REDEEM_DISPLAY_TIMEOUT_MS = 500;
+
+/** W-5: the names never delay a redeem - past the bound the answer is { null, null } (the popup says so). */
 export async function redeemDisplayIdentity(
   userId: string,
   orgId: string,
   db: { from: (t: string) => any } = revocationDb as unknown as { from: (t: string) => any },
+  timeoutMs: number = REDEEM_DISPLAY_TIMEOUT_MS,
+): Promise<{ company_name: string | null; user_name: string | null }> {
+  const none = { company_name: null, user_name: null };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<typeof none>((resolve) => { timer = setTimeout(() => resolve(none), timeoutMs); });
+  try {
+    return await Promise.race([readDisplayIdentity(userId, orgId, db), bound]);
+  } catch {
+    return none;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function readDisplayIdentity(
+  userId: string,
+  orgId: string,
+  db: { from: (t: string) => any },
 ): Promise<{ company_name: string | null; user_name: string | null }> {
   const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : null);
   const [company, user] = await Promise.all([

@@ -25,23 +25,23 @@ const { InboxHeader } = require('../../../components/engagement/inbox/InboxHeade
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { ExtensionStatusPanel } = require('../../../components/engagement/ExtensionStatusPanel');
 
-// UAT-05 (owner 2026-12-03): the canonical registry's other inbox platforms (Facebook, Instagram, YouTube, Reddit
-// here) now also get tabs, labelled 'supported_not_connected' (see uatE05EngagementTabsRegistry.test.ts).
+// UAT-05 (owner 2026-12-03): the canonical registry's other inbox platforms (Facebook, Instagram, YouTube, Reddit,
+// Pinterest here) now also get tabs, labelled 'supported_not_connected' (see uatE05EngagementTabsRegistry.test.ts).
 describe('buildEngagementTabPlatforms', () => {
   test('CONTROL: connected LinkedIn is a plain tab', () => {
     const r = buildEngagementTabPlatforms({ connected: ['linkedin', 'twitter'], reconnect: [], readFailed: false });
     expect(r.slugs.slice(0, 2)).toEqual(['linkedin', 'twitter']);
-    expect(r.state).toEqual({ facebook: 'supported_not_connected', instagram: 'supported_not_connected', youtube: 'supported_not_connected', reddit: 'supported_not_connected' });
+    expect(r.state).toEqual({ facebook: 'supported_not_connected', instagram: 'supported_not_connected', youtube: 'supported_not_connected', reddit: 'supported_not_connected', pinterest: 'supported_not_connected' });
   });
   test('LinkedIn not connected: still a tab, labelled not_connected', () => {
     const r = buildEngagementTabPlatforms({ connected: ['twitter'], reconnect: [], readFailed: false });
     expect(r.slugs.slice(0, 2)).toEqual(['twitter', 'linkedin']);
-    expect(r.state).toEqual({ facebook: 'supported_not_connected', instagram: 'supported_not_connected', youtube: 'supported_not_connected', reddit: 'supported_not_connected', linkedin: 'not_connected' });
+    expect(r.state).toEqual({ facebook: 'supported_not_connected', instagram: 'supported_not_connected', youtube: 'supported_not_connected', reddit: 'supported_not_connected', pinterest: 'supported_not_connected', linkedin: 'not_connected' });
   });
   test('LinkedIn parked: a tab labelled reconnect (not not_connected)', () => {
     const r = buildEngagementTabPlatforms({ connected: ['twitter'], reconnect: ['linkedin'], readFailed: false });
     expect(r.slugs.slice(0, 2)).toEqual(['twitter', 'linkedin']);
-    expect(r.state).toEqual({ facebook: 'supported_not_connected', instagram: 'supported_not_connected', youtube: 'supported_not_connected', reddit: 'supported_not_connected', linkedin: 'reconnect' });
+    expect(r.state).toEqual({ facebook: 'supported_not_connected', instagram: 'supported_not_connected', youtube: 'supported_not_connected', reddit: 'supported_not_connected', pinterest: 'supported_not_connected', linkedin: 'reconnect' });
   });
   test('read failed: LinkedIn still has a tab but is not claimed "not connected"', () => {
     expect(buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: true }))

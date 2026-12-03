@@ -3,12 +3,20 @@
  * (lib/engagementCapabilities.ts VERIFIED_ENGAGEMENT_PLATFORMS) with the company's REAL connected accounts, and the
  * integrations route never derives Threads from Instagram / Meta.
  */
-import { buildEngagementTabPlatforms } from '../../../lib/engagement/engagementTabPlatforms';
-import { VERIFIED_ENGAGEMENT_PLATFORMS } from '../../../lib/engagementCapabilities';
+import * as fs from 'fs';
+import * as path from 'path';
+import { buildEngagementTabPlatforms, INBOX_CAPABLE_PLATFORMS } from '../../../lib/engagement/engagementTabPlatforms';
+import { ENGAGEMENT_PLATFORMS } from '../../../lib/engagementCapabilities';
 
 describe('UAT-05 buildEngagementTabPlatforms', () => {
-  it('the registry is what the owner expects (guards the premise of the next tests)', () => {
-    expect([...VERIFIED_ENGAGEMENT_PLATFORMS].sort()).toEqual(['facebook', 'instagram', 'linkedin', 'reddit', 'twitter', 'youtube']);
+  it('the canonical registry includes YouTube and Reddit (guards the premise of the next tests)', () => {
+    expect(ENGAGEMENT_PLATFORMS).toEqual(expect.arrayContaining(['linkedin', 'youtube', 'reddit', 'tiktok', 'pinterest']));
+  });
+  it('INBOX_CAPABLE_PLATFORMS = exactly the platforms with a comment normaliser in the ingestion service', () => {
+    const src = fs.readFileSync(path.join(__dirname, '../../services/engagementIngestionService.ts'), 'utf8');
+    const normalised = Array.from(src.matchAll(/if \(p === '([a-z]+)'(?: \|\| p === '[a-z]+')?\) return normalize\w+Comments/g)).map((m) => m[1]).sort();
+    expect(normalised.length).toBeGreaterThan(0);
+    expect([...INBOX_CAPABLE_PLATFORMS].sort()).toEqual(normalised);
   });
   it('YouTube and Reddit get tabs labelled supported-but-not-connected; LinkedIn alone feeds the Connect notice', () => {
     const { slugs, state } = buildEngagementTabPlatforms({ connected: ['facebook', 'instagram', 'twitter', 'pinterest'], reconnect: [], readFailed: false });
@@ -48,5 +56,24 @@ describe('UAT-05 buildEngagementTabPlatforms', () => {
     const { slugs, state } = buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: true });
     expect(slugs).toEqual(['linkedin']);
     expect(state).toEqual({});
+  });
+});
+
+describe('W-1: the tabs do NOT depend on app approval (VERIFIED_ENGAGEMENT_PLATFORMS mocked EMPTY)', () => {
+  it('LinkedIn keeps its inbox; YouTube and Reddit still show "Not connected"', () => {
+    jest.isolateModules(() => {
+      jest.doMock('@/lib/engagementCapabilities', () => ({ ...jest.requireActual('@/lib/engagementCapabilities'), VERIFIED_ENGAGEMENT_PLATFORMS: [] }));
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const caps = require('@/lib/engagementCapabilities');
+      expect(caps.VERIFIED_ENGAGEMENT_PLATFORMS).toEqual([]);           // scenario exists: the set IS empty
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { buildEngagementTabPlatforms: build } = require('@/lib/engagement/engagementTabPlatforms');
+      const { slugs, state } = build({ connected: ['linkedin', 'facebook'], reconnect: [], readFailed: false, listState: 'ready' });
+      expect(state.linkedin).toBeUndefined();                           // a plain, working tab - not "Connected, no inbox"
+      expect(state.facebook).toBeUndefined();
+      expect(slugs).toEqual(expect.arrayContaining(['youtube', 'reddit']));
+      expect(state.youtube).toBe('supported_not_connected');
+      expect(state.reddit).toBe('supported_not_connected');
+    });
   });
 });
