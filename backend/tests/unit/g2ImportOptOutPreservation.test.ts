@@ -189,6 +189,9 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
     const r = await ingest(t.orch, ORG_A, [row({ email: null, emailOptOut: 'yes' })]);
     expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'suppression_write_failed' });
     expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
+    // Refused BY THE ORCHESTRATOR's own address check, not by a write that throws on a null target
+    // (mutation M6 showed the refusal alone could pass for that wrong reason).
+    expect(t.addSuppression).not.toHaveBeenCalled();
     // CONTROL: the same row WITH the email records it and ingests.
     const c = load();
     expect((await ingest(c.orch, ORG_A, [row({ emailOptOut: 'yes' })])).outcomes[0].ok).toBe(true);
