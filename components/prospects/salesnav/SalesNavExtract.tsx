@@ -25,6 +25,7 @@ import {
 } from './salesNavClient';
 import SalesNavStoppedState from './SalesNavStoppedState';
 import SalesNavReadinessPanel from './SalesNavReadinessPanel';
+import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
 import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/services/salesNav/contract';
@@ -296,6 +297,14 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
           {runError && <p className="mt-2 text-sm text-amber-700" role="alert">{runError}</p>}
         </section>
       )}
+
+      {/* G F-1: server-side revocation stays reachable once the legal stop lifts (under the stop it lives in the
+          readiness panel above). Appended last so the open-gate flow above is unchanged. */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="extension-sessions">
+        <h2 className="text-base font-semibold text-gray-900">Extension sessions</h2>
+        <p className="mt-1 text-sm text-gray-600">End Omnivyra extension sessions on Omnivyra&apos;s servers.</p>
+        <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
+      </section>
     </div>
   );
 }

@@ -15,7 +15,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import {
-  revokeExtensionSessions, type ExtensionProductChoice, type RevokeOutcome, type RevokeRequest, type RevokeScope,
+  formatRevokedBefore, revokeExtensionSessions, type ExtensionProductChoice, type RevokeOutcome, type RevokeRequest, type RevokeScope,
 } from './extensionSessionRevokeClient';
 
 const PRODUCT_LABEL: Record<ExtensionProductChoice, string> = {
@@ -28,6 +28,63 @@ const PRODUCT_OPTION_LABEL: Record<ExtensionProductChoice, string> = {
   both: 'Both', salesnav: 'Sales Navigator', linkedin_engagement: 'LinkedIn Engagement',
 };
 export const REVOKE_EFFECT_TEXT = 'The extension signs out at its next server call (about a minute). Pairing again is blocked for 60 seconds.';
+
+/**
+ * G F-2: a product-specific revoke ALSO ends product-less (legacy / combined-build) sessions: their heartbeat rows expire
+ * (migration 20270316000030, `s.product IS NULL OR s.product = p_product`), their tokens are refused (watermark
+ * forProduct: `x.product === null || product === null || ...`), and a product-less redeem in the next 60 s is refused
+ * (redeem checks the code as issued 60 s earlier against the same watermark). A product-less session can act as
+ * either product, so the dialog names the OTHER product.
+ */
+export function legacySessionText(product: ExtensionProductChoice): string | null {
+  if (product === 'both') return null;
+  const other = product === 'salesnav' ? 'LinkedIn Engagement' : 'Sales Navigator';
+  return `It also signs out any older extension session that was paired without a product (an older or combined Omnivyra extension), even one being used for ${other}, and blocks pairing it again for 60 seconds.`;
+}
+
+/**
+ * G F-4: a revoke still in flight when the page switches company (the controls remount per company) must not lose its
+ * result, and must never show it on the new company. A finished request whose controls are gone is published here;
+ * the page renders it once, labelled with the company it was for (RevokeResultCarryOver).
+ */
+export interface CarriedRevokeResult { id: number; companyId: string; ok: boolean; text: string }
+const carriedListeners = new Set<(c: CarriedRevokeResult) => void>();
+let carriedSeq = 0;
+function publishCarried(c: Omit<CarriedRevokeResult, 'id'>) {
+  carriedSeq += 1;
+  const item = { ...c, id: carriedSeq };
+  carriedListeners.forEach((fn) => fn(item));
+}
+
+export function RevokeResultCarryOver({ companies }: { companies: ReadonlyArray<{ company_id: string; name: string }> }) {
+  const [items, setItems] = useState<CarriedRevokeResult[]>([]);
+  useEffect(() => {
+    const fn = (c: CarriedRevokeResult) => setItems((prev) => [...prev, c]);
+    carriedListeners.add(fn);
+    return () => { carriedListeners.delete(fn); };
+  }, []);
+  if (items.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      {items.map((c) => {
+        const name = companies.find((x) => x.company_id === c.companyId)?.name || 'the company you switched from';
+        return (
+          <div key={c.id} data-testid="revoke-carried" role={c.ok ? 'status' : 'alert'}
+            className={`rounded-xl border p-3 text-sm ${c.ok ? 'border-gray-200 bg-white text-gray-700' : 'border-amber-200 bg-amber-50 text-amber-800'}`}>
+            <p>Revocation for {name}: {c.text}</p>
+            <button type="button" className="mt-1 underline" onClick={() => setItems((prev) => prev.filter((x) => x.id !== c.id))}>Dismiss</button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function resultText(outcome: RevokeOutcome, request: Pending): string {
+  return outcome.kind === 'revoked'
+    ? `${successText(request)} Sessions issued before ${formatRevokedBefore(outcome.revokedBefore)} are refused at their next server call.`
+    : outcome.message;
+}
 
 interface Member { userId: string; label: string }
 type MembersState = { state: 'loading' } | { state: 'error' } | { state: 'ok'; members: Member[] };
@@ -55,7 +112,8 @@ async function loadMembers(companyId: string): Promise<Member[] | null> {
     const body = (await res.json().catch(() => null)) as { users?: unknown } | null;
     if (!body || !Array.isArray(body.users)) return null;                 // a malformed read is a failed read
     return (body.users as Array<Record<string, unknown>>)
-      .filter((u) => typeof u.user_id === 'string' && u.user_id)
+      // G F-6: only ACTIVE members (invited / removed rows are not people whose sessions an admin manages here)
+      .filter((u) => typeof u.user_id === 'string' && u.user_id && u.status === 'active')
       .map((u) => {
         const name = typeof u.name === 'string' && u.name ? u.name : '';
         const email = typeof u.email === 'string' && u.email ? u.email : '';
@@ -81,6 +139,8 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
   const [result, setResult] = useState<{ outcome: RevokeOutcome; request: Pending } | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   const readMembers = useCallback(async () => {
     setMembers({ state: 'loading' });
@@ -103,9 +163,14 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
     } catch {
       outcome = { kind: 'unknown', status: null, code: null, message: "We couldn't reach Omnivyra, so the revocation state is unknown. Please try again." };
     }
+    inFlight.current = false;
+    if (!mounted.current) {
+      // G F-4: the company changed while this was in flight - report it labelled with ITS company, never here
+      publishCarried({ companyId, ok: outcome.kind === 'revoked', text: resultText(outcome, request) });
+      return;
+    }
     setResult({ outcome, request });
     setBusy(false);
-    inFlight.current = false;
   }
 
   const btn = 'rounded-lg border px-3 py-1.5 text-sm disabled:opacity-50';
@@ -139,7 +204,7 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
             {members.state === 'ok' ? (
               members.members.length === 0
-                ? <p className="text-sm text-gray-600">This company has no members to choose from.</p>
+                ? <p className="text-sm text-gray-600">This company has no active members to choose from.</p>
                 : (
                   <select value={userId} onChange={(e) => setUserId(e.target.value)} disabled={busy}
                     data-testid="revoke-user-select" aria-label="Person"
@@ -175,7 +240,10 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
       {result && (result.outcome.kind === 'revoked' ? (
         <div className="text-sm text-gray-700" role="status" data-testid="revoke-result">
           <p>{successText(result.request)}</p>
-          <p>Sessions issued before {result.outcome.revokedBefore} are refused at their next server call.</p>
+          <p>Sessions issued before{' '}
+            <time dateTime={result.outcome.revokedBefore} title={result.outcome.revokedBefore} data-testid="revoke-result-time">
+              {formatRevokedBefore(result.outcome.revokedBefore)}
+            </time>{' '}are refused at their next server call.</p>
         </div>
       ) : (
         <div className="text-sm text-red-700" role="alert" data-testid="revoke-result">
@@ -195,6 +263,7 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
           className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-gray-800">
           <p id="revoke-dialog-title" className="font-medium">{question(pending)}</p>
           <p className="mt-1">{REVOKE_EFFECT_TEXT}</p>
+          {legacySessionText(pending.product) && <p className="mt-1" data-testid="revoke-dialog-legacy">{legacySessionText(pending.product)}</p>}
           <div className="mt-2 flex gap-2">
             <button type="button" data-testid="revoke-confirm" onClick={() => { void confirm(); }}
               className={`${btn} border-red-600 bg-red-600 text-white`}>Confirm</button>

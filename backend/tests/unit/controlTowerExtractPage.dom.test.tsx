@@ -42,8 +42,13 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
     mockApiFetch.mockResolvedValueOnce(json(200, SETUP));
     render(<SalesNavExtract companyId={COMPANY} />);
     await screen.findByRole('button', { name: 'Extract' });
-    expect(screen.queryByRole('combobox')).toBeNull();
-    expect(screen.queryByRole('radio')).toBeNull();
+    // D5 / G F-1: the "Extension sessions" section (server-side revoke) has its own product radios - which extension's
+    // sessions to END, not an engine. Every other radio / combobox on the page is still forbidden.
+    const sessions = screen.getByTestId('extension-sessions');
+    const outside = (els: HTMLElement[]) => els.filter((el) => !sessions.contains(el));
+    expect(outside(screen.queryAllByRole('combobox'))).toHaveLength(0);
+    expect(outside(screen.queryAllByRole('radio'))).toHaveLength(0);
+    expect(screen.queryAllByRole('radio').map((r) => (r as HTMLInputElement).value).sort()).toEqual(['both', 'linkedin_engagement', 'salesnav']);
     expect(screen.queryByText(/transport|playwright|rpa/i)).toBeNull();
   });
 

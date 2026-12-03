@@ -14,6 +14,24 @@
 import { apiFetch } from '@/lib/apiFetch';
 
 export type ExtensionProductChoice = 'salesnav' | 'linkedin_engagement' | 'both';
+
+/**
+ * G F-5: EXACTLY the server's set (pages/api/extension-sessions/revoke.ts ADMIN_ROLES; a source-pin test keeps them
+ * equal). Case-sensitive like the server's requireRoleIn. Display only: the server re-checks the membership role.
+ */
+export const REVOKE_ADMIN_ROLES: readonly string[] = Object.freeze(['COMPANY_ADMIN', 'ADMIN', 'SUPER_ADMIN']);
+export function isRevokeAdminRole(role: string | null | undefined): boolean {
+  return typeof role === 'string' && REVOKE_ADMIN_ROLES.includes(role);
+}
+
+/** G F-7: revoked_before in the viewer's local time with the time zone named; an unparseable value is shown as given. */
+export function formatRevokedBefore(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+  });
+}
 export type RevokeScope = 'self' | 'user' | 'company';
 
 export interface RevokeRequest {
