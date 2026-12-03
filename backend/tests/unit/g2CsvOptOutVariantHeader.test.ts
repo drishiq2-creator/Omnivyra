@@ -64,6 +64,14 @@ describe('csv route - a variant opt-out header refuses the batch', () => {
       expect(trackEvent).not.toHaveBeenCalled();
     });
 
+  it.each(['opt_out', 'GDPR_Consent', 'TodoNotes'])('header %p -> the exact "may be" text, code UNSUPPORTED_OPT_OUT_FIELD', async (k) => {
+    const refusalText = (k: string) => `Column '${k}' may be an opt-out or consent field and is not supported by this import. Use one of: optOut, emailOptOut, phoneOptOut, consentWithdrawn, or rename the column.`;
+    const res = await call([{ email: 'a@example.com', [k]: 'x' }]);
+    expect(res._status).toBe(400);
+    expect(res._json).toEqual({ error: refusalText(k), code: 'UNSUPPORTED_OPT_OUT_FIELD' });
+    expect(ingestLeadBatch).not.toHaveBeenCalled();
+  });
+
   it('CONTROL: the four exact fields are accepted (200, ingested)', async () => {
     const res = await call([{ email: 'a@example.com', optOut: 'yes', emailOptOut: 'no' }, { email: 'b@example.com', phoneOptOut: '', consentWithdrawn: 'n' }]);
     expect(res._status).toBe(200);

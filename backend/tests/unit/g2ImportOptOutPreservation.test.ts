@@ -502,6 +502,20 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
       expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
     });
 
+    // delta 2: the message must not ASSERT the column is an opt-out - the screen over-matches (TodoNotes).
+    const refusalText = (k: string) => `Column '${k}' may be an opt-out or consent field and is not supported by this import. Use one of: optOut, emailOptOut, phoneOptOut, consentWithdrawn, or rename the column.`;
+    it.each([
+      ['an opt-out spelling', 'opt_out'],
+      ['a consent spelling', 'GDPR_Consent'],
+      ['an OVER-MATCH (TodoNotes contains "donot")', 'TodoNotes'],
+    ])('the refusal for %s is the exact "may be" text', async (_l, k) => {
+      const t = load();
+      const r = await ingest(t.orch, ORG_A, [row({ [k]: 'x' })]);
+      expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'normalization_failed' });
+      expect(r.outcomes[0].error).toBe(refusalText(k));
+      expect(r.outcomes[0].error).not.toMatch(/looks like an opt-out|is a consent/);
+    });
+
     it.each(['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn'])('CONTROL: the exact field %p is accepted', async (f) => {
       const t = load();
       expect((await ingest(t.orch, ORG_A, [row({ [f]: 'yes' })])).outcomes[0].ok).toBe(true);
