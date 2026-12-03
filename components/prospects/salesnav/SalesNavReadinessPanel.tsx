@@ -114,7 +114,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
       lastExtRef.current = s;
       setExt(s);
     };
-    await probeProductWithRetry(probe, 'salesnav', previous, show, retryDelaysMs);
+    // a check that throws must never leave the rows on "Checking" forever: it reads as not detected
+    try { await probeProductWithRetry(probe, 'salesnav', previous, show, retryDelaysMs); } catch { show({ detected: false }); }
   }, [probe, retryDelaysMs]);
   useEffect(() => { void check(); }, [check]);
 
