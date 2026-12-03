@@ -25,6 +25,15 @@
 -- Fail-closed rules at the caller (backend/services/salesNav/store.ts): any error from this function -> granted 0; the
 -- function missing (this file not applied) -> granted 0, NEVER a fall-back to the member-only 074 function.
 -- No person data: organization id, opaque canonical member id (074), counts.
+--
+-- ROLLING DEPLOY (G review L-1): the company count is enforced ONLY by salesnav_consume_member_company_quota. Until
+-- every web instance and Railway worker runs the code that calls it, an OLD process still calls the member-only 074
+-- function salesnav_consume_daily_quota, which consumes the member count and NOT the company count: during that
+-- window a company can read past its ceiling (bounded by the member caps, as before this migration), and what the
+-- old processes read is not counted against the company for that UTC day. Mitigation (operational, not in this file):
+-- apply this file, then deploy off-peak with every Sales Navigator transport paused (or the salesnav_extraction flag
+-- off) until the old web and worker instances are gone. REVOKING EXECUTE on the 074 function would close the window
+-- but would stop every old process from reading at all; it is deliberately NOT done here.
 -- ============================================================================
 BEGIN;
 SET LOCAL lock_timeout = '5s';
@@ -169,6 +178,13 @@ BEGIN
    WHERE d.member_id = p_member_id AND d.usage_day = p_usage_day
      FOR UPDATE;
 
+  -- G review L-4: least() IGNORES NULL, so a row that could not be read would silently skip that limit. Both rows
+  -- must exist after the INSERTs above; if either read returns nothing, refuse loudly (the caller grants 0).
+  IF v_cc IS NULL OR v_mc IS NULL THEN
+    RAISE EXCEPTION 'salesnav_consume_member_company_quota: the % count row is missing after insert',
+      CASE WHEN v_cc IS NULL THEN 'company' ELSE 'member' END;
+  END IF;
+
   v_mr := greatest(0, p_cap - v_mc);
   v_cr := greatest(0, v_company_cap - v_cc);
 
@@ -201,19 +217,29 @@ GRANT EXECUTE ON FUNCTION public.salesnav_consume_member_company_quota(uuid, tex
 -- POSTCONDITIONS, both directions (each RAISEs; the trip input is named).
 DO $verify$
 DECLARE
-  t text; r text; p text; v_priv text[]; v_leaked text[]; v_n integer; v_rls boolean; v_pol_roles text[];
+  t text; r text; p text; v_priv text[]; v_leaked text[]; v_n integer; v_rls boolean; v_force boolean; v_pol_roles text[];
+  v_qual text; v_check text; v_cmd text;
   v_fn regprocedure := to_regprocedure('public.salesnav_consume_member_company_quota(uuid, text, date, integer, integer)');
   v_secdef boolean; v_config text[];
 BEGIN
   FOREACH t IN ARRAY ARRAY['salesnav_company_daily_cap_setting', 'salesnav_company_daily_quota'] LOOP
     IF to_regclass('public.' || t) IS NULL THEN RAISE EXCEPTION 'SNCC postcondition: % is missing', t; END IF;
-    SELECT c.relrowsecurity INTO v_rls FROM pg_class c WHERE c.oid = ('public.' || t)::regclass;
+    SELECT c.relrowsecurity, c.relforcerowsecurity INTO v_rls, v_force FROM pg_class c WHERE c.oid = ('public.' || t)::regclass;
     IF NOT v_rls THEN RAISE EXCEPTION 'SNCC postcondition: RLS must be enabled on %', t; END IF;
+    -- G review I-4: as 074 - enabled, NOT forced (the table owner runs migrations; service_role passes the policy)
+    IF v_force THEN RAISE EXCEPTION 'SNCC postcondition: row level security must NOT be FORCED on %', t; END IF;
     SELECT count(*) INTO v_n FROM pg_policies WHERE schemaname = 'public' AND tablename = t;
     IF v_n <> 1 THEN RAISE EXCEPTION 'SNCC postcondition: expected exactly 1 policy on %, found %', t, v_n; END IF;
     SELECT roles::text[] INTO v_pol_roles FROM pg_policies WHERE schemaname = 'public' AND tablename = t;
     IF v_pol_roles IS DISTINCT FROM ARRAY['service_role'] THEN
       RAISE EXCEPTION 'SNCC postcondition: the policy on % must apply to exactly {service_role}, found %', t, v_pol_roles;
+    END IF;
+    -- G review I-4: the policy is the house service_role policy, FOR ALL, with exactly the auth.role() expressions
+    SELECT pol.cmd, pol.qual, pol.with_check INTO v_cmd, v_qual, v_check FROM pg_policies pol
+     WHERE pol.schemaname = 'public' AND pol.tablename = t AND pol.policyname = t || '_service_role';
+    IF v_cmd IS DISTINCT FROM 'ALL' THEN RAISE EXCEPTION 'SNCC postcondition: policy %_service_role must be FOR ALL, found %', t, v_cmd; END IF;
+    IF v_qual IS DISTINCT FROM '(auth.role() = ''service_role''::text)' OR v_check IS DISTINCT FROM '(auth.role() = ''service_role''::text)' THEN
+      RAISE EXCEPTION 'SNCC postcondition: policy %_service_role expressions drifted: USING % WITH CHECK %', t, v_qual, v_check;
     END IF;
     -- direction 1: no client role holds anything, table- or column-level, granted or effective
     SELECT array_agg(DISTINCT coalesce(r2.rolname, 'PUBLIC') || ':' || a.privilege_type) INTO v_leaked

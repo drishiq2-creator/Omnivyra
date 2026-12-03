@@ -75,7 +75,9 @@ export type NextDecision =
   | { readonly kind: 'paused'; readonly status: SalesNavRunStatus; readonly code: string | null; readonly resumesAt?: string;
       /** Round 4 (R-7): why the provider-evidence hook paused the run (a closed vocabulary, never data). */
       readonly reason?: string }
-  | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null }
+  | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null;
+      /** why the server stopped the run, when its code alone is ambiguous (a closed vocabulary, never data) */
+      readonly reason?: string }
   | LoopRefusal;
 
 const nextUtcMidnight = (now: Date): string =>
@@ -217,6 +219,13 @@ export async function decideNextPage(
       lastHasNextPage: run.last_has_next_page, totalUnreliable: run.total_unreliable,
     });
     const quota = await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested) }, store);
+    if (quota.granted <= 0 && quota.unavailable === 'quota_function_unavailable') {
+      // G review I-1: the quota function does not exist (20270316000040 not applied) - NOT today's limit, so never
+      // paused_daily_cap (which promises a resume tomorrow). 073/020's CHECK fixes the pause codes, so the honest
+      // EXISTING code is refused/quota_unreadable. Nothing was reserved.
+      await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'quota_unreadable', fence: lease }, store);
+      return { kind: 'stop', status: 'refused', code: 'quota_unreadable', reason: 'quota_function_unavailable' };
+    }
     if (quota.granted <= 0) {
       // ONLY the quota granting 0 pauses for the cap (never a computed 0)
       await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap', fence: lease }, store);

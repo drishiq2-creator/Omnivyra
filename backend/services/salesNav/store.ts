@@ -63,6 +63,12 @@ function rowsOf(r: DbResult): Array<Record<string, unknown>> | null {
   return r.data as Array<Record<string, unknown>>;
 }
 
+/** PostgREST "function not found" (PGRST202) or PostgreSQL undefined_function (42883): the RPC does not exist. */
+function functionMissing(r: DbResult | null | undefined): boolean {
+  const code = (r?.error as { code?: unknown } | null | undefined)?.code;
+  return code === 'PGRST202' || code === '42883';
+}
+
 export class SalesNavStoreError extends Error {
   constructor(readonly code: string) { super(`salesnav_store:${code}`); }
 }
@@ -623,7 +629,7 @@ export async function reserveSalesNavQuota(
   ctx: SalesNavCallerContext,
   input: { linkedinMemberId: string; transport: SalesNavTransport; requested: number },
   deps: SalesNavStoreDeps = {},
-): Promise<{ granted: number; remaining: number }> {
+): Promise<{ granted: number; remaining: number; unavailable?: 'quota_function_unavailable' }> {
   const none = { granted: 0, remaining: 0 };
   const rpc = deps.rpc ?? ownedDbRpc;
   const member = canonicalMemberId(input.linkedinMemberId);
@@ -636,17 +642,21 @@ export async function reserveSalesNavQuota(
   const cap = resolveDailyCap(undefined);
   const day = utcDay((deps.now ?? (() => new Date()))());
 
+  // G review I-1: the combined function MISSING (20270316000040 not applied) is told apart from "the limit is reached",
+  // so the loop does not pause the run for today's limit. Still granted 0 (fail-closed), never the 074 fallback.
+  let unavailable = false;
   const call = async (count: number): Promise<{ granted: number; remaining: number } | null> => {
     const r = await rpc(CONSUME, {
       p_organization_id: ctx.organizationId, p_member_id: member, p_usage_day: day, p_count: count, p_cap: cap,
     });
+    if (functionMissing(r as DbResult)) { unavailable = true; return null; }
     const rows = rowsOf(r as DbResult);
     const row = rows?.[0];
     if (!row || !Number.isInteger(row.granted) || !Number.isInteger(row.remaining)) return null;
     return { granted: row.granted as number, remaining: row.remaining as number };
   };
   const first = await call(Math.min(n, cap));
-  if (!first) return none;
+  if (!first) return unavailable ? { ...none, unavailable: 'quota_function_unavailable' } : none;
   if (first.granted > 0 || first.remaining <= 0) return first;
   return (await call(first.remaining)) ?? none;
 }
@@ -722,8 +732,12 @@ export async function companyQuotaToday(org: string, deps: SalesNavStoreDeps = {
     setting = rowsOf(await table(COMPANY_CAP_SETTING).select('daily_cap').eq('organization_id', org).limit(1));
   } catch { return 'unreadable'; }
   if (!used || !setting) return 'unreadable';
+  // G review L-3: a row whose value is not an integer is UNREADABLE, never "0 used" / "the default ceiling"
   const c = used[0]?.consumed;
-  return { consumed: typeof c === 'number' ? c : 0, cap: resolveCompanyDailyCap(setting[0]?.daily_cap) };
+  if (used.length > 0 && !Number.isInteger(c)) return 'unreadable';
+  const s = setting[0]?.daily_cap;
+  if (setting.length > 0 && !Number.isInteger(s)) return 'unreadable';
+  return { consumed: used.length > 0 ? (c as number) : 0, cap: resolveCompanyDailyCap(s) };
 }
 
 /** Today's (UTC) consumed count for a member the CALLER has bound: a number (0 when no row), or 'unreadable'. */
