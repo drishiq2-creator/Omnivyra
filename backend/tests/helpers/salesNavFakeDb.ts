@@ -11,7 +11,7 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     // (the counters, ledger and audit are written only inside the database functions, faked through rpc)
     salesnav_allowance_policy: [], salesnav_company_allowance: [], salesnav_account_allowance: [] };
   let seq = 0;
-  const violation = (name: string, row: Row): string | null => {
+  const violation = (name: string, row: Row, self?: Row): string | null => {
     if (name === 'salesnav_member_owner' && t[name].some((r) => r.member_id === row.member_id)) return '23505';
     if (name === 'salesnav_member_bindings') {
       if (!t.salesnav_member_owner.some((o) => o.member_id === row.member_id && o.organization_id === row.organization_id)) return '23503';
@@ -21,9 +21,9 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     if (name === 'salesnav_extraction_runs' && OPEN.includes(row.status)
       && t[name].some((r) => r.member_id === row.member_id && OPEN.includes(r.status) && r.id !== row.id)) return '23505';
     // 20270316000050: the configuration primary keys
-    if (name === 'salesnav_account_allowance' && t[name].some((r) => r !== row && r.organization_id === row.organization_id
+    if (name === 'salesnav_account_allowance' && t[name].some((r) => r !== row && r !== self && r.organization_id === row.organization_id
       && r.member_id === row.member_id && r.provider === row.provider && r.product === row.product)) return '23505';
-    if (name === 'salesnav_company_allowance' && t[name].some((r) => r !== row && r.organization_id === row.organization_id
+    if (name === 'salesnav_company_allowance' && t[name].some((r) => r !== row && r !== self && r.organization_id === row.organization_id
       && r.provider === row.provider && r.product === row.product)) return '23505';
     // 20270315000080: one run per (company, submission key), in EVERY status
     if (name === 'salesnav_extraction_runs' && row.submission_key != null
@@ -96,7 +96,7 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
       if (op === 'update') {
         for (const r of match) {
           const next = { ...r, ...payload };
-          const v = violation(name, next);
+          const v = violation(name, next, r);
           if (v) return { data: null, error: { code: v.slice(0, 5) }, status: 409, count: null };
           Object.assign(r, payload, name === 'salesnav_extraction_runs' ? uncertainOnClear(r, next) : {});
         }

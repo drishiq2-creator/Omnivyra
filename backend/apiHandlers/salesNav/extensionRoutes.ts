@@ -6,7 +6,8 @@
  *   POST /api/salesnav/runs/open            {}             the user's open run, or { run: null }
  *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run,
  *                                                            member_remaining_today, company_remaining_today, company_cap,
- *                                                            run_unreadable?: true (only when a run read failed) }
+ *                                                            run_unreadable?: true (only when a run read failed),
+ *                                                            allowance_refusal?: string (only when the allowance is 0 for a reason) }
  *   POST /api/salesnav/runs/:id/next        { attestedMemberId }   the SERVER decides; the 'read' answer is SIGNED
  *   POST /api/salesnav/runs/:id/pages       { pageIndex, finalUrl, outcome, ... leads, reader_version, attestedMemberId }
  *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code, pageDisposition? }
@@ -40,7 +41,6 @@ import {
 } from '../../services/extensionVersionPolicy';
 import type { ingestLeadBatch } from '../../services/leadIngestion/orchestrator';
 import type { ScreenFn } from '../../services/prospectImportReview/screen';
-import { resolveDailyCap } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import {
   decideNextPage, isLeaseManaged, reportClose, reportPause, submitPage,
@@ -52,7 +52,7 @@ import {
 } from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { evaluateExecutionGovernance, type SalesNavGovernance } from '../../services/automationControlPlane/executionGovernance';
-import { companyQuotaToday, consumedToday, findOpenRun, findRecentlyClosedRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { allowanceStatusToday, findOpenRun, findRecentlyClosedRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
 import {
   evaluateExtensionProviderEvidence, extensionAttestationRequired,
@@ -310,21 +310,31 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
   if (!a) return;
   const gate = await (deps.gate ?? salesNavRouteGate)(a.ctx, 'extension');
   const member = await a.store.memberFor!(a.ctx.organizationId, a.s.userId, 'extension');
-  const cap = resolveDailyCap(undefined);
+  // Package G (20270316000050): the allowance comes from the database's own computation (salesnav_allowance_status).
+  // FIELD NAMES UNCHANGED (the RC6.1 popup reads them); meanings: cap = THIS account's daily allowance (0 when not
+  // eligible / suspended; was the fixed 150), member_remaining_today = cap - today's count, company_cap = the company's
+  // AGGREGATE allowance (sum of eligible allocations, capped by the entitlement; was the 300/600 ceiling),
+  // company_remaining_today = company_cap - the company's count, remaining_today = the STRICTEST. Unreadable -> every
+  // allowance figure null (never a default, never a full cap). ADDITIVE: allowance_refusal only when the database says
+  // why the account gets 0 (not_eligible | free_account | account_suspended | company_suspended | not_owner).
+  let cap: number | null = null;
   let memberRemaining: number | null = null;
   let companyRemaining: number | null = null;
   let companyCap: number | null = null;
+  let allowanceRefusal: string | null = null;
   let run: ReturnType<typeof toRunStatusView> | null = null;
   // G delta3 R-1: a FAILED run read is not "no run". run stays null, and the ADDITIVE run_unreadable: true says so;
   // the key is OMITTED on success, so a successful payload is exactly today's (old extensions ignore the key).
   let runUnreadable = false;
   if (typeof member === 'string') {
-    const used = await consumedToday(member, a.store);
-    // unreadable -> null, NEVER shown as a full cap
-    memberRemaining = used === 'unreadable' ? null : Math.max(0, cap - used);
-    // section 6.1: the company-wide ceiling (every member and engine of the company together)
-    const company = await companyQuotaToday(a.ctx.organizationId, a.store);
-    if (company !== 'unreadable') { companyCap = company.cap; companyRemaining = Math.max(0, company.cap - company.consumed); }
+    const allowance = await allowanceStatusToday(a.ctx.organizationId, member, a.store);
+    if (allowance !== 'unreadable') {
+      cap = allowance.memberAllowance;
+      memberRemaining = Math.max(0, allowance.memberAllowance - allowance.memberConsumed);
+      companyCap = allowance.companyAllowance;
+      companyRemaining = Math.max(0, allowance.companyAllowance - allowance.companyConsumed);
+      allowanceRefusal = allowance.refusal;
+    }
     const open = await findOpenRun(a.ctx.organizationId, member, a.store);
     if (open === 'unreadable') runUnreadable = true;
     else if (open) run = toRunStatusView(open, a.now);
@@ -345,6 +355,7 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
     remaining_today: remaining, cap, run,
     member_remaining_today: memberRemaining, company_remaining_today: companyRemaining, company_cap: companyCap,
     ...(runUnreadable ? { run_unreadable: true } : {}),
+    ...(allowanceRefusal ? { allowance_refusal: allowanceRefusal } : {}),
   });
 }
 

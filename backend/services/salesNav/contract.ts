@@ -55,20 +55,34 @@ export function resolveDailyCap(companySetting: unknown): number {
 }
 
 /**
- * COMPANY-WIDE daily ceiling (section 6.1, owner-approved 2026-12-03): every member and engine of one company together,
- * per UTC day. Default 300, configurable per company by a platform admin, HARD MAX 600. The strictest of the member cap
- * and this ceiling wins. The database is the authority (20270316000040 salesnav_consume_member_company_quota reads the
- * setting itself, CHECK 1..600); these constants mirror it for display. Internal ceilings only: they authorise nothing,
- * and any provider restriction takes precedence.
+ * The REVISED daily allowance (round32 OWNER-BRIEF section 10, Package G, 2026-12-03; supersedes the 300/600 company
+ * cap of the never-applied 20270316000040). The database is the authority (20270316000050 salesnav_allowance_limits /
+ * salesnav_allowance_reserve): free LinkedIn account 0; unverified 0; an eligible Sales Navigator account the policy
+ * default (150) up to the Super Admin's max, never above the ABSOLUTE ceiling 200; the company allowance is the SUM of
+ * its eligible accounts' allocations, capped by its entitlement. These constants mirror it for display and validation.
+ * Internal limits only: they authorise nothing, and any provider restriction takes precedence.
  */
-export const DEFAULT_SALESNAV_COMPANY_DAILY_CAP = 300;
-export const MAX_SALESNAV_COMPANY_DAILY_CAP = 600;
+export const DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE = 150;
+export const SALESNAV_ACCOUNT_DAILY_CEILING = 200;
+/** The ONE unit the allowance counts: leads reserved for import. Search pages and profile views are not this unit. */
+export const SALESNAV_ALLOWANCE_UNIT = 'imported_lead' as const;
+export const SALESNAV_ELIGIBILITY_CATEGORIES = ['unverified', 'linkedin_free', 'sales_navigator'] as const;
+export type SalesNavEligibilityCategory = (typeof SALESNAV_ELIGIBILITY_CATEGORIES)[number];
+/** Why the database granted 0 (salesnav_allowance_reserve.refusal). Only 'exhausted' is today's limit. */
+export const SALESNAV_ALLOWANCE_REFUSALS = ['exhausted', 'not_owner', 'company_suspended', 'account_suspended', 'not_eligible', 'free_account'] as const;
+export type SalesNavAllowanceRefusal = (typeof SALESNAV_ALLOWANCE_REFUSALS)[number];
 
-/** The company's effective ceiling: an integer setting in 1..600 is honoured; anything else is the default 300. */
-export function resolveCompanyDailyCap(companySetting: unknown): number {
-  const n = typeof companySetting === 'number' ? companySetting : Number.NaN;
-  if (!Number.isInteger(n) || n < 1 || n > MAX_SALESNAV_COMPANY_DAILY_CAP) return DEFAULT_SALESNAV_COMPANY_DAILY_CAP;
-  return n;
+/** A run id (uuid in the database); the same charset the popup accepts. */
+const RUN_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/**
+ * The IDEMPOTENT reservation key of one page of one run: a lost response, a retried /next or a re-issued page carries
+ * the same key, and the database returns the ORIGINAL grant instead of charging again. null when either part is not
+ * a run id ([A-Za-z0-9_-]{1,64}) / a page index 0..999 (no reservation is made without a key).
+ */
+export function salesNavReservationKey(runId: unknown, pageIndex: unknown): string | null {
+  if (typeof runId !== 'string' || !RUN_ID.test(runId)) return null;
+  if (typeof pageIndex !== 'number' || !Number.isSafeInteger(pageIndex) || pageIndex < 0 || pageIndex > 999) return null;
+  return `salesnav_run:${runId}:page:${pageIndex}`;
 }
 
 // -- 1. the lead (wire shape) ------------------------------------------------------------------------------------
@@ -386,9 +400,17 @@ export interface ReserveSalesNavQuotaInput {
   readonly linkedinMemberId: string;
   readonly transport: SalesNavTransport;
   readonly requested: number;
+  /** Package G: the idempotency key (salesNavReservationKey). The same key never charges twice. */
+  readonly reservationKey: string;
 }
 /** Consume-on-reserve; no refund for short pages; any error grants 0 (never "unknown means allow"). */
-export interface ReserveSalesNavQuotaResult { readonly granted: number; readonly remaining: number }
+export interface ReserveSalesNavQuotaResult {
+  readonly granted: number; readonly remaining: number;
+  /** true: this key was granted before; the ORIGINAL grant is returned and nothing was charged now. */
+  readonly replayed?: true;
+  /** why 0 was granted, when the database said so; only 'exhausted' is today's limit. */
+  readonly refusal?: SalesNavAllowanceRefusal | string;
+}
 
 export interface SalesNavGateDecision { readonly allowed: boolean; readonly reason: string }
 

@@ -1,8 +1,8 @@
 /**
  * Sales Navigator SHARED CONTRACT - the server-side store (c6). Implements the contract's member binding, run
  * lifecycle and quota reservation against migrations 073 (salesnav_member_owner / salesnav_member_bindings /
- * salesnav_extraction_runs), 074 (salesnav_daily_quota) and 20270316000040 (salesnav_consume_member_company_quota:
- * the member cap AND the company-wide ceiling, consumed atomically). Route owners (a9 extension, 89 RPA, c6 API
+ * salesnav_extraction_runs), 074 (salesnav_daily_quota) and 20270316000050 (salesnav_allowance_reserve / _status:
+ * the account allowance AND the company aggregate, consumed atomically and idempotently per reservation key). Route owners (a9 extension, 89 RPA, c6 API
  * vendors) CALL these; they never write the tables.
  *
  * Rules held here, for every transport:
@@ -20,7 +20,7 @@ import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import { emitRunTransition } from '../orchestration/distributed/domain/browserExtractionRunEvents';
 import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
-  parseSalesNavUrl, resolveCompanyDailyCap, resolveDailyCap, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
+  parseSalesNavUrl, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ALLOWANCE_UNIT, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
   type SalesNavCallerContext, type SalesNavResumableStatus, type SalesNavRunStatus, type SalesNavTerminalStatus,
   type SalesNavTransport, type SalesNavUrlKind, type SalesNavUrlRefusal,
 } from './contract';
@@ -29,13 +29,15 @@ const OWNER = 'salesnav_member_owner';
 const BINDINGS = 'salesnav_member_bindings';
 const RUNS = 'salesnav_extraction_runs';
 /**
- * 20270316000040 (section 6.1): consumes the 074 per-member count AND the company-wide count in ONE transaction, the
- * strictest remaining winning. The member-only 074 function is NOT a fallback: it cannot see the company ceiling, so a
- * missing combined function (migration not applied) grants 0 like any other error.
+ * 20270316000050 (round32 Package G, the revised allowance; supersedes the never-applied 040): consumes the 074
+ * per-account count AND the company count in ONE transaction, idempotently per reservation key. The member-only 074
+ * function is NOT a fallback: it sees neither eligibility nor the company allowance, so a missing function (migration
+ * not applied) grants 0 like any other error.
  */
-const CONSUME = 'salesnav_consume_member_company_quota';
-const COMPANY_QUOTA = 'salesnav_company_daily_quota';
-const COMPANY_CAP_SETTING = 'salesnav_company_daily_cap_setting';
+const RESERVE = 'salesnav_allowance_reserve';
+const STATUS = 'salesnav_allowance_status';
+/** The database's reservation-key shape (salesnav_allowance_reservations_key_shape). */
+const RESERVATION_KEY = /^[a-z][a-z_]{2,39}:[A-Za-z0-9._:-]{1,200}$/;
 /** 073's bound on seen_lead_keys. */
 export const MAX_SEEN_LEAD_KEYS = 10_000;
 
@@ -623,58 +625,94 @@ export async function closeSalesNavRun(
 // -- quota ------------------------------------------------------------------------------------------------------
 
 /**
- * Reserve up to `requested` reads of the member's daily cap AND the company's daily ceiling (section 6.1), in one
- * atomic database call. The member must be bound for the transport by a user of the company; the database additionally
- * requires the company to OWN it (074). All-or-nothing per call, so a refusal with some remaining (the STRICTEST of the
- * two remainders) is retried ONCE with exactly that. ANY error grants 0 (never "unknown means allow").
- * The member cap: resolveDailyCap - no member setting store exists yet, so it is the default 150. The company ceiling
- * is read by the database itself (setting 1..600, absent = 300), in the same transaction as the consume.
+ * Reserve up to `requested` imported leads of the account's daily allowance AND the company's aggregate allowance
+ * (round32 Package G, 20270316000050 salesnav_allowance_reserve), in ONE atomic, IDEMPOTENT database call. The member
+ * must be bound for the transport by a user of the company; the database additionally requires the company to OWN it
+ * (074) and resolves every limit itself (eligibility, the policy, the allocation, the entitlement, suspension) - Node
+ * passes no cap. The reservation KEY (salesNavReservationKey) makes a lost response or a retry harmless: the same key
+ * returns the ORIGINAL grant (replayed) and charges nothing. All-or-nothing per call, so an 'exhausted' refusal with
+ * some remaining is retried ONCE with exactly that, under the SAME key (a refusal recorded nothing). Any other refusal
+ * (not eligible, free, suspended, not the owner) is returned as it is, never retried. ANY error grants 0.
  */
 export async function reserveSalesNavQuota(
   ctx: SalesNavCallerContext,
-  input: { linkedinMemberId: string; transport: SalesNavTransport; requested: number },
+  input: { linkedinMemberId: string; transport: SalesNavTransport; requested: number; reservationKey: string },
   deps: SalesNavStoreDeps = {},
-): Promise<{ granted: number; remaining: number; unavailable?: 'quota_function_unavailable' }> {
+): Promise<{ granted: number; remaining: number; replayed?: true; refusal?: string; unavailable?: 'quota_function_unavailable' }> {
   const none = { granted: 0, remaining: 0 };
   const rpc = deps.rpc ?? ownedDbRpc;
   const member = canonicalMemberId(input.linkedinMemberId);
   const n = Math.floor(Number(input.requested));
-  if (!member || !Number.isFinite(n) || n < 1) return none;
+  const key = typeof input.reservationKey === 'string' && RESERVATION_KEY.test(input.reservationKey) ? input.reservationKey : null;
+  if (!member || !key || !Number.isFinite(n) || n < 1) return none;
   const bound = deps.boundInCompany
     ? await deps.boundInCompany(ctx.organizationId, input.transport, member)
     : await memberBoundInCompany(ctx.organizationId, input.transport, member, deps);
   if (bound !== true) return none;
-  const cap = resolveDailyCap(undefined);
   const day = utcDay((deps.now ?? (() => new Date()))());
 
-  // G review I-1: the combined function MISSING (20270316000040 not applied) is told apart from "the limit is reached",
-  // so the loop does not pause the run for today's limit. Still granted 0 (fail-closed), never the 074 fallback.
+  // G review I-1 (kept): the function MISSING (20270316000050 not applied) is told apart from "the limit is reached",
+  // so the loop does not pause the run for today's limit. Still granted 0 (fail-closed), never a fallback.
   let unavailable = false;
-  const call = async (count: number): Promise<{ granted: number; remaining: number } | null> => {
-    const r = await rpc(CONSUME, {
-      p_organization_id: ctx.organizationId, p_member_id: member, p_usage_day: day, p_count: count, p_cap: cap,
-    });
-    let answer = r as DbResult;
+  type Answer = { granted: number; remaining: number; replayed: boolean; refusal: string | null };
+  const call = async (count: number): Promise<Answer | null> => {
+    const args = {
+      p_organization_id: ctx.organizationId, p_member_id: member, p_usage_day: day, p_count: count,
+      p_reservation_key: key, p_unit: SALESNAV_ALLOWANCE_UNIT,
+    };
+    let answer = await rpc(RESERVE, args) as DbResult;
     if (functionMissing(answer)) {
-      // G delta1 N-3: a single miss may be a STALE schema cache right after the apply. Confirm it once, after a short
-      // delay, before the loop closes the run; only a CONFIRMED absence is "unavailable". Any other second answer is
-      // used as it is (a grant, or a plain refusal = the old fail-closed pause).
+      // G delta1 N-3 (kept): a single miss may be a STALE schema cache right after the apply. Confirm it once, after a
+      // short delay; only a CONFIRMED absence is "unavailable". The key makes this second call safe in any case.
       const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
       await sleep(QUOTA_FUNCTION_RECHECK_MS);
-      answer = await rpc(CONSUME, {
-        p_organization_id: ctx.organizationId, p_member_id: member, p_usage_day: day, p_count: count, p_cap: cap,
-      }) as DbResult;
+      answer = await rpc(RESERVE, args) as DbResult;
       if (functionMissing(answer)) { unavailable = true; return null; }
     }
-    const rows = rowsOf(answer);
-    const row = rows?.[0];
+    const row = rowsOf(answer)?.[0];
     if (!row || !Number.isInteger(row.granted) || !Number.isInteger(row.remaining)) return null;
-    return { granted: row.granted as number, remaining: row.remaining as number };
+    const granted = row.granted as number;
+    // a grant above what was asked is not an answer this function can give: refuse it (a replay returns the ORIGINAL
+    // grant, which was itself <= the page maximum the loop asks for)
+    if (granted < 0 || (granted > count && row.replayed !== true)) return null;
+    const refusal = typeof row.refusal === 'string' && row.refusal ? row.refusal : null;
+    return { granted, remaining: row.remaining as number, replayed: row.replayed === true, refusal };
   };
-  const first = await call(Math.min(n, cap));
+  const shape = (a: Answer) => ({
+    granted: a.granted, remaining: a.remaining,
+    ...(a.replayed ? { replayed: true as const } : {}),
+    ...(a.granted <= 0 && a.refusal ? { refusal: a.refusal } : {}),
+  });
+  const first = await call(Math.min(n, SALESNAV_ACCOUNT_DAILY_CEILING));
   if (!first) return unavailable ? { ...none, unavailable: 'quota_function_unavailable' } : none;
-  if (first.granted > 0 || first.remaining <= 0) return first;
-  return (await call(first.remaining)) ?? none;
+  if (first.granted > 0) return shape(first);
+  // ONLY today's limit, with something left, is retried - once, with exactly that, under the same key
+  if (first.refusal !== 'exhausted' || first.remaining <= 0) return { ...shape(first), granted: 0 };
+  const second = await call(first.remaining);
+  return second ? shape(second) : none;
+}
+
+/**
+ * Today's (UTC) allowance for /status, from the database's own computation (salesnav_allowance_status: the same
+ * limits the reservation applies). Read only. Any failure or a non-integer value -> 'unreadable', never a default.
+ */
+export async function allowanceStatusToday(org: string, member: string, deps: SalesNavStoreDeps = {}): Promise<{
+  memberAllowance: number; memberConsumed: number; companyAllowance: number; companyConsumed: number; refusal: string | null;
+} | 'unreadable'> {
+  const rpc = deps.rpc ?? ownedDbRpc;
+  const day = utcDay((deps.now ?? (() => new Date()))());
+  let row: Record<string, unknown> | undefined;
+  try {
+    row = rowsOf(await rpc(STATUS, { p_organization_id: org, p_member_id: member, p_usage_day: day }) as DbResult)?.[0];
+  } catch { return 'unreadable'; }
+  if (!row) return 'unreadable';
+  const ints = ['member_allowance', 'member_consumed', 'company_allowance', 'company_consumed'] as const;
+  if (ints.some((k) => !Number.isInteger(row![k]) || (row![k] as number) < 0)) return 'unreadable';
+  return {
+    memberAllowance: row.member_allowance as number, memberConsumed: row.member_consumed as number,
+    companyAllowance: row.company_allowance as number, companyConsumed: row.company_consumed as number,
+    refusal: typeof row.refusal === 'string' && row.refusal ? row.refusal : null,
+  };
 }
 
 // -- Control Tower submission identity (20270315000080) ------------------------------------------------------------
@@ -733,27 +771,6 @@ export async function findOpenRun(org: string, member: string, deps: SalesNavSto
     .in('status', [...SALESNAV_OPEN_STATUSES]).limit(1));
   if (!rows) return 'unreadable';
   return (rows[0] as unknown as SalesNavRunRow | undefined) ?? null;
-}
-
-/**
- * The company's count today (UTC) and its ceiling (the setting, or the default 300 when no row): for display only -
- * the reservation decides in the database. Either read failing -> 'unreadable', never the default or a full ceiling.
- */
-export async function companyQuotaToday(org: string, deps: SalesNavStoreDeps = {}): Promise<{ consumed: number; cap: number } | 'unreadable'> {
-  const table = deps.table ?? ownedDbTable;
-  const day = utcDay((deps.now ?? (() => new Date()))());
-  let used: Array<Record<string, unknown>> | null; let setting: Array<Record<string, unknown>> | null;
-  try {
-    used = rowsOf(await table(COMPANY_QUOTA).select('consumed').eq('organization_id', org).eq('usage_day', day).limit(1));
-    setting = rowsOf(await table(COMPANY_CAP_SETTING).select('daily_cap').eq('organization_id', org).limit(1));
-  } catch { return 'unreadable'; }
-  if (!used || !setting) return 'unreadable';
-  // G review L-3: a row whose value is not an integer is UNREADABLE, never "0 used" / "the default ceiling"
-  const c = used[0]?.consumed;
-  if (used.length > 0 && !Number.isInteger(c)) return 'unreadable';
-  const s = setting[0]?.daily_cap;
-  if (setting.length > 0 && !Number.isInteger(s)) return 'unreadable';
-  return { consumed: used.length > 0 ? (c as number) : 0, cap: resolveCompanyDailyCap(s) };
 }
 
 /** Today's (UTC) consumed count for a member the CALLER has bound: a number (0 when no row), or 'unreadable'. */
