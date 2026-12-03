@@ -51,7 +51,7 @@ import {
 } from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { evaluateExecutionGovernance, type SalesNavGovernance } from '../../services/automationControlPlane/executionGovernance';
-import { companyQuotaToday, consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { companyQuotaToday, consumedToday, findOpenRun, findRecentlyClosedRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
 import {
   evaluateExtensionProviderEvidence, extensionAttestationRequired,
@@ -323,6 +323,13 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
     if (company !== 'unreadable') { companyCap = company.cap; companyRemaining = Math.max(0, company.cap - company.consumed); }
     const open = await findOpenRun(a.ctx.organizationId, member, a.store);
     if (open && open !== 'unreadable') run = toRunStatusView(open, a.now);
+    // G delta2: no OPEN run (a confirmed null, never a failed read - that could hide an open run) -> the member's most
+    // recent run CLOSED within 24 h, in the same view, so a server close (refused/quota_unreadable) is shown. A failed
+    // read of it is run: null like a failed open-run read: no run is invented, and no field is added.
+    else if (open === null) {
+      const closed = await findRecentlyClosedRun(a.ctx.organizationId, member, a.store);
+      if (closed && closed !== 'unreadable') run = toRunStatusView(closed, a.now);
+    }
   }
   // the STRICTEST limit is what can be read; either count unreadable -> null (never the other figure, never a full cap)
   const remaining = memberRemaining === null || companyRemaining === null ? null : Math.min(memberRemaining, companyRemaining);

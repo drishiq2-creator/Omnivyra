@@ -766,6 +766,35 @@ export async function consumedToday(member: string, deps: SalesNavStoreDeps = {}
   return typeof c === 'number' ? c : 0;
 }
 
+/** How far back /status looks for a CLOSED run to show when none is open (G delta2). */
+export const RECENTLY_CLOSED_WINDOW_MS = 24 * 3600 * 1000;
+
+/**
+ * The member's most recent run in this company that CLOSED within the last 24 h (by closed_at), null when none, or
+ * 'unreadable'. For /status only, when no run is open: a run the server closed (e.g. refused/quota_unreadable) is then
+ * shown instead of vanishing. A few rows are read and the newest picked here, so the answer never depends on the
+ * store honouring the order.
+ */
+export async function findRecentlyClosedRun(org: string, member: string, deps: SalesNavStoreDeps = {}): Promise<SalesNavRunRow | null | 'unreadable'> {
+  const table = deps.table ?? ownedDbTable;
+  const now = (deps.now ?? (() => new Date()))();
+  const since = new Date(now.getTime() - RECENTLY_CLOSED_WINDOW_MS).toISOString();
+  let rows: Array<Record<string, unknown>> | null;
+  try {
+    rows = rowsOf(await table(RUNS).select(RUN_COLUMNS).eq('organization_id', org).eq('member_id', member)
+      .gte('closed_at', since).order('closed_at', { ascending: false }).limit(5));
+  } catch { rows = null; }
+  if (!rows) return 'unreadable';
+  const at = (r: Record<string, unknown>) => (typeof r.closed_at === 'string' ? Date.parse(r.closed_at) : Number.NaN);
+  let best: Record<string, unknown> | null = null;
+  for (const r of rows) {
+    const t = at(r);
+    if (!Number.isFinite(t) || t < now.getTime() - RECENTLY_CLOSED_WINDOW_MS) continue;   // never trust the filter alone
+    if (!best || t > at(best)) best = r;
+  }
+  return (best as unknown as SalesNavRunRow | null) ?? null;
+}
+
 /**
  * Record the /next reservation on the run: only while it is running AT that page with NO reservation outstanding.
  * The cap was ALREADY consumed (074) before this write; if this write fails, the cap stays spent (consume-on-reserve,
