@@ -53,7 +53,7 @@ beforeEach(() => {
 });
 
 describe('csv route - a variant opt-out header refuses the batch', () => {
-  it.each(['opt_out', 'OptOut', 'Unsubscribed', 'do_not_contact', 'Do Not Contact', 'email_opt_out', 'DNC', 'consent_withdrawn', 'HasOptedOutOfEmail'])(
+  it.each(['opt_out', 'OptOut', 'Unsubscribed', 'do_not_contact', 'Do Not Contact', 'email_opt_out', 'DNC', 'consent_withdrawn', 'HasOptedOutOfEmail', 'DoNotCall', 'DoNotEmail', 'Opt.Out', 'opt/out', 'GDPR_Consent', 'email_opt_in'])(
     'header %p (present on the second row only) -> 400, nothing ingested, key and accepted fields named', async (k) => {
       const res = await call([{ email: 'a@example.com' }, { email: 'b@example.com', [k]: 'yes' }]);
       expect(res._status).toBe(400);

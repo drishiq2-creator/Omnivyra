@@ -473,11 +473,28 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
       'opt_out', 'OptOut', 'optout', 'Opt-Out', 'opt out', 'email_opt_out', 'EmailOptOut', 'phone_opt_out',
       'unsubscribed', 'unsubscribe', 'Unsubscribed', 'doNotContact', 'do_not_contact', 'Do Not Contact', 'DoNotContact',
       'consent_withdrawn', 'ConsentWithdrawn', 'dnc', 'DNC', 'HasOptedOutOfEmail', 'Unsubscribed from all email',
+      // delta D1-1: the standard Salesforce / Dynamics do-not fields
+      'DoNotCall', 'DoNotEmail', 'DoNotPhone', 'DoNotBulkEmail', 'donotsms',
+      // delta LOW: '.' and '/' separators
+      'Opt.Out', 'opt/out', 'Do.Not.Contact',
     ])('key %p -> row refused, the key and the four accepted fields named; nothing written or created', async (k) => {
       const t = load();
       const r = await ingest(t.orch, ORG_A, [row({ [k]: true })]);
       expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'normalization_failed' });
       expect(r.outcomes[0].error).toContain(`'${k}'`);
+      for (const f of ['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn']) expect(r.outcomes[0].error).toContain(f);
+      expect(t.addSuppression).not.toHaveBeenCalled();
+      expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'GDPR_Consent', 'marketing_consent', 'Consent', 'consentGiven', 'HasConsented', 'email_opt_in', 'OptIn', 'opt-in', 'SMS.Opt.In',
+    ])('inverted-polarity key %p (consent / opt-in) -> row refused as unsupported, the four opt-out fields named (safe default)', async (k) => {
+      const t = load();
+      const r = await ingest(t.orch, ORG_A, [row({ [k]: false })]);
+      expect(r.outcomes[0]).toMatchObject({ ok: false, rejection: 'normalization_failed' });
+      expect(r.outcomes[0].error).toContain(`'${k}'`);
+      expect(r.outcomes[0].error).toContain('not supported');
       for (const f of ['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn']) expect(r.outcomes[0].error).toContain(f);
       expect(t.addSuppression).not.toHaveBeenCalled();
       expect(t.resolveOrCreateProspect).not.toHaveBeenCalled();
