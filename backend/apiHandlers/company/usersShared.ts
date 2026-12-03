@@ -95,7 +95,11 @@ export const ensureCompanyAdminAccess = async (
   return { userId: access.userId, role: access.role };
 };
 
-export const findOrCreateUserByEmail = async (email: string): Promise<{ id: string; error: string | null }> => {
+export const findOrCreateUserByEmail = async (
+  email: string,
+  /** The inviter-supplied name; used only when this call CREATES the row. */
+  displayName?: string,
+): Promise<{ id: string; error: string | null }> => {
   // Check for a soft-deleted user BEFORE attempting to create (unique constraint on email).
   const { data: existing, error: selectErr } = await supabase
     .from('users')
@@ -117,7 +121,7 @@ export const findOrCreateUserByEmail = async (email: string): Promise<{ id: stri
     .from('users')
     .insert({
       email:              email.toLowerCase(),
-      name:               email.split('@')[0] || 'User',
+      name:               displayName?.trim() || email.split('@')[0] || 'User',
       is_email_verified:  false,
       is_phone_verified:  false,
       created_at:         new Date().toISOString(),

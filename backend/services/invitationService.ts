@@ -42,16 +42,27 @@ function buildInvitationToken(email: string, companyId: string, idempotencyKey?:
   return createHmac('sha256', getInvitationSecret()).update(basis).digest('hex');
 }
 
-async function normalizeInvitationState(email: string, companyId: string): Promise<void> {
+/**
+ * Revokes the pending invitations that would block a new one under
+ * invitations_active_unique (one pending invitation per lower(email), company).
+ *
+ * Default: only EXPIRED pending invitations are revoked.
+ * supersedeActive: every pending invitation is revoked — the new invitation
+ * replaces it (a re-invite). The superseded link stops working, and its queued
+ * email, if not yet sent, is skipped by the drain (/api/cron/email-jobs).
+ */
+async function normalizeInvitationState(email: string, companyId: string, supersedeActive = false): Promise<void> {
   const now = new Date().toISOString();
 
-  const { error } = await ownedDbTable('invitations')
+  let revoke = ownedDbTable('invitations')
     .update({ revoked_at: now })
     .eq('company_id', companyId)
     .eq('email', email.toLowerCase())
     .is('accepted_at', null)
-    .is('revoked_at', null)
-    .lt('expires_at', now);
+    .is('revoked_at', null);
+  if (!supersedeActive) revoke = revoke.lt('expires_at', now);
+
+  const { error } = await revoke;
 
   if (error) {
     throw new Error(`INVITATION_NORMALIZE_FAILED:${error.message}`);
@@ -77,6 +88,8 @@ export async function createInvitation(input: {
   role: string;
   invitedBy: string | null;
   idempotencyKey?: string;
+  /** Replace a still-pending invitation for the same email + company (re-invite). */
+  supersedeActive?: boolean;
 }): Promise<{ id: string; rawToken: string; inviteLink: string; expiresAt: string; replayed: boolean }> {
   const normalizedEmail = input.email.toLowerCase();
   const ctx = getRequestContext();
@@ -96,7 +109,7 @@ export async function createInvitation(input: {
     }
   }
 
-  await normalizeInvitationState(normalizedEmail, input.companyId);
+  await normalizeInvitationState(normalizedEmail, input.companyId, input.supersedeActive === true);
 
   const rawToken = buildInvitationToken(normalizedEmail, input.companyId, effectiveIdempotencyKey ?? undefined);
   const tokenHash = hashInvitationToken(rawToken);
@@ -131,7 +144,12 @@ export async function createInvitation(input: {
         };
       }
     }
-    throw new Error(error?.message || 'INVITATION_CREATE_FAILED');
+    // The Postgres code is kept on the error so a route can answer a 23505
+    // (a concurrent invitation won invitations_active_unique) without echoing
+    // the raw constraint text. The message is unchanged for existing callers.
+    const createError = new Error(error?.message || 'INVITATION_CREATE_FAILED') as Error & { code?: string };
+    if (error?.code) createError.code = error.code;
+    throw createError;
   }
 
   const inviteLink = `${getAppUrl()}/auth/accept-invite?token=${rawToken}`;
@@ -164,7 +182,9 @@ export async function createAndSendInvitation(input: {
   role: string;
   invitedBy: string | null;
   idempotencyKey?: string;
-}): Promise<{ id: string; inviteLink: string; expiresAt: string; replayed: boolean }> {
+  /** See createInvitation. */
+  supersedeActive?: boolean;
+}): Promise<{ id: string; inviteLink: string; expiresAt: string; replayed: boolean; emailJobId: string; emailJobReplayed: boolean }> {
   const invitation = await createInvitation(input);
   const requestIdempotencyKey = input.idempotencyKey ?? getRequestContext().idempotencyKey ?? null;
   const correlationId = requestIdempotencyKey ?? `invitation:${invitation.id}`;
@@ -193,8 +213,9 @@ export async function createAndSendInvitation(input: {
     });
   }
 
+  let enqueued: { jobId: string; replayed: boolean };
   try {
-    await enqueueEmailJob({
+    enqueued = await enqueueEmailJob({
       templateKey: 'team_invite_magic_link',
       recipientEmail: input.email.toLowerCase(),
       invitationId: invitation.id,
@@ -229,5 +250,7 @@ export async function createAndSendInvitation(input: {
     inviteLink: invitation.inviteLink,
     expiresAt: invitation.expiresAt,
     replayed: invitation.replayed,
+    emailJobId: enqueued.jobId,
+    emailJobReplayed: enqueued.replayed,
   };
 }

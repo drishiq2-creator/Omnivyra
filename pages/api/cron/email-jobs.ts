@@ -115,10 +115,49 @@ async function finalize(
   }
 }
 
+/**
+ * An invitation email is only worth sending while its invitation is still
+ * pending. A re-invite revokes the earlier invitation; its queued email would
+ * otherwise still go out carrying a link that no longer works.
+ *
+ *   'inactive' — the row was read and is revoked or accepted: skip the send.
+ *   'unknown'  — the read failed: do not send now, retry later.
+ *   'send'     — pending, or no row returned (unchanged behaviour; a missing
+ *                row is not proof of revocation).
+ */
+async function invitationSendDecision(invitationId: string): Promise<'send' | 'inactive' | 'unknown'> {
+  const { data, error } = await supabase
+    .from('invitations')
+    .select('id, accepted_at, revoked_at')
+    .eq('id', invitationId)
+    .maybeSingle();
+  if (error) return 'unknown';
+  const row = data as { accepted_at: string | null; revoked_at: string | null } | null;
+  if (row && (row.revoked_at !== null || row.accepted_at !== null)) return 'inactive';
+  return 'send';
+}
+
 async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' | 'decode_failed' | 'skipped'> {
   await emitEvent(job.id, 'claimed', null, { worker_retry_count: job.retry_count });
   if (job.retry_count > 0) {
     await emitEvent(job.id, 'retried', null, { attempt: job.retry_count + 1 });
+  }
+
+  if (job.template_key === 'team_invite_magic_link' && job.invitation_id) {
+    const decision = await invitationSendDecision(job.invitation_id);
+    if (decision === 'inactive') {
+      await finalize(job.id, 'dead', { error: 'SKIPPED:INVITATION_NOT_PENDING' });
+      return 'skipped';
+    }
+    if (decision === 'unknown') {
+      const message = 'INVITATION_STATE_READ_FAILED';
+      if (job.retry_count + 1 < job.max_retries) {
+        await finalize(job.id, 'failed', { error: message, nextAttemptAt: computeNextAttemptAt(job.retry_count) });
+        return 'failed';
+      }
+      await finalize(job.id, 'dead', { error: message });
+      return 'dead';
+    }
   }
 
   // TPIG Phase B: the test-recipient allowlist is enforced AGAIN here, immediately before any send, for the TPIG
@@ -194,6 +233,46 @@ async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' |
     }
     await finalize(job.id, 'dead', { error: message });
     return 'dead';
+  }
+}
+
+const CLAIM_COLUMNS =
+  'id, job_type, template_key, payload, payload_encrypted, recipient_email, subject, html, retry_count, max_retries, invitation_id, correlation_id, idempotency_key, payload_hash, request_id';
+
+/**
+ * Attempt ONE just-enqueued job now, inside the request that queued it, so an
+ * invitation email leaves in seconds instead of waiting for the next cron tick
+ * (up to 10 minutes). Best effort and never throws: when the job cannot be
+ * claimed here (the cron took it, or the claim failed) it is left to the cron.
+ *
+ * The claim is a compare-and-set on the row (pending, unlocked, not dead) —
+ * the same state claim_email_jobs requires — so the cron and this path can
+ * never both hold the job. A claimed job is processed by the SAME processOne
+ * the cron uses (send, finalize, backoff, dead-lettering).
+ */
+export async function dispatchEmailJobNow(
+  jobId: string,
+): Promise<'sent' | 'failed' | 'dead' | 'decode_failed' | 'skipped' | 'not_claimed' | 'error'> {
+  try {
+    const now = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('email_jobs')
+      .update({ status: 'processing', locked_at: now, locked_by: `inline-${randomBytes(4).toString('hex')}`, updated_at: now })
+      .eq('id', jobId)
+      .eq('status', 'pending')
+      .is('locked_at', null)
+      .is('dead_lettered_at', null)
+      .select(CLAIM_COLUMNS)
+      .maybeSingle();
+    if (error) {
+      logger.warn('email_jobs_inline_claim_failed', { jobId, message: error.message });
+      return 'error';
+    }
+    if (!data) return 'not_claimed';
+    return await processOne(data as unknown as ClaimedJob);
+  } catch (err: any) {
+    logger.warn('email_jobs_inline_dispatch_failed', { jobId, message: err?.message ?? String(err) });
+    return 'error';
   }
 }
 

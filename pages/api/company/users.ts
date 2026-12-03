@@ -12,6 +12,7 @@ import {
   Role,
 } from '../../../backend/services/rbacService';
 import { createAndSendInvitation } from '../../../backend/services/invitationService';
+import { dispatchEmailJobNow } from '../cron/email-jobs';
 import { withIdempotency } from '../../../backend/middleware/withIdempotency';
 import { logger } from '../../../backend/services/logger';
 import { isNonWorkEmailDomain } from '../../../backend/services/domainEligibilityService';
@@ -168,7 +169,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
       // 2. Find or create user row by email (auth identity is established by Supabase
       //    on first sign-in; this stub gets linked via supabase_uid then).
-      const { id: invitedUserId, error: userErr } = await findOrCreateUserByEmail(normalizedEmail);
+      const { id: invitedUserId, error: userErr } = await findOrCreateUserByEmail(normalizedEmail, displayName);
       if (userErr === 'ACCOUNT_DELETED') {
         return res.status(403).json({ error: 'ACCOUNT_DELETED', code: 'AUTH_001' } as any);
       }
@@ -218,13 +219,23 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         return res.status(500).json({ error: 'FAILED_TO_ASSIGN_ROLE', details: upsertError });
       }
 
+      // A new invitation REPLACES a still-pending one for the same email: the
+      // Reinvite button posts here too, and without this the insert hit
+      // invitations_active_unique (23505) whenever the first invite was pending.
       const invitation = await createAndSendInvitation({
         email: normalizedEmail,
         companyId,
         role: desiredRole,
         invitedBy: access.userId,
         idempotencyKey: String(req.headers['idempotency-key'] ?? ''),
+        supersedeActive: true,
       });
+
+      // Send now rather than at the next email-jobs cron tick (up to 10 min).
+      // Best effort: anything not sent here stays queued for the cron.
+      const delivery = invitation.emailJobReplayed || !invitation.emailJobId
+        ? 'queued'
+        : await dispatchEmailJobNow(invitation.emailJobId);
 
       await insertAuditLog({
         actorUserId: access.userId,
@@ -234,7 +245,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         metadata: { invitationId: invitation.id },
       });
 
-      return res.status(201).json({ success: true, invitationId: invitation.id });
+      return res.status(201).json({
+        success: true,
+        invitationId: invitation.id,
+        message: delivery === 'sent'
+          ? 'Invitation sent'
+          : 'Invitation queued - the email will go out within 10 minutes',
+      });
     } catch (error: any) {
       await insertAuditLog({
         actorUserId: access.userId,
@@ -242,6 +259,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         companyId,
         metadata: { error: error?.message || 'FAILED_TO_INVITE_USER' },
       });
+      // 23505 here = another invitation for this email was created at the same
+      // moment (a double click). Never echo the raw constraint text.
+      if (error?.code === '23505') {
+        return res.status(409).json({
+          error: 'An invitation for this email was just sent. Refresh the list before sending another.',
+        });
+      }
       return res.status(400).json({ error: error?.message || 'FAILED_TO_INVITE_USER' });
     }
   }
