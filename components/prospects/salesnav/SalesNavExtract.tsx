@@ -78,7 +78,8 @@ export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { rec
 export const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
 export const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
-export default function SalesNavExtract({ companyId }: { companyId: string }) {
+/** isCompanyAdmin: CompanyContext.isAdmin (display only - D5 revoke controls; the server re-checks the role). */
+export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: { companyId: string; isCompanyAdmin?: boolean }) {
   const [setup, setSetup] = useState<SalesNavSetup | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [accepting, setAccepting] = useState(false);
@@ -194,7 +195,7 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   if (!setup.gate.allowed && setup.gate.reason === 'legal_not_cleared') {
     return (
       <div className="space-y-6">
-        <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} />
+        <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} isCompanyAdmin={isCompanyAdmin} />
         <SalesNavStoppedState />
       </div>
     );

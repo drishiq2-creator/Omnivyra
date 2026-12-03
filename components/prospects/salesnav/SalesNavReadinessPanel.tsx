@@ -17,6 +17,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { pairExtensionWithClaimCode, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
+import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
 
 /** 'reported': what the EXTENSION says about itself (its cached state) - Omnivyra has not re-checked it for this page. */
 type Tone = 'ready' | 'reported' | 'action' | 'unavailable' | 'unknown' | 'info';
@@ -82,12 +83,14 @@ export interface SalesNavReadinessPanelProps {
   readiness: SalesNavReadiness | undefined;
   /** setup.bound (null = could not be read). */
   bound: boolean | null;
+  /** CompanyContext.isAdmin: shows the Company Admin revoke controls (display only; the server re-checks the role). */
+  isCompanyAdmin?: boolean;
   /** Tests only. */
   probe?: typeof requestProductExtensionStatus;
   pair?: typeof pairExtensionWithClaimCode;
 }
 
-export default function SalesNavReadinessPanel({ companyId, readiness, bound, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode }: SalesNavReadinessPanelProps) {
+export default function SalesNavReadinessPanel({ companyId, readiness, bound, isCompanyAdmin = false, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode }: SalesNavReadinessPanelProps) {
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);   // null = checking
   const [pairing, setPairing] = useState(false);
   const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
@@ -206,7 +209,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, pr
         <Row id="revocation" title="Ending the session" tone="info">
           <p>Sign out in the extension removes its session, signing key and linked LinkedIn account from this browser. It does not revoke the session on Omnivyra&apos;s servers: the session stays valid there until it expires (12 hours).</p>
           <p>Removing a person from this company stops their extension at its next call, because Omnivyra re-checks membership on every call.</p>
-          <p className="text-gray-500">Revoking an extension session on Omnivyra&apos;s servers is not available yet.</p>
+          {/* D5: server-side revocation through POST /api/extension-sessions/revoke */}
+          <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
         </Row>
 
         {/* 6. LinkedIn account connection */}

@@ -17,7 +17,7 @@ export const getServerSideProps: GetServerSideProps = async () =>
   (isSalesNavUiEnabled() ? { props: {} } : { notFound: true });
 
 export default function SalesNavExtractPage() {
-  const { selectedCompanyId } = useCompanyContext();
+  const { selectedCompanyId, isAdmin } = useCompanyContext();
   return (
     <>
       <Head><title>Sales Navigator | Omnivyra</title></Head>
@@ -35,7 +35,7 @@ export default function SalesNavExtractPage() {
               Select a company first.
             </div>
           ) : (
-            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} />
+            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} isCompanyAdmin={isAdmin === true} />
           )}
         </div>
       </main>
