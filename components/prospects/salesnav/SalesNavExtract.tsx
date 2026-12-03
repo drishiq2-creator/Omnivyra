@@ -26,6 +26,7 @@ import {
 import SalesNavStoppedState from './SalesNavStoppedState';
 import SalesNavReadinessPanel from './SalesNavReadinessPanel';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
+import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/services/salesNav/contract';
 
 const POLL_MS = 5000;
@@ -168,7 +169,8 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
       const r = await pairExtensionWithClaimCode(companyId, 'salesnav');
       setPairNote(r?.success
         ? { ok: true, text: 'The Sales Navigator extension is signed in. Open LinkedIn in Chrome so it can connect your account.' }
-        : { ok: false, text: "The Sales Navigator extension couldn't sign in. Please try again." });
+        // D5 item 3: a refusal after a revocation is said in its own words; no code keeps the existing message
+        : { ok: false, text: pairingRefusalText(r) ?? "The Sales Navigator extension couldn't sign in. Please try again." });
       if (r?.success) await loadSetup();
     } catch {
       setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });

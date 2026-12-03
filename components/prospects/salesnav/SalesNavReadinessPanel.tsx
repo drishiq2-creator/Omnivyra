@@ -18,6 +18,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { pairExtensionWithClaimCode, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
 import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
+import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 
 /** 'reported': what the EXTENSION says about itself (its cached state) - Omnivyra has not re-checked it for this page. */
 type Tone = 'ready' | 'reported' | 'action' | 'unavailable' | 'unknown' | 'info';
@@ -107,7 +108,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
       const r = await pair(companyId, 'salesnav');
       setPairNote(r?.success
         ? { ok: true, text: 'The Sales Navigator extension is signed in to Omnivyra for this company. Nothing was read from LinkedIn.' }
-        : { ok: false, text: "The Sales Navigator extension couldn't sign in. Please try again." });
+        // D5 item 3: a refusal after a revocation is said in its own words; no code keeps the existing message
+        : { ok: false, text: pairingRefusalText(r) ?? "The Sales Navigator extension couldn't sign in. Please try again." });
     } catch {
       setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
     } finally {
