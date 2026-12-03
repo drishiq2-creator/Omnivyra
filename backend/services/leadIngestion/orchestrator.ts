@@ -36,15 +36,44 @@ import { resolveUnifiedPerson, normalizeEmail, normalizePhone, type IdentityConf
 // suppression engine (canonical contact_governance_records + legacy mirror).
 // `isSuppressed` (the read every send path uses) and `addSuppression` only:
 // the ingestion path never releases one.
-import { addSuppression, isSuppressed, type SuppressionReason } from '../execution/suppressionService';
+import {
+  addSuppression,
+  isSuppressed,
+  isSuppressionReason,
+  toGovernanceType,
+  type SuppressionReason,
+} from '../execution/suppressionService';
+// The governance vocabulary, taken from suppressionService's own mapping rather than imported from
+// contactGovernance: ingestion never imports the governance evaluator (LI-4D pin, li4dIngestionFoundation 15).
+type GovernanceType = ReturnType<typeof toGovernanceType>;
 
 /**
- * G-2 - verdicts that do NOT stand in for an opt-out. A deferment is "not now"
- * and a campaign exclusion is scoped to one purpose: either can lapse or be
- * lifted while the person's opt-out must hold, so the opt-out is still
- * recorded behind them. Every other real verdict is a standing restriction.
+ * G-2 (review C-1) - the ONLY existing verdicts that stand in for an import's
+ * opt-out: the person's own refusal or a do-not-contact. An ALLOW-LIST, so an
+ * unknown or future type writes the opt-out rather than silently covering it.
+ *
+ * Exactly contactGovernance's refusal bands (GATE_BAND 3-4): dnc_permanent;
+ * dnc_channel / unsubscribe / consent_withdrawn / complaint. NOT band 5
+ * (invalid_contact, bounce_hard: "a broken address a correction fixes ... our
+ * data is wrong, not their refusal"), NOT band 6 (deferred: "an invitation,
+ * not a refusal") and NOT campaign_exclusion ("one campaign, not the
+ * relationship"): each of those can be corrected or lapse while the opt-out
+ * must hold, so the opt-out is recorded behind them.
+ *
+ * A LEGACY answer carries suppressionService's reason vocabulary; it covers
+ * only when that service's own `toGovernanceType` maps it into this set
+ * (dsar / legal_hold / manual -> dnc_*, unsubscribe, consent_withdrawn,
+ * complaint). Legacy 'bounce' maps to bounce_hard, so it does not.
  */
-const NON_STANDING_VERDICTS: ReadonlySet<string> = new Set(['deferred', 'campaign_exclusion']);
+const OBJECTION_GOVERNANCE_TYPES: ReadonlySet<string> = new Set<GovernanceType>([
+  'dnc_permanent', 'dnc_channel', 'unsubscribe', 'consent_withdrawn', 'complaint',
+]);
+
+function coversImportOptOut(store: unknown, reason: string, channel: string): boolean {
+  if (store === 'canonical') return OBJECTION_GOVERNANCE_TYPES.has(reason);
+  if (store === 'legacy') return isSuppressionReason(reason) && OBJECTION_GOVERNANCE_TYPES.has(toGovernanceType(reason, channel));
+  return false;   // an answer that does not say which store spoke is not trusted to cover anything
+}
 
 const isIdentityConflict = (e: unknown): e is IdentityConflictError =>
   (e as { name?: unknown } | null)?.name === 'IdentityConflictError';
@@ -868,7 +897,9 @@ export async function ingestNormalizedRecord(
  * reason, metadata and author (a dsar becoming an unsubscribe). Each write is
  * therefore preceded by `isSuppressed` for the same tenant, channel and
  * address: a standing restriction already in force on that channel or on '*'
- * is LEFT EXACTLY AS IT IS and counted as preserved. A read that could not
+ * is LEFT EXACTLY AS IT IS and counted as preserved - but only an objection or
+ * do-not-contact counts (`OBJECTION_GOVERNANCE_TYPES`, review C-1); any other
+ * verdict gets the opt-out written behind it. A read that could not
  * complete - the service's `*_failclosed` answers, a malformed answer, or a
  * throw - refuses the record; it is never read as "nothing there".
  *
@@ -916,7 +947,7 @@ async function recordSourceRestrictions(
       if (!reason || reason.endsWith('_failclosed')) {
         return { ok: false, error: new Error(`the existing suppression state could not be read (${reason || 'no_reason'})`) };
       }
-      if (!NON_STANDING_VERDICTS.has(reason)) { preserved += 1; continue; }
+      if (coversImportOptOut(existing.store, reason, w.channel)) { preserved += 1; continue; }
     } else if (existing?.suppressed !== false) {
       return { ok: false, error: new Error('the existing suppression state could not be read (malformed_answer)') };
     }

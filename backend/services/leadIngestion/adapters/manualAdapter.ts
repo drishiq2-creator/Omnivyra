@@ -200,6 +200,35 @@ export function parseOptOutValue(value: unknown, field: string): boolean {
 }
 
 /**
+ * G-2 (review C-2) - fragments that mark a key as an opt-out of some kind, matched
+ * against the key lower-cased with spaces, '_' and '-' removed. Small and explicit
+ * on purpose: 'emailoptout' / 'phoneoptout' are covered by 'optout', and
+ * 'optedout' catches Salesforce's HasOptedOutOfEmail.
+ */
+const OPT_OUT_KEY_FRAGMENTS = ['optout', 'optedout', 'unsubscribe', 'donotcontact', 'consentwithdrawn', 'dnc'] as const;
+
+/**
+ * G-2 (review C-2) - the first key of `raw` that LOOKS like an opt-out but is not
+ * one of the four exact fields, or null. A variant spelling (opt_out, OptOut,
+ * Unsubscribed, do_not_contact, DNC, ...) would otherwise be silently ignored and
+ * the person imported as contactable, so every caller REFUSES on a hit.
+ */
+export function findUnsupportedOptOutKey(raw: Record<string, unknown> | null | undefined): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  for (const key of Object.keys(raw)) {
+    if ((CONTACT_PREFERENCE_FIELDS as readonly string[]).includes(key)) continue;
+    const normalized = key.toLowerCase().replace(/[\s_-]+/g, '');
+    if (OPT_OUT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return key;
+  }
+  return null;
+}
+
+/** The refusal text: names the key and the four accepted fields. */
+export function unsupportedOptOutKeyMessage(key: string): string {
+  return `'${key}' looks like an opt-out field but is not one this import accepts - use exactly one of ${CONTACT_PREFERENCE_FIELDS.join(', ')}`;
+}
+
+/**
  * G-2 - the record's contact restrictions, or null when it carries none that
  * are true (so a record without any keeps its exact previous shape).
  */
@@ -291,6 +320,10 @@ export function validateManualInput(input: ManualLeadInput): void {
 
   // G-2 - a malformed opt-out value refuses the record (throws).
   for (const field of CONTACT_PREFERENCE_FIELDS) parseOptOutValue(input[field], field);
+
+  // G-2 (review C-2) - so does an opt-out under any other spelling: refused, never ignored.
+  const variant = findUnsupportedOptOutKey(input as unknown as Record<string, unknown>);
+  if (variant) throw new ManualInputError(unsupportedOptOutKeyMessage(variant), variant);
 }
 
 /**

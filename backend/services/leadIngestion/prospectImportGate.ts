@@ -19,6 +19,17 @@ export const PROSPECT_IMPORT_FLAG_KEY = 'prospect_import';
 
 export interface ProspectImportGateDecision { allowed: boolean; reason: string }
 
+/**
+ * Review F-5 - the tenant-facing text for a CLOSED import gate. `schema_not_ready`
+ * is a platform switch, not the company's flag: telling a company that holds
+ * `prospect_import` that import "is not enabled" would send them to the wrong owner.
+ */
+export const PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE =
+  "Prospect import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.";
+export function prospectImportClosedMessage(reason: string): string {
+  return reason === 'schema_not_ready' ? PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE : 'Prospect import is not enabled.';
+}
+
 export async function resolveProspectImportGate(
   organizationId: string | null | undefined,
   deps: {

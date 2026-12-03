@@ -2,13 +2,14 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { ingestLeadBatch, isLeadIngestionEnabled, MAX_BATCH_SIZE } from '../../../backend/services/leadIngestion/orchestrator';
-import { resolveProspectImportGate } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { resolveProspectImportGate, prospectImportClosedMessage } from '../../../backend/services/leadIngestion/prospectImportGate';
 import { verifyImportMapping } from '../../../backend/services/leadMapping/importMappingProvenance';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { trackEvent } from '../../../backend/services/telemetry/telemetryDispatcher';
 import { registerBuiltInLeadSources } from '../../../backend/services/leadIngestion';
 import { CSV_SOURCE } from '../../../backend/services/leadIngestion/adapters/csvAdapter';
+import { findUnsupportedOptOutKey, unsupportedOptOutKeyMessage } from '../../../backend/services/leadIngestion/adapters/manualAdapter';
 
 /**
  * PI-P1-W02 — the callable entry point for the CSV / spreadsheet adapter.
@@ -122,7 +123,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
     }
     return res.status(404).json({
-      error: 'Prospect import is not enabled.',
+      error: prospectImportClosedMessage(gate.reason),
       code: 'PROSPECT_IMPORT_DISABLED',
       reason: gate.reason,
     });
@@ -152,6 +153,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
   if (!records.every(isRecord)) {
     return res.status(400).json({ error: 'every record must be an object' });
+  }
+
+  // G-2 (review C-2): every row of a file shares its header, so an opt-out column
+  // under a spelling this contract does not accept refuses the WHOLE batch -
+  // importing the rest would import opted-out people as contactable.
+  for (const rec of records as Array<Record<string, unknown>>) {
+    const variant = findUnsupportedOptOutKey(rec);
+    if (variant) {
+      return res.status(400).json({ error: unsupportedOptOutKeyMessage(variant), code: 'UNSUPPORTED_OPT_OUT_FIELD' });
+    }
   }
 
   const ingestionRunId = typeof body.ingestionRunId === 'string' ? body.ingestionRunId : null;
