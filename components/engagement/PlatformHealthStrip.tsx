@@ -279,8 +279,9 @@ export function PlatformHealthStrip({
 /**
  * Ingress badges say what is true, not what the platform is capable of (2026-12-03):
  *   - extension events: browser collection is suspended (R-3), so never "active" while it is;
- *   - polling: the server's scheduled official-API comment fetch for posts published through Omnivyra. The health
- *     service reports a capability, not an observed run, so the badge says "scheduled", and DMs are not polled.
+ *   - polling: the health service reports a static capability, not an observed run, and the engagementPolling cron
+ *     never fires under the intent gate. What the inbox can promise is a manual check, so the badge says
+ *     "manual only"; DMs are not polled.
  */
 function ingressBadge(
   key: 'polling' | 'webhook' | 'extension_events',
@@ -295,9 +296,10 @@ function ingressBadge(
   }
   if (key === 'polling' && status === 'active') {
     return {
-      cls: INGRESS_BADGE.active.cls,
-      text: 'scheduled',
-      title: 'The server checks comments on posts published through Omnivyra via the official API. Direct messages are not polled.',
+      cls: 'bg-slate-100 text-slate-600',
+      text: 'manual only',
+      title: 'Comments on posts published through Omnivyra are fetched from the official API when someone runs a check. '
+        + 'Automatic server polling is not confirmed. Direct messages are not polled.',
     };
   }
   return INGRESS_BADGE[status];

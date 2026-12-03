@@ -1,7 +1,8 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import useSWR from 'swr';
 import { apiFetch } from '@/lib/apiFetch';
 import { ApiFetchError } from '@/lib/swr/swrClient';
+import { LinkedInSyncError } from '@/lib/engagement/inboxSyncNotice';
 
 export type LinkedInEngagementOverview = {
   platform: 'linkedin';
@@ -67,41 +68,74 @@ export function useLinkedInEngagementWorkspace(organizationId: string, enabled =
       : 'Failed to load LinkedIn engagement workspace'
     : null;
 
-  const syncNow = useCallback(async () => {
+  // One in-flight check per org, shared by every caller (the inbox notice and the LinkedIn panel button): a second
+  // call while one runs gets the same promise instead of a second POST.
+  const inFlightRef = useRef<{ organizationId: string; promise: Promise<LinkedInSyncResult | null> } | null>(null);
+
+  const syncNow = useCallback(async (): Promise<LinkedInSyncResult | null> => {
     if (!enabled || !organizationId?.trim()) {
       return null;
     }
-
-    setSyncing(true);
-    setSyncError(null);
-
-    try {
-      const response = await apiFetch('/api/engagement/linkedin/sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          organization_id: organizationId,
-        }),
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok || !body?.success) {
-        throw new Error(body.error || body.message || 'LinkedIn sync failed');
-      }
-
-      const result = (body.result ?? null) as LinkedInSyncResult | null;
-      setLastSyncResult(result);
-      // Same post-sync reload as the old `await refresh()` — a revalidation
-      // of the shared overview entry.
-      await mutate();
-      return result;
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'LinkedIn sync failed');
-      throw err;
-    } finally {
-      setSyncing(false);
+    if (inFlightRef.current?.organizationId === organizationId) {
+      return inFlightRef.current.promise;
     }
+
+    const run = async (): Promise<LinkedInSyncResult | null> => {
+      setSyncing(true);
+      setSyncError(null);
+
+      try {
+        let response: Response;
+        try {
+          response = await apiFetch('/api/engagement/linkedin/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              organization_id: organizationId,
+            }),
+          });
+        } catch (networkError) {
+          // The request may have reached the server: the result is unknown, not a failure.
+          throw new LinkedInSyncError(
+            networkError instanceof Error ? networkError.message : 'LinkedIn sync response was lost',
+            'unknown',
+            null,
+          );
+        }
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+          // 4xx: refused before any work (validation / access). 5xx: thrown partway, so comments may be stored.
+          throw new LinkedInSyncError(
+            body?.error || body?.message || 'LinkedIn sync failed',
+            response.status >= 500 ? 'unknown' : 'refused',
+            response.status,
+          );
+        }
+        if (!body?.success) {
+          throw new LinkedInSyncError('LinkedIn sync answered without a result', 'unknown', response.status);
+        }
+
+        const result = (body.result ?? null) as LinkedInSyncResult | null;
+        setLastSyncResult(result);
+        // Same post-sync reload as the old `await refresh()` — a revalidation
+        // of the shared overview entry.
+        await mutate();
+        return result;
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : 'LinkedIn sync failed');
+        throw err;
+      } finally {
+        setSyncing(false);
+      }
+    };
+
+    const promise = run().finally(() => {
+      if (inFlightRef.current?.promise === promise) inFlightRef.current = null;
+    });
+    inFlightRef.current = { organizationId, promise };
+    return promise;
   }, [enabled, organizationId, mutate]);
 
   return {

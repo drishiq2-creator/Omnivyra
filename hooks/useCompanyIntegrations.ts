@@ -52,6 +52,12 @@ export function useCompanyIntegrations(organizationId: string): {
   reconnectPlatforms: CompanyIntegration[];
   loading: boolean;
   error: string | null;
+  /**
+   * Whether `platforms` was actually read: 'ready' only for an answer with a platforms array. A cold load
+   * (no data yet) is 'loading'; an error, a non-array answer or no organisation is 'unknown'. Only 'ready' may
+   * be rendered as "not connected".
+   */
+  listState: 'loading' | 'ready' | 'unknown';
   refresh: () => Promise<void>;
 } {
   const key = organizationId?.trim()
@@ -61,7 +67,7 @@ export function useCompanyIntegrations(organizationId: string): {
       }).toString()}`
     : null;
 
-  const { data, error, isValidating, mutate } = useSWR<{ platforms?: string[]; reconnect_platforms?: string[] }>(key);
+  const { data, error, isValidating, isLoading, mutate } = useSWR<{ platforms?: string[]; reconnect_platforms?: string[] }>(key);
 
   const refresh = useCallback(async () => {
     await mutate();
@@ -76,9 +82,18 @@ export function useCompanyIntegrations(organizationId: string): {
   const reconnectList = !error && Array.isArray(data?.reconnect_platforms) ? data.reconnect_platforms : [];
   const reconnectPlatforms: CompanyIntegration[] = reconnectList.map(toIntegration);
 
+  const listState: 'loading' | 'ready' | 'unknown' = error
+    ? 'unknown'
+    : Array.isArray(data?.platforms)
+      ? 'ready'
+      : data === undefined && isLoading
+        ? 'loading'
+        : 'unknown';
+
   return {
     platforms,
     reconnectPlatforms,
+    listState,
     loading: isValidating,
     error: error ? errorMessage(error, 'Failed to fetch integrations') : null,
     refresh,

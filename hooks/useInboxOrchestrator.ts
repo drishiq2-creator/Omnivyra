@@ -35,6 +35,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type MutableRefObject,
   type Dispatch,
@@ -58,6 +59,7 @@ import { getRecommendedThread } from '@/components/engagement/threadQueueModel';
 import { BROWSER_SYNC_SUSPENDED, BROWSER_SYNC_SUSPENDED_NOTICE } from '@/lib/engagement/browserSyncSuspension';
 import {
   deriveInboxSyncNotice,
+  LinkedInSyncError,
   type LinkedInConnectionState,
   type OfficialApiCheckState,
 } from '@/lib/engagement/inboxSyncNotice';
@@ -132,10 +134,10 @@ export interface UseInboxOrchestratorDeps {
   // avoid scope creep — it's not in the user's listed extraction set)
   handleLike: (messageId: string, platform: string) => void;
 
-  // Empty-queue notice while browser collection is suspended: LinkedIn connection state and the official-API
-  // comment check (POST /api/engagement/linkedin/sync). Optional; without syncLinkedInNow no check is offered.
-  hasLinkedInConnection?: boolean;
-  linkedInConnectionUnknown?: boolean;
+  // Empty-queue notice while browser collection is suspended: LinkedIn connection state (from
+  // linkedInConnectionFromList - 'loading'/'unknown' are never "not connected") and the official-API comment check
+  // (POST /api/engagement/linkedin/sync). Optional; without syncLinkedInNow no check is offered.
+  linkedInConnection?: LinkedInConnectionState;
   syncLinkedInNow?: () => Promise<LinkedInSyncResult | null>;
 }
 
@@ -178,8 +180,7 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     syncableBrowserPlatforms,
     getBrowserActionPlatform,
     handleLike,
-    hasLinkedInConnection = false,
-    linkedInConnectionUnknown = false,
+    linkedInConnection = 'unknown',
     syncLinkedInNow,
   } = deps;
 
@@ -631,11 +632,15 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
 
   // ── Inbox sync notice (what the empty queue says instead of a perpetual "Checking latest messages") ──
   const [officialApiCheck, setOfficialApiCheck] = useState<OfficialApiCheckState>({ status: 'not_run' });
-  const linkedInConnection: LinkedInConnectionState = linkedInConnectionUnknown
-    ? 'unknown'
-    : hasLinkedInConnection
-      ? 'connected'
-      : 'not_connected';
+  // L-3: the last result belongs to one org. Reset on a switch; currentOrgRef lets an in-flight check see that the
+  // org changed under it and drop its result.
+  const currentOrgRef = useRef(organizationId);
+  currentOrgRef.current = organizationId;
+  useEffect(() => {
+    setOfficialApiCheck({ status: 'not_run' });
+  }, [organizationId]);
+  // L-4: a ref, not state - two clicks in the same render both see the pre-'running' state.
+  const officialCheckInFlightOrgRef = useRef<string | null>(null);
   const inboxSyncNotice = useMemo(
     () => deriveInboxSyncNotice({
       suspended: BROWSER_SYNC_SUSPENDED,
@@ -655,25 +660,34 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
       return;
     }
     if (!inboxSyncNotice.action || inboxSyncNotice.action.disabled || !syncLinkedInNow) return;
+    const checkOrg = organizationId;
+    if (officialCheckInFlightOrgRef.current === checkOrg) return;
+    officialCheckInFlightOrgRef.current = checkOrg;
     setOfficialApiCheck({ status: 'running' });
+    let outcome: OfficialApiCheckState;
     try {
       const result = await syncLinkedInNow();
-      if (!result) {
-        setOfficialApiCheck({ status: 'failed', message: 'The LinkedIn check did not run.' });
-      } else {
-        setOfficialApiCheck({
-          status: 'done',
-          processedPosts: result.processedPosts,
-          ingestedComments: result.ingestedComments,
-          failedPosts: result.failedPosts,
-        });
-      }
+      outcome = result
+        ? {
+            status: 'done',
+            processedPosts: result.processedPosts,
+            ingestedComments: result.ingestedComments,
+            failedPosts: result.failedPosts,
+          }
+        // syncNow returns null only when it did not send anything (LinkedIn not enabled / no org).
+        : { status: 'failed', message: 'The LinkedIn check did not run.' };
     } catch (checkError) {
-      setOfficialApiCheck({
-        status: 'failed',
-        message: checkError instanceof Error ? checkError.message : 'LinkedIn check failed',
-      });
+      // L-1: only a refusal before any work is a failure. A lost response, a 5xx partway or anything unexpected
+      // may have stored comments, so the result is unknown.
+      outcome = checkError instanceof LinkedInSyncError && checkError.outcome === 'refused'
+        ? { status: 'failed', message: checkError.message }
+        : { status: 'unknown' };
+    } finally {
+      if (officialCheckInFlightOrgRef.current === checkOrg) officialCheckInFlightOrgRef.current = null;
     }
+    // L-3: the org changed while the check ran - this result is not about the inbox on screen.
+    if (currentOrgRef.current !== checkOrg) return;
+    setOfficialApiCheck(outcome);
     void refresh();
     void refreshCounts();
     void refreshWorkQueue();
@@ -681,6 +695,7 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
   }, [
     handleRefresh,
     inboxSyncNotice.action,
+    organizationId,
     refresh,
     refreshCounts,
     refreshLinkedInOverview,

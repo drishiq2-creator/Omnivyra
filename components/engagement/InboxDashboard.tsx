@@ -29,6 +29,7 @@ import {
 } from '@/hooks/useBrowserAssist';
 import { useInboxOrchestrator } from '@/hooks/useInboxOrchestrator';
 import { InboxSyncNoticeCard } from '@/components/engagement/inbox/InboxSyncNoticeCard';
+import { linkedInConnectionFromList } from '@/lib/engagement/inboxSyncNotice';
 import type { InboxThread } from '@/hooks/useEngagementInbox';
 import { normalizePlatform } from '@/utils/platformIcons';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
@@ -120,6 +121,7 @@ function InboxDashboardComponent({
     platforms: integrations,
     reconnectPlatforms: reconnectIntegrations,
     error: integrationsError,
+    listState: integrationsListState,
     refresh: refreshIntegrations,
   } = useCompanyIntegrations(organizationId);
   // UAT-001: parked platforms are shown with a "reconnect" notice instead of silently disappearing.
@@ -522,8 +524,7 @@ function InboxDashboardComponent({
     syncableBrowserPlatforms,
     getBrowserActionPlatform,
     handleLike,
-    hasLinkedInConnection,
-    linkedInConnectionUnknown: Boolean(integrationsError),
+    linkedInConnection: linkedInConnectionFromList(integrationsListState, hasLinkedInConnection),
     syncLinkedInNow,
   });
   const { runPlatformSyncAndRefresh, handleRefresh } = orchestrator;

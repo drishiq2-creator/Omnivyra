@@ -21,13 +21,47 @@ export type InboxSyncTrust = {
   message: string | null;
 };
 
-export type LinkedInConnectionState = 'connected' | 'not_connected' | 'unknown';
+export type LinkedInConnectionState = 'connected' | 'not_connected' | 'unknown' | 'loading';
+
+/** useCompanyIntegrations.listState: only a list that was actually read ('ready') can say "not connected". */
+export type IntegrationsListState = 'loading' | 'ready' | 'unknown';
+
+export function linkedInConnectionFromList(
+  listState: IntegrationsListState,
+  hasLinkedInConnection: boolean,
+): LinkedInConnectionState {
+  if (listState !== 'ready') return listState;
+  return hasLinkedInConnection ? 'connected' : 'not_connected';
+}
 
 export type OfficialApiCheckState =
   | { status: 'not_run' }
   | { status: 'running' }
   | { status: 'done'; processedPosts: number; ingestedComments: number; failedPosts: number }
-  | { status: 'failed'; message: string };
+  | { status: 'failed'; message: string }
+  /** Lost response, network drop or a 5xx partway: the server may have stored comments. */
+  | { status: 'unknown' };
+
+/**
+ * Thrown by useLinkedInEngagementWorkspace.syncNow. 'refused' = the server answered 4xx before doing any work;
+ * 'unknown' = network drop, 5xx or an unreadable answer, so comments may already have been stored.
+ */
+export class LinkedInSyncError extends Error {
+  readonly outcome: 'refused' | 'unknown';
+  readonly status: number | null;
+
+  constructor(message: string, outcome: 'refused' | 'unknown', status: number | null) {
+    super(message);
+    this.name = 'LinkedInSyncError';
+    this.outcome = outcome;
+    this.status = status;
+  }
+}
+
+// Bounds of syncLinkedInEngagement (backend/services/linkedinEngagementWorkspaceService.ts: SYNC_LOOKBACK_DAYS,
+// MAX_SYNC_POSTS). Copy only; the server owns the values.
+const OFFICIAL_CHECK_LOOKBACK_DAYS = 30;
+const OFFICIAL_CHECK_MAX_POSTS = 20;
 
 export type InboxSyncNoticeLine = {
   key: 'browser' | 'official_api' | 'auth';
@@ -54,6 +88,7 @@ function plural(count: number, one: string, many: string): string {
 }
 
 function officialApiText(connection: LinkedInConnectionState, check: OfficialApiCheckState): string {
+  if (connection === 'loading') return 'Waiting for the LinkedIn connection status.';
   if (connection === 'not_connected') return 'Not available: no LinkedIn account is connected.';
   if (connection === 'unknown') return 'Unknown: the LinkedIn connection could not be read.';
   switch (check.status) {
@@ -61,10 +96,14 @@ function officialApiText(connection: LinkedInConnectionState, check: OfficialApi
       return 'Checking comments on your published LinkedIn posts…';
     case 'failed':
       return `Last check failed: ${check.message}`;
+    case 'unknown':
+      return 'The result of the last check is unknown; some comments may have been stored.';
     case 'done': {
-      if (check.processedPosts === 0) return 'Last check: no published LinkedIn posts to check.';
+      if (check.processedPosts === 0) {
+        return `Last check: no LinkedIn posts published through Omnivyra in the last ${OFFICIAL_CHECK_LOOKBACK_DAYS} days.`;
+      }
       const parts = [
-        `${plural(check.processedPosts, 'published post', 'published posts')} checked`,
+        `${plural(check.processedPosts, 'post', 'posts')} checked`,
         `${plural(check.ingestedComments, 'comment', 'comments')} stored`,
       ];
       if (check.failedPosts > 0) {
@@ -73,14 +112,16 @@ function officialApiText(connection: LinkedInConnectionState, check: OfficialApi
       return `Last check: ${parts.join(', ')}.`;
     }
     default:
-      return 'Comments on posts published through Omnivyra are fetched from the official LinkedIn API. '
-        + 'Direct messages are not available through it. Not checked from this page yet.';
+      return `When you run a check, Omnivyra reads comments from the official LinkedIn API for up to ${OFFICIAL_CHECK_MAX_POSTS} posts `
+        + `published through Omnivyra in the last ${OFFICIAL_CHECK_LOOKBACK_DAYS} days. It does not run continuously, and `
+        + 'direct messages are not available through it. Not checked from this page yet.';
   }
 }
 
 function authText(connection: LinkedInConnectionState): string {
   if (connection === 'connected') return 'Connected';
   if (connection === 'not_connected') return 'Not connected';
+  if (connection === 'loading') return 'Checking…';
   return 'Unknown: the connected accounts could not be read.';
 }
 
@@ -103,7 +144,8 @@ export function deriveInboxSyncNotice(input: {
         {
           key: 'browser',
           label: 'Browser collection',
-          text: 'Suspended. The Chrome extension collects nothing, so no new direct messages reach Needs Response.',
+          text: 'Suspended. The Chrome extension collects nothing, so no new LinkedIn, X, Facebook or Instagram direct '
+            + 'messages reach Needs Response.',
         },
         {
           key: 'official_api',
