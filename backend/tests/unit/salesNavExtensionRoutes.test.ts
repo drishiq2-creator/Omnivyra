@@ -169,40 +169,82 @@ describe('POST /runs/open and /status', () => {
       expect((await status(e.deps)).run).toBeNull();
     });
 
-    // A read failure is never shown as a run, and never invents one. With no new field allowed, it is run: null (the
-    // payload's other fields are unaffected) - the same as today's open-run read failure.
-    it('the CLOSED-run read failing -> run: null, everything else unchanged', async () => {
-      const e = await withRun();
-      closeAt(run0(e.db), 1);
-      const failingClosedRead = (n: string) => {
+    // G delta3 R-1: a read failure is never shown as a run, never invents one, and is never mistaken for "no run":
+    // run stays null and the ADDITIVE run_unreadable: true says the read failed. On success the key is OMITTED, so the
+    // payload is byte-for-byte today's. Old extensions ignore the unknown key.
+    const BASE_KEYS = ['bound', 'cap', 'company_cap', 'company_remaining_today', 'enabled', 'gateReason',
+      'member_remaining_today', 'remaining_today', 'run'];
+    /** The runs table, with ONE builder method answering as a failed read; counts the calls of that method. */
+    function failingRunsRead(e: Awaited<ReturnType<typeof withRun>>, method: 'gte' | 'in') {
+      const calls = { n: 0 };
+      const table = (n: string) => {
         const b = e.db.table(n);
         if (n !== 'salesnav_extraction_runs') return b;
         const failing = fakeDb({ failTable: n }).table(n);
         // the builder chains return the RAW builder, so re-wrap every chained call (else the proxy is bypassed)
-        const proxy: any = new Proxy(b, { get: (t, p) => (p === 'gte' ? () => failing
+        const proxy: any = new Proxy(b, { get: (t, p) => (p === method ? () => { calls.n += 1; return failing; }
           : typeof (t as any)[p] === 'function' ? (...a: unknown[]) => { const r = (t as any)[p](...a); return r === t ? proxy : r; } : (t as any)[p]) });
         return proxy;
       };
-      const j = await status({ ...e.deps, store: { ...e.deps.store, table: failingClosedRead } });
+      return { table, calls };
+    }
+    /** Counts the closed-run reads (the only runs read that filters on closed_at with gte). */
+    function countingClosedReads(e: Awaited<ReturnType<typeof withRun>>, inner: (n: string) => any) {
+      const calls = { n: 0 };
+      const table = (n: string) => {
+        const b = inner(n);
+        if (n !== 'salesnav_extraction_runs') return b;
+        const proxy: any = new Proxy(b, { get: (t, p) => (typeof (t as any)[p] === 'function'
+          ? (...a: unknown[]) => { if (p === 'gte' && a[0] === 'closed_at') calls.n += 1; const r = (t as any)[p](...a); return r === t ? proxy : r; }
+          : (t as any)[p]) });
+        return proxy;
+      };
+      return { table, calls };
+    }
+
+    it('the CLOSED-run read failing (open read = none) -> run: null AND run_unreadable: true; everything else unchanged', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 1);
+      const f = failingRunsRead(e, 'gte');
+      const j = await status({ ...e.deps, store: { ...e.deps.store, table: f.table } });
+      expect(f.calls.n).toBe(1);                                                        // scenario: the closed read WAS attempted
       expect(j.run).toBeNull();
+      expect(j.run_unreadable).toBe(true);
+      expect(Object.keys(j).sort()).toEqual([...BASE_KEYS, 'run_unreadable'].sort()); // exactly ONE extra key
       expect(j).toMatchObject({ enabled: true, bound: true, remaining_today: 150, cap: 150 });
-      expect((await status(e.deps)).run).toMatchObject({ status: 'refused' });         // control: readable -> shown
+      const ok = await status(e.deps);                                                  // control: readable -> shown, no key
+      expect(ok.run).toMatchObject({ status: 'refused' });
+      expect('run_unreadable' in ok).toBe(false);
     });
 
-    it('the OPEN-run read failing -> run: null; the closed run is NOT consulted (it could hide an open one)', async () => {
+    it('the OPEN-run read failing -> run: null AND run_unreadable: true; NO closed-run read is attempted', async () => {
       const e = await withRun();
       e.db.t.salesnav_extraction_runs.push({ ...run0(e.db), id: 'run-closed' });
       closeAt(e.db.t.salesnav_extraction_runs[1], 1);
-      const failingOpenRead = (n: string) => {
-        const b = e.db.table(n);
-        if (n !== 'salesnav_extraction_runs') return b;
-        const failing = fakeDb({ failTable: n }).table(n);
-        // the builder chains return the RAW builder, so re-wrap every chained call (else the proxy is bypassed)
-        const proxy: any = new Proxy(b, { get: (t, p) => (p === 'in' ? () => failing
-          : typeof (t as any)[p] === 'function' ? (...a: unknown[]) => { const r = (t as any)[p](...a); return r === t ? proxy : r; } : (t as any)[p]) });
-        return proxy;
-      };
-      expect((await status({ ...e.deps, store: { ...e.deps.store, table: failingOpenRead } })).run).toBeNull();
+      const f = failingRunsRead(e, 'in');
+      const c = countingClosedReads(e, f.table);
+      const j = await status({ ...e.deps, store: { ...e.deps.store, table: c.table } });
+      expect(f.calls.n).toBe(1);                                                        // scenario: the open read failed
+      expect(c.calls.n).toBe(0);                                                        // the closed run is NOT consulted
+      expect(j.run).toBeNull();
+      expect(j.run_unreadable).toBe(true);
+      expect(Object.keys(j).sort()).toEqual([...BASE_KEYS, 'run_unreadable'].sort());
+    });
+
+    it('control: both reads succeed with nothing to show -> run: null and NO run_unreadable key (payload as today)', async () => {
+      const none = env();
+      await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: none.db.table });
+      const j = await status(none.deps);
+      expect(j.bound).toBe(true);                                                       // scenario: a bound member, reads ran
+      expect(j.run).toBeNull();
+      expect(Object.keys(j).sort()).toEqual([...BASE_KEYS].sort());
+    });
+
+    it('control: an OPEN run -> shown, NO run_unreadable key', async () => {
+      const e = await withRun();
+      const j = await status(e.deps);
+      expect(j.run).toMatchObject({ runId: e.runId, status: 'running' });
+      expect(Object.keys(j).sort()).toEqual([...BASE_KEYS].sort());
     });
 
     it('control (old behaviour): no run at all -> run: null; a running run -> shown as before', async () => {
