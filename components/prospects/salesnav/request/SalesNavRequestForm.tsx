@@ -38,8 +38,9 @@ export const KIND_TEXT: Readonly<Record<SalesNavUrlKind, string>> = Object.freez
 export function validateListUrl(raw: string): { ok: true; kind: SalesNavUrlKind } | { ok: false; error: string } | null {
   if (!raw.trim()) return null;
   const p = parseSalesNavUrl(raw.trim());
-  if (p.ok) return { ok: true, kind: p.kind };
-  return { ok: false, error: URL_ERROR_TEXT[p.refused] ?? URL_ERROR_TEXT.not_a_url };
+  // `in`, not `p.ok`: tsconfig is "strict": false, so a boolean discriminant does not narrow the union
+  if ('refused' in p) return { ok: false, error: URL_ERROR_TEXT[p.refused] ?? URL_ERROR_TEXT.not_a_url };
+  return { ok: true, kind: p.kind };
 }
 
 const UNCHECKED = "We couldn't check whether your account can submit a list right now.";
@@ -76,7 +77,7 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
           className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm" />
         <p id="salesnav-url-help" className={`text-sm ${parsed && !parsed.ok ? 'text-red-700' : 'text-gray-600'}`} data-testid="url-check" role={parsed && !parsed.ok ? 'alert' : undefined}>
           {!parsed ? 'Paste the link of a saved lead list, a saved search or a people search from Sales Navigator.'
-            : parsed.ok ? `Recognised: ${KIND_TEXT[parsed.kind]}.` : parsed.error}
+            : 'error' in parsed ? parsed.error : `Recognised: ${KIND_TEXT[parsed.kind]}.`}
         </p>
       </div>
 

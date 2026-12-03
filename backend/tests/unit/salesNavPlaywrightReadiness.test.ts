@@ -193,7 +193,8 @@ describe('5. browser lifecycle and process cleanup (fake playwright; no browser 
     expect(await closeBrowserWithin(b, 20)).toBe('force_killed');
     expect(kill.mock.calls).toEqual([[-4242, 'SIGKILL']]);                      // never the worker process itself
     expect(openBrowserCount()).toBe(0);
-    expect(await releaseBrowserResources(20)).toBeDefined();
+    // nothing left to release once the registry is empty
+    expect(await releaseBrowserResources({}, 20)).toEqual({ page: 'none', context: 'none', browser: 'none' });
   });
 });
 
