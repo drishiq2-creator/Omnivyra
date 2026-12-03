@@ -374,7 +374,7 @@ describe('G. the surrounding contract is unchanged', () => {
       const member = src.indexOf('enforceCompanyAccess({');
       const cap = src.indexOf('requireCapability(req, res, {');
       // Round 30B: csv's tenant gate is the wizard gate (it wraps resolveLeadIngestionGate - pinned above).
-      const tenant = src.indexOf('resolveProspectImportGate(companyId)');
+      const tenant = src.indexOf('resolveProspectImportGate(companyId');
       // kill switch → membership → capability → tenant flag
       expect(kill).toBeGreaterThan(-1);
       expect(member).toBeGreaterThan(kill);

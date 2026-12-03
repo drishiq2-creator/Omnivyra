@@ -3,6 +3,11 @@
  * `/csv`, so `prospect_import` is the control for bulk import of ANY kind: both routes are gated by the SAME helper
  * the CSV route uses (`resolveProspectImportGate`), not a second one.
  *
+ * DECOUPLED (owner decision 2026-12-03): /manual and /crm require ONLY the tenant's prospect_import flag - NOT the
+ * PI-LDB schema switch (PI_LDB_SCHEMA_READY is unset in production; turning it on needs migrations 20270211000000..07).
+ * /csv keeps the schema requirement. Same helper, one flag-evaluation path; see d7PiLdbIndependence.test.ts for the
+ * evidence that the manual/crm write path touches no PI-LDB-only object.
+ *
  * REAL: the route handlers and `resolveProspectImportGate` (the subject), including its strict flag read and its
  * PI-LDB schema switch (process.env.PI_LDB_SCHEMA_READY). DOUBLED: membership, the capability check, the flag
  * service's database read, the tenant lead-ingestion gate, the orchestrator and telemetry.
@@ -30,6 +35,7 @@ jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unk
 
 import manualHandler from '../../../pages/api/lead-ingestion/manual';
 import crmHandler from '../../../pages/api/lead-ingestion/crm';
+import csvHandler from '../../../pages/api/lead-ingestion/csv';
 import type { NextApiRequest, NextApiResponse } from 'next';
 
 const ORG_A = '00000000-0000-4000-8000-0000000000aa';
@@ -113,28 +119,45 @@ describe.each(ROUTES)('/api/lead-ingestion/%s - the per-company prospect_import 
     expect(String(res._json.reason)).toMatch(/^flag_evaluation_failed/);
   });
 
-  it('PI-LDB schema switch off -> 404 schema_not_ready (the same helper as /csv, so the same precondition)', async () => {
-    delete process.env.PI_LDB_SCHEMA_READY;
-    const res = await call();
-    expectImportClosed(res);
-    expect(res._json.reason).toBe('schema_not_ready');
-  });
+  describe('DECOUPLED from PI_LDB_SCHEMA_READY (owner decision 2026-12-03)', () => {
+    beforeEach(() => { delete process.env.PI_LDB_SCHEMA_READY; });
 
-  it('F-5: schema_not_ready does NOT tell a company that HOLDS prospect_import that import "is not enabled"', async () => {
-    delete process.env.PI_LDB_SCHEMA_READY;
-    // scenario: this company's flag is ON - only the platform switch is off
-    evaluateFeatureFlag.mockResolvedValue({ enabled: true, reason: 'flag_enabled_full_rollout' });
-    const res = await call();
-    expect(res._status).toBe(404);
-    expect(res._json).toEqual({
-      error: "Prospect import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.",
-      code: 'PROSPECT_IMPORT_DISABLED',
-      reason: 'schema_not_ready',
+    it('schema-ready UNSET + prospect_import ON -> 200, admitted and ingested for the verified company', async () => {
+      expect(process.env.PI_LDB_SCHEMA_READY).toBeUndefined();                       // scenario: the switch is unset
+      const res = await call();
+      expect(res._status).toBe(200);
+      expect(ingestLeadBatch).toHaveBeenCalledTimes(1);
+      expect(evaluateFeatureFlag).toHaveBeenCalledWith({ organizationId: ORG_A, flagKey: 'prospect_import', cohortKey: null });
     });
-    // CONTROL: a closed company flag still answers the plain "not enabled" message.
-    process.env.PI_LDB_SCHEMA_READY = 'true';
-    evaluateFeatureFlag.mockResolvedValue({ enabled: false, reason: 'no_flag_row' });
-    expect((await call())._json.error).toBe('Prospect import is not enabled.');
+
+    it.each([
+      ['no row', { enabled: false, reason: 'no_flag_row' }, 'tenant_flag:no_flag_row'],
+      ['disabled', { enabled: false, reason: 'flag_disabled' }, 'tenant_flag:flag_disabled'],
+    ])('schema-ready UNSET + prospect_import OFF (%s) -> 404 PROSPECT_IMPORT_DISABLED "not enabled"', async (_l, answer, reason) => {
+      evaluateFeatureFlag.mockResolvedValue(answer);
+      const res = await call();
+      expectImportClosed(res);
+      expect(res._json).toEqual({ error: 'Prospect import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED', reason });
+    });
+
+    it('schema-ready UNSET + the flag read THROWS -> 404, fails closed', async () => {
+      evaluateFeatureFlag.mockRejectedValue(new Error('db down'));
+      const res = await call();
+      expectImportClosed(res);
+      expect(String(res._json.reason)).toMatch(/^flag_evaluation_failed/);
+    });
+
+    it('schema-ready UNSET + a malformed flag answer -> 404, fails closed', async () => {
+      evaluateFeatureFlag.mockResolvedValue({ enabled: 'true', reason: 'x' });
+      expectImportClosed(await call());
+    });
+
+    it('schema-ready UNSET + the tenant lead-ingestion gate closed -> LEAD_INGESTION_DISABLED, flag never read', async () => {
+      tenantIngestionAllowed = false;
+      const res = await call();
+      expect(res._json).toEqual({ error: 'Lead ingestion is not enabled.', code: 'LEAD_INGESTION_DISABLED', reason: 'tenant_flag:no_flag_row' });
+      expect(evaluateFeatureFlag).not.toHaveBeenCalled();
+    });
   });
 
   it('tenant lead-ingestion gate closed -> the EXISTING LEAD_INGESTION_DISABLED contract, flag never read', async () => {
@@ -168,7 +191,52 @@ describe.each(ROUTES)('/api/lead-ingestion/%s - the per-company prospect_import 
     const fs = require('fs'); const path = require('path');
     const src: string = fs.readFileSync(path.join(__dirname, `../../../pages/api/lead-ingestion/${route}.ts`), 'utf8');
     expect(src).toContain("from '../../../backend/services/leadIngestion/prospectImportGate'");
-    expect(src).toContain('resolveProspectImportGate(companyId)');
+    // decoupled: the SAME helper, told not to require the PI-LDB schema switch - not a second flag evaluator
+    expect(src).toContain('resolveProspectImportGate(companyId, { requireSchemaReady: false })');
     expect(src).not.toMatch(/prospect_import['"]/);   // the flag key is never spelled a second time
+    expect(src).not.toMatch(/evaluateFeatureFlag|featureFlagService|isPiLdbSchemaReady/);
+  });
+});
+
+describe('/csv CONTROL: the csv route still requires PI_LDB_SCHEMA_READY (unchanged by the decouple)', () => {
+  const callCsv = async () => {
+    const r: Partial<Res> = { _status: 0, _json: {} };
+    r.status = ((c: number) => { (r as Res)._status = c; return r as Res; }) as Res['status'];
+    r.json = ((b: Record<string, unknown>) => { (r as Res)._json = b; return r as Res; }) as Res['json'];
+    r.setHeader = (() => r) as unknown as Res['setHeader'];
+    const req = { method: 'POST', query: { company_id: ORG_A }, body: { records: [{ email: 'dana@example.com' }] }, url: '/api/lead-ingestion/csv' } as unknown as NextApiRequest;
+    await (csvHandler as unknown as Handler)(req, r as Res);
+    return r as Res;
+  };
+  let saved: string | undefined;
+  beforeEach(() => {
+    jest.clearAllMocks();
+    saved = process.env.PI_LDB_SCHEMA_READY;
+    tenantIngestionAllowed = true;
+    enforceCompanyAccess.mockResolvedValue({ userId: 'u-1' });
+    requireCapability.mockResolvedValue({ ok: true, principal: { userId: 'u-1' } });
+    ingestLeadBatch.mockResolvedValue({ source: 'csv', total: 1, succeeded: 1, failed: 0, projected: 1, notProjected: 0, outcomes: [] });
+    evaluateFeatureFlag.mockResolvedValue({ enabled: true, reason: 'flag_enabled_full_rollout' });
+  });
+  afterEach(() => { if (saved === undefined) delete process.env.PI_LDB_SCHEMA_READY; else process.env.PI_LDB_SCHEMA_READY = saved; });
+
+  it('schema-ready UNSET + prospect_import ON -> /csv still 404 schema_not_ready, nothing ingested, flag not read', async () => {
+    delete process.env.PI_LDB_SCHEMA_READY;
+    const res = await callCsv();
+    expect(res._status).toBe(404);
+    expect(res._json).toMatchObject({ code: 'PROSPECT_IMPORT_DISABLED', reason: 'schema_not_ready' });
+    expect(ingestLeadBatch).not.toHaveBeenCalled();
+    expect(evaluateFeatureFlag).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL: schema-ready "true" + prospect_import ON -> /csv 200', async () => {
+    process.env.PI_LDB_SCHEMA_READY = 'true';
+    expect((await callCsv())._status).toBe(200);
+  });
+
+  it('the csv route keeps the DEFAULT (schema-requiring) gate call', () => {
+    const src: string = require('fs').readFileSync(require('path').join(__dirname, '../../../pages/api/lead-ingestion/csv.ts'), 'utf8');
+    expect(src).toContain('resolveProspectImportGate(companyId);');
+    expect(src).not.toContain('requireSchemaReady');
   });
 });
