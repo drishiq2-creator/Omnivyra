@@ -5,7 +5,8 @@
  *   POST /api/salesnav/bind                 { memberId }   the extension ATTESTS the logged-in member (b3: path 2)
  *   POST /api/salesnav/runs/open            {}             the user's open run, or { run: null }
  *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run,
- *                                                            member_remaining_today, company_remaining_today, company_cap }
+ *                                                            member_remaining_today, company_remaining_today, company_cap,
+ *                                                            run_unreadable?: true (only when a run read failed) }
  *   POST /api/salesnav/runs/:id/next        { attestedMemberId }   the SERVER decides; the 'read' answer is SIGNED
  *   POST /api/salesnav/runs/:id/pages       { pageIndex, finalUrl, outcome, ... leads, reader_version, attestedMemberId }
  *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code, pageDisposition? }
@@ -314,6 +315,9 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
   let companyRemaining: number | null = null;
   let companyCap: number | null = null;
   let run: ReturnType<typeof toRunStatusView> | null = null;
+  // G delta3 R-1: a FAILED run read is not "no run". run stays null, and the ADDITIVE run_unreadable: true says so;
+  // the key is OMITTED on success, so a successful payload is exactly today's (old extensions ignore the key).
+  let runUnreadable = false;
   if (typeof member === 'string') {
     const used = await consumedToday(member, a.store);
     // unreadable -> null, NEVER shown as a full cap
@@ -322,13 +326,15 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
     const company = await companyQuotaToday(a.ctx.organizationId, a.store);
     if (company !== 'unreadable') { companyCap = company.cap; companyRemaining = Math.max(0, company.cap - company.consumed); }
     const open = await findOpenRun(a.ctx.organizationId, member, a.store);
-    if (open && open !== 'unreadable') run = toRunStatusView(open, a.now);
+    if (open === 'unreadable') runUnreadable = true;
+    else if (open) run = toRunStatusView(open, a.now);
     // G delta2: no OPEN run (a confirmed null, never a failed read - that could hide an open run) -> the member's most
     // recent run CLOSED within 24 h, in the same view, so a server close (refused/quota_unreadable) is shown. A failed
-    // read of it is run: null like a failed open-run read: no run is invented, and no field is added.
-    else if (open === null) {
+    // read of it is run: null + run_unreadable: true, like a failed open-run read: no run is invented.
+    else {
       const closed = await findRecentlyClosedRun(a.ctx.organizationId, member, a.store);
-      if (closed && closed !== 'unreadable') run = toRunStatusView(closed, a.now);
+      if (closed === 'unreadable') runUnreadable = true;
+      else if (closed) run = toRunStatusView(closed, a.now);
     }
   }
   // the STRICTEST limit is what can be read; either count unreadable -> null (never the other figure, never a full cap)
@@ -338,6 +344,7 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
     bound: member === 'unreadable' ? null : member !== null,
     remaining_today: remaining, cap, run,
     member_remaining_today: memberRemaining, company_remaining_today: companyRemaining, company_cap: companyCap,
+    ...(runUnreadable ? { run_unreadable: true } : {}),
   });
 }
 
