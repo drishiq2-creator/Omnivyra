@@ -259,7 +259,7 @@ describe('reserveSalesNavQuota: fails closed', () => {
     const rpc = rpcAnswering([{ granted: 25, consumed: 25, remaining: 125 }]);
     expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 25 }, deps(db, { rpc })))
       .toEqual({ granted: 25, remaining: 125 });
-    expect(rpc).toHaveBeenCalledWith('salesnav_consume_daily_quota',
+    expect(rpc).toHaveBeenCalledWith('salesnav_consume_member_company_quota',
       { p_organization_id: 'org-a', p_member_id: M1, p_usage_day: '2026-11-21', p_count: 25, p_cap: 150 });
   });
 
