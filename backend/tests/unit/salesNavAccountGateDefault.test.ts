@@ -53,6 +53,12 @@ describe('the default governance includes the account gate (exact reason, no liv
     expect(await evaluateExecutionGovernance({ ...ctx, runMemberId: 'ACoAAAdefaultMember02' } as never, 'extension', { gate: OPEN_GATE }))
       .toEqual({ decision: 'closed', reason: 'account_eligibility:member_not_owned' });
   });
+  it('the worker dispatcher puts the RUN member on the governance context (source pin; behaviour: the case above)', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const src: string = require('fs').readFileSync(require('path').join(__dirname, '../../services/workerDispatch/salesNavDispatchLoop.ts'), 'utf8');
+    expect(src).toMatch(/const ctx: SalesNavCallerContext & \{ readonly runMemberId: string \} = \{ organizationId: c\.organization_id, initiatedBy: c\.initiated_by, runMemberId: c\.member_id \};/);
+    expect(src).toMatch(/governance: \(\) => governance\(ctx, 'rpa'\)/);
+  });
   it('CONTROL: the same (mocked-open) TPIG injected WITHOUT the account step is open', async () => {
     expect(await evaluateExecutionGovernance(ctx, 'extension', { gate: OPEN_GATE, governance: tpigSalesNavGovernance() })).toEqual({ decision: 'open', reason: 'cleared' });
   });

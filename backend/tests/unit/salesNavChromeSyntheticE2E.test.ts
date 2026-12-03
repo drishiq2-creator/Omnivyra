@@ -303,6 +303,9 @@ describe("C-1 (G): a rebind mid-run never lets the old run continue under the NE
     const quotaBefore = w.quota.mock.calls.length;
     const n1 = await next(w, s.body.runId, c.body.leaseGeneration);
     expect(n1.body?.command).not.toBe('read');
+    // the ACCOUNT gate closed it (not merely the quota's "no longer bound" pause, which would let it resume later)
+    expect(n1.body).toMatchObject({ command: 'stop', status: 'refused', code: 'gate_closed' });
+    expect(w.run(s.body.runId)).toMatchObject({ status: 'refused', status_code: 'gate_closed' });
     expect(w.quota.mock.calls.length).toBe(quotaBefore);
     expect(w.ingest).toHaveBeenCalledTimes(1);
     const r = call({ action: 'renew', leaseInstance: 'inst-r32-000001', leaseGeneration: c.body.leaseGeneration }, { id: s.body.runId });
@@ -316,7 +319,7 @@ describe("C-1 (G): a rebind mid-run never lets the old run continue under the NE
     const c = await claim(w, s.body.runId);
     w.account.byMember = { [M1]: { state: 'expired' } };
     const n = await next(w, s.body.runId, c.body.leaseGeneration);
-    expect(n.body?.command).not.toBe('read');
+    expect(n.body).toMatchObject({ command: 'stop', status: 'refused', code: 'gate_closed' });
     expect(w.quota).not.toHaveBeenCalled();
   });
   it('CONTROL: M1 verified and still bound -> /next reads', async () => {
