@@ -59,9 +59,13 @@ export class LinkedInSyncError extends Error {
 }
 
 // Bounds of syncLinkedInEngagement (backend/services/linkedinEngagementWorkspaceService.ts: SYNC_LOOKBACK_DAYS,
-// MAX_SYNC_POSTS). Copy only; the server owns the values.
-const OFFICIAL_CHECK_LOOKBACK_DAYS = 30;
-const OFFICIAL_CHECK_MAX_POSTS = 20;
+// MAX_SYNC_POSTS). A copy because that module is server-only; a parity test reads both.
+export const OFFICIAL_CHECK_LOOKBACK_DAYS = 30;
+export const OFFICIAL_CHECK_MAX_POSTS = 20;
+
+/** Shown wherever a check's outcome is unknown (lost response, timeout, 408 / 5xx): comments may be stored. */
+export const OFFICIAL_CHECK_UNKNOWN_TEXT =
+  'The result of the last check is unknown; some comments may have been stored.';
 
 export type InboxSyncNoticeLine = {
   key: 'browser' | 'official_api' | 'auth';
@@ -97,7 +101,7 @@ function officialApiText(connection: LinkedInConnectionState, check: OfficialApi
     case 'failed':
       return `Last check failed: ${check.message}`;
     case 'unknown':
-      return 'The result of the last check is unknown; some comments may have been stored.';
+      return OFFICIAL_CHECK_UNKNOWN_TEXT;
     case 'done': {
       if (check.processedPosts === 0) {
         return `Last check: no LinkedIn posts published through Omnivyra in the last ${OFFICIAL_CHECK_LOOKBACK_DAYS} days.`;

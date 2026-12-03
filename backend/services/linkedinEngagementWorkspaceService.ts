@@ -3,8 +3,10 @@ import { ingestComments } from './engagementIngestionService';
 import { getPlatformsWithTokensForOrg } from './platformTokenService';
 
 const LINKEDIN_PLATFORM = 'linkedin';
-const SYNC_LOOKBACK_DAYS = 30;
-const MAX_SYNC_POSTS = 20;
+// Exported for the client copy-parity test only (lib/engagement/inboxSyncNotice.ts keeps its own copy: this module
+// imports the server-only supabase client, so the client bundle must not import it).
+export const SYNC_LOOKBACK_DAYS = 30;
+export const MAX_SYNC_POSTS = 20;
 
 async function getLinkedInThreadCounts(organizationId: string) {
   const { data: threads, error: threadListError, count: threadCount } = await supabase
