@@ -477,6 +477,8 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
       'DoNotCall', 'DoNotEmail', 'DoNotPhone', 'DoNotBulkEmail', 'donotsms',
       // delta LOW: '.' and '/' separators
       'Opt.Out', 'opt/out', 'Do.Not.Contact',
+      // delta 2 D2-1: a key that merely STARTS WITH an accepted field is not that field (exact match only)
+      'optOutReason', 'emailOptOutDate', 'phoneOptOutSource', 'consentWithdrawnAt',
     ])('key %p -> row refused, the key and the four accepted fields named; nothing written or created', async (k) => {
       const t = load();
       const r = await ingest(t.orch, ORG_A, [row({ [k]: true })]);
