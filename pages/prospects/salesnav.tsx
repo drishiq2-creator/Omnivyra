@@ -11,7 +11,7 @@ import type { GetServerSideProps } from 'next';
 import { useCompanyContext } from '@/components/CompanyContext';
 import SalesNavExtract from '@/components/prospects/salesnav/SalesNavExtract';
 import { RevokeResultCarryOver } from '@/components/prospects/salesnav/ExtensionSessionRevokeControls';
-import { isRevokeAdminRole } from '@/components/prospects/salesnav/extensionSessionRevokeClient';
+import { canSeeRevokeAdminControls } from '@/components/prospects/salesnav/extensionSessionRevokeClient';
 import { isSalesNavUiEnabled } from '@/lib/prospects/salesnav/salesNavUi';
 
 /** Default OFF: the page does not exist until NEXT_PUBLIC_SALESNAV_UI_ENABLED=true. */
@@ -19,8 +19,9 @@ export const getServerSideProps: GetServerSideProps = async () =>
   (isSalesNavUiEnabled() ? { props: {} } : { notFound: true });
 
 export default function SalesNavExtractPage() {
-  // G F-5: the admin controls follow the revoke route's role set exactly (display only; the server re-checks)
-  const { selectedCompanyId, userRole, companies } = useCompanyContext();
+  // G F-5 / delta-1: the revoke route's role set, minus the synthetic legacy super-admin role (display only; the server
+  // re-checks the membership role)
+  const { selectedCompanyId, userRole, companies, user } = useCompanyContext();
   return (
     <>
       <Head><title>Sales Navigator | Omnivyra</title></Head>
@@ -41,7 +42,7 @@ export default function SalesNavExtractPage() {
               Select a company first.
             </div>
           ) : (
-            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} isCompanyAdmin={isRevokeAdminRole(userRole)} />
+            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} isCompanyAdmin={canSeeRevokeAdminControls({ userRole, userId: user?.userId })} />
           )}
         </div>
       </main>

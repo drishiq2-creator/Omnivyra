@@ -47,7 +47,7 @@ export function legacySessionText(product: ExtensionProductChoice): string | nul
  * result, and must never show it on the new company. A finished request whose controls are gone is published here;
  * the page renders it once, labelled with the company it was for (RevokeResultCarryOver).
  */
-export interface CarriedRevokeResult { id: number; companyId: string; ok: boolean; text: string }
+export interface CarriedRevokeResult { id: number; companyId: string; ok: boolean; unknown: boolean; text: string }
 const carriedListeners = new Set<(c: CarriedRevokeResult) => void>();
 let carriedSeq = 0;
 function publishCarried(c: Omit<CarriedRevokeResult, 'id'>) {
@@ -72,6 +72,8 @@ export function RevokeResultCarryOver({ companies }: { companies: ReadonlyArray<
           <div key={c.id} data-testid="revoke-carried" role={c.ok ? 'status' : 'alert'}
             className={`rounded-xl border p-3 text-sm ${c.ok ? 'border-gray-200 bg-white text-gray-700' : 'border-amber-200 bg-amber-50 text-amber-800'}`}>
             <p>Revocation for {name}: {c.text}</p>
+            {/* G delta-1: the controls that could Try again belong to that company - say exactly how to retry */}
+            {c.unknown && <p>To retry, select {name} again and repeat the revocation; it is safe to repeat.</p>}
             <button type="button" className="mt-1 underline" onClick={() => setItems((prev) => prev.filter((x) => x.id !== c.id))}>Dismiss</button>
           </div>
         );
@@ -112,8 +114,9 @@ async function loadMembers(companyId: string): Promise<Member[] | null> {
     const body = (await res.json().catch(() => null)) as { users?: unknown } | null;
     if (!body || !Array.isArray(body.users)) return null;                 // a malformed read is a failed read
     return (body.users as Array<Record<string, unknown>>)
-      // G F-6: only ACTIVE members (invited / removed rows are not people whose sessions an admin manages here)
-      .filter((u) => typeof u.user_id === 'string' && u.user_id && u.status === 'active')
+      // G F-6: only ACTIVE members (invited / removed rows are not people whose sessions an admin manages here); a
+      // missing or empty status is active, exactly as the server reports it (`row.status || 'active'`)
+      .filter((u) => typeof u.user_id === 'string' && u.user_id && (u.status || 'active') === 'active')
       .map((u) => {
         const name = typeof u.name === 'string' && u.name ? u.name : '';
         const email = typeof u.email === 'string' && u.email ? u.email : '';
@@ -166,7 +169,7 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
     inFlight.current = false;
     if (!mounted.current) {
       // G F-4: the company changed while this was in flight - report it labelled with ITS company, never here
-      publishCarried({ companyId, ok: outcome.kind === 'revoked', text: resultText(outcome, request) });
+      publishCarried({ companyId, ok: outcome.kind === 'revoked', unknown: outcome.kind === 'unknown', text: resultText(outcome, request) });
       return;
     }
     setResult({ outcome, request });

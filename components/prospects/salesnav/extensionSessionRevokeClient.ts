@@ -16,12 +16,25 @@ import { apiFetch } from '@/lib/apiFetch';
 export type ExtensionProductChoice = 'salesnav' | 'linkedin_engagement' | 'both';
 
 /**
- * G F-5: EXACTLY the server's set (pages/api/extension-sessions/revoke.ts ADMIN_ROLES; a source-pin test keeps them
- * equal). Case-sensitive like the server's requireRoleIn. Display only: the server re-checks the membership role.
+ * G F-5: the server's role SET (pages/api/extension-sessions/revoke.ts ADMIN_ROLES; a source-pin test keeps them
+ * equal), case-sensitive like requireRoleIn. NOT full parity: the server checks the MEMBERSHIP role, while the page only
+ * has CompanyContext.userRole - see canSeeRevokeAdminControls for the one known synthetic role. Display only: the
+ * server re-checks.
  */
 export const REVOKE_ADMIN_ROLES: readonly string[] = Object.freeze(['COMPANY_ADMIN', 'ADMIN', 'SUPER_ADMIN']);
 export function isRevokeAdminRole(role: string | null | undefined): boolean {
   return typeof role === 'string' && REVOKE_ADMIN_ROLES.includes(role);
+}
+
+/**
+ * G delta-1 F5-a: a legacy platform super-admin session (cookie; company-profile mode=list legacy branch) is given a
+ * SYNTHETIC 'SUPER_ADMIN' for every company, with CompanyContext user.userId 'legacy_super_admin'. It is no membership,
+ * and the revoke route refuses that session (BRIDGE_NOT_TENANT), so its admin controls are hidden. This is the only
+ * synthetic role identified on this client; any other role is still re-checked by the server (403 rendered plainly).
+ */
+export const LEGACY_SUPER_ADMIN_USER_ID = 'legacy_super_admin';
+export function canSeeRevokeAdminControls(who: { userRole: string | null | undefined; userId: string | null | undefined }): boolean {
+  return isRevokeAdminRole(who.userRole) && who.userId !== LEGACY_SUPER_ADMIN_USER_ID;
 }
 
 /** G F-7: revoked_before in the viewer's local time with the time zone named; an unparseable value is shown as given. */
