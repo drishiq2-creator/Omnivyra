@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { normalizePlatform } from '@/utils/platformIcons';
 import { runSharedPoll } from '@/utils/pollingGuards';
 import { BROWSER_SYNC_SUSPENDED, BROWSER_SYNC_SUSPENDED_NOTICE } from '@/lib/engagement/browserSyncSuspension';
-import { pairingRefusalText, type ClaimCodeResult } from './extensionPairingRefusal';
+import { pairingRefusalError, type ClaimCodeResult } from './extensionPairingRefusal';
 
 type ExtensionAuthState = {
   isAuthenticated?: boolean;
+  /** RC7: the worker has not finished restoring its stored session yet - the answer is not a sign-in state. */
+  pending?: boolean;
   orgId?: string | null;
   userId?: string | null;
   user?: { name?: string | null; email?: string | null } | null;
@@ -42,6 +44,8 @@ type ExtensionStatus = {
   auth?: ExtensionAuthState | null;
   platforms?: Record<string, ExtensionPlatformState>;
   message?: string;
+  /** Why the extension was signed out ({ code, at }), or null (WS3 item 7). */
+  signedOut?: { code?: string | null; at?: number | null } | null;
 };
 
 type ExtensionTokenPayload = {
@@ -256,6 +260,78 @@ async function pollExtensionCommandsNowRequest() {
   return await responsePromise;
 }
 
+/**
+ * UAT-01 / UAT-08 / UAT-09 (owner 2026-12-03): what ONE read of the extension (status + auth) means.
+ *
+ *   'ok'          both answered with a real state;
+ *   'unreachable' no status answer (timeout: the bridge was not listening yet - a request posted before the content
+ *                 script loaded is lost - or the worker was waking up), or the bridge answered success:false;
+ *   'auth_unknown' the status answered but the auth answer did not carry a state: a timeout, the bridge's
+ *                 { isAuthenticated:false, error } (it could not reach the worker), or RC7's { pending:true } (the
+ *                 worker is still restoring its stored session);
+ *   'unconfirmed_signout' the extension was signed in (same runtime) and now says signed out with NO sign-out reason.
+ *                 A woken MV3 worker answers isAuthenticated:false until its stored session is restored (1.5.8
+ *                 background/serviceWorker.js GET_AUTH_STATE reads memory without awaiting init()), so this is
+ *                 re-read before it is believed. A real sign-out carries a reason (SIGNED_OUT, SESSION_REVOKED, ...).
+ * Only 'ok' is applied as-is; the others are re-read on a bounded schedule (readExtensionWithRetry).
+ */
+export type BridgeReadKind = 'ok' | 'unreachable' | 'auth_unknown' | 'unconfirmed_signout';
+export interface BridgeRead { kind: BridgeReadKind; status: ExtensionStatus | null; auth: ExtensionAuthState | null }
+
+export function classifyBridgeRead(
+  statusResult: PromiseSettledResult<ExtensionStatus>,
+  authResult: PromiseSettledResult<ExtensionAuthState>,
+  previous: { status: ExtensionStatus | null; auth: ExtensionAuthState | null } | null,
+): BridgeRead {
+  const status = statusResult.status === 'fulfilled' ? statusResult.value : null;
+  if (!status || (status as { success?: unknown }).success !== true) return { kind: 'unreachable', status: null, auth: null };
+  const auth = authResult.status === 'fulfilled' ? authResult.value : null;
+  if (!auth || typeof auth !== 'object' || typeof auth.error === 'string' || auth.pending === true) {
+    return { kind: 'auth_unknown', status, auth: null };
+  }
+  const wasSignedIn = previous?.auth?.isAuthenticated === true
+    && !!previous.status?.runtimeId && previous.status.runtimeId === status.runtimeId;
+  const reason = status.signedOut && typeof status.signedOut === 'object' ? status.signedOut.code : null;
+  if (wasSignedIn && auth.isAuthenticated !== true && !reason) return { kind: 'unconfirmed_signout', status, auth };
+  return { kind: 'ok', status, auth };
+}
+
+/** Bounded re-read schedule (ms after each failed read): about 10.5 s in all, then the last answer stands. */
+export const BRIDGE_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1500, 3000, 6000]);
+/** After a successful pairing: re-read until the extension reports the session (it stores it asynchronously). */
+export const PAIR_CONFIRM_DELAYS_MS: readonly number[] = Object.freeze([300, 700, 1500, 3000]);
+
+const realSleep = (ms: number) => new Promise<void>((resolve) => { window.setTimeout(resolve, ms); });
+
+/**
+ * Read the extension, re-reading on the bounded schedule while the answer is not a settled state (`accept` says what
+ * counts as settled; by default only 'ok'). Returns the last read either way - the caller decides what an unsettled
+ * final read means. Never loops unboundedly.
+ */
+export async function readExtensionWithRetry(
+  read: () => Promise<[PromiseSettledResult<ExtensionStatus>, PromiseSettledResult<ExtensionAuthState>]>,
+  previous: { status: ExtensionStatus | null; auth: ExtensionAuthState | null } | null,
+  delays: readonly number[] = BRIDGE_RETRY_DELAYS_MS,
+  accept: (r: BridgeRead) => boolean = (r) => r.kind === 'ok',
+  sleep: (ms: number) => Promise<void> = realSleep,
+  onAttempt?: (r: BridgeRead) => void,
+): Promise<BridgeRead> {
+  let last: BridgeRead = { kind: 'unreachable', status: null, auth: null };
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    if (attempt > 0) await sleep(delays[attempt - 1]);
+    const [st, au] = await read();
+    last = classifyBridgeRead(st, au, previous);
+    if (accept(last)) return last;
+    if (attempt < delays.length) onAttempt?.(last);
+  }
+  return last;
+}
+
+async function readExtensionOnce(): Promise<[PromiseSettledResult<ExtensionStatus>, PromiseSettledResult<ExtensionAuthState>]> {
+  const [st, au] = await Promise.allSettled([requestExtensionStatus(), requestAuthState()]);
+  return [st, au];
+}
+
 export function useExtensionBridge(configuredPlatforms: string[]) {
   const [status, setStatus] = useState<ExtensionStatus | null>(null);
   const [auth, setAuth] = useState<ExtensionAuthState | null>(null);
@@ -265,28 +341,63 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
   const [authenticating, setAuthenticating] = useState(false);
   const commandPollInFlightRef = useRef<Promise<unknown> | null>(null);
 
-  const refresh = useCallback(async () => {
-    await runSharedPoll('extension:status', async () => {
-      setLoading(true);
+  // UAT-08/09: the last settled state, and a sequence so an older read never overwrites a newer one (a pairing's
+  // confirmation read must not be undone by a background read that started before the pairing finished).
+  const lastGoodRef = useRef<{ status: ExtensionStatus | null; auth: ExtensionAuthState | null } | null>(null);
+  const readSeqRef = useRef(0);
+  const appliedSeqRef = useRef(0);
+
+  const applyRead = useCallback((seq: number, r: BridgeRead) => {
+    if (seq < appliedSeqRef.current) return;          // a newer read already landed
+    appliedSeqRef.current = seq;
+    if (r.kind === 'ok' || r.kind === 'unconfirmed_signout') {
+      // unconfirmed_signout here = still signed out after every re-read: believe it
+      setStatus(r.status);
+      setAuth(r.auth);
       setError(null);
-
-      try {
-        const [nextStatus, nextAuth] = await Promise.all([
-          requestExtensionStatus(),
-          requestAuthState()
-        ]);
-
-        setStatus(nextStatus);
-        setAuth(nextAuth);
-      } catch (err) {
-        setStatus(null);
-        setAuth(null);
-        setError(err instanceof Error ? err.message : 'Unable to reach the Omnivyra extension');
-      } finally {
-        setLoading(false);
-      }
-    }, { startupDelayMs: 2000, minIntervalMs: 5000 });
+      lastGoodRef.current = { status: r.status, auth: r.auth };
+    } else if (r.kind === 'auth_unknown') {
+      // The extension answered but could not say whether it is signed in: keep the last known sign-in state (never
+      // "signed out", which would start a re-pairing of a valid session).
+      setStatus(r.status);
+      setError(null);
+      lastGoodRef.current = { status: r.status, auth: lastGoodRef.current?.auth ?? null };
+    } else {
+      setStatus(null);
+      setAuth(null);
+      setError('Unable to reach the Omnivyra extension');
+      lastGoodRef.current = null;
+    }
+    setLoading(false);
   }, []);
+
+  /** One settled read (with the bounded re-read schedule), applied unless a newer read already landed. */
+  const readAndApply = useCallback(async (
+    delays: readonly number[] = BRIDGE_RETRY_DELAYS_MS,
+    accept?: (r: BridgeRead) => boolean,
+  ) => {
+    const seq = ++readSeqRef.current;
+    // UAT-01: nothing shown yet (first detection) - show each answer at once ("not detected") while the bounded
+    // re-reads continue, so a missing extension is not a 30-second spinner and a late bridge is still found.
+    const firstDetection = lastGoodRef.current === null;
+    const r = await readExtensionWithRetry(readExtensionOnce, lastGoodRef.current, delays, accept, realSleep,
+      firstDetection ? (partial) => { if (lastGoodRef.current === null) applyRead(seq, partial); } : undefined);
+    applyRead(seq, r);
+    return r;
+  }, [applyRead]);
+
+  /**
+   * Background refresh (mount, focus, visibility, 60 s): throttled and shared (runSharedPoll). It never flips the
+   * panel back to "loading" once a state is shown, and a transient failure is re-read before it changes anything.
+   */
+  const refresh = useCallback(async () => {
+    await runSharedPoll('extension:status', async () => { await readAndApply(); }, { startupDelayMs: 2000, minIntervalMs: 5000 });
+  }, [readAndApply]);
+
+  /** After a successful redeem: an unthrottled read, re-read until the extension reports the session (bounded). */
+  const confirmPaired = useCallback(async () => {
+    await readAndApply(PAIR_CONFIRM_DELAYS_MS, (r) => r.kind === 'ok' && r.auth?.isAuthenticated === true);
+  }, [readAndApply]);
 
   useEffect(() => {
     void refresh();
@@ -351,15 +462,13 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
         if (!orgId) throw new Error('authenticateExtensionSession requires orgId');
         const claimCode = await fetchClaimCode(String(orgId));
         const result = await redeemWithClaimCode(claimCode);
-        if (!result?.success) {
-          throw new Error(pairingRefusalText(result) ?? (result?.message || 'Unable to authenticate browser extension'));
-        }
-        await refresh();
+        if (!result?.success) throw pairingRefusalError(result, 'Unable to authenticate browser extension');
+        await confirmPaired();
       } finally {
         setAuthenticating(false);
       }
     },
-    [refresh],
+    [confirmPaired],
   );
 
   const authenticateExtensionViaClaimCode = useCallback(
@@ -368,14 +477,16 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
       try {
         const result = await pairExtensionWithClaimCode(organizationId, product);
         // D5 item 3: a refusal after a revocation is said in the page's words; no code keeps the extension's message
-        if (!result?.success) throw new Error(pairingRefusalText(result) ?? (result?.message || 'Unable to authenticate browser extension'));
-        await refresh();
+        if (!result?.success) throw pairingRefusalError(result, 'Unable to authenticate browser extension');
+        // UAT-08: read the NEW state now. refresh() is throttled (5 s) and joins a read already in flight, so after a
+        // pairing it returned without reading (or with the pre-pairing answer) and the page kept "Connect extension".
+        await confirmPaired();
         return result;
       } finally {
         setAuthenticating(false);
       }
     },
-    [refresh],
+    [confirmPaired],
   );
 
   const triggerPlatformSync = useCallback(
@@ -456,4 +567,45 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
     triggerPlatformSync,
     executePlatformAction,
   };
+}
+
+/**
+ * UAT-01 / UAT-09 for ONE product's status (the Sales Navigator readiness page): is this answer settled?
+ *   - not detected, or detected but unreadable: no (the bridge may not be listening yet / the worker is waking);
+ *   - signed out with no reason right after it was signed in here (same runtime): no (a woken worker answers
+ *     "signed out" until its stored session is restored);
+ *   - anything else: yes.
+ */
+export function isSettledProductStatus(s: ProductExtensionStatus, previous: ProductExtensionStatus | null): boolean {
+  if (!s.detected || !s.readable) return false;
+  if (s.auth.isAuthenticated) return true;
+  if (s.signedOut?.code) return true;
+  const was = previous && previous.detected && previous.readable ? previous : null;
+  return !(was && was.auth.isAuthenticated && was.runtimeId === s.runtimeId);
+}
+
+/**
+ * Probe one product with the bounded re-read schedule. `onUpdate` receives every answer that may be shown (the first
+ * one always; later ones only when nothing settled was shown before), so the page never waits ~30 s on a spinner.
+ * Returns the final answer.
+ */
+export async function probeProductWithRetry(
+  probe: (product: ExtensionProduct) => Promise<ProductExtensionStatus>,
+  product: ExtensionProduct,
+  previous: ProductExtensionStatus | null,
+  onUpdate: (s: ProductExtensionStatus) => void,
+  delays: readonly number[] = BRIDGE_RETRY_DELAYS_MS,
+  sleep: (ms: number) => Promise<void> = realSleep,
+): Promise<ProductExtensionStatus> {
+  let last: ProductExtensionStatus = { detected: false };
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    if (attempt > 0) await sleep(delays[attempt - 1]);
+    try { last = await probe(product); } catch { last = { detected: false }; }
+    if (isSettledProductStatus(last, previous)) { onUpdate(last); return last; }
+    // nothing was found before: show this answer now and keep looking. A state found before (e.g. signed in) is
+    // not replaced by an unsettled answer until it is confirmed or the re-reads end.
+    if (!previous || !previous.detected) onUpdate(last);
+  }
+  onUpdate(last);
+  return last;
 }

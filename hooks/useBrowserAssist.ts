@@ -23,6 +23,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isBrowserAssistRuntimeEnabled } from '@/lib/featureFlags';
 import { useEngagementPlatformHealth } from '@/hooks/useEngagementPlatformHealth';
+import { PairingRefusalError } from '@/hooks/extensionPairingRefusal';
 import { useExtensionBridge } from '@/hooks/useExtensionBridge';
 import { useEngagementPlatformPreferences } from '@/hooks/useEngagementPlatformPreferences';
 import { useLinkedInEngagementWorkspace } from '@/hooks/useLinkedInEngagementWorkspace';
@@ -57,6 +58,10 @@ export function useBrowserAssistState() {
   });
 
   const attemptedExtensionAuthRef = useRef<string | null>(null);
+  // UAT-08: the server's re-pair cooldown after a revocation (409 PAIRING_RECENTLY_REVOKED + retry_after_seconds).
+  // While it runs the page does NOT auto-pair (every attempt would be refused and flip the button to "Connecting…");
+  // when it ends, the auto-pair runs once by itself - no hard refresh.
+  const [pairingCooldownUntil, setPairingCooldownUntil] = useState<number>(0);
   const initialPlatformSyncKeyRef = useRef<string | null>(null);
   const lastPlatformSyncAtRef = useRef<number>(0);
 
@@ -81,6 +86,8 @@ export function useBrowserAssistState() {
     attemptedExtensionAuthRef,
     initialPlatformSyncKeyRef,
     lastPlatformSyncAtRef,
+    pairingCooldownUntil,
+    setPairingCooldownUntil,
   };
 }
 
@@ -242,6 +249,8 @@ export function useBrowserAssistHandlers(
     setLinkedInSurfaceActionBusy,
     setLinkedInSurfaceActionStatus,
     attemptedExtensionAuthRef,
+    pairingCooldownUntil,
+    setPairingCooldownUntil,
   } = state;
   const {
     organizationId,
@@ -265,6 +274,10 @@ export function useBrowserAssistHandlers(
     refreshMessages,
   } = deps;
 
+  // primitives, so a re-read with the same answer does not re-run the pairing callbacks
+  const extensionAuthKnown = extensionAuth != null;
+  const extensionAuthenticated = extensionAuth?.isAuthenticated === true;
+
   const handleToggleExtensionPlatform = useCallback(
     async (platform: string, enabled: boolean) => {
       await setWorkspacePlatformEnabled(platform, enabled);
@@ -274,11 +287,15 @@ export function useBrowserAssistHandlers(
   );
 
   const bootstrapExtensionAuth = useCallback(async () => {
-    if (!organizationId || !extensionStatus?.runtimeId || extensionError) return false;
-    if (extensionAuth?.isAuthenticated) {
+    // UAT-09: extensionAuth null = the extension has not said whether it is signed in (never "signed out"): pairing
+    // now would replace a valid session. The bridge re-reads; this runs again when the answer arrives.
+    if (!organizationId || !extensionStatus?.runtimeId || extensionError || !extensionAuthKnown) return false;
+    if (extensionAuthenticated) {
       attemptedExtensionAuthRef.current = null;
       return true;
     }
+
+    if (pairingCooldownUntil > Date.now()) return false;
 
     const attemptKey = `${organizationId}:${extensionStatus.runtimeId}`;
     if (attemptedExtensionAuthRef.current === attemptKey) return false;
@@ -287,15 +304,20 @@ export function useBrowserAssistHandlers(
     try {
       await authenticateExtensionViaClaimCode(organizationId);
       attemptedExtensionAuthRef.current = null;
+      setPairingCooldownUntil(0);
       return true;
     } catch (authError) {
       attemptedExtensionAuthRef.current = null;
+      if (authError instanceof PairingRefusalError && authError.cooldownUntilMs) setPairingCooldownUntil(authError.cooldownUntilMs);
       console.warn('[engagement] extension auto-auth failed:', authError);
       return false;
     }
   }, [
     authenticateExtensionViaClaimCode,
-    extensionAuth?.isAuthenticated,
+    extensionAuthKnown,
+    extensionAuthenticated,
+    pairingCooldownUntil,
+    setPairingCooldownUntil,
     extensionError,
     extensionStatus?.runtimeId,
     organizationId,
@@ -471,11 +493,12 @@ export function useBrowserAssistEffects(
   state: BrowserAssistState,
   deps: UseBrowserAssistEffectsDeps,
 ) {
-  const { attemptedExtensionAuthRef, initialPlatformSyncKeyRef, lastPlatformSyncAtRef } = state;
+  const { attemptedExtensionAuthRef, initialPlatformSyncKeyRef, lastPlatformSyncAtRef, pairingCooldownUntil, setPairingCooldownUntil } = state;
+  const extensionAuthKnown = deps.extensionAuth != null;
+  const extensionAuthenticated = deps.extensionAuth?.isAuthenticated === true;
   const {
     organizationId,
     extensionStatus,
-    extensionAuth,
     extensionError,
     bootstrapExtensionAuth,
     syncableBrowserPlatforms,
@@ -510,10 +533,12 @@ export function useBrowserAssistEffects(
     // Without this, the SW never gets an HMAC secret and every signed
     // POST returns SIGNATURE_UNAVAILABLE.
     if (!organizationId || !extensionStatus?.runtimeId || extensionError) return;
-    if (extensionAuth?.isAuthenticated) {
+    if (!extensionAuthKnown) return;       // UAT-09: sign-in state not known yet - never pair over a valid session
+    if (extensionAuthenticated) {
       attemptedExtensionAuthRef.current = null;
       return;
     }
+    if (pairingCooldownUntil > Date.now()) return;   // UAT-08: the server's cooldown is running
 
     const attemptKey = `${organizationId}:${extensionStatus.runtimeId}`;
     if (attemptedExtensionAuthRef.current === attemptKey) {
@@ -523,11 +548,23 @@ export function useBrowserAssistEffects(
   }, [
     browserAssistEnabled,
     bootstrapExtensionAuth,
-    extensionAuth?.isAuthenticated,
+    extensionAuthKnown,
+    extensionAuthenticated,
     extensionError,
     extensionStatus?.runtimeId,
     organizationId,
+    pairingCooldownUntil,
   ]);
+
+  // Effect 2b (UAT-08) - when the server's cooldown ends, clear it: Effect 2 then pairs once, with no hard refresh.
+  useEffect(() => {
+    if (!pairingCooldownUntil) return;
+    const id = window.setTimeout(() => {
+      attemptedExtensionAuthRef.current = null;
+      setPairingCooldownUntil(0);
+    }, Math.max(0, pairingCooldownUntil - Date.now()) + 250);
+    return () => window.clearTimeout(id);
+  }, [pairingCooldownUntil, setPairingCooldownUntil, attemptedExtensionAuthRef]);
 
   // Effect 3 — initial platform sync.
   useEffect(() => {
