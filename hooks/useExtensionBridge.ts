@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { normalizePlatform } from '@/utils/platformIcons';
 import { runSharedPoll } from '@/utils/pollingGuards';
 import { BROWSER_SYNC_SUSPENDED, BROWSER_SYNC_SUSPENDED_NOTICE } from '@/lib/engagement/browserSyncSuspension';
+import { pairingRefusalText, type ClaimCodeResult } from './extensionPairingRefusal';
 
 type ExtensionAuthState = {
   isAuthenticated?: boolean;
@@ -157,7 +158,7 @@ async function authenticateExtensionToken(_payload: ExtensionTokenPayload) {
 }
 
 async function redeemWithClaimCode(claimCode: string, product?: ExtensionProduct) {
-  const responsePromise = waitForWindowMessage<{ success?: boolean; message?: string }>(
+  const responsePromise = waitForWindowMessage<ClaimCodeResult>(
     'OMNIVYRA_CLAIM_CODE_RESULT',
     AUTH_RESPONSE_TIMEOUT_MS,
     product,
@@ -351,7 +352,7 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
         const claimCode = await fetchClaimCode(String(orgId));
         const result = await redeemWithClaimCode(claimCode);
         if (!result?.success) {
-          throw new Error(result?.message || 'Unable to authenticate browser extension');
+          throw new Error(pairingRefusalText(result) ?? (result?.message || 'Unable to authenticate browser extension'));
         }
         await refresh();
       } finally {
@@ -366,7 +367,8 @@ export function useExtensionBridge(configuredPlatforms: string[]) {
       setAuthenticating(true);
       try {
         const result = await pairExtensionWithClaimCode(organizationId, product);
-        if (!result?.success) throw new Error(result?.message || 'Unable to authenticate browser extension');
+        // D5 item 3: a refusal after a revocation is said in the page's words; no code keeps the extension's message
+        if (!result?.success) throw new Error(pairingRefusalText(result) ?? (result?.message || 'Unable to authenticate browser extension'));
         await refresh();
         return result;
       } finally {

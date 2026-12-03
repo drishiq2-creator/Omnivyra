@@ -22,7 +22,20 @@ export type ExtensionSessionPayload = {
   // Phase E: the product the session was redeemed for, bound into the SIGNED token (so a route can trust it).
   // Absent = legacy session. Not part of the HMAC-secret derivation (unchanged).
   product?: ExtensionProduct;
+  // Server-side revocation (EXTENSION-SESSION-REVOCATION-DESIGN.md): when the token was issued, SIGNED, so a
+  // revocation watermark ("tokens issued before T are refused") can be applied. Absent on tokens minted before this
+  // field existed: they are treated as issued at expiresAt - EXTENSION_SESSION_LIFETIME_MS (exact: redeem fixes the
+  // lifetime), so they are revocable too and nobody has to re-pair at deploy.
+  issuedAt?: number;
 };
+
+/** The fixed lifetime redeem gives a session (also used to derive a legacy token's issue time). */
+export const EXTENSION_SESSION_LIFETIME_MS = 12 * 60 * 60 * 1000;
+
+/** When this session was issued (signed issuedAt, or derived for a legacy token). */
+export function sessionIssuedAt(p: Pick<ExtensionSessionPayload, 'issuedAt' | 'expiresAt'>): number {
+  return typeof p.issuedAt === 'number' && Number.isFinite(p.issuedAt) ? p.issuedAt : p.expiresAt - EXTENSION_SESSION_LIFETIME_MS;
+}
 
 /**
  * SEC91-B1: dedicated secret, then AUTH_SECRET — nothing else. The chain used to continue
@@ -83,6 +96,10 @@ export function verifyExtensionSessionToken(token: string | null | undefined): E
     }
     // A product we do not know cannot have been issued by this server: refuse rather than guess.
     if (payload.product !== undefined && !isExtensionProduct(payload.product)) {
+      return null;
+    }
+    // A present issuedAt must be a sane number no later than the expiry (a malformed signed field is refused).
+    if (payload.issuedAt !== undefined && (typeof payload.issuedAt !== 'number' || !Number.isFinite(payload.issuedAt) || payload.issuedAt > payload.expiresAt)) {
       return null;
     }
     if (Date.now() > payload.expiresAt) {

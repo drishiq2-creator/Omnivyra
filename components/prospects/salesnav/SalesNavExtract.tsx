@@ -25,7 +25,9 @@ import {
 } from './salesNavClient';
 import SalesNavStoppedState from './SalesNavStoppedState';
 import SalesNavReadinessPanel from './SalesNavReadinessPanel';
+import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
+import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/services/salesNav/contract';
 
 const POLL_MS = 5000;
@@ -78,7 +80,8 @@ export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { rec
 export const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
 export const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
-export default function SalesNavExtract({ companyId }: { companyId: string }) {
+/** isCompanyAdmin: the page's canSeeRevokeAdminControls (display only - D5 revoke controls; the server re-checks the role). */
+export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: { companyId: string; isCompanyAdmin?: boolean }) {
   const [setup, setSetup] = useState<SalesNavSetup | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [accepting, setAccepting] = useState(false);
@@ -167,7 +170,8 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
       const r = await pairExtensionWithClaimCode(companyId, 'salesnav');
       setPairNote(r?.success
         ? { ok: true, text: 'The Sales Navigator extension is signed in. Open LinkedIn in Chrome so it can connect your account.' }
-        : { ok: false, text: "The Sales Navigator extension couldn't sign in. Please try again." });
+        // D5 item 3: a refusal after a revocation is said in its own words; no code keeps the existing message
+        : { ok: false, text: pairingRefusalText(r) ?? "The Sales Navigator extension couldn't sign in. Please try again." });
       if (r?.success) await loadSetup();
     } catch {
       setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
@@ -194,7 +198,7 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   if (!setup.gate.allowed && setup.gate.reason === 'legal_not_cleared') {
     return (
       <div className="space-y-6">
-        <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} />
+        <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} isCompanyAdmin={isCompanyAdmin} />
         <SalesNavStoppedState />
       </div>
     );
@@ -293,6 +297,14 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
           {runError && <p className="mt-2 text-sm text-amber-700" role="alert">{runError}</p>}
         </section>
       )}
+
+      {/* G F-1: server-side revocation stays reachable once the legal stop lifts (under the stop it lives in the
+          readiness panel above). Appended last so the open-gate flow above is unchanged. */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="extension-sessions">
+        <h2 className="text-base font-semibold text-gray-900">Extension sessions</h2>
+        <p className="mt-1 text-sm text-gray-600">End Omnivyra extension sessions on Omnivyra&apos;s servers.</p>
+        <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
+      </section>
     </div>
   );
 }
