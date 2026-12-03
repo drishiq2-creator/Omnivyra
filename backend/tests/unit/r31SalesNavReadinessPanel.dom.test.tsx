@@ -108,7 +108,9 @@ describe('SalesNavReadinessPanel under the legal stop', () => {
     const row = await screen.findByTestId('readiness-revocation');
     expect(row).toHaveTextContent('from this browser');
     expect(row).toHaveTextContent("does not revoke the session on Omnivyra's servers");
-    expect(row).toHaveTextContent("Revoking an extension session on Omnivyra's servers is not available yet");
+    // D5 (2026-12-03): server-side revocation is now offered in this row (POST /api/extension-sessions/revoke)
+    expect(row).not.toHaveTextContent("Revoking an extension session on Omnivyra's servers is not available yet");
+    expect(within(row).getByTestId('revoke-self')).toHaveTextContent('Sign out my extension sessions');
   });
 
   it('review M-3: an account linked BEFORE the stop is acknowledged, still Not available', async () => {
