@@ -251,24 +251,26 @@ describe('runs', () => {
 });
 
 describe('reserveSalesNavQuota: fails closed', () => {
+  const KEY = 'salesnav_run:0b6f2c3e-1d2a-4c5b-8e9f-0a1b2c3d4e5f:page:0';
   const rpcAnswering = (rows: unknown[]) => jest.fn(async () => ({ data: rows, error: null, status: 200 }));
   async function bound() { const db = fakeDb(); await bindSalesNavMember(A, 'unipile', M1, deps(db)); return db; }
 
-  it('grants what the database grants, with the company, member, UTC day and default cap 150', async () => {
+  it('grants what the database grants, with the company, member, UTC day, key and unit', async () => {
     const db = await bound();
     const rpc = rpcAnswering([{ granted: 25, consumed: 25, remaining: 125 }]);
-    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 25 }, deps(db, { rpc })))
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
       .toEqual({ granted: 25, remaining: 125 });
-    expect(rpc).toHaveBeenCalledWith('salesnav_consume_member_company_quota',
-      { p_organization_id: 'org-a', p_member_id: M1, p_usage_day: '2026-11-21', p_count: 25, p_cap: 150 });
+    // Package G (20270316000050): the revised allowance - the key and unit, never a Node cap
+    expect(rpc).toHaveBeenCalledWith('salesnav_allowance_reserve',
+      { p_organization_id: 'org-a', p_member_id: M1, p_usage_day: '2026-11-21', p_count: 25, p_reservation_key: KEY, p_unit: 'imported_lead' });
   });
 
   it('a refusal with some remaining retries ONCE with exactly the remaining', async () => {
     const db = await bound();
     const rpc = jest.fn()
-      .mockResolvedValueOnce({ data: [{ granted: 0, consumed: 140, remaining: 10 }], error: null, status: 200 })
+      .mockResolvedValueOnce({ data: [{ granted: 0, consumed: 140, remaining: 10, refusal: 'exhausted' }], error: null, status: 200 })
       .mockResolvedValueOnce({ data: [{ granted: 10, consumed: 150, remaining: 0 }], error: null, status: 200 });
-    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 25 }, deps(db, { rpc })))
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
       .toEqual({ granted: 10, remaining: 0 });
     expect(rpc).toHaveBeenCalledTimes(2);
     expect((rpc.mock.calls[1] as any[])[1].p_count).toBe(10);
@@ -276,9 +278,9 @@ describe('reserveSalesNavQuota: fails closed', () => {
 
   it('control: at the cap (remaining 0) it does NOT retry', async () => {
     const db = await bound();
-    const rpc = rpcAnswering([{ granted: 0, consumed: 150, remaining: 0 }]);
-    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 25 }, deps(db, { rpc })))
-      .toEqual({ granted: 0, remaining: 0 });
+    const rpc = rpcAnswering([{ granted: 0, consumed: 150, remaining: 0, refusal: 'exhausted' }]);
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
+      .toEqual({ granted: 0, remaining: 0, refusal: 'exhausted' });
     expect(rpc).toHaveBeenCalledTimes(1);
   });
 
@@ -288,16 +290,16 @@ describe('reserveSalesNavQuota: fails closed', () => {
     ['a malformed row', { data: [{ granted: 'lots' }], error: null, status: 200 }],
   ])('%s grants 0', async (_l, result) => {
     const db = await bound();
-    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 5 },
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'unipile', requested: 5, reservationKey: KEY },
       deps(db, { rpc: async () => result }))).toEqual({ granted: 0, remaining: 0 });
   });
 
   it('a member that is NOT the company\'s bound member for the transport grants 0 without calling the database', async () => {
     const db = await bound();
     const rpc = rpcAnswering([{ granted: 5, consumed: 5, remaining: 145 }]);
-    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M2, transport: 'unipile', requested: 5 }, deps(db, { rpc }))).toEqual({ granted: 0, remaining: 0 });
-    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'rpa', requested: 5 }, deps(db, { rpc }))).toEqual({ granted: 0, remaining: 0 });
-    expect(await reserveSalesNavQuota(B, { linkedinMemberId: M1, transport: 'unipile', requested: 5 }, deps(db, { rpc }))).toEqual({ granted: 0, remaining: 0 });
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M2, transport: 'unipile', requested: 5, reservationKey: KEY }, deps(db, { rpc }))).toEqual({ granted: 0, remaining: 0 });
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'rpa', requested: 5, reservationKey: KEY }, deps(db, { rpc }))).toEqual({ granted: 0, remaining: 0 });
+    expect(await reserveSalesNavQuota(B, { linkedinMemberId: M1, transport: 'unipile', requested: 5, reservationKey: KEY }, deps(db, { rpc }))).toEqual({ granted: 0, remaining: 0 });
     expect(rpc).not.toHaveBeenCalled();
   });
 });

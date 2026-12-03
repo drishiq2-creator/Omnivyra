@@ -7,8 +7,9 @@ export const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired', 'p
 export type Row = Record<string, any>;
 export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
   const t: Record<string, Row[]> = { salesnav_member_owner: [], salesnav_member_bindings: [], salesnav_extraction_runs: [], salesnav_daily_quota: [],
-    // 20270316000040 (section 6.1): the company-wide ceiling - today's company count, and the per-company setting
-    salesnav_company_daily_quota: [], salesnav_company_daily_cap_setting: [] };
+    // 20270316000050 (round32 Package G, the revised allowance): the configuration tables the admin service writes
+    // (the counters, ledger and audit are written only inside the database functions, faked through rpc)
+    salesnav_allowance_policy: [], salesnav_company_allowance: [], salesnav_account_allowance: [] };
   let seq = 0;
   const violation = (name: string, row: Row): string | null => {
     if (name === 'salesnav_member_owner' && t[name].some((r) => r.member_id === row.member_id)) return '23505';
@@ -19,6 +20,11 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     }
     if (name === 'salesnav_extraction_runs' && OPEN.includes(row.status)
       && t[name].some((r) => r.member_id === row.member_id && OPEN.includes(r.status) && r.id !== row.id)) return '23505';
+    // 20270316000050: the configuration primary keys
+    if (name === 'salesnav_account_allowance' && t[name].some((r) => r !== row && r.organization_id === row.organization_id
+      && r.member_id === row.member_id && r.provider === row.provider && r.product === row.product)) return '23505';
+    if (name === 'salesnav_company_allowance' && t[name].some((r) => r !== row && r.organization_id === row.organization_id
+      && r.provider === row.provider && r.product === row.product)) return '23505';
     // 20270315000080: one run per (company, submission key), in EVERY status
     if (name === 'salesnav_extraction_runs' && row.submission_key != null
       && t[name].some((r) => r !== row && r.id !== row.id && r.organization_id === row.organization_id && r.submission_key === row.submission_key)) return '23505:submission_key';

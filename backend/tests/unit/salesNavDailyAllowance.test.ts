@@ -1,0 +1,466 @@
+/**
+ * Package G (round32 OWNER-BRIEF section 10, 2026-12-03): the REVISED Sales Navigator daily allowance. It SUPERSEDES
+ * the 300/600 company cap (20270316000040, never applied, retired). The database is the authority
+ * (20270316000050 salesnav_allowance_reserve / _limits / _status); Node passes an IDEMPOTENT reservation key and never
+ * a cap of its own.
+ *
+ * Policy: free LinkedIn account 0; unverified 0; eligible SN default 150, absolute per-account ceiling 200; Company
+ * Admin allocates per account within the policy max; Super Admin sets the central policy within the approved bounds;
+ * company allowance = SUM of eligible account allocations, capped by the entitlement; an account never exceeds its
+ * own allocation. Internal limits only: they authorise nothing.
+ *
+ * Node side here: the reservation call shape (key, unit, no p_cap), the retry-once rule with the SAME key, refusals
+ * that are not "today's limit" (never paused_daily_cap), the lost-response replay through the route, /status mapped
+ * onto its unchanged field names, the admin configuration service (roles, bounds, tenant), and the migration pins.
+ * Database side (atomicity, concurrency, replay, ceilings, privileges, audit, rollback guard):
+ * backend/tests/realschema/salesnav_daily_allowance.test.ts and the PG17 replay C:/omnivyra-archive/tools/snda/.
+ */
+import { readFileSync, readdirSync, existsSync } from 'fs';
+import { join } from 'path';
+import { nextHandler, statusHandler, type SalesNavExtensionDeps } from '../../apiHandlers/salesNav/extensionRoutes';
+import * as contract from '../../services/salesNav/contract';
+import {
+  DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ALLOWANCE_UNIT, salesNavReservationKey,
+} from '../../services/salesNav/contract';
+import { bindSalesNavMember, reserveSalesNavQuota, startSalesNavRun, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import {
+  recordAccountEligibility, setAccountAllocation, setAccountSuspended, setCentralPolicy, setCompanyAllowance,
+  type AllowanceActor,
+} from '../../services/salesNav/allowancePolicy';
+import { fakeDb } from '../helpers/salesNavFakeDb';
+import { TPIG_PASS_THROUGH } from '../helpers/tpigPassThrough';
+
+const A = { organizationId: 'org-a', initiatedBy: 'user-a' };
+const M1 = 'ACoAAAallowTest0001';
+const DAY = '2026-11-21';
+const NOW = new Date(`${DAY}T12:00:00Z`);
+const RUN = '0b6f2c3e-1d2a-4c5b-8e9f-0a1b2c3d4e5f';
+const KEY = `salesnav_run:${RUN}:page:0`;
+const RESERVE = 'salesnav_allowance_reserve';
+const deps = (db: ReturnType<typeof fakeDb>, extra: Partial<SalesNavStoreDeps> = {}): SalesNavStoreDeps =>
+  ({ table: db.table, now: () => NOW, ...extra });
+const row = (o: Record<string, unknown>) => ({ data: [{ replayed: false, refusal: null, ...o }], error: null, status: 200 });
+
+describe('contract: the revised allowance constants (the 300/600 company cap is gone)', () => {
+  it('default 150, absolute ceiling 200, unit imported_lead', () => {
+    expect(DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE).toBe(150);
+    expect(SALESNAV_ACCOUNT_DAILY_CEILING).toBe(200);
+    expect(SALESNAV_ALLOWANCE_UNIT).toBe('imported_lead');
+  });
+  it('the superseded company-cap constants and resolver no longer exist', () => {
+    const c = contract as Record<string, unknown>;
+    expect(c.DEFAULT_SALESNAV_COMPANY_DAILY_CAP).toBeUndefined();
+    expect(c.MAX_SALESNAV_COMPANY_DAILY_CAP).toBeUndefined();
+    expect(c.resolveCompanyDailyCap).toBeUndefined();
+  });
+  it('salesNavReservationKey: one key per (run, page); anything malformed is null (no reservation without a key)', () => {
+    expect(salesNavReservationKey(RUN, 0)).toBe(KEY);
+    expect(salesNavReservationKey(RUN, 12)).toBe(`salesnav_run:${RUN}:page:12`);
+    for (const [r, p] of [['', 0], ['not a uuid', 0], [RUN, -1], [RUN, 1.5], [RUN, 1000], [RUN, Number.NaN], [null, 0]] as const) {
+      expect(salesNavReservationKey(r as never, p as never)).toBeNull();
+    }
+  });
+});
+
+describe('reserveSalesNavQuota: ONE idempotent database call, the key and the unit, never a Node cap', () => {
+  async function bound() { const db = fakeDb(); await bindSalesNavMember(A, 'extension', M1, deps(db)); return db; }
+
+  it('calls salesnav_allowance_reserve with the key and unit (no p_cap: the database resolves the allowance)', async () => {
+    const db = await bound();
+    const rpc = jest.fn(async () => row({ granted: 25, remaining: 125 }));
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
+      .toEqual({ granted: 25, remaining: 125 });
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc).toHaveBeenCalledWith(RESERVE, {
+      p_organization_id: 'org-a', p_member_id: M1, p_usage_day: DAY, p_count: 25, p_reservation_key: KEY, p_unit: 'imported_lead',
+    });
+  });
+
+  it('no key -> granted 0 and NO database call (an unkeyed reservation could double-charge)', async () => {
+    const db = await bound();
+    const rpc = jest.fn(async () => row({ granted: 25, remaining: 125 }));
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25 } as never, deps(db, { rpc })))
+      .toEqual({ granted: 0, remaining: 0 });
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it('neither the 074 member-only function nor the superseded 040 function is ever called', async () => {
+    const db = await bound();
+    const rpc = jest.fn(async () => row({ granted: 1, remaining: 149 }));
+    await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 1, reservationKey: KEY }, deps(db, { rpc }));
+    const fns = rpc.mock.calls.map((c) => (c as unknown[])[0]);
+    expect(fns).toEqual([RESERVE]);
+  });
+
+  it('exhausted with some remaining -> retries ONCE with exactly that, under the SAME key', async () => {
+    const db = await bound();
+    const rpc = jest.fn()
+      .mockResolvedValueOnce(row({ granted: 0, remaining: 7, refusal: 'exhausted' }))
+      .mockResolvedValueOnce(row({ granted: 7, remaining: 0 }));
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
+      .toEqual({ granted: 7, remaining: 0 });
+    expect((rpc.mock.calls[1] as any[])[1]).toMatchObject({ p_count: 7, p_reservation_key: KEY });
+  });
+
+  it('a REPLAY (the key was granted before) returns the ORIGINAL grant and says so', async () => {
+    const db = await bound();
+    const rpc = jest.fn(async () => row({ granted: 10, remaining: 3, replayed: true }));
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
+      .toEqual({ granted: 10, remaining: 3, replayed: true });
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['not_eligible', 'free_account', 'account_suspended', 'company_suspended', 'not_owner'])(
+    'a refusal that is not today\'s limit (%s) -> granted 0, NO retry, the refusal is returned', async (refusal) => {
+      const db = await bound();
+      const rpc = jest.fn(async () => row({ granted: 0, remaining: 0, refusal }));
+      expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
+        .toEqual({ granted: 0, remaining: 0, refusal });
+      expect(rpc).toHaveBeenCalledTimes(1);
+    });
+
+  it('control: exhausted at 0 remaining -> granted 0, NO retry, refusal exhausted', async () => {
+    const db = await bound();
+    const rpc = jest.fn(async () => row({ granted: 0, remaining: 0, refusal: 'exhausted' }));
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
+      .toEqual({ granted: 0, remaining: 0, refusal: 'exhausted' });
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it('an unknown refusal word is treated as a refusal (granted 0), never as a grant', async () => {
+    const db = await bound();
+    const rpc = jest.fn(async () => row({ granted: 0, remaining: 5, refusal: 'something_new' }));
+    const r = await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc }));
+    expect(r.granted).toBe(0);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it('any database error grants 0', async () => {
+    const db = await bound();
+    const rpc = jest.fn(async () => ({ data: null, error: { code: '22023', message: 'reservation key reused' }, status: 400 }));
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc })))
+      .toEqual({ granted: 0, remaining: 0 });
+  });
+
+  it('the function missing (050 not applied), CONFIRMED once after a delay -> unavailable (never a fallback)', async () => {
+    const db = await bound();
+    const sleep = jest.fn(async () => {});
+    const rpc = jest.fn(async () => ({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 }));
+    expect(await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc, sleep })))
+      .toEqual({ granted: 0, remaining: 0, unavailable: 'quota_function_unavailable' });
+    expect(rpc.mock.calls.map((c) => (c as unknown[])[0])).toEqual([RESERVE, RESERVE]);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('a malformed grant (granted above the request, or not an integer) grants 0', async () => {
+    const db = await bound();
+    for (const bad of [{ granted: 26, remaining: 0 }, { granted: '5', remaining: 0 }, { granted: 5.5, remaining: 0 }]) {
+      const rpc = jest.fn(async () => row(bad));
+      expect((await reserveSalesNavQuota(A, { linkedinMemberId: M1, transport: 'extension', requested: 25, reservationKey: KEY }, deps(db, { rpc }))).granted).toBe(0);
+    }
+  });
+});
+
+// -- the route: /next carries the key, a lost response is replayed, refusals that are not the limit close the run ----
+const ORG = 'org-a';
+const USER = 'user-a';
+const URN = `urn:li:fsd_profile:${M1}`;
+const LIST = 'https://www.linkedin.com/sales/lists/people/7534247697860702208';
+function call(body: unknown, query: Record<string, string> = {}) {
+  const res: any = { _status: 0, _json: undefined as any };
+  res.status = (c: number) => { res._status = c; return res; };
+  res.json = (b: unknown) => { res._json = b; return res; };
+  res.setHeader = () => {};
+  return { req: { method: 'POST', query, body } as any, res };
+}
+/** A fake of salesnav_allowance_reserve WITH the ledger: the same key replays the original grant. */
+function ledgerRpc(opts: { allowance?: number; refusal?: string | null; company?: number } = {}) {
+  const ledger = new Map<string, number>();
+  let used = 0;
+  const allowance = opts.allowance ?? 150;
+  const fn = jest.fn(async (name: string, a: any) => {
+    if (name === 'salesnav_allowance_status') {
+      return { data: [{ eligibility_category: 'sales_navigator', member_allowance: allowance, member_consumed: used,
+        member_remaining: allowance - used, company_allowance: opts.company ?? allowance, company_consumed: used,
+        company_remaining: (opts.company ?? allowance) - used, refusal: opts.refusal ?? null }], error: null, status: 200 };
+    }
+    if (opts.refusal) return row({ granted: 0, remaining: 0, refusal: opts.refusal });
+    if (ledger.has(a.p_reservation_key)) return row({ granted: ledger.get(a.p_reservation_key), remaining: allowance - used, replayed: true });
+    if (a.p_count > allowance - used) return row({ granted: 0, remaining: allowance - used, refusal: 'exhausted' });
+    used += a.p_count; ledger.set(a.p_reservation_key, a.p_count);
+    return row({ granted: a.p_count, remaining: allowance - used });
+  });
+  return { fn, used: () => used };
+}
+async function routeEnv(rpcOpts: Parameters<typeof ledgerRpc>[0] = {}) {
+  const db = fakeDb();
+  const rpc = ledgerRpc(rpcOpts);
+  const st = { table: db.table, now: () => NOW };
+  await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, st);
+  const r = await startSalesNavRun({ organizationId: ORG, initiatedBy: USER }, { transport: 'extension', url: LIST }, st);
+  if (!('runId' in r)) throw new Error('no run');
+  const d: SalesNavExtensionDeps = {
+    auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' } }),
+    gate: async () => ({ allowed: true, reason: 'cleared' }),
+    governance: TPIG_PASS_THROUGH as never,
+    legalCleared: () => true,
+    store: { table: db.table, rpc: rpc.fn as never, now: () => NOW, sleep: async () => {} },
+    screen: (async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 })) as never,
+    ingest: (async ({ records }: any) => ({ organizationId: ORG, source: 's', total: records.length, succeeded: records.length, failed: 0, outcomes: [] })) as never,
+    secretFor: () => 'test-only-session-secret',
+    now: () => NOW,
+  };
+  return { db, rpc, deps: d, runId: r.runId };
+}
+
+describe('/next: the reservation key is the (run, page); a lost response never charges twice', () => {
+  it('the key passed is salesnav_run:<run id>:page:<page index>', async () => {
+    const e = await routeEnv();
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, e.deps);
+    expect(res._json.command).toBe('read');
+    expect((e.rpc.fn.mock.calls[0] as any[])[1].p_reservation_key).toBe(`salesnav_run:${e.runId}:page:0`);
+  });
+
+  it('the mark fails after a grant (503 RESERVATION_NOT_RECORDED); the retry REPLAYS the same key - charged ONCE', async () => {
+    const e = await routeEnv();
+    let failMark = true;
+    const table = (n: string) => {
+      const b = e.db.table(n);
+      if (n === 'salesnav_extraction_runs' && failMark) {
+        const upd = b.update;
+        b.update = (patch: any, o?: any) => (patch && 'pending_granted' in patch && patch.pending_granted !== null
+          ? { ...b, eq: () => ({ eq: () => ({ eq: () => ({ eq: () => ({ is: async () => ({ error: { message: 'down' }, count: null }) }) }) }) }) }
+          : upd(patch, o));
+      }
+      return b;
+    };
+    const failing = { ...e.deps, store: { ...e.deps.store, table } };
+    const first = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(first.req, first.res, failing);
+    expect(first.res._status).toBe(503);
+    expect(first.res._json.error).toBe('RESERVATION_NOT_RECORDED');
+    failMark = false;
+    const retry = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(retry.req, retry.res, failing);
+    expect(retry.res._json.command).toBe('read');
+    const keys = e.rpc.fn.mock.calls.filter((c) => c[0] === RESERVE).map((c) => (c as any[])[1].p_reservation_key);
+    expect(keys).toHaveLength(2);                               // scenario: two reservation calls ...
+    expect(new Set(keys).size).toBe(1);                         // ... with ONE key ...
+    expect(e.rpc.used()).toBe(25);                              // ... charged ONCE (the ledger replayed the second)
+  });
+
+  it.each(['not_eligible', 'free_account', 'account_suspended', 'company_suspended'])(
+    'an allowance refusal (%s) CLOSES the run refused/gate_closed - never paused_daily_cap (no "resume tomorrow")', async (refusal) => {
+      const e = await routeEnv({ refusal });
+      const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+      await nextHandler(req, res, e.deps);
+      expect(res._json).toMatchObject({ command: 'stop', status: 'refused', code: 'gate_closed' });
+      expect(e.db.t.salesnav_extraction_runs[0]).toMatchObject({ status: 'refused', status_code: 'gate_closed' });
+    });
+
+  it('control: exhausted -> paused_daily_cap (today\'s limit, resumes tomorrow)', async () => {
+    const e = await routeEnv({ allowance: 0 });
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, e.deps);
+    expect(res._json).toMatchObject({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap' });
+  });
+});
+
+describe('/status maps the allowance onto its UNCHANGED field names', () => {
+  const BASE_KEYS = ['bound', 'cap', 'company_cap', 'company_remaining_today', 'enabled', 'gateReason',
+    'member_remaining_today', 'remaining_today', 'run'];
+  async function status(d: SalesNavExtensionDeps) { const { req, res } = call({}); await statusHandler(req, res, d); return res._json; }
+
+  it('cap = the account allowance; company_cap = the aggregate; remaining_today = the strictest', async () => {
+    const e = await routeEnv({ allowance: 120, company: 50 });
+    const j = await status(e.deps);
+    expect(j).toMatchObject({ cap: 120, member_remaining_today: 120, company_cap: 50, company_remaining_today: 50, remaining_today: 50 });
+    expect(Object.keys(j).sort()).toEqual(BASE_KEYS.sort());
+    expect(e.rpc.fn).toHaveBeenCalledWith('salesnav_allowance_status', { p_organization_id: ORG, p_member_id: M1, p_usage_day: DAY });
+  });
+
+  it('control: the member strictest -> remaining_today is the member remaining', async () => {
+    const e = await routeEnv({ allowance: 30, company: 300 });
+    expect(await status(e.deps)).toMatchObject({ remaining_today: 30, cap: 30, company_cap: 300 });
+  });
+
+  it('an allowance refusal is shown with ONE additive key (allowance_refusal), omitted otherwise', async () => {
+    const e = await routeEnv({ allowance: 0, company: 0, refusal: 'not_eligible' });
+    const j = await status(e.deps);
+    expect(j).toMatchObject({ cap: 0, remaining_today: 0, allowance_refusal: 'not_eligible' });
+    expect(Object.keys(j).sort()).toEqual([...BASE_KEYS, 'allowance_refusal'].sort());
+  });
+
+  it('an unreadable allowance -> remaining_today, cap, company_cap all null (never a default or a full cap)', async () => {
+    const e = await routeEnv();
+    const broken = { ...e.deps, store: { ...e.deps.store, rpc: (async () => ({ data: null, error: { code: '57014' }, status: 500 })) as never } };
+    const j = await status(broken);
+    expect(j).toMatchObject({ remaining_today: null, cap: null, member_remaining_today: null, company_cap: null, company_remaining_today: null });
+  });
+
+  it('a malformed status row (a non-integer) -> null, never a number', async () => {
+    const e = await routeEnv();
+    const bad = { ...e.deps, store: { ...e.deps.store, rpc: (async () => row({ member_allowance: '150', member_consumed: 0, company_allowance: 150, company_consumed: 0 })) as never } };
+    expect(await status(bad)).toMatchObject({ remaining_today: null, cap: null });
+  });
+});
+
+// -- the configuration service (Super Admin / Company Admin / system), audited by the database ----------------------
+describe('allowancePolicy: roles, bounds, tenant', () => {
+  const SUPER: AllowanceActor = { userId: '00000000-0000-4000-8000-00000000aaaa', role: 'super_admin' };
+  const ADMIN_A: AllowanceActor = { userId: '00000000-0000-4000-8000-00000000bbbb', role: 'company_admin', organizationId: 'org-a' };
+  const SYSTEM: AllowanceActor = { userId: '00000000-0000-4000-8000-00000000cccc', role: 'system' };
+  async function owned() { const db = fakeDb(); await bindSalesNavMember(A, 'extension', M1, deps(db)); return db; }
+
+  it('central policy: Super Admin only, within 0 <= default <= max <= 200; free max must be 0', async () => {
+    const db = fakeDb();
+    expect(await setCentralPolicy(ADMIN_A, { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    for (const bad of [{ defaultDaily: 150, maxDaily: 201 }, { defaultDaily: 160, maxDaily: 150 }, { defaultDaily: -1, maxDaily: 10 }, { defaultDaily: 1.5, maxDaily: 10 }]) {
+      expect(await setCentralPolicy(SUPER, { category: 'sales_navigator', ...bad }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    }
+    expect(await setCentralPolicy(SUPER, { category: 'linkedin_free', defaultDaily: 0, maxDaily: 5 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    expect(db.t.salesnav_allowance_policy ?? []).toHaveLength(0);
+    expect(await setCentralPolicy(SUPER, { category: 'sales_navigator', defaultDaily: 120, maxDaily: 180 }, deps(db))).toEqual({ ok: true });
+    expect(db.t.salesnav_allowance_policy[0]).toMatchObject({ provider: 'linkedin', product: 'sales_navigator', eligibility_category: 'sales_navigator',
+      default_daily: 120, max_daily: 180, updated_by: SUPER.userId, actor_role: 'super_admin' });
+  });
+
+  it('allocation: Company Admin of the OWNING company only, 0..the policy max', async () => {
+    const db = await owned();
+    expect(await setAccountAllocation({ ...ADMIN_A, organizationId: 'org-b' }, { organizationId: 'org-a', memberId: M1, dailyAllocation: 10 }, deps(db)))
+      .toEqual({ ok: false, error: 'FORBIDDEN' });                                        // another company's admin
+    expect(await setAccountAllocation({ ...ADMIN_A, organizationId: 'org-b' }, { organizationId: 'org-b', memberId: M1, dailyAllocation: 10 }, deps(db)))
+      .toEqual({ ok: false, error: 'NOT_OWNED' });                                        // a member org-b does not own
+    expect(await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 201 }, deps(db)))
+      .toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });                                    // above the absolute ceiling
+    expect(await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 200 }, deps(db)))
+      .toEqual({ ok: true });                                                             // control: the default policy max is 200
+    await setCentralPolicy(SUPER, { category: 'sales_navigator', defaultDaily: 120, maxDaily: 180 }, deps(db));
+    expect(await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 190 }, deps(db)))
+      .toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });                                    // above the Super Admin's max
+    const r = db.t.salesnav_account_allowance.find((x: any) => x.member_id === M1);
+    expect(r).toMatchObject({ organization_id: 'org-a', daily_allocation: 200, updated_by: ADMIN_A.userId, actor_role: 'company_admin' });
+  });
+
+  it('an allocation never grants eligibility: a new row starts unverified', async () => {
+    const db = await owned();
+    await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 50 }, deps(db));
+    expect(db.t.salesnav_account_allowance[0].eligibility_category).toBe('unverified');
+  });
+
+  it('eligibility: the system (verifier) or a Super Admin only; never a Company Admin', async () => {
+    const db = await owned();
+    expect(await recordAccountEligibility(ADMIN_A, { organizationId: 'org-a', memberId: M1, category: 'sales_navigator' }, deps(db)))
+      .toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await recordAccountEligibility(SYSTEM, { organizationId: 'org-a', memberId: M1, category: 'sales_navigator' }, deps(db))).toEqual({ ok: true });
+    const r = db.t.salesnav_account_allowance[0];
+    expect(r).toMatchObject({ eligibility_category: 'sales_navigator', actor_role: 'system' });
+    expect(typeof r.eligibility_verified_at).toBe('string');
+    // an allocation change afterwards keeps the verified category (only the allocation column is written)
+    await setAccountAllocation(ADMIN_A, { organizationId: 'org-a', memberId: M1, dailyAllocation: 40 }, deps(db));
+    expect(db.t.salesnav_account_allowance[0]).toMatchObject({ eligibility_category: 'sales_navigator', daily_allocation: 40 });
+  });
+
+  it('company entitlement / suspension: Super Admin only, bounded', async () => {
+    const db = fakeDb();
+    expect(await setCompanyAllowance(ADMIN_A, { organizationId: 'org-a', entitlementDaily: 500 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await setCompanyAllowance(SUPER, { organizationId: 'org-a', entitlementDaily: -1 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    expect(await setCompanyAllowance(SUPER, { organizationId: 'org-a', entitlementDaily: 300, suspended: true }, deps(db))).toEqual({ ok: true });
+    expect(db.t.salesnav_company_allowance[0]).toMatchObject({ organization_id: 'org-a', entitlement_daily: 300, suspended: true, actor_role: 'super_admin' });
+  });
+
+  it('account suspension: the owning Company Admin or a Super Admin', async () => {
+    const db = await owned();
+    expect(await setAccountSuspended({ ...ADMIN_A, organizationId: 'org-b' }, { organizationId: 'org-a', memberId: M1, suspended: true }, deps(db)))
+      .toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await setAccountSuspended(ADMIN_A, { organizationId: 'org-a', memberId: M1, suspended: true }, deps(db))).toEqual({ ok: true });
+    expect(db.t.salesnav_account_allowance[0]).toMatchObject({ suspended: true, eligibility_category: 'unverified' });
+  });
+
+  it('a write failure is reported, never ok', async () => {
+    const db = fakeDb({ failTable: 'salesnav_allowance_policy' });
+    expect(await setCentralPolicy(SUPER, { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: false, error: 'WRITE_FAILED' });
+  });
+});
+
+// -- the migration, its rollback, its reservation ---------------------------------------------------------------------
+describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 040 retired', () => {
+  const root = join(__dirname, '..', '..', '..');
+  const migDir = join(root, 'supabase', 'migrations');
+  const file = join(migDir, '20270316000050_salesnav_daily_allowance.sql');
+  const rbFile = join(migDir, 'rollbacks', 'salesnav_daily_allowance_rollback.sql');
+  const sql = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  const rb = existsSync(rbFile) ? readFileSync(rbFile, 'utf8') : '';
+  const reservations = JSON.parse(readFileSync(join(root, 'scripts', 'migrations', 'version-reservations.json'), 'utf8')).reservations as Array<Record<string, string>>;
+
+  it('is the only migration at its version; the superseded 040 file and rollback are gone', () => {
+    expect(readdirSync(migDir).filter((f) => f.startsWith('20270316000050'))).toEqual(['20270316000050_salesnav_daily_allowance.sql']);
+    expect(readdirSync(migDir).filter((f) => f.startsWith('20270316000040'))).toEqual([]);
+    expect(existsSync(join(migDir, 'rollbacks', 'salesnav_company_daily_cap_rollback.sql'))).toBe(false);
+  });
+  it('040 is RETIRED in the registry (never applied, version spent); 050 reserved by virality-82, in version order', () => {
+    const r40 = reservations.find((r) => r.version === '20270316000040');
+    expect(r40).toMatchObject({ status: 'retired' });
+    expect(r40!.note).toMatch(/NEVER APPLIED/);
+    const i50 = reservations.findIndex((r) => r.version === '20270316000050');
+    expect(reservations[i50]).toMatchObject({ slug: 'salesnav_daily_allowance', status: 'reserved', owner: 'virality-82', evidence: 'REPO_ONLY' });
+    expect(reservations[i50 - 1].version < '20270316000050').toBe(true);
+  });
+  it('is additive: 074 objects are not redefined, dropped or altered', () => {
+    expect(sql).not.toMatch(/(CREATE|ALTER|DROP)\s+(OR REPLACE\s+)?(TABLE|FUNCTION)\s+(IF\s+(NOT\s+)?EXISTS\s+)?public\.salesnav_(daily_quota|consume_daily_quota)\b/i);
+  });
+  it('preflight: refuses re-apply, refuses while the superseded 040 objects exist, checks 073 / 074 and the 0..200 bound', () => {
+    expect(sql).toMatch(/refusing to re-apply/);
+    expect(sql).toMatch(/SUPERSEDED 20270316000040/);
+    expect(sql).toMatch(/salesnav_member_owner \(073\) is missing/);
+    expect(sql).toMatch(/PRIMARY KEY \(member_id, usage_day\)/);
+    expect(sql).toMatch(/consumed <= 200/);
+  });
+  it('the policy bounds are CHECKs: 0 <= default <= max <= 200, free max 0, allocation 0..200, unit imported_lead only', () => {
+    expect(sql).toMatch(/CHECK \(default_daily >= 0 AND default_daily <= max_daily AND max_daily <= 200\)/);
+    expect(sql).toMatch(/CHECK \(eligibility_category <> 'linkedin_free' OR max_daily = 0\)/);
+    expect(sql).toMatch(/daily_allocation >= 0 AND daily_allocation <= 200/);
+    expect(sql).toMatch(/CHECK \(unit = 'imported_lead'\)/);
+  });
+  it('RLS on and REVOKE ALL from every client role AND service_role before the grants; postconditions both ways', () => {
+    expect((sql.match(/ENABLE ROW LEVEL SECURITY/g) ?? []).length).toBe(6);
+    expect(sql).not.toMatch(/FORCE ROW LEVEL SECURITY/);
+    expect(sql).toMatch(/REVOKE ALL ON TABLE[\s\S]*FROM PUBLIC, anon, authenticated, authenticator, service_role;/);
+    expect(sql.indexOf('REVOKE ALL ON TABLE')).toBeLessThan(sql.indexOf('GRANT SELECT, INSERT ON TABLE public.salesnav_allowance_policy'));
+    expect(sql).toMatch(/must NOT be FORCED/);
+    expect(sql).toMatch(/a client role holds a privilege/);
+    expect(sql).toMatch(/service_role must hold exactly/);
+  });
+  it('the ledger and the audit are immutable to service_role; the audit is written by a DEFINER trigger only', () => {
+    expect(sql).toMatch(/GRANT SELECT, INSERT ON TABLE public\.salesnav_allowance_reservations TO service_role;/);
+    expect(sql).toMatch(/GRANT SELECT ON TABLE public\.salesnav_allowance_config_audit TO service_role;/);
+    expect(sql).toMatch(/salesnav_allowance_config_audit_trg\(\) RETURNS trigger\s+LANGUAGE plpgsql\s+SECURITY DEFINER/);
+  });
+  it('the reserve: owner FOR SHARE, company row FOR UPDATE BEFORE the key lookup, member row after; replay charges nothing', () => {
+    const body = sql.slice(sql.indexOf('CREATE FUNCTION public.salesnav_allowance_reserve'), sql.indexOf('CREATE FUNCTION public.salesnav_allowance_status'));
+    const owner = body.indexOf('FOR SHARE');
+    const company = body.indexOf('FROM public.salesnav_company_allowance_usage q');
+    const key = body.indexOf('FROM public.salesnav_allowance_reservations r');
+    const member = body.indexOf('FROM public.salesnav_daily_quota d\n   WHERE d.member_id = p_member_id AND d.usage_day = p_usage_day\n     FOR UPDATE');
+    expect(owner).toBeGreaterThan(0);
+    expect(company).toBeGreaterThan(owner);
+    expect(key).toBeGreaterThan(company);
+    expect(member).toBeGreaterThan(key);
+    const replay = body.slice(key, body.indexOf('RETURN;', key));
+    expect(replay).not.toMatch(/UPDATE public\.|INSERT INTO public\./);
+    expect(body).toMatch(/reservation key reused for another member or unit/);
+    expect(body).toMatch(/a count or limit is missing after insert/);       // least() ignores NULL
+  });
+  it('the rollback: LOCK before the ack and the counts, an EXACT session-level ack, refuses on config / audit / recent data', () => {
+    const guard = rb.slice(rb.indexOf('DO $guard$'), rb.indexOf('$guard$;'));
+    expect(guard.indexOf('LOCK TABLE')).toBeGreaterThan(0);
+    expect(guard.indexOf('LOCK TABLE')).toBeLessThan(guard.indexOf("current_setting('omnivyra.snda_rollback_ack', true)"));
+    expect(guard).toMatch(/= 'discard-sn-allowance'/);
+    expect(guard).not.toMatch(/lower\(|trim\(|ILIKE|LIKE/i);
+    expect(guard).toMatch(/v_config > 0 OR v_audit > 0 OR v_recent_res > 0 OR v_recent_use > 0/);
+    expect(rb.indexOf('$guard$;')).toBeLessThan(rb.indexOf('DROP FUNCTION'));
+    expect(rb).toMatch(/074 must be untouched/);
+    expect(rb).toMatch(/PGOPTIONS='-c omnivyra\.snda_rollback_ack=discard-sn-allowance'/);
+  });
+});

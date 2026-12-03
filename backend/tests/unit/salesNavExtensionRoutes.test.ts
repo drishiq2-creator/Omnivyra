@@ -32,9 +32,23 @@ const lead = (k: string, extra: Record<string, unknown> = {}) => ({ lead_key: k,
 
 function env(opts: { granted?: number; gate?: boolean } = {}) {
   const db = fakeDb();
-  const rpc = jest.fn(async (_fn: string, args: any) => {
+  // Package G (20270316000050): one fake for salesnav_allowance_reserve (WITH its idempotency ledger: the same key
+  // replays the original grant) and salesnav_allowance_status (allowance 150, today's count from the 074 rows)
+  const ledger = new Map<string, number>();
+  const rpc = jest.fn(async (fn: string, args: any) => {
+    if (fn === 'salesnav_allowance_status') {
+      const used = db.t.salesnav_daily_quota.filter((r) => r.member_id === args.p_member_id && r.usage_day === args.p_usage_day)
+        .reduce((n, r) => n + r.consumed, 0);
+      return { data: [{ eligibility_category: 'sales_navigator', member_allowance: 150, member_consumed: used, member_remaining: 150 - used,
+        company_allowance: 150, company_consumed: used, company_remaining: 150 - used, refusal: null }], error: null, status: 200 };
+    }
+    if (ledger.has(args.p_reservation_key)) {
+      const g0 = ledger.get(args.p_reservation_key)!;
+      return { data: [{ granted: g0, replayed: true, consumed: g0, remaining: 150 - g0, refusal: null }], error: null, status: 200 };
+    }
     const g = Math.min(args.p_count, opts.granted ?? 25);
-    return { data: [{ granted: g, consumed: g, remaining: 150 - g }], error: null, status: 200 };
+    if (g > 0) ledger.set(args.p_reservation_key, g);
+    return { data: [{ granted: g, replayed: false, consumed: g, remaining: 150 - g, refusal: g > 0 ? null : 'exhausted' }], error: null, status: 200 };
   });
   const ingest = jest.fn(async ({ records }: any) => ({
     organizationId: ORG, source: 's', total: records.length, succeeded: records.length, failed: 0,
@@ -113,7 +127,8 @@ describe('POST /runs/open and /status', () => {
     expect(res._json).toMatchObject({ enabled: true, bound: true, remaining_today: 110, cap: 150, run: { status: 'running' } });
     const broken = env();
     await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: broken.db.table });
-    const failing = { ...broken.deps, store: { ...broken.deps.store, table: (n: string) => (n === 'salesnav_daily_quota' ? fakeDb({ failTable: n }).table(n) : broken.db.table(n)) } };
+    // Package G: the allowance is read through salesnav_allowance_status; its failure -> null, never a full cap
+    const failing = { ...broken.deps, store: { ...broken.deps.store, rpc: (async () => ({ data: null, error: { message: 'down' }, status: 500 })) as never } };
     const r2 = call({});
     await statusHandler(r2.req, r2.res, failing);
     expect(r2.res._json.remaining_today).toBeNull();
@@ -356,7 +371,9 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     expect(res._json).toMatchObject({ command: 'stop', code: 'gate_closed' });
     expect(e.rpc).not.toHaveBeenCalled();
   });
-  it('cb DOUBLE-SPEND case: the mark fails after a granted consume -> 503 naming the spent cap; a retry consumes AGAIN, and at most one page is ingested', async () => {
+  // Package G (idempotent reservation keys): this test used to DEFEND the double charge ("a retry consumes AGAIN").
+  // The retry now carries the SAME key (salesnav_run:<run>:page:<n>), so the database replays the original grant.
+  it('cb DOUBLE-SPEND case: the mark fails after a granted consume -> 503 naming the spent cap; the retry REPLAYS the same key (charged once), and at most one page is ingested', async () => {
     const e = await withRun();
     let failMark = true;
     const table = (n: string) => {
@@ -378,7 +395,12 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     const retry = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(retry.req, retry.res, failing);
     expect(retry.res._json.command).toBe('read');
-    expect(e.rpc).toHaveBeenCalledTimes(2);                   // two consumes for one page: the owner-ruled direction
+    expect(e.rpc).toHaveBeenCalledTimes(2);                   // scenario: two reservation calls for one page ...
+    const calls = e.rpc.mock.calls.map((c: any[]) => c[1]);
+    expect(calls[0].p_reservation_key).toBe(`salesnav_run:${e.runId}:page:0`);
+    expect(calls[1].p_reservation_key).toBe(calls[0].p_reservation_key);   // ... under ONE key
+    const answers = await Promise.all(e.rpc.mock.results.map((r: any) => r.value));
+    expect(answers.map((a: any) => a.data[0].replayed)).toEqual([false, true]);   // the second charged nothing
     const page = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 60, reader_version: 'snr-1',
       attestedMemberId: URN, leads: Array.from({ length: 25 }, (_, i) => lead(`key00000${String(i).padStart(2, '0')}`)) }, { id: e.runId });
     await pagesHandler(page.req, page.res, failing);
