@@ -160,6 +160,73 @@ describe('a genuine two-session race on the COMPANY count: never past the ceilin
     expect(await companyConsumed(ORG_A)).toBe(100);
   });
 
+  // Mutation-driven (S2/S6): the race above is also serialised by the final UPDATE's row wait, so it survives dropping
+  // a FOR UPDATE. These pin the LOCKED READ itself: another writer holds the row and moves the count to the ceiling
+  // while the consume is in flight; the consume must decide on the COMMITTED count (refuse), never on the stale one.
+  async function decidesOnCommittedCount(lockSql: string, raiseSql: string, params: unknown[], raise: boolean): Promise<number> {
+    await setCap(ORG_A, 100);
+    await consume(db, ORG_A, M3, 98);                           // company 98 (of 100)
+    await consume(db, ORG_A, M1, 1, 2);                         // M1 at 1 of a member cap of 2; company 99
+    const c1 = new Client({ connectionString: url });
+    const c2 = new Client({ connectionString: url });
+    await Promise.all([c1.connect(), c2.connect()]);
+    try {
+      await c1.query('BEGIN');
+      expect((await c1.query(lockSql, params)).rowCount).toBe(1);   // scenario: the row exists and is locked
+      let done = false;
+      const pending = consume(c2, ORG_A, M1, 1, 2).then((r) => { done = true; return r; });
+      await new Promise((r) => setTimeout(r, 300));
+      expect(done).toBe(false);                                 // it waits for the lock holder
+      if (raise) expect((await c1.query(raiseSql, params)).rowCount).toBe(1);
+      await c1.query('COMMIT');
+      return (await pending).rows[0].granted;
+    } finally {
+      await Promise.all([c1.end(), c2.end()]);
+    }
+  }
+  const COMPANY_LOCK = 'SELECT 1 FROM public.salesnav_company_daily_quota WHERE organization_id = $1 AND usage_day = $2 FOR UPDATE';
+  const COMPANY_RAISE = 'UPDATE public.salesnav_company_daily_quota SET consumed = 100 WHERE organization_id = $1 AND usage_day = $2';
+  const MEMBER_LOCK = 'SELECT 1 FROM public.salesnav_daily_quota WHERE member_id = $1 AND usage_day = $2 FOR UPDATE';
+  const MEMBER_RAISE = 'UPDATE public.salesnav_daily_quota SET consumed = 2 WHERE member_id = $1 AND usage_day = $2';
+
+  it('a writer moves the COMPANY count to the ceiling while a consume waits -> the consume is refused', async () => {
+    expect(await decidesOnCommittedCount(COMPANY_LOCK, COMPANY_RAISE, [ORG_A, DAY], true)).toBe(0);
+    expect(await companyConsumed(ORG_A)).toBe(100);
+  });
+
+  it('control: the company lock holder commits without consuming -> the consume is granted', async () => {
+    expect(await decidesOnCommittedCount(COMPANY_LOCK, COMPANY_RAISE, [ORG_A, DAY], false)).toBe(1);
+    expect(await companyConsumed(ORG_A)).toBe(100);
+  });
+
+  it('a writer (e.g. a 074-only caller) moves the MEMBER count to its cap while a consume waits -> refused', async () => {
+    expect(await decidesOnCommittedCount(MEMBER_LOCK, MEMBER_RAISE, [M1, DAY], true)).toBe(0);
+    expect(await memberConsumed(M1)).toBe(2);
+    expect(await companyConsumed(ORG_A)).toBe(99);              // nothing consumed from the company either
+  });
+
+  it('control: the member lock holder commits without consuming -> the consume is granted', async () => {
+    expect(await decidesOnCommittedCount(MEMBER_LOCK, MEMBER_RAISE, [M1, DAY], false)).toBe(1);
+    expect(await memberConsumed(M1)).toBe(2);
+  });
+
+  it('control: a lock on ANOTHER company\'s row does not block', async () => {
+    await own('ACoAAAcdcTest00009', ORG_B);
+    try {
+      await consume(db, ORG_B, 'ACoAAAcdcTest00009', 1);
+      const c1 = new Client({ connectionString: url });
+      await c1.connect();
+      try {
+        await c1.query('BEGIN');
+        await c1.query('SELECT 1 FROM public.salesnav_company_daily_quota WHERE organization_id = $1 FOR UPDATE', [ORG_B]);
+        expect((await consume(db, ORG_A, M1, 1)).rows[0]).toMatchObject({ granted: 1 });   // returns without waiting
+        await c1.query('COMMIT');
+      } finally { await c1.end(); }
+    } finally {
+      await db.query(`DELETE FROM public.salesnav_daily_quota WHERE member_id = 'ACoAAAcdcTest00009'`);
+    }
+  });
+
   it('the very FIRST consume of the day races too (no company row yet): never past the ceiling', async () => {
     await setCap(ORG_A, 1);
     const c1 = new Client({ connectionString: url });
