@@ -169,7 +169,7 @@ describe('useBrowserAssist auto-pairing guards', () => {
     await waitFor(() => expect(authenticate).toHaveBeenCalledTimes(1));
   });
   it('UAT-08: inside the server cooldown nothing re-pairs; when it ends the page pairs once by itself', async () => {
-    const authenticate = jest.fn(async () => { throw new PairingRefusalError('wait', 'PAIRING_RECENTLY_REVOKED', Date.now() + 600); });
+    const authenticate: jest.Mock = jest.fn(async (): Promise<unknown> => { throw new PairingRefusalError('wait', 'PAIRING_RECENTLY_REVOKED', Date.now() + 600); });
     const { result, rerender } = harness({ auth: { isAuthenticated: false }, authenticate });
     await waitFor(() => expect(authenticate).toHaveBeenCalledTimes(1));
     // re-reads during the cooldown (new auth objects, focus) must not try again
