@@ -17,6 +17,10 @@ jest.mock('@/config', () => ({ config: { DEV_USER_ID: '', NODE_ENV: 'production'
 // Phase E: claim codes live in the shared handshake store (extension_claim_code_* rpc). The harness rpc answers
 // { data: null } for every function, which the store reads as unavailable (503) - so those two functions get a
 // minimal faithful fake here; every other rpc still goes to the harness.
+// Server-side revocation is exercised in extensionSessionRevocation.test.ts / extensionRedeemRevocation.test.ts; this
+// suite is about the signing secret, so nothing is revoked here.
+jest.mock('../../services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
+jest.mock('@/backend/services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
 jest.mock('../../db/supabaseClient', () => {
   const h = require('../helpers/routeAuthHarness');
   const claims = new Map<string, { u: string; o: string; redeemed: boolean }>();

@@ -94,6 +94,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (!auth) return;
   const { session } = auth;
   const reportOnly = auth.membership === 'report-only';
+  // G-6: a revoked session's chain stops as SESSION_REVOKED (not MEMBERSHIP_INACTIVE)
+  const chainStopReason = auth.reportOnlyReason === 'session_revoked' ? 'SESSION_REVOKED' : 'MEMBERSHIP_INACTIVE';
 
   if (!session.hmacNonce) {
     return res.status(401).json({ success: false, error: 'INVALID_SESSION', reason: 'SESSION_MISSING_HMAC_NONCE' });
@@ -278,14 +280,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           ok: false,
           status: 'failed',
           execution_mode: 'browser',
-          response: { source: 'extension', chain_stopped_at_index: chainIndex, reason: 'MEMBERSHIP_INACTIVE' },
-          error: 'CHAIN_STOPPED_MEMBERSHIP_INACTIVE',
+          response: { source: 'extension', chain_stopped_at_index: chainIndex, reason: chainStopReason },
+          error: `CHAIN_STOPPED_${chainStopReason}`,
         },
       });
       if (!stopped.ok) {
         return res.status(409).json({ success: false, error: 'LEASE_MISMATCH', current_status: stopped.current_status ?? null });
       }
-      return res.status(200).json({ success: true, status: 'failed', chain_stopped: true, error: 'CHAIN_STOPPED_MEMBERSHIP_INACTIVE' });
+      return res.status(200).json({ success: true, status: 'failed', chain_stopped: true, error: `CHAIN_STOPPED_${chainStopReason}` });
     }
 
     if (isIntermediateStep && status === 'success') {
