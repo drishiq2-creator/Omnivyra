@@ -13,6 +13,8 @@
  */
 import * as tpigGov from '../../services/tpig/governanceService';
 
+// G C-2 (round 32): the account gate's membership read is MOCKED (no live tenant-guard call in this file)
+jest.mock('../../services/extensionMembershipService', () => ({ checkExtensionMembership: async () => ({ ok: true }) }));
 jest.mock('../../services/tpig/governanceService', () => {
   const actual = jest.requireActual('../../services/tpig/governanceService');
   return { ...actual, assertIntegrationAgreement: jest.fn((...a: unknown[]) => actual.assertIntegrationAgreement(...a)) };
@@ -80,11 +82,14 @@ describe('the default governance is TPIG\'s step (governanceTpig.ts), not a stan
     // TPIG allowed it (a stand-in never asks TPIG); the round-32 account gate follows and fails closed
     const r = await submit(w.deps);
     expect(r).toMatchObject({ outcome: 'refused', reason: 'gate_closed' });
-    expect(Object.values((r as { gates: Record<string, string> }).gates).every((g) => g.startsWith('account_eligibility:'))).toBe(true);
+    // the EXACT decided reason (G C-2): the binding is read through the run's store (fakeDb), membership is mocked
+    expect((r as { gates: Record<string, string> }).gates).toEqual({
+      extension: 'account_eligibility:subscription_unverified', rpa: 'account_eligibility:subscription_unverified',
+    });
     expect(assertMock).toHaveBeenCalled();
     // control: TPIG's step composed with an ELIGIBLE account (synthetic verifier, authorised in this test only) selects
     const gov = withAccountEligibility(tpigSalesNavGovernance(), {
-      membership: async () => 'active', store: w.store, subscription: { verify: async () => ({ state: 'verified', mechanism: 't', verifiedAt: '2026-11-28T11:00:00Z' }) },
+      membership: async () => 'active', store: w.store, subscription: { readMemberSubscriptionEligibility: async () => ({ state: 'verified', mechanism: 't', verifiedAt: '2026-11-28T11:00:00Z' }) },
       authorisedMechanisms: ['t'], now: () => NOW,
     });
     expect(await submit({ ...w.deps, governance: gov })).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });

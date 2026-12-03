@@ -26,6 +26,7 @@ function quotaDb(consumed: number) {
 const ORG = 'org-elig';
 const USER = 'user-elig';
 const M1 = 'ACoAAAeligMember00001';
+const M2 = 'ACoAAAeligMember00002';
 const NOW = new Date('2026-12-03T12:00:00Z');
 const MECH = 'synthetic_authorised_mechanism';
 const VERIFIED: SubscriptionSignal = { state: 'verified', mechanism: MECH, verifiedAt: '2026-12-03T11:00:00.000Z', expiresAt: null };
@@ -143,7 +144,7 @@ describe('the account gate (composed after TPIG in THE execution governance)', (
   const OPEN_TPIG = async (_c: unknown, _t: unknown, g: { allowed: boolean; reason: string }) => g;
   const good: AccountGateDeps = {
     membership: async () => 'active', binding: { path: 'salesnav_member_bindings', memberFor: async () => M1, boundInCompany: async () => true, bind: async () => ({ outcome: 'bound' }) as never },
-    subscription: { verify: async () => ({ state: 'verified', mechanism: MECH, verifiedAt: '2026-12-03T11:00:00Z' }) },
+    subscription: { readMemberSubscriptionEligibility: async () => ({ state: 'verified', mechanism: MECH, verifiedAt: '2026-12-03T11:00:00Z' }) },
     authorisedMechanisms: [MECH], now: () => NOW,
   };
   const ctx = { organizationId: ORG, initiatedBy: USER };
@@ -170,8 +171,8 @@ describe('the account gate (composed after TPIG in THE execution governance)', (
     ['departed member', { membership: async () => 'departed' as const }, 'account_eligibility:member_departed'],
     ['company inactive', { membership: async () => 'company_inactive' as const }, 'account_eligibility:company_inactive'],
     ['no bound member', { binding: { ...good.binding!, memberFor: async () => null } }, 'account_eligibility:account_not_connected'],
-    ['free account', { subscription: { verify: async () => ({ state: 'free_account' as const }) } }, 'account_eligibility:free_linkedin_account'],
-    ['expired', { subscription: { verify: async () => ({ state: 'verified' as const, mechanism: MECH, verifiedAt: '2026-11-01T00:00:00Z', expiresAt: '2026-12-01T00:00:00Z' }) } }, 'account_eligibility:subscription_expired'],
+    ['free account', { subscription: { readMemberSubscriptionEligibility: async () => ({ state: 'free_account' as const }) } }, 'account_eligibility:free_linkedin_account'],
+    ['expired', { subscription: { readMemberSubscriptionEligibility: async () => ({ state: 'verified' as const, mechanism: MECH, verifiedAt: '2026-11-01T00:00:00Z', expiresAt: '2026-12-01T00:00:00Z' }) } }, 'account_eligibility:subscription_expired'],
     ['unauthorised mechanism', { authorisedMechanisms: ['another'] }, 'account_eligibility:subscription_unverified'],
   ] as Array<[string, Partial<AccountGateDeps>, string]>)('%s -> %s (decided, not a read failure)', async (_l, over, reason) => {
     const d = await withAccountEligibility(OPEN_TPIG, { ...good, ...over })(ctx, 'extension', gateOpen);
@@ -182,7 +183,7 @@ describe('the account gate (composed after TPIG in THE execution governance)', (
     ['membership read throws', { membership: async () => { throw new Error('down'); } }],
     ['membership unreadable', { membership: async () => 'unreadable' as const }],
     ['binding unreadable', { binding: { ...good.binding!, memberFor: async () => 'unreadable' as const } }],
-    ['verifier throws', { subscription: { verify: async () => { throw new Error('down'); } } }],
+    ['verifier throws', { subscription: { readMemberSubscriptionEligibility: async () => { throw new Error('down'); } } }],
   ] as Array<[string, Partial<AccountGateDeps>]>)('%s -> account_eligibility:unreadable (refused, classified a read failure)', async (_l, over) => {
     const d = await withAccountEligibility(OPEN_TPIG, { ...good, ...over })(ctx, 'extension', gateOpen);
     expect(d).toEqual({ allowed: false, reason: 'account_eligibility:unreadable' });
@@ -205,7 +206,7 @@ describe('the signal read (GET /setup eligibility)', () => {
     gate: async () => ({ allowed: true, reason: 'cleared' }),
     binding: { path: 'salesnav_member_bindings', memberFor: async () => M1, boundInCompany: async () => true, bind: async () => ({}) as never },
     chrome: async () => 'ready', managed: async () => 'login_disabled',
-    subscription: { verify: async () => ({ state: 'verified', mechanism: MECH, verifiedAt: '2026-12-03T11:00:00Z' }) },
+    subscription: { readMemberSubscriptionEligibility: async () => ({ state: 'verified', mechanism: MECH, verifiedAt: '2026-12-03T11:00:00Z' }) },
     authorisedMechanisms: [MECH],
     ...over,
   });
@@ -255,6 +256,9 @@ describe('the signal read (GET /setup eligibility)', () => {
     const revoked = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, deps(Date.parse(seen) + 1000));
     expect(revoked.signals.chromeSession).toBe('revoked');
     expect(revoked.readiness.blockers).toEqual(['chrome_session_revoked']);
+    // C-3 (G): the heartbeat EXACTLY at the watermark is revoked (revocation wins ties, as in the middleware)
+    const tie = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, deps(Date.parse(seen)));
+    expect(tie.signals.chromeSession).toBe('revoked');
     const ok = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, deps(Date.parse(seen) - 1000));
     expect(ok.signals.chromeSession).toBe('ready');
     // another user's heartbeat is never this user's Chrome session
@@ -271,5 +275,46 @@ describe('the signal read (GET /setup eligibility)', () => {
     expect(agreementFromReason({ allowed: false, reason: 'tpig_agreement:not_evaluated' })).toBe('not_evaluated');
     expect(agreementFromReason({ allowed: false, reason: 'tpig_agreement:required' })).toBe('pending');
     expect(agreementFromReason({ allowed: false, reason: 'tpig_agreement:unreadable' })).toBe('unreadable');
+  });
+});
+
+describe("C-1 (G): the gate evaluates the RUN's member, never only the user's CURRENT binding", () => {
+  const OPEN_TPIG = async (_c: unknown, _t: unknown, g: { allowed: boolean; reason: string }) => g;
+  const gateOpen = { allowed: true, reason: 'cleared' };
+  const ctx = { organizationId: ORG, initiatedBy: USER };
+  const boundTo = (m: string | null) => ({ path: 'salesnav_member_bindings' as const, memberFor: async () => m, boundInCompany: async () => true, bind: async () => ({}) as never });
+  const perMember = jest.fn(async (_org: string, m: string) => (m === M1
+    ? { state: 'expired' as const, mechanism: MECH }
+    : { state: 'verified' as const, mechanism: MECH, verifiedAt: '2026-12-03T11:00:00Z' }));
+  const deps = (bound: string | null): AccountGateDeps => ({
+    membership: async () => 'active', binding: boundTo(bound), subscription: { readMemberSubscriptionEligibility: perMember },
+    authorisedMechanisms: [MECH], now: () => NOW,
+  });
+  beforeEach(() => perMember.mockClear());
+
+  it('an M1 run (M1 expired) after the user REBINDS to a verified M2 is refused member_not_owned (M2 never stands in)', async () => {
+    const d = await withAccountEligibility(OPEN_TPIG, deps(M2))({ ...ctx, runMemberId: M1 } as never, 'extension', gateOpen);
+    expect(d).toEqual({ allowed: false, reason: 'account_eligibility:member_not_owned' });
+  });
+  it("the same M1 run while still bound to M1 is refused on M1's OWN subscription (expired), read for M1", async () => {
+    const d = await withAccountEligibility(OPEN_TPIG, deps(M1))({ ...ctx, runMemberId: M1 } as never, 'rpa', gateOpen);
+    expect(d).toEqual({ allowed: false, reason: 'account_eligibility:subscription_expired' });
+    expect(perMember).toHaveBeenCalledWith(ORG, M1);
+  });
+  it('a run whose user is no longer bound at all is refused member_not_owned', async () => {
+    const d = await withAccountEligibility(OPEN_TPIG, deps(null))({ ...ctx, runMemberId: M2 } as never, 'extension', gateOpen);
+    expect(d).toEqual({ allowed: false, reason: 'account_eligibility:member_not_owned' });
+  });
+  it('CONTROL: an M2 run under the M2 binding is allowed (subscription read for M2)', async () => {
+    const d = await withAccountEligibility(OPEN_TPIG, deps(M2))({ ...ctx, runMemberId: M2 } as never, 'extension', gateOpen);
+    expect(d).toEqual(gateOpen);
+    expect(perMember).toHaveBeenCalledWith(ORG, M2);
+  });
+  it('no run member (a submission resolving its member) falls back to the bound member', async () => {
+    expect(await withAccountEligibility(OPEN_TPIG, deps(M2))(ctx, 'extension', gateOpen)).toEqual(gateOpen);
+    expect(await withAccountEligibility(OPEN_TPIG, deps(M1))(ctx, 'extension', gateOpen)).toEqual({ allowed: false, reason: 'account_eligibility:subscription_expired' });
+  });
+  it('checkAccountEligibility answers the RUN member id it evaluated (never dropped)', async () => {
+    expect(await checkAccountEligibility(ORG, USER, deps(M2), M2)).toMatchObject({ eligible: true, memberId: M2 });
   });
 });

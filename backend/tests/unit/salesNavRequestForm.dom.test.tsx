@@ -195,3 +195,45 @@ describe('C3: progress and results', () => {
     expect(buildMonitorModel({ ...RUN, status: 'auth_expired', reconciliationRequired: true })).toMatchObject({ canResume: false, canCancel: true });
   });
 });
+
+describe('I-1 (G): a malformed readiness never crashes and is never open', () => {
+  it.each([
+    ['no blockers array', { ...OPEN_ELIGIBILITY, readiness: { canSubmit: true, states: [] } }],
+    ['blockers not an array', { ...OPEN_ELIGIBILITY, readiness: { ...OPEN_ELIGIBILITY.readiness, blockers: 'none' } }],
+    ['no account object', { ...OPEN_ELIGIBILITY, readiness: { ...OPEN_ELIGIBILITY.readiness, account: undefined } }],
+    ['readiness null', { ...OPEN_ELIGIBILITY, readiness: null }],
+  ])('%s -> "Couldn\'t check", submit closed', (_l, elig) => {
+    renderForm(elig);
+    typeUrl(REF_SHAPE);
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(screen.getByTestId('submit-blockers')).toHaveTextContent("We couldn't check whether your account can submit a list right now.");
+    expect(screen.getByTestId('request-account')).toHaveTextContent("Couldn't check");
+  });
+});
+
+describe('L-1 (G): a run closed by the ACCOUNT gate says the account cause, keyed on the reason', () => {
+  const closed = { ...RUN, status: 'refused', code: 'gate_closed', pagesRead: 1 };
+  it.each([
+    ['subscription_unverified', 'could not verify an active Sales Navigator subscription'],
+    ['subscription_expired', 'could not verify an active Sales Navigator subscription'],
+    ['member_not_owned', 'no longer connected to your Omnivyra account'],
+    ['identity_mismatch', 'no longer connected to your Omnivyra account'],
+    ['member_departed', 'membership of this company in Omnivyra has ended'],
+    ['company_inactive', 'membership of this company in Omnivyra has ended'],
+    ['free_linkedin_account', 'not eligible for Sales Navigator extraction'],
+  ])('%s -> its own message, never "not enabled for your company"', (reason, text) => {
+    const m = buildMonitorModel(closed, { accountRefusal: reason });
+    expect(m.phase).toBe('blocked');
+    expect(m.detail).toContain(text);
+    expect(m.detail).not.toContain('not enabled for your company');
+  });
+  it('CONTROL: gate_closed with no known account cause does not blame the company switch either', () => {
+    const m = buildMonitorModel(closed);
+    expect(m.detail).toContain('a required check closed');
+    expect(m.detail).not.toContain('not enabled for your company');
+  });
+  it('the monitor renders the account message it is given', () => {
+    render(<SalesNavRunMonitor run={closed as never} allowance={null} accountRefusal="member_not_owned" onResume={jest.fn()} onCancel={jest.fn()} />);
+    expect(screen.getByTestId('run-message')).toHaveTextContent('no longer connected to your Omnivyra account');
+  });
+});

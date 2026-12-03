@@ -59,7 +59,7 @@ function fixtures(pages: number, ids?: string[][]): Map<string, string> {
 }
 
 // -- the world ------------------------------------------------------------------------------------------------------
-interface Account { membership: MembershipSignal; subscription: SubscriptionEvidence }
+interface Account { membership: MembershipSignal; subscription: SubscriptionEvidence; byMember?: Record<string, SubscriptionEvidence> }
 async function world(acct: Partial<Account> = {}) {
   const db = fakeDb();
   let offset = 0;
@@ -79,7 +79,8 @@ async function world(acct: Partial<Account> = {}) {
   let tpig: { allowed: boolean; reason: string } | null = null;              // null = pass the provider gate through
   const accountDeps: AccountGateDeps = {
     membership: async () => account.membership, binding: activeExtensionBinding, store,
-    subscription: { verify: async () => account.subscription }, authorisedMechanisms: [MECH], now: clock,
+    subscription: { readMemberSubscriptionEligibility: async (_o: string, m: string) => account.byMember?.[m] ?? account.subscription },
+    authorisedMechanisms: [MECH], now: clock,
   };
   const governance = withAccountEligibility(async (c, t, g) => (tpig ?? (await OPEN_TPIG(c, t, g))), accountDeps) as never;
   const ingest = jest.fn(async ({ records }: any) => ({
@@ -102,6 +103,11 @@ async function world(acct: Partial<Account> = {}) {
     setTpig: (d: typeof tpig) => { tpig = d; },
     setGrant: (n: number) => { grant = n; },
     setAuth: (f: typeof authFor) => { authFor = f; },
+    /** The user REBINDS the extension to another member (the binding row moves; the new member is owned by ORG). */
+    rebindTo: (m: string) => {
+      db.t.salesnav_member_owner.push({ member_id: m, organization_id: ORG });
+      for (const b of db.t.salesnav_member_bindings) if (b.user_id === USER) b.member_id = m;
+    },
     advance: (s: number) => { offset += s * 1000; },
     runs: () => db.t.salesnav_extraction_runs,
     run: (id: string) => db.t.salesnav_extraction_runs.find((r) => r.id === id)!,
@@ -279,6 +285,47 @@ describe('3. account eligibility is enforced BEFORE any run and on EVERY executi
     const p = await postPage(w, s.body.runId, c.body.leaseGeneration, n0.body.envelope, readWithReader(pages, n0.body.envelope));
     expect(p.status).not.toBe(200);
     expect(w.ingest).not.toHaveBeenCalled();
+  });
+});
+
+describe("C-1 (G): a rebind mid-run never lets the old run continue under the NEW member's eligibility", () => {
+  it('M1 run, M1 expires, the user rebinds to a verified M2: /next is REFUSED (nothing reserved or ingested) and lease renew is refused', async () => {
+    const w = await world();
+    await extensionOnline(w);
+    const s = await submit(w);
+    const pages = fixtures(3);
+    const c = await claim(w, s.body.runId);
+    const n0 = await next(w, s.body.runId, c.body.leaseGeneration);
+    expect((await postPage(w, s.body.runId, c.body.leaseGeneration, n0.body.envelope, readWithReader(pages, n0.body.envelope))).status).toBe(200);
+    expect(w.ingest).toHaveBeenCalledTimes(1);                         // control: M1 verified, the page was ingested
+    w.account.byMember = { [M1]: { state: 'expired' }, [M2]: { state: 'verified', mechanism: MECH, verifiedAt: '2026-12-03T11:00:00Z' } };
+    w.rebindTo(M2);
+    const quotaBefore = w.quota.mock.calls.length;
+    const n1 = await next(w, s.body.runId, c.body.leaseGeneration);
+    expect(n1.body?.command).not.toBe('read');
+    expect(w.quota.mock.calls.length).toBe(quotaBefore);
+    expect(w.ingest).toHaveBeenCalledTimes(1);
+    const r = call({ action: 'renew', leaseInstance: 'inst-r32-000001', leaseGeneration: c.body.leaseGeneration }, { id: s.body.runId });
+    await leaseHandler(r.req, r.res, w.extDeps());
+    expect(r.res._status).toBe(403);
+  });
+  it('the same: M1 expires while STILL bound to M1 -> /next refused on M1\'s own subscription', async () => {
+    const w = await world();
+    await extensionOnline(w);
+    const s = await submit(w);
+    const c = await claim(w, s.body.runId);
+    w.account.byMember = { [M1]: { state: 'expired' } };
+    const n = await next(w, s.body.runId, c.body.leaseGeneration);
+    expect(n.body?.command).not.toBe('read');
+    expect(w.quota).not.toHaveBeenCalled();
+  });
+  it('CONTROL: M1 verified and still bound -> /next reads', async () => {
+    const w = await world();
+    await extensionOnline(w);
+    const s = await submit(w);
+    w.account.byMember = { [M1]: { state: 'verified', mechanism: MECH, verifiedAt: '2026-12-03T11:00:00Z' }, [M2]: { state: 'expired' } };
+    const c = await claim(w, s.body.runId);
+    expect((await next(w, s.body.runId, c.body.leaseGeneration)).body.command).toBe('read');
   });
 });
 
