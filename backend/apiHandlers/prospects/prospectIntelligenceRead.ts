@@ -141,7 +141,12 @@ export interface ProspectListResult {
   readonly organizationId: string;
   readonly rows: readonly ProspectListRow[];
   readonly page: { readonly limit: number; readonly offset: number; readonly returned: number };
+  /** Gap (c): the filter the CALLER asked for (null = none), echoed so a page can say what it shows. */
+  readonly filter: { readonly source: string | null; readonly runId: string | null };
 }
+
+/** Gap (c): the most person ids a run filter resolves (one page of a run's evidence; the list itself is paged). */
+export const RUN_FILTER_MAX_PERSONS = 1000;
 
 const text = (v: unknown): string | null => {
   const s = typeof v === 'string' ? v.trim() : '';
@@ -161,19 +166,41 @@ const numberOrNull = (v: unknown): number | null => {
  * qualification rule, no ranking and no filter the caller did not ask for —
  * ordering by `created_at` is a stable presentation choice, not a judgement
  * about which prospects matter.
+ *
+ * Gap (c), CT 2026-12-04: two OPTIONAL, read-only filters the caller may ask for (the Sales Navigator run monitor
+ * links with them): `source` = canonical_leads.source; `runId` = the persons whose EVIDENCE (source_records, where the
+ * ingestion run id lives) came from that run in THIS company. Both stay inside the tenant boundary.
  */
 export async function listProspects(input: {
-  organizationId: string; limit?: number; offset?: number;
+  organizationId: string; limit?: number; offset?: number; source?: string | null; runId?: string | null;
 }): Promise<ProspectListResult> {
   if (!input.organizationId?.trim()) {
     throw new Error('organizationId is required to list prospects');
   }
   const limit = Math.min(Math.max(1, Math.trunc(input.limit ?? DEFAULT_PAGE_SIZE)), MAX_PAGE_SIZE);
   const offset = Math.max(0, Math.trunc(input.offset ?? 0));
+  const source = text(input.source);
+  const runId = text(input.runId);
+  const filter = { source, runId };
 
-  const { data, error } = await ownedDbTable('canonical_leads')
+  // gap (c): the run's persons, from its evidence rows in THIS company (tenant boundary on the evidence too)
+  let persons: string[] | null = null;
+  if (runId) {
+    const ev = await ownedDbTable('source_records').select('person_id')
+      .eq('organization_id', input.organizationId).eq('ingestion_run_id', runId).limit(RUN_FILTER_MAX_PERSONS);
+    if (ev.error) throw new Error(`source_records read failed: ${ev.error.message}`);
+    persons = [...new Set(((ev.data ?? []) as Array<Record<string, unknown>>).map((r) => text(r.person_id)).filter((p): p is string => !!p))];
+    if (!persons.length) {
+      return { version: PROSPECT_API_VERSION, organizationId: input.organizationId, rows: [], page: { limit, offset, returned: 0 }, filter };
+    }
+  }
+
+  let q = ownedDbTable('canonical_leads')
     .select(`id, unified_person_id, source, external_lead_key, created_at, qualification_score, ${QUALIFICATION_SCORE_MARKER}:lead_metadata->${QUALIFICATION_SCORE_MARKER}`)
-    .eq('company_id', input.organizationId)          // tenant boundary — never optional
+    .eq('company_id', input.organizationId);         // tenant boundary — never optional
+  if (source) q = q.eq('source', source);
+  if (persons) q = q.in('unified_person_id', persons);
+  const { data, error } = await q
     .order('created_at', { ascending: false })
     .range(offset, offset + limit - 1);
 
@@ -199,6 +226,7 @@ export async function listProspects(input: {
     organizationId: input.organizationId,
     rows,
     page: { limit, offset, returned: rows.length },
+    filter,
   };
 }
 

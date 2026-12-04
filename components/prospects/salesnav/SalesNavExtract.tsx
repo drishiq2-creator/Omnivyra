@@ -40,7 +40,7 @@ import SalesNavReadinessPanel from './SalesNavReadinessPanel';
 import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
 import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
-import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/services/salesNav/contract';
+import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_SOURCE } from '@/backend/services/salesNav/contract';
 import SalesNavRequestForm from './request/SalesNavRequestForm';
 import SalesNavRunMonitor from './run/SalesNavRunMonitor';
 import { runMessage } from './run/runMonitorModel';
@@ -320,8 +320,9 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
             : <p className="text-sm text-gray-500">Loading run…</p>}
           {runError && <p className="mt-2 text-sm text-amber-700" role="alert">{runError}</p>}
           <p className="mt-3 text-sm">
-            <a href="/prospects" className="font-medium text-purple-700 hover:underline" data-testid="run-pi-link">
-              View the prospects in Prospect Intelligence
+            {/* gap (c): straight to THIS run's records (the /prospects source + run filter) */}
+            <a href={`/prospects?source=${SALESNAV_SOURCE}&run=${encodeURIComponent(runId)}`} className="font-medium text-purple-700 hover:underline" data-testid="run-pi-link">
+              View this run&apos;s prospects in Prospect Intelligence
             </a>
             <span className="text-gray-600"> - leads accepted from this run appear there as they are imported.</span>
           </p>
