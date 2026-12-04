@@ -97,6 +97,25 @@ describe('POST: record / renew / revoke seat evidence', () => {
     expect(ok._status).toBe(200);
     expect(ok._json).toMatchObject({ ok: true, eligibility: { state: 'verified', evidenceRef: 'SN-NEW' } });
   });
+  it('G-SNDA-D3 Q2: the reference CAP -> 409 EVIDENCE_HISTORY_FULL; the trigger own refusal (a race) -> 422 NEW_EVIDENCE_REQUIRED', async () => {
+    const e = await env('SUPER_ADMIN');
+    await post(e.deps, { action: 'record', evidenceRef: 'SN-A', expiresAt: inDays(30) });
+    const failing = (error: Record<string, unknown>) => ({ ...e.deps, store: { ...e.store, table: (n: string) => {
+      const b = e.db.table(n);
+      if (n !== 'salesnav_account_eligibility') return b;
+      const f: any = { eq: () => f, then: (res: (v: unknown) => void) => res({ data: null, error, status: 400 }) };
+      b.update = () => f; b.insert = () => f;
+      return b;
+    } } });
+    const cap = await post(failing({ code: '23514', message: 'new row for relation "salesnav_account_eligibility" violates check constraint "salesnav_account_eligibility_prior_refs_bound"' }),
+      { action: 'record', evidenceRef: 'SN-B', expiresAt: inDays(30) });
+    expect([cap._status, cap._json]).toEqual([409, { error: 'EVIDENCE_HISTORY_FULL' }]);
+    const race = await post(failing({ code: '23514', hint: 'snda_new_evidence_required', message: 'SNDA eligibility: ...' }),
+      { action: 'record', evidenceRef: 'SN-B', expiresAt: inDays(30) });
+    expect([race._status, race._json]).toEqual([422, { error: 'NEW_EVIDENCE_REQUIRED' }]);
+    const other = await post(failing({ code: '57014', message: 'timeout' }), { action: 'record', evidenceRef: 'SN-B', expiresAt: inDays(30) });
+    expect(other._status).toBe(503);                                                                    // control
+  });
   it('G-SNDA-D2: A -> revoke -> B -> revoke -> A is 422; C -> B after B was revoked is 422; a new ref with the SAME expiry is 200', async () => {
     const e = await env('SUPER_ADMIN');
     await post(e.deps, { action: 'record', evidenceRef: 'SN-A', expiresAt: inDays(30) });
@@ -204,6 +223,8 @@ describe('D-3: the panel says a revoked record needs NEW evidence', () => {
     const src: string = require('fs').readFileSync(require('path').join(__dirname, '..', '..', '..', 'pages', 'super-admin', 'salesnav-seat-evidence.tsx'), 'utf8');
     expect(src).toMatch(/revoked record can only be restored with NEW evidence/);
     expect(src).toMatch(/previously used reference can never be reused/);              // G-SNDA-D2
+    expect(src).toMatch(/needs a DBA/);                                                // G-SNDA-D3 Q2: the 100-reference cap
+    expect(src).toMatch(/EVIDENCE_HISTORY_FULL/);
     expect(src).toMatch(/NEW_EVIDENCE_REQUIRED/);
   });
 });

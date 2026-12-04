@@ -537,6 +537,41 @@ describe('G-3: Super Admin SEAT EVIDENCE is the only eligibility; readMemberSubs
     expect(await rec(db, 'SN-B', 50)).toEqual(REFUSED);
     expect(db.t.salesnav_account_eligibility[0].evidence_ref).toBe('SN-C');
   });
+  // G-SNDA-D3 Q2: the database's own refusals are mapped by SQLSTATE + constraint name / HINT, never left as WRITE_FAILED
+  function writeFails(db: ReturnType<typeof fakeDb>, error: Record<string, unknown>) {
+    return (n: string) => {
+      const b = db.table(n);
+      if (n !== 'salesnav_account_eligibility') return b;
+      const failing: any = { eq: () => failing, then: (res: (v: unknown) => void) => res({ data: null, error, status: 400 }) };
+      b.update = () => failing;
+      b.insert = () => failing;
+      return b;
+    };
+  }
+  const BOUND = { code: '23514', message: 'new row for relation "salesnav_account_eligibility" violates check constraint "salesnav_account_eligibility_prior_refs_bound"' };
+  const TRIGGER = { code: '23514', hint: 'snda_new_evidence_required', message: 'SNDA eligibility: evidence_ref X was used before for this account (prior_refs)' };
+  it('Q2: the prior_refs CAP (named constraint, 23514) -> EVIDENCE_HISTORY_FULL, never WRITE_FAILED', async () => {
+    const db = await owned();
+    await rec(db, 'SN-A', 30);
+    expect(await rec(db, 'SN-Z', 30, {}, { ...deps(db), table: writeFails(db, BOUND) })).toEqual({ ok: false, error: 'EVIDENCE_HISTORY_FULL' });
+  });
+  it('Q2: the trigger\'s own 23514 (a race the pre-check missed) -> NEW_EVIDENCE_REQUIRED', async () => {
+    const db = await owned();
+    await rec(db, 'SN-A', 30);
+    expect(await rec(db, 'SN-Z', 30, {}, { ...deps(db), table: writeFails(db, TRIGGER) })).toEqual(REFUSED);
+    const fresh = await owned();                                                                    // owned, NO record: the INSERT path
+    expect(fresh.t.salesnav_account_eligibility).toHaveLength(0);
+    expect(await rec(fresh, 'SN-Y', 30, {}, { ...deps(fresh), table: writeFails(fresh, TRIGGER) })).toEqual(REFUSED);
+  });
+  it('Q2 controls: another CHECK (23514 without the bound name or the hint) and any other code stay WRITE_FAILED', async () => {
+    const db = await owned();
+    await rec(db, 'SN-A', 30);
+    const other = { code: '23514', message: 'new row for relation "salesnav_account_eligibility" violates check constraint "salesnav_account_eligibility_expiry_bound"' };
+    expect(await rec(db, 'SN-Z', 30, {}, { ...deps(db), table: writeFails(db, other) })).toEqual({ ok: false, error: 'WRITE_FAILED' });
+    expect(await rec(db, 'SN-Z', 30, {}, { ...deps(db), table: writeFails(db, { code: '57014', message: 'timeout' }) })).toEqual({ ok: false, error: 'WRITE_FAILED' });
+    // the constraint NAME is what counts: the bound's name inside another code is not the cap
+    expect(await rec(db, 'SN-Z', 30, {}, { ...deps(db), table: writeFails(db, { ...BOUND, code: '23505' }) })).toEqual({ ok: false, error: 'WRITE_FAILED' });
+  });
   it('D-3: a NEW ref with the SAME expiry is ALLOWED (restores, fresh verifiedAt)', async () => {
     const db = await owned();
     await rec(db, 'SN-OLD', 30); await rev(db);
@@ -709,6 +744,14 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
     const rec = body('salesnav_allowance_reconcile', '$fn$;');
     const recFirst = rec.search(/FROM public\.salesnav_/);
     expect(rec.slice(recFirst, recFirst + 50)).toMatch(/^FROM public\.salesnav_company_allowance_usage/);
+  });
+  it('G-SNDA-D3 Q1: in the NEW-ref branch a revoke in the same change is refused, BEFORE the prior_refs check; refusals carry the machine hint', () => {
+    const trg = sql.slice(sql.indexOf('CREATE FUNCTION public.salesnav_eligibility_stamp_trg'), sql.indexOf('$fn$;', sql.indexOf('CREATE FUNCTION public.salesnav_eligibility_stamp_trg')));
+    const newRef = trg.slice(trg.indexOf('  ELSE\n    IF NEW.revoked_by IS NOT NULL THEN'));
+    expect(newRef.length).toBeGreaterThan(0);
+    expect(newRef).toMatch(/a new evidence_ref cannot be recorded in the same change as a revoke; restore with revoked_by = NULL, or revoke separately/);
+    expect(newRef.indexOf('IF NEW.revoked_by IS NOT NULL THEN')).toBeLessThan(newRef.indexOf('NEW.evidence_ref = ANY (OLD.prior_refs)'));
+    expect((trg.match(/HINT = 'snda_new_evidence_required'/g) ?? []).length).toBe(3);             // every refusal of the rule
   });
   it('G-SNDA-D2: prior_refs - the column, its bound, and the trigger as its ONLY writer (a caller value is overwritten)', () => {
     const t = sql.slice(sql.indexOf('CREATE TABLE IF NOT EXISTS public.salesnav_account_eligibility'), sql.indexOf('COMMENT ON TABLE public.salesnav_account_eligibility'));
