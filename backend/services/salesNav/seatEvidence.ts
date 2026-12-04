@@ -51,6 +51,7 @@ export type SeatEvidenceRead = (org: string, memberId: string, deps?: SalesNavSt
 /** THE seat-evidence implementation of the port: C's read, adapted. Never throws. */
 export function seatEvidenceSubscriptionPort(
   deps: SalesNavStoreDeps = {}, read: SeatEvidenceRead = readMemberSubscriptionEligibility,
+  _decide?: (req: { organizationId: string; providerKey: string }) => Promise<unknown>,   // RED stub: wired in GREEN
 ): MemberSubscriptionEligibilityPort {
   return {
     async readMemberSubscriptionEligibility(organizationId, memberId) {

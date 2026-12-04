@@ -51,7 +51,7 @@ describe('contract: the revised allowance constants (the 300/600 company cap is 
   });
   it('the refusal words, incl. company_not_entitled (no entitlement row / revoked: fail closed)', () => {
     expect([...contract.SALESNAV_ALLOWANCE_REFUSALS]).toEqual(['exhausted', 'not_owner', 'company_not_entitled', 'company_suspended',
-      'account_suspended', 'not_eligible', 'eligibility_expired']);
+      'account_suspended', 'not_eligible', 'eligibility_expired', 'attestation_agreement_lapsed']);   // 060: a lapsed Company Admin attestation
   });
   it('the superseded company-cap constants and resolver no longer exist', () => {
     const c = contract as Record<string, unknown>;

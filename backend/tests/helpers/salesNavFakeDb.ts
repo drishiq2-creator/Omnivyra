@@ -83,7 +83,11 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
           ...payload };
         if (name !== 'salesnav_extraction_runs') delete row.id;
         // 050 (G-SNDA-D2): the eligibility trigger ALWAYS computes prior_refs ('{}' on INSERT) - a caller value is ignored
-        if (name === 'salesnav_account_eligibility') row.prior_refs = [];
+        if (name === 'salesnav_account_eligibility') {
+          row.prior_refs = [];
+          // 060: revoked_role is the server's (the revoker's role), never a caller value
+          row.revoked_role = row.revoked_by ? row.actor_role ?? null : null;
+        }
         const v = violation(name, row);
         if (v === '23505:submission_key') {
           return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "salesnav_extraction_runs_submission_key_uq"' }, status: 409 };
@@ -111,8 +115,15 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
             ? (payload && 'evidence_ref' in payload && payload.evidence_ref !== r.evidence_ref
               ? [...(r.prior_refs ?? []), r.evidence_ref] : [...(r.prior_refs ?? [])])
             : null;
+          // 060: revoked_role - stamped with the revoker's role on a revoke, kept while revoked, cleared on a restore
+          const revokedRole = name === 'salesnav_account_eligibility'
+            ? (next.revoked_by == null ? null
+              : (payload && 'evidence_ref' in payload && payload.evidence_ref !== r.evidence_ref) ? null
+              : r.revoked_by == null ? (next.actor_role ?? null) : (r.revoked_role ?? null))
+            : undefined;
           Object.assign(r, payload, name === 'salesnav_extraction_runs' ? uncertainOnClear(r, next) : {});
           if (priorRefs) r.prior_refs = priorRefs;
+          if (revokedRole !== undefined) r.revoked_role = revokedRole;
         }
         return { data: null, error: null, status: 204, count: match.length };
       }

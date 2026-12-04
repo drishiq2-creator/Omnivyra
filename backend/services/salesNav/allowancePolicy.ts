@@ -385,7 +385,7 @@ export async function revokeSeatEvidence(
 
 /** For the Super Admin panel: every member the company OWNS with its eligibility state, expiry, reference, allocation. */
 export async function listSeatEligibility(org: string, deps: SalesNavStoreDeps = {}): Promise<Array<{
-  memberId: string; state: SubscriptionEligibilityState; verifiedAt: string | null; expiresAt: string | null;
+  memberId: string; state: SubscriptionEligibilityState; mechanism: string | null; verifiedAt: string | null; expiresAt: string | null;
   evidenceRef: string | null; dailyAllocation: number | null; suspended: boolean;
 }> | 'unreadable'> {
   const table = deps.table ?? ownedDbTable;
@@ -403,7 +403,7 @@ export async function listSeatEligibility(org: string, deps: SalesNavStoreDeps =
     const acct = accounts.find((a) => a.member_id === memberId);
     out.push({
       // D-1: the read's own evidenceRef (a revoked record shows the reference that can NOT be reused, D-3)
-      memberId, state: e.state, verifiedAt: e.verifiedAt, expiresAt: e.expiresAt, evidenceRef: e.evidenceRef,
+      memberId, state: e.state, mechanism: null /* RED stub */, verifiedAt: e.verifiedAt, expiresAt: e.expiresAt, evidenceRef: e.evidenceRef,
       dailyAllocation: typeof acct?.daily_allocation === 'number' ? acct.daily_allocation : null,
       suspended: acct?.suspended === true,
     });
@@ -443,4 +443,9 @@ export async function reconcileAllowance(org: string, day: string, deps: SalesNa
     out.push({ scope: x.scope as 'member' | 'company', memberId: typeof x.member_id === 'string' ? x.member_id : null, ledgerGranted: g, counterConsumed: c, drift: d });
   }
   return out;
+}
+
+/** RED stub (060 Company Admin seat attestation): implemented in the GREEN commit. */
+export async function attestSeat(_actor: unknown, _input: unknown, _deps: unknown = {}): Promise<{ ok: false; error: 'NOT_IMPLEMENTED' }> {
+  return { ok: false, error: 'NOT_IMPLEMENTED' };
 }
