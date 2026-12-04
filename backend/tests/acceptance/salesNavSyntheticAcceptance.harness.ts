@@ -390,8 +390,7 @@ import type { FakeTpigDb } from '../helpers/fakeTpigDb';
 import { salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import { withAccountEligibility, type AccountGateDeps } from '../../services/salesNav/accountEligibilityGate';
 import { activeExtensionBinding } from '../../services/salesNav/memberBinding';
-import { readMemberSubscriptionEligibility } from '../../services/salesNav/allowancePolicy';
-import { SALESNAV_ELIGIBILITY_MECHANISM } from '../../services/salesNav/contract';
+import { seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
 import { tpigSalesNavGovernance } from '../../services/automationControlPlane/governanceTpig';
 import { agreementFromReason } from '../../services/salesNav/accountEligibilityRead';
 
@@ -414,27 +413,24 @@ export const urnOf = (member: string) => `urn:li:fsd_profile:${member}`;
 
 /**
  * Everything the suites inject. Opened ONLY here and ONLY by DI: the legal switch (LEGAL_TEST_ENV), the company flags
- * (always on), TPIG enforce mode (TPIG_TEST_ENV), the membership read (the FakeTpigDb roles), and the subscription
- * port = Agent C's REAL readMemberSubscriptionEligibility over the throwaway database, with the seat-evidence
- * mechanism authorised for THIS harness (production: AUTHORISED_SUBSCRIPTION_MECHANISMS is empty).
+ * (always on), TPIG enforce mode (TPIG_TEST_ENV) and the membership read (the FakeTpigDb roles). Integration
+ * (feat/sn-complete-20261204): the subscription port is the PRODUCTION wiring - B's seat-evidence adapter over Agent C's
+ * readMemberSubscriptionEligibility, reading the throwaway database through the injected store; the mechanism is
+ * authorised in production code (only through the adapter). The test-only adapter and the authorised-list DI are gone.
  */
 export function buildWorld(client: PgClient, tpigDb: FakeTpigDb) {
   const ext = rowsTable([]);
   const store = pgStore(client, { extensionSessions: ext.table });
   const membership = async (userId: string, orgId: string) => (tpigDb.tables.user_company_roles
     .some((r) => r.user_id === userId && r.company_id === orgId && r.status === 'active') ? 'active' as const : 'departed' as const);
-  /** TEST-ONLY adapter: C's seat-evidence read -> B's subscription port (the B/C adapter is being built elsewhere). */
-  const subscription = {
-    readMemberSubscriptionEligibility: async (org: string, member: string) => {
-      const e = await readMemberSubscriptionEligibility(org, member, store);
-      return { state: e.state, mechanism: e.mechanism, verifiedAt: e.verifiedAt, expiresAt: e.expiresAt };
-    },
-  };
+  /** THE production port (seatEvidence.ts), over the throwaway database - not a test adapter. */
+  const subscription = seatEvidenceSubscriptionPort(store);
   const flagsOn = (async () => ({ enabled: true })) as any;
   const gate = ((ctx: any, t: any) => salesNavRouteGate(ctx, t, { env: LEGAL_TEST_ENV, evaluate: flagsOn })) as typeof salesNavRouteGate;
   const legalCleared = ((t: any) => salesNavLegalCleared(t, LEGAL_TEST_ENV)) as typeof salesNavLegalCleared;
   const accountDeps: AccountGateDeps = {
-    membership, binding: activeExtensionBinding, store, subscription, authorisedMechanisms: [SALESNAV_ELIGIBILITY_MECHANISM],
+    // no `subscription` and no `authorisedMechanisms`: the gate's production defaults (the adapter over C's read)
+    membership, binding: activeExtensionBinding, store,
   };
   const tpig = tpigSalesNavGovernance({ env: TPIG_TEST_ENV as Record<string, string> });
   const governance = withAccountEligibility(tpig, accountDeps) as any;

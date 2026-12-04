@@ -16,6 +16,7 @@ import path from 'path';
 import { salesNavLegalCleared, salesNavLegalSwitch, salesNavRouteGate } from '../../services/salesNav/gate';
 import { AUTHORISED_SUBSCRIPTION_MECHANISMS } from '../../services/salesNav/accountEligibility';
 import { checkAccountEligibility, NO_SUBSCRIPTION_VERIFIER } from '../../services/salesNav/accountEligibilityGate';
+import { seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
 import { SALESNAV_ELIGIBILITY_MECHANISM } from '../../services/salesNav/contract';
 import { buildSalesNavReadiness } from '../../services/salesNav/readiness';
 import { salesNavProductionGovernance } from '../../services/automationControlPlane/executionGovernance';
@@ -52,15 +53,19 @@ describe('production configuration refuses the synthetic authorisation', () => {
     ev.check('8 Production refuses', 'LEGAL_TEST_ENV is frozen (a test-local object)', true, Object.isFrozen(LEGAL_TEST_ENV));
   });
 
-  it('the seat-evidence mechanism is NOT authorised in production: a "verified" seat is still refused by the default account gate', async () => {
-    ev.check('8 Production refuses', 'AUTHORISED_SUBSCRIPTION_MECHANISMS (production)', [], [...AUTHORISED_SUBSCRIPTION_MECHANISMS]);
-    const prod = await checkAccountEligibility(ORG, USER, { membership: ACTIVE, binding: BOUND, subscription: VERIFIED_SEAT });
-    ev.check('8 Production refuses', 'account gate, production mechanisms, a verified seat', { eligible: false, reason: 'subscription_unverified' }, { eligible: prod.eligible, reason: (prod as any).reason });
-    const noPort = await checkAccountEligibility(ORG, USER, { membership: ACTIVE, binding: BOUND });
-    ev.check('8 Production refuses', 'account gate, production port (NO_SUBSCRIPTION_VERIFIER)', { eligible: false, reason: 'subscription_unverified' }, { eligible: noPort.eligible, reason: (noPort as any).reason });
-    ev.check('8 Production refuses', 'the production default port answers', { state: 'unverified', mechanism: null }, await NO_SUBSCRIPTION_VERIFIER.readMemberSubscriptionEligibility(ORG, MEMBER));
-    const control = await checkAccountEligibility(ORG, USER, { membership: ACTIVE, binding: BOUND, subscription: VERIFIED_SEAT, authorisedMechanisms: [SALESNAV_ELIGIBILITY_MECHANISM] });
-    ev.check('8 Production refuses', 'CONTROL: the same seat under the harness DI is eligible', true, control.eligible);
+  it('integration (CT/G ruling): seat evidence is authorised ONLY through the adapter over C\'s read - a hand-built "verified" is refused; no record is refused', async () => {
+    ev.check('8 Production refuses', 'AUTHORISED_SUBSCRIPTION_MECHANISMS (production) = the Super Admin seat evidence only', [SALESNAV_ELIGIBILITY_MECHANISM], [...AUTHORISED_SUBSCRIPTION_MECHANISMS]);
+    const forged = await checkAccountEligibility(ORG, USER, { membership: ACTIVE, binding: BOUND, subscription: VERIFIED_SEAT });
+    ev.check('8 Production refuses', 'account gate, a HAND-BUILT verified answer (not from the adapter)', { eligible: false, reason: 'subscription_unverified' }, { eligible: forged.eligible, reason: (forged as any).reason });
+    // the production default port over a database with NO seat record (an empty table double: no live client)
+    const empty = { table: () => { const q: any = { select: () => q, eq: () => q, limit: async () => ({ data: [], error: null, status: 200 }) }; return q; } } as any;
+    const noRecord = await checkAccountEligibility(ORG, USER, { membership: ACTIVE, binding: BOUND, store: empty });
+    ev.check('8 Production refuses', 'account gate, the production port, NO seat record', { eligible: false, reason: 'subscription_unverified' }, { eligible: noRecord.eligible, reason: (noRecord as any).reason });
+    ev.check('8 Production refuses', 'NO_SUBSCRIPTION_VERIFIER (opt-out port) still answers unverified', { state: 'unverified', mechanism: null }, await NO_SUBSCRIPTION_VERIFIER.readMemberSubscriptionEligibility(ORG, MEMBER));
+    // CONTROL: a valid record read through the production adapter is eligible
+    const valid = { table: () => { const q: any = { select: () => q, eq: () => q, limit: async () => ({ data: [{ mechanism: SALESNAV_ELIGIBILITY_MECHANISM, evidence_ref: 'SYNTH-SEAT-CTRL', verified_at: new Date(Date.now() - 60_000).toISOString(), expires_at: new Date(Date.now() + 86400_000).toISOString(), revoked_at: null }], error: null, status: 200 }) }; return q; } } as any;
+    const control = await checkAccountEligibility(ORG, USER, { membership: ACTIVE, binding: BOUND, subscription: seatEvidenceSubscriptionPort(valid) });
+    ev.check('8 Production refuses', 'CONTROL: a valid seat record through the production adapter is eligible', true, control.eligible);
   });
 
   it('the production governance (TPIG off) closes even an OPEN provider gate', async () => {

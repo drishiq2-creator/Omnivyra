@@ -23,6 +23,12 @@ const mockActor = { user: '' };
 let mockCat: unknown = null;
 
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
+// CT SAFETY ruling: the server gate requires a FINAL notice; the repository's is a placeholder. TEST ONLY (as the
+// Chrome suite does at its step C): the same version and text, its wording status treated as final.
+jest.mock('../../services/salesNav/restrictionAck', () => {
+  const actual = jest.requireActual('../../services/salesNav/restrictionAck');
+  return { ...actual, SALESNAV_RESTRICTION_ACK: { ...actual.SALESNAV_RESTRICTION_ACK, status: 'final' } };
+});
 jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: (t: string) => { if (/^salesnav_/.test(t)) throw new Error(`harness tripwire: ${t} via the default client`); return mockTpig.table(t); },
   ownedDbRpc: (fn: string, args: Record<string, unknown>) => { if (/^salesnav_/.test(fn)) throw new Error(`harness tripwire: ${fn}`); return mockTpig.rpc(fn, args); },
@@ -240,7 +246,8 @@ describePg('SN synthetic acceptance - MANAGED PLAYWRIGHT engine, fake browser dr
     const normalizedOnly = recs.map((r) => ({ id: r.recordId, person: r.normalized.person, account: r.normalized.account }));
     ev.put('pwNormalizedDigest', normalizedOnly.length);
     const after = await allowanceStatusToday(ids.ORG, ids.M_EXT, w.store);
-    ev.check('7 Playwright', 'allowance consumed (2 page reservations x 25)', 50, after === 'unreadable' ? null : after.memberConsumed);
+    // harness gap 3 (CT): charged per contact IMPORTED, not per page read (was 50)
+    ev.check('7 Playwright', 'allowance consumed = contacts imported', DISTINCT_LEADS, after === 'unreadable' ? null : after.memberConsumed);
   });
 
   it('7c. re-submission through Playwright: nothing imported twice, run-1 provenance kept', async () => {

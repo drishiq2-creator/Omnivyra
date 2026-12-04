@@ -128,7 +128,8 @@ function uiDeps(): SalesNavUiDeps {
     }) as any }),
     readiness: { env: { ...LEGAL_TEST_ENV, ...TPIG_TEST_ENV }, rpaLoginDisabled: true },
     eligibility: {
-      membership: w.membership, subscription: w.subscription, authorisedMechanisms: [SALESNAV_ELIGIBILITY_MECHANISM], env: LEGAL_TEST_ENV,
+      // integration: no subscription / authorised-list DI - the read's production default port (C's seat evidence)
+      membership: w.membership, env: LEGAL_TEST_ENV,
       gate: w.gate, agreement: w.agreement, oauth: async () => 'not_connected' as const,
       revocation: { strongestWatermark: async () => null, userRevokedAfter: async () => null } as any,
     },
@@ -317,7 +318,13 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     const s0 = await checklist('C0. Extension paired, account bound, notice acknowledged - the REPOSITORY notice is still a placeholder');
     ev.check('1 Onboarding', 'with the repository (placeholder) notice: agreement step', 'unavailable', statusOf(s0, 'agreement_accepted'));
     ev.check('1 Onboarding', 'with the repository (placeholder) notice: submission OFF', false, s0.submissionEnabled);
+    // CT SAFETY ruling: with the PLACEHOLDER notice the SERVER gate refuses too (not only the checklist), even with the
+    // legal switch open in the test env and the notice acknowledged at its version
+    ev.check('3 Eligibility', 'server gate with the placeholder notice (legal open in the TEST env, notice acknowledged)',
+      { allowed: false, reason: 'notice_not_final' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
     mockNotice.v = { ...mockNotice.v, status: 'final' };          // TEST ONLY: the notice wording treated as final (same version and text)
+    ev.check('3 Eligibility', 'CONTROL: server gate with the notice marked final (TEST ONLY)',
+      { allowed: true, reason: 'cleared' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
     const s1 = await checklist('C. Same, with the notice wording marked final (TEST ONLY); no seat evidence yet');
     ev.check('1 Onboarding', 'notice final (TEST ONLY): agreement step', 'complete', statusOf(s1, 'agreement_accepted'));
     ev.check('1 Onboarding', 'before seat evidence: subscription step is not passing', true, !['complete', 'reported'].includes(String(statusOf(s1, 'subscription_eligibility'))));
@@ -466,7 +473,8 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     // allowance consumed by this run vs the 150 allowance
     const after = await allowance(ids.USER);
     ev.put('allowanceAfterRun1', after);
-    ev.check('6 PI results', 'allowance consumed by run 1 (2 page reservations x 25)', 50, 150 - Number(after.member_remaining_today));
+    // harness gap 3 (CT): charged per contact IMPORTED (the records handed to PI ingest), not per page read (was 50)
+    ev.check('6 PI results', 'allowance consumed by run 1 = contacts imported', DISTINCT_LEADS, 150 - Number(after.member_remaining_today));
   });
 
   let run2 = '';
