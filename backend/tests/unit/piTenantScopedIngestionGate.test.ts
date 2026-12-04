@@ -348,7 +348,8 @@ describe('G. the surrounding contract is unchanged', () => {
       expect(src).toContain('PROSPECT_INGEST');
       // Round 30B: csv resolves the WIZARD gate, which wraps this tenant gate (pinned below) - the tenant gate is
       // still evaluated for csv, just through resolveProspectImportGate.
-      expect(src).toContain(r === 'csv' ? 'resolveProspectImportGate' : 'resolveLeadIngestionGate');
+      // D-7 (2026-12-03): manual and crm now resolve the same wizard gate as csv.
+      expect(src).toContain('resolveProspectImportGate');
     }
   });
 
@@ -373,7 +374,7 @@ describe('G. the surrounding contract is unchanged', () => {
       const member = src.indexOf('enforceCompanyAccess({');
       const cap = src.indexOf('requireCapability(req, res, {');
       // Round 30B: csv's tenant gate is the wizard gate (it wraps resolveLeadIngestionGate - pinned above).
-      const tenant = src.indexOf(r === 'csv' ? 'resolveProspectImportGate(companyId)' : 'resolveLeadIngestionGate(companyId)');
+      const tenant = src.indexOf('resolveProspectImportGate(companyId');
       // kill switch → membership → capability → tenant flag
       expect(kill).toBeGreaterThan(-1);
       expect(member).toBeGreaterThan(kill);

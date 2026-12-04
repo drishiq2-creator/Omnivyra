@@ -7,6 +7,16 @@
  *   3. the tenant's own `prospect_import` flag (featureFlagService; no row = OFF), flipped per pilot company with
  *      that service's activation/rollback audit.
  * Who turns it on: the owner, per pilot company, after the 0000..0007 apply (the ask goes to the owner via cb).
+ *
+ * Callers: the wizard's mapping routes, and every bulk ingestion route - /csv (round 30B, decision 6) and /manual and
+ * /crm (D-7, owner decision 2026-12-03: prospect_import controls bulk import of any kind). One helper, not one per route.
+ *
+ * DECOUPLED (owner decision 2026-12-03): /manual and /crm pass `{ requireSchemaReady: false }`, which skips step 2
+ * ONLY - steps 1 and 3 (and every fail-closed rule) are the same code path. The manual/crm write path touches no
+ * object that only 20270211000000..07 create (evidence: d7PiLdbIndependence.test.ts), so the switch says nothing
+ * about whether they can run. Those migrations were applied to Production on 2026-11-21; the switch is simply not
+ * turned on yet, and requiring it here would only close /manual and /crm for everyone until it is.
+ * The wizard routes and /csv keep the default (true): the wizard's mapping profiles ARE PI-LDB objects.
  */
 import { evaluateFeatureFlag } from '../featureFlagService';
 import { isPiLdbSchemaReady } from '../leadIntelligence/piLdbSchemaReady';
@@ -16,17 +26,30 @@ export const PROSPECT_IMPORT_FLAG_KEY = 'prospect_import';
 
 export interface ProspectImportGateDecision { allowed: boolean; reason: string }
 
+/**
+ * Review F-5 - the tenant-facing text for a CLOSED import gate. `schema_not_ready`
+ * is a platform switch, not the company's flag: telling a company that holds
+ * `prospect_import` that import "is not enabled" would send them to the wrong owner.
+ */
+export const PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE =
+  "Prospect import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.";
+export function prospectImportClosedMessage(reason: string): string {
+  return reason === 'schema_not_ready' ? PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE : 'Prospect import is not enabled.';
+}
+
 export async function resolveProspectImportGate(
   organizationId: string | null | undefined,
   deps: {
     ingestionGate?: typeof resolveLeadIngestionGate;
     schemaReady?: () => boolean;
     evaluate?: typeof evaluateFeatureFlag;
+    /** Default TRUE. False skips the PI-LDB schema switch (step 2) only - see the header. */
+    requireSchemaReady?: boolean;
   } = {},
 ): Promise<ProspectImportGateDecision> {
   const ingestion = await (deps.ingestionGate ?? resolveLeadIngestionGate)(organizationId);
   if (!ingestion.allowed) return { allowed: false, reason: `ingestion:${ingestion.reason}` };
-  if (!(deps.schemaReady ?? isPiLdbSchemaReady)()) return { allowed: false, reason: 'schema_not_ready' };
+  if (deps.requireSchemaReady !== false && !(deps.schemaReady ?? isPiLdbSchemaReady)()) return { allowed: false, reason: 'schema_not_ready' };
   try {
     const result = await (deps.evaluate ?? evaluateFeatureFlag)({
       organizationId: String(organizationId),
