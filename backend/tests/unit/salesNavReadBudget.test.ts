@@ -39,10 +39,11 @@ const row = (o: Record<string, unknown>) => ({ data: [{ replayed: false, refusal
 function ledgerRpc(opts: { allowance?: number; companyAllowance?: number } = {}) {
   const ledger = new Map<string, number>();
   const memberUsed = new Map<string, number>();
-  const state = { companyUsed: 0, allowance: opts.allowance ?? 150, companyAllowance: opts.companyAllowance ?? opts.allowance ?? 150, refusal: null as string | null };
+  const state = { companyUsed: 0, allowance: opts.allowance ?? 150, companyAllowance: opts.companyAllowance ?? opts.allowance ?? 150, refusal: null as string | null, statusDown: false };
   const remainingFor = (m: string) => Math.max(0, Math.min(state.allowance - (memberUsed.get(m) ?? 0), state.companyAllowance - state.companyUsed));
   const fn = jest.fn(async (name: string, a: any) => {
     if (name === STATUS) {
+      if (state.statusDown) return { data: null, error: { message: 'status down' }, status: 500 };
       const mu = memberUsed.get(a.p_member_id) ?? 0;
       return { data: [{ eligibility: 'verified', member_allowance: state.allowance, member_consumed: mu, member_remaining: state.allowance - mu,
         company_allowance: state.companyAllowance, company_consumed: state.companyUsed, company_remaining: state.companyAllowance - state.companyUsed,
@@ -334,5 +335,61 @@ describe('the Playwright engine path (driveRunUnderLease) behaves the same', () 
     const w = await world(60, true);
     expect(w.read()).toBe(60);
     expect(w.ledger.charged()).toBe(60);
+  });
+});
+
+/**
+ * G condition C-1 (review of d4d22612e): /pages RE-CHECKS the account and the company. The page was reserved (and
+ * charged) at /next; a suspension, a revoked entitlement or an expired / revoked seat that lands between /next and
+ * /pages must stop the import. ONE read of 050 salesnav_allowance_status after governance, before the screen:
+ *   a refusal word -> the run closes refused/gate_closed (reason allowance_<word>), NOTHING is imported;
+ *   unreadable     -> 503, nothing imported, the run stays running; the re-post charges nothing (no reserve at /pages;
+ *                     the page's key was spent at /next);
+ *   no remaining   -> NOT a refusal: 'exhausted' is only ever the reserve's word, and this page's read was already
+ *                     reserved and charged - refusing to import it would lose a read that was paid for.
+ */
+describe('C-1: /pages re-checks suspension and entitlement before anything is imported', () => {
+  it.each(['account_suspended', 'company_not_entitled', 'company_suspended', 'not_eligible', 'eligibility_expired', 'not_owner'])(
+    '%s between /next and /pages -> nothing imported, the run closed refused/gate_closed', async (word) => {
+      const e = await env();
+      expect((await next(e))._json).toMatchObject({ command: 'read', maxLeads: 25 });   // reserved while allowed
+      e.rpc.state.refusal = word;                                                       // then suspended / revoked
+      const r = await submit(e, 0, pageLeads('r', 0, 10), true);
+      expect(r._json).toMatchObject({ error: 'GATE_CLOSED', closed: true, code: 'gate_closed', reason: `allowance_${word}` });
+      expect(e.ingested).toHaveLength(0);
+      expect(e.run()).toMatchObject({ status: 'refused', status_code: 'gate_closed' });
+      expect(e.rpc.charged()).toBe(25);                                                 // the read stays charged once
+    });
+  it('an UNREADABLE status -> 503, nothing imported, the run stays running; the re-post imports and is charged ONCE in total', async () => {
+    const e = await env();
+    await next(e);
+    e.rpc.state.statusDown = true;
+    const r = await submit(e, 0, pageLeads('u', 0, 10), true);
+    expect(r._status).toBe(503);
+    expect(r._json).toMatchObject({ error: 'ALLOWANCE_UNREADABLE' });
+    expect(e.ingested).toHaveLength(0);
+    expect(e.run()).toMatchObject({ status: 'running', pending_page_index: 0 });
+    e.rpc.state.statusDown = false;
+    const again = await submit(e, 0, pageLeads('u', 0, 10), true);
+    expect(again._status).toBe(200);
+    expect(e.ingested).toHaveLength(10);
+    expect(e.rpc.reserves()).toHaveLength(1);                                           // no reserve at /pages, ever
+    expect(e.rpc.charged()).toBe(25);
+  });
+  it('CONTROL: a normal page - the status is read once at /pages and the page is imported', async () => {
+    const e = await env();
+    await next(e);
+    const statusCallsBefore = e.rpc.fn.mock.calls.filter((c) => c[0] === STATUS).length;
+    expect((await submit(e, 0, pageLeads('n', 0, 10), true))._status).toBe(200);
+    expect(e.rpc.fn.mock.calls.filter((c) => c[0] === STATUS).length - statusCallsBefore).toBe(1);
+    expect(e.ingested).toHaveLength(10);
+  });
+  it('no remaining allowance at /pages is NOT a refusal: the page was reserved and read - it is imported', async () => {
+    const e = await env({ allowance: 25 });
+    await next(e);                                                                      // 25 of 25 reserved
+    const r = await submit(e, 0, pageLeads('z', 0, 25), true);
+    expect(r._status).toBe(200);
+    expect(e.ingested).toHaveLength(25);
+    expect(e.run()).toMatchObject({ status: 'running' });
   });
 });

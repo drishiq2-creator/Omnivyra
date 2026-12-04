@@ -46,7 +46,7 @@ import { evaluateExecutionGovernance, type SalesNavGovernance } from '../automat
 import { validatePageEnvelope } from '../browserSecurity/pageReadResult';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
-  claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
+  allowanceStatusToday, claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
   releasePageSubmission, reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow,
   type SalesNavStoreDeps,
 } from './store';
@@ -317,7 +317,7 @@ export async function submitPage(
   };
   // 89 (R4): a refusal that ENDS the run says so EXPLICITLY - extra.closed is whether the close actually APPLIED (a
   // failed close write leaves the run running, and an inferred "it has a code, so it closed" would then be wrong).
-  const closeWith = async (status: 'refused' | 'unknown', code: string, http: number, error: string): Promise<SubmitResult> => {
+  const closeWith = async (status: 'refused' | 'unknown', code: string, http: number, error: string, reason?: string): Promise<SubmitResult> => {
     let closed: boolean;
     if (status === 'unknown') {
       const r = await recordSalesNavPage(ctx, { runId: run.id, pageIndex: run.next_page_index, outcome: 'unknown', hasNextPage: null,
@@ -327,7 +327,7 @@ export async function submitPage(
     } else {
       closed = (await closeSalesNavRun(ctx, { runId: run.id, status, code, fence: lease }, store)) === 'ok';
     }
-    return { kind: 'refusal', http, error, extra: { closed, code, run: await view() } };
+    return { kind: 'refusal', http, error, extra: { closed, code, ...(reason ? { reason } : {}), run: await view() } };
   };
 
   if (canonicalMemberId(input.attestedMemberId) !== run.member_id) return closeWith('refused', 'member_mismatch', 409, 'MEMBER_MISMATCH');
@@ -374,6 +374,20 @@ export async function submitPage(
     return { kind: 'refusal', http: 503, error: 'GOVERNANCE_UNREADABLE', extra: { reason: gov.reason } };
   }
   if (gov.decision !== 'open') return closeWith('refused', 'gate_closed', 403, 'GATE_CLOSED');
+
+  // G condition C-1 (review of d4d22612e): the page's read was reserved (and charged) at /next; a suspension, a revoked
+  // company entitlement or a revoked / expired seat that landed since must stop the IMPORT. ONE read of 050
+  // salesnav_allowance_status (read only), after governance and before anything is screened or ingested:
+  //   a refusal word -> close refused/gate_closed (reason allowance_<word>), import NOTHING;
+  //   unreadable     -> 503, import nothing, write nothing; the re-post is uncharged (/pages never reserves - the
+  //                     page's key was spent at /next);
+  //   no remaining   -> NOT a refusal (the status has no 'exhausted' word: that is the reserve's): this page was already
+  //                     reserved and read within the allowance, so it is imported.
+  const allowanceNow = await allowanceStatusToday(ctx.organizationId, run.member_id, store);
+  if (allowanceNow === 'unreadable') return { kind: 'refusal', http: 503, error: 'ALLOWANCE_UNREADABLE' };
+  if (allowanceNow.refusal && allowanceNow.refusal !== 'exhausted') {
+    return closeWith('refused', 'gate_closed', 403, 'GATE_CLOSED', `allowance_${allowanceNow.refusal}`);
+  }
 
   // validate every lead (the landed original fromWire: never store a /sales/ URL or credentials)
   const capturedAt = now.toISOString();

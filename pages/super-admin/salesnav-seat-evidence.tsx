@@ -118,7 +118,7 @@ export default function SalesNavSeatEvidencePage() {
           <strong>Global allowance policy (every company)</strong>{' '}
           <span style={{ fontWeight: 600 }}>
             {policy.state === 'set'
-              ? `default ${policy.defaultDaily} / max ${policy.maxDaily} contacts per eligible account per day (since ${policy.effectiveFrom ? new Date(policy.effectiveFrom).toLocaleString() : '-'})`
+              ? `default ${policy.defaultDaily} / max ${policy.maxDaily} contacts READ per eligible account per day (since ${policy.effectiveFrom ? new Date(policy.effectiveFrom).toLocaleString() : '-'})`
               : 'No policy row is set: the database applies 200 per account per day (default 200 / max 200).'}
           </span>
           <p style={{ color: '#666', margin: '6px 0' }}>
@@ -137,10 +137,10 @@ export default function SalesNavSeatEvidencePage() {
         <div style={{ border: '1px solid #e3e3e8', borderRadius: 8, padding: 12, margin: '12px 0' }}>
           <strong>Company entitlement</strong>{' '}
           <span style={{ color: entitlement.state === 'entitled' ? '#16794a' : '#9a1f1f', fontWeight: 600 }}>
-            {entitlement.state === 'entitled' ? `${entitlement.entitlementDaily} contacts per day${entitlement.suspended ? ' (suspended)' : ''}` : 'not entitled - this company reads nothing'}
+            {entitlement.state === 'entitled' ? `${entitlement.entitlementDaily} contacts READ per day${entitlement.suspended ? ' (suspended)' : ''}` : 'not entitled - this company reads nothing'}
           </span>
           <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
-            <input type="number" min={0} max={100000} placeholder="contacts per day" value={entDraft} onChange={(e) => setEntDraft(e.target.value)}
+            <input type="number" min={0} max={100000} placeholder="contacts READ per day" value={entDraft} onChange={(e) => setEntDraft(e.target.value)}
               style={{ width: 160, padding: '4px 8px' }} />
             <button disabled={busy === 'company' || entDraft.trim() === ''} onClick={() => entitlementAct('set_entitlement')}>
               {entitlement.state === 'entitled' ? 'Update' : 'Set'} entitlement

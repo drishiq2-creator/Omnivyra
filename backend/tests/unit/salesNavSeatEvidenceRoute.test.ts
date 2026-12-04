@@ -294,3 +294,14 @@ describe('integration 2026-12-04 (owner): the Super Admin GLOBAL ALLOWANCE POLIC
     expect(src).toMatch(/useState\('200'\)/);
   });
 });
+
+describe('G C-2 (owner D-1: the daily READ limit IS the allowance): the panel says contacts READ per day', () => {
+  it('policy, entitlement and the entitlement input all say READ; no "contacts per day" wording is left', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const src: string = require('fs').readFileSync(require('path').join(__dirname, '..', '..', '..', 'pages', 'super-admin', 'salesnav-seat-evidence.tsx'), 'utf8');
+    expect(src).toMatch(/contacts READ per eligible account per day/);               // the central policy line
+    expect(src).toMatch(/\$\{entitlement\.entitlementDaily\} contacts READ per day/);  // the company entitlement
+    expect(src).toMatch(/placeholder="contacts READ per day"/);                       // the entitlement input
+    expect(src).not.toMatch(/contacts per (eligible account per )?day/);
+  });
+});
