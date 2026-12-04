@@ -173,8 +173,16 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
 
   // ---- F7 (G) + Control Tower refinement: the idempotency key covers ONE in-flight attempt ----------------------
   /** A tiny server ledger: accept by key (replay = same key), withdraw, and a governance view of the NEWEST row. */
-  function ledgerServer(opts: { loseFirstAccept?: boolean; hideUntilSecondAccept?: boolean; alwaysReplayWithdrawn?: boolean } = {}) {
-    const rows: Array<{ id: string; key: string; revoked: boolean; visible: boolean }> = [];
+  function ledgerServer(opts: {
+    loseFirstAccept?: boolean; hideUntilSecondAccept?: boolean; alwaysReplayWithdrawn?: boolean;
+    /** N4: the real RPC refuses a used key whose payload differs (idempotency_conflict). */
+    conflictOnBodyChange?: boolean;
+    /** N4: governance reads fail (500) while this answers true. */
+    governanceDown?: () => boolean;
+    /** N4 control: the FIRST accept is refused definitively (nothing written). */
+    refuseFirstWith?: { status: number; code: string };
+  } = {}) {
+    const rows: Array<{ id: string; key: string; revoked: boolean; visible: boolean; body?: string }> = [];
     const keys: string[] = [];
     let n = 0;
     let agreementReads = 0;
@@ -187,16 +195,21 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     if (opts.alwaysReplayWithdrawn) rows.push({ id: '66666666-6666-4666-8666-666666666666', key: 'old-key', revoked: true, visible: true });
     serve({
       'GET /api/salesnav/setup': json(200, noticeOkSetup),
-      'GET /api/integration-governance/agreements': () => { agreementReads += 1; return json(200, agreementsBody(agreement(), view())); },
+      'GET /api/integration-governance/agreements': () => { agreementReads += 1; return opts.governanceDown?.() ? json(500, { error: 'x' }) : json(200, agreementsBody(agreement(), view())); },
       'GET /api/integration-governance/history': () => json(200, historyBody([...rows].reverse().filter((r) => r.visible).map(entry))),
       'POST /api/integration-governance/accept': (_u: string, init: { body: string }) => {
-        const key = JSON.parse(init.body).idempotencyKey as string;
+        const parsed = JSON.parse(init.body) as Record<string, unknown>;
+        const key = parsed.idempotencyKey as string;
+        const { idempotencyKey: _k, ...payload } = parsed;
+        const bodyNoKey = JSON.stringify(payload);
         keys.push(key);
+        if (opts.refuseFirstWith && keys.length === 1) return json(opts.refuseFirstWith.status, { error: 'x', code: opts.refuseFirstWith.code });
         if (opts.alwaysReplayWithdrawn) return json(200, { consentRecordId: rows[0].id, documentId: 'd', replayed: true });
         const prior = rows.find((r) => r.key === key);
+        if (prior && opts.conflictOnBodyChange && prior.body !== bodyNoKey) return json(409, { error: 'x', code: 'idempotency_conflict' });
         if (prior) { prior.visible = true; return json(200, { consentRecordId: prior.id, documentId: 'd', replayed: true }); }
         n += 1;
-        const row = { id: `77777777-7777-4777-8777-${String(n).padStart(12, '0')}`, key, revoked: false, visible: !(opts.hideUntilSecondAccept && n === 1) };
+        const row = { id: `77777777-7777-4777-8777-${String(n).padStart(12, '0')}`, key, revoked: false, visible: !(opts.hideUntilSecondAccept && n === 1), body: bodyNoKey };
         rows.push(row);
         if (opts.loseFirstAccept && n === 1) return json(503, { error: 'x' });          // recorded, answer lost
         return json(201, { consentRecordId: row.id, documentId: 'd', replayed: false });
@@ -220,6 +233,111 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     fireEvent.click(screen.getByTestId('sn-agreement-authority-confirm'));
   }
   const clickAccept = async () => { await act(async () => { fireEvent.click(screen.getByTestId('sn-agreement-accept')); }); };
+
+  it('N4: landed-but-lost accept, re-read FAILS, admin edits and retries -> 409 idempotency_conflict -> the key is KEPT -> still ONE row', async () => {
+    let down = false;
+    const srv = ledgerServer({ loseFirstAccept: true, conflictOnBodyChange: true, governanceDown: () => down });
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    down = true;
+    await clickAccept();                                                          // lands, answer lost; re-read fails
+    expect(await screen.findByTestId('sn-agreement-error')).toHaveTextContent(/couldn.t confirm/i);
+    fireEvent.change(screen.getByTestId('sn-agreement-your-name'), { target: { value: 'Ada B. Admin' } }); // the admin edits
+    await clickAccept();                                                          // same key, different payload -> 409
+    expect(srv.keys).toHaveLength(2);
+    expect(srv.keys[1]).toBe(srv.keys[0]);
+    expect(screen.getByTestId('sn-agreement-error')).toHaveTextContent(/may already be recorded|couldn.t confirm/i);
+    await clickAccept();                                                          // and again: STILL the same key
+    expect(srv.keys).toHaveLength(3);
+    expect(new Set(srv.keys).size).toBe(1);
+    expect(srv.rows).toHaveLength(1);                                             // never a second acceptance
+    down = false;                                                                 // governance recovers: shown from the server
+    fireEvent.click(screen.getByTestId('sn-onboarding-check-again'));
+    await waitFor(() => expect(status('agreement_accepted')).toBe('complete'));
+  });
+
+  it('N4 CONTROL: a DEFINITE non-landed refusal (409 stale_text) clears the key, so the next attempt is new', async () => {
+    const srv = ledgerServer({ refuseFirstWith: { status: 409, code: 'stale_text' } });
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    await clickAccept();
+    expect(await screen.findByTestId('sn-agreement-error')).toHaveTextContent(/changed while you were reading/i);
+    await clickAccept();
+    expect(srv.keys).toHaveLength(2);
+    expect(srv.keys[1]).not.toBe(srv.keys[0]);
+    await waitFor(() => expect(status('agreement_accepted')).toBe('complete'));
+    expect(srv.rows).toHaveLength(1);
+  });
+
+  it('N4: a DONE answer whose re-read fails keeps the key: a retry replays instead of writing a second row', async () => {
+    let down = false;
+    const srv = ledgerServer({ governanceDown: () => down });
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    down = true;
+    await clickAccept();                                                          // 201, but the re-read fails
+    expect(await screen.findByTestId('sn-agreement-error')).toBeInTheDocument();
+    await clickAccept();
+    expect(srv.keys[1]).toBe(srv.keys[0]);
+    expect(srv.rows).toHaveLength(1);
+  });
+
+  it('N2 (K2): a withdrawal made in ANOTHER tab changes the slot: the old pending key is not reused, a NEW row is written', async () => {
+    let down = false;
+    const srv = ledgerServer({ loseFirstAccept: true, governanceDown: () => down });
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    down = true;
+    await clickAccept();                                                          // landed, answer lost, re-read fails: key K kept
+    expect(await screen.findByTestId('sn-agreement-error')).toHaveTextContent(/couldn.t confirm/i);
+    srv.rows[0].revoked = true;                                                   // another tab withdraws that row
+    down = false;
+    fireEvent.click(screen.getByTestId('sn-onboarding-check-again'));
+    await waitFor(() => expect(status('agreement_accepted')).toBe('action_needed'));
+    await clickAccept();                                                          // deliberate re-acceptance
+    expect(srv.keys).toHaveLength(2);
+    expect(srv.keys[1]).not.toBe(srv.keys[0]);
+    expect(srv.rows).toHaveLength(2);
+    expect(srv.rows[1].revoked).toBe(false);
+    await waitFor(() => expect(status('agreement_accepted')).toBe('complete'));
+  });
+
+  it('N2 (K3): a stale pending key for ANOTHER company or another text hash is never sent for this company/version', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const client = require('../../../components/prospects/salesnav/onboarding/onboardingClient');
+    const OTHER = '99999999-2222-4333-8444-555555555555';
+    const otherCompany = client.attemptKey({ companyId: OTHER, version: 'synthetic-sn-1', textSha256: SHA, withdrawnConsentId: null });
+    const otherHash = client.attemptKey({ companyId: COMPANY, version: 'synthetic-sn-1', textSha256: 'e'.repeat(64), withdrawnConsentId: null });
+    const otherVersion = client.attemptKey({ companyId: COMPANY, version: 'synthetic-sn-0', textSha256: SHA, withdrawnConsentId: null });
+    const srv = ledgerServer();
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    await clickAccept();
+    expect(srv.keys).toHaveLength(1);
+    expect([otherCompany, otherHash, otherVersion]).not.toContain(srv.keys[0]);
+    // CONTROL: the same slot does return the same key (so the assertion above is about the slot, not randomness)
+    expect(client.attemptKey({ companyId: OTHER, version: 'synthetic-sn-1', textSha256: SHA, withdrawnConsentId: null })).toBe(otherCompany);
+  });
+
+  it('N2 (K5): a withdrawal through the history clears every pending attempt of THIS company only', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const client = require('../../../components/prospects/salesnav/onboarding/onboardingClient');
+    const OTHER = '99999999-2222-4333-8444-555555555555';
+    const srv = ledgerServer();
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    await clickAccept();
+    await waitFor(() => expect(status('agreement_accepted')).toBe('complete'));
+    const mine = client.attemptKey({ companyId: COMPANY, version: 'synthetic-sn-0', textSha256: SHA, withdrawnConsentId: null });
+    const theirs = client.attemptKey({ companyId: OTHER, version: 'synthetic-sn-1', textSha256: SHA, withdrawnConsentId: null });
+    await act(async () => { fireEvent.click(screen.getByTestId(`sn-agreement-withdraw-${srv.rows[0].id}`)); });
+    await waitFor(() => expect(status('agreement_accepted')).toBe('action_needed'));
+    expect(client.attemptKey({ companyId: COMPANY, version: 'synthetic-sn-0', textSha256: SHA, withdrawnConsentId: null })).not.toBe(mine);
+    // CONTROL: another company's pending attempt is untouched
+    expect(client.attemptKey({ companyId: OTHER, version: 'synthetic-sn-1', textSha256: SHA, withdrawnConsentId: null })).toBe(theirs);
+    (window.confirm as jest.Mock).mockRestore?.();
+  });
 
   it('F7(a): unknown answer, CLOSE the panel, reopen, accept -> the same key -> exactly ONE acceptance row; governance re-read after unknown', async () => {
     const srv = ledgerServer({ loseFirstAccept: true, hideUntilSecondAccept: true });
