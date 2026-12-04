@@ -104,7 +104,7 @@ export async function allocationHandler(req: NextApiRequest, res: NextApiRespons
       const ent = await readCompanyEntitlement(companyId, store);
       if (ent.state === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
       if (ent.state !== 'entitled') return res.status(409).json({ error: 'COMPANY_NOT_ENTITLED' });
-      if (v > (ent.entitlementDaily as number)) return res.status(400).json({ error: 'OUT_OF_BOUNDS' });
+      if ((v as number) > (ent.entitlementDaily as number)) return res.status(400).json({ error: 'OUT_OF_BOUNDS' });
     }
     const r = await setAccountAllocation(actor, { organizationId: companyId, memberId, dailyAllocation: v as number | null }, store);
     if (r.ok !== true) return res.status(STATUS[r.error] ?? 500).json({ error: r.error });
