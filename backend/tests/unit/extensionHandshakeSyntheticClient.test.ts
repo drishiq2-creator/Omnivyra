@@ -90,6 +90,9 @@ async function mockRpc(fn: string, args: Record<string, any>) {
   return { data: null, error: { code: '42883', message: `function ${fn} does not exist` } };
 }
 
+// Server-side revocation is exercised in extensionSessionRevocation.test.ts; here nothing is revoked.
+jest.mock('../../services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
+jest.mock('@/backend/services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => mockFrom(t), rpc: (f: string, a: any) => mockRpc(f, a) } }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 // The web app's cookie authentication is not under test: enforceCompanyAccess ADMITS the principal named by the

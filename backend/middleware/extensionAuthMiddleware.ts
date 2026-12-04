@@ -22,6 +22,8 @@ import {
 import { supabase } from '@/backend/db/supabaseClient';
 import { capturedRawBody } from './extensionRawBody';
 import { checkExtensionMembership } from '@/backend/services/extensionMembershipService';
+import { checkExtensionSessionRevocation, supabaseRevocationPorts } from '@/backend/services/extensionSessionRevocation';
+import { sessionIssuedAt } from '@/backend/services/extensionSessionService';
 
 /** validate's 403 body text; core/authBridge.js VALIDATE_DEAD_403 maps exactly this string to ORG_ACCESS_REVOKED. */
 export const EXTENSION_ACCESS_DENIED_ERROR = 'Access denied to organization';
@@ -100,12 +102,14 @@ export function isReportOutcomeRequest(path: string, body: unknown): boolean {
 export type ExtensionAuthOptions = { membership?: 'required' | 'report-outcome' };
 /** 'active': membership holds. 'report-only': only an outcome report for work this session already holds. */
 export type ExtensionAuthMembership = 'active' | 'report-only';
+/** Why a session is report-only (G-6: routes report SESSION_REVOKED, not MEMBERSHIP_INACTIVE, for a revocation). */
+export type ExtensionReportOnlyReason = 'membership_inactive' | 'session_revoked' | 'revocation_unreadable';
 
 export async function requireExtensionAuth(
   req: NextApiRequest,
   res: NextApiResponse,
   options: ExtensionAuthOptions = {},
-): Promise<{ session: ExtensionSessionPayload; membership: ExtensionAuthMembership } | null> {
+): Promise<{ session: ExtensionSessionPayload; membership: ExtensionAuthMembership; reportOnlyReason?: ExtensionReportOnlyReason } | null> {
   // Dev bypass — short-circuit the entire HMAC/session chain when the
   // operator opts in via env. Refuses to run in production no matter what
   // the env says, so a stray flag in a deployed env can't disable auth.
@@ -192,6 +196,36 @@ export async function requireExtensionAuth(
     return null;
   }
 
+  // Server-side revocation (EXTENSION-SESSION-REVOCATION-DESIGN.md): a watermark "tokens issued before T are
+  // refused" per company / user / product, plus the user's web "sign out everywhere" epoch. Checked after the
+  // signature (an unsigned caller learns nothing) and before membership. A definite revocation is 401
+  // INVALID_SESSION / SESSION_REVOKED (the extension signs out); an unreadable store fails closed with 503. An
+  // OUTCOME REPORT for work this session already holds is still recorded as 'report-only' (the same S-1 rule as a
+  // membership denial: refusing it would lose the outcome of a send that may already have happened) - it authorises
+  // nothing new. OWNER DECISION pending: whether a definite revocation should refuse even outcome reports.
+  let revocation: 'active' | 'revoked' | 'user_missing' | 'unreadable';
+  try {
+    revocation = await checkExtensionSessionRevocation(
+      { orgId: session.orgId, userId: session.userId, product: session.product ?? null, issuedAtMs: sessionIssuedAt(session) },
+      revocationPorts(),
+    );
+  } catch (error) {
+    console.error('[extensionAuth] revocation check threw', (error as Error)?.message);
+    revocation = 'unreadable';
+  }
+  if (revocation !== 'active') {
+    if (options.membership === 'report-outcome' && isReportOutcomeRequest(path, req.body)) {
+      console.warn('[extensionAuth] outcome report accepted from a revoked/unverifiable session', { path, orgId: session.orgId, revocation });
+      return { session, membership: 'report-only', reportOnlyReason: revocation === 'unreadable' ? 'revocation_unreadable' : 'session_revoked' };
+    }
+    if (revocation === 'revoked' || revocation === 'user_missing') {
+      res.status(401).json({ success: false, error: 'INVALID_SESSION', reason: 'SESSION_REVOKED' });
+      return null;
+    }
+    res.status(503).json({ success: false, error: 'SESSION_REVOCATION_LOOKUP_ERROR', retryable: true });
+    return null;
+  }
+
   // Item F: the token proves who paired and for which company AT REDEEM; it does not prove the membership still
   // holds. Every signed route therefore re-applies the ONE extension membership rule (active role row AND active
   // company - backend/services/extensionMembershipService.ts) for the session's pinned (user, org), after the
@@ -223,7 +257,7 @@ export async function requireExtensionAuth(
       console.warn('[extensionAuth] outcome report accepted without an active membership', {
         path, orgId: session.orgId, reason: String(m?.reason ?? 'UNREADABLE'),
       });
-      return { session, membership: 'report-only' };
+      return { session, membership: 'report-only', reportOnlyReason: 'membership_inactive' };
     }
     console.error('[extensionAuth] report-outcome requested on a route outside the allowlist - refused as usual', path);
   }
@@ -246,4 +280,13 @@ export async function requireExtensionAuth(
   // validate's 403 'Access denied to organization' / 'Extension session organization mismatch').
   res.status(503).json({ success: false, error: 'TENANT_LOOKUP_ERROR', retryable: true });
   return null;
+}
+
+/** Revocation reads (tests replace via setExtensionRevocationPortsForTests). */
+let revocationPortsOverride: ReturnType<typeof supabaseRevocationPorts> | null = null;
+function revocationPorts() {
+  return revocationPortsOverride ?? supabaseRevocationPorts((t: string) => supabase.from(t));
+}
+export function setExtensionRevocationPortsForTests(p: ReturnType<typeof supabaseRevocationPorts> | null): void {
+  revocationPortsOverride = p;
 }
