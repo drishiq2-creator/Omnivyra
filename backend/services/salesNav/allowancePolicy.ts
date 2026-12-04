@@ -272,6 +272,21 @@ export async function readMemberSubscriptionEligibility(org: string, memberId: s
   };
 }
 
+/** G-SNDA-D3 Q2: the database's own refusals, told apart by SQLSTATE + constraint name / the trigger's HINT. */
+const PRIOR_REFS_BOUND = 'salesnav_account_eligibility_prior_refs_bound';
+const NEW_EVIDENCE_HINT = 'snda_new_evidence_required';
+function eligibilityWriteError(err: unknown): { ok: false; error: 'EVIDENCE_HISTORY_FULL' | 'NEW_EVIDENCE_REQUIRED' | 'WRITE_FAILED' } {
+  const e = (err && typeof err === 'object' ? err : {}) as { code?: unknown; hint?: unknown; message?: unknown; details?: unknown };
+  if (e.code === '23514') {
+    // the 100-reference CAP: the named CHECK (PostgREST carries the constraint name only inside the message / details)
+    const where = `${typeof e.message === 'string' ? e.message : ''} ${typeof e.details === 'string' ? e.details : ''}`;
+    if (where.includes(`"${PRIOR_REFS_BOUND}"`)) return { ok: false, error: 'EVIDENCE_HISTORY_FULL' };
+    // the trigger's own refusal (a race the pre-check missed): every RAISE carries this HINT
+    if (e.hint === NEW_EVIDENCE_HINT) return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+  }
+  return { ok: false, error: 'WRITE_FAILED' };
+}
+
 /**
  * Super Admin: record (or renew) seat evidence for (company, member) - a REFERENCE to the evidence (never the evidence
  * or personal data) and an expiry after now, within 400 days. verified_by / updated_by are the RESOLVED actor; the
@@ -285,7 +300,7 @@ export async function recordSeatEvidence(
   actor: AllowanceActor,
   input: { organizationId: string; memberId: string; evidenceRef: string; expiresAt: string; mustExist?: boolean },
   deps: SalesNavStoreDeps = {},
-): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' }> {
+): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' | 'EVIDENCE_HISTORY_FULL' }> {
   if (!okActor(actor) || actor.role !== 'super_admin') return fail('FORBIDDEN');
   const member = canonicalMemberId(input.memberId);
   if (!member || typeof input.organizationId !== 'string' || !input.organizationId) return fail('INVALID');
@@ -321,7 +336,8 @@ export async function recordSeatEvidence(
       ? await table(ELIGIBILITY).update(patch).eq('organization_id', input.organizationId).eq('member_id', member)
         .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
       : await table(ELIGIBILITY).insert({ organization_id: input.organizationId, member_id: member, provider: PROVIDER, product: PRODUCT, ...patch }) as DbResult;
-    return r.error ? fail('WRITE_FAILED') : { ok: true };
+    if (r.error) return eligibilityWriteError(r.error);
+    return { ok: true };
   } catch { return fail('WRITE_FAILED'); }
 }
 

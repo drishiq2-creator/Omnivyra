@@ -310,10 +310,14 @@ $fn$;
 --   UPDATE, same ref, NOT revoked       allowed: an expiry change (verified_at re-stamped) and the revoke action itself.
 --   UPDATE, same ref, revoked           allowed only if it STAYS revoked with the SAME expiry; an un-revoke or an expiry
 --                                       change raises 23514.
---   UPDATE, new ref                     raises 23514 if the ref is in prior_refs (used before, EVER); otherwise
+--   UPDATE, new ref                     raises 23514 if it also sets revoked_by (G-SNDA-D3 Q1: never a new ref and a
+--                                       revoke in one change) or if the ref is in prior_refs (used before, EVER); otherwise
 --                                       prior_refs := prior_refs || the old ref, verified_at := now(), the revoke is
 --                                       cleared, and expires_at is free within the CHECKs (> verified_at, <= 400 days).
--- verified_at / revoked_at / updated_at are the SERVER's clock, never the caller's.
+-- verified_at / revoked_at / updated_at are the SERVER's clock, never the caller's. Every refusal is SQLSTATE 23514
+-- with HINT 'snda_new_evidence_required' (the service maps it by code + hint, never by message text).
+-- CAP: prior_refs holds at most 100 references (CHECK salesnav_account_eligibility_prior_refs_bound); an account at the
+-- cap cannot take a new reference until a DBA archives its history (the service answers EVIDENCE_HISTORY_FULL).
 CREATE FUNCTION public.salesnav_eligibility_stamp_trg() RETURNS trigger
 LANGUAGE plpgsql
 SECURITY INVOKER
@@ -332,7 +336,7 @@ BEGIN
     IF OLD.revoked_by IS NOT NULL THEN
       IF NEW.revoked_by IS NULL OR NEW.revoked_at IS NULL OR NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
         RAISE EXCEPTION 'SNDA eligibility: a revoked seat-evidence record cannot be un-revoked or renewed with the same evidence_ref; record NEW evidence (a reference never used before for this account)'
-          USING ERRCODE = '23514';
+          USING ERRCODE = '23514', HINT = 'snda_new_evidence_required';
       END IF;
       NEW.verified_at := OLD.verified_at;
       NEW.revoked_at := OLD.revoked_at;
@@ -341,9 +345,14 @@ BEGIN
       NEW.revoked_at := CASE WHEN NEW.revoked_by IS NULL THEN NULL ELSE now() END;
     END IF;
   ELSE
+    -- G-SNDA-D3 Q1: a new reference and a revoke in ONE change would leave the outcome to the caller's column order
+    IF NEW.revoked_by IS NOT NULL THEN
+      RAISE EXCEPTION 'SNDA eligibility: a new evidence_ref cannot be recorded in the same change as a revoke; restore with revoked_by = NULL, or revoke separately'
+        USING ERRCODE = '23514', HINT = 'snda_new_evidence_required';
+    END IF;
     IF NEW.evidence_ref = ANY (OLD.prior_refs) THEN
       RAISE EXCEPTION 'SNDA eligibility: evidence_ref % was used before for this account (prior_refs); a previously used reference can never be reused', NEW.evidence_ref
-        USING ERRCODE = '23514';
+        USING ERRCODE = '23514', HINT = 'snda_new_evidence_required';
     END IF;
     NEW.prior_refs := OLD.prior_refs || OLD.evidence_ref;
     NEW.verified_at := now();

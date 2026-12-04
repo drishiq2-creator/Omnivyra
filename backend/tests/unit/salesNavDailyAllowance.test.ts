@@ -747,8 +747,10 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
   });
   it('G-SNDA-D3 Q1: in the NEW-ref branch a revoke in the same change is refused, BEFORE the prior_refs check; refusals carry the machine hint', () => {
     const trg = sql.slice(sql.indexOf('CREATE FUNCTION public.salesnav_eligibility_stamp_trg'), sql.indexOf('$fn$;', sql.indexOf('CREATE FUNCTION public.salesnav_eligibility_stamp_trg')));
-    const newRef = trg.slice(trg.indexOf('  ELSE\n    IF NEW.revoked_by IS NOT NULL THEN'));
-    expect(newRef.length).toBeGreaterThan(0);
+    const start = trg.indexOf('    IF NEW.revoked_by IS NOT NULL THEN\n      RAISE EXCEPTION');
+    expect(start).toBeGreaterThan(0);                                                            // the guard exists
+    expect(trg.slice(0, start)).toMatch(/NEW\.evidence_ref IS NOT DISTINCT FROM OLD\.evidence_ref[\s\S]*\n  ELSE\n[^\n]*\n$/);  // ... in the NEW-ref branch
+    const newRef = trg.slice(start);
     expect(newRef).toMatch(/a new evidence_ref cannot be recorded in the same change as a revoke; restore with revoked_by = NULL, or revoke separately/);
     expect(newRef.indexOf('IF NEW.revoked_by IS NOT NULL THEN')).toBeLessThan(newRef.indexOf('NEW.evidence_ref = ANY (OLD.prior_refs)'));
     expect((trg.match(/HINT = 'snda_new_evidence_required'/g) ?? []).length).toBe(3);             // every refusal of the rule
