@@ -82,6 +82,8 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
           ...(name === 'salesnav_extraction_runs' ? { lease_owner: null, lease_generation: 0, lease_expires_at: null, uncertain_page_index: null } : {}),
           ...payload };
         if (name !== 'salesnav_extraction_runs') delete row.id;
+        // 050 (G-SNDA-D2): the eligibility trigger ALWAYS computes prior_refs ('{}' on INSERT) - a caller value is ignored
+        if (name === 'salesnav_account_eligibility') row.prior_refs = [];
         const v = violation(name, row);
         if (v === '23505:submission_key') {
           return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "salesnav_extraction_runs_submission_key_uq"' }, status: 409 };
@@ -102,7 +104,15 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
           const next = { ...r, ...payload };
           const v = violation(name, next, r);
           if (v) return { data: null, error: { code: v.slice(0, 5) }, status: 409, count: null };
+          // 050 (G-SNDA-D2): the trigger's bookkeeping only - prior_refs := OLD.prior_refs (|| OLD.evidence_ref when the
+          // reference changes); a caller value is ignored. The trigger's REFUSALS are not mirrored here, so the service's
+          // own pre-check is what the unit tests prove (the database refusals are proven by the PG17 replay).
+          const priorRefs = name === 'salesnav_account_eligibility'
+            ? (payload && 'evidence_ref' in payload && payload.evidence_ref !== r.evidence_ref
+              ? [...(r.prior_refs ?? []), r.evidence_ref] : [...(r.prior_refs ?? [])])
+            : null;
           Object.assign(r, payload, name === 'salesnav_extraction_runs' ? uncertainOnClear(r, next) : {});
+          if (priorRefs) r.prior_refs = priorRefs;
         }
         return { data: null, error: null, status: 204, count: match.length };
       }

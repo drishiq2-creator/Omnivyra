@@ -97,6 +97,19 @@ describe('POST: record / renew / revoke seat evidence', () => {
     expect(ok._status).toBe(200);
     expect(ok._json).toMatchObject({ ok: true, eligibility: { state: 'verified', evidenceRef: 'SN-NEW' } });
   });
+  it('G-SNDA-D2: A -> revoke -> B -> revoke -> A is 422; C -> B after B was revoked is 422; a new ref with the SAME expiry is 200', async () => {
+    const e = await env('SUPER_ADMIN');
+    await post(e.deps, { action: 'record', evidenceRef: 'SN-A', expiresAt: inDays(30) });
+    await post(e.deps, { action: 'revoke' });
+    expect((await post(e.deps, { action: 'record', evidenceRef: 'SN-B', expiresAt: inDays(30) }))._status).toBe(200);  // new ref, SAME expiry: allowed
+    await post(e.deps, { action: 'revoke' });
+    const again = await post(e.deps, { action: 'record', evidenceRef: 'SN-A', expiresAt: inDays(70) });
+    expect([again._status, again._json]).toEqual([422, { error: 'NEW_EVIDENCE_REQUIRED' }]);
+    expect((await post(e.deps, { action: 'record', evidenceRef: 'SN-C', expiresAt: inDays(70) }))._status).toBe(200);
+    const cb = await post(e.deps, { action: 'record', evidenceRef: 'SN-B', expiresAt: inDays(80) });
+    expect([cb._status, cb._json]).toEqual([422, { error: 'NEW_EVIDENCE_REQUIRED' }]);
+    expect((await readMemberSubscriptionEligibility(ORG, M1, e.store))).toMatchObject({ state: 'verified', evidenceRef: 'SN-C' });
+  });
   it('validation: unknown action, a bad member, a bad reference, a past expiry -> 400; a member the company does not own -> 404', async () => {
     const e = await env('SUPER_ADMIN');
     expect((await post(e.deps, { action: 'approve' }))._status).toBe(400);
@@ -190,6 +203,7 @@ describe('D-3: the panel says a revoked record needs NEW evidence', () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const src: string = require('fs').readFileSync(require('path').join(__dirname, '..', '..', '..', 'pages', 'super-admin', 'salesnav-seat-evidence.tsx'), 'utf8');
     expect(src).toMatch(/revoked record can only be restored with NEW evidence/);
+    expect(src).toMatch(/previously used reference can never be reused/);              // G-SNDA-D2
     expect(src).toMatch(/NEW_EVIDENCE_REQUIRED/);
   });
 });

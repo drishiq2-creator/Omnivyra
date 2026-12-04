@@ -502,23 +502,48 @@ describe('G-3: Super Admin SEAT EVIDENCE is the only eligibility; readMemberSubs
     expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toEqual({
       state: 'unreadable', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null });
   });
-  it('D-3: a REVOKED record is restored only with NEW evidence (a different ref and a new expiry) - same ref refused', async () => {
+  // G-SNDA-D2 (D-3 made airtight): a reference used EVER before for this account (prior_refs) is never reused
+  const rec = (db: any, ref: string, days: number, extra: Record<string, unknown> = {}, d = deps(db)) =>
+    actorAs('SUPER_ADMIN', 'org-a').then((S) => recordSeatEvidence(S!, { organizationId: 'org-a', memberId: M1, evidenceRef: ref, expiresAt: inDays(days), ...extra }, d));
+  const rev = (db: any) => actorAs('SUPER_ADMIN', 'org-a').then((S) => revokeSeatEvidence(S!, { organizationId: 'org-a', memberId: M1 }, deps(db)));
+  const REFUSED = { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+  it('D-3: a same-ref UN-REVOKE (record / renew the revoked ref) is refused', async () => {
     const db = await owned();
-    const SUPER = (await actorAs('SUPER_ADMIN', 'org-a'))!;
-    await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-OLD', expiresAt: inDays(30) }, deps(db));
-    await revokeSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1 }, deps(db));
-    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-OLD', expiresAt: inDays(60) }, deps(db)))
-      .toEqual({ ok: false, error: 'NEW_EVIDENCE_REQUIRED' });                                               // same ref, new expiry
-    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-OLD', expiresAt: inDays(60), mustExist: true }, deps(db)))
-      .toEqual({ ok: false, error: 'NEW_EVIDENCE_REQUIRED' });                                               // 'renew' path too
-    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-NEW', expiresAt: inDays(30) }, deps(db)))
-      .toEqual({ ok: false, error: 'NEW_EVIDENCE_REQUIRED' });                                               // new ref, the SAME expiry
-    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).state).toBe('unverified');      // nothing restored
-    // control: a different ref AND a new expiry restores it, with a fresh verified_at
+    await rec(db, 'SN-A', 30); await rev(db);
+    expect(await rec(db, 'SN-A', 60)).toEqual(REFUSED);
+    expect(await rec(db, 'SN-A', 60, { mustExist: true })).toEqual(REFUSED);
+    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).state).toBe('unverified');
+  });
+  it('D-3: A -> B -> A is refused (A is in prior_refs)', async () => {
+    const db = await owned();
+    await rec(db, 'SN-A', 30);
+    expect(await rec(db, 'SN-B', 30)).toEqual({ ok: true });                                                // control: a new ref
+    expect(db.t.salesnav_account_eligibility[0].prior_refs).toEqual(['SN-A']);
+    expect(await rec(db, 'SN-A', 60)).toEqual(REFUSED);
+    expect(db.t.salesnav_account_eligibility[0].evidence_ref).toBe('SN-B');
+  });
+  it('D-3: A -> revoke -> B -> revoke -> A is refused', async () => {
+    const db = await owned();
+    await rec(db, 'SN-A', 30); await rev(db);
+    expect(await rec(db, 'SN-B', 40)).toEqual({ ok: true });
+    await rev(db);
+    expect(await rec(db, 'SN-A', 50)).toEqual(REFUSED);
+    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).state).toBe('unverified');
+  });
+  it('D-3: C -> B after B was revoked is refused', async () => {
+    const db = await owned();
+    await rec(db, 'SN-B', 30); await rev(db);
+    expect(await rec(db, 'SN-C', 40)).toEqual({ ok: true });
+    expect(await rec(db, 'SN-B', 50)).toEqual(REFUSED);
+    expect(db.t.salesnav_account_eligibility[0].evidence_ref).toBe('SN-C');
+  });
+  it('D-3: a NEW ref with the SAME expiry is ALLOWED (restores, fresh verifiedAt)', async () => {
+    const db = await owned();
+    await rec(db, 'SN-OLD', 30); await rev(db);
     const later = { ...deps(db), now: () => new Date(NOW.getTime() + 3600_000) };
-    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-NEW', expiresAt: inDays(45) }, later)).toEqual({ ok: true });
+    expect(await rec(db, 'SN-NEW', 30, {}, later)).toEqual({ ok: true });
     expect(await readMemberSubscriptionEligibility('org-a', M1, later)).toMatchObject({
-      state: 'verified', evidenceRef: 'SN-NEW', verifiedAt: new Date(NOW.getTime() + 3600_000).toISOString(), expiresAt: inDays(45) });
+      state: 'verified', evidenceRef: 'SN-NEW', verifiedAt: new Date(NOW.getTime() + 3600_000).toISOString(), expiresAt: inDays(30) });
   });
   it('D-3 control: an UNREVOKED record may be renewed with the same reference', async () => {
     const db = await owned();
@@ -685,11 +710,20 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
     const recFirst = rec.search(/FROM public\.salesnav_/);
     expect(rec.slice(recFirst, recFirst + 50)).toMatch(/^FROM public\.salesnav_company_allowance_usage/);
   });
-  it('D-3: the eligibility trigger refuses an in-place un-revoke, a same-ref renewal of a revoked record, and a restore without a new expiry', () => {
+  it('G-SNDA-D2: prior_refs - the column, its bound, and the trigger as its ONLY writer (a caller value is overwritten)', () => {
+    const t = sql.slice(sql.indexOf('CREATE TABLE IF NOT EXISTS public.salesnav_account_eligibility'), sql.indexOf('COMMENT ON TABLE public.salesnav_account_eligibility'));
+    expect(t).toMatch(/prior_refs\s+text\[\]\s+NOT NULL DEFAULT '\{\}'/);
+    expect(t).toMatch(/CONSTRAINT salesnav_account_eligibility_prior_refs_bound CHECK \(cardinality\(prior_refs\) <= 100\)/);
     const trg = sql.slice(sql.indexOf('CREATE FUNCTION public.salesnav_eligibility_stamp_trg'), sql.indexOf('$fn$;', sql.indexOf('CREATE FUNCTION public.salesnav_eligibility_stamp_trg')));
-    expect(trg).toMatch(/OLD\.revoked_by IS NOT NULL/);
-    expect(trg).toMatch(/cannot be un-revoked in place/);
-    expect(trg).toMatch(/cannot be renewed with the same evidence_ref/);
-    expect(trg).toMatch(/needs a new expires_at/);
+    expect(trg).toMatch(/NEW\.prior_refs := '\{\}'/);                                   // INSERT: computed, never the caller's
+    expect(trg).toMatch(/NEW\.prior_refs := OLD\.prior_refs;/);                          // UPDATE: from OLD, never the caller's
+    expect(trg).toMatch(/NEW\.evidence_ref = ANY \(OLD\.prior_refs\)/);                  // a used reference is never reused
+    expect(trg).toMatch(/NEW\.prior_refs := OLD\.prior_refs \|\| OLD\.evidence_ref;/);    // a new reference appends the old
+    expect(trg).toMatch(/cannot be un-revoked or renewed with the same evidence_ref/);  // rule 4
+    expect(trg).not.toMatch(/needs a new expires_at/);                                   // the CT's same-expiry rule is GONE
+    // postconditions in 050 for the column, its CHECK and the trigger
+    expect(sql).toMatch(/SNDA postcondition: salesnav_account_eligibility\.prior_refs must be text\[\] NOT NULL DEFAULT/);
+    expect(sql).toMatch(/SNDA postcondition: the prior_refs bound/);
+    expect(sql).toMatch(/SNDA postcondition: the eligibility trigger must be the only writer of prior_refs/);
   });
 });
