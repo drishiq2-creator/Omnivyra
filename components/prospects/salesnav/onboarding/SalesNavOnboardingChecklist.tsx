@@ -16,6 +16,7 @@ import {
 import { buildOnboardingSteps, type SetupState, STATUS_LABEL, submissionEnabled } from './onboardingSteps';
 import { ACTOR_LABEL, type OnboardingStep, type OnboardingStepStatus, type SalesNavAccountReadinessSignal } from './readinessTypes';
 import { SalesNavAgreementHistory, SalesNavAgreementPanel } from './SalesNavAgreementPanel';
+import SalesNavTeamSeatsPanel from './SalesNavTeamSeatsPanel';
 
 const STATUS_CLASS: Record<OnboardingStepStatus, string> = {
   checking: 'bg-gray-50 text-gray-600 border-gray-200',
@@ -182,6 +183,8 @@ export default function SalesNavOnboardingChecklist({
         <SalesNavAgreementHistory companyId={companyId} history={history}
           canWithdraw={serverAdmin && history?.state === 'ok' && history.audience === 'company_admin'} onChanged={async () => { await loadServer(); }} />
       )}
+      {/* 060 (owner D-3 changed): Team seats - the SERVER-confirmed Company Admin attests its team's seats */}
+      {serverAdmin && <SalesNavTeamSeatsPanel companyId={companyId} />}
     </section>
   );
 }

@@ -116,9 +116,9 @@ describe('the adapter over C\'s readMemberSubscriptionEligibility', () => {
 });
 
 describe('the mechanism is authorised ONLY through the adapter', () => {
-  it('the production list contains exactly C\'s mechanism', () => {
+  it('the production list contains exactly C\'s two mechanisms (060: + the Company Admin attestation)', () => {
     expect(SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM).toBe(SALESNAV_ELIGIBILITY_MECHANISM);
-    expect([...AUTHORISED_SUBSCRIPTION_MECHANISMS]).toEqual([SALESNAV_ELIGIBILITY_MECHANISM]);
+    expect([...AUTHORISED_SUBSCRIPTION_MECHANISMS]).toEqual([SALESNAV_ELIGIBILITY_MECHANISM, 'company_admin_seat_attestation']);
   });
   it('a hand-built / copied "verified" answer naming the mechanism is NOT verified [kills: provenance check removed]', async () => {
     const forged = { state: 'verified' as const, mechanism: SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM, verifiedAt: NOW.toISOString(), expiresAt: inDays(5) };

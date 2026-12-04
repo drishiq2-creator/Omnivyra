@@ -7,10 +7,15 @@
  *   central policy (default / max per provider, product, eligibility category; effective-dated)   Super Admin
  *   company entitlement (daily; REQUIRED - none or revoked = 0) set / revoke, and company suspension   Super Admin
  *   seat evidence (eligibility: record / renew / revoke, a REFERENCE + expiry; G-3)              Super Admin
+ *   seat ATTESTATION (060, owner D-3 changed: attest / renew / revoke; 365 days default, 400 cap) Company Admin of the OWNING company
+ *   revoke of a seat record                                                                     Super Admin (STICKY) / Company Admin of the OWNING company
  *   account allocation (0 .. the policy max, never above the absolute 200)                        Company Admin of the OWNING company / Super Admin
  *   account suspension                                                                            Company Admin of the OWNING company / Super Admin
- * A Company Admin can never mark an account eligible: an allocation is capacity, not permission. None of these
- * overrides a legal stop, TPIG, provider authorisation or a provider restriction (decided elsewhere, first).
+ * An allocation is capacity, not permission. A Company Admin makes an account eligible ONLY by a seat ATTESTATION
+ * (attestSeat), which counts only while the company's Sales Navigator TPIG acceptance is active and current (060:
+ * salesnav_allowance_limits re-checks the acceptance on every reservation; the gate's adapter re-checks it on every
+ * read). None of these overrides a legal stop, TPIG, provider authorisation or a provider restriction (decided
+ * elsewhere, first).
  *
  * G-2: the ACTOR must be SERVER-RESOLVED (allowanceActor.resolveAllowanceActor: the session through the platform's
  * existing role lookup). A caller-supplied or hand-built actor is refused (FORBIDDEN) by every writer here.
@@ -18,8 +23,11 @@
  */
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import {
-  canonicalMemberId, DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ELIGIBILITY_MECHANISM,
+  canonicalMemberId, DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM,
+  SALESNAV_ELIGIBILITY_MECHANISM,
 } from './contract';
+import { SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, seatAttestationTextSha256 } from './seatAttestationText';
+import type { TpigDecision } from '../tpig/governanceService';
 import type { SalesNavStoreDeps } from './store';
 import { isResolvedAllowanceActor, type ResolvedAllowanceActor } from './allowanceActor';
 
@@ -38,6 +46,10 @@ const ELIGIBILITY = 'salesnav_account_eligibility';
 const EVIDENCE_REF = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,199}$/;
 /** salesnav_account_eligibility_expiry_bound. */
 export const MAX_SEAT_EVIDENCE_DAYS = 400;
+/** 060, owner (c): a Company Admin attestation lasts 365 days unless the admin chooses fewer / more (max 400). */
+export const DEFAULT_SEAT_ATTESTATION_DAYS = 365;
+/** TPIG's catalogue key for the Sales Navigator agreement (salesNavTpigCondition.SALESNAV_TPIG_PROVIDER_KEY). */
+export const SALESNAV_TPIG_PROVIDER = 'salesnav:linkedin_sales_navigator';
 const OWNER = 'salesnav_member_owner';
 /** The database bound on a company entitlement (salesnav_company_allowance_entitlement_bounds). */
 export const MAX_SALESNAV_COMPANY_ENTITLEMENT = 100_000;
@@ -250,13 +262,17 @@ export async function setAccountAllocation(
 // -- G-3: Super Admin SEAT EVIDENCE (the only eligibility mechanism) ----------------------------------------------------
 
 export type SubscriptionEligibilityState = 'verified' | 'unverified' | 'expired' | 'unreadable';
+export type SeatEligibilityMechanism = typeof SALESNAV_ELIGIBILITY_MECHANISM | typeof SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM;
 export interface MemberSubscriptionEligibility {
   readonly state: SubscriptionEligibilityState;
-  readonly mechanism: typeof SALESNAV_ELIGIBILITY_MECHANISM | null;
+  readonly mechanism: SeatEligibilityMechanism | null;
   readonly verifiedAt: string | null;
   readonly expiresAt: string | null;
   /** G-SNDA-D1 D-1: the record's evidence REFERENCE whenever a record exists (verified, expired, revoked); else null. */
   readonly evidenceRef: string | null;
+  /** 060: ONLY on a Company Admin attestation - the TPIG acceptance it was made under (the adapter re-checks it). */
+  readonly tpigConsentRecordId?: string;
+  readonly agreementVersion?: string;
 }
 
 /**
@@ -273,7 +289,7 @@ export async function readMemberSubscriptionEligibility(org: string, memberId: s
   const table = deps.table ?? ownedDbTable;
   let r: Array<Record<string, unknown>> | null;
   try {
-    r = rows(await table(ELIGIBILITY).select('mechanism, evidence_ref, verified_at, expires_at, revoked_at')
+    r = rows(await table(ELIGIBILITY).select('mechanism, evidence_ref, verified_at, expires_at, revoked_at, tpig_consent_record_id, agreement_version')
       .eq('organization_id', org).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
   } catch { r = null; }
   if (!r) return unreadable;
@@ -282,29 +298,41 @@ export async function readMemberSubscriptionEligibility(org: string, memberId: s
   // D-1: a record's reference travels with every state that has one; a reference that is not a reference is malformed
   const evidenceRef = typeof row.evidence_ref === 'string' && EVIDENCE_REF.test(row.evidence_ref) ? row.evidence_ref : null;
   if (row.revoked_at !== null && row.revoked_at !== undefined) return { ...unverified, evidenceRef };
-  if (row.mechanism !== SALESNAV_ELIGIBILITY_MECHANISM || !evidenceRef) return unreadable;
+  const company = row.mechanism === SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM;
+  if ((row.mechanism !== SALESNAV_ELIGIBILITY_MECHANISM && !company) || !evidenceRef) return unreadable;
+  // 060: an attestation without the acceptance it was made under is malformed (the attestation_fields CHECK forbids it)
+  if (company && (typeof row.tpig_consent_record_id !== 'string' || !UUID.test(row.tpig_consent_record_id)
+    || typeof row.agreement_version !== 'string' || !row.agreement_version)) return unreadable;
   const verifiedAt = typeof row.verified_at === 'string' ? Date.parse(row.verified_at) : Number.NaN;
   const expiresAt = typeof row.expires_at === 'string' ? Date.parse(row.expires_at) : Number.NaN;
   if (!Number.isFinite(verifiedAt) || !Number.isFinite(expiresAt) || expiresAt <= verifiedAt) return unreadable;
   const now = (deps.now ?? (() => new Date()))().getTime();
-  return {
-    state: expiresAt > now ? 'verified' : 'expired',
-    mechanism: SALESNAV_ELIGIBILITY_MECHANISM,
+  const base = {
+    state: expiresAt > now ? 'verified' as const : 'expired' as const,
     verifiedAt: new Date(verifiedAt).toISOString(), expiresAt: new Date(expiresAt).toISOString(), evidenceRef,
   };
+  // a Super Admin row keeps its exact 050 shape; an attestation adds the acceptance it relies on
+  return company
+    ? { ...base, mechanism: SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM, tpigConsentRecordId: String(row.tpig_consent_record_id), agreementVersion: String(row.agreement_version) }
+    : { ...base, mechanism: SALESNAV_ELIGIBILITY_MECHANISM };
 }
 
 /** G-SNDA-D3 Q2: the database's own refusals, told apart by SQLSTATE + constraint name / the trigger's HINT. */
 const PRIOR_REFS_BOUND = 'salesnav_account_eligibility_prior_refs_bound';
 const NEW_EVIDENCE_HINT = 'snda_new_evidence_required';
-function eligibilityWriteError(err: unknown): { ok: false; error: 'EVIDENCE_HISTORY_FULL' | 'NEW_EVIDENCE_REQUIRED' | 'WRITE_FAILED' } {
+/** 060: the trigger's pairing refusal (a mechanism changes only with a new reference; renew only by its own role). */
+const PAIRING_HINT = 'snca_actor_mechanism_pairing';
+/** 060, owner (b): the trigger's sticky refusal (a record a Super Admin revoked; only a Super Admin restores it). */
+const SUPER_ADMIN_REVOKED_HINT = 'snda_super_admin_revoked';
+function eligibilityWriteError(err: unknown): { ok: false; error: 'EVIDENCE_HISTORY_FULL' | 'NEW_EVIDENCE_REQUIRED' | 'SUPER_ADMIN_REVOKED' | 'WRITE_FAILED' } {
   const e = (err && typeof err === 'object' ? err : {}) as { code?: unknown; hint?: unknown; message?: unknown; details?: unknown };
   if (e.code === '23514') {
     // the 100-reference CAP: the named CHECK (PostgREST carries the constraint name only inside the message / details)
     const where = `${typeof e.message === 'string' ? e.message : ''} ${typeof e.details === 'string' ? e.details : ''}`;
     if (where.includes(`"${PRIOR_REFS_BOUND}"`)) return { ok: false, error: 'EVIDENCE_HISTORY_FULL' };
     // the trigger's own refusal (a race the pre-check missed): every RAISE carries this HINT
-    if (e.hint === NEW_EVIDENCE_HINT) return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+    if (e.hint === NEW_EVIDENCE_HINT || e.hint === PAIRING_HINT) return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+    if (e.hint === SUPER_ADMIN_REVOKED_HINT) return { ok: false, error: 'SUPER_ADMIN_REVOKED' };
   }
   return { ok: false, error: 'WRITE_FAILED' };
 }
@@ -322,7 +350,7 @@ export async function recordSeatEvidence(
   actor: AllowanceActor,
   input: { organizationId: string; memberId: string; evidenceRef: string; expiresAt: string; mustExist?: boolean },
   deps: SalesNavStoreDeps = {},
-): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' | 'EVIDENCE_HISTORY_FULL' }> {
+): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' | 'EVIDENCE_HISTORY_FULL' | 'SUPER_ADMIN_REVOKED' }> {
   if (!okActor(actor) || actor.role !== 'super_admin') return fail('FORBIDDEN');
   const member = canonicalMemberId(input.memberId);
   if (!member || typeof input.organizationId !== 'string' || !input.organizationId) return fail('INVALID');
@@ -339,10 +367,14 @@ export async function recordSeatEvidence(
     verified_at: now.toISOString(), expires_at: new Date(exp).toISOString(), revoked_at: null, revoked_by: null, ...stamp(actor),
   };
   try {
-    const existing = rows(await table(ELIGIBILITY).select('member_id, evidence_ref, revoked_by, prior_refs').eq('organization_id', input.organizationId)
+    const existing = rows(await table(ELIGIBILITY).select('member_id, mechanism, evidence_ref, revoked_by, prior_refs').eq('organization_id', input.organizationId)
       .eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
     if (!existing) return fail('UNREADABLE');
     if (input.mustExist && !existing.length) return { ok: false, error: 'NO_RECORD' };
+    // 060 (the trigger's pairing, mirrored): a Company Admin attestation becomes Super Admin evidence only with a NEW reference
+    if (existing[0] && existing[0].evidence_ref === input.evidenceRef && existing[0].mechanism !== SALESNAV_ELIGIBILITY_MECHANISM) {
+      return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+    }
     // G-SNDA-D2: the trigger's rule, mirrored (the trigger is the authority and refuses the same, independently):
     // the SAME ref on a revoked record is an un-revoke / renewal -> refused; a NEW ref that was used EVER before for
     // this account (prior_refs) -> refused; anything else (incl. a new ref with the same expiry) is allowed.
@@ -363,27 +395,37 @@ export async function recordSeatEvidence(
   } catch { return fail('WRITE_FAILED'); }
 }
 
-/** Super Admin: revoke seat evidence (the record stays, revoked; the member is ineligible at once). */
+/**
+ * Revoke a seat record (the record stays, revoked; the member is ineligible at once). Super Admin: any record, and
+ * the revoke is STICKY (060, owner (b): only a Super Admin restores it; the trigger stamps revoked_role). Company
+ * Admin of the OWNING company (060): its own company's record (either mechanism); not sticky - it may re-attest with a
+ * NEW reference. A record that is already revoked is left as it is for a Company Admin (a Super Admin's revoke is
+ * never re-stamped as a Company Admin's).
+ */
 export async function revokeSeatEvidence(
   actor: AllowanceActor, input: { organizationId: string; memberId: string }, deps: SalesNavStoreDeps = {},
 ): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' }> {
-  if (!okActor(actor) || actor.role !== 'super_admin') return fail('FORBIDDEN');
+  if (!okActor(actor) || !mayAdministerAccounts(actor, input.organizationId)) return fail('FORBIDDEN');
   const member = canonicalMemberId(input.memberId);
   if (!member || typeof input.organizationId !== 'string' || !input.organizationId) return fail('INVALID');
   const table = deps.table ?? ownedDbTable;
   const now = (deps.now ?? (() => new Date()))().toISOString();
   try {
-    const existing = rows(await table(ELIGIBILITY).select('member_id').eq('organization_id', input.organizationId).eq('member_id', member)
+    const existing = rows(await table(ELIGIBILITY).select('member_id, revoked_by').eq('organization_id', input.organizationId).eq('member_id', member)
       .eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
     if (!existing) return fail('UNREADABLE');
     if (!existing.length) return { ok: false, error: 'NO_RECORD' };
+    if (actor.role === 'company_admin' && existing[0].revoked_by !== null && existing[0].revoked_by !== undefined) return { ok: true };
     const r = await table(ELIGIBILITY).update({ revoked_at: now, revoked_by: actor.userId, ...stamp(actor) })
       .eq('organization_id', input.organizationId).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult;
     return r.error ? fail('WRITE_FAILED') : { ok: true };
   } catch { return fail('WRITE_FAILED'); }
 }
 
-/** For the Super Admin panel: every member the company OWNS with its eligibility state, expiry, reference, allocation. */
+/**
+ * For the Super Admin panel and the Company Admin "Team seats" panel: every member the company OWNS with its
+ * eligibility state, the MECHANISM of its record (060), expiry, reference, allocation.
+ */
 export async function listSeatEligibility(org: string, deps: SalesNavStoreDeps = {}): Promise<Array<{
   memberId: string; state: SubscriptionEligibilityState; mechanism: string | null; verifiedAt: string | null; expiresAt: string | null;
   evidenceRef: string | null; dailyAllocation: number | null; suspended: boolean;
@@ -403,7 +445,7 @@ export async function listSeatEligibility(org: string, deps: SalesNavStoreDeps =
     const acct = accounts.find((a) => a.member_id === memberId);
     out.push({
       // D-1: the read's own evidenceRef (a revoked record shows the reference that can NOT be reused, D-3)
-      memberId, state: e.state, mechanism: null /* RED stub */, verifiedAt: e.verifiedAt, expiresAt: e.expiresAt, evidenceRef: e.evidenceRef,
+      memberId, state: e.state, mechanism: e.mechanism, verifiedAt: e.verifiedAt, expiresAt: e.expiresAt, evidenceRef: e.evidenceRef,
       dailyAllocation: typeof acct?.daily_allocation === 'number' ? acct.daily_allocation : null,
       suspended: acct?.suspended === true,
     });
@@ -445,7 +487,82 @@ export async function reconcileAllowance(org: string, day: string, deps: SalesNa
   return out;
 }
 
-/** RED stub (060 Company Admin seat attestation): implemented in the GREEN commit. */
-export async function attestSeat(_actor: unknown, _input: unknown, _deps: unknown = {}): Promise<{ ok: false; error: 'NOT_IMPLEMENTED' }> {
-  return { ok: false, error: 'NOT_IMPLEMENTED' };
+// -- 060: Company Admin SEAT ATTESTATION (owner D-3 changed 2026-12-04; design round32 accepted) -----------------------
+
+/** The TPIG decision attestSeat needs (governanceService.decideIntegrationAgreement). Tests inject a double. */
+export type DecideAgreement = (req: { organizationId: string; providerKey: string }) => Promise<TpigDecision>;
+const defaultDecideAgreement: DecideAgreement = async (req) => (await import('../tpig/governanceService')).decideIntegrationAgreement(req);
+
+export type AttestResult = AllowanceResult | {
+  readonly ok: false;
+  readonly error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' | 'EVIDENCE_HISTORY_FULL' | 'SUPER_ADMIN_REVOKED' | 'AGREEMENT_NOT_ACCEPTED' | 'CONSENT_TEXT_MISMATCH';
+};
+
+/**
+ * Company Admin of the OWNING company: attest (or renew, mustExist) that a linked account holds a Sales Navigator
+ * seat. Owner (a): ONLY that company's Company Admin, server-resolved (a member, a Super Admin, another company's admin
+ * or a hand-built actor -> FORBIDDEN). Owner (c): the term is 365 days unless chosen, an integer 1..400 (else
+ * INVALID). It needs the company's ACTIVE, CURRENT Sales Navigator TPIG acceptance (else AGREEMENT_NOT_ACCEPTED; an
+ * unreadable decision -> UNREADABLE) and records WHICH acceptance (consent record id + accepted version) and WHICH
+ * wording (version + sha256, checked against the server's - else CONSENT_TEXT_MISMATCH). Owner (b): a record a Super
+ * Admin revoked -> SUPER_ADMIN_REVOKED. A reference is never reused under either mechanism (050's prior_refs is
+ * shared) -> NEW_EVIDENCE_REQUIRED. The trigger refuses the same, independently, and its refusals map by HINT.
+ */
+export async function attestSeat(
+  actor: AllowanceActor,
+  input: { organizationId: string; memberId: string; evidenceRef: string; consentTextVersion: string; consentTextHash: string; termDays?: number; mustExist?: boolean },
+  deps: SalesNavStoreDeps & { decideAgreement?: DecideAgreement } = {},
+): Promise<AttestResult> {
+  if (!okActor(actor) || actor.role !== 'company_admin' || actor.organizationId !== input?.organizationId) return fail('FORBIDDEN');
+  const member = canonicalMemberId(input.memberId);
+  if (!member || typeof input.organizationId !== 'string' || !UUID.test(input.organizationId)) return fail('INVALID');
+  if (typeof input.evidenceRef !== 'string' || !EVIDENCE_REF.test(input.evidenceRef)) return fail('INVALID');
+  const termDays = input.termDays === undefined ? DEFAULT_SEAT_ATTESTATION_DAYS : input.termDays;
+  if (!isInt(termDays, 1, MAX_SEAT_EVIDENCE_DAYS)) return fail('INVALID');
+  if (input.consentTextVersion !== SALESNAV_SEAT_ATTESTATION_TEXT_VERSION || input.consentTextHash !== seatAttestationTextSha256()) {
+    return { ok: false, error: 'CONSENT_TEXT_MISMATCH' };
+  }
+  const owned = await owns(input.organizationId, member, deps);
+  if (owned === 'unreadable') return fail('UNREADABLE');
+  if (!owned) return fail('NOT_OWNED');
+  let d: TpigDecision;
+  try {
+    d = await (deps.decideAgreement ?? defaultDecideAgreement)({ organizationId: input.organizationId, providerKey: SALESNAV_TPIG_PROVIDER });
+  } catch { return fail('UNREADABLE'); }
+  if (!d || typeof d !== 'object' || d.state === 'unreadable') return fail('UNREADABLE');
+  if (d.allowed !== true || typeof d.consentRecordId !== 'string' || !UUID.test(d.consentRecordId)
+    || typeof d.acceptedVersion !== 'string' || !d.acceptedVersion) return { ok: false, error: 'AGREEMENT_NOT_ACCEPTED' };
+  const now = (deps.now ?? (() => new Date()))();
+  const table = deps.table ?? ownedDbTable;
+  try {
+    const existing = rows(await table(ELIGIBILITY).select('member_id, mechanism, evidence_ref, revoked_by, revoked_role, prior_refs')
+      .eq('organization_id', input.organizationId).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
+    if (!existing) return fail('UNREADABLE');
+    if (input.mustExist && !existing.length) return { ok: false, error: 'NO_RECORD' };
+    const prior = existing[0];
+    if (prior) {
+      const revoked = prior.revoked_by !== null && prior.revoked_by !== undefined;
+      // owner (b), the trigger's rule mirrored: a pre-060 revoked row has no revoked_role - only a Super Admin could revoke then
+      if (revoked && (prior.revoked_role ?? 'super_admin') === 'super_admin') return { ok: false, error: 'SUPER_ADMIN_REVOKED' };
+      const usedBefore = Array.isArray(prior.prior_refs) && (prior.prior_refs as unknown[]).includes(input.evidenceRef);
+      const sameRef = prior.evidence_ref === input.evidenceRef;
+      // 050's rule (same ref on a revoked record; a ref used EVER before) + 060's pairing (a Super Admin record
+      // becomes an attestation only with a NEW reference)
+      if ((sameRef && (revoked || prior.mechanism !== SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM)) || (!sameRef && usedBefore)) {
+        return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+      }
+    }
+    const patch = {
+      mechanism: SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM, verified_by: actor.userId, evidence_ref: input.evidenceRef,
+      verified_at: now.toISOString(), expires_at: new Date(now.getTime() + termDays * 86400_000).toISOString(),
+      revoked_at: null, revoked_by: null, tpig_consent_record_id: d.consentRecordId, agreement_version: d.acceptedVersion,
+      consent_text_version: SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, consent_text_hash: seatAttestationTextSha256(), ...stamp(actor),
+    };
+    const r = existing.length
+      ? await table(ELIGIBILITY).update(patch).eq('organization_id', input.organizationId).eq('member_id', member)
+        .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
+      : await table(ELIGIBILITY).insert({ organization_id: input.organizationId, member_id: member, provider: PROVIDER, product: PRODUCT, ...patch }) as DbResult;
+    if (r.error) return eligibilityWriteError(r.error);
+    return { ok: true };
+  } catch { return fail('WRITE_FAILED'); }
 }

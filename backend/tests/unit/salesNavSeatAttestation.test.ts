@@ -363,7 +363,7 @@ describe('20270316000060 salesnav_company_admin_seat_attestation: file, rollback
   it('the CHECKs are widened under their 050 names, the new columns are NULLABLE, the new CHECKs bind only the new mechanism', () => {
     expect(sql).toMatch(/ADD CONSTRAINT salesnav_account_eligibility_mechanism\s+CHECK \(mechanism IN \('super_admin_seat_evidence', 'company_admin_seat_attestation'\)\) NOT VALID/);
     expect(sql).toMatch(/ADD CONSTRAINT salesnav_account_eligibility_actor\s+CHECK \(actor_role IN \('super_admin', 'company_admin'\)\) NOT VALID/);
-    expect((sql.match(/ADD COLUMN [a-z_]+\s+(uuid|text) NULL/g) ?? []).length).toBe(5);
+    expect((sql.match(/ADD COLUMN IF NOT EXISTS [a-z_]+\s+(uuid|text) NULL/g) ?? []).length).toBe(5);
     expect(sql).toMatch(/mechanism <> 'company_admin_seat_attestation'\s+OR \(tpig_consent_record_id IS NOT NULL/);
   });
   it('the re-created trigger keeps EVERY line of 050\'s (prior_refs, rule 4, Q1, the hints) - only lines are ADDED', () => {

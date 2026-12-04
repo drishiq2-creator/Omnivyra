@@ -13,10 +13,13 @@ import Head from 'next/head';
 import { apiFetch } from '../../lib/apiFetch';
 
 type Member = {
-  memberId: string; state: 'verified' | 'unverified' | 'expired' | 'unreadable'; verifiedAt: string | null;
+  memberId: string; state: 'verified' | 'unverified' | 'expired' | 'unreadable'; mechanism: string | null; verifiedAt: string | null;
   expiresAt: string | null; evidenceRef: string | null; dailyAllocation: number | null; suspended: boolean;
 };
 const STATE_COLOR: Record<Member['state'], string> = { verified: '#16794a', unverified: '#666', expired: '#9a6b00', unreadable: '#9a1f1f' };
+/** 060: WHICH mechanism made the record - Super Admin evidence, or a Company Admin attestation (owner D-3 changed). */
+const mechanismLabel = (m: string | null) =>
+  m === 'company_admin_seat_attestation' ? 'Company Admin attestation' : m === 'super_admin_seat_evidence' ? 'Super Admin evidence' : '-';
 const API = '/api/super-admin/salesnav-seat-evidence';
 type Entitlement = { state: 'entitled' | 'not_entitled' | 'unreadable'; entitlementDaily: number | null; suspended: boolean };
 /** The GLOBAL central policy for eligible Sales Navigator accounts (integration 2026-12-04). */
@@ -153,13 +156,14 @@ export default function SalesNavSeatEvidencePage() {
       {members && members.length > 0 && (
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
           <thead><tr style={{ textAlign: 'left', borderBottom: '1px solid #ddd' }}>
-            <th>Member (LinkedIn id)</th><th>State</th><th>Expires</th><th>Reference</th><th>Allocation</th><th>Evidence ref / days</th><th />
+            <th>Member (LinkedIn id)</th><th>State</th><th>Mechanism</th><th>Expires</th><th>Reference</th><th>Allocation</th><th>Evidence ref / days</th><th />
           </tr></thead>
           <tbody>
             {members.map((m) => (
               <tr key={m.memberId} style={{ borderBottom: '1px solid #f0f0f0' }}>
                 <td style={{ fontFamily: 'monospace' }}>{m.memberId}</td>
                 <td style={{ color: STATE_COLOR[m.state], fontWeight: 600 }}>{m.state}{m.suspended ? ' (suspended)' : ''}</td>
+                <td>{mechanismLabel(m.mechanism)}</td>
                 <td>{m.expiresAt ? new Date(m.expiresAt).toLocaleString() : '-'}</td>
                 <td>{m.evidenceRef ?? '-'}</td>
                 <td>{m.dailyAllocation ?? 'default'}</td>
