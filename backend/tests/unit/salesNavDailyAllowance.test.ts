@@ -453,14 +453,14 @@ describe('G-3: Super Admin SEAT EVIDENCE is the only eligibility; readMemberSubs
 
   it('no record -> unverified (nothing reports verified without a valid record)', async () => {
     const db = await owned();
-    expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toEqual({ state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null });
+    expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toEqual({ state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null });
   });
   it('a Super Admin records seat evidence -> verified, with mechanism, verifiedAt, expiresAt; verified_by is the RESOLVED actor', async () => {
     const db = await owned();
     const SUPER = await actorAs('SUPER_ADMIN', 'org-a');
     expect(await recordSeatEvidence(SUPER!, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-SEAT-2026-0042', expiresAt: inDays(30) }, deps(db))).toEqual({ ok: true });
     expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toEqual({
-      state: 'verified', mechanism: 'super_admin_seat_evidence', verifiedAt: NOW.toISOString(), expiresAt: inDays(30) });
+      state: 'verified', mechanism: 'super_admin_seat_evidence', verifiedAt: NOW.toISOString(), expiresAt: inDays(30), evidenceRef: 'SN-SEAT-2026-0042' });
     expect(db.t.salesnav_account_eligibility[0]).toMatchObject({ verified_by: SUPER_ID, updated_by: SUPER_ID, actor_role: 'super_admin', evidence_ref: 'SN-SEAT-2026-0042', revoked_at: null });
   });
   it('a Company Admin can never record seat evidence', async () => {
@@ -485,6 +485,46 @@ describe('G-3: Super Admin SEAT EVIDENCE is the only eligibility; readMemberSubs
     expect(await revokeSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1 }, deps(db))).toEqual({ ok: true });
     expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).state).toBe('unverified');
     expect(db.t.salesnav_account_eligibility[0]).toMatchObject({ revoked_by: SUPER_ID });
+  });
+  it('D-1: evidenceRef is returned for every state that HAS a record (verified, expired, revoked); null otherwise', async () => {
+    const db = await owned();
+    const SUPER = (await actorAs('SUPER_ADMIN', 'org-a'))!;
+    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).evidenceRef).toBeNull();          // no record
+    await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-REF-7', expiresAt: inDays(1) }, deps(db));
+    expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toMatchObject({ state: 'verified', evidenceRef: 'SN-REF-7' });
+    const later = { ...deps(db), now: () => new Date(NOW.getTime() + 2 * 86400_000) };
+    expect(await readMemberSubscriptionEligibility('org-a', M1, later)).toMatchObject({ state: 'expired', evidenceRef: 'SN-REF-7' });
+    await revokeSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1 }, deps(db));
+    expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toEqual({
+      state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: 'SN-REF-7' });     // the revoked record's ref
+    db.t.salesnav_account_eligibility[0].mechanism = null;                                                   // malformed -> unreadable, no ref
+    db.t.salesnav_account_eligibility[0].revoked_at = null; db.t.salesnav_account_eligibility[0].revoked_by = null;
+    expect(await readMemberSubscriptionEligibility('org-a', M1, deps(db))).toEqual({
+      state: 'unreadable', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null });
+  });
+  it('D-3: a REVOKED record is restored only with NEW evidence (a different ref and a new expiry) - same ref refused', async () => {
+    const db = await owned();
+    const SUPER = (await actorAs('SUPER_ADMIN', 'org-a'))!;
+    await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-OLD', expiresAt: inDays(30) }, deps(db));
+    await revokeSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1 }, deps(db));
+    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-OLD', expiresAt: inDays(60) }, deps(db)))
+      .toEqual({ ok: false, error: 'NEW_EVIDENCE_REQUIRED' });                                               // same ref, new expiry
+    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-OLD', expiresAt: inDays(60), mustExist: true }, deps(db)))
+      .toEqual({ ok: false, error: 'NEW_EVIDENCE_REQUIRED' });                                               // 'renew' path too
+    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-NEW', expiresAt: inDays(30) }, deps(db)))
+      .toEqual({ ok: false, error: 'NEW_EVIDENCE_REQUIRED' });                                               // new ref, the SAME expiry
+    expect((await readMemberSubscriptionEligibility('org-a', M1, deps(db))).state).toBe('unverified');      // nothing restored
+    // control: a different ref AND a new expiry restores it, with a fresh verified_at
+    const later = { ...deps(db), now: () => new Date(NOW.getTime() + 3600_000) };
+    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-NEW', expiresAt: inDays(45) }, later)).toEqual({ ok: true });
+    expect(await readMemberSubscriptionEligibility('org-a', M1, later)).toMatchObject({
+      state: 'verified', evidenceRef: 'SN-NEW', verifiedAt: new Date(NOW.getTime() + 3600_000).toISOString(), expiresAt: inDays(45) });
+  });
+  it('D-3 control: an UNREVOKED record may be renewed with the same reference', async () => {
+    const db = await owned();
+    const SUPER = (await actorAs('SUPER_ADMIN', 'org-a'))!;
+    await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-SAME', expiresAt: inDays(30) }, deps(db));
+    expect(await recordSeatEvidence(SUPER, { organizationId: 'org-a', memberId: M1, evidenceRef: 'SN-SAME', expiresAt: inDays(90) }, deps(db))).toEqual({ ok: true });
   });
   it('bounds: the evidence is a REFERENCE (no spaces, no @, <= 200), expiry after now and within 400 days; member owned', async () => {
     const db = await owned();
@@ -632,5 +672,24 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
     const t = sql.slice(sql.indexOf('CREATE TABLE IF NOT EXISTS public.salesnav_company_allowance ('), sql.indexOf('COMMENT ON TABLE public.salesnav_company_allowance'));
     expect(t).toMatch(/entitlement_daily integer\s+NOT NULL/);
     expect(t).toMatch(/salesnav_company_allowance_revoke_pair CHECK \(\(revoked_at IS NULL\) = \(revoked_by IS NULL\)\)/);
+  });
+  it('D-2: every reader touches the company USAGE table FIRST (the rollback order) - status, limits, reconcile', () => {
+    const body = (name: string, next: string) => sql.slice(sql.indexOf(`CREATE FUNCTION public.${name}`), sql.indexOf(next, sql.indexOf(`CREATE FUNCTION public.${name}`) + 10));
+    const status = body('salesnav_allowance_status', '$fn$;');
+    expect(status.indexOf('FROM public.salesnav_company_allowance_usage')).toBeGreaterThan(0);
+    expect(status.indexOf('FROM public.salesnav_company_allowance_usage')).toBeLessThan(status.indexOf('salesnav_allowance_limits('));
+    const lim = body('salesnav_allowance_limits', '$fn$;');
+    const firstRead = lim.search(/FROM public\.salesnav_/);
+    expect(lim.slice(firstRead, firstRead + 50)).toMatch(/^FROM public\.salesnav_company_allowance_usage/);
+    const rec = body('salesnav_allowance_reconcile', '$fn$;');
+    const recFirst = rec.search(/FROM public\.salesnav_/);
+    expect(rec.slice(recFirst, recFirst + 50)).toMatch(/^FROM public\.salesnav_company_allowance_usage/);
+  });
+  it('D-3: the eligibility trigger refuses an in-place un-revoke, a same-ref renewal of a revoked record, and a restore without a new expiry', () => {
+    const trg = sql.slice(sql.indexOf('CREATE FUNCTION public.salesnav_eligibility_stamp_trg'), sql.indexOf('$fn$;', sql.indexOf('CREATE FUNCTION public.salesnav_eligibility_stamp_trg')));
+    expect(trg).toMatch(/OLD\.revoked_by IS NOT NULL/);
+    expect(trg).toMatch(/cannot be un-revoked in place/);
+    expect(trg).toMatch(/cannot be renewed with the same evidence_ref/);
+    expect(trg).toMatch(/needs a new expires_at/);
   });
 });

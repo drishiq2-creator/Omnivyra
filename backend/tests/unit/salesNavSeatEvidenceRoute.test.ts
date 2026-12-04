@@ -83,6 +83,20 @@ describe('POST: record / renew / revoke seat evidence', () => {
     expect(r._json).toMatchObject({ ok: true, eligibility: { state: 'unverified' } });
     expect((await readMemberSubscriptionEligibility(ORG, M1, e.store)).state).toBe('unverified');
   });
+  it('D-3: after a revoke, record / renew with the SAME evidence -> 422 NEW_EVIDENCE_REQUIRED; new evidence restores it', async () => {
+    const e = await env('SUPER_ADMIN');
+    await post(e.deps, { action: 'record', evidenceRef: 'SN-OLD', expiresAt: inDays(30) });
+    await post(e.deps, { action: 'revoke' });
+    for (const action of ['record', 'renew']) {
+      const r = await post(e.deps, { action, evidenceRef: 'SN-OLD', expiresAt: inDays(60) });
+      expect(r._status).toBe(422);
+      expect(r._json).toEqual({ error: 'NEW_EVIDENCE_REQUIRED' });
+    }
+    expect((await readMemberSubscriptionEligibility(ORG, M1, e.store)).state).toBe('unverified');
+    const ok = await post(e.deps, { action: 'record', evidenceRef: 'SN-NEW', expiresAt: inDays(60) });          // control
+    expect(ok._status).toBe(200);
+    expect(ok._json).toMatchObject({ ok: true, eligibility: { state: 'verified', evidenceRef: 'SN-NEW' } });
+  });
   it('validation: unknown action, a bad member, a bad reference, a past expiry -> 400; a member the company does not own -> 404', async () => {
     const e = await env('SUPER_ADMIN');
     expect((await post(e.deps, { action: 'approve' }))._status).toBe(400);
@@ -168,5 +182,14 @@ describe('owner 2026-12-04: the Super Admin COMPANY ENTITLEMENT control (no row 
     const c = call('GET', {}, { companyId: ORG });
     await seatEvidenceHandler(c.req, c.res, e.deps);
     expect(c.res._json.entitlement).toEqual({ state: 'not_entitled', entitlementDaily: null, suspended: false });
+  });
+});
+
+describe('D-3: the panel says a revoked record needs NEW evidence', () => {
+  it('the restore rule is stated on the page, and NEW_EVIDENCE_REQUIRED is explained', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const src: string = require('fs').readFileSync(require('path').join(__dirname, '..', '..', '..', 'pages', 'super-admin', 'salesnav-seat-evidence.tsx'), 'utf8');
+    expect(src).toMatch(/revoked record can only be restored with NEW evidence/);
+    expect(src).toMatch(/NEW_EVIDENCE_REQUIRED/);
   });
 });
