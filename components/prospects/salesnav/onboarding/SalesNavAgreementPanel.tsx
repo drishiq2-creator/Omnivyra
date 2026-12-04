@@ -33,14 +33,15 @@ export interface SalesNavAgreementPanelProps {
   alreadyAccepted: boolean;
   /** The newest WITHDRAWN acceptance id the server reports (decision state 'withdrawn'), or null. */
   withdrawnConsentId: string | null;
-  /** Re-read the server state after a 'done' answer; resolves true ONLY when the server now shows this version accepted. */
-  onAccepted: () => Promise<boolean>;
-  /** Re-read the server state after an answer we could not see. */
-  onUnknown: () => void | Promise<void>;
+  /**
+   * Re-read the server state after any answer that may have landed (done, unknown, idempotency_conflict).
+   * 'accepted' ONLY when the server now shows THIS version accepted; 'unreadable' when the re-read did not answer.
+   */
+  reRead: () => Promise<'accepted' | 'not_accepted' | 'unreadable'>;
   onClose: () => void;
 }
 
-export function SalesNavAgreementPanel({ companyId, agreement, authorityDeclaration, canAccept, alreadyAccepted, withdrawnConsentId, onAccepted, onUnknown, onClose }: SalesNavAgreementPanelProps) {
+export function SalesNavAgreementPanel({ companyId, agreement, authorityDeclaration, canAccept, alreadyAccepted, withdrawnConsentId, reRead, onClose }: SalesNavAgreementPanelProps) {
   const [legalName, setLegalName] = useState('');
   const [yourName, setYourName] = useState('');
   const [timezone, setTimezone] = useState(defaultTimezone);
@@ -65,21 +66,33 @@ export function SalesNavAgreementPanel({ companyId, agreement, authorityDeclarat
       requestedScopes: agreement.scopes, idempotencyKey: attemptKey(slot),
     });
     setBusy(false);
-    if (out.outcome === 'unknown') {
-      // keep the attempt (a retry replays it, even from a reopened panel) and re-read what the server holds
-      setError("We couldn't confirm whether the acceptance was recorded. Check the agreement history below, or press Accept again: a retry cannot record it twice.");
-      await onUnknown();
+    // N4: a DEFINITE refusal that cannot have landed ends this attempt. idempotency_conflict is NOT one: the server saw this
+    // key with a different payload, i.e. an earlier attempt with this key may already be recorded.
+    if (out.outcome === 'refused' && out.code !== 'idempotency_conflict') {
+      clearAttempt(slot);
+      setError(refusalText(out.code));
       return;
     }
-    clearAttempt(slot);                                          // a definite answer ends this attempt
-    if (out.outcome === 'refused') { setError(refusalText(out.code)); return; }
-    // 'done': shown as accepted ONLY when the re-read server decision says so (a 'replayed' answer may name a
-    // withdrawn row - fail closed)
-    if (!(await onAccepted())) {
-      setError(out.replayed
-        ? 'That matched an earlier acceptance which has since been withdrawn, so nothing new was recorded. Press Accept again to record a new acceptance.'
-        : "The server answered, but your company's acceptance is not showing as current. Reload to check the history.");
+    // done / unknown / idempotency_conflict: the attempt may have landed. KEEP the key until a re-read proves the state.
+    const state = await reRead();
+    if (state === 'accepted') { clearAttempt(slot); return; }               // proven: shown accepted from the server
+    if (out.outcome === 'done' && out.replayed && state === 'not_accepted') {
+      // proven: the replayed acceptance is not current (withdrawn) - fail closed, and the next attempt is a new one
+      clearAttempt(slot);
+      setError('That matched an earlier acceptance which has since been withdrawn, so nothing new was recorded. Press Accept again to record a new acceptance.');
+      return;
     }
+    if (out.outcome === 'refused') {
+      setError("An earlier attempt with these details may already be recorded, and we couldn't confirm it. Check the agreement history below before trying again; pressing Accept again cannot record it twice.");
+      return;
+    }
+    if (out.outcome === 'done') {
+      setError(state === 'unreadable'
+        ? "The acceptance was sent, but we couldn't confirm it is showing. Reload to check the history; pressing Accept again cannot record it twice."
+        : "The server answered, but your company's acceptance is not showing as current. Reload to check the history.");
+      return;
+    }
+    setError("We couldn't confirm whether the acceptance was recorded. Check the agreement history below, or press Accept again: a retry cannot record it twice.");
   }
 
   if (!presentable) {

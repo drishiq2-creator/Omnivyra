@@ -185,8 +185,9 @@ export function attemptKey(slot: AttemptSlot): string {
   const existing = readSlot(name);
   if (existing) return existing;
   const key = newIdempotencyKey();
-  memorySlots.set(name, key);
-  try { window.sessionStorage.setItem(name, key); } catch { /* memory fallback holds it */ }
+  // sessionStorage is the store; the in-memory map is ONLY the fallback when storage is unavailable (so a cleared
+  // storage never resurrects an old key from memory)
+  try { window.sessionStorage.setItem(name, key); } catch { memorySlots.set(name, key); }
   return key;
 }
 

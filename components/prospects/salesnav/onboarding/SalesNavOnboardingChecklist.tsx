@@ -49,6 +49,9 @@ export default function SalesNavOnboardingChecklist({
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);
   const [setup, setSetup] = useState<SetupState>({ state: 'loading' });
   const [gov, setGov] = useState<GovernanceLoad>({ state: { surface: 'loading' }, authorityDeclaration: null });
+  // N4: the last governance view that ANSWERED. An open agreement form keeps it while a re-read fails, so the admin can
+  // retry with the SAME attempt (same slot, same key) instead of the form disappearing. Steps always use the live read.
+  const [lastEnabled, setLastEnabled] = useState<GovernanceLoad | null>(null);
   const [history, setHistory] = useState<HistoryLoad | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -56,6 +59,7 @@ export default function SalesNavOnboardingChecklist({
   const loadServer = useCallback(async (): Promise<GovernanceLoad> => {
     const [s, g] = await Promise.all([loadSetupState(companyId), loadGovernance(companyId)]);
     setSetup(s); setGov(g);
+    if (g.state.surface === 'enabled' && g.state.readable) setLastEnabled(g);
     setHistory(g.state.surface === 'enabled' ? await loadSalesNavHistory(companyId) : null);
     return g;
   }, [companyId]);
@@ -75,6 +79,8 @@ export default function SalesNavOnboardingChecklist({
   const g = gov.state.surface === 'enabled' ? gov.state : null;
   const serverAdmin = g?.isCompanyAdmin === true;
   const agreement = g?.agreement ?? null;
+  const shown = g ?? (lastEnabled?.state.surface === 'enabled' ? lastEnabled.state : null);
+  const shownAgreement = agreement ?? shown?.agreement ?? null;
 
   async function act(step: OnboardingStep) {
     const kind = step.action?.kind;
@@ -132,24 +138,25 @@ export default function SalesNavOnboardingChecklist({
         ))}
       </ol>
 
-      {panelOpen && agreement && (
+      {panelOpen && shownAgreement && (
         <div className="mt-4">
           <SalesNavAgreementPanel
             companyId={companyId}
-            agreement={agreement}
-            authorityDeclaration={gov.authorityDeclaration}
-            canAccept={serverAdmin}
-            alreadyAccepted={g?.decision?.allowed === true && g?.decision?.acceptedVersion === agreement.version}
-            withdrawnConsentId={g?.decision?.state === 'withdrawn' ? g.decision.consentRecordId : null}
-            onAccepted={async () => {
-              // F7(c): accepted is shown ONLY from the server's re-read decision for THIS version
+            agreement={shownAgreement}
+            authorityDeclaration={gov.authorityDeclaration ?? lastEnabled?.authorityDeclaration ?? null}
+            canAccept={shown?.isCompanyAdmin === true}
+            alreadyAccepted={g?.decision?.allowed === true && g?.decision?.acceptedVersion === shownAgreement.version}
+            withdrawnConsentId={shown?.decision?.state === 'withdrawn' ? shown.decision.consentRecordId : null}
+            reRead={async () => {
+              // F7(c) / N4: accepted is shown ONLY from a re-read decision that answered, for THIS version
               const fresh = await loadServer();
-              const d = fresh.state.surface === 'enabled' ? fresh.state.decision : null;
-              const ok = !!d && d.allowed === true && d.acceptedVersion === agreement.version;
+              if (fresh.state.surface !== 'enabled' || fresh.state.readable === false) return 'unreadable';
+              const d = fresh.state.decision;
+              if (!d || d.state === 'unreadable') return 'unreadable';
+              const ok = d.allowed === true && d.acceptedVersion === shownAgreement.version;
               if (ok) { setPanelOpen(false); setNotice({ ok: true, text: 'The acceptance was recorded for your company.' }); }
-              return ok;
+              return ok ? 'accepted' : 'not_accepted';
             }}
-            onUnknown={async () => { await loadServer(); }}
             onClose={() => setPanelOpen(false)}
           />
         </div>
