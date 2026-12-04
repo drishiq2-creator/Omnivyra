@@ -71,6 +71,7 @@ jest.mock('../../db/writeOwner', () => {
 
 import { db, inRollback } from './setup';
 
+import { configureSalesNavCompany, recordFixtureSeatEvidence } from './salesNavAllowanceFixture';
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { ownedDbTable } = require('../../db/writeOwner');
 const { bindSalesNavMember, startSalesNavRun } = require('../../services/salesNav/store');
@@ -96,11 +97,18 @@ async function seed() {
   for (const [id, n] of [[ORG_A, 'WD A'], [ORG_B, 'WD B']]) await q('INSERT INTO public.companies (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING', [id, n]);
 }
 /** A run assigned to Playwright exactly as the Control Tower does it: bind, queued start, select_engine(rpa). */
-async function assigned(org = ORG_A) {
+/**
+ * 20270316000050 (applied) fails closed: no company entitlement / no Super Admin seat evidence = refused at the first
+ * /next reserve. A test whose run must READ configures it (salesNavAllowanceFixture: the real allowancePolicy writers);
+ * the CONTROL below keeps the unconfigured refusal.
+ */
+async function assigned(org = ORG_A, opts: { configured?: boolean } = {}) {
   const n = ++seq;
   const member = `ACoAAAwdRealMember${String(n).padStart(4, '0')}`;
   const ctx = { organizationId: org, initiatedBy: `5a1e5a1e-0000-4000-8000-${String(1000 + n).padStart(12, '0')}` };
+  if (opts.configured) await configureSalesNavCompany(org);
   await bindSalesNavMember(ctx, 'extension', member);
+  if (opts.configured) await recordFixtureSeatEvidence(org, member);
   const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST, queued: true });
   if (!('runId' in r)) throw new Error(`no run: ${JSON.stringify(r)}`);
   const sel = await selectRunEngine(ctx, r.runId, { engine: 'rpa', reason: 'playwright_eligible', detail: 'playwright:tenant_session' });
@@ -158,7 +166,7 @@ describe('the assignment is the job; the real lease claim takes it', () => {
     const { d } = dispatcher({ sessions: { forMember: async () => ({ eligible: false, reason: 'session_invalid' }) } });
     await d.tick(); await d.idle();
     expect(await row(a.runId)).toMatchObject({ status: 'auth_expired', status_code: 'logged_out', closed_at: null, lease_owner: null });
-    const b = await assigned(ORG_B);
+    const b = await assigned(ORG_B, { configured: true });
     const x = dispatcher();
     await x.d.tick(); await x.d.idle();
     expect((await row(b.runId)).status).toBe('unknown');                   // read (the unknown page below)
@@ -168,13 +176,23 @@ describe('the assignment is the job; the real lease claim takes it', () => {
 describe('a drive through the real 074 consume and the reservation fence', () => {
   it('the page is reserved (074 row), read, and recorded unknown/page_unconfirmed; the lease is not left behind', () => inRollback(async () => {
     await seed();
-    const a = await assigned();
+    const a = await assigned(ORG_A, { configured: true });
     const { d, reports } = dispatcher();
     await d.tick(); await d.idle();
     // an unknown page is the loop's own close (submitPage answers PAGE_UNKNOWN): recorded, never counted as read
     expect(reports[0]).toMatchObject({ runId: a.runId, organizationId: ORG_A, stoppedBy: 'refusal:PAGE_UNKNOWN', pagesSubmitted: 0 });
     expect(await row(a.runId)).toMatchObject({ status: 'unknown', status_code: 'page_unconfirmed', pending_page_index: null });
     expect((await q('SELECT count(*)::int AS n FROM public.salesnav_daily_quota WHERE member_id = $1', [a.member])).rows[0].n).toBe(1);
+  }));
+  it('CONTROL (050 fail-closed): the same drive on an UNCONFIGURED company is refused at /next - refused/gate_closed, nothing reserved, nothing read', () => inRollback(async () => {
+    await seed();
+    const a = await assigned();                                       // no entitlement, no seat evidence
+    const { d, reports } = dispatcher();
+    await d.tick(); await d.idle();
+    expect(reports[0]).toMatchObject({ runId: a.runId, stoppedBy: 'stop:refused', pagesSubmitted: 0 });
+    expect(await row(a.runId)).toMatchObject({ status: 'refused', status_code: 'gate_closed', pending_page_index: null });
+    // nothing consumed (050's reserve inserts the member's day row with 0 before it refuses - a 0 row, never a charge)
+    expect((await q('SELECT coalesce(sum(consumed),0)::int AS n FROM public.salesnav_daily_quota WHERE member_id = $1', [a.member])).rows[0].n).toBe(0);
   }));
 });
 

@@ -71,6 +71,17 @@ jest.mock('../../db/writeOwner', () => {
   };
 });
 jest.mock('../../services/telemetry/telemetryDispatcher', () => ({ trackEvent: jest.fn() }));
+// CT ruling (2026-12-04, SAFETY): the server gate refuses a notice whose wording STATUS is not final/approved - and the
+// repository's notice is still a counsel PLACEHOLDER, so no real-schema run can pass the gate with it. TEST ONLY: the
+// notice in force is the repository's text and VERSION with its status switchable here (default 'final'); the control
+// below switches it back to the repository's 'placeholder' and proves the gate refuses notice_not_final.
+const mockNoticeStatus = { v: 'final' };
+jest.mock('../../services/salesNav/restrictionAck', () => {
+  const actual = jest.requireActual('../../services/salesNav/restrictionAck');
+  const notice = { ...actual.SALESNAV_RESTRICTION_ACK };
+  Object.defineProperty(notice, 'status', { get: () => mockNoticeStatus.v, enumerable: true });
+  return { ...actual, SALESNAV_RESTRICTION_ACK: notice };
+});
 // Fifth review finding 1 (Agent B): /next and /pages now also evaluate TPIG (closed while TPIG is 'off'). This suite
 // proves the page pipeline on the real schema, not TPIG (controlPlaneGovernanceTpig.test.ts does): pass the REAL
 // gate's answer through, exactly as the unit suites do (backend/tests/helpers/tpigPassThrough.ts).
@@ -82,6 +93,7 @@ jest.mock('../../../lib/security/safeFetch', () => ({
 }));
 
 import { db, inRollback } from './setup';
+import { configureSalesNavCompany, recordFixtureSeatEvidence } from './salesNavAllowanceFixture';
 
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { registerBuiltInLeadSources } = require('../../services/leadIngestion');
@@ -91,7 +103,8 @@ const { bindSalesNavMember, startSalesNavRun, loadRun } = require('../../service
 const { decideNextPage, submitPage } = require('../../services/salesNav/loop');
 const { claimRunLease, handoffRunLease } = require('../../services/salesNav/runLease');
 const { ingestLeadBatch } = require('../../services/leadIngestion/orchestrator');
-const { toBatchRecord } = require('../../services/salesNav/ingestAdapter');
+const { toBatchRecord, registerSalesNavLeadSource } = require('../../services/salesNav/ingestAdapter');
+const { salesNavRouteGate } = require('../../services/salesNav/gate');
 const { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } = require('../../services/salesNav/restrictionAck');
 const { SALESNAV_EXTRACTION_FLAG, salesNavTransportFlag } = require('../../services/salesNav/gate');
 /* eslint-enable @typescript-eslint/no-var-requires */
@@ -124,7 +137,11 @@ beforeAll(() => {
   process.env.ENABLE_LEAD_INGESTION = 'true';            // THIS PROCESS ONLY
   process.env.SALESNAV_EXTENSION_LEGAL_CLEARED = 'true'; // THIS PROCESS ONLY
   registerBuiltInLeadSources();
+  // the Sales Navigator lead source is registered by submitPage in production (loop.ts); the DUPLICATE-batch test calls
+  // ingestLeadBatch directly, so the suite registers it itself instead of inheriting it from another test's submitPage
+  registerSalesNavLeadSource();
 });
+beforeEach(() => { mockNoticeStatus.v = 'final'; });
 afterAll(() => {
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 });
@@ -136,6 +153,11 @@ async function enableEverything() {
   for (const flagKey of [LEAD_INGESTION_FLAG_KEY, SALESNAV_EXTRACTION_FLAG, salesNavTransportFlag('extension')]) {
     await upsertFeatureFlag({ organizationId: ORG, flagKey, enabled: true, rationale: 'salesnav e2e throwaway DB', createdBy: null });
   }
+  // Round 32 account gate (execution governance at /next and /pages): the acting user must be an ACTIVE member of the
+  // company NOW (TenantGuard: user_company_roles status 'active'); without it every page is refused member_departed
+  await q(`INSERT INTO public.user_company_roles (user_id, company_id, role, status) VALUES ($1, $2, 'COMPANY_ADMIN', 'active')`, [USER, ORG]);
+  // 20270316000050 (applied, fail closed): what a Super Admin configures in production - central policy + entitlement
+  await configureSalesNavCompany(ORG);
   await recordSalesNavAck(ctx, {
     transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256,
   });
@@ -145,6 +167,7 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
   it('bind -> start -> next (real 074 consume) -> submit -> canonical leads; a repeated page ingests nothing', () => inRollback(async () => {
     await enableEverything();
     expect(await bindSalesNavMember(ctx, 'extension', URN)).toEqual({ bound: true });
+    await recordFixtureSeatEvidence(ORG, MEMBER);
     const started = await startSalesNavRun(ctx, { transport: 'extension', url: LIST });
     expect(started).toMatchObject({ kind: 'lead_list', canonicalUrl: LIST });
     const runId = started.runId as string;
@@ -210,9 +233,41 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
     expect(d).toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed' });
     expect((await q(`SELECT count(*)::int n FROM public.salesnav_daily_quota WHERE member_id = $1`, [MEMBER])).rows[0].n).toBe(0);
   }));
+  it('CONTROL (unconfigured): the placeholder notice -> notice_not_final; no seat evidence -> the account gate; no entitlement -> allowance_company_not_entitled - nothing consumed', () => inRollback(async () => {
+    await enableEverything();
+    await bindSalesNavMember(ctx, 'extension', URN);
+    const quota = async () => (await q(`SELECT coalesce(sum(consumed),0)::int n FROM public.salesnav_daily_quota WHERE member_id = $1`, [MEMBER])).rows[0].n;
+    const next = async () => {
+      const runId = (await startSalesNavRun(ctx, { transport: 'extension', url: LIST })).runId as string;
+      await claimRunLease(ctx, runId, { engine: 'extension', owner: EXT_OWNER });
+      return decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN, lease: { owner: EXT_OWNER, generation: 1 } });
+    };
+    // 1. the repository's notice (a placeholder) - acknowledged at its version - is refused by the REAL gate
+    mockNoticeStatus.v = 'placeholder';
+    expect(await salesNavRouteGate(ctx, 'extension')).toEqual({ allowed: false, reason: 'notice_not_final' });
+    expect(await next()).toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed' });
+    mockNoticeStatus.v = 'final';
+    expect(await salesNavRouteGate(ctx, 'extension')).toEqual({ allowed: true, reason: 'cleared' });
+    // 2. final notice, no Super Admin seat evidence: the account gate (execution governance) refuses - the exact reason
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { evaluateExecutionGovernance } = require('../../services/automationControlPlane/executionGovernance');
+    expect(await evaluateExecutionGovernance({ ...ctx, runMemberId: MEMBER }, 'extension', {}))
+      .toMatchObject({ decision: 'closed', reason: expect.stringMatching(/^account_eligibility:subscription_/) });
+    expect(await next()).toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed' });
+    // 3. seat evidence, but the company entitlement REVOKED: 050's reserve refuses company_not_entitled
+    await recordFixtureSeatEvidence(ORG, MEMBER);
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { revokeCompanyEntitlement } = require('../../services/salesNav/allowancePolicy');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { superAdminActor } = require('./salesNavAllowanceFixture');
+    expect(await revokeCompanyEntitlement(await superAdminActor(ORG), { organizationId: ORG })).toEqual({ ok: true });
+    expect(await next()).toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed', reason: 'allowance_company_not_entitled' });
+    expect(await quota()).toBe(0);
+  }));
   it('Workstream 4: a page reserved under the extension, then a handoff after the lease lapsed -> unknown/response_lost; the late page ingests NOTHING', () => inRollback(async () => {
     await enableEverything();
     await bindSalesNavMember(ctx, 'extension', URN);
+    await recordFixtureSeatEvidence(ORG, MEMBER);
     const runId = (await startSalesNavRun(ctx, { transport: 'extension', url: LIST })).runId as string;
     await claimRunLease(ctx, runId, { engine: 'extension', owner: EXT_OWNER });
     const lease = { owner: EXT_OWNER, generation: 1 };
@@ -233,6 +288,7 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
   it('Workstream 4: a DUPLICATE batch reaching PI ingestion is a no-op (the idempotency a concurrent duplicate /pages relies on)', () => inRollback(async () => {
     await enableEverything();
     await bindSalesNavMember(ctx, 'extension', URN);
+    await recordFixtureSeatEvidence(ORG, MEMBER);
     const runId = (await startSalesNavRun(ctx, { transport: 'extension', url: LIST })).runId as string;
     const records = LEADS.slice(0, 2).map((l) => toBatchRecord({ ...l, captured_at: '2026-11-28T12:00:00.000Z' }, 'extension'));
     const batch = () => ingestLeadBatch({ organizationId: ORG, source: 'linkedin_sales_navigator', records, ingestionRunId: runId, now: '2026-11-28T12:00:00.000Z' });
@@ -251,6 +307,7 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
   it('R3-2 (W2): ingest succeeded, the page RECORD failed -> /next answers resubmit; the resubmitted page creates no person and no evidence row, and is recorded once', () => inRollback(async () => {
     await enableEverything();
     await bindSalesNavMember(ctx, 'extension', URN);
+    await recordFixtureSeatEvidence(ORG, MEMBER);
     const runId = (await startSalesNavRun(ctx, { transport: 'extension', url: LIST })).runId as string;
     await claimRunLease(ctx, runId, { engine: 'extension', owner: EXT_OWNER });
     const lease = { owner: EXT_OWNER, generation: 1 };
