@@ -31,7 +31,49 @@
  */
 
 import { ingestSourceRecord } from '../prospectIdentity/ingestionBoundary';
-import { resolveUnifiedPerson, type IdentityConflictError } from '../identityResolutionService';
+import { resolveUnifiedPerson, normalizeEmail, normalizePhone, type IdentityConflictError } from '../identityResolutionService';
+// G-2: opt-outs carried by an import are recorded through the ONE existing
+// suppression engine (canonical contact_governance_records + legacy mirror).
+// `isSuppressed` (the read every send path uses) and `addSuppression` only:
+// the ingestion path never releases one.
+import {
+  addSuppression,
+  isSuppressed,
+  isSuppressionReason,
+  toGovernanceType,
+  type SuppressionReason,
+} from '../execution/suppressionService';
+// The governance vocabulary, taken from suppressionService's own mapping rather than imported from
+// contactGovernance: ingestion never imports the governance evaluator (LI-4D pin, li4dIngestionFoundation 15).
+type GovernanceType = ReturnType<typeof toGovernanceType>;
+
+/**
+ * G-2 (review C-1) - the ONLY existing verdicts that stand in for an import's
+ * opt-out: the person's own refusal or a do-not-contact. An ALLOW-LIST, so an
+ * unknown or future type writes the opt-out rather than silently covering it.
+ *
+ * Exactly contactGovernance's refusal bands (GATE_BAND 3-4): dnc_permanent;
+ * dnc_channel / unsubscribe / consent_withdrawn / complaint. NOT band 5
+ * (invalid_contact, bounce_hard: "a broken address a correction fixes ... our
+ * data is wrong, not their refusal"), NOT band 6 (deferred: "an invitation,
+ * not a refusal") and NOT campaign_exclusion ("one campaign, not the
+ * relationship"): each of those can be corrected or lapse while the opt-out
+ * must hold, so the opt-out is recorded behind them.
+ *
+ * A LEGACY answer carries suppressionService's reason vocabulary; it covers
+ * only when that service's own `toGovernanceType` maps it into this set
+ * (dsar / legal_hold / manual -> dnc_*, unsubscribe, consent_withdrawn,
+ * complaint). Legacy 'bounce' maps to bounce_hard, so it does not.
+ */
+const OBJECTION_GOVERNANCE_TYPES: ReadonlySet<string> = new Set<GovernanceType>([
+  'dnc_permanent', 'dnc_channel', 'unsubscribe', 'consent_withdrawn', 'complaint',
+]);
+
+function coversImportOptOut(store: unknown, reason: string, channel: string): boolean {
+  if (store === 'canonical') return OBJECTION_GOVERNANCE_TYPES.has(reason);
+  if (store === 'legacy') return isSuppressionReason(reason) && OBJECTION_GOVERNANCE_TYPES.has(toGovernanceType(reason, channel));
+  return false;   // an answer that does not say which store spoke is not trusted to cover anything
+}
 
 const isIdentityConflict = (e: unknown): e is IdentityConflictError =>
   (e as { name?: unknown } | null)?.name === 'IdentityConflictError';
@@ -364,6 +406,26 @@ export async function ingestNormalizedRecord(
 
   const invalid = validateNormalizedRecord(record);
   if (invalid) return fail(externalId, 'validation_failed', invalid);
+
+  // ── CONTACT RESTRICTIONS (G-2) ──────────────────────────────────────────
+  // BEFORE identity, the first write of the chain, so a restriction that
+  // cannot be recorded leaves nothing behind: no person, no prospect, no
+  // evidence. An opted-out person is never imported as contactable. Placed
+  // ahead of identity rather than just ahead of the prospect (the design's
+  // minimum) because `addSuppression` anchors on the address, not the person,
+  // so it needs nothing identity produces.
+  //
+  // ONE-WAY: only a TRUE value writes. A false or absent value is the source
+  // saying nothing, so an existing restriction - this tenant's, from any path -
+  // is never released, overwritten or bypassed by an import.
+  let suppressionsRecorded = 0;
+  let suppressionsPreserved = 0;
+  if (record.contactPreferences) {
+    const restricted = await recordSourceRestrictions(record);
+    if (restricted.ok === false) return fail(externalId, 'suppression_write_failed', restricted.error);
+    suppressionsRecorded = restricted.count;
+    suppressionsPreserved = restricted.preserved;
+  }
 
   // ── IDENTITY ────────────────────────────────────────────────────────────
   // Resolved FIRST so the evidence can be stored already linked to its person.
@@ -811,7 +873,103 @@ export async function ingestNormalizedRecord(
     duplicatesParked,
     duplicatesAlreadyOpen,
     ...(identityReview ? { identityReview } : {}),
+    ...(suppressionsRecorded ? { suppressionsRecorded } : {}),
+    ...(suppressionsPreserved ? { suppressionsPreserved } : {}),
   };
+}
+
+/**
+ * G-2 - record the contact restrictions a source row carried, through the
+ * existing suppressionService. One write per (channel, address):
+ *   optOut            -> '*'     on the email and the phone, reason unsubscribe
+ *   consentWithdrawn  -> '*'     on the email and the phone, reason consent_withdrawn
+ *   emailOptOut       -> 'email' on the email,               reason unsubscribe
+ *   phoneOptOut       -> 'phone' on the phone,               reason unsubscribe
+ *
+ * FAILS CLOSED. A restriction with no address to anchor it to, a write that
+ * throws, and a write `addSuppression` reports as incomplete (legacy mirror
+ * refused) all refuse the record. The canonical write is idempotent on its
+ * key and the legacy one upserts, so a retry or a re-import converges on the
+ * same rows instead of adding one per import.
+ *
+ * NEVER OVERWRITES. `addSuppression` upserts the legacy row on (tenant,
+ * channel, address), so writing over an existing restriction would rewrite its
+ * reason, metadata and author (a dsar becoming an unsubscribe). Each write is
+ * therefore preceded by `isSuppressed` for the same tenant, channel and
+ * address: a standing restriction already in force on that channel or on '*'
+ * is LEFT EXACTLY AS IT IS and counted as preserved - but only an objection or
+ * do-not-contact counts (`OBJECTION_GOVERNANCE_TYPES`, review C-1); any other
+ * verdict gets the opt-out written behind it. A read that could not
+ * complete - the service's `*_failclosed` answers, a malformed answer, or a
+ * throw - refuses the record; it is never read as "nothing there".
+ *
+ * The tenant is the record's own, which the batch has already proven equals
+ * the verified tenant. Errors carry a code, never the database message, which
+ * can quote the address.
+ */
+async function recordSourceRestrictions(
+  record: NormalizedIngestionRecord,
+): Promise<{ ok: true; count: number; preserved: number } | { ok: false; error: Error }> {
+  const prefs = record.contactPreferences ?? {};
+  const email = normalizeEmail(record.person?.email ?? null);
+  const phone = normalizePhone(record.person?.phone ?? null);
+  const writes = new Map<string, { channel: string; target: string; reason: SuppressionReason }>();
+  const add = (channel: string, target: string, reason: SuppressionReason) =>
+    writes.set(`${channel}|${target}|${reason}`, { channel, target, reason });
+
+  for (const [wanted, reason] of [[prefs.optOut, 'unsubscribe'], [prefs.consentWithdrawn, 'consent_withdrawn']] as const) {
+    if (wanted !== true) continue;
+    if (!email && !phone) return { ok: false, error: new Error('an all-channel opt-out has no email or phone to record it against') };
+    if (email) add('*', email, reason);
+    if (phone) add('*', phone, reason);
+  }
+  if (prefs.emailOptOut === true) {
+    if (!email) return { ok: false, error: new Error('an email opt-out has no email address to record it against') };
+    add('email', email, 'unsubscribe');
+  }
+  if (prefs.phoneOptOut === true) {
+    if (!phone) return { ok: false, error: new Error('a phone opt-out has no phone number to record it against') };
+    add('phone', phone, 'unsubscribe');
+  }
+
+  let count = 0;
+  let preserved = 0;
+  for (const w of writes.values()) {
+    // ── READ BEFORE WRITE: an existing restriction is never rewritten ──
+    let existing: Awaited<ReturnType<typeof isSuppressed>>;
+    try {
+      existing = await isSuppressed(record.organizationId, w.channel, w.target);
+    } catch (e) {
+      return { ok: false, error: new Error(`the existing suppression state could not be read (${(e as Error)?.name ?? 'error'})`) };
+    }
+    if (existing?.suppressed === true) {
+      const reason = typeof existing.reason === 'string' ? existing.reason : '';
+      if (!reason || reason.endsWith('_failclosed')) {
+        return { ok: false, error: new Error(`the existing suppression state could not be read (${reason || 'no_reason'})`) };
+      }
+      if (coversImportOptOut(existing.store, reason, w.channel)) { preserved += 1; continue; }
+    } else if (existing?.suppressed !== false) {
+      return { ok: false, error: new Error('the existing suppression state could not be read (malformed_answer)') };
+    }
+    try {
+      const written = await addSuppression({
+        companyId: record.organizationId,
+        channel: w.channel,
+        target: w.target,
+        reason: w.reason,
+        actor: null,
+        metadata: { source: `${record.source}_import` },
+      });
+      if (written?.complete !== true) {
+        return { ok: false, error: new Error(`the suppression was not recorded completely (${written?.legacyError ?? 'incomplete'})`) };
+      }
+    } catch (e) {
+      const code = (e as { code?: unknown } | null)?.code;
+      return { ok: false, error: new Error(`the suppression write failed (${typeof code === 'string' && code ? code : (e as Error)?.name ?? 'error'})`) };
+    }
+    count += 1;
+  }
+  return { ok: true, count, preserved };
 }
 
 /**
