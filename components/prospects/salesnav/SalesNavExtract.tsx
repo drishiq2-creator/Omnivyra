@@ -31,8 +31,8 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  acceptSalesNavRestriction, cancelSalesNavRun, getSalesNavExtraction, getSalesNavSetup, resumeSalesNavRun,
-  SalesNavApiError, submitSalesNavExtraction, type SalesNavExecution, type SalesNavExtractionView,
+  acceptSalesNavRestriction, cancelSalesNavRun, getSalesNavExtraction, getSalesNavSetup, listRecentSalesNavRuns, resumeSalesNavRun,
+  SalesNavApiError, submitSalesNavExtraction, type SalesNavExecution, type SalesNavExtractionView, type SalesNavRunView,
   type SalesNavSetup,
 } from './salesNavClient';
 import SalesNavStoppedState from './SalesNavStoppedState';
@@ -98,6 +98,8 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
   const [pairing, setPairing] = useState(false);
   const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [checking, setChecking] = useState(false);
+  /** Gap (b): this user's recent runs (null = loading, 'unreadable' = the read failed - never "no runs"). */
+  const [recent, setRecent] = useState<SalesNavRunView[] | 'unreadable' | null>(null);
   /** Step 9 of the onboarding checklist (true ONLY when every mandatory step passes). */
   const [onboardingComplete, setOnboardingComplete] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -109,6 +111,17 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
   }, [companyId]);
 
   useEffect(() => { void loadSetup(); }, [loadSetup]);
+
+  // gap (b): after a reload the run monitor comes back - read this user's recent runs; an OPEN one is monitored
+  const loadRecent = useCallback(async () => {
+    try {
+      const runs = await listRecentSalesNavRuns(companyId);
+      setRecent(runs);
+      const open = runs.find((r) => OPEN.has(r.status));
+      if (open) setRunId((cur) => cur ?? open.runId);
+    } catch { setRecent('unreadable'); }
+  }, [companyId]);
+  useEffect(() => { void loadRecent(); }, [loadRecent]);
 
   const pollRun = useCallback(async (id: string) => {
     try { setRun(await getSalesNavExtraction(companyId, id)); setRunError(null); }
@@ -126,8 +139,9 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
     if (run && !OPEN.has(run.status) && timer.current) {
       clearInterval(timer.current); timer.current = null;
       void loadSetup();                                 // the remaining allowance after the run
+      void loadRecent();                                // and the run's final line in the recent runs
     }
-  }, [run, loadSetup]);
+  }, [run, loadSetup, loadRecent]);
 
   async function checkAgain() {
     setChecking(true);
@@ -313,6 +327,27 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
           </p>
         </section>
       )}
+
+      {/* gap (b): this user's recent runs, so a reload never loses the monitor (newest first; the server's order) */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="recent-runs">
+        <h2 className="text-base font-semibold text-gray-900">Your recent Sales Navigator runs</h2>
+        {recent === null ? <p className="mt-2 text-sm text-gray-500">Loading…</p>
+          : recent === 'unreadable' ? <p className="mt-2 text-sm text-amber-700" role="alert">We couldn&apos;t load your recent runs. Please reload the page.</p>
+            : recent.length === 0 ? <p className="mt-2 text-sm text-gray-600">You have no Sales Navigator runs in this company yet.</p>
+              : (
+                <ul className="mt-2 divide-y divide-gray-100">
+                  {recent.map((r) => (
+                    <li key={r.runId} className="flex flex-wrap items-center gap-3 py-2 text-sm" data-testid={`recent-run-${r.runId}`}>
+                      <span className="text-gray-800">{runMessage(r)}</span>
+                      <span className="text-gray-600">{`${r.added + r.updated} imported`}</span>
+                      <span className="text-gray-500">{r.startedAt ? `started ${r.startedAt.slice(0, 16).replace('T', ' ')} UTC` : ''}</span>
+                      <button type="button" disabled={runId === r.runId} onClick={() => { setRun(null); setSubmitted(null); setRunId(r.runId); }}
+                        className="rounded-lg border border-gray-300 px-2 py-1 text-gray-700 disabled:opacity-50">Monitor</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+      </section>
 
       {/* gap (a): company admins allocate each linked account's daily capacity (display-only role; the server re-checks) */}
       <SalesNavAllocationPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} />

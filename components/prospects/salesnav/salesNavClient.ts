@@ -145,6 +145,18 @@ export async function getSalesNavExtraction(companyId: string, runId: string): P
   return res.json();
 }
 
+/**
+ * Gap (b): THIS user's recent Sales Navigator runs in the company (GET /api/salesnav/runs), newest first, at most 20,
+ * in the same status view the monitor polls. Throws on a failed read (the page says "couldn't load", never "no runs").
+ */
+export async function listRecentSalesNavRuns(companyId: string): Promise<SalesNavRunView[]> {
+  const res = await apiFetch(`/api/salesnav/runs${q(companyId)}`);
+  if (!res.ok) throw await readError(res);
+  const j = await res.json();
+  if (!j || !Array.isArray(j.runs)) throw new SalesNavApiError('malformed recent runs', 'MALFORMED', 500, {});
+  return j.runs as SalesNavRunView[];
+}
+
 /** LEGACY (transport-specific POST /api/salesnav/runs) - kept for existing callers; the Extract page no longer uses it. */
 export async function startSalesNavRun(companyId: string, url: string): Promise<{ runId: string; kind: string; canonicalUrl: string }> {
   const res = await apiFetch(`/api/salesnav/runs${q(companyId)}`, {
