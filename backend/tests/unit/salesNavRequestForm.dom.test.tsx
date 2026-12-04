@@ -115,7 +115,7 @@ describe('C2: a closed gate keeps submit disabled and says exactly why, what is 
     typeUrl(REF_SHAPE);
     expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
     expect(screen.getByTestId('submit-blockers')).toHaveTextContent("We couldn't check whether your account can submit a list right now.");
-    expect(screen.getByTestId('request-allowance')).toHaveTextContent("Couldn't check");
+    expect(screen.getByTestId('request-allowance')).toHaveTextContent('Unknown');
   });
   it('an inconsistent answer (canSubmit true WITH a blocker) is still closed (both must agree)', () => {
     renderForm({ ...OPEN_ELIGIBILITY, readiness: { ...OPEN_ELIGIBILITY.readiness, blockers: ['subscription_unverified'], canSubmit: true } });
@@ -172,9 +172,11 @@ describe('C3: progress and results', () => {
     expect(value('rejected')).toBe('3');
     expect(value('remaining_allowance')).toBe('90 of 150');
   });
-  it('an unreadable allowance says "Couldn\'t check", never a number', () => {
+  it('an unreadable allowance says "Unknown", never a number', () => {
     renderRun({ status: 'running', pagesRead: 1 }, null);
-    expect(screen.getByTestId('run-counts').querySelector('[data-count="remaining_allowance"] dd')).toHaveTextContent("Couldn't check");
+    const dd = screen.getByTestId('run-counts').querySelector('[data-count="remaining_allowance"] dd')!;
+    expect(dd).toHaveTextContent("Unknown (couldn't check)");
+    expect(dd.textContent).not.toMatch(/\d/);
   });
   it.each([
     [{ status: 'completed' }, 'completed', 'Done - the whole list was read.'],
@@ -318,6 +320,8 @@ describe('integration 2026-12-04: the URL field is always usable; submit is disa
   });
   it('CONTROL: a bound account whose allowance read failed shows "Couldn\'t check"', () => {
     renderForm({ ...closedEligibility(['allowance_unreadable']), allowance: null });
-    expect(screen.getByTestId('request-allowance').querySelector('[data-allowance="unreadable"]')).not.toBeNull();
+    const a = screen.getByTestId('request-allowance');
+    expect(a.querySelector('[data-allowance="unreadable"]')).toHaveTextContent('Unknown');
+    expect(a.textContent).not.toMatch(/\d/);
   });
 });

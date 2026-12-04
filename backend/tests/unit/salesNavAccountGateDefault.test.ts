@@ -71,3 +71,39 @@ describe('the default governance includes the account gate (exact reason, no liv
     expect(await evaluateExecutionGovernance(ctx, 'extension', { gate: OPEN_GATE, governance: tpigSalesNavGovernance() })).toEqual({ decision: 'open', reason: 'cleared' });
   });
 });
+
+describe('harness gap 1 (CT): the REAL composition root reaches C\'s seat-evidence read and DECIDES by it', () => {
+  // Nothing injected but C's database read (mockSeatRead stands for the salesnav_account_eligibility row read);
+  // the adapter, normalisation, the authorised list and the governance composition are all production code.
+  const AT = new Date();
+  const iso = (days: number) => new Date(AT.getTime() + days * 86400_000).toISOString();
+  const C = (state: string, extra: Record<string, unknown> = {}) => ({ state, mechanism: state === 'verified' || state === 'expired' ? 'super_admin_seat_evidence' : null,
+    verifiedAt: state === 'verified' || state === 'expired' ? iso(-10) : null, expiresAt: state === 'verified' ? iso(20) : state === 'expired' ? iso(-1) : null,
+    evidenceRef: state === 'unreadable' ? null : 'SN-SEAT-REF-1', ...extra });
+  const paths = [
+    ['evaluateExecutionGovernance (default)', () => evaluateExecutionGovernance(ctx, 'extension', { gate: OPEN_GATE })],
+    ['the Control Tower wiring', () => evaluateExecutionGovernance(ctx, 'extension', { gate: OPEN_GATE, governance: controlTowerEngineDeps().governance })],
+  ] as const;
+
+  it.each(paths)('%s: a VALID C record (verified, unexpired, unrevoked) -> OPEN', async (_l, run) => {
+    mockSeatRead.mockResolvedValueOnce(C('verified') as never);
+    expect(await run()).toEqual({ decision: 'open', reason: 'cleared' });
+    expect(mockSeatRead).toHaveBeenCalledWith('org-default', 'ACoAAAdefaultMember01', expect.anything());
+  });
+  it.each(paths)('%s: EXPIRED -> closed subscription_expired', async (_l, run) => {
+    mockSeatRead.mockResolvedValueOnce(C('expired') as never);
+    expect(await run()).toEqual({ decision: 'closed', reason: 'account_eligibility:subscription_expired' });
+  });
+  it.each(paths)('%s: REVOKED (C answers unverified with the revoked ref) -> closed subscription_unverified', async (_l, run) => {
+    mockSeatRead.mockResolvedValueOnce(C('unverified') as never);
+    expect(await run()).toEqual(CLOSED);
+  });
+  it.each(paths)('%s: MISSING (no record) -> closed subscription_unverified', async (_l, run) => {
+    mockSeatRead.mockResolvedValueOnce(C('unverified', { evidenceRef: null }) as never);
+    expect(await run()).toEqual(CLOSED);
+  });
+  it.each(paths)('%s: MALFORMED (C unreadable) -> unreadable (refused, nothing decided)', async (_l, run) => {
+    mockSeatRead.mockResolvedValueOnce(C('unreadable') as never);
+    expect(await run()).toEqual({ decision: 'unreadable', reason: 'account_eligibility:unreadable' });
+  });
+});

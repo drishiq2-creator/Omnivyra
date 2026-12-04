@@ -118,7 +118,7 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
               </span>
             ) : readiness && eligibility?.signals?.providerIdentity !== 'bound'
               ? <span data-allowance="no_account">Set per connected Sales Navigator account: connect your account to see it.</span>
-              : <span data-allowance="unreadable">Couldn&apos;t check</span>}
+              : <span data-allowance="unreadable">Unknown (couldn&apos;t check) - never assumed</span>}
           </dd>
         </div>
         <div>

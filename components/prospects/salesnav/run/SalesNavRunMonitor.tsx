@@ -38,7 +38,7 @@ export default function SalesNavRunMonitor({ run, allowance, accountRefusal, onR
         ))}
         <div data-count="remaining_allowance">
           <dt className="text-gray-500">Remaining allowance today</dt>
-          <dd>{allowance ? `${allowance.remaining} of ${allowance.dailyLimit}` : "Couldn't check"}</dd>
+          <dd>{allowance ? `${allowance.remaining} of ${allowance.dailyLimit}` : "Unknown (couldn't check)"}</dd>
         </div>
       </dl>
       <div className="flex gap-2">
