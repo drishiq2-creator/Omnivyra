@@ -56,8 +56,31 @@ const stamp = (actor: AllowanceActor) => ({ updated_by: actor.userId, actor_role
 const mayAdministerAccounts = (actor: AllowanceActor, org: string): boolean =>
   actor.role === 'super_admin' || (actor.role === 'company_admin' && actor.organizationId === org);
 
+/**
+ * The central policy IN FORCE for eligible Sales Navigator accounts (integration 2026-12-04, for the Super Admin
+ * panel): 'set' = an explicit row (its own default / max / effective_from); 'default' = no row in force, so the
+ * database applies 200 / 200 (20270316000050). 'unreadable' on a failed read or a malformed row - never a default.
+ */
+export async function readCentralPolicy(deps: SalesNavStoreDeps = {}): Promise<
+  { state: 'set' | 'default'; defaultDaily: number; maxDaily: number; effectiveFrom: string | null } | 'unreadable'
+> {
+  const r = await policyInForce(deps);
+  if (r === 'unreadable') return r;
+  if (!r) return { state: 'default', defaultDaily: DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, maxDaily: SALESNAV_ACCOUNT_DAILY_CEILING, effectiveFrom: null };
+  return { state: 'set', ...r };
+}
+
 /** The Super Admin's max for eligible accounts now (none in force -> the absolute ceiling). 'unreadable' on failure. */
 export async function currentPolicyMax(deps: SalesNavStoreDeps = {}): Promise<{ defaultDaily: number; maxDaily: number } | 'unreadable'> {
+  const r = await policyInForce(deps);
+  if (r === 'unreadable') return r;
+  // owner 2026-12-04: no row in force -> 200 contacts per account per day (default = max = the ceiling 200)
+  if (!r) return { defaultDaily: DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, maxDaily: SALESNAV_ACCOUNT_DAILY_CEILING };
+  return { defaultDaily: r.defaultDaily, maxDaily: r.maxDaily };
+}
+
+/** The newest sales_navigator policy row with effective_from <= now; null = none in force. */
+async function policyInForce(deps: SalesNavStoreDeps): Promise<{ defaultDaily: number; maxDaily: number; effectiveFrom: string } | null | 'unreadable'> {
   const table = deps.table ?? ownedDbTable;
   const now = (deps.now ?? (() => new Date()))().getTime();
   let r: Array<Record<string, unknown>> | null;
@@ -72,10 +95,9 @@ export async function currentPolicyMax(deps: SalesNavStoreDeps = {}): Promise<{ 
     if (!Number.isFinite(t) || t > now) continue;
     if (!best || t > Date.parse(String(best.effective_from))) best = x;
   }
-  // owner 2026-12-04: no row in force -> 200 contacts per account per day (default = max = the ceiling 200)
-  if (!best) return { defaultDaily: DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, maxDaily: SALESNAV_ACCOUNT_DAILY_CEILING };
+  if (!best) return null;
   if (!isInt(best.default_daily, 0, 200) || !isInt(best.max_daily, 0, 200)) return 'unreadable';
-  return { defaultDaily: best.default_daily, maxDaily: Math.min(best.max_daily, SALESNAV_ACCOUNT_DAILY_CEILING) };
+  return { defaultDaily: best.default_daily, maxDaily: Math.min(best.max_daily, SALESNAV_ACCOUNT_DAILY_CEILING), effectiveFrom: new Date(String(best.effective_from)).toISOString() };
 }
 
 async function owns(org: string, member: string, deps: SalesNavStoreDeps): Promise<boolean | 'unreadable'> {

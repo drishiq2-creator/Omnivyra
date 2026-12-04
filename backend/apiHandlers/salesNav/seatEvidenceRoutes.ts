@@ -10,6 +10,12 @@
  *        -> { ok: true, eligibility: { state, mechanism, verifiedAt, expiresAt } }
  *        { companyId, action: 'set_entitlement', entitlementDaily } | { companyId, action: 'revoke_entitlement' }
  *        -> { ok: true, entitlement }   (owner 2026-12-04: no entitlement = the company reads nothing, fail closed)
+ *        { companyId, action: 'set_policy', defaultDaily, maxDaily }
+ *        -> { ok: true, policy }   (integration 2026-12-04: the GLOBAL central policy for eligible Sales Navigator
+ *           accounts - a NEW effective-dated row through C's setCentralPolicy; 0 <= default <= max <= 200; the
+ *           database audits it. companyId only resolves the Super Admin actor; the policy applies to every company.)
+ *   GET also returns policy: { state: set | default, defaultDaily, maxDaily, effectiveFrom } (default = no row: the
+ *   database applies 200 / 200, 20270316000050).
  *
  * Super Admin ONLY, resolved on the SERVER from the session (G-2, allowanceActor.resolveAllowanceActor over the
  * existing role lookup); a role anywhere in the request is ignored. memberId is the opaque canonical LinkedIn id (no
@@ -20,8 +26,8 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireAdminRateLimit } from '../../services/requestAccessService';
 import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
 import {
-  listSeatEligibility, readCompanyEntitlement, readMemberSubscriptionEligibility, recordSeatEvidence, revokeCompanyEntitlement,
-  revokeSeatEvidence, setCompanyAllowance,
+  listSeatEligibility, readCentralPolicy, readCompanyEntitlement, readMemberSubscriptionEligibility, recordSeatEvidence,
+  revokeCompanyEntitlement, revokeSeatEvidence, setCentralPolicy, setCompanyAllowance,
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
 import type { SalesNavStoreDeps } from '../../services/salesNav/store';
@@ -55,7 +61,19 @@ export async function seatEvidenceHandler(req: NextApiRequest, res: NextApiRespo
     if (members === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
     const entitlement = await readCompanyEntitlement(companyId, store);
     if (entitlement.state === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
-    return res.status(200).json({ members, entitlement });
+    const policy = await readCentralPolicy(store);
+    if (policy === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+    return res.status(200).json({ members, entitlement, policy });
+  }
+
+  // the GLOBAL central policy (eligible Sales Navigator accounts): C's writer, the same resolved Super Admin, audited
+  if (body.action === 'set_policy') {
+    const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
+    if (!isInt(body.defaultDaily) || !isInt(body.maxDaily)) return res.status(400).json({ error: 'OUT_OF_BOUNDS' });
+    const p = await setCentralPolicy(actor, { category: 'sales_navigator', defaultDaily: body.defaultDaily, maxDaily: body.maxDaily }, store);
+    if (p.ok !== true) return res.status(STATUS[p.error] ?? 500).json({ error: p.error });
+    const policy = await readCentralPolicy(store);
+    return res.status(200).json({ ok: true, policy: policy === 'unreadable' ? null : policy });
   }
 
   // the COMPANY entitlement (no member): set / update, or revoke - the same resolved Super Admin, audited by the database

@@ -228,3 +228,69 @@ describe('D-3: the panel says a revoked record needs NEW evidence', () => {
     expect(src).toMatch(/NEW_EVIDENCE_REQUIRED/);
   });
 });
+
+describe('integration 2026-12-04 (owner): the Super Admin GLOBAL ALLOWANCE POLICY control (050 unchanged)', () => {
+  // owner: eligible accounts default 150 / absolute ceiling 200, set by a Super Admin AFTER 050 is applied. 050: a
+  // MISSING policy row means 200 / 200; an explicit row keeps its values (CHECK 0 <= default <= max <= 200).
+  const get = async (deps: SeatEvidenceDeps) => { const c = call('GET', {}, { companyId: ORG }); await seatEvidenceHandler(c.req, c.res, deps); return c.res; };
+  const setPolicy = async (deps: SeatEvidenceDeps, body: Record<string, unknown>) => {
+    const c = call('POST', { companyId: ORG, action: 'set_policy', ...body }); await seatEvidenceHandler(c.req, c.res, deps); return c.res;
+  };
+
+  it('no policy row -> GET says so: the database default 200 / 200 applies (never invents 150)', async () => {
+    const e = await env('SUPER_ADMIN');
+    expect((await get(e.deps))._json.policy).toEqual({ state: 'default', defaultDaily: 200, maxDaily: 200, effectiveFrom: null });
+  });
+  it('a Super Admin sets default 150 / max 200 -> a new effective-dated row with the RESOLVED actor; GET shows it', async () => {
+    const e = await env('SUPER_ADMIN');
+    const r = await setPolicy(e.deps, { defaultDaily: 150, maxDaily: 200, role: 'company_admin' });
+    expect(r._status).toBe(200);
+    expect(r._json).toMatchObject({ ok: true, policy: { state: 'set', defaultDaily: 150, maxDaily: 200 } });
+    expect(e.db.t.salesnav_allowance_policy).toHaveLength(1);
+    expect(e.db.t.salesnav_allowance_policy[0]).toMatchObject({ provider: 'linkedin', product: 'sales_navigator', eligibility_category: 'sales_navigator',
+      default_daily: 150, max_daily: 200, updated_by: SUPER_ID, actor_role: 'super_admin' });
+    expect((await get(e.deps))._json.policy).toMatchObject({ state: 'set', defaultDaily: 150, maxDaily: 200 });
+  });
+  it('a change is a NEW row (history kept): 150/200 then 120/180 -> two rows, the latest in force', async () => {
+    const e = await env('SUPER_ADMIN');
+    await setPolicy(e.deps, { defaultDaily: 150, maxDaily: 200 });
+    const later = { ...e.deps, store: { ...e.store, now: () => new Date(NOW.getTime() + 60_000) } };
+    expect((await setPolicy(later, { defaultDaily: 120, maxDaily: 180 }))._status).toBe(200);
+    expect(e.db.t.salesnav_allowance_policy).toHaveLength(2);
+    expect((await get(later))._json.policy).toMatchObject({ state: 'set', defaultDaily: 120, maxDaily: 180 });
+  });
+  it('a Company Admin is refused (403) - even claiming super_admin in the body; nothing written', async () => {
+    const e = await env('COMPANY_ADMIN');
+    const r = await setPolicy(e.deps, { defaultDaily: 150, maxDaily: 200, role: 'super_admin' });
+    expect(r._status).toBe(403);
+    expect(e.db.t.salesnav_allowance_policy).toHaveLength(0);
+  });
+  it.each([
+    ['default above max', { defaultDaily: 190, maxDaily: 150 }],
+    ['max above the absolute 200', { defaultDaily: 150, maxDaily: 201 }],
+    ['negative default', { defaultDaily: -1, maxDaily: 200 }],
+    ['non-integer', { defaultDaily: 150.5, maxDaily: 200 }],
+    ['missing values', {}],
+    ['a string number', { defaultDaily: '150', maxDaily: '200' }],
+  ])('validation: %s -> 400 OUT_OF_BOUNDS, nothing written', async (_l, body) => {
+    const e = await env('SUPER_ADMIN');
+    const r = await setPolicy(e.deps, body);
+    expect(r._status).toBe(400);
+    expect(r._json).toEqual({ error: 'OUT_OF_BOUNDS' });
+    expect(e.db.t.salesnav_allowance_policy).toHaveLength(0);
+  });
+  it('CONTROL: the bounds themselves are accepted (0/0 and 200/200)', async () => {
+    const e = await env('SUPER_ADMIN');
+    expect((await setPolicy(e.deps, { defaultDaily: 0, maxDaily: 0 }))._status).toBe(200);
+    const later = { ...e.deps, store: { ...e.store, now: () => new Date(NOW.getTime() + 60_000) } };
+    expect((await setPolicy(later, { defaultDaily: 200, maxDaily: 200 }))._status).toBe(200);
+  });
+  it('the panel offers the policy control with the owner values and the 050 default stated', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const src: string = require('fs').readFileSync(require('path').join(__dirname, '..', '..', '..', 'pages', 'super-admin', 'salesnav-seat-evidence.tsx'), 'utf8');
+    expect(src).toMatch(/action: 'set_policy'/);
+    expect(src).toMatch(/No policy row is set: the database applies 200 per account per day/);
+    expect(src).toMatch(/useState\('150'\)/);
+    expect(src).toMatch(/useState\('200'\)/);
+  });
+});
