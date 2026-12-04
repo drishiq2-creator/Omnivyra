@@ -1,79 +1,91 @@
 /**
- * Sales Navigator SUBSCRIPTION ELIGIBILITY from SUPER-ADMIN SEAT EVIDENCE (owner decision 2026-12-04; Agent B).
+ * Sales Navigator SUBSCRIPTION ELIGIBILITY from SUPER-ADMIN SEAT EVIDENCE (owner decision 2026-12-04).
  *
- * The mechanism: a Super Admin (or the system verifier) confirms each Sales Navigator seat, and the confirmation is
- * RECORDED. This module is the record rule behind THE gate's port (accountEligibilityGate.MemberSubscriptionEligibility
- * Port.readMemberSubscriptionEligibility(org, member)). It answers 'verified' ONLY for a record that names:
- *   - who verified: { kind: 'super_admin', userId } or { kind: 'system', verifier } (nothing else - not a Company Admin,
- *     not the customer: a customer statement is the agreement's obligation, never verification);
- *   - when (verifiedAt: parseable, not in the future);
- *   - the evidence reference (non-empty; an id into the evidence store, never the evidence itself);
- *   - a re-verify-by date still in the FUTURE (at or past it: 'expired');
- *   - this company and this member; not revoked; seat 'confirmed' ('not_found' = a free LinkedIn account).
- * Missing / malformed / revoked -> 'unverified'; unreadable or a throwing store -> 'unreadable'. All fail closed.
+ * CT/G ruling (integration 2026-12-04): Agent C OWNS the read and the numbers. This module is ONLY a thin adapter that
+ * puts C's readMemberSubscriptionEligibility (allowancePolicy.ts, over 20270316000050 salesnav_account_eligibility)
+ * behind THE gate's port (accountEligibilityGate.MemberSubscriptionEligibilityPort). B's own record rules and its
+ * {kind:'system'} verifier are gone: a Super Admin is the ONLY verifier (C's recordSeatEvidence refuses anyone else).
  *
- * STORAGE: Agent C's migration 20270316000050 (per-account eligibility record, written by recordAccountEligibility -
- * system verifier or Super Admin only) backs SeatEvidenceStore at integration. Until then SEAT_EVIDENCE_NOT_WIRED
- * (no record -> unverified).
+ *   C's state     ->  the port's answer
+ *   verified      ->  verified (mechanism SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM, verifiedAt, expiresAt, evidenceRef)
+ *   unverified    ->  unverified   (no record, or a REVOKED record; never 'free_account' on this path)
+ *   expired       ->  expired
+ *   unreadable    ->  unreadable   (a failed read or a MALFORMED record: fail closed)
+ *   anything else / a throw -> unreadable
  *
- * NOT YET AUTHORISED: SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM is deliberately NOT in AUTHORISED_SUBSCRIPTION_MECHANISMS
- * (accountEligibility.ts) - a 'verified' answer from here is still normalised to 'unverified' in production until G has
- * reviewed C-1 and the owner (counsel reviews the process) adds it. TODO(owner+G): add it there, in a reviewed change.
+ * The member id is canonicalised HERE (canonicalMemberId) before C's read; a member that does not canonicalise is
+ * 'unverified' (nothing to read).
+ *
+ * AUTHORISATION: SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM is in AUTHORISED_SUBSCRIPTION_MECHANISMS, but a 'verified' answer
+ * naming it counts ONLY when THIS adapter minted it (a module-private WeakSet, like allowanceActor's resolved actors):
+ * normaliseSeatEvidence demotes a forged / copied / hand-built answer with this mechanism to 'unverified'. So
+ * "verified" means exactly: C read a valid, unexpired, unrevoked Super Admin record.
  */
-import type { SubscriptionEvidence } from './accountEligibility';
+import { normaliseSubscription, type SubscriptionEvidence, type SubscriptionSignal } from './accountEligibility';
 import type { MemberSubscriptionEligibilityPort } from './accountEligibilityGate';
+import { readMemberSubscriptionEligibility, type MemberSubscriptionEligibility } from './allowancePolicy';
+import { canonicalMemberId, SALESNAV_ELIGIBILITY_MECHANISM } from './contract';
+import type { SalesNavStoreDeps } from './store';
 
-export const SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM = 'super_admin_seat_evidence' as const;
+/** THE mechanism name - C's (contract.SALESNAV_ELIGIBILITY_MECHANISM), never a second spelling. */
+export const SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM = SALESNAV_ELIGIBILITY_MECHANISM;
 
-export interface SeatEvidenceRecord {
-  readonly organizationId: string;
-  readonly memberId: string;
-  /** 'confirmed': an active Sales Navigator seat was seen; 'not_found': the account has no seat (free LinkedIn). */
-  readonly seat: 'confirmed' | 'not_found';
-  readonly verifiedBy: { readonly kind: 'super_admin'; readonly userId: string } | { readonly kind: 'system'; readonly verifier: string };
-  /** ISO instant of the confirmation. */
-  readonly verifiedAt: string;
-  /** A reference to the evidence (ticket / document id) - never the evidence content. */
-  readonly evidenceReference: string;
-  /** ISO instant by which the seat must be verified again; at or after it the record is expired. */
-  readonly reverifyBy: string;
-  readonly revokedAt?: string | null;
+/** The port's answer, plus C's evidence REFERENCE (never the evidence itself). */
+export interface SeatEvidenceAnswer extends SubscriptionEvidence {
+  readonly evidenceRef: string | null;
 }
 
-/** The newest record for (company, member): null when none, 'unreadable' on a failed read (never "none"). */
-export interface SeatEvidenceStore {
-  latest(organizationId: string, memberId: string): Promise<SeatEvidenceRecord | null | 'unreadable'>;
+const MINTED = new WeakSet<object>();
+const mint = (a: SeatEvidenceAnswer): SeatEvidenceAnswer => { const f = Object.freeze({ ...a }); MINTED.add(f); return f; };
+
+/** True only for an answer THIS adapter produced from C's read in this process. */
+export function isSeatEvidenceAnswer(a: unknown): boolean {
+  return typeof a === 'object' && a !== null && MINTED.has(a);
 }
 
-/** No storage wired yet (Agent C's 050 at integration): no record -> unverified. */
-export const SEAT_EVIDENCE_NOT_WIRED: SeatEvidenceStore = { latest: async () => null };
+const UNVERIFIED = (evidenceRef: string | null = null): SeatEvidenceAnswer => ({ state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef });
+const UNREADABLE: SeatEvidenceAnswer = { state: 'unreadable', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null };
 
-const UNVERIFIED: SubscriptionEvidence = Object.freeze({ state: 'unverified', mechanism: null });
-const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
-const SKEW_MS = 60_000;
+export type SeatEvidenceRead = (org: string, memberId: string, deps?: SalesNavStoreDeps) => Promise<MemberSubscriptionEligibility>;
 
-/** THE seat-evidence implementation of the port. Never throws. */
-export function seatEvidenceSubscriptionPort(store: SeatEvidenceStore, now: () => Date = () => new Date()): MemberSubscriptionEligibilityPort {
+/** THE seat-evidence implementation of the port: C's read, adapted. Never throws. */
+export function seatEvidenceSubscriptionPort(
+  deps: SalesNavStoreDeps = {}, read: SeatEvidenceRead = readMemberSubscriptionEligibility,
+): MemberSubscriptionEligibilityPort {
   return {
     async readMemberSubscriptionEligibility(organizationId, memberId) {
-      let r: Awaited<ReturnType<SeatEvidenceStore['latest']>>;
-      try { r = await store.latest(organizationId, memberId); } catch { return { state: 'unreadable' }; }
-      if (r === 'unreadable') return { state: 'unreadable' };
-      if (!r || typeof r !== 'object') return UNVERIFIED;
-      if (r.organizationId !== organizationId || r.memberId !== memberId) return UNVERIFIED;
-      if (r.revokedAt != null) return UNVERIFIED;
-      const by = r.verifiedBy as { kind?: unknown; userId?: unknown; verifier?: unknown } | null | undefined;
-      const verifierOk = !!by && ((by.kind === 'super_admin' && nonEmpty(by.userId)) || (by.kind === 'system' && nonEmpty(by.verifier)));
-      if (!verifierOk || !nonEmpty(r.evidenceReference)) return UNVERIFIED;
-      const t = now().getTime();
-      const at = typeof r.verifiedAt === 'string' ? Date.parse(r.verifiedAt) : NaN;
-      const until = typeof r.reverifyBy === 'string' ? Date.parse(r.reverifyBy) : NaN;
-      if (!Number.isFinite(at) || at > t + SKEW_MS || !Number.isFinite(until)) return UNVERIFIED;
-      const mechanism = SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM;
-      if (r.seat === 'not_found') return { state: 'free_account', mechanism };
-      if (r.seat !== 'confirmed') return UNVERIFIED;
-      if (until <= t) return { state: 'expired', mechanism, expiresAt: new Date(until).toISOString() };
-      return { state: 'verified', mechanism, verifiedAt: new Date(at).toISOString(), expiresAt: new Date(until).toISOString() };
+      const member = canonicalMemberId(memberId);
+      if (typeof organizationId !== 'string' || !organizationId || !member) return mint(UNVERIFIED());
+      let c: MemberSubscriptionEligibility;
+      try { c = await read(organizationId, member, deps); } catch { return mint(UNREADABLE); }
+      if (!c || typeof c !== 'object') return mint(UNREADABLE);
+      const ref = typeof c.evidenceRef === 'string' && c.evidenceRef ? c.evidenceRef : null;
+      switch (c.state) {
+        case 'verified':
+          // C names its mechanism and both instants on a verified record; anything less is malformed -> unreadable
+          if (c.mechanism !== SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM || !c.verifiedAt || !c.expiresAt || !ref) return mint(UNREADABLE);
+          return mint({ state: 'verified', mechanism: SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM, verifiedAt: c.verifiedAt, expiresAt: c.expiresAt, evidenceRef: ref });
+        case 'expired':
+          return mint({ state: 'expired', mechanism: SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM, verifiedAt: c.verifiedAt ?? null, expiresAt: c.expiresAt ?? null, evidenceRef: ref });
+        case 'unverified':
+          return mint(UNVERIFIED(ref));
+        default:
+          return mint(UNREADABLE);
+      }
     },
   };
+}
+
+/** THE production port (C's read over the owned database client). */
+export const SEAT_EVIDENCE_SUBSCRIPTION_PORT: MemberSubscriptionEligibilityPort = seatEvidenceSubscriptionPort();
+
+/**
+ * normaliseSubscription, with the provenance rule: a 'verified' answer naming the Super Admin mechanism is honoured
+ * ONLY when this adapter minted it. Every other answer is normalised unchanged.
+ */
+export function normaliseSeatEvidence(raw: SubscriptionEvidence | null | undefined, now: Date, authorised?: readonly string[]): SubscriptionSignal {
+  if (raw && typeof raw === 'object' && raw.state === 'verified' && raw.mechanism === SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM && !isSeatEvidenceAnswer(raw)) {
+    return normaliseSubscription({ state: 'unverified', mechanism: raw.mechanism }, now, authorised);
+  }
+  return normaliseSubscription(raw, now, authorised);
 }

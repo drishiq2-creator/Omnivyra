@@ -16,6 +16,17 @@ import { gateCategory } from '../../services/automationControlPlane/customerExec
 import { rowsTable } from '../helpers/controlTowerDoubles';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 
+/**
+ * Integration (CT/G ruling): the allowance is C's (20270316000050 salesnav_allowance_status via store.allowanceStatusToday),
+ * never resolveDailyCap. A double of that RPC: this account's allowance + the company's aggregate + the refusal word.
+ */
+function statusRpc(row: { member_allowance?: number; member_consumed?: number; company_allowance?: number; company_consumed?: number; refusal?: string | null } | 'error' = {}) {
+  return jest.fn(async (fn: string) => {
+    if (fn !== 'salesnav_allowance_status' || row === 'error') return { data: null, error: { message: 'down' }, status: 500 };
+    return { data: [{ member_allowance: 150, member_consumed: 40, company_allowance: 300, company_consumed: 40, refusal: null, ...row }], error: null, status: 200 };
+  });
+}
+
 /** The quota rows (salesnav_daily_quota) in the shared 073/074 fake, which answers PostgREST statuses like the real one. */
 function quotaDb(consumed: number) {
   const db = fakeDb();
@@ -121,8 +132,8 @@ describe('the rules (section 5), each against the control', () => {
 });
 
 describe('subscription verification: only an AUTHORISED mechanism verifies; unverified fails closed', () => {
-  it('no mechanism is authorised today (the production list is EMPTY)', () => {
-    expect(AUTHORISED_SUBSCRIPTION_MECHANISMS).toEqual([]);
+  it('CT/G ruling: the production list is exactly Super Admin seat evidence; any OTHER mechanism is still unverified', () => {
+    expect(AUTHORISED_SUBSCRIPTION_MECHANISMS).toEqual(['super_admin_seat_evidence']);
     expect(normaliseSubscription({ state: 'verified', mechanism: MECH, verifiedAt: NOW.toISOString() }, NOW).state).toBe('unverified');
   });
   it('control: the same answer from an authorised mechanism verifies', () => {
@@ -150,8 +161,8 @@ describe('the account gate (composed after TPIG in THE execution governance)', (
   const ctx = { organizationId: ORG, initiatedBy: USER };
   const gateOpen = { allowed: true, reason: 'cleared' };
 
-  it('THE production default: no verifier -> closed account_eligibility:subscription_unverified', async () => {
-    const gov = withAccountEligibility(OPEN_TPIG, { ...good, subscription: undefined, authorisedMechanisms: undefined });
+  it('THE production default (C\'s seat-evidence read through the adapter): no record -> closed account_eligibility:subscription_unverified', async () => {
+    const gov = withAccountEligibility(OPEN_TPIG, { ...good, subscription: undefined, authorisedMechanisms: undefined, store: { table: fakeDb().table } });
     expect(await gov(ctx, 'extension', gateOpen)).toEqual({ allowed: false, reason: 'account_eligibility:subscription_unverified' });
     expect(NO_SUBSCRIPTION_VERIFIER).toBeDefined();
     expect(gateCategory('account_eligibility:subscription_unverified')).toBe('subscription_unverified');
@@ -208,22 +219,34 @@ describe('the signal read (GET /setup eligibility)', () => {
     chrome: async () => 'ready', managed: async () => 'login_disabled',
     subscription: { readMemberSubscriptionEligibility: async () => ({ state: 'verified', mechanism: MECH, verifiedAt: '2026-12-03T11:00:00Z' }) },
     authorisedMechanisms: [MECH],
+    store: { rpc: statusRpc() },
     ...over,
   });
-  it('control: everything open -> canSubmit, remaining allowance 110, and NO member id anywhere in the view', async () => {
+  it('control: everything open -> canSubmit, C\'s allowance (110 left of 150; company 260 of 300), and NO member id anywhere in the view', async () => {
     const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base());
     expect(v.readiness.canSubmit).toBe(true);
-    expect(v.allowance).toEqual({ dailyLimit: 150, usedToday: 40, remaining: 110 });
+    expect(v.allowance).toEqual({ dailyLimit: 150, usedToday: 40, remaining: 110, companyCap: 300, companyRemaining: 260, refusal: null });
     expect(v.signals.linkedinOAuth).toBe('connected');
     expect(JSON.stringify(v)).not.toContain(M1);
     expect(v.quantityLimit).toBe('not_supported');
   });
-  it('THE production verifier (none): unverified, submit closed, shown as not_yet_verifiable / no_supported_mechanism', async () => {
+  it('THE production verifier (C\'s seat evidence) with NO record: unverified, submit closed, shown as not_yet_verifiable / seat_not_recorded', async () => {
     const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base({ subscription: undefined, authorisedMechanisms: undefined }));
     expect(v.signals.subscription.state).toBe('unverified');
     expect(v.readiness.blockers).toEqual(['subscription_unverified']);
-    expect(v.accountReadiness.subscription).toEqual({ state: 'not_yet_verifiable', reason: 'no_supported_mechanism' });
-    expect(v.subscriptionVerification).toEqual({ mechanism: 'none' });
+    expect(v.accountReadiness.subscription).toEqual({ state: 'not_yet_verifiable', reason: 'seat_not_recorded' });
+    expect(v.subscriptionVerification).toEqual({ mechanism: 'authorised' });
+  });
+  it('the allowance is C\'s, never resolveDailyCap: the STRICTEST remaining, and C\'s refusal closes submit as allowance_refused', async () => {
+    const tight = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base({ store: { rpc: statusRpc({ member_allowance: 120, member_consumed: 20, company_allowance: 50, company_consumed: 45 }) } }));
+    expect(tight.allowance).toEqual({ dailyLimit: 120, usedToday: 20, remaining: 5, companyCap: 50, companyRemaining: 5, refusal: null });
+    expect(tight.readiness.canSubmit).toBe(true);                                                  // control: 5 left
+    const refused = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base({ store: { rpc: statusRpc({ member_allowance: 0, member_consumed: 0, refusal: 'company_not_entitled' }) } }));
+    expect(refused.allowance).toMatchObject({ dailyLimit: 0, remaining: 0, refusal: 'company_not_entitled' });
+    expect(refused.readiness.blockers).toEqual(['allowance_refused']);
+    const down = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base({ store: { rpc: statusRpc('error') } }));
+    expect(down.allowance).toBeNull();
+    expect(down.readiness.blockers).toEqual(['allowance_unreadable']);                             // never a default 150
   });
   it('the legal stop (real strict env read): provider authorisation pending; an UNBOUND user is unavailable_legal_stop', async () => {
     const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base({ env: {}, binding: { ...base().binding!, memberFor: async () => null } }));
@@ -249,7 +272,7 @@ describe('the signal read (GET /setup eligibility)', () => {
     const q = quotaDb(40);
     const table = (n: string) => (n === 'extension_sessions' ? ext.table(n) : q.table(n));
     const deps = (watermark: number | null) => base({
-      chrome: undefined, table,
+      chrome: undefined, table, store: { rpc: statusRpc() },
       availability: { membership: async () => ({ ok: true as const }) },
       revocation: { strongestWatermark: async () => watermark, userRevokedAfter: async () => null },
     });

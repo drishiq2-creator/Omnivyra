@@ -18,7 +18,7 @@
 import React, { useMemo, useState } from 'react';
 import { parseSubmittedSalesNavUrl, type SalesNavUrlKind } from '@/backend/services/salesNav/contract';
 import type { SalesNavEligibility } from '../salesNavClient';
-import { blockerText, disabledSubmitReason, OWNER_LABEL, STATE_TEXT, type RequestReadinessStateCode } from './requestReadinessText';
+import { allowanceRefusalText, blockerText, OWNER_LABEL, STATE_TEXT, unmetPrerequisites, type RequestReadinessStateCode } from './requestReadinessText';
 
 export const URL_ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
   not_a_url: 'Paste the full link, starting with https://',
@@ -49,12 +49,17 @@ export function validateListUrl(raw: string): { ok: true; kind: SalesNavUrlKind 
 
 const UNCHECKED = "We couldn't check whether your account can submit a list right now.";
 
-export default function SalesNavRequestForm({ eligibility, starting, onSubmit, onCheckAgain, checking }: {
+export default function SalesNavRequestForm({ eligibility, starting, onSubmit, onCheckAgain, checking, hardStops = [] }: {
   eligibility: SalesNavEligibility | undefined;
   starting: boolean;
   onSubmit: (url: string) => void;
   onCheckAgain: () => void;
   checking: boolean;
+  /**
+   * Integration 2026-12-04: page-level stops that keep submit DISABLED whatever the server's readiness says (the legal
+   * stop; an incomplete onboarding checklist). Each is shown in the unmet list. The server still refuses on its own.
+   */
+  hardStops?: readonly string[];
 }) {
   const [url, setUrl] = useState('');
   const [reviewing, setReviewing] = useState(false);
@@ -64,12 +69,13 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
   const readiness = raw && Array.isArray(raw.blockers) && typeof raw.canSubmit === 'boolean' && Array.isArray(raw.states)
     && raw.account && typeof raw.account.eligible === 'boolean' ? (raw as SalesNavEligibility['readiness']) : undefined;
   const blockers = readiness ? readiness.blockers : [];
-  const gatesOpen = !!readiness && readiness.canSubmit === true && blockers.length === 0;
+  const stopped = hardStops.length > 0;
+  const gatesOpen = !stopped && !!readiness && readiness.canSubmit === true && blockers.length === 0;
   const urlOk = !!parsed && parsed.ok === true;
   const allowance = eligibility?.allowance ?? null;
-  const disabledReason = !readiness ? `Submit is unavailable: ${UNCHECKED}`
-    : !gatesOpen ? disabledSubmitReason(blockers)
-      : !urlOk ? 'Submit is unavailable: paste a Sales Navigator lead list, saved search or people search link.' : '';
+  const refusal = allowance && typeof allowance.refusal === 'string' && allowance.refusal ? allowanceRefusalText(allowance.refusal) : null;
+  const unmet = gatesOpen && urlOk ? [] : unmetPrerequisites({ hardStops, readable: !!readiness, blockers, urlOk });
+  const disabledReason = unmet.length ? `Submit is unavailable until: ${unmet.length} prerequisite${unmet.length > 1 ? 's are' : ' is'} met.` : '';
 
   const engineStates = (readiness?.states ?? []).filter((s) => s.startsWith('chrome_') || s.startsWith('managed_browser_')) as RequestReadinessStateCode[];
 
@@ -98,9 +104,21 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
           </dd>
         </div>
         <div>
-          <dt className="text-gray-500">Remaining today</dt>
+          <dt className="text-gray-500">Today&apos;s allowance</dt>
           <dd data-testid="request-allowance">
-            {allowance ? `${allowance.remaining} of ${allowance.dailyLimit} leads` : "Couldn't check"}
+            {refusal ? (
+              <span data-allowance="refused">
+                0 today: {refusal.why} <span className="block text-gray-600">Next: {refusal.next} (Who acts: {OWNER_LABEL[refusal.owner]})</span>
+              </span>
+            ) : allowance ? (
+              <span data-allowance="granted">
+                {`${allowance.remaining} of ${allowance.dailyLimit} leads left for this account`}
+                {typeof allowance.companyCap === 'number' && typeof allowance.companyRemaining === 'number'
+                  ? ` (company: ${allowance.companyRemaining} of ${allowance.companyCap} left)` : ''}
+              </span>
+            ) : readiness && eligibility?.signals?.providerIdentity !== 'bound'
+              ? <span data-allowance="no_account">Set per connected Sales Navigator account: connect your account to see it.</span>
+              : <span data-allowance="unreadable">Couldn&apos;t check</span>}
           </dd>
         </div>
         <div>
@@ -146,12 +164,19 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
 
       {!reviewing ? (
         <div className="space-y-1">
-          <button type="button" disabled={!gatesOpen || !urlOk || starting} onClick={() => setReviewing(true)}
-            aria-describedby={disabledReason ? 'salesnav-submit-why' : undefined}
+          <button type="button" disabled={!gatesOpen || !urlOk || starting} onClick={() => { if (gatesOpen && urlOk) setReviewing(true); }}
+            aria-describedby={disabledReason ? 'salesnav-submit-why' : undefined} data-testid="request-submit"
             className="rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
             Extract
           </button>
-          {disabledReason && <p id="salesnav-submit-why" className="text-sm text-gray-700" data-testid="submit-disabled-reason">{disabledReason}</p>}
+          {disabledReason && (
+            <div id="salesnav-submit-why" className="text-sm text-gray-700">
+              <p data-testid="submit-disabled-reason">{disabledReason}</p>
+              <ul className="mt-1 list-disc pl-5" data-testid="submit-unmet">
+                {unmet.map((u) => <li key={u}>{u}</li>)}
+              </ul>
+            </div>
+          )}
         </div>
       ) : (
         <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 space-y-2" data-testid="request-review">
@@ -161,7 +186,7 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
             The progress and the result are shown below.
           </p>
           <div className="flex gap-2">
-            <button type="button" disabled={starting || !gatesOpen || !urlOk} onClick={() => { onSubmit(url.trim()); setReviewing(false); }}
+            <button type="button" disabled={starting || !gatesOpen || !urlOk} onClick={() => { if (gatesOpen && urlOk) onSubmit(url.trim()); setReviewing(false); }}
               className="rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
               {starting ? 'Submitting…' : 'Confirm extraction'}
             </button>

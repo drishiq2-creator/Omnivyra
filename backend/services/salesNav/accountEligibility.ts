@@ -63,11 +63,14 @@ export interface SalesNavEligibilitySignals {
 // -- subscription verification ---------------------------------------------------------------------------------------
 
 /**
- * The mechanisms whose 'verified' answer is honoured. EMPTY: no authorised mechanism exists today (no LinkedIn Sales
- * Navigator Application Platform / partner API access, and an OAuth sign-in proves nothing about a subscription).
- * Adding one is an owner + counsel decision (round32 report: SN-SUBSCRIPTION); a code change, never a flag.
+ * The mechanisms whose 'verified' answer is honoured. Owner decision 2026-12-04 + CT/G ruling (integration): ONE -
+ * Super Admin seat evidence ('super_admin_seat_evidence' = contract.SALESNAV_ELIGIBILITY_MECHANISM, Agent C's
+ * salesnav_account_eligibility record). It counts ONLY through the seat-evidence adapter (seatEvidence.ts
+ * normaliseSeatEvidence: an answer naming it that the adapter did not mint is 'unverified'), so 'verified' means a
+ * valid, unexpired, unrevoked Super Admin record read by C. An OAuth sign-in still proves nothing. Adding another is an
+ * owner + counsel decision; a code change, never a flag. Literal here: this module is pure (no imports).
  */
-export const AUTHORISED_SUBSCRIPTION_MECHANISMS: readonly string[] = Object.freeze([]);
+export const AUTHORISED_SUBSCRIPTION_MECHANISMS: readonly string[] = Object.freeze(['super_admin_seat_evidence']);
 
 /** What a verifier answers (structural; a port supplies it). Anything malformed is 'unverified'. */
 export interface SubscriptionEvidence {
@@ -118,7 +121,7 @@ export const REQUEST_BLOCKERS = [
   'integration_unreadable', 'integration_not_enabled', 'integration_suspended', 'notice_not_accepted',
   'consent_withdrawn', 'agreement_superseded', 'agreement_unreadable', 'agreement_pending',
   'provider_authorisation_pending', 'chrome_session_revoked', 'no_execution_engine',
-  'allowance_unreadable', 'allowance_exhausted',
+  'allowance_unreadable', 'allowance_exhausted', 'allowance_refused',
 ] as const;
 export type RequestBlocker = (typeof REQUEST_BLOCKERS)[number];
 
@@ -154,11 +157,23 @@ export function engineStates(s: SalesNavEligibilitySignals): { chrome: EngineSta
   return { chrome, managedBrowser };
 }
 
+/**
+ * Today's allowance AS THE SERVER WILL GRANT IT (CT/G ruling: Agent C owns the numbers): 20270316000050
+ * salesnav_allowance_status for THIS member (store.allowanceStatusToday) - the same limits every reservation applies.
+ * Never resolveDailyCap / a default.
+ */
 export interface AllowanceView {
-  /** The member's daily allowance (the shared per-member cap, resolveDailyCap). */
+  /** THIS account's daily allowance (0 when the database refuses it: see refusal). */
   readonly dailyLimit: number;
   readonly usedToday: number;
+  /** The STRICTEST of the account's and the company's remaining (what a reservation can actually get). */
   readonly remaining: number;
+  /** The company's aggregate allowance (sum of eligible allocations, capped by the entitlement) and what is left. */
+  readonly companyCap?: number;
+  readonly companyRemaining?: number;
+  /** Why the database grants 0 (not_eligible | eligibility_expired | account_suspended | company_suspended |
+   *  company_not_entitled | not_owner); null when it grants. */
+  readonly refusal?: string | null;
 }
 
 /** The C2 readiness states (owner brief section 6). Several hold at once. */
@@ -199,7 +214,9 @@ export function evaluateRequestReadiness(s: SalesNavEligibilitySignals, allowanc
   if (!engines.chrome.ready && !engines.managedBrowser.ready) {
     blockers.push(s.chromeSession === 'revoked' ? 'chrome_session_revoked' : 'no_execution_engine');
   }
-  if (!allowance) blockers.push('allowance_unreadable');
+  // no connected account: the account refusal above already says so (there is no member to read an allowance for)
+  if (!allowance) { if (s.providerIdentity === 'bound') blockers.push('allowance_unreadable'); }
+  else if (typeof allowance.refusal === 'string' && allowance.refusal) blockers.push('allowance_refused');
   else if (allowance.remaining <= 0) blockers.push('allowance_exhausted');
 
   const states: RequestReadinessState[] = [
@@ -232,7 +249,7 @@ export type AccountAssociationView =
 export type SubscriptionEligibilityView =
   | { readonly state: 'verified'; readonly verifiedAt: string }
   | { readonly state: 'not_eligible'; readonly reason: 'free_account' | 'subscription_expired' | 'identity_mismatch' | 'consent_withdrawn' }
-  | { readonly state: 'not_yet_verifiable'; readonly reason: 'no_supported_mechanism' | 'legal_stop' | 'no_account_associated' }
+  | { readonly state: 'not_yet_verifiable'; readonly reason: 'no_supported_mechanism' | 'legal_stop' | 'no_account_associated' | 'seat_not_recorded' }
   | { readonly state: 'unknown' };
 
 /**
@@ -258,6 +275,8 @@ export function toAccountReadinessSignal(s: SalesNavEligibilitySignals, legalSto
   else if (s.subscription.state === 'unreadable') subscription = { state: 'unknown' };
   else if (s.subscription.state === 'verified' && s.subscription.verifiedAt) subscription = { state: 'verified', verifiedAt: s.subscription.verifiedAt };
   else if (s.providerIdentity !== 'bound') subscription = { state: 'not_yet_verifiable', reason: 'no_account_associated' };
-  else subscription = { state: 'not_yet_verifiable', reason: 'no_supported_mechanism' };
+  // CT/G ruling: a mechanism exists (Super Admin seat evidence) - an associated but unverified account has NO seat
+  // record yet (or a revoked one); the next action is the Super Admin's
+  else subscription = { state: 'not_yet_verifiable', reason: 'seat_not_recorded' };
   return { association, subscription };
 }

@@ -16,8 +16,9 @@
  * consulted. Refusals are 'account_eligibility:<AccountRefusal>'; a failed read is 'account_eligibility:unreadable'
  * (executionGovernance classifies ':unreadable' as a read failure - refused, nothing written).
  *
- * Subscription verification: NO_SUBSCRIPTION_VERIFIER is the default and the production wiring - there is no
- * authorised mechanism today, so every member is 'unverified' and the gate is CLOSED (fails closed, shown honestly).
+ * Subscription verification (CT/G ruling, integration 2026-12-04): the default port is seatEvidenceSubscriptionPort -
+ * a thin adapter over Agent C's readMemberSubscriptionEligibility (Super Admin seat evidence). No record, a revoked
+ * record or a malformed one is never 'verified'; the gate stays CLOSED for them (fails closed, shown honestly).
  *
  * G C-1 (review of ddec72542): WHICH member. Where a run exists the caller puts the RUN's member on the context
  * (GovernedContext.runMemberId: lease claim/renew, /next, /pages, resume, the worker dispatcher; the submission puts
@@ -29,9 +30,11 @@
  */
 import type { SalesNavCallerContext, SalesNavGateDecision, SalesNavTransport } from './contract';
 import {
-  accountRefusal, normaliseSubscription, type MembershipSignal, type SubscriptionEvidence, type SubscriptionSignal,
+  accountRefusal, type MembershipSignal, type SubscriptionEvidence, type SubscriptionSignal,
 } from './accountEligibility';
+import { canonicalMemberId } from './contract';
 import { activeExtensionBinding, type ExtensionMemberBindingPort } from './memberBinding';
+import { normaliseSeatEvidence, seatEvidenceSubscriptionPort } from './seatEvidence';
 import type { SalesNavStoreDeps } from './store';
 
 /** THE one read of a member's Sales Navigator subscription eligibility (an authorised mechanism; none exists today). */
@@ -41,9 +44,9 @@ export interface MemberSubscriptionEligibilityPort {
 /** The earlier name of the port (kept for readers). */
 export type SubscriptionVerifier = MemberSubscriptionEligibilityPort;
 /**
- * THE production default: no seat-evidence storage wired yet, so no record -> every member is unverified (fail
- * closed). Owner 2026-12-04: the mechanism is Super-Admin seat evidence (seatEvidence.ts); at integration this port
- * is backed by seatEvidenceSubscriptionPort(<Agent C 050 store>) - the gate does not change.
+ * A port that answers 'unverified' for everyone (tests / an explicit opt-out). NOT the production default any more:
+ * CT/G ruling (integration 2026-12-04) - the default is seatEvidenceSubscriptionPort(store), i.e. Agent C's
+ * readMemberSubscriptionEligibility over salesnav_account_eligibility (no record = unverified, fail closed).
  */
 export const NO_SUBSCRIPTION_VERIFIER: MemberSubscriptionEligibilityPort = {
   readMemberSubscriptionEligibility: async () => ({ state: 'unverified', mechanism: null }),
@@ -96,8 +99,9 @@ export async function checkAccountEligibility(
     let member: string | null = null;
     if (membership === 'active') {
       const m = await (deps.binding ?? activeExtensionBinding).memberFor(organizationId, userId, deps.store ?? {}).catch(() => 'unreadable' as const);
-      const bound = typeof m === 'string' && m !== 'unreadable' ? m : null;
-      const runMember = typeof runMemberId === 'string' && runMemberId ? runMemberId : null;
+      // CT/G ruling: canonical member ids on B's side (a decorated / differently-cased id is the same member or none)
+      const bound = typeof m === 'string' && m !== 'unreadable' ? canonicalMemberId(m) ?? m : null;
+      const runMember = typeof runMemberId === 'string' && runMemberId ? canonicalMemberId(runMemberId) ?? runMemberId : null;
       if (m === 'unreadable') identity = 'unreadable';
       // G C-1: the RUN's member must be the one THIS user has bound here; its own eligibility is what is read
       else if (runMember) { if (bound === runMember) { identity = 'bound'; member = runMember; } else identity = 'not_owned'; }
@@ -105,9 +109,9 @@ export async function checkAccountEligibility(
     }
     let subscription: SubscriptionSignal | null = null;
     if (member) {
-      const raw = await (deps.subscription ?? NO_SUBSCRIPTION_VERIFIER).readMemberSubscriptionEligibility(organizationId, member)
+      const raw = await (deps.subscription ?? seatEvidenceSubscriptionPort(deps.store ?? {})).readMemberSubscriptionEligibility(organizationId, member)
         .catch(() => ({ state: 'unreadable' as const }));
-      subscription = normaliseSubscription(raw, (deps.now ?? (() => new Date()))(), deps.authorisedMechanisms);
+      subscription = normaliseSeatEvidence(raw, (deps.now ?? (() => new Date()))(), deps.authorisedMechanisms);
     }
     const refusal = accountRefusal({
       omnivyraUser: 'present', companyMembership: membership, providerIdentity: identity,

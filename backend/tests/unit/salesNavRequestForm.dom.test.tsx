@@ -48,7 +48,9 @@ describe('C1: the request', () => {
     typeUrl(v);
     expect(screen.getByRole('alert')).toHaveTextContent(text);
     expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
-    expect(screen.getByTestId('submit-disabled-reason')).toHaveTextContent('paste a Sales Navigator lead list');
+    // integration 2026-12-04: the exact unmet prerequisites are listed next to the button
+    expect(screen.getByTestId('submit-disabled-reason')).toHaveTextContent('Submit is unavailable until');
+    expect(screen.getByTestId('submit-unmet')).toHaveTextContent('Paste a Sales Navigator saved lead list, saved search or people search link.');
   });
   it('shows the eligible account, the remaining allowance, the quantity rule and the methods as INFORMATION only', () => {
     renderForm(OPEN_ELIGIBILITY);
@@ -93,7 +95,8 @@ describe('C2: a closed gate keeps submit disabled and says exactly why, what is 
     fireEvent.click(extract);
     expect(onSubmit).not.toHaveBeenCalled();
     const t = BLOCKER_TEXT[code as keyof typeof BLOCKER_TEXT];
-    expect(screen.getByTestId('submit-disabled-reason')).toHaveTextContent(`Submit is unavailable: ${t.why}`);
+    expect(screen.getByTestId('submit-disabled-reason')).toHaveTextContent('Submit is unavailable until: 1 prerequisite is met.');
+    expect(within(screen.getByTestId('submit-unmet')).getAllByRole('listitem').map((li) => li.textContent)).toEqual([t.why]);
     const item = screen.getByTestId('submit-blockers').querySelector(`[data-blocker="${code}"]`)!;
     expect(item).toHaveTextContent(t.why);
     expect(item).toHaveTextContent(`Next: ${t.next}`);
@@ -250,5 +253,71 @@ describe('owner 2026-12-04: the link carries only known parameters (the shared p
     renderForm(OPEN_ELIGIBILITY);
     typeUrl(REF_SHAPE);
     expect(screen.getByRole('button', { name: 'Extract' })).toBeEnabled();
+  });
+});
+
+describe('integration 2026-12-04: the URL field is always usable; submit is disabled with the EXACT unmet list; C\'s allowance', () => {
+  const OWNER_REFERENCE = 'https://www.linkedin.com/sales/lists/people/7534247697860702208?sortCriteria=CREATED_TIME&sortOrder=DESCENDING';
+  const LEGAL = "Omnivyra's legal and provider review is pending (test words).";
+  const unmet = () => within(screen.getByTestId('submit-unmet')).getAllByRole('listitem').map((li) => li.textContent);
+
+  it("the owner's reference URL shows as an accepted saved lead list as soon as it is pasted", () => {
+    expect(validateListUrl(OWNER_REFERENCE)).toEqual({ ok: true, kind: 'lead_list' });
+    renderForm(closedEligibility(['provider_authorisation_pending']));
+    typeUrl(OWNER_REFERENCE);
+    expect(screen.getByTestId('url-check')).toHaveTextContent('Recognised: Sales Navigator saved lead list.');
+    expect(screen.getByTestId('url-check')).not.toHaveAttribute('role', 'alert');
+  });
+  it('a page hard stop (the legal stop) keeps Extract DISABLED even when the server says canSubmit, names it FIRST, and never submits', () => {
+    const { onSubmit } = renderForm(OPEN_ELIGIBILITY, { hardStops: [LEGAL] });
+    typeUrl(OWNER_REFERENCE);
+    const extract = screen.getByTestId('request-submit');
+    expect(extract).toBeDisabled();
+    fireEvent.click(extract);
+    expect(screen.queryByTestId('request-review')).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(unmet()).toEqual([LEGAL]);
+  });
+  it('CONTROL: no hard stop, gates open, valid link -> Extract enabled and no unmet list', () => {
+    renderForm(OPEN_ELIGIBILITY, { hardStops: [] });
+    typeUrl(OWNER_REFERENCE);
+    expect(screen.getByTestId('request-submit')).toBeEnabled();
+    expect(screen.queryByTestId('submit-unmet')).toBeNull();
+  });
+  it('EVERY unmet prerequisite is listed (hard stops, then each server blocker, then the link) - not only the first', () => {
+    renderForm(closedEligibility(['subscription_unverified', 'agreement_pending', 'provider_authorisation_pending']), { hardStops: [LEGAL] });
+    expect(unmet()).toEqual([LEGAL, BLOCKER_TEXT.subscription_unverified.why, BLOCKER_TEXT.agreement_pending.why,
+      BLOCKER_TEXT.provider_authorisation_pending.why, 'Paste a Sales Navigator saved lead list, saved search or people search link.']);
+    expect(screen.getByTestId('submit-disabled-reason')).toHaveTextContent('Submit is unavailable until: 5 prerequisites are met.');
+  });
+  it("subscription_unverified tells the customer to ask the Omnivyra Super Admin to record the seat", () => {
+    expect(BLOCKER_TEXT.subscription_unverified.next).toBe('Ask your Omnivyra Super Admin to record your Sales Navigator seat, then press "Check again".');
+    expect(BLOCKER_TEXT.subscription_unverified.owner).toBe('omnivyra');
+  });
+  it("C's allowance: this account's figure and the company's aggregate (never a default 150)", () => {
+    renderForm({ ...OPEN_ELIGIBILITY, allowance: { dailyLimit: 120, usedToday: 20, remaining: 5, companyCap: 50, companyRemaining: 5, refusal: null } });
+    expect(screen.getByTestId('request-allowance')).toHaveTextContent('5 of 120 leads left for this account (company: 5 of 50 left)');
+  });
+  it.each([
+    ['not_eligible', 'No Sales Navigator seat is recorded', 'Ask your Omnivyra Super Admin to record your Sales Navigator seat.', 'Omnivyra'],
+    ['company_not_entitled', 'no Sales Navigator entitlement', "Ask your Omnivyra Super Admin to set your company's Sales Navigator entitlement.", 'Omnivyra'],
+    ['account_suspended', 'suspended this account', 'Ask your company administrator to resume it.', 'Your company administrator'],
+    ['eligibility_expired', 'seat record for this account has expired', 'renew your Sales Navigator seat record', 'Omnivyra'],
+  ])("C's refusal %s is shown instead of an allowance, with next step and who acts", (refusal, why, next, who) => {
+    renderForm(closedEligibility(['allowance_refused'], {}) && { ...closedEligibility(['allowance_refused']), allowance: { dailyLimit: 0, usedToday: 0, remaining: 0, companyCap: 0, companyRemaining: 0, refusal } });
+    const a = screen.getByTestId('request-allowance');
+    expect(a).toHaveTextContent('0 today:');
+    expect(a).toHaveTextContent(why);
+    expect(a).toHaveTextContent(next);
+    expect(a).toHaveTextContent(`Who acts: ${who}`);
+    expect(a.querySelector('[data-allowance="granted"]')).toBeNull();
+  });
+  it('no connected account: the allowance says it is per account (not "couldn\'t check"); a failed read says couldn\'t check', () => {
+    renderForm({ ...closedEligibility(['account_not_connected']), allowance: null, signals: { ...OPEN_ELIGIBILITY.signals, providerIdentity: 'unbound' } });
+    expect(screen.getByTestId('request-allowance').querySelector('[data-allowance="no_account"]')).not.toBeNull();
+  });
+  it('CONTROL: a bound account whose allowance read failed shows "Couldn\'t check"', () => {
+    renderForm({ ...closedEligibility(['allowance_unreadable']), allowance: null });
+    expect(screen.getByTestId('request-allowance').querySelector('[data-allowance="unreadable"]')).not.toBeNull();
   });
 });

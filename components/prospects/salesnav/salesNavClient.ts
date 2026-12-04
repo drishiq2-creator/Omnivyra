@@ -56,8 +56,14 @@ export interface SalesNavEligibility {
     account: { eligible: boolean; refusal: string | null };
     engines: { chrome: { ready: boolean; why?: string }; managedBrowser: { ready: boolean; why?: string } };
   };
-  /** null = could not be read, or no account is associated (never "plenty"). */
-  allowance: { dailyLimit: number; usedToday: number; remaining: number } | null;
+  /**
+   * null = could not be read, or no account is associated (never "plenty"). The numbers are the server's own
+   * (20270316000050 salesnav_allowance_status): this account's allowance, the company's aggregate, and why it is 0.
+   */
+  allowance: {
+    dailyLimit: number; usedToday: number; remaining: number;
+    companyCap?: number; companyRemaining?: number; refusal?: string | null;
+  } | null;
   accountReadiness: { association: { state: string; reason?: string }; subscription: { state: string; reason?: string; verifiedAt?: string } };
   subscriptionVerification: { mechanism: 'none' | 'authorised' };
   quantityLimit: 'not_supported';

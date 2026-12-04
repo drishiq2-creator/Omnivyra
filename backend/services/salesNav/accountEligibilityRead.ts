@@ -6,7 +6,7 @@
  *   membership        extensionMembershipService (active role + active company, no platform bypass)
  *   linkedinOAuth     social_accounts (company, user, platform linkedin, active) - REPORTED ONLY
  *   providerIdentity  THE binding port (memberBinding.ts) for THIS user
- *   subscription      the SubscriptionVerifier port (NO_SUBSCRIPTION_VERIFIER: 'unverified')
+ *   subscription      the SubscriptionVerifier port: seatEvidenceSubscriptionPort (Agent C's seat-evidence read)
  *   chromeSession     sessionAvailability.eligibilityFor (interactive) for THIS user + member, then the server
  *                     revocation watermark (extensionSessionRevocation.ts): a heartbeat at/before the watermark is
  *                     a REVOKED session, whatever its age
@@ -15,7 +15,8 @@
  *   provider auth     gate.salesNavLegalCleared per engine (the strict env read)
  *   integration       the tenant flags + notice (salesNavRouteGate evaluated PAST the legal switch - reported only; the
  *                     real gate still runs with the real switch) + company suspension (membership ORG_INACTIVE)
- *   allowance         store.consumedToday against resolveDailyCap - the existing quota rows, read only
+ *   allowance         store.allowanceStatusToday (20270316000050 salesnav_allowance_status) - the limits the server
+ *                     will actually grant, with the refusal reason; never resolveDailyCap
  * The member id, session references and user ids never leave this module in the view.
  */
 import { ownedDbTable } from '../../db/writeOwner';
@@ -25,15 +26,16 @@ import {
   eligibilityFor, playwrightEligibilityFor, type SessionAvailabilityDeps,
 } from '../sessionAvailability/sessionAvailability';
 import {
-  AUTHORISED_SUBSCRIPTION_MECHANISMS, evaluateRequestReadiness, normaliseSubscription, toAccountReadinessSignal, UNVERIFIED_SUBSCRIPTION,
+  AUTHORISED_SUBSCRIPTION_MECHANISMS, evaluateRequestReadiness, toAccountReadinessSignal, UNVERIFIED_SUBSCRIPTION,
   type AgreementSignal, type AllowanceView, type ChromeSessionSignal, type IntegrationSignal, type ManagedSessionSignal,
   type MembershipSignal, type OAuthSignal, type RequestReadiness, type SalesNavEligibilitySignals,
 } from './accountEligibility';
-import { extensionMembershipSignal, NO_SUBSCRIPTION_VERIFIER, type MembershipReader, type SubscriptionVerifier } from './accountEligibilityGate';
-import { resolveDailyCap, type SalesNavGateDecision } from './contract';
+import { extensionMembershipSignal, type MembershipReader, type SubscriptionVerifier } from './accountEligibilityGate';
+import type { SalesNavGateDecision } from './contract';
+import { normaliseSeatEvidence, seatEvidenceSubscriptionPort } from './seatEvidence';
 import { salesNavLegalCleared, salesNavLegalSwitch, salesNavRouteGate } from './gate';
 import { activeExtensionBinding, type ExtensionMemberBindingPort } from './memberBinding';
-import { consumedToday, type SalesNavStoreDeps } from './store';
+import { allowanceStatusToday, type SalesNavStoreDeps } from './store';
 
 export interface SalesNavEligibilityView {
   readonly signals: SalesNavEligibilitySignals;
@@ -184,16 +186,21 @@ export async function readSalesNavEligibility(
   if (user && member) {
     const i = { organizationId: org, userId: user, memberId: member };
     const [s, c, p, used] = await Promise.all([
-      safe(() => (deps.subscription ?? NO_SUBSCRIPTION_VERIFIER).readMemberSubscriptionEligibility(org, member as string), { state: 'unreadable' as const }),
+      safe(() => (deps.subscription ?? seatEvidenceSubscriptionPort(store)).readMemberSubscriptionEligibility(org, member as string), { state: 'unreadable' as const }),
       safe(() => (deps.chrome ? deps.chrome(i) : chromeSignal(i, deps, table)), 'unreadable' as ChromeSessionSignal),
       safe(() => (deps.managed ? deps.managed(i) : managedSignal(i, deps, table)), 'unreadable' as ManagedSessionSignal),
-      safe(() => consumedToday(member as string, store), 'unreadable' as const),
+      safe(() => allowanceStatusToday(org, member as string, store), 'unreadable' as const),
     ]);
-    subscription = normaliseSubscription(s, now, deps.authorisedMechanisms);
+    subscription = normaliseSeatEvidence(s, now, deps.authorisedMechanisms);
     chrome = c; managed = p;
-    if (typeof used === 'number') {
-      const dailyLimit = resolveDailyCap(undefined);
-      allowance = { dailyLimit, usedToday: used, remaining: Math.max(0, dailyLimit - used) };
+    if (used && used !== 'unreadable') {
+      // C's numbers, exactly as /status reports them: the strictest of the account's and the company's remaining
+      const memberRemaining = Math.max(0, used.memberAllowance - used.memberConsumed);
+      const companyRemaining = Math.max(0, used.companyAllowance - used.companyConsumed);
+      allowance = {
+        dailyLimit: used.memberAllowance, usedToday: used.memberConsumed, remaining: Math.min(memberRemaining, companyRemaining),
+        companyCap: used.companyAllowance, companyRemaining, refusal: used.refusal,
+      };
     }
   }
 

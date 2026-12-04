@@ -86,6 +86,8 @@ export type SalesNavSubscriptionEligibility =
 export type NotYetVerifiableReason =
   /** There is no supported, authorised way to check this yet (no provider-approved mechanism). */
   | 'no_supported_mechanism'
+  /** A mechanism exists (Super Admin seat evidence) but no current seat record is on file for this account. */
+  | 'seat_not_recorded'
   /** Checking would read a LinkedIn page, which the legal/provider stop forbids. */
   | 'legal_stop'
   /** Nothing to check until an account is associated. */
