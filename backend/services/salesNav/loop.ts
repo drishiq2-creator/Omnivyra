@@ -28,7 +28,7 @@ import { ingestLeadBatch } from '../leadIngestion/orchestrator';
 import { screenDiscoveredRecords, type ScreenFn } from '../prospectImportReview/screen';
 import {
   ACCEPTED_READER_VERSIONS, canonicalMemberId, isAllowedClose, isAllowedPause, isCommandedPage, isRepeatedPage, MAX_SALESNAV_PAGE,
-  pageReservationRequest, pageUrlFor, SALESNAV_RESUMABLE_STATUSES, SALESNAV_ROUTE_REPORTABLE_PAUSES, SALESNAV_SOURCE,
+  pageReservationRequest, pageUrlFor, salesNavReservationKey, SALESNAV_RESUMABLE_STATUSES, SALESNAV_ROUTE_REPORTABLE_PAUSES, SALESNAV_SOURCE,
   type SalesNavCallerContext, type SalesNavPagePosition, type SalesNavRunStatus,
 } from './contract';
 import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTally';
@@ -75,7 +75,9 @@ export type NextDecision =
   | { readonly kind: 'paused'; readonly status: SalesNavRunStatus; readonly code: string | null; readonly resumesAt?: string;
       /** Round 4 (R-7): why the provider-evidence hook paused the run (a closed vocabulary, never data). */
       readonly reason?: string }
-  | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null }
+  | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null;
+      /** why the server stopped the run, when its code alone is ambiguous (a closed vocabulary, never data) */
+      readonly reason?: string }
   | LoopRefusal;
 
 const nextUtcMidnight = (now: Date): string =>
@@ -216,7 +218,26 @@ export async function decideNextPage(
       pageIndex, listTotal: run.list_total, readSoFar: run.leads_read,
       lastHasNextPage: run.last_has_next_page, totalUnreliable: run.total_unreliable,
     });
-    const quota = await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested) }, store);
+    // Package G: the reservation key is THIS page of THIS run, so a lost response / a retried /next / a re-issued page
+    // replays the original grant in the database instead of charging the allowance again
+    const reservationKey = salesNavReservationKey(run.id, pageIndex);
+    const quota = reservationKey
+      ? await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested), reservationKey }, store)
+      : { granted: 0, remaining: 0 } as Awaited<ReturnType<typeof reserveSalesNavQuota>>;
+    if (quota.granted <= 0 && quota.unavailable === 'quota_function_unavailable') {
+      // G review I-1: the quota function does not exist (20270316000050 not applied) - NOT today's limit, so never
+      // paused_daily_cap (which promises a resume tomorrow). 073/020's CHECK fixes the pause codes, so the honest
+      // EXISTING code is refused/quota_unreadable. Nothing was reserved.
+      await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'quota_unreadable', fence: lease }, store);
+      return { kind: 'stop', status: 'refused', code: 'quota_unreadable', reason: 'quota_function_unavailable' };
+    }
+    if (quota.granted <= 0 && quota.refusal && quota.refusal !== 'exhausted') {
+      // Package G: the account is not eligible (unverified / free), suspended, or not the company's - NOT today's limit,
+      // so never paused_daily_cap (which promises a resume tomorrow). 073/020's CHECK fixes the codes: the honest
+      // EXISTING one is refused/gate_closed; the reason says which allowance rule refused. Nothing was charged.
+      await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed', fence: lease }, store);
+      return { kind: 'stop', status: 'refused', code: 'gate_closed', reason: `allowance_${quota.refusal}` };
+    }
     if (quota.granted <= 0) {
       // ONLY the quota granting 0 pauses for the cap (never a computed 0)
       await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap', fence: lease }, store);
@@ -224,7 +245,8 @@ export async function decideNextPage(
     }
     granted = Math.min(MAX_SALESNAV_PAGE, quota.granted);
     const marked = await markPendingReservation(ctx, { runId: run.id, pageIndex, granted, totalUnreliable: ask.totalUnreliable, fence: lease }, store);
-    // the cap is SPENT either way; a retry consumes again (header) - say so, never "nothing happened"
+    // the allowance is SPENT (once): a retry of this page carries the SAME reservation key and the database replays the
+    // original grant without charging again (Package G) - say so, never "nothing happened"
     if (marked !== 'ok') return { kind: 'refusal', http: 503, error: 'RESERVATION_NOT_RECORDED', extra: { capConsumed: granted } };
   }
   return { kind: 'read', runId: run.id, memberId: run.member_id, pageIndex, pageUrl: commanded.pageUrl, position: commanded.position, maxLeads: granted };

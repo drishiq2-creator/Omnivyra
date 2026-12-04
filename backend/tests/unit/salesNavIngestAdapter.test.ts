@@ -42,6 +42,9 @@ describe('translation (pure adapter) - original tests', () => {
       person: {
         fullName: 'Jane Doe',
         jobTitle: 'VP Marketing',
+        // round32 Package F: 'London, United Kingdom' is an EXACT country (GB); "London" alone could be a city or a
+        // region, so neither is claimed (the original text stays in the raw evidence)
+        countryCode: 'GB',
         externalKeys: { linkedin_sales_navigator: { external_id: KEY_A } },
       },
       account: { externalId: '12345', name: 'Acme' },

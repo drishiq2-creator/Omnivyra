@@ -54,6 +54,41 @@ export function resolveDailyCap(companySetting: unknown): number {
   return n;
 }
 
+/**
+ * The REVISED daily allowance (round32 OWNER-BRIEF section 10, Package G, 2026-12-03; supersedes the 300/600 company
+ * cap of the never-applied 20270316000040). The database is the authority (20270316000050 salesnav_allowance_limits /
+ * salesnav_allowance_reserve): free LinkedIn account 0; unverified 0; an eligible Sales Navigator account the policy
+ * default - 200 when no policy row is in force (owner 2026-12-04) - up to the Super Admin's max, never above the
+ * ABSOLUTE ceiling 200; the company allowance is the SUM of its eligible accounts' allocations, capped by its
+ * entitlement, and 0 with no (or a revoked) entitlement (owner 2026-12-04, fail closed: company_not_entitled).
+ * These constants mirror it for display and validation.
+ * Internal limits only: they authorise nothing, and any provider restriction takes precedence.
+ */
+/** Owner 2026-12-04: "200 contacts per account per day" when no central policy row is in force. */
+export const DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE = 200;
+export const SALESNAV_ACCOUNT_DAILY_CEILING = 200;
+/** The ONE unit the allowance counts: leads reserved for import. Search pages and profile views are not this unit. */
+export const SALESNAV_ALLOWANCE_UNIT = 'imported_lead' as const;
+/** G-3 (owner decision 2026-12-04): the ONLY subscription-eligibility mechanism - Super Admin seat evidence. */
+export const SALESNAV_ELIGIBILITY_MECHANISM = 'super_admin_seat_evidence' as const;
+/** Why the database granted 0 (salesnav_allowance_reserve.refusal). Only 'exhausted' is today's limit. */
+export const SALESNAV_ALLOWANCE_REFUSALS = ['exhausted', 'not_owner', 'company_not_entitled', 'company_suspended',
+  'account_suspended', 'not_eligible', 'eligibility_expired'] as const;
+export type SalesNavAllowanceRefusal = (typeof SALESNAV_ALLOWANCE_REFUSALS)[number];
+
+/** A run id (uuid in the database); the same charset the popup accepts. */
+const RUN_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/**
+ * The IDEMPOTENT reservation key of one page of one run: a lost response, a retried /next or a re-issued page carries
+ * the same key, and the database returns the ORIGINAL grant instead of charging again. null when either part is not
+ * a run id ([A-Za-z0-9_-]{1,64}) / a page index 0..999 (no reservation is made without a key).
+ */
+export function salesNavReservationKey(runId: unknown, pageIndex: unknown): string | null {
+  if (typeof runId !== 'string' || !RUN_ID.test(runId)) return null;
+  if (typeof pageIndex !== 'number' || !Number.isSafeInteger(pageIndex) || pageIndex < 0 || pageIndex > 999) return null;
+  return `salesnav_run:${runId}:page:${pageIndex}`;
+}
+
 // -- 1. the lead (wire shape) ------------------------------------------------------------------------------------
 // FIELD POLICY (owner via b3, 2026-11-20): a route maps ONLY what the Sales Navigator page actually SHOWS (name,
 // title, company, location, ...). INDUSTRY, REVENUE and other firmographics are NOT extracted or inferred here -
@@ -124,6 +159,14 @@ export function parseSalesNavUrl(raw: unknown):
   if (list) return { ok: true, kind: 'lead_list', canonicalUrl: `${SALESNAV_ORIGIN}/sales/lists/people/${list[1]}${q}` };
   // Account/company lists and every other Sales Navigator surface are out of v1.
   return { ok: false, refused: 'unsupported_kind' };
+}
+
+/** Package F: the PI source type of a run, from its URL kind (salesnav_extraction_runs.url_kind, immutable per run). */
+export type SalesNavSourceType = 'saved_lead_list' | 'authorised_search_result';
+export function salesNavSourceType(kind: SalesNavUrlKind): SalesNavSourceType | null {
+  if (kind === 'lead_list') return 'saved_lead_list';
+  if (kind === 'people_search' || kind === 'saved_search') return 'authorised_search_result';
+  return null;
 }
 
 /** How a loaded page states its position: the `page` query parameter, 1-based; ABSENT means page 1. */
@@ -369,9 +412,17 @@ export interface ReserveSalesNavQuotaInput {
   readonly linkedinMemberId: string;
   readonly transport: SalesNavTransport;
   readonly requested: number;
+  /** Package G: the idempotency key (salesNavReservationKey). The same key never charges twice. */
+  readonly reservationKey: string;
 }
 /** Consume-on-reserve; no refund for short pages; any error grants 0 (never "unknown means allow"). */
-export interface ReserveSalesNavQuotaResult { readonly granted: number; readonly remaining: number }
+export interface ReserveSalesNavQuotaResult {
+  readonly granted: number; readonly remaining: number;
+  /** true: this key was granted before; the ORIGINAL grant is returned and nothing was charged now. */
+  readonly replayed?: true;
+  /** why 0 was granted, when the database said so; only 'exhausted' is today's limit. */
+  readonly refusal?: SalesNavAllowanceRefusal | string;
+}
 
 export interface SalesNavGateDecision { readonly allowed: boolean; readonly reason: string }
 
