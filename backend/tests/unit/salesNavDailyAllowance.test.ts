@@ -626,12 +626,16 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
     expect(readdirSync(migDir).filter((f) => f.startsWith('20270316000040'))).toEqual([]);
     expect(existsSync(join(migDir, 'rollbacks', 'salesnav_company_daily_cap_rollback.sql'))).toBe(false);
   });
-  it('040 is RETIRED in the registry (never applied, version spent); 050 reserved by virality-82, in version order', () => {
+  it('040 is RETIRED in the registry (never applied, version spent); 050 by virality-82, APPLIED in production (no ledger row), in version order', () => {
     const r40 = reservations.find((r) => r.version === '20270316000040');
     expect(r40).toMatchObject({ status: 'retired' });
     expect(r40!.note).toMatch(/NEVER APPLIED/);
     const i50 = reservations.findIndex((r) => r.version === '20270316000050');
-    expect(reservations[i50]).toMatchObject({ slug: 'salesnav_daily_allowance', status: 'reserved', owner: 'virality-82', evidence: 'REPO_ONLY' });
+    // owner applied 050 on 2026-12-04T15:41:59Z (record 050-20261204-211132); marked in the style of 030
+    expect(reservations[i50]).toMatchObject({ slug: 'salesnav_daily_allowance', status: 'reserved', owner: 'virality-82', evidence: 'PRODUCTION_CATALOG_VERIFIED' });
+    expect(reservations[i50].note).toMatch(/^APPLIED IN PRODUCTION 2026-12-04T15:41:59Z by the owner/);
+    expect(reservations[i50].note).toMatch(/NO ledger row/);
+    expect(reservations[i50].note).not.toMatch(/NOT APPLIED anywhere/);
     expect(reservations[i50 - 1].version < '20270316000050').toBe(true);
   });
   it('is additive: 074 objects are not redefined, dropped or altered', () => {
