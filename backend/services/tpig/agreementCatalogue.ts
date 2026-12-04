@@ -307,11 +307,30 @@ export function registrationDraftFindings(raw: { status?: unknown; title?: unkno
       const m = n.match(re);
       if (m) out.push(`draft marker "${m[0]}"`);
     }
-    for (const m of part.match(/\[[^\]\n]{1,200}\]/g) ?? []) out.push(`unresolved choice ${m}`);
+    for (const m of part.matchAll(/\[[^\]\n]{1,200}\]/g)) {
+      if (!isRecognisedCitation(part, m.index ?? 0, m[0])) out.push(`unresolved choice ${m[0]}`);
+    }
   }
   return Array.from(new Set(out));
 }
 
 
-/** Round 32 N5 - RED stub (tests first). */
-export function isRecognisedCitation(_text: string, _groupStart: number, _group: string): boolean { return false; }
+/**
+ * Round 32 N5 (owner 2026-12-04: "resolve it within engineering"). The registration rule reports every "[...]" group
+ * as an unresolved choice EXCEPT a recognised legal citation:
+ *  - neutral citation    [YYYY] COURT N        e.g. [2019] UKSC 5, [2020] EWCA Civ 123, [2018] EWHC 1234 (Ch)
+ *  - law-report citation [YYYY] (N) REPORTER N e.g. [2019] 1 WLR 100, [2004] 2 All ER 1, [1932] AC 562
+ * The bracket must hold ONLY a four-digit year (1800-2099), and it must be followed by one to four capitalised court /
+ * reporter tokens (optionally preceded by a volume number) and a number. Anything else - [TBD], [XX], [Company Name],
+ * [INSERT ...], [DRAFT ...], [[...]], a year followed by prose, [20XX] - stays an unresolved choice. Statute and
+ * section references are written without brackets and never reach this rule. The runtime sentinels are unchanged.
+ */
+const CITATION_YEAR = /^(18|19|20)\d{2}$/;
+const CITATION_TAIL = /^\s+(?:\d{1,3}\s+)?(?:[A-Z][A-Za-z.&]{0,9}\s+){1,4}\d{1,6}\b/;
+export function isRecognisedCitation(text: string, groupStart: number, group: string): boolean {
+  if (typeof text !== 'string' || typeof group !== 'string') return false;
+  const inner = group.slice(1, -1);
+  if (!CITATION_YEAR.test(inner)) return false;
+  if (groupStart > 0 && text[groupStart - 1] === '[') return false;          // part of a [[...]] sentinel
+  return CITATION_TAIL.test(text.slice(groupStart + group.length));
+}
