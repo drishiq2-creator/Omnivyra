@@ -276,9 +276,10 @@ export async function readMemberSubscriptionEligibility(org: string, memberId: s
  * Super Admin: record (or renew) seat evidence for (company, member) - a REFERENCE to the evidence (never the evidence
  * or personal data) and an expiry after now, within 400 days. verified_by / updated_by are the RESOLVED actor; the
  * database stamps verified_at from its own clock and audits the change.
- * G-SNDA-D1 D-3 (owner): a REVOKED record is restored only with NEW evidence - a different evidence_ref AND a new
- * expiry - else NEW_EVIDENCE_REQUIRED (the database trigger refuses the same, independently). An unrevoked record may
- * be renewed with the same reference.
+ * D-3 (owner), made airtight by G-SNDA-D2: a REVOKED record is restored only with NEW evidence - a reference NEVER
+ * used before for this account (the trigger keeps prior_refs) - else NEW_EVIDENCE_REQUIRED; the trigger refuses the
+ * same, independently. A new reference may keep the same expiry. An unrevoked record may be renewed with its own
+ * reference.
  */
 export async function recordSeatEvidence(
   actor: AllowanceActor,
@@ -301,14 +302,20 @@ export async function recordSeatEvidence(
     verified_at: now.toISOString(), expires_at: new Date(exp).toISOString(), revoked_at: null, revoked_by: null, ...stamp(actor),
   };
   try {
-    const existing = rows(await table(ELIGIBILITY).select('member_id, evidence_ref, expires_at, revoked_by').eq('organization_id', input.organizationId)
+    const existing = rows(await table(ELIGIBILITY).select('member_id, evidence_ref, revoked_by, prior_refs').eq('organization_id', input.organizationId)
       .eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
     if (!existing) return fail('UNREADABLE');
     if (input.mustExist && !existing.length) return { ok: false, error: 'NO_RECORD' };
+    // G-SNDA-D2: the trigger's rule, mirrored (the trigger is the authority and refuses the same, independently):
+    // the SAME ref on a revoked record is an un-revoke / renewal -> refused; a NEW ref that was used EVER before for
+    // this account (prior_refs) -> refused; anything else (incl. a new ref with the same expiry) is allowed.
     const prior = existing[0];
-    if (prior && prior.revoked_by !== null && prior.revoked_by !== undefined) {
-      const sameExpiry = typeof prior.expires_at === 'string' && Date.parse(prior.expires_at) === exp;
-      if (prior.evidence_ref === input.evidenceRef || sameExpiry) return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+    if (prior) {
+      const revoked = prior.revoked_by !== null && prior.revoked_by !== undefined;
+      const usedBefore = Array.isArray(prior.prior_refs) && (prior.prior_refs as unknown[]).includes(input.evidenceRef);
+      if ((prior.evidence_ref === input.evidenceRef && revoked) || (prior.evidence_ref !== input.evidenceRef && usedBefore)) {
+        return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+      }
     }
     const r = existing.length
       ? await table(ELIGIBILITY).update(patch).eq('organization_id', input.organizationId).eq('member_id', member)

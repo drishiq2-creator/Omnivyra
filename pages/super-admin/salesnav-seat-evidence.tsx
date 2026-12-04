@@ -52,7 +52,7 @@ export default function SalesNavSeatEvidencePage() {
       });
       const json = await res.json();
       if (!res.ok) setError(json.error === 'NEW_EVIDENCE_REQUIRED'
-        ? `${memberId}: this record was revoked - enter a NEW evidence reference and a new expiry to restore it`
+        ? `${memberId}: that reference was already used for this account - enter a NEW evidence reference`
         : `${memberId}: ${json.error ?? `HTTP ${res.status}`}`);
       await load();
     } catch (e) { setError((e as Error)?.message ?? 'action failed'); }
@@ -80,8 +80,8 @@ export default function SalesNavSeatEvidencePage() {
       <p style={{ color: '#666', marginTop: 4 }}>
         Record the evidence that a linked LinkedIn account holds a Sales Navigator seat. Enter a reference to the evidence
         (a ticket or document id) - never the evidence itself or personal data. Eligibility ends at the expiry or on revoke.
-        A revoked record can only be restored with NEW evidence: a different reference and a new expiry (the server answers
-        NEW_EVIDENCE_REQUIRED otherwise). This is not LinkedIn provider authorisation.
+        A revoked record can only be restored with NEW evidence: a previously used reference can never be reused for that
+        account (the server answers NEW_EVIDENCE_REQUIRED otherwise). This is not LinkedIn provider authorisation.
       </p>
       <div style={{ display: 'flex', gap: 8, margin: '12px 0' }}>
         <input placeholder="Company id (uuid)" value={companyId} onChange={(e) => setCompanyId(e.target.value)}

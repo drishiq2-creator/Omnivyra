@@ -199,13 +199,17 @@ CREATE TABLE IF NOT EXISTS public.salesnav_account_eligibility (   -- the prefli
   expires_at      timestamptz NOT NULL,
   revoked_at      timestamptz NULL,
   revoked_by      uuid        NULL,
+  -- G-SNDA-D2: every evidence_ref this record has EVER carried before the current one. Written ONLY by the trigger
+  -- (a caller value is ignored and overwritten); a reference in it can never be used again for this account.
+  prior_refs      text[]      NOT NULL DEFAULT '{}',
   updated_by      uuid        NOT NULL,
   actor_role      text        NOT NULL CONSTRAINT salesnav_account_eligibility_actor CHECK (actor_role = 'super_admin'),
   updated_at      timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT salesnav_account_eligibility_pkey PRIMARY KEY (organization_id, member_id, provider, product),
   CONSTRAINT salesnav_account_eligibility_expiry CHECK (expires_at > verified_at),
   CONSTRAINT salesnav_account_eligibility_expiry_bound CHECK (expires_at <= verified_at + interval '400 days'),
-  CONSTRAINT salesnav_account_eligibility_revoke_pair CHECK ((revoked_at IS NULL) = (revoked_by IS NULL))
+  CONSTRAINT salesnav_account_eligibility_revoke_pair CHECK ((revoked_at IS NULL) = (revoked_by IS NULL)),
+  CONSTRAINT salesnav_account_eligibility_prior_refs_bound CHECK (cardinality(prior_refs) <= 100)
 );
 COMMENT ON TABLE public.salesnav_account_eligibility IS
   'Sales Navigator subscription eligibility by Super Admin SEAT EVIDENCE (the only mechanism). Eligible only while '
@@ -299,8 +303,17 @@ BEGIN
 END
 $fn$;
 
--- eligibility: verified_at is stamped on a (re)record - a new reference or expiry - which also clears a revoke; revoked_at
--- is stamped when revoked_by is set. Both from the server clock.
+-- eligibility (G-SNDA-D1 D-3 made airtight by G-SNDA-D2; owner: restoring revoked seat evidence REQUIRES NEW EVIDENCE).
+-- THE rule, once, here (the service and the route mirror it; this trigger is the authority):
+--   prior_refs is ALWAYS computed here: '{}' on INSERT, OLD.prior_refs on UPDATE - a caller value is ignored.
+--   INSERT                              allowed (the first record for the company + member; there is no DELETE grant).
+--   UPDATE, same ref, NOT revoked       allowed: an expiry change (verified_at re-stamped) and the revoke action itself.
+--   UPDATE, same ref, revoked           allowed only if it STAYS revoked with the SAME expiry; an un-revoke or an expiry
+--                                       change raises 23514.
+--   UPDATE, new ref                     raises 23514 if the ref is in prior_refs (used before, EVER); otherwise
+--                                       prior_refs := prior_refs || the old ref, verified_at := now(), the revoke is
+--                                       cleared, and expires_at is free within the CHECKs (> verified_at, <= 400 days).
+-- verified_at / revoked_at / updated_at are the SERVER's clock, never the caller's.
 CREATE FUNCTION public.salesnav_eligibility_stamp_trg() RETURNS trigger
 LANGUAGE plpgsql
 SECURITY INVOKER
@@ -308,39 +321,34 @@ SET search_path = pg_catalog, public, pg_temp
 AS $fn$
 BEGIN
   NEW.updated_at := now();
-  -- G-SNDA-D1 D-3 (owner 2026-12-04): restoring REVOKED seat evidence REQUIRES NEW EVIDENCE - a different evidence_ref
-  -- AND a new expires_at (verified_at is then re-stamped below). Never an in-place un-revoke, never the same ref again.
-  IF TG_OP = 'UPDATE' AND OLD.revoked_by IS NOT NULL THEN
-    IF NEW.evidence_ref IS NOT DISTINCT FROM OLD.evidence_ref THEN
-      IF NEW.revoked_by IS NULL OR NEW.revoked_at IS NULL THEN
-        RAISE EXCEPTION 'SNDA eligibility: a revoked seat-evidence record cannot be un-revoked in place; restore it with NEW evidence (a different evidence_ref and a new expires_at)'
-          USING ERRCODE = '23514';
-      END IF;
-      IF NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
-        RAISE EXCEPTION 'SNDA eligibility: a revoked seat-evidence record cannot be renewed with the same evidence_ref; record NEW evidence'
-          USING ERRCODE = '23514';
-      END IF;
-    ELSIF NEW.expires_at IS NOT DISTINCT FROM OLD.expires_at THEN
-      RAISE EXCEPTION 'SNDA eligibility: restoring revoked seat evidence needs a new expires_at as well as a new evidence_ref'
-        USING ERRCODE = '23514';
-    ELSE
-      NEW.revoked_by := NULL; NEW.revoked_at := NULL;          -- a restore with NEW evidence: the revoke ends here
-    END IF;
-  END IF;
-  IF TG_OP = 'INSERT' OR NEW.evidence_ref IS DISTINCT FROM OLD.evidence_ref OR NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
+  IF TG_OP = 'INSERT' THEN
+    NEW.prior_refs := '{}';
     NEW.verified_at := now();
-    IF TG_OP = 'UPDATE' AND NEW.revoked_by IS NOT DISTINCT FROM OLD.revoked_by THEN
-      NEW.revoked_at := NULL; NEW.revoked_by := NULL;
+    NEW.revoked_at := CASE WHEN NEW.revoked_by IS NULL THEN NULL ELSE now() END;
+    RETURN NEW;
+  END IF;
+  NEW.prior_refs := OLD.prior_refs;
+  IF NEW.evidence_ref IS NOT DISTINCT FROM OLD.evidence_ref THEN
+    IF OLD.revoked_by IS NOT NULL THEN
+      IF NEW.revoked_by IS NULL OR NEW.revoked_at IS NULL OR NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
+        RAISE EXCEPTION 'SNDA eligibility: a revoked seat-evidence record cannot be un-revoked or renewed with the same evidence_ref; record NEW evidence (a reference never used before for this account)'
+          USING ERRCODE = '23514';
+      END IF;
+      NEW.verified_at := OLD.verified_at;
+      NEW.revoked_at := OLD.revoked_at;
+    ELSE
+      NEW.verified_at := CASE WHEN NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN now() ELSE OLD.verified_at END;
+      NEW.revoked_at := CASE WHEN NEW.revoked_by IS NULL THEN NULL ELSE now() END;
     END IF;
   ELSE
-    NEW.verified_at := OLD.verified_at;
-  END IF;
-  IF NEW.revoked_by IS NOT NULL AND (TG_OP = 'INSERT' OR OLD.revoked_by IS NULL) THEN
-    NEW.revoked_at := now();
-  ELSIF NEW.revoked_by IS NULL THEN
+    IF NEW.evidence_ref = ANY (OLD.prior_refs) THEN
+      RAISE EXCEPTION 'SNDA eligibility: evidence_ref % was used before for this account (prior_refs); a previously used reference can never be reused', NEW.evidence_ref
+        USING ERRCODE = '23514';
+    END IF;
+    NEW.prior_refs := OLD.prior_refs || OLD.evidence_ref;
+    NEW.verified_at := now();
+    NEW.revoked_by := NULL;
     NEW.revoked_at := NULL;
-  ELSE
-    NEW.revoked_at := OLD.revoked_at;
   END IF;
   RETURN NEW;
 END
@@ -838,6 +846,24 @@ BEGIN
          'salesnav_account_eligibility_stamp', 'salesnav_account_eligibility_audit')
      AND tg.tgenabled = 'O';
   IF v_n <> 7 THEN RAISE EXCEPTION 'SNDA postcondition: expected 7 enabled triggers, found %', v_n; END IF;
+  -- G-SNDA-D2: prior_refs - the column, its bound, and the trigger as its only writer
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute a2 JOIN pg_attrdef d ON d.adrelid = a2.attrelid AND d.adnum = a2.attnum
+                  WHERE a2.attrelid = 'public.salesnav_account_eligibility'::regclass AND a2.attname = 'prior_refs'
+                    AND a2.atttypid = 'text[]'::regtype AND a2.attnotnull AND pg_get_expr(d.adbin, d.adrelid) = '''{}''::text[]') THEN
+    RAISE EXCEPTION 'SNDA postcondition: salesnav_account_eligibility.prior_refs must be text[] NOT NULL DEFAULT ''{}''';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'salesnav_account_eligibility_prior_refs_bound'
+                  AND pg_get_constraintdef(oid) = 'CHECK ((cardinality(prior_refs) <= 100))') THEN
+    RAISE EXCEPTION 'SNDA postcondition: the prior_refs bound (cardinality <= 100) is missing';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger tg WHERE tg.tgrelid = 'public.salesnav_account_eligibility'::regclass
+                  AND tg.tgname = 'salesnav_account_eligibility_stamp' AND tg.tgenabled = 'O'
+                  AND (tg.tgtype & 2) = 2 AND (tg.tgtype & 20) = 20  -- BEFORE, INSERT and UPDATE
+                  AND tg.tgfoid = 'public.salesnav_eligibility_stamp_trg()'::regprocedure)
+     OR (SELECT prosrc FROM pg_proc WHERE oid = 'public.salesnav_eligibility_stamp_trg()'::regprocedure)
+        NOT LIKE '%NEW.prior_refs := ''{}'';%NEW.prior_refs := OLD.prior_refs;%NEW.evidence_ref = ANY (OLD.prior_refs)%NEW.prior_refs := OLD.prior_refs || OLD.evidence_ref;%' THEN
+    RAISE EXCEPTION 'SNDA postcondition: the eligibility trigger must be the only writer of prior_refs (BEFORE INSERT OR UPDATE, computing it from OLD)';
+  END IF;
   -- G-3: the eligibility record's CHECKs are in the database
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'salesnav_account_eligibility_mechanism'
                   AND pg_get_constraintdef(oid) = 'CHECK ((mechanism = ''super_admin_seat_evidence''::text))') THEN
