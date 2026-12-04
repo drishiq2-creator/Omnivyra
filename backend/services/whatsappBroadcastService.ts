@@ -417,6 +417,17 @@ export async function processBatch(
     // Resolved only when the store was readable: an unreadable store already
     // refuses every recipient.
     const targetNormalized = normalizeGovernanceTarget('whatsapp', phone);
+    // G-DNC A-2 - a number that does not normalise has NO anchor: the resolver
+    // answers "nothing to resolve" and `mayContact` with neither a person nor a
+    // target matches no record and answers ALLOWED. That is a fail-open, so it
+    // is refused here, before any lookup and before `fetch`.
+    if (!targetNormalized) {
+      await ownedDbTable('whatsapp_broadcast_recipients')
+        .update({ status: 'blocked_governance', error_code: null, error_message: 'contact_governance: recipient number not normalisable' })
+        .eq('id', recipient.id);
+      failedCount++;
+      continue;
+    }
     const owner = governance.ok
       ? await resolveRecipientOwner(broadcast.company_id, 'whatsapp', targetNormalized)
       : null;

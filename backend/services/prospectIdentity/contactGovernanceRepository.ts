@@ -23,6 +23,7 @@
 import { ownedDbTable } from '../../db/writeOwner';
 import { normalizeEmail, normalizePhone } from '../identityResolutionService';
 import { ALL_CHANNELS, type GovernanceChannel, type GovernanceRecord, type GovernanceType } from './contactGovernance';
+import { sendAlert, AlertSeverity, AlertType } from '../../../lib/observability/alerts';
 
 export interface GovernanceLookup {
   organizationId: string;
@@ -92,8 +93,31 @@ const asRecord = (r: Record<string, unknown>): GovernanceRecord => ({
  */
 /** C-A: rows requested per page (at or below production max_rows; the loop never relies on it). */
 export const TENANT_GOVERNANCE_PAGE = 1000;
-/** C-A: a hard stop, so a server that ignores the keyset cannot loop forever (1,000,000 records). */
+/**
+ * C-A: a hard stop, so a server that ignores the keyset cannot loop forever.
+ *
+ * G-DNC A-1 - THE LIMIT, STATED. 1000 pages x up to 1000 rows: a tenant with
+ * about 999,000 or more live governance records on the requested channels (the
+ * final empty page counts as a page) can no longer be read, so every broadcast
+ * and export for it FAILS CLOSED, permanently, until the limit is raised. That is
+ * the safe direction, but it is an outage, so the trip raises the platform alert
+ * (`lib/observability/alerts` `sendAlert`, code
+ * `governance_read_page_limit_exceeded`) rather than failing silently.
+ */
 export const TENANT_GOVERNANCE_MAX_PAGES = 1000;
+
+/** A-1: the page-limit trip is an outage for that tenant; tell an operator. Never blocks, never logs an address. */
+function alertPageLimitExceeded(organizationId: string): void {
+  try {
+    void sendAlert(
+      AlertType.CUSTOM,
+      AlertSeverity.CRITICAL,
+      'Contact governance read page limit exceeded',
+      `loadTenantGovernanceRecords stopped after ${TENANT_GOVERNANCE_MAX_PAGES} pages; this tenant's WhatsApp broadcasts and exports fail closed until the limit is raised`,
+      { code: 'governance_read_page_limit_exceeded', organizationId, maxPages: TENANT_GOVERNANCE_MAX_PAGES, pageSize: TENANT_GOVERNANCE_PAGE },
+    ).catch(() => undefined);
+  } catch { /* an alert must never break the read */ }
+}
 
 /**
  * W0-B — every non-revoked record for ONE tenant on the given channels.
@@ -134,6 +158,7 @@ export async function loadTenantGovernanceRecords(
   let after: string | null = null;
   for (let page = 0; ; page += 1) {
     if (page >= TENANT_GOVERNANCE_MAX_PAGES) {
+      alertPageLimitExceeded(organizationId);
       return { ok: false, records: [], error: 'governance_read_page_limit_exceeded' };
     }
     let res: { data?: unknown; error?: { message?: string } | null };
