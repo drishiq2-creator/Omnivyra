@@ -132,6 +132,12 @@ export default function ProspectListPage() {
                   : `Showing prospects from source ${filter.source}`}
                 {filter.run && filter.source ? ` (source ${filter.source})` : ''}.{' '}
                 <Link href="/prospects" className="font-medium text-purple-600 hover:underline">Show all prospects</Link>
+                {/* G review Q4: the run filter covers at most 1000 people - said, never silent */}
+                {(data as { truncated?: boolean } | undefined)?.truncated === true && (
+                  <span className="block text-amber-800" data-testid="prospects-filter-truncated">
+                    Showing the first 1000 prospects from this run.
+                  </span>
+                )}
               </p>
             )}
             <p className="mt-2 max-w-3xl text-sm text-gray-600">

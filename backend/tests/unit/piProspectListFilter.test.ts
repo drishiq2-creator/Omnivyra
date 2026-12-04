@@ -83,6 +83,26 @@ describe('listProspects: the read-only source / run filter', () => {
   });
 });
 
+describe('G review Q4: the run filter never truncates silently', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { RUN_FILTER_MAX_PERSONS } = require('../../apiHandlers/prospects/prospectIntelligenceRead');
+  const many = (n: number) => {
+    db.tables.source_records = Array.from({ length: n }, (_, i) => evidence(ORG, `px${i}`, RUN));
+    db.tables.canonical_leads = Array.from({ length: n }, (_, i) => lead(`lx${i}`, ORG, `px${i}`, SN));
+  };
+  it('MORE than the cap (1001 persons) -> truncated: true, and only the first 1000 persons are used', async () => {
+    many(RUN_FILTER_MAX_PERSONS + 1);
+    const r = await listProspects({ organizationId: ORG, runId: RUN, limit: 5000 });
+    expect(r.truncated).toBe(true);
+    expect(r.rows.length).toBe(RUN_FILTER_MAX_PERSONS);
+  });
+  it('CONTROL: exactly the cap (1000) -> truncated: false; no run filter -> false', async () => {
+    many(RUN_FILTER_MAX_PERSONS);
+    expect((await listProspects({ organizationId: ORG, runId: RUN })).truncated).toBe(false);
+    expect((await listProspects({ organizationId: ORG })).truncated).toBe(false);
+  });
+});
+
 describe('GET /api/prospects passes the filter through, validated', () => {
   const call = (query: Record<string, string>) => {
     const res: any = { _status: 0, _json: undefined, setHeader: () => res };

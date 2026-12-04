@@ -43,6 +43,23 @@ it('the monitor\'s link (source + run) filters the list and the page says so, wi
   expect(screen.getByRole('link', { name: 'Show all prospects' })).toHaveAttribute('href', '/prospects');
 });
 
+it('G review Q4: a TRUNCATED run filter says so in the banner; control: not truncated says nothing of it', async () => {
+  window.history.pushState({}, '', `/prospects?source=linkedin_sales_navigator&run=${RUN}`);
+  mockApiFetch.mockImplementation(async (u: string) => (String(u).startsWith('/api/prospect-sources/review-items')
+    ? { ok: true, json: async () => ({ items: [], queue: { pendingRows: 0, oldestCreatedAt: null } }) }
+    : { ok: true, json: async () => ({ ...body, truncated: true }) }));
+  const { unmount } = render(withSwr(<ProspectListPage />));
+  expect(await screen.findByTestId('prospects-filter-truncated')).toHaveTextContent('Showing the first 1000 prospects from this run');
+  unmount();
+  mockApiFetch.mockImplementation(async (u: string) => (String(u).startsWith('/api/prospect-sources/review-items')
+    ? { ok: true, json: async () => ({ items: [], queue: { pendingRows: 0, oldestCreatedAt: null } }) }
+    : { ok: true, json: async () => ({ ...body, truncated: false }) }));
+  render(withSwr(<ProspectListPage />));
+  await screen.findByTestId('prospects-filter');
+  await waitFor(() => expect(listCalls().length).toBeGreaterThan(1));
+  expect(screen.queryByTestId('prospects-filter-truncated')).toBeNull();
+});
+
 it('CONTROL: no filter in the address -> the unfiltered list, no banner (unchanged page)', async () => {
   window.history.pushState({}, '', '/prospects');
   render(withSwr(<ProspectListPage />));
