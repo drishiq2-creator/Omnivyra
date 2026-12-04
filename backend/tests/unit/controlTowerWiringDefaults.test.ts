@@ -1,7 +1,8 @@
 /**
  * Agent E task 1 - the Control Tower's production ports and defaults (synthetic; nothing enabled):
  *   - the DEFAULT governance is TPIG's own step (governanceTpig.tpigSalesNavGovernance), so it still refuses while
- *     TPIG is 'off' (the real assertion, env unset) and opens only on a real allowed TPIG decision;
+ *     TPIG is 'off' (the real assertion, env unset) and passes only on a real allowed TPIG decision - after which
+ *     (round 32) the ACCOUNT gate applies (accountEligibilityGate.ts; no verified subscription = closed);
  *   - the DEFAULT sessions port is THE rpa_sessions implementation (read through the same store seam), answering
  *     'login_disabled' while owner decision #17 holds;
  *   - the execution policy is an input: missing mode = UNATTENDED (a proven-fresh heartbeat only), the customer's own
@@ -12,6 +13,8 @@
  */
 import * as tpigGov from '../../services/tpig/governanceService';
 
+// G C-2 (round 32): the account gate's membership read is MOCKED (no live tenant-guard call in this file)
+jest.mock('../../services/extensionMembershipService', () => ({ checkExtensionMembership: async () => ({ ok: true }) }));
 jest.mock('../../services/tpig/governanceService', () => {
   const actual = jest.requireActual('../../services/tpig/governanceService');
   return { ...actual, assertIntegrationAgreement: jest.fn((...a: unknown[]) => actual.assertIntegrationAgreement(...a)) };
@@ -22,6 +25,8 @@ import {
 } from '../../services/automationControlPlane/salesNavEngineSelection';
 import { controlTowerEngineDeps } from '../../services/automationControlPlane/controlTowerWiring';
 import { RPA_TENANT_SESSION_ELIGIBILITY } from '../../services/rpaWorker/tenantSessionEligibility';
+import { tpigSalesNavGovernance } from '../../services/automationControlPlane/governanceTpig';
+import { withAccountEligibility } from '../../services/salesNav/accountEligibilityGate';
 import { submitExtractionHandler } from '../../apiHandlers/salesNav/controlTowerRoutes';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
@@ -71,10 +76,23 @@ describe('the default governance is TPIG\'s step (governanceTpig.ts), not a stan
     expect(assertMock).toHaveBeenCalled();            // TPIG itself was asked (a stand-in would never call it)
     expect(w.runs()).toHaveLength(0);
   });
-  it('a REAL allowed TPIG decision (observe, accepted) opens the default governance -> engine selected (fails on the stand-in)', async () => {
+  it('a REAL allowed TPIG decision (observe, accepted) passes TPIG; round 32: the default then applies the ACCOUNT gate (closed: no verified subscription)', async () => {
     assertMock.mockImplementation(async (req: { providerKey: string }) => ({ mode: 'observe', decision: { providerKey: req.providerKey, allowed: true, state: 'accepted' } }));
     const w = await baseWorld({ executionMode: 'interactive' });
-    expect(await submit(w.deps)).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
+    // TPIG allowed it (a stand-in never asks TPIG); the round-32 account gate follows and fails closed
+    const r = await submit(w.deps);
+    expect(r).toMatchObject({ outcome: 'refused', reason: 'gate_closed' });
+    // the EXACT decided reason (G C-2): the binding is read through the run's store (fakeDb), membership is mocked
+    expect((r as { gates: Record<string, string> }).gates).toEqual({
+      extension: 'account_eligibility:subscription_unverified', rpa: 'account_eligibility:subscription_unverified',
+    });
+    expect(assertMock).toHaveBeenCalled();
+    // control: TPIG's step composed with an ELIGIBLE account (synthetic verifier, authorised in this test only) selects
+    const gov = withAccountEligibility(tpigSalesNavGovernance(), {
+      membership: async () => 'active', store: w.store, subscription: { readMemberSubscriptionEligibility: async () => ({ state: 'verified', mechanism: 't', verifiedAt: '2026-11-28T11:00:00Z' }) },
+      authorisedMechanisms: ['t'], now: () => NOW,
+    });
+    expect(await submit({ ...w.deps, governance: gov })).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
     assertMock.mockReset();
     assertMock.mockImplementation((...a: unknown[]) => jest.requireActual('../../services/tpig/governanceService').assertIntegrationAgreement(...a));
   });

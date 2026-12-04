@@ -12,6 +12,11 @@
  * engine was chosen and why, or what the customer must do first ("needs your action"), with "Check again" to re-ask.
  * Anything the page could not read is shown as "couldn't check", never as "not accepted" / "not connected".
  *
+ * Round 32 (Agent B, owner brief section 6): the open-gate list input is the saved-list REQUEST form
+ * (request/SalesNavRequestForm.tsx: the account, the methods shown as information, the remaining allowance, every
+ * closed gate with why / next / who, a confirmation step) and the run panel is the RUN MONITOR (run/SalesNavRunMonitor:
+ * accepted is never success; waiting / running / counts / end states with reasons). Both read setup.eligibility.
+ *
  * Round 30 / P0-1: while the LEGAL switch is closed (gate reason `legal_not_cleared`) none of the four states is
  * shown: no acknowledgement, no list input, no Extract. The page renders SalesNavStoppedState instead - what is
  * unavailable, and the supported route (the customer's own data through the import wizard). The server refuses
@@ -20,7 +25,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   acceptSalesNavRestriction, cancelSalesNavRun, getSalesNavExtraction, getSalesNavSetup, resumeSalesNavRun,
-  SalesNavApiError, submitSalesNavExtraction, type SalesNavExecution, type SalesNavExtractionView, type SalesNavRunView,
+  SalesNavApiError, submitSalesNavExtraction, type SalesNavExecution, type SalesNavExtractionView,
   type SalesNavSetup,
 } from './salesNavClient';
 import SalesNavStoppedState from './SalesNavStoppedState';
@@ -29,6 +34,12 @@ import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
 import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/services/salesNav/contract';
+import SalesNavRequestForm from './request/SalesNavRequestForm';
+import SalesNavRunMonitor from './run/SalesNavRunMonitor';
+import { runMessage } from './run/runMonitorModel';
+
+/** The run status words now live with the run monitor (run/runMonitorModel.ts); re-exported for existing importers. */
+export { runMessage };
 
 const POLL_MS = 5000;
 
@@ -40,36 +51,6 @@ export function gateMessage(reason: string): string {
   if (reason === 'ack_missing') return 'Please read and accept the LinkedIn notice below to continue.';
   if (reason === 'ack_text_changed') return 'The LinkedIn notice has changed. Please read and accept it again.';
   return 'Sales Navigator extraction is not available right now.';
-}
-
-/** What a run's status means to the user (statuses / codes: the shared contract's closed sets). */
-export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { reconciliationRequired?: boolean; neverStarted?: boolean }): string {
-  if (run.reconciliationRequired) {
-    return 'Stopped: a page may have been read but was not confirmed. It needs a review in Omnivyra before this list can continue.';
-  }
-  // review 3 R3-9: a run that never started was closed (unknown/run_stale) - it did not stall while reading
-  if (run.neverStarted && run.status === 'unknown') {
-    return 'Not started: this run was waiting to start and was closed before anything was read. Nothing was imported - start it again.';
-  }
-  switch (run.status) {
-    case 'running': return 'Reading your list. Keep Chrome open with the Omnivyra extension signed in.';
-    case 'queued': return 'Starting…';
-    case 'paused_daily_cap': return "Paused for today's limit. It continues after midnight (UTC) - press Resume then.";
-    case 'auth_expired': return 'LinkedIn signed you out (or asked for a check). Sign in to LinkedIn in Chrome, then press Resume.';
-    case 'paused_engine_unavailable': return 'The extension stopped before reading; press Resume.';
-    case 'completed': return run.code === 'empty_first_page' ? 'Done - the list was empty.' : 'Done - the whole list was read.';
-    case 'cancelled': return 'Cancelled.';
-    case 'rate_limited': return 'Stopped: LinkedIn asked us to slow down. Nothing more was read; try again later.';
-    case 'refused':
-      if (run.code === 'reader_version_unsupported') return 'Stopped: please update the Omnivyra extension, then start again.';
-      if (run.code === 'member_mismatch') return 'Stopped: a different LinkedIn account is signed in than the one connected.';
-      if (run.code === 'url_not_allowed') return 'Stopped: LinkedIn redirected away from the list.';
-      return 'Stopped: extraction is not enabled for your company right now.';
-    case 'unknown': return run.code === 'run_stale'
-      ? 'Stalled: no page arrived for two minutes. Is Chrome open with the extension signed in?'
-      : 'Stopped: we could not confirm a page was read correctly, so nothing further was imported.';
-    default: return 'Stopped: something went wrong while reading.';
-  }
 }
 
 /**
@@ -86,7 +67,6 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
   const [setupError, setSetupError] = useState<string | null>(null);
   const [accepting, setAccepting] = useState(false);
   const [agreed, setAgreed] = useState(false);
-  const [url, setUrl] = useState('');
   const [startError, setStartError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
@@ -97,6 +77,7 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
   const [runError, setRunError] = useState<string | null>(null);
   const [pairing, setPairing] = useState(false);
   const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [checking, setChecking] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadSetup = useCallback(async () => {
@@ -120,8 +101,16 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
   }, [runId, pollRun]);
 
   useEffect(() => {                                   // stop polling once the run has ended
-    if (run && !OPEN.has(run.status) && timer.current) { clearInterval(timer.current); timer.current = null; }
-  }, [run]);
+    if (run && !OPEN.has(run.status) && timer.current) {
+      clearInterval(timer.current); timer.current = null;
+      void loadSetup();                                 // the remaining allowance after the run
+    }
+  }, [run, loadSetup]);
+
+  async function checkAgain() {
+    setChecking(true);
+    try { await loadSetup(); } finally { setChecking(false); }
+  }
 
   async function accept() {
     if (!setup) return;
@@ -137,7 +126,7 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
     } finally { setAccepting(false); setAgreed(false); }
   }
 
-  async function start(listUrl: string = url.trim()) {
+  async function start(listUrl: string) {
     setStartError(null); setStartActions([]); setStarting(true);
     try {
       const r = await submitSalesNavExtraction(companyId, listUrl);
@@ -252,44 +241,27 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
               {pairNote && <p className={`text-sm ${pairNote.ok ? 'text-gray-700' : 'text-red-700'}`} role={pairNote.ok ? 'status' : 'alert'}>{pairNote.text}</p>}
             </div>
           )}
-          <label className="block text-sm font-medium text-gray-800" htmlFor="salesnav-url">Sales Navigator list or search link</label>
-          <input id="salesnav-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://www.linkedin.com/sales/lists/people/…" className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm" />
-          <button type="button" disabled={!url.trim() || starting} onClick={() => { void start(); }}
-            className="rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
-            {starting ? 'Starting…' : 'Extract'}
-          </button>
+        </section>
+      )}
+
+      {!needsAck && setup.gate.allowed && (
+        <>
+          <SalesNavRequestForm eligibility={setup.eligibility} starting={starting} onSubmit={(u) => { void start(u); }}
+            onCheckAgain={() => { void checkAgain(); }} checking={checking} />
           {startError && <p className="text-sm text-red-700" role="alert">{startError}</p>}
           {startError && startActions.length > 0 && <ActionList actions={startActions} testId="start-actions" />}
-        </section>
+        </>
       )}
 
       {runId && (
         <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="run-panel">
           {run ? (
             <>
-              {/* a queued run waiting for the customer is NOT "Starting…": the Control Tower's words say what is needed */}
-              <p className="text-sm font-medium text-gray-900" data-testid="run-message">
-                {waitingForCustomer(run) ? run.execution.message : runMessage(run)}
-              </p>
-              <ExecutionPanel execution={run.execution} showMessage={false} pairing={pairing} onPair={() => { void pair(); }}
-                onCheckAgain={submitted && waitingForCustomer(run) ? () => { void start(submitted.url); } : null} checking={starting} />
-              <dl className="mt-3 grid grid-cols-2 gap-2 text-sm text-gray-700 sm:grid-cols-3">
-                <div><dt className="text-gray-500">Pages read</dt><dd>{run.pagesRead}</dd></div>
-                <div><dt className="text-gray-500">Added</dt><dd>{run.added}</dd></div>
-                <div><dt className="text-gray-500">Updated</dt><dd>{run.updated}</dd></div>
-                <div><dt className="text-gray-500">Skipped (already have)</dt><dd>{run.skippedAlreadyHave}</dd></div>
-                <div><dt className="text-gray-500">Held for review</dt><dd>{run.heldForReview}</dd></div>
-                <div><dt className="text-gray-500">Not checked / not imported</dt><dd>{run.dropped}</dd></div>
-              </dl>
-              <div className="mt-4 flex gap-2">
-                {RESUMABLE.has(run.status) && !run.reconciliationRequired && (
-                  <button type="button" onClick={() => { void act('resume'); }} className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700">Resume</button>
-                )}
-                {OPEN.has(run.status) && (
-                  <button type="button" onClick={() => { void act('cancel'); }} className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700">Cancel</button>
-                )}
-              </div>
+              {/* round 32: the run monitor - a queued run waiting for the customer shows the Control Tower's words */}
+              <SalesNavRunMonitor run={run} allowance={setup.eligibility?.allowance} accountRefusal={setup.eligibility?.readiness?.account?.refusal ?? null} onResume={() => { void act('resume'); }} onCancel={() => { void act('cancel'); }}>
+                <ExecutionPanel execution={run.execution} showMessage={false} pairing={pairing} onPair={() => { void pair(); }}
+                  onCheckAgain={submitted && waitingForCustomer(run) ? () => { void start(submitted.url); } : null} checking={starting} />
+              </SalesNavRunMonitor>
             </>
           ) : submitted
             ? <ExecutionPanel execution={submitted.execution} showMessage pairing={pairing} onPair={() => { void pair(); }} onCheckAgain={null} checking={starting} />

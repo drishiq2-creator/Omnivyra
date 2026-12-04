@@ -126,7 +126,7 @@ export interface SalesNavPageSource {
 }
 
 // -- 3. the URL allowlist ----------------------------------------------------------------------------------------
-export const SALESNAV_URL_REFUSALS = ['not_a_url', 'not_https', 'not_linkedin', 'not_sales_navigator', 'unsupported_kind'] as const;
+export const SALESNAV_URL_REFUSALS = ['not_a_url', 'not_https', 'not_linkedin', 'not_sales_navigator', 'unsupported_kind', 'unsupported_parameter'] as const;
 export type SalesNavUrlRefusal = (typeof SALESNAV_URL_REFUSALS)[number];
 
 const LIST_ID = /^\/sales\/lists\/people\/([A-Za-z0-9_-]{1,100})\/?$/;
@@ -167,6 +167,35 @@ export function salesNavSourceType(kind: SalesNavUrlKind): SalesNavSourceType | 
   if (kind === 'lead_list') return 'saved_lead_list';
   if (kind === 'people_search' || kind === 'saved_search') return 'authorised_search_result';
   return null;
+}
+
+/**
+ * Owner 2026-12-04: the query parameters a SUBMITTED link may carry, per kind - derived from the existing code and
+ * tests, never guessed: lead lists sortCriteria / sortOrder (the owner's reference list), people searches query,
+ * saved searches savedSearchId (+ query). `page` is OURS (dropped from the canonical URL; pageUrlFor sets it).
+ */
+export const SALESNAV_SUBMITTED_URL_PARAMETERS: Readonly<Record<SalesNavUrlKind, readonly string[]>> = Object.freeze({
+  lead_list: Object.freeze(['sortCriteria', 'sortOrder']),
+  people_search: Object.freeze(['query']),
+  saved_search: Object.freeze(['savedSearchId', 'query']),
+});
+
+/**
+ * THE parser for a link a customer or workflow SUBMITS (the request form and the Control Tower entry both call it):
+ * parseSalesNavUrl, then every query parameter must be known for the kind (else 'unsupported_parameter', naming them).
+ * The lenient parseSalesNavUrl stays the rule for LOADED pages and navigation (LinkedIn may decorate those).
+ */
+export function parseSubmittedSalesNavUrl(raw: unknown):
+  | { ok: true; kind: SalesNavUrlKind; canonicalUrl: string }
+  | { ok: false; refused: SalesNavUrlRefusal; parameters?: string[] } {
+  const p = parseSalesNavUrl(raw);
+  if ('refused' in p) return p;
+  let keys: string[];
+  try { keys = [...new URL(String(raw).trim()).searchParams.keys()]; } catch { return { ok: false, refused: 'not_a_url' }; }
+  const allowed = new Set(['page', ...SALESNAV_SUBMITTED_URL_PARAMETERS[p.kind]]);
+  const unknown = [...new Set(keys.filter((k) => !allowed.has(k)))];
+  if (unknown.length) return { ok: false, refused: 'unsupported_parameter', parameters: unknown };
+  return p;
 }
 
 /** How a loaded page states its position: the `page` query parameter, 1-based; ABSENT means page 1. */

@@ -1,7 +1,8 @@
 /**
  * Sales Navigator ROUTE CONTRACT v0.3 - GROUP A: the routes the Omnivyra web app calls (browser session).
  *
- *   GET  /api/salesnav/setup?companyId=&transport=   the ack text, whether it is acked, the gate, whether bound
+ *   GET  /api/salesnav/setup?companyId=&transport=   the ack text, whether it is acked, the gate, whether bound, and
+ *                                                    (round 32) `eligibility`: the account signals + request readiness
  *   POST /api/salesnav/ack?companyId=                { transport, shownVersion, shownTextSha256 }
  *   POST /api/salesnav/runs?companyId=               { url }  (DEPRECATED)       start a run THROUGH the Control Tower:
  *                                                    the body's `transport` is IGNORED (fifth review finding 1);
@@ -29,6 +30,7 @@ import {
 import { SALESNAV_TRANSPORTS, type SalesNavTransport } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import { buildSalesNavReadiness, type SalesNavReadinessDeps } from '../../services/salesNav/readiness';
+import { readSalesNavEligibility, type EligibilityReadDeps } from '../../services/salesNav/accountEligibilityRead';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
 import {
   ackCoversCurrentText, readLatestSalesNavAck, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
@@ -53,6 +55,15 @@ export interface SalesNavUiDeps {
   readonly submit?: ControlTowerRouteDeps['submit'];
   readonly engine?: EngineSelectionDeps;
   readonly emit?: (e: OrchestrationEvent) => Promise<void>;
+  /** Round 32: the account-eligibility read (GET /setup). Tests only. */
+  readonly eligibility?: EligibilityReadDeps;
+}
+
+/** The eligibility read with the Control Tower's production worker + tenant-session ports (one wiring, not per route). */
+function eligibilityDeps(deps: SalesNavUiDeps, store: SalesNavStoreDeps): EligibilityReadDeps {
+  if (deps.eligibility) return { store, binding: deps.binding, ...deps.eligibility };
+  const e = deps.engine ?? controlTowerEngineDeps();
+  return { store, binding: deps.binding, availability: { worker: e.worker, sessions: e.sessions } };
 }
 
 const isTransport = (v: unknown): v is SalesNavTransport =>
@@ -97,6 +108,8 @@ export async function setupHandler(req: NextApiRequest, res: NextApiResponse, de
     noticeWordingStatus: SALESNAV_RESTRICTION_ACK.status,
     noticeAccepted: acked,
   }, deps.readiness);
+  // round 32: the account signals + the saved-list request readiness for THIS user (no member id, no session ref)
+  const eligibility = await readSalesNavEligibility({ organizationId: ctx.organizationId, userId: tenant.userId }, eligibilityDeps(deps, store));
   return res.status(200).json({
     transport,
     ack: {
@@ -110,6 +123,7 @@ export async function setupHandler(req: NextApiRequest, res: NextApiResponse, de
     gate,
     bound: member === 'unreadable' ? null : member !== null,
     readiness,
+    eligibility,
   });
 }
 

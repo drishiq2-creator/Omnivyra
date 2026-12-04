@@ -181,7 +181,10 @@ export async function decideNextPage(
   if (canonicalMemberId(input.attestedMemberId) !== run.member_id && !deferAbsentToEvidence) return mismatchClose();
   // Fifth review finding 1 (B): the route gate AND TPIG, at execution time. A DECIDED refusal closes the run (as the
   // gate alone did); an UNREADABLE read refuses this request and writes NOTHING (B-Q6: a failed read is not a decision).
-  const gov = await evaluateExecutionGovernance(ctx, input.route, { gate: deps.gate, governance: deps.governance });
+  // G C-1: the account gate evaluates the RUN's member, through the run's own store
+  const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, input.route, {
+    gate: deps.gate, governance: deps.governance, store,
+  });
   // R-7: a deferred member-less request that will not reach a NEW reservation gets exactly today's answer
   if (deferAbsentToEvidence && gov.decision !== 'open') return mismatchClose();
   if (gov.decision === 'unreadable') {
@@ -354,7 +357,10 @@ export async function submitPage(
   // Fifth review finding 1 (B): the route gate AND TPIG before anything read is screened or ingested. A DECIDED
   // refusal closes the run refused/gate_closed under the fence and ingests NOTHING; an UNREADABLE read refuses and
   // writes nothing (the engine re-POSTs the same page; the single-flight claim below has not been taken).
-  const gov = await evaluateExecutionGovernance(ctx, input.route, { gate: deps.gate, governance: deps.governance });
+  // G C-1: the account gate evaluates the RUN's member, through the run's own store
+  const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, input.route, {
+    gate: deps.gate, governance: deps.governance, store,
+  });
   if (gov.decision === 'unreadable') {
     return { kind: 'refusal', http: 503, error: 'GOVERNANCE_UNREADABLE', extra: { reason: gov.reason } };
   }
