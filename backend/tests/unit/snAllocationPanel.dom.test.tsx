@@ -16,13 +16,14 @@ jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mo
 const { default: SalesNavAllocationPanel } = require('../../../components/prospects/salesnav/allocation/SalesNavAllocationPanel');
 
 const COMPANY = '11111111-2222-4333-8444-555555555555';
-const M1 = 'ACoAAAallocUi0000001';
+const K1 = 'acct_00000000000000000000aaa1';
+const K2 = 'acct_00000000000000000000aaa2';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const VIEW = {
   company: { cap: 300, usedToday: 27, entitlementDaily: 300, policyMax: 200, policyDefault: 150 },
   accounts: [
-    { memberId: M1, state: 'verified', dailyAllocation: 120, suspended: false, allowance: 120, usedToday: 20, refusal: null },
-    { memberId: 'ACoAAAallocUi0000002', state: 'unverified', dailyAllocation: null, suspended: true, allowance: 0, usedToday: 7, refusal: 'account_suspended' },
+    { accountKey: K1, label: 'LinkedIn account ending 0001', state: 'verified', dailyAllocation: 120, suspended: false, allowance: 120, usedToday: 20, refusal: null },
+    { accountKey: K2, label: 'LinkedIn account ending 0002', state: 'unverified', dailyAllocation: null, suspended: true, allowance: 0, usedToday: 7, refusal: 'account_suspended' },
   ],
 };
 beforeEach(() => mockApiFetch.mockReset());
@@ -44,11 +45,12 @@ it('CONTROL (admin): on expand, lists each account (allocation, today\'s use, al
   expect(company).toHaveTextContent('Company cap today: 300 (27 used)');
   expect(company).toHaveTextContent('Entitlement: 300 per day');
   expect(company).toHaveTextContent('Policy: default 150, max 200 per account');
-  const row = screen.getByTestId(`allocation-row-${M1}`);
+  const row = screen.getByTestId(`allocation-row-${K1}`);
+  expect(row).toHaveTextContent('LinkedIn account ending 0001');
   expect(row).toHaveTextContent('verified');
   expect(row).toHaveTextContent('20 of 120 used today');
   expect(within(row).getByLabelText('Daily allocation')).toHaveValue(120);
-  const suspended = screen.getByTestId('allocation-row-ACoAAAallocUi0000002');
+  const suspended = screen.getByTestId(`allocation-row-${K2}`);
   expect(suspended).toHaveTextContent('Suspended');
   expect(suspended).toHaveTextContent('0 today: suspended by your company');
 });
@@ -58,34 +60,35 @@ it('saving POSTs { companyId, memberId, dailyAllocation } and re-reads; an empty
     .mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW));
   render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
   open();
-  const row = await screen.findByTestId(`allocation-row-${M1}`);
+  const row = await screen.findByTestId(`allocation-row-${K1}`);
   fireEvent.change(within(row).getByLabelText('Daily allocation'), { target: { value: '90' } });
   fireEvent.click(within(row).getByRole('button', { name: 'Save' }));
   await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(3));
-  expect(mockApiFetch.mock.calls[1][0]).toBe('/api/salesnav/allocation');
-  expect(JSON.parse(mockApiFetch.mock.calls[1][1].body)).toEqual({ companyId: COMPANY, memberId: M1, dailyAllocation: 90 });
-  const row2 = await screen.findByTestId(`allocation-row-${M1}`);
+  // G review: the company in the QUERY (the tenant source) and the account by its opaque key
+  expect(mockApiFetch.mock.calls[1][0]).toBe(`/api/salesnav/allocation?companyId=${COMPANY}`);
+  expect(JSON.parse(mockApiFetch.mock.calls[1][1].body)).toEqual({ companyId: COMPANY, accountKey: K1, dailyAllocation: 90 });
+  const row2 = await screen.findByTestId(`allocation-row-${K1}`);
   fireEvent.change(within(row2).getByLabelText('Daily allocation'), { target: { value: '' } });
   fireEvent.click(within(row2).getByRole('button', { name: 'Save' }));
   await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(5));
-  expect(JSON.parse(mockApiFetch.mock.calls[3][1].body)).toEqual({ companyId: COMPANY, memberId: M1, dailyAllocation: null });
+  expect(JSON.parse(mockApiFetch.mock.calls[3][1].body)).toEqual({ companyId: COMPANY, accountKey: K1, dailyAllocation: null });
 });
 
 it('suspend / resume POSTs { suspended }', async () => {
   mockApiFetch.mockResolvedValueOnce(json(200, VIEW)).mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW));
   render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
   open();
-  const row = await screen.findByTestId(`allocation-row-${M1}`);
+  const row = await screen.findByTestId(`allocation-row-${K1}`);
   fireEvent.click(within(row).getByRole('button', { name: 'Suspend' }));
   await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(3));
-  expect(JSON.parse(mockApiFetch.mock.calls[1][1].body)).toEqual({ companyId: COMPANY, memberId: M1, suspended: true });
+  expect(JSON.parse(mockApiFetch.mock.calls[1][1].body)).toEqual({ companyId: COMPANY, accountKey: K1, suspended: true });
 });
 
 it('a refused save says why (bounds), and the list is re-read', async () => {
   mockApiFetch.mockResolvedValueOnce(json(200, VIEW)).mockResolvedValueOnce(json(400, { error: 'OUT_OF_BOUNDS' })).mockResolvedValueOnce(json(200, VIEW));
   render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
   open();
-  const row = await screen.findByTestId(`allocation-row-${M1}`);
+  const row = await screen.findByTestId(`allocation-row-${K1}`);
   fireEvent.change(within(row).getByLabelText('Daily allocation'), { target: { value: '500' } });
   fireEvent.click(within(row).getByRole('button', { name: 'Save' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('above the policy maximum or the company entitlement');

@@ -2,13 +2,16 @@
  * Gap (a), CT 2026-12-04: the Company Admin's PER-ACCOUNT allocation control.
  *   GET  /api/salesnav/allocation?companyId=   -> the company's linked accounts with their allocation, suspension,
  *                                                 eligibility state and today's use, and the company cap
- *   POST /api/salesnav/allocation { companyId, memberId, dailyAllocation | suspended }
+ *   POST /api/salesnav/allocation?companyId= { accountKey, dailyAllocation | suspended }
+ * G review (0a4fd8331): ONE tenant source for both methods - the QUERY companyId (what the route policy declares); a
+ * body companyId that differs is refused (403). The LinkedIn member id never leaves the server: accounts are named by
+ * an opaque per-company accountKey (+ a last-4 label) and mapped back server-side over the company's own accounts.
  * The actor is SERVER-RESOLVED (allowanceActor.resolveAllowanceActor): the Company Admin of the OWNING company, or a
  * Super Admin; a role in the body is ignored. Writes go through Agent C's setAccountAllocation / setAccountSuspended
  * (bounds: 0..the policy max; the route adds: never above the company entitlement). The database audits every change
  * (050's DEFINER trigger; proven on PostgreSQL by the synthetic acceptance harness, step 3).
  */
-import { allocationHandler, type AllocationDeps } from '../../apiHandlers/salesNav/allocationRoutes';
+import { accountKeyFor, allocationHandler, type AllocationDeps } from '../../apiHandlers/salesNav/allocationRoutes';
 import { resolveAllowanceActor } from '../../services/salesNav/allowanceActor';
 import { setCentralPolicy, setCompanyAllowance } from '../../services/salesNav/allowancePolicy';
 import { bindSalesNavMember } from '../../services/salesNav/store';
@@ -59,7 +62,17 @@ async function env(roles: Record<string, 'SUPER_ADMIN' | 'COMPANY_ADMIN' | 'CONT
   };
   return { db, deps, store };
 }
-const post = async (deps: AllocationDeps, body: Record<string, unknown>) => { const c = call('POST', body); await allocationHandler(c.req, c.res, deps); return c.res; };
+/** POST as the panel does: companyId in the QUERY (and the body), the account by its opaque key. */
+const post = async (deps: AllocationDeps, body: Record<string, unknown>) => {
+  const { memberId, ...rest } = body;
+  const b = memberId === undefined ? rest : { ...rest, accountKey: accountKeyFor(String(body.companyId), String(memberId)) };
+  const c = call('POST', b, { companyId: String(body.companyId) }); await allocationHandler(c.req, c.res, deps); return c.res;
+};
+/** POST exactly as given (query and body). */
+const postRaw = async (deps: AllocationDeps, body: Record<string, unknown>, query: Record<string, string>) => {
+  const c = call('POST', body, query); await allocationHandler(c.req, c.res, deps); return c.res;
+};
+const KEY1 = () => accountKeyFor(ORG, M1);
 const get = async (deps: AllocationDeps, companyId = ORG) => { const c = call('GET', {}, { companyId }); await allocationHandler(c.req, c.res, deps); return c.res; };
 const acct = (db: ReturnType<typeof fakeDb>, org = ORG, m = M1) => db.t.salesnav_account_allowance.find((r) => r.organization_id === org && r.member_id === m);
 
@@ -154,21 +167,79 @@ describe('suspension and the read', () => {
     expect((await post(e.deps, { companyId: ORG, memberId: M1, suspended: true }))._status).toBe(200);
     expect(acct(e.db)).toMatchObject({ suspended: true, daily_allocation: 120, updated_by: ADMIN_ID });
     let g = (await get(e.deps))._json;
-    expect(g.accounts.find((a: any) => a.memberId === M1)).toMatchObject({ suspended: true, allowance: 0, usedToday: 7, refusal: 'account_suspended' });
+    expect(g.accounts.find((a: any) => a.accountKey === KEY1())).toMatchObject({ suspended: true, allowance: 0, usedToday: 7, refusal: 'account_suspended' });
     await post(e.deps, { companyId: ORG, memberId: M1, suspended: false });
     g = (await get(e.deps))._json;
-    expect(g.accounts.find((a: any) => a.memberId === M1)).toMatchObject({ suspended: false, allowance: 120, refusal: null });
+    expect(g.accounts.find((a: any) => a.accountKey === KEY1())).toMatchObject({ suspended: false, allowance: 120, refusal: null });
   });
   it('GET lists ONLY this company\'s accounts with allocation / state / today\'s use, and the company cap + entitlement', async () => {
     const e = await env({ [ORG]: 'COMPANY_ADMIN' });
     const g = (await get(e.deps))._json;
-    expect(g.accounts.map((a: any) => a.memberId)).toEqual([M1]);                     // never company B's member
-    expect(g.accounts[0]).toMatchObject({ memberId: M1, state: 'unverified', dailyAllocation: null, suspended: false, usedToday: 7, allowance: 150 });
+    expect(g.accounts.map((a: any) => a.accountKey)).toEqual([KEY1()]);              // never company B's account
+    expect(g.accounts[0]).toMatchObject({ accountKey: KEY1(), label: `LinkedIn account ending ${M1.slice(-4)}`, state: 'unverified', dailyAllocation: null, suspended: false, usedToday: 7, allowance: 150 });
     expect(g.company).toEqual({ cap: 300, usedToday: 7, entitlementDaily: 180, policyMax: 200, policyDefault: 150 });
   });
   it('an unreadable store is 503, never an empty list', async () => {
     const e = await env({ [ORG]: 'COMPANY_ADMIN' });
     const broken = { ...e.deps, store: { ...e.store, table: () => { throw new Error('down'); } } } as never;
     expect((await get(broken))._status).toBe(503);
+  });
+});
+
+describe('G review Q1: the tenant is the QUERY companyId for GET and POST (what the route policy declares)', () => {
+  it('POST with the query naming ANOTHER company than the body -> 403 COMPANY_MISMATCH, nothing written (the body is never the tenant on its own)', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN', [ORG_B]: 'COMPANY_ADMIN' });
+    const r = await postRaw(e.deps, { companyId: ORG, accountKey: KEY1(), dailyAllocation: 120 }, { companyId: ORG_B });
+    expect(r._status).toBe(403);
+    expect(r._json).toEqual({ error: 'COMPANY_MISMATCH' });
+    expect(e.db.t.salesnav_account_allowance).toHaveLength(0);
+  });
+  it('POST with the company only in the BODY (no query) -> 400 COMPANY_REQUIRED, nothing written', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const r = await postRaw(e.deps, { companyId: ORG, accountKey: KEY1(), dailyAllocation: 120 }, {});
+    expect(r._status).toBe(400);
+    expect(e.db.t.salesnav_account_allowance).toHaveLength(0);
+  });
+  it('a cross-tenant POST through the query: an admin of B naming A in the query is refused by the membership check (403)', async () => {
+    const e = await env({ [ORG_B]: 'COMPANY_ADMIN' });
+    const r = await postRaw(e.deps, { accountKey: KEY1(), dailyAllocation: 120 }, { companyId: ORG });
+    expect(r._status).toBe(403);
+    expect(e.db.t.salesnav_account_allowance).toHaveLength(0);
+  });
+  it('CONTROL: query == body, or the query alone -> 200', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    expect((await postRaw(e.deps, { companyId: ORG, accountKey: KEY1(), dailyAllocation: 120 }, { companyId: ORG }))._status).toBe(200);
+    expect((await postRaw(e.deps, { accountKey: KEY1(), dailyAllocation: 110 }, { companyId: ORG }))._status).toBe(200);
+  });
+});
+
+describe('G review Q2: the LinkedIn member id never reaches a Company Admin', () => {
+  it('GET carries no member id anywhere - an opaque accountKey and a last-4 label only', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const g = (await get(e.deps))._json;
+    expect(JSON.stringify(g)).not.toContain(M1);
+    expect(JSON.stringify(g)).not.toMatch(/ACoAA/);
+    expect(g.accounts[0].accountKey).toMatch(/^acct_[0-9a-f]{24}$/);
+  });
+  it('the key is per company: the same member has a different key in another company (no cross-company correlation)', () => {
+    expect(accountKeyFor(ORG, M1)).not.toBe(accountKeyFor(ORG_B, M1));
+    expect(accountKeyFor(ORG, M1)).toBe(accountKeyFor(ORG, M1));
+  });
+  it('POST by key reaches the right account; a raw memberId is refused (400 ACCOUNT_KEY_REQUIRED); an unknown key is 404', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    expect((await postRaw(e.deps, { accountKey: KEY1(), dailyAllocation: 99 }, { companyId: ORG }))._status).toBe(200);
+    expect(acct(e.db)).toMatchObject({ daily_allocation: 99 });
+    const raw = await postRaw(e.deps, { memberId: M1, dailyAllocation: 10 }, { companyId: ORG });
+    expect(raw._status).toBe(400);
+    expect(raw._json).toEqual({ error: 'ACCOUNT_KEY_REQUIRED' });
+    const unknown = await postRaw(e.deps, { accountKey: accountKeyFor(ORG_B, M_B), dailyAllocation: 10 }, { companyId: ORG });
+    expect(unknown._status).toBe(404);
+    expect(acct(e.db)).toMatchObject({ daily_allocation: 99 });
+  });
+  it('the POST answer carries no member id either', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const r = await postRaw(e.deps, { accountKey: KEY1(), suspended: true }, { companyId: ORG });
+    expect(JSON.stringify(r._json)).not.toMatch(/ACoAA/);
+    expect(r._json.account).toMatchObject({ accountKey: KEY1(), suspended: true });
   });
 });

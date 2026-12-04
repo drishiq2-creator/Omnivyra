@@ -3,9 +3,20 @@
  *
  *   GET  /api/salesnav/allocation?companyId=<uuid>
  *        -> { company: { cap, usedToday, entitlementDaily, policyMax, policyDefault },
- *             accounts: [{ memberId, state, dailyAllocation, suspended, allowance, usedToday, refusal }] }
- *   POST /api/salesnav/allocation { companyId, memberId, dailyAllocation: integer | null } | { ..., suspended: boolean }
+ *             accounts: [{ accountKey, label, state, dailyAllocation, suspended, allowance, usedToday, refusal }] }
+ *   POST /api/salesnav/allocation?companyId=<uuid> { accountKey, dailyAllocation: integer | null } | { ..., suspended }
  *        -> { ok: true, account }
+ *
+ * G review (0a4fd8331):
+ *   Q1 THE TENANT is the QUERY companyId for BOTH methods - exactly what the route policy declares (companyIdFrom
+ *      query.companyId). A body companyId, if sent, must be the same company (else 403 COMPANY_MISMATCH, nothing read
+ *      or written); a POST without the query is 400. The membership + actor checks below run on that one id.
+ *   Q2 THE LINKEDIN MEMBER ID NEVER LEAVES THE SERVER on this Company Admin surface: an account is named by an opaque
+ *      accountKey = 'acct_' + sha256('salesnav-account:' + companyId + ':' + memberId)[0..24) - stable, per company
+ *      (the same LinkedIn account has unrelated keys in two companies), not reversible to the id - plus a display
+ *      label with the id's last 4 characters (enough for an admin to tell accounts apart). POST takes the key and
+ *      the server maps it back over THIS company's own accounts (an unknown key is 404 NOT_OWNED); a raw memberId is
+ *      refused (400 ACCOUNT_KEY_REQUIRED). The Super Admin seat-evidence panel (a trusted Omnivyra surface) keeps ids.
  *
  * WHO: two independent server-side checks, both from the session - requireTenantAccess (live membership of THIS
  * company; a platform Super Admin acting on a named tenant) first, then allowanceActor.resolveAllowanceActor (G-2: the
@@ -18,6 +29,7 @@
  * overrides the legal stop, TPIG or provider authorisation (decided elsewhere, first).
  * The numbers shown come from the database's own computation (050 salesnav_allowance_status), never a default.
  */
+import { createHash } from 'crypto';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireTenantAccess } from '../../security/TenantGuard';
 import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
@@ -37,8 +49,14 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STATUS: Record<string, number> = { FORBIDDEN: 403, INVALID: 400, OUT_OF_BOUNDS: 400, NOT_OWNED: 404, UNREADABLE: 503,
   WRITE_FAILED: 503, COMPANY_NOT_ENTITLED: 409 };
 
-type Account = { memberId: string; state: string; dailyAllocation: number | null; suspended: boolean;
+type Account = { accountKey: string; label: string; state: string; dailyAllocation: number | null; suspended: boolean;
   allowance: number | null; usedToday: number | null; refusal: string | null };
+
+/** G review Q2: the opaque, per-company account key (never the LinkedIn member id). */
+export function accountKeyFor(companyId: string, memberId: string): string {
+  return `acct_${createHash('sha256').update(`salesnav-account:${companyId}:${memberId}`, 'utf8').digest('hex').slice(0, 24)}`;
+}
+const labelFor = (memberId: string) => `LinkedIn account ending ${memberId.slice(-4)}`;
 
 async function readAll(org: string, store: SalesNavStoreDeps) {
   const members = await listSeatEligibility(org, store);
@@ -53,8 +71,8 @@ async function readAll(org: string, store: SalesNavStoreDeps) {
     const s = await allowanceStatusToday(org, m.memberId, store);
     if (s !== 'unreadable') { cap = s.companyAllowance; companyUsed = s.companyConsumed; }
     accounts.push({
-      // the evidence reference is the Super Admin's; a Company Admin sees the state only
-      memberId: m.memberId, state: m.state, dailyAllocation: m.dailyAllocation, suspended: m.suspended,
+      // the evidence reference is the Super Admin's; a Company Admin sees the state only - and never the member id
+      accountKey: accountKeyFor(org, m.memberId), label: labelFor(m.memberId), state: m.state, dailyAllocation: m.dailyAllocation, suspended: m.suspended,
       allowance: s === 'unreadable' ? null : s.memberAllowance, usedToday: s === 'unreadable' ? null : s.memberConsumed,
       refusal: s === 'unreadable' ? null : s.refusal,
     });
@@ -72,9 +90,11 @@ export async function allocationHandler(req: NextApiRequest, res: NextApiRespons
     return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
   }
   const body = (req.method === 'POST' && req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>;
-  const raw = req.method === 'GET' ? req.query?.companyId : body.companyId;
+  // Q1: ONE tenant source for both methods - the query (the declared policy source)
+  const raw = req.query?.companyId;
   const companyId = String((Array.isArray(raw) ? raw[0] : raw) ?? '').trim();
   if (!UUID.test(companyId)) return res.status(400).json({ error: 'COMPANY_REQUIRED' });
+  if (body.companyId !== undefined && String(body.companyId).trim() !== companyId) return res.status(403).json({ error: 'COMPANY_MISMATCH' });
   // ROUTE-AUTH-001: the primitive is INVOKED directly (provenance-checked by check-route-auth); deps only for tests
   const tenant = deps.requireTenant ? await deps.requireTenant(req, res, companyId) : await requireTenantAccess(req, res, companyId);
   if (!tenant) return;
@@ -90,8 +110,14 @@ export async function allocationHandler(req: NextApiRequest, res: NextApiRespons
     return res.status(200).json(view);
   }
 
-  const memberId = canonicalMemberId(body.memberId);
-  if (!memberId) return res.status(400).json({ error: 'INVALID_MEMBER' });
+  // Q2: the account by its opaque key, mapped back over THIS company's own accounts; never a raw member id
+  if (body.memberId !== undefined) return res.status(400).json({ error: 'ACCOUNT_KEY_REQUIRED' });
+  if (typeof body.accountKey !== 'string' || !/^acct_[0-9a-f]{24}$/.test(body.accountKey)) return res.status(400).json({ error: 'ACCOUNT_KEY_REQUIRED' });
+  let owned;
+  try { owned = await listSeatEligibility(companyId, store); } catch { owned = 'unreadable' as const; }
+  if (owned === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+  const memberId = owned.map((m) => canonicalMemberId(m.memberId)).find((m) => !!m && accountKeyFor(companyId, m) === body.accountKey) ?? null;
+  if (!memberId) return res.status(404).json({ error: 'NOT_OWNED' });
   const hasAllocation = Object.prototype.hasOwnProperty.call(body, 'dailyAllocation');
   const hasSuspended = Object.prototype.hasOwnProperty.call(body, 'suspended');
   if (!hasAllocation && !hasSuspended) return res.status(400).json({ error: 'INVALID' });
@@ -116,5 +142,6 @@ export async function allocationHandler(req: NextApiRequest, res: NextApiRespons
   }
   let view;
   try { view = await readAll(companyId, store); } catch { view = 'unreadable' as const; }
-  return res.status(200).json({ ok: true, account: view === 'unreadable' ? null : view.accounts.find((a) => a.memberId === memberId) ?? null });
+  const key = accountKeyFor(companyId, memberId);
+  return res.status(200).json({ ok: true, account: view === 'unreadable' ? null : view.accounts.find((a) => a.accountKey === key) ?? null });
 }

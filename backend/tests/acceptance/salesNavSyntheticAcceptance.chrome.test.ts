@@ -80,7 +80,7 @@ import {
 import { SALESNAV_ELIGIBILITY_MECHANISM, SALESNAV_SOURCE, salesNavSourceType } from '../../services/salesNav/contract';
 import { normalizeSalesNavLocation } from '../../services/salesNav/location';
 import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
-import { allocationHandler } from '../../apiHandlers/salesNav/allocationRoutes';
+import { accountKeyFor, allocationHandler } from '../../apiHandlers/salesNav/allocationRoutes';
 import { loadGovernance, loadSetupState } from '../../../components/prospects/salesnav/onboarding/onboardingClient';
 import { buildOnboardingSteps, submissionEnabled } from '../../../components/prospects/salesnav/onboarding/onboardingSteps';
 import {
@@ -360,7 +360,9 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     const alloc = async (userId: string, role: string, body: Record<string, unknown>) => {
       const prev = mockActor.user; mockActor.user = userId;
       try {
-        const c = call(body);
+        // G review: the tenant in the QUERY; the account by its opaque key
+        const { memberId, ...rest } = body as Record<string, unknown>;
+        const c = call(memberId ? { ...rest, accountKey: accountKeyFor(String(body.companyId), String(memberId)) } : rest, { companyId: String(body.companyId) });
         await allocationHandler(c.req, c.res, { store: w.store, requireTenant: requireTenant(), userCompanyRole: async () => ({ role: role as any, userId }) });
         return c.res;
       } finally { mockActor.user = prev; }

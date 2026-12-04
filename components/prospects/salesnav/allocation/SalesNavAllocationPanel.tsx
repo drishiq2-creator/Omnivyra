@@ -9,7 +9,7 @@
 import React, { useCallback, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 
-type Account = { memberId: string; state: string; dailyAllocation: number | null; suspended: boolean;
+type Account = { accountKey: string; label: string; state: string; dailyAllocation: number | null; suspended: boolean;
   allowance: number | null; usedToday: number | null; refusal: string | null };
 type View = { company: { cap: number | null; usedToday: number | null; entitlementDaily: number | null; policyMax: number; policyDefault: number };
   accounts: Account[] };
@@ -26,8 +26,6 @@ const REFUSAL_TEXT: Record<string, string> = {
   account_suspended: 'suspended by your company', not_eligible: 'no seat on record', eligibility_expired: 'seat record expired',
   company_not_entitled: 'company not entitled', company_suspended: 'company suspended', not_owner: 'not this company\'s account',
 };
-/** The opaque LinkedIn member id is the company's; show only its tail. */
-const shortId = (m: string) => `…${m.slice(-6)}`;
 
 export default function SalesNavAllocationPanel({ companyId, isCompanyAdmin }: { companyId: string; isCompanyAdmin: boolean }) {
   const [open, setOpen] = useState(false);
@@ -43,14 +41,15 @@ export default function SalesNavAllocationPanel({ companyId, isCompanyAdmin }: {
       if (r.status === 403) { setView(null); setError(ERROR_TEXT.FORBIDDEN); return; }
       if (!r.ok || !j || !Array.isArray(j.accounts) || !j.company) { setView(null); setError("We couldn't load the account allocations. Please try again."); return; }
       setView(j as View);
-      setDraft(Object.fromEntries((j.accounts as Account[]).map((a) => [a.memberId, a.dailyAllocation === null ? '' : String(a.dailyAllocation)])));
+      setDraft(Object.fromEntries((j.accounts as Account[]).map((a) => [a.accountKey, a.dailyAllocation === null ? '' : String(a.dailyAllocation)])));
     } catch { setView(null); setError("We couldn't load the account allocations. Please try again."); }
   }, [companyId]);
 
-  async function change(memberId: string, patch: { dailyAllocation: number | null } | { suspended: boolean }) {
-    setBusy(memberId); setError(null);
+  // G review: the company in the QUERY (the route's one tenant source); the account by its opaque key (never an id)
+  async function change(accountKey: string, patch: { dailyAllocation: number | null } | { suspended: boolean }) {
+    setBusy(accountKey); setError(null);
     try {
-      const r = await apiFetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ companyId, memberId, ...patch }) });
+      const r = await apiFetch(`${API}?companyId=${encodeURIComponent(companyId)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ companyId, accountKey, ...patch }) });
       if (!r.ok) {
         const j = await r.json().catch(() => ({}));
         setError(ERROR_TEXT[String(j?.error)] ?? "We couldn't save the change. Please try again.");
@@ -83,21 +82,21 @@ export default function SalesNavAllocationPanel({ companyId, isCompanyAdmin }: {
           {view.accounts.length === 0 ? <p className="text-sm text-gray-600">No Sales Navigator accounts are linked to this company yet.</p> : (
             <ul className="divide-y divide-gray-100">
               {view.accounts.map((a) => (
-                <li key={a.memberId} className="flex flex-wrap items-center gap-3 py-2 text-sm" data-testid={`allocation-row-${a.memberId}`}>
-                  <span className="font-mono text-gray-800" title="LinkedIn account (opaque id)">{shortId(a.memberId)}</span>
+                <li key={a.accountKey} className="flex flex-wrap items-center gap-3 py-2 text-sm" data-testid={`allocation-row-${a.accountKey}`}>
+                  <span className="text-gray-800">{a.label}</span>
                   <span className="text-gray-600">{a.state}{a.suspended ? ' · Suspended' : ''}</span>
                   <span className="text-gray-700">
                     {a.refusal ? `0 today: ${REFUSAL_TEXT[a.refusal] ?? a.refusal}` : a.allowance === null ? 'today: unknown'
                       : `${a.usedToday ?? 'unknown'} of ${a.allowance} used today`}
                   </span>
                   <label className="flex items-center gap-1 text-gray-700">Daily allocation
-                    <input type="number" min={0} max={view.company.policyMax} value={draft[a.memberId] ?? ''} placeholder={`default ${view.company.policyDefault}`}
-                      onChange={(e) => setDraft((d) => ({ ...d, [a.memberId]: e.target.value }))} className="w-24 rounded border border-gray-300 px-2 py-1" />
+                    <input type="number" min={0} max={view.company.policyMax} value={draft[a.accountKey] ?? ''} placeholder={`default ${view.company.policyDefault}`}
+                      onChange={(e) => setDraft((d) => ({ ...d, [a.accountKey]: e.target.value }))} className="w-24 rounded border border-gray-300 px-2 py-1" />
                   </label>
-                  <button type="button" disabled={busy === a.memberId}
-                    onClick={() => { const v = (draft[a.memberId] ?? '').trim(); void change(a.memberId, { dailyAllocation: v === '' ? null : Number(v) }); }}
+                  <button type="button" disabled={busy === a.accountKey}
+                    onClick={() => { const v = (draft[a.accountKey] ?? '').trim(); void change(a.accountKey, { dailyAllocation: v === '' ? null : Number(v) }); }}
                     className="rounded-lg bg-purple-600 px-3 py-1 text-white disabled:opacity-50">Save</button>
-                  <button type="button" disabled={busy === a.memberId} onClick={() => { void change(a.memberId, { suspended: !a.suspended }); }}
+                  <button type="button" disabled={busy === a.accountKey} onClick={() => { void change(a.accountKey, { suspended: !a.suspended }); }}
                     className="rounded-lg border border-gray-300 px-3 py-1 text-gray-700 disabled:opacity-50">{a.suspended ? 'Resume' : 'Suspend'}</button>
                 </li>
               ))}
