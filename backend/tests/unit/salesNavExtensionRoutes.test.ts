@@ -39,7 +39,9 @@ function env(opts: { granted?: number; gate?: boolean } = {}) {
     if (fn === 'salesnav_allowance_status') {
       const used = db.t.salesnav_daily_quota.filter((r) => r.member_id === args.p_member_id && r.usage_day === args.p_usage_day)
         .reduce((n, r) => n + r.consumed, 0);
-      return { data: [{ eligibility_category: 'sales_navigator', member_allowance: 150, member_consumed: used, member_remaining: 150 - used,
+      // harness gap 3: /next sizes the page from this status; `granted` models the account's allowance here
+      const allow = opts.granted ?? 150;
+      return { data: [{ eligibility_category: 'sales_navigator', member_allowance: allow, member_consumed: used, member_remaining: allow - used,
         company_allowance: 150, company_consumed: used, company_remaining: 150 - used, refusal: null }], error: null, status: 200 };
     }
     if (ledger.has(args.p_reservation_key)) {
@@ -317,7 +319,8 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     const e = await withRun();
     const rpc = jest.fn()
       .mockResolvedValueOnce({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 })
-      .mockResolvedValueOnce({ data: [{ granted: 25, consumed: 25, remaining: 125 }], error: null, status: 200 });
+      // harness gap 3: /next reads the allowance (salesnav_allowance_status) - the second answer is the status row
+      .mockResolvedValueOnce({ data: [{ member_allowance: 150, member_consumed: 0, company_allowance: 150, company_consumed: 0, refusal: null }], error: null, status: 200 });
     const deps = { ...e.deps, store: { ...e.deps.store, rpc: rpc as never, sleep: async () => {} } as never };
     const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(req, res, deps);
@@ -373,7 +376,7 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
   });
   // Package G (idempotent reservation keys): this test used to DEFEND the double charge ("a retry consumes AGAIN").
   // The retry now carries the SAME key (salesnav_run:<run>:page:<n>), so the database replays the original grant.
-  it('cb DOUBLE-SPEND case: the mark fails after a granted consume -> 503 naming the spent cap; the retry REPLAYS the same key (charged once), and at most one page is ingested', async () => {
+  it('cb DOUBLE-SPEND case (harness gap 3): the mark fails -> 503 with NOTHING charged; the retry reads; the page is charged ONCE at import, under the page key', async () => {
     const e = await withRun();
     let failMark = true;
     const table = (n: string) => {
@@ -390,22 +393,21 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     const first = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(first.req, first.res, failing);
     expect(first.res._status).toBe(503);
-    expect(first.res._json).toEqual({ error: 'RESERVATION_NOT_RECORDED', capConsumed: 25 });
+    expect(first.res._json).toEqual({ error: 'RESERVATION_NOT_RECORDED', capConsumed: 0 });   // /next charges nothing
     failMark = false;
     const retry = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(retry.req, retry.res, failing);
     expect(retry.res._json.command).toBe('read');
-    expect(e.rpc).toHaveBeenCalledTimes(2);                   // scenario: two reservation calls for one page ...
-    const calls = e.rpc.mock.calls.map((c: any[]) => c[1]);
-    expect(calls[0].p_reservation_key).toBe(`salesnav_run:${e.runId}:page:0`);
-    expect(calls[1].p_reservation_key).toBe(calls[0].p_reservation_key);   // ... under ONE key
-    const answers = await Promise.all(e.rpc.mock.results.map((r: any) => r.value));
-    expect(answers.map((a: any) => a.data[0].replayed)).toEqual([false, true]);   // the second charged nothing
+    const fns = () => e.rpc.mock.calls.map((c: any[]) => c[0]);
+    expect(fns()).toEqual(['salesnav_allowance_status', 'salesnav_allowance_status']);   // two reads, NO reservation
     const page = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 60, reader_version: 'snr-1',
       attestedMemberId: URN, leads: Array.from({ length: 25 }, (_, i) => lead(`key00000${String(i).padStart(2, '0')}`)) }, { id: e.runId });
     await pagesHandler(page.req, page.res, failing);
-    expect(e.ingest).toHaveBeenCalledTimes(1);                       // at most ONE page ingested for two consumes
-    expect(e.ingest.mock.calls[0][0].records).toHaveLength(25);      // never more than ONE page's grant
+    expect(e.ingest).toHaveBeenCalledTimes(1);
+    expect(e.ingest.mock.calls[0][0].records).toHaveLength(25);
+    const reserves = e.rpc.mock.calls.filter((c: any[]) => c[0] === 'salesnav_allowance_reserve').map((c: any[]) => c[1]);
+    expect(reserves).toHaveLength(1);                                // charged ONCE, at import ...
+    expect(reserves[0]).toMatchObject({ p_reservation_key: `salesnav_run:${e.runId}:page:0`, p_count: 25 });   // ... for the import set
     // (E-Q2, 2026-11-29: a page with MORE leads than the grant is no longer sliced - it is unknown; see the /pages tests)
   });
   it('a paused run answers paused; a closed one answers stop', async () => {

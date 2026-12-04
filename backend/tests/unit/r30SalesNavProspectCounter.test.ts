@@ -41,7 +41,8 @@ async function pageWith(outcomes: (records: any[]) => Outcome[], leads: string[]
     auth: async () => ({ session: { userId: USER, orgId: org, expiresAt: 9e12, hmacNonce: 'n' } }),
     gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never,
     legalCleared: () => true,
-    store: { table: db.table, rpc: (async (_f: string, a: any) => ({ data: [{ granted: a.p_count, consumed: a.p_count, remaining: 100 }], error: null, status: 200 })) as never, now: () => NOW },
+    // harness gap 3: /next reads 050 salesnav_allowance_status; /pages reserves the import set
+    store: { table: db.table, rpc: (async (_fn: string, a: any) => { if (_fn === 'salesnav_allowance_status') return { data: [{ eligibility: 'verified', member_allowance: 150, member_consumed: 0, company_allowance: 150, company_consumed: 0, refusal: null }], error: null, status: 200 }; return { data: [{ granted: a.p_count, consumed: a.p_count, remaining: 100 }], error: null, status: 200 }; }) as never, now: () => NOW },
     screen: (async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 })) as never,
     ingest: ingest as never,
     secretFor: () => 'test-only-secret',

@@ -151,7 +151,7 @@ describe('pacing + the pre-navigation renew (WORKER-DISPATCH 2.6)', () => {
     const read: EngineReadPage = async (cmd) => { order.push('read'); return okPage(cmd); };
     await drive(w, { readPage: read, paceMs: 20_000, sleep });
     expect(order).toEqual(['sleep:20000', 'read']);
-    expect(w.quota).toHaveBeenCalledTimes(1);                 // reserved BEFORE the pace
+    expect(w.quota.mock.calls.filter((c: unknown[]) => c[0] === 'salesnav_allowance_status')).toHaveLength(1);                 // the page decided (allowance read) BEFORE the pace
   });
   it('the lease lapses during the pace -> pause paused_engine_unavailable/lease_unconfirmed NOT ATTEMPTED (resumable); CONTROL: a pace inside the TTL reads', async () => {
     const w = await world();

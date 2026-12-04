@@ -693,6 +693,43 @@ export async function reserveSalesNavQuota(
 }
 
 /**
+ * Harness gap 3 (CT, CHARGING-DESIGN.md): the READ budget for the next page - what the account may still IMPORT today
+ * (the STRICTEST of the account's and the company's remaining, 050 salesnav_allowance_status). READ ONLY: nothing is
+ * charged here; the charge happens at import (submitPage -> reserveSalesNavQuota for the records handed to ingest).
+ * 'unavailable' = the function is CONFIRMED missing (050 not applied; as the reserve, re-checked once); 'unreadable' =
+ * any other failure, a member not bound in the company, or a malformed row. Never a default.
+ */
+export async function readAllowanceBudget(
+  ctx: SalesNavCallerContext, input: { linkedinMemberId: string; transport: SalesNavTransport }, deps: SalesNavStoreDeps = {},
+): Promise<{ kind: 'budget'; remaining: number; refusal: string | null } | { kind: 'unavailable' } | { kind: 'unreadable' }> {
+  const rpc = deps.rpc ?? ownedDbRpc;
+  const member = canonicalMemberId(input.linkedinMemberId);
+  if (!member) return { kind: 'unreadable' };
+  const bound = deps.boundInCompany
+    ? await deps.boundInCompany(ctx.organizationId, input.transport, member)
+    : await memberBoundInCompany(ctx.organizationId, input.transport, member, deps);
+  if (bound !== true) return { kind: 'unreadable' };
+  const args = { p_organization_id: ctx.organizationId, p_member_id: member, p_usage_day: utcDay((deps.now ?? (() => new Date()))()) };
+  let answer: DbResult;
+  try {
+    answer = await rpc(STATUS, args) as DbResult;
+    if (functionMissing(answer)) {
+      const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
+      await sleep(QUOTA_FUNCTION_RECHECK_MS);
+      answer = await rpc(STATUS, args) as DbResult;
+      if (functionMissing(answer)) return { kind: 'unavailable' };
+    }
+  } catch { return { kind: 'unreadable' }; }
+  const row = rowsOf(answer)?.[0];
+  const ints = ['member_allowance', 'member_consumed', 'company_allowance', 'company_consumed'] as const;
+  if (!row || ints.some((k) => !Number.isInteger(row[k]) || (row[k] as number) < 0)) return { kind: 'unreadable' };
+  const remaining = Math.max(0, Math.min(
+    (row.member_allowance as number) - (row.member_consumed as number), (row.company_allowance as number) - (row.company_consumed as number)));
+  const refusal = typeof row.refusal === 'string' && row.refusal ? row.refusal : null;
+  return { kind: 'budget', remaining: refusal ? 0 : remaining, refusal };
+}
+
+/**
  * Today's (UTC) allowance for /status, from the database's own computation (salesnav_allowance_status: the same
  * limits the reservation applies). Read only. Any failure or a non-integer value -> 'unreadable', never a default.
  */
