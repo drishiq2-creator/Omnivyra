@@ -81,6 +81,7 @@ describe('N5: legal citations are not unresolved choices; placeholders still are
     ['[Company Name]', 'This agreement is between Omnivyra and [Company Name].'],
     ['a year alone followed by prose', 'Effective from [2026] for all customers.'],
     ['a year with lower-case words after it', 'See [2019] the earlier version.'],
+    ['a year followed by lower-case words and a number', 'Effective [2026] clause 5 applies.'],
     ['placeholder word inside a citation-like group', 'See [2019 TBD] UKSC 5.'],
     ['a citation-shaped group with letters', 'See [20XX] UKSC 5.'],
   ])('%s: still reported', (_n, body) => {
