@@ -345,9 +345,10 @@ function providerStep(i: OnboardingInput): Draft {
   if (!r?.providerAuthorisation) return block('unknown', "We couldn't check provider authorisation.", 'Reload the page to try again.', 'external_provider');
   const routes = [r.providerAuthorisation.extension === true ? 'the Chrome extension' : null, r.providerAuthorisation.playwright === true ? "Omnivyra's managed browser" : null].filter(Boolean);
   if (routes.length) return pass('complete', [`Omnivyra has cleared Sales Navigator use through ${routes.join(' and ')}.`], 'external_provider');
+  // integration 2026-12-04: the actor is Omnivyra (its owner and counsel run the review); never the customer
   return block('unavailable',
-    "LinkedIn's permission (or a LinkedIn-approved mechanism) for this use is not in place, and Omnivyra's legal clearance is not complete. Your company's acceptance of the agreement does not change this; it is a separate control.",
-    'Nothing for you to do. Omnivyra is seeking the permission and switches this on per route once it is cleared.', 'external_provider');
+    "Omnivyra's legal and provider review is pending. LinkedIn's permission (or a LinkedIn-approved mechanism) for this use is not in place, and Omnivyra's legal clearance is not complete. Your company's acceptance of the agreement does not change this; it is a separate control.",
+    "Nothing for you to do. Omnivyra's owner and counsel complete the review and switch this on per route once it is cleared.", 'omnivyra_admin');
 }
 
 function engineStep(i: OnboardingInput): Draft {
@@ -356,14 +357,19 @@ function engineStep(i: OnboardingInput): Draft {
   const ok = (x: unknown): x is { status: string; reasons: SalesNavReadinessReason[] } =>
     !!x && typeof x === 'object' && Array.isArray((x as { reasons?: unknown }).reasons);
   if (!e || !ok(e.chrome) || !ok(e.playwright)) return block('unknown', "We couldn't check the execution engines.", 'Reload the page to try again.', 'omnivyra_admin');
-  const open = ([['chrome', 'Chrome extension'], ['playwright', "Omnivyra's managed browser"]] as const).filter(([k]) => e[k].status === 'decided_at_submission');
+  const ENGINES = [['chrome', 'Chrome extension'], ['playwright', "Omnivyra's managed browser (Playwright)"]] as const;
+  // integration 2026-12-04: each engine's own readiness, as its own line (never merged into one verdict)
+  const perEngine = ENGINES.map(([k, n]) => (e[k].status === 'decided_at_submission'
+    ? `${n}: no known blocker (checked again when you submit a list).`
+    : `${n}: not available - ${e[k].reasons.map((r) => ENGINE_REASON_TEXT[r] ?? 'Not available right now.').join(' ') || 'Not available right now.'}`));
+  const open = ENGINES.filter(([k]) => e[k].status === 'decided_at_submission');
   if (open.length) {
-    return pass('no_blocker_known', [`No blocker is known for: ${open.map(([, n]) => n).join(', ')}. Omnivyra checks the engine again when you submit a list.`], 'omnivyra_admin');
+    return pass('no_blocker_known', [`No blocker is known for: ${open.map(([, n]) => n).join(', ')}. Omnivyra checks the engine again when you submit a list.`, ...perEngine], 'omnivyra_admin');
   }
   const reasons = Array.from(new Set([...e.chrome.reasons, ...e.playwright.reasons]));
   const first = reasons[0];
   return block('unavailable', reasons.map((r) => ENGINE_REASON_TEXT[r] ?? 'Not available right now.').join(' '),
-    first === 'notice_not_accepted' ? 'Acknowledge the LinkedIn notice when it is offered.' : null, first ? REASON_ACTOR[first] ?? 'omnivyra_admin' : 'omnivyra_admin');
+    first === 'notice_not_accepted' ? 'Acknowledge the LinkedIn notice when it is offered.' : null, first ? REASON_ACTOR[first] ?? 'omnivyra_admin' : 'omnivyra_admin', null, perEngine);
 }
 
 const META: Record<OnboardingStepId, { title: string; purpose: string }> = {

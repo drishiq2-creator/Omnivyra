@@ -11,7 +11,22 @@ import '@testing-library/jest-dom';
 import { OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) }) : mockApiFetch(u, init)) }));
+// integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
+// checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
+jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+  __esModule: true,
+  default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const R = require('react');
+    R.useEffect(() => { onSubmissionChange?.(true); }, [onSubmissionChange]);
+    return R.createElement('div', { 'data-testid': 'sn-onboarding' });
+  },
+}));
+
 jest.mock('@/hooks/useExtensionBridge', () => ({ pairExtensionWithClaimCode: jest.fn(async () => ({ success: true })) }));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -188,13 +203,15 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
     expect(await screen.findByTestId('start-actions')).toHaveTextContent('Open LinkedIn in Chrome, signed in as yourself');
   });
 
-  it('the legal stop answered by the submit shows the stopped state (no list input any more)', async () => {
+  it('the legal stop answered by the submit shows the stopped state; the list field stays but Extract is DISABLED', async () => {
     mockApiFetch
       .mockResolvedValueOnce(json(200, SETUP))
       .mockResolvedValueOnce(json(403, { error: 'GATE_CLOSED', reason: 'legal_not_cleared' }))
       .mockResolvedValueOnce(json(200, { ...SETUP, gate: { allowed: false, reason: 'legal_not_cleared' } }));
     await extract();
     expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
+    // integration 2026-12-04: the workflow stays visible; submit can never enable under the legal stop
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(screen.getByTestId('submit-unmet')).toHaveTextContent("Omnivyra's legal and provider review is pending");
   });
 });

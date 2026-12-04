@@ -11,7 +11,22 @@ import '@testing-library/jest-dom';
 import { closedEligibility, OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) }) : mockApiFetch(u, init)) }));
+// integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
+// checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
+jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+  __esModule: true,
+  default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const R = require('react');
+    R.useEffect(() => { onSubmissionChange?.(true); }, [onSubmissionChange]);
+    return R.createElement('div', { 'data-testid': 'sn-onboarding' });
+  },
+}));
+
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { default: SalesNavExtract, gateMessage, runMessage } = require('../../../components/prospects/salesnav/SalesNavExtract');
@@ -52,11 +67,15 @@ describe('SalesNavExtract', () => {
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
   });
 
-  it('a closed gate (acked) explains itself and offers no Extract', async () => {
+  it('a closed gate (acked) explains itself; Extract is shown DISABLED with the gate as an unmet prerequisite; nothing is posted', async () => {
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ gate: { allowed: false, reason: 'tenant_flag_off:salesnav_extraction' } })));
     render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByTestId('gate-closed')).toHaveTextContent('not switched on for your company');
-    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
+    fireEvent.change(screen.getByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(screen.getByTestId('submit-unmet')).toHaveTextContent('not switched on for your company');
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
   });
 
   it('Extract starts the run with the pasted URL, then shows its live status with Cancel', async () => {
@@ -81,7 +100,7 @@ describe('SalesNavExtract', () => {
     render(<SalesNavExtract companyId={COMPANY} />);
     fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
     expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
-    expect(screen.getByTestId('submit-disabled-reason')).toHaveTextContent('Omnivyra has not verified a Sales Navigator subscription');
+    expect(screen.getByTestId('submit-unmet')).toHaveTextContent('Omnivyra has no Sales Navigator seat on record for the connected account');
     fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
     expect(screen.queryByRole('button', { name: 'Confirm extraction' })).toBeNull();
     expect(mockApiFetch).toHaveBeenCalledTimes(1);

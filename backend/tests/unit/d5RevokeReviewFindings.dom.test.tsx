@@ -19,7 +19,10 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) }) : mockApiFetch(u, init)) }));
 let mockCompany: Record<string, unknown> = {};
 jest.mock('@/components/CompanyContext', () => ({ useCompanyContext: () => mockCompany }));
 jest.mock('next/head', () => ({ __esModule: true, default: () => null }));

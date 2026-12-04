@@ -3,8 +3,9 @@
  *
  * Round 30 / P0-1 + P0-3 — the Sales Navigator page under the legal stop, and the import results in prospects.
  *
- *   - legal_not_cleared outranks every other state: no acknowledgement, no Accept, no list input, no Extract - even
- *     when nobody has accepted the notice yet (the old page offered Accept in exactly that state);
+ *   - legal_not_cleared outranks every other state: no acknowledgement, no Accept - even when nobody has accepted the
+ *     notice yet (the old page offered Accept in exactly that state). Integration 2026-12-04: the list field IS shown,
+ *     Extract is DISABLED and nothing is posted (the server refuses too);
  *   - the page says extraction is unavailable, never that Omnivyra can extract or sync saved leads;
  *   - the import link appears only when the import page exists in this build; otherwise it says import is not on;
  *   - CONTROL: a gate closed for any OTHER reason still renders the existing states;
@@ -12,11 +13,14 @@
  *     file check left out.
  */
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) }) : mockApiFetch(u, init)) }));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { default: SalesNavExtract } = require('../../../components/prospects/salesnav/SalesNavExtract');
@@ -38,17 +42,23 @@ describe('Sales Navigator page under the legal stop', () => {
     ['not yet acknowledged', { acked: false }],
     ['acknowledged', { acked: true }],
     ['ack unreadable', { acked: null }],
-  ])('%s: the stopped state, with NO Accept, list input or Extract', async (_label, over) => {
+  ])('%s: the stopped state, NO Accept; the list field is shown but Extract stays DISABLED and nothing is posted', async (_label, over) => {
+    // integration 2026-12-04 (owner): the page always shows the whole workflow - the field is visible, submit is
+    // disabled with the legal stop named, and the SERVER refuses anyway (snCompleteWorkflowPage.dom.test.tsx)
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ ...over, ...LEGAL })));
     render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
     expect(screen.getByText('Direct Sales Navigator extraction is not available')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
-    expect(screen.queryByRole('textbox')).toBeNull();
     expect(screen.queryByTestId('ack-text')).toBeNull();
-    expect(mockApiFetch).toHaveBeenCalledTimes(1);          // only GET /setup; nothing is written
+    const field = screen.getByLabelText('Sales Navigator list or search link');
+    fireEvent.change(field, { target: { value: 'https://www.linkedin.com/sales/lists/people/7534247697860702208?sortCriteria=CREATED_TIME&sortOrder=DESCENDING' } });
+    const extract = screen.getByRole('button', { name: 'Extract' });
+    expect(extract).toBeDisabled();
+    fireEvent.click(extract);
+    expect(screen.getByTestId('submit-unmet')).toHaveTextContent("Omnivyra's legal and provider review is pending");
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);          // only GET /setup; nothing is written, nothing is posted
   });
 
   it('CONTROL: a gate closed for another reason keeps the existing behaviour (tenant flag message)', async () => {

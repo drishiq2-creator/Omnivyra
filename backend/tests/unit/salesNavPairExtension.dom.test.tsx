@@ -10,7 +10,10 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) }) : mockApiFetch(u, init)) }));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { default: SalesNavExtract } = require('../../../components/prospects/salesnav/SalesNavExtract');
@@ -29,6 +32,8 @@ beforeEach(() => {
   jest.spyOn(window, 'postMessage').mockImplementation(((msg: any) => { posted.push(msg); }) as never);
 });
 afterEach(() => { (window.postMessage as any).mockRestore?.(); });
+// integration 2026-12-04: the onboarding checklist also posts the read-only status request; claim codes are counted apart
+const claims = () => posted.filter((m) => m?.type === 'OMNIVYRA_CLAIM_CODE');
 const reply = (data: unknown) => act(async () => { window.dispatchEvent(new MessageEvent('message', { data, source: window })); });
 
 describe('pairing the Sales Navigator extension from the Sales Navigator page', () => {
@@ -36,8 +41,8 @@ describe('pairing the Sales Navigator extension from the Sales Navigator page', 
     mockApiFetch.mockResolvedValueOnce(json(200, setup())).mockResolvedValueOnce(json(200, setup()));
     render(<SalesNavExtract companyId={COMPANY} />);
     fireEvent.click(await screen.findByTestId('pair-extension'));
-    await waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]).toEqual({ type: 'OMNIVYRA_CLAIM_CODE', product: 'salesnav', data: { claim_code: 'CLAIM-1' } });
+    await waitFor(() => expect(claims()).toHaveLength(1));
+    expect(claims()[0]).toEqual({ type: 'OMNIVYRA_CLAIM_CODE', product: 'salesnav', data: { claim_code: 'CLAIM-1' } });
     expect((global as any).fetch).toHaveBeenCalledWith('/api/extension/bootstrap', expect.objectContaining({ method: 'POST', body: JSON.stringify({ organization_id: COMPANY }) }));
     await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'combined', data: { success: true } });
     await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'linkedin_engagement', data: { success: true } });
@@ -52,9 +57,9 @@ describe('pairing the Sales Navigator extension from the Sales Navigator page', 
     mockApiFetch.mockResolvedValueOnce(json(200, setup()));
     render(<SalesNavExtract companyId={COMPANY} />);
     fireEvent.click(await screen.findByTestId('pair-extension'));
-    await waitFor(() => expect(posted).toHaveLength(1));
+    await waitFor(() => expect(claims()).toHaveLength(1));
     await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'salesnav', data: { success: false } });
-    expect(await screen.findByRole('alert')).toHaveTextContent("couldn't sign in");
+    expect(await screen.findByText(/couldn't sign in/)).toHaveAttribute('role', 'alert');
     expect(mockApiFetch).toHaveBeenCalledTimes(1);
   });
   // Owner 2026-12-01: under the LEGAL stop the setup panel's pairing (`pair-extension`) stays absent; the readiness
@@ -70,9 +75,9 @@ describe('pairing the Sales Navigator extension from the Sales Navigator page', 
     render(<SalesNavExtract companyId={COMPANY} />);
     await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(2));
     expect(screen.queryByTestId('pair-extension')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
-    await waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted).toEqual([{ type: 'OMNIVYRA_EXTENSION_STATUS_REQUEST', product: 'salesnav' }]);
+    expect(await screen.findByRole('button', { name: 'Extract' })).toBeDisabled();      // integration: shown, disabled
+    await waitFor(() => expect(posted.length).toBeGreaterThanOrEqual(1));
+    expect(posted.every((m) => m.type === 'OMNIVYRA_EXTENSION_STATUS_REQUEST' && m.product === 'salesnav')).toBe(true);
     expect(posted.some((m) => m.type === 'OMNIVYRA_CLAIM_CODE')).toBe(false);
     void realPost;
   });

@@ -15,7 +15,15 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) }) : mockApiFetch(u, init)) }));
+// integration 2026-12-04: this suite pins the READINESS PANEL's own bridge traffic, so the onboarding checklist (which
+// sends its own status request) is a passive double here; the real checklist on the page: snCompleteWorkflowPage.
+jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+  __esModule: true, default: () => null,
+}));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { default: SalesNavReadinessPanel } = require('../../../components/prospects/salesnav/SalesNavReadinessPanel');
@@ -156,14 +164,14 @@ describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () =
   afterEach(() => { (window.postMessage as any).mockRestore?.(); });
   const reply = (data: unknown) => act(async () => { window.dispatchEvent(new MessageEvent('message', { data, source: window })); });
 
-  it('shows readiness + the stopped explanation; no Accept, list input or Extract; the status probe is addressed to salesnav only', async () => {
+  it('shows readiness + the stopped explanation; no Accept; the list field is shown with Extract DISABLED; the status probe is addressed to salesnav only', async () => {
     mockApiFetch.mockResolvedValue(json(200, stopSetup));
     render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByTestId('salesnav-readiness')).toBeInTheDocument();
     expect(screen.getByTestId('salesnav-stopped')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
-    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();              // integration 2026-12-04
+    expect(screen.getByLabelText('Sales Navigator list or search link')).toBeInTheDocument();
     expect(screen.queryByTestId('ack-text')).toBeNull();
     await waitFor(() => expect(posted).toHaveLength(1));
     expect(posted[0]).toEqual({ type: 'OMNIVYRA_EXTENSION_STATUS_REQUEST', product: 'salesnav' });

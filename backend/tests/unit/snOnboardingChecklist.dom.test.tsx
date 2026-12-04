@@ -83,7 +83,10 @@ describe('under the legal/provider stop (TPIG surface off)', () => {
     expect(within(step('agreement_presented')).getByTestId('onboarding-step-agreement_presented-actor')).toHaveTextContent('Omnivyra');
     expect(status('subscription_eligibility')).toBe('not_yet_verifiable');
     expect(within(step('subscription_eligibility')).getByTestId('onboarding-step-subscription_eligibility-status')).toHaveTextContent('Not yet verifiable');
-    expect(within(step('provider_authorisation')).getByTestId('onboarding-step-provider_authorisation-actor')).toHaveTextContent('LinkedIn');
+    // integration 2026-12-04 (owner brief): provider authorisation is Omnivyra's pending legal and provider review - its
+    // owner and counsel act (was 'LinkedIn'); still a separate step from the customer's agreement
+    expect(within(step('provider_authorisation')).getByTestId('onboarding-step-provider_authorisation-actor')).toHaveTextContent('Omnivyra');
+    expect(step('provider_authorisation')).toHaveTextContent("Omnivyra's legal and provider review is pending");
     expect(status('submission')).toBe('unavailable');
     expect(screen.queryByTestId('sn-agreement-accept')).toBeNull();
     expect(screen.queryByTestId('onboarding-step-agreement_accepted-action')).toBeNull();

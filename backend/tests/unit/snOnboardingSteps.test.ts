@@ -155,9 +155,16 @@ describe("today's posture (legal/provider stop): honest, actionable, nothing mis
     expect(s.agreement_presented.action).toBeNull();
     expect(s.agreement_accepted.action).toBeNull();
   });
-  it('provider authorisation is waiting on LinkedIn, and says acceptance does not change it', () => {
-    expect(s.provider_authorisation.actor).toBe('external_provider');
+  it("provider authorisation is Omnivyra's pending legal and provider review (owner + counsel act), and says acceptance does not change it", () => {
+    // integration 2026-12-04 (owner brief): was actor 'external_provider'
+    expect(s.provider_authorisation.actor).toBe('omnivyra_admin');
+    expect(s.provider_authorisation.whyUnavailable).toMatch(/^Omnivyra's legal and provider review is pending\./);
+    expect(s.provider_authorisation.nextAction).toMatch(/owner and counsel/);
     expect(s.provider_authorisation.whyUnavailable).toMatch(/does not (change|replace)/i);
+  });
+  it('the execution-engine step reports EACH engine on its own line (Chrome extension; managed browser)', () => {
+    expect(s.execution_engine.detail.some((d) => d.startsWith('Chrome extension: not available'))).toBe(true);
+    expect(s.execution_engine.detail.some((d) => d.startsWith("Omnivyra's managed browser (Playwright): not available"))).toBe(true);
   });
   it('subscription eligibility is "Not yet verifiable" with its reason', () => {
     expect(s.subscription_eligibility.status).toBe('not_yet_verifiable');
@@ -194,6 +201,29 @@ describe('SEPARATE controls: one never satisfies another', () => {
   });
   it('CONTROL: the verified signal from Agent B opens the subscription step', () => {
     expect(byId(buildOnboardingSteps(green())).subscription_eligibility.status).toBe('complete');
+  });
+});
+
+describe('integration 2026-12-04: subscription eligibility names WHO acts and HOW (Agent C Super Admin seat evidence)', () => {
+  const sub = (subscription: unknown) => byId(buildOnboardingSteps({ ...green(), account: { association: { state: 'associated', accountLabel: null }, subscription } as never })).subscription_eligibility;
+  it('no seat recorded -> "Ask your Omnivyra Super Admin to record your Sales Navigator seat." (Omnivyra acts)', () => {
+    const s = sub({ state: 'not_yet_verifiable', reason: 'seat_not_recorded' });
+    expect(s.status).toBe('not_yet_verifiable');
+    expect(s.nextAction).toBe('Ask your Omnivyra Super Admin to record your Sales Navigator seat.');
+    expect(s.actor).toBe('omnivyra_admin');
+  });
+  it('an expired seat record -> renew, by the Super Admin', () => {
+    const s = sub({ state: 'not_eligible', reason: 'subscription_expired' });
+    expect(s.nextAction).toBe('Ask your Omnivyra Super Admin to renew your Sales Navigator seat record.');
+    expect(s.actor).toBe('omnivyra_admin');
+  });
+  it('no account yet -> associate first, then the Super Admin records the seat (the customer acts first)', () => {
+    const s = sub({ state: 'not_yet_verifiable', reason: 'no_account_associated' });
+    expect(s.nextAction).toMatch(/^Associate your Sales Navigator account first/);
+    expect(s.actor).toBe('customer');
+  });
+  it('CONTROL: a verified seat passes', () => {
+    expect(sub({ state: 'verified', verifiedAt: '2026-12-03T11:00:00.000Z' }).status).toBe('complete');
   });
 });
 

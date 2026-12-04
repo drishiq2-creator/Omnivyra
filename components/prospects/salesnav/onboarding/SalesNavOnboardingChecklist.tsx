@@ -7,7 +7,7 @@
  * step defers sign-in to the readiness panel's pairing control (Agent E owns pairing) via onPairRequested, or scrolls
  * to it. Submission (step 9) is reported to the page through onSubmissionChange; this component opens nothing.
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import {
   type GovernanceLoad, type HistoryLoad, loadGovernance, loadSalesNavHistory, loadSetupState, refusalText,
@@ -39,15 +39,24 @@ export interface SalesNavOnboardingChecklistProps {
   onPairRequested?: () => void;
   /** Step 9 state for the extraction form (true ONLY when every mandatory step passes). */
   onSubmissionChange?: (enabled: boolean) => void;
+  /**
+   * Integration 2026-12-04: the page's own GET /api/salesnav/setup answer. When given, the checklist uses it instead of
+   * reading /setup a second time (same route, same tenant guard); 'Check again' then asks the page to re-read it.
+   */
+  setupState?: SetupState;
+  onRefreshSetup?: () => Promise<void> | void;
   /** Tests only. */
   probe?: (product: 'salesnav') => Promise<ProductExtensionStatus>;
 }
 
 export default function SalesNavOnboardingChecklist({
   companyId, isCompanyAdmin = false, accountSignal, onPairRequested, onSubmissionChange, probe = requestProductExtensionStatus,
+  setupState, onRefreshSetup,
 }: SalesNavOnboardingChecklistProps) {
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);
-  const [setup, setSetup] = useState<SetupState>({ state: 'loading' });
+  const [ownSetup, setSetup] = useState<SetupState>({ state: 'loading' });
+  const setup = setupState ?? ownSetup;
+  const pageOwnsSetup = setupState !== undefined;
   const [gov, setGov] = useState<GovernanceLoad>({ state: { surface: 'loading' }, authorityDeclaration: null });
   // N4: the last governance view that ANSWERED. An open agreement form keeps it while a re-read fails, so the admin can
   // retry with the SAME attempt (same slot, same key) instead of the form disappearing. Steps always use the live read.
@@ -56,18 +65,26 @@ export default function SalesNavOnboardingChecklist({
   const [panelOpen, setPanelOpen] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const loadServer = useCallback(async (): Promise<GovernanceLoad> => {
-    const [s, g] = await Promise.all([loadSetupState(companyId), loadGovernance(companyId)]);
-    setSetup(s); setGov(g);
+  const refreshPageSetup = useRef(onRefreshSetup);
+  refreshPageSetup.current = onRefreshSetup;
+  // refreshPage: only an explicit "Check again" asks the page to re-read /setup (the page already read it on mount)
+  const loadServer = useCallback(async (refreshPage = false): Promise<GovernanceLoad> => {
+    const [s, g] = await Promise.all([
+      pageOwnsSetup ? Promise.resolve(null) : loadSetupState(companyId),
+      loadGovernance(companyId),
+      pageOwnsSetup && refreshPage && refreshPageSetup.current ? refreshPageSetup.current() : Promise.resolve(),
+    ]);
+    if (s) setSetup(s);
+    setGov(g);
     if (g.state.surface === 'enabled' && g.state.readable) setLastEnabled(g);
     setHistory(g.state.surface === 'enabled' ? await loadSalesNavHistory(companyId) : null);
     return g;
-  }, [companyId]);
+  }, [companyId, pageOwnsSetup]);
   const checkExtension = useCallback(async () => {
     setExt(null);
     try { setExt(await probe('salesnav')); } catch { setExt({ detected: false }); }
   }, [probe]);
-  const refreshAll = useCallback(async () => { await Promise.all([checkExtension(), loadServer()]); }, [checkExtension, loadServer]);
+  const refreshAll = useCallback(async (refreshPage = false) => { await Promise.all([checkExtension(), loadServer(refreshPage)]); }, [checkExtension, loadServer]);
   useEffect(() => { void refreshAll(); }, [refreshAll]);
 
   const steps = useMemo(() => buildOnboardingSteps({
@@ -85,7 +102,7 @@ export default function SalesNavOnboardingChecklist({
   async function act(step: OnboardingStep) {
     const kind = step.action?.kind;
     setNotice(null);
-    if (kind === 'check_again') { await refreshAll(); return; }
+    if (kind === 'check_again') { await refreshAll(true); return; }
     if (kind === 'pair_extension') {
       if (onPairRequested) { onPairRequested(); return; }
       try { document.querySelector('[data-testid="readiness-pairing"]')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch { /* best effort */ }
@@ -109,7 +126,7 @@ export default function SalesNavOnboardingChecklist({
           <h2 className="text-base font-semibold text-gray-900">Set up Sales Navigator</h2>
           <p className="mt-1 text-sm text-gray-600">Every step below must be complete before you can submit a saved lead list. Each step says who needs to act.</p>
         </div>
-        <button type="button" onClick={() => { void refreshAll(); }} data-testid="sn-onboarding-check-again"
+        <button type="button" onClick={() => { void refreshAll(true); }} data-testid="sn-onboarding-check-again"
           className="shrink-0 rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700">Check again</button>
       </div>
 

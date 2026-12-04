@@ -17,10 +17,17 @@
  * closed gate with why / next / who, a confirmation step) and the run panel is the RUN MONITOR (run/SalesNavRunMonitor:
  * accepted is never success; waiting / running / counts / end states with reasons). Both read setup.eligibility.
  *
- * Round 30 / P0-1: while the LEGAL switch is closed (gate reason `legal_not_cleared`) none of the four states is
- * shown: no acknowledgement, no list input, no Extract. The page renders SalesNavStoppedState instead - what is
- * unavailable, and the supported route (the customer's own data through the import wizard). The server refuses
- * /ack, /bind, /runs and /pages in this state regardless of what any page renders.
+ * Integration 2026-12-04 (feat/sn-complete-20261204): the page ALWAYS shows the whole workflow, in order, each part
+ * with its honest state and next action - also while the LEGAL switch is closed:
+ *   1. the onboarding checklist (Agent A: agreement, association, seat evidence, provider authorisation, engines);
+ *   2. the saved-list request form (Agent B) - the URL field is always there and checked as it is pasted (THE shared
+ *      allow-list parser); submit stays DISABLED until every prerequisite passes, with the exact unmet list beside it;
+ *   3. the run monitor for a submitted run, with a link to the Prospect Intelligence records.
+ * Under the legal stop (gate reason `legal_not_cleared`) submit can NEVER enable (a page-level hard stop, whatever
+ * the readiness says) and start() refuses to POST; the server ALSO refuses (GATE_CLOSED legal_not_cleared) - and
+ * /ack, /bind, /runs and /pages - regardless of what any page renders. No acknowledgement panel is offered under the
+ * stop (the server refuses /ack); the readiness panel (extension sign-in + revoke, G F-1) and SalesNavStoppedState
+ * (the supported import route) stay below the workflow.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -37,6 +44,8 @@ import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/s
 import SalesNavRequestForm from './request/SalesNavRequestForm';
 import SalesNavRunMonitor from './run/SalesNavRunMonitor';
 import { runMessage } from './run/runMonitorModel';
+import SalesNavOnboardingChecklist from './onboarding/SalesNavOnboardingChecklist';
+import type { SalesNavAccountReadinessSignal } from './onboarding/readinessTypes';
 
 /** The run status words now live with the run monitor (run/runMonitorModel.ts); re-exported for existing importers. */
 export { runMessage };
@@ -52,6 +61,15 @@ export function gateMessage(reason: string): string {
   if (reason === 'ack_text_changed') return 'The LinkedIn notice has changed. Please read and accept it again.';
   return 'Sales Navigator extraction is not available right now.';
 }
+
+/** The legal stop, as the server's gate says it (gate.ts salesNavRouteGate: reason `legal_not_cleared`). */
+export const isLegalStop = (setup: SalesNavSetup | null | undefined): boolean =>
+  !!setup && setup.gate?.allowed !== true && setup.gate?.reason === 'legal_not_cleared';
+
+/** The words for the legal stop next to the disabled submit (provider authorisation, NOT the customer's consent). */
+export const LEGAL_STOP_PREREQUISITE =
+  "Omnivyra's legal and provider review is pending, so Sales Navigator extraction is not authorised yet and Omnivyra refuses every request. Who acts: Omnivyra (owner and counsel).";
+export const ONBOARDING_PREREQUISITE = 'Complete every step of the setup checklist above.';
 
 /**
  * Agent E (2026-11-28): the open / resumable sets come from THE contract (contract.ts, pure, no imports) instead of a
@@ -78,6 +96,8 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
   const [pairing, setPairing] = useState(false);
   const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [checking, setChecking] = useState(false);
+  /** Step 9 of the onboarding checklist (true ONLY when every mandatory step passes). */
+  const [onboardingComplete, setOnboardingComplete] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadSetup = useCallback(async () => {
@@ -127,6 +147,8 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
   }
 
   async function start(listUrl: string) {
+    // the legal stop never POSTs (the form is disabled too; the server refuses on its own as well)
+    if (!setup || isLegalStop(setup)) return;
     setStartError(null); setStartActions([]); setStarting(true);
     try {
       const r = await submitSalesNavExtraction(companyId, listUrl);
@@ -176,29 +198,46 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
     } catch { setRunError(kind === 'cancel' ? "We couldn't cancel the run. Please try again." : "We couldn't resume the run yet."); }
   }
 
+  // 1. THE onboarding checklist - always first, whatever the gate says (it reads its own sources; the account signal is
+  // Agent B's server signal when setup has answered, else "not yet verifiable")
+  const checklist = (
+    <SalesNavOnboardingChecklist key={companyId} companyId={companyId} isCompanyAdmin={isCompanyAdmin}
+      onSubmissionChange={setOnboardingComplete}
+      accountSignal={setup?.eligibility?.accountReadiness as SalesNavAccountReadinessSignal | undefined}
+      setupState={setup ? { state: 'ok', setup } : setupError ? { state: 'unreadable' } : { state: 'loading' }}
+      onRefreshSetup={loadSetup} />
+  );
   if (setupError && !setup) {
-    return <section className="rounded-2xl border border-red-200 bg-white p-6 text-sm text-red-700" role="alert">{setupError}</section>;
-  }
-  if (!setup) return <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-500">Loading…</section>;
-
-  // THE legal stop first: it outranks every other state, including an acknowledgement nobody has given yet. Still no
-  // acknowledgement, list input or Extract - but (owner 2026-12-01) the readiness of each capability is shown, and
-  // Omnivyra's own extension sign-in is testable. Linking a LinkedIn account / extraction / messaging stay stopped.
-  if (!setup.gate.allowed && setup.gate.reason === 'legal_not_cleared') {
     return (
       <div className="space-y-6">
-        <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} isCompanyAdmin={isCompanyAdmin} />
-        <SalesNavStoppedState />
+        {checklist}
+        <section className="rounded-2xl border border-red-200 bg-white p-6 text-sm text-red-700" role="alert">{setupError}</section>
+      </div>
+    );
+  }
+  if (!setup) {
+    return (
+      <div className="space-y-6">
+        {checklist}
+        <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-500">Loading…</section>
       </div>
     );
   }
 
-  const needsAck = setup.acked !== true;
+  // THE legal stop outranks every other state: no acknowledgement, no extension-account linking, no extraction - but the
+  // whole workflow is SHOWN (owner 2026-12-04), with submit disabled and the stop named as the first unmet prerequisite.
+  const legalStop = isLegalStop(setup);
+  const needsAck = !legalStop && setup.acked !== true;
+  const hardStops = [
+    ...(legalStop ? [LEGAL_STOP_PREREQUISITE] : !setup.gate.allowed ? [gateMessage(setup.gate.reason)] : []),
+    ...(onboardingComplete ? [] : [ONBOARDING_PREREQUISITE]),
+  ];
   return (
     <div className="space-y-6">
+      {checklist}
       {setupError && <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800" role="alert">{setupError}</div>}
 
-      {!setup.gate.allowed && !needsAck && (
+      {!legalStop && !setup.gate.allowed && !needsAck && (
         <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-700" data-testid="gate-closed">
           {gateMessage(setup.gate.reason)}
         </section>
@@ -244,14 +283,11 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
         </section>
       )}
 
-      {!needsAck && setup.gate.allowed && (
-        <>
-          <SalesNavRequestForm eligibility={setup.eligibility} starting={starting} onSubmit={(u) => { void start(u); }}
-            onCheckAgain={() => { void checkAgain(); }} checking={checking} />
-          {startError && <p className="text-sm text-red-700" role="alert">{startError}</p>}
-          {startError && startActions.length > 0 && <ActionList actions={startActions} testId="start-actions" />}
-        </>
-      )}
+      {/* 2. the saved-list request form - ALWAYS shown; submit disabled until every prerequisite passes */}
+      <SalesNavRequestForm eligibility={setup.eligibility} starting={starting} onSubmit={(u) => { void start(u); }}
+        onCheckAgain={() => { void checkAgain(); }} checking={checking} hardStops={hardStops} />
+      {startError && <p className="text-sm text-red-700" role="alert">{startError}</p>}
+      {startError && startActions.length > 0 && <ActionList actions={startActions} testId="start-actions" />}
 
       {runId && (
         <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="run-panel">
@@ -267,16 +303,30 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
             ? <ExecutionPanel execution={submitted.execution} showMessage pairing={pairing} onPair={() => { void pair(); }} onCheckAgain={null} checking={starting} />
             : <p className="text-sm text-gray-500">Loading run…</p>}
           {runError && <p className="mt-2 text-sm text-amber-700" role="alert">{runError}</p>}
+          <p className="mt-3 text-sm">
+            <a href="/prospects" className="font-medium text-purple-700 hover:underline" data-testid="run-pi-link">
+              View the prospects in Prospect Intelligence
+            </a>
+            <span className="text-gray-600"> - leads accepted from this run appear there as they are imported.</span>
+          </p>
         </section>
       )}
 
-      {/* G F-1: server-side revocation stays reachable once the legal stop lifts (under the stop it lives in the
-          readiness panel above). Appended last so the open-gate flow above is unchanged. */}
-      <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="extension-sessions">
-        <h2 className="text-base font-semibold text-gray-900">Extension sessions</h2>
-        <p className="mt-1 text-sm text-gray-600">End Omnivyra extension sessions on Omnivyra&apos;s servers.</p>
-        <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
-      </section>
+      {legalStop ? (
+        <>
+          {/* under the stop: each capability's readiness, Omnivyra's own extension sign-in (the checklist's pairing
+              target) and the revoke controls (G F-1); then what is unavailable and the supported import route */}
+          <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} isCompanyAdmin={isCompanyAdmin} />
+          <SalesNavStoppedState />
+        </>
+      ) : (
+        /* G F-1: server-side revocation stays reachable once the legal stop lifts */
+        <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="extension-sessions">
+          <h2 className="text-base font-semibold text-gray-900">Extension sessions</h2>
+          <p className="mt-1 text-sm text-gray-600">End Omnivyra extension sessions on Omnivyra&apos;s servers.</p>
+          <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
+        </section>
+      )}
     </div>
   );
 }

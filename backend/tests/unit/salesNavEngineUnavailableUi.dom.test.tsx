@@ -16,7 +16,22 @@ import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '../../servi
 import { describeRunExecution } from '../../services/automationControlPlane/customerExecutionStatus';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) }) : mockApiFetch(u, init)) }));
+// integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
+// checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
+jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+  __esModule: true,
+  default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const R = require('react');
+    R.useEffect(() => { onSubmissionChange?.(true); }, [onSubmissionChange]);
+    return R.createElement('div', { 'data-testid': 'sn-onboarding' });
+  },
+}));
+
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { default: SalesNavExtract, runMessage, OPEN, RESUMABLE } = require('../../../components/prospects/salesnav/SalesNavExtract');
