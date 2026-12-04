@@ -312,3 +312,6 @@ export function registrationDraftFindings(raw: { status?: unknown; title?: unkno
   return Array.from(new Set(out));
 }
 
+
+/** Round 32 N5 - RED stub (tests first). */
+export function isRecognisedCitation(_text: string, _groupStart: number, _group: string): boolean { return false; }
