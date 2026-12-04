@@ -46,6 +46,7 @@ const REFUSAL_COPY: Record<string, string> = {
   not_company_admin: 'Only a Company Admin of this company can do this.',
   stale_text: 'The agreement changed while you were reading it. Reload and review the current version.',
   agreement_not_approved: 'This agreement is not yet approved for acceptance.',
+  agreement_placeholder: 'This agreement is a placeholder, not agreement text, so it cannot be accepted.',
   agreement_unavailable: 'This agreement is not available.',
   platform_selection_unresolved: 'Configuration pending: the onboarding platform list has not been selected yet.',
   authority_not_confirmed: 'Please confirm the authority declaration.',

@@ -103,11 +103,15 @@ describe('SalesNavReadinessPanel under the legal stop', () => {
     expect(screen.getByTestId('readiness-pairing')).not.toHaveTextContent('not signed in');
   });
 
-  it('review I-4: sign-out is described as LOCAL only - never as revoking the session on Omnivyra\'s servers', async () => {
+  it('review I-4 + round 32 (owner extra): local sign-out and server-side revocation are described as TWO different things', async () => {
     render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={async () => ext(COMPANY, true)} />);
     const row = await screen.findByTestId('readiness-revocation');
-    expect(row).toHaveTextContent('from this browser');
-    expect(row).toHaveTextContent("does not revoke the session on Omnivyra's servers");
+    const paras = Array.from(row.querySelectorAll(':scope > div > p')).map((p) => p.textContent);
+    expect(paras[0]).toBe("There are two ways to end a session. Sign out in the extension's own menu ends it in this browser only: the extension deletes its session, signing key and linked LinkedIn account, but Omnivyra's servers are not told, so that session would stay valid there until it expires (12 hours).");
+    expect(paras[1]).toBe("Sign out my extension sessions (below) ends them on Omnivyra's servers: every call they make is refused, each extension signs out at its next server call (about a minute), and pairing again is blocked for 60 seconds.");
+    expect(paras[2]).toBe('Removing a person from this company stops their extension at its next call, because Omnivyra re-checks membership on every call.');
+    // the old local-only wording is gone
+    expect(row).not.toHaveTextContent("does not revoke the session on Omnivyra's servers");
     // D5 (2026-12-03): server-side revocation is now offered in this row (POST /api/extension-sessions/revoke)
     expect(row).not.toHaveTextContent("Revoking an extension session on Omnivyra's servers is not available yet");
     expect(within(row).getByTestId('revoke-self')).toHaveTextContent('Sign out my extension sessions');

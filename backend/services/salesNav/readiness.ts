@@ -67,7 +67,7 @@ export function salesNavProviderAgreementStatus(): 'approved' | 'draft' | 'unava
     const p = resolveProvider(c, SALESNAV_TPIG_PROVIDER_KEY);
     const a = p ? resolveAgreement(c, p.agreementId) : null;
     if (!a) return 'unavailable';
-    return a.status === 'approved' ? 'approved' : 'draft';
+    return a.status === 'approved' && a.placeholder !== true ? 'approved' : 'draft';   // round 32: a placeholder is never approved
   } catch {
     return 'unavailable';                              // a catalogue that cannot be read is never "approved"
   }

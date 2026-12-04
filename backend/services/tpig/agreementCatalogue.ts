@@ -53,6 +53,8 @@ export interface AgreementVersion {
   /** The exact accepted text and its fingerprint. */
   text: string;
   textSha256: string;
+  /** Round 32: carries a placeholder / draft marker (isPlaceholderAgreement) - never a valid instrument. */
+  placeholder: boolean;
 }
 
 export interface TransitionPolicy {
@@ -121,6 +123,7 @@ export function parseAgreement(raw: RawAgreement): AgreementVersion {
     title: raw.title, sections: raw.sections.map((s) => ({ heading: s.heading, body: s.body })),
     scopes: Array.isArray(raw.scopes) ? raw.scopes.filter((x) => typeof x === 'string') : [],
     text, textSha256: sha256Hex(text),
+    placeholder: isPlaceholderAgreement(raw),
   };
 }
 
@@ -199,3 +202,113 @@ export const tpigProviderPlatform = (providerKey: string): string => `tpig:${pro
 export function authorityDeclaration(legalCompanyName: string): string {
   return `I confirm that I am authorised to accept this agreement and bind ${legalCompanyName} to its applicable terms.`;
 }
+
+// ── Placeholder / draft detection (round 32 A2; G conditions F1, F2) ─────────────────────────────────────────────
+
+/** The dedicated sentinel for a deliberately incomplete agreement text. It never occurs in real legal prose. */
+export const OMNIVYRA_PLACEHOLDER_SENTINEL = '[[OMNIVYRA-PLACEHOLDER]]' as const;
+
+/**
+ * Normalise before matching (F2, N3): NFKC (fullwidth -> ASCII), remove zero-width characters and soft hyphens, map
+ * every Unicode dash / hyphen (U+2010-2015, U+2212, U+FE63, U+FF0D) to "-", turn NBSP and every other whitespace run
+ * into one space, and (unless keepCase) upper-case.
+ */
+export function normaliseAgreementText(s: unknown, opts: { keepCase?: boolean } = {}): string {
+  const n = String(s ?? '')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200D\u2060\uFEFF\u00AD]/g, '')
+    .replace(/[\u2010-\u2015\u2212\uFE63\uFF0D]/g, '-')
+    .replace(/[\s\u00A0\u2007\u202F]+/g, ' ')
+    .trim();
+  return opts.keepCase ? n : n.toUpperCase();
+}
+
+/**
+ * N3: common Cyrillic and Greek lookalikes of Latin letters, folded ONLY for sentinel matching (never stored, never
+ * shown). Known limit, stated: rarer lookalikes (other scripts, symbols that survive NFKC) are not folded; this runtime
+ * rule is a secondary net - the primary net is the registration check and human review of every approved text.
+ */
+const HOMOGLYPHS: Readonly<Record<string, string>> = Object.freeze({
+  // Cyrillic capitals
+  '\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041A': 'K', '\u041C': 'M', '\u041D': 'H', '\u041E': 'O', '\u0420': 'P', '\u0421': 'C', '\u0422': 'T', '\u0423': 'Y', '\u0425': 'X', '\u0406': 'I', '\u0408': 'J', '\u0405': 'S',
+  // Cyrillic small
+  '\u0430': 'a', '\u0435': 'e', '\u043E': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's',
+  // Greek capitals
+  '\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0396': 'Z', '\u0397': 'H', '\u0399': 'I', '\u039A': 'K', '\u039C': 'M', '\u039D': 'N', '\u039F': 'O', '\u03A1': 'P', '\u03A4': 'T', '\u03A5': 'Y', '\u03A7': 'X',
+  // Greek small
+  '\u03BF': 'o',
+});
+const HOMOGLYPH_RE = new RegExp(`[${Object.keys(HOMOGLYPHS).join('')}]`, 'g');
+export function foldHomoglyphs(s: string): string {
+  return s.replace(HOMOGLYPH_RE, (c) => HOMOGLYPHS[c] ?? c);
+}
+
+/**
+ * REGISTRATION sentinels (matched on upper-cased normalised text) - every sentinel spelling a human must remove before an
+ * approved text ships.
+ */
+export const PLACEHOLDER_SENTINELS: readonly RegExp[] = Object.freeze([
+  /\[ ?DRAFT[ -]FIXTURE/,
+  /\bNOT AGREEMENT TEXT\b/,
+  /\bNOT COUNSEL[- ]APPROVED\b/,
+  /\[\[ ?OMNIVYRA-PLACEHOLDER ?\]\]/,
+]);
+
+/**
+ * RUNTIME sentinels (F1a, N1). Explicit sentinels ONLY; ordinary legal words are caught at registration, never here.
+ *  - the bracketed forms match in any case;
+ *  - the phrase forms match ONLY in upper case ("NOT AGREEMENT TEXT", "NOT COUNSEL-APPROVED"), so prose such as
+ *    "...are not agreement text..." never blocks a provider at runtime.
+ * Matched against foldHomoglyphs(normaliseAgreementText(x, { keepCase: true })).
+ */
+export const RUNTIME_BRACKET_SENTINELS: readonly RegExp[] = Object.freeze([
+  /\[ ?DRAFT[ -]FIXTURE/i,
+  /\[\[ ?OMNIVYRA-PLACEHOLDER ?\]\]/i,
+]);
+export const RUNTIME_PHRASE_SENTINELS: readonly RegExp[] = Object.freeze([
+  /\bNOT AGREEMENT TEXT\b/,
+  /\bNOT COUNSEL[- ]APPROVED\b/,
+]);
+
+function agreementParts(a: { title?: unknown; sections?: unknown } | null | undefined): string[] {
+  const secs = Array.isArray(a?.sections) ? a!.sections as Array<{ heading?: unknown; body?: unknown }> : [];
+  return [a?.title, ...secs.flatMap((x) => [x?.heading, x?.body])].map((x) => String(x ?? ''));
+}
+
+/**
+ * Round 32 A2 (owner: "never use the existing empty or placeholder agreement as a valid instrument"). True when the text
+ * is empty after normalisation or carries an explicit sentinel. A placeholder can never be accepted
+ * (acceptanceService: agreement_placeholder), never decides allowed (governanceService: draft_agreement) and its text is
+ * never served (agreementHistoryService).
+ */
+export function isPlaceholderAgreement(a: Pick<AgreementVersion, 'title' | 'sections'>): boolean {
+  // no agreement wording at all: every section BODY is empty once invisible characters are removed
+  const bodies = (Array.isArray(a?.sections) ? a.sections : []).map((x) => normaliseAgreementText(x?.body));
+  if (bodies.every((x) => !x)) return true;
+  const kept = agreementParts(a).map((x) => foldHomoglyphs(normaliseAgreementText(x, { keepCase: true })));
+  return kept.some((x) => RUNTIME_BRACKET_SENTINELS.some((re) => re.test(x)) || RUNTIME_PHRASE_SENTINELS.some((re) => re.test(x)));
+}
+
+/** REGISTRATION-only draft words (F1b): reported for a human to fix before an approved text ships; never a runtime rule. */
+export const REGISTRATION_DRAFT_WORDS: readonly RegExp[] = Object.freeze([
+  /\bTODO\b/, /\bTBD\b/, /\bPLACE-?HOLDER\b/, /\bPENDING COUNSEL\b/, /\bLOREM IPSUM\b/,
+]);
+
+/**
+ * F1b: what is wrong with an APPROVED agreement source before it can be registered: a sentinel, a draft word, or an
+ * unresolved "[...]" choice. A draft source answers [] (drafts are refused at runtime anyway).
+ */
+export function registrationDraftFindings(raw: { status?: unknown; title?: unknown; sections?: unknown }): string[] {
+  if (raw?.status !== 'approved') return [];
+  const out: string[] = [];
+  for (const part of agreementParts(raw)) {
+    const n = foldHomoglyphs(normaliseAgreementText(part));
+    for (const re of [...PLACEHOLDER_SENTINELS, ...REGISTRATION_DRAFT_WORDS]) {
+      const m = n.match(re);
+      if (m) out.push(`draft marker "${m[0]}"`);
+    }
+    for (const m of part.match(/\[[^\]\n]{1,200}\]/g) ?? []) out.push(`unresolved choice ${m}`);
+  }
+  return Array.from(new Set(out));
+}
+

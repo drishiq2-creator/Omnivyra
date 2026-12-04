@@ -35,7 +35,9 @@ export type AcceptRefusal =
   | 'tenant_unresolved' | 'no_user' | 'provider_unresolved' | 'agreement_unavailable' | 'agreement_not_approved'
   | 'stale_text' | 'authority_not_confirmed' | 'legal_name_required' | 'name_required' | 'invalid_timezone'
   | 'invalid_idempotency_key' | 'platform_selection_unresolved' | 'declarations_incomplete' | 'scope_not_covered'
-  | 'membership_unknown' | 'not_company_admin' | 'idempotency_conflict' | 'write_failed';
+  | 'membership_unknown' | 'not_company_admin' | 'idempotency_conflict' | 'write_failed'
+  /** Round 32: the registered text is a placeholder / draft stand-in (isPlaceholderAgreement), never agreement wording. */
+  | 'agreement_placeholder';
 
 export class TpigAcceptRefused extends Error {
   constructor(readonly code: AcceptRefusal) { super(`tpig acceptance refused: ${code}`); this.name = 'TpigAcceptRefused'; }
@@ -111,6 +113,7 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   const a = resolveAgreement(c, agreementId);
   if (!a || a.kind !== input.kind || (input.kind === 'provider' && a.providerKey !== providerKey)) throw new TpigAcceptRefused('agreement_unavailable');
   if (a.status !== 'approved') throw new TpigAcceptRefused('agreement_not_approved');
+  if (a.placeholder === true) throw new TpigAcceptRefused('agreement_placeholder');
   if (input.shownVersion !== a.version || input.shownTextSha256 !== a.textSha256) throw new TpigAcceptRefused('stale_text');
   if (input.authorityConfirmed !== true) throw new TpigAcceptRefused('authority_not_confirmed');
   const legal = typeof input.legalCompanyName === 'string' ? input.legalCompanyName.trim() : '';
@@ -264,7 +267,7 @@ export async function requestAgreementFromAdmins(
   if (!p) throw new TpigRequestRefused('provider_unresolved');
   // Review nit: no admin is asked to accept something that cannot be accepted (missing or draft agreement).
   const pa = resolveAgreement(c, p.agreementId);
-  if (!pa || pa.status !== 'approved') throw new TpigRequestRefused('agreement_not_approved');
+  if (!pa || pa.status !== 'approved' || pa.placeholder === true) throw new TpigRequestRefused('agreement_not_approved');
   const member = await (deps.isMember ?? isActiveCompanyMember)(input.userId, input.organizationId);
   if (member === 'unreadable') throw new TpigRequestRefused('membership_unknown');
   if (!member) throw new TpigRequestRefused('not_a_member');
