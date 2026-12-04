@@ -106,3 +106,18 @@ describe('D-W1 Connect switch (UNVERIFIED_NOT_CONNECTED_KEEPS_CONNECT): both ans
     }
   });
 });
+
+describe('D-W1: no badge state anywhere says "supports this platform"', () => {
+  it('every connectionState value rendered: none carries the support wording (the map is exhaustive)', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { PlatformTabs } = require('@/components/engagement/PlatformTabs');
+    const STATES = ['reconnect', 'not_connected', 'supported_not_connected', 'connected_no_inbox', 'not_yet_verified', 'unverified_not_connected'];
+    const platforms = ['linkedin', 'facebook', 'instagram', 'twitter', 'youtube', 'reddit'];
+    const connectionState = Object.fromEntries(platforms.map((p, i) => [p, STATES[i]]));
+    const { container, getByTestId } = render(
+      <PlatformTabs counts={{}} selectedPlatform="all" onSelectPlatform={() => {}} platforms={platforms} connectionState={connectionState} />,
+    );
+    for (const p of platforms) expect(getByTestId(`tab-connection-${p}`).getAttribute('title')).toBeTruthy();   // scenario exists
+    expect(container.innerHTML).not.toMatch(/supports this platform/i);
+  });
+});
