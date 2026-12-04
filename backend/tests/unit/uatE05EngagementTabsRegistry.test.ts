@@ -18,17 +18,20 @@ describe('UAT-05 buildEngagementTabPlatforms', () => {
     expect(normalised.length).toBeGreaterThan(0);
     expect([...INBOX_CAPABLE_PLATFORMS].sort()).toEqual(normalised);
   });
-  it('YouTube and Reddit get tabs labelled supported-but-not-connected; LinkedIn alone feeds the Connect notice', () => {
-    const { slugs, state } = buildEngagementTabPlatforms({ connected: ['facebook', 'instagram', 'twitter', 'pinterest'], reconnect: [], readFailed: false });
+  // G-UAT-D1 D-W1 (owner): an inbox platform without a recorded successful operation carries the caveat badge.
+  it('YouTube and Reddit get "not connected, not yet verified" tabs; LinkedIn alone feeds the Connect notice', () => {
+    const { slugs, state, connectable } = buildEngagementTabPlatforms({ connected: ['facebook', 'instagram', 'twitter', 'pinterest'], reconnect: [], readFailed: false });
     expect(slugs).toEqual(expect.arrayContaining(['youtube', 'reddit', 'linkedin']));
-    expect(state.youtube).toBe('supported_not_connected');
-    expect(state.reddit).toBe('supported_not_connected');
+    expect(state.youtube).toBe('unverified_not_connected');
+    expect(state.reddit).toBe('unverified_not_connected');
     expect(state.linkedin).toBe('not_connected');
     // the page's Connect notice takes exactly the 'not_connected' tabs (InboxDashboard): YouTube / Reddit get no action
     expect(Object.keys(state).filter((k) => state[k] === 'not_connected')).toEqual(['linkedin']);
-    // CONTROL: connected registry platforms carry no badge
-    expect(state.facebook).toBeUndefined();
-    expect(state.twitter).toBeUndefined();
+    expect(connectable).toEqual(['linkedin']);
+    // connected inbox platforms without evidence carry the caveat; Pinterest stays "no inbox"
+    expect(state.facebook).toBe('not_yet_verified');
+    expect(state.twitter).toBe('not_yet_verified');
+    expect(state.pinterest).toBe('connected_no_inbox');
   });
   it('TikTok (no verified inbox action, not configured) gets NO tab unless an account is connected', () => {
     expect(buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: false }).slugs).not.toContain('tiktok');
@@ -49,8 +52,8 @@ describe('UAT-05 buildEngagementTabPlatforms', () => {
   it('CONTROL: a SUCCESSFUL empty read (listState ready) does show "not connected" and the registry tabs', () => {
     const { state } = buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: false, listState: 'ready' });
     expect(state.linkedin).toBe('not_connected');
-    expect(state.youtube).toBe('supported_not_connected');
-    expect(state.reddit).toBe('supported_not_connected');
+    expect(state.youtube).toBe('unverified_not_connected');
+    expect(state.reddit).toBe('unverified_not_connected');
   });
   it('CONTROL: a failed read labels nothing "not connected" and adds no registry tabs', () => {
     const { slugs, state } = buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: true });
@@ -60,7 +63,7 @@ describe('UAT-05 buildEngagementTabPlatforms', () => {
 });
 
 describe('W-1: the tabs do NOT depend on app approval (VERIFIED_ENGAGEMENT_PLATFORMS mocked EMPTY)', () => {
-  it('LinkedIn keeps its inbox; YouTube and Reddit still show "Not connected"', () => {
+  it('LinkedIn keeps its inbox; YouTube and Reddit still get their (caveated) "Not connected" tabs', () => {
     jest.isolateModules(() => {
       jest.doMock('@/lib/engagementCapabilities', () => ({ ...jest.requireActual('@/lib/engagementCapabilities'), VERIFIED_ENGAGEMENT_PLATFORMS: [] }));
       // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -70,10 +73,10 @@ describe('W-1: the tabs do NOT depend on app approval (VERIFIED_ENGAGEMENT_PLATF
       const { buildEngagementTabPlatforms: build } = require('@/lib/engagement/engagementTabPlatforms');
       const { slugs, state } = build({ connected: ['linkedin', 'facebook'], reconnect: [], readFailed: false, listState: 'ready' });
       expect(state.linkedin).toBeUndefined();                           // a plain, working tab - not "Connected, no inbox"
-      expect(state.facebook).toBeUndefined();
+      expect(state.facebook).toBe('not_yet_verified');                  // the caveat (D-W1), never "no inbox"
       expect(slugs).toEqual(expect.arrayContaining(['youtube', 'reddit']));
-      expect(state.youtube).toBe('supported_not_connected');
-      expect(state.reddit).toBe('supported_not_connected');
+      expect(state.youtube).toBe('unverified_not_connected');
+      expect(state.reddit).toBe('unverified_not_connected');
     });
   });
 });

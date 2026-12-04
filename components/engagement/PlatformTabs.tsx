@@ -58,10 +58,13 @@ function buildTabItems(integratedPlatforms: string[]): Array<{ slug: string; lab
  * (the account is connected; the Engagement Center has no verified reply / like / DM there), so it is neutral; the
  * states that need the user stay amber.
  */
-const TAB_CONNECTION_BADGE: Record<'reconnect' | 'not_connected' | 'supported_not_connected' | 'connected_no_inbox', { text: string; title: string; cls: string }> = {
+const TAB_CONNECTION_BADGE: Record<'reconnect' | 'not_connected' | 'supported_not_connected' | 'connected_no_inbox' | 'not_yet_verified' | 'unverified_not_connected', { text: string; title: string; cls: string }> = {
   reconnect: { text: 'Reconnect', title: 'The platform stopped accepting the saved sign-in.', cls: 'bg-amber-100 text-amber-800' },
   not_connected: { text: 'Not connected', title: 'No account is connected for this company.', cls: 'bg-amber-100 text-amber-800' },
-  supported_not_connected: { text: 'Not connected', title: 'The Engagement Center supports this platform, but no account is connected for this company.', cls: 'bg-amber-100 text-amber-800' },
+  supported_not_connected: { text: 'Not connected', title: 'No account is connected for this company.', cls: 'bg-amber-100 text-amber-800' },
+  // G-UAT-D1 D-W1 (owner): the caveat for an inbox platform with no recorded successful operation (D-E2-1).
+  not_yet_verified: { text: 'Not yet verified', title: 'Comments may not be collected until this platform\'s app approval is confirmed.', cls: 'bg-amber-50 text-amber-700' },
+  unverified_not_connected: { text: 'Not connected · not yet verified', title: 'No account is connected for this company. Comments may not be collected until this platform\'s app approval is confirmed.', cls: 'bg-amber-100 text-amber-800' },
   connected_no_inbox: { text: 'Connected, no inbox', title: 'Connected for this company, but the Engagement Center cannot read or answer conversations on this platform.', cls: 'bg-slate-100 text-slate-600' },
 };
 
@@ -117,7 +120,7 @@ export interface PlatformTabsProps {
    * UAT-001: platforms shown as a tab although they are not connected - 'reconnect' (the provider rejected the saved
    * sign-in) or 'not_connected'. The tab carries a visible badge so it never reads as a working connection.
    */
-  connectionState?: Record<string, 'reconnect' | 'not_connected' | 'supported_not_connected' | 'connected_no_inbox'>;
+  connectionState?: Record<string, 'reconnect' | 'not_connected' | 'supported_not_connected' | 'connected_no_inbox' | 'not_yet_verified' | 'unverified_not_connected'>;
   loading?: boolean;
   className?: string;
 }

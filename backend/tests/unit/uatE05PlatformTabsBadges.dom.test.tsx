@@ -17,7 +17,7 @@ function renderTabs(input: Parameters<typeof buildEngagementTabPlatforms>[0]) {
 }
 
 describe('UAT-05 PlatformTabs badges', () => {
-  it('YouTube and Reddit: "Not connected", amber, no connect control anywhere in the tab bar', () => {
+  it('YouTube and Reddit: "Not connected" (caveated), amber, no connect control anywhere in the tab bar', () => {
     const { container } = renderTabs({ connected: ['linkedin', 'twitter'], reconnect: [], readFailed: false, listState: 'ready' });
     for (const p of ['youtube', 'reddit']) {
       const b = screen.getByTestId(`tab-connection-${p}`);
@@ -27,8 +27,9 @@ describe('UAT-05 PlatformTabs badges', () => {
     expect(within(container).queryByRole('link')).toBeNull();
     // tabs are named "<Platform> <badge>"; no control is named Connect / Reconnect
     expect(within(container).queryByRole('button', { name: /^(connect|reconnect)/i })).toBeNull();
-    // CONTROL: a connected registry platform has no badge
-    expect(screen.queryByTestId('tab-connection-twitter')).toBeNull();
+    // CONTROL: the connected, evidenced platform (LinkedIn) has no badge; connected X carries the D-W1 caveat
+    expect(screen.queryByTestId('tab-connection-linkedin')).toBeNull();
+    expect(screen.getByTestId('tab-connection-twitter')).toHaveTextContent('Not yet verified');
   });
   it('"Connected, no inbox" is neutral (slate), never amber; Reconnect stays amber', () => {
     renderTabs({ connected: ['pinterest', 'threads'], reconnect: ['linkedin'], readFailed: false, listState: 'ready' });
