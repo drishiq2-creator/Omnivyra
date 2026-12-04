@@ -256,6 +256,30 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     await waitFor(() => expect(status('agreement_accepted')).toBe('complete'));
   });
 
+  it('N4: a REPLAYED answer whose re-read FAILS is never called withdrawn and keeps the key (no second row)', async () => {
+    let down = false;
+    const srv = ledgerServer({ loseFirstAccept: true, governanceDown: () => down });
+    render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
+    await openAndFill();
+    down = true;
+    await clickAccept();                                                          // lands, answer lost
+    await clickAccept();                                                          // same key -> 200 replayed; re-read fails
+    expect(screen.getByTestId('sn-agreement-error')).not.toHaveTextContent(/withdrawn/i);
+    await clickAccept();
+    expect(new Set(srv.keys).size).toBe(1);
+    expect(srv.rows).toHaveLength(1);
+  });
+
+  it('N4: sessionStorage is the source of truth - once it is cleared, an old in-memory key is never resurrected', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const client = require('../../../components/prospects/salesnav/onboarding/onboardingClient');
+    const slot = { companyId: COMPANY, version: 'synthetic-sn-9', textSha256: SHA, withdrawnConsentId: null };
+    const first = client.attemptKey(slot);
+    expect(client.attemptKey(slot)).toBe(first);                                  // CONTROL: same slot, same key
+    window.sessionStorage.clear();
+    expect(client.attemptKey(slot)).not.toBe(first);
+  });
+
   it('N4 CONTROL: a DEFINITE non-landed refusal (409 stale_text) clears the key, so the next attempt is new', async () => {
     const srv = ledgerServer({ refuseFirstWith: { status: 409, code: 'stale_text' } });
     render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
