@@ -156,6 +156,15 @@ describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is n
     expect(e.db.t.salesnav_account_eligibility[0].revoked_role).toBe('company_admin');
     expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-SEAT-2' }), e.deps)).toEqual({ ok: true });
   });
+  it('a revoke from BEFORE 060 (no revoked_role; only a Super Admin could revoke then) is sticky too', async () => {
+    const e = await env();
+    await recordSeatEvidence(await actor('SUPER_ADMIN'), { organizationId: ORG, memberId: M1, evidenceRef: 'SA-OLD', expiresAt: inDays(30) }, e.deps);
+    Object.assign(e.db.t.salesnav_account_eligibility[0], { revoked_by: SUPER_ID, revoked_at: inDays(-1), revoked_role: null });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-NEW' }), e.deps)).toEqual({ ok: false, error: 'SUPER_ADMIN_REVOKED' });
+    // control: the same row revoked by a Company Admin is re-attestable
+    Object.assign(e.db.t.salesnav_account_eligibility[0], { revoked_role: 'company_admin' });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-NEW' }), e.deps)).toEqual({ ok: true });
+  });
   it('a Company Admin of another company cannot revoke', async () => {
     const e = await env();
     await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps);
@@ -265,6 +274,14 @@ describe('POST/GET /api/salesnav/seat-attestation (company admins only)', () => 
     expect(r._status).toBe(200);
     expect(r._json).toMatchObject({ ok: true, eligibility: { state: 'verified', mechanism: 'company_admin_seat_attestation' } });
     expect(e.db.t.salesnav_account_eligibility[0]).toMatchObject({ verified_by: ADMIN_ID, actor_role: 'company_admin' });
+  });
+  it('GET: a Super Admin -> 403 too (this is the Company Admin surface; control: the Company Admin reads 200)', async () => {
+    for (const [role, status] of [['SUPER_ADMIN', 403], ['COMPANY_ADMIN', 200]] as const) {
+      const e = await routeEnv(role);
+      const c = call('GET');
+      await seatAttestationHandler(c.req, c.res, e.deps);
+      expect([role, c.res._status]).toEqual([role, status]);
+    }
   });
   it('a member -> 403, a Super Admin -> 403 (company admins only), nothing written', async () => {
     for (const role of ['CONTENT_CREATOR', 'SUPER_ADMIN'] as const) {
