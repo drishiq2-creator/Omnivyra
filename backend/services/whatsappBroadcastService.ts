@@ -28,6 +28,7 @@ import { assertWhatsAppEnabled } from './whatsappAvailability';
 // W0-C — the canonical contact-governance evaluator. `mayContact` is pure; the
 // tenant-scoped read is the only I/O this adds, and it happens once per batch.
 import { mayContact } from './prospectIdentity/contactGovernance';
+import { resolveRecipientOwner } from './prospectIdentity/recipientOwner';
 import {
   loadTenantGovernanceRecords,
   normalizeGovernanceTarget,
@@ -401,11 +402,29 @@ export async function processBatch(
 
     // Evaluated BEFORE the message body is built and before `fetch`, so a
     // refusal cannot reach the provider.
-    const verdict = governance.ok
+    //
+    // DNC S1 / G6-1 - the PERSON behind the number, in THIS tenant, through the
+    // shared resolver Path A uses (`resolveRecipientOwner`, identity_claims).
+    // `personId: null` used to be passed unconditionally, so a restriction
+    // anchored to the person only (e.g. an "unsubscribe from all" recorded
+    // against the person) never matched a broadcast to that person's number.
+    //   resolved            -> person AND target are evaluated;
+    //   ok, no person       -> the claims table ANSWERED and nobody claims the
+    //                          number: target-only, exactly as before;
+    //   ok: false           -> the read failed, or two persons claim the number:
+    //                          whose restriction applies is unknown, so FAIL
+    //                          CLOSED - not sent, reason recorded.
+    // Resolved only when the store was readable: an unreadable store already
+    // refuses every recipient.
+    const targetNormalized = normalizeGovernanceTarget('whatsapp', phone);
+    const owner = governance.ok
+      ? await resolveRecipientOwner(broadcast.company_id, 'whatsapp', targetNormalized)
+      : null;
+    const verdict = governance.ok && owner?.ok === true
       ? mayContact({
         organizationId: broadcast.company_id,
-        personId: null,
-        targetNormalized: normalizeGovernanceTarget('whatsapp', phone),
+        personId: owner.personId,
+        targetNormalized,
         channel: 'whatsapp',
         now: governanceNow,
         records: governance.records,
@@ -415,7 +434,9 @@ export async function processBatch(
     if (!verdict || verdict.decision !== 'allowed') {
       const reason = verdict
         ? `${verdict.governanceType ?? verdict.decision}: ${verdict.reason}`
-        : `governance unreadable: ${governance.error ?? 'unknown'}`;
+        : !governance.ok
+          ? `governance unreadable: ${governance.error ?? 'unknown'}`
+          : `recipient person unresolved: ${owner?.reason ?? 'unknown'}`;
       // `error_code` is an INTEGER column (Meta's numeric code); the governance
       // cause is text and goes in `error_message`. Writing the text code into the
       // integer column failed the whole update, leaving the recipient `pending`.

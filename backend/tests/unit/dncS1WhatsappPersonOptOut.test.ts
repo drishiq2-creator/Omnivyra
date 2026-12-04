@@ -34,6 +34,8 @@ const db = {
   queries: [] as Array<{ table: string; filters: Filter[] }>,
   /** A server that ignores the keyset predicate (returns the same first page every time). */
   ignoreGt: false,
+  /** The server's max_rows for this test (production: 1000). */
+  maxRows: MAX_ROWS,
 };
 
 jest.mock('../../db/writeOwner', () => ({
@@ -62,7 +64,7 @@ jest.mock('../../db/writeOwner', () => ({
       let found = rows().filter(match);
       if (st.order) found = [...found].sort((a, b) => (String(a[st.order!]) < String(b[st.order!]) ? -1 : 1));
       // PostgREST: an explicit limit, never more than max_rows.
-      found = found.slice(0, Math.min(st.limit ?? Infinity, MAX_ROWS));
+      found = found.slice(0, Math.min(st.limit ?? Infinity, db.maxRows));
       return { data: found, error: null };
     };
     const api: Record<string, unknown> = {
@@ -134,6 +136,7 @@ beforeEach(() => {
   db.selects = {};
   db.queries = [];
   db.ignoreGt = false;
+  db.maxRows = MAX_ROWS;
   fetchCalls.length = 0;
   (global as unknown as { fetch: unknown }).fetch = async (url: string) => {
     fetchCalls.push(String(url));
@@ -290,6 +293,14 @@ describe('C-A: the tenant-wide governance read is not truncated at max_rows', ()
     const loaded = await loadTenantGovernanceRecords(ORG, ['whatsapp']);
     expect(loaded).toMatchObject({ ok: true });
     expect(loaded.records).toHaveLength(10);
+  });
+
+  it('a server cap BELOW the page size (max_rows 400) still reads every record: the loop ends only on an empty page', async () => {
+    db.maxRows = 400;
+    many(1500, 1450);
+    const loaded = await loadTenantGovernanceRecords(ORG, ['whatsapp']);
+    expect(loaded.ok).toBe(true);
+    expect(loaded.records).toHaveLength(1500);
   });
 
   it('the read is tenant-first on every page', async () => {

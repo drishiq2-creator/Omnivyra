@@ -90,6 +90,11 @@ const asRecord = (r: Record<string, unknown>): GovernanceRecord => ({
  * change a verdict: `mayContact` matches `channel IN (requested, '*')` and this
  * fetches exactly that set.
  */
+/** C-A: rows requested per page (at or below production max_rows; the loop never relies on it). */
+export const TENANT_GOVERNANCE_PAGE = 1000;
+/** C-A: a hard stop, so a server that ignores the keyset cannot loop forever (1,000,000 records). */
+export const TENANT_GOVERNANCE_MAX_PAGES = 1000;
+
 /**
  * W0-B — every non-revoked record for ONE tenant on the given channels.
  *
@@ -114,22 +119,56 @@ export async function loadTenantGovernanceRecords(
   // A THROW is a failure like any other, reported rather than propagated: the
   // caller's contract is to redact when this is not `ok`, and an exception
   // escaping here would turn an egress refusal into a crash.
-  let res: { data?: unknown; error?: { message?: string } | null };
-  try {
-    res = await ownedDbTable('contact_governance_records')
-      .select('id, organization_id, person_id, target_normalized, channel, governance_type, effective_from, effective_until, revoked_at, purpose_scope')
-      .eq('organization_id', organizationId)          // TENANT FIRST, always
-      .is('revoked_at', null)
-      .in('channel', wanted);
-  } catch (e) {
-    return { ok: false, records: [], error: e instanceof Error ? e.message : String(e) };
-  }
-  if (res.error) return { ok: false, records: [], error: res.error.message };
+  //
+  // DNC S1 / C-A - PAGED. PostgREST answers at most `max_rows` rows (1000 in
+  // production) whatever the query asks for, so one unbounded select silently
+  // dropped every restriction past the cap - a truncated do-not-contact list
+  // read as complete. The read now walks the tenant's records by id (keyset:
+  // `id > last id seen`, ascending) and stops only on an EMPTY page, so a server
+  // cap smaller than TENANT_GOVERNANCE_PAGE cannot end it early either.
+  // FAIL CLOSED on: a page error or throw, a malformed page, a row at or before
+  // the cursor or seen twice (the keyset was not honoured), and more than
+  // TENANT_GOVERNANCE_MAX_PAGES pages. Partial results are never returned.
+  const collected: GovernanceRecord[] = [];
+  const seen = new Set<string>();
+  let after: string | null = null;
+  for (let page = 0; ; page += 1) {
+    if (page >= TENANT_GOVERNANCE_MAX_PAGES) {
+      return { ok: false, records: [], error: 'governance_read_page_limit_exceeded' };
+    }
+    let res: { data?: unknown; error?: { message?: string } | null };
+    try {
+      let q = ownedDbTable('contact_governance_records')
+        .select('id, organization_id, person_id, target_normalized, channel, governance_type, effective_from, effective_until, revoked_at, purpose_scope')
+        .eq('organization_id', organizationId)          // TENANT FIRST, always
+        .is('revoked_at', null)
+        .in('channel', wanted)
+        .order('id', { ascending: true });
+      if (after !== null) q = q.gt('id', after);
+      res = await q.limit(TENANT_GOVERNANCE_PAGE);
+    } catch (e) {
+      return { ok: false, records: [], error: e instanceof Error ? e.message : String(e) };
+    }
+    if (res.error) return { ok: false, records: [], error: res.error.message };
+    if (!Array.isArray(res.data)) return { ok: false, records: [], error: 'governance_read_malformed_page' };
+    const rows = res.data as Array<Record<string, unknown>>;
+    if (rows.length === 0) break;
 
-  // Same defence in depth as the anchored loader.
-  const safe = ((res.data ?? []) as Array<Record<string, unknown>>)
-    .map(asRecord).filter((r) => r.organizationId === organizationId);
-  return { ok: true, records: safe };
+    let maxId: string | null = after;
+    for (const r of rows) {
+      const id = typeof r.id === 'string' ? r.id : String(r.id ?? '');
+      if (!id || seen.has(id) || (after !== null && !(id > after))) {
+        return { ok: false, records: [], error: 'governance_read_inconsistent_page' };
+      }
+      seen.add(id);
+      if (maxId === null || id > maxId) maxId = id;
+      // Same defence in depth as the anchored loader.
+      const rec = asRecord(r);
+      if (rec.organizationId === organizationId) collected.push(rec);
+    }
+    after = maxId;
+  }
+  return { ok: true, records: collected };
 }
 
 export async function loadGovernanceRecords(lookup: GovernanceLookup): Promise<GovernanceLoadResult> {

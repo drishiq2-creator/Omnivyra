@@ -88,6 +88,14 @@ describe.each(['continue_thread', 'start_new_dm'])('C-F: %s is a contacting acti
     expect(r.checked).toBeGreaterThan(0);
   });
 
+  it('the person named in DM metadata is the one checked (resolved like a dm): suppressed -> CONTACT_SUPPRESSED', async () => {
+    suppress();
+    const r = await checkCommunityActionContactGovernance({
+      ...step(actionType), target_id: 'https://www.linkedin.com/messaging/thread/2-abc/', metadata: { recipient_profile_url: PROFILE },
+    });
+    expect(r).toMatchObject({ allowed: false, code: 'CONTACT_SUPPRESSED' });
+  });
+
   it('an unreadable governance store -> CONTACT_GOVERNANCE_UNAVAILABLE (fail closed)', async () => {
     db.failures.contact_governance_records = { code: '08006', message: 'connection failure' };
     const r = await checkCommunityActionContactGovernance(step(actionType));
