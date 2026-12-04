@@ -246,8 +246,9 @@ describePg('SN synthetic acceptance - MANAGED PLAYWRIGHT engine, fake browser dr
     const normalizedOnly = recs.map((r) => ({ id: r.recordId, person: r.normalized.person, account: r.normalized.account }));
     ev.put('pwNormalizedDigest', normalizedOnly.length);
     const after = await allowanceStatusToday(ids.ORG, ids.M_EXT, w.store);
-    // harness gap 3 (CT): charged per contact IMPORTED, not per page read (was 50)
-    ev.check('7 Playwright', 'allowance consumed = contacts imported', DISTINCT_LEADS, after === 'unreadable' ? null : after.memberConsumed);
+    // owner D-1 (2026-12-04, F-1): the read budget reserved before each read (2 pages x 25), imported or not - the
+    // same as the Chrome engine. Supersedes harness gap 3 (42 = imported).
+    ev.check('7 Playwright', 'allowance consumed = read budget reserved (2 pages x 25; D-1)', 50, after === 'unreadable' ? null : after.memberConsumed);
   });
 
   it('7c. re-submission through Playwright: nothing imported twice, run-1 provenance kept', async () => {

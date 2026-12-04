@@ -625,7 +625,9 @@ export async function closeSalesNavRun(
 // -- quota ------------------------------------------------------------------------------------------------------
 
 /**
- * Reserve up to `requested` imported leads of the account's daily allowance AND the company's aggregate allowance
+ * Reserve up to `requested` leads of the account's daily allowance AND the company's aggregate allowance - owner D-1
+ * (2026-12-04): leads READ, reserved by /next before the page is read (050's CHECKed p_unit is still 'imported_lead':
+ * the only unit the applied schema accepts; the label predates D-1, the count is records read)
  * (round32 Package G, 20270316000050 salesnav_allowance_reserve), in ONE atomic, IDEMPOTENT database call. The member
  * must be bound for the transport by a user of the company; the database additionally requires the company to OWN it
  * (074) and resolves every limit itself (eligibility, the policy, the allocation, the entitlement, suspension) - Node
@@ -690,43 +692,6 @@ export async function reserveSalesNavQuota(
   if (first.refusal !== 'exhausted' || first.remaining <= 0) return { ...shape(first), granted: 0 };
   const second = await call(first.remaining);
   return second ? shape(second) : none;
-}
-
-/**
- * Harness gap 3 (CT, CHARGING-DESIGN.md): the READ budget for the next page - what the account may still IMPORT today
- * (the STRICTEST of the account's and the company's remaining, 050 salesnav_allowance_status). READ ONLY: nothing is
- * charged here; the charge happens at import (submitPage -> reserveSalesNavQuota for the records handed to ingest).
- * 'unavailable' = the function is CONFIRMED missing (050 not applied; as the reserve, re-checked once); 'unreadable' =
- * any other failure, a member not bound in the company, or a malformed row. Never a default.
- */
-export async function readAllowanceBudget(
-  ctx: SalesNavCallerContext, input: { linkedinMemberId: string; transport: SalesNavTransport }, deps: SalesNavStoreDeps = {},
-): Promise<{ kind: 'budget'; remaining: number; refusal: string | null } | { kind: 'unavailable' } | { kind: 'unreadable' }> {
-  const rpc = deps.rpc ?? ownedDbRpc;
-  const member = canonicalMemberId(input.linkedinMemberId);
-  if (!member) return { kind: 'unreadable' };
-  const bound = deps.boundInCompany
-    ? await deps.boundInCompany(ctx.organizationId, input.transport, member)
-    : await memberBoundInCompany(ctx.organizationId, input.transport, member, deps);
-  if (bound !== true) return { kind: 'unreadable' };
-  const args = { p_organization_id: ctx.organizationId, p_member_id: member, p_usage_day: utcDay((deps.now ?? (() => new Date()))()) };
-  let answer: DbResult;
-  try {
-    answer = await rpc(STATUS, args) as DbResult;
-    if (functionMissing(answer)) {
-      const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
-      await sleep(QUOTA_FUNCTION_RECHECK_MS);
-      answer = await rpc(STATUS, args) as DbResult;
-      if (functionMissing(answer)) return { kind: 'unavailable' };
-    }
-  } catch { return { kind: 'unreadable' }; }
-  const row = rowsOf(answer)?.[0];
-  const ints = ['member_allowance', 'member_consumed', 'company_allowance', 'company_consumed'] as const;
-  if (!row || ints.some((k) => !Number.isInteger(row[k]) || (row[k] as number) < 0)) return { kind: 'unreadable' };
-  const remaining = Math.max(0, Math.min(
-    (row.member_allowance as number) - (row.member_consumed as number), (row.company_allowance as number) - (row.company_consumed as number)));
-  const refusal = typeof row.refusal === 'string' && row.refusal ? row.refusal : null;
-  return { kind: 'budget', remaining: refusal ? 0 : remaining, refusal };
 }
 
 /**

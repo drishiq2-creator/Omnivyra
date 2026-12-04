@@ -165,19 +165,6 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
     calls.push(fn);
     const f = fns[fn];
     if (f) return f(args);
-    if (inner && fn === 'salesnav_allowance_status') {
-      // harness gap 3 (CHARGING-DESIGN.md): /next now READS the allowance (050 salesnav_allowance_status) and charges at
-      // import. The unit tests' generic quota stubs model "the database's allowance" as a reserve answer
-      // { granted, remaining }; a stub that does not answer status itself is asked as it always was, and its OWN
-      // `remaining` (refusal kept) is the status the database would give. A stub that answers status is used as is.
-      const r = await inner(fn, args);
-      const row = Array.isArray(r?.data) ? (r.data as Row[])[0] : undefined;
-      if (!row || r.error || Number.isInteger(row.member_allowance)) return r;
-      const rem = Number.isInteger(row.remaining) ? Math.max(0, row.remaining) : NaN;
-      if (!Number.isFinite(rem)) return r;
-      return { data: [{ eligibility: 'verified', member_allowance: rem, member_consumed: 0, company_allowance: rem, company_consumed: 0,
-        refusal: typeof row.refusal === 'string' && row.refusal !== 'exhausted' ? row.refusal : null }], error: null, status: 200 };
-    }
     if (inner) return inner(fn, args);
     return { data: null, error: { message: `no fake for ${fn}` }, status: 404 };
   }) as Rpc & { calls: string[] };

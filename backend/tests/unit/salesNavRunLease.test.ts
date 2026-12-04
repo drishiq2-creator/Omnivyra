@@ -112,7 +112,7 @@ describe('fencing-token rejection on reserve (/next) and submit (/pages)', () =>
     expect(w.quota).not.toHaveBeenCalled();
     const ok = await extensionNext(w, 1);
     expect(ok._json.command).toBe('read');
-    expect(w.quota.mock.calls.filter((c: unknown[]) => c[0] === 'salesnav_allowance_status')).toHaveLength(1);
+    expect(w.quota).toHaveBeenCalledTimes(1);
     const stalePage = await extensionPage(w, 2);
     expect(stalePage._json).toMatchObject({ error: 'LEASE_FENCED' });
     expect(w.ingest).not.toHaveBeenCalled();
@@ -163,7 +163,7 @@ describe('both engines compete for ONE run', () => {
     expect(d).toEqual({ stoppedBy: 'stop:completed', pagesSubmitted: 3, released: true });
     // the extension, still believing it holds the run, is refused: the run is held by the other engine
     expect((await extensionNext(w, 1))._json).toMatchObject({ error: 'RUN_NOT_HELD_BY_ROUTE', heldBy: 'rpa' });
-    expect(w.quota.mock.calls.filter((c: unknown[]) => c[0] === 'salesnav_allowance_status')).toHaveLength(3);
+    expect(w.quota).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -181,7 +181,7 @@ describe('concurrent worker replicas', () => {
     expect(outcomes).toEqual(['lease:held_by_other', 'stop:completed']);
     expect(new Set(reads).size).toBe(1);
     expect(w.ingest).toHaveBeenCalledTimes(2);           // two pages, read once each
-    expect(w.quota.mock.calls.filter((c: unknown[]) => c[0] === 'salesnav_allowance_status')).toHaveLength(2);
+    expect(w.quota).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -269,7 +269,7 @@ describe('worker restart', () => {
     expect(await claimRunLease(ctx, w.runId, { engine: 'rpa', owner: WKR_A_RESTARTED }, w.store)).toMatchObject({ outcome: 'claimed', generation: 3 });
     // the zombie pre-crash process tries to continue
     expect(await decideNextPage(ctx, w.runId, { route: 'rpa', attestedMemberId: URN, lease: old }, w.loopDeps)).toMatchObject({ kind: 'refusal', error: 'LEASE_FENCED' });
-    expect(w.quota.mock.calls.filter((c: unknown[]) => c[0] === 'salesnav_allowance_status')).toHaveLength(1);
+    expect(w.quota).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -294,7 +294,7 @@ describe('duplicate page / batch submission is a no-op (existing per-page idempo
     expect(again._status).toBe(200);
     expect(again._json).toEqual({ command: 'resubmit', pageIndex: 0 });
     expect(again._json.envelope).toBeUndefined();
-    expect(w.quota.mock.calls.filter((c: unknown[]) => c[0] === 'salesnav_allowance_status')).toHaveLength(1);
+    expect(w.quota).toHaveBeenCalledTimes(1);
     expect(w.run()).toMatchObject({ pending_page_index: 0, next_page_index: 0 });
     // the client re-POSTs the outcome it holds: recorded ONCE; a further resubmission is page_already_recorded
     expect((await extensionPage(w, 1))._status).toBe(200);
@@ -316,7 +316,7 @@ describe('duplicate page / batch submission is a no-op (existing per-page idempo
     const d2 = await decideNextPage(ctx, legacy.runId, { route: 'extension', attestedMemberId: URN }, legacy.loopDeps);
     expect(d1).toMatchObject({ kind: 'read', pageIndex: 0 });
     expect(d2).toMatchObject({ kind: 'read', pageIndex: 0 });
-    expect(legacy.quota.mock.calls.filter((c: unknown[]) => c[0] === 'salesnav_allowance_status')).toHaveLength(1);
+    expect(legacy.quota).toHaveBeenCalledTimes(1);
   });
   it('R3-2: an ingest-then-record failure is resubmitted (never re-read) and recorded once', async () => {
     const w = await world();

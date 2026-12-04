@@ -219,18 +219,16 @@ async function routeEnv(rpcOpts: Parameters<typeof ledgerRpc>[0] = {}) {
   return { db, rpc, deps: d, runId: r.runId };
 }
 
-describe('/next READS the allowance and charges nothing (harness gap 3; the key is used at import - salesNavChargeOnImport)', () => {
-  it('/next calls salesnav_allowance_status for the run member and never salesnav_allowance_reserve', async () => {
+describe('/next: the reservation key is the (run, page); a lost response never charges twice', () => {
+  it('the key passed is salesnav_run:<run id>:page:<page index>', async () => {
     const e = await routeEnv();
     const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(req, res, e.deps);
     expect(res._json.command).toBe('read');
-    expect(e.rpc.fn.mock.calls.map((c) => c[0])).toEqual(['salesnav_allowance_status']);
-    expect((e.rpc.fn.mock.calls[0] as any[])[1]).toEqual({ p_organization_id: ORG, p_member_id: M1, p_usage_day: DAY });
-    expect(e.rpc.used()).toBe(0);
+    expect((e.rpc.fn.mock.calls[0] as any[])[1].p_reservation_key).toBe(`salesnav_run:${e.runId}:page:0`);
   });
 
-  it('the mark fails (503 RESERVATION_NOT_RECORDED, capConsumed 0); the retry reads again - NOTHING is charged at /next', async () => {
+  it('the mark fails after a grant (503 RESERVATION_NOT_RECORDED); the retry REPLAYS the same key - charged ONCE', async () => {
     const e = await routeEnv();
     let failMark = true;
     const table = (n: string) => {
@@ -247,13 +245,15 @@ describe('/next READS the allowance and charges nothing (harness gap 3; the key 
     const first = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(first.req, first.res, failing);
     expect(first.res._status).toBe(503);
-    expect(first.res._json).toEqual({ error: 'RESERVATION_NOT_RECORDED', capConsumed: 0 });
+    expect(first.res._json.error).toBe('RESERVATION_NOT_RECORDED');
     failMark = false;
     const retry = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(retry.req, retry.res, failing);
     expect(retry.res._json.command).toBe('read');
-    expect(e.rpc.fn.mock.calls.filter((c) => c[0] === RESERVE)).toHaveLength(0);   // no reservation at /next
-    expect(e.rpc.used()).toBe(0);                               // nothing charged by two /next calls
+    const keys = e.rpc.fn.mock.calls.filter((c) => c[0] === RESERVE).map((c) => (c as any[])[1].p_reservation_key);
+    expect(keys).toHaveLength(2);                               // scenario: two reservation calls ...
+    expect(new Set(keys).size).toBe(1);                         // ... with ONE key ...
+    expect(e.rpc.used()).toBe(25);                              // ... charged ONCE (the ledger replayed the second)
   });
 
   it.each(['not_eligible', 'eligibility_expired', 'account_suspended', 'company_suspended'])(

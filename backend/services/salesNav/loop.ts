@@ -20,9 +20,17 @@
  * working) ingests nothing and answers 503 PAGE_SUBMIT_IN_PROGRESS, which a client treats as unconfirmed (it keeps the
  * outcome and resubmits later, then gets page_already_recorded).
  *
- * cb (2026-11-21): the reservation IS the 074 consume. Consume first, then mark the run pending. If the mark fails
- * after a granted consume, the cap stays spent and a retried decideNextPage consumes AGAIN - a double spend of cap for
- * one page, never more than one page ingested (owner-ruled direction: less reading, never more).
+ * cb (2026-11-21): the reservation IS the allowance consume. Consume first, then mark the run pending. If the mark
+ * fails after a granted consume, the allowance stays spent; a retried decideNextPage carries the SAME reservation key
+ * (Package G) and the database replays the original grant - charged once, never more than one page ingested.
+ *
+ * Owner decision D-1 (2026-12-04, F-1): "the daily READ limit = THE ALLOWANCE ITSELF". The allowance counts every
+ * record READ - imported, screened, held or duplicate alike - so it is RESERVED here, before the engine reads, for the
+ * page's read budget (maxLeads); the envelope refuses a page with more leads than its reservation, so reading can
+ * never exceed the reservation, and the reservation can never exceed the allowance (050 salesnav_allowance_reserve:
+ * atomic across account and company). Import needs no charge of its own: every imported record was read, so import
+ * <= read <= allowance. This keeps the customer notice (restrictionAck.ts: "Omnivyra limits reading to your daily
+ * cap") true. Design: C:/tmp/sn-readbudget-evidence/READ-BUDGET-DESIGN.md (supersedes harness gap 3's charge-on-import).
  */
 import { ingestLeadBatch } from '../leadIngestion/orchestrator';
 import { screenDiscoveredRecords, type ScreenFn } from '../prospectImportReview/screen';
@@ -39,7 +47,7 @@ import { validatePageEnvelope } from '../browserSecurity/pageReadResult';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
   claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
-  readAllowanceBudget, releasePageSubmission, reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow,
+  releasePageSubmission, reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow,
   type SalesNavStoreDeps,
 } from './store';
 import {
@@ -221,14 +229,13 @@ export async function decideNextPage(
       pageIndex, listTotal: run.list_total, readSoFar: run.leads_read,
       lastHasNextPage: run.last_has_next_page, totalUnreliable: run.total_unreliable,
     });
-    // Harness gap 3 (CT, CHARGING-DESIGN.md): /next CHARGES NOTHING. It reads what the account may still IMPORT today
-    // (050 salesnav_allowance_status, the strictest of account and company) and sizes the page with it; the charge is
-    // made at import (submitPage), for exactly the records handed to PI ingest, under the page's reservation key.
-    const budget = await readAllowanceBudget(ctx, { linkedinMemberId: run.member_id, transport: run.transport }, store);
-    const quota: { granted: number; refusal?: string; unavailable?: 'quota_function_unavailable' } =
-      budget.kind === 'unavailable' ? { granted: 0, unavailable: 'quota_function_unavailable' }
-        : budget.kind === 'unreadable' ? { granted: 0 }
-          : { granted: Math.min(Math.max(1, ask.requested), budget.remaining), ...(budget.refusal ? { refusal: budget.refusal } : {}) };
+    // D-1 (F-1): THE CHARGE - the page's READ budget, reserved BEFORE anything is read (screened or not, every record
+    // read counts). Package G: the reservation key is THIS page of THIS run, so a lost response / a retried /next / a
+    // re-issued page replays the original grant in the database instead of charging the allowance again
+    const reservationKey = salesNavReservationKey(run.id, pageIndex);
+    const quota = reservationKey
+      ? await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested), reservationKey }, store)
+      : { granted: 0, remaining: 0 } as Awaited<ReturnType<typeof reserveSalesNavQuota>>;
     if (quota.granted <= 0 && quota.unavailable === 'quota_function_unavailable') {
       // G review I-1: the quota function does not exist (20270316000050 not applied) - NOT today's limit, so never
       // paused_daily_cap (which promises a resume tomorrow). 073/020's CHECK fixes the pause codes, so the honest
@@ -250,8 +257,9 @@ export async function decideNextPage(
     }
     granted = Math.min(MAX_SALESNAV_PAGE, quota.granted);
     const marked = await markPendingReservation(ctx, { runId: run.id, pageIndex, granted, totalUnreliable: ask.totalUnreliable, fence: lease }, store);
-    // harness gap 3: nothing was charged for this page (the charge is at import), so a failed mark costs nothing
-    if (marked !== 'ok') return { kind: 'refusal', http: 503, error: 'RESERVATION_NOT_RECORDED', extra: { capConsumed: 0 } };
+    // the allowance is SPENT (once): a retry of this page carries the SAME reservation key and the database replays the
+    // original grant without charging again (Package G) - say so, never "nothing happened"
+    if (marked !== 'ok') return { kind: 'refusal', http: 503, error: 'RESERVATION_NOT_RECORDED', extra: { capConsumed: granted } };
   }
   return { kind: 'read', runId: run.id, memberId: run.member_id, pageIndex, pageUrl: commanded.pageUrl, position: commanded.position, maxLeads: granted };
 }
@@ -398,37 +406,12 @@ export async function submitPage(
     const screened = records.length
       ? await (deps.screen ?? screenDiscoveredRecords)({ organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records, now: capturedAt })
       : { toIngest: [], skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 };
-    // Harness gap 3 (CT, CHARGING-DESIGN.md): THE CHARGE - exactly the records handed to PI ingest, reserved BEFORE
-    // ingest (atomic, all-or-nothing, retried once with the remaining) under THIS page's key, so a crash / retry /
-    // resubmission replays the original grant and is never charged twice. Ingest receives at most the grant, so no
-    // import can exceed the allowance - whatever ran concurrently since /next sized the page.
-    let toIngest = screened.toIngest;
-    let overAllowance = 0;
-    if (toIngest.length) {
-      const reservationKey = salesNavReservationKey(run.id, pageIndex);
-      const charge = reservationKey
-        ? await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: toIngest.length, reservationKey }, store)
-        : { granted: 0, remaining: 0 } as Awaited<ReturnType<typeof reserveSalesNavQuota>>;
-      if (charge.granted <= 0 && charge.unavailable === 'quota_function_unavailable') {
-        return closeWith('refused', 'quota_unreadable', 503, 'QUOTA_UNAVAILABLE');
-      }
-      if (charge.granted <= 0 && charge.refusal && charge.refusal !== 'exhausted') {
-        // not eligible / suspended / not entitled / not the owner since /next: nothing imported, the run is refused
-        return closeWith('refused', 'gate_closed', 403, 'GATE_CLOSED');
-      }
-      if (charge.granted <= 0 && charge.refusal !== 'exhausted') {
-        // the reserve did not answer: nothing charged, nothing imported; the claim is released below and the engine
-        // re-posts the same page (the key makes that safe)
-        return { kind: 'refusal', http: 503, error: 'ALLOWANCE_UNREADABLE' };
-      }
-      const granted = Math.max(0, Math.min(charge.granted, toIngest.length));
-      overAllowance = toIngest.length - granted;
-      toIngest = toIngest.slice(0, granted);
-    }
+    // D-1 (F-1): nothing is charged here - the page's read budget was reserved at /next and every record imported is
+    // one of the records read (at most pending_granted, the envelope above), so import <= read <= the allowance
     let created = 0; let updated = 0; let unchanged = 0; let failed = 0;
-    if (toIngest.length) {
+    if (screened.toIngest.length) {
       const batch = await (deps.ingest ?? ingestLeadBatch)({
-        organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records: toIngest,
+        organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records: screened.toIngest,
         ingestionRunId: run.id, now: capturedAt,
       });
       // Round 30 / P0-2: "created" counts canonical PROSPECTS the resolver created (prospectOutcome), once each - not
@@ -445,13 +428,12 @@ export async function submitPage(
       runId: run.id, pageIndex, outcome: 'ok', hasNextPage: typeof input.hasNextPage === 'boolean' ? input.hasNextPage : null,
       listTotal: input.listTotal, leadKeys: keys, fence: lease,
       counts: {
-        leads_read: raw.length, accepted: withinCap.length - overAllowance, rejected: rejected + failed, created_count: created,
+        leads_read: raw.length, accepted: withinCap.length, rejected: rejected + failed, created_count: created,
         updated_count: updated, held_for_review: screened.heldForReview, skipped_duplicates: skippedDuplicates,
         // the R3 screen could not check these against the company's leads (a probe read did not answer): NOT imported
         // (fail closed) and COUNTED - never silently lost from the page's totals (found by the end-to-end test)
         dropped: screened.probeUnknown,
-        // harness gap 3: read but over today's allowance at import time (counted, never imported)
-        quota_refused: quotaRefused + overAllowance,
+        quota_refused: quotaRefused,
       },
     }, store);
     // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back
@@ -462,8 +444,8 @@ export async function submitPage(
     return {
       kind: 'ok', http: 200,
       body: {
-        accepted: withinCap.length - overAllowance, rejected: rejected + failed, created, updated, heldForReview: screened.heldForReview,
-        skippedDuplicates, probeUnknown: screened.probeUnknown, dropped: screened.probeUnknown, quotaRefused: quotaRefused + overAllowance, run: await view(),
+        accepted: withinCap.length, rejected: rejected + failed, created, updated, heldForReview: screened.heldForReview,
+        skippedDuplicates, probeUnknown: screened.probeUnknown, dropped: screened.probeUnknown, quotaRefused, run: await view(),
       },
     };
   } finally {

@@ -183,7 +183,7 @@ stepTable('6b Re-submission');
 stepTable('6c Allowance cap');
 if (C.capRun) p(`Cap run: ${C.capRun.pagesSubmitted} pages submitted, ${C.capRun.imported} imported, run ${v(C.capRun.run?.status)} / ${v(C.capRun.run?.status_code)}; last answer to the extension: ${short(C.capRun.lastAnswer, 200)}.`);
 p();
-p('**How the allowance is counted (observed):** the allowance is charged when a page is RESERVED, before it is read, at up to 25 per page, and an unused part is not refunded. Run 1 imported 42 people but used 50 of the 150 (two pages x 25). A list that is not a multiple of 25 therefore uses slightly more allowance than the people it imports. This is the documented design ("consumed on reserve and never refunded"), stated here so it is not a surprise.');
+p('**How the allowance is counted (owner decision D-1, 2026-12-04: the daily READ limit IS the allowance):** every lead READ counts, whether it is imported, held, or skipped as a duplicate. The page is RESERVED before it is read, at up to 25 per page, and an unused part is not refunded (the applied schema has no refund). Run 1 read 46 rows, imported 42 people and used 50 of the 150 (two pages x 25); run 2 (6b) imported nothing - every lead was already imported by the company - and still used 50, because it read them. Reading therefore stops at the daily allowance, as the LinkedIn notice says; a page shorter than 25 uses its full 25.');
 p();
 
 p('## 7. Managed Playwright engine (fake browser driver)');

@@ -78,3 +78,33 @@ describe('the refusal reads as Omnivyra\'s to fix everywhere it is shown', () =>
     expect(BLOCKER_TEXT.notice_not_final.owner).toBe('omnivyra');
   });
 });
+
+/**
+ * F-2: the gate checks the notice STATUS (notice_not_final) BEFORE the acknowledgement VERSION. A placeholder notice is
+ * refused as notice_not_final WHATEVER the acknowledgement says - matching, missing, for another version, or
+ * unreadable - and the acknowledgement ledger is not even read. Swapping the two checks (mutant F2-M1) would answer
+ * ack_missing / ack_text_changed / ack_unreadable for a placeholder notice and would read the ledger first.
+ */
+describe('F-2: the NOTICE ORDER - status before the acknowledgement version', () => {
+  const placeholder = { ...SALESNAV_RESTRICTION_ACK } as never;          // status 'placeholder' (asserted above)
+  const final = { ...SALESNAV_RESTRICTION_ACK, version: 'final-v1', status: 'final' } as never;
+  const gate = (notice: never, readAck: unknown) =>
+    salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, notice, readAck: readAck as never });
+
+  it('a placeholder notice with a MATCHING acknowledgement is still refused notice_not_final', async () => {
+    expect(await gate(placeholder, ackOf(SALESNAV_RESTRICTION_ACK.version))).toEqual({ allowed: false, reason: 'notice_not_final' });
+  });
+  it.each([
+    ['missing', async () => null, 'ack_missing'],
+    ['for another version', ackOf('some-other-version'), 'ack_text_changed'],
+    ['unreadable', async () => 'unreadable', 'ack_unreadable'],
+  ])('a placeholder notice with an acknowledgement %s -> notice_not_final (the ledger is never read); CONTROL: under a FINAL notice it reaches the version check', async (_l, ack, finalReason) => {
+    const readAck = jest.fn(ack as never);
+    expect(await gate(placeholder, readAck)).toEqual({ allowed: false, reason: 'notice_not_final' });
+    expect(readAck).not.toHaveBeenCalled();
+    // CONTROL: the scenario exists - the same acknowledgement under a FINAL notice reaches the version check
+    const readAck2 = jest.fn(ack as never);
+    expect(await gate(final, readAck2)).toEqual({ allowed: false, reason: finalReason });
+    expect(readAck2).toHaveBeenCalledTimes(1);
+  });
+});

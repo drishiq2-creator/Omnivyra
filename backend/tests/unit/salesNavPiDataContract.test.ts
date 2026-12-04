@@ -206,8 +206,7 @@ function piStore() {
 async function harness() {
   const db = fakeDb();
   const pi = piStore();
-  // harness gap 3: /next reads 050 salesnav_allowance_status; /pages reserves the import set
-  const rpc = jest.fn(async (_fn: string, a: any) => { if (_fn === 'salesnav_allowance_status') return { data: [{ eligibility: 'verified', member_allowance: 150, member_consumed: 0, company_allowance: 150, company_consumed: 0, refusal: null }], error: null, status: 200 }; return { data: [{ granted: Math.min(a.p_count, 25), remaining: 100, replayed: false, refusal: null }], error: null, status: 200 }; });
+  const rpc = jest.fn(async (_fn: string, a: any) => ({ data: [{ granted: Math.min(a.p_count, 25), remaining: 100, replayed: false, refusal: null }], error: null, status: 200 }));
   const store = { table: db.table, rpc: rpc as never, now: () => NOW };
   const deps: SalesNavLoopDeps = {
     store, gate: async () => ({ allowed: true, reason: 'cleared' }), governance: TPIG_PASS_THROUGH as never,

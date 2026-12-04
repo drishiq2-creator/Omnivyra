@@ -65,6 +65,13 @@ const MUTANTS = [
       { file: LOOP, from: 'granted = Math.min(MAX_SALESNAV_PAGE, quota.granted);', to: 'granted = MAX_SALESNAV_PAGE;' },
     ],
   },
+  {
+    id: 'M5', claim: 'owner D-1 broken: the READ is not charged (/next sizes the page without reserving it - the charge-on-import shape)',
+    edits: [
+      { file: LOOP, from: '? await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested), reservationKey }, store)',
+        to: '? ({ granted: Math.max(1, ask.requested), remaining: 999 } as Awaited<ReturnType<typeof reserveSalesNavQuota>>)' },
+    ],
+  },
 ];
 
 const count = (s, sub) => s.split(sub).length - 1;

@@ -473,14 +473,17 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     // allowance consumed by this run vs the 150 allowance
     const after = await allowance(ids.USER);
     ev.put('allowanceAfterRun1', after);
-    // harness gap 3 (CT): charged per contact IMPORTED (the records handed to PI ingest), not per page read (was 50)
-    ev.check('6 PI results', 'allowance consumed by run 1 = contacts imported', DISTINCT_LEADS, 150 - Number(after.member_remaining_today));
+    // owner D-1 (2026-12-04, F-1): THE READ is the allowance - the page's read budget is reserved at /next BEFORE the
+    // read (25 per page: the list total is not known), imported or not. Supersedes harness gap 3 (charged 42 = imported).
+    ev.check('6 PI results', 'allowance consumed by run 1 = read budget reserved (2 pages x 25; D-1: reading is counted, not importing)', 50, 150 - Number(after.member_remaining_today));
+    ev.check('6 PI results', 'allowance consumed >= rows on the pages read (reading never exceeds what was charged)', true, 150 - Number(after.member_remaining_today) >= counts.receivedRows);
   });
 
   let run2 = '';
   it('6b. re-submission of the same list: a NEW run, nothing imported twice, provenance of run 1 kept', async () => {
     const before = JSON.stringify(w.pi.sourceRecords);
     const ingestCalls = w.pi.calls.length;
+    const allowBefore = await allowance(ids.USER);
     const s = await submit(ids.USER, REFERENCE_URL);
     expect(s.status).toBe(201);
     run2 = s.body.runId;
@@ -491,6 +494,12 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('6b Re-submission', 'second run: imported', 0, Number(row.created_count));
     ev.check('6b Re-submission', 'second run: duplicates skipped (42 already imported + 2 in-run)', DISTINCT_LEADS + IN_RUN_DUPLICATES.length, Number(row.skipped_duplicates));
     ev.check('6b Re-submission', 'PI ingest calls made by the second run', 0, w.pi.calls.length - ingestCalls);
+    // owner D-1 (F-1, the G probe on the real 050): every record was screened (already imported) and NOTHING was
+    // imported, yet the read is charged - reading stops at the allowance whether or not the leads are imported
+    const allowAfter = await allowance(ids.USER);
+    ev.put('allowanceRun2', { before: allowBefore, after: allowAfter });
+    ev.check('6b Re-submission', 'second run: allowance consumed by READING although nothing was imported (D-1; 2 pages x 25)', 50,
+      Number(allowBefore.member_remaining_today) - Number(allowAfter.member_remaining_today));
     ev.check('6b Re-submission', 'PI persons after the second run', DISTINCT_LEADS, w.pi.persons.filter((p) => p.org === ids.ORG).length);
     ev.check('6b Re-submission', 'PI source records byte-identical (run 1 provenance kept)', true, JSON.stringify(w.pi.sourceRecords) === before);
     // the same recorded page posted again ingests nothing (page_already_recorded) - the route's own idempotency
