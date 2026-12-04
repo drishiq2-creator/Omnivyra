@@ -55,8 +55,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       organizationId: companyId,
       limit: int(req.query.limit),
       offset: int(req.query.offset),
-      source,
-      runId: run,
+      // only a filter the caller asked for (WS-10: the route invents no default filter)
+      ...(source ? { source } : {}),
+      ...(run ? { runId: run } : {}),
     });
     return res.status(200).json(result);
   } catch (e) {
