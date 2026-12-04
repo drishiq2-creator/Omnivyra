@@ -15,7 +15,14 @@ jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: (table: string) => {
     const chain: Record<string, unknown> = {};
     for (const m of ['select', 'eq', 'is', 'in', 'order']) chain[m] = () => chain;
-    chain.limit = async () => ({ data: [], error: null });
+    // DNC S1 / C-A: the governance read is PAGED by id (gt cursor, limit, until an empty page).
+    let after: unknown = null;
+    chain.gt = (_c: string, v: unknown) => { after = v; return chain; };
+    chain.limit = async () => (table === 'contact_governance_records'
+      ? (governanceFails
+        ? { data: null, error: { message: 'down' } }
+        : { data: governance.filter((r) => after === null || String(r.id) > String(after)), error: null })
+      : { data: [], error: null });
     (chain as { then?: unknown }).then = (resolve: (v: unknown) => void) => resolve(
       table === 'contact_governance_records'
         ? (governanceFails ? { data: null, error: { message: 'down' } } : { data: governance, error: null })

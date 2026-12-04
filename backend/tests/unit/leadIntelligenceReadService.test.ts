@@ -16,7 +16,14 @@ jest.mock('../../db/writeOwner', () => ({
     chain.eq = () => chain;
     chain.is = () => chain;
     chain.in = () => chain;
-    chain.limit = async () => ({ data: [], error: null });
+    // DNC S1 / C-A: the governance read is now PAGED by id (order -> gt -> limit, until an empty page), so the
+    // double serves the keyset: rows with id > the cursor. Other tables keep their `limit -> []` answer.
+    let after: unknown = null;
+    chain.order = () => chain;
+    chain.gt = (_c: string, v: unknown) => { after = v; return chain; };
+    chain.limit = async () => (table === 'contact_governance_records'
+      ? { data: governance.filter((r) => after === null || String(r.id) > String(after)), error: null }
+      : { data: [], error: null });
     (chain as { then?: unknown }).then = (resolve: (v: unknown) => void) =>
       resolve({ data: table === 'contact_governance_records' ? governance : [], error: null });
     return chain;
