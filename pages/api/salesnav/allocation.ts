@@ -11,9 +11,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   return allocationHandler(req, res);
 }
 
-// W0-1 (Gate A): canonical route pipeline. AUTH-ENFORCEMENT: declarative policy (the tenant is query.companyId on GET,
+// W0-1 (Gate A): canonical route pipeline. AUTH-ENFORCEMENT: declarative policy - an ADMIN route (Company Admin of the
+// company, or Super Admin; server-resolved). The tenant is query.companyId on GET,
 // body.companyId on POST; both are validated against live membership before anything is read or written).
 export default __createApiRoute(handler, {
   route: '/api/salesnav/allocation',
-  policy: { v: 1, category: 'tenant-scoped', tenantFrom: 'query.companyId' },
+  policy: { v: 1, category: 'admin', companyIdFrom: 'query.companyId', role: 'COMPANY_ADMIN' },
 });
