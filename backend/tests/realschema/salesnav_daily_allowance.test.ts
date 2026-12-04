@@ -27,31 +27,48 @@ async function codeOf(p: Promise<unknown>): Promise<string> {
 }
 const own = (member: string, org: string) =>
   db.query('INSERT INTO public.salesnav_member_owner (member_id, organization_id) VALUES ($1, $2)', [member, org]);
-const account = (org: string, member: string, category: string, allocation: number | null = null) =>
-  db.query(`INSERT INTO public.salesnav_account_allowance (organization_id, member_id, provider, product, eligibility_category,
-              eligibility_verified_at, daily_allocation, updated_by, actor_role)
-            VALUES ($1, $2, 'linkedin', 'sales_navigator', $3, CASE WHEN $3 = 'sales_navigator' THEN now() END, $4, $5, 'system')
+/**
+ * G-3: eligibility is Super Admin SEAT EVIDENCE (salesnav_account_eligibility); 'sales_navigator' records a valid
+ * record, anything else removes it (a free / unverified account has none). The allocation row has no category.
+ */
+async function account(org: string, member: string, category: string, allocation: number | null = null) {
+  if (category === 'sales_navigator') {
+    await db.query(`INSERT INTO public.salesnav_account_eligibility (organization_id, member_id, provider, product, mechanism, verified_by,
+                      evidence_ref, expires_at, updated_by, actor_role)
+                    VALUES ($1, $2, 'linkedin', 'sales_navigator', 'super_admin_seat_evidence', $3, 'RS-SEAT-1', now() + interval '30 days', $3, 'super_admin')
+                    ON CONFLICT (organization_id, member_id, provider, product) DO UPDATE SET revoked_by = NULL, updated_by = EXCLUDED.updated_by`,
+      [org, member, ACTOR]);
+  } else {
+    await db.query('DELETE FROM public.salesnav_account_eligibility WHERE organization_id = $1 AND member_id = $2', [org, member]);
+  }
+  return db.query(`INSERT INTO public.salesnav_account_allowance (organization_id, member_id, provider, product, daily_allocation, updated_by, actor_role)
+            VALUES ($1, $2, 'linkedin', 'sales_navigator', $3, $4, 'company_admin')
             ON CONFLICT (organization_id, member_id, provider, product) DO UPDATE
-              SET eligibility_category = EXCLUDED.eligibility_category, eligibility_verified_at = EXCLUDED.eligibility_verified_at,
-                  daily_allocation = EXCLUDED.daily_allocation, updated_by = EXCLUDED.updated_by, actor_role = EXCLUDED.actor_role`,
-  [org, member, category, allocation, ACTOR]);
-const entitlement = (org: string, n: number | null, suspended = false) =>
+              SET daily_allocation = EXCLUDED.daily_allocation, updated_by = EXCLUDED.updated_by, actor_role = EXCLUDED.actor_role`,
+  [org, member, allocation, ACTOR]);
+}
+/** Owner 2026-12-04: no entitlement row = 0 (fail closed); entitlement_daily is NOT NULL. */
+const entitlement = (org: string, n: number, suspended = false) =>
   db.query(`INSERT INTO public.salesnav_company_allowance (organization_id, provider, product, entitlement_daily, suspended, updated_by, actor_role)
             VALUES ($1, 'linkedin', 'sales_navigator', $2, $3, $4, 'super_admin')
             ON CONFLICT (organization_id, provider, product) DO UPDATE SET entitlement_daily = EXCLUDED.entitlement_daily,
-              suspended = EXCLUDED.suspended, updated_by = EXCLUDED.updated_by, actor_role = EXCLUDED.actor_role`, [org, n, suspended, ACTOR]);
+              suspended = EXCLUDED.suspended, revoked_by = NULL, updated_by = EXCLUDED.updated_by, actor_role = EXCLUDED.actor_role`, [org, n, suspended, ACTOR]);
 const companyConsumed = async (org: string): Promise<number> =>
   (await db.query('SELECT consumed FROM public.salesnav_company_allowance_usage WHERE organization_id = $1 AND usage_day = $2', [org, DAY])).rows[0]?.consumed ?? 0;
 const memberConsumed = async (m: string): Promise<number> =>
   (await db.query('SELECT consumed FROM public.salesnav_daily_quota WHERE member_id = $1 AND usage_day = $2', [m, DAY])).rows[0]?.consumed ?? 0;
 
 beforeAll(async () => { await seedTenants(); });
-beforeEach(async () => { for (const m of [M1, M2, M3]) await own(m, ORG_A); });
+beforeEach(async () => {
+  for (const m of [M1, M2, M3]) await own(m, ORG_A);
+  await entitlement(ORG_A, 100000);       // entitled by default here; the no-entitlement case is its own test
+});
 afterEach(async () => {
   // the ledger / audit are immutable to service_role; the realschema harness connects as the owner and cleans up
   await db.query('DELETE FROM public.salesnav_allowance_reservations WHERE organization_id IN ($1, $2)', [ORG_A, ORG_B]);
   await db.query('DELETE FROM public.salesnav_company_allowance_usage WHERE organization_id IN ($1, $2)', [ORG_A, ORG_B]);
   await db.query('DELETE FROM public.salesnav_account_allowance WHERE organization_id IN ($1, $2)', [ORG_A, ORG_B]);
+  await db.query('DELETE FROM public.salesnav_account_eligibility WHERE organization_id IN ($1, $2)', [ORG_A, ORG_B]);
   await db.query('DELETE FROM public.salesnav_company_allowance WHERE organization_id IN ($1, $2)', [ORG_A, ORG_B]);
   await db.query("DELETE FROM public.salesnav_allowance_policy WHERE updated_by = $1", [ACTOR]);
   await db.query('DELETE FROM public.salesnav_allowance_config_audit WHERE actor_id = $1', [ACTOR]);
@@ -60,18 +77,29 @@ afterEach(async () => {
 });
 
 describe('eligibility gives the allowance; nothing else does', () => {
+  it('owner 2026-12-04: no company ENTITLEMENT row -> 0 company_not_entitled (fail closed); a revoked one too; replays too', async () => {
+    await account(ORG_A, M1, 'sales_navigator');
+    expect((await reserve(db, ORG_A, M1, 2, 'salesnav_run:n1')).rows[0]).toMatchObject({ granted: 2, refusal: null });   // control: entitled
+    await db.query(`UPDATE public.salesnav_company_allowance SET revoked_by = $2, updated_by = $2 WHERE organization_id = $1`, [ORG_A, ACTOR]);
+    expect((await reserve(db, ORG_A, M1, 1, 'salesnav_run:n2')).rows[0]).toMatchObject({ granted: 0, refusal: 'company_not_entitled', company_allowance: 0 });
+    expect((await reserve(db, ORG_A, M1, 2, 'salesnav_run:n1')).rows[0]).toMatchObject({ granted: 0, replayed: false, refusal: 'company_not_entitled' });
+    await db.query('DELETE FROM public.salesnav_company_allowance WHERE organization_id = $1', [ORG_A]);
+    expect((await reserve(db, ORG_A, M1, 1, 'salesnav_run:n3')).rows[0]).toMatchObject({ granted: 0, refusal: 'company_not_entitled' });
+    expect(await codeOf(db.query(`INSERT INTO public.salesnav_company_allowance (organization_id, provider, product, entitlement_daily, updated_by, actor_role)
+      VALUES ($1, 'linkedin', 'sales_navigator', NULL, $2, 'super_admin')`, [ORG_A, ACTOR]))).toBe('23502');
+  });
   it('no account row (unverified) -> 0 not_eligible, nothing written', async () => {
     expect((await reserve(db, ORG_A, M1, 1, 'salesnav_run:e1')).rows[0]).toMatchObject({ granted: 0, refusal: 'not_eligible', member_allowance: 0 });
     expect(await memberConsumed(M1)).toBe(0);
     expect(await companyConsumed(ORG_A)).toBe(0);
   });
-  it('a free account -> 0 free_account', async () => {
+  it('a free account (no seat evidence) -> 0 not_eligible', async () => {
     await account(ORG_A, M1, 'linkedin_free');
-    expect((await reserve(db, ORG_A, M1, 1, 'salesnav_run:e2')).rows[0]).toMatchObject({ granted: 0, refusal: 'free_account' });
+    expect((await reserve(db, ORG_A, M1, 1, 'salesnav_run:e2')).rows[0]).toMatchObject({ granted: 0, refusal: 'not_eligible' });
   });
-  it('control: a verified Sales Navigator account -> the default 150', async () => {
+  it('control: a verified Sales Navigator account with NO policy row -> the owner default 200', async () => {
     await account(ORG_A, M1, 'sales_navigator');
-    expect((await reserve(db, ORG_A, M1, 25, 'salesnav_run:e3')).rows[0]).toMatchObject({ granted: 25, member_allowance: 150, remaining: 125, refusal: null });
+    expect((await reserve(db, ORG_A, M1, 25, 'salesnav_run:e3')).rows[0]).toMatchObject({ granted: 25, member_allowance: 200, remaining: 175, refusal: null });
   });
   it('another company (not the owner) -> not_owner, nothing written', async () => {
     await account(ORG_A, M1, 'sales_navigator');
@@ -103,7 +131,7 @@ describe('ceilings, the policy, the aggregate', () => {
     expect(await lim()).toBe(150);
     await entitlement(ORG_A, 120);
     expect(await lim()).toBe(120);
-    await entitlement(ORG_A, null, true);
+    await entitlement(ORG_A, 120, true);
     expect(await lim()).toBe(0);
     expect((await reserve(db, ORG_A, M1, 1, 'salesnav_run:s1')).rows[0]).toMatchObject({ granted: 0, refusal: 'company_suspended' });
   });
@@ -185,7 +213,7 @@ describe('audit, ledger, privileges', () => {
     await account(ORG_A, M1, 'sales_navigator', 20);
     const rows = (await db.query(`SELECT operation, actor_id, actor_role, old_value->>'daily_allocation' AS o, new_value->>'daily_allocation' AS n
       FROM public.salesnav_allowance_config_audit WHERE config_table = 'salesnav_account_allowance' AND organization_id = $1 ORDER BY id`, [ORG_A])).rows;
-    expect(rows.map((r) => `${r.operation}:${r.o}->${r.n}:${r.actor_role}`)).toEqual(['INSERT:null->10:system', 'UPDATE:10->20:system']);
+    expect(rows.map((r) => `${r.operation}:${r.o}->${r.n}:${r.actor_role}`)).toEqual(['INSERT:null->10:company_admin', 'UPDATE:10->20:company_admin']);
     expect(rows[0].actor_id).toBe(ACTOR);
   });
   it('no client role can execute or read; service_role cannot edit the ledger or write the audit', async () => {

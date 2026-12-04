@@ -5,7 +5,7 @@
  * the existing session role lookup, never a role in the request.
  */
 import { seatEvidenceHandler, type SeatEvidenceDeps } from '../../apiHandlers/salesNav/seatEvidenceRoutes';
-import { readMemberSubscriptionEligibility } from '../../services/salesNav/allowancePolicy';
+import { readCompanyEntitlement, readMemberSubscriptionEligibility } from '../../services/salesNav/allowancePolicy';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 
@@ -131,5 +131,42 @@ describe('GET: the members of a company with their eligibility state and expiry'
     const c = call('DELETE');
     await seatEvidenceHandler(c.req, c.res, e.deps);
     expect(c.res._status).toBe(405);
+  });
+});
+
+describe('owner 2026-12-04: the Super Admin COMPANY ENTITLEMENT control (no row = 0, fail closed)', () => {
+  const postC = async (deps: SeatEvidenceDeps, body: Record<string, unknown>) => { const c = call('POST', { companyId: ORG, ...body }); await seatEvidenceHandler(c.req, c.res, deps); return c.res; };
+  it('set -> entitled (the resolved actor on the row); update; revoke -> not_entitled; re-set clears the revoke', async () => {
+    const e = await env('SUPER_ADMIN');
+    expect((await readCompanyEntitlement(ORG, e.store)).state).toBe('not_entitled');                  // scenario: no row
+    const r = await postC(e.deps, { action: 'set_entitlement', entitlementDaily: 500, role: 'company_admin' });
+    expect(r._status).toBe(200);
+    expect(r._json).toEqual({ ok: true, entitlement: { state: 'entitled', entitlementDaily: 500, suspended: false } });
+    expect(e.db.t.salesnav_company_allowance[0]).toMatchObject({ updated_by: SUPER_ID, actor_role: 'super_admin' });
+    expect((await postC(e.deps, { action: 'set_entitlement', entitlementDaily: 800 }))._json.entitlement.entitlementDaily).toBe(800);
+    const rv = await postC(e.deps, { action: 'revoke_entitlement' });
+    expect(rv._json).toEqual({ ok: true, entitlement: { state: 'not_entitled', entitlementDaily: null, suspended: false } });
+    expect(e.db.t.salesnav_company_allowance[0]).toMatchObject({ revoked_by: SUPER_ID });
+    expect((await postC(e.deps, { action: 'set_entitlement', entitlementDaily: 100 }))._json.entitlement.state).toBe('entitled');
+  });
+  it('a Company Admin is refused (403), even claiming super_admin in the body; nothing written', async () => {
+    const e = await env('COMPANY_ADMIN');
+    for (const action of ['set_entitlement', 'revoke_entitlement']) {
+      const r = await postC(e.deps, { action, entitlementDaily: 500, role: 'super_admin', actor: { role: 'super_admin' } });
+      expect(r._status).toBe(403);
+    }
+    expect(e.db.t.salesnav_company_allowance).toHaveLength(0);
+  });
+  it('validation: a missing / negative / above-bound / non-integer entitlement -> 400; revoke without a row -> 409', async () => {
+    const e = await env('SUPER_ADMIN');
+    for (const v of [undefined, null, -1, 100001, 1.5, '500']) expect((await postC(e.deps, { action: 'set_entitlement', entitlementDaily: v }))._status).toBe(400);
+    expect((await postC(e.deps, { action: 'revoke_entitlement' }))._status).toBe(409);
+    expect(e.db.t.salesnav_company_allowance).toHaveLength(0);
+  });
+  it('GET also returns the company entitlement state', async () => {
+    const e = await env('SUPER_ADMIN');
+    const c = call('GET', {}, { companyId: ORG });
+    await seatEvidenceHandler(c.req, c.res, e.deps);
+    expect(c.res._json.entitlement).toEqual({ state: 'not_entitled', entitlementDaily: null, suspended: false });
   });
 });

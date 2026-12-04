@@ -4,7 +4,8 @@
  * (20270316000050 salesnav_allowance_reserve / _limits / _status); Node passes an IDEMPOTENT reservation key and never
  * a cap of its own.
  *
- * Policy: free LinkedIn account 0; unverified 0; eligible SN default 150, absolute per-account ceiling 200; Company
+ * Policy: free LinkedIn account 0; unverified 0; eligible SN default 200 when no policy row (owner 2026-12-04: "200
+ * contacts per account per day"), absolute per-account ceiling 200; no company entitlement row = 0 (fail closed); Company
  * Admin allocates per account within the policy max; Super Admin sets the central policy within the approved bounds;
  * company allowance = SUM of eligible account allocations, capped by the entitlement; an account never exceeds its
  * own allocation. Internal limits only: they authorise nothing.
@@ -24,8 +25,8 @@ import {
 } from '../../services/salesNav/contract';
 import { bindSalesNavMember, reserveSalesNavQuota, startSalesNavRun, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import {
-  readMemberSubscriptionEligibility, recordSeatEvidence, revokeSeatEvidence, setAccountAllocation, setAccountSuspended,
-  setCentralPolicy, setCompanyAllowance,
+  currentPolicyMax, readCompanyEntitlement, readMemberSubscriptionEligibility, recordSeatEvidence, revokeCompanyEntitlement,
+  revokeSeatEvidence, setAccountAllocation, setAccountSuspended, setCentralPolicy, setCompanyAllowance,
 } from '../../services/salesNav/allowancePolicy';
 import { resolveAllowanceActor, type ResolvedAllowanceActor } from '../../services/salesNav/allowanceActor';
 import { fakeDb } from '../helpers/salesNavFakeDb';
@@ -43,10 +44,14 @@ const deps = (db: ReturnType<typeof fakeDb>, extra: Partial<SalesNavStoreDeps> =
 const row = (o: Record<string, unknown>) => ({ data: [{ replayed: false, refusal: null, ...o }], error: null, status: 200 });
 
 describe('contract: the revised allowance constants (the 300/600 company cap is gone)', () => {
-  it('default 150, absolute ceiling 200, unit imported_lead', () => {
-    expect(DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE).toBe(150);
+  it('owner 2026-12-04: no policy row -> default 200 contacts per account per day; absolute ceiling 200; unit imported_lead', () => {
+    expect(DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE).toBe(200);
     expect(SALESNAV_ACCOUNT_DAILY_CEILING).toBe(200);
     expect(SALESNAV_ALLOWANCE_UNIT).toBe('imported_lead');
+  });
+  it('the refusal words, incl. company_not_entitled (no entitlement row / revoked: fail closed)', () => {
+    expect([...contract.SALESNAV_ALLOWANCE_REFUSALS]).toEqual(['exhausted', 'not_owner', 'company_not_entitled', 'company_suspended',
+      'account_suspended', 'not_eligible', 'eligibility_expired']);
   });
   it('the superseded company-cap constants and resolver no longer exist', () => {
     const c = contract as Record<string, unknown>;
@@ -388,13 +393,17 @@ describe('allowancePolicy: roles, bounds, tenant (server-resolved actors)', () =
     expect(db.t.salesnav_account_allowance[0]).toMatchObject({ organization_id: 'org-a', daily_allocation: 200, updated_by: ADMIN_ID, actor_role: 'company_admin' });
   });
 
-  it('company entitlement / suspension: Super Admin only, bounded', async () => {
+  it('company entitlement / suspension: Super Admin only, bounded; the first write must SET an entitlement (no NULL)', async () => {
     const db = fakeDb();
     const SUPER = await actorAs('SUPER_ADMIN', 'org-a');
     expect(await setCompanyAllowance((await actorAs('COMPANY_ADMIN', 'org-a'))!, { organizationId: 'org-a', entitlementDaily: 500 }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
     expect(await setCompanyAllowance(SUPER!, { organizationId: 'org-a', entitlementDaily: -1 }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    expect(await setCompanyAllowance(SUPER!, { organizationId: 'org-a', entitlementDaily: null as never }, deps(db))).toEqual({ ok: false, error: 'OUT_OF_BOUNDS' });
+    expect(await setCompanyAllowance(SUPER!, { organizationId: 'org-a', suspended: true }, deps(db))).toEqual({ ok: false, error: 'INVALID' });   // no row yet: an entitlement is required
+    expect(db.t.salesnav_company_allowance).toHaveLength(0);
     expect(await setCompanyAllowance(SUPER!, { organizationId: 'org-a', entitlementDaily: 300, suspended: true }, deps(db))).toEqual({ ok: true });
-    expect(db.t.salesnav_company_allowance[0]).toMatchObject({ organization_id: 'org-a', entitlement_daily: 300, suspended: true, actor_role: 'super_admin' });
+    expect(db.t.salesnav_company_allowance[0]).toMatchObject({ organization_id: 'org-a', entitlement_daily: 300, suspended: true, actor_role: 'super_admin', revoked_by: null });
+    expect(await setCompanyAllowance(SUPER!, { organizationId: 'org-a', suspended: false }, deps(db))).toEqual({ ok: true });   // control: an existing row
   });
 
   it('account suspension: the owning Company Admin or a Super Admin', async () => {
@@ -407,6 +416,34 @@ describe('allowancePolicy: roles, bounds, tenant (server-resolved actors)', () =
   it('a write failure is reported, never ok', async () => {
     const db = fakeDb({ failTable: 'salesnav_allowance_policy' });
     expect(await setCentralPolicy((await actorAs('SUPER_ADMIN', 'org-a'))!, { category: 'sales_navigator', defaultDaily: 100, maxDaily: 150 }, deps(db))).toEqual({ ok: false, error: 'WRITE_FAILED' });
+  });
+});
+
+describe('owner 2026-12-04: no policy row -> 200; no company entitlement -> 0 (fail closed)', () => {
+  it('currentPolicyMax: no row -> default 200 / max 200; an explicit row keeps its own values', async () => {
+    const db = fakeDb();
+    expect(await currentPolicyMax(deps(db))).toEqual({ defaultDaily: 200, maxDaily: 200 });
+    await setCentralPolicy((await actorAs('SUPER_ADMIN', 'org-a'))!, { category: 'sales_navigator', defaultDaily: 150, maxDaily: 180 }, deps(db));
+    expect(await currentPolicyMax(deps(db))).toEqual({ defaultDaily: 150, maxDaily: 180 });   // control: a set row is kept
+  });
+  it('readCompanyEntitlement: no row -> not_entitled; set -> entitled; revoked -> not_entitled; failed read -> unreadable', async () => {
+    const db = fakeDb();
+    const SUPER = (await actorAs('SUPER_ADMIN', 'org-a'))!;
+    expect(await readCompanyEntitlement('org-a', deps(db))).toEqual({ state: 'not_entitled', entitlementDaily: null, suspended: false });
+    await setCompanyAllowance(SUPER, { organizationId: 'org-a', entitlementDaily: 400 }, deps(db));
+    expect(await readCompanyEntitlement('org-a', deps(db))).toEqual({ state: 'entitled', entitlementDaily: 400, suspended: false });
+    expect(await revokeCompanyEntitlement(SUPER, { organizationId: 'org-a' }, deps(db))).toEqual({ ok: true });
+    expect(await readCompanyEntitlement('org-a', deps(db))).toMatchObject({ state: 'not_entitled' });
+    expect(db.t.salesnav_company_allowance[0]).toMatchObject({ revoked_by: SUPER_ID, updated_by: SUPER_ID, actor_role: 'super_admin' });
+    await setCompanyAllowance(SUPER, { organizationId: 'org-a', entitlementDaily: 450 }, deps(db));       // re-set clears the revoke
+    expect(await readCompanyEntitlement('org-a', deps(db))).toEqual({ state: 'entitled', entitlementDaily: 450, suspended: false });
+    expect((await readCompanyEntitlement('org-a', deps(fakeDb({ failTable: 'salesnav_company_allowance' })))).state).toBe('unreadable');
+  });
+  it('revoke: Super Admin only (a Company Admin, a forged actor refused); no row -> NO_RECORD', async () => {
+    const db = fakeDb();
+    expect(await revokeCompanyEntitlement((await actorAs('COMPANY_ADMIN', 'org-a'))!, { organizationId: 'org-a' }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await revokeCompanyEntitlement({ userId: SUPER_ID, role: 'super_admin', organizationId: 'org-a' } as never, { organizationId: 'org-a' }, deps(db))).toEqual({ ok: false, error: 'FORBIDDEN' });
+    expect(await revokeCompanyEntitlement((await actorAs('SUPER_ADMIN', 'org-a'))!, { organizationId: 'org-a' }, deps(db))).toEqual({ ok: false, error: 'NO_RECORD' });
   });
 });
 
@@ -585,5 +622,15 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
       .map((t) => lock.search(new RegExp(`public\.${t}(?![a-z_])`)));   // whole names (company_allowance is a prefix of _usage)
     expect(order.every((i) => i > 0)).toBe(true);
     expect([...order].sort((x, y) => x - y)).toEqual(order);
+  });
+  it('owner 2026-12-04: limits default a missing policy row to 200; no / revoked entitlement -> company_not_entitled, allowance 0', () => {
+    const lim = sql.slice(sql.indexOf('CREATE FUNCTION public.salesnav_allowance_limits'), sql.indexOf('CREATE FUNCTION public.salesnav_allowance_reserve'));
+    expect(lim).toMatch(/v_sn_default := coalesce\(v_sn_default, 200\);/);
+    expect(lim).not.toMatch(/coalesce\(v_sn_default, 150\)/);
+    expect(lim).toMatch(/v_refusal := 'company_not_entitled'/);
+    expect(lim).toMatch(/v_company\.revoked_at IS NOT NULL/);
+    const t = sql.slice(sql.indexOf('CREATE TABLE IF NOT EXISTS public.salesnav_company_allowance ('), sql.indexOf('COMMENT ON TABLE public.salesnav_company_allowance'));
+    expect(t).toMatch(/entitlement_daily integer\s+NOT NULL/);
+    expect(t).toMatch(/salesnav_company_allowance_revoke_pair CHECK \(\(revoked_at IS NULL\) = \(revoked_by IS NULL\)\)/);
   });
 });
