@@ -116,6 +116,16 @@ describe('under the legal stop the page shows the whole workflow, in order', () 
     expect(screen.getByTestId('onboarding-step-provider_authorisation-actor')).toHaveTextContent('Omnivyra');
     expect(screen.getByTestId('onboarding-step-agreement_accepted')).not.toHaveTextContent("legal and provider review is pending");
   });
+  it('gap (a): the allocation control is on the page for a company admin and absent for anyone else', async () => {
+    serve(stopSetup());
+    const { unmount } = render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin />);
+    await screen.findByTestId('request-form');
+    expect(screen.getByTestId('allocation-panel')).toBeInTheDocument();
+    unmount();
+    render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin={false} />);
+    await screen.findByTestId('request-form');
+    expect(screen.queryByTestId('allocation-panel')).toBeNull();
+  });
   it('the revoke controls stay reachable under the stop (G F-1)', async () => {
     serve(stopSetup());
     render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin />);

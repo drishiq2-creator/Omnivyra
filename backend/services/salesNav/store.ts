@@ -785,6 +785,33 @@ export async function consumedToday(member: string, deps: SalesNavStoreDeps = {}
   return typeof c === 'number' ? c : 0;
 }
 
+/** Gap (b): how many of a member's recent runs the page lists after a reload. */
+export const RECENT_RUNS_LIMIT = 20;
+
+/**
+ * Gap (b), CT 2026-12-04: the runs THIS USER STARTED in THIS company, newest first (created_at), at most
+ * RECENT_RUNS_LIMIT - from the canonical run registry (salesnav_extraction_runs). G review Q3: by the run's starter
+ * (073 initiated_by, written by startSalesNavRun), NOT by the bound member - two users of one company can bind the same
+ * member (bindings are keyed (organization_id, user_id, transport)), so a member filter would show a colleague's runs.
+ * A run without a starter is never listed. Read only. The newest are picked HERE (a bounded over-read, then sorted),
+ * so the answer never depends on the store honouring the order. No user -> []. 'unreadable' on any failure.
+ */
+export async function listUserRuns(org: string, userId: string, deps: SalesNavStoreDeps = {}): Promise<SalesNavRunRow[] | 'unreadable'> {
+  if (typeof userId !== 'string' || !userId) return [];
+  const table = deps.table ?? ownedDbTable;
+  let rows: Array<Record<string, unknown>> | null;
+  try {
+    rows = rowsOf(await table(RUNS).select(RUN_COLUMNS).eq('organization_id', org).eq('initiated_by', userId)
+      .order('created_at', { ascending: false }).limit(RECENT_RUNS_LIMIT * 5));
+  } catch { rows = null; }
+  if (!rows) return 'unreadable';
+  const at = (r: Record<string, unknown>) => (typeof r.created_at === 'string' ? Date.parse(r.created_at) : Number.NEGATIVE_INFINITY);
+  return rows
+    .filter((r) => r.organization_id === org && r.initiated_by === userId)   // never trust the filter alone
+    .sort((a, b) => at(b) - at(a))
+    .slice(0, RECENT_RUNS_LIMIT) as unknown as SalesNavRunRow[];
+}
+
 /** How far back /status looks for a CLOSED run to show when none is open (G delta2). */
 export const RECENTLY_CLOSED_WINDOW_MS = 24 * 3600 * 1000;
 

@@ -65,7 +65,8 @@ it('CONTROL: every prerequisite met -> Extract enabled, Confirm makes exactly ON
   fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
   await waitFor(() => expect(posts()).toHaveLength(1));
   expect(await screen.findByTestId('run-panel')).toBeInTheDocument();
-  expect(screen.getByTestId('run-pi-link')).toHaveAttribute('href', '/prospects');
+  // gap (c): the link carries the run's source + run filter
+  expect(screen.getByTestId('run-pi-link')).toHaveAttribute('href', '/prospects?source=linkedin_sales_navigator&run=r-1');
 });
 it('an incomplete onboarding checklist alone keeps Extract disabled (A\'s step 9 is a hard stop) and names it', async () => {
   mockOnboardingComplete = false;

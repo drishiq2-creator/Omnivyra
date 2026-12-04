@@ -80,6 +80,7 @@ import {
 import { SALESNAV_ELIGIBILITY_MECHANISM, SALESNAV_SOURCE, salesNavSourceType } from '../../services/salesNav/contract';
 import { normalizeSalesNavLocation } from '../../services/salesNav/location';
 import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { accountKeyFor, allocationHandler } from '../../apiHandlers/salesNav/allocationRoutes';
 import { loadGovernance, loadSetupState } from '../../../components/prospects/salesnav/onboarding/onboardingClient';
 import { buildOnboardingSteps, submissionEnabled } from '../../../components/prospects/salesnav/onboarding/onboardingSteps';
 import {
@@ -354,6 +355,31 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('3 Eligibility', "eligible account: today's allowance (cap)", 150, eligible.cap);
     ev.check('3 Eligibility', 'eligible account: remaining today', 150, eligible.remaining_today);
     ev.check('3 Eligibility', 'eligible account: refusal', null, eligible.allowance_refusal);
+
+    // gap (a): the Company Admin's per-account allocation through the REAL route, on PostgreSQL (050's trigger audits)
+    const alloc = async (userId: string, role: string, body: Record<string, unknown>) => {
+      const prev = mockActor.user; mockActor.user = userId;
+      try {
+        // G review: the tenant in the QUERY; the account by its opaque key
+        const { memberId, ...rest } = body as Record<string, unknown>;
+        const c = call(memberId ? { ...rest, accountKey: accountKeyFor(String(body.companyId), String(memberId)) } : rest, { companyId: String(body.companyId) });
+        await allocationHandler(c.req, c.res, { store: w.store, requireTenant: requireTenant(), userCompanyRole: async () => ({ role: role as any, userId }) });
+        return c.res;
+      } finally { mockActor.user = prev; }
+    };
+    const xt = await alloc(ids.USER_NOENT, 'COMPANY_ADMIN', { companyId: ids.ORG, memberId: ids.M_EXT, suspended: true, role: 'company_admin' });
+    ev.check('3 Allocation', "another company's Company Admin is refused (cross-tenant)", 403, xt._status);
+    const sus = await alloc(ids.ADMIN, 'COMPANY_ADMIN', { companyId: ids.ORG, memberId: ids.M_EXT, suspended: true });
+    ev.check('3 Allocation', "this company's Company Admin suspends the account", 200, sus._status);
+    const suspended = await allowance(ids.USER);
+    ev.check('3 Allocation', 'suspended account: allowance 0 with account_suspended (the database decides)', { cap: 0, refusal: 'account_suspended' }, { cap: suspended.cap, refusal: suspended.allowance_refusal });
+    const auditRow = await pg.query(`SELECT config_table, operation, actor_id::text AS actor_id, actor_role FROM public.salesnav_allowance_config_audit
+      WHERE config_table = 'salesnav_account_allowance' AND organization_id = $1 ORDER BY id DESC LIMIT 1`, [ids.ORG]);
+    ev.check('3 Allocation', 'the audit row (050 DEFINER trigger): table, actor, role', { config_table: 'salesnav_account_allowance', actor_id: ids.ADMIN, actor_role: 'company_admin' },
+      auditRow.rows[0] ? { config_table: auditRow.rows[0].config_table, actor_id: auditRow.rows[0].actor_id, actor_role: auditRow.rows[0].actor_role } : null);
+    const res = await alloc(ids.ADMIN, 'COMPANY_ADMIN', { companyId: ids.ORG, memberId: ids.M_EXT, suspended: false });
+    ev.check('3 Allocation', 'resumed', 200, res._status);
+    ev.check('3 Allocation', 'CONTROL: resumed account: allowance back to the policy default 150', 150, (await allowance(ids.USER)).cap);
 
     // a FREE account: owned by the company, bound by its user, NO seat evidence
     expect((await extCall(bindHandler, ids.USER_FREE, { memberId: urnOf(ids.M_FREE) })).status).toBe(200);

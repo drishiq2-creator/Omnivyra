@@ -18,8 +18,12 @@ import { describeRunExecution } from '../../services/automationControlPlane/cust
 const mockApiFetch = jest.fn();
 // integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
 // answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+// gap (b): the page also reads this user's recent runs on load (GET /api/salesnav/runs) - answered empty here,
+// outside the ordered queue, so the page's own calls are unchanged (the recent-runs behaviour: snRecentRunsPage)
 jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
-  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) }) : mockApiFetch(u, init)) }));
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) })
+  : String(u).startsWith('/api/salesnav/runs?') && !((init as { method?: string } | undefined)?.method)
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
 // integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
 // checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
 jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
