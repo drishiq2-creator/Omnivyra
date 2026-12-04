@@ -192,9 +192,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     return res.status(409).json({ success: false, error: 'CLAIM_BINDING_MISMATCH', retryable: false, repair_required: true });
   }
 
+  const display = await redeemDisplayIdentity(claim.userId, claim.orgId);
+
   return res.status(200).json({
     success: true,
     data: {
+      // RC7 / UAT-03: the company and user NAMES for the extension's own popup (never an id on screen). Best effort:
+      // null when unreadable - a pairing never fails for a name.
+      display,
       session_token: sessionToken,
       hmac_secret: hmacSecret,
       user_id: claim.userId,
@@ -218,4 +223,45 @@ async function redeemRevocationCheck(s: { orgId: string; userId: string; product
   } catch {
     return 'unreadable' as const;
   }
+}
+
+/**
+ * RC7 / UAT-03 (owner 2026-12-03): the names the extension popup shows instead of the raw organisation and user ids.
+ * Read for the claim's own (user, org) only - the pair the server just authorised - from companies.name and
+ * users.name (email when there is no name). Each read is independent and best effort.
+ */
+export const REDEEM_DISPLAY_TIMEOUT_MS = 500;
+
+/** W-5: the names never delay a redeem - past the bound the answer is { null, null } (the popup says so). */
+export async function redeemDisplayIdentity(
+  userId: string,
+  orgId: string,
+  db: { from: (t: string) => any } = revocationDb as unknown as { from: (t: string) => any },
+  timeoutMs: number = REDEEM_DISPLAY_TIMEOUT_MS,
+): Promise<{ company_name: string | null; user_name: string | null }> {
+  const none = { company_name: null, user_name: null };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<typeof none>((resolve) => { timer = setTimeout(() => resolve(none), timeoutMs); });
+  try {
+    return await Promise.race([readDisplayIdentity(userId, orgId, db), bound]);
+  } catch {
+    return none;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function readDisplayIdentity(
+  userId: string,
+  orgId: string,
+  db: { from: (t: string) => any },
+): Promise<{ company_name: string | null; user_name: string | null }> {
+  const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : null);
+  const [company, user] = await Promise.all([
+    Promise.resolve().then(() => db.from('companies').select('name').eq('id', orgId).maybeSingle()).catch(() => null),
+    Promise.resolve().then(() => db.from('users').select('name, email').eq('id', userId).maybeSingle()).catch(() => null),
+  ]);
+  const c = company && !company.error ? company.data : null;
+  const u = user && !user.error ? user.data : null;
+  return { company_name: text(c?.name), user_name: text(u?.name) ?? text(u?.email) };
 }

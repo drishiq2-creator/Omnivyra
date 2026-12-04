@@ -352,8 +352,9 @@ function InboxDashboardComponent({
       connected: connectedPlatformSlugs,
       reconnect: reconnectPlatformSlugs,
       readFailed: Boolean(integrationsError),
+      listState: integrationsListState,
     }),
-    [connectedPlatformSlugs, reconnectPlatformSlugs, integrationsError]
+    [connectedPlatformSlugs, reconnectPlatformSlugs, integrationsError, integrationsListState]
   );
   const actionableThreads = queueCounts.needsResponse;
   const connectedPlatformsCount = connectedPlatformSlugs.length;
