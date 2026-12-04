@@ -58,18 +58,22 @@ export function resolveDailyCap(companySetting: unknown): number {
  * The REVISED daily allowance (round32 OWNER-BRIEF section 10, Package G, 2026-12-03; supersedes the 300/600 company
  * cap of the never-applied 20270316000040). The database is the authority (20270316000050 salesnav_allowance_limits /
  * salesnav_allowance_reserve): free LinkedIn account 0; unverified 0; an eligible Sales Navigator account the policy
- * default (150) up to the Super Admin's max, never above the ABSOLUTE ceiling 200; the company allowance is the SUM of
- * its eligible accounts' allocations, capped by its entitlement. These constants mirror it for display and validation.
+ * default - 200 when no policy row is in force (owner 2026-12-04) - up to the Super Admin's max, never above the
+ * ABSOLUTE ceiling 200; the company allowance is the SUM of its eligible accounts' allocations, capped by its
+ * entitlement, and 0 with no (or a revoked) entitlement (owner 2026-12-04, fail closed: company_not_entitled).
+ * These constants mirror it for display and validation.
  * Internal limits only: they authorise nothing, and any provider restriction takes precedence.
  */
-export const DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE = 150;
+/** Owner 2026-12-04: "200 contacts per account per day" when no central policy row is in force. */
+export const DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE = 200;
 export const SALESNAV_ACCOUNT_DAILY_CEILING = 200;
 /** The ONE unit the allowance counts: leads reserved for import. Search pages and profile views are not this unit. */
 export const SALESNAV_ALLOWANCE_UNIT = 'imported_lead' as const;
 /** G-3 (owner decision 2026-12-04): the ONLY subscription-eligibility mechanism - Super Admin seat evidence. */
 export const SALESNAV_ELIGIBILITY_MECHANISM = 'super_admin_seat_evidence' as const;
 /** Why the database granted 0 (salesnav_allowance_reserve.refusal). Only 'exhausted' is today's limit. */
-export const SALESNAV_ALLOWANCE_REFUSALS = ['exhausted', 'not_owner', 'company_suspended', 'account_suspended', 'not_eligible', 'eligibility_expired'] as const;
+export const SALESNAV_ALLOWANCE_REFUSALS = ['exhausted', 'not_owner', 'company_not_entitled', 'company_suspended',
+  'account_suspended', 'not_eligible', 'eligibility_expired'] as const;
 export type SalesNavAllowanceRefusal = (typeof SALESNAV_ALLOWANCE_REFUSALS)[number];
 
 /** A run id (uuid in the database); the same charset the popup accepts. */

@@ -3,7 +3,8 @@
  *
  * G-4 (owner decision 2026-12-04): the minimal Super Admin panel for Sales Navigator SEAT EVIDENCE - the only way an
  * account becomes eligible. Per company: every linked LinkedIn member (opaque id), its eligibility state, expiry and
- * evidence reference; record / renew (a reference + an expiry) and revoke. The server resolves the Super Admin role
+ * evidence reference; record / renew (a reference + an expiry) and revoke. Owner 2026-12-04: also the COMPANY
+ * entitlement (set / update / revoke) - without one the company reads nothing. The server resolves the Super Admin role
  * from the session; this page sends no role. Seat evidence is NOT provider authorisation: legal stops still apply.
  */
 
@@ -17,10 +18,13 @@ type Member = {
 };
 const STATE_COLOR: Record<Member['state'], string> = { verified: '#16794a', unverified: '#666', expired: '#9a6b00', unreadable: '#9a1f1f' };
 const API = '/api/super-admin/salesnav-seat-evidence';
+type Entitlement = { state: 'entitled' | 'not_entitled' | 'unreadable'; entitlementDaily: number | null; suspended: boolean };
 
 export default function SalesNavSeatEvidencePage() {
   const [companyId, setCompanyId] = useState('');
   const [members, setMembers] = useState<Member[] | null>(null);
+  const [entitlement, setEntitlement] = useState<Entitlement | null>(null);
+  const [entDraft, setEntDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [ref, setRef] = useState<Record<string, string>>({});
@@ -31,8 +35,9 @@ export default function SalesNavSeatEvidencePage() {
     try {
       const res = await apiFetch(`${API}?companyId=${encodeURIComponent(companyId.trim())}`);
       const json = await res.json();
-      if (!res.ok) { setMembers(null); setError(json.error ?? `HTTP ${res.status}`); return; }   // never "no members" on a failure
+      if (!res.ok) { setMembers(null); setEntitlement(null); setError(json.error ?? `HTTP ${res.status}`); return; }   // never "no members" on a failure
       setMembers(json.members ?? []);
+      setEntitlement(json.entitlement ?? null);
     } catch (e) { setMembers(null); setError((e as Error)?.message ?? 'load failed'); }
   }, [companyId]);
 
@@ -47,6 +52,20 @@ export default function SalesNavSeatEvidencePage() {
       });
       const json = await res.json();
       if (!res.ok) setError(`${memberId}: ${json.error ?? `HTTP ${res.status}`}`);
+      await load();
+    } catch (e) { setError((e as Error)?.message ?? 'action failed'); }
+    finally { setBusy(null); }
+  };
+
+  const entitlementAct = async (action: 'set_entitlement' | 'revoke_entitlement') => {
+    setBusy('company'); setError(null);
+    try {
+      const res = await apiFetch(API, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ companyId: companyId.trim(), action, ...(action === 'set_entitlement' ? { entitlementDaily: Number(entDraft) } : {}) }),
+      });
+      const json = await res.json();
+      if (!res.ok) setError(`company: ${json.error ?? `HTTP ${res.status}`}`);
       await load();
     } catch (e) { setError((e as Error)?.message ?? 'action failed'); }
     finally { setBusy(null); }
@@ -67,6 +86,22 @@ export default function SalesNavSeatEvidencePage() {
         <button onClick={load} disabled={!companyId.trim()} style={{ padding: '6px 12px', borderRadius: 6 }}>Load members</button>
       </div>
       {error && <p style={{ color: '#9a1f1f' }}>Error: {error}</p>}
+      {entitlement && (
+        <div style={{ border: '1px solid #e3e3e8', borderRadius: 8, padding: 12, margin: '12px 0' }}>
+          <strong>Company entitlement</strong>{' '}
+          <span style={{ color: entitlement.state === 'entitled' ? '#16794a' : '#9a1f1f', fontWeight: 600 }}>
+            {entitlement.state === 'entitled' ? `${entitlement.entitlementDaily} contacts per day${entitlement.suspended ? ' (suspended)' : ''}` : 'not entitled - this company reads nothing'}
+          </span>
+          <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
+            <input type="number" min={0} max={100000} placeholder="contacts per day" value={entDraft} onChange={(e) => setEntDraft(e.target.value)}
+              style={{ width: 160, padding: '4px 8px' }} />
+            <button disabled={busy === 'company' || entDraft.trim() === ''} onClick={() => entitlementAct('set_entitlement')}>
+              {entitlement.state === 'entitled' ? 'Update' : 'Set'} entitlement
+            </button>
+            <button disabled={busy === 'company' || entitlement.state !== 'entitled'} onClick={() => entitlementAct('revoke_entitlement')}>Revoke entitlement</button>
+          </div>
+        </div>
+      )}
       {members && members.length === 0 && <p>This company has no linked Sales Navigator accounts.</p>}
       {members && members.length > 0 && (
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>

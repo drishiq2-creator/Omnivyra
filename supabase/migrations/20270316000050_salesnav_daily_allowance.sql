@@ -9,13 +9,15 @@
 --  - eligibility = Super Admin SEAT EVIDENCE only (owner decision 2026-12-04, G review G-3): a record per (company,
 --    member) with mechanism 'super_admin_seat_evidence', verified_by, an evidence REFERENCE, verified_at and expires_at;
 --  - a free LinkedIn account has no seat evidence: 0, never extracts;
---  - an eligible Sales Navigator account: default 150 per UTC day; ABSOLUTE per-account ceiling 200 (CHECK);
+--  - an eligible Sales Navigator account: no central policy row -> 200 contacts (imported leads) per UTC day (owner
+--    2026-12-04); an explicit policy row keeps its own default / max; ABSOLUTE per-account ceiling 200 (CHECK);
 --  - no record, a revoked record or expires_at <= now(): 0 (fail closed); nothing reports verified without a valid one;
 --  - the Super Admin sets the central policy (default and max per provider / product / eligibility category) within
 --    the approved bounds (CHECK 0 <= default <= max <= 200; the free category's max is 0), effective-dated;
 --  - the Company Admin sets per-account allocations within [0 .. the policy max] (the database applies least());
 --  - the COMPANY daily allowance = the SUM of its eligible, unsuspended, OWNED accounts' effective allocations, capped
---    by the company's subscription entitlement when one is set;
+--    by the company's subscription entitlement; NO entitlement row (or a revoked one) = 0 (owner 2026-12-04, fail
+--    closed: company_not_entitled);
 --  - an account can NEVER exceed its own allocation, even when other accounts leave theirs unused;
 --  - suspension (company or account) gives 0.
 --  These are INTERNAL commercial / resource limits. They authorise nothing: the tenant flags, the legal stops, TPIG,
@@ -54,7 +56,7 @@
 -- apply, then deploy off-peak with every Sales Navigator transport paused (the legal stop is in force today) until the
 -- old instances are gone. Revoking 074's EXECUTE would close the window but stop every old process; NOT done here.
 --
--- Additive only: seven new tables, six new functions (three of them trigger functions), seven triggers. 074 objects are
+-- Additive only: seven new tables, eight new functions (four of them trigger functions), seven triggers. 074 objects are
 -- NOT changed. The service writes these with a SERVER-RESOLVED actor (G-2: allowanceActor.ts), never a caller's role.
 -- No person data: organization id, opaque canonical member id (074), counts, actor uuids.
 -- ============================================================================
@@ -108,7 +110,7 @@ END
 $preflight$;
 
 -- 1. the CENTRAL POLICY (Super Admin). Effective-dated and append-only: the row with the latest effective_from <= now()
---    for (provider, product, category) is in force; none -> the built-in owner default (150 / 200; free 0 / 0).
+--    for (provider, product, category) is in force; none -> the owner default (200 / 200, owner 2026-12-04; free 0 / 0).
 CREATE TABLE IF NOT EXISTS public.salesnav_allowance_policy (   -- the preflight already refused existing objects
   provider             text        NOT NULL CONSTRAINT salesnav_allowance_policy_provider CHECK (provider = 'linkedin'),
   product              text        NOT NULL CONSTRAINT salesnav_allowance_policy_product CHECK (product = 'sales_navigator'),
@@ -128,27 +130,31 @@ CREATE TABLE IF NOT EXISTS public.salesnav_allowance_policy (   -- the preflight
 );
 COMMENT ON TABLE public.salesnav_allowance_policy IS
   'Sales Navigator central allowance policy (Super Admin), effective-dated, append-only. Bounds 0 <= default <= max <= '
-  '200; free accounts max 0. No row in force = the owner default (sales_navigator 150/200). Internal limit only: it '
+  '200; free accounts max 0. No row in force = the owner default (sales_navigator 200/200, owner 2026-12-04). Internal limit only: it '
   'authorises nothing.';
 
--- 2. the COMPANY (Super Admin): subscription entitlement (NULL = none set) and suspension. Current state, one row.
+-- 2. the COMPANY (Super Admin): subscription entitlement and suspension. Current state, one row. Owner 2026-12-04: NO
+--    row, or a REVOKED one, means the company is NOT ENTITLED - it reads nothing (fail closed, company_not_entitled).
 CREATE TABLE IF NOT EXISTS public.salesnav_company_allowance (   -- the preflight already refused existing objects
   organization_id   uuid        NOT NULL
     CONSTRAINT salesnav_company_allowance_org_fk REFERENCES public.companies (id) ON DELETE CASCADE,
   provider          text        NOT NULL CONSTRAINT salesnav_company_allowance_provider CHECK (provider = 'linkedin'),
   product           text        NOT NULL CONSTRAINT salesnav_company_allowance_product CHECK (product = 'sales_navigator'),
-  entitlement_daily integer     NULL
-    CONSTRAINT salesnav_company_allowance_entitlement_bounds CHECK (entitlement_daily IS NULL OR (entitlement_daily >= 0 AND entitlement_daily <= 100000)),
+  entitlement_daily integer     NOT NULL
+    CONSTRAINT salesnav_company_allowance_entitlement_bounds CHECK (entitlement_daily >= 0 AND entitlement_daily <= 100000),
   suspended         boolean     NOT NULL DEFAULT false,
   effective_from    timestamptz NOT NULL DEFAULT now(),
   updated_by        uuid        NOT NULL,
   actor_role        text        NOT NULL CONSTRAINT salesnav_company_allowance_actor CHECK (actor_role = 'super_admin'),
   updated_at        timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT salesnav_company_allowance_pkey PRIMARY KEY (organization_id, provider, product)
+  revoked_at        timestamptz NULL,
+  revoked_by        uuid        NULL,
+  CONSTRAINT salesnav_company_allowance_pkey PRIMARY KEY (organization_id, provider, product),
+  CONSTRAINT salesnav_company_allowance_revoke_pair CHECK ((revoked_at IS NULL) = (revoked_by IS NULL))
 );
 COMMENT ON TABLE public.salesnav_company_allowance IS
-  'Sales Navigator company entitlement (daily, NULL = none) and suspension, set by a Super Admin. The company '
-  'allowance is the sum of its eligible accounts'' allocations, capped by entitlement_daily when set.';
+  'Sales Navigator company entitlement (daily) and suspension, set by a Super Admin. No row or a revoked row = NOT '
+  'entitled (0, fail closed). Entitled: the sum of its eligible accounts'' allocations, capped by entitlement_daily.';
 
 -- 3. the ACCOUNT: allocation (Company Admin of the owning company / Super Admin, 0..200; NULL = the policy default) and
 --    suspension. Current state, one row per (company, member). It carries NO eligibility: that is 3b, seat evidence.
@@ -273,6 +279,26 @@ BEGIN
 END
 $fn$;
 
+-- company: effective_from / updated_at from the server clock; revoked_at stamped when revoked_by is set, cleared with it
+CREATE FUNCTION public.salesnav_company_stamp_trg() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $fn$
+BEGIN
+  NEW.effective_from := now();
+  NEW.updated_at := now();
+  IF NEW.revoked_by IS NULL THEN
+    NEW.revoked_at := NULL;
+  ELSIF TG_OP = 'INSERT' OR OLD.revoked_by IS NULL THEN
+    NEW.revoked_at := now();
+  ELSE
+    NEW.revoked_at := OLD.revoked_at;
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+
 -- eligibility: verified_at is stamped on a (re)record - a new reference or expiry - which also clears a revoke; revoked_at
 -- is stamped when revoked_by is set. Both from the server clock.
 CREATE FUNCTION public.salesnav_eligibility_stamp_trg() RETURNS trigger
@@ -320,7 +346,7 @@ END
 $fn$;
 
 CREATE TRIGGER salesnav_company_allowance_stamp BEFORE INSERT OR UPDATE ON public.salesnav_company_allowance
-  FOR EACH ROW EXECUTE FUNCTION public.salesnav_allowance_stamp_trg();
+  FOR EACH ROW EXECUTE FUNCTION public.salesnav_company_stamp_trg();
 CREATE TRIGGER salesnav_account_allowance_stamp BEFORE INSERT OR UPDATE ON public.salesnav_account_allowance
   FOR EACH ROW EXECUTE FUNCTION public.salesnav_allowance_stamp_trg();
 CREATE TRIGGER salesnav_allowance_policy_audit AFTER INSERT OR UPDATE OR DELETE ON public.salesnav_allowance_policy
@@ -382,8 +408,8 @@ RETURNS TABLE (
   eligibility          text,     -- 'verified' | 'expired' | 'unverified' (no record, or revoked) - seat evidence only
   member_allowance     integer,  -- 0..200
   company_allowance    integer,  -- the aggregate, capped by the entitlement
-  entitlement_daily    integer,  -- NULL = none set
-  refusal              text      -- NULL, or why member_allowance is 0: not_owner | company_suspended | account_suspended | not_eligible | eligibility_expired
+  entitlement_daily    integer,  -- NULL = not entitled (no row, or revoked)
+  refusal              text      -- NULL, or why member_allowance is 0: not_owner | company_not_entitled | company_suspended | account_suspended | not_eligible | eligibility_expired
 )
 LANGUAGE plpgsql
 STABLE
@@ -392,22 +418,23 @@ SET search_path = pg_catalog, public, pg_temp
 AS $fn$
 DECLARE
   v_sn_default integer; v_sn_max integer;
-  v_company record; v_acct record; v_elig record; v_owned boolean;
+  v_company record; v_acct record; v_elig record; v_owned boolean; v_entitled boolean;
   v_sum bigint; v_member integer; v_company_allow integer; v_refusal text := NULL; v_cat text;
 BEGIN
   IF p_organization_id IS NULL OR p_member_id IS NULL OR p_member_id !~ '^ACoAA[A-Za-z0-9_-]{10,80}$' THEN
     RAISE EXCEPTION 'salesnav_allowance_limits: invalid arguments' USING ERRCODE = '22023';
   END IF;
-  -- the policy in force for eligible Sales Navigator accounts (none -> the owner default 150 / 200)
+  -- the policy in force for eligible Sales Navigator accounts. Owner 2026-12-04: NO row -> 200 contacts per account per
+  -- day (default 200, max 200); an explicit row keeps its own values (bounded 0 <= default <= max <= 200 by CHECK).
   SELECT p.default_daily, p.max_daily INTO v_sn_default, v_sn_max
     FROM public.salesnav_allowance_policy p
    WHERE p.provider = 'linkedin' AND p.product = 'sales_navigator' AND p.eligibility_category = 'sales_navigator'
      AND p.effective_from <= now()
    ORDER BY p.effective_from DESC LIMIT 1;
-  v_sn_default := coalesce(v_sn_default, 150);
+  v_sn_default := coalesce(v_sn_default, 200);
   v_sn_max := least(coalesce(v_sn_max, 200), 200);
 
-  SELECT c.entitlement_daily, c.suspended INTO v_company
+  SELECT c.entitlement_daily, c.suspended, c.revoked_at INTO v_company
     FROM public.salesnav_company_allowance c
    WHERE c.organization_id = p_organization_id AND c.provider = 'linkedin' AND c.product = 'sales_navigator';
 
@@ -421,9 +448,11 @@ BEGIN
    WHERE e.organization_id = p_organization_id AND e.provider = 'linkedin' AND e.product = 'sales_navigator'
      AND e.mechanism = 'super_admin_seat_evidence' AND e.revoked_at IS NULL AND e.expires_at > now()
      AND NOT coalesce(a.suspended, false);
-  v_company_allow := CASE WHEN coalesce(v_company.suspended, false) THEN 0
-                          WHEN v_company.entitlement_daily IS NOT NULL THEN least(v_sum, v_company.entitlement_daily)::integer
-                          ELSE least(v_sum, 1000000)::integer END;
+  -- owner 2026-12-04: no entitlement row, or a revoked one -> NOT entitled -> 0 (fail closed; was: uncapped aggregate)
+  v_entitled := v_company.entitlement_daily IS NOT NULL AND v_company.revoked_at IS NULL;
+  v_company_allow := CASE WHEN NOT v_entitled THEN 0
+                          WHEN coalesce(v_company.suspended, false) THEN 0
+                          ELSE least(v_sum, v_company.entitlement_daily)::integer END;
 
   SELECT EXISTS (SELECT 1 FROM public.salesnav_member_owner o
                   WHERE o.member_id = p_member_id AND o.organization_id = p_organization_id) INTO v_owned;
@@ -442,6 +471,7 @@ BEGIN
                 ELSE 'verified' END;
 
   IF NOT v_owned THEN v_refusal := 'not_owner';
+  ELSIF NOT v_entitled THEN v_refusal := 'company_not_entitled';
   ELSIF coalesce(v_company.suspended, false) THEN v_refusal := 'company_suspended';
   ELSIF coalesce(v_acct.suspended, false) THEN v_refusal := 'account_suspended';
   ELSIF v_cat = 'expired' THEN v_refusal := 'eligibility_expired';
@@ -450,7 +480,7 @@ BEGIN
   v_member := CASE WHEN v_refusal IS NOT NULL THEN 0
                    ELSE least(coalesce(v_acct.daily_allocation, v_sn_default), v_sn_max, 200) END;
 
-  RETURN QUERY SELECT v_cat, v_member, v_company_allow, v_company.entitlement_daily, v_refusal;
+  RETURN QUERY SELECT v_cat, v_member, v_company_allow, CASE WHEN v_entitled THEN v_company.entitlement_daily END, v_refusal;
 END
 $fn$;
 
@@ -473,7 +503,7 @@ RETURNS TABLE (
   company_allowance integer,
   company_consumed  integer,
   company_remaining integer,
-  refusal           text       -- NULL on a grant/replay; exhausted | not_owner | company_suspended | account_suspended | not_eligible | eligibility_expired
+  refusal           text       -- NULL on a grant/replay; exhausted | not_owner | company_not_entitled | company_suspended | account_suspended | not_eligible | eligibility_expired
 )
 LANGUAGE plpgsql
 SECURITY INVOKER
@@ -648,6 +678,7 @@ REVOKE ALL ON FUNCTION public.salesnav_allowance_status(uuid, text, date) FROM P
 REVOKE ALL ON FUNCTION public.salesnav_allowance_reconcile(uuid, date) FROM PUBLIC, anon, authenticated, authenticator, service_role;
 REVOKE ALL ON FUNCTION public.salesnav_allowance_stamp_trg() FROM PUBLIC, anon, authenticated, authenticator, service_role;
 REVOKE ALL ON FUNCTION public.salesnav_eligibility_stamp_trg() FROM PUBLIC, anon, authenticated, authenticator, service_role;
+REVOKE ALL ON FUNCTION public.salesnav_company_stamp_trg() FROM PUBLIC, anon, authenticated, authenticator, service_role;
 REVOKE ALL ON FUNCTION public.salesnav_allowance_config_audit_trg() FROM PUBLIC, anon, authenticated, authenticator, service_role;
 GRANT EXECUTE ON FUNCTION public.salesnav_allowance_limits(uuid, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.salesnav_allowance_reserve(uuid, text, date, integer, text, text) TO service_role;
@@ -755,7 +786,7 @@ BEGIN
   END LOOP;
 
   -- the trigger functions: nobody but the owner may EXECUTE them; the audit writer is DEFINER with a pinned path
-  FOREACH f IN ARRAY ARRAY['public.salesnav_allowance_stamp_trg()', 'public.salesnav_eligibility_stamp_trg()',
+  FOREACH f IN ARRAY ARRAY['public.salesnav_allowance_stamp_trg()', 'public.salesnav_eligibility_stamp_trg()', 'public.salesnav_company_stamp_trg()',
                            'public.salesnav_allowance_config_audit_trg()'] LOOP
     v_fn := to_regprocedure(f);
     IF v_fn IS NULL THEN RAISE EXCEPTION 'SNDA postcondition: % is missing', f; END IF;

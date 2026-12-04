@@ -69,7 +69,7 @@ export const CANONICAL_API_ROUTES: ReadonlyArray<RouteRegistryEntry> = [
   { key: 'api.super_admin.companies',  path: '/api/super-admin/companies',         domain: 'super_admin', lifecycle: 'canonical', description: 'Companies list/admin.' },
   { key: 'api.super_admin.users',      path: '/api/super-admin/users',             domain: 'super_admin', lifecycle: 'canonical', description: 'Users management.' },
   { key: 'api.super_admin.audit_logs', path: '/api/super-admin/audit-logs',        domain: 'super_admin', lifecycle: 'canonical', description: 'Platform audit log read.' },
-  { key: 'api.super_admin.salesnav_seat_evidence', path: '/api/super-admin/salesnav-seat-evidence', domain: 'super_admin', lifecycle: 'canonical', description: 'Sales Navigator seat evidence: list / record / renew / revoke (Super Admin, server-resolved).' },
+  { key: 'api.super_admin.salesnav_seat_evidence', path: '/api/super-admin/salesnav-seat-evidence', domain: 'super_admin', lifecycle: 'canonical', description: 'Sales Navigator seat evidence (list / record / renew / revoke) and company entitlement (set / revoke); Super Admin, server-resolved.' },
 
   // ── Super-admin compatibility (env-credential mint) ───────────────────
   { key: 'api.super_admin.login',      path: '/api/super-admin/login',             domain: 'super_admin', lifecycle: 'compatibility', canonicalKey: 'api.auth.sync_supabase', notes: 'Env-credential bridge mint. Wave 3 deletes once canonical bootstrap exercised.' },

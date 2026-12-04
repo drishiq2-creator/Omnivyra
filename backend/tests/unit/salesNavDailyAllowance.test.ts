@@ -628,7 +628,7 @@ describe('20270316000050 salesnav_daily_allowance: file, rollback, reservation; 
     expect(lim).toMatch(/v_sn_default := coalesce\(v_sn_default, 200\);/);
     expect(lim).not.toMatch(/coalesce\(v_sn_default, 150\)/);
     expect(lim).toMatch(/v_refusal := 'company_not_entitled'/);
-    expect(lim).toMatch(/v_company\.revoked_at IS NOT NULL/);
+    expect(lim).toMatch(/v_entitled := v_company\.entitlement_daily IS NOT NULL AND v_company\.revoked_at IS NULL;/);
     const t = sql.slice(sql.indexOf('CREATE TABLE IF NOT EXISTS public.salesnav_company_allowance ('), sql.indexOf('COMMENT ON TABLE public.salesnav_company_allowance'));
     expect(t).toMatch(/entitlement_daily integer\s+NOT NULL/);
     expect(t).toMatch(/salesnav_company_allowance_revoke_pair CHECK \(\(revoked_at IS NULL\) = \(revoked_by IS NULL\)\)/);

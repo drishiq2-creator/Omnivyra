@@ -5,7 +5,7 @@
 --
 -- ORDER: deploy code that no longer calls salesnav_allowance_reserve / salesnav_allowance_status FIRST. Code that still
 -- calls them grants 0 once the functions are gone (fail-closed: every Sales Navigator read stops), never more.
--- LOSSY: the central policy, every company entitlement / suspension, every seat-evidence record, every allocation /
+-- LOSSY: the central policy, every company entitlement / suspension / revoke, every seat-evidence record, every allocation /
 -- suspension, the configuration AUDIT HISTORY, the reservation ledger and today's company counts are erased. A
 -- re-apply starts every account as 'unverified' (0). Run it with every Sales Navigator transport switched OFF.
 --
@@ -91,6 +91,7 @@ DROP TABLE IF EXISTS public.salesnav_allowance_config_audit;
 DROP FUNCTION IF EXISTS public.salesnav_allowance_config_audit_trg();
 DROP FUNCTION IF EXISTS public.salesnav_allowance_stamp_trg();
 DROP FUNCTION IF EXISTS public.salesnav_eligibility_stamp_trg();
+DROP FUNCTION IF EXISTS public.salesnav_company_stamp_trg();
 
 DO $verify$
 DECLARE t text;
@@ -105,7 +106,8 @@ BEGIN
      OR to_regprocedure('public.salesnav_allowance_reconcile(uuid, date)') IS NOT NULL
      OR to_regprocedure('public.salesnav_allowance_config_audit_trg()') IS NOT NULL
      OR to_regprocedure('public.salesnav_allowance_stamp_trg()') IS NOT NULL
-     OR to_regprocedure('public.salesnav_eligibility_stamp_trg()') IS NOT NULL THEN
+     OR to_regprocedure('public.salesnav_eligibility_stamp_trg()') IS NOT NULL
+     OR to_regprocedure('public.salesnav_company_stamp_trg()') IS NOT NULL THEN
     RAISE EXCEPTION 'SNDA rollback postcondition: a salesnav_allowance function still exists';
   END IF;
   IF to_regprocedure('public.salesnav_consume_daily_quota(uuid, text, date, integer, integer)') IS NULL

@@ -3,10 +3,13 @@
  * Sales Navigator subscription mechanism). Nothing else writes eligibility, so without this no account can read.
  *
  *   GET  /api/super-admin/salesnav-seat-evidence?companyId=<uuid>
- *        -> { members: [{ memberId, state, verifiedAt, expiresAt, evidenceRef, dailyAllocation, suspended }] }
+ *        -> { members: [{ memberId, state, verifiedAt, expiresAt, evidenceRef, dailyAllocation, suspended }],
+ *             entitlement: { state: entitled | not_entitled | unreadable, entitlementDaily, suspended } }
  *   POST /api/super-admin/salesnav-seat-evidence
  *        { companyId, memberId, action: 'record' | 'renew' | 'revoke', evidenceRef?, expiresAt? }
  *        -> { ok: true, eligibility: { state, mechanism, verifiedAt, expiresAt } }
+ *        { companyId, action: 'set_entitlement', entitlementDaily } | { companyId, action: 'revoke_entitlement' }
+ *        -> { ok: true, entitlement }   (owner 2026-12-04: no entitlement = the company reads nothing, fail closed)
  *
  * Super Admin ONLY, resolved on the SERVER from the session (G-2, allowanceActor.resolveAllowanceActor over the
  * existing role lookup); a role anywhere in the request is ignored. memberId is the opaque canonical LinkedIn id (no
@@ -17,7 +20,8 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireAdminRateLimit } from '../../services/requestAccessService';
 import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
 import {
-  listSeatEligibility, readMemberSubscriptionEligibility, recordSeatEvidence, revokeSeatEvidence,
+  listSeatEligibility, readCompanyEntitlement, readMemberSubscriptionEligibility, recordSeatEvidence, revokeCompanyEntitlement,
+  revokeSeatEvidence, setCompanyAllowance,
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
 import type { SalesNavStoreDeps } from '../../services/salesNav/store';
@@ -46,7 +50,20 @@ export async function seatEvidenceHandler(req: NextApiRequest, res: NextApiRespo
   if (req.method === 'GET') {
     const members = await listSeatEligibility(companyId, store);
     if (members === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
-    return res.status(200).json({ members });
+    const entitlement = await readCompanyEntitlement(companyId, store);
+    if (entitlement.state === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+    return res.status(200).json({ members, entitlement });
+  }
+
+  // the COMPANY entitlement (no member): set / update, or revoke - the same resolved Super Admin, audited by the database
+  if (body.action === 'set_entitlement' || body.action === 'revoke_entitlement') {
+    const e = body.action === 'set_entitlement'
+      ? (typeof body.entitlementDaily === 'number'
+        ? await setCompanyAllowance(actor, { organizationId: companyId, entitlementDaily: body.entitlementDaily }, store)
+        : { ok: false as const, error: 'OUT_OF_BOUNDS' as const })
+      : await revokeCompanyEntitlement(actor, { organizationId: companyId }, store);
+    if (e.ok !== true) return res.status(STATUS[e.error] ?? 500).json({ error: e.error });
+    return res.status(200).json({ ok: true, entitlement: await readCompanyEntitlement(companyId, store) });
   }
 
   const memberId = canonicalMemberId(body.memberId);

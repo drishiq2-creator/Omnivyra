@@ -5,7 +5,7 @@ import { seatEvidenceHandler } from '../../../backend/apiHandlers/salesNav/seatE
 
 /**
  * G-4: Super Admin Sales Navigator SEAT EVIDENCE - record / renew / revoke eligibility for (company, member) and list a
- * company's members with their state and expiry. Two independent server-side checks, both from the session:
+ * company's members with their state and expiry; owner 2026-12-04: also set / revoke the COMPANY entitlement. Two independent server-side checks, both from the session:
  *   1. requireSuperAdminUser (the platform gate: canonical identity + an ACTIVE SUPER_ADMIN membership) - first,
  *      before anything is read or written;
  *   2. the handler's resolveAllowanceActor (G-2), which mints the actor the writes and the audit carry.

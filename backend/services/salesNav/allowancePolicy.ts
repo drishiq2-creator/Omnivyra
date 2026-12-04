@@ -5,7 +5,7 @@
  * WHO may change WHAT (checked here; the database additionally bounds every value by CHECK and audits every change
  * through a SECURITY DEFINER trigger - who, role, when, old -> new):
  *   central policy (default / max per provider, product, eligibility category; effective-dated)   Super Admin
- *   company entitlement (daily, NULL = none) and company suspension                              Super Admin
+ *   company entitlement (daily; REQUIRED - none or revoked = 0) set / revoke, and company suspension   Super Admin
  *   seat evidence (eligibility: record / renew / revoke, a REFERENCE + expiry; G-3)              Super Admin
  *   account allocation (0 .. the policy max, never above the absolute 200)                        Company Admin of the OWNING company / Super Admin
  *   account suspension                                                                            Company Admin of the OWNING company / Super Admin
@@ -72,6 +72,7 @@ export async function currentPolicyMax(deps: SalesNavStoreDeps = {}): Promise<{ 
     if (!Number.isFinite(t) || t > now) continue;
     if (!best || t > Date.parse(String(best.effective_from))) best = x;
   }
+  // owner 2026-12-04: no row in force -> 200 contacts per account per day (default = max = the ceiling 200)
   if (!best) return { defaultDaily: DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, maxDaily: SALESNAV_ACCOUNT_DAILY_CEILING };
   if (!isInt(best.default_daily, 0, 200) || !isInt(best.max_daily, 0, 200)) return 'unreadable';
   return { defaultDaily: best.default_daily, maxDaily: Math.min(best.max_daily, SALESNAV_ACCOUNT_DAILY_CEILING) };
@@ -124,18 +125,22 @@ export async function setCentralPolicy(
   } catch { return fail('WRITE_FAILED'); }
 }
 
-/** Super Admin: the company's daily entitlement (null = none) and/or suspension. Only the given fields change. */
+/**
+ * Super Admin: SET / update the company's daily entitlement (owner 2026-12-04: required - no row means NOT entitled,
+ * 0, fail closed) and/or its suspension. The first write must set an entitlement; setting one clears a revoke.
+ */
 export async function setCompanyAllowance(
   actor: AllowanceActor,
-  input: { organizationId: string; entitlementDaily?: number | null; suspended?: boolean },
+  input: { organizationId: string; entitlementDaily?: number; suspended?: boolean },
   deps: SalesNavStoreDeps = {},
 ): Promise<AllowanceResult> {
   if (!okActor(actor) || actor.role !== 'super_admin') return fail('FORBIDDEN');
   if (typeof input.organizationId !== 'string' || !input.organizationId) return fail('INVALID');
   const patch: Record<string, unknown> = {};
   if (input.entitlementDaily !== undefined) {
-    if (input.entitlementDaily !== null && !isInt(input.entitlementDaily, 0, MAX_SALESNAV_COMPANY_ENTITLEMENT)) return fail('OUT_OF_BOUNDS');
+    if (!isInt(input.entitlementDaily, 0, MAX_SALESNAV_COMPANY_ENTITLEMENT)) return fail('OUT_OF_BOUNDS');
     patch.entitlement_daily = input.entitlementDaily;
+    patch.revoked_at = null; patch.revoked_by = null;            // a (re)set entitlement is in force again
   }
   if (input.suspended !== undefined) {
     if (typeof input.suspended !== 'boolean') return fail('INVALID');
@@ -147,12 +152,56 @@ export async function setCompanyAllowance(
     const existing = rows(await table(COMPANY).select('organization_id').eq('organization_id', input.organizationId)
       .eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
     if (!existing) return fail('UNREADABLE');
+    if (!existing.length && patch.entitlement_daily === undefined) return fail('INVALID');   // no row: an entitlement is required
     const r = existing.length
       ? await table(COMPANY).update({ ...patch, ...stamp(actor) }).eq('organization_id', input.organizationId)
         .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
-      : await table(COMPANY).insert({ organization_id: input.organizationId, provider: PROVIDER, product: PRODUCT, ...patch, ...stamp(actor) }) as DbResult;
+      : await table(COMPANY).insert({ organization_id: input.organizationId, provider: PROVIDER, product: PRODUCT, suspended: false,
+        revoked_at: null, revoked_by: null, ...patch, ...stamp(actor) }) as DbResult;
     return r.error ? fail('WRITE_FAILED') : { ok: true };
   } catch { return fail('WRITE_FAILED'); }
+}
+
+/** Super Admin: REVOKE the company's entitlement (the row stays, audited; the company reads nothing - fail closed). */
+export async function revokeCompanyEntitlement(
+  actor: AllowanceActor, input: { organizationId: string }, deps: SalesNavStoreDeps = {},
+): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' }> {
+  if (!okActor(actor) || actor.role !== 'super_admin') return fail('FORBIDDEN');
+  if (typeof input.organizationId !== 'string' || !input.organizationId) return fail('INVALID');
+  const table = deps.table ?? ownedDbTable;
+  const now = (deps.now ?? (() => new Date()))().toISOString();
+  try {
+    const existing = rows(await table(COMPANY).select('organization_id').eq('organization_id', input.organizationId)
+      .eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
+    if (!existing) return fail('UNREADABLE');
+    if (!existing.length) return { ok: false, error: 'NO_RECORD' };
+    const r = await table(COMPANY).update({ revoked_at: now, revoked_by: actor.userId, ...stamp(actor) })
+      .eq('organization_id', input.organizationId).eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult;
+    return r.error ? fail('WRITE_FAILED') : { ok: true };
+  } catch { return fail('WRITE_FAILED'); }
+}
+
+export interface CompanyEntitlement {
+  readonly state: 'entitled' | 'not_entitled' | 'unreadable';
+  readonly entitlementDaily: number | null;
+  readonly suspended: boolean;
+}
+/**
+ * The company's entitlement as salesnav_allowance_limits decides it: no row or a revoked row -> 'not_entitled' (the
+ * company reads nothing); a failed read or a malformed value -> 'unreadable' (never entitled).
+ */
+export async function readCompanyEntitlement(org: string, deps: SalesNavStoreDeps = {}): Promise<CompanyEntitlement> {
+  const table = deps.table ?? ownedDbTable;
+  let r: Array<Record<string, unknown>> | null;
+  try {
+    r = rows(await table(COMPANY).select('entitlement_daily, suspended, revoked_at').eq('organization_id', org)
+      .eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
+  } catch { r = null; }
+  if (!r) return { state: 'unreadable', entitlementDaily: null, suspended: false };
+  const row = r[0];
+  if (!row || (row.revoked_at !== null && row.revoked_at !== undefined)) return { state: 'not_entitled', entitlementDaily: null, suspended: false };
+  if (!isInt(row.entitlement_daily, 0, MAX_SALESNAV_COMPANY_ENTITLEMENT)) return { state: 'unreadable', entitlementDaily: null, suspended: false };
+  return { state: 'entitled', entitlementDaily: row.entitlement_daily, suspended: row.suspended === true };
 }
 
 /** Company Admin (own company) / Super Admin: an account's allocation, 0 .. the policy max (null = the policy default). */
