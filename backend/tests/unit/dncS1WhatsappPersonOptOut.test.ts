@@ -94,6 +94,13 @@ jest.mock('../../services/whatsappRateLimiter', () => ({
   getBroadcastChunkStrategy: () => ({ chunkSize: 10, delayMs: 0 }),
 }));
 
+// G-DNC A-1: the page-limit trip must raise the existing platform alert (lib/observability/alerts `sendAlert`).
+const sendAlertSpy = jest.fn(async (..._args: unknown[]) => undefined);
+jest.mock('../../../lib/observability/alerts', () => ({
+  ...(jest.requireActual('../../../lib/observability/alerts') as object),
+  sendAlert: (...args: unknown[]) => sendAlertSpy(...args),
+}));
+
 import { processBatch } from '../../services/whatsappBroadcastService';
 import { loadTenantGovernanceRecords } from '../../services/prospectIdentity/contactGovernanceRepository';
 
@@ -137,6 +144,7 @@ beforeEach(() => {
   db.queries = [];
   db.ignoreGt = false;
   db.maxRows = MAX_ROWS;
+  sendAlertSpy.mockClear();
   fetchCalls.length = 0;
   (global as unknown as { fetch: unknown }).fetch = async (url: string) => {
     fetchCalls.push(String(url));
@@ -222,6 +230,24 @@ describe('G6-1: a PERSON-anchored opt-out blocks a WhatsApp broadcast to that pe
     expect(String(recipient().error_message)).toContain('contact_point_read_failed');
   });
 
+  it('G-DNC A-2: a number that cannot be normalised is BLOCKED (never evaluated with no anchor), nothing reaches fetch', async () => {
+    seed();
+    db.tables.whatsapp_broadcast_recipients[0].encrypted_phone = encrypt('not a number');
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(0);
+    expect(recipient().status).toBe('blocked_governance');
+    expect(String(recipient().error_message)).toContain('recipient number not normalisable');
+    expect(db.queries.some((q) => q.table === 'identity_claims')).toBe(false);   // refused before any lookup
+  });
+
+  it('CONTROL (A-2): a valid number with no claims and no record is still target-checked and sent', async () => {
+    seed();
+    await processBatch('b1', ['r1']);
+    expect(db.queries.some((q) => q.table === 'identity_claims')).toBe(true);
+    expect(fetchCalls).toHaveLength(1);
+    expect(recipient().status).toBe('sent');
+  });
+
   it('CROSS-TENANT: the same number claimed by a person in ANOTHER org is not used; the lookup is tenant-scoped', async () => {
     seed();
     db.tables.identity_claims.push(claim({ organization_id: ORG_B }));
@@ -301,6 +327,26 @@ describe('C-A: the tenant-wide governance read is not truncated at max_rows', ()
     const loaded = await loadTenantGovernanceRecords(ORG, ['whatsapp']);
     expect(loaded.ok).toBe(true);
     expect(loaded.records).toHaveLength(1500);
+  });
+
+  it('G-DNC A-1: more than the page limit -> fails closed AND raises the platform alert with code governance_read_page_limit_exceeded', async () => {
+    db.maxRows = 1;                           // one record per page, so 1001 records need 1001 data pages
+    many(1001, -1);
+    const loaded = await loadTenantGovernanceRecords(ORG, ['whatsapp']);
+    expect(loaded).toMatchObject({ ok: false, error: 'governance_read_page_limit_exceeded' });
+    expect(sendAlertSpy).toHaveBeenCalledTimes(1);
+    const [, , , , context] = sendAlertSpy.mock.calls[0] as unknown[];
+    expect(context).toMatchObject({ code: 'governance_read_page_limit_exceeded', organizationId: ORG });
+    expect(JSON.stringify(sendAlertSpy.mock.calls[0])).not.toContain('+1555');   // never an address
+  });
+
+  it('CONTROL (A-1): just under the limit (999 one-row pages + the empty page) -> complete, no alert', async () => {
+    db.maxRows = 1;
+    many(999, -1);
+    const loaded = await loadTenantGovernanceRecords(ORG, ['whatsapp']);
+    expect(loaded.ok).toBe(true);
+    expect(loaded.records).toHaveLength(999);
+    expect(sendAlertSpy).not.toHaveBeenCalled();
   });
 
   it('the read is tenant-first on every page', async () => {
