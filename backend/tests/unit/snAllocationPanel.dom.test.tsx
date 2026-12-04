@@ -1,0 +1,105 @@
+/**
+ * @jest-environment jsdom
+ *
+ * Gap (a) UI: the Company Admin's per-account allocation control on the Sales Navigator page. Shown ONLY to company
+ * admins (the page's display-only role; the server re-checks with resolveAllowanceActor). It lists each linked account
+ * with its state, allocation, today's use and allowance, and the company cap / entitlement / policy max; an allocation
+ * or a suspension is POSTed to /api/salesnav/allocation. The numbers are the server's; nothing is computed here.
+ */
+import React from 'react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import '@testing-library/jest-dom';
+
+const mockApiFetch = jest.fn();
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { default: SalesNavAllocationPanel } = require('../../../components/prospects/salesnav/allocation/SalesNavAllocationPanel');
+
+const COMPANY = '11111111-2222-4333-8444-555555555555';
+const M1 = 'ACoAAAallocUi0000001';
+const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+const VIEW = {
+  company: { cap: 300, usedToday: 27, entitlementDaily: 300, policyMax: 200, policyDefault: 150 },
+  accounts: [
+    { memberId: M1, state: 'verified', dailyAllocation: 120, suspended: false, allowance: 120, usedToday: 20, refusal: null },
+    { memberId: 'ACoAAAallocUi0000002', state: 'unverified', dailyAllocation: null, suspended: true, allowance: 0, usedToday: 7, refusal: 'account_suspended' },
+  ],
+};
+beforeEach(() => mockApiFetch.mockReset());
+const open = () => fireEvent.click(screen.getByRole('button', { name: 'Show account allocations' }));
+
+it('HIDDEN for a non-admin: renders nothing and calls nothing', () => {
+  const { container } = render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin={false} />);
+  expect(container).toBeEmptyDOMElement();
+  expect(mockApiFetch).not.toHaveBeenCalled();
+});
+
+it('CONTROL (admin): on expand, lists each account (allocation, today\'s use, allowance, state) and the company cap', async () => {
+  mockApiFetch.mockResolvedValueOnce(json(200, VIEW));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  expect(mockApiFetch).not.toHaveBeenCalled();                     // nothing loads until the admin asks
+  open();
+  const company = await screen.findByTestId('allocation-company');
+  expect(mockApiFetch).toHaveBeenCalledWith(`/api/salesnav/allocation?companyId=${COMPANY}`, undefined);
+  expect(company).toHaveTextContent('Company cap today: 300 (27 used)');
+  expect(company).toHaveTextContent('Entitlement: 300 per day');
+  expect(company).toHaveTextContent('Policy: default 150, max 200 per account');
+  const row = screen.getByTestId(`allocation-row-${M1}`);
+  expect(row).toHaveTextContent('verified');
+  expect(row).toHaveTextContent('20 of 120 used today');
+  expect(within(row).getByLabelText('Daily allocation')).toHaveValue(120);
+  const suspended = screen.getByTestId('allocation-row-ACoAAAallocUi0000002');
+  expect(suspended).toHaveTextContent('Suspended');
+  expect(suspended).toHaveTextContent('0 today: suspended by your company');
+});
+
+it('saving POSTs { companyId, memberId, dailyAllocation } and re-reads; an empty field resets to the policy default (null)', async () => {
+  mockApiFetch.mockResolvedValueOnce(json(200, VIEW)).mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW))
+    .mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  const row = await screen.findByTestId(`allocation-row-${M1}`);
+  fireEvent.change(within(row).getByLabelText('Daily allocation'), { target: { value: '90' } });
+  fireEvent.click(within(row).getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(3));
+  expect(mockApiFetch.mock.calls[1][0]).toBe('/api/salesnav/allocation');
+  expect(JSON.parse(mockApiFetch.mock.calls[1][1].body)).toEqual({ companyId: COMPANY, memberId: M1, dailyAllocation: 90 });
+  const row2 = await screen.findByTestId(`allocation-row-${M1}`);
+  fireEvent.change(within(row2).getByLabelText('Daily allocation'), { target: { value: '' } });
+  fireEvent.click(within(row2).getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(5));
+  expect(JSON.parse(mockApiFetch.mock.calls[3][1].body)).toEqual({ companyId: COMPANY, memberId: M1, dailyAllocation: null });
+});
+
+it('suspend / resume POSTs { suspended }', async () => {
+  mockApiFetch.mockResolvedValueOnce(json(200, VIEW)).mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  const row = await screen.findByTestId(`allocation-row-${M1}`);
+  fireEvent.click(within(row).getByRole('button', { name: 'Suspend' }));
+  await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(3));
+  expect(JSON.parse(mockApiFetch.mock.calls[1][1].body)).toEqual({ companyId: COMPANY, memberId: M1, suspended: true });
+});
+
+it('a refused save says why (bounds), and the list is re-read', async () => {
+  mockApiFetch.mockResolvedValueOnce(json(200, VIEW)).mockResolvedValueOnce(json(400, { error: 'OUT_OF_BOUNDS' })).mockResolvedValueOnce(json(200, VIEW));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  const row = await screen.findByTestId(`allocation-row-${M1}`);
+  fireEvent.change(within(row).getByLabelText('Daily allocation'), { target: { value: '500' } });
+  fireEvent.click(within(row).getByRole('button', { name: 'Save' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('above the policy maximum or the company entitlement');
+});
+
+it('the server refusing the role (403) says so; a failed read is "couldn\'t load", never an empty list', async () => {
+  mockApiFetch.mockResolvedValueOnce(json(403, { error: 'ALLOWANCE_ADMIN_REQUIRED' }));
+  const { unmount } = render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  expect(await screen.findByRole('alert')).toHaveTextContent('Only a company administrator');
+  unmount();
+  mockApiFetch.mockResolvedValueOnce(json(503, { error: 'UNREADABLE' }));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  expect(await screen.findByRole('alert')).toHaveTextContent("couldn't load");
+  expect(screen.queryByText('No Sales Navigator accounts are linked')).toBeNull();
+});

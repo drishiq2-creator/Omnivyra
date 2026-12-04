@@ -1,0 +1,120 @@
+/**
+ * Gap (a), CT 2026-12-04: the Company Admin's PER-ACCOUNT Sales Navigator allocation.
+ *
+ *   GET  /api/salesnav/allocation?companyId=<uuid>
+ *        -> { company: { cap, usedToday, entitlementDaily, policyMax, policyDefault },
+ *             accounts: [{ memberId, state, dailyAllocation, suspended, allowance, usedToday, refusal }] }
+ *   POST /api/salesnav/allocation { companyId, memberId, dailyAllocation: integer | null } | { ..., suspended: boolean }
+ *        -> { ok: true, account }
+ *
+ * WHO: two independent server-side checks, both from the session - requireTenantAccess (live membership of THIS
+ * company; a platform Super Admin acting on a named tenant) first, then allowanceActor.resolveAllowanceActor (G-2: the
+ * Company Admin of THIS company, or a Super Admin; anything else 403). A role anywhere in the request is ignored. A
+ * Company Admin can only ever reach accounts THIS company owns (C's writers refuse NOT_OWNED).
+ * WHAT: Agent C's setAccountAllocation / setAccountSuspended (allowancePolicy.ts) - bounds 0..the policy max (and the
+ * absolute 200), every write stamped with the resolved actor and audited by 050's DEFINER trigger. This route adds one
+ * rule: an allocation is never above the company's entitlement (and a company without one cannot allocate).
+ * An allocation is CAPACITY, never permission: it cannot make an account eligible (seat evidence does), and it never
+ * overrides the legal stop, TPIG or provider authorisation (decided elsewhere, first).
+ * The numbers shown come from the database's own computation (050 salesnav_allowance_status), never a default.
+ */
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { requireTenantAccess } from '../../security/TenantGuard';
+import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
+import {
+  listSeatEligibility, readCentralPolicy, readCompanyEntitlement, setAccountAllocation, setAccountSuspended,
+} from '../../services/salesNav/allowancePolicy';
+import { canonicalMemberId } from '../../services/salesNav/contract';
+import { allowanceStatusToday, type SalesNavStoreDeps } from '../../services/salesNav/store';
+
+export interface AllocationDeps extends AllowanceActorDeps {
+  /** Tests only (the live-membership guard). */
+  readonly requireTenant?: typeof requireTenantAccess;
+  readonly store?: SalesNavStoreDeps;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STATUS: Record<string, number> = { FORBIDDEN: 403, INVALID: 400, OUT_OF_BOUNDS: 400, NOT_OWNED: 404, UNREADABLE: 503,
+  WRITE_FAILED: 503, COMPANY_NOT_ENTITLED: 409 };
+
+type Account = { memberId: string; state: string; dailyAllocation: number | null; suspended: boolean;
+  allowance: number | null; usedToday: number | null; refusal: string | null };
+
+async function readAll(org: string, store: SalesNavStoreDeps) {
+  const members = await listSeatEligibility(org, store);
+  if (members === 'unreadable') return 'unreadable' as const;
+  const entitlement = await readCompanyEntitlement(org, store);
+  if (entitlement.state === 'unreadable') return 'unreadable' as const;
+  const policy = await readCentralPolicy(store);
+  if (policy === 'unreadable') return 'unreadable' as const;
+  let cap: number | null = null; let companyUsed: number | null = null;
+  const accounts: Account[] = [];
+  for (const m of members) {
+    const s = await allowanceStatusToday(org, m.memberId, store);
+    if (s !== 'unreadable') { cap = s.companyAllowance; companyUsed = s.companyConsumed; }
+    accounts.push({
+      // the evidence reference is the Super Admin's; a Company Admin sees the state only
+      memberId: m.memberId, state: m.state, dailyAllocation: m.dailyAllocation, suspended: m.suspended,
+      allowance: s === 'unreadable' ? null : s.memberAllowance, usedToday: s === 'unreadable' ? null : s.memberConsumed,
+      refusal: s === 'unreadable' ? null : s.refusal,
+    });
+  }
+  return {
+    company: { cap, usedToday: companyUsed, entitlementDaily: entitlement.state === 'entitled' ? entitlement.entitlementDaily : null,
+      policyMax: policy.maxDaily, policyDefault: policy.defaultDaily },
+    accounts,
+  };
+}
+
+export async function allocationHandler(req: NextApiRequest, res: NextApiResponse, deps: AllocationDeps = {}) {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    res.setHeader('Allow', 'GET, POST');
+    return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
+  }
+  const body = (req.method === 'POST' && req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>;
+  const raw = req.method === 'GET' ? req.query?.companyId : body.companyId;
+  const companyId = String((Array.isArray(raw) ? raw[0] : raw) ?? '').trim();
+  if (!UUID.test(companyId)) return res.status(400).json({ error: 'COMPANY_REQUIRED' });
+  // ROUTE-AUTH-001: the primitive is INVOKED directly (provenance-checked by check-route-auth); deps only for tests
+  const tenant = deps.requireTenant ? await deps.requireTenant(req, res, companyId) : await requireTenantAccess(req, res, companyId);
+  if (!tenant) return;
+  const actor = await resolveAllowanceActor(req, res, { organizationId: companyId }, deps);
+  if (!actor) return;                                                    // 401 / 403 / 503 already answered
+  if (actor.role === 'company_admin' && actor.organizationId !== companyId) return res.status(403).json({ error: 'FORBIDDEN' });
+  const store = deps.store ?? {};
+
+  if (req.method === 'GET') {
+    let view;
+    try { view = await readAll(companyId, store); } catch { view = 'unreadable' as const; }
+    if (view === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+    return res.status(200).json(view);
+  }
+
+  const memberId = canonicalMemberId(body.memberId);
+  if (!memberId) return res.status(400).json({ error: 'INVALID_MEMBER' });
+  const hasAllocation = Object.prototype.hasOwnProperty.call(body, 'dailyAllocation');
+  const hasSuspended = Object.prototype.hasOwnProperty.call(body, 'suspended');
+  if (!hasAllocation && !hasSuspended) return res.status(400).json({ error: 'INVALID' });
+
+  if (hasAllocation) {
+    const v = body.dailyAllocation;
+    if (v !== null && (typeof v !== 'number' || !Number.isInteger(v) || v < 0)) return res.status(400).json({ error: 'OUT_OF_BOUNDS' });
+    if (v !== null) {
+      // never above the company's entitlement (the aggregate is capped by it anyway; an allocation above it is a lie)
+      const ent = await readCompanyEntitlement(companyId, store);
+      if (ent.state === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+      if (ent.state !== 'entitled') return res.status(409).json({ error: 'COMPANY_NOT_ENTITLED' });
+      if (v > (ent.entitlementDaily as number)) return res.status(400).json({ error: 'OUT_OF_BOUNDS' });
+    }
+    const r = await setAccountAllocation(actor, { organizationId: companyId, memberId, dailyAllocation: v as number | null }, store);
+    if (r.ok !== true) return res.status(STATUS[r.error] ?? 500).json({ error: r.error });
+  }
+  if (hasSuspended) {
+    if (typeof body.suspended !== 'boolean') return res.status(400).json({ error: 'INVALID' });
+    const r = await setAccountSuspended(actor, { organizationId: companyId, memberId, suspended: body.suspended }, store);
+    if (r.ok !== true) return res.status(STATUS[r.error] ?? 500).json({ error: r.error });
+  }
+  let view;
+  try { view = await readAll(companyId, store); } catch { view = 'unreadable' as const; }
+  return res.status(200).json({ ok: true, account: view === 'unreadable' ? null : view.accounts.find((a) => a.memberId === memberId) ?? null });
+}

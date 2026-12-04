@@ -45,6 +45,7 @@ import SalesNavRequestForm from './request/SalesNavRequestForm';
 import SalesNavRunMonitor from './run/SalesNavRunMonitor';
 import { runMessage } from './run/runMonitorModel';
 import SalesNavOnboardingChecklist from './onboarding/SalesNavOnboardingChecklist';
+import SalesNavAllocationPanel from './allocation/SalesNavAllocationPanel';
 import type { SalesNavAccountReadinessSignal } from './onboarding/readinessTypes';
 
 /** The run status words now live with the run monitor (run/runMonitorModel.ts); re-exported for existing importers. */
@@ -312,6 +313,9 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
           </p>
         </section>
       )}
+
+      {/* gap (a): company admins allocate each linked account's daily capacity (display-only role; the server re-checks) */}
+      <SalesNavAllocationPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
 
       {legalStop ? (
         <>
