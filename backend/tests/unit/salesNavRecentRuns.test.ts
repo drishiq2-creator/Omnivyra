@@ -4,9 +4,14 @@
  * at most 20 - from the canonical run registry (salesnav_extraction_runs), each in the existing run status view
  * (store.toRunStatusView: the same mapping the monitor polls). Read only. The registry has no admin listing, so this is
  * member-only: another member's runs (even in the same company) are never listed.
+ *
+ * G review Q3 (0a4fd8331): two users of one company CAN bind the SAME member (073: bindings are keyed
+ * (organization_id, user_id, transport), member_id is not unique), so "the bound member's runs" would show a colleague's
+ * runs. The registry records the starter (073 initiated_by, written by startSalesNavRun), so the list is the runs THIS
+ * USER STARTED in this company - whichever member they used. A run without a starter (legacy) is never listed.
  */
 import { recentRunsHandler, type SalesNavUiDeps } from '../../apiHandlers/salesNav/uiRoutes';
-import { bindSalesNavMember, listMemberRuns } from '../../services/salesNav/store';
+import { bindSalesNavMember, listUserRuns } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 
 const ORG = '00000000-0000-4000-8000-0000000000a1';
@@ -25,7 +30,9 @@ function call(query: Record<string, string>, method = 'GET') {
   return { req: { method, query, body: {} } as any, res };
 }
 let seq = 0;
+/** a run of `member`, STARTED BY the user that bound it in the fixture (M1 -> USER, M2 -> OTHER) unless extra says otherwise */
 const runRow = (org: string, member: string, minutesAgo: number, status = 'completed', extra: Record<string, unknown> = {}) => ({
+  initiated_by: member === M2 ? OTHER : USER,
   id: `00000000-0000-4000-9000-${String(++seq).padStart(12, '0')}`, organization_id: org, member_id: member, transport: 'extension',
   url_kind: 'lead_list', canonical_url: 'https://www.linkedin.com/sales/lists/people/1', status, status_code: status === 'completed' ? 'no_next_page' : null,
   pages_read: 1, leads_read: 25, list_total: 25, created_count: 20, updated_count: 1, held_for_review: 0, skipped_duplicates: 4, dropped: 0,
@@ -96,12 +103,31 @@ describe('GET /api/salesnav/runs - this member\'s recent runs', () => {
     const c = call({ companyId: ORG }, 'DELETE'); await recentRunsHandler(c.req, c.res, e.deps(USER));
     expect(c.res._status).toBe(405);
   });
-  it('listMemberRuns never returns another company\'s or another member\'s rows (store level)', async () => {
+  it('listUserRuns never returns another company\'s rows or another user\'s runs (store level)', async () => {
     const e = await env();
     e.db.t.salesnav_extraction_runs.push(runRow(ORG, M1, 3), runRow(ORG, M2, 2), runRow(ORG_B, M1, 1));
-    const rows = await listMemberRuns(ORG, [M1], { table: e.db.table, now: () => NOW });
-    expect(rows !== 'unreadable' && rows.every((r) => r.organization_id === ORG && r.member_id === M1)).toBe(true);
+    const rows = await listUserRuns(ORG, USER, { table: e.db.table, now: () => NOW });
+    expect(rows !== 'unreadable' && rows.every((r) => r.organization_id === ORG && r.initiated_by === USER)).toBe(true);
     expect(rows !== 'unreadable' && rows.length).toBe(1);
-    expect(await listMemberRuns(ORG, [], { table: e.db.table })).toEqual([]);
+    expect(await listUserRuns(ORG, '', { table: e.db.table })).toEqual([]);
+  });
+  it('the starter is re-checked in code: a store that ignores the initiated_by filter still never lists a run started by someone else or by no one', async () => {
+    const e = await env();
+    const mine = runRow(ORG, M1, 10, 'completed', { initiated_by: USER });
+    e.db.t.salesnav_extraction_runs.push(mine, runRow(ORG, M1, 5, 'completed', { initiated_by: OTHER }), runRow(ORG, M1, 1, 'completed', { initiated_by: null }));
+    const leaky = (n: string) => { const b: any = e.db.table(n); const eq = b.eq; b.eq = (c: string, v: unknown) => (c === 'initiated_by' ? b : eq(c, v)); return b; };
+    const rows = await listUserRuns(ORG, USER, { table: leaky, now: () => NOW });
+    expect(rows !== 'unreadable' && rows.map((r) => r.id)).toEqual([mine.id]);
+  });
+  it('G Q3: two users bound to the SAME member each see only the runs THEY started (and a starter-less legacy run is never listed)', async () => {
+    const e = await env();
+    // OTHER binds the same member M1 too (073 allows it: bindings are per user)
+    e.db.t.salesnav_member_bindings.push({ organization_id: ORG, user_id: OTHER, transport: 'rpa', member_id: M1 });
+    const mine = runRow(ORG, M1, 10, 'completed', { initiated_by: USER });
+    const theirs = runRow(ORG, M1, 5, 'completed', { initiated_by: OTHER });
+    const legacy = runRow(ORG, M1, 1, 'completed', { initiated_by: null });
+    e.db.t.salesnav_extraction_runs.push(mine, theirs, legacy);
+    expect((await list(e.deps(USER)))._json.runs.map((x: any) => x.runId)).toEqual([mine.id]);
+    expect((await list(e.deps(OTHER)))._json.runs.map((x: any) => x.runId)).toEqual([theirs.id]);   // control
   });
 });

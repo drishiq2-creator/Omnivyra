@@ -824,24 +824,25 @@ export async function consumedToday(member: string, deps: SalesNavStoreDeps = {}
 export const RECENT_RUNS_LIMIT = 20;
 
 /**
- * Gap (b), CT 2026-12-04: the runs of the given member(s) in THIS company, newest first (created_at), at most
- * RECENT_RUNS_LIMIT - from the canonical run registry (salesnav_extraction_runs). Read only. The newest are picked HERE
- * (a bounded over-read, then sorted), so the answer never depends on the store honouring the order. No member -> [].
- * 'unreadable' on any failure (never "no runs").
+ * Gap (b), CT 2026-12-04: the runs THIS USER STARTED in THIS company, newest first (created_at), at most
+ * RECENT_RUNS_LIMIT - from the canonical run registry (salesnav_extraction_runs). G review Q3: by the run's starter
+ * (073 initiated_by, written by startSalesNavRun), NOT by the bound member - two users of one company can bind the same
+ * member (bindings are keyed (organization_id, user_id, transport)), so a member filter would show a colleague's runs.
+ * A run without a starter is never listed. Read only. The newest are picked HERE (a bounded over-read, then sorted),
+ * so the answer never depends on the store honouring the order. No user -> []. 'unreadable' on any failure.
  */
-export async function listMemberRuns(org: string, members: readonly string[], deps: SalesNavStoreDeps = {}): Promise<SalesNavRunRow[] | 'unreadable'> {
-  const ids = [...new Set(members.filter((m) => typeof m === 'string' && m))];
-  if (!ids.length) return [];
+export async function listUserRuns(org: string, userId: string, deps: SalesNavStoreDeps = {}): Promise<SalesNavRunRow[] | 'unreadable'> {
+  if (typeof userId !== 'string' || !userId) return [];
   const table = deps.table ?? ownedDbTable;
   let rows: Array<Record<string, unknown>> | null;
   try {
-    rows = rowsOf(await table(RUNS).select(RUN_COLUMNS).eq('organization_id', org).in('member_id', ids)
+    rows = rowsOf(await table(RUNS).select(RUN_COLUMNS).eq('organization_id', org).eq('initiated_by', userId)
       .order('created_at', { ascending: false }).limit(RECENT_RUNS_LIMIT * 5));
   } catch { rows = null; }
   if (!rows) return 'unreadable';
   const at = (r: Record<string, unknown>) => (typeof r.created_at === 'string' ? Date.parse(r.created_at) : Number.NEGATIVE_INFINITY);
   return rows
-    .filter((r) => r.organization_id === org && ids.includes(String(r.member_id)))   // never trust the filter alone
+    .filter((r) => r.organization_id === org && r.initiated_by === userId)   // never trust the filter alone
     .sort((a, b) => at(b) - at(a))
     .slice(0, RECENT_RUNS_LIMIT) as unknown as SalesNavRunRow[];
 }

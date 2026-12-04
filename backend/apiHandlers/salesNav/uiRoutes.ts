@@ -36,7 +36,7 @@ import {
   ackCoversCurrentText, readLatestSalesNavAck, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
 } from '../../services/salesNav/restrictionAck';
 import {
-  closeSalesNavRun, listMemberRuns, loadRun, loadRunSubmission, toRunStatusView, type SalesNavStoreDeps,
+  closeSalesNavRun, listUserRuns, loadRun, loadRunSubmission, toRunStatusView, type SalesNavStoreDeps,
 } from '../../services/salesNav/store';
 
 export interface SalesNavUiDeps {
@@ -196,9 +196,10 @@ export function legacyStartAnswer(result: ControlPlaneSubmitResult, url: unknown
 
 // -- GET /runs (gap (b)) ---------------------------------------------------------------------------------------------
 /**
- * THIS user's recent Sales Navigator runs in THIS company, so the run monitor survives a reload: the runs of the
- * member(s) the user has bound (THE binding port, every transport), newest first, at most 20, each in the monitor's
- * status view (toRunStatusView - no member id). Read only; member-only (the run registry has no admin listing).
+ * THIS user's recent Sales Navigator runs in THIS company, so the run monitor survives a reload: the runs the user
+ * STARTED (073 initiated_by - G review Q3: a member can be bound by two users of one company, so the bound member's
+ * runs would include a colleague's), newest first, at most 20, each in the monitor's status view (toRunStatusView - no
+ * member id). Read only; the caller's own runs only (the run registry has no admin listing).
  */
 export async function recentRunsHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavUiDeps = {}) {
   if (!method(req, res, 'GET')) return;
@@ -207,14 +208,7 @@ export async function recentRunsHandler(req: NextApiRequest, res: NextApiRespons
   const tenant = deps.requireTenant ? await deps.requireTenant(req, res, companyId) : await requireTenantAccess(req, res, companyId);
   if (!tenant) return;
   const org = String(companyId);
-  const store = routedStore(deps);
-  const members: string[] = [];
-  for (const t of SALESNAV_TRANSPORTS) {
-    const m = await store.memberFor!(org, tenant.userId, t);
-    if (m === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
-    if (typeof m === 'string' && m) members.push(m);
-  }
-  const rows = await listMemberRuns(org, members, store);
+  const rows = await listUserRuns(org, tenant.userId, routedStore(deps));
   if (rows === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
   const now = (deps.now ?? (() => new Date()))();
   return res.status(200).json({ runs: rows.map((r) => toRunStatusView(r, now)) });
