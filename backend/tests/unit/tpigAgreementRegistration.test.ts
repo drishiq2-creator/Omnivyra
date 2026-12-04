@@ -53,3 +53,43 @@ describe('every APPROVED registered agreement text is free of draft markers', ()
     expect(registrationDraftFindings({ ...approved('TODO'), status: 'draft' })).toEqual([]);
   });
 });
+
+// N5 (owner 2026-12-04: resolved within engineering). A bracket group is an unresolved choice UNLESS it is a recognised
+// legal citation: a neutral citation [YYYY] COURT N or a law-report citation [YYYY] (vol) REPORTER page. Statute and
+// section references are written without brackets and never reach this rule.
+describe('N5: legal citations are not unresolved choices; placeholders still are', () => {
+  it.each([
+    ['UK neutral citation', 'See Uber BV v Aslam [2021] UKSC 5 for the test.'],
+    ['Court of Appeal neutral citation', 'As held in [2020] EWCA Civ 123, the clause applies.'],
+    ['High Court with division', 'Applied in [2018] EWHC 1234 (Ch).'],
+    ['law report with volume', 'Reported at [2019] 1 WLR 100.'],
+    ['law report, two-word reporter', 'Reported at [2004] 2 All ER 1.'],
+    ['law report without volume', 'See [1932] AC 562.'],
+    ['two citations in one sentence', 'Compare [2019] UKSC 5 with [2017] 1 WLR 200.'],
+    ['statute and section, no brackets', 'As required by section 13 of the Data Protection Act 2018 and Article 28 UK GDPR.'],
+  ])('%s: no finding', (_n, body) => {
+    expect(registrationDraftFindings(approved(body))).toEqual([]);
+  });
+
+  it.each([
+    ['[DRAFT ...]', 'Fees: [DRAFT - to be agreed].'],
+    ['[[...]] sentinel', 'Fees: [[OMNIVYRA-PLACEHOLDER]].'],
+    ['[TBD]', 'Term: [TBD].'],
+    ['[INSERT ...]', 'Governing law: [INSERT JURISDICTION].'],
+    ['[PLACEHOLDER ...]', 'Liability: [PLACEHOLDER cap].'],
+    ['[XX]', 'Retention: [XX] months.'],
+    ['[Company Name]', 'This agreement is between Omnivyra and [Company Name].'],
+    ['a year alone followed by prose', 'Effective from [2026] for all customers.'],
+    ['a year with lower-case words after it', 'See [2019] the earlier version.'],
+    ['a year followed by lower-case words and a number', 'Effective [2026] clause 5 applies.'],
+    ['placeholder word inside a citation-like group', 'See [2019 TBD] UKSC 5.'],
+    ['a citation-shaped group with letters', 'See [20XX] UKSC 5.'],
+  ])('%s: still reported', (_n, body) => {
+    expect(registrationDraftFindings(approved(body)).some((f) => /unresolved choice|draft marker/.test(f))).toBe(true);
+  });
+
+  it('CONTROL: the same sentence reports the placeholder and NOT the citation next to it', () => {
+    const f = registrationDraftFindings(approved('Under [2021] UKSC 5 the fee is [XX].'));
+    expect(f).toEqual(['unresolved choice [XX]']);
+  });
+});
