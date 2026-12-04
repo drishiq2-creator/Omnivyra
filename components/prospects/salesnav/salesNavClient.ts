@@ -70,7 +70,7 @@ export interface SalesNavEligibility {
 }
 
 export type SalesNavReadinessReason =
-  | 'legal_not_cleared' | 'tenant_flag_off' | 'notice_not_accepted' | 'gate_not_checked' | 'governance_off'
+  | 'legal_not_cleared' | 'tenant_flag_off' | 'notice_not_accepted' | 'notice_not_final' | 'gate_not_checked' | 'governance_off'
   | 'provider_agreement_draft' | 'provider_agreement_unavailable' | 'browser_login_disabled';
 
 export interface SalesNavEngineReadiness { status: 'unavailable' | 'decided_at_submission'; reasons: SalesNavReadinessReason[] }

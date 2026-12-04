@@ -24,6 +24,7 @@ export type SalesNavReadinessReason =
   | 'legal_not_cleared'              // SALESNAV_<T>_LEGAL_CLEARED is not exactly 'true'
   | 'tenant_flag_off'                // the company's Sales Navigator flags are off
   | 'notice_not_accepted'            // the LinkedIn notice is not accepted at its current version
+  | 'notice_not_final'               // the notice itself is a placeholder / draft: the server gate refuses (CT ruling)
   | 'gate_not_checked'               // the route gate could not be read (never "allowed")
   | 'governance_off'                 // TPIG mode is off: the Control Tower never opens an engine
   | 'provider_agreement_draft'       // the Sales Navigator integration agreement is a draft (cannot be accepted)
@@ -80,6 +81,7 @@ function gateReasons(gate: SalesNavGateDecision | null): SalesNavReadinessReason
   if (r === 'legal_not_cleared') return ['legal_not_cleared'];
   if (r.startsWith('tenant_flag_off')) return ['tenant_flag_off'];
   if (r === 'ack_missing' || r === 'ack_text_changed') return ['notice_not_accepted'];
+  if (r === 'notice_not_final') return ['notice_not_final'];
   return ['gate_not_checked'];                         // flag_unreadable / ack_unreadable / anything unknown
 }
 

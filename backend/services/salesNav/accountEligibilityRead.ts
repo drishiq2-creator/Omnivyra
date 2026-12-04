@@ -104,6 +104,7 @@ function integrationFromGate(g: SalesNavGateDecision | null): IntegrationSignal 
   const r = String(g.reason ?? '');
   if (r.startsWith('tenant_flag_off')) return 'not_enabled';
   if (r === 'ack_missing' || r === 'ack_text_changed') return 'notice_not_accepted';
+  if (r === 'notice_not_final') return 'notice_not_final';     // CT ruling: the notice itself is not final
   return 'unreadable';
 }
 

@@ -104,6 +104,8 @@ export function gateCategory(reason: unknown): GateCategory {
   if (r === 'legal_not_cleared') return 'legal_not_cleared';
   if (r === 'ack_missing') return 'notice_not_accepted';
   if (r === 'ack_text_changed') return 'notice_changed';
+  // integration 2026-12-04: the notice is not final (placeholder / draft) - Omnivyra's to fix, never "accept it"
+  if (r === 'notice_not_final') return 'unavailable';
   if (r.startsWith('tenant_flag_off')) return 'not_enabled';
   if (r === 'tpig_agreement:unreadable') return 'unreadable';
   if (r.startsWith('tpig_agreement')) return 'agreement_missing';

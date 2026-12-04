@@ -39,6 +39,7 @@ export const READINESS_REASON_TEXT: Record<SalesNavReadinessReason, string> = {
   legal_not_cleared: "Omnivyra has not completed its legal review of LinkedIn's terms for this use.",
   tenant_flag_off: 'Sales Navigator is not switched on for your company.',
   notice_not_accepted: 'The LinkedIn notice has not been accepted for your company.',
+  notice_not_final: "The LinkedIn notice is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.",
   gate_not_checked: "Omnivyra couldn't check whether this is enabled right now.",
   governance_off: "Omnivyra's integration-agreement controls are not switched on yet.",
   provider_agreement_draft: 'The Sales Navigator integration agreement is still a draft awaiting legal review.',

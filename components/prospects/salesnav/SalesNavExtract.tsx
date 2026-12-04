@@ -59,6 +59,7 @@ export function gateMessage(reason: string): string {
   if (reason.startsWith('flag_unreadable') || reason === 'ack_unreadable') return "We couldn't check whether extraction is enabled right now. Please try again.";
   if (reason === 'ack_missing') return 'Please read and accept the LinkedIn notice below to continue.';
   if (reason === 'ack_text_changed') return 'The LinkedIn notice has changed. Please read and accept it again.';
+  if (reason === 'notice_not_final') return "The LinkedIn notice is still awaiting Omnivyra's legal approval, so extraction cannot start yet.";
   return 'Sales Navigator extraction is not available right now.';
 }
 

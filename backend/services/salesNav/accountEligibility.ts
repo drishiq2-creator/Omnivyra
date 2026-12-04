@@ -37,7 +37,7 @@ export type ChromeSessionSignal =
   | 'account_not_associated' | 'unreadable';
 export type ManagedSessionSignal = 'ready' | 'login_disabled' | 'no_session' | 'session_invalid' | 'worker_unavailable' | 'unreadable';
 export type AgreementSignal = 'accepted' | 'pending' | 'withdrawn' | 'superseded' | 'not_evaluated' | 'unreadable';
-export type IntegrationSignal = 'enabled' | 'not_enabled' | 'notice_not_accepted' | 'suspended' | 'unreadable';
+export type IntegrationSignal = 'enabled' | 'not_enabled' | 'notice_not_accepted' | 'notice_not_final' | 'suspended' | 'unreadable';
 
 export interface SubscriptionSignal {
   readonly state: SubscriptionState;
@@ -118,7 +118,7 @@ export type AccountRefusal = (typeof ACCOUNT_REFUSALS)[number];
 /** The whole request's blockers: the account's, plus agreement / authorisation / integration / engine. */
 export const REQUEST_BLOCKERS = [
   ...ACCOUNT_REFUSALS,
-  'integration_unreadable', 'integration_not_enabled', 'integration_suspended', 'notice_not_accepted',
+  'integration_unreadable', 'integration_not_enabled', 'integration_suspended', 'notice_not_accepted', 'notice_not_final',
   'consent_withdrawn', 'agreement_superseded', 'agreement_unreadable', 'agreement_pending',
   'provider_authorisation_pending', 'chrome_session_revoked', 'no_execution_engine',
   'allowance_unreadable', 'allowance_exhausted', 'allowance_refused',
@@ -206,6 +206,7 @@ export function evaluateRequestReadiness(s: SalesNavEligibilitySignals, allowanc
   else if (s.integration === 'not_enabled') blockers.push('integration_not_enabled');
   else if (s.integration === 'suspended') blockers.push('integration_suspended');
   else if (s.integration === 'notice_not_accepted') blockers.push('notice_not_accepted');
+  else if (s.integration === 'notice_not_final') blockers.push('notice_not_final');
   if (s.agreement === 'withdrawn') blockers.push('consent_withdrawn');
   else if (s.agreement === 'superseded') blockers.push('agreement_superseded');
   else if (s.agreement === 'unreadable') blockers.push('agreement_unreadable');
