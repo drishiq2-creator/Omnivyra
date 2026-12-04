@@ -165,6 +165,23 @@ describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is n
     Object.assign(e.db.t.salesnav_account_eligibility[0], { revoked_role: 'company_admin' });
     expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-NEW' }), e.deps)).toEqual({ ok: true });
   });
+  it('G F-5: a Company Admin re-revoke of a Super-Admin-revoked record writes NOTHING (the revoker attribution is kept)', async () => {
+    const e = await env();
+    await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps);
+    await revokeSeatEvidence(await actor('SUPER_ADMIN'), { organizationId: ORG, memberId: M1 }, e.deps);
+    const before = { ...e.db.t.salesnav_account_eligibility[0] };
+    expect(before).toMatchObject({ revoked_by: SUPER_ID, actor_role: 'super_admin', revoked_role: 'super_admin' });
+    const updates = jest.fn();
+    const spy = (n: string) => { const b = e.db.table(n); if (n === 'salesnav_account_eligibility') { const u = b.update.bind(b); b.update = (x: unknown) => { updates(x); return u(x); }; } return b; };
+    expect(await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, { ...e.deps, table: spy })).toEqual({ ok: true });
+    expect(updates).not.toHaveBeenCalled();
+    expect(e.db.t.salesnav_account_eligibility[0]).toEqual(before);
+    // control: on an UNREVOKED record the same Company Admin revoke does write (and stamps itself)
+    const c = await env();
+    await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), c.deps);
+    expect(await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, c.deps)).toEqual({ ok: true });
+    expect(c.db.t.salesnav_account_eligibility[0]).toMatchObject({ revoked_by: ADMIN_ID, revoked_role: 'company_admin' });
+  });
   it('a Company Admin of another company cannot revoke', async () => {
     const e = await env();
     await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps);
@@ -403,6 +420,28 @@ describe('20270316000060 salesnav_company_admin_seat_attestation: file, rollback
       "AND e.mechanism = 'super_admin_seat_evidence' AND e.revoked_at IS NULL AND e.expires_at > now()",
       "v_cat := CASE WHEN v_elig.mechanism IS DISTINCT FROM 'super_admin_seat_evidence' OR v_elig.revoked_at IS NOT NULL THEN 'unverified'",
     ]);
+  });
+  it('G F-1: the rollback never touches a pure-050 Super Admin row, and REFUSES (ack or not) while a 060 row holds reference history', () => {
+    const guard = rb.slice(rb.indexOf('DO $guard$'), rb.indexOf('$guard$;'));
+    // ONE definition of "carries 060 data" (pure Super Admin rows - incl. revoked_role = super_admin - excluded)
+    const P = "(e.mechanism = 'company_admin_seat_attestation' OR e.actor_role = 'company_admin' OR e.revoked_role = 'company_admin'";
+    expect(guard.split(P).length - 1).toBe(3);                                       // the count, the history count, the DELETE
+    expect(guard).not.toMatch(/OR e\.revoked_role IS NOT NULL/);
+    // the history refusal comes BEFORE the ack is read, so the ack cannot override it
+    const hist = guard.indexOf('e.revoked_by IS NOT NULL OR cardinality(e.prior_refs) > 0');
+    expect(hist).toBeGreaterThan(0);
+    expect(hist).toBeLessThan(guard.indexOf("current_setting('omnivyra.snca_rollback_ack', true)"));
+    expect(guard).toMatch(/SNCA rollback REFUSED: % record\(s\) carrying 060 data hold reference history/);
+  });
+  it('G F-2: the rollback postcondition pins md5(prosrc) of BOTH restored functions to the APPLIED 050 bodies', () => {
+    const f50 = readFileSync(join(migDir, '20270316000050_salesnav_daily_allowance.sql'), 'utf8');
+    const verify = rb.slice(rb.indexOf('DO $verify$'));
+    for (const fn of ['salesnav_eligibility_stamp_trg()', 'salesnav_allowance_limits(']) {
+      const a = f50.indexOf(`CREATE FUNCTION public.${fn}`);
+      const prosrc = f50.slice(f50.indexOf('AS $fn$', a) + 'AS $fn$'.length, f50.indexOf('$fn$;', a));
+      const md5 = createHash('md5').update(prosrc, 'utf8').digest('hex');
+      expect([fn, verify.includes(`md5(v_src) <> '${md5}'`)]).toEqual([fn, true]);
+    }
   });
   it('the rollback: LOCK first, an EXACT session ack, and 050\'s bodies restored verbatim', () => {
     const guard = rb.slice(rb.indexOf('DO $guard$'), rb.indexOf('$guard$;'));
