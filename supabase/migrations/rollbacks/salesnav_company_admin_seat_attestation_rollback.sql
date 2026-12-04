@@ -7,10 +7,22 @@
 --
 -- ORDER: deploy code that no longer writes company_admin_seat_attestation FIRST (code that still does gets 23514 on
 -- the restored CHECKs: nothing is written, nothing more is granted).
--- GUARD: it REFUSES while it would discard anything: any company_admin_seat_attestation record, any record whose actor
--- is a company_admin (a Company Admin's revoke), or any non-NULL 060 column. 050's narrower CHECKs cannot hold those
--- rows. To discard them knowingly (they are DELETEd; the audit trigger records every delete), set the acknowledgement
--- for the SESSION before running this file AS WRITTEN:
+-- WHICH rows carry 060 data (one predicate, used by the count, the history check and the DELETE): a
+-- company_admin_seat_attestation record, a record whose actor is a company_admin, a record a Company Admin revoked
+-- (revoked_role = company_admin), or any non-NULL attestation field. 050's narrower CHECKs cannot hold those rows.
+-- A PURE 050 Super Admin record (super_admin_seat_evidence, actor super_admin, no attestation field) is NOT 060 data
+-- even when it was revoked after 060 (revoked_role = super_admin): it is never counted or deleted; dropping the
+-- revoked_role column is all it needs, and its revocation and prior_refs stay (G-SEATS060 F-1).
+-- GUARD 1 (no ack overrides it): it REFUSES while any 060 row holds REFERENCE HISTORY - it is revoked, or it has
+-- prior_refs. Deleting such a row would erase the only record that its references were used (050's trigger consults
+-- nothing but the row's own prior_refs), so a revoked or used reference could come back (D-3). 050's schema has no
+-- other place to keep that history, and re-creating it as a 050 row would invent Super Admin evidence nobody
+-- recorded, so the rollback refuses rather than archives. Remedy: a Super Admin records NEW Super Admin evidence for
+-- each such account (and revokes it again where it must stay revoked); the record is then pure 050 data and keeps its
+-- whole history.
+-- GUARD 2: it REFUSES while it would discard any other 060 row (live, no history). To discard those knowingly (they
+-- are DELETEd; the audit trigger records every delete), set the acknowledgement for the SESSION before running this
+-- file AS WRITTEN:
 --   in psql:   SET omnivyra.snca_rollback_ack = 'discard-sn-seat-attestations';   then   \i <this file>
 --   or:        PGOPTIONS='-c omnivyra.snca_rollback_ack=discard-sn-seat-attestations' psql ... -f <this file>
 -- The value must match EXACTLY. Never edit this file to bypass the guard.
@@ -20,7 +32,7 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
 
 DO $guard$
-DECLARE v_rows bigint := 0;
+DECLARE v_rows bigint := 0; v_hist bigint := 0;
 BEGIN
   -- lock FIRST, in the reserve's order (usage, reservations, then the eligibility table), held to COMMIT
   LOCK TABLE public.salesnav_company_allowance_usage, public.salesnav_allowance_reservations IN SHARE MODE;
@@ -29,19 +41,30 @@ BEGIN
                   AND table_name = 'salesnav_account_eligibility' AND column_name = 'revoked_role') THEN
     RAISE EXCEPTION 'SNCA rollback: 060 is not applied (no revoked_role column) - nothing to roll back';
   END IF;
+  -- 060 data (a pure 050 Super Admin row - even one revoked after 060 - is not)
   SELECT count(*) INTO v_rows FROM public.salesnav_account_eligibility e
-   WHERE e.mechanism = 'company_admin_seat_attestation' OR e.actor_role = 'company_admin'
+   WHERE (e.mechanism = 'company_admin_seat_attestation' OR e.actor_role = 'company_admin' OR e.revoked_role = 'company_admin'
       OR e.tpig_consent_record_id IS NOT NULL OR e.agreement_version IS NOT NULL OR e.consent_text_version IS NOT NULL
-      OR e.consent_text_hash IS NOT NULL OR e.revoked_role IS NOT NULL;
+      OR e.consent_text_hash IS NOT NULL);
+  -- GUARD 1: reference history is never discarded - no ack overrides this
+  SELECT count(*) INTO v_hist FROM public.salesnav_account_eligibility e
+   WHERE (e.mechanism = 'company_admin_seat_attestation' OR e.actor_role = 'company_admin' OR e.revoked_role = 'company_admin'
+      OR e.tpig_consent_record_id IS NOT NULL OR e.agreement_version IS NOT NULL OR e.consent_text_version IS NOT NULL
+      OR e.consent_text_hash IS NOT NULL)
+     AND (e.revoked_by IS NOT NULL OR cardinality(e.prior_refs) > 0);
+  IF v_hist > 0 THEN
+    RAISE EXCEPTION 'SNCA rollback REFUSED: % record(s) carrying 060 data hold reference history (revoked, or prior references); deleting them would let a used or revoked reference come back (D-3). The acknowledgement does not override this. First a Super Admin records NEW Super Admin evidence for each such account (and revokes it again where it must stay revoked); the record then keeps its whole history as 050 data.', v_hist;
+  END IF;
   IF v_rows > 0 THEN
     IF coalesce(current_setting('omnivyra.snca_rollback_ack', true), '') = 'discard-sn-seat-attestations' THEN
-      RAISE NOTICE 'SNCA rollback: acknowledged (omnivyra.snca_rollback_ack) - % record(s) carrying 060 data are deleted', v_rows;
+      RAISE NOTICE 'SNCA rollback: acknowledged (omnivyra.snca_rollback_ack) - % live record(s) carrying 060 data (no reference history) are deleted', v_rows;
       DELETE FROM public.salesnav_account_eligibility e
-       WHERE e.mechanism = 'company_admin_seat_attestation' OR e.actor_role = 'company_admin'
-          OR e.tpig_consent_record_id IS NOT NULL OR e.agreement_version IS NOT NULL OR e.consent_text_version IS NOT NULL
-          OR e.consent_text_hash IS NOT NULL OR e.revoked_role IS NOT NULL;
+       WHERE (e.mechanism = 'company_admin_seat_attestation' OR e.actor_role = 'company_admin' OR e.revoked_role = 'company_admin'
+      OR e.tpig_consent_record_id IS NOT NULL OR e.agreement_version IS NOT NULL OR e.consent_text_version IS NOT NULL
+      OR e.consent_text_hash IS NOT NULL)
+         AND e.revoked_by IS NULL AND cardinality(e.prior_refs) = 0;     -- GUARD 1 proved none has history
     ELSE
-      RAISE EXCEPTION 'SNCA rollback REFUSED: % eligibility record(s) carry 060 data (a Company Admin attestation or revoke) and would be discarded. To proceed knowingly: SET omnivyra.snca_rollback_ack = ''discard-sn-seat-attestations'' (or PGOPTIONS=''-c omnivyra.snca_rollback_ack=discard-sn-seat-attestations'').', v_rows;
+      RAISE EXCEPTION 'SNCA rollback REFUSED: % eligibility record(s) carry 060 data (a live Company Admin attestation, or a record a Company Admin wrote) and would be discarded. To proceed knowingly: SET omnivyra.snca_rollback_ack = ''discard-sn-seat-attestations'' (or PGOPTIONS=''-c omnivyra.snca_rollback_ack=discard-sn-seat-attestations'').', v_rows;
     END IF;
   END IF;
 END
@@ -207,13 +230,14 @@ BEGIN
                   AND pg_get_constraintdef(oid) = 'CHECK ((actor_role = ''super_admin''::text))') THEN
     RAISE EXCEPTION 'SNCA rollback postcondition: the 050 CHECKs are not restored exactly';
   END IF;
+  -- G-SEATS060 F-2: the restored bodies are 050's EXACTLY - md5(prosrc) of the APPLIED 050 file (bf14a14d...14ab)
   SELECT prosrc INTO v_src FROM pg_proc WHERE oid = 'public.salesnav_eligibility_stamp_trg()'::regprocedure;
-  IF v_src LIKE '%[060]%' OR v_src NOT LIKE '%NEW.prior_refs := OLD.prior_refs || OLD.evidence_ref;%' THEN
-    RAISE EXCEPTION 'SNCA rollback postcondition: the trigger is not 050''s';
+  IF v_src IS NULL OR md5(v_src) <> 'b125d14f26d9db40ac236d75f1d0a44e' THEN
+    RAISE EXCEPTION 'SNCA rollback postcondition: the trigger is not 050''s (md5 %)', md5(v_src);
   END IF;
   SELECT prosrc INTO v_src FROM pg_proc WHERE oid = 'public.salesnav_allowance_limits(uuid, text)'::regprocedure;
-  IF v_src LIKE '%[060]%' OR v_src LIKE '%consent_records%' THEN
-    RAISE EXCEPTION 'SNCA rollback postcondition: limits is not 050''s';
+  IF v_src IS NULL OR md5(v_src) <> '6d929bf774e6a083e4bdd48153cd9caf' THEN
+    RAISE EXCEPTION 'SNCA rollback postcondition: limits is not 050''s (md5 %)', md5(v_src);
   END IF;
 END
 $verify$;
