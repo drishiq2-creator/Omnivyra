@@ -233,6 +233,8 @@ export interface MemberSubscriptionEligibility {
   readonly mechanism: typeof SALESNAV_ELIGIBILITY_MECHANISM | null;
   readonly verifiedAt: string | null;
   readonly expiresAt: string | null;
+  /** G-SNDA-D1 D-1: the record's evidence REFERENCE whenever a record exists (verified, expired, revoked); else null. */
+  readonly evidenceRef: string | null;
 }
 
 /**
@@ -242,21 +244,23 @@ export interface MemberSubscriptionEligibility {
  * verified. Mirrors salesnav_allowance_limits, which decides the same in the database for every reservation.
  */
 export async function readMemberSubscriptionEligibility(org: string, memberId: string, deps: SalesNavStoreDeps = {}): Promise<MemberSubscriptionEligibility> {
-  const unreadable: MemberSubscriptionEligibility = { state: 'unreadable', mechanism: null, verifiedAt: null, expiresAt: null };
-  const unverified: MemberSubscriptionEligibility = { state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null };
+  const unreadable: MemberSubscriptionEligibility = { state: 'unreadable', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null };
+  const unverified: MemberSubscriptionEligibility = { state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null };
   const member = canonicalMemberId(memberId);
   if (typeof org !== 'string' || !org || !member) return unverified;
   const table = deps.table ?? ownedDbTable;
   let r: Array<Record<string, unknown>> | null;
   try {
-    r = rows(await table(ELIGIBILITY).select('mechanism, verified_at, expires_at, revoked_at')
+    r = rows(await table(ELIGIBILITY).select('mechanism, evidence_ref, verified_at, expires_at, revoked_at')
       .eq('organization_id', org).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
   } catch { r = null; }
   if (!r) return unreadable;
   const row = r[0];
   if (!row) return unverified;
-  if (row.revoked_at !== null && row.revoked_at !== undefined) return unverified;
-  if (row.mechanism !== SALESNAV_ELIGIBILITY_MECHANISM) return unreadable;
+  // D-1: a record's reference travels with every state that has one; a reference that is not a reference is malformed
+  const evidenceRef = typeof row.evidence_ref === 'string' && EVIDENCE_REF.test(row.evidence_ref) ? row.evidence_ref : null;
+  if (row.revoked_at !== null && row.revoked_at !== undefined) return { ...unverified, evidenceRef };
+  if (row.mechanism !== SALESNAV_ELIGIBILITY_MECHANISM || !evidenceRef) return unreadable;
   const verifiedAt = typeof row.verified_at === 'string' ? Date.parse(row.verified_at) : Number.NaN;
   const expiresAt = typeof row.expires_at === 'string' ? Date.parse(row.expires_at) : Number.NaN;
   if (!Number.isFinite(verifiedAt) || !Number.isFinite(expiresAt) || expiresAt <= verifiedAt) return unreadable;
@@ -264,20 +268,23 @@ export async function readMemberSubscriptionEligibility(org: string, memberId: s
   return {
     state: expiresAt > now ? 'verified' : 'expired',
     mechanism: SALESNAV_ELIGIBILITY_MECHANISM,
-    verifiedAt: new Date(verifiedAt).toISOString(), expiresAt: new Date(expiresAt).toISOString(),
+    verifiedAt: new Date(verifiedAt).toISOString(), expiresAt: new Date(expiresAt).toISOString(), evidenceRef,
   };
 }
 
 /**
  * Super Admin: record (or renew) seat evidence for (company, member) - a REFERENCE to the evidence (never the evidence
  * or personal data) and an expiry after now, within 400 days. verified_by / updated_by are the RESOLVED actor; the
- * database stamps verified_at from its own clock and audits the change. Renewing clears a revoke.
+ * database stamps verified_at from its own clock and audits the change.
+ * G-SNDA-D1 D-3 (owner): a REVOKED record is restored only with NEW evidence - a different evidence_ref AND a new
+ * expiry - else NEW_EVIDENCE_REQUIRED (the database trigger refuses the same, independently). An unrevoked record may
+ * be renewed with the same reference.
  */
 export async function recordSeatEvidence(
   actor: AllowanceActor,
   input: { organizationId: string; memberId: string; evidenceRef: string; expiresAt: string; mustExist?: boolean },
   deps: SalesNavStoreDeps = {},
-): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' }> {
+): Promise<AllowanceResult | { ok: false; error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' }> {
   if (!okActor(actor) || actor.role !== 'super_admin') return fail('FORBIDDEN');
   const member = canonicalMemberId(input.memberId);
   if (!member || typeof input.organizationId !== 'string' || !input.organizationId) return fail('INVALID');
@@ -294,10 +301,15 @@ export async function recordSeatEvidence(
     verified_at: now.toISOString(), expires_at: new Date(exp).toISOString(), revoked_at: null, revoked_by: null, ...stamp(actor),
   };
   try {
-    const existing = rows(await table(ELIGIBILITY).select('member_id').eq('organization_id', input.organizationId).eq('member_id', member)
-      .eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
+    const existing = rows(await table(ELIGIBILITY).select('member_id, evidence_ref, expires_at, revoked_by').eq('organization_id', input.organizationId)
+      .eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
     if (!existing) return fail('UNREADABLE');
     if (input.mustExist && !existing.length) return { ok: false, error: 'NO_RECORD' };
+    const prior = existing[0];
+    if (prior && prior.revoked_by !== null && prior.revoked_by !== undefined) {
+      const sameExpiry = typeof prior.expires_at === 'string' && Date.parse(prior.expires_at) === exp;
+      if (prior.evidence_ref === input.evidenceRef || sameExpiry) return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
+    }
     const r = existing.length
       ? await table(ELIGIBILITY).update(patch).eq('organization_id', input.organizationId).eq('member_id', member)
         .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
@@ -333,23 +345,20 @@ export async function listSeatEligibility(org: string, deps: SalesNavStoreDeps =
 }> | 'unreadable'> {
   const table = deps.table ?? ownedDbTable;
   let owners: Array<Record<string, unknown>> | null; let accounts: Array<Record<string, unknown>> | null;
-  let elig: Array<Record<string, unknown>> | null;
   try {
     owners = rows(await table(OWNER).select('member_id').eq('organization_id', org));
     accounts = rows(await table(ACCOUNT).select('member_id, daily_allocation, suspended').eq('organization_id', org));
-    elig = rows(await table(ELIGIBILITY).select('member_id, evidence_ref').eq('organization_id', org));
   } catch { return 'unreadable'; }
-  if (!owners || !accounts || !elig) return 'unreadable';
+  if (!owners || !accounts) return 'unreadable';
   const out = [];
   for (const o of owners) {
     const memberId = String(o.member_id);
     const e = await readMemberSubscriptionEligibility(org, memberId, deps);
     if (e.state === 'unreadable') return 'unreadable';
     const acct = accounts.find((a) => a.member_id === memberId);
-    const ref = elig.find((x) => x.member_id === memberId)?.evidence_ref;
     out.push({
-      memberId, state: e.state, verifiedAt: e.verifiedAt, expiresAt: e.expiresAt,
-      evidenceRef: e.state === 'unverified' ? null : typeof ref === 'string' ? ref : null,
+      // D-1: the read's own evidenceRef (a revoked record shows the reference that can NOT be reused, D-3)
+      memberId, state: e.state, verifiedAt: e.verifiedAt, expiresAt: e.expiresAt, evidenceRef: e.evidenceRef,
       dailyAllocation: typeof acct?.daily_allocation === 'number' ? acct.daily_allocation : null,
       suspended: acct?.suspended === true,
     });

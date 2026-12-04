@@ -32,7 +32,9 @@ export interface SeatEvidenceDeps extends AllowanceActorDeps {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const STATUS: Record<string, number> = { FORBIDDEN: 403, INVALID: 400, OUT_OF_BOUNDS: 400, NOT_OWNED: 404, NO_RECORD: 409, UNREADABLE: 503, WRITE_FAILED: 503 };
+// G-SNDA-D1 D-3: NEW_EVIDENCE_REQUIRED (a revoked record re-recorded with the same reference or expiry) is 422
+const STATUS: Record<string, number> = { FORBIDDEN: 403, INVALID: 400, OUT_OF_BOUNDS: 400, NOT_OWNED: 404, NO_RECORD: 409,
+  NEW_EVIDENCE_REQUIRED: 422, UNREADABLE: 503, WRITE_FAILED: 503 };
 
 export async function seatEvidenceHandler(req: NextApiRequest, res: NextApiResponse, deps: SeatEvidenceDeps = {}) {
   if (req.method !== 'GET' && req.method !== 'POST') return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });

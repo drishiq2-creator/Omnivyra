@@ -308,6 +308,25 @@ SET search_path = pg_catalog, public, pg_temp
 AS $fn$
 BEGIN
   NEW.updated_at := now();
+  -- G-SNDA-D1 D-3 (owner 2026-12-04): restoring REVOKED seat evidence REQUIRES NEW EVIDENCE - a different evidence_ref
+  -- AND a new expires_at (verified_at is then re-stamped below). Never an in-place un-revoke, never the same ref again.
+  IF TG_OP = 'UPDATE' AND OLD.revoked_by IS NOT NULL THEN
+    IF NEW.evidence_ref IS NOT DISTINCT FROM OLD.evidence_ref THEN
+      IF NEW.revoked_by IS NULL OR NEW.revoked_at IS NULL THEN
+        RAISE EXCEPTION 'SNDA eligibility: a revoked seat-evidence record cannot be un-revoked in place; restore it with NEW evidence (a different evidence_ref and a new expires_at)'
+          USING ERRCODE = '23514';
+      END IF;
+      IF NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
+        RAISE EXCEPTION 'SNDA eligibility: a revoked seat-evidence record cannot be renewed with the same evidence_ref; record NEW evidence'
+          USING ERRCODE = '23514';
+      END IF;
+    ELSIF NEW.expires_at IS NOT DISTINCT FROM OLD.expires_at THEN
+      RAISE EXCEPTION 'SNDA eligibility: restoring revoked seat evidence needs a new expires_at as well as a new evidence_ref'
+        USING ERRCODE = '23514';
+    ELSE
+      NEW.revoked_by := NULL; NEW.revoked_at := NULL;          -- a restore with NEW evidence: the revoke ends here
+    END IF;
+  END IF;
   IF TG_OP = 'INSERT' OR NEW.evidence_ref IS DISTINCT FROM OLD.evidence_ref OR NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
     NEW.verified_at := now();
     IF TG_OP = 'UPDATE' AND NEW.revoked_by IS NOT DISTINCT FROM OLD.revoked_by THEN
@@ -424,6 +443,10 @@ BEGIN
   IF p_organization_id IS NULL OR p_member_id IS NULL OR p_member_id !~ '^ACoAA[A-Za-z0-9_-]{10,80}$' THEN
     RAISE EXCEPTION 'salesnav_allowance_limits: invalid arguments' USING ERRCODE = '22023';
   END IF;
+  -- G-SNDA-D1 D-2: LOCK ORDER - the company USAGE table first, exactly as the rollback locks (usage, reservations,
+  -- eligibility, account, company, policy, audit). A reader that took the policy / company / eligibility tables first
+  -- and then waited on one the rollback already held deadlocked against an acknowledged rollback (G's probe).
+  PERFORM 1 FROM public.salesnav_company_allowance_usage q WHERE q.organization_id = p_organization_id LIMIT 1;
   -- the policy in force for eligible Sales Navigator accounts. Owner 2026-12-04: NO row -> 200 contacts per account per
   -- day (default 200, max 200); an explicit row keeps its own values (bounded 0 <= default <= max <= 200 by CHECK).
   SELECT p.default_daily, p.max_daily INTO v_sn_default, v_sn_max
@@ -625,10 +648,11 @@ AS $fn$
 DECLARE v_lim record; v_mc integer; v_cc integer;
 BEGIN
   IF p_usage_day IS NULL THEN RAISE EXCEPTION 'salesnav_allowance_status: invalid arguments' USING ERRCODE = '22023'; END IF;
-  SELECT * INTO v_lim FROM public.salesnav_allowance_limits(p_organization_id, p_member_id);
-  SELECT d.consumed INTO v_mc FROM public.salesnav_daily_quota d WHERE d.member_id = p_member_id AND d.usage_day = p_usage_day;
+  -- G-SNDA-D1 D-2: the USAGE table first (the rollback's lock order), then the limits
   SELECT q.consumed INTO v_cc FROM public.salesnav_company_allowance_usage q
    WHERE q.organization_id = p_organization_id AND q.usage_day = p_usage_day;
+  SELECT d.consumed INTO v_mc FROM public.salesnav_daily_quota d WHERE d.member_id = p_member_id AND d.usage_day = p_usage_day;
+  SELECT * INTO v_lim FROM public.salesnav_allowance_limits(p_organization_id, p_member_id);
   v_mc := coalesce(v_mc, 0); v_cc := coalesce(v_cc, 0);
   RETURN QUERY SELECT v_lim.eligibility, v_lim.member_allowance, v_mc, greatest(0, v_lim.member_allowance - v_mc),
                       v_lim.company_allowance, v_cc, greatest(0, v_lim.company_allowance - v_cc), v_lim.refusal;
@@ -638,11 +662,15 @@ $fn$;
 -- 10. RECONCILIATION: ledger vs counters for one company and UTC day (read only)
 CREATE FUNCTION public.salesnav_allowance_reconcile(p_organization_id uuid, p_usage_day date)
 RETURNS TABLE (scope text, member_id text, ledger_granted bigint, counter_consumed bigint, drift bigint)
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY INVOKER
 SET search_path = pg_catalog, public, pg_temp
 AS $fn$
+BEGIN
+  -- G-SNDA-D1 D-2: the USAGE table first (the rollback's lock order), before the ledger and the counters
+  PERFORM 1 FROM public.salesnav_company_allowance_usage q WHERE q.organization_id = p_organization_id LIMIT 1;
+  RETURN QUERY
   WITH ledger AS (
     SELECT r.member_id, sum(r.granted)::bigint AS g
       FROM public.salesnav_allowance_reservations r
@@ -663,7 +691,8 @@ AS $fn$
                     WHERE q.organization_id = p_organization_id AND q.usage_day = p_usage_day), 0)::bigint,
          coalesce((SELECT q.consumed FROM public.salesnav_company_allowance_usage q
                     WHERE q.organization_id = p_organization_id AND q.usage_day = p_usage_day), 0)::bigint
-           - coalesce((SELECT sum(l.g) FROM ledger l), 0)::bigint
+           - coalesce((SELECT sum(l.g) FROM ledger l), 0)::bigint;
+END
 $fn$;
 
 COMMENT ON FUNCTION public.salesnav_allowance_reserve(uuid, text, date, integer, text, text) IS
