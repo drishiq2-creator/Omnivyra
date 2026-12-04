@@ -44,6 +44,15 @@ jest.mock('../../services/leadIngestion/orchestrator', () => ({
   MAX_BATCH_SIZE: 100,
 }));
 
+// D-7 (2026-12-03): the route resolves the SAME per-company gate as /csv (prospectImportGate.ts), which wraps
+// the tenant ingestion gate above. Doubled ALLOW, delegating to `tenantGateAllowed` with the real gate's
+// 'ingestion:' reason prefix so the existing LEAD_INGESTION_DISABLED cases still run through the route. Every
+// prospect_import flag state is d7ManualCrmImportGate.test.ts, on the REAL gate.
+jest.mock('../../services/leadIngestion/prospectImportGate', () => ({
+  resolveProspectImportGate: async () =>
+    (tenantGateAllowed ? { allowed: true, reason: 'tenant_flag:test' } : { allowed: false, reason: 'ingestion:test' }),
+}));
+
 jest.mock('../../services/leadIngestion', () => ({
   registerBuiltInLeadSources: () => { registeredAtImport += 1; return registerBuiltInLeadSources(); },
 }));

@@ -145,7 +145,9 @@ export type IngestionRejection =
   | 'duplicate_detection_failed'
   | 'account_resolution_failed'
   | 'prospect_resolution_failed'
-  | 'ingestion_disabled';
+  | 'ingestion_disabled'
+  /** G-2: the row carried an opt-out that could not be recorded; nothing was imported. */
+  | 'suppression_write_failed';
 
 export interface ImportOutcome {
   externalId: string | null;
@@ -169,6 +171,10 @@ export interface ImportOutcome {
   duplicatesAlreadyOpen?: number;
   rejection?: IngestionRejection;
   error?: string;
+  /** G-2: suppressions this row's opt-out values recorded (a count only). */
+  suppressionsRecorded?: number;
+  /** G-2: opt-outs already in force and left untouched (a count only). */
+  suppressionsPreserved?: number;
 }
 
 /** Plain-language labels for the contract's rejection reasons. */
@@ -182,4 +188,5 @@ export const REJECTION_LABELS: Readonly<Record<string, string>> = {
   account_resolution_failed: 'The employer could not be resolved.',
   prospect_resolution_failed: 'The prospect record could not be resolved.',
   ingestion_disabled: 'Importing was switched off while this import was running.',
+  suppression_write_failed: 'This row is marked do-not-contact, and that could not be recorded, so the row was not imported.',
 };

@@ -35,14 +35,16 @@ const fetchCalls: string[] = [];
 
 jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: (table: string) => {
-    const st = { op: 'select' as 'select' | 'update', patch: null as Row | null, eq: [] as Array<[string, unknown]>, ins: [] as Array<[string, unknown[]]> };
+    const st = { op: 'select' as 'select' | 'update', patch: null as Row | null, eq: [] as Array<[string, unknown]>, ins: [] as Array<[string, unknown[]]>, gt: null as [string, unknown] | null };
     const rows = (): Row[] =>
       table === 'whatsapp_broadcasts' ? db.broadcasts
         : table === 'social_accounts' ? db.accounts
           : table === 'whatsapp_broadcast_recipients' ? db.recipients
             : table === 'contact_governance_records' ? db.governance : [];
+    // DNC S1 / C-A: the governance read pages by id (`gt` cursor + `limit`, until an empty page).
     const match = (r: Row) => st.eq.every(([c, v]) => (v === null ? r[c] == null : r[c] === v))
-      && st.ins.every(([c, vs]) => vs.indexOf(r[c]) !== -1);
+      && st.ins.every(([c, vs]) => vs.indexOf(r[c]) !== -1)
+      && (st.gt === null || String(r[st.gt[0]]) > String(st.gt[1]));
     const run = async () => {
       if (db.failTable === table) return { data: null, error: { message: 'governance store unreadable' } };
       if (st.op === 'update') {
@@ -65,6 +67,9 @@ jest.mock('../../db/writeOwner', () => ({
       eq: (c: string, v: unknown) => { st.eq.push([c, v]); return api; },
       is: (c: string, v: unknown) => { st.eq.push([c, v]); return api; },
       in: (c: string, vs: unknown[]) => { st.ins.push([c, vs]); return api; },
+      order: () => api,
+      gt: (c: string, v: unknown) => { st.gt = [c, v]; return api; },
+      limit: () => api,
       single: async () => {
         const r = await run();
         return { data: Array.isArray(r.data) ? (r.data as Row[])[0] ?? null : r.data, error: r.error };
