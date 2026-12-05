@@ -43,11 +43,23 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 COPY package*.json ./
 RUN npm ci --omit=dev --legacy-peer-deps
 
+# BROWSER-ROOT-1 (NOT DEPLOYABLE until the Railway staging soak passes -
+# round33/BROWSER-ROOT-1-ROLLOUT-AND-SOAK.md): the worker runs as the
+# unprivileged user omnivyra (uid/gid 10001), so the launcher turns Chromium's
+# own sandbox ON (browserRuntime/browserSandbox.ts). The browsers move out of
+# /root/.cache to a fixed path set for BOTH the install and the runtime, else
+# a non-root playwright finds no Chromium ("Executable doesn't exist").
+RUN groupadd --system --gid 10001 omnivyra \
+ && useradd --system --uid 10001 --gid omnivyra --home-dir /home/omnivyra \
+      --create-home --shell /usr/sbin/nologin omnivyra
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
 # Install Chromium + ONLY its required OS libs/fonts via the Playwright-
 # supported mechanism. chromium.launch() (no executablePath) resolves this
 # build automatically because the playwright versions match. No ffmpeg, no
 # GUI packages.
 RUN npx playwright install --with-deps chromium \
+  && chmod -R a+rX /ms-playwright \
   && rm -rf /var/lib/apt/lists/*
 
 # Text fonts for sharp/librsvg SVG <text> rasterization. Infographic/brand_card
@@ -84,6 +96,22 @@ COPY lib/salesnav ./lib/salesnav
 # Remove any accidentally-copied secrets
 RUN rm -f .env .env.local .env.production
 
+# BROWSER-ROOT-1: least privilege. /app (code, node_modules) stays root-owned and
+# READ-ONLY for the worker user, so a renderer escape as uid 10001 cannot patch
+# the code it runs (no chown -R /app). Only the paths the worker writes are its own
+# (write-path audit in round33/BROWSER-ROOT-1-ROLLOUT-AND-SOAK.md section 2):
+#   /app/tmp/rpa-sessions      legacy RPA_SESSION_DIR default (rpaSessionStore.ts,
+#                              rpaLegacySessionFilePurge.ts delete there)
+#   /app/.worker-bootstrap.log startWorkers.ts / contentGenerationQueues.ts diagnostics
+#   /app/.redis-usage-alert.json usageProtectionRuntime.ts alert file
+#   /home/omnivyra             HOME (Chromium NSS db, per-user fontconfig cache)
+#   /tmp                       os.tmpdir(): Playwright profiles, fontconfig, PDF temp (world-writable)
+RUN mkdir -p /app/tmp/rpa-sessions \
+ && touch /app/.worker-bootstrap.log /app/.redis-usage-alert.json \
+ && chown omnivyra:omnivyra /app/tmp /app/tmp/rpa-sessions \
+      /app/.worker-bootstrap.log /app/.redis-usage-alert.json \
+ && chmod 0700 /app/tmp/rpa-sessions
+
 ENV NODE_ENV=production
 ENV PORT=8080
 # This image is the ONLY runtime for gated automation browsers
@@ -92,6 +120,8 @@ ENV PORT=8080
 # PDF export (backend/services/export/htmlToPdfRenderer.ts) is deliberately outside
 # that gate and runs its own headless Chromium on the web tier.
 ENV OMNIVYRA_BROWSER_RUNTIME=worker
+# Explicit, so HOME never depends on how the platform resolves USER.
+ENV HOME=/home/omnivyra
 
 # wget is not present on debian-slim; use a node-based health probe.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
@@ -102,5 +132,8 @@ EXPOSE 8080
 # tini runs the base image's own entrypoint (docker-entrypoint.sh, which execs
 # the command), so the process chain under PID 1 is unchanged: node runs as
 # tini's direct child. Covered by .github/workflows/worker-init-reaper.yml.
+# BROWSER-ROOT-1: numeric, so a runtime "must not be root" check can verify it.
+# (Railway: RAILWAY_RUN_UID=0 would override this and run as root - must stay unset.)
+USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]
 CMD ["node", "dist/backend/workers/main.js"]
