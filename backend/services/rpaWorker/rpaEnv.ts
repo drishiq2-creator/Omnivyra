@@ -41,6 +41,32 @@ let failureStreak = 0;
 let probesRun = 0;
 let probesFailed = 0;
 
+/**
+ * G F3: a secret-free readiness for the worker's /health output. /health is served on a PUBLIC port, so this carries a
+ * CLOSED-UNION code only - never the launch error text (which can name hosts, paths or connection strings); that text
+ * stays in this module's own log line.
+ */
+export type RpaEnvStatus = 'unknown' | 'ready' | 'not_ready';
+export type RpaEnvReasonCode =
+  | 'BROWSER_RUNTIME_NOT_WORKER'
+  | 'PLAYWRIGHT_NOT_INSTALLED'
+  | 'PLAYWRIGHT_MODULE_MISSING_CHROMIUM'
+  | 'PLAYWRIGHT_BROWSERS_NOT_INSTALLED'
+  | 'PLAYWRIGHT_LAUNCH_FAILED';
+const REASON_CODES: readonly RpaEnvReasonCode[] = [
+  'BROWSER_RUNTIME_NOT_WORKER',
+  'PLAYWRIGHT_NOT_INSTALLED',
+  'PLAYWRIGHT_MODULE_MISSING_CHROMIUM',
+  'PLAYWRIGHT_BROWSERS_NOT_INSTALLED',
+];
+let readiness: { status: RpaEnvStatus; reason_code: RpaEnvReasonCode | null } = { status: 'unknown', reason_code: null };
+
+/** The probe's raw reason -> a closed-union code. Anything not a known code prefix is PLAYWRIGHT_LAUNCH_FAILED. */
+function reasonCode(raw: string): RpaEnvReasonCode {
+  const head = (raw || '').split(/[:\s]/, 1)[0];
+  return (REASON_CODES as readonly string[]).includes(head) ? (head as RpaEnvReasonCode) : 'PLAYWRIGHT_LAUNCH_FAILED';
+}
+
 /** Backoff for the n-th consecutive failed probe (n >= 1). */
 export function rpaEnvFailureBackoffMs(streak: number): number {
   const n = Math.max(1, Math.floor(streak));
@@ -135,6 +161,7 @@ function record(raw: ProbeResult): ProbeResult {
       console.log(`[rpaEnv] probe recovered after ${failureStreak} failed probe(s); backoff reset`);
     }
     failureStreak = 0;
+    readiness = { status: 'ready', reason_code: null };
     cached = { result: { ok: true }, at: now, ttlMs: SUCCESS_TTL_MS };
     return cached.result;
   }
@@ -150,6 +177,13 @@ function record(raw: ProbeResult): ProbeResult {
     `[rpaEnv] probe failed (streak=${failureStreak}); next probe in ${Math.round(ttlMs / 1000)}s: ${reason}` +
       (detail && detail !== reason ? ` || detail: ${detail}` : ''),
   );
+  const code = reasonCode(failReason);
+  // G F3: a worker that WAS able to launch Chromium and no longer can is an operator-visible event (error level, once
+  // per transition); repeated failures keep the backed-off warn above.
+  if (readiness.status === 'ready') {
+    console.error(`[rpaEnv] RPA env READY -> NOT READY (${code}); RPA browser work is skipped until a probe succeeds`);
+  }
+  readiness = { status: 'not_ready', reason_code: code };
   cached = { result: { ok: false, reason }, at: now, ttlMs };
   return cached.result;
 }
@@ -189,6 +223,11 @@ export function getRpaEnvProbeDiagnostics(): {
   };
 }
 
+/** G F3: secret-free readiness for the worker's /health output (closed unions only). */
+export function getRpaEnvReadiness(): { status: RpaEnvStatus; reason_code: RpaEnvReasonCode | null } {
+  return { status: readiness.status, reason_code: readiness.reason_code };
+}
+
 /**
  * Hard gate: throws when the env is not ready. Use at worker startup /
  * entrypoint so misconfigured workers fail loudly rather than silently
@@ -219,6 +258,7 @@ export function __resetRpaEnvStateForTests(): void {
   failureStreak = 0;
   probesRun = 0;
   probesFailed = 0;
+  readiness = { status: 'unknown', reason_code: null };
   _lastImportError = '';
 }
 

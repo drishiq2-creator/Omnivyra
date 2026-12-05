@@ -8,6 +8,7 @@ import http from 'http';
 import { renderPrometheusText, PROMETHEUS_CONTENT_TYPE } from '../observability';
 import { constantTimeEqual } from '../security/constantTimeEqual';
 import { processHealthStatus, readProcessHealth } from '../services/browserRuntime/processHealth';
+import { getRpaEnvReadiness } from '../services/rpaWorker/rpaEnv';
 
 let _startedAt = Date.now();
 
@@ -162,6 +163,9 @@ export function startHealthServer(port = 8080): http.Server {
       // PUBLIC (the worker's port gets a public domain so the metrics scraper can reach it): status only.
       // The free-text degraded reason is a raw startCron error message - it can name hosts or connection
       // details - so it is NOT served or stored here; main.ts logs it where it is raised.
+      // G F3: the RPA browser readiness, closed unions only (rpaEnv keeps the raw launch error in its own log line).
+      // Still 200 when not_ready, for the same reason as cron: a missing browser must not crash-loop the worker.
+      const rpa = getRpaEnvReadiness();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         status: 'ok',
@@ -169,6 +173,8 @@ export function startHealthServer(port = 8080): http.Server {
         cron_status: _cronStatus,
         // C10: one coarse word (ok | pressure | unknown) - never counts, pids or paths on this PUBLIC port
         browser_runtime: browserRuntimeStatus(),
+        rpa_env: rpa.status,
+        rpa_env_reason: rpa.reason_code,
         ts:     Date.now(),
       }));
     } else {
