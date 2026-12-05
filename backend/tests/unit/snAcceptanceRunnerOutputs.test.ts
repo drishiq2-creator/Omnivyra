@@ -24,7 +24,7 @@ function printConfig(extra: Record<string, string> = {}) {
   const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
   env[pathKey] = (env[pathKey] ?? '').split(path.delimiter).filter((p) => !/postgres/i.test(p)).join(path.delimiter);
   Object.assign(env, { SN_ACCEPT_PG_BIN: '/nonexistent-ct-bde-pg', SN_ACCEPT_PRINT_CONFIG: '1' }, extra);
-  const r = spawnSync('bash', [SCRIPT], { cwd: ROOT, env, encoding: 'utf8', timeout: 60_000 });
+  const r = spawnSync('bash', [SCRIPT], { cwd: ROOT, env: env as NodeJS.ProcessEnv, encoding: 'utf8', timeout: 60_000 });
   const cfg: Record<string, string> = {};
   for (const line of (r.stdout ?? '').split(/\r?\n/)) {
     const m = /^config (\w+)=(.*)$/.exec(line);
