@@ -33,6 +33,7 @@ import type { Browser } from 'playwright';
 import { BROWSER_RUNTIME_REFUSED, browserRuntimeDecision } from './browserRuntimeEnv';
 import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';
 import { processHealthRefusal, readProcessHealth, type ProcessHealth } from './processHealth';
+import { scrubbedBrowserEnv } from '../browserSecurity/launchBaseline';
 
 /**
  * Chromium switches for the worker container. Each candidate was evaluated:
@@ -114,6 +115,12 @@ export interface BrowserLaunchOptions {
   handleSIGHUP: boolean;
   args: string[];
   proxy?: BrowserLaunchProxy;
+  /**
+   * BROWSER-ENV-1: the browser child's environment. Always set (Playwright's default is the whole process.env): the
+   * scrubbed allow-list from launchBaseline.scrubbedBrowserEnv - PATH, HOME, TMPDIR, LANG (+ the Windows loader keys on
+   * win32 only). No secret ever reaches Chromium; Playwright itself still runs in the worker with the full env.
+   */
+  env: Record<string, string>;
 }
 
 type ChromiumLike = { launch: (options?: BrowserLaunchOptions) => Promise<Browser> };
@@ -164,6 +171,8 @@ export function buildLaunchOptions(id: string, opts: Omit<LaunchBrowserOptions, 
     timeout,
     args: [...CONTAINER_CHROMIUM_ARGS, ...(opts.extraArgs ?? []), `${BROWSER_MARKER_SWITCH}${id}`],
     ...(opts.proxy ? { proxy: opts.proxy } : {}),
+    // BROWSER-ENV-1: an explicit allow-list env for EVERY launch (all launch sites come through here)
+    env: scrubbedBrowserEnv(),
   });
 }
 
