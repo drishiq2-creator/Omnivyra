@@ -250,3 +250,16 @@ describe('C-13: useReply - a dropped request, an unnamed 5xx, an unparsable body
     await expect(result.current.executeReply(COMMENT)).rejects.toThrow(words);
   });
 });
+
+// G D6 C-14 (useReply): an accepted-but-unconfirmed post is never success and never a thrown failure
+describe('C-14: useReply - 200 sent_unverified -> mode sent_unconfirmed', () => {
+  it('-> mode sent_unconfirmed, "posted but not confirmed", no throw, no cancel', async () => {
+    const { result, calls } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'ok' },
+      { replyStatus: 200, replyBody: { success: true, status: 'sent_unverified', confirmed: false, platform_id: 'urn:x' } });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(out.mode).toBe('sent_unconfirmed');
+    expect(out.message).toMatch(/posted but not confirmed/i);
+    expect(calls.some((u) => u.startsWith('/api/engagement/cancel-queued'))).toBe(false);
+  });
+});

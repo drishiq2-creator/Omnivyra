@@ -116,6 +116,8 @@ const PAGES = ['pages/engagement-inbox.tsx', 'pages/whatsapp/inbox.tsx'];
 // its own state, and no bare res.json() / res.ok reading of the reply answer remains.
 const wired = (src: string) =>
   /replyPageOutcome\(await sendReplyRequest\(/.test(src)
+  // G D6 C-15 (K12b): the notice line's RENDER CONDITION is exactly the notice state (a `false && ...` cannot hide it)
+  && /\{replyNotice && !replyError && \(\s*\n\s*<p className="text-xs text-amber-[0-9]+[^"]*" role="alert" data-testid="reply-notice">\{replyNotice\}/.test(src)
   && /if \(outcome\.kind === 'notice'\) \{\s*setReplyNotice\(outcome\.message\);/.test(src)
   && /text-amber-[0-9]+[^>]*>\{replyNotice\}/.test(src)
   && !/fetch\('\/api\/engagement\/reply'/.test(src);
@@ -129,5 +131,25 @@ describe('the two pages use sendReplyRequest + replyPageOutcome, and show a noti
     expect(wired(good.replace(/text-amber-([0-9]+)([^>]*>\{replyNotice\})/, 'text-red-$1$2'))).toBe(false);
     expect(wired(good.replace(/if \(outcome\.kind === 'notice'\) \{\s*setReplyNotice\(outcome\.message\);/, "if (false) {"))).toBe(false);
     expect(wired(good + "\nfetch('/api/engagement/reply', {});")).toBe(false);
+    // C-15: K12b - the render condition short-circuited
+    expect(wired(good.replace('{replyNotice && !replyError && (', '{false && replyNotice && !replyError && ('))).toBe(false);
+  });
+});
+
+// G D6 C-14: an accepted-but-unconfirmed post is its own kind - never sent, never failed
+describe('C-14: sent_unverified -> sent_unconfirmed (amber "posted but not confirmed")', () => {
+  it('200 { success, status: sent_unverified, confirmed: false } -> sent_unconfirmed', () => {
+    expect(outcome.classifyReplyResponse(200, { success: true, status: 'sent_unverified', confirmed: false })).toBe('sent_unconfirmed');
+  });
+  it('the page outcome is an amber notice saying it was posted but not confirmed - check before resending', () => {
+    const o = outcome.replyPageOutcome({ kind: 'sent_unconfirmed', status: 200, json: {} });
+    expect(o.kind).toBe('notice');
+    expect(o.message).toMatch(/posted but not confirmed/i);
+    expect(o.message).toMatch(/before sending it again/i);
+  });
+  it('REVERSE-ERROR CONTROLS: a definite failure is never sent; only executed + success is sent', () => {
+    expect(outcome.classifyReplyResponse(502, { code: 'PLATFORM_EXECUTION_FAILED' })).toBe('failed');
+    expect(outcome.classifyReplyResponse(200, { success: true, status: 'executed' })).toBe('sent');
+    expect(outcome.classifyReplyResponse(200, { success: false, status: 'sent_unverified' })).toBe('outcome_unknown');
   });
 });

@@ -177,3 +177,45 @@ describe('C-9: an unknown execution outcome is its own answer', () => {
     expect(res.statusCode).toBe(200);
   });
 });
+
+// G D6 C-14 (correct-sending BLOCKER): two executor shapes reached the generic 502 PLATFORM_EXECUTION_FAILED although
+// the reply may be posted. PLATFORM_EXECUTION_FAILED is now ONLY for classifyResultCertainty === 'confirmed_not_sent'
+// with no persist error.
+describe('C-14: only a confirmed-not-sent result is PLATFORM_EXECUTION_FAILED', () => {
+  const MANUAL = { organization_id: ORG, thread_id: THREAD, message_id: MESSAGE, platform: 'linkedin', reply_text: 'Thanks!' };
+  it('PERSIST_FAILED after the run (execution may have happened) -> OUTCOME_UNKNOWN, never PLATFORM_EXECUTION_FAILED', async () => {
+    actionableThreads.add(THREAD);
+    executeActionMock.mockImplementationOnce(async () => ({
+      ok: false, status: 'failed', error: 'PERSIST_FAILED', platform_id: 'urn:li:comment:(urn:li:activity:1,9)',
+      response: { persist_error: 'PERSIST_FAILED', current_status: 'pending' },
+    }) as any);
+    const res = await send(MANUAL);
+    expect(res.statusCode).toBeGreaterThanOrEqual(500);
+    expect(res.body).toMatchObject({ code: 'OUTCOME_UNKNOWN', outcome_unknown: true });
+  });
+  it('sent_unverified (accepted by the platform, not confirmed) -> 200 { success, status: sent_unverified, confirmed: false }', async () => {
+    actionableThreads.add(THREAD);
+    executeActionMock.mockImplementationOnce(async () => ({
+      ok: true, status: 'sent_unverified', platform_id: 'urn:li:comment:(urn:li:activity:1,7)', response: {},
+    }) as any);
+    const res = await send(MANUAL);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ success: true, status: 'sent_unverified', confirmed: false });
+  });
+  it('the dedup branch\'s sent_unverified (a prior run already posted) -> 200 sent_unverified, never a failure', async () => {
+    actionableThreads.add(THREAD);
+    executeActionMock.mockImplementationOnce(async () => ({
+      ok: true, status: 'sent_unverified', deduplicated: true, prior_action_id: 'act-0', response: {},
+    }) as any);
+    const res = await send(MANUAL);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ status: 'sent_unverified', confirmed: false });
+  });
+  it('CONTROL: a confirmed-not-sent refusal (no persist error) is still 502 PLATFORM_EXECUTION_FAILED', async () => {
+    actionableThreads.add(THREAD);
+    executeActionMock.mockImplementationOnce(async () => ({ ok: false, status: 'failed', error: 'COMMENT_REJECTED' }) as any);
+    const res = await send(MANUAL);
+    expect(res.statusCode).toBe(502);
+    expect(res.body).toMatchObject({ code: 'PLATFORM_EXECUTION_FAILED' });
+  });
+});
