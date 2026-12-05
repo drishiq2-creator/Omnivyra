@@ -99,7 +99,7 @@ describe('C-5: runPlatformSyncAndRefresh is the ONE choke point for the company 
 // ---- C-6 ------------------------------------------------------------------------------------------------------
 
 type FetchPlan = { cancel: 'ok' | 'not_ok' | 'network' };
-function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean; browserEnabled?: boolean } = {}) {
+function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean; browserEnabled?: boolean; dispatched?: number } = {}) {
   const calls: string[] = [];
   (global as any).fetch = jest.fn(async (url: string) => {
     calls.push(String(url));
@@ -117,7 +117,7 @@ function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: bo
     organizationId: COMPANY, getBrowserPlatformState: () => ({ browserEnabled: extra.browserEnabled ?? true }), hideThreadAfterResponse: jest.fn(),
     bootstrapExtensionAuth: async () => { if (extra.bootstrapThrows) throw new Error(assist.EXTENSION_OTHER_COMPANY_MESSAGE); },
     ensureExtensionForThisCompany: guard,
-    pollExtensionCommandsNow: jest.fn(async () => ({ commandCount: 0, dispatchedCount: 0 })),
+    pollExtensionCommandsNow: jest.fn(async () => ({ commandCount: extra.dispatched ? 1 : 0, dispatchedCount: extra.dispatched ?? 0 })),
     refresh: jest.fn(), refreshMessages: jest.fn(), refreshCounts: jest.fn(), refreshWorkQueue: jest.fn(),
   }));
   return { ...hook, calls };
@@ -181,5 +181,27 @@ describe('C-6: every post-POST cancel is told honestly', () => {
     await act(async () => { out = await result.current.executeReply(COMMENT); });
     expect(out.mode).toBe('browser_unknown');
     expect(out.message).not.toMatch(/try Send again/);
+  }, 30000);
+});
+
+// G D3 C-8: not claimed but a tab HAD the command (dispatchedCount > 0) - the row may still be pending: attempt the
+// cancel there too; confirmed -> the current wording; unconfirmed -> may still be queued / in flight, no resend invitation
+describe('C-8: dispatched but not claimed - withdraw before any resend invitation', () => {
+  it('cancel NOT confirmed -> browser_unknown "may still be queued or in flight", never "try Send again"', async () => {
+    const { result, calls } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'not_ok' }, { dispatched: 1 });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(calls.some((u) => u.startsWith('/api/engagement/cancel-queued'))).toBe(true);
+    expect(out.mode).toBe('browser_unknown');
+    expect(out.message).toMatch(/may still be queued or in flight/i);
+    expect(out.message).not.toMatch(/try Send again/);
+  }, 30000);
+  it('CONTROL: cancel confirmed -> browser_failed with the current wording (it was withdrawn)', async () => {
+    const { result, calls } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'ok' }, { dispatched: 1 });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(calls.some((u) => u.startsWith('/api/engagement/cancel-queued'))).toBe(true);
+    expect(out.mode).toBe('browser_failed');
+    expect(out.message).toMatch(/did not claim it/);
   }, 30000);
 });
