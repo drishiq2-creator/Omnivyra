@@ -21,6 +21,7 @@
 import { useCallback } from 'react';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
+import { classifyReplyResponse, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE } from '@/lib/engagement/replyOutcome';
 import {
   cancelUnclaimedQueuedAction,
   waitForBrowserActionTerminalStatus,
@@ -130,6 +131,10 @@ export function useReply(deps: UseReplyDeps) {
         message?: string;
         action_id?: string | null;
       };
+      // G D4 C-9: the provider call started and its result was lost - may already be sent; never a thrown failure
+      if (classifyReplyResponse(res.status, json) === 'outcome_unknown' && !res.ok) {
+        return { mode: 'outcome_unknown', platform, message: REPLY_MAY_HAVE_BEEN_SENT_MESSAGE };
+      }
       if (!res.ok && res.status !== 202) {
         throw new Error(json.error || res.statusText || 'Failed to send reply');
       }

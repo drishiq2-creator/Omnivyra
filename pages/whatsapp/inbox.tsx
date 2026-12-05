@@ -9,6 +9,7 @@
  *   POST /api/engagement/reply  { organization_id, message_id, reply_text, platform }
  */
 
+import { classifyReplyResponse, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_QUEUED_MESSAGE } from '@/lib/engagement/replyOutcome';
 import { useState, useEffect, useCallback } from 'react';
 import ChatVoiceButton from '../../components/ChatVoiceButton';
 import Head from 'next/head';
@@ -145,7 +146,13 @@ export default function WhatsAppInboxPage() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? 'Reply failed');
+      // G D4 C-9: ONE reading of the answer (lib/engagement/replyOutcome). A queued or outcome-unknown answer is never
+      // "sent" and never a plain failure that invites a resend: keep the text, say what to check.
+      const kind = classifyReplyResponse(res.status, data);
+      if (kind === 'failed') throw new Error(data.error ?? 'Reply failed');
+      if (kind !== 'sent') {
+        throw new Error(kind === 'queued' ? REPLY_QUEUED_MESSAGE : REPLY_MAY_HAVE_BEEN_SENT_MESSAGE);
+      }
       setReplyText('');
       setReplySuccess(true);
       // Reload messages to show the outbound reply

@@ -7,6 +7,7 @@ import ChatVoiceButton from '../ChatVoiceButton';
 import { recordEngagementEvent } from '@/lib/engagementTelemetry';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
+import { classifyReplyResponse, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE } from '@/lib/engagement/replyOutcome';
 
 export interface ReplyComposerProps {
   threadId: string;
@@ -35,7 +36,11 @@ export interface ReplyComposerProps {
  * 'browser_unknown', a missing or an unrecognised mode - is UNKNOWN and is never shown or counted as sent.
  */
 const REPLY_SUCCESS_MODES = new Set(['api_confirmed', 'api_sent', 'browser_dispatched']);
-const REPLY_FAILURE_MODES = new Set(['browser_failed', 'browser_unverified', 'browser_queued', 'browser_pending']);
+// G D4 C-10: browser_unverified (ran in the tab - most likely SENT) and browser_pending (claimed, in flight) are NOT
+// failures: a red error with the text kept invited a resend. They take the unknown branch with their own wording.
+const REPLY_FAILURE_MODES = new Set(['browser_failed', 'browser_queued']);
+const UNVERIFIED_SUFFIX = 'It may have been sent - check the conversation (and the queue) before sending it again.';
+const IN_FLIGHT_SUFFIX = 'It is in flight - check the queue before sending it again.';
 const UNKNOWN_OUTCOME_FALLBACK =
   "Omnivyra couldn't confirm whether this reply was sent or is still queued. Check the queue before sending it again.";
 
@@ -58,8 +63,17 @@ export const ReplyComposer = React.memo(function ReplyComposer({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  // G D3 C-7: an unknown outcome stays on screen (no auto-clear) until the next send attempt
+  // G D3 C-7: an unknown outcome stays on screen (no auto-clear) until the next send attempt, a Dismiss, or a thread
+  // change (G D4 C-11: the composer instance is reused across threads, so a warning must not follow the user)
   const [unknownOutcome, setUnknownOutcome] = useState<string | null>(null);
+  const outcomeThreadRef = useRef(threadId);
+  useEffect(() => {
+    if (outcomeThreadRef.current === threadId) return;
+    outcomeThreadRef.current = threadId;
+    setUnknownOutcome(null);
+    setError(null);
+    setSuccessMessage(null);
+  }, [threadId]);
 
   useEffect(() => {
     const handler = () => textareaRef.current?.focus();
@@ -121,7 +135,10 @@ export const ReplyComposer = React.memo(function ReplyComposer({
         if (!REPLY_SUCCESS_MODES.has(mode)) {
           // UNKNOWN: keep the text, record nothing, keep the thread, keep the message visible, point to the queue
           const msg = executionResult && typeof executionResult === 'object' ? executionResult.message : null;
-          setUnknownOutcome(msg && /queue/i.test(msg) ? msg : `${msg ? `${msg} ` : ''}${UNKNOWN_OUTCOME_FALLBACK}`);
+          const lead = msg ? `${msg} ` : '';
+          setUnknownOutcome(mode === 'browser_unverified' ? `${lead}${UNVERIFIED_SUFFIX}`
+            : mode === 'browser_pending' ? `${lead}${IN_FLIGHT_SUFFIX}`
+              : msg && /queue/i.test(msg) ? msg : `${lead}${UNKNOWN_OUTCOME_FALLBACK}`);
           return;
         }
         if (executionResult && typeof executionResult === 'object' && executionResult.message) {
@@ -149,17 +166,19 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           platform_id?: string | null;
           success?: boolean;
         };
-        if (!res.ok) {
+        // ONE classification of the route's answer (lib/engagement/replyOutcome): queued and outcome-unknown answers
+        // are UNKNOWN (C-7 / G D4 C-9) - keep the text, record nothing, keep the thread; only real failures are red.
+        const kind = classifyReplyResponse(res.status, json);
+        if (kind === 'failed') {
           throw new Error(json.error || res.statusText || 'Failed to send reply');
         }
-        // A 202 / queued answer means the reply was QUEUED for browser delivery, not that it failed: an unknown outcome
-        // (same rule as C-7) - keep the text, record nothing, keep the thread, point to the queue. Never a resend prompt.
-        if (res.status === 202 || json.status === 'queued' || json.mode === 'browser') {
+        if (kind === 'queued') {
           setUnknownOutcome(`Your reply was queued for delivery on ${platform}, and the platform has not confirmed it yet. ${UNKNOWN_OUTCOME_FALLBACK}`);
           return;
         }
-        if (json.status !== 'executed' || json.success !== true) {
-          throw new Error(json.error || 'Platform did not confirm the reply was sent');
+        if (kind === 'outcome_unknown') {
+          setUnknownOutcome(REPLY_MAY_HAVE_BEEN_SENT_MESSAGE);
+          return;
         }
         // Three visible states:
         //   confirmed=true  → "Confirmed by X (id: ...)" — platform returned a verifiable id.
@@ -239,9 +258,12 @@ export const ReplyComposer = React.memo(function ReplyComposer({
         </p>
       )}
       {unknownOutcome && !error && (
-        <p className="text-sm text-amber-700" role="alert" data-testid="reply-outcome-unknown">
-          {unknownOutcome}
-        </p>
+        <div className="flex items-start gap-2 text-sm text-amber-700" role="alert" data-testid="reply-outcome-unknown">
+          <p className="flex-1">{unknownOutcome}</p>
+          <button type="button" onClick={() => setUnknownOutcome(null)} className="shrink-0 text-xs text-amber-800 underline">
+            Dismiss
+          </button>
+        </div>
       )}
       {successMessage && !error && !unknownOutcome && (
         <p className="text-sm text-emerald-700" role="status">

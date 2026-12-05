@@ -859,6 +859,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (!result.ok && refusalReason === 'CONTACT_GOVERNANCE_UNAVAILABLE') {
       return res.status(503).json({ error: refusalReason, code: refusalReason, status: result.status, retryable: true });
     }
+    // G D4 C-9: the executor's skipped/OUTCOME_UNKNOWN means the provider call STARTED and its result was lost - the
+    // reply may already be posted. A distinct code (still non-2xx: nothing is confirmed) so no client presents it as a
+    // plain failure that invites a resend; real failures keep PLATFORM_EXECUTION_FAILED below.
+    if (!isQueuedForExtension && !result.ok && refusalReason === 'OUTCOME_UNKNOWN') {
+      return res.status(502).json({
+        error: 'OUTCOME_UNKNOWN',
+        code: 'OUTCOME_UNKNOWN',
+        outcome_unknown: true,
+        status: result.status,
+        response: result.response,
+      });
+    }
     if (!isQueuedForExtension && (!result.ok || result.status !== 'executed')) {
       return res.status(502).json({
         error: typeof result.error === 'string' ? result.error : (result.error as any)?.code ?? 'Execution failed',
