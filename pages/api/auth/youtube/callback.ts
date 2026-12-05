@@ -2,6 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
 import { NextApiRequest, NextApiResponse } from 'next';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { setToken, encryptTokenColumns, TokenObject } from '../../../../backend/auth/tokenStore';
+import { persistGrantedScopes } from '../../../../backend/auth/oauthScopePersistence';
 import { getOAuthCredentialsForPlatform } from '../../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 import { decodeOAuthState } from '../../../../backend/auth/oauthState';
@@ -284,6 +285,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     // Save encrypted tokens
     await setToken(accountId, tokenObj);
+
+    // SH-8: persist the granted scopes (Google returns them space-separated in
+    // `scope`); absent = UNKNOWN (null), never the requested set.
+    await persistGrantedScopes({
+      socialAccountId: accountId,
+      platform: 'youtube',
+      grantedScopes: tokenData.scope ? grantedScopes : null,
+    });
 
     console.log('✅ YouTube account saved successfully:', { accountId, accountName });
 

@@ -2,6 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
 import { NextApiRequest, NextApiResponse } from 'next';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { setToken, encryptTokenColumns, TokenObject } from '../../../../backend/auth/tokenStore';
+import { persistGrantedScopes } from '../../../../backend/auth/oauthScopePersistence';
 import { getOAuthCredentialsForPlatform } from '../../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 import { getBaseUrl } from '../../../../backend/auth/getBaseUrl';
@@ -262,6 +263,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
 
     await setToken(accountId, tokenObj);
+
+    // SH-8: persist the granted scopes. Presence and delimiter of `scope` on the
+    // token response are UNVERIFIED: comma or whitespace are both accepted.
+    // Absent = UNKNOWN (null).
+    await persistGrantedScopes({
+      socialAccountId: accountId,
+      platform: 'pinterest',
+      grantedScopes: tokenData.scope ? String(tokenData.scope).split(/[\s,]+/).filter(Boolean) : null,
+    });
 
     console.log('✅ Pinterest account saved successfully:', { accountId, accountName });
 

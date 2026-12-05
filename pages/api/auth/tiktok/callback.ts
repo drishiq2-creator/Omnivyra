@@ -2,6 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
 import { NextApiRequest, NextApiResponse } from 'next';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { setToken, encryptTokenColumns, TokenObject } from '../../../../backend/auth/tokenStore';
+import { persistGrantedScopes } from '../../../../backend/auth/oauthScopePersistence';
 import { getOAuthCredentialsForPlatform } from '../../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 import { getBaseUrl } from '../../../../backend/auth/getBaseUrl';
@@ -263,6 +264,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
 
     await setToken(accountId, tokenObj);
+
+    // SH-8: persist the granted scopes. The token response shape is UNVERIFIED
+    // (read from the same `data` object as the access token above), and so is the
+    // delimiter: comma or whitespace are both accepted. Absent = UNKNOWN (null).
+    const tiktokScope = tokenData.data?.scope;
+    await persistGrantedScopes({
+      socialAccountId: accountId,
+      platform: 'tiktok',
+      grantedScopes: tiktokScope ? String(tiktokScope).split(/[\s,]+/).filter(Boolean) : null,
+    });
 
     console.log('✅ TikTok account saved successfully:', { accountId, accountName });
 

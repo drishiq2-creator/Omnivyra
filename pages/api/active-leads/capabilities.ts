@@ -59,7 +59,7 @@ type PlatformBucket = {
   } | null;
   readiness_snapshot?: {
     consent_freshness_score: number;
-    scope_sufficiency: 'sufficient' | 'insufficient' | 'not_required';
+    scope_sufficiency: 'sufficient' | 'insufficient' | 'unknown' | 'not_required';
     source_ready: boolean;
     orchestration_eligible: boolean;
   };

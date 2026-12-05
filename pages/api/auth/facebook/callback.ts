@@ -13,6 +13,7 @@ import {
   type FacebookPageTargetResolution,
 } from '../../../../backend/services/metaDerivedAccountsService';
 import { persistGrantedScopes, normaliseScopes } from '../../../../backend/auth/oauthScopePersistence';
+import { fetchMetaGrantedPermissions } from '../../../../backend/auth/metaGrantedPermissions';
 import { logOAuthEvent, safeHost } from '../../../../backend/auth/oauthTelemetry';
 import { describeProviderError } from '../../../../backend/auth/safeErrorLog';
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
@@ -356,12 +357,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     await setToken(accountId, tokenObj);
 
-    // Phase 0 — persist actually-granted scopes. Meta returns `scope` as a
-    // comma-separated string on token-exchange responses.
-    const grantedFacebookScopes = normaliseScopes(
-      longLivedData.scope ?? tokenData.scope,
-      'comma',
-    );
+    // Phase 0 — persist actually-granted scopes. META-04: Meta's own
+    // /me/permissions (status 'granted' only) is the evidence; a token-response
+    // `scope` (comma-separated) is used only if that read fails AND it is present;
+    // otherwise the grant is UNKNOWN (null) - never [], which reads "granted nothing".
+    const fbTokenScope = longLivedData.scope ?? tokenData.scope;
+    const grantedFacebookScopes = (await fetchMetaGrantedPermissions(accessToken))
+      ?? (fbTokenScope ? normaliseScopes(fbTokenScope, 'comma') : null);
     await persistGrantedScopes({
       socialAccountId: accountId,
       platform: 'facebook',

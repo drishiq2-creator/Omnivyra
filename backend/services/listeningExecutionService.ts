@@ -108,7 +108,7 @@ async function evaluatePerPlatformEligibility(
     if (b.code === 'consent_not_active' || b.code === 'consent_stale') {
       return { ok: false, reason: 'consent_blocked', detail: b.detail ?? b.code };
     }
-    if (b.code === 'scope_insufficient') {
+    if (b.code === 'scope_insufficient' || b.code === 'scope_unknown') { // SH-8: unknown grant blocks as scope
       return { ok: false, reason: 'scope_blocked', detail: b.detail ?? b.code };
     }
     if (b.code === 'listen_capability_not_enabled') {

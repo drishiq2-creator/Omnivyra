@@ -120,7 +120,7 @@ export async function evaluateOrchestrationDecision(args: {
     offendingPlatforms.push(platform);
     for (const blocker of decision.blockers) {
       if (blocker.code === 'consent_not_active' || blocker.code === 'consent_stale') consentBlocked = true;
-      else if (blocker.code === 'scope_insufficient') scopeBlocked = true;
+      else if (blocker.code === 'scope_insufficient' || blocker.code === 'scope_unknown') scopeBlocked = true; // SH-8
       else if (blocker.code === 'no_ready_source') sourceNotReady = true;
       else if (blocker.code === 'listen_capability_not_enabled') capabilityDisabled = true;
     }
