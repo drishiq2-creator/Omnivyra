@@ -205,7 +205,7 @@ let envOverrideForTests: Record<string, string | undefined> | null = null;
 let sandboxCapability: { cap: SandboxCapability; at: number } | null = null;
 let sandboxProbeInFlight: Promise<void> | null = null;
 const loggedUnsandboxedKinds = new Set<string>();
-const NOT_PROBED: SandboxCapability = { ok: false, detail: 'the namespace probe has not run yet (launchBrowser / prepareBrowserSandbox run it)' };
+const NOT_PROBED: SandboxCapability = { ok: false, unprobed: true, detail: 'the namespace probe has not run yet (launchBrowser / prepareBrowserSandbox run it)' };
 
 const sandboxEnv = () => envOverrideForTests ?? process.env;
 
@@ -249,9 +249,10 @@ export type BrowserSandboxStatus =
   | { kind: 'unprobed' };
 
 /**
- * For /health (a PUBLIC port): CLOSED values only - the decision kind and, when refused, the reason code. Never the
- * detail text (it carries probe stderr), the uid or any env value. 'unprobed' = a non-root Linux worker that has not
- * launched a browser yet. Never spawns anything.
+ * The source of the omnivyra_browser_sandbox posture gauge on the TOKEN-GATED /metrics (healthServer.ts
+ * WORKER_POSTURE_GAUGES; G R2-1 - never the public /health): CLOSED values only - the decision kind and, when refused,
+ * the reason code. Never the detail text (it carries probe stderr), the uid or any env value. 'unprobed' = a non-root
+ * Linux worker that has not launched a browser yet. Never spawns anything.
  */
 export function browserSandboxStatus(): BrowserSandboxStatus {
   if (!sandboxCapability && needsNamespaceProbe({ getuid: deps.getuid, env: sandboxEnv(), platform: deps.platform })) {

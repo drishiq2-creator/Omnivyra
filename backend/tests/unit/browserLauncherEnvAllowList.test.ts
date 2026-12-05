@@ -18,10 +18,10 @@ import {
  * non-root Linux process whose user-namespace capability was not probed, so with the host's real uid this file would
  * fail on a non-root Linux CI runner once both branches land. This file tests the ENV, not the sandbox, so it pins the
  * launcher's uid to 0 (ROOT-1: legacy root -> sandbox off, launch allowed; its own suite covers that decision).
- * On this branch LauncherDeps has no getuid yet: the extra key is spread into the deps and ignored (no behaviour
- * change). The cast is only because the field arrives with ROOT-1; nothing that does not exist here is imported.
+ * With BROWSER-ROOT-1, LauncherDeps carries getuid, so the pin is typed directly (no cast). uid 0 = today's root image:
+ * the sandbox decision stays "legacy root" and never runs the namespace probe on any host.
  */
-const PIN_ROOT_UID = { getuid: () => 0 } as unknown as Parameters<typeof __setLauncherDepsForTests>[0];
+const PIN_ROOT_UID: Parameters<typeof __setLauncherDepsForTests>[0] = { getuid: () => 0 };
 
 const SECRETISH = /KEY|SECRET|TOKEN|PASSWORD|SUPABASE|DATABASE|ENCRYPT/i;
 const PLANTED: Record<string, string> = {

@@ -17,6 +17,7 @@
  *   non-root, not Linux                      -> sandbox ON
  *   non-root, Linux, namespaces usable       -> sandbox ON
  *   non-root, Linux, namespaces blocked      -> REFUSED sandbox_unavailable (never a silent downgrade)
+ *   non-root, Linux, probe not yet answered  -> REFUSED sandbox_unprobed (buildLaunchOptions never spawns the probe)
  *
  * Why root keeps today's behaviour by default (and not the baseline's "root is refused"): a merge to main deploys
  * the Railway worker, whose image runs as root until the Dockerfile.worker USER change ships. Refusing root by default
@@ -34,14 +35,16 @@ export const UNSANDBOXED_OPT_OUT_ENV = 'OMNIVYRA_BROWSER_ALLOW_UNSANDBOXED_ROOT'
 /** Fail closed whenever the sandbox cannot be used (root included). */
 export const REQUIRE_SANDBOX_ENV = 'OMNIVYRA_BROWSER_REQUIRE_SANDBOX';
 
-export type SandboxCapability = { readonly ok: true } | { readonly ok: false; readonly detail: string };
+/** `unprobed`: the async probe has not answered yet - refused with its own reason (sandbox_unprobed), not as "unavailable". */
+export type SandboxCapability = { readonly ok: true } | { readonly ok: false; readonly detail: string; readonly unprobed?: true };
 
 export type BrowserSandboxRefusalReason =
   | 'sandbox_config_conflict'
   | 'sandbox_config_invalid'
   | 'uid_unreadable'
   | 'root_sandbox_required'
-  | 'sandbox_unavailable';
+  | 'sandbox_unavailable'
+  | 'sandbox_unprobed';
 
 export type LauncherSandboxDecision =
   | { readonly kind: 'sandboxed'; readonly chromiumSandbox: true; readonly uid: number | null }
@@ -101,6 +104,13 @@ export function launcherSandboxDecision(input: LauncherSandboxInput): LauncherSa
   if (input.platform !== 'linux') return { kind: 'sandboxed', chromiumSandbox: true, uid };
   const cap = input.capability();
   if (cap && cap.ok === true) return { kind: 'sandboxed', chromiumSandbox: true, uid };
+  if (cap && (cap as { unprobed?: true }).unprobed === true) {
+    return {
+      kind: 'refused',
+      reason: 'sandbox_unprobed',
+      detail: 'the namespace probe has not run yet in this process; await prepareBrowserSandbox() (launchBrowser does) before buildLaunchOptions',
+    };
+  }
   return {
     kind: 'refused',
     reason: 'sandbox_unavailable',
@@ -165,11 +175,33 @@ export function probeUserNamespaceCapability(execFile: ExecFileLike): Promise<Sa
 }
 
 /**
- * Chromium's own "my sandbox cannot start" failures (zygote / namespace / setuid-helper messages). The launcher maps
+ * Chromium's own FATAL "my sandbox cannot start" signatures - nothing broader (G R2-2): a non-fatal zygote ERROR or
+ * WARNING line (e.g. "Failed to adjust OOM score") inside some other failure, an EAGAIN clone() (pid/thread
+ * exhaustion, not a sandbox problem) or generic "setuid sandbox" wording must keep the ORIGINAL error. The launcher maps
  * these - only for a launch it asked to be sandboxed - to BROWSER_SANDBOX_REFUSED: sandbox_unavailable, so a host
  * that passes the probe but still cannot sandbox fails with the same coded, documented refusal.
  */
-const CHROMIUM_SANDBOX_START_FAILURE = /No usable sandbox|Failed to move to new namespace|zygote_host_impl_linux|The SUID sandbox helper binary|setuid sandbox|clone\(\) failed/i;
+const CHROMIUM_SANDBOX_START_FAILURE = /No usable sandbox|Failed to move to new namespace|The SUID sandbox helper binary|clone\(\) failed: Operation not permitted/;
 export function isChromiumSandboxStartFailure(message: string): boolean {
   return CHROMIUM_SANDBOX_START_FAILURE.test(String(message ?? ''));
+}
+
+/**
+ * G R2-1 (CT decision): the sandbox state as ONE posture-gauge series for the token-gated /metrics
+ * (backend/workers/healthServer.ts WORKER_POSTURE_GAUGES) - never the public /health. Labels from CLOSED sets only:
+ * an unknown kind or reason becomes "unknown"; reason is "none" unless refused. Never detail text, a uid or env.
+ */
+export const BROWSER_SANDBOX_GAUGE_KINDS: readonly string[] = Object.freeze([
+  'sandboxed', 'unsandboxed_opt_out', 'unsandboxed_legacy_root', 'refused', 'unprobed', 'unknown',
+]);
+export const BROWSER_SANDBOX_GAUGE_REASONS: readonly BrowserSandboxRefusalReason[] = Object.freeze([
+  'sandbox_config_conflict', 'sandbox_config_invalid', 'uid_unreadable', 'root_sandbox_required', 'sandbox_unavailable', 'sandbox_unprobed',
+] as BrowserSandboxRefusalReason[]);
+
+export function browserSandboxGaugeSeries(status: { kind: string; reason?: string } | null | undefined): Array<{ labels: Record<string, string>; value: number }> {
+  const kind = status && BROWSER_SANDBOX_GAUGE_KINDS.includes(status.kind) ? status.kind : 'unknown';
+  const reason = kind !== 'refused'
+    ? 'none'
+    : ((BROWSER_SANDBOX_GAUGE_REASONS as readonly string[]).includes(String(status?.reason)) ? String(status?.reason) : 'unknown');
+  return [{ labels: { kind, reason }, value: 1 }];
 }
