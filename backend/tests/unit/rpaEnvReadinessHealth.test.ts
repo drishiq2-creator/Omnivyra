@@ -4,8 +4,10 @@
  *
  * Fix under test:
  *   - rpaEnv keeps a secret-free readiness: 'unknown' (never probed) | 'ready' | 'not_ready', plus a CLOSED-UNION reason
- *     code. The raw launch error never leaves rpaEnv's own log line: /health is served on a PUBLIC port.
- *   - the worker's existing /health output carries it (rpa_env, rpa_env_reason).
+ *     code. The raw launch error never leaves rpaEnv's own log line.
+ *   - CT DECISION (2026-12-05): security / readiness posture is NOT served on the PUBLIC /health. It is a gauge on the
+ *     TOKEN-GATED /metrics: omnivyra_rpa_env_ready{reason,status} 0|1, listed in healthServer's ONE worker-gauge list
+ *     (WORKER_POSTURE_GAUGES) so later posture gauges (BROWSER-ROOT-1) extend the same place.
  *   - the READY -> NOT READY transition logs at console.error, once; repeated failures stay at warn.
  */
 const mockLaunch = jest.fn();
@@ -18,7 +20,12 @@ jest.mock('../../services/browserRuntime/browserLauncher', () => ({
 import http from 'http';
 import type { AddressInfo } from 'net';
 import * as rpaEnv from '../../services/rpaWorker/rpaEnv';
-import { startHealthServer } from '../../workers/healthServer';
+import * as healthServerModule from '../../workers/healthServer';
+
+const { startHealthServer } = healthServerModule;
+// Read off the namespace (not a named import) so a missing export fails ITS test, not the whole suite.
+const postureGauges = (): ReadonlyArray<{ name: string }> =>
+  ((healthServerModule as unknown as { WORKER_POSTURE_GAUGES?: ReadonlyArray<{ name: string }> }).WORKER_POSTURE_GAUGES ?? []);
 
 // A launch error that names a host, a connection string and a path: none of it may reach /health.
 const LEAKY = "browserType.launch: Target crashed\npostgres://svc:s3cret@10.0.0.5:5432/db at /root/.cache/ms-playwright";
@@ -132,38 +139,75 @@ describe('G F3: READY -> NOT READY logs at error level, once per transition', ()
   });
 });
 
-describe('G F3: the worker /health output carries the readiness', () => {
+describe('G F3 + CT decision: readiness is on the token-gated /metrics, never on the public /health', () => {
+  const TOKEN = 'rpa-metrics-test-token';
   let server: http.Server;
   let port = 0;
+  let savedToken: string | undefined;
   beforeEach(async () => {
+    savedToken = process.env.OBSERVABILITY_EXPORT_TOKEN;
+    process.env.OBSERVABILITY_EXPORT_TOKEN = TOKEN;
     server = startHealthServer(0);
     await new Promise<void>((r) => (server.listening ? r() : server.once('listening', () => r())));
     port = (server.address() as AddressInfo).port;
   });
-  afterEach(async () => { await new Promise<void>((r) => server.close(() => r())); });
-  const health = async () => {
-    const r = await fetch(`http://127.0.0.1:${port}/health`);
+  afterEach(async () => {
+    await new Promise<void>((r) => server.close(() => r()));
+    if (savedToken === undefined) delete process.env.OBSERVABILITY_EXPORT_TOKEN; else process.env.OBSERVABILITY_EXPORT_TOKEN = savedToken;
+  });
+  const get = async (p: string, headers: Record<string, string> = {}) => {
+    const r = await fetch(`http://127.0.0.1:${port}${p}`, { headers });
     return { status: r.status, text: await r.text() };
   };
+  const metrics = () => get('/metrics', { authorization: `Bearer ${TOKEN}` });
+  const gaugeLine = (text: string) => text.split('\n').filter((l) => l.startsWith('omnivyra_rpa_env_ready'));
 
-  it('unknown before any probe', async () => {
-    const { status, text } = await health();
-    expect(status).toBe(200);
-    expect(JSON.parse(text)).toMatchObject({ rpa_env: 'unknown', rpa_env_reason: null });
+  it('/health carries NO rpa field in any state (exactly status, uptime, cron_status, ts)', async () => {
+    for (const step of [async () => undefined, async () => { fail(LEAKY); await rpaEnv.rpaEnvReady(); }]) {
+      await step();
+      const { status, text } = await get('/health');
+      expect(status).toBe(200);
+      expect(Object.keys(JSON.parse(text)).sort()).toEqual(['cron_status', 'status', 'ts', 'uptime']);
+      expect(text).not.toMatch(/rpa/i);
+    }
   });
 
-  it('not_ready + code after a leaky launch failure; nothing of the raw error is served', async () => {
+  it('/metrics with the token: unknown before any probe -> gauge 0, status="unknown", reason="none"', async () => {
+    const { status, text } = await metrics();
+    expect(status).toBe(200);
+    expect(text).toContain('# TYPE omnivyra_rpa_env_ready gauge');
+    expect(gaugeLine(text)).toEqual(['omnivyra_rpa_env_ready{reason="none",status="unknown"} 0']);
+  });
+
+  it('/metrics with the token: a leaky launch failure -> gauge 0 with the closed code; nothing of the raw error', async () => {
     fail(LEAKY);
     await rpaEnv.rpaEnvReady();
-    const { status, text } = await health();
-    expect(status).toBe(200); // still 200: Railway restarts only on 5xx, and a not-ready browser must not crash-loop the worker
-    expect(JSON.parse(text)).toMatchObject({ status: 'ok', rpa_env: 'not_ready', rpa_env_reason: 'PLAYWRIGHT_LAUNCH_FAILED' });
+    const { status, text } = await metrics();
+    expect(status).toBe(200);
+    expect(gaugeLine(text)).toEqual(['omnivyra_rpa_env_ready{reason="PLAYWRIGHT_LAUNCH_FAILED",status="not_ready"} 0']);
     for (const leak of ['s3cret', '10.0.0.5', 'postgres', 'Target crashed', '/root']) expect(text).not.toContain(leak);
   });
 
-  it('ready after a good probe', async () => {
+  it('/metrics with the token: ready -> gauge 1', async () => {
     ok();
     await rpaEnv.rpaEnvReady();
-    expect(JSON.parse((await health()).text)).toMatchObject({ rpa_env: 'ready', rpa_env_reason: null });
+    expect(gaugeLine((await metrics()).text)).toEqual(['omnivyra_rpa_env_ready{reason="none",status="ready"} 1']);
+  });
+
+  it('the token is REQUIRED: no token -> 401, wrong token -> 401, token unset -> 404; none of them carries the gauge', async () => {
+    fail(LEAKY);
+    await rpaEnv.rpaEnvReady();
+    const none = await get('/metrics');
+    const wrong = await get('/metrics', { authorization: 'Bearer wrong' });
+    expect(none.status).toBe(401);
+    expect(wrong.status).toBe(401);
+    delete process.env.OBSERVABILITY_EXPORT_TOKEN;
+    const dark = await get('/metrics', { authorization: `Bearer ${TOKEN}` });
+    expect(dark.status).toBe(404);
+    for (const r of [none, wrong, dark]) expect(r.text).not.toContain('omnivyra_rpa_env');
+  });
+
+  it('ONE list of worker posture gauges: the rpa gauge is declared in WORKER_POSTURE_GAUGES', () => {
+    expect(postureGauges().map((g) => g.name)).toContain('omnivyra_rpa_env_ready');
   });
 });

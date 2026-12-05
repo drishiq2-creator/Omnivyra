@@ -1,9 +1,8 @@
 /**
  * The worker's health-server port becomes PUBLIC (a Railway domain) so the hosted metrics scraper can reach /metrics
  * (b3, 2026-11-20). Before the owner gives it a domain, this pins what a stranger can learn from that port:
- *   - /health answers STATUS ONLY: exactly { status, uptime, cron_status, rpa_env, rpa_env_reason, ts } - no free-text
- *     reason (a raw startCron or Chromium launch error can name hosts or connection details), no version, no env.
- *     rpa_env / rpa_env_reason (G F3) are closed unions, like cron_status.
+ *   - /health answers STATUS ONLY: exactly { status, uptime, cron_status, ts } - no free-text reason (a raw
+ *     startCron error can name hosts or connection details), no version, no env.
  *   - every token-gated route answers 404 to EVERY method while its token is unset (indistinguishable from a
  *     missing route), and 401 to a wrong token once set.
  *   - every other path answers 404.
@@ -55,8 +54,8 @@ describe('worker public port surface', () => {
       expect(r.status).toBe(200);
       const text = await r.text();
       const body = JSON.parse(text) as Record<string, unknown>;
-      // C10: + browser_runtime, ONE word (ok | pressure | unknown) - still status only; G F3: + rpa_env, rpa_env_reason
-      expect(Object.keys(body).sort()).toEqual(['browser_runtime', 'cron_status', 'rpa_env', 'rpa_env_reason', 'status', 'ts', 'uptime']);
+      // C10: + browser_runtime, ONE word (ok | pressure | unknown) - still status only
+      expect(Object.keys(body).sort()).toEqual(['browser_runtime', 'cron_status', 'status', 'ts', 'uptime']);
       expect(['ok', 'pressure', 'unknown']).toContain(body.browser_runtime);
       expect(body).toMatchObject({ status: 'ok', cron_status: 'degraded' });
       for (const leak of ['ECONNREFUSED', 'redis', 's3cret', '10.0.0.5', 'CRON_SERVICE_MODE']) expect(text).not.toContain(leak);
@@ -93,7 +92,7 @@ describe('worker public port surface', () => {
   it('/health with a query string is still /health (path, not raw url)', async () => {
     const r = await call('/health?cb=1');
     expect(r.status).toBe(200);
-    expect(Object.keys((await r.json()) as object).sort()).toEqual(['browser_runtime', 'cron_status', 'rpa_env', 'rpa_env_reason', 'status', 'ts', 'uptime']);
+    expect(Object.keys((await r.json()) as object).sort()).toEqual(['browser_runtime', 'cron_status', 'status', 'ts', 'uptime']);
   });
 
   it('POST /health -> 404 (only GET is served)', async () => {
