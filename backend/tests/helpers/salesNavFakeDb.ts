@@ -115,15 +115,25 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
             ? (payload && 'evidence_ref' in payload && payload.evidence_ref !== r.evidence_ref
               ? [...(r.prior_refs ?? []), r.evidence_ref] : [...(r.prior_refs ?? [])])
             : null;
-          // 060: revoked_role - stamped with the revoker's role on a revoke, kept while revoked, cleared on a restore
-          const revokedRole = name === 'salesnav_account_eligibility'
+          // 060: revoked_role - stamped with the revoker's role on a revoke, kept while revoked, cleared on a restore;
+          // G-SEATS060-D1 G60-1: a Super Admin RE-revoke (a new revoker) of a revoked record stamps super_admin;
+          // V-3: a same-ref write by another role on a Super-Admin-revoked record keeps the Super Admin as revoked_by
+          const elig = name === 'salesnav_account_eligibility';
+          const newRef = !!(payload && 'evidence_ref' in payload && payload.evidence_ref !== r.evidence_ref);
+          const keepRevoker = elig && !newRef && r.revoked_by != null && next.revoked_by != null && next.revoked_by !== r.revoked_by
+            && (r.revoked_role ?? 'super_admin') === 'super_admin' && next.actor_role !== 'super_admin';
+          const revokedRole = elig
             ? (next.revoked_by == null ? null
-              : (payload && 'evidence_ref' in payload && payload.evidence_ref !== r.evidence_ref) ? null
-              : r.revoked_by == null ? (next.actor_role ?? null) : (r.revoked_role ?? null))
+              : newRef ? null
+              : r.revoked_by == null ? (next.actor_role ?? null)
+              : (next.actor_role === 'super_admin' && next.revoked_by !== r.revoked_by) ? 'super_admin'
+              : (r.revoked_role ?? null))
             : undefined;
+          const keptRevoker = keepRevoker ? r.revoked_by : undefined;
           Object.assign(r, payload, name === 'salesnav_extraction_runs' ? uncertainOnClear(r, next) : {});
           if (priorRefs) r.prior_refs = priorRefs;
           if (revokedRole !== undefined) r.revoked_role = revokedRole;
+          if (keptRevoker !== undefined) r.revoked_by = keptRevoker;
         }
         return { data: null, error: null, status: 204, count: match.length };
       }

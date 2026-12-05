@@ -14,7 +14,9 @@
 --   * salesnav_eligibility_stamp_trg: CREATE OR REPLACE with 050's body VERBATIM plus ADDED lines only: the
 --     mechanism <-> role pairing on INSERT / a new reference (the pairing 050's actor CHECK implied), the mechanism changes
 --     only with a new reference, a same-reference renewal only by the mechanism's own role, the STICKY Super Admin revoke,
---     revoked_role stamped by the server, and attestation fields cleared on Super Admin evidence. prior_refs, rules 3/4/5,
+--     revoked_role stamped by the server, and attestation fields cleared on Super Admin evidence. G-SEATS060-D1: a Super
+--     Admin RE-revoke of a record a Company Admin revoked makes it a Super Admin (sticky) revoke (G60-1), and a write by
+--     any other role never replaces a Super Admin revoker's revoked_by (V-3 / F-5). prior_refs, rules 3/4/5,
 --     Q1 and every HINT are unchanged (C:/tmp/sn-seats-evidence/050-vs-060-functions.md).
 --   * salesnav_allowance_limits: CREATE OR REPLACE with 050's body VERBATIM plus ADDED lines only: a Company Admin
 --     attestation counts only while its TPIG acceptance (consent_records) is the company's ACTIVE, NEWEST acceptance of
@@ -136,6 +138,14 @@ BEGIN
       RAISE EXCEPTION 'SNCA eligibility: this record was revoked by a Super Admin; only a Super Admin can restore it'
         USING ERRCODE = '23514', HINT = 'snda_super_admin_revoked';
     END IF;
+    -- [060] V-3 (G F-5): a same-reference write by any other role on a record a SUPER ADMIN revoked (a pre-060 revoke
+    -- counts as one) keeps the Super Admin as revoked_by - the record stays revoked either way, so the write is an
+    -- idempotent re-revoke and its attribution is not handed to the later writer (an un-revoke is still 050's rule 4)
+    IF OLD.revoked_by IS NOT NULL AND NEW.revoked_by IS NOT NULL AND NEW.revoked_by IS DISTINCT FROM OLD.revoked_by
+       AND NEW.evidence_ref IS NOT DISTINCT FROM OLD.evidence_ref
+       AND coalesce(OLD.revoked_role, 'super_admin') = 'super_admin' AND NEW.actor_role IS DISTINCT FROM 'super_admin' THEN
+      NEW.revoked_by := OLD.revoked_by;
+    END IF;
   END IF;
   -- [060] Super Admin evidence carries no attestation fields (stale ones from an earlier attestation are cleared)
   IF NEW.mechanism = 'super_admin_seat_evidence' AND (TG_OP = 'INSERT' OR NEW.evidence_ref IS DISTINCT FROM OLD.evidence_ref) THEN
@@ -178,8 +188,11 @@ BEGIN
   END IF;
   -- [060] revoked_role: set by the server when a revoke happens (the revoker's role), kept while revoked, cleared on a
   -- restore; a caller value is ignored
+  -- G-SEATS060-D1 G60-1: a SUPER ADMIN re-revoke (a new revoker) of an already revoked record makes it a Super Admin
+  -- revoke - sticky - even when a Company Admin revoked it first
   NEW.revoked_role := CASE WHEN NEW.revoked_by IS NULL THEN NULL
                            WHEN OLD.revoked_by IS NULL THEN NEW.actor_role
+                           WHEN NEW.actor_role = 'super_admin' AND NEW.revoked_by IS DISTINCT FROM OLD.revoked_by THEN 'super_admin'
                            ELSE OLD.revoked_role END;
   RETURN NEW;
 END
@@ -341,6 +354,15 @@ BEGIN
   IF v_src NOT LIKE '%snca_actor_mechanism_pairing%' OR v_src NOT LIKE '%snda_super_admin_revoked%' OR v_src NOT LIKE '%NEW.revoked_role :=%' THEN
     RAISE EXCEPTION 'SNCA postcondition: the 060 trigger lines (pairing, sticky revoke, revoked_role) are missing';
   END IF;
+  -- G-SEATS060 F-2: the Q1 CONDITION line itself, in place before its message (a disabled condition keeps the message)
+  IF strpos(v_src, E'column order\n    IF NEW.revoked_by IS NOT NULL THEN\n      RAISE EXCEPTION ''SNDA eligibility: a new evidence_ref cannot be recorded in the same change as a revoke') = 0 THEN
+    RAISE EXCEPTION 'SNCA postcondition: the 050 Q1 condition line is not intact';
+  END IF;
+  -- G-SEATS060-D1 G60-1 / V-3: the Super Admin re-revoke stamp and the kept Super Admin revoker
+  IF strpos(v_src, 'WHEN NEW.actor_role = ''super_admin'' AND NEW.revoked_by IS DISTINCT FROM OLD.revoked_by THEN ''super_admin''') = 0
+     OR strpos(v_src, E'coalesce(OLD.revoked_role, ''super_admin'') = ''super_admin'' AND NEW.actor_role IS DISTINCT FROM ''super_admin'' THEN\n      NEW.revoked_by := OLD.revoked_by;') = 0 THEN
+    RAISE EXCEPTION 'SNCA postcondition: the G60-1 / V-3 trigger lines are missing';
+  END IF;
   SELECT count(*) INTO v_n FROM pg_trigger tg WHERE tg.tgrelid = 'public.salesnav_account_eligibility'::regclass
      AND tg.tgname = 'salesnav_account_eligibility_stamp' AND tg.tgenabled = 'O' AND (tg.tgtype & 2) = 2 AND (tg.tgtype & 20) = 20
      AND tg.tgfoid = 'public.salesnav_eligibility_stamp_trg()'::regprocedure;
@@ -376,7 +398,7 @@ BEGIN
   IF v_priv IS DISTINCT FROM ARRAY['INSERT', 'SELECT', 'UPDATE'] THEN
     RAISE EXCEPTION 'SNCA postcondition: service_role must hold exactly {INSERT,SELECT,UPDATE} on salesnav_account_eligibility, found %', v_priv;
   END IF;
-  RAISE NOTICE 'SNCA: salesnav_company_admin_seat_attestation verified - 2 CHECKs widened (050 values kept), 5 nullable columns + 5 CHECKs, trigger = 050 rules + pairing / sticky revoke / revoked_role, limits = 050 + the TPIG-bound attestation, grants unchanged.';
+  RAISE NOTICE 'SNCA: salesnav_company_admin_seat_attestation verified - 2 CHECKs widened (050 values kept), 5 nullable columns + 5 CHECKs, trigger = 050 rules + pairing / sticky revoke (incl. a Super Admin re-revoke) / revoked_role / kept Super Admin revoker, limits = 050 + the TPIG-bound attestation, grants unchanged.';
 END
 $verify$;
 
