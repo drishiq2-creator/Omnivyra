@@ -24,7 +24,7 @@ PGBIN="${SN_ACCEPT_PG_BIN:-/c/Program Files/PostgreSQL/17/bin}"
 PORT="${SN_ACCEPT_PG_PORT:-55497}"
 DATA="${SN_ACCEPT_PG_DIR:-C:/tmp/sn-accept-pg}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-OUT="${SN_ACCEPT_OUT:-C:/tmp/sn-accept-out-$STAMP}"
+OUT="${SN_ACCEPT_OUT:-C:/tmp/sn-accept-out-$STAMP-$$$RANDOM}"
 REPORT="${SN_ACCEPT_REPORT:-$OUT/SN-SYNTHETIC-ACCEPTANCE-REPORT.md}"
 export PATH="$PGBIN:$PATH"
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -34,6 +34,10 @@ for v in DATABASE_URL SUPABASE_DB_URL SUPABASE_URL PGHOST PGPASSWORD W6_DB_URL N
   [ -n "${!v:-}" ] && fail "refusing to run with $v set in the environment"
 done
 case "$DATA" in *sn-accept-pg*) ;; *) fail "SN_ACCEPT_PG_DIR must name a throwaway sn-accept-pg directory";; esac
+# G finding 4: $OUT is rm -rf'd below - never the signed-off round32 source folder, never a folder that already exists
+OUT_NORM="$(printf '%s' "$OUT" | tr 'A-Z\\' 'a-z/' | sed 's:/*$::')"
+case "$OUT_NORM" in c:/tmp/sn-accept-out|/c/tmp/sn-accept-out) fail "SN_ACCEPT_OUT names the signed-off round32 source folder ($OUT); choose a new one";; esac
+[ -e "$OUT" ] && fail "SN_ACCEPT_OUT already exists ($OUT); refusing to delete it - choose a new folder"
 if [ "${SN_ACCEPT_PRINT_CONFIG:-}" = "1" ]; then echo "config OUT=$OUT"; echo "config REPORT=$REPORT"; exit 0; fi
 command -v initdb >/dev/null || fail "PostgreSQL 17 binaries not found in $PGBIN"
 [ -e "$ROOT/node_modules" ] || fail "node_modules missing in $ROOT (link it; never npm install here)"
