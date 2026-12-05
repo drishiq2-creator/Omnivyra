@@ -159,11 +159,31 @@ describe('sandbox-check.js judge (pure) - G F-4: evidence must DIFFER from the h
     expect(check.judge('sandboxed', { ...sb(), procs: [] }).ok).toBe(false);
     expect(check.judge('sandboxed', { ...sb({ decision: { kind: 'unsandboxed_legacy_root' }, chromiumSandbox: false }), procs: [r()] }).ok).toBe(false);
   });
-  it('G F-4 control: needs a renderer with the identity map AND one with NoNewPrivs != 1', () => {
+  // The control's renderers: what an UNsandboxed Chromium looks like - identity map, no own NoNewPrivs, no own filter.
+  const c = (o: object = {}) => r({ uidMapIdentity: true, noNewPrivs: '0', seccomp: '0', seccompFilters: 0, ...o });
+  it('G F-4 control: needs a renderer with the identity map AND (parent NoNewPrivs 0) one with NoNewPrivs != 1', () => {
     const ctl = { chromiumSandbox: false, parent: PARENT };
-    expect(check.judge('unsandboxed', { ...ctl, procs: [r({ uidMapIdentity: true, noNewPrivs: '0' })] }).ok).toBe(true);
-    expect(check.judge('unsandboxed', { ...ctl, procs: [r({ uidMapIdentity: true, noNewPrivs: '1' })] }).ok).toBe(false);
-    expect(check.judge('unsandboxed', { ...ctl, procs: [r({ noNewPrivs: '0' })] }).ok).toBe(false);
+    expect(check.judge('unsandboxed', { ...ctl, procs: [c()] }).ok).toBe(true);
+    expect(check.judge('unsandboxed', { ...ctl, procs: [c({ noNewPrivs: '1' })] }).ok).toBe(false);
+    expect(check.judge('unsandboxed', { ...ctl, procs: [c({ uidMapIdentity: false })] }).ok).toBe(false);
+  });
+  it('G R2-3: with the parent ALREADY at NoNewPrivs 1 the control does not require NoNewPrivs != 1 (mirrors the sandboxed side) - it notes it', () => {
+    const nnpParent = { seccomp: '0', seccompFilters: 0, noNewPrivs: '1' };
+    const v = check.judge('unsandboxed', { chromiumSandbox: false, parent: nnpParent, procs: [c({ noNewPrivs: '1' })] });
+    expect(v.ok).toBe(true);
+    expect(v.notes).toContain('parent already NoNewPrivs 1: NoNewPrivs is not evidence here');
+  });
+  it('G R2-3: the seccomp-filter discriminator has its own in-run failing control - an unsandboxed renderer has NO filter beyond the parent\'s', () => {
+    const dockerParent = { seccomp: '2', seccompFilters: 1, noNewPrivs: '0' };
+    // control holds: the renderer has exactly the container's filter
+    expect(check.judge('unsandboxed', { chromiumSandbox: false, parent: dockerParent, procs: [c({ seccomp: '2', seccompFilters: 1 })] }).ok).toBe(true);
+    // control FAILS: every renderer has an extra filter, so "more filters than the parent" could not tell the two apart
+    const bad = check.judge('unsandboxed', { chromiumSandbox: false, parent: dockerParent, procs: [c({ seccomp: '2', seccompFilters: 2 })] });
+    expect(bad.ok).toBe(false);
+    expect(bad.reasons.join(' ')).toMatch(/seccomp filter/);
+    // without filter counts the filter control cannot run: recorded as a note, never silently passed as evidence
+    const noCounts = check.judge('unsandboxed', { chromiumSandbox: false, parent: { ...PARENT, seccompFilters: null }, procs: [c({ seccompFilters: null })] });
+    expect(noCounts.notes.join(' ')).toMatch(/Seccomp_filters/);
   });
   it('refused needs the code and no Chromium process (live or zombie)', () => {
     expect(check.judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', parent: PARENT, procs: [] }).ok).toBe(true);
