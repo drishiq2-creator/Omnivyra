@@ -213,22 +213,35 @@ describe('probeUserNamespaceCapability', () => {
   });
 });
 
-describe('isChromiumSandboxStartFailure', () => {
+describe('isChromiumSandboxStartFailure (G R2-2: the FATAL sandbox signatures only)', () => {
   it.each([
     'browserType.launch: Target page, context or browser has been closed\n[pid=1][err] [1205/120000.000:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox! ...',
     // Each alternative alone, so dropping any one pattern is caught (mutant-checked).
     'No usable sandbox! Update your kernel or see https://chromium.googlesource.com/chromium/src/+/main/docs/linux/suid_sandbox_development.md',
-    '[FATAL:zygote_host_impl_linux.cc(201)] Check failed: ReceiveFixedMessage(fds[0], kZygoteBootMessage)',
     '[err] Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = Operation not permitted',
-    'clone() failed: Operation not permitted',
-    'You are running without the setuid sandbox',
+    '[FATAL:credentials.cc(127)] Check failed: . : Operation not permitted\nclone() failed: Operation not permitted',
     'The SUID sandbox helper binary was found, but is not configured correctly.',
   ])('recognises %p', (m) => expect(isChromiumSandboxStartFailure(m)).toBe(true));
   it.each([
     "browserType.launch: Executable doesn't exist at /ms-playwright/chromium",
     'browserType.launch: Timeout 30000ms exceeded.',
     '',
-  ])('CONTROL: not a sandbox failure: %p', (m) => expect(isChromiumSandboxStartFailure(m)).toBe(false));
+    // G's three negative controls: non-fatal zygote lines and EAGAIN are NOT "the sandbox cannot start".
+    'browserType.launch: Timeout 30000ms exceeded.\n[pid=91][err] [1205/120001.123:ERROR:zygote_host_impl_linux.cc(273)] Failed to adjust OOM score of renderer with pid 117: Permission denied (13)',
+    'clone() failed: Resource temporarily unavailable',
+    '[pid=91][err] [1205/120001.456:WARNING:zygote_host_impl_linux.cc(119)] Sandbox state: namespace sandbox enabled',
+    // generic setuid wording is not the fatal SUID-helper signature
+    'Running without the setuid sandbox (namespace sandbox in use)',
+  ])('CONTROL: not a sandbox start failure: %p', (m) => expect(isChromiumSandboxStartFailure(m)).toBe(false));
+  it('CONTROL: a launch failing with a NON-fatal zygote line keeps its original error (not remapped)', async () => {
+    __setLauncherDepsForTests({ platform: 'linux', getuid: NON_ROOT, execFile: okExec() as never, now });
+    __setBrowserRuntimeEnvForTests(WORKER);
+    const msg = 'browserType.launch: Timeout 30000ms exceeded.\n[pid=91][err] [ERROR:zygote_host_impl_linux.cc(273)] Failed to adjust OOM score of renderer with pid 117: Permission denied (13)';
+    const { pw } = fakePlaywright(async () => { throw new Error(msg); });
+    const err = await launchBrowser({ purpose: 'x', playwright: pw }).catch((e) => e);
+    expect(isBrowserSandboxRefused(err)).toBe(false);
+    expect(err.message).toBe(msg);
+  });
 });
 
 // ── launcher wiring ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -274,7 +287,8 @@ describe('launcher: non-root (the target image)', () => {
   it('buildLaunchOptions alone never spawns: unprobed non-root Linux is REFUSED; after prepareBrowserSandbox it is sandboxed', async () => {
     const ex = okExec();
     __setLauncherDepsForTests({ platform: 'linux', getuid: NON_ROOT, execFile: ex as never, now });
-    expect(() => buildLaunchOptions('x')).toThrow(/sandbox_unavailable.*not run yet/);
+    expect(() => buildLaunchOptions('x')).toThrow(/^BROWSER_SANDBOX_REFUSED: sandbox_unprobed \(purpose=build-launch-options\): .*prepareBrowserSandbox/);
+    expect(launchSandboxDecision()).toMatchObject({ kind: 'refused', reason: 'sandbox_unprobed' });
     expect(ex).not.toHaveBeenCalled();
     await prepareBrowserSandbox();
     expect(buildLaunchOptions('x').chromiumSandbox).toBe(true);
@@ -443,7 +457,7 @@ describe('launcher: root (today\'s image)', () => {
   });
 });
 
-describe('G F-7: browserSandboxStatus (served on /health): closed values only, never spawns', () => {
+describe('browserSandboxStatus (the WORKER_POSTURE_GAUGES source, G R2-1): closed values only, never spawns', () => {
   it.each([
     ['root image', { getuid: ROOT }, {}, { kind: 'unsandboxed_legacy_root' }],
     ['root + require', { getuid: ROOT }, { [REQUIRE_SANDBOX_ENV]: 'true' }, { kind: 'refused', reason: 'root_sandbox_required' }],
