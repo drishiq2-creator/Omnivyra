@@ -47,6 +47,16 @@ jest.mock('../../services/usageMeterService', () => ({ incrementUsageMeter: jest
 jest.mock('../../services/communityAiActionLogService', () => ({ logCommunityAiActionEvent: jest.fn(async () => undefined) }));
 jest.mock('../../services/platformTokenService', () => ({ getToken: jest.fn(async () => ({ access_token: 'tok' })) }));
 jest.mock('../../services/rpaWorker/rpaWorkerService', () => ({ executeRpaTask: jest.fn() }));
+// G D7 finding 4a: a playbook that forbids the system browser fallback (browser_allowed:false), so a provider REFUSAL is
+// the run's final answer (no browser dispatch follows) - used only by the playbook-bound test below.
+jest.mock('../../services/playbooks/playbookService', () => ({
+  getPlaybookById: jest.fn(async () => ({ id: 'pb-no-browser', status: 'active', execution_modes: { api_allowed: true, browser_allowed: false, rpa_allowed: false, manual_only: false } })),
+}));
+jest.mock('../../services/playbooks/playbookValidator', () => ({ validateActionAgainstPlaybook: jest.fn(() => ({ allowed: true })) }));
+jest.mock('../../services/communityAiActionExecutorContracts', () => ({
+  ...jest.requireActual('../../services/communityAiActionExecutorContracts'),
+  loadHistoryMetrics: jest.fn(async () => ({})),
+}));
 const mockConnector = jest.fn();
 jest.mock('../../services/platformConnectors/linkedinConnector', () => ({ executeAction: (...a: unknown[]) => mockConnector(...a) }));
 
@@ -65,10 +75,20 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
-describe('classifyResultCertainty: a failed terminal write never proves "not sent"', () => {
-  it('status failed + response.persist_error -> outcome_unknown (never confirmed_not_sent)', () => {
-    expect(classifyResultCertainty({ ok: false, status: 'failed', error: 'PERSIST_FAILED', response: { persist_error: 'PERSIST_FAILED' } } as any))
+describe('classifyResultCertainty: a failed terminal write never proves "not sent" - when the run WAS a send', () => {
+  // G D7 finding 3: narrowed to match postExecuteDisposition - persist_error alone does not make a result unknown; the
+  // run must have been a send (the executor's reason OUTCOME_UNKNOWN, or a platform id the provider returned).
+  it('failed + persist_error + reason OUTCOME_UNKNOWN (the executor marks a send) -> outcome_unknown (C-14 kept)', () => {
+    expect(classifyResultCertainty({ ok: false, status: 'failed', reason: 'OUTCOME_UNKNOWN', error: 'PERSIST_FAILED', response: { persist_error: 'PERSIST_FAILED' } } as any))
       .toBe('outcome_unknown');
+  });
+  it('failed + persist_error + a provider platform id (a send, older executor without the reason) -> outcome_unknown', () => {
+    expect(classifyResultCertainty({ ok: false, status: 'failed', error: 'PERSIST_FAILED', platform_id: 'urn:li:comment:(urn:li:activity:1,2)', response: { persist_error: 'PERSIST_FAILED' } } as any))
+      .toBe('outcome_unknown');
+  });
+  it('finding 3: failed + persist_error with NO sign of a send (a pre-provider refusal) -> confirmed_not_sent', () => {
+    expect(classifyResultCertainty({ ok: false, status: 'failed', error: 'PERSIST_FAILED', response: { persist_error: 'PERSIST_FAILED' } } as any))
+      .toBe('confirmed_not_sent');
   });
   it('CONTROL: a provider refusal with no persist error stays confirmed_not_sent', () => {
     expect(classifyResultCertainty({ ok: false, status: 'failed', error: 'PROVIDER_REJECTED' } as any)).toBe('confirmed_not_sent');
@@ -98,5 +118,15 @@ describe('the executor\'s PERSIST_FAILED branch (real executeAction, failing dat
     expect(mockConnector).not.toHaveBeenCalled();                     // nothing was sent (scenario exists)
     expect(r.response?.persist_error).toBeTruthy();                   // ... and the terminal write failed
     expect(r.reason).not.toBe(OUTCOME_UNKNOWN_SKIP_REASON);           // the executor does not claim an unknown send
+    expect(classifyResultCertainty(r)).toBe('confirmed_not_sent');    // finding 3: nothing was sent
+  });
+  it('finding 4a: provider CALLED, definite refusal, no fallback (playbook browser_allowed:false), terminal write failed -> no OUTCOME_UNKNOWN; confirmed_not_sent', async () => {
+    mockConnector.mockResolvedValue({ success: false, error: 'COMMENT_REJECTED' });
+    const r: any = await executeAction({ ...ACTION, playbook_id: 'pb-no-browser' }, true, { source: 'bulk', persist: true });
+    expect(mockConnector).toHaveBeenCalledTimes(1);                   // the provider was called (scenario exists)
+    expect(r.response?.fallback_refused).toBe('BROWSER_NOT_PERMITTED_BY_PLAYBOOK');   // ... refused, no fallback
+    expect(r.response?.persist_error).toBeTruthy();                   // ... and the terminal write failed
+    expect(r.reason).not.toBe(OUTCOME_UNKNOWN_SKIP_REASON);
+    expect(classifyResultCertainty(r)).toBe('confirmed_not_sent');
   });
 });

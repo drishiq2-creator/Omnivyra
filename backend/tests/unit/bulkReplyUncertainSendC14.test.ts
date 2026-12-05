@@ -47,13 +47,21 @@ describe('C-14: bulk never counts an uncertain send as a plain failure', () => {
     next.result = { ok: false, status: 'failed', error: 'PERSIST_FAILED', reason: 'OUTCOME_UNKNOWN', response: { persist_error: 'PERSIST_FAILED' } };
     expect((await run()).outcomes).toMatchObject({ skipped_outcome_unknown: 1, failed_dispatch: 0 });
   });
-  it('PERSIST_FAILED even without the reason (an older executor) -> skipped_outcome_unknown', async () => {
-    next.result = { ok: false, status: 'failed', error: 'PERSIST_FAILED', response: { persist_error: 'PERSIST_FAILED' } };
+  it('PERSIST_FAILED without the reason but WITH a provider platform id (a send, older executor) -> skipped_outcome_unknown', async () => {
+    next.result = { ok: false, status: 'failed', error: 'PERSIST_FAILED', platform_id: 'urn:x', response: { persist_error: 'PERSIST_FAILED' } };
     expect((await run()).outcomes).toMatchObject({ skipped_outcome_unknown: 1, failed_dispatch: 0 });
   });
   it('sent_unverified (accepted, unconfirmed) -> skipped_outcome_unknown (never counted as sent, never a plain failure)', async () => {
     next.result = { ok: true, status: 'sent_unverified', platform_id: 'urn:x' };
     expect((await run()).outcomes).toMatchObject({ skipped_outcome_unknown: 1, failed_dispatch: 0 });
+  });
+  it('finding 3 CONTROL: PERSIST_FAILED with no sign of a send (a pre-provider refusal) -> failed_dispatch', async () => {
+    next.result = { ok: false, status: 'failed', error: 'PERSIST_FAILED', response: { persist_error: 'PERSIST_FAILED' } };
+    expect((await run()).outcomes).toMatchObject({ failed_dispatch: 1, skipped_outcome_unknown: 0 });
+  });
+  it('C-17 / P10: the manual-simulation lane (sent_unverified + response.simulated) stays failed_dispatch, never "may have been delivered"', async () => {
+    next.result = { ok: true, status: 'sent_unverified', response: { simulated: true } };
+    expect((await run()).outcomes).toMatchObject({ failed_dispatch: 1, skipped_outcome_unknown: 0 });
   });
   it('CONTROL: a confirmed-not-sent provider refusal stays failed_dispatch', async () => {
     next.result = { ok: false, status: 'failed', error: 'COMMENT_REJECTED' };
