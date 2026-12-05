@@ -25,12 +25,31 @@ const PLANTED: Record<string, string> = {
   DB_PASSWORD: 'pw-planted',
   SOME_CLIENT_SECRET: 'sec-planted',
 };
+/**
+ * G F5: secret-shaped vars whose NAMES match neither SECRETISH above nor the production secret-name regex in
+ * scrubbedBrowserEnv. Only the exact allow-list keeps these out, so the tests below that use them make the allow-list
+ * (not a name regex) the guard under test.
+ */
+const NEUTRAL: Record<string, string> = {
+  DB_PASS: 'neutral-db-pass-planted',
+  PGPASS: 'neutral-pgpass-planted',
+  SERVICE_ROLE_JWT: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.neutral-planted-sig',
+  STRIPE_SK: 'sk_live_neutral_planted',
+  WEBHOOK_SIGNING: 'whsec_neutral_planted',
+};
+const PRODUCTION_SECRET_NAME = /(SECRET|TOKEN|PASSWORD|PASSWD|KEY|CREDENTIAL|SUPABASE|REDIS|DATABASE|ENCRYPTION|PRIVATE|SESSION|COOKIE|AUTH)/i;
 const KEEP: Record<string, string> = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/root', TMPDIR: '/tmp', LANG: 'C.UTF-8' };
+/** The exact allow-list for this host (an independent oracle, not read from the module under test). */
+const ALLOWED = new Set([
+  'PATH', 'HOME', 'TMPDIR', 'LANG',
+  ...(process.platform === 'win32' ? ['SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'LOCALAPPDATA', 'USERPROFILE', 'PROGRAMDATA'] : []),
+]);
+const envOf = (o: unknown) => (o as { env: Record<string, string> }).env;
 
 const saved: Record<string, string | undefined> = {};
 beforeEach(() => {
-  for (const k of [...Object.keys(PLANTED), ...Object.keys(KEEP)]) saved[k] = process.env[k];
-  Object.assign(process.env, PLANTED, KEEP);
+  for (const k of [...Object.keys(PLANTED), ...Object.keys(NEUTRAL), ...Object.keys(KEEP)]) saved[k] = process.env[k];
+  Object.assign(process.env, PLANTED, NEUTRAL, KEEP);
 });
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
@@ -64,9 +83,26 @@ describe('BROWSER-ENV-1: the launched Chromium never inherits the worker environ
     expect(passed.env).toBeDefined();
     expect(Object.keys(passed.env as object).filter((k) => SECRETISH.test(k))).toEqual([]);
     expect(Object.values(passed.env as object)).not.toContain('svc-planted');
+    expect(Object.keys(passed.env as object).filter((k) => !ALLOWED.has(k))).toEqual([]); // G F5
   });
-  it('a caller cannot widen it: extraArgs / proxy options leave the env allow-list as it is', () => {
-    const env = (buildLaunchOptions('env-4', { extraArgs: ['--foo'], proxy: { server: 'http://127.0.0.1:9' } }) as unknown as { env: Record<string, string> }).env;
-    expect(Object.keys(env).filter((k) => SECRETISH.test(k))).toEqual([]);
+  it('(G F5) CONTROL: the neutral secret-shaped vars are really set and really escape both name regexes', () => {
+    for (const [k, v] of Object.entries(NEUTRAL)) {
+      expect(process.env[k]).toBe(v);
+      expect(SECRETISH.test(k)).toBe(false);
+      expect(PRODUCTION_SECRET_NAME.test(k)).toBe(false);
+    }
+  });
+  it('(G F5) the exact allow-list is the guard: only allow-listed keys, no neutral-named secret key or value', () => {
+    const env = envOf(buildLaunchOptions('env-5'));
+    expect(Object.keys(env).filter((k) => !ALLOWED.has(k))).toEqual([]);
+    for (const k of Object.keys(NEUTRAL)) expect(env).not.toHaveProperty(k);
+    const values = Object.values(env);
+    for (const v of Object.values(NEUTRAL)) expect(values).not.toContain(v);
+  });
+  it('(G F5) a caller cannot widen it: with extraArgs and a proxy the env is EXACTLY the one built without them', () => {
+    const plain = envOf(buildLaunchOptions('env-4a'));
+    const env = envOf(buildLaunchOptions('env-4b', { extraArgs: ['--foo', '--env=DB_PASS'], proxy: { server: 'http://127.0.0.1:9' } }));
+    expect(env).toEqual(plain);
+    expect(Object.keys(env).filter((k) => !ALLOWED.has(k))).toEqual([]);
   });
 });
