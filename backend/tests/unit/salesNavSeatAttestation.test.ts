@@ -199,6 +199,32 @@ describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is n
     await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, c.deps);
     expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-2' }), c.deps)).toEqual({ ok: true });
   });
+  it('G60-3: a Company Admin revoke racing a Super Admin revoke (read unrevoked, the Super Admin commits first) writes NOTHING', async () => {
+    const e = await env();
+    await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps);
+    const row = e.db.t.salesnav_account_eligibility[0];
+    let raced = false;
+    const spy = (n: string) => {
+      const b = e.db.table(n);
+      if (n === 'salesnav_account_eligibility') {
+        const u = b.update.bind(b);
+        b.update = (x: unknown) => {                       // the Super Admin's revoke commits between the read and the write
+          if (!raced) { raced = true; Object.assign(row, { revoked_by: SUPER_ID, revoked_at: NOW.toISOString(), revoked_role: 'super_admin', actor_role: 'super_admin', updated_by: SUPER_ID }); }
+          return u(x);
+        };
+      }
+      return b;
+    };
+    expect(await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, { ...e.deps, table: spy })).toEqual({ ok: true });
+    expect(raced).toBe(true);
+    // the Super Admin's revoke stands as written: the Company Admin's conditional update matched nothing
+    expect(row).toMatchObject({ revoked_by: SUPER_ID, revoked_role: 'super_admin', actor_role: 'super_admin', updated_by: SUPER_ID });
+    // control: with no race the same Company Admin revoke is written
+    const c = await env();
+    await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), c.deps);
+    expect(await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, c.deps)).toEqual({ ok: true });
+    expect(c.db.t.salesnav_account_eligibility[0]).toMatchObject({ revoked_by: ADMIN_ID, actor_role: 'company_admin' });
+  });
   it('a Company Admin of another company cannot revoke', async () => {
     const e = await env();
     await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps);
