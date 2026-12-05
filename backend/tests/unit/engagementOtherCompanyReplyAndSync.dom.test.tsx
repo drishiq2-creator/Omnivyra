@@ -99,12 +99,13 @@ describe('C-5: runPlatformSyncAndRefresh is the ONE choke point for the company 
 // ---- C-6 ------------------------------------------------------------------------------------------------------
 
 type FetchPlan = { cancel: 'ok' | 'not_ok' | 'network' };
-function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean; browserEnabled?: boolean; dispatched?: number; replyStatus?: number; replyBody?: unknown } = {}) {
+function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean; browserEnabled?: boolean; dispatched?: number; replyStatus?: number; replyBody?: unknown; replyReject?: boolean; replyHtml?: boolean } = {}) {
   const calls: string[] = [];
   (global as any).fetch = jest.fn(async (url: string) => {
     calls.push(String(url));
     if (String(url).startsWith('/api/engagement/reply')) {
-      if (extra.replyStatus) return { ok: extra.replyStatus < 300, status: extra.replyStatus, statusText: 'x', json: async () => extra.replyBody };
+      if (extra.replyReject) throw new TypeError('Failed to fetch');
+      if (extra.replyStatus) return { ok: extra.replyStatus < 300, status: extra.replyStatus, statusText: 'x', json: async () => { if (extra.replyHtml) throw new SyntaxError('Unexpected token <'); return extra.replyBody; } };
       return { ok: true, status: 202, json: async () => ({ success: true, status: 'queued', mode: 'browser', action_id: 'act-1' }) };
     }
     if (String(url).startsWith('/api/engagement/cancel-queued')) {
@@ -223,5 +224,29 @@ describe('C-9: useReply turns code OUTCOME_UNKNOWN into an unknown result', () =
     const { result } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'ok' },
       { replyStatus: 502, replyBody: { error: 'PROVIDER_REJECTED', code: 'PLATFORM_EXECUTION_FAILED' } });
     await expect(result.current.executeReply(COMMENT)).rejects.toThrow('PROVIDER_REJECTED');
+  });
+});
+
+// G D5 C-13 / F-4 (useReply): a lost response is never a thrown failure
+describe('C-13: useReply - a dropped request, an unnamed 5xx, an unparsable body or an odd 2xx is outcome_unknown', () => {
+  it.each([
+    ['a dropped network request', { replyReject: true }],
+    ['the route catch-all 500', { replyStatus: 500, replyBody: { error: 'boom' } }],
+    ['a 504 with an HTML body', { replyStatus: 504, replyHtml: true }],
+    ['F-4: a 2xx that is neither executed nor queued', { replyStatus: 200, replyBody: { success: true, status: 'something_else' } }],
+  ] as Array<[string, any]>)('%s -> mode outcome_unknown, no throw, no cancel', async (_n, extra) => {
+    const { result, calls } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'ok' }, extra);
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(out.mode).toBe('outcome_unknown');
+    expect(out.message).toMatch(/may already have been sent/i);
+    expect(calls.some((u) => u.startsWith('/api/engagement/cancel-queued'))).toBe(false);
+  });
+  it.each([
+    ['400', { replyStatus: 400, replyBody: { error: 'reply_text required' } }, 'reply_text required'],
+    ['503 SIGNAL_LOOKUP_FAILED (before execution)', { replyStatus: 503, replyBody: { error: 'signal lookup is temporarily unavailable', code: 'SIGNAL_LOOKUP_FAILED' } }, 'signal lookup'],
+  ] as Array<[string, any, string]>)('CONTROL: %s -> still a thrown failure', async (_n, extra, words) => {
+    const { result } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'ok' }, extra);
+    await expect(result.current.executeReply(COMMENT)).rejects.toThrow(words);
   });
 });

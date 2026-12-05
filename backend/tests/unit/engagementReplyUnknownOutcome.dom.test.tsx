@@ -101,7 +101,9 @@ describe('the fallback fetch path (no onExecuteReply)', () => {
     expect(mockRecord).toHaveBeenCalledWith('reply_sent', expect.anything());
     expect(onReplySent).toHaveBeenCalledTimes(1);
   });
-  it.each([[400, 'Bad request'], [500, 'Server error']])('CONTROL: %s -> the error branch, nothing recorded', async (status, error) => {
+  // G D5 C-13: an UNNAMED 500 is no longer a failure (the route's catch-all can fire after the provider call) - it is
+  // pinned as unknown below; a 4xx and a named pre-execution 5xx stay the error branch.
+  it.each([[400, 'Bad request'], [503, 'SIGNAL_LOOKUP_FAILED']])('CONTROL: %s -> the error branch, nothing recorded', async (status, error) => {
     const { onReplySent } = setupFetch(status, { error });
     await send();
     expect(screen.getByRole('alert')).toHaveTextContent(error);
@@ -186,6 +188,36 @@ describe('C-11: the unknown warning never goes stale', () => {
     rerender(<ReplyComposer threadId="t1" messageId="m1" platform="linkedin" organizationId="org-1" messageType="dm" onExecuteReply={onExecuteReply} />);
     expect(screen.getByTestId('reply-outcome-unknown')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByTestId('reply-outcome-unknown')).toBeNull();
+  });
+});
+
+// G D5 C-13 (composer fallback): lost responses are unknown, not red
+describe('C-13: the fallback fetch path - lost responses are the unknown branch', () => {
+  function renderFallback() {
+    const onReplySent = jest.fn();
+    render(<ReplyComposer threadId="t1" messageId="m1" platform="linkedin" organizationId="org-1" messageType="comment" onReplySent={onReplySent} />);
+    fireEvent.change(screen.getByPlaceholderText('Write a reply...'), { target: { value: 'hello there' } });
+    return { onReplySent };
+  }
+  it.each([
+    ['a dropped network request', () => { throw new TypeError('Failed to fetch'); }],
+    ['a 504 with an empty / HTML body', () => ({ ok: false, status: 504, statusText: 'Gateway Timeout', json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } })],
+    ['the route catch-all 500', () => ({ ok: false, status: 500, statusText: 'x', json: async () => ({ error: 'boom' }) })],
+  ] as Array<[string, () => unknown]>)('%s -> amber "may already have been sent", text kept, nothing recorded', async (_n, answer) => {
+    (global as any).fetch = jest.fn(async () => answer());
+    const { onReplySent } = renderFallback();
+    await send();
+    expect(screen.getByTestId('reply-outcome-unknown')).toHaveTextContent(/may already have been sent/i);
+    expect(screen.getByPlaceholderText('Write a reply...')).toHaveValue('hello there');
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(onReplySent).not.toHaveBeenCalled();
+  });
+  it('CONTROL: 403 CONTACT_SUPPRESSED -> the red error branch', async () => {
+    (global as any).fetch = jest.fn(async () => ({ ok: false, status: 403, statusText: 'x', json: async () => ({ error: 'CONTACT_SUPPRESSED', code: 'CONTACT_SUPPRESSED' }) }));
+    renderFallback();
+    await send();
+    expect(screen.getByText('CONTACT_SUPPRESSED')).toHaveClass('text-red-600');
     expect(screen.queryByTestId('reply-outcome-unknown')).toBeNull();
   });
 });
