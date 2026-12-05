@@ -17,12 +17,17 @@
 -- prior_refs. Deleting such a row would erase the only record that its references were used (050's trigger consults
 -- nothing but the row's own prior_refs), so a revoked or used reference could come back (D-3). 050's schema has no
 -- other place to keep that history, and re-creating it as a 050 row would invent Super Admin evidence nobody
--- recorded, so the rollback refuses rather than archives. Remedy: a Super Admin records NEW Super Admin evidence for
--- each such account (and revokes it again where it must stay revoked); the record is then pure 050 data and keeps its
--- whole history.
+-- recorded, so the rollback refuses rather than archives.
+-- GUARD 1 has NO generic remedy and is meant to FAIL CLOSED (G-SEATS060-D1 G60-6). The only way to clear a row is for a
+-- Super Admin to record NEW Super Admin evidence for that account: a reference the Super Admin has actually VERIFIED.
+-- Recording a made-up reference just to unblock the rollback would invent Super Admin evidence (the very thing this
+-- guard exists to avoid), and a row whose prior_refs is already at 050's 100-reference cap cannot take a new reference
+-- at all (23514). For such rows the rollback stays refused; that is the intended outcome, not a defect.
 -- GUARD 2: it REFUSES while it would discard any other 060 row (live, no history). To discard those knowingly (they
 -- are DELETEd; the audit trigger records every delete), set the acknowledgement for the SESSION before running this
--- file AS WRITTEN:
+-- file AS WRITTEN. RESIDUAL (G60-5): a deleted row takes its CURRENT evidence_ref with it; 050's trigger consults only
+-- the row's own prior_refs, so under 050 that reference could be recorded again for the account (only the audit table
+-- remembers it). Check pre-rollback-060.sql R1 / R4 before setting the ack:
 --   in psql:   SET omnivyra.snca_rollback_ack = 'discard-sn-seat-attestations';   then   \i <this file>
 --   or:        PGOPTIONS='-c omnivyra.snca_rollback_ack=discard-sn-seat-attestations' psql ... -f <this file>
 -- The value must match EXACTLY. Never edit this file to bypass the guard.
