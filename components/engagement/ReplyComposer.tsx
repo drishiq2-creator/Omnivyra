@@ -144,12 +144,19 @@ export const ReplyComposer = React.memo(function ReplyComposer({
         const json = (await res.json().catch(() => ({}))) as {
           error?: string;
           status?: string;
+          mode?: string;
           confirmed?: boolean;
           platform_id?: string | null;
           success?: boolean;
         };
         if (!res.ok) {
           throw new Error(json.error || res.statusText || 'Failed to send reply');
+        }
+        // A 202 / queued answer means the reply was QUEUED for browser delivery, not that it failed: an unknown outcome
+        // (same rule as C-7) - keep the text, record nothing, keep the thread, point to the queue. Never a resend prompt.
+        if (res.status === 202 || json.status === 'queued' || json.mode === 'browser') {
+          setUnknownOutcome(`Your reply was queued for delivery on ${platform}, and the platform has not confirmed it yet. ${UNKNOWN_OUTCOME_FALLBACK}`);
+          return;
         }
         if (json.status !== 'executed' || json.success !== true) {
           throw new Error(json.error || 'Platform did not confirm the reply was sent');
