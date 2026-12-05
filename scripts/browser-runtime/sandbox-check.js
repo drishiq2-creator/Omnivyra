@@ -122,10 +122,22 @@ function judge(expect, facts) {
   } else if (expect === 'unsandboxed') {
     if (facts.chromiumSandbox !== false) reasons.push('chromiumSandbox not false');
     if (!renderers.some((r) => r.uidMapIdentity)) reasons.push('no renderer with the identity uid_map: the probe cannot tell sandboxed from unsandboxed');
-    if (!renderers.some((r) => r.noNewPrivs !== '1')) {
-      reasons.push(parent && parent.noNewPrivs === '1'
-        ? 'every renderer has NoNewPrivs 1 because the parent already has it: the NoNewPrivs control cannot discriminate here'
-        : 'no renderer with NoNewPrivs != 1: the NoNewPrivs check cannot tell sandboxed from unsandboxed');
+    // G R2-3: symmetric with the sandboxed side - NoNewPrivs is evidence (and so needs a control) only where the parent
+    // does not already have it.
+    if (parent && parent.noNewPrivs === '1') {
+      notes.push('parent already NoNewPrivs 1: NoNewPrivs is not evidence here');
+    } else if (!renderers.some((r) => r.noNewPrivs !== '1')) {
+      reasons.push('no renderer with NoNewPrivs != 1: the NoNewPrivs check cannot tell sandboxed from unsandboxed');
+    }
+    // G R2-3: the in-run failing control for the seccomp-filter discriminator - an unsandboxed renderer must have NO
+    // filter beyond the parent's, else "more filters than the parent" proves nothing in this run.
+    if (parent && parent.seccompFilters !== null) {
+      const counted = renderers.filter((r) => r.seccompFilters !== null);
+      if (!counted.some((r) => r.seccompFilters <= parent.seccompFilters)) {
+        reasons.push('no renderer without an extra seccomp filter: the seccomp-filter check cannot tell sandboxed from unsandboxed');
+      }
+    } else {
+      notes.push('no Seccomp_filters count on this kernel: the seccomp-filter control cannot run here');
     }
   } else if (expect === 'refused') {
     if (facts.refusedCode !== 'BROWSER_SANDBOX_REFUSED') reasons.push(`not refused (code=${facts.refusedCode})`);
@@ -151,8 +163,11 @@ function selftest() {
   assert.strictEqual(judge('sandboxed', { ...sb, procs: [r()] }).ok, true);
   assert.strictEqual(judge('sandboxed', { ...sb, procs: [r({ uidMapIdentity: true })] }).ok, false);
   assert.strictEqual(judge('sandboxed', { ...sb, parent: { ...parent, seccomp: '2', seccompFilters: 1 }, procs: [r()] }).ok, false);
-  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [r({ uidMapIdentity: true, noNewPrivs: '0' })] }).ok, true);
-  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [r({ uidMapIdentity: true })] }).ok, false);
+  const u = (o) => r({ uidMapIdentity: true, noNewPrivs: '0', seccomp: '0', seccompFilters: 0, ...o });
+  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [u()] }).ok, true);
+  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [u({ noNewPrivs: '1' })] }).ok, false);
+  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [u({ seccomp: '2', seccompFilters: 1 })] }).ok, false);
+  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent: { ...parent, noNewPrivs: '1' }, procs: [u({ noNewPrivs: '1' })] }).ok, true);
   assert.strictEqual(judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', parent, procs: [] }).ok, true);
   assert.strictEqual(judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', parent, procs: [r({ state: 'Z' })] }).ok, false);
   console.log(JSON.stringify({ selftest: 'ok' }));
