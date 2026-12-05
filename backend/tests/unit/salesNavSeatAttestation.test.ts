@@ -199,6 +199,15 @@ describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is n
     await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, c.deps);
     expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-2' }), c.deps)).toEqual({ ok: true });
   });
+  it('G60D2-2: the SAME user revokes as Company Admin, then re-revokes as Super Admin -> escalated (sticky): a CA re-attest is SUPER_ADMIN_REVOKED', async () => {
+    const e = await env();
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-1' }), e.deps)).toEqual({ ok: true });
+    expect(await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, e.deps)).toEqual({ ok: true });
+    // the same user id, now acting as a Super Admin: revoked_by does not change, the role must still escalate
+    expect(await revokeSeatEvidence(await actor('SUPER_ADMIN', ORG, ADMIN_ID), { organizationId: ORG, memberId: M1 }, e.deps)).toEqual({ ok: true });
+    expect(e.db.t.salesnav_account_eligibility[0]).toMatchObject({ revoked_by: ADMIN_ID, revoked_role: 'super_admin' });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-2' }), e.deps)).toEqual({ ok: false, error: 'SUPER_ADMIN_REVOKED' });
+  });
   it('G60-3: a Company Admin revoke racing a Super Admin revoke (read unrevoked, the Super Admin commits first) writes NOTHING', async () => {
     const e = await env();
     await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps);
@@ -464,20 +473,21 @@ describe('20270316000060 salesnav_company_admin_seat_attestation: file, rollback
       "v_cat := CASE WHEN v_elig.mechanism IS DISTINCT FROM 'super_admin_seat_evidence' OR v_elig.revoked_at IS NOT NULL THEN 'unverified'",
     ]);
   });
-  it('G60-1 / V-3 / F-2: the trigger stamps a Super Admin RE-revoke super_admin and keeps a Super Admin revoker; the postcondition pins both and the Q1 condition line', () => {
+  it('G60-1 / G60D2-2 / V-3: the trigger escalates a Super Admin re-revoke (a new revoker OR a not-yet-Super-Admin revoke) and keeps a Super Admin revoker', () => {
     const a = sql.indexOf('FUNCTION public.salesnav_eligibility_stamp_trg()');
     const trg = sql.slice(a, sql.indexOf('$fn$;', a));
-    const G60 = "WHEN NEW.actor_role = 'super_admin' AND NEW.revoked_by IS DISTINCT FROM OLD.revoked_by THEN 'super_admin'";
-    const V3 = 'NEW.revoked_by := OLD.revoked_by;';
-    expect(trg).toContain(G60);
-    expect(trg).toContain(V3);
+    expect(trg).toContain("WHEN NEW.actor_role = 'super_admin' AND (NEW.revoked_by IS DISTINCT FROM OLD.revoked_by OR OLD.revoked_role IS DISTINCT FROM 'super_admin') THEN 'super_admin'");
     // V-3 binds only a same-reference write on a record a SUPER ADMIN revoked (pre-060 NULL counts as one), by another role
     expect(trg).toMatch(/coalesce\(OLD\.revoked_role, 'super_admin'\) = 'super_admin' AND NEW\.actor_role IS DISTINCT FROM 'super_admin' THEN\s+NEW\.revoked_by := OLD\.revoked_by;/);
+  });
+  it('G60D2-3: the 060 postcondition pins md5(prosrc) of BOTH 060 function bodies (every line, incl. Q1, sticky, V-3, the revoker arms)', () => {
     const verify = sql.slice(sql.indexOf('DO $verify$'));
-    expect(verify).toContain(G60.replace(/'/g, "''"));
-    expect(verify).toContain(V3);
-    // F-2's open half: the Q1 CONDITION line itself (not only its message) is pinned, in place before the message
-    expect(verify).toContain("column order\\n    IF NEW.revoked_by IS NOT NULL THEN\\n      RAISE EXCEPTION ''SNDA eligibility: a new evidence_ref cannot be recorded in the same change as a revoke");
+    for (const fn of ['salesnav_eligibility_stamp_trg()', 'salesnav_allowance_limits(']) {
+      const a = sql.indexOf(`CREATE OR REPLACE FUNCTION public.${fn}`);
+      const prosrc = sql.slice(sql.indexOf('AS $fn$', a) + 'AS $fn$'.length, sql.indexOf('$fn$;', a));
+      const md5 = createHash('md5').update(prosrc, 'utf8').digest('hex');
+      expect([fn, verify.includes(`md5(v_src) IS DISTINCT FROM '${md5}'`)]).toEqual([fn, true]);
+    }
   });
   it('G F-1: the rollback never touches a pure-050 Super Admin row, and REFUSES (ack or not) while a 060 row holds reference history', () => {
     const guard = rb.slice(rb.indexOf('DO $guard$'), rb.indexOf('$guard$;'));
