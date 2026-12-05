@@ -279,3 +279,56 @@ describe('C-20: the 409 says what is unconfirmed and how to get out', () => {
     expect(res.body.prior_action_id).toBe('prior-1');
   });
 });
+
+// ---- G D9 -------------------------------------------------------------------------------------------------------------
+describe('C-21: the executor IDEMPOTENCY_KEY_IN_USE (a concurrent request holds the key) is a 409, never a 502', () => {
+  it('skipped / IDEMPOTENCY_KEY_IN_USE -> 409 DUPLICATE_REPLY_PENDING_CONFIRMATION (the client must NOT renew its key)', async () => {
+    (executeActionMock as jest.Mock).mockImplementationOnce(async () => ({ ok: false, status: 'skipped', reason: 'IDEMPOTENCY_KEY_IN_USE', error: 'IDEMPOTENCY_KEY_IN_USE' }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ code: 'DUPLICATE_REPLY_PENDING_CONFIRMATION' });
+  });
+  it('CONTROL: a skipped definite refusal with another reason -> 502 PLATFORM_EXECUTION_FAILED', async () => {
+    (executeActionMock as jest.Mock).mockImplementationOnce(async () => ({ ok: false, status: 'skipped', reason: 'PLATFORM_POLICY_BLOCKED', error: 'PLATFORM_POLICY_BLOCKED' }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(502);
+    expect(res.body).toMatchObject({ code: 'PLATFORM_EXECUTION_FAILED' });
+  });
+});
+
+describe('C-23: the replay stays honest and org-scoped', () => {
+  it('I5b: a lease-reaper "failed" (claimed, unreported: uncertain) replays as 409, never the 502 definite failure', async () => {
+    db.community_ai_actions.push(row({ status: 'failed', execution_result: { source: 'lease_reaper', error_code: 'DISPATCH_LEASE_EXPIRED' } }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ code: 'DUPLICATE_REPLY_PENDING_CONFIRMATION', replayed: true });
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+  it('I7: ANOTHER organization row with the same key is never replayed (this org send proceeds)', async () => {
+    db.community_ai_actions.push(row({ organization_id: 'org_other', status: 'executed' }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(200);
+    expect(res.body.replayed).toBeUndefined();
+    expect(executeActionMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('F4: a replayed definite pre-send refusal answers as the ORIGINAL refusal, not "already posted"', () => {
+  it.each(['CONTACT_SUPPRESSED', 'CONTACT_IDENTITY_UNRESOLVED'])('skipped %s -> 403 with that code (replayed)', async (reason) => {
+    db.community_ai_actions.push(row({ status: 'skipped', skip_reason: reason }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(403);
+    expect(res.body).toMatchObject({ code: reason, replayed: true });
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+  it('skipped PLATFORM_POLICY_BLOCKED -> 502 PLATFORM_EXECUTION_FAILED with the reason (as for failed), replayed', async () => {
+    db.community_ai_actions.push(row({ status: 'skipped', skip_reason: 'PLATFORM_POLICY_BLOCKED' }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(502);
+    expect(res.body).toMatchObject({ code: 'PLATFORM_EXECUTION_FAILED', reason: 'PLATFORM_POLICY_BLOCKED', replayed: true });
+  });
+  it('CONTROL: skipped OUTCOME_UNKNOWN (uncertain) stays 409 already posted', async () => {
+    db.community_ai_actions.push(row({ status: 'skipped', skip_reason: 'OUTCOME_UNKNOWN' }));
+    expect((await send(POST())).statusCode).toBe(409);
+  });
+});

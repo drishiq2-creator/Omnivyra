@@ -77,3 +77,35 @@ describe('the WhatsApp page never shows an unknown or queued reply as sent, nor 
     expect(screen.queryByTestId('reply-notice')).toBeNull();
   });
 });
+
+// G D9 C-22: the page carries the shared draft key (hooks/useReplyDraftKey) - reused after a lost response, renewed after
+// a confirmed send
+describe('C-22: the WhatsApp page sends a draft idempotency key', () => {
+  beforeEach(() => { window.sessionStorage.clear(); });
+  it('a lost response, then Send again (same text) -> the SAME key; after a confirmed send the same text gets a NEW key', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let n = 0;
+    (global as any).fetch = jest.fn(async (url: string, init?: { body?: string }) => {
+      const u = String(url);
+      if (u.startsWith('/api/engagement/threads')) return { ok: true, status: 200, json: async () => ({ threads: [THREAD] }) };
+      if (u.startsWith('/api/engagement/messages')) return { ok: true, status: 200, json: async () => ({ messages: [INBOUND] }) };
+      if (u.startsWith('/api/engagement/reply')) {
+        bodies.push(JSON.parse(String(init?.body)));
+        n += 1;
+        if (n === 1) throw new TypeError('Failed to fetch');
+        return { ok: true, status: 200, json: async () => ({ success: true, status: 'executed', confirmed: true, platform_id: 'wamid.2' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    const box = await typeAndSend();                                   // attempt 1: lost
+    await screen.findByTestId('reply-notice');
+    await act(async () => { fireEvent.click(screen.getByTitle('Send reply')); });   // attempt 2: same text
+    await screen.findByText('Reply sent.');
+    fireEvent.change(box, { target: { value: 'hello there' } });
+    await act(async () => { fireEvent.click(screen.getByTitle('Send reply')); });   // attempt 3: a NEW draft
+    expect(bodies).toHaveLength(3);
+    expect(typeof bodies[0].idempotency_key).toBe('string');
+    expect(bodies[1].idempotency_key).toBe(bodies[0].idempotency_key);
+    expect(bodies[2].idempotency_key).not.toBe(bodies[1].idempotency_key);
+  });
+});
