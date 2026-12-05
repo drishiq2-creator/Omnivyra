@@ -42,9 +42,9 @@ let probesRun = 0;
 let probesFailed = 0;
 
 /**
- * G F3: a secret-free readiness for the worker's /health output. /health is served on a PUBLIC port, so this carries a
- * CLOSED-UNION code only - never the launch error text (which can name hosts, paths or connection strings); that text
- * stays in this module's own log line.
+ * G F3: a secret-free readiness, exported as the omnivyra_rpa_env_ready gauge on the worker's TOKEN-GATED /metrics
+ * (healthServer WORKER_POSTURE_GAUGES; never the public /health). Label values, so a CLOSED-UNION code only - never the
+ * launch error text (which can name hosts, paths or connection strings); that text stays in this module's own log line.
  */
 export type RpaEnvStatus = 'unknown' | 'ready' | 'not_ready';
 export type RpaEnvReasonCode =
@@ -223,7 +223,7 @@ export function getRpaEnvProbeDiagnostics(): {
   };
 }
 
-/** G F3: secret-free readiness for the worker's /health output (closed unions only). */
+/** G F3: secret-free readiness for the worker's token-gated /metrics gauge (closed unions only). */
 export function getRpaEnvReadiness(): { status: RpaEnvStatus; reason_code: RpaEnvReasonCode | null } {
   return { status: readiness.status, reason_code: readiness.reason_code };
 }
