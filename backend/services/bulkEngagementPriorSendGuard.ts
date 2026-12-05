@@ -194,6 +194,9 @@ export async function findUnconfirmedDuplicateReply(ctx: {
     .eq('action_type', ctx.actionType)
     .eq('target_id', ctx.targetId)
     .in('status', PRIOR_SEND_STATUSES)
+    // G D8 C-19: the window is IN the query, so the scan cap counts only rows that can matter (201 old rows can no
+    // longer refuse this target forever)
+    .gte('created_at', new Date(since).toISOString())
     .order('created_at', { ascending: false })
     .limit(PRIOR_SEND_SCAN_CAP + 1);
   if (error) return { kind: 'unreadable' };

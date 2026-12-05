@@ -37,6 +37,8 @@ export interface ExecuteReplyArgs {
   platform: string;
   replyText: string;
   messageType?: string | null;
+  /** G D8 C-18: the draft's idempotency key (reused on a resend after an unknown outcome). */
+  idempotencyKey?: string;
 }
 
 export interface ExecuteReplyResult {
@@ -80,6 +82,7 @@ export function useReply(deps: UseReplyDeps) {
       platform,
       replyText,
       messageType,
+      idempotencyKey,
     }: ExecuteReplyArgs): Promise<ExecuteReplyResult> => {
       // DMs and comment-replies route through the same /api/engagement/reply
       // endpoint, but the capability key differs: 'dm' vs 'reply'. The
@@ -116,6 +119,7 @@ export function useReply(deps: UseReplyDeps) {
         message_id: messageId,
         reply_text: replyText,
         platform,
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
       });
       const json = (sent.json ?? {}) as {
         error?: string;
