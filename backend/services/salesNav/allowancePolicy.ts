@@ -416,8 +416,12 @@ export async function revokeSeatEvidence(
     if (!existing) return fail('UNREADABLE');
     if (!existing.length) return { ok: false, error: 'NO_RECORD' };
     if (actor.role === 'company_admin' && existing[0].revoked_by !== null && existing[0].revoked_by !== undefined) return { ok: true };
-    const r = await table(ELIGIBILITY).update({ revoked_at: now, revoked_by: actor.userId, ...stamp(actor) })
-      .eq('organization_id', input.organizationId).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult;
+    let q = table(ELIGIBILITY).update({ revoked_at: now, revoked_by: actor.userId, ...stamp(actor) })
+      .eq('organization_id', input.organizationId).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT);
+    // G-SEATS060-D1 G60-3: a Company Admin revokes only a record that is STILL unrevoked (a revoke that committed since
+    // the read stands as written; the record is revoked either way). A Super Admin re-revoke is written (sticky, 060).
+    if (actor.role === 'company_admin') q = q.is('revoked_by', null);
+    const r = await q as DbResult;
     return r.error ? fail('WRITE_FAILED') : { ok: true };
   } catch { return fail('WRITE_FAILED'); }
 }
