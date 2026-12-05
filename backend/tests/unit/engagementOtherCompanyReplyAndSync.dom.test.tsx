@@ -99,7 +99,7 @@ describe('C-5: runPlatformSyncAndRefresh is the ONE choke point for the company 
 // ---- C-6 ------------------------------------------------------------------------------------------------------
 
 type FetchPlan = { cancel: 'ok' | 'not_ok' | 'network' };
-function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean } = {}) {
+function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean; browserEnabled?: boolean } = {}) {
   const calls: string[] = [];
   (global as any).fetch = jest.fn(async (url: string) => {
     calls.push(String(url));
@@ -114,7 +114,7 @@ function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: bo
   });
   const guard = () => { if (otherCo(auth)) throw new Error(assist.EXTENSION_OTHER_COMPANY_MESSAGE); };
   const hook = renderHook(() => useReply({
-    organizationId: COMPANY, getBrowserPlatformState: () => ({ browserEnabled: true }), hideThreadAfterResponse: jest.fn(),
+    organizationId: COMPANY, getBrowserPlatformState: () => ({ browserEnabled: extra.browserEnabled ?? true }), hideThreadAfterResponse: jest.fn(),
     bootstrapExtensionAuth: async () => { if (extra.bootstrapThrows) throw new Error(assist.EXTENSION_OTHER_COMPANY_MESSAGE); },
     ensureExtensionForThisCompany: guard,
     pollExtensionCommandsNow: jest.fn(async () => ({ commandCount: 0, dispatchedCount: 0 })),
@@ -156,4 +156,30 @@ describe('C-6: when the mode is known only AFTER the POST, the cancel outcome is
     expect(out.mode).toBe('browser_failed');
     expect(out.message).toMatch(/could not start/);
   });
+});
+
+// The same honesty on the two other post-POST cancels (same defect class): browser delivery disabled, and a queued
+// action the extension did not claim. Pinned here; each has a confirmed-cancel control.
+describe('C-6: every post-POST cancel is told honestly', () => {
+  it('browser delivery disabled + cancel NOT confirmed -> may still be queued (no resend invitation)', async () => {
+    const { result } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'network' }, { browserEnabled: false });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(out.mode).toBe('browser_unknown');
+    expect(out.message).toMatch(/may still be queued/i);
+  });
+  it('CONTROL: browser delivery disabled + cancel confirmed -> browser_failed (disabled)', async () => {
+    const { result } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'ok' }, { browserEnabled: false });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(out.mode).toBe('browser_failed');
+    expect(out.message).toMatch(/browser delivery is disabled/);
+  });
+  it('not claimed by the extension + cancel NOT confirmed -> may still be queued, never "try Send again"', async () => {
+    const { result } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'not_ok' });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(out.mode).toBe('browser_unknown');
+    expect(out.message).not.toMatch(/try Send again/);
+  }, 30000);
 });

@@ -49,6 +49,8 @@ export interface UseReplyDeps {
   getBrowserPlatformState: (platform: string) => { browserEnabled?: boolean } | null | undefined;
   hideThreadAfterResponse: (threadId: string) => void;
   bootstrapExtensionAuth: () => Promise<void>;
+  /** G D2 C-6: throws when the extension's session belongs to another company (checked BEFORE anything is queued). */
+  ensureExtensionForThisCompany?: () => void;
   pollExtensionCommandsNow: () => Promise<unknown>;
   refresh: () => unknown;
   refreshMessages: () => unknown;
@@ -62,6 +64,7 @@ export function useReply(deps: UseReplyDeps) {
     getBrowserPlatformState,
     hideThreadAfterResponse,
     bootstrapExtensionAuth,
+    ensureExtensionForThisCompany,
     pollExtensionCommandsNow,
     refresh,
     refreshMessages,
@@ -91,8 +94,18 @@ export function useReply(deps: UseReplyDeps) {
         );
       }
 
+      // G D2 C-6: browser delivery known UP FRONT + another company's session -> refuse before the POST, which would
+      // queue an action this session can never deliver (nothing is queued, so nothing can be duplicated later)
+      if (capability.mode === 'browser') ensureExtensionForThisCompany?.();
+
       const niceLabel = platform === 'twitter' ? 'X' : platform.charAt(0).toUpperCase() + platform.slice(1);
       const browserPlatformState = getBrowserPlatformState(platform);
+      // G D2 C-6: a cancel that was not confirmed must not invite a resend (the action may still be delivered)
+      const mayStillBeQueued = (why: string): ExecuteReplyResult => ({
+        mode: 'browser_unknown',
+        platform,
+        message: `${isDm ? 'DM' : 'Reply'} may still be queued for delivery on ${niceLabel} (${why}), and Omnivyra could not confirm it was withdrawn. Check the queue before sending it again.`,
+      });
 
       const res = await fetch('/api/engagement/reply', {
         method: 'POST',
@@ -130,8 +143,9 @@ export function useReply(deps: UseReplyDeps) {
 
       if (isQueued) {
         if (browserPlatformState?.browserEnabled === false) {
-          await cancelUnclaimedQueuedAction(organizationId, json.action_id);
+          const withdrawn = await cancelUnclaimedQueuedAction(organizationId, json.action_id);
           await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+          if (!withdrawn) return mayStillBeQueued(`browser delivery is disabled for ${niceLabel}`);
           return {
             mode: 'browser_failed',
             platform,
@@ -176,8 +190,9 @@ export function useReply(deps: UseReplyDeps) {
             Boolean(actionStatus?.claimed || actionStatus?.dispatch_lease_id)
             && actionStatus?.lease_expired !== true;
           if (!claimedByExtension && dispatchedCount === 0) {
-            await cancelUnclaimedQueuedAction(organizationId, json.action_id);
+            const withdrawn = await cancelUnclaimedQueuedAction(organizationId, json.action_id);
             await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+            if (!withdrawn) return mayStillBeQueued('the Omnivyra extension did not claim it');
           }
           if (claimedByExtension) {
             return {
@@ -196,8 +211,9 @@ export function useReply(deps: UseReplyDeps) {
           };
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Unable to wake the Omnivyra extension';
-          await cancelUnclaimedQueuedAction(organizationId, json.action_id);
+          const withdrawn = await cancelUnclaimedQueuedAction(organizationId, json.action_id);
           await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+          if (!withdrawn) return mayStillBeQueued(message);
           return {
             mode: 'browser_failed',
             platform,
@@ -222,6 +238,7 @@ export function useReply(deps: UseReplyDeps) {
       getBrowserPlatformState,
       hideThreadAfterResponse,
       organizationId,
+      ensureExtensionForThisCompany,
       pollExtensionCommandsNow,
       refresh,
       refreshCounts,

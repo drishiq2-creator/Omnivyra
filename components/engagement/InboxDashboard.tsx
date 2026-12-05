@@ -178,6 +178,9 @@ function InboxDashboardComponent({
     refreshLinkedInOverview,
     syncLinkedInNow,
   } = useBrowserAssistData({ organizationId, integrations, hasLinkedInConnection });
+  // CT gap E-3 / G C-4 / C-5: "signed in" means signed in for THIS company. Computed here so the orchestrator's sync
+  // choke point (C-5) and the panels read the same answer. The auto-pair keeps reading the raw extensionAuth.
+  const extensionHere = extensionPanelAuth(extensionAuth, organizationId);
   const { items, loading, error, refresh, patchThread } = useEngagementInbox(organizationId, filters);
   useEffect(() => {
     if (isFirstFilterRender.current) {
@@ -528,6 +531,7 @@ function InboxDashboardComponent({
     handleLike,
     linkedInConnection: linkedInConnectionFromList(integrationsListState, hasLinkedInConnection),
     syncLinkedInNow,
+    extensionForOtherCompany: extensionHere.signedInForOtherCompany,
   });
   const { runPlatformSyncAndRefresh, handleRefresh } = orchestrator;
   const {
@@ -670,6 +674,7 @@ function InboxDashboardComponent({
       ensureExtensionForThisCompany();
       await bootstrapExtensionAuth();
     },
+    ensureExtensionForThisCompany,
     pollExtensionCommandsNow,
     refresh,
     refreshMessages,
@@ -690,10 +695,6 @@ function InboxDashboardComponent({
     runPlatformSyncAndRefresh,
     browserAssistEnabled,
   });
-
-  // CT gap E-3 (display only): "Connected" means signed in for THIS company; a session of another company is shown as
-  // such, with an explicit reconnect. The auto-pair (useBrowserAssistEffects) keeps reading the raw extensionAuth.
-  const extensionHere = extensionPanelAuth(extensionAuth, organizationId);
 
   if (!organizationId) {
     return (
