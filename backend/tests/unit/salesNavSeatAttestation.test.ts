@@ -435,7 +435,9 @@ describe('20270316000060 salesnav_company_admin_seat_attestation: file, rollback
     expect(readdirSync(migDir).filter((f) => f.startsWith('20270316000060'))).toEqual(['20270316000060_salesnav_company_admin_seat_attestation.sql']);
     const rs = JSON.parse(readFileSync(join(root, 'scripts', 'migrations', 'version-reservations.json'), 'utf8')).reservations as Array<Record<string, string>>;
     const i = rs.findIndex((r) => r.version === '20270316000060');
-    expect(rs[i]).toMatchObject({ slug: 'salesnav_company_admin_seat_attestation', status: 'reserved', owner: 'virality-82', evidence: 'REPO_ONLY' });
+    // APPLIED in production 2026-12-05 (owner, runner v10): recorded like the applied 050 entry
+    expect(rs[i]).toMatchObject({ slug: 'salesnav_company_admin_seat_attestation', status: 'reserved', owner: 'virality-82', evidence: 'PRODUCTION_CATALOG_VERIFIED' });
+    expect(rs[i].note).toMatch(/^APPLIED IN PRODUCTION 2026-12-05T17:42:42Z by the owner .*file sha256 683e5e9f.*Applied without ledger/);
     expect(rs[i - 1].version).toBe('20270316000050');
   });
   it('EXPAND only: no new table, no new function, no DROP of a 050 object; the two re-created functions are CREATE OR REPLACE', () => {
