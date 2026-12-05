@@ -21,7 +21,7 @@
 import { useCallback } from 'react';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
-import { classifyReplyResponse, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE } from '@/lib/engagement/replyOutcome';
+import { REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 import {
   cancelUnclaimedQueuedAction,
   waitForBrowserActionTerminalStatus,
@@ -108,20 +108,16 @@ export function useReply(deps: UseReplyDeps) {
         message: `${isDm ? 'DM' : 'Reply'} may still be queued or in flight for delivery on ${niceLabel} (${why}), and Omnivyra could not confirm it was withdrawn. Check the queue before sending it again.`,
       });
 
-      const res = await fetch('/api/engagement/reply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          organization_id: organizationId,
-          thread_id: threadId,
-          message_id: messageId,
-          reply_text: replyText,
-          platform,
-        }),
+      // G D5 C-13: ONE request + classification (lib/engagement/replyOutcome): a dropped request, an unparsable body,
+      // the catch-all 500 / any unnamed 5xx and an odd 2xx are outcome_unknown - never a thrown "failed, try again".
+      const sent = await sendReplyRequest({
+        organization_id: organizationId,
+        thread_id: threadId,
+        message_id: messageId,
+        reply_text: replyText,
+        platform,
       });
-
-      const json = (await res.json().catch(() => ({}))) as {
+      const json = (sent.json ?? {}) as {
         error?: string;
         status?: string;
         mode?: string;
@@ -131,20 +127,15 @@ export function useReply(deps: UseReplyDeps) {
         message?: string;
         action_id?: string | null;
       };
-      // G D4 C-9: the provider call started and its result was lost - may already be sent; never a thrown failure
-      if (classifyReplyResponse(res.status, json) === 'outcome_unknown' && !res.ok) {
+      if (sent.kind === 'outcome_unknown') {
         return { mode: 'outcome_unknown', platform, message: REPLY_MAY_HAVE_BEEN_SENT_MESSAGE };
       }
-      if (!res.ok && res.status !== 202) {
-        throw new Error(json.error || res.statusText || 'Failed to send reply');
+      if (sent.kind === 'failed') {
+        throw new Error(json.error || 'Failed to send reply');
       }
-      // Server contract: 'executed' = platform confirmed; 'queued' = handed
-      // off to the Chrome extension for browser-mode delivery (DMs).
-      // Anything else is a failure.
-      const isQueued = json.status === 'queued' || json.mode === 'browser';
-      if (json.success !== true || (json.status !== 'executed' && !isQueued)) {
-        throw new Error(json.error || 'Platform did not confirm the reply was sent');
-      }
+      // Server contract: 'executed' = platform confirmed (kind 'sent'); 'queued' = handed off to the Chrome extension
+      // for browser-mode delivery (kind 'queued'). F-4: anything else was classified outcome_unknown above.
+      const isQueued = sent.kind === 'queued';
 
       if (isQueued) {
         if (browserPlatformState?.browserEnabled === false) {

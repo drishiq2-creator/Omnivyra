@@ -9,7 +9,7 @@
  *   POST /api/engagement/reply  { organization_id, message_id, reply_text, platform }
  */
 
-import { classifyReplyResponse, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_QUEUED_MESSAGE } from '@/lib/engagement/replyOutcome';
+import { replyPageOutcome, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 import { useState, useEffect, useCallback } from 'react';
 import ChatVoiceButton from '../../components/ChatVoiceButton';
 import Head from 'next/head';
@@ -66,6 +66,8 @@ export default function WhatsAppInboxPage() {
   const [replying, setReplying] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
   const [replySuccess, setReplySuccess] = useState(false);
+  // G D5 F-3: queued / may-have-been-sent is an AMBER notice, never the red error line
+  const [replyNotice, setReplyNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const fetchThreads = useCallback(async () => {
@@ -132,26 +134,22 @@ export default function WhatsAppInboxPage() {
     setReplying(true);
     setReplyError(null);
     setReplySuccess(false);
+    setReplyNotice(null);
     try {
-      const res = await fetch('/api/engagement/reply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          organization_id: companyId,
-          thread_id: selectedThread.id,
-          message_id: lastInbound.id,
-          reply_text: replyText.trim(),
-          platform: 'whatsapp',
-        }),
-      });
-      const data = await res.json();
-      // G D4 C-9: ONE reading of the answer (lib/engagement/replyOutcome). A queued or outcome-unknown answer is never
-      // "sent" and never a plain failure that invites a resend: keep the text, say what to check.
-      const kind = classifyReplyResponse(res.status, data);
-      if (kind === 'failed') throw new Error(data.error ?? 'Reply failed');
-      if (kind !== 'sent') {
-        throw new Error(kind === 'queued' ? REPLY_QUEUED_MESSAGE : REPLY_MAY_HAVE_BEEN_SENT_MESSAGE);
+      // G D5 C-12/C-13: ONE request + ONE page branch (lib/engagement/replyOutcome). A dropped request, an unparsable
+      // body, an unnamed 5xx, a queued or an outcome-unknown answer is an AMBER notice (text kept) - never "sent" and
+      // never a red failure that invites a resend.
+      const outcome = replyPageOutcome(await sendReplyRequest({
+        organization_id: companyId,
+        thread_id: selectedThread.id,
+        message_id: lastInbound.id,
+        reply_text: replyText.trim(),
+        platform: 'whatsapp',
+      }));
+      if (outcome.kind === 'error') throw new Error(outcome.message);
+      if (outcome.kind === 'notice') {
+        setReplyNotice(outcome.message);
+        return;
       }
       setReplyText('');
       setReplySuccess(true);
@@ -317,6 +315,9 @@ export default function WhatsAppInboxPage() {
                   <>
                     {replyError && (
                       <p className="text-xs text-red-600 mb-2">{replyError}</p>
+                    )}
+                    {replyNotice && !replyError && (
+                      <p className="text-xs text-amber-700 mb-2" role="alert" data-testid="reply-notice">{replyNotice}</p>
                     )}
                     {replySuccess && (
                       <p className="text-xs text-green-600 mb-2">Reply sent.</p>

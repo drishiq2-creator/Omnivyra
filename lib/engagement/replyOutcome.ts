@@ -1,31 +1,97 @@
 /**
  * ONE reading of /api/engagement/reply answers for every client that POSTs it (useReply, ReplyComposer's own fetch
- * path, pages/engagement-inbox.tsx, pages/whatsapp/inbox.tsx). G D3/D4: an unknown outcome is never shown or counted
- * as sent, and never as a plain failure that invites a resend.
+ * path, pages/engagement-inbox.tsx, pages/whatsapp/inbox.tsx). G D3/D4/D5: an unknown outcome is never shown or
+ * counted as sent, and never as a plain failure that invites a resend.
  *
  *   sent            - 2xx, status 'executed', success true
  *   queued          - 202 / status 'queued' / mode 'browser': handed to the extension, not delivered yet
- *   outcome_unknown - non-2xx with code OUTCOME_UNKNOWN (or outcome_unknown: true): the provider call started and its
- *                     result was lost - the reply MAY ALREADY HAVE BEEN SENT; also any 2xx that is neither of the above
- *   failed          - any other non-2xx (e.g. 502 PLATFORM_EXECUTION_FAILED, 4xx refusals)
+ *   failed          - ANY 4xx, or a 5xx carrying a NAMED code the route returns BEFORE executeAction runs
+ *   outcome_unknown - everything else: code OUTCOME_UNKNOWN, the route's catch-all 500, any other 5xx (gateway,
+ *                     timeout), an unparsable body, an odd 2xx, and a rejected fetch (G D5 C-13, lost-response class:
+ *                     the provider call may have started, so the reply MAY ALREADY HAVE BEEN SENT)
  */
 export type ReplyResponseKind = 'sent' | 'queued' | 'outcome_unknown' | 'failed';
 
 /** The route's distinct code for an execution whose outcome is unknown (reply.ts; executor skipped/OUTCOME_UNKNOWN). */
 export const REPLY_OUTCOME_UNKNOWN_CODE = 'OUTCOME_UNKNOWN';
 
+/**
+ * 5xx answers reply.ts gives BEFORE any send (so nothing can have been posted): the governance and lookup refusals,
+ * the draft approval failure, and the executor's own definite failure. Any 5xx NOT named here is outcome_unknown.
+ * (4xx answers are all pre-execution and are 'failed' whatever their code.)
+ */
+export const REPLY_PRE_EXECUTION_5XX_CODES: ReadonlySet<string> = new Set([
+  'PLATFORM_EXECUTION_FAILED',
+  'CONTACT_GOVERNANCE_UNAVAILABLE',
+  'SIGNAL_LOOKUP_FAILED',
+  'CAMPAIGN_LOOKUP_ERROR',
+  'AI_DRAFT_LOOKUP_ERROR',
+  'AI_DRAFT_APPROVE_FAILED',
+]);
+
 export const REPLY_MAY_HAVE_BEEN_SENT_MESSAGE =
   'This reply may already have been sent: the platform call started but its result was not confirmed. Check the conversation (and the queue) before sending it again.';
 export const REPLY_QUEUED_MESSAGE =
   'This reply was queued for delivery and the platform has not confirmed it yet. Check the queue before sending it again.';
 
+/** `json` is null when the body could not be parsed. */
 export function classifyReplyResponse(status: number, json: unknown): ReplyResponseKind {
-  const j = (json && typeof json === 'object' ? json : {}) as { code?: unknown; outcome_unknown?: unknown; status?: unknown; mode?: unknown; success?: unknown };
-  const ok = status >= 200 && status < 300;
-  if (!ok) {
-    return j.code === REPLY_OUTCOME_UNKNOWN_CODE || j.outcome_unknown === true ? 'outcome_unknown' : 'failed';
+  const j = (json && typeof json === 'object' ? json : null) as
+    { code?: unknown; error?: unknown; outcome_unknown?: unknown; status?: unknown; mode?: unknown; success?: unknown } | null;
+  if (status >= 400 && status < 500) return 'failed';
+  if (status >= 500) {
+    if (!j || j.code === REPLY_OUTCOME_UNKNOWN_CODE || j.outcome_unknown === true) return 'outcome_unknown';
+    const named = typeof j.code === 'string' ? j.code : typeof j.error === 'string' ? j.error : '';
+    return REPLY_PRE_EXECUTION_5XX_CODES.has(named) ? 'failed' : 'outcome_unknown';
   }
-  if (status === 202 || j.status === 'queued' || j.mode === 'browser') return 'queued';
-  if (j.status === 'executed' && j.success === true) return 'sent';
+  if (status >= 200 && status < 300) {
+    if (!j) return 'outcome_unknown';
+    if (status === 202 || j.status === 'queued' || j.mode === 'browser') return 'queued';
+    if (j.status === 'executed' && j.success === true) return 'sent';
+  }
   return 'outcome_unknown';
+}
+
+export interface ReplyRequestResult {
+  kind: ReplyResponseKind;
+  /** null when the request never got an answer (rejected fetch). */
+  status: number | null;
+  /** null when there was no parsable body. */
+  json: Record<string, unknown> | null;
+}
+
+type FetchLike = (url: string, init: RequestInit) => Promise<{ status: number; json: () => Promise<unknown> }>;
+
+/**
+ * POST /api/engagement/reply and classify the answer. A rejected fetch and an unparsable body are caught here and
+ * become outcome_unknown - never an exception that a caller would show as "failed, try again".
+ */
+export async function sendReplyRequest(body: unknown, fetchImpl?: FetchLike): Promise<ReplyRequestResult> {
+  const doFetch: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init) as unknown as ReturnType<FetchLike>);
+  let res: { status: number; json: () => Promise<unknown> };
+  try {
+    res = await doFetch('/api/engagement/reply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(body),
+    });
+  } catch {
+    return { kind: 'outcome_unknown', status: null, json: null };
+  }
+  let parsed: unknown = null;
+  try { parsed = await res.json(); } catch { parsed = null; }
+  const json = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  return { kind: classifyReplyResponse(res.status, json), status: res.status, json };
+}
+
+export type ReplyPageOutcome = { kind: 'sent' } | { kind: 'notice'; message: string } | { kind: 'error'; message: string };
+
+/** G D5 C-12: the ONE page branch - success, an amber notice (queued / may have been sent) or a red error. */
+export function replyPageOutcome(r: ReplyRequestResult): ReplyPageOutcome {
+  if (r.kind === 'sent') return { kind: 'sent' };
+  if (r.kind === 'queued') return { kind: 'notice', message: REPLY_QUEUED_MESSAGE };
+  if (r.kind === 'outcome_unknown') return { kind: 'notice', message: REPLY_MAY_HAVE_BEEN_SENT_MESSAGE };
+  const err = r.json && typeof r.json.error === 'string' && r.json.error ? r.json.error : 'Reply failed';
+  return { kind: 'error', message: err };
 }

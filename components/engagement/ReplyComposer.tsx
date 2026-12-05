@@ -7,7 +7,7 @@ import ChatVoiceButton from '../ChatVoiceButton';
 import { recordEngagementEvent } from '@/lib/engagementTelemetry';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
-import { classifyReplyResponse, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE } from '@/lib/engagement/replyOutcome';
+import { REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 
 export interface ReplyComposerProps {
   threadId: string;
@@ -145,38 +145,25 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           executionMessage = executionResult.message;
         }
       } else {
-        const res = await fetch('/api/engagement/reply', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({
-            organization_id: organizationId,
-            thread_id: threadId,
-            message_id: messageId,
-            reply_text: trimmed,
-            platform,
-          }),
+        // ONE request + classification (lib/engagement/replyOutcome): queued and outcome-unknown answers - including a
+        // dropped request, an unparsable body and an unnamed 5xx (G D5 C-13) - are UNKNOWN (C-7 / G D4 C-9): keep the
+        // text, record nothing, keep the thread; only real failures are red.
+        const sent = await sendReplyRequest({
+          organization_id: organizationId,
+          thread_id: threadId,
+          message_id: messageId,
+          reply_text: trimmed,
+          platform,
         });
-
-        const json = (await res.json().catch(() => ({}))) as {
-          error?: string;
-          status?: string;
-          mode?: string;
-          confirmed?: boolean;
-          platform_id?: string | null;
-          success?: boolean;
-        };
-        // ONE classification of the route's answer (lib/engagement/replyOutcome): queued and outcome-unknown answers
-        // are UNKNOWN (C-7 / G D4 C-9) - keep the text, record nothing, keep the thread; only real failures are red.
-        const kind = classifyReplyResponse(res.status, json);
-        if (kind === 'failed') {
-          throw new Error(json.error || res.statusText || 'Failed to send reply');
+        const json = (sent.json ?? {}) as { error?: string; confirmed?: boolean; platform_id?: string | null };
+        if (sent.kind === 'failed') {
+          throw new Error(json.error || 'Failed to send reply');
         }
-        if (kind === 'queued') {
+        if (sent.kind === 'queued') {
           setUnknownOutcome(`Your reply was queued for delivery on ${platform}, and the platform has not confirmed it yet. ${UNKNOWN_OUTCOME_FALLBACK}`);
           return;
         }
-        if (kind === 'outcome_unknown') {
+        if (sent.kind === 'outcome_unknown') {
           setUnknownOutcome(REPLY_MAY_HAVE_BEEN_SENT_MESSAGE);
           return;
         }
