@@ -75,6 +75,48 @@ export function accountGateMessage(reason: string | null | undefined): string | 
   }
 }
 
+/**
+ * SN agreement gap A-1 (2026-12-05): the AGREEMENT gate's causes, keyed on the live agreement signal
+ * (setup.eligibility.signals.agreement). Only DECIDED states have words; unreadable / not_evaluated / pending claim
+ * nothing specific. null = not an agreement cause.
+ */
+export function agreementGateMessage(agreement: string | null | undefined): string | null {
+  switch (agreement) {
+    case 'withdrawn':
+      return 'Stopped: your company withdrew its acceptance of the Sales Navigator customer agreement, so nothing more is read. '
+        + 'A Company Admin must accept the agreement again before a list can be read.';
+    case 'superseded':
+      return 'Stopped: there is a new version of the Sales Navigator customer agreement that your company has not accepted yet, '
+        + 'so nothing more is read. A Company Admin must review and accept it.';
+    default: return null;
+  }
+}
+
+/** A-1: provider authorisation (the per-engine legal switch) is not in force - Omnivyra's to fix, never the customer's. */
+export const PROVIDER_AUTHORISATION_STOP = "Stopped: Omnivyra's authorisation for Sales Navigator extraction is not in force "
+  + "(Omnivyra's legal and provider review), so nothing more is read. Your company's acceptance of the agreement does not "
+  + 'change this. Who acts: Omnivyra.';
+
+/** The live signals that name WHY a refused/gate_closed run stopped (the row records only gate_closed). */
+export interface StopCauseSignals {
+  /** setup.eligibility.readiness.account.refusal */
+  readonly accountRefusal?: string | null;
+  /** setup.eligibility.signals.agreement */
+  readonly agreement?: string | null;
+  /** setup.eligibility.signals.providerAuthorisation; absent = unknown (never reported as "not in force") */
+  readonly providerAuthorisation?: { readonly extension?: boolean; readonly playwright?: boolean } | null;
+}
+
+/**
+ * The cause in the SERVER's order (executionGovernance: provider gate -> TPIG agreement -> account gate), so the
+ * first closed condition is the one named. Authorisation is reported only when BOTH engines are explicitly false.
+ */
+export function gateClosedCause(s: StopCauseSignals): string | null {
+  const pa = s.providerAuthorisation;
+  if (pa && typeof pa === 'object' && pa.extension === false && pa.playwright === false) return PROVIDER_AUTHORISATION_STOP;
+  return agreementGateMessage(s.agreement) ?? accountGateMessage(s.accountRefusal);
+}
+
 const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
 const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
@@ -124,9 +166,9 @@ function phaseOf(run: MonitorRunInput): MonitorPhase {
   }
 }
 
-export function buildMonitorModel(run: MonitorRunInput, opts: { accountRefusal?: string | null } = {}): MonitorModel {
+export function buildMonitorModel(run: MonitorRunInput, opts: StopCauseSignals = {}): MonitorModel {
   const phase = phaseOf(run);
-  const accountCause = run.status === 'refused' && run.code === 'gate_closed' ? accountGateMessage(opts.accountRefusal) : null;
+  const accountCause = run.status === 'refused' && run.code === 'gate_closed' ? gateClosedCause(opts) : null;
   const detail = accountCause ? accountCause
     : phase === 'waiting' && run.execution?.message ? run.execution.message
     : phase === 'accepted' ? (run.status === 'running'
