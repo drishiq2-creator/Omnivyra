@@ -33,6 +33,8 @@ export interface SalesNavOnboardingChecklistProps {
   companyId: string;
   /** The page's display-only role (canSeeRevokeAdminControls). The server's answer wins when it has one. */
   isCompanyAdmin?: boolean;
+  /** CT gap E-2: the signed-in Omnivyra user's id (an extension session of ANOTHER user of this company does not pass step 1). */
+  currentUserId?: string | null;
   /** Agent B's account association + subscription signal (readinessTypes.ts). Absent = "Not yet verifiable". */
   accountSignal?: SalesNavAccountReadinessSignal;
   /** Called when the customer presses the extension sign-in action (the page routes it to the pairing control). */
@@ -50,7 +52,7 @@ export interface SalesNavOnboardingChecklistProps {
 }
 
 export default function SalesNavOnboardingChecklist({
-  companyId, isCompanyAdmin = false, accountSignal, onPairRequested, onSubmissionChange, probe = requestProductExtensionStatus,
+  companyId, isCompanyAdmin = false, currentUserId = null, accountSignal, onPairRequested, onSubmissionChange, probe = requestProductExtensionStatus,
   setupState, onRefreshSetup,
 }: SalesNavOnboardingChecklistProps) {
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);
@@ -88,8 +90,8 @@ export default function SalesNavOnboardingChecklist({
   useEffect(() => { void refreshAll(); }, [refreshAll]);
 
   const steps = useMemo(() => buildOnboardingSteps({
-    companyId, extension: ext, setup, governance: gov.state, account: accountSignal, isCompanyAdmin,
-  }), [companyId, ext, setup, gov.state, accountSignal, isCompanyAdmin]);
+    companyId, extension: ext, setup, governance: gov.state, account: accountSignal, isCompanyAdmin, currentUserId,
+  }), [companyId, ext, setup, gov.state, accountSignal, isCompanyAdmin, currentUserId]);
   const enabled = submissionEnabled(steps);
   useEffect(() => { onSubmissionChange?.(enabled); }, [enabled, onSubmissionChange]);
 

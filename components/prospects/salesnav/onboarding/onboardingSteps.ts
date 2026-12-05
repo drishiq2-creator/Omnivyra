@@ -83,6 +83,23 @@ export interface OnboardingInput {
   readonly account?: SalesNavAccountReadinessSignal;
   /** The page's (display-only) role. The server's answer wins when it has one. */
   readonly isCompanyAdmin: boolean;
+  /**
+   * CT gap E-2: the signed-in Omnivyra user's id. An extension session of ANOTHER user of this company is not this
+   * user's session. Absent / not comparable = only the company is checked (never a made-up mismatch).
+   */
+  readonly currentUserId?: string | null;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * CT gap E-2: is the extension's session the signed-in user's own? 'unknown' whenever either id is absent or not a
+ * user id (the page's legacy display sentinels such as 'legacy_super_admin'), so it never invents a mismatch.
+ */
+export function sameOmnivyraUser(extensionUserId: unknown, currentUserId: unknown): 'same' | 'different' | 'unknown' {
+  if (typeof extensionUserId !== 'string' || typeof currentUserId !== 'string') return 'unknown';
+  if (!UUID_RE.test(extensionUserId) || !UUID_RE.test(currentUserId)) return 'unknown';
+  return extensionUserId.toLowerCase() === currentUserId.toLowerCase() ? 'same' : 'different';
 }
 
 // -- words --------------------------------------------------------------------------------------------------------
@@ -155,6 +172,10 @@ function extensionStep(i: OnboardingInput): Draft {
   if (e.readable !== true) {
     return block('unknown', "The extension answered but couldn't report whether it is signed in.",
       'Reload this tab, then press Check again.', 'customer', { kind: 'check_again', label: 'Check again' });
+  }
+  if (e.auth.isAuthenticated && e.auth.orgId === i.companyId && sameOmnivyraUser(e.auth.userId, i.currentUserId) === 'different') {
+    return block('action_needed', 'The extension is signed in for this company as a different Omnivyra user.',
+      'Sign the extension in as yourself.', 'customer', { kind: 'pair_extension', label: 'Sign in the extension as you' });
   }
   if (e.auth.isAuthenticated && e.auth.orgId === i.companyId) {
     return pass('reported', [`The extension${e.version ? ` (version ${e.version})` : ''} reports an Omnivyra session for this company. Omnivyra re-checks it on every call the extension makes.`], 'customer');

@@ -82,7 +82,11 @@ export const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES)
 export const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
 /** isCompanyAdmin: the page's canSeeRevokeAdminControls (display only - D5 revoke controls; the server re-checks the role). */
-export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: { companyId: string; isCompanyAdmin?: boolean }) {
+export default function SalesNavExtract({ companyId, isCompanyAdmin = false, currentUserId = null }: {
+  companyId: string; isCompanyAdmin?: boolean;
+  /** CT gap E-2: the signed-in Omnivyra user's id, so an extension session of ANOTHER user of this company is not shown as this user's. */
+  currentUserId?: string | null;
+}) {
   const [setup, setSetup] = useState<SalesNavSetup | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [accepting, setAccepting] = useState(false);
@@ -217,7 +221,7 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
   // 1. THE onboarding checklist - always first, whatever the gate says (it reads its own sources; the account signal is
   // Agent B's server signal when setup has answered, else "not yet verifiable")
   const checklist = (
-    <SalesNavOnboardingChecklist key={companyId} companyId={companyId} isCompanyAdmin={isCompanyAdmin}
+    <SalesNavOnboardingChecklist key={companyId} companyId={companyId} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId}
       onSubmissionChange={setOnboardingComplete}
       accountSignal={setup?.eligibility?.accountReadiness as SalesNavAccountReadinessSignal | undefined}
       setupState={setup ? { state: 'ok', setup } : setupError ? { state: 'unreadable' } : { state: 'loading' }}
@@ -357,7 +361,7 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false }: {
         <>
           {/* under the stop: each capability's readiness, Omnivyra's own extension sign-in (the checklist's pairing
               target) and the revoke controls (G F-1); then what is unavailable and the supported import route */}
-          <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} isCompanyAdmin={isCompanyAdmin} />
+          <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId} />
           <SalesNavStoppedState />
         </>
       ) : (
