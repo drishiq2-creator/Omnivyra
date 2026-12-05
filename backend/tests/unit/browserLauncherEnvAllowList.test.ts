@@ -10,8 +10,18 @@
  * The real-Chromium proof that the scrubbed env still launches is browserSecurityLaunchBaselineChromium.test.ts.
  */
 import {
-  buildLaunchOptions, launchBrowser, __setBrowserRuntimeEnvForTests, __resetBrowserRegistryForTests,
+  buildLaunchOptions, launchBrowser, __setBrowserRuntimeEnvForTests, __resetBrowserRegistryForTests, __setLauncherDepsForTests,
 } from '../../services/browserRuntime/browserLauncher';
+
+/**
+ * Merge condition with BROWSER-ROOT-1 (fix/browser-nonroot-sandbox-20261205): there, buildLaunchOptions REFUSES on a
+ * non-root Linux process whose user-namespace capability was not probed, so with the host's real uid this file would
+ * fail on a non-root Linux CI runner once both branches land. This file tests the ENV, not the sandbox, so it pins the
+ * launcher's uid to 0 (ROOT-1: legacy root -> sandbox off, launch allowed; its own suite covers that decision).
+ * On this branch LauncherDeps has no getuid yet: the extra key is spread into the deps and ignored (no behaviour
+ * change). The cast is only because the field arrives with ROOT-1; nothing that does not exist here is imported.
+ */
+const PIN_ROOT_UID = { getuid: () => 0 } as unknown as Parameters<typeof __setLauncherDepsForTests>[0];
 
 const SECRETISH = /KEY|SECRET|TOKEN|PASSWORD|SUPABASE|DATABASE|ENCRYPT/i;
 const PLANTED: Record<string, string> = {
@@ -48,6 +58,7 @@ const envOf = (o: unknown) => (o as { env: Record<string, string> }).env;
 
 const saved: Record<string, string | undefined> = {};
 beforeEach(() => {
+  __setLauncherDepsForTests(PIN_ROOT_UID);
   for (const k of [...Object.keys(PLANTED), ...Object.keys(NEUTRAL), ...Object.keys(KEEP)]) saved[k] = process.env[k];
   Object.assign(process.env, PLANTED, NEUTRAL, KEEP);
 });
@@ -55,6 +66,7 @@ afterEach(() => {
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   __setBrowserRuntimeEnvForTests(null);
   __resetBrowserRegistryForTests();
+  __setLauncherDepsForTests(null);
 });
 
 describe('BROWSER-ENV-1: the launched Chromium never inherits the worker environment', () => {
