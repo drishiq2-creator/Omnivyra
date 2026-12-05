@@ -5,6 +5,7 @@
  */
 import fs from 'fs';
 import path from 'path';
+import { USERNS_PROBE_ARGS, USERNS_PROBE_CMD } from '../../services/browserRuntime/browserSandbox';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const yaml = require('js-yaml');
 
@@ -12,6 +13,9 @@ const REPO = path.resolve(__dirname, '..', '..', '..');
 const WF = path.join(REPO, '.github', 'workflows', 'browser-runtime-lifecycle.yml');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const check = require(path.join(REPO, 'scripts', 'browser-runtime', 'sandbox-check.js'));
+
+/** G F-1: the CI probe is EXACTLY the launcher's probe (same command, same args). */
+const PROBE_IN_IMAGE = `--entrypoint ${USERNS_PROBE_CMD} "$IMAGE" ${USERNS_PROBE_ARGS.join(' ')}`;
 
 const runOf = (job: any, re: RegExp) => (job.steps as any[]).findIndex((s) => re.test(String(s.run || '')));
 
@@ -31,6 +35,9 @@ function jobProblems(wf: any): string[] {
   const build = runOf(job, /docker build --file Dockerfile\.worker/);
   if (build < 0) p.push('does not build Dockerfile.worker');
   if (!/grep -q '\^uid=10001\(omnivyra\) gid=10001\(omnivyra\)'/.test(all)) p.push('uid 10001 not asserted');
+  const stock = runOf(job, /stock_userns=/);
+  if (stock < 0) p.push('stock_userns not recorded');
+  else if (!String(steps[stock].run).includes(PROBE_IN_IMAGE)) p.push('stock_userns probe differs from the launcher probe');
   const sandboxed = runOf(job, /sandbox-check\.js --expect=sandboxed/);
   const control = runOf(job, /OMNIVYRA_BROWSER_ALLOW_UNSANDBOXED_ROOT=true[\s\S]*sandbox-check\.js --expect=unsandboxed/);
   if (sandboxed < 0) p.push('sandboxed launch not checked');
@@ -62,11 +69,16 @@ describe('nonroot-sandbox CI job (BROWSER-ROOT-1)', () => {
     expect(wf.on.pull_request).toBeUndefined();
     expect(wf.permissions).toEqual({ contents: 'read' });
   });
-  it('the existing soak gets the same provisioning and a writable out/ for the non-root image', () => {
+  it('the existing soak gets the same provisioning (the SAME probe) and a writable out/ for the non-root image', () => {
     const runs = (wf.jobs.lifecycle.steps as any[]).map((s) => String(s.run || '')).join('\n');
     expect(runs).toContain('docker run --rm $LIMITS $SANDBOX_OPTS "${HARNESS[@]}"');
     expect(runs).toContain('chmod 0777 out');
     expect(runs).toContain('kernel.apparmor_restrict_unprivileged_userns=0');
+    expect(runs).toContain(PROBE_IN_IMAGE);
+  });
+  it('G F-1: no step still probes with the weaker bare `unshare -U`', () => {
+    expect(src).not.toMatch(/unshare"?\s+"?\$IMAGE"?\s+-U\b/);
+    expect(src).not.toMatch(/--entrypoint unshare "\$IMAGE" -U true/);
   });
   it('FAILING CONTROLS: each single defect is caught', () => {
     const clone = () => JSON.parse(JSON.stringify(wf));
@@ -76,6 +88,11 @@ describe('nonroot-sandbox CI job (BROWSER-ROOT-1)', () => {
     expect(jobProblems(drop(/ALLOW_UNSANDBOXED_ROOT=true/))).toContain('failing control (opt-out -> unsandboxed) missing');
     expect(jobProblems(drop(/REQUIRE_SANDBOX=true/))).toContain('root + require refusal not checked');
     expect(jobProblems(drop(/jest\.js/))).toContain('suites not run');
+    expect(jobProblems(drop(/stock_userns=/))).toContain('stock_userns not recorded');
+    const weak = clone();
+    const sw = job(weak).steps.find((s: any) => /stock_userns=/.test(String(s.run || '')));
+    sw.run = sw.run.replace(PROBE_IN_IMAGE, '--entrypoint unshare "$IMAGE" -U true');
+    expect(jobProblems(weak)).toContain('stock_userns probe differs from the launcher probe');
     const asRoot = clone();
     const st = job(asRoot).steps.find((s: any) => /--expect=sandboxed/.test(String(s.run || '')));
     st.run = st.run.replace('docker run --rm $LIMITS', 'docker run --rm $LIMITS --user 0');
@@ -94,32 +111,66 @@ describe('nonroot-sandbox CI job (BROWSER-ROOT-1)', () => {
   });
 });
 
-describe('sandbox-check.js judge (pure)', () => {
-  const r = (o: object = {}) => ({ pid: 1, type: 'renderer', uidMapIdentity: false, noNewPrivs: '1', seccomp: '2', ...o });
-  const sb = { decision: { kind: 'sandboxed' }, chromiumSandbox: true };
-  it('sandboxed: every renderer in its own userns with NoNewPrivs 1 and Seccomp 2', () => {
-    expect(check.judge('sandboxed', { ...sb, procs: [r(), r({ pid: 2 })] })).toEqual({ ok: true, reasons: [] });
+describe('sandbox-check.js judge (pure) - G F-4: evidence must DIFFER from the harness (parent) process', () => {
+  const PARENT = { seccomp: '0', seccompFilters: 0, noNewPrivs: '0' };
+  const r = (o: object = {}) => ({ pid: 1, type: 'renderer', state: 'S', uidMapIdentity: false, noNewPrivs: '1', seccomp: '2', seccompFilters: 1, ...o });
+  const sb = (o: object = {}) => ({ decision: { kind: 'sandboxed' }, chromiumSandbox: true, parent: PARENT, ...o });
+
+  it('sandboxed: every renderer in its own userns, with NoNewPrivs and a seccomp filter the parent does not have', () => {
+    expect(check.judge('sandboxed', { ...sb(), procs: [r(), r({ pid: 2 })] })).toMatchObject({ ok: true, reasons: [] });
   });
   it.each([
     ['identity uid_map', { uidMapIdentity: true }],
     ['no no_new_privs', { noNewPrivs: '0' }],
-    ['no seccomp filter', { seccomp: '0' }],
+    ['no seccomp filter', { seccomp: '0', seccompFilters: 0 }],
   ])('FAILING CONTROL: one renderer with %s fails the sandboxed verdict', (_n, patch) => {
-    expect(check.judge('sandboxed', { ...sb, procs: [r(), r({ pid: 2, ...patch })] }).ok).toBe(false);
+    expect(check.judge('sandboxed', { ...sb(), procs: [r(), r({ pid: 2, ...patch })] }).ok).toBe(false);
+  });
+  it('the container\'s own seccomp filter is NOT evidence: renderer filters must exceed the parent\'s', () => {
+    const dockerDefault = { seccomp: '2', seccompFilters: 1, noNewPrivs: '0' };
+    expect(check.judge('sandboxed', { ...sb({ parent: dockerDefault }), procs: [r({ seccompFilters: 1 })] }).ok).toBe(false);
+    expect(check.judge('sandboxed', { ...sb({ parent: dockerDefault }), procs: [r({ seccompFilters: 2 })] }).ok).toBe(true);
+  });
+  it('without filter counts (old kernel): Seccomp 2 counts only when the parent is not already filtered', () => {
+    const noCounts = { seccomp: '2', seccompFilters: null, noNewPrivs: '0' };
+    expect(check.judge('sandboxed', { ...sb({ parent: noCounts }), procs: [r({ seccompFilters: null })] }).ok).toBe(false);
+    expect(check.judge('sandboxed', { ...sb({ parent: { ...noCounts, seccomp: '0' } }), procs: [r({ seccompFilters: null })] }).ok).toBe(true);
+  });
+  it('a parent that already has NoNewPrivs 1: NoNewPrivs is recorded as non-discriminating (uid_map + seccomp still required)', () => {
+    const nnp = { seccomp: '0', seccompFilters: 0, noNewPrivs: '1' };
+    const v = check.judge('sandboxed', { ...sb({ parent: nnp }), procs: [r()] });
+    expect(v.ok).toBe(true);
+    expect(v.notes).toContain('parent already NoNewPrivs 1: NoNewPrivs is not evidence here');
+    expect(check.judge('sandboxed', { ...sb({ parent: nnp }), procs: [r({ uidMapIdentity: true })] }).ok).toBe(false);
+  });
+  it('the parent facts are mandatory: without them nothing can be compared', () => {
+    expect(check.judge('sandboxed', { ...sb({ parent: null }), procs: [r()] }).ok).toBe(false);
   });
   it('sandboxed needs a renderer and the sandboxed decision', () => {
-    expect(check.judge('sandboxed', { ...sb, procs: [] }).ok).toBe(false);
-    expect(check.judge('sandboxed', { decision: { kind: 'unsandboxed_legacy_root' }, chromiumSandbox: false, procs: [r()] }).ok).toBe(false);
+    expect(check.judge('sandboxed', { ...sb(), procs: [] }).ok).toBe(false);
+    expect(check.judge('sandboxed', { ...sb({ decision: { kind: 'unsandboxed_legacy_root' }, chromiumSandbox: false }), procs: [r()] }).ok).toBe(false);
   });
-  it('unsandboxed control needs a renderer with the identity map; refused needs the code and no process', () => {
-    expect(check.judge('unsandboxed', { chromiumSandbox: false, procs: [r({ uidMapIdentity: true })] }).ok).toBe(true);
-    expect(check.judge('unsandboxed', { chromiumSandbox: false, procs: [r()] }).ok).toBe(false);
-    expect(check.judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', procs: [] }).ok).toBe(true);
-    expect(check.judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', procs: [r()] }).ok).toBe(false);
-    expect(check.judge('refused', { refusedCode: null, procs: [] }).ok).toBe(false);
+  it('G F-4 control: needs a renderer with the identity map AND one with NoNewPrivs != 1', () => {
+    const ctl = { chromiumSandbox: false, parent: PARENT };
+    expect(check.judge('unsandboxed', { ...ctl, procs: [r({ uidMapIdentity: true, noNewPrivs: '0' })] }).ok).toBe(true);
+    expect(check.judge('unsandboxed', { ...ctl, procs: [r({ uidMapIdentity: true, noNewPrivs: '1' })] }).ok).toBe(false);
+    expect(check.judge('unsandboxed', { ...ctl, procs: [r({ noNewPrivs: '0' })] }).ok).toBe(false);
   });
-  it('the uid_map parser recognises only the identity map', () => {
+  it('refused needs the code and no Chromium process (live or zombie)', () => {
+    expect(check.judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', parent: PARENT, procs: [] }).ok).toBe(true);
+    expect(check.judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', parent: PARENT, procs: [r()] }).ok).toBe(false);
+    expect(check.judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', parent: PARENT, procs: [r({ state: 'Z' })] }).ok).toBe(false);
+    expect(check.judge('refused', { refusedCode: null, parent: PARENT, procs: [] }).ok).toBe(false);
+  });
+  it('G F-4: zombies are SEEN (state from /proc/<pid>/stat) and counted apart from live processes', () => {
+    expect(check.parseStat('42 (chrome) Z 1 42 42 0 -1 4194560')).toEqual({ comm: 'chrome', state: 'Z' });
+    expect(check.parseStat('43 (headless shell) S 1 43')).toEqual({ comm: 'headless shell', state: 'S' });
+    expect(check.leftover([r({ state: 'S' }), r({ state: 'Z' }), r({ state: 'Z' })])).toEqual({ live: 1, zombies: 2 });
+  });
+  it('the uid_map parser recognises only the identity map; status fields incl. Seccomp_filters', () => {
     expect(check.isIdentityUidMap('         0          0 4294967295\n')).toBe(true);
     expect(check.isIdentityUidMap('         0      10001          1\n')).toBe(false);
+    expect(check.statusField('Seccomp:\t2\nSeccomp_filters:\t3\n', 'Seccomp_filters')).toBe('3');
+    expect(check.statusField('Seccomp:\t2\n', 'Seccomp')).toBe('2');
   });
 });
