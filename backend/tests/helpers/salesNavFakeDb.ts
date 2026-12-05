@@ -126,7 +126,7 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
             ? (next.revoked_by == null ? null
               : newRef ? null
               : r.revoked_by == null ? (next.actor_role ?? null)
-              : (next.actor_role === 'super_admin' && next.revoked_by !== r.revoked_by) ? 'super_admin'
+              : (next.actor_role === 'super_admin' && (next.revoked_by !== r.revoked_by || r.revoked_role !== 'super_admin')) ? 'super_admin'   // G60D2-2
               : (r.revoked_role ?? null))
             : undefined;
           const keptRevoker = keepRevoker ? r.revoked_by : undefined;

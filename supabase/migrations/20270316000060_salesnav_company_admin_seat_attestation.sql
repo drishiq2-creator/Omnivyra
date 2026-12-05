@@ -27,6 +27,7 @@
 -- the new CHECKs bind only the new mechanism; a 050-era write passes every added trigger line (a super_admin writes
 -- super_admin_seat_evidence; revoked rows from before 060 count as Super Admin revokes, which only a Super Admin could
 -- make); limits answers 050-era rows exactly as before. Proof: 050's full PG17 replay re-run with 060 applied.
+-- Postconditions pin md5(prosrc) of BOTH re-created bodies (G-SEATS060-D2 G60D2-3).
 -- Rollback: rollbacks/salesnav_company_admin_seat_attestation_rollback.sql (restores 050's pre-image verbatim).
 -- ============================================================================
 BEGIN;
@@ -188,11 +189,11 @@ BEGIN
   END IF;
   -- [060] revoked_role: set by the server when a revoke happens (the revoker's role), kept while revoked, cleared on a
   -- restore; a caller value is ignored
-  -- G-SEATS060-D1 G60-1: a SUPER ADMIN re-revoke (a new revoker) of an already revoked record makes it a Super Admin
-  -- revoke - sticky - even when a Company Admin revoked it first
+  -- G-SEATS060-D1 G60-1 / D2 G60D2-2: a SUPER ADMIN re-revoke of an already revoked record makes it a Super Admin
+  -- revoke - sticky - even when a Company Admin revoked it first, and even when the same user id did (revoked_by unchanged)
   NEW.revoked_role := CASE WHEN NEW.revoked_by IS NULL THEN NULL
                            WHEN OLD.revoked_by IS NULL THEN NEW.actor_role
-                           WHEN NEW.actor_role = 'super_admin' AND NEW.revoked_by IS DISTINCT FROM OLD.revoked_by THEN 'super_admin'
+                           WHEN NEW.actor_role = 'super_admin' AND (NEW.revoked_by IS DISTINCT FROM OLD.revoked_by OR OLD.revoked_role IS DISTINCT FROM 'super_admin') THEN 'super_admin'
                            ELSE OLD.revoked_role END;
   RETURN NEW;
 END
@@ -341,40 +342,21 @@ BEGIN
                        'salesnav_account_eligibility_revoke_pair')) <> 5 THEN
     RAISE EXCEPTION 'SNCA postcondition: a 050 CHECK of the eligibility table is missing';
   END IF;
-  -- the trigger: 050's rules (prior_refs, rule 4, Q1, the hints) AND the [060] lines
+  -- G-SEATS060-D2 G60D2-3: the trigger body is EXACTLY this file's (md5 of prosrc), as the rollback pins 050's. It covers
+  -- every line: 050's verbatim rules (prior_refs, rule 4, Q1 and its CONDITION, the hints) and every [060] line (pairing,
+  -- sticky revoke, V-3, the revoked_role arms). Sent with LF line endings (git eol=lf); any other byte is refused.
   SELECT prosrc INTO v_src FROM pg_proc WHERE oid = 'public.salesnav_eligibility_stamp_trg()'::regprocedure;
-  IF v_src NOT LIKE '%NEW.prior_refs := ''{}'';%NEW.prior_refs := OLD.prior_refs;%NEW.evidence_ref = ANY (OLD.prior_refs)%NEW.prior_refs := OLD.prior_refs || OLD.evidence_ref;%' THEN
-    RAISE EXCEPTION 'SNCA postcondition: the 050 prior_refs rules are not intact in the trigger';
-  END IF;
-  IF v_src NOT LIKE '%a new evidence_ref cannot be recorded in the same change as a revoke%'
-     OR v_src NOT LIKE '%cannot be un-revoked or renewed with the same evidence_ref%'
-     OR (length(v_src) - length(replace(v_src, 'snda_new_evidence_required', ''))) / length('snda_new_evidence_required') <> 3 THEN
-    RAISE EXCEPTION 'SNCA postcondition: the 050 rule-4 / Q1 refusals or their hints are not intact';
-  END IF;
-  IF v_src NOT LIKE '%snca_actor_mechanism_pairing%' OR v_src NOT LIKE '%snda_super_admin_revoked%' OR v_src NOT LIKE '%NEW.revoked_role :=%' THEN
-    RAISE EXCEPTION 'SNCA postcondition: the 060 trigger lines (pairing, sticky revoke, revoked_role) are missing';
-  END IF;
-  -- G-SEATS060 F-2: the Q1 CONDITION line itself, in place before its message (a disabled condition keeps the message)
-  IF strpos(v_src, E'column order\n    IF NEW.revoked_by IS NOT NULL THEN\n      RAISE EXCEPTION ''SNDA eligibility: a new evidence_ref cannot be recorded in the same change as a revoke') = 0 THEN
-    RAISE EXCEPTION 'SNCA postcondition: the 050 Q1 condition line is not intact';
-  END IF;
-  -- G-SEATS060-D1 G60-1 / V-3: the Super Admin re-revoke stamp and the kept Super Admin revoker
-  IF strpos(v_src, 'WHEN NEW.actor_role = ''super_admin'' AND NEW.revoked_by IS DISTINCT FROM OLD.revoked_by THEN ''super_admin''') = 0
-     OR strpos(v_src, E'coalesce(OLD.revoked_role, ''super_admin'') = ''super_admin'' AND NEW.actor_role IS DISTINCT FROM ''super_admin'' THEN\n      NEW.revoked_by := OLD.revoked_by;') = 0 THEN
-    RAISE EXCEPTION 'SNCA postcondition: the G60-1 / V-3 trigger lines are missing';
+  IF v_src IS NULL OR md5(v_src) IS DISTINCT FROM '44a5377432d05a5e18c08a33ef141d8d' THEN
+    RAISE EXCEPTION 'SNCA postcondition: the trigger body is not this file''s (md5 %)', md5(v_src);
   END IF;
   SELECT count(*) INTO v_n FROM pg_trigger tg WHERE tg.tgrelid = 'public.salesnav_account_eligibility'::regclass
      AND tg.tgname = 'salesnav_account_eligibility_stamp' AND tg.tgenabled = 'O' AND (tg.tgtype & 2) = 2 AND (tg.tgtype & 20) = 20
      AND tg.tgfoid = 'public.salesnav_eligibility_stamp_trg()'::regprocedure;
   IF v_n <> 1 THEN RAISE EXCEPTION 'SNCA postcondition: the eligibility BEFORE INSERT/UPDATE trigger is not in place'; END IF;
-  -- limits: usage first, both mechanisms, the TPIG check
+  -- G-SEATS060-D2 G60D2-3: limits is EXACTLY this file's body (usage first, the 050 Super Admin path, the TPIG check)
   SELECT prosrc INTO v_src FROM pg_proc WHERE oid = 'public.salesnav_allowance_limits(uuid, text)'::regprocedure;
-  IF strpos(v_src, 'FROM public.salesnav_company_allowance_usage') = 0
-     OR strpos(v_src, 'FROM public.salesnav_company_allowance_usage') > strpos(v_src, 'FROM public.salesnav_allowance_policy') THEN
-    RAISE EXCEPTION 'SNCA postcondition: limits must read the usage table FIRST (G-5 / D-2)';
-  END IF;
-  IF v_src NOT LIKE '%company_admin_seat_attestation%consent_records%' OR v_src NOT LIKE '%attestation_agreement_lapsed%' THEN
-    RAISE EXCEPTION 'SNCA postcondition: limits does not apply the attestation''s TPIG acceptance';
+  IF v_src IS NULL OR md5(v_src) IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1' THEN
+    RAISE EXCEPTION 'SNCA postcondition: limits is not this file''s (md5 %)', md5(v_src);
   END IF;
   -- both functions keep 050's security shape and grants (CREATE OR REPLACE keeps the ACL; checked, not assumed)
   FOREACH v_fn IN ARRAY ARRAY['public.salesnav_allowance_limits(uuid, text)'::regprocedure, 'public.salesnav_eligibility_stamp_trg()'::regprocedure] LOOP
