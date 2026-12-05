@@ -19,7 +19,8 @@ export interface MonitorRunInput {
   readonly heldForReview: number; readonly skippedAlreadyHave: number; readonly dropped: number; readonly notReadOverCap: number;
   readonly reconciliationRequired?: boolean;
   readonly neverStarted?: boolean;
-  readonly execution?: { readonly state: string; readonly message: string } | null;
+  /** engine (G 1-2): the engine the Control Tower ran this request on ('extension' | 'cloud_browser'), when known. */
+  readonly execution?: { readonly state: string; readonly message: string; readonly engine?: string | null } | null;
 }
 
 export type MonitorPhase =
@@ -76,9 +77,10 @@ export function accountGateMessage(reason: string | null | undefined): string | 
 }
 
 /**
- * SN agreement gap A-1 (2026-12-05): the AGREEMENT gate's causes, keyed on the live agreement signal
- * (setup.eligibility.signals.agreement). Only DECIDED states have words; unreadable / not_evaluated / pending claim
- * nothing specific. null = not an agreement cause.
+ * SN agreement gap A-1 (2026-12-05) + G 1-1: the AGREEMENT (TPIG) step's causes, keyed on the live agreement signal
+ * (setup.eligibility.signals.agreement). Every DECIDED non-accepted state has words - 'pending' / 'not_evaluated' /
+ * 'draft_agreement' (today's state: the registered text is a placeholder) close the gate exactly like 'withdrawn'.
+ * Only 'unreadable' / absent claim nothing. null = not an agreement cause.
  */
 export function agreementGateMessage(agreement: string | null | undefined): string | null {
   switch (agreement) {
@@ -88,6 +90,24 @@ export function agreementGateMessage(agreement: string | null | undefined): stri
     case 'superseded':
       return 'Stopped: there is a new version of the Sales Navigator customer agreement that your company has not accepted yet, '
         + 'so nothing more is read. A Company Admin must review and accept it.';
+    case 'pending': case 'not_evaluated': case 'draft_agreement':
+      return 'Stopped: the Sales Navigator customer agreement is not in force for your company (not yet accepted, or still '
+        + "awaiting Omnivyra's legal approval), so nothing more is read. When it is available, a Company Admin accepts it.";
+    default: return null;
+  }
+}
+
+/** G 1-1: the provider route gate's company-level causes (tenant flags, then the LinkedIn notice), keyed on signals.integration. */
+export function integrationGateMessage(integration: string | null | undefined): string | null {
+  switch (integration) {
+    case 'not_enabled':
+      return 'Stopped: Sales Navigator extraction is not switched on for your company, so nothing more is read. '
+        + 'Who acts: Omnivyra (it is switched on per company).';
+    case 'notice_not_final':
+      return "Stopped: the LinkedIn notice is still awaiting Omnivyra's legal approval, so nothing more is read. Who acts: Omnivyra.";
+    case 'notice_not_accepted':
+      return 'Stopped: the LinkedIn notice has not been accepted at its current version, so nothing more is read. '
+        + 'Read and accept the LinkedIn notice on this page, then start again.';
     default: return null;
   }
 }
@@ -103,18 +123,32 @@ export interface StopCauseSignals {
   readonly accountRefusal?: string | null;
   /** setup.eligibility.signals.agreement */
   readonly agreement?: string | null;
+  /** setup.eligibility.signals.integration (tenant flags + LinkedIn notice, past the legal switch) */
+  readonly integration?: string | null;
   /** setup.eligibility.signals.providerAuthorisation; absent = unknown (never reported as "not in force") */
   readonly providerAuthorisation?: { readonly extension?: boolean; readonly playwright?: boolean } | null;
 }
 
 /**
- * The cause in the SERVER's order (executionGovernance: provider gate -> TPIG agreement -> account gate), so the
- * first closed condition is the one named. Authorisation is reported only when BOTH engines are explicitly false.
+ * G 1-2: is the legal switch of THIS run's engine off? The extraction view carries no transport, only
+ * execution.engine. Known engine -> that engine's switch. Unknown engine -> AMBIGUOUS: fail toward the authorisation
+ * cause when EITHER switch is explicitly off (never toward blaming the customer). Absent signal -> not reported.
  */
-export function gateClosedCause(s: StopCauseSignals): string | null {
-  const pa = s.providerAuthorisation;
-  if (pa && typeof pa === 'object' && pa.extension === false && pa.playwright === false) return PROVIDER_AUTHORISATION_STOP;
-  return agreementGateMessage(s.agreement) ?? accountGateMessage(s.accountRefusal);
+function legalSwitchOff(engine: string | null | undefined, pa: StopCauseSignals['providerAuthorisation']): boolean {
+  if (!pa || typeof pa !== 'object') return false;
+  if (engine === 'extension') return pa.extension === false;
+  if (engine === 'cloud_browser') return pa.playwright === false;
+  return pa.extension === false || pa.playwright === false;
+}
+
+/**
+ * The cause in the SERVER's exact order (executionGovernance.ts evaluateExecutionGovernance -> gate.ts
+ * salesNavRouteGate: legal switch -> tenant flags -> notice / acknowledgement; then the TPIG agreement; then the
+ * account gate), so the FIRST closed condition is the one named. An unreadable signal names nothing and falls through.
+ */
+export function gateClosedCause(s: StopCauseSignals, engine: string | null = null): string | null {
+  if (legalSwitchOff(engine, s.providerAuthorisation)) return PROVIDER_AUTHORISATION_STOP;
+  return integrationGateMessage(s.integration) ?? agreementGateMessage(s.agreement) ?? accountGateMessage(s.accountRefusal);
 }
 
 const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
@@ -168,7 +202,7 @@ function phaseOf(run: MonitorRunInput): MonitorPhase {
 
 export function buildMonitorModel(run: MonitorRunInput, opts: StopCauseSignals = {}): MonitorModel {
   const phase = phaseOf(run);
-  const accountCause = run.status === 'refused' && run.code === 'gate_closed' ? gateClosedCause(opts) : null;
+  const accountCause = run.status === 'refused' && run.code === 'gate_closed' ? gateClosedCause(opts, run.execution?.engine ?? null) : null;
   const detail = accountCause ? accountCause
     : phase === 'waiting' && run.execution?.message ? run.execution.message
     : phase === 'accepted' ? (run.status === 'running'
