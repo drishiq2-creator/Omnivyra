@@ -61,3 +61,31 @@ describe('CompanyContext tags where the user id came from (resolveContextUserId)
     expect(resolveContextUserId(undefined, null)).toEqual({ userId: '', userIdSource: 'auth_fallback' });
   });
 });
+
+// G C-2 (review of 95598717f): the provider's list user is BUILT from resolveContextUserId (one source), so the tagged
+// source and the userId every consumer reads cannot drift apart, and forcing 'server' (M9) is caught.
+describe('CompanyContext builds the list user from ONE source (buildListUserContext)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const ctxModule = jest.requireActual('@/components/CompanyContext');
+  it('no list id -> the auth user id, tagged auth_fallback; the role / companies are unchanged', () => {
+    expect(ctxModule.buildListUserContext({ listUserId: '', authUserId: 'auth-uid', firstRole: 'COMPANY_ADMIN', companyIds: ['c1', 'c2'] }))
+      .toEqual({ userId: 'auth-uid', userIdSource: 'auth_fallback', role: 'admin', companyIds: ['c1', 'c2'], defaultCompanyId: 'c1' });
+  });
+  it('CONTROL: the list id -> server', () => {
+    expect(ctxModule.buildListUserContext({ listUserId: 'db-user-id', authUserId: 'auth-uid', firstRole: 'USER', companyIds: [] }))
+      .toEqual({ userId: 'db-user-id', userIdSource: 'server', role: 'user', companyIds: [], defaultCompanyId: '' });
+  });
+  // the provider must USE the builder for the list user (a source pin, with a failing control on a mutated copy)
+  const fs = jest.requireActual('fs');
+  const path = jest.requireActual('path');
+  const src: string = fs.readFileSync(path.resolve(__dirname, '../../../components/CompanyContext.tsx'), 'utf8');
+  const wired = (s: string) => /const nextUser(?::\s*UserContext)?\s*=\s*buildListUserContext\(/.test(s)
+    && !/userIdSource:\s*'server'/.test(s.replace(/export function resolveContextUserId[\s\S]*?\n}\n/, ''));
+  it('the provider builds nextUser with buildListUserContext and nowhere hard-codes userIdSource: \'server\'', () => {
+    expect(wired(src)).toBe(true);
+  });
+  it('CONTROL: the pin fails on a copy with the source forced to server (M9) or the builder bypassed', () => {
+    expect(wired(src.replace(/const nextUser(?::\s*UserContext)?\s*=\s*buildListUserContext\(/, 'const nextUser = ({ userIdSource: \'server\' }) && buildListUserContext('))).toBe(false);
+    expect(wired(src.replace(/const nextUser(?::\s*UserContext)?\s*=\s*buildListUserContext\(/, 'const nextUser = makeUser('))).toBe(false);
+  });
+});
