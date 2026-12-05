@@ -321,7 +321,7 @@ BEGIN
   ON CONFLICT (id) DO UPDATE SET public = false, file_size_limit = EXCLUDED.file_size_limit,
                                  allowed_mime_types = EXCLUDED.allowed_mime_types;
   -- Policy DDL on storage.objects needs the OWNER's privileges (both CREATE and DROP POLICY, even IF EXISTS).
-  SELECT c.relowner INTO v_owner FROM pg_class c WHERE c.oid = 'storage.objects'::regclass;
+  SELECT c.relowner INTO v_owner FROM pg_class c WHERE c.oid = to_regclass('storage.objects');
   v_can_policy := pg_has_role(current_user, v_owner, 'USAGE') OR EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = current_user AND r.rolsuper);
   IF v_can_policy THEN
     EXECUTE 'DROP POLICY IF EXISTS tpig_agreements_deny_client_all ON storage.objects';
@@ -376,6 +376,13 @@ BEGIN
   END IF;
   -- The private bucket is never left exposed to clients (G D3-1). The client-exposure predicate below is IDENTICAL to
   -- condition c4 of the package capture (CAPTURE-PREIMAGE-READONLY.sql), apart from current_user vs 'postgres'.
+  -- NO STORAGE SCHEMA (the CI replay baseline, a plain local database): there is no bucket and nothing to expose, so
+  -- the storage checks are skipped - exactly as the bucket/policy step above skips (origin/main behaviour). Every
+  -- storage relation is named ONLY through to_regclass(): a literal 'storage.objects'::regclass is resolved when the
+  -- statement is planned, whatever guard surrounds it, and fails where the schema is absent (PR #498 CI replay).
+  IF to_regclass('storage.objects') IS NULL OR to_regclass('storage.buckets') IS NULL THEN
+    RAISE NOTICE 'tpig documents postcondition: storage schema not present - the client-exposure checks are skipped (no bucket exists)';
+  END IF;
   -- (b) A client role with BYPASSRLS ignores every policy, restrictive or not: refuse ALWAYS.
   IF to_regclass('storage.objects') IS NOT NULL
      AND EXISTS (SELECT 1 FROM pg_roles cr WHERE cr.rolname IN ('anon', 'authenticated') AND cr.rolbypassrls) THEN
@@ -385,9 +392,9 @@ BEGIN
   -- default-deny clients: RLS ON and NO permissive policy that applies to PUBLIC, or to ANY role that anon or
   -- authenticated is a member of (directly or through inheritance - (a)); any such policy could match the new bucket.
   IF to_regclass('storage.objects') IS NOT NULL
-     AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = 'storage.objects'::regclass
+     AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = to_regclass('storage.objects')
                       AND p.polname = 'tpig_agreements_deny_client_all' AND NOT p.polpermissive) THEN
-    IF (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = 'storage.objects'::regclass) IS NOT TRUE THEN
+    IF (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = to_regclass('storage.objects')) IS NOT TRUE THEN
       RAISE EXCEPTION 'tpig documents postcondition: the deny policy was skipped and storage.objects RLS is OFF - the bucket would be readable by clients; refusing';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = to_regclass('storage.objects') AND p.polpermissive

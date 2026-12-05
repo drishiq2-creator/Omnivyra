@@ -99,3 +99,22 @@ describe('G D3-1: the client-exposure predicate (identical in the 0312 capture c
     expect(M2).not.toMatch(/\(SELECT oid FROM pg_roles WHERE rolname = 'anon'\) = ANY \(p\.polroles\)/);
   });
 });
+
+describe('PR #498 CI replay: 0312-2 must apply (twice) on a database WITHOUT a storage schema', () => {
+  // A literal 'storage.objects'::regclass is resolved when the statement is PLANNED - an AND / IF guard on
+  // to_regclass(...) in the same statement does not stop it - so on a baseline with no storage schema the whole
+  // statement fails ("relation storage.objects does not exist"). Only to_regclass() may name a storage relation.
+  it.each([
+    ['0312-2', () => M2],
+    ['its rollback', () => R2],
+  ])('%s has no literal storage.* ::regclass cast', (_n, get) => {
+    expect(get()).not.toMatch(/'storage\.[a-z_]+'::regclass/);
+  });
+  it('the no-storage case is explicit: the bucket/policy step and the storage postcondition say they are skipped', () => {
+    expect(M2).toMatch(/RAISE NOTICE 'tpig: storage schema not present; bucket not created'/);
+    expect(M2).toMatch(/RAISE NOTICE 'tpig documents postcondition: storage schema not present[^']*skipped/);
+  });
+  it('CONTROL: the reading would catch the defect that broke the CI replay', () => {
+    expect("WHERE p.polrelid = 'storage.objects'::regclass").toMatch(/'storage\.[a-z_]+'::regclass/);
+  });
+});
