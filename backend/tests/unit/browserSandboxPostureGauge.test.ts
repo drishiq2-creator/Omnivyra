@@ -120,3 +120,44 @@ describe('served ONLY behind the token on /metrics; /health is untouched', () =>
     expect(JSON.stringify(body)).not.toMatch(/sandbox/i);
   });
 });
+
+describe('G F3 (D2 on ENV-1): a sandbox refusal is visible as its OWN rpa-env reason code on the token-gated gauge', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const rpaEnv = require('../../services/rpaWorker/rpaEnv');
+  const WORKER_ENV = { OMNIVYRA_BROWSER_RUNTIME: 'worker' };
+  const rpaLine = () => renderWorkerPostureGauges().split('\n').filter((l) => l.startsWith('omnivyra_rpa_env_ready'));
+  beforeEach(() => rpaEnv.__resetRpaEnvStateForTests());
+  afterEach(() => { rpaEnv.__setRpaPlaywrightLoaderForTests(null); rpaEnv.__resetRpaEnvStateForTests(); });
+
+  it('root + REQUIRE: the probe is refused by the sandbox decision -> reason="BROWSER_SANDBOX_REFUSED" (not the generic PLAYWRIGHT_LAUNCH_FAILED)', async () => {
+    const launch = jest.fn(async () => ({ close: async () => undefined, on: jest.fn(), isConnected: () => true }));
+    rpaEnv.__setRpaPlaywrightLoaderForTests(async () => ({ chromium: { launch } }));
+    __setLauncherDepsForTests({ platform: 'linux', getuid: () => 0 });
+    __setBrowserRuntimeEnvForTests({ ...WORKER_ENV, [REQUIRE_SANDBOX_ENV]: 'true' });
+    const r = await rpaEnv.rpaEnvReady();
+    expect(r.ok).toBe(false);
+    expect(launch).not.toHaveBeenCalled();
+    expect(rpaLine()).toEqual(['omnivyra_rpa_env_ready{reason="BROWSER_SANDBOX_REFUSED",status="not_ready"} 0']);
+  });
+
+  it('CONTROL: an ordinary launch failure on the same root image still maps to PLAYWRIGHT_LAUNCH_FAILED', async () => {
+    rpaEnv.__setRpaPlaywrightLoaderForTests(async () => ({ chromium: { launch: jest.fn(async () => { throw new Error('Target crashed'); }) } }));
+    __setLauncherDepsForTests({ platform: 'linux', getuid: () => 0 });
+    __setBrowserRuntimeEnvForTests(WORKER_ENV);
+    await rpaEnv.rpaEnvReady();
+    expect(rpaLine()).toEqual(['omnivyra_rpa_env_ready{reason="PLAYWRIGHT_LAUNCH_FAILED",status="not_ready"} 0']);
+  });
+});
+
+describe('scrape safety: the sandbox gauge read() never throws - a throwing status reports kind="unknown" instead of vanishing', () => {
+  const entry = () => WORKER_POSTURE_GAUGES.find((g) => g.name === GAUGE)!;
+  it('browserSandboxStatus throwing (an env whose reads throw) -> one series kind="unknown"; the scrape still carries it', () => {
+    __setLauncherDepsForTests({ platform: 'linux', getuid: () => 10001 });
+    __setBrowserRuntimeEnvForTests(new Proxy({}, { get() { throw new Error('env read exploded'); } }) as Record<string, string>);
+    expect(() => entry().read()).not.toThrow();
+    expect(entry().read()).toEqual([{ labels: { kind: 'unknown', reason: 'none' }, value: 1 }]);
+    const text = renderWorkerPostureGauges();
+    expect(text).toContain(`${GAUGE}{kind="unknown",reason="none"} 1`);
+    expect(text).not.toContain('exploded');
+  });
+});
