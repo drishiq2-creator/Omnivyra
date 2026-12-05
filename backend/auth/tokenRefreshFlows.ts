@@ -408,7 +408,7 @@ export async function refreshPlatformToken(
   try {
     // This call's own note (AsyncLocalStorage): an overlapping refresh of the same
     // account can neither read nor set it.
-    const { result: refreshed, timedOut } = await runWithRefreshNote(() => refresher(socialAccountId, currentToken));
+    const { result: refreshed, timedOut, providerError } = await runWithRefreshNote(() => refresher(socialAccountId, currentToken));
     if (refreshed) {
       await safeRecord(socialAccountId, 'success', null);
       return refreshed;
@@ -416,6 +416,37 @@ export async function refreshPlatformToken(
     if (timedOut) {
       // D2 policy: recorded as a timeout, which never consumes the reauth ceiling.
       await safeRecord(socialAccountId, 'failed', REFRESH_TIMEOUT_ERROR);
+      return null;
+    }
+    if (providerError === 'invalid_grant') {
+      // Rotating-refresh race: non-X refreshers take no refresh lock, so an overlapping
+      // refresh of the same account may already have rotated the refresh token. The
+      // provider then rejects the OLD one we presented, which says nothing about the
+      // account. Park (via the recorder) only when the rejected token is STILL the stored
+      // one. A rotated token means a concurrent refresh won: record nothing (the winner
+      // recorded its success). An unreadable store is UNKNOWN: transient, never a park
+      // (getToken returns null on a read or decrypt failure, so null is unreadable too;
+      // bounded retries still park at RETRY_CEILING if the credential is really dead).
+      let stored: TokenObject | null = null;
+      try {
+        stored = await getToken(socialAccountId);
+      } catch {
+        stored = null;
+      }
+      if (!stored?.refresh_token) {
+        await safeRecord(socialAccountId, 'failed', 'refresh_returned_no_token');
+        return null;
+      }
+      if (stored.refresh_token !== currentToken.refresh_token) {
+        console.warn(`[tokenRefresh] ${platformLower} ${socialAccountId}: invalid_grant for a refresh token that was already rotated by a concurrent refresh; not parked`);
+        return null;
+      }
+    }
+    if (providerError) {
+      // SH-6: the provider's own structural verdict, noted by the refresher's catch. The
+      // recorder classifies it: invalid_grant -> PROVIDER_REAUTH_REQUIRED + park at once;
+      // invalid_client -> REFRESH_FAILED_FATAL (operator alert, no park).
+      await safeRecord(socialAccountId, 'failed', providerError);
       return null;
     }
     // The refresher swallowed its own provider error and returned null, so the
@@ -615,14 +646,12 @@ export async function refreshExpiringSocialAccountsForCompany(
           if (refreshed?.access_token) {
             summary.refreshed++;
           } else {
-            // A refresh token EXISTED and still produced nothing — the provider
-            // rejected it. Same terminal condition as the X branch above, so the
-            // same treatment, platform-agnostically.
+            // SH-6: null is NOT proof of rejection. refreshPlatformToken returns null for a
+            // timeout, a 5xx/network error, an empty body AND invalid_grant, and has already
+            // recorded which via recordRefreshOutcome, the one place that parks (at once on a
+            // structural invalid_grant, after RETRY_CEILING on repeated transient failure).
+            // Parking here too disconnected live accounts on one bad provider response.
             summary.errors++;
-            await markSocialAccountNeedsReauth(
-              acc.id,
-              `${acc.platform} refresh: rejected with a stored refresh credential`,
-            );
           }
         }
       } catch (err: any) {

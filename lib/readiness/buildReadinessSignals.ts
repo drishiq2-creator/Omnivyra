@@ -22,7 +22,10 @@ const nonEmpty = (v: unknown): boolean => {
 };
 
 const CRM_INTEGRATION_TYPES = new Set(['hubspot', 'salesforce', 'pipedrive', 'crm', 'zoho', 'close']);
-const REFRESH_PROBLEM = new Set(['failed', 'requires_reconnect']);
+// SH-6: the STORED refresh_status values are the upper-case CHECK set written by recordRefreshOutcome
+// (compared lower-cased below). The two legacy words never match a stored value and are kept only for
+// compatibility. A retrying account (REFRESH_FAILED_RETRYABLE) is still connected, so it is not listed.
+const REFRESH_PROBLEM = new Set(['failed', 'requires_reconnect', 'provider_reauth_required', 'refresh_failed_fatal']);
 
 export interface WebsiteSnapshotInput {
   /** `emailDomainMatch` = the account's email domain matches the website domain (ownership

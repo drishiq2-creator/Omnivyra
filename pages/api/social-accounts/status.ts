@@ -34,6 +34,26 @@ export const SUPPORTED_PLATFORMS = [
   { key: 'quora',          label: 'Quora',          authPath: null,                  category: 'community' },
 ];
 
+export type TokenHealth = 'ok' | 'retrying' | 'reconnect_required' | 'operator_attention' | 'unknown';
+
+/**
+ * SH-6: one honest health word for the UI/readiness from the stored refresh_status (the upper-case CHECK set written
+ * by recordRefreshOutcome). 'retrying' is still connected; anything unrecognised or absent is 'unknown', never 'ok'.
+ */
+export function tokenHealth(stored: string | null | undefined): TokenHealth {
+  switch (stored) {
+    case 'CONNECTED': return 'ok';
+    case 'TOKEN_EXPIRING':
+    case 'TOKEN_REFRESHING':
+    case 'TOKEN_EXPIRED':
+    case 'REFRESH_FAILED_RETRYABLE': return 'retrying';
+    case 'PROVIDER_REAUTH_REQUIRED': return 'reconnect_required';
+    case 'REFRESH_FAILED_FATAL':
+    case 'SCHEDULER_UNREACHABLE': return 'operator_attention';
+    default: return 'unknown';
+  }
+}
+
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
@@ -76,6 +96,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // Load user's connected accounts (only if authenticated)
   const accountMap: Record<string, any> = {};
   const inactiveAccountMap: Record<string, any> = {};
+  // SH-6: the newest-first inactive row per platform, for token_health only. A parked account
+  // (recordRefreshOutcome: is_active=false) is never an active row; without this it read 'unknown'.
+  // Read with EXACTLY the active read's company/user scope. Display fields stay Threads-only.
+  const parkedAccountMap: Record<string, any> = {};
+  const noteInactive = (acc: any) => {
+    const normalizedPlatform = acc.platform === 'twitter' ? 'x' : acc.platform;
+    if (!parkedAccountMap[normalizedPlatform]) parkedAccountMap[normalizedPlatform] = acc;
+    if (normalizedPlatform === 'threads' && !inactiveAccountMap.threads) inactiveAccountMap.threads = acc;
+  };
 
   if (userId) {
     const baseSelect = 'id, platform, account_name, username, is_active, token_expires_at, platform_user_id, company_id, access_token, refresh_status';
@@ -98,16 +127,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const [{ data: inactiveScoped }, { data: inactiveLegacy }] = await Promise.all([
         supabase.from('social_accounts').select(baseSelect)
           .eq('user_id', userId).eq('is_active', false).eq('company_id', companyId)
-          .eq('platform', 'threads')
-          .not('platform_user_id', 'like', 'planning_%'),
+          .not('platform_user_id', 'like', 'planning_%')
+          .order('updated_at', { ascending: false }),
         supabase.from('social_accounts').select(baseSelect)
           .eq('user_id', userId).eq('is_active', false).is('company_id', null)
-          .eq('platform', 'threads')
-          .not('platform_user_id', 'like', 'planning_%'),
+          .not('platform_user_id', 'like', 'planning_%')
+          .order('updated_at', { ascending: false }),
       ]);
-      for (const acc of [...(inactiveScoped || []), ...(inactiveLegacy || [])]) {
-        if (!inactiveAccountMap.threads) inactiveAccountMap.threads = acc;
-      }
+      for (const acc of [...(inactiveScoped || []), ...(inactiveLegacy || [])]) noteInactive(acc);
     } else {
       const { data: accounts } = await supabase.from('social_accounts').select(baseSelect)
         .eq('user_id', userId).eq('is_active', true)
@@ -119,11 +146,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
       const { data: inactiveAccounts } = await supabase.from('social_accounts').select(baseSelect)
         .eq('user_id', userId).eq('is_active', false)
-        .eq('platform', 'threads')
-        .not('platform_user_id', 'like', 'planning_%');
-      for (const acc of inactiveAccounts || []) {
-        if (!inactiveAccountMap.threads) inactiveAccountMap.threads = acc;
-      }
+        .not('platform_user_id', 'like', 'planning_%')
+        .order('updated_at', { ascending: false });
+      for (const acc of inactiveAccounts || []) noteInactive(acc);
     }
   }
 
@@ -216,6 +241,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // Canonical token-refresh health for publishing-permission evaluation:
       // 'success' | 'failed' | 'requires_reconnect' | null (unknown).
       refresh_status: (acc?.refresh_status ?? null) as string | null,
+      // SH-6: normalised health word next to the raw value (additive). A parked account is
+      // inactive (is_active=false), so fall back to its inactive row on every platform.
+      token_health: tokenHealth((acc ?? parkedAccountMap[p.key] ?? null)?.refresh_status ?? null),
       account_name: acc?.account_name ?? inactiveAcc?.account_name ?? null,
       username: acc?.username ?? inactiveAcc?.username ?? null,
       token_expires_at: acc?.token_expires_at ?? inactiveAcc?.token_expires_at ?? null,

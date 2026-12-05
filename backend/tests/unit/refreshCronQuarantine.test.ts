@@ -23,7 +23,9 @@
  *     connected and campaigns kept allocating slots to it.
  *
  * These tests pin the missing half: terminal rejection parks the account and is
- * counted as an error so the run is visible. They also pin the cases that must
+ * counted as an error so the run is visible. (Parking here is X only. For non-X
+ * platforms the cron caller no longer parks - WP F2 / SH-6 - and parking lives in
+ * recordRefreshOutcome; see refreshTransientNoPark.test.ts.) They also pin the cases that must
  * NOT park, because parking a healthy or merely non-refreshable account would
  * disconnect working integrations.
  */
@@ -158,16 +160,26 @@ describe('A — X: provider rejection is terminal', () => {
 });
 
 describe('B — non-X platforms use the same contract', () => {
-  it('CRITICAL: a stored refresh credential that yields nothing parks the account', async () => {
+  // WP F2 / SH-6 REWRITE (needs a 7c verdict). This test used to assert that a refresh which
+  // yielded nothing PARKS the account. But "nothing" (the refresher returned null/undefined with no
+  // structural provider code) is exactly the transient case refreshPlatformToken records as
+  // 'refresh_returned_no_token' - a 5xx, a network error or an empty body - so the old assertion
+  // pinned the bug: one bad provider response disconnected a live account. Parking now happens only
+  // in recordRefreshOutcome (at once on invalid_grant, or at RETRY_CEILING); see
+  // refreshTransientNoPark.test.ts for both parking paths with the real recorder.
+  it('CRITICAL: a stored refresh credential that yields nothing is a counted, recorded failure, NOT a park', async () => {
     accountRows = [{ id: 'acct-yt', platform: 'youtube' }];
     mockGetToken.mockResolvedValue({ access_token: 'a', refresh_token: 'r' });
-    const flows = await import('../../auth/tokenRefreshFlows');
-    jest.spyOn(flows, 'refreshPlatformToken' as never).mockResolvedValue(null as never);
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const core = require('../../auth/tokenRefreshCore');
+    core.refreshYouTubeToken.mockResolvedValue(null);
 
     const s = await refreshExpiringSocialAccountsForCompany('co-1');
 
+    expect(core.refreshYouTubeToken).toHaveBeenCalledTimes(1); // the refresh WAS attempted
     expect(s.errors).toBeGreaterThanOrEqual(1);
-    expect(mockMarkNeedsReauth).toHaveBeenCalledWith('acct-yt', expect.stringContaining('youtube'));
+    expect(core.recordRefreshOutcome).toHaveBeenCalledWith('acct-yt', 'failed', 'refresh_returned_no_token');
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
   });
 
   it('CRITICAL: NO refresh credential is skipped, never parked', async () => {
