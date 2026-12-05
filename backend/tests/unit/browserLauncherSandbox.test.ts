@@ -219,7 +219,10 @@ describe('isChromiumSandboxStartFailure (G R2-2: the FATAL sandbox signatures on
     // Each alternative alone, so dropping any one pattern is caught (mutant-checked).
     'No usable sandbox! Update your kernel or see https://chromium.googlesource.com/chromium/src/+/main/docs/linux/suid_sandbox_development.md',
     '[err] Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = Operation not permitted',
-    '[FATAL:credentials.cc(127)] Check failed: . : Operation not permitted\nclone() failed: Operation not permitted',
+    // clone() EPERM alone (no credentials.cc line), so dropping the clone() signature is caught on its own.
+    '[pid=7][err] clone() failed: Operation not permitted',
+    // G D3-1: the AppArmor / uid_map failure is often logged ONLY as this FATAL credentials.cc line (no clone() line).
+    '[pid=7][err] [1205/120000.000:FATAL:credentials.cc(127)] Check failed: . : Permission denied (13)',
     'The SUID sandbox helper binary was found, but is not configured correctly.',
   ])('recognises %p', (m) => expect(isChromiumSandboxStartFailure(m)).toBe(true));
   it.each([
@@ -232,6 +235,10 @@ describe('isChromiumSandboxStartFailure (G R2-2: the FATAL sandbox signatures on
     '[pid=91][err] [1205/120001.456:WARNING:zygote_host_impl_linux.cc(119)] Sandbox state: namespace sandbox enabled',
     // generic setuid wording is not the fatal SUID-helper signature
     'Running without the setuid sandbox (namespace sandbox in use)',
+    // G D3-1 negatives: a NON-fatal credentials.cc line, and the FATAL prefix in the wrong case, are not the signature.
+    '[pid=7][err] [1205/120000.000:ERROR:credentials.cc(98)] Check failed: drop capabilities (non-fatal, retried)',
+    '[pid=7][err] [1205/120000.000:WARNING:credentials.cc(98)] Check failed: . : Permission denied (13)',
+    '[pid=7][err] [1205/120000.000:fatal:credentials.cc(127)] Check failed: . : Permission denied (13)',
   ])('CONTROL: not a sandbox start failure: %p', (m) => expect(isChromiumSandboxStartFailure(m)).toBe(false));
   it('CONTROL: a launch failing with a NON-fatal zygote line keeps its original error (not remapped)', async () => {
     __setLauncherDepsForTests({ platform: 'linux', getuid: NON_ROOT, execFile: okExec() as never, now });
