@@ -89,6 +89,8 @@ describe('checklist step 1: the extension must be signed in as THIS user, not on
   });
   it('the comparison ignores case (ids are UUIDs)', () => {
     expect(step(input(extAs(USER_B.toUpperCase()), USER_B)).status).toBe('reported');
+    // G F-2 (M12: lowercasing only the extension side): the mirror case
+    expect(step(input(extAs(USER_B), USER_B.toUpperCase())).status).toBe('reported');
   });
   it('an id that cannot be compared is never "a different user": absent page user, absent extension user, legacy sentinel', () => {
     expect(step(input(extAs(USER_A))).status).toBe('reported');
@@ -117,6 +119,22 @@ describe('readiness panel: a session of ANOTHER user of this company is not "sig
     expect(screen.getByTestId('readiness-pair')).toBeInTheDocument();
     expect(tone('membership')).not.toBe('reported');
     expect(tone('connectivity')).not.toBe('reported');
+  });
+  // G F-3 (M9: pairedHere `!== 'different'` -> `=== 'same'`): a session whose user cannot be compared is THIS user's
+  // for the panel - shown reported AND it clears an earlier failed sign-in note (the pairedHere effect)
+  it.each([
+    ['no page user id', undefined],
+    ['a legacy display sentinel', 'legacy_super_admin'],
+  ])('an uncomparable user (%s): pairing reported, and a failed sign-in note is cleared by the session that follows', async (_n, current) => {
+    const probe = jest.fn()
+      .mockResolvedValueOnce({ detected: true, readable: true, version: '1.0.7', runtimeId: 'r', auth: { isAuthenticated: false, orgId: null, userId: null }, signedOut: null })
+      .mockResolvedValue(extAs(USER_A));
+    const pair = jest.fn(async () => ({ success: false }));
+    render(<SalesNavReadinessPanel companyId={COMPANY} {...(current === undefined ? {} : { currentUserId: current })} readiness={CLEARED_READINESS} bound probe={probe} pair={pair} retryDelaysMs={[]} />);
+    await waitFor(() => expect(tone('pairing')).toBe('action'));
+    await act(async () => { screen.getByTestId('readiness-pair').click(); });
+    await waitFor(() => expect(tone('pairing')).toBe('reported'));
+    await waitFor(() => expect(screen.queryByTestId('readiness-pair-note')).toBeNull());
   });
   it('CONTROL: the SAME user -> reported', async () => {
     render(<SalesNavReadinessPanel companyId={COMPANY} currentUserId={USER_B} readiness={CLEARED_READINESS} bound probe={async () => extAs(USER_B)} />);
