@@ -3,6 +3,14 @@
 -- The bucket is left in place (empty-bucket removal is a storage operation, not part of this rollback).
 
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
+
+-- SN agreement gap A-2 (2026-12-05): lock BOTH evidence tables BEFORE counting them. Without this, an acceptance in
+-- flight during the rollback (invisible to the count) commits while DROP TABLE waits and is dropped with the table,
+-- orphaning its consent row (reproduced on local PG17: round33/tpig-0312-package verification T11).
+LOCK TABLE public.integration_agreement_documents IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE public.integration_agreement_requests IN ACCESS EXCLUSIVE MODE;
 
 DO $pre$
 DECLARE v_d bigint; v_r bigint;

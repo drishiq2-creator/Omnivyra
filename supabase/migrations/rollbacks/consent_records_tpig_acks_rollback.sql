@@ -6,6 +6,12 @@
 -- Restores the exact 9-value check of 20270217000075, validated.
 
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
+
+-- SN agreement gap A-2 (2026-12-05): no TPIG row may land between the count and the narrowing. Readers continue;
+-- writers wait until COMMIT.
+LOCK TABLE public.consent_records IN SHARE ROW EXCLUSIVE MODE;
 
 DO $pre$
 DECLARE v_n bigint;
