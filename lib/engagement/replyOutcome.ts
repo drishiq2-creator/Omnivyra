@@ -10,7 +10,7 @@
  *                     timeout), an unparsable body, an odd 2xx, and a rejected fetch (G D5 C-13, lost-response class:
  *                     the provider call may have started, so the reply MAY ALREADY HAVE BEEN SENT)
  */
-export type ReplyResponseKind = 'sent' | 'queued' | 'outcome_unknown' | 'failed';
+export type ReplyResponseKind = 'sent' | 'sent_unconfirmed' | 'queued' | 'outcome_unknown' | 'failed';
 
 /** The route's distinct code for an execution whose outcome is unknown (reply.ts; executor skipped/OUTCOME_UNKNOWN). */
 export const REPLY_OUTCOME_UNKNOWN_CODE = 'OUTCOME_UNKNOWN';
@@ -31,6 +31,9 @@ export const REPLY_PRE_EXECUTION_5XX_CODES: ReadonlySet<string> = new Set([
 
 export const REPLY_MAY_HAVE_BEEN_SENT_MESSAGE =
   'This reply may already have been sent: the platform call started but its result was not confirmed. Check the conversation (and the queue) before sending it again.';
+/** G D6 C-14: the platform accepted the post (sent_unverified) but did not confirm it. */
+export const REPLY_SENT_UNCONFIRMED_MESSAGE =
+  'Your reply was posted but not confirmed by the platform. Check the conversation before sending it again.';
 export const REPLY_QUEUED_MESSAGE =
   'This reply was queued for delivery and the platform has not confirmed it yet. Check the queue before sending it again.';
 
@@ -48,6 +51,8 @@ export function classifyReplyResponse(status: number, json: unknown): ReplyRespo
     if (!j) return 'outcome_unknown';
     if (status === 202 || j.status === 'queued' || j.mode === 'browser') return 'queued';
     if (j.status === 'executed' && j.success === true) return 'sent';
+    // G D6 C-14: accepted by the platform, not confirmed - never 'sent', never 'failed'
+    if (j.status === 'sent_unverified' && j.success === true) return 'sent_unconfirmed';
   }
   return 'outcome_unknown';
 }
@@ -91,6 +96,7 @@ export type ReplyPageOutcome = { kind: 'sent' } | { kind: 'notice'; message: str
 export function replyPageOutcome(r: ReplyRequestResult): ReplyPageOutcome {
   if (r.kind === 'sent') return { kind: 'sent' };
   if (r.kind === 'queued') return { kind: 'notice', message: REPLY_QUEUED_MESSAGE };
+  if (r.kind === 'sent_unconfirmed') return { kind: 'notice', message: REPLY_SENT_UNCONFIRMED_MESSAGE };
   if (r.kind === 'outcome_unknown') return { kind: 'notice', message: REPLY_MAY_HAVE_BEEN_SENT_MESSAGE };
   const err = r.json && typeof r.json.error === 'string' && r.json.error ? r.json.error : 'Reply failed';
   return { kind: 'error', message: err };

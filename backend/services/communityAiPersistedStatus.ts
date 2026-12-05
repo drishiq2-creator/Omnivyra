@@ -148,6 +148,10 @@ export function classifyResultCertainty(result: ResultLike | null | undefined): 
   if (status === 'sent_unverified') return 'sent_unconfirmed';
   if (status === 'dispatched') return 'in_flight';
   if (reasonCode(result) === OUTCOME_UNKNOWN_SKIP_REASON) return 'outcome_unknown';
+  // G D6 C-14: a result whose TERMINAL WRITE failed (the executor's PERSIST_FAILED branch: response.persist_error) does
+  // not prove nothing was sent - runExecution may already have posted. Never confirmed_not_sent.
+  const response = (result as { response?: unknown }).response;
+  if (response && typeof response === 'object' && (response as { persist_error?: unknown }).persist_error) return 'outcome_unknown';
   if (status === 'failed' || status === 'blocked' || status === 'skipped') return 'confirmed_not_sent';
   return 'outcome_unknown';
 }

@@ -7,7 +7,7 @@ import ChatVoiceButton from '../ChatVoiceButton';
 import { recordEngagementEvent } from '@/lib/engagementTelemetry';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
-import { REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
+import { REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_SENT_UNCONFIRMED_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 
 export interface ReplyComposerProps {
   threadId: string;
@@ -136,7 +136,8 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           // UNKNOWN: keep the text, record nothing, keep the thread, keep the message visible, point to the queue
           const msg = executionResult && typeof executionResult === 'object' ? executionResult.message : null;
           const lead = msg ? `${msg} ` : '';
-          setUnknownOutcome(mode === 'browser_unverified' ? `${lead}${UNVERIFIED_SUFFIX}`
+          setUnknownOutcome(mode === 'sent_unconfirmed' && msg ? msg
+            : mode === 'browser_unverified' ? `${lead}${UNVERIFIED_SUFFIX}`
             : mode === 'browser_pending' ? `${lead}${IN_FLIGHT_SUFFIX}`
               : msg && /queue/i.test(msg) ? msg : `${lead}${UNKNOWN_OUTCOME_FALLBACK}`);
           return;
@@ -165,6 +166,10 @@ export const ReplyComposer = React.memo(function ReplyComposer({
         }
         if (sent.kind === 'outcome_unknown') {
           setUnknownOutcome(REPLY_MAY_HAVE_BEEN_SENT_MESSAGE);
+          return;
+        }
+        if (sent.kind === 'sent_unconfirmed') {
+          setUnknownOutcome(REPLY_SENT_UNCONFIRMED_MESSAGE);
           return;
         }
         // Three visible states:

@@ -592,10 +592,15 @@ export const executeAction = async (
     });
     if (!persistOutcome.ok) {
       // Persist failed but execution itself may have happened. Surface both.
+      // G D6 C-14: when the run was a SEND (anything the shared classifier does not call confirmed_not_sent:
+      // executed / sent_unverified / dispatched / outcome unknown) the outcome is UNKNOWN - say so with the reason, so no
+      // caller reads this 'failed' as "nothing was sent" and re-sends (classifyResultCertainty agrees via persist_error).
+      const ranASend = classifyResultCertainty(runResult) !== 'confirmed_not_sent';
       return {
         ...runResult,
         ok: false,
         status: 'failed',
+        ...(ranASend ? { reason: 'OUTCOME_UNKNOWN' } : {}),
         error: persistOutcome.error || 'PERSIST_FAILED',
         response: { ...(runResult.response || {}), persist_error: persistOutcome.error || 'PERSIST_FAILED', current_status: persistOutcome.current_status },
       };

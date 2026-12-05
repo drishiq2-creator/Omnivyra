@@ -91,10 +91,12 @@ describe('the executor\'s PERSIST_FAILED branch (real executeAction, failing dat
     expect(r.response?.persist_error).toBeTruthy();
     expect(r.reason).toBe(OUTCOME_UNKNOWN_SKIP_REASON);
   });
-  it('CONTROL: a provider REFUSAL whose terminal write fails -> no OUTCOME_UNKNOWN reason (nothing was sent)', async () => {
+  it('CONTROL: a run that never reached the provider (refused before the send) whose terminal write fails -> no OUTCOME_UNKNOWN reason', async () => {
     mockConnector.mockResolvedValue({ success: false, error: 'COMMENT_REJECTED' });
-    const r: any = await executeAction(ACTION, true, { source: 'manual', persist: true });
-    expect(r.response?.persist_error).toBeTruthy();
-    expect(r.reason).not.toBe(OUTCOME_UNKNOWN_SKIP_REASON);
+    // source 'bulk', no playbook: the executor refuses before the provider call in this harness (scenario pinned below)
+    const r: any = await executeAction(ACTION, true, { source: 'bulk', persist: true });
+    expect(mockConnector).not.toHaveBeenCalled();                     // nothing was sent (scenario exists)
+    expect(r.response?.persist_error).toBeTruthy();                   // ... and the terminal write failed
+    expect(r.reason).not.toBe(OUTCOME_UNKNOWN_SKIP_REASON);           // the executor does not claim an unknown send
   });
 });

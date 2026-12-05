@@ -23,6 +23,7 @@ import { enforceRole } from '../../../backend/services/rbacService';
 import { COMMUNITY_AI_CAPABILITIES } from '../../../backend/services/rbac/communityAiCapabilities';
 import { supabase } from '../../../backend/db/supabaseClient';
 import { executeAction } from '../../../backend/services/communityAiActionExecutor';
+import { classifyResultCertainty } from '../../../backend/services/communityAiPersistedStatus';
 import { recordReplyPerformance } from '../../../backend/services/responsePerformanceService';
 import { resolveOpportunityByReply } from '../../../backend/services/engagementOpportunityResolutionService';
 import { resolveEngagementCapability } from '../../../backend/services/engagementCapabilityMap';
@@ -859,10 +860,20 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (!result.ok && refusalReason === 'CONTACT_GOVERNANCE_UNAVAILABLE') {
       return res.status(503).json({ error: refusalReason, code: refusalReason, status: result.status, retryable: true });
     }
-    // G D4 C-9: the executor's skipped/OUTCOME_UNKNOWN means the provider call STARTED and its result was lost - the
-    // reply may already be posted. A distinct code (still non-2xx: nothing is confirmed) so no client presents it as a
-    // plain failure that invites a resend; real failures keep PLATFORM_EXECUTION_FAILED below.
-    if (!isQueuedForExtension && !result.ok && refusalReason === 'OUTCOME_UNKNOWN') {
+    // G D6 C-14 (correct-sending): ONLY a result the shared classifier calls confirmed_not_sent - with no failed
+    // terminal write - is a definite failure (502 PLATFORM_EXECUTION_FAILED). sent_unverified (the platform accepted the
+    // write but did not confirm it; permissive connector or the dedup branch) is a SEND: it takes the 200 path below with
+    // confirmed:false (mirrored locally so the thread does not invite a second reply). Everything else - a PERSIST_FAILED
+    // after the run, skipped/OUTCOME_UNKNOWN (G D4 C-9), any other non-executed answer - is OUTCOME_UNKNOWN: the reply may
+    // already be posted, so no client may present it as a failure that invites a resend.
+    const certainty = classifyResultCertainty(result);
+    const resultResponse = result.response as { persist_error?: unknown } | undefined;
+    const persistFailed = Boolean(resultResponse && typeof resultResponse === 'object' && resultResponse.persist_error);
+    // the manual-simulation lane (response.simulated) posted nothing: never "sent_unverified" here
+    const simulated = Boolean(resultResponse && typeof resultResponse === 'object' && (resultResponse as { simulated?: unknown }).simulated === true);
+    const isSentUnverified = result.ok === true && resultStatusStr === 'sent_unverified' && !simulated;
+    const isExecuted = result.ok === true && result.status === 'executed';
+    if (!isQueuedForExtension && !isExecuted && !isSentUnverified && !simulated && !(certainty === 'confirmed_not_sent' && !persistFailed)) {
       return res.status(502).json({
         error: 'OUTCOME_UNKNOWN',
         code: 'OUTCOME_UNKNOWN',
@@ -871,7 +882,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         response: result.response,
       });
     }
-    if (!isQueuedForExtension && (!result.ok || result.status !== 'executed')) {
+    if (!isQueuedForExtension && !isExecuted && !isSentUnverified) {
       return res.status(502).json({
         error: typeof result.error === 'string' ? result.error : (result.error as any)?.code ?? 'Execution failed',
         code: 'PLATFORM_EXECUTION_FAILED',
@@ -906,7 +917,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // Platform accepted the write. `confirmed` is only true when the platform
     // also returned a verifiable native id — the distinction matters for UI
     // messaging and is the invariant we lock in tests.
-    const confirmed = typeof result.platform_id === 'string' && result.platform_id.length > 0;
+    // G D6 C-14: only an EXECUTED result with a platform id is confirmed; sent_unverified never is
+    const confirmed = isExecuted && typeof result.platform_id === 'string' && result.platform_id.length > 0;
 
     // AI safety: transition the approved draft to status='sent'. The DB
     // trigger ensures this only succeeds if the row is currently 'approved'
