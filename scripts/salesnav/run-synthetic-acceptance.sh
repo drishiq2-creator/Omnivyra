@@ -6,19 +6,26 @@
 #      (roles, auth.role(), a companies table) into a TEMPLATE database;
 #   2. runs backend/tests/acceptance/salesNavSyntheticAcceptance*.test.ts against a fresh copy of it;
 #   3. runs the mutation checks (each against its own fresh copy) unless SN_ACCEPT_SKIP_MUTANTS=1;
-#   4. writes the owner's report (SN_ACCEPT_REPORT) and stops the cluster.
+#   4. writes the report (SN_ACCEPT_REPORT) and stops the cluster.
+#
+# Outputs (CT gap B-2, 2026-12-05): by default every run writes a NEW directory C:/tmp/sn-accept-out-<UTC stamp> with
+# the report inside it, so a re-run never overwrites the signed-off round32 report or its source data
+# (C:/tmp/sn-accept-out). SN_ACCEPT_OUT / SN_ACCEPT_REPORT still choose another place explicitly.
 #
 # Usage: scripts/salesnav/run-synthetic-acceptance.sh
 # Env:   SN_ACCEPT_PG_BIN (default "/c/Program Files/PostgreSQL/17/bin"), SN_ACCEPT_PG_PORT (55497),
-#        SN_ACCEPT_PG_DIR (C:/tmp/sn-accept-pg), SN_ACCEPT_OUT (C:/tmp/sn-accept-out), SN_ACCEPT_REPORT,
-#        SN_ACCEPT_SKIP_MUTANTS=1, SN_ACCEPT_KEEP=1 (leave the cluster running for inspection).
+#        SN_ACCEPT_PG_DIR (C:/tmp/sn-accept-pg), SN_ACCEPT_OUT (C:/tmp/sn-accept-out-<UTC stamp>),
+#        SN_ACCEPT_REPORT ($SN_ACCEPT_OUT/SN-SYNTHETIC-ACCEPTANCE-REPORT.md), SN_ACCEPT_SKIP_MUTANTS=1,
+#        SN_ACCEPT_KEEP=1 (leave the cluster running for inspection),
+#        SN_ACCEPT_PRINT_CONFIG=1 (print the resolved OUT / REPORT after the safety refusals, then exit).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PGBIN="${SN_ACCEPT_PG_BIN:-/c/Program Files/PostgreSQL/17/bin}"
 PORT="${SN_ACCEPT_PG_PORT:-55497}"
 DATA="${SN_ACCEPT_PG_DIR:-C:/tmp/sn-accept-pg}"
-OUT="${SN_ACCEPT_OUT:-C:/tmp/sn-accept-out}"
-REPORT="${SN_ACCEPT_REPORT:-C:/omnivyra-archive/programme-20261103/completion-20261108/final-20261108/salesnav-golive/round32/SN-SYNTHETIC-ACCEPTANCE-REPORT.md}"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT="${SN_ACCEPT_OUT:-C:/tmp/sn-accept-out-$STAMP}"
+REPORT="${SN_ACCEPT_REPORT:-$OUT/SN-SYNTHETIC-ACCEPTANCE-REPORT.md}"
 export PATH="$PGBIN:$PATH"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -27,6 +34,7 @@ for v in DATABASE_URL SUPABASE_DB_URL SUPABASE_URL PGHOST PGPASSWORD W6_DB_URL N
   [ -n "${!v:-}" ] && fail "refusing to run with $v set in the environment"
 done
 case "$DATA" in *sn-accept-pg*) ;; *) fail "SN_ACCEPT_PG_DIR must name a throwaway sn-accept-pg directory";; esac
+if [ "${SN_ACCEPT_PRINT_CONFIG:-}" = "1" ]; then echo "config OUT=$OUT"; echo "config REPORT=$REPORT"; exit 0; fi
 command -v initdb >/dev/null || fail "PostgreSQL 17 binaries not found in $PGBIN"
 [ -e "$ROOT/node_modules" ] || fail "node_modules missing in $ROOT (link it; never npm install here)"
 
