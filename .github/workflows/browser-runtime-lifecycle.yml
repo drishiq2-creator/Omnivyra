@@ -85,7 +85,7 @@ jobs:
       - name: Sandbox provisioning (host AppArmor userns + container seccomp)
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          if docker run --rm $LIMITS --entrypoint unshare "$IMAGE" -U true; then
+          if docker run --rm $LIMITS --entrypoint unshare "$IMAGE" --user --map-root-user --pid --net --fork true; then
             echo "SANDBOX_OPTS=" >> "$GITHUB_ENV"; echo "stock container: user namespaces usable"
           else
             echo "SANDBOX_OPTS=--security-opt seccomp=unconfined" >> "$GITHUB_ENV"; echo "stock container: user namespaces BLOCKED (default seccomp) - provisioning seccomp=unconfined"
@@ -161,7 +161,7 @@ jobs:
       - name: Allow unprivileged user namespaces (Chromium sandbox on ubuntu-24.04)
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          unshare --user --map-root-user true && echo "unprivileged user namespaces: available"
+          unshare --user --map-root-user --pid --net --fork true && echo "unprivileged user namespaces: available (same probe as the launcher)"
 
       # A throwaway encryption key generated per run (no literal key in the repository).
       - name: Ephemeral test encryption key
@@ -201,7 +201,7 @@ jobs:
   #   - ubuntu-24.04 restricts unprivileged user namespaces with AppArmor (run 46348833239): host sysctl, as in
   #     browser-security-adversarial.
   #   - Docker's DEFAULT seccomp profile refuses unshare/clone(CLONE_NEWUSER) without CAP_SYS_ADMIN. The job FIRST
-  #     records whether a stock container can create a user namespace (stock_userns), and only if not reruns with
+  #     records whether a stock container passes the launcher probe (stock_userns), and only if not reruns with
   #     seccomp=unconfined. stock_userns=blocked predicts the same on any runtime that applies a default seccomp
   #     profile - which is what the Railway staging check (runbook step 3) decides for production.
   nonroot-sandbox:
@@ -239,10 +239,10 @@ jobs:
             ls -d /ms-playwright/chromium* >/dev/null
             echo writable-paths-ok'
 
-      - name: Record whether a STOCK container can create a user namespace (informational)
+      - name: Record whether a STOCK container passes the launcher namespace probe (informational)
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          if docker run --rm $LIMITS --entrypoint unshare "$IMAGE" -U true 2> out/stock-userns.stderr; then
+          if docker run --rm $LIMITS --entrypoint unshare "$IMAGE" --user --map-root-user --pid --net --fork true 2> out/stock-userns.stderr; then
             echo "stock_userns=usable" | tee out/stock-userns.txt; echo "SANDBOX_OPTS=" >> "$GITHUB_ENV"
           else
             echo "stock_userns=blocked" | tee out/stock-userns.txt; cat out/stock-userns.stderr

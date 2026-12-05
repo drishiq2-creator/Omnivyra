@@ -143,6 +143,15 @@ describe('sandbox-check.js judge (pure) - G F-4: evidence must DIFFER from the h
     expect(v.notes).toContain('parent already NoNewPrivs 1: NoNewPrivs is not evidence here');
     expect(check.judge('sandboxed', { ...sb({ parent: nnp }), procs: [r({ uidMapIdentity: true })] }).ok).toBe(false);
   });
+  it('seccomp MODE must be filter (2) even when a filter count is present; a zombie renderer is never evidence', () => {
+    expect(check.judge('sandboxed', { ...sb(), procs: [r({ seccomp: '0', seccompFilters: 5 })] }).ok).toBe(false);
+    const onlyZombie = check.judge('sandboxed', { ...sb(), procs: [r({ state: 'Z' })] });
+    expect(onlyZombie.ok).toBe(false);
+    expect(onlyZombie.reasons).toContain('no renderer observed');
+  });
+  it('parseStat takes the state after the LAST ")" (a comm may contain one)', () => {
+    expect(check.parseStat('9 (a) b) S 1')).toEqual({ comm: 'a) b', state: 'S' });
+  });
   it('the parent facts are mandatory: without them nothing can be compared', () => {
     expect(check.judge('sandboxed', { ...sb({ parent: null }), procs: [r()] }).ok).toBe(false);
   });
