@@ -74,3 +74,39 @@ describe('controls', () => {
     expect(screen.queryByTestId('reply-outcome-unknown')).toBeNull();
   });
 });
+
+// G D3 follow-up (same defect class): the composer's OWN fetch path (no onExecuteReply) turned a 202 "queued" answer
+// into an error ("Platform did not confirm"), inviting a resend of a reply that is queued. A queued answer is UNKNOWN.
+describe('the fallback fetch path (no onExecuteReply)', () => {
+  function setupFetch(status: number, body: unknown) {
+    (global as any).fetch = jest.fn(async () => ({ ok: status >= 200 && status < 300, status, statusText: 'x', json: async () => body }));
+    const onReplySent = jest.fn();
+    render(<ReplyComposer threadId="t1" messageId="m1" platform="linkedin" organizationId="org-1" messageType="comment" onReplySent={onReplySent} />);
+    fireEvent.change(screen.getByPlaceholderText('Write a reply...'), { target: { value: 'hello there' } });
+    return { onReplySent };
+  }
+  it('202 queued -> the UNKNOWN branch: text kept, amber queue message, no reply_sent, thread not hidden, no error', async () => {
+    const { onReplySent } = setupFetch(202, { success: true, status: 'queued', mode: 'browser', action_id: 'a1' });
+    await send();
+    expect(screen.getByTestId('reply-outcome-unknown')).toHaveTextContent(/queue/i);
+    expect(screen.getByPlaceholderText('Write a reply...')).toHaveValue('hello there');
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(onReplySent).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Platform did not confirm/)).toBeNull();
+  });
+  it('CONTROL: 200 executed -> success (text cleared, reply_sent, thread hidden)', async () => {
+    const { onReplySent } = setupFetch(200, { success: true, status: 'executed', confirmed: true, platform_id: 'p1' });
+    await send();
+    expect(screen.getByPlaceholderText('Write a reply...')).toHaveValue('');
+    expect(mockRecord).toHaveBeenCalledWith('reply_sent', expect.anything());
+    expect(onReplySent).toHaveBeenCalledTimes(1);
+  });
+  it.each([[400, 'Bad request'], [500, 'Server error']])('CONTROL: %s -> the error branch, nothing recorded', async (status, error) => {
+    const { onReplySent } = setupFetch(status, { error });
+    await send();
+    expect(screen.getByRole('alert')).toHaveTextContent(error);
+    expect(screen.queryByTestId('reply-outcome-unknown')).toBeNull();
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(onReplySent).not.toHaveBeenCalled();
+  });
+});
