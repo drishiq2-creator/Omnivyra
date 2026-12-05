@@ -33,6 +33,36 @@ import {
 } from '@/components/engagement/inbox/helpers';
 
 // =====================================================================
+// CT gap E-3 (2026-12-05, display only): whose company the extension session is for
+// =====================================================================
+// After a company switch the extension keeps its session for the PREVIOUS company. The panels must not call that
+// "Connected" here. Display only: the auto-pair below still reads the raw auth (an authenticated session of another
+// company is NOT re-paired automatically - an owner option), and its UAT-08/09 behaviour is unchanged.
+
+type ExtensionAuthLike = { isAuthenticated?: boolean | null; orgId?: string | null } | null | undefined;
+
+/**
+ * 'other_company' only when the session is authenticated AND reports a company that is not the active one. A session
+ * that does not report its company (an older build) keeps today's behaviour ('this_company'); an unanswered read is
+ * 'unknown', never "another company".
+ */
+export function extensionCompanyState(
+  auth: ExtensionAuthLike,
+  organizationId: string,
+): 'this_company' | 'other_company' | 'signed_out' | 'unknown' {
+  if (auth == null) return 'unknown';
+  if (auth.isAuthenticated !== true) return 'signed_out';
+  if (typeof auth.orgId === 'string' && auth.orgId && auth.orgId !== organizationId) return 'other_company';
+  return 'this_company';
+}
+
+/** The Engagement panels' view: "authenticated" means signed in for THIS company. */
+export function extensionPanelAuth(auth: ExtensionAuthLike, organizationId: string): { authenticated: boolean; signedInForOtherCompany: boolean } {
+  const state = extensionCompanyState(auth, organizationId);
+  return { authenticated: state === 'this_company', signedInForOtherCompany: state === 'other_company' };
+}
+
+// =====================================================================
 // useBrowserAssistState — Phase 35-D-5a (dumb container)
 // =====================================================================
 

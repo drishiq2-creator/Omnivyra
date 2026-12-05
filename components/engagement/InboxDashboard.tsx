@@ -26,6 +26,7 @@ import {
   useBrowserAssistData,
   useBrowserAssistHandlers,
   useBrowserAssistEffects,
+  extensionPanelAuth,
 } from '@/hooks/useBrowserAssist';
 import { useInboxOrchestrator } from '@/hooks/useInboxOrchestrator';
 import { InboxSyncNoticeCard } from '@/components/engagement/inbox/InboxSyncNoticeCard';
@@ -686,6 +687,10 @@ function InboxDashboardComponent({
     browserAssistEnabled,
   });
 
+  // CT gap E-3 (display only): "Connected" means signed in for THIS company; a session of another company is shown as
+  // such, with an explicit reconnect. The auto-pair (useBrowserAssistEffects) keeps reading the raw extensionAuth.
+  const extensionHere = extensionPanelAuth(extensionAuth, organizationId);
+
   if (!organizationId) {
     return (
       <div className={`flex h-full flex-col items-center justify-center p-8 text-slate-500 ${className}`}>
@@ -716,7 +721,8 @@ function InboxDashboardComponent({
           extensionPanel: {
             loading: extensionLoading || workspacePreferencesLoading || extensionAuthenticating,
             error: extensionError,
-            authenticated: Boolean(extensionAuth?.isAuthenticated),
+            authenticated: extensionHere.authenticated,
+            signedInForOtherCompany: extensionHere.signedInForOtherCompany,
             orgId: extensionAuth?.orgId ?? null,
             userLabel: extensionUserLabel,
             runtimeId: extensionStatus?.runtimeId ?? null,
@@ -739,7 +745,7 @@ function InboxDashboardComponent({
             surfaceActionStatus: linkedInSurfaceActionStatus,
             overview: linkedinOverview,
             lastSyncResult: linkedinLastSyncResult,
-            extensionAuthenticated: Boolean(extensionAuth?.isAuthenticated),
+            extensionAuthenticated: extensionHere.authenticated,
             browserAssistAvailable: Boolean(linkedInBrowserState?.browserEnabled),
             browserTabOpen: Boolean(linkedInBrowserState?.hasOpenTab),
             browserMessagingTabOpen: Boolean(linkedInBrowserState?.hasMessagingTab),
@@ -758,7 +764,7 @@ function InboxDashboardComponent({
           },
           browserOpsPanel: {
             loading: extensionLoading || extensionAuthenticating,
-            authenticated: Boolean(extensionAuth?.isAuthenticated),
+            authenticated: extensionHere.authenticated,
             platforms: genericBrowserPlatforms,
             busyPlatform: browserAssistBusyPlatform,
             statusByPlatform: browserAssistStatusByPlatform,
