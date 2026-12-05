@@ -31,7 +31,9 @@ import {
 import { BROWSER_RUNTIME_REFUSED } from '../../services/browserRuntime/browserRuntimeEnv';
 import * as rpaEnv from '../../services/rpaWorker/rpaEnv';
 
-const _launchOptionsAssignableToPlaywright: PlaywrightCoreLaunchOptions = buildLaunchOptions('type-pin', {
+// Lazy (never called): building options now runs the BROWSER-ROOT-1 sandbox decision, which must not depend on the
+// host at import time. The type check is unchanged.
+const _launchOptionsAssignableToPlaywright = (): PlaywrightCoreLaunchOptions => buildLaunchOptions('type-pin', {
   proxy: { server: 'http://127.0.0.1:9', bypass: '127.0.0.1' },
 });
 void _launchOptionsAssignableToPlaywright;
@@ -79,7 +81,8 @@ beforeEach(() => {
   __resetBrowserRegistryForTests();
   procRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-proc-'));
   kill = jest.fn();
-  __setLauncherDepsForTests({ procRoot, platform: 'linux', kill });
+  // uid 0 = today's root worker image (BROWSER-ROOT-1 legacy path); the sandbox branches are in browserLauncherSandbox.test.ts.
+  __setLauncherDepsForTests({ procRoot, platform: 'linux', kill, getuid: () => 0 });
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   jest.spyOn(console, 'info').mockImplementation(() => undefined);
 });
