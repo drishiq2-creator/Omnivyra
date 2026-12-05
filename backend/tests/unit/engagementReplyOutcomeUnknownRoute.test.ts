@@ -36,6 +36,8 @@ function builder(table: string) {
     select() { return api; },
     eq(c: string, v: unknown) { filters.push([c, v]); return api; },
     in() { return api; },
+    // G D8 C-19: the reply route's duplicate guard bounds its scan with .gte(created_at) (harness capability only)
+    gte() { return api; },
     order() { return api; }, limit() { return api; },
     maybeSingle() { return Promise.resolve({ data: rows()[0] ?? null, error: null }); },
     single() { return Promise.resolve({ data: rows()[0] ?? null, error: null }); },

@@ -23,7 +23,7 @@ import { enforceRole } from '../../../backend/services/rbacService';
 import { COMMUNITY_AI_CAPABILITIES } from '../../../backend/services/rbac/communityAiCapabilities';
 import { supabase } from '../../../backend/db/supabaseClient';
 import { executeAction } from '../../../backend/services/communityAiActionExecutor';
-import { classifyResultCertainty } from '../../../backend/services/communityAiPersistedStatus';
+import { classifyResultCertainty, classifyPersistedCertainty } from '../../../backend/services/communityAiPersistedStatus';
 import { findUnconfirmedDuplicateReply } from '../../../backend/services/bulkEngagementPriorSendGuard';
 import { recordReplyPerformance } from '../../../backend/services/responsePerformanceService';
 import { resolveOpportunityByReply } from '../../../backend/services/engagementOpportunityResolutionService';
@@ -635,6 +635,22 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     const actionId = crypto.randomUUID();
 
+    // G D8 C-18 (correct-sending): the CLIENT idempotency key - one per draft, reused on a resend after an unknown
+    // outcome / a lost response. Envelope key = ledger key: 'engagement-reply:<key>' is both the replay lookup below and
+    // the executor's idempotency key (the (organization_id, idempotency_key) unique index). An old client without a key
+    // gets a key for THIS request only (it dedupes nothing across requests, and the answer says so); a malformed key is
+    // refused before anything is sent. Never a synthesized "key || Date.now()".
+    const rawIdempotencyKey = (body as { idempotency_key?: unknown }).idempotency_key;
+    let clientIdempotencyKey: string | null = null;
+    if (rawIdempotencyKey !== undefined && rawIdempotencyKey !== null && rawIdempotencyKey !== '') {
+      if (typeof rawIdempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(rawIdempotencyKey)) {
+        return res.status(400).json({ error: 'idempotency_key must be 8-128 letters, digits, - or _', code: 'INVALID_IDEMPOTENCY_KEY' });
+      }
+      clientIdempotencyKey = rawIdempotencyKey;
+    }
+    const idempotencyKeySource: 'client' | 'server' = clientIdempotencyKey ? 'client' : 'server';
+    const replyIdempotencyKey = `engagement-reply:${clientIdempotencyKey ?? actionId}`;
+
     // ── Branch: DM reply vs comment reply ─────────────────────────────
     // DMs do NOT have an API path on LinkedIn — send dispatches through
     // the extension's continue_thread handler via the browser-mode
@@ -767,6 +783,44 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // G D7 C-16 (correct-sending): a second Send of the SAME text while an earlier one is unconfirmed (sent_unverified /
     // outcome unknown / in flight / queued for the extension) is refused BEFORE anything is sent - each POST mints a new
     // action id, so nothing else catches it. Shared reading: bulkEngagementPriorSendGuard.findUnconfirmedDuplicateReply.
+    // G D8 C-18: a resend with the SAME client key replays the prior action's state honestly - never a second provider
+    // call. G's two states: (a) the PERSIST_FAILED leftover (pending, api, no lease) and (b) a silently executed prior.
+    if (clientIdempotencyKey) {
+      const { data: prior, error: priorError } = await supabase
+        .from('community_ai_actions')
+        .select('id, status, skip_reason, execution_result, dispatch_lease_id, dispatch_lease_expires_at')
+        .eq('organization_id', organizationId)
+        .eq('idempotency_key', replyIdempotencyKey)
+        .maybeSingle();
+      if (priorError) {
+        return res.status(503).json({
+          error: 'Could not verify earlier sends of this reply; nothing was sent',
+          code: 'PRIOR_SEND_STATE_UNREADABLE',
+          retryable: true,
+        });
+      }
+      if (prior) {
+        const p = prior as { id?: string; status?: string; skip_reason?: string | null; execution_result?: { platform_id?: unknown } | null };
+        const priorPlatformId = typeof p.execution_result?.platform_id === 'string' ? p.execution_result.platform_id : null;
+        const replay = { replayed: true, prior_action_id: p.id ?? null, idempotency_key_source: idempotencyKeySource };
+        if (p.status === 'executed') {
+          return res.status(200).json({ success: true, status: 'executed', confirmed: Boolean(priorPlatformId), platform_id: priorPlatformId, ...replay });
+        }
+        if (p.status === 'skipped' && p.skip_reason === 'SENT_UNVERIFIED') {
+          return res.status(200).json({ success: true, status: 'sent_unverified', confirmed: false, platform_id: priorPlatformId, ...replay });
+        }
+        if (p.status === 'failed' && classifyPersistedCertainty(prior as never) === 'confirmed_not_sent') {
+          return res.status(502).json({ error: 'The earlier attempt of this reply failed; nothing was sent', code: 'PLATFORM_EXECUTION_FAILED', status: 'failed', ...replay });
+        }
+        // pending / approved / leased / skipped-unknown: it may be in flight or already posted
+        return res.status(409).json({
+          error: 'This reply was already submitted and its outcome is not confirmed yet. Check the conversation; if it isn\'t there, change the text or resolve the earlier attempt.',
+          code: 'DUPLICATE_REPLY_PENDING_CONFIRMATION',
+          ...replay,
+        });
+      }
+    }
+
     const priorDuplicate = await findUnconfirmedDuplicateReply({
       organizationId,
       platform,
@@ -783,7 +837,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
     if (priorDuplicate?.kind === 'duplicate') {
       return res.status(409).json({
-        error: 'This reply was already posted and is waiting for confirmation. Check the conversation before sending it again.',
+        // G D8 C-20: say exactly what is unconfirmed, and how to get out
+        error: 'An identical reply from the last 24 hours is still unconfirmed. Check the conversation; if it isn\'t there, change the text or resolve the earlier attempt.',
         code: 'DUPLICATE_REPLY_PENDING_CONFIRMATION',
         prior_action_id: priorDuplicate.priorActionId,
       });
@@ -829,7 +884,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         source: 'manual',
         persist: true,
         auto_insert: true,
-        idempotency_key: `engagement-reply:${actionId}`,
+        idempotency_key: replyIdempotencyKey,
         final_text: replyText,
         correlation_id: callerCorrelationId,
       }
@@ -892,6 +947,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // confirmed:false (mirrored locally so the thread does not invite a second reply). Everything else - a PERSIST_FAILED
     // after the run, skipped/OUTCOME_UNKNOWN (G D4 C-9), any other non-executed answer - is OUTCOME_UNKNOWN: the reply may
     // already be posted, so no client may present it as a failure that invites a resend.
+    // G D8 C-18: another request holds this client key right now (the executor refused before the provider)
+    if (refusalReason === 'IDEMPOTENCY_KEY_IN_USE') {
+      return res.status(409).json({
+        error: 'This reply was already submitted and its outcome is not confirmed yet. Check the conversation; if it isn\'t there, change the text or resolve the earlier attempt.',
+        code: 'DUPLICATE_REPLY_PENDING_CONFIRMATION',
+        replayed: true,
+        idempotency_key_source: idempotencyKeySource,
+      });
+    }
     const certainty = classifyResultCertainty(result);
     const resultResponse = result.response as { persist_error?: unknown } | undefined;
     const persistFailed = Boolean(resultResponse && typeof resultResponse === 'object' && resultResponse.persist_error);
@@ -1053,6 +1117,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     return res.status(200).json({
       success: true,
       status: result.status,
+      idempotency_key_source: idempotencyKeySource,
       confirmed,
       platform_id: result.platform_id ?? null,
       correlation_id: result.correlation_id ?? null,
