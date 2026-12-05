@@ -78,3 +78,24 @@ describe('0312-1 and 0312-3 are byte-unchanged', () => {
     expect(gitBlob('rollbacks/consent_records_tpig_acks_rollback.sql')).toMatch(/^[0-9a-f]{40}$/);
   });
 });
+
+describe('G D3-1: the client-exposure predicate (identical in the 0312 capture c4)', () => {
+  it('(a) a permissive policy is matched through ROLE INHERITANCE: each polroles entry r is tested with 0 / pg_has_role(anon|authenticated, r, MEMBER)', () => {
+    expect(M2).toMatch(/0::oid = ANY \(p\.polroles\)/);
+    expect(M2).toMatch(/pg_roles ro WHERE ro\.oid = ANY \(p\.polroles\)/);
+    expect(M2).toMatch(/pg_has_role\('anon', ro\.oid, 'MEMBER'\)/);
+    expect(M2).toMatch(/pg_has_role\('authenticated', ro\.oid, 'MEMBER'\)/);
+  });
+  it('(b) anon / authenticated with BYPASSRLS is refused - ALWAYS (a restrictive policy does not bind a BYPASSRLS role)', () => {
+    const at = M2.search(/cr\.rolname IN \('anon', 'authenticated'\) AND cr\.rolbypassrls/);
+    expect(at).toBeGreaterThan(0);
+    expect(M2).toMatch(/RAISE EXCEPTION 'tpig documents postcondition: [^']*BYPASSRLS/);
+    // not nested under the "policy absent" branch
+    const policyAbsent = M2.search(/AND p\.polname = 'tpig_agreements_deny_client_all' AND NOT p\.polpermissive\) THEN/);
+    expect(policyAbsent).toBeGreaterThan(0);
+    expect(at).toBeLessThan(policyAbsent);
+  });
+  it('CONTROL: the old direct-role-only test (anon / authenticated oid = ANY polroles) is gone', () => {
+    expect(M2).not.toMatch(/\(SELECT oid FROM pg_roles WHERE rolname = 'anon'\) = ANY \(p\.polroles\)/);
+  });
+});

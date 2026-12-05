@@ -374,20 +374,27 @@ BEGIN
                   AND tgname = 'integration_agreement_documents_no_truncate' AND tgenabled IN ('O', 'A')) THEN
     RAISE EXCEPTION 'tpig documents postcondition: the TRUNCATE trigger is missing or disabled';
   END IF;
-  -- The private bucket is never left exposed: without the restrictive deny policy (skipped above when the apply role
-  -- cannot create it), storage.objects must default-deny clients - RLS ON and NO permissive policy that applies to
-  -- anon, authenticated or PUBLIC (any permissive client policy could match the new bucket; refuse, reconcile by hand).
+  -- The private bucket is never left exposed to clients (G D3-1). The client-exposure predicate below is IDENTICAL to
+  -- condition c4 of the package capture (CAPTURE-PREIMAGE-READONLY.sql), apart from current_user vs 'postgres'.
+  -- (b) A client role with BYPASSRLS ignores every policy, restrictive or not: refuse ALWAYS.
+  IF to_regclass('storage.objects') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles cr WHERE cr.rolname IN ('anon', 'authenticated') AND cr.rolbypassrls) THEN
+    RAISE EXCEPTION 'tpig documents postcondition: anon or authenticated has BYPASSRLS - storage.objects RLS cannot protect the new bucket; refusing';
+  END IF;
+  -- Without the restrictive deny policy (skipped above when the apply role cannot create it), storage.objects must
+  -- default-deny clients: RLS ON and NO permissive policy that applies to PUBLIC, or to ANY role that anon or
+  -- authenticated is a member of (directly or through inheritance - (a)); any such policy could match the new bucket.
   IF to_regclass('storage.objects') IS NOT NULL
      AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = 'storage.objects'::regclass
                       AND p.polname = 'tpig_agreements_deny_client_all' AND NOT p.polpermissive) THEN
     IF (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = 'storage.objects'::regclass) IS NOT TRUE THEN
       RAISE EXCEPTION 'tpig documents postcondition: the deny policy was skipped and storage.objects RLS is OFF - the bucket would be readable by clients; refusing';
     END IF;
-    IF EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = 'storage.objects'::regclass AND p.polpermissive
+    IF EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = to_regclass('storage.objects') AND p.polpermissive
                 AND (0::oid = ANY (p.polroles)
-                     OR (SELECT oid FROM pg_roles WHERE rolname = 'anon') = ANY (p.polroles)
-                     OR (SELECT oid FROM pg_roles WHERE rolname = 'authenticated') = ANY (p.polroles))) THEN
-      RAISE EXCEPTION 'tpig documents postcondition: the deny policy was skipped and storage.objects has a PERMISSIVE policy for anon/authenticated/PUBLIC that could match the new bucket; refusing (reconcile by hand)';
+                     OR EXISTS (SELECT 1 FROM pg_roles ro WHERE ro.oid = ANY (p.polroles)
+                                 AND (pg_has_role('anon', ro.oid, 'MEMBER') OR pg_has_role('authenticated', ro.oid, 'MEMBER'))))) THEN
+      RAISE EXCEPTION 'tpig documents postcondition: the deny policy was skipped and storage.objects has a PERMISSIVE policy for PUBLIC or for a role anon/authenticated inherits, which could match the new bucket; refusing (reconcile by hand)';
     END IF;
   END IF;
 END
