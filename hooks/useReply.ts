@@ -104,7 +104,7 @@ export function useReply(deps: UseReplyDeps) {
       const mayStillBeQueued = (why: string): ExecuteReplyResult => ({
         mode: 'browser_unknown',
         platform,
-        message: `${isDm ? 'DM' : 'Reply'} may still be queued for delivery on ${niceLabel} (${why}), and Omnivyra could not confirm it was withdrawn. Check the queue before sending it again.`,
+        message: `${isDm ? 'DM' : 'Reply'} may still be queued or in flight for delivery on ${niceLabel} (${why}), and Omnivyra could not confirm it was withdrawn. Check the queue before sending it again.`,
       });
 
       const res = await fetch('/api/engagement/reply', {
@@ -189,17 +189,22 @@ export function useReply(deps: UseReplyDeps) {
           const claimedByExtension =
             Boolean(actionStatus?.claimed || actionStatus?.dispatch_lease_id)
             && actionStatus?.lease_expired !== true;
-          if (!claimedByExtension && dispatchedCount === 0) {
-            const withdrawn = await cancelUnclaimedQueuedAction(organizationId, json.action_id);
-            await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
-            if (!withdrawn) return mayStillBeQueued('the Omnivyra extension did not claim it');
-          }
           if (claimedByExtension) {
             return {
               mode: 'browser_pending',
               platform,
               message: `${isDm ? 'DM' : 'Reply'} was claimed by Omnivyra and is still waiting for ${niceLabel} to report delivery. Keep ${niceLabel} Messaging open and refresh in a moment.`,
             };
+          }
+          // Not claimed. G D3 C-8: even when a tab already HAD the command (dispatchedCount > 0) the row may still be
+          // pending - withdraw it before any resend invitation; an unconfirmed withdrawal is "may still be queued or
+          // in flight", never "try Send again".
+          const withdrawn = await cancelUnclaimedQueuedAction(organizationId, json.action_id);
+          await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+          if (!withdrawn) {
+            return mayStillBeQueued(dispatchedCount > 0
+              ? `a ${niceLabel} tab received it but the extension did not claim it`
+              : 'the Omnivyra extension did not claim it');
           }
           return {
             mode: 'browser_failed',

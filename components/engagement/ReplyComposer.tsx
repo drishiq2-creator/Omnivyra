@@ -30,6 +30,15 @@ export interface ReplyComposerProps {
   className?: string;
 }
 
+/**
+ * G D3 C-7: an outcome is SUCCESS only when it says so. A known failure throws (the error branch); anything else -
+ * 'browser_unknown', a missing or an unrecognised mode - is UNKNOWN and is never shown or counted as sent.
+ */
+const REPLY_SUCCESS_MODES = new Set(['api_confirmed', 'api_sent', 'browser_dispatched']);
+const REPLY_FAILURE_MODES = new Set(['browser_failed', 'browser_unverified', 'browser_queued', 'browser_pending']);
+const UNKNOWN_OUTCOME_FALLBACK =
+  "Omnivyra couldn't confirm whether this reply was sent or is still queued. Check the queue before sending it again.";
+
 export const ReplyComposer = React.memo(function ReplyComposer({
   threadId,
   messageId,
@@ -49,6 +58,8 @@ export const ReplyComposer = React.memo(function ReplyComposer({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  // G D3 C-7: an unknown outcome stays on screen (no auto-clear) until the next send attempt
+  const [unknownOutcome, setUnknownOutcome] = useState<string | null>(null);
 
   useEffect(() => {
     const handler = () => textareaRef.current?.focus();
@@ -90,6 +101,7 @@ export const ReplyComposer = React.memo(function ReplyComposer({
     setSending(true);
     setError(null);
     setSuccessMessage(null);
+    setUnknownOutcome(null);
 
     try {
       let executionMessage: string | null = null;
@@ -102,12 +114,15 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           replyText: trimmed,
           messageType,
         });
-        if (
-          executionResult
-          && typeof executionResult === 'object'
-          && ['browser_failed', 'browser_unverified', 'browser_queued', 'browser_pending'].includes(String(executionResult.mode || ''))
-        ) {
-          throw new Error(executionResult.message || 'Browser delivery was not confirmed.');
+        const mode = executionResult && typeof executionResult === 'object' ? String(executionResult.mode || '') : '';
+        if (REPLY_FAILURE_MODES.has(mode)) {
+          throw new Error((executionResult as { message?: string }).message || 'Browser delivery was not confirmed.');
+        }
+        if (!REPLY_SUCCESS_MODES.has(mode)) {
+          // UNKNOWN: keep the text, record nothing, keep the thread, keep the message visible, point to the queue
+          const msg = executionResult && typeof executionResult === 'object' ? executionResult.message : null;
+          setUnknownOutcome(msg && /queue/i.test(msg) ? msg : `${msg ? `${msg} ` : ''}${UNKNOWN_OUTCOME_FALLBACK}`);
+          return;
         }
         if (executionResult && typeof executionResult === 'object' && executionResult.message) {
           executionMessage = executionResult.message;
@@ -216,7 +231,12 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           {error}
         </p>
       )}
-      {successMessage && !error && (
+      {unknownOutcome && !error && (
+        <p className="text-sm text-amber-700" role="alert" data-testid="reply-outcome-unknown">
+          {unknownOutcome}
+        </p>
+      )}
+      {successMessage && !error && !unknownOutcome && (
         <p className="text-sm text-emerald-700" role="status">
           {successMessage}
         </p>
