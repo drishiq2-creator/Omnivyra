@@ -4,7 +4,8 @@
  * Data source: GET /api/engagement/campaign-signals
  */
 
-import { replyPageOutcome, sendReplyRequest } from '@/lib/engagement/replyOutcome';
+import { replyDraftDisposition, replyPageOutcome, sendReplyRequest } from '@/lib/engagement/replyOutcome';
+import { useReplyDraftKey } from '@/hooks/useReplyDraftKey';
 import React, { useEffect, useState, useCallback } from 'react';
 import ChatVoiceButton from '../components/ChatVoiceButton';
 import Head from 'next/head';
@@ -63,6 +64,8 @@ export default function EngagementInboxPage() {
   const [replyText, setReplyText] = useState('');
   const [replying, setReplying] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
+  // G D9 C-22: one idempotency key per draft (signal + text), shared with ReplyComposer and the WhatsApp page
+  const draftKey = useReplyDraftKey(selectedSignal?.id ?? '');
   const [replySuccess, setReplySuccess] = useState(false);
   // G D5 F-3: queued / may-have-been-sent is an AMBER notice, never the red error line
   const [replyNotice, setReplyNotice] = useState<string | null>(null);
@@ -126,6 +129,8 @@ export default function EngagementInboxPage() {
         signal_id: selectedSignal.id,
         reply_text: replyText.trim(),
         platform: selectedSignal.platform,
+        // G D9 C-22: the shared draft key - reused on a resend after an unknown outcome / a lost response
+        idempotency_key: draftKey.keyFor(replyText.trim()),
       };
       if (verbatim && suggestionId) body.suggestion_id = suggestionId;
       if (suggestionCorrelationId) body.correlation_id = suggestionCorrelationId;
@@ -154,7 +159,11 @@ export default function EngagementInboxPage() {
       // G D5 C-12/C-13: ONE request + ONE page branch (lib/engagement/replyOutcome). A dropped request, an unparsable
       // body, an unnamed 5xx, a queued or an outcome-unknown answer is an AMBER notice (text kept) - never "sent" and
       // never a red failure that invites a resend.
-      const outcome = replyPageOutcome(await sendReplyRequest(body));
+      const sent = await sendReplyRequest(body);
+      const disposition = replyDraftDisposition(sent.kind);
+      if (disposition.renewKey) draftKey.renew(replyText.trim());
+      if (disposition.clearText) setReplyText('');
+      const outcome = replyPageOutcome(sent);
       if (outcome.kind === 'error') throw new Error(outcome.message);
       if (outcome.kind === 'notice') {
         setReplyNotice(outcome.message);

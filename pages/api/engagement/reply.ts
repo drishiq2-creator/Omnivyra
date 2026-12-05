@@ -812,6 +812,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         if (p.status === 'failed' && classifyPersistedCertainty(prior as never) === 'confirmed_not_sent') {
           return res.status(502).json({ error: 'The earlier attempt of this reply failed; nothing was sent', code: 'PLATFORM_EXECUTION_FAILED', status: 'failed', ...replay });
         }
+        // G D9 F4: a replayed DEFINITE pre-send refusal answers as the original refusal (as for 'failed' above)
+        if (p.status === 'skipped' && classifyPersistedCertainty(prior as never) === 'confirmed_not_sent') {
+          const reason = p.skip_reason ?? 'SKIPPED';
+          if (reason === 'CONTACT_SUPPRESSED' || reason === 'CONTACT_IDENTITY_UNRESOLVED') {
+            return res.status(403).json({ error: reason, code: reason, status: 'skipped', ...replay });
+          }
+          return res.status(502).json({ error: 'The earlier attempt of this reply was refused; nothing was sent', code: 'PLATFORM_EXECUTION_FAILED', reason, status: 'skipped', ...replay });
+        }
         // pending / approved / leased / skipped-unknown: it may be in flight or already posted
         return res.status(409).json({
           error: 'This reply was already submitted and its outcome is not confirmed yet. Check the conversation; if it isn\'t there, change the text or resolve the earlier attempt.',

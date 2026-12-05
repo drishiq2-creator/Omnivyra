@@ -109,3 +109,15 @@ export function replyPageOutcome(r: ReplyRequestResult): ReplyPageOutcome {
   const err = r.json && typeof r.json.error === 'string' && r.json.error ? r.json.error : 'Reply failed';
   return { kind: 'error', message: err };
 }
+
+/**
+ * G D9 C-22: what every reply surface does with its draft key and text after an answer (ONE rule for ReplyComposer and
+ * both pages). renewKey: the next attempt is a NEW one - after a confirmed send, when the reply is known to exist
+ * (sent_unconfirmed / already_posted), or after a definite failure (nothing was sent). clearText: the reply exists.
+ * queued / outcome_unknown keep the key (a resend must replay, never post again) and the text.
+ */
+export function replyDraftDisposition(kind: ReplyResponseKind): { renewKey: boolean; clearText: boolean } {
+  if (kind === 'sent' || kind === 'sent_unconfirmed' || kind === 'already_posted') return { renewKey: true, clearText: true };
+  if (kind === 'failed') return { renewKey: true, clearText: false };
+  return { renewKey: false, clearText: false };
+}

@@ -7,6 +7,7 @@ import ChatVoiceButton from '../ChatVoiceButton';
 import { recordEngagementEvent } from '@/lib/engagementTelemetry';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
+import { useReplyDraftKey } from '@/hooks/useReplyDraftKey';
 import { REPLY_ALREADY_POSTED_MESSAGE, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_SENT_UNCONFIRMED_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 
 export interface ReplyComposerProps {
@@ -43,15 +44,6 @@ const REPLY_SUCCESS_MODES = new Set(['api_confirmed', 'api_sent', 'browser_dispa
 const REPLY_FAILURE_MODES = new Set(['browser_failed', 'browser_queued']);
 const UNVERIFIED_SUFFIX = 'It may have been sent - check the conversation (and the queue) before sending it again.';
 const IN_FLIGHT_SUFFIX = 'It is in flight - check the queue before sending it again.';
-/** G D8 C-18: a fresh idempotency key (letters, digits, '-'; matches the route's format). */
-function mintReplyKey(): string {
-  const c = (globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
-  if (c?.randomUUID) return c.randomUUID();
-  const bytes = new Uint8Array(16);
-  if (c?.getRandomValues) c.getRandomValues(bytes); else for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 const UNKNOWN_OUTCOME_FALLBACK =
   "Omnivyra couldn't confirm whether this reply was sent or is still queued. Check the queue before sending it again.";
 
@@ -77,18 +69,10 @@ export const ReplyComposer = React.memo(function ReplyComposer({
   // G D3 C-7: an unknown outcome stays on screen (no auto-clear) until the next send attempt, a Dismiss, or a thread
   // change (G D4 C-11: the composer instance is reused across threads, so a warning must not follow the user)
   const [unknownOutcome, setUnknownOutcome] = useState<string | null>(null);
-  // G D8 C-18: ONE idempotency key per draft (thread + text). Reused on every resend of the same draft - above all after
-  // an unknown outcome or a lost response, so the server replays the prior action instead of posting again. A new key
-  // when the text or the thread changes, after a confirmed send, after the reply is known to exist, or after a definite
-  // failure (nothing was sent).
-  const draftKeyRef = useRef<{ key: string; threadId: string; text: string } | null>(null);
-  const draftKeyFor = (draftText: string): string => {
-    const cur = draftKeyRef.current;
-    if (cur && cur.threadId === threadId && cur.text === draftText) return cur.key;
-    const next = { key: mintReplyKey(), threadId, text: draftText };
-    draftKeyRef.current = next;
-    return next.key;
-  };
+  // G D8 C-18 / G D9 C-22 + F5: ONE idempotency key per draft (thread + text), shared with the reply pages
+  // (hooks/useReplyDraftKey, sessionStorage-backed). Reused on every resend of the same draft - above all after an
+  // unknown outcome or a lost response - renewed per replyDraftDisposition.
+  const draftKey = useReplyDraftKey(threadId);
   const outcomeThreadRef = useRef(threadId);
   useEffect(() => {
     if (outcomeThreadRef.current === threadId) return;
@@ -139,7 +123,7 @@ export const ReplyComposer = React.memo(function ReplyComposer({
     setError(null);
     setSuccessMessage(null);
     setUnknownOutcome(null);
-    const idempotencyKey = draftKeyFor(trimmed);
+    const idempotencyKey = draftKey.keyFor(trimmed);
     let definiteFailure = true;
 
     try {
@@ -165,7 +149,7 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           const msg = executionResult && typeof executionResult === 'object' ? executionResult.message : null;
           const lead = msg ? `${msg} ` : '';
           // G D7 C-16: the reply EXISTS (mirrored / already posted): clear the text so one more click cannot re-send it
-          if (mode === 'sent_unconfirmed' || mode === 'already_posted') { setText(''); if (!isControlled) setInternalValue(''); draftKeyRef.current = null; }
+          if (mode === 'sent_unconfirmed' || mode === 'already_posted') { setText(''); if (!isControlled) setInternalValue(''); draftKey.renew(trimmed); }
           setUnknownOutcome((mode === 'sent_unconfirmed' || mode === 'already_posted') && msg ? msg
             : mode === 'browser_unverified' ? `${lead}${UNVERIFIED_SUFFIX}`
             : mode === 'browser_pending' ? `${lead}${IN_FLIGHT_SUFFIX}`
@@ -203,7 +187,7 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           // G D7 C-16: the reply exists - clear the text (no second click re-sends it); keep the amber notice
           setText('');
           if (!isControlled) setInternalValue('');
-          draftKeyRef.current = null;
+          draftKey.renew(trimmed);
           setUnknownOutcome(sent.kind === 'sent_unconfirmed' ? REPLY_SENT_UNCONFIRMED_MESSAGE : REPLY_ALREADY_POSTED_MESSAGE);
           return;
         }
@@ -220,7 +204,7 @@ export const ReplyComposer = React.memo(function ReplyComposer({
 
       setText('');
       if (!isControlled) setInternalValue('');
-      draftKeyRef.current = null;   // confirmed: the next draft gets a new key
+      draftKey.renew(trimmed);   // confirmed: the next draft gets a new key
       void recordEngagementEvent('reply_sent', {
         organization_id: organizationId,
         thread_id: threadId,
@@ -230,12 +214,12 @@ export const ReplyComposer = React.memo(function ReplyComposer({
       onReplySent?.();
     } catch (err) {
       // a definite failure sent nothing: the retry is a new attempt with a new key
-      if (definiteFailure) draftKeyRef.current = null;
+      if (definiteFailure) draftKey.renew(trimmed);
       setError(err instanceof Error ? err.message : 'Failed to send reply');
     } finally {
       setSending(false);
     }
-  }, [text, sending, disabled, unsupportedReason, onExecuteReply, threadId, messageId, platform, organizationId, messageType, isControlled, setText, onReplySent]);
+  }, [text, sending, disabled, unsupportedReason, onExecuteReply, threadId, messageId, platform, organizationId, messageType, isControlled, setText, onReplySent, draftKey]);
 
   const composerDisabled = disabled || Boolean(unsupportedReason);
 
