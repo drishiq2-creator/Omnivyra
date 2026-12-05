@@ -216,7 +216,12 @@ describe('probeUserNamespaceCapability', () => {
 describe('isChromiumSandboxStartFailure', () => {
   it.each([
     'browserType.launch: Target page, context or browser has been closed\n[pid=1][err] [1205/120000.000:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox! ...',
+    // Each alternative alone, so dropping any one pattern is caught (mutant-checked).
+    'No usable sandbox! Update your kernel or see https://chromium.googlesource.com/chromium/src/+/main/docs/linux/suid_sandbox_development.md',
+    '[FATAL:zygote_host_impl_linux.cc(201)] Check failed: ReceiveFixedMessage(fds[0], kZygoteBootMessage)',
     '[err] Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = Operation not permitted',
+    'clone() failed: Operation not permitted',
+    'You are running without the setuid sandbox',
     'The SUID sandbox helper binary was found, but is not configured correctly.',
   ])('recognises %p', (m) => expect(isChromiumSandboxStartFailure(m)).toBe(true));
   it.each([

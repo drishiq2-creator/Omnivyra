@@ -1,21 +1,22 @@
 /**
  * BROWSER-ROOT-1: may the worker's Chromium run with its own sandbox, and if not, may it start at all?
  *
- * PURE decision (given its inputs) + one injectable capability probe. The launcher
+ * PURE decision (given its inputs) + one injectable, ASYNC capability probe. The launcher
  * (browserLauncher.ts buildLaunchOptions / launchBrowser) is the only consumer.
  *
  * Decision table (first match wins):
  *
  *   opt-out `true` AND require `true`        -> REFUSED sandbox_config_conflict
  *   require set to anything but true/false   -> REFUSED sandbox_config_invalid (a typo never weakens)
+ *   opt-out set to anything but true/false   -> REFUSED sandbox_config_invalid (a typo never passes silently)
  *   opt-out exactly `true`                   -> sandbox OFF (today's behaviour), any uid       [rollback lever]
  *   no getuid (Windows dev)                  -> sandbox ON
  *   uid unreadable                           -> REFUSED uid_unreadable
  *   uid 0, require `true`                    -> REFUSED root_sandbox_required (fail closed, never silent)
  *   uid 0                                    -> sandbox OFF, logged (the legacy root image; unchanged)
  *   non-root, not Linux                      -> sandbox ON
- *   non-root, Linux, user namespaces usable  -> sandbox ON
- *   non-root, Linux, user namespaces blocked -> REFUSED sandbox_unavailable (never a silent downgrade)
+ *   non-root, Linux, namespaces usable       -> sandbox ON
+ *   non-root, Linux, namespaces blocked      -> REFUSED sandbox_unavailable (never a silent downgrade)
  *
  * Why root keeps today's behaviour by default (and not the baseline's "root is refused"): a merge to main deploys
  * the Railway worker, whose image runs as root until the Dockerfile.worker USER change ships. Refusing root by default
@@ -25,7 +26,6 @@
  * `OMNIVYRA_BROWSER_REQUIRE_SANDBOX=true` is the end state: set after the non-root image is promoted, it makes any
  * return to root (an old image, RAILWAY_RUN_UID=0) refuse instead of running unsandboxed.
  */
-import type { SpawnSyncReturns } from 'child_process';
 
 export const BROWSER_SANDBOX_REFUSED = 'BROWSER_SANDBOX_REFUSED';
 
@@ -58,21 +58,30 @@ export interface LauncherSandboxInput {
   readonly capability: () => SandboxCapability;
 }
 
-function readUid(getuid: () => number): number | null {
+export function readUid(getuid: () => number): number | null {
   let uid: unknown;
   try { uid = getuid(); } catch { return null; }
   return typeof uid === 'number' && Number.isInteger(uid) && uid >= 0 ? uid : null;
 }
 
+/** A boolean switch may be unset, empty, `true` or `false` - anything else is a typo and is refused. */
+function malformedSwitch(raw: string | undefined): boolean {
+  return raw !== undefined && raw !== '' && raw !== 'true' && raw !== 'false';
+}
+
 export function launcherSandboxDecision(input: LauncherSandboxInput): LauncherSandboxDecision {
-  const optOut = input.env[UNSANDBOXED_OPT_OUT_ENV] === 'true';
+  const optOutRaw = input.env[UNSANDBOXED_OPT_OUT_ENV];
   const requireRaw = input.env[REQUIRE_SANDBOX_ENV];
+  const optOut = optOutRaw === 'true';
   const required = requireRaw === 'true';
   if (optOut && required) {
     return { kind: 'refused', reason: 'sandbox_config_conflict', detail: `${UNSANDBOXED_OPT_OUT_ENV} and ${REQUIRE_SANDBOX_ENV} are both true; unset one` };
   }
-  if (requireRaw !== undefined && requireRaw !== '' && requireRaw !== 'true' && requireRaw !== 'false') {
+  if (malformedSwitch(requireRaw)) {
     return { kind: 'refused', reason: 'sandbox_config_invalid', detail: `${REQUIRE_SANDBOX_ENV} must be exactly true or false` };
+  }
+  if (malformedSwitch(optOutRaw)) {
+    return { kind: 'refused', reason: 'sandbox_config_invalid', detail: `${UNSANDBOXED_OPT_OUT_ENV} must be exactly true or false` };
   }
   const getuid = typeof input.getuid === 'function' ? input.getuid : null;
   if (optOut) return { kind: 'unsandboxed_opt_out', chromiumSandbox: false, uid: getuid ? readUid(getuid) : null };
@@ -95,34 +104,72 @@ export function launcherSandboxDecision(input: LauncherSandboxInput): LauncherSa
   return {
     kind: 'refused',
     reason: 'sandbox_unavailable',
-    detail: `unprivileged user namespaces are not usable here (${(cap as { detail?: string })?.detail ?? 'unknown'}); `
+    detail: `the Chromium namespace sandbox is not usable here (${(cap as { detail?: string })?.detail ?? 'unknown'}); `
       + `the rollback is ${UNSANDBOXED_OPT_OUT_ENV}=true`,
   };
 }
 
-export type SpawnSyncLike = (cmd: string, args: readonly string[], opts: { timeout: number; stdio: ['ignore', 'ignore', 'pipe']; encoding: 'utf8' }) =>
-  Pick<SpawnSyncReturns<string>, 'status' | 'signal' | 'error' | 'stderr'>;
-
-/** The exact command the staging runbook also runs (BROWSER-ROOT-1-ROLLOUT-AND-SOAK.md step 3). */
-export const USERNS_PROBE_CMD = 'unshare';
-export const USERNS_PROBE_ARGS: readonly string[] = Object.freeze(['-U', 'true']);
-export const USERNS_PROBE_TIMEOUT_MS = 5_000;
+/**
+ * Would this process need the Linux user-namespace probe at all? Only a non-root Linux process without the opt-out.
+ * Root (today's image) and the opt-out never spawn it.
+ */
+export function needsNamespaceProbe(input: Omit<LauncherSandboxInput, 'capability'>): boolean {
+  if (input.platform !== 'linux' || typeof input.getuid !== 'function') return false;
+  if (input.env[UNSANDBOXED_OPT_OUT_ENV] === 'true') return false;
+  const uid = readUid(input.getuid);
+  return uid !== null && uid !== 0;
+}
 
 /**
- * Can this (non-root, Linux) process create an unprivileged user namespace - what Chromium's namespace sandbox needs
- * (Playwright's headless shell ships no setuid chrome-sandbox helper)? Runs `unshare -U true` (util-linux; Essential
- * in Debian, so present in node:22-bookworm-slim). Any failure, including a missing binary, is "not usable".
- * Chromium remains the final authority: a launch that still fails ("No usable sandbox!") errors, it never downgrades.
+ * The probe mirrors what Chromium's namespace sandbox does (sandbox/linux/services/namespace_utils + credentials):
+ * a new USER namespace with the caller mapped to root inside it (the uid_map/gid_map write - blocked by e.g. the
+ * Ubuntu AppArmor userns restriction even where a bare `unshare -U` succeeds), plus new PID and NET namespaces.
+ * The SAME command is run by the CI job (stock_userns) and the Railway staging runbook (step 3).
  */
-export function probeUserNamespaceCapability(spawn: SpawnSyncLike): SandboxCapability {
-  let r: ReturnType<SpawnSyncLike>;
-  try {
-    r = spawn(USERNS_PROBE_CMD, USERNS_PROBE_ARGS, { timeout: USERNS_PROBE_TIMEOUT_MS, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
-  } catch (e) {
-    return { ok: false, detail: `unshare could not run: ${(e as Error)?.message ?? String(e)}` };
-  }
-  if (r.error) return { ok: false, detail: `unshare could not run: ${r.error.message}` };
-  if (r.status === 0) return { ok: true };
-  const err = String(r.stderr ?? '').trim().slice(0, 200);
-  return { ok: false, detail: `unshare -U true ${r.signal ? `killed by ${r.signal}` : `exited ${r.status}`}${err ? `: ${err}` : ''}` };
+export const USERNS_PROBE_CMD = 'unshare';
+export const USERNS_PROBE_ARGS: readonly string[] = Object.freeze(['--user', '--map-root-user', '--pid', '--net', '--fork', 'true']);
+export const USERNS_PROBE_COMMAND_LINE = `${USERNS_PROBE_CMD} ${USERNS_PROBE_ARGS.join(' ')}`;
+export const USERNS_PROBE_TIMEOUT_MS = 5_000;
+/** A failed probe is retried after this long (a transient failure must not disable the sandbox for the process lifetime). */
+export const SANDBOX_PROBE_RETRY_MS = 60_000;
+
+type ExecFileError = Error & { code?: unknown; killed?: boolean; signal?: string | null };
+export type ExecFileLike = (
+  cmd: string,
+  args: readonly string[],
+  opts: { timeout: number; windowsHide: boolean; encoding: 'utf8' },
+  cb: (err: ExecFileError | null, stdout: string, stderr: string) => void,
+) => unknown;
+
+/**
+ * Can this (non-root, Linux) process create the namespaces Chromium's sandbox needs? ASYNC (execFile, bounded by
+ * USERNS_PROBE_TIMEOUT_MS): the event loop is never blocked. Any failure, including a missing binary, a timeout or a
+ * throwing spawn, is "not usable". Never rejects. Chromium remains the final authority: a launch that still fails with
+ * "No usable sandbox" is mapped by the launcher to the same refusal (browserLauncher.ts).
+ */
+export function probeUserNamespaceCapability(execFile: ExecFileLike): Promise<SandboxCapability> {
+  return new Promise<SandboxCapability>((resolve) => {
+    try {
+      execFile(USERNS_PROBE_CMD, USERNS_PROBE_ARGS, { timeout: USERNS_PROBE_TIMEOUT_MS, windowsHide: true, encoding: 'utf8' }, (err, _stdout, stderr) => {
+        if (!err) { resolve({ ok: true }); return; }
+        const tail = String(stderr ?? '').trim().slice(0, 200);
+        if (err.killed === true) { resolve({ ok: false, detail: `${USERNS_PROBE_COMMAND_LINE} timed out after ${USERNS_PROBE_TIMEOUT_MS} ms` }); return; }
+        if (typeof err.code === 'number') { resolve({ ok: false, detail: `${USERNS_PROBE_COMMAND_LINE} exited ${err.code}${tail ? `: ${tail}` : ''}` }); return; }
+        if (err.signal) { resolve({ ok: false, detail: `${USERNS_PROBE_COMMAND_LINE} killed by ${err.signal}` }); return; }
+        resolve({ ok: false, detail: `unshare could not run: ${err.message}` });
+      });
+    } catch (e) {
+      resolve({ ok: false, detail: `unshare could not run: ${(e as Error)?.message ?? String(e)}` });
+    }
+  });
+}
+
+/**
+ * Chromium's own "my sandbox cannot start" failures (zygote / namespace / setuid-helper messages). The launcher maps
+ * these - only for a launch it asked to be sandboxed - to BROWSER_SANDBOX_REFUSED: sandbox_unavailable, so a host
+ * that passes the probe but still cannot sandbox fails with the same coded, documented refusal.
+ */
+const CHROMIUM_SANDBOX_START_FAILURE = /No usable sandbox|Failed to move to new namespace|zygote_host_impl_linux|The SUID sandbox helper binary|setuid sandbox|clone\(\) failed/i;
+export function isChromiumSandboxStartFailure(message: string): boolean {
+  return CHROMIUM_SANDBOX_START_FAILURE.test(String(message ?? ''));
 }
