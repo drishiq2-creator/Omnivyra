@@ -8,9 +8,29 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
+import { OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+// gap (b): the page also reads this user's recent runs on load (GET /api/salesnav/runs) - answered empty here,
+// outside the ordered queue, so the page's own calls are unchanged (the recent-runs behaviour: snRecentRunsPage)
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) })
+  : String(u).startsWith('/api/salesnav/runs?') && !((init as { method?: string } | undefined)?.method)
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
+// integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
+// checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
+jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+  __esModule: true,
+  default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const R = require('react');
+    R.useEffect(() => { onSubmissionChange?.(true); }, [onSubmissionChange]);
+    return R.createElement('div', { 'data-testid': 'sn-onboarding' });
+  },
+}));
+
 jest.mock('@/hooks/useExtensionBridge', () => ({ pairExtensionWithClaimCode: jest.fn(async () => ({ success: true })) }));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -20,7 +40,7 @@ const COMPANY = '11111111-2222-4333-8444-555555555555';
 const LIST = 'https://www.linkedin.com/sales/lists/people/123';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' };
-const SETUP = { transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true };
+const SETUP = { transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true, eligibility: OPEN_ELIGIBILITY };
 const COUNTS = { urlKind: 'lead_list', code: null, pagesRead: 0, leadsRead: 0, listTotal: null, added: 0, updated: 0, heldForReview: 0,
   skippedAlreadyHave: 0, dropped: 0, notReadOverCap: 0, retryAfterAt: null, startedAt: '2026-11-28T10:00:00Z', closedAt: null };
 const RUNNING = { state: 'running', engine: 'extension', actions: [],
@@ -34,7 +54,7 @@ beforeEach(() => mockApiFetch.mockReset());
 async function extract() {
   render(<SalesNavExtract companyId={COMPANY} />);
   fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: LIST } });
-  fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
 }
 
 describe('the Control Tower picks the engine - the customer only submits a URL', () => {
@@ -171,7 +191,9 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
       .mockResolvedValueOnce(json(201, { runId: 'run-1', idempotent: false, execution: RUNNING }))
       .mockResolvedValue(json(200, { runId: 'run-1', status: 'running', ...COUNTS, execution: RUNNING }));
     await extract();
-    expect(await screen.findByTestId('run-message')).toHaveTextContent('Reading your list');
+    // round 32 (C3): a running run that has read no page yet is "started, nothing read" - acceptance is not success
+    expect(await screen.findByTestId('run-message')).toHaveTextContent('No page has been read yet');
+    expect(screen.getByTestId('run-phase')).toHaveTextContent('Request accepted - nothing has been read yet');
     expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
   });
 
@@ -185,13 +207,15 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
     expect(await screen.findByTestId('start-actions')).toHaveTextContent('Open LinkedIn in Chrome, signed in as yourself');
   });
 
-  it('the legal stop answered by the submit shows the stopped state (no list input any more)', async () => {
+  it('the legal stop answered by the submit shows the stopped state; the list field stays but Extract is DISABLED', async () => {
     mockApiFetch
       .mockResolvedValueOnce(json(200, SETUP))
       .mockResolvedValueOnce(json(403, { error: 'GATE_CLOSED', reason: 'legal_not_cleared' }))
       .mockResolvedValueOnce(json(200, { ...SETUP, gate: { allowed: false, reason: 'legal_not_cleared' } }));
     await extract();
     expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
+    // integration 2026-12-04: the workflow stays visible; submit can never enable under the legal stop
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(screen.getByTestId('submit-unmet')).toHaveTextContent("Omnivyra's legal and provider review is pending");
   });
 });

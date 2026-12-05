@@ -53,6 +53,21 @@ function buildTabItems(integratedPlatforms: string[]): Array<{ slug: string; lab
   return [allTab, ...ordered.map((slug) => ({ slug, label: getPlatformLabel(slug) || slug }))];
 }
 
+/**
+ * UAT-05 (owner 2026-12-03): the badge on a tab that is not a working inbox. "Connected, no inbox" is not a problem
+ * (the account is connected; the Engagement Center has no verified reply / like / DM there), so it is neutral; the
+ * states that need the user stay amber.
+ */
+const TAB_CONNECTION_BADGE: Record<'reconnect' | 'not_connected' | 'supported_not_connected' | 'connected_no_inbox' | 'not_yet_verified' | 'unverified_not_connected', { text: string; title: string; cls: string }> = {
+  reconnect: { text: 'Reconnect', title: 'The platform stopped accepting the saved sign-in.', cls: 'bg-amber-100 text-amber-800' },
+  not_connected: { text: 'Not connected', title: 'No account is connected for this company.', cls: 'bg-amber-100 text-amber-800' },
+  supported_not_connected: { text: 'Not connected', title: 'No account is connected for this company.', cls: 'bg-amber-100 text-amber-800' },
+  // G-UAT-D1 D-W1 (owner): the caveat for an inbox platform with no recorded successful operation (D-E2-1).
+  not_yet_verified: { text: 'Not yet verified', title: 'Comments may not be collected until this platform\'s app approval is confirmed.', cls: 'bg-amber-50 text-amber-700' },
+  unverified_not_connected: { text: 'Not connected · not yet verified', title: 'No account is connected for this company. Comments may not be collected until this platform\'s app approval is confirmed.', cls: 'bg-amber-100 text-amber-800' },
+  connected_no_inbox: { text: 'Connected, no inbox', title: 'Connected for this company, but the Engagement Center cannot read or answer conversations on this platform.', cls: 'bg-slate-100 text-slate-600' },
+};
+
 function getTierColor(tier: 'high' | 'medium' | 'low'): string {
   if (tier === 'high') return 'border-l-red-500';
   if (tier === 'medium') return 'border-l-amber-500';
@@ -105,7 +120,7 @@ export interface PlatformTabsProps {
    * UAT-001: platforms shown as a tab although they are not connected - 'reconnect' (the provider rejected the saved
    * sign-in) or 'not_connected'. The tab carries a visible badge so it never reads as a working connection.
    */
-  connectionState?: Record<string, 'reconnect' | 'not_connected'>;
+  connectionState?: Record<string, 'reconnect' | 'not_connected' | 'supported_not_connected' | 'connected_no_inbox' | 'not_yet_verified' | 'unverified_not_connected'>;
   loading?: boolean;
   className?: string;
 }
@@ -150,9 +165,11 @@ export const PlatformTabs = React.memo(function PlatformTabs({
                 {connectionState?.[slug] ? (
                   <span
                     data-testid={`tab-connection-${slug}`}
-                    className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+                    data-state={connectionState[slug]}
+                    title={TAB_CONNECTION_BADGE[connectionState[slug]].title}
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${TAB_CONNECTION_BADGE[connectionState[slug]].cls}`}
                   >
-                    {connectionState[slug] === 'reconnect' ? 'Reconnect' : 'Not connected'}
+                    {TAB_CONNECTION_BADGE[connectionState[slug]].text}
                   </span>
                 ) : null}
                 {c.thread_count > 0 && (

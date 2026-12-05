@@ -35,9 +35,14 @@
  *  - `company.linkedinUrl` is NEVER a website or domain. W4 normalises a website
  *    into a domain; `linkedin.com` would become the "domain" of every employer
  *    and merge them all into one account.
- *  - headline, location, profile URL: kept in the raw evidence only. Parsing a
- *    free-text location into a country code, or a headline into a title, would
- *    be invention; profile-URL identity claims are deferred (LI-5C Q-3).
+ *  - headline, profile URL: kept in the raw evidence only. A headline is not a
+ *    title; profile-URL identity claims are deferred (LI-5C Q-3).
+ *  - location (round32 Package F): the ORIGINAL text stays in the raw evidence,
+ *    verbatim. The canonical country / region / city are derived ONLY when
+ *    normalizeSalesNavLocation (./location, over the existing ICU country
+ *    normaliser) is sure: an exactly recognised country, and city + region only
+ *    for the unambiguous "City, Region, Country" shape. Anything less is NULL -
+ *    never a guess. The raw evidence (and so its hash) is unchanged.
  *
  * ─── RAW EVIDENCE IS LEAD-DESCRIBING ONLY ─────────────────────────────────
  * LI-2 hashes the whole raw payload for change detection. Per-capture fields
@@ -50,6 +55,7 @@
 import type { AdapterResult, LeadSourceAdapter, NormalizedIngestionRecord } from '../leadIngestion/contracts';
 import { hasLeadSourceAdapter, registerLeadSourceAdapter } from '../leadIngestion/registry';
 import { connectionDegreeOf, SALESNAV_SOURCE, type SalesNavLead, type SalesNavTransport } from './contract';
+import { normalizeSalesNavLocation } from './location';
 
 // -- verbatim from salesNavCapture/providers.ts @ 37759f971 ------------------------------------------------------
 const LEAD_KEY_PATTERN = /^[A-Za-z0-9_-]{6,128}$/;
@@ -188,6 +194,8 @@ export function translateSalesNavLead(raw: Record<string, unknown>, organization
   // Derived at READ time from the evidence as captured (review F1).
   const companyName = str(evidence.company_name);
   const companyId = salesNavCompanyId(evidence.company_salesnav_urn);
+  // Package F: separate location fields only when certain (low confidence -> null; the original stays in `raw`)
+  const where = normalizeSalesNavLocation(evidence.location);
 
   const normalized: NormalizedIngestionRecord = {
     organizationId,
@@ -197,6 +205,10 @@ export function translateSalesNavLead(raw: Record<string, unknown>, organization
     person: {
       fullName: str(evidence.full_name),
       jobTitle: str(evidence.title),
+      // only what was derived: an underived field is NO claim (absent), never an asserted null
+      ...(where.countryCode ? { countryCode: where.countryCode } : {}),
+      ...(where.region ? { region: where.region } : {}),
+      ...(where.city ? { city: where.city } : {}),
       externalKeys: { [SALESNAV_SOURCE]: { external_id: leadKey } },
     },
     // Only a Sales Navigator company id anchors an employer. A name alone is

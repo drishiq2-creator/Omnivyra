@@ -14,11 +14,11 @@
  *   - capability rows come from GET /api/salesnav/setup `readiness` (backend/services/salesNav/readiness.ts). An
  *     engine is either "Not available" with its reasons, or "Checked when you submit a list" - never "Ready".
  */
-import React, { useCallback, useEffect, useState } from 'react';
-import { pairExtensionWithClaimCode, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { pairExtensionWithClaimCode, probeProductWithRetry, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
 import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
-import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
+import { cooldownDeadlineMs, cooldownSecondsLeft, cooldownText, pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 
 /** 'reported': what the EXTENSION says about itself (its cached state) - Omnivyra has not re-checked it for this page. */
 type Tone = 'ready' | 'reported' | 'action' | 'unavailable' | 'unknown' | 'info';
@@ -39,6 +39,7 @@ export const READINESS_REASON_TEXT: Record<SalesNavReadinessReason, string> = {
   legal_not_cleared: "Omnivyra has not completed its legal review of LinkedIn's terms for this use.",
   tenant_flag_off: 'Sales Navigator is not switched on for your company.',
   notice_not_accepted: 'The LinkedIn notice has not been accepted for your company.',
+  notice_not_final: "The LinkedIn notice is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.",
   gate_not_checked: "Omnivyra couldn't check whether this is enabled right now.",
   governance_off: "Omnivyra's integration-agreement controls are not switched on yet.",
   provider_agreement_draft: 'The Sales Navigator integration agreement is still a draft awaiting legal review.',
@@ -89,27 +90,63 @@ export interface SalesNavReadinessPanelProps {
   /** Tests only. */
   probe?: typeof requestProductExtensionStatus;
   pair?: typeof pairExtensionWithClaimCode;
+  /** Tests only: the re-read schedule (UAT-01) - defaults to the bridge's bounded schedule. */
+  retryDelaysMs?: readonly number[];
 }
 
-export default function SalesNavReadinessPanel({ companyId, readiness, bound, isCompanyAdmin = false, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode }: SalesNavReadinessPanelProps) {
+export default function SalesNavReadinessPanel({ companyId, readiness, bound, isCompanyAdmin = false, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode, retryDelaysMs }: SalesNavReadinessPanelProps) {
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);   // null = checking
   const [pairing, setPairing] = useState(false);
-  const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
+  // UAT-04: a revocation refusal carries the server's cooldown deadline (cooldownUntil); its text counts down to it
+  const [pairNote, setPairNote] = useState<{ ok: boolean; text: string; cooldownUntil?: number | null } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const lastExtRef = useRef<ProductExtensionStatus | null>(null);
+  const checkSeqRef = useRef(0);
 
+  // UAT-01: a request posted before the extension's page bridge is listening is lost (the bridge loads at
+  // document_idle), and a woken worker can answer before it restored its session - so a check re-reads on a bounded
+  // schedule instead of needing a hard refresh. Only the newest check may update the page.
   const check = useCallback(async () => {
+    const seq = ++checkSeqRef.current;
+    const previous = lastExtRef.current;
     setExt(null);
-    try { setExt(await probe('salesnav')); } catch { setExt({ detected: false }); }
-  }, [probe]);
+    const show = (s: ProductExtensionStatus) => {
+      if (seq !== checkSeqRef.current) return;
+      lastExtRef.current = s;
+      setExt(s);
+    };
+    // a check that throws must never leave the rows on "Checking" forever: it reads as not detected
+    try { await probeProductWithRetry(probe, 'salesnav', previous, show, retryDelaysMs); } catch { show({ detected: false }); }
+  }, [probe, retryDelaysMs]);
   useEffect(() => { void check(); }, [check]);
+
+  // UAT-04: the warning ends when the server's deadline passes, or at once when the extension reports a session for
+  // this company (a successful re-pair here or elsewhere). Check again cannot keep an expired warning alive.
+  const cooldownUntil = pairNote && !pairNote.ok ? pairNote.cooldownUntil ?? null : null;
+  useEffect(() => {
+    if (!cooldownUntil) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (now >= cooldownUntil) setPairNote((n) => (n && n.cooldownUntil === cooldownUntil ? null : n));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [cooldownUntil]);
+  const pairedHere = !!ext && ext.detected === true && ext.readable === true && ext.auth.isAuthenticated && ext.auth.orgId === companyId;
+  useEffect(() => {
+    if (pairedHere) setPairNote((n) => (n && !n.ok ? null : n));
+  }, [pairedHere]);
 
   async function signIn() {
     setPairNote(null); setPairing(true);
     try {
       const r = await pair(companyId, 'salesnav');
+      const now = Date.now();
+      setNowMs(now);
       setPairNote(r?.success
         ? { ok: true, text: 'The Sales Navigator extension is signed in to Omnivyra for this company. Nothing was read from LinkedIn.' }
         // D5 item 3: a refusal after a revocation is said in its own words; no code keeps the existing message
-        : { ok: false, text: pairingRefusalText(r) ?? "The Sales Navigator extension couldn't sign in. Please try again." });
+        : { ok: false, text: pairingRefusalText(r) ?? "The Sales Navigator extension couldn't sign in. Please try again.", cooldownUntil: cooldownDeadlineMs(r, now) });
     } catch {
       setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
     } finally {
@@ -186,7 +223,9 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
           </Row>
         )}
         {pairNote && (
-          <li className={`pb-2 text-sm ${pairNote.ok ? 'text-gray-700' : 'text-red-700'}`} role={pairNote.ok ? 'status' : 'alert'}>{pairNote.text}</li>
+          <li className={`pb-2 text-sm ${pairNote.ok ? 'text-gray-700' : 'text-red-700'}`} role={pairNote.ok ? 'status' : 'alert'} data-testid="readiness-pair-note">
+            {pairNote.cooldownUntil ? cooldownText(cooldownSecondsLeft(pairNote.cooldownUntil, nowMs)) : pairNote.text}
+          </li>
         )}
 
         {/* 3. tenant membership validation */}
@@ -209,7 +248,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
 
         {/* 5. session revocation */}
         <Row id="revocation" title="Ending the session" tone="info">
-          <p>Sign out in the extension removes its session, signing key and linked LinkedIn account from this browser. It does not revoke the session on Omnivyra&apos;s servers: the session stays valid there until it expires (12 hours).</p>
+          <p>There are two ways to end a session. Sign out in the extension&apos;s own menu ends it in this browser only: the extension deletes its session, signing key and linked LinkedIn account, but Omnivyra&apos;s servers are not told, so that session would stay valid there until it expires (12 hours).</p>
+          <p>Sign out my extension sessions (below) ends them on Omnivyra&apos;s servers: every call they make is refused, each extension signs out at its next server call (about a minute), and pairing again is blocked for 60 seconds.</p>
           <p>Removing a person from this company stops their extension at its next call, because Omnivyra re-checks membership on every call.</p>
           {/* D5: server-side revocation through POST /api/extension-sessions/revoke */}
           <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />

@@ -25,22 +25,28 @@ const { InboxHeader } = require('../../../components/engagement/inbox/InboxHeade
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { ExtensionStatusPanel } = require('../../../components/engagement/ExtensionStatusPanel');
 
+// UAT-05 (owner 2026-12-03) + G-UAT-D1 D-W1: the canonical registry's other inbox platforms (Facebook, Instagram,
+// YouTube, Reddit here) also get tabs; without a recorded successful operation they are caveated
+// ('unverified_not_connected'; a connected one 'not_yet_verified') - see uatD1EvidencedBadge.dom.test.tsx.
 describe('buildEngagementTabPlatforms', () => {
   test('CONTROL: connected LinkedIn is a plain tab', () => {
-    expect(buildEngagementTabPlatforms({ connected: ['linkedin', 'twitter'], reconnect: [], readFailed: false }))
-      .toEqual({ slugs: ['linkedin', 'twitter'], state: {} });
+    const r = buildEngagementTabPlatforms({ connected: ['linkedin', 'twitter'], reconnect: [], readFailed: false });
+    expect(r.slugs.slice(0, 2)).toEqual(['linkedin', 'twitter']);
+    expect(r.state).toEqual({ facebook: 'unverified_not_connected', instagram: 'unverified_not_connected', youtube: 'unverified_not_connected', reddit: 'unverified_not_connected', twitter: 'not_yet_verified' });
   });
   test('LinkedIn not connected: still a tab, labelled not_connected', () => {
-    expect(buildEngagementTabPlatforms({ connected: ['twitter'], reconnect: [], readFailed: false }))
-      .toEqual({ slugs: ['twitter', 'linkedin'], state: { linkedin: 'not_connected' } });
+    const r = buildEngagementTabPlatforms({ connected: ['twitter'], reconnect: [], readFailed: false });
+    expect(r.slugs.slice(0, 2)).toEqual(['twitter', 'linkedin']);
+    expect(r.state).toEqual({ facebook: 'unverified_not_connected', instagram: 'unverified_not_connected', youtube: 'unverified_not_connected', reddit: 'unverified_not_connected', twitter: 'not_yet_verified', linkedin: 'not_connected' });
   });
   test('LinkedIn parked: a tab labelled reconnect (not not_connected)', () => {
-    expect(buildEngagementTabPlatforms({ connected: ['twitter'], reconnect: ['linkedin'], readFailed: false }))
-      .toEqual({ slugs: ['twitter', 'linkedin'], state: { linkedin: 'reconnect' } });
+    const r = buildEngagementTabPlatforms({ connected: ['twitter'], reconnect: ['linkedin'], readFailed: false });
+    expect(r.slugs.slice(0, 2)).toEqual(['twitter', 'linkedin']);
+    expect(r.state).toEqual({ facebook: 'unverified_not_connected', instagram: 'unverified_not_connected', youtube: 'unverified_not_connected', reddit: 'unverified_not_connected', twitter: 'not_yet_verified', linkedin: 'reconnect' });
   });
   test('read failed: LinkedIn still has a tab but is not claimed "not connected"', () => {
     expect(buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: true }))
-      .toEqual({ slugs: ['linkedin'], state: {} });
+      .toEqual({ slugs: ['linkedin'], state: {}, connectable: [] });
   });
 });
 

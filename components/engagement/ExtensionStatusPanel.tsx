@@ -1,6 +1,39 @@
 import React from 'react';
 import PlatformIcon from '@/components/ui/PlatformIcon';
 import { getPlatformLabel } from '@/utils/platformIcons';
+import { useCompanyContext } from '@/components/CompanyContext';
+import { PairingRefusalError, cooldownSecondsLeft, cooldownText } from '@/hooks/extensionPairingRefusal';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The signed-in user's companies and name, from Omnivyra's own session (null outside the provider, e.g. a test). */
+function useTrustedIdentity(): { companies: ReadonlyArray<{ company_id: string; name: string }>; userId: string | null; userName: string } | null {
+  try {
+    // eslint-disable-next-line react-hooks/rules-of-hooks
+    const ctx = useCompanyContext();
+    return { companies: ctx.companies ?? [], userId: ctx.user?.userId ?? null, userName: ctx.userName ?? '' };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * UAT-03 (owner 2026-12-03): the panel names the company and the person, never their ids. Names come ONLY from this
+ * Omnivyra page's own signed-in session (CompanyContext: the user's companies and name), matched against the ids the
+ * extension reports - never from anything the extension or a provider page could supply. An id that matches nothing
+ * here is described, not printed.
+ */
+export function extensionOrgText(orgId: string | null | undefined, companies: ReadonlyArray<{ company_id: string; name: string }>): string {
+  if (!orgId) return 'Not signed in';
+  const name = companies.find((c) => c.company_id === orgId)?.name?.trim();
+  return name || 'A company you are not signed in to here';
+}
+export function extensionUserText(userLabel: string | null | undefined, me: { userId: string | null; userName: string } | null): string {
+  if (!userLabel) return 'Not signed in';
+  if (!UUID_RE.test(userLabel)) return userLabel;               // an email or a name, as before
+  if (me?.userId && userLabel === me.userId) return me.userName?.trim() || 'You';
+  return 'Another Omnivyra user';
+}
 
 type PlatformRow = {
   platform: string;
@@ -136,14 +169,36 @@ export function ExtensionStatusPanel({
   showPlatformGrid = true,
 }: ExtensionStatusPanelProps) {
   const pairingOnly = !showPlatformGrid;
+  const trusted = useTrustedIdentity();
   // UAT-001: a failed Connect used to be an unhandled rejection - nothing on screen. Show it.
   const [connectError, setConnectError] = React.useState<string | null>(null);
+  // UAT-04: a revocation cooldown is a countdown to the server's deadline, not a sentence that stays forever.
+  const [cooldownUntil, setCooldownUntil] = React.useState<number | null>(null);
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    if (!cooldownUntil) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (now >= cooldownUntil) { setCooldownUntil(null); setConnectError(null); }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [cooldownUntil]);
+  // A connection that now works (this page, the auto-connect, or another tab) ends any earlier failure message.
+  React.useEffect(() => {
+    if (authenticated) { setConnectError(null); setCooldownUntil(null); }
+  }, [authenticated]);
   const handleConnect = async () => {
     if (!onConnect) return;
     setConnectError(null);
+    setCooldownUntil(null);
     try {
       await onConnect();
     } catch (err) {
+      if (err instanceof PairingRefusalError && err.cooldownUntilMs) {
+        setNowMs(Date.now());
+        setCooldownUntil(err.cooldownUntilMs);
+      }
       const message = err instanceof Error ? err.message : '';
       // A timeout means the extension never answered: say what to do, not the internal message name.
       setConnectError(/timed out/i.test(message)
@@ -201,10 +256,14 @@ export function ExtensionStatusPanel({
             </ol>
           ) : null}
           {pairingOnly ? <p className="mt-1 text-xs text-slate-500">{PAIRING_SCOPE_NOTE}</p> : null}
-          {connectError ? <p role="alert" className="mt-2 text-sm text-red-700">{connectError}</p> : null}
+          {connectError ? (
+            <p role="alert" className="mt-2 text-sm text-red-700" data-testid="extension-connect-error">
+              {cooldownUntil ? cooldownText(cooldownSecondsLeft(cooldownUntil, nowMs)) : connectError}
+            </p>
+          ) : null}
           <div className="mt-3 flex flex-wrap gap-3 text-xs text-slate-500">
-            <span>Org: <strong className="text-slate-700">{orgId || 'Unknown'}</strong></span>
-            <span>User: <strong className="text-slate-700">{userLabel || 'Unknown'}</strong></span>
+            <span>Company: <strong className="text-slate-700" data-testid="extension-org">{extensionOrgText(orgId, trusted?.companies ?? [])}</strong></span>
+            <span>User: <strong className="text-slate-700" data-testid="extension-user">{extensionUserText(userLabel, trusted)}</strong></span>
             <span>Runtime: <strong className="text-slate-700">{runtimeId || 'Unavailable'}</strong></span>
             <span>Version: <strong className="text-slate-700">{version || 'Unavailable'}</strong></span>
           </div>

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# SN-SYNTHETIC-ACCEPTANCE runner (round 32). SYNTHETIC ONLY: no LinkedIn, no network, no production, no .env read.
+#
+#   1. builds a THROWAWAY local PostgreSQL 17 cluster (loopback only) and applies the Sales Navigator migrations of THIS
+#      worktree (073, 074, 20270315000020 / 060 / 080, 20270316000050) on a minimal Supabase-shaped bootstrap
+#      (roles, auth.role(), a companies table) into a TEMPLATE database;
+#   2. runs backend/tests/acceptance/salesNavSyntheticAcceptance*.test.ts against a fresh copy of it;
+#   3. runs the mutation checks (each against its own fresh copy) unless SN_ACCEPT_SKIP_MUTANTS=1;
+#   4. writes the owner's report (SN_ACCEPT_REPORT) and stops the cluster.
+#
+# Usage: scripts/salesnav/run-synthetic-acceptance.sh
+# Env:   SN_ACCEPT_PG_BIN (default "/c/Program Files/PostgreSQL/17/bin"), SN_ACCEPT_PG_PORT (55497),
+#        SN_ACCEPT_PG_DIR (C:/tmp/sn-accept-pg), SN_ACCEPT_OUT (C:/tmp/sn-accept-out), SN_ACCEPT_REPORT,
+#        SN_ACCEPT_SKIP_MUTANTS=1, SN_ACCEPT_KEEP=1 (leave the cluster running for inspection).
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PGBIN="${SN_ACCEPT_PG_BIN:-/c/Program Files/PostgreSQL/17/bin}"
+PORT="${SN_ACCEPT_PG_PORT:-55497}"
+DATA="${SN_ACCEPT_PG_DIR:-C:/tmp/sn-accept-pg}"
+OUT="${SN_ACCEPT_OUT:-C:/tmp/sn-accept-out}"
+REPORT="${SN_ACCEPT_REPORT:-C:/omnivyra-archive/programme-20261103/completion-20261108/final-20261108/salesnav-golive/round32/SN-SYNTHETIC-ACCEPTANCE-REPORT.md}"
+export PATH="$PGBIN:$PATH"
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# never near a real database: refuse when any connection variable is set in this shell
+for v in DATABASE_URL SUPABASE_DB_URL SUPABASE_URL PGHOST PGPASSWORD W6_DB_URL NEXT_PUBLIC_SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY; do
+  [ -n "${!v:-}" ] && fail "refusing to run with $v set in the environment"
+done
+case "$DATA" in *sn-accept-pg*) ;; *) fail "SN_ACCEPT_PG_DIR must name a throwaway sn-accept-pg directory";; esac
+command -v initdb >/dev/null || fail "PostgreSQL 17 binaries not found in $PGBIN"
+[ -e "$ROOT/node_modules" ] || fail "node_modules missing in $ROOT (link it; never npm install here)"
+
+BASE="postgresql://postgres@127.0.0.1:$PORT"
+P="psql -h 127.0.0.1 -p $PORT -U postgres -X -q -v ON_ERROR_STOP=1"
+TEMPLATE=sn_accept_template
+MAIN=sn_accept_main
+
+echo "== 1. throwaway PostgreSQL 17 cluster ($DATA, 127.0.0.1:$PORT)"
+pg_ctl -D "$DATA" -m immediate stop >/dev/null 2>&1
+rm -rf "$DATA" "$OUT"
+mkdir -p "$OUT"
+initdb -D "$DATA" -U postgres -A trust -E UTF8 >/dev/null 2>&1 || fail "initdb"
+pg_ctl -D "$DATA" -o "-p $PORT -c listen_addresses=127.0.0.1 -c max_connections=60" -l "$DATA.log" -w start >/dev/null || fail "pg_ctl start"
+stop_cluster() { [ -n "${SN_ACCEPT_KEEP:-}" ] && { echo "(SN_ACCEPT_KEEP: cluster left running on $PORT)"; return; }; pg_ctl -D "$DATA" -m fast stop >/dev/null 2>&1; }
+trap stop_cluster EXIT
+
+$P -d postgres -c "CREATE DATABASE $TEMPLATE" || fail "create template"
+$P -d $TEMPLATE <<'SQL' || fail "bootstrap"
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE authenticator NOLOGIN; CREATE ROLE service_role NOLOGIN BYPASSRLS;
+  END IF;
+END $$;
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+CREATE SCHEMA auth; GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $f$ SELECT 'service_role'::text $f$;
+-- the tenant table the Sales Navigator migrations reference (synthetic rows only, inserted by the suites)
+CREATE TABLE public.companies (id uuid PRIMARY KEY, name text);
+SQL
+MIGS="20270217000073 20270217000074 20270315000020 20270315000060 20270315000080 20270316000050"
+for m in $MIGS; do
+  f=$(ls "$ROOT"/supabase/migrations/${m}_*.sql 2>/dev/null | head -1)
+  [ -n "$f" ] || fail "migration $m not found"
+  $P -d $TEMPLATE -f "$f" >"$OUT/migration-$m.log" 2>&1 || { cat "$OUT/migration-$m.log" >&2; fail "apply $m"; }
+  echo "   applied $(basename "$f")"
+done
+$P -d postgres -c "CREATE DATABASE $MAIN TEMPLATE $TEMPLATE" || fail "create main"
+
+echo "== 2. acceptance suites"
+export ENCRYPTION_KEY="$(printf 'a%.0s' {1..64})" REDIS_URL=redis://127.0.0.1:6379 OPENAI_API_KEY=sk-placeholder CI=true
+export SN_ACCEPT_REQUIRED=1 SN_ACCEPT_OUT="$OUT" SN_ACCEPT_PG_URL="$BASE/$MAIN"
+cd "$ROOT"
+npx jest backend/tests/acceptance --runInBand --json --outputFile="$OUT/jest-results.json" >"$OUT/jest.log" 2>&1
+JEST_RC=$?
+grep -E "^(Tests|Test Suites):" "$OUT/jest.log"
+
+MUT_RC=0
+if [ -z "${SN_ACCEPT_SKIP_MUTANTS:-}" ]; then
+  echo "== 3. mutation checks (each on a fresh database copy; production files restored byte-for-byte)"
+  SN_ACCEPT_PG_BASE_URL="$BASE" SN_ACCEPT_TEMPLATE_DB=$TEMPLATE SN_ACCEPT_PSQL=psql SN_ACCEPT_PG_URL= \
+    node scripts/salesnav/synthetic-acceptance-mutants.js "$OUT"
+  MUT_RC=$?
+  git -C "$ROOT" diff --quiet -- backend/services || { echo "PRODUCTION FILES CHANGED AFTER THE MUTANTS" >&2; git -C "$ROOT" diff --stat -- backend/services >&2; MUT_RC=3; }
+fi
+
+echo "== 4. report"
+git -C "$ROOT" rev-parse HEAD >"$OUT/head.txt"
+git -C "$ROOT" diff --name-only fa17abbaae61a6e917af1105c18ab0f347bb6f8a -- backend/services backend/apiHandlers pages lib components hooks >"$OUT/production-diff.txt"
+git -C "$ROOT" status --porcelain -- backend/services backend/apiHandlers pages lib components hooks >>"$OUT/production-diff.txt"
+node scripts/salesnav/render-synthetic-acceptance-report.js "$OUT" "$REPORT" || fail "report"
+echo "report: $REPORT"
+[ $JEST_RC -eq 0 ] && [ $MUT_RC -eq 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL (jest $JEST_RC, mutants $MUT_RC)"
+[ $JEST_RC -eq 0 ] && [ $MUT_RC -eq 0 ]

@@ -15,7 +15,19 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+// gap (b): the page also reads this user's recent runs on load (GET /api/salesnav/runs) - answered empty here,
+// outside the ordered queue, so the page's own calls are unchanged (the recent-runs behaviour: snRecentRunsPage)
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) })
+  : String(u).startsWith('/api/salesnav/runs?') && !((init as { method?: string } | undefined)?.method)
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
+// integration 2026-12-04: this suite pins the READINESS PANEL's own bridge traffic, so the onboarding checklist (which
+// sends its own status request) is a passive double here; the real checklist on the page: snCompleteWorkflowPage.
+jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+  __esModule: true, default: () => null,
+}));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { default: SalesNavReadinessPanel } = require('../../../components/prospects/salesnav/SalesNavReadinessPanel');
@@ -103,11 +115,15 @@ describe('SalesNavReadinessPanel under the legal stop', () => {
     expect(screen.getByTestId('readiness-pairing')).not.toHaveTextContent('not signed in');
   });
 
-  it('review I-4: sign-out is described as LOCAL only - never as revoking the session on Omnivyra\'s servers', async () => {
+  it('review I-4 + round 32 (owner extra): local sign-out and server-side revocation are described as TWO different things', async () => {
     render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={async () => ext(COMPANY, true)} />);
     const row = await screen.findByTestId('readiness-revocation');
-    expect(row).toHaveTextContent('from this browser');
-    expect(row).toHaveTextContent("does not revoke the session on Omnivyra's servers");
+    const paras = Array.from(row.querySelectorAll(':scope > div > p')).map((p) => p.textContent);
+    expect(paras[0]).toBe("There are two ways to end a session. Sign out in the extension's own menu ends it in this browser only: the extension deletes its session, signing key and linked LinkedIn account, but Omnivyra's servers are not told, so that session would stay valid there until it expires (12 hours).");
+    expect(paras[1]).toBe("Sign out my extension sessions (below) ends them on Omnivyra's servers: every call they make is refused, each extension signs out at its next server call (about a minute), and pairing again is blocked for 60 seconds.");
+    expect(paras[2]).toBe('Removing a person from this company stops their extension at its next call, because Omnivyra re-checks membership on every call.');
+    // the old local-only wording is gone
+    expect(row).not.toHaveTextContent("does not revoke the session on Omnivyra's servers");
     // D5 (2026-12-03): server-side revocation is now offered in this row (POST /api/extension-sessions/revoke)
     expect(row).not.toHaveTextContent("Revoking an extension session on Omnivyra's servers is not available yet");
     expect(within(row).getByTestId('revoke-self')).toHaveTextContent('Sign out my extension sessions');
@@ -152,14 +168,14 @@ describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () =
   afterEach(() => { (window.postMessage as any).mockRestore?.(); });
   const reply = (data: unknown) => act(async () => { window.dispatchEvent(new MessageEvent('message', { data, source: window })); });
 
-  it('shows readiness + the stopped explanation; no Accept, list input or Extract; the status probe is addressed to salesnav only', async () => {
+  it('shows readiness + the stopped explanation; no Accept; the list field is shown with Extract DISABLED; the status probe is addressed to salesnav only', async () => {
     mockApiFetch.mockResolvedValue(json(200, stopSetup));
     render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByTestId('salesnav-readiness')).toBeInTheDocument();
     expect(screen.getByTestId('salesnav-stopped')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
-    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();              // integration 2026-12-04
+    expect(screen.getByLabelText('Sales Navigator list or search link')).toBeInTheDocument();
     expect(screen.queryByTestId('ack-text')).toBeNull();
     await waitFor(() => expect(posted).toHaveLength(1));
     expect(posted[0]).toEqual({ type: 'OMNIVYRA_EXTENSION_STATUS_REQUEST', product: 'salesnav' });

@@ -32,7 +32,7 @@ import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
 import { rpaTenantSessionEligibility } from '../rpaWorker/tenantSessionEligibility';
 import { ownedDbTable } from '../../db/writeOwner';
 import { emitOrchestrationEvent, type OrchestrationEvent } from '../orchestration/orchestrationEventService';
-import { parseSalesNavUrl, type SalesNavCallerContext, type SalesNavGateDecision } from '../salesNav/contract';
+import { parseSubmittedSalesNavUrl, type SalesNavCallerContext, type SalesNavGateDecision } from '../salesNav/contract';
 import { salesNavRouteGate } from '../salesNav/gate';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../salesNav/memberBinding';
 import { selectRunEngine, type EngineSelectionReason, type LeaseEngine } from '../salesNav/runLease';
@@ -413,7 +413,8 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
   // 1. shape (nothing read)
   const bad = shapeRefusal(req);
   if (bad) return refuse(bad);
-  const parsed = parseSalesNavUrl(req.url);
+  // owner 2026-12-04: a SUBMITTED link carries only known parameters (the shared client/server parser)
+  const parsed = parseSubmittedSalesNavUrl(req.url);
   if ('refused' in parsed) return refuse(`url_${parsed.refused}`);
   if (!req.organizationId || typeof req.actingUserId !== 'string' || !req.actingUserId) return refuse('member_unresolved');
   const ctx: SalesNavCallerContext = { organizationId: req.organizationId, initiatedBy: req.actingUserId };
@@ -462,9 +463,11 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
   }
 
   // 5. the gates, per engine, BEFORE any run exists (route gate + TPIG: THE execution governance)
+  //    G C-1: the account gate evaluates the member this submission resolved
+  const govCtx = { ...ctx, runMemberId: member } as SalesNavCallerContext;
   const gates = {
-    extension: asGateDecision(await evaluateExecutionGovernance(ctx, 'extension', deps)),
-    rpa: asGateDecision(await evaluateExecutionGovernance(ctx, 'rpa', deps)),
+    extension: asGateDecision(await evaluateExecutionGovernance(govCtx, 'extension', deps)),
+    rpa: asGateDecision(await evaluateExecutionGovernance(govCtx, 'rpa', deps)),
   };
   if (!gates.extension.allowed && !gates.rpa.allowed) {
     return refuse('gate_closed', { extension: gates.extension.reason, rpa: gates.rpa.reason });
@@ -547,7 +550,7 @@ export async function resumeExtraction(
   if (run === 'unreadable') return { resumed: false, reason: 'store_unreadable' };
   if (!run) return { resumed: false, reason: 'run_not_found' };
   if (run.active_route !== 'extension' && run.active_route !== 'rpa') return { resumed: false, reason: 'gate_closed', gate: 'not_browser_run' };
-  const gov = await evaluateExecutionGovernance(ctx, run.active_route, deps);
+  const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, run.active_route, deps);
   if (gov.decision === 'unreadable') return { resumed: false, reason: 'governance_unreadable', gate: gov.reason };
   if (gov.decision !== 'open') return { resumed: false, reason: 'gate_closed', gate: gov.reason };
   const ent = await entitlementRefusal(ctx.organizationId, run.id, deps);
