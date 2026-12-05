@@ -24,6 +24,7 @@ import { COMMUNITY_AI_CAPABILITIES } from '../../../backend/services/rbac/commun
 import { supabase } from '../../../backend/db/supabaseClient';
 import { executeAction } from '../../../backend/services/communityAiActionExecutor';
 import { classifyResultCertainty } from '../../../backend/services/communityAiPersistedStatus';
+import { findUnconfirmedDuplicateReply } from '../../../backend/services/bulkEngagementPriorSendGuard';
 import { recordReplyPerformance } from '../../../backend/services/responsePerformanceService';
 import { resolveOpportunityByReply } from '../../../backend/services/engagementOpportunityResolutionService';
 import { resolveEngagementCapability } from '../../../backend/services/engagementCapabilityMap';
@@ -762,6 +763,31 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const parentCommentUrn = isLinkedInReplyToComment ? message.platform_message_id : null;
 
     const callerCorrelationId = (body.correlation_id || '').toString().trim() || undefined;
+
+    // G D7 C-16 (correct-sending): a second Send of the SAME text while an earlier one is unconfirmed (sent_unverified /
+    // outcome unknown / in flight / queued for the extension) is refused BEFORE anything is sent - each POST mints a new
+    // action id, so nothing else catches it. Shared reading: bulkEngagementPriorSendGuard.findUnconfirmedDuplicateReply.
+    const priorDuplicate = await findUnconfirmedDuplicateReply({
+      organizationId,
+      platform,
+      actionType: isDm ? 'dm' : 'reply',
+      targetId: String(targetId),
+      text: replyText,
+    });
+    if (priorDuplicate?.kind === 'unreadable') {
+      return res.status(503).json({
+        error: 'Could not verify earlier sends of this reply; nothing was sent',
+        code: 'PRIOR_SEND_STATE_UNREADABLE',
+        retryable: true,
+      });
+    }
+    if (priorDuplicate?.kind === 'duplicate') {
+      return res.status(409).json({
+        error: 'This reply was already posted and is waiting for confirmation. Check the conversation before sending it again.',
+        code: 'DUPLICATE_REPLY_PENDING_CONFIRMATION',
+        prior_action_id: priorDuplicate.priorActionId,
+      });
+    }
 
     const result = await executeAction(
       {

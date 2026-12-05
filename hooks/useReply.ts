@@ -21,7 +21,7 @@
 import { useCallback } from 'react';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
-import { REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_SENT_UNCONFIRMED_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
+import { REPLY_ALREADY_POSTED_MESSAGE, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_SENT_UNCONFIRMED_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 import {
   cancelUnclaimedQueuedAction,
   waitForBrowserActionTerminalStatus,
@@ -133,9 +133,13 @@ export function useReply(deps: UseReplyDeps) {
       if (sent.kind === 'failed') {
         throw new Error(json.error || 'Failed to send reply');
       }
-      // G D6 C-14: posted, not confirmed - never success, never a failure (the server already mirrored the reply)
-      if (sent.kind === 'sent_unconfirmed') {
-        return { mode: 'sent_unconfirmed', platform, message: REPLY_SENT_UNCONFIRMED_MESSAGE };
+      // G D6 C-14: posted, not confirmed - never success, never a failure (the server already mirrored the reply).
+      // G D7 C-16: refresh so the mirrored reply is VISIBLE before the user decides anything (the composer clears).
+      if (sent.kind === 'sent_unconfirmed' || sent.kind === 'already_posted') {
+        await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+        return sent.kind === 'sent_unconfirmed'
+          ? { mode: 'sent_unconfirmed', platform, message: REPLY_SENT_UNCONFIRMED_MESSAGE }
+          : { mode: 'already_posted', platform, message: REPLY_ALREADY_POSTED_MESSAGE };
       }
       // Server contract: 'executed' = platform confirmed (kind 'sent'); 'queued' = handed off to the Chrome extension
       // for browser-mode delivery (kind 'queued'). F-4: anything else was classified outcome_unknown above.

@@ -171,7 +171,7 @@ const MANUAL = (text = TEXT) => ({ organization_id: ORG, thread_id: THREAD, mess
 let lastTarget: string | null = null;
 beforeEach(() => {
   actionableThreads.add(THREAD);
-  executeActionMock.mockImplementation(async (action: any) => {
+  (executeActionMock as jest.Mock).mockImplementation(async (action: any) => {
     lastTarget = action.target_id;
     return { ok: true, status: 'sent_unverified', platform_id: 'urn:li:comment:(urn:li:activity:1,7)', response: {} } as any;
   });

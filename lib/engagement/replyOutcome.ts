@@ -10,7 +10,7 @@
  *                     timeout), an unparsable body, an odd 2xx, and a rejected fetch (G D5 C-13, lost-response class:
  *                     the provider call may have started, so the reply MAY ALREADY HAVE BEEN SENT)
  */
-export type ReplyResponseKind = 'sent' | 'sent_unconfirmed' | 'queued' | 'outcome_unknown' | 'failed';
+export type ReplyResponseKind = 'sent' | 'sent_unconfirmed' | 'already_posted' | 'queued' | 'outcome_unknown' | 'failed';
 
 /** The route's distinct code for an execution whose outcome is unknown (reply.ts; executor skipped/OUTCOME_UNKNOWN). */
 export const REPLY_OUTCOME_UNKNOWN_CODE = 'OUTCOME_UNKNOWN';
@@ -27,7 +27,13 @@ export const REPLY_PRE_EXECUTION_5XX_CODES: ReadonlySet<string> = new Set([
   'CAMPAIGN_LOOKUP_ERROR',
   'AI_DRAFT_LOOKUP_ERROR',
   'AI_DRAFT_APPROVE_FAILED',
+  'PRIOR_SEND_STATE_UNREADABLE',
 ]);
+
+/** G D7 C-16: the route refused an identical reply while an earlier one is unconfirmed (nothing new was sent). */
+export const REPLY_DUPLICATE_PENDING_CODE = 'DUPLICATE_REPLY_PENDING_CONFIRMATION';
+export const REPLY_ALREADY_POSTED_MESSAGE =
+  'This reply was already posted and is waiting for confirmation. Check the conversation before sending it again.';
 
 export const REPLY_MAY_HAVE_BEEN_SENT_MESSAGE =
   'This reply may already have been sent: the platform call started but its result was not confirmed. Check the conversation (and the queue) before sending it again.';
@@ -41,6 +47,7 @@ export const REPLY_QUEUED_MESSAGE =
 export function classifyReplyResponse(status: number, json: unknown): ReplyResponseKind {
   const j = (json && typeof json === 'object' ? json : null) as
     { code?: unknown; error?: unknown; outcome_unknown?: unknown; status?: unknown; mode?: unknown; success?: unknown } | null;
+  if (status === 409 && j && j.code === REPLY_DUPLICATE_PENDING_CODE) return 'already_posted';
   if (status >= 400 && status < 500) return 'failed';
   if (status >= 500) {
     if (!j || j.code === REPLY_OUTCOME_UNKNOWN_CODE || j.outcome_unknown === true) return 'outcome_unknown';
@@ -97,6 +104,7 @@ export function replyPageOutcome(r: ReplyRequestResult): ReplyPageOutcome {
   if (r.kind === 'sent') return { kind: 'sent' };
   if (r.kind === 'queued') return { kind: 'notice', message: REPLY_QUEUED_MESSAGE };
   if (r.kind === 'sent_unconfirmed') return { kind: 'notice', message: REPLY_SENT_UNCONFIRMED_MESSAGE };
+  if (r.kind === 'already_posted') return { kind: 'notice', message: REPLY_ALREADY_POSTED_MESSAGE };
   if (r.kind === 'outcome_unknown') return { kind: 'notice', message: REPLY_MAY_HAVE_BEEN_SENT_MESSAGE };
   const err = r.json && typeof r.json.error === 'string' && r.json.error ? r.json.error : 'Reply failed';
   return { kind: 'error', message: err };

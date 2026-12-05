@@ -7,7 +7,7 @@ import ChatVoiceButton from '../ChatVoiceButton';
 import { recordEngagementEvent } from '@/lib/engagementTelemetry';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
-import { REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_SENT_UNCONFIRMED_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
+import { REPLY_ALREADY_POSTED_MESSAGE, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_SENT_UNCONFIRMED_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 
 export interface ReplyComposerProps {
   threadId: string;
@@ -136,7 +136,9 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           // UNKNOWN: keep the text, record nothing, keep the thread, keep the message visible, point to the queue
           const msg = executionResult && typeof executionResult === 'object' ? executionResult.message : null;
           const lead = msg ? `${msg} ` : '';
-          setUnknownOutcome(mode === 'sent_unconfirmed' && msg ? msg
+          // G D7 C-16: the reply EXISTS (mirrored / already posted): clear the text so one more click cannot re-send it
+          if (mode === 'sent_unconfirmed' || mode === 'already_posted') { setText(''); if (!isControlled) setInternalValue(''); }
+          setUnknownOutcome((mode === 'sent_unconfirmed' || mode === 'already_posted') && msg ? msg
             : mode === 'browser_unverified' ? `${lead}${UNVERIFIED_SUFFIX}`
             : mode === 'browser_pending' ? `${lead}${IN_FLIGHT_SUFFIX}`
               : msg && /queue/i.test(msg) ? msg : `${lead}${UNKNOWN_OUTCOME_FALLBACK}`);
@@ -168,8 +170,11 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           setUnknownOutcome(REPLY_MAY_HAVE_BEEN_SENT_MESSAGE);
           return;
         }
-        if (sent.kind === 'sent_unconfirmed') {
-          setUnknownOutcome(REPLY_SENT_UNCONFIRMED_MESSAGE);
+        if (sent.kind === 'sent_unconfirmed' || sent.kind === 'already_posted') {
+          // G D7 C-16: the reply exists - clear the text (no second click re-sends it); keep the amber notice
+          setText('');
+          if (!isControlled) setInternalValue('');
+          setUnknownOutcome(sent.kind === 'sent_unconfirmed' ? REPLY_SENT_UNCONFIRMED_MESSAGE : REPLY_ALREADY_POSTED_MESSAGE);
           return;
         }
         // Three visible states:
