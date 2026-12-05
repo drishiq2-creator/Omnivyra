@@ -11,6 +11,7 @@ import { render } from '@testing-library/react';
 
 const headerProps: any[] = [];
 const replyDeps: any[] = [];
+const orchestratorDeps: any[] = [];
 const mockBrowserData: { auth: unknown } = { auth: null };
 
 jest.mock('next/router', () => ({ useRouter: () => ({ query: {}, push: jest.fn(), replace: jest.fn(), pathname: '/engagement' }) }));
@@ -34,7 +35,7 @@ jest.mock('@/hooks/useEngagementInbox', () => ({ useEngagementInbox: () => ({ it
 jest.mock('@/hooks/useEngagementMessages', () => ({ useEngagementMessages: () => ({ messages: [], loading: false, refresh: jest.fn() }) }));
 jest.mock('@/hooks/useReply', () => ({ useReply: (d: unknown) => { replyDeps.push(d); return { executeReply: jest.fn(), retryQueuedDelivery: jest.fn() }; } }));
 jest.mock('@/hooks/useInboxOrchestrator', () => ({
-  useInboxOrchestrator: () => ({
+  useInboxOrchestrator: (d: unknown) => (orchestratorDeps.push(d), {
     runPlatformSyncAndRefresh: jest.fn(), handleRefresh: jest.fn(),
     recommendationState: { recommendedThread: null, recommendationIsFading: false },
     threadState: { handleSelectThread: jest.fn(), handleSelectThreadById: jest.fn(), handleSelectPlatform: jest.fn(), handleIgnore: jest.fn(),
@@ -69,12 +70,12 @@ const COMPANY = '11111111-2222-4333-8444-555555555555';
 const OTHER = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 
 function renderWith(auth: unknown) {
-  headerProps.length = 0; replyDeps.length = 0;
+  headerProps.length = 0; replyDeps.length = 0; orchestratorDeps.length = 0;
   mockBrowserData.auth = auth;
   render(<InboxDashboard organizationId={COMPANY} />);
   const last = headerProps[headerProps.length - 1];
   if (!last) throw new Error('InboxHeader was not rendered - the double set-up is incomplete');
-  return { ba: last.browserAssist, reply: replyDeps[replyDeps.length - 1] };
+  return { ba: last.browserAssist, reply: replyDeps[replyDeps.length - 1], orch: orchestratorDeps[orchestratorDeps.length - 1] };
 }
 
 describe('InboxDashboard hands the panels "signed in for THIS company", not "signed in anywhere"', () => {
@@ -109,5 +110,19 @@ describe('the browser-mode reply bootstrap (useReply deps) refuses another compa
   it.each([['this company', { isAuthenticated: true, orgId: COMPANY }], ['an older build', { isAuthenticated: true }]])('CONTROL: %s -> resolves', async (_n, auth) => {
     const { reply } = renderWith(auth);
     await expect(reply.bootstrapExtensionAuth()).resolves.toBeUndefined();
+  });
+});
+
+// G D2 C-5 / C-6: the two new guards reach their hooks from InboxDashboard
+describe('InboxDashboard passes the company check to the sync choke point and to the reply path', () => {
+  it('another company -> orchestrator extensionForOtherCompany true; useReply ensureExtensionForThisCompany throws', () => {
+    const { orch, reply } = renderWith({ isAuthenticated: true, orgId: OTHER });
+    expect(orch.extensionForOtherCompany).toBe(true);
+    expect(() => reply.ensureExtensionForThisCompany()).toThrow(/another company/);
+  });
+  it.each([['this company', { isAuthenticated: true, orgId: COMPANY }], ['an older build', { isAuthenticated: true }]])('CONTROL: %s -> false / no throw', (_n, auth) => {
+    const { orch, reply } = renderWith(auth);
+    expect(orch.extensionForOtherCompany).toBe(false);
+    expect(() => reply.ensureExtensionForThisCompany()).not.toThrow();
   });
 });

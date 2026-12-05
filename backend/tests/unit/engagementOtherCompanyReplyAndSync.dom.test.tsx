@@ -1,0 +1,159 @@
+/**
+ * @jest-environment jsdom
+ *
+ * G D2 conditions (review of 95598717f..be9c073d9), both latent tenant / delivery defects on the Engagement page:
+ *
+ * C-5: runPlatformSyncAndRefresh (the Refresh workspace button and the inbox sync-notice action reach it through
+ *      handleRefresh) woke the extension (pollExtensionCommandsNow), queued a server sync and triggered platform syncs
+ *      with NO company check. Inert today only because BROWSER_SYNC_SUSPENDED is true - so this suite mocks the
+ *      suspension OFF, proving the guard for the un-suspend day. With another company's session: no wake, no queue,
+ *      no sync; this company's inbox DATA refresh still runs.
+ *
+ * C-6: useReply POSTed /api/engagement/reply (which QUEUES a community_ai_actions row) before the other-company guard
+ *      threw, then cancelled best-effort and said "could not start" - a cancel that failed left a queued reply the user
+ *      would send again (a duplicate DM later). Now:
+ *        - browser mode known up front (the capability says mode 'browser') + another company -> refused, NO POST;
+ *        - mode known only after the POST -> the cancel outcome is checked: unconfirmed (network error / !res.ok) says
+ *          the reply MAY STILL BE QUEUED and to check before resending - never an invitation to try again.
+ * Controls: this company, an older build (no orgId).
+ */
+import { act, renderHook, waitFor } from '@testing-library/react';
+
+jest.mock('@/lib/engagement/browserSyncSuspension', () => ({
+  BROWSER_SYNC_SUSPENDED: false,
+  BROWSER_SYNC_SUSPENDED_NOTICE: 'suspended (test: OFF)',
+}));
+const mockServerSync = jest.fn();
+jest.mock('@/components/engagement/inbox/helpers', () => {
+  const actual = jest.requireActual('@/components/engagement/inbox/helpers');
+  return {
+    ...actual,
+    requestServerPlatformSync: (...a: unknown[]) => mockServerSync(...a),
+    readServerPlatformSyncStatus: jest.fn(async () => ({ platforms: {} })),
+  };
+});
+jest.mock('@/lib/engagementTelemetry', () => ({ trackEngagementEvent: jest.fn() }));
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { useInboxOrchestrator } = require('../../../hooks/useInboxOrchestrator');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { useReply } = require('../../../hooks/useReply');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const assist = require('../../../hooks/useBrowserAssist');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const suspension = require('@/lib/engagement/browserSyncSuspension');
+
+const COMPANY = '11111111-2222-4333-8444-555555555555';
+const OTHER = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const SESSIONS: Array<[string, unknown]> = [['this company', { isAuthenticated: true, orgId: COMPANY }], ['an older build (no orgId)', { isAuthenticated: true }]];
+const otherCo = (auth: unknown) => assist.extensionCompanyState(auth, COMPANY) === 'other_company';
+
+beforeEach(() => { mockServerSync.mockReset(); mockServerSync.mockResolvedValue({ requested_at: new Date().toISOString(), commands: [] }); });
+
+it('precondition: the suspension is mocked OFF (the guard below is proven for the un-suspend day)', () => {
+  expect(suspension.BROWSER_SYNC_SUSPENDED).toBe(false);
+});
+
+function orchestrator(auth: unknown) {
+  const d = {
+    poll: jest.fn(async () => ({})), trigger: jest.fn(async () => ({})), refresh: jest.fn(), refreshCounts: jest.fn(),
+    refreshWorkQueue: jest.fn(), refreshLinkedInOverview: jest.fn(), setTrust: jest.fn(),
+  };
+  const hook = renderHook(() => useInboxOrchestrator({
+    organizationId: COMPANY, router: { query: {}, push: jest.fn(), replace: jest.fn(), pathname: '/engagement' } as any,
+    items: [], error: null, loading: false, refresh: d.refresh, patchThread: jest.fn(), messages: [], refreshMessages: jest.fn(),
+    refreshCounts: d.refreshCounts, refreshWorkQueue: d.refreshWorkQueue,
+    pollExtensionCommandsNow: d.poll, triggerPlatformSync: d.trigger, refreshLinkedInOverview: d.refreshLinkedInOverview,
+    setBrowserAssistError: jest.fn(), platformSyncTrust: { status: 'idle', lastSyncedAt: null, message: null } as any,
+    setPlatformSyncTrust: d.setTrust, attemptedExtensionAuthRef: { current: null }, lastPlatformSyncAtRef: { current: 0 },
+    selectedPlatform: 'all', setSelectedPlatform: jest.fn(), selectedThread: null, setSelectedThread: jest.fn(),
+    setMobileTab: jest.fn(), setAiDrawerOpen: jest.fn(), authorFilter: null, threadIdFromUrl: null,
+    filteredItems: [], visibleQueueItems: [], actionableThreads: 0, syncableBrowserPlatforms: ['linkedin', 'facebook'],
+    getBrowserActionPlatform: (p: string) => p, handleLike: jest.fn(),
+    extensionForOtherCompany: otherCo(auth),
+  }));
+  return { ...hook, d };
+}
+
+describe('C-5: runPlatformSyncAndRefresh is the ONE choke point for the company check', () => {
+  it('another company: Refresh workspace wakes nothing, queues nothing, syncs nothing - but refreshes THIS company\'s inbox data', async () => {
+    const { result, d } = orchestrator({ isAuthenticated: true, orgId: OTHER });
+    await act(async () => { await result.current.handleRefresh(); });
+    await act(async () => { await result.current.runPlatformSyncAndRefresh(['linkedin', 'facebook']); });
+    expect(d.poll).not.toHaveBeenCalled();
+    expect(mockServerSync).not.toHaveBeenCalled();
+    expect(d.trigger).not.toHaveBeenCalled();
+    expect(d.refresh).toHaveBeenCalled();                      // the data refresh for this company still runs
+    const lastTrust = d.setTrust.mock.calls.map((c: any[]) => (typeof c[0] === 'function' ? c[0]({ lastSyncedAt: null }) : c[0])).pop();
+    expect(lastTrust.message).toMatch(/another company/);
+  });
+  it.each(SESSIONS)('CONTROL: %s -> the sync queues, wakes and triggers as before', async (_n, auth) => {
+    const { result, d } = orchestrator(auth);
+    act(() => { void result.current.runPlatformSyncAndRefresh(['linkedin', 'facebook']); });
+    await waitFor(() => expect(mockServerSync).toHaveBeenCalledWith(COMPANY, ['linkedin']));
+    await waitFor(() => expect(d.poll).toHaveBeenCalled());
+    await waitFor(() => expect(d.trigger).toHaveBeenCalledWith('facebook'));
+  });
+});
+
+// ---- C-6 ------------------------------------------------------------------------------------------------------
+
+type FetchPlan = { cancel: 'ok' | 'not_ok' | 'network' };
+function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean } = {}) {
+  const calls: string[] = [];
+  (global as any).fetch = jest.fn(async (url: string) => {
+    calls.push(String(url));
+    if (String(url).startsWith('/api/engagement/reply')) {
+      return { ok: true, status: 202, json: async () => ({ success: true, status: 'queued', mode: 'browser', action_id: 'act-1' }) };
+    }
+    if (String(url).startsWith('/api/engagement/cancel-queued')) {
+      if (plan.cancel === 'network') throw new Error('network down');
+      return { ok: plan.cancel === 'ok', status: plan.cancel === 'ok' ? 200 : 500, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+  const guard = () => { if (otherCo(auth)) throw new Error(assist.EXTENSION_OTHER_COMPANY_MESSAGE); };
+  const hook = renderHook(() => useReply({
+    organizationId: COMPANY, getBrowserPlatformState: () => ({ browserEnabled: true }), hideThreadAfterResponse: jest.fn(),
+    bootstrapExtensionAuth: async () => { if (extra.bootstrapThrows) throw new Error(assist.EXTENSION_OTHER_COMPANY_MESSAGE); },
+    ensureExtensionForThisCompany: guard,
+    pollExtensionCommandsNow: jest.fn(async () => ({ commandCount: 0, dispatchedCount: 0 })),
+    refresh: jest.fn(), refreshMessages: jest.fn(), refreshCounts: jest.fn(), refreshWorkQueue: jest.fn(),
+  }));
+  return { ...hook, calls };
+}
+const DM = { threadId: 't1', messageId: 'm1', platform: 'linkedin', replyText: 'hello', messageType: 'dm' };          // capability mode 'browser'
+const COMMENT = { threadId: 't1', messageId: 'm1', platform: 'linkedin', replyText: 'hello', messageType: 'comment' }; // mode 'api' up front
+
+describe('C-6: nothing is queued through another company\'s session when browser mode is known up front', () => {
+  it('another company + a LinkedIn DM (browser mode) -> refused BEFORE the POST: nothing queued', async () => {
+    const { result, calls } = replyHook({ isAuthenticated: true, orgId: OTHER }, { cancel: 'ok' });
+    await expect(result.current.executeReply(DM)).rejects.toThrow(/another company/);
+    expect(calls.filter((u) => u.startsWith('/api/engagement/reply'))).toHaveLength(0);
+  });
+  it.each(SESSIONS)('CONTROL: %s -> the DM is POSTed', async (_n, auth) => {
+    const { result, calls } = replyHook(auth, { cancel: 'ok' });
+    await act(async () => { await result.current.executeReply(DM).catch(() => undefined); });
+    expect(calls.filter((u) => u.startsWith('/api/engagement/reply'))).toHaveLength(1);
+  });
+});
+
+describe('C-6: when the mode is known only AFTER the POST, the cancel outcome is told honestly', () => {
+  it.each([['network error', 'network'], ['a non-OK answer', 'not_ok']] as const)('cancel not confirmed (%s) -> "may still be queued", check before resending - never "try again"', async (_n, cancel) => {
+    const { result, calls } = replyHook({ isAuthenticated: true, orgId: OTHER }, { cancel }, { bootstrapThrows: true });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(calls.some((u) => u.startsWith('/api/engagement/cancel-queued'))).toBe(true);
+    expect(out.mode).toBe('browser_unknown');
+    expect(out.message).toMatch(/may still be queued/i);
+    expect(out.message).toMatch(/before (sending|you send) (it )?again/i);
+    expect(out.message).not.toMatch(/could not start/i);
+  });
+  it('CONTROL: the cancel is confirmed -> "delivery could not start" (nothing remains queued)', async () => {
+    const { result } = replyHook({ isAuthenticated: true, orgId: OTHER }, { cancel: 'ok' }, { bootstrapThrows: true });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(out.mode).toBe('browser_failed');
+    expect(out.message).toMatch(/could not start/);
+  });
+});
