@@ -80,16 +80,28 @@ jobs:
             node -e "console.log(\"playwright\", require(\"playwright/package.json\").version)"
             ls dist/backend/services/browserRuntime/'
 
+      # BROWSER-ROOT-1: with the non-root image (uid 10001) the launcher turns the sandbox ON, which needs unprivileged
+      # user namespaces inside the container. Provisioned exactly as in the nonroot-sandbox job (see there).
+      - name: Sandbox provisioning (host AppArmor userns + container seccomp)
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if docker run --rm $LIMITS --entrypoint unshare "$IMAGE" -U true; then
+            echo "SANDBOX_OPTS=" >> "$GITHUB_ENV"; echo "stock container: user namespaces usable"
+          else
+            echo "SANDBOX_OPTS=--security-opt seccomp=unconfined" >> "$GITHUB_ENV"; echo "stock container: user namespaces BLOCKED (default seccomp) - provisioning seccomp=unconfined"
+          fi
+
       - name: Soak variants
         run: |
           mkdir -p out
+          chmod 0777 out   # the image's uid 10001 writes the summaries
           HARNESS=(-v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app)
           MAIN_ARGS="--cycles=$CYCLES --concurrency=3,8 --rounds=3 --contexts=30 --crashes=5 --shutdowns=3"
           SHM_ARGS="--scenarios=network,sequential --cycles=30 --heavy"
           run_variant() {
             local name="$1"; shift
             set +e
-            docker run --rm $LIMITS "${HARNESS[@]}" "$@" > "out/$name.log" 2> "out/$name.stderr"
+            docker run --rm $LIMITS $SANDBOX_OPTS "${HARNESS[@]}" "$@" > "out/$name.log" 2> "out/$name.stderr"
             local rc=$?
             set -e
             echo "$name exit=$rc" | tee -a out/exits.txt
@@ -179,3 +191,144 @@ jobs:
             backend/tests/unit/browserSecurityLaunchBaseline.test.ts \
             backend/tests/unit/browserSecurityLaunchBaselineChromium.test.ts \
             backend/tests/unit/browserSecurityCiWorkflow.test.ts
+
+  # BROWSER-ROOT-1 (round33/BROWSER-ROOT-1-PROPOSAL.md section 5; BROWSER-SECURITY-BASELINE 5.4 steps 1, 2, 4): the
+  # REAL worker image, run as its non-root user, launches Chromium through the compiled launcher WITH Chromium's own
+  # sandbox, and the browser security suites pass inside that image as uid 10001. Every positive check has a failing
+  # control in the same run. Same triggers as the soak (dispatch, ci-only/browser-runtime/** pushes); no secret.
+  #
+  # Two provisioning facts, recorded rather than hidden:
+  #   - ubuntu-24.04 restricts unprivileged user namespaces with AppArmor (run 46348833239): host sysctl, as in
+  #     browser-security-adversarial.
+  #   - Docker's DEFAULT seccomp profile refuses unshare/clone(CLONE_NEWUSER) without CAP_SYS_ADMIN. The job FIRST
+  #     records whether a stock container can create a user namespace (stock_userns), and only if not reruns with
+  #     seccomp=unconfined. stock_userns=blocked predicts the same on any runtime that applies a default seccomp
+  #     profile - which is what the Railway staging check (runbook step 3) decides for production.
+  nonroot-sandbox:
+    name: Non-root worker image with the Chromium sandbox ON (BROWSER-ROOT-1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: omnivyra-worker-nonroot:${{ github.sha }}
+      LIMITS: --network none --memory=3g --memory-swap=3g --pids-limit=1024 --cpus=2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Harness selftests (no browser)
+        run: node scripts/browser-runtime/sandbox-check.js --selftest
+
+      - name: Build Dockerfile.worker
+        run: docker build --file Dockerfile.worker --tag "$IMAGE" .
+
+      - name: The image runs as uid 10001 with only the audited paths writable
+        run: |
+          mkdir -p out
+          chmod 0777 out
+          docker run --rm $LIMITS --entrypoint id "$IMAGE" | tee out/id.txt
+          grep -q '^uid=10001(omnivyra) gid=10001(omnivyra)' out/id.txt
+          docker run --rm $LIMITS --entrypoint sh "$IMAGE" -c '
+            set -e
+            echo "HOME=$HOME PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH"
+            test "$HOME" = /home/omnivyra && test -w "$HOME"
+            test -w /tmp && test -w /app/tmp/rpa-sessions
+            test -w /app/.worker-bootstrap.log && test -w /app/.redis-usage-alert.json
+            test ! -w /app && test ! -w /app/dist && test ! -w /app/node_modules
+            ls -d /ms-playwright/chromium* >/dev/null
+            echo writable-paths-ok'
+
+      - name: Record whether a STOCK container can create a user namespace (informational)
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if docker run --rm $LIMITS --entrypoint unshare "$IMAGE" -U true 2> out/stock-userns.stderr; then
+            echo "stock_userns=usable" | tee out/stock-userns.txt; echo "SANDBOX_OPTS=" >> "$GITHUB_ENV"
+          else
+            echo "stock_userns=blocked" | tee out/stock-userns.txt; cat out/stock-userns.stderr
+            echo "SANDBOX_OPTS=--security-opt seccomp=unconfined" >> "$GITHUB_ENV"
+          fi
+
+      - name: Sandbox ON as uid 10001 (renderer in its own userns, NoNewPrivs 1, Seccomp 2)
+        run: |
+          docker run --rm $LIMITS $SANDBOX_OPTS -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+            "$IMAGE" node /harness/sandbox-check.js --expect=sandboxed --out=/out/sandboxed.json
+
+      - name: FAILING CONTROL - the opt-out shows the identity uid_map (the probe can see the difference)
+        run: |
+          docker run --rm $LIMITS $SANDBOX_OPTS -e OMNIVYRA_BROWSER_ALLOW_UNSANDBOXED_ROOT=true \
+            -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+            "$IMAGE" node /harness/sandbox-check.js --expect=unsandboxed --out=/out/control-unsandboxed.json
+
+      - name: Fail closed - user namespaces blocked (stock seccomp, no provisioning) refuses, never downgrades
+        run: |
+          if [ "$(cat out/stock-userns.txt)" = "stock_userns=blocked" ]; then
+            docker run --rm $LIMITS -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+              "$IMAGE" node /harness/sandbox-check.js --expect=refused --out=/out/refused-blocked.json
+          else
+            echo "stock container allows user namespaces here; the blocked case is covered by the unit suite"
+          fi
+
+      - name: Fail closed - root with the sandbox required refuses; CONTROL - root without it launches as today
+        run: |
+          docker run --rm $LIMITS --user 0:0 -e OMNIVYRA_BROWSER_REQUIRE_SANDBOX=true \
+            -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+            "$IMAGE" node /harness/sandbox-check.js --expect=refused --out=/out/refused-root.json
+          docker run --rm $LIMITS --user 0:0 \
+            -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+            "$IMAGE" node /harness/sandbox-check.js --expect=unsandboxed --out=/out/control-root-legacy.json
+
+      - name: Launch/close cycles with the sandbox ON (zero leaked processes)
+        run: |
+          docker run --rm $LIMITS $SANDBOX_OPTS -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+            "$IMAGE" node /harness/lifecycle-soak.js --variant=sandboxed-nonroot --out=/out/sandboxed-nonroot.json \
+            --cycles=50 --concurrency=3 --rounds=2 --contexts=10 --crashes=3 --shutdowns=2
+
+      # The production image has no devDependencies, so the suites run from the runner's npm ci (same lockfile, so the
+      # same playwright version as the image's /ms-playwright Chromium), mounted read-only into the worker image and
+      # executed there as uid 10001. CI=true: a missing Chromium FAILS. A non-root launcher is either sandboxed or
+      # refused, never silently unsandboxed, so a green run here is a sandboxed run.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies (for the suites only)
+        run: npm ci
+
+      - name: Browser security suites inside the image as uid 10001, sandbox ON
+        run: |
+          KEY=$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")
+          docker run --rm $LIMITS $SANDBOX_OPTS -v "$PWD:/repo:ro" -w /repo \
+            -e CI=true -e ENCRYPTION_KEY="$KEY" \
+            -e SUPABASE_URL=https://placeholder.supabase.co -e SUPABASE_SERVICE_ROLE_KEY=ci-hermetic-placeholder-service-role-key \
+            -e NEXT_PUBLIC_SUPABASE_URL=https://placeholder.supabase.co -e NEXT_PUBLIC_SUPABASE_ANON_KEY=ci-hermetic-placeholder-anon-key \
+            -e REDIS_URL=redis://localhost:6379 -e OPENAI_API_KEY=sk-ci-hermetic-placeholder \
+            "$IMAGE" node ./node_modules/jest/bin/jest.js --runInBand --forceExit --ci --cacheDirectory=/tmp/jest-cache \
+              --runTestsByPath \
+              backend/tests/unit/browserLauncherSandbox.test.ts \
+              backend/tests/unit/browserSecurityAdversarial.test.ts \
+              backend/tests/unit/browserSecurityLaunchBaselineChromium.test.ts \
+              backend/tests/unit/qaGMaliciousPageChromium.test.ts \
+            2>&1 | tee out/suites-in-image.log; exit "${PIPESTATUS[0]}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## BROWSER-ROOT-1 non-root sandbox"
+            echo '```'
+            cat out/id.txt out/stock-userns.txt 2>/dev/null || true
+            for f in out/*.json; do echo "$f: $(head -c 600 "$f")"; done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-root-1-nonroot-sandbox-${{ github.run_id }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: warn
