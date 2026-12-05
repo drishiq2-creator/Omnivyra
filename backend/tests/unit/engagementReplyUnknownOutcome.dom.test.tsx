@@ -110,3 +110,82 @@ describe('the fallback fetch path (no onExecuteReply)', () => {
     expect(onReplySent).not.toHaveBeenCalled();
   });
 });
+
+// G D4 C-10: browser_unverified (ran in the tab; the DM was most likely SENT) and browser_pending (claimed, in flight)
+// are NOT failures - a red error with the text kept invited a resend. They take the unknown / in-flight branch.
+describe('C-10: browser_unverified and browser_pending are never a failure (and never a success)', () => {
+  it('browser_unverified -> amber "may have been sent - check the conversation / queue before sending again"; nothing recorded', async () => {
+    const { onReplySent } = setup({ mode: 'browser_unverified', platform: 'linkedin', message: 'DM ran in the Linkedin tab, but Linkedin did not confirm delivery.' });
+    await send();
+    const w = screen.getByTestId('reply-outcome-unknown');
+    expect(w).toHaveTextContent(/may have been sent/i);
+    expect(w).toHaveTextContent(/check the conversation/i);
+    expect(screen.queryByText(/did not confirm delivery\.$/)).toBeNull();
+    expect(screen.getByPlaceholderText('Write a reply...')).toHaveValue('hello there');
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(onReplySent).not.toHaveBeenCalled();
+  });
+  it('browser_pending -> amber "in flight - check the queue"; nothing recorded', async () => {
+    const { onReplySent } = setup({ mode: 'browser_pending', platform: 'linkedin', message: 'DM was claimed by Omnivyra and is still waiting for Linkedin to report delivery.' });
+    await send();
+    expect(screen.getByTestId('reply-outcome-unknown')).toHaveTextContent(/in flight/i);
+    expect(screen.getByTestId('reply-outcome-unknown')).toHaveTextContent(/queue/i);
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(onReplySent).not.toHaveBeenCalled();
+  });
+  it('CONTROL: browser_failed stays the red error branch (no unknown warning)', async () => {
+    setup({ mode: 'browser_failed', platform: 'linkedin', message: 'Reply was queued, but delivery could not start: x' });
+    await send();
+    expect(screen.queryByTestId('reply-outcome-unknown')).toBeNull();
+    expect(screen.getByText(/delivery could not start/)).toHaveClass('text-red-600');
+  });
+});
+
+// G D4 C-9 (composer fallback): the route's OUTCOME_UNKNOWN answer is unknown, not a red failure
+describe('C-9: the fallback fetch path routes code OUTCOME_UNKNOWN to the unknown branch', () => {
+  function setupFetch(status: number, body: unknown) {
+    (global as any).fetch = jest.fn(async () => ({ ok: status >= 200 && status < 300, status, statusText: 'x', json: async () => body }));
+    const onReplySent = jest.fn();
+    render(<ReplyComposer threadId="t1" messageId="m1" platform="linkedin" organizationId="org-1" messageType="comment" onReplySent={onReplySent} />);
+    fireEvent.change(screen.getByPlaceholderText('Write a reply...'), { target: { value: 'hello there' } });
+    return { onReplySent };
+  }
+  it('502 OUTCOME_UNKNOWN -> "may already have been sent", text kept, nothing recorded, no red error', async () => {
+    const { onReplySent } = setupFetch(502, { error: 'OUTCOME_UNKNOWN', code: 'OUTCOME_UNKNOWN', outcome_unknown: true });
+    await send();
+    expect(screen.getByTestId('reply-outcome-unknown')).toHaveTextContent(/may already have been sent/i);
+    expect(screen.queryByText('OUTCOME_UNKNOWN')).toBeNull();
+    expect(screen.getByPlaceholderText('Write a reply...')).toHaveValue('hello there');
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(onReplySent).not.toHaveBeenCalled();
+  });
+  it('CONTROL: 502 PLATFORM_EXECUTION_FAILED -> the red error branch', async () => {
+    setupFetch(502, { error: 'PROVIDER_REJECTED', code: 'PLATFORM_EXECUTION_FAILED' });
+    await send();
+    expect(screen.getByText('PROVIDER_REJECTED')).toHaveClass('text-red-600');
+    expect(screen.queryByTestId('reply-outcome-unknown')).toBeNull();
+  });
+});
+
+// G D4 C-11: the warning belongs to the thread it was raised on, and can be dismissed
+describe('C-11: the unknown warning never goes stale', () => {
+  it('a warning raised on t1 is not shown after the composer moves to t2', async () => {
+    const onExecuteReply = jest.fn(async () => ({ mode: 'browser_unknown', message: UNKNOWN_MSG }));
+    const { rerender } = render(<ReplyComposer threadId="t1" messageId="m1" platform="linkedin" organizationId="org-1" messageType="dm" onExecuteReply={onExecuteReply} />);
+    fireEvent.change(screen.getByPlaceholderText('Write a reply...'), { target: { value: 'hello there' } });
+    await send();
+    expect(screen.getByTestId('reply-outcome-unknown')).toBeInTheDocument();
+    rerender(<ReplyComposer threadId="t2" messageId="m9" platform="linkedin" organizationId="org-1" messageType="dm" onExecuteReply={onExecuteReply} />);
+    expect(screen.queryByTestId('reply-outcome-unknown')).toBeNull();
+  });
+  it('CONTROL: the same thread re-rendering keeps the warning; Dismiss clears it', async () => {
+    const onExecuteReply = jest.fn(async () => ({ mode: 'browser_unknown', message: UNKNOWN_MSG }));
+    const { rerender } = render(<ReplyComposer threadId="t1" messageId="m1" platform="linkedin" organizationId="org-1" messageType="dm" onExecuteReply={onExecuteReply} />);
+    fireEvent.change(screen.getByPlaceholderText('Write a reply...'), { target: { value: 'hello there' } });
+    await send();
+    rerender(<ReplyComposer threadId="t1" messageId="m1" platform="linkedin" organizationId="org-1" messageType="dm" onExecuteReply={onExecuteReply} />);
+    expect(screen.getByTestId('reply-outcome-unknown')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByTestId('reply-outcome-unknown')).toBeNull();
+  });
+});

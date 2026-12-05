@@ -99,11 +99,12 @@ describe('C-5: runPlatformSyncAndRefresh is the ONE choke point for the company 
 // ---- C-6 ------------------------------------------------------------------------------------------------------
 
 type FetchPlan = { cancel: 'ok' | 'not_ok' | 'network' };
-function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean; browserEnabled?: boolean; dispatched?: number } = {}) {
+function replyHook(auth: unknown, plan: FetchPlan, extra: { bootstrapThrows?: boolean; browserEnabled?: boolean; dispatched?: number; replyStatus?: number; replyBody?: unknown } = {}) {
   const calls: string[] = [];
   (global as any).fetch = jest.fn(async (url: string) => {
     calls.push(String(url));
     if (String(url).startsWith('/api/engagement/reply')) {
+      if (extra.replyStatus) return { ok: extra.replyStatus < 300, status: extra.replyStatus, statusText: 'x', json: async () => extra.replyBody };
       return { ok: true, status: 202, json: async () => ({ success: true, status: 'queued', mode: 'browser', action_id: 'act-1' }) };
     }
     if (String(url).startsWith('/api/engagement/cancel-queued')) {
@@ -204,4 +205,23 @@ describe('C-8: dispatched but not claimed - withdraw before any resend invitatio
     expect(out.mode).toBe('browser_failed');
     expect(out.message).toMatch(/did not claim it/);
   }, 30000);
+});
+
+// G D4 C-9 (useReply): the route's OUTCOME_UNKNOWN answer becomes an unknown RESULT, never a thrown failure
+describe('C-9: useReply turns code OUTCOME_UNKNOWN into an unknown result', () => {
+  it('502 OUTCOME_UNKNOWN -> mode outcome_unknown, "may already have been sent ... check", no cancel attempted', async () => {
+    const { result, calls } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'ok' },
+      { replyStatus: 502, replyBody: { error: 'OUTCOME_UNKNOWN', code: 'OUTCOME_UNKNOWN', outcome_unknown: true } });
+    let out: any;
+    await act(async () => { out = await result.current.executeReply(COMMENT); });
+    expect(out.mode).toBe('outcome_unknown');
+    expect(out.message).toMatch(/may already have been sent/i);
+    expect(out.message).toMatch(/check/i);
+    expect(calls.some((u) => u.startsWith('/api/engagement/cancel-queued'))).toBe(false);
+  });
+  it('CONTROL: 502 PLATFORM_EXECUTION_FAILED -> still thrown as a failure', async () => {
+    const { result } = replyHook({ isAuthenticated: true, orgId: COMPANY }, { cancel: 'ok' },
+      { replyStatus: 502, replyBody: { error: 'PROVIDER_REJECTED', code: 'PLATFORM_EXECUTION_FAILED' } });
+    await expect(result.current.executeReply(COMMENT)).rejects.toThrow('PROVIDER_REJECTED');
+  });
 });
