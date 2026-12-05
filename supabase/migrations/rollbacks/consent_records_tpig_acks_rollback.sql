@@ -9,9 +9,11 @@ BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '120s';
 
--- SN agreement gap A-2 (2026-12-05): no TPIG row may land between the count and the narrowing. Readers continue;
--- writers wait until COMMIT.
-LOCK TABLE public.consent_records IN SHARE ROW EXCLUSIVE MODE;
+-- SN agreement gap A-2 / G 1-3 (2026-12-05): no TPIG row may land between the count and the narrowing, and the lock is
+-- the FINAL one (the ALTER below needs ACCESS EXCLUSIVE). Taking a weaker lock first and upgrading it deadlocked
+-- against an app transaction that reads then writes consent_records (G7). Readers and writers wait until COMMIT:
+-- run in a quiet window; on 'lock timeout' (55P03) nothing changed - re-run.
+LOCK TABLE public.consent_records IN ACCESS EXCLUSIVE MODE;
 
 DO $pre$
 DECLARE v_n bigint;

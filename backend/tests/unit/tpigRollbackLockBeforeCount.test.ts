@@ -1,14 +1,20 @@
 /**
- * SN agreement gaps (Agent A, 2026-12-05) - GAP A-2: rollbacks/tpig_agreement_documents_and_requests_rollback.sql
- * COUNTED the evidence tables and DROPPED them later without a lock. An acceptance in flight during the rollback
- * (its INSERT not yet committed, so invisible to the count) commits while DROP TABLE waits for its lock - and is then
- * dropped with the table, leaving an orphan 'tpig_provider_agreement' consent row with no document. Reproduced on a
- * local PostgreSQL 17 cluster: round33/tpig-0312-package/verification (test T11 R2-RACE: repo file -> "TABLE DROPPED
- * (the committed document is gone)"; package R2 -> REFUSED).
+ * SN agreement gaps (Agent A, 2026-12-05).
  *
- * Rule pinned here (statement order in the file; the behaviour is proven by T11): every evidence table is LOCKED in
- * ACCESS EXCLUSIVE mode BEFORE it is counted, and the waits are bounded. The two sibling rollbacks are pinned to the
- * same rule (they narrow a CHECK; a row landing after the count must be impossible, not merely fail the VALIDATE).
+ * GAP A-2: rollbacks/tpig_agreement_documents_and_requests_rollback.sql COUNTED the evidence tables and DROPPED them
+ * later without a lock. An acceptance in flight during the rollback (its INSERT not yet committed, so invisible to the
+ * count) commits while DROP TABLE waits for its lock - and is then dropped with the table, leaving an orphan
+ * 'tpig_provider_agreement' consent row with no document. Reproduced on a local PostgreSQL 17 cluster
+ * (round33/tpig-0312-package/verification T11 / G6).
+ *
+ * G finding 1-3 (deadlock): taking a WEAKER lock first and letting a later ALTER / DROP upgrade it deadlocks against an
+ * app transaction that reads the table and then writes it (G7: the app transaction is killed). So every rollback takes
+ * the STRONGEST lock it will need (ACCESS EXCLUSIVE), on EVERY table it will touch, FIRST - and, for the documents
+ * rollback, in the APP's order (an acceptance writes consent_records, checks companies, then writes the document) -
+ * before it counts anything. Waits are bounded by lock_timeout.
+ *
+ * What is pinned here is statement ORDER in the files; the behaviour (no evidence loss, no deadlock) is proven on PG17
+ * by the package verification (T11 race, T13 G7 deadlock scenarios).
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -19,32 +25,38 @@ const read = (f: string) => fs.readFileSync(path.join(DIR, f), 'utf8').replace(/
 const code = (s: string) => s.split('\n').map((l) => l.replace(/--.*$/, '')).join('\n');
 
 function firstIndex(s: string, re: RegExp): number { const m = re.exec(s); return m ? m.index : -1; }
+const aeLock = (table: string) => new RegExp(`LOCK\\s+TABLE\\s+${table.replace('.', '\\.')}\\s+IN\\s+ACCESS\\s+EXCLUSIVE\\s+MODE`, 'i');
 
-describe('A-2: a TPIG rollback locks the evidence it counts BEFORE counting it', () => {
-  it('documents/requests rollback: both tables locked ACCESS EXCLUSIVE before the first count', () => {
+describe('A-2 / G 1-3: a TPIG rollback takes its final lock on every table FIRST, before counting', () => {
+  it('documents/requests rollback: consent_records, companies, documents, requests - ACCESS EXCLUSIVE, in the app order, before the count', () => {
     const s = code(read('tpig_agreement_documents_and_requests_rollback.sql'));
     const count = firstIndex(s, /count\(\*\)/i);
     expect(count).toBeGreaterThan(0);
-    for (const t of ['integration_agreement_documents', 'integration_agreement_requests']) {
-      const lock = firstIndex(s, new RegExp(`LOCK\\s+TABLE\\s+public\\.${t}\\s+IN\\s+ACCESS\\s+EXCLUSIVE\\s+MODE`, 'i'));
-      expect({ t, locked: lock >= 0, beforeCount: lock >= 0 && lock < count }).toEqual({ t, locked: true, beforeCount: true });
-    }
+    const order = ['public.consent_records', 'public.companies', 'public.integration_agreement_documents', 'public.integration_agreement_requests']
+      .map((t) => ({ t, at: firstIndex(s, aeLock(t)) }));
+    for (const o of order) expect({ t: o.t, locked: o.at >= 0, beforeCount: o.at >= 0 && o.at < count }).toEqual({ t: o.t, locked: true, beforeCount: true });
+    const ats = order.map((o) => o.at);
+    expect(ats).toEqual([...ats].sort((a, b) => a - b));
+  });
+  it.each([
+    ['consent_records_tpig_acks_rollback.sql', 'public.consent_records'],
+    ['email_jobs_tpig_agreement_notice_rollback.sql', 'public.email_jobs'],
+  ])('%s: ACCESS EXCLUSIVE on %s BEFORE the count, and no weaker LOCK TABLE anywhere (no upgrade)', (f, table) => {
+    const s = code(read(f));
+    const count = firstIndex(s, /count\(\*\)/i);
+    const lock = firstIndex(s, aeLock(table));
+    expect({ locked: lock >= 0, beforeCount: lock >= 0 && lock < count }).toEqual({ locked: true, beforeCount: true });
+    expect(s).not.toMatch(/LOCK\s+TABLE\s+[\w.]+\s+IN\s+(SHARE|ROW|EXCLUSIVE\s+MODE)/i);
   });
   it.each([
     ['tpig_agreement_documents_and_requests_rollback.sql'],
     ['consent_records_tpig_acks_rollback.sql'],
     ['email_jobs_tpig_agreement_notice_rollback.sql'],
-  ])('%s bounds its lock wait (lock_timeout) so it never queues live traffic behind it', (f) => {
+  ])('%s bounds its lock wait (lock_timeout) so it never queues live traffic behind it for long', (f) => {
     expect(code(read(f))).toMatch(/SET\s+LOCAL\s+lock_timeout\s*=\s*'\d+s'/i);
   });
-  it('consent_records rollback: the ledger is locked against INSERT before the TPIG rows are counted', () => {
-    const s = code(read('consent_records_tpig_acks_rollback.sql'));
-    const count = firstIndex(s, /count\(\*\)/i);
-    const lock = firstIndex(s, /LOCK\s+TABLE\s+public\.consent_records\s+IN\s+SHARE\s+ROW\s+EXCLUSIVE\s+MODE/i);
-    expect({ locked: lock >= 0, beforeCount: lock >= 0 && lock < count }).toEqual({ locked: true, beforeCount: true });
-  });
-  it('CONTROL: the email_jobs rollback (lock after count + re-check under the lock) is accepted by the same reading', () => {
-    const s = code(read('email_jobs_tpig_agreement_notice_rollback.sql'));
-    expect(firstIndex(s, /LOCK\s+TABLE\s+public\.email_jobs\s+IN\s+SHARE\s+ROW\s+EXCLUSIVE\s+MODE/i)).toBeGreaterThan(0);
+  it('CONTROL: the reading is not vacuous - a SHARE ROW EXCLUSIVE lock is recognised as a weaker lock', () => {
+    expect('LOCK TABLE public.x IN SHARE ROW EXCLUSIVE MODE').toMatch(/LOCK\s+TABLE\s+[\w.]+\s+IN\s+(SHARE|ROW|EXCLUSIVE\s+MODE)/i);
+    expect('LOCK TABLE public.x IN ACCESS EXCLUSIVE MODE').not.toMatch(/LOCK\s+TABLE\s+[\w.]+\s+IN\s+(SHARE|ROW|EXCLUSIVE\s+MODE)/i);
   });
 });
