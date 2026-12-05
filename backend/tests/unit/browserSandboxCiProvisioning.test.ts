@@ -7,6 +7,16 @@
  * Hermetic: reads the repository only. The suite list is DERIVED (a test file that loads the real playwright module
  * and launches through the launcher or the launch baseline), and pinned, so a new real-Chromium suite cannot slip in
  * unprovisioned. Every rule has a failing control on a copy of the workflows with one defect.
+ *
+ * KNOWN BLIND SPOTS (G D3-2, INFO - documented, not enforced):
+ *   - Directory / pattern runs: a job that runs `jest backend/tests/unit` (or a --testPathPattern / --selectProjects
+ *     glob) executes these suites without NAMING them, so no step "runs" a listed suite and the sysctl is not
+ *     required. Today no workflow runs the unit directory wholesale (pi-verification derives an explicit list that
+ *     contains none of them); a future wholesale job must add the sysctl step or exclude these suites.
+ *   - Dynamic loading: the derivation sees a real-Chromium suite only through a literal `require('playwright')` or
+ *     `import ... from 'playwright'` statement. A suite that loads it dynamically (`await import('playwright')`, a
+ *     computed specifier, a helper module that does the require) is not derived; the POPULATION pin then has to be
+ *     updated by hand when such a suite is added.
  */
 import fs from 'fs';
 import path from 'path';

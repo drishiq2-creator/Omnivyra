@@ -181,7 +181,9 @@ export function probeUserNamespaceCapability(execFile: ExecFileLike): Promise<Sa
  * these - only for a launch it asked to be sandboxed - to BROWSER_SANDBOX_REFUSED: sandbox_unavailable, so a host
  * that passes the probe but still cannot sandbox fails with the same coded, documented refusal.
  */
-const CHROMIUM_SANDBOX_START_FAILURE = /No usable sandbox|Failed to move to new namespace|The SUID sandbox helper binary|clone\(\) failed: Operation not permitted/;
+// G D3-1: the AppArmor / uid_map failure is often logged ONLY as "[FATAL:credentials.cc(N)] Check failed: ..." (no
+// clone() line). Case-sensitive and anchored on FATAL: an ERROR / WARNING credentials.cc line is not the signature.
+const CHROMIUM_SANDBOX_START_FAILURE = /No usable sandbox|Failed to move to new namespace|The SUID sandbox helper binary|clone\(\) failed: Operation not permitted|FATAL:credentials\.cc\(\d+\)\] Check failed/;
 export function isChromiumSandboxStartFailure(message: string): boolean {
   return CHROMIUM_SANDBOX_START_FAILURE.test(String(message ?? ''));
 }
