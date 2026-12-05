@@ -63,14 +63,16 @@ export interface SalesNavEligibilitySignals {
 // -- subscription verification ---------------------------------------------------------------------------------------
 
 /**
- * The mechanisms whose 'verified' answer is honoured. Owner decision 2026-12-04 + CT/G ruling (integration): ONE -
- * Super Admin seat evidence ('super_admin_seat_evidence' = contract.SALESNAV_ELIGIBILITY_MECHANISM, Agent C's
- * salesnav_account_eligibility record). It counts ONLY through the seat-evidence adapter (seatEvidence.ts
- * normaliseSeatEvidence: an answer naming it that the adapter did not mint is 'unverified'), so 'verified' means a
- * valid, unexpired, unrevoked Super Admin record read by C. An OAuth sign-in still proves nothing. Adding another is an
- * owner + counsel decision; a code change, never a flag. Literal here: this module is pure (no imports).
+ * The mechanisms whose 'verified' answer is honoured. Owner decision 2026-12-04 + CT/G ruling (integration): Super
+ * Admin seat evidence ('super_admin_seat_evidence' = contract.SALESNAV_ELIGIBILITY_MECHANISM) and - 060, owner D-3
+ * changed 2026-12-04 - a Company Admin seat attestation ('company_admin_seat_attestation' =
+ * contract.SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM), both Agent C's salesnav_account_eligibility record. Each counts
+ * ONLY through the seat-evidence adapter (seatEvidence.ts normaliseSeatEvidence: an answer naming either that the
+ * adapter did not mint is 'unverified'), and an attestation only while the TPIG acceptance it was made under is active
+ * and current. An OAuth sign-in still proves nothing. Adding another is an owner + counsel decision; a code change,
+ * never a flag. Literal here: this module is pure (no imports).
  */
-export const AUTHORISED_SUBSCRIPTION_MECHANISMS: readonly string[] = Object.freeze(['super_admin_seat_evidence']);
+export const AUTHORISED_SUBSCRIPTION_MECHANISMS: readonly string[] = Object.freeze(['super_admin_seat_evidence', 'company_admin_seat_attestation']);
 
 /** What a verifier answers (structural; a port supplies it). Anything malformed is 'unverified'. */
 export interface SubscriptionEvidence {
