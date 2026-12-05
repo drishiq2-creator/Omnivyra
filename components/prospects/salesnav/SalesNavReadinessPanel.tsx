@@ -97,6 +97,12 @@ export interface SalesNavReadinessPanelProps {
   retryDelaysMs?: readonly number[];
 }
 
+/** CT gap E-2 / G F-3: signed in for THIS company, and not as a DIFFERENT Omnivyra user ('unknown' is not different). */
+function signedInHereOf(s: ProductExtensionStatus | null, companyId: string, currentUserId: string | null): boolean {
+  return !!s && s.detected === true && s.readable === true && s.auth.isAuthenticated && s.auth.orgId === companyId
+    && sameOmnivyraUser(s.auth.userId, currentUserId) !== 'different';
+}
+
 export default function SalesNavReadinessPanel({ companyId, readiness, bound, isCompanyAdmin = false, currentUserId = null, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode, retryDelaysMs }: SalesNavReadinessPanelProps) {
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);   // null = checking
   const [pairing, setPairing] = useState(false);
@@ -135,8 +141,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
     }, 1000);
     return () => window.clearInterval(id);
   }, [cooldownUntil]);
-  const pairedHere = !!ext && ext.detected === true && ext.readable === true && ext.auth.isAuthenticated && ext.auth.orgId === companyId
-    && sameOmnivyraUser(ext.auth.userId, currentUserId) !== 'different';
+  // ONE expression decides "signed in here" for the effect below and for the rows (G F-3)
+  const pairedHere = signedInHereOf(ext, companyId, currentUserId);
   useEffect(() => {
     if (pairedHere) setPairNote((n) => (n && !n.ok ? null : n));
   }, [pairedHere]);
@@ -167,7 +173,7 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
   // CT gap E-2: this company but ANOTHER Omnivyra user (a user switch in this browser) is not "signed in here"
   const signedInAsOtherUser = !!detected && detected.auth.isAuthenticated && detected.auth.orgId === companyId
     && sameOmnivyraUser(detected.auth.userId, currentUserId) === 'different';
-  const signedInHere = !!detected && detected.auth.isAuthenticated && detected.auth.orgId === companyId && !signedInAsOtherUser;
+  const signedInHere = signedInHereOf(detected, companyId, currentUserId);
   const signedInElsewhere = !!detected && detected.auth.isAuthenticated && detected.auth.orgId !== companyId;
   const signedOutCode = detected?.signedOut?.code ?? null;
   const signedOutText = signedOutCode ? SIGNED_OUT_TEXT[signedOutCode] ?? null : null;

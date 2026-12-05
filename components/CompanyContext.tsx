@@ -63,6 +63,12 @@ export interface AuthErrorState {
 
 type UserContext = {
   userId: string;
+  /**
+   * Where userId came from (G F-1, 2026-12-05). 'server' = public.users.id from /api/company-profile?mode=list;
+   * 'auth_fallback' = the Supabase AUTH user id (auth.users.id, which can differ); 'legacy' = a display sentinel.
+   * Only a 'server' id may be compared with ids issued by the server (e.g. the extension's session user).
+   */
+  userIdSource?: 'server' | 'auth_fallback' | 'legacy';
   role: 'admin' | 'user';
   companyIds: string[];
   defaultCompanyId: string;
@@ -72,6 +78,15 @@ type CompanyOption = {
   company_id: string;
   name: string;
 };
+
+/** G F-1: the context's user id and where it came from. The VALUE is unchanged for every existing consumer. */
+export function resolveContextUserId(
+  listUserId: string | null | undefined,
+  authUserId: string | null | undefined,
+): { userId: string; userIdSource: 'server' | 'auth_fallback' } {
+  if (typeof listUserId === 'string' && listUserId) return { userId: listUserId, userIdSource: 'server' };
+  return { userId: authUserId ?? '', userIdSource: 'auth_fallback' };
+}
 
 type PermissionAction =
   | 'CREATE_CAMPAIGN'
@@ -546,9 +561,11 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // from the critical path to "active with user details" on every login.
       let resolvedName = listData?.userName || '';
       let resolvedUserId = listData?.userId || '';
+      let authUserId: string | null = null;
       if (!resolvedName || !resolvedUserId) {
         try {
           const { data: { user } } = await getSupabaseBrowser().auth.getUser();
+          authUserId = user?.id ?? null;
           if (!resolvedUserId) resolvedUserId = user?.id ?? '';
           if (!resolvedName) {
             resolvedName = user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'User';
@@ -558,8 +575,10 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!resolvedName) resolvedName = 'User';
       setUserName(resolvedName);
 
+      const resolvedUser = resolveContextUserId(listData?.userId, authUserId);
       const nextUser: UserContext = {
         userId: resolvedUserId, // prefer DB id if returned by API
+        userIdSource: resolvedUser.userIdSource,
         role: firstRole === 'SUPER_ADMIN' || firstRole === 'COMPANY_ADMIN' ? 'admin' : 'user',
         companyIds,
         defaultCompanyId: companyIds[0] || '',
@@ -629,6 +648,7 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const isSuperAdmin = firstRole === 'SUPER_ADMIN';
       setUser({
         userId: isSuperAdmin ? 'legacy_super_admin' : 'content_architect',
+        userIdSource: 'legacy',
         role: 'admin',
         companyIds,
         defaultCompanyId: companyIds[0] || '',

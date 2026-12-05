@@ -43,7 +43,7 @@ export default function SalesNavExtractPage() {
             </div>
           ) : (
             <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} isCompanyAdmin={canSeeRevokeAdminControls({ userRole, userId: user?.userId })}
-              currentUserId={user?.userId ?? null} />
+              currentUserId={user?.userIdSource === 'server' ? user.userId ?? null : null} />
           )}
         </div>
       </main>
