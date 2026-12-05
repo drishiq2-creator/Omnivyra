@@ -33,6 +33,8 @@ interface LinkedInOperationsPanelProps {
   overview: LinkedInOverview | null;
   lastSyncResult: LinkedInSyncResult | null;
   extensionAuthenticated: boolean;
+  /** G C-4: the extension is signed in for ANOTHER company: browser actions are disabled here. */
+  extensionSignedInForOtherCompany?: boolean;
   browserAssistAvailable: boolean;
   browserTabOpen: boolean;
   browserMessagingTabOpen: boolean;
@@ -88,6 +90,7 @@ export function LinkedInOperationsPanel({
   overview,
   lastSyncResult,
   extensionAuthenticated,
+  extensionSignedInForOtherCompany = false,
   browserAssistAvailable,
   browserTabOpen,
   browserMessagingTabOpen,
@@ -162,7 +165,8 @@ export function LinkedInOperationsPanel({
             />
             <StatusPill
               tone={extensionAuthenticated ? 'green' : 'amber'}
-              label={extensionAuthenticated ? 'Extension authenticated' : 'Extension needs auth'}
+              label={extensionAuthenticated ? 'Extension authenticated'
+                : extensionSignedInForOtherCompany ? 'Extension signed in for another company' : 'Extension needs auth'}
             />
           </div>
         </div>
@@ -187,7 +191,7 @@ export function LinkedInOperationsPanel({
             <button
               type="button"
               onClick={() => void onRunBrowserAssist()}
-              disabled={loading || syncing || !browserAssistAvailable}
+              disabled={loading || syncing || !browserAssistAvailable || extensionSignedInForOtherCompany}
               className="inline-flex items-center rounded-full border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Run browser assist
@@ -197,7 +201,7 @@ export function LinkedInOperationsPanel({
             <button
               type="button"
               onClick={() => void onCaptureSalesNavigator()}
-              disabled={loading || syncing || surfaceActionBusy !== null || !browserSalesNavigatorTabOpen}
+              disabled={loading || syncing || surfaceActionBusy !== null || !browserSalesNavigatorTabOpen || extensionSignedInForOtherCompany}
               className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm font-medium text-emerald-700 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {surfaceActionBusy === 'sales_navigator' ? 'Capturing leads...' : 'Capture Sales Navigator'}
@@ -207,7 +211,7 @@ export function LinkedInOperationsPanel({
             <button
               type="button"
               onClick={() => void onCaptureRecruiter()}
-              disabled={loading || syncing || surfaceActionBusy !== null || !browserRecruiterTabOpen}
+              disabled={loading || syncing || surfaceActionBusy !== null || !browserRecruiterTabOpen || extensionSignedInForOtherCompany}
               className="inline-flex items-center rounded-full border border-violet-200 bg-violet-50 px-4 py-2 text-sm font-medium text-violet-700 transition hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {surfaceActionBusy === 'recruiter' ? 'Capturing candidates...' : 'Capture Recruiter'}

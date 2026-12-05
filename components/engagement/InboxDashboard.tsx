@@ -627,6 +627,7 @@ function InboxDashboardComponent({
   const {
     handleToggleExtensionPlatform,
     bootstrapExtensionAuth,
+    ensureExtensionForThisCompany,
     handleRefreshExtensionPanel,
     handleSyncLinkedIn,
     handleRunLinkedInBrowserAssist,
@@ -663,7 +664,10 @@ function InboxDashboardComponent({
     organizationId,
     getBrowserPlatformState,
     hideThreadAfterResponse,
+    // G C-4: a browser-mode reply never polls / dispatches through another company's session; the throw makes useReply
+    // cancel its own unclaimed action and say delivery could not start
     bootstrapExtensionAuth: async () => {
+      ensureExtensionForThisCompany();
       await bootstrapExtensionAuth();
     },
     pollExtensionCommandsNow,
@@ -746,6 +750,7 @@ function InboxDashboardComponent({
             overview: linkedinOverview,
             lastSyncResult: linkedinLastSyncResult,
             extensionAuthenticated: extensionHere.authenticated,
+            extensionSignedInForOtherCompany: extensionHere.signedInForOtherCompany,
             browserAssistAvailable: Boolean(linkedInBrowserState?.browserEnabled),
             browserTabOpen: Boolean(linkedInBrowserState?.hasOpenTab),
             browserMessagingTabOpen: Boolean(linkedInBrowserState?.hasMessagingTab),

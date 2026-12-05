@@ -56,6 +56,10 @@ export function extensionCompanyState(
   return 'this_company';
 }
 
+/** G C-4: what a user action says when the extension's session belongs to another company. */
+export const EXTENSION_OTHER_COMPANY_MESSAGE =
+  'The Omnivyra extension is signed in for another company. Reconnect it for this company first.';
+
 /** The Engagement panels' view: "authenticated" means signed in for THIS company. */
 export function extensionPanelAuth(auth: ExtensionAuthLike, organizationId: string): { authenticated: boolean; signedInForOtherCompany: boolean } {
   const state = extensionCompanyState(auth, organizationId);
@@ -307,6 +311,12 @@ export function useBrowserAssistHandlers(
   // primitives, so a re-read with the same answer does not re-run the pairing callbacks
   const extensionAuthKnown = extensionAuth != null;
   const extensionAuthenticated = extensionAuth?.isAuthenticated === true;
+  // G C-4 (tenant isolation): a session signed in for ANOTHER company authorises nothing on this company's page - no
+  // sync, no browser assist, no capture, no reply dispatch. Not re-paired automatically either (owner option).
+  const extensionForOtherCompany = extensionCompanyState(extensionAuth, organizationId) === 'other_company';
+  const ensureExtensionForThisCompany = useCallback(() => {
+    if (extensionForOtherCompany) throw new Error(EXTENSION_OTHER_COMPANY_MESSAGE);
+  }, [extensionForOtherCompany]);
 
   const handleToggleExtensionPlatform = useCallback(
     async (platform: string, enabled: boolean) => {
@@ -320,6 +330,7 @@ export function useBrowserAssistHandlers(
     // UAT-09: extensionAuth null = the extension has not said whether it is signed in (never "signed out"): pairing
     // now would replace a valid session. The bridge re-reads; this runs again when the answer arrives.
     if (!organizationId || !extensionStatus?.runtimeId || extensionError || !extensionAuthKnown) return false;
+    if (extensionForOtherCompany) return false;          // G C-4: not this company's session; never pair over it
     if (extensionAuthenticated) {
       attemptedExtensionAuthRef.current = null;
       return true;
@@ -346,6 +357,7 @@ export function useBrowserAssistHandlers(
     authenticateExtensionViaClaimCode,
     extensionAuthKnown,
     extensionAuthenticated,
+    extensionForOtherCompany,
     pairingCooldownUntil,
     setPairingCooldownUntil,
     extensionError,
@@ -372,6 +384,7 @@ export function useBrowserAssistHandlers(
     setBrowserAssistError(null);
     setLinkedInSurfaceActionStatus(null);
     try {
+      ensureExtensionForThisCompany();
       await bootstrapExtensionAuth();
       await triggerPlatformSync('linkedin');
       const settleDelays = [1200, 2500, 4500];
@@ -388,7 +401,7 @@ export function useBrowserAssistHandlers(
         error instanceof Error ? error.message : 'LinkedIn browser assist is not available right now';
       setBrowserAssistError(message);
     }
-  }, [bootstrapExtensionAuth, triggerPlatformSync, refreshLinkedInOverview, refresh, refreshCounts, refreshWorkQueue, setBrowserAssistError, setLinkedInSurfaceActionStatus]);
+  }, [ensureExtensionForThisCompany, bootstrapExtensionAuth, triggerPlatformSync, refreshLinkedInOverview, refresh, refreshCounts, refreshWorkQueue, setBrowserAssistError, setLinkedInSurfaceActionStatus]);
 
   const handleRunPlatformBrowserAssist = useCallback(
     async (platform: string) => {
@@ -397,6 +410,7 @@ export function useBrowserAssistHandlers(
       setBrowserAssistStatusByPlatform((current) => ({ ...current, [browserActionPlatform]: null }));
       setBrowserAssistErrorByPlatform((current) => ({ ...current, [browserActionPlatform]: null }));
       try {
+        ensureExtensionForThisCompany();
         await bootstrapExtensionAuth();
         await triggerPlatformSync(browserActionPlatform);
         await new Promise((resolve) => window.setTimeout(resolve, 1500));
@@ -421,7 +435,7 @@ export function useBrowserAssistHandlers(
         setBrowserAssistBusyPlatform(null);
       }
     },
-    [bootstrapExtensionAuth, getBrowserActionPlatform, refresh, refreshCounts, refreshMessages, refreshWorkQueue, triggerPlatformSync, setBrowserAssistBusyPlatform, setBrowserAssistStatusByPlatform, setBrowserAssistErrorByPlatform]
+    [ensureExtensionForThisCompany, bootstrapExtensionAuth, getBrowserActionPlatform, refresh, refreshCounts, refreshMessages, refreshWorkQueue, triggerPlatformSync, setBrowserAssistBusyPlatform, setBrowserAssistStatusByPlatform, setBrowserAssistErrorByPlatform]
   );
 
   const handleCaptureLinkedInSurface = useCallback(
@@ -430,6 +444,7 @@ export function useBrowserAssistHandlers(
       setLinkedInSurfaceActionStatus(null);
       setLinkedInSurfaceActionBusy(surface);
       try {
+        ensureExtensionForThisCompany();
         const browserState = getBrowserPlatformState('linkedin');
         const surfaceReady =
           surface === 'sales_navigator'
@@ -470,6 +485,7 @@ export function useBrowserAssistHandlers(
       }
     },
     [
+      ensureExtensionForThisCompany,
       bootstrapExtensionAuth,
       executePlatformAction,
       getBrowserPlatformState,
@@ -486,6 +502,7 @@ export function useBrowserAssistHandlers(
   return {
     handleToggleExtensionPlatform,
     bootstrapExtensionAuth,
+    ensureExtensionForThisCompany,
     handleRefreshExtensionPanel,
     handleSyncLinkedIn,
     handleRunLinkedInBrowserAssist,
