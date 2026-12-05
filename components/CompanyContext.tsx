@@ -88,6 +88,23 @@ export function resolveContextUserId(
   return { userId: authUserId ?? '', userIdSource: 'auth_fallback' };
 }
 
+/** G C-2: the list user, built from ONE source - its userId and userIdSource both come from resolveContextUserId. */
+export function buildListUserContext(i: {
+  listUserId: string | null | undefined;
+  authUserId: string | null | undefined;
+  firstRole: string;
+  companyIds: string[];
+}): UserContext {
+  const { firstRole, companyIds } = i;
+  return {
+    ...resolveContextUserId(i.listUserId, i.authUserId),
+    // company fields stay company-derived (authReadiness D. security invariant pins these two expressions)
+    role: firstRole === 'SUPER_ADMIN' || firstRole === 'COMPANY_ADMIN' ? 'admin' : 'user',
+    companyIds,
+    defaultCompanyId: companyIds[0] || '',
+  };
+}
+
 type PermissionAction =
   | 'CREATE_CAMPAIGN'
   | 'GENERATE_RECOMMENDATIONS'
@@ -575,20 +592,14 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!resolvedName) resolvedName = 'User';
       setUserName(resolvedName);
 
-      const resolvedUser = resolveContextUserId(listData?.userId, authUserId);
-      const nextUser: UserContext = {
-        userId: resolvedUserId, // prefer DB id if returned by API
-        userIdSource: resolvedUser.userIdSource,
-        role: firstRole === 'SUPER_ADMIN' || firstRole === 'COMPANY_ADMIN' ? 'admin' : 'user',
-        companyIds,
-        defaultCompanyId: companyIds[0] || '',
-      };
+      // G C-2: one source for the id and its tag (the DB id when the list returned one, else the auth user id)
+      const nextUser: UserContext = buildListUserContext({ listUserId: listData?.userId, authUserId, firstRole, companyIds });
 
       setUser(nextUser);
       setCompanies(list);
       setRolesByCompany(rolesMap);
 
-      const stored = resolveStoredCompanyId(resolvedUserId);
+      const stored = resolveStoredCompanyId(nextUser.userId);
       // A7P-C16 — the server's active company, then the user's own stored
       // choice, then a SINGLE membership. What is deliberately absent is the
       // old `companyIds[0]` tail: with more than one membership that picked a
