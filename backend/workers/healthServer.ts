@@ -99,17 +99,19 @@ export const WORKER_POSTURE_GAUGES: readonly WorkerPostureGauge[] = Object.freez
 const escapeLabel = (v: string): string => v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 
 /** Prometheus 0.0.4 text for WORKER_POSTURE_GAUGES. Fail-safe per gauge. */
-export function renderWorkerPostureGauges(): string {
+export function renderWorkerPostureGauges(gauges: readonly WorkerPostureGauge[] = WORKER_POSTURE_GAUGES): string {
   const lines: string[] = [];
-  for (const g of WORKER_POSTURE_GAUGES) {
+  for (const g of gauges) {
     try {
-      const series = g.read();
-      lines.push(`# HELP ${g.name} ${g.help}`, `# TYPE ${g.name} gauge`);
-      for (const s of series) {
+      // G2: build the whole gauge first and append it only once it rendered completely, so a gauge that throws (in
+      // read() or part-way through its series) leaves no orphan HELP/TYPE lines - and never takes the scrape down.
+      const own: string[] = [`# HELP ${g.name} ${g.help}`, `# TYPE ${g.name} gauge`];
+      for (const s of g.read()) {
         if (!Number.isFinite(s.value)) continue;
         const labels = Object.keys(s.labels).sort().map((k) => `${k}="${escapeLabel(String(s.labels[k]))}"`).join(',');
-        lines.push(`${g.name}${labels ? `{${labels}}` : ''} ${s.value}`);
+        own.push(`${g.name}${labels ? `{${labels}}` : ''} ${s.value}`);
       }
+      lines.push(...own);
     } catch { /* skip this gauge, never the scrape */ }
   }
   return lines.length ? `${lines.join('\n')}\n` : '';
