@@ -26,8 +26,15 @@
  * Under the legal stop (gate reason `legal_not_cleared`) submit can NEVER enable (a page-level hard stop, whatever
  * the readiness says) and start() refuses to POST; the server ALSO refuses (GATE_CLOSED legal_not_cleared) - and
  * /ack, /bind, /runs and /pages - regardless of what any page renders. No acknowledgement panel is offered under the
- * stop (the server refuses /ack); the readiness panel (extension sign-in + revoke, G F-1) and SalesNavStoppedState
- * (the supported import route) stay below the workflow.
+ * stop (the server refuses /ack).
+ *
+ * UAT-20 / UAT-23 / UAT-24 (2026-12-06, Agent C): this is the OPERATIONAL lead-acquisition page only. Setup and admin
+ * (the onboarding checklist, allocation, the readiness panel with extension pairing + revoke, the stopped-state detail,
+ * extension-session revoke) moved to /settings/integrations/sales-navigator. Item 1 above is now a compact readiness
+ * summary (request/SalesNavReadinessSummary.tsx) computed from THE same state machine (onboarding/onboardingSteps.ts):
+ * ready / not ready, each open prerequisite BY NAME (never a step number) with reason, responsible party, next action,
+ * internal/external dependency and a link to the matching settings section. Recent runs show accepted / duplicate /
+ * rejected counts and a Prospect Intelligence link per run.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -35,17 +42,13 @@ import {
   SalesNavApiError, submitSalesNavExtraction, type SalesNavExecution, type SalesNavExtractionView, type SalesNavRunView,
   type SalesNavSetup,
 } from './salesNavClient';
-import SalesNavStoppedState from './SalesNavStoppedState';
-import SalesNavReadinessPanel from './SalesNavReadinessPanel';
-import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
 import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
 import { pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_SOURCE } from '@/backend/services/salesNav/contract';
 import SalesNavRequestForm from './request/SalesNavRequestForm';
 import SalesNavRunMonitor from './run/SalesNavRunMonitor';
 import { runMessage } from './run/runMonitorModel';
-import SalesNavOnboardingChecklist from './onboarding/SalesNavOnboardingChecklist';
-import SalesNavAllocationPanel from './allocation/SalesNavAllocationPanel';
+import SalesNavReadinessSummary from './request/SalesNavReadinessSummary';
 import type { SalesNavAccountReadinessSignal } from './onboarding/readinessTypes';
 
 /** The run status words now live with the run monitor (run/runMonitorModel.ts); re-exported for existing importers. */
@@ -71,7 +74,8 @@ export const isLegalStop = (setup: SalesNavSetup | null | undefined): boolean =>
 /** The words for the legal stop next to the disabled submit (provider authorisation, NOT the customer's consent). */
 export const LEGAL_STOP_PREREQUISITE =
   "Omnivyra's legal and provider review is pending, so Sales Navigator extraction is not authorised yet and Omnivyra refuses every request. Who acts: Omnivyra (owner and counsel).";
-export const ONBOARDING_PREREQUISITE = 'Complete every step of the setup checklist above.';
+/** UAT-20: names no step number; the open prerequisites are listed by name in the Readiness summary above. */
+export const ONBOARDING_PREREQUISITE = 'Every Sales Navigator prerequisite listed under Readiness above must be met (see Sales Navigator settings).';
 
 /**
  * Agent E (2026-11-28): the open / resumable sets come from THE contract (contract.ts, pure, no imports) instead of a
@@ -81,7 +85,7 @@ export const ONBOARDING_PREREQUISITE = 'Complete every step of the setup checkli
 export const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
 export const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
-/** isCompanyAdmin: the page's canSeeRevokeAdminControls (display only - D5 revoke controls; the server re-checks the role). */
+/** isCompanyAdmin: the page's display-only role (the readiness state machine prefers the server's Company Admin answer). */
 export default function SalesNavExtract({ companyId, isCompanyAdmin = false, currentUserId = null }: {
   companyId: string; isCompanyAdmin?: boolean;
   /** CT gap E-2: the signed-in Omnivyra user's id, so an extension session of ANOTHER user of this company is not shown as this user's. */
@@ -218,10 +222,10 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false, cur
     } catch { setRunError(kind === 'cancel' ? "We couldn't cancel the run. Please try again." : "We couldn't resume the run yet."); }
   }
 
-  // 1. THE onboarding checklist - always first, whatever the gate says (it reads its own sources; the account signal is
-  // Agent B's server signal when setup has answered, else "not yet verifiable")
+  // 1. the compact READINESS summary - always first, whatever the gate says. It reads THE onboarding state machine
+  // (onboardingSteps.ts) and only reports; setup itself is on /settings/integrations/sales-navigator (UAT-23/24).
   const checklist = (
-    <SalesNavOnboardingChecklist key={companyId} companyId={companyId} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId}
+    <SalesNavReadinessSummary key={companyId} companyId={companyId} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId}
       onSubmissionChange={setOnboardingComplete}
       accountSignal={setup?.eligibility?.accountReadiness as SalesNavAccountReadinessSignal | undefined}
       setupState={setup ? { state: 'ok', setup } : setupError ? { state: 'unreadable' } : { state: 'loading' }}
@@ -345,34 +349,21 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false, cur
                   {recent.map((r) => (
                     <li key={r.runId} className="flex flex-wrap items-center gap-3 py-2 text-sm" data-testid={`recent-run-${r.runId}`}>
                       <span className="text-gray-800">{runMessage(r)}</span>
-                      <span className="text-gray-600">{`${r.added + r.updated} imported`}</span>
+                      {/* UAT-24: the outcome per run - accepted / duplicate / rejected - and where the leads are */}
+                      <span className="text-gray-600" data-testid={`recent-accepted-${r.runId}`}>{`${r.added + r.updated} accepted`}</span>
+                      <span className="text-gray-600" data-testid={`recent-duplicates-${r.runId}`}>{`${r.skippedAlreadyHave} duplicates`}</span>
+                      <span className="text-gray-600" data-testid={`recent-rejected-${r.runId}`}>{`${r.dropped} rejected`}</span>
                       <span className="text-gray-500">{r.startedAt ? `started ${r.startedAt.slice(0, 16).replace('T', ' ')} UTC` : ''}</span>
                       <button type="button" disabled={runId === r.runId} onClick={() => { setRun(null); setSubmitted(null); setRunId(r.runId); }}
                         className="rounded-lg border border-gray-300 px-2 py-1 text-gray-700 disabled:opacity-50">Monitor</button>
+                      <a href={`/prospects?source=${SALESNAV_SOURCE}&run=${encodeURIComponent(r.runId)}`} data-testid={`recent-pi-link-${r.runId}`}
+                        className="font-medium text-purple-700 hover:underline">Prospect Intelligence</a>
                     </li>
                   ))}
                 </ul>
               )}
       </section>
 
-      {/* gap (a): company admins allocate each linked account's daily capacity (display-only role; the server re-checks) */}
-      <SalesNavAllocationPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
-
-      {legalStop ? (
-        <>
-          {/* under the stop: each capability's readiness, Omnivyra's own extension sign-in (the checklist's pairing
-              target) and the revoke controls (G F-1); then what is unavailable and the supported import route */}
-          <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId} />
-          <SalesNavStoppedState />
-        </>
-      ) : (
-        /* G F-1: server-side revocation stays reachable once the legal stop lifts */
-        <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="extension-sessions">
-          <h2 className="text-base font-semibold text-gray-900">Extension sessions</h2>
-          <p className="mt-1 text-sm text-gray-600">End Omnivyra extension sessions on Omnivyra&apos;s servers.</p>
-          <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
-        </section>
-      )}
     </div>
   );
 }

@@ -19,15 +19,16 @@ jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (S
   ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) })
   : String(u).startsWith('/api/salesnav/runs?') && !((init as { method?: string } | undefined)?.method)
     ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
-// integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
-// checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
-jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+// integration 2026-12-04 / UAT-23 2026-12-06: these tests exercise what happens AFTER submit with every gate open, so
+// the readiness summary (THE onboarding state machine; tested in snOperationalPage / snOperationalReadiness) reports
+// complete here
+jest.mock('../../../components/prospects/salesnav/request/SalesNavReadinessSummary', () => ({
   __esModule: true,
   default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const R = require('react');
     R.useEffect(() => { onSubmissionChange?.(true); }, [onSubmissionChange]);
-    return R.createElement('div', { 'data-testid': 'sn-onboarding' });
+    return R.createElement('div', { 'data-testid': 'sn-readiness-summary' });
   },
 }));
 
@@ -58,96 +59,30 @@ async function extract() {
 }
 
 describe('the Control Tower picks the engine - the customer only submits a URL', () => {
-  it('the page offers NO engine / transport choice anywhere', async () => {
+  // UAT-23/24 (2026-12-06): the "Extension sessions" revoke section (with its product radios and the admin "Person"
+  // picker) moved to /settings/integrations/sales-navigator, so the operational page has NO radio and NO combobox at
+  // all. The G delta-1 D2 / delta-2 allowlist of that section's controls belongs with the section on the settings page.
+  it('the page offers NO engine / transport choice anywhere - no radio, no combobox at all', async () => {
     mockApiFetch.mockResolvedValueOnce(json(200, SETUP));
     render(<SalesNavExtract companyId={COMPANY} />);
     await screen.findByRole('button', { name: 'Extract' });
-    // D5 / G F-1: the "Extension sessions" section (server-side revoke) has its own product radios - which extension's
-    // sessions to END, not an engine. Every other radio / combobox on the page is still forbidden.
-    const sessions = screen.getByTestId('extension-sessions');
-    const outside = (els: HTMLElement[]) => els.filter((el) => !sessions.contains(el));
-    expect(outside(screen.queryAllByRole('combobox'))).toHaveLength(0);
-    expect(outside(screen.queryAllByRole('radio'))).toHaveLength(0);
-    expect(screen.queryAllByRole('radio').map((r) => (r as HTMLInputElement).value).sort()).toEqual(['both', 'linkedin_engagement', 'salesnav']);
+    expect(screen.queryAllByRole('combobox')).toHaveLength(0);
+    expect(screen.queryAllByRole('radio')).toHaveLength(0);
     expect(screen.queryByText(/transport|playwright|rpa/i)).toBeNull();
-    // G delta-1 D2: INSIDE the section too - a non-admin sees no combobox at all there
-    expect(within(sessions).queryAllByRole('combobox')).toHaveLength(0);
-    // every radio is a revoke product choice: this company's group, inside the "Which extension" fieldset
-    for (const r of screen.queryAllByRole('radio') as HTMLInputElement[]) {
-      expect(r.name).toBe(`revoke-product-${COMPANY}`);
-      expect(r.closest('fieldset')?.querySelector('legend')?.textContent).toBe('Which extension');
-    }
+    expect(screen.queryByTestId('extension-sessions')).toBeNull();
   });
 
-  it('G delta-1 D2: an admin sees exactly ONE combobox in Extension sessions - the "Person" picker - and none elsewhere', async () => {
-    mockApiFetch.mockImplementation(async (u: string) => (String(u).startsWith('/api/company/users')
-      ? json(200, { users: [{ user_id: 'bbbbbbbb-2222-4333-8444-555555555555', name: 'Bob', email: 'bob@example.com', status: 'active' }] })
-      : json(200, SETUP)));
-    render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin />);
-    await screen.findByRole('button', { name: 'Extract' });
-    const sessions = screen.getByTestId('extension-sessions');
-    const person = await within(sessions).findByRole('combobox', { name: 'Person' });
-    expect(screen.queryAllByRole('combobox')).toEqual([person]);
-    for (const r of screen.queryAllByRole('radio') as HTMLInputElement[]) {
-      expect(r.name).toBe(`revoke-product-${COMPANY}`);
-      expect(r.closest('fieldset')?.querySelector('legend')?.textContent).toBe('Which extension');
-    }
-  });
-
-  /**
-   * G delta-2 (E1 aria-pressed toggles, E2 a checkbox engine toggle): EVERY interactive element in Extension sessions is
-   * on an allowlist - buttons by exact accessible name, radios by product value, the one admin combobox "Person" - and
-   * nothing else (no checkbox, textbox, switch or focusable widget). Page-wide: no checkbox once the ack is accepted.
-   */
-  const SESSION_BUTTONS = new Set([
-    'Sign out my extension sessions', "Revoke a user's extension sessions", 'Revoke all extension sessions in this company',
-    'Confirm', 'Cancel', 'Try again', 'Retry',
-  ]);
-  const INTERACTIVE = 'button, input, select, textarea, a[href], [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="textbox"], [role="slider"], [role="tab"], [role="menuitem"], [tabindex], [contenteditable="true"]';
-  function assertSessionsAllowlist(admin: boolean) {
-    const sessions = screen.getByTestId('extension-sessions');
-    for (const el of Array.from(sessions.querySelectorAll<HTMLElement>(INTERACTIVE))) {
-      const tag = el.tagName.toLowerCase();
-      const type = (el as HTMLInputElement).type;
-      if (tag === 'button') {
-        expect(el.getAttribute('role')).toBeNull();
-        expect(el.hasAttribute('aria-pressed')).toBe(false);
-        expect(SESSION_BUTTONS.has((el.textContent ?? '').trim())).toBe(true);
-      } else if (tag === 'input' && type === 'radio') {
-        expect(['both', 'salesnav', 'linkedin_engagement']).toContain((el as HTMLInputElement).value);
-        expect((el as HTMLInputElement).name).toBe(`revoke-product-${COMPANY}`);
-        expect(el.closest('fieldset')?.querySelector('legend')?.textContent).toBe('Which extension');
-      } else if (tag === 'select') {
-        expect(admin).toBe(true);
-        expect(el.getAttribute('aria-label')).toBe('Person');
-      } else {
-        throw new Error(`unexpected interactive element in Extension sessions: <${tag}${type ? ` type=${type}` : ''}> ${el.outerHTML.slice(0, 120)}`);
-      }
-    }
-    expect(within(sessions).queryAllByRole('checkbox')).toHaveLength(0);
-    expect(within(sessions).queryAllByRole('textbox')).toHaveLength(0);
-    expect(within(sessions).queryAllByRole('switch')).toHaveLength(0);
-    expect(screen.queryAllByRole('checkbox')).toHaveLength(0);              // page-wide, ack accepted
-  }
-  it.each([false, true])('G delta-2: Extension sessions holds only allowlisted controls (admin=%p), also with the dialog open', async (admin) => {
+  it.each([false, true])('the operational page holds no Extension sessions section and no revoke control (admin=%p)', async (admin) => {
     mockApiFetch.mockImplementation(async (u: string) => (String(u).startsWith('/api/company/users')
       ? json(200, { users: [{ user_id: 'bbbbbbbb-2222-4333-8444-555555555555', name: 'Bob', email: 'bob@example.com', status: 'active' }] })
       : json(200, SETUP)));
     render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin={admin} />);
     await screen.findByRole('button', { name: 'Extract' });
-    const sessions = screen.getByTestId('extension-sessions');
-    if (admin) await within(sessions).findByRole('combobox', { name: 'Person' });
-    // control: the expected buttons ARE there (the allowlist is not vacuous)
-    const names = within(sessions).getAllByRole('button').map((b) => b.textContent?.trim()).sort();
-    expect(names).toEqual((admin
-      ? ['Sign out my extension sessions', "Revoke a user's extension sessions", 'Revoke all extension sessions in this company']
-      : ['Sign out my extension sessions']).sort());
-    expect(within(sessions).getAllByRole('radio')).toHaveLength(3);
-    assertSessionsAllowlist(admin);
-    fireEvent.click(within(sessions).getByRole('button', { name: 'Sign out my extension sessions' }));
-    await within(sessions).findByRole('dialog');
-    expect(within(sessions).getByRole('button', { name: 'Confirm' })).toBeInTheDocument();
-    assertSessionsAllowlist(admin);
+    expect(screen.queryByTestId('extension-sessions')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Sign out my extension sessions' })).toBeNull();
+    expect(screen.queryAllByRole('combobox')).toHaveLength(0);
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0);              // page-wide, ack accepted
+    expect(mockApiFetch.mock.calls.some(([u]) => String(u).startsWith('/api/company/users'))).toBe(false);
   });
 
   it('Extract posts { url } only to /api/salesnav/extractions and shows the engine chosen and why', async () => {
@@ -207,15 +142,16 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
     expect(await screen.findByTestId('start-actions')).toHaveTextContent('Open LinkedIn in Chrome, signed in as yourself');
   });
 
-  it('the legal stop answered by the submit shows the stopped state; the list field stays but Extract is DISABLED', async () => {
+  it('the legal stop answered by the submit re-reads setup; the list field stays but Extract is DISABLED with the stop named', async () => {
     mockApiFetch
       .mockResolvedValueOnce(json(200, SETUP))
       .mockResolvedValueOnce(json(403, { error: 'GATE_CLOSED', reason: 'legal_not_cleared' }))
       .mockResolvedValueOnce(json(200, { ...SETUP, gate: { allowed: false, reason: 'legal_not_cleared' } }));
     await extract();
-    expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
+    // UAT-23/24: the stopped-state detail moved to the settings page; the operational page names the stop next to submit
+    await waitFor(() => expect(screen.getByTestId('submit-unmet')).toHaveTextContent("Omnivyra's legal and provider review is pending"));
+    expect(screen.queryByTestId('salesnav-stopped')).toBeNull();
     // integration 2026-12-04: the workflow stays visible; submit can never enable under the legal stop
     expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
-    expect(screen.getByTestId('submit-unmet')).toHaveTextContent("Omnivyra's legal and provider review is pending");
   });
 });
