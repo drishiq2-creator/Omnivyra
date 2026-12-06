@@ -25,6 +25,11 @@ const CORPUS = [
   'DoNotEmail', 'DoNotCall', 'do_not_contact', 'DNC', 'Email Opt Out', 'Consent Withdrawn',
   'GDPR_Consent', 'marketing_consent', 'email_opt_in', 'OptIn', 'Opted In', 'Permission to contact',
   'Withdrew Consent', 'Consent Revoked',
+  // G review F-3 / F-5 / S-8 (2026-12-06)
+  'Accepts Email Marketing', 'Subscribed', 'Email Subscription', 'Contactable', 'GDPR', 'AllowEmail',
+  'Unsubscription', 'unsub', 'EMAIL_BLACKLISTED', 'Suppressed', 'Remove', 'No Contact', 'Abgemeldet', 'Désinscrit', 'Baja',
+  'opt­out', 'opt‑out', 'Marketing permission',
+  'Permissions', 'Permission Level', 'Removed At', 'Allowance',
   'optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn',
   'Email', 'Phone', 'Company', 'Notes', 'Status', 'TodoNotes',
 ];

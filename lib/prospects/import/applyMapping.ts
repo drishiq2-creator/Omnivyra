@@ -113,7 +113,12 @@ export interface RowIssue {
     /** The row will be sent but the server will refuse it: an opt-out value is not a yes/no. */
     | 'opt_out_unreadable'
     /** Nothing in the row could be used, so it is not sent at all. */
-    | 'not_sent';
+    | 'not_sent'
+    /**
+     * G review F-1: two columns feeding ONE restriction disagree (one says
+     * opted out, the other not). The row is NOT sent - never last-wins.
+     */
+    | 'opt_out_conflict';
   sourceField?: string;
   target?: string;
   failureKind?: string;
@@ -121,6 +126,8 @@ export interface RowIssue {
   value?: string;
   /** The identity fields the row still imports on (`value_dropped` only). */
   importedOn?: string[];
+  /** The other column of an `opt_out_conflict`. */
+  otherSourceField?: string;
 }
 
 export interface ApplyMappingResult {
@@ -191,6 +198,26 @@ export const OPT_OUT_TOKENS: readonly string[] = [
   'false', 'no', 'n', '0',
 ];
 const OPT_OUT_TOKEN_SET = new Set(OPT_OUT_TOKENS);
+
+/** The subset of `OPT_OUT_TOKENS` the server reads as TRUE (opted out). */
+export const OPT_OUT_TRUE_TOKENS: readonly string[] = ['true', 'yes', 'y', '1', 'opted out', 'unsubscribed'];
+const OPT_OUT_TRUE_SET = new Set(OPT_OUT_TRUE_TOKENS);
+
+/** Tenant-facing names of the four restriction destinations. */
+export const CONTACT_PREFERENCE_LABELS: Readonly<Record<string, string>> = {
+  optOut: 'Opted out (all channels)',
+  emailOptOut: 'Opted out of email',
+  phoneOptOut: 'Opted out of calls',
+  consentWithdrawn: 'Consent withdrawn',
+};
+
+/** How the server will read an opt-out value (same normalisation as the server). */
+function optOutClass(raw: string): 'true' | 'false' | 'unreadable' {
+  const token = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (OPT_OUT_TRUE_SET.has(token)) return 'true';
+  if (token === '' || OPT_OUT_TOKEN_SET.has(token)) return 'false';
+  return 'unreadable';
+}
 
 /** True when the server will read `raw` as a yes/no (same normalisation as the server). */
 export function isReadableOptOutValue(raw: string): boolean {
@@ -465,6 +492,9 @@ export function applyMapping(
     const notes: Record<string, string> = {};
     const dropped: RowIssue[] = [];
     const unreadableOptOut: RowIssue[] = [];
+    const conflicts: RowIssue[] = [];
+    /** Which column supplied each restriction value in this row. */
+    const restrictionFrom: Record<string, string> = {};
     let assigned = 0;
 
     for (const plan of plans) {
@@ -483,8 +513,33 @@ export function applyMapping(
       // dislikes is never dropped (dropping would import the person as
       // contactable). An unreadable one is only FORECAST as a refusal.
       if (OPT_OUT_TARGETS.has(plan.target)) {
-        record[plan.target] = raw.trim();
-        assigned += 1;
+        // G review F-1: a second column for the SAME restriction never simply
+        // overwrites the first. Agreement keeps the value; an unreadable value
+        // is kept so the server refuses the row; a yes/no DISAGREEMENT keeps the
+        // "opted out" value (any-true) AND withholds the row - it is not sent.
+        const previous = record[plan.target];
+        if (typeof previous === 'string') {
+          const before = optOutClass(previous);
+          const now = optOutClass(raw);
+          if (before === 'unreadable') {
+            // keep the value the server will refuse
+          } else if (now === 'unreadable') {
+            record[plan.target] = raw.trim();
+            restrictionFrom[plan.target] = plan.sourceField;
+          } else if (before !== now) {
+            if (now === 'true') {
+              record[plan.target] = raw.trim();
+            }
+            conflicts.push({
+              row: fileRow, kind: 'opt_out_conflict', target: plan.target,
+              sourceField: restrictionFrom[plan.target], otherSourceField: plan.sourceField,
+            });
+          }
+        } else {
+          record[plan.target] = raw.trim();
+          restrictionFrom[plan.target] = plan.sourceField;
+          assigned += 1;
+        }
         if (!isReadableOptOutValue(raw)) {
           unreadableOptOut.push({
             row: fileRow, kind: 'opt_out_unreadable', sourceField: plan.sourceField,
@@ -537,6 +592,11 @@ export function applyMapping(
       rowIssues.push(...dropped, { row: fileRow, kind: 'not_sent' });
       return;
     }
+    if (conflicts.length > 0) {
+      // Withheld: the file contradicts itself about this person's opt-out.
+      rowIssues.push(...dropped, ...unreadableOptOut, ...conflicts);
+      return;
+    }
     records.push(record);
     rowNumbers.push(fileRow);
 
@@ -578,6 +638,10 @@ export function describeRowIssue(issue: RowIssue): string {
     }
     case 'no_identity':
       return `Row ${issue.row} will be rejected: no usable identity (needs an email, a phone or your reference)`;
+    case 'opt_out_conflict':
+      return `Row ${issue.row} will be rejected: '${issue.sourceField ?? ''}' and '${issue.otherSourceField ?? ''}' disagree about ${
+        CONTACT_PREFERENCE_LABELS[issue.target ?? ''] ?? issue.target
+      }`;
     case 'opt_out_unreadable':
       return `Row ${issue.row} will be rejected: ${column} '${issue.value ?? ''}' is not a yes/no value, and an opt-out is never guessed`;
     case 'not_sent':
