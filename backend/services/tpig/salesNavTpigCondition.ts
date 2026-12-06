@@ -13,10 +13,12 @@
  *   permission and never opens anything on its own).
  * - A missing TPIG decision (null/undefined: TPIG not consulted) is CLOSED, never "allowed by default".
  *
- * WIRING: this module is deliberately NOT called from salesNav/gate.ts yet. PR #471 owns gate.ts, the salesNav API
- * handlers and routes, and the round-30 legal stop must remain exactly as it is; the composer is wired into
- * salesNavRouteGate only after PR #471 merges (separate, reviewed change). Until then Sales Navigator behaviour is
- * unchanged by TPIG.
+ * WIRING (corrected 2026-12-05, SN agreement gap A-4): this composer is NOT called from salesNav/gate.ts (the
+ * route gate stays the round-30 legal stop, unchanged). It IS live through THE execution governance:
+ * automationControlPlane/governanceTpig.ts (tpigSalesNavGovernance) -> executionGovernance.salesNavProductionGovernance,
+ * evaluated at submission and at every execution step (lease claim/renew, /next, /pages, resume, worker dispatch).
+ * So a withdrawn, superseded or missing provider agreement CLOSES Sales Navigator execution; with TPIG mode 'off' the
+ * answer is 'tpig_agreement:not_evaluated', which is also closed.
  */
 import type { TpigDecision } from './governanceService';
 
