@@ -121,3 +121,29 @@ export function replyDraftDisposition(kind: ReplyResponseKind): { renewKey: bool
   if (kind === 'failed') return { renewKey: true, clearText: false };
   return { renewKey: false, clearText: false };
 }
+
+/** The draft-key surface sendDraftReply needs (hooks/useReplyDraftKey). */
+export interface ReplyDraftKeyLike {
+  keyFor: (text: string) => string;
+  renew: (text: string) => void;
+}
+
+/**
+ * G D10 C-24: THE send step of the reply pages (engagement inbox, WhatsApp) - one tested helper instead of key handling
+ * in each page: take the draft's key, POST the body with it, then apply replyDraftDisposition (renew the key only when
+ * the next attempt is a new one). The page clears its text from the returned disposition.
+ */
+export async function sendDraftReply(input: {
+  draftKey: ReplyDraftKeyLike;
+  text: string;
+  body: Record<string, unknown>;
+  send?: (body: Record<string, unknown>) => Promise<ReplyRequestResult>;
+}): Promise<{ sent: ReplyRequestResult; disposition: { renewKey: boolean; clearText: boolean } }> {
+  const text = input.text.trim();
+  const idempotencyKey = input.draftKey.keyFor(text);
+  const send = input.send ?? ((b: Record<string, unknown>) => sendReplyRequest(b));
+  const sent = await send({ ...input.body, idempotency_key: idempotencyKey });
+  const disposition = replyDraftDisposition(sent.kind);
+  if (disposition.renewKey) input.draftKey.renew(text);
+  return { sent, disposition };
+}

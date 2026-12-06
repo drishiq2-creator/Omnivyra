@@ -24,7 +24,7 @@ import { COMMUNITY_AI_CAPABILITIES } from '../../../backend/services/rbac/commun
 import { supabase } from '../../../backend/db/supabaseClient';
 import { executeAction } from '../../../backend/services/communityAiActionExecutor';
 import { classifyResultCertainty, classifyPersistedCertainty } from '../../../backend/services/communityAiPersistedStatus';
-import { findUnconfirmedDuplicateReply } from '../../../backend/services/bulkEngagementPriorSendGuard';
+import { findUnconfirmedDuplicateReply, normaliseReplyText } from '../../../backend/services/bulkEngagementPriorSendGuard';
 import { recordReplyPerformance } from '../../../backend/services/responsePerformanceService';
 import { resolveOpportunityByReply } from '../../../backend/services/engagementOpportunityResolutionService';
 import { resolveEngagementCapability } from '../../../backend/services/engagementCapabilityMap';
@@ -788,7 +788,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (clientIdempotencyKey) {
       const { data: prior, error: priorError } = await supabase
         .from('community_ai_actions')
-        .select('id, status, skip_reason, execution_result, dispatch_lease_id, dispatch_lease_expires_at')
+        .select('id, status, skip_reason, execution_result, dispatch_lease_id, dispatch_lease_expires_at, final_text, suggested_text')
         .eq('organization_id', organizationId)
         .eq('idempotency_key', replyIdempotencyKey)
         .maybeSingle();
@@ -800,7 +800,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         });
       }
       if (prior) {
-        const p = prior as { id?: string; status?: string; skip_reason?: string | null; execution_result?: { platform_id?: unknown } | null };
+        const p = prior as { id?: string; status?: string; skip_reason?: string | null; execution_result?: { platform_id?: unknown } | null; final_text?: string | null; suggested_text?: string | null };
+        // G D10 C-25: the key names ONE draft. A prior row with this key but another (normalised) text is a different
+        // draft - never replay its state (above all 'executed' for text that was never posted). The client renews its key.
+        if (normaliseReplyText(p.final_text ?? p.suggested_text) !== normaliseReplyText(replyText)) {
+          return res.status(409).json({
+            error: 'This idempotency key was already used for a different reply. Nothing was sent; send again to use a new key.',
+            code: 'IDEMPOTENCY_KEY_REUSED',
+          });
+        }
         const priorPlatformId = typeof p.execution_result?.platform_id === 'string' ? p.execution_result.platform_id : null;
         const replay = { replayed: true, prior_action_id: p.id ?? null, idempotency_key_source: idempotencyKeySource };
         if (p.status === 'executed') {
