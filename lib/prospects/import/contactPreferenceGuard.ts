@@ -7,12 +7,18 @@
  * could see it (the server's key screen only sees keys that are SENT), and an
  * opted-out person would import as contactable.
  *
- * Two detectors, both client-side:
+ * Detectors, all client-side:
  *   1. by HEADING - the SAME screen the server applies to record keys
  *      (`lib/leadIngestion/contactPreferenceKeys`, one list for both), plus a
- *      heading that is literally one of the four field names;
- *   2. by VALUES - an UNMAPPED column whose non-empty values are mostly yes/no
- *      tokens. A heading like "Flag" or "Status_2" would pass detector 1.
+ *      heading that is literally one of the four field names. A CONSENT heading
+ *      refuses the file outright (owner Q1).
+ *   2. by opt-out WORDS in any value (G review F-2): a status column mixing
+ *      states ("subscribed / unsubscribed / cleaned") refuses the file; a pure
+ *      yes/no column containing one must be mapped. No override for either.
+ *   3. by yes/no VALUES - a column not mapped to a restriction whose non-empty
+ *      values are mostly yes/no tokens (F-4: whatever else it is mapped to).
+ *      The ONLY detector the tenant may override ("not an opt-out", owner Q3).
+ *   4. two columns feeding ONE restriction (F-1) - never last-wins.
  *
  * Over-blocking is deliberate: a false positive costs the tenant one mapping
  * decision or one column removed from the file; a false negative contacts
@@ -24,34 +30,61 @@ import {
   contactPreferenceHeadingKind,
   isContactPreferenceField,
 } from '@/lib/leadIngestion/contactPreferenceKeys';
-import { OPT_OUT_TOKENS } from './applyMapping';
+import { CONTACT_PREFERENCE_LABELS, OPT_OUT_TOKENS } from './applyMapping';
 
-/** Tenant-facing names of the four destinations, in the server's order. */
-export const CONTACT_PREFERENCE_LABELS: Readonly<Record<string, string>> = {
-  optOut: 'Opted out (all channels)',
-  emailOptOut: 'Opted out of email',
-  phoneOptOut: 'Opted out of calls',
-  consentWithdrawn: 'Consent withdrawn',
-};
+export { CONTACT_PREFERENCE_LABELS };
 
 const FOUR = CONTACT_PREFERENCE_FIELDS.map((f) => CONTACT_PREFERENCE_LABELS[f] ?? f).join(', ');
 
-/** Share of non-empty values that must be yes/no tokens for detector 2 to fire. */
+/** Share of non-empty values that must be yes/no tokens for the yes/no detector to fire. */
 export const YES_NO_SHARE = 0.8;
+
+/** The server's limits for recorded "not an opt-out" confirmations (csv route). */
+export const MAX_CONFIRMATIONS = 50;
+export const MAX_CONFIRMATION_COLUMN_CHARS = 200;
 
 const TOKENS = new Set(OPT_OUT_TOKENS);
 const tokenOf = (v: string) => v.trim().toLowerCase().replace(/\s+/g, ' ');
 
+/**
+ * G review F-2: words that mark a VALUE as an opt-out status (Mailchimp
+ * "unsubscribed" / "cleaned", Pipedrive "No consent", list-hygiene states).
+ * Matched against `normalizeValueForWords`. One hit anywhere in the column is
+ * enough. Over-matches on purpose ("do not" in a free-text note).
+ */
+const OPT_OUT_VALUE_WORDS: readonly RegExp[] = [
+  /unsubscri/, /opted[ -]?out/, /opt[ -]?out/, /do[ -]not/, /\bdnc\b/, /blacklist/, /blocklist/,
+  /suppress/, /bounced/, /no consent/, /cleaned/,
+];
+
+/** NFKC, diacritics and invisible format characters removed, any dash -> '-', lower-case, single spaces. */
+const normalizeValueForWords = (v: string): string =>
+  v
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/\p{Pd}/gu, '-')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+
 export interface ContactPreferenceBlock {
   sourceField: string;
   /**
-   * 'heading' - the heading reads as an opt-out (or is one of the four names):
-   *             satisfied only by mapping it to one of the four.
-   * 'consent' - the heading reads as consent / opt-in (owner 2026-12-06): the
-   *             FILE is refused whatever the mapping; remove or convert it.
-   * 'values'  - an unmapped column whose values are mostly yes/no.
+   * 'heading'               - the heading reads as an opt-out (or is one of the four names):
+   *                           satisfied only by mapping it to one of the four.
+   * 'consent'               - the heading reads as consent / opt-in (owner 2026-12-06): the
+   *                           FILE is refused whatever the mapping.
+   * 'status_values'         - a value contains an opt-out word but the column is not pure
+   *                           yes/no (a status column): the FILE is refused (F-2).
+   * 'word_values'           - pure yes/no values including an opt-out word ("unsubscribed"):
+   *                           must be mapped to one of the four; no override (F-2).
+   * 'values'                - mostly yes/no values: map to one of the four, or the Q3 override.
+   * 'duplicate_restriction' - two columns feed one restriction (F-1).
+   * 'confirmation_limit'    - the Q3 confirmations exceed the server's limits (F-6).
    */
-  reason: 'heading' | 'consent' | 'values';
+  reason: 'heading' | 'consent' | 'status_values' | 'word_values' | 'values' | 'duplicate_restriction' | 'confirmation_limit';
   /** True ONLY for 'values': the tenant may confirm "this column is not an opt-out". */
   overridable: boolean;
   message: string;
@@ -70,6 +103,28 @@ export function looksLikeYesNoColumn(rows: readonly (readonly string[])[], index
   return filled > 0 && yesNo / filled >= YES_NO_SHARE;
 }
 
+/** The first non-empty value carrying an opt-out word, and whether EVERY non-empty value is a yes/no token. */
+function scanValues(rows: readonly (readonly string[])[], index: number): { wordHit: string | null; allYesNo: boolean } {
+  let wordHit: string | null = null;
+  let allYesNo = true;
+  for (const row of rows) {
+    const v = (row[index] ?? '').trim();
+    if (v === '') continue;
+    if (!TOKENS.has(tokenOf(v))) allYesNo = false;
+    if (wordHit === null) {
+      const n = normalizeValueForWords(v);
+      if (OPT_OUT_VALUE_WORDS.some((w) => w.test(n))) wordHit = v.length > 60 ? `${v.slice(0, 60)}…` : v;
+    }
+    if (wordHit !== null && !allYesNo) break;
+  }
+  return { wordHit, allYesNo };
+}
+
+const quoteList = (names: readonly string[]): string => {
+  const q = names.map((n) => `'${n}'`);
+  return q.length <= 2 ? q.join(' and ') : `${q.slice(0, -1).join(', ')} and ${q[q.length - 1]}`;
+};
+
 /**
  * Every column that blocks Continue, each with a message naming it.
  * `targets` is the tenant's current destination per heading (null = ignored or
@@ -82,6 +137,8 @@ export function contactPreferenceBlocks(
   notOptOut: ReadonlySet<string> = new Set(),
 ): ContactPreferenceBlock[] {
   const blocks: ContactPreferenceBlock[] = [];
+  const byRestriction = new Map<string, string[]>();
+
   parsed.headers.forEach((heading, index) => {
     const target = targets[heading] ?? null;
     const kind = contactPreferenceHeadingKind(heading);
@@ -100,7 +157,23 @@ export function contactPreferenceBlocks(
       return;
     }
 
-    if (target !== null && isContactPreferenceField(target)) return;
+    // F-2: a status column mixing states cannot be read as a yes/no restriction
+    // (the server would refuse every row it reaches), so the FILE is refused.
+    const { wordHit, allYesNo } = scanValues(parsed.rows, index);
+    if (wordHit !== null && !allYesNo) {
+      blocks.push({
+        sourceField: heading,
+        reason: 'status_values',
+        overridable: false,
+        message: `Column '${heading}' contains opt-out statuses (e.g. '${wordHit}'). Convert it to a yes/no opt-out column, then upload again.`,
+      });
+      return;
+    }
+
+    if (target !== null && isContactPreferenceField(target)) {
+      byRestriction.set(target, [...(byRestriction.get(target) ?? []), heading]);
+      return;
+    }
 
     if (kind !== null) {
       blocks.push({
@@ -114,7 +187,18 @@ export function contactPreferenceBlocks(
       return;
     }
 
-    if (target === null && !notOptOut.has(heading) && looksLikeYesNoColumn(parsed.rows, index)) {
+    if (wordHit !== null) {
+      blocks.push({
+        sourceField: heading,
+        reason: 'word_values',
+        overridable: false,
+        message: `Column '${heading}' holds opt-out values (e.g. '${wordHit}'). Map it to one of: ${FOUR}.`,
+      });
+      return;
+    }
+
+    // F-4: applies whatever the column is mapped to, unless it is a restriction.
+    if (!notOptOut.has(heading) && looksLikeYesNoColumn(parsed.rows, index)) {
       blocks.push({
         sourceField: heading,
         reason: 'values',
@@ -125,5 +209,34 @@ export function contactPreferenceBlocks(
       });
     }
   });
+
+  // F-1: one restriction fed by two columns would let the last one win.
+  for (const [target, headings] of byRestriction) {
+    if (headings.length < 2) continue;
+    blocks.push({
+      sourceField: headings.join(' + '),
+      reason: 'duplicate_restriction',
+      overridable: false,
+      message:
+        `Columns ${quoteList(headings)} both point at ${CONTACT_PREFERENCE_LABELS[target] ?? target}. ` +
+        'Map each to its own restriction, or combine them in your file (yes if any says yes), then upload again.',
+    });
+  }
   return blocks;
+}
+
+/**
+ * F-6: the server records at most 50 confirmations of at most 200 characters
+ * each. Over either limit the import is BLOCKED with this message - the list is
+ * never cut silently.
+ */
+export function confirmationLimitProblem(confirmed: readonly string[]): string | null {
+  if (confirmed.length > MAX_CONFIRMATIONS) {
+    return `You confirmed ${confirmed.length} columns as "not an opt-out"; at most ${MAX_CONFIRMATIONS} can be recorded with one import. Remove the extra columns from your file, then upload again.`;
+  }
+  const long = confirmed.find((c) => c.length > MAX_CONFIRMATION_COLUMN_CHARS);
+  if (long !== undefined) {
+    return `A column you confirmed as "not an opt-out" has a name longer than ${MAX_CONFIRMATION_COLUMN_CHARS} characters, so the confirmation cannot be recorded. Shorten the heading, then upload again.`;
+  }
+  return null;
 }

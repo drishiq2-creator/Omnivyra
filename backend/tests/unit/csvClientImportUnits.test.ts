@@ -73,7 +73,8 @@ describe('1b - the wizard guard', () => {
 
   it('control: mapped to the four fields, nothing blocks', () => {
     const blocks = contactPreferenceBlocks(parsed, {
-      Email: 'email', Unsubscribe: 'optOut', DoNotCall: 'phoneOptOut', Flag: 'emailOptOut', Notes: null, optOut: 'optOut',
+      // G review F-1: each restriction fed by ONE column (two on optOut would block).
+      Email: 'email', Unsubscribe: 'optOut', DoNotCall: 'phoneOptOut', Flag: 'emailOptOut', Notes: null, optOut: 'consentWithdrawn',
     });
     expect(blocks).toEqual([]);
   });
@@ -85,11 +86,11 @@ describe('1b - the wizard guard', () => {
     expect(blocks.map((b) => b.sourceField)).toEqual(['Unsubscribe']);
   });
 
-  it('a yes/no column mapped elsewhere is "otherwise mapped" and does not block by value', () => {
+  it('G review F-4: a yes/no column mapped to a NORMAL field still blocks (overridable)', () => {
     const blocks = contactPreferenceBlocks(parsed, {
-      Email: 'email', Unsubscribe: 'optOut', DoNotCall: 'phoneOptOut', Flag: 'companyName', Notes: null, optOut: 'optOut',
+      Email: 'email', Unsubscribe: 'optOut', DoNotCall: 'phoneOptOut', Flag: 'companyName', Notes: null, optOut: 'consentWithdrawn',
     });
-    expect(blocks).toEqual([]);
+    expect(blocks.map((b) => [b.sourceField, b.reason, b.overridable])).toEqual([['Flag', 'values', true]]);
   });
 
 });
@@ -120,7 +121,8 @@ describe('Q1 - a consent / opt-in column refuses the file, whatever it is mapped
     const unmapped = contactPreferenceBlocks(p, {});
     expect(unmapped.map((b) => b.reason)).toEqual(['heading', 'heading', 'heading']);
     expect(contactPreferenceBlocks(p, {
-      'Withdrew Consent': 'consentWithdrawn', 'Consent Revoked': 'consentWithdrawn', 'Consent Withdrawn': 'consentWithdrawn',
+      // one column per restriction (F-1)
+      'Withdrew Consent': 'consentWithdrawn', 'Consent Revoked': 'optOut', 'Consent Withdrawn': 'emailOptOut',
     })).toEqual([]);
   });
 });

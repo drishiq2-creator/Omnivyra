@@ -43,7 +43,12 @@ import {
   submitChunks,
   type SubmitProgress,
 } from '@/lib/prospects/import/submitChunks';
-import { contactPreferenceBlocks } from '@/lib/prospects/import/contactPreferenceGuard';
+import {
+  confirmationLimitProblem,
+  contactPreferenceBlocks,
+  type ContactPreferenceBlock,
+} from '@/lib/prospects/import/contactPreferenceGuard';
+import { isContactPreferenceField } from '@/lib/leadIngestion/contactPreferenceKeys';
 import type { ImportOutcome, MappingProposalResponse } from '@/lib/prospects/import/types';
 import { invalidateLeadIntelligenceReads } from '@/components/lead-intelligence/leadIntelligenceClient';
 import {
@@ -174,6 +179,19 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
         setProposal(response);
         setDecisions((previous) => {
           const seeded = seedDecisions(response);
+          // G review F-4: an AUTO-applied destination is never silently given to
+          // a column the opt-out guard flags (by heading, words or yes/no
+          // values) unless it is one of the four restrictions. Such a column
+          // starts unanswered, so the tenant decides.
+          const p = parsedRef.current;
+          if (p) {
+            const flagged = new Set(contactPreferenceBlocks(p, {}).map((b) => b.sourceField));
+            for (const [field, d] of Object.entries(seeded)) {
+              if (flagged.has(field) && d.target !== null && !isContactPreferenceField(d.target)) {
+                seeded[field] = { target: null, answered: false, keepAsNote: false };
+              }
+            }
+          }
           if (!isRepropose) return seeded;
           // A re-check must never discard an answer the tenant already gave —
           // that is the whole point of asking. Their decisions win.
@@ -311,7 +329,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   );
 
   /** G-2: opt-out-like columns that are not mapped to a restriction. Each blocks Continue. */
-  const optOutBlocks = useMemo(() => {
+  const columnBlocks = useMemo(() => {
     const p = parsedRef.current;
     if (!p || !proposal) return [];
     const targets: Record<string, string | null> = {};
@@ -338,6 +356,14 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       .filter((b) => b.overridable && notOptOut[b.sourceField] === true)
       .map((b) => b.sourceField);
   }, [decisions, proposal, notOptOut]);
+
+  /** Column blocks plus F-6: confirmations over the server's limits block, never truncate. */
+  const optOutBlocks = useMemo((): ContactPreferenceBlock[] => {
+    const limit = confirmationLimitProblem(confirmedNotOptOut);
+    return limit
+      ? [...columnBlocks, { sourceField: '(confirmations)', reason: 'confirmation_limit', overridable: false, message: limit }]
+      : columnBlocks;
+  }, [columnBlocks, confirmedNotOptOut]);
 
   const canContinue =
     fileIsImportable &&
@@ -438,7 +464,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
               .map(({ p, target }) => ({ sourceField: p.sourceField, target, method: decisionMethod(p, target) })),
             // owner Q3: record the uploader's "not an opt-out" confirmations with the import (server limits: 50 x 200)
             ...(confirmedNotOptOut.length > 0
-              ? { notOptOutConfirmations: confirmedNotOptOut.slice(0, 50).map((c) => ({ column: c.slice(0, 200) })) }
+              ? { notOptOutConfirmations: confirmedNotOptOut.map((c) => ({ column: c })) }
               : {}),
           },
         } : {}),
@@ -485,8 +511,15 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
 
   const handleImport = useCallback(() => {
     if (!applied) return;
+    // G review F-7: re-checked at SUBMIT time, not only by the Continue button.
+    if (!canContinue || optOutBlocks.length > 0) {
+      setError(
+        'This file cannot be imported until every opt-out or consent column is resolved. Go back to the mapping and resolve the columns listed there.',
+      );
+      return;
+    }
     void run([...applied.records], [...applied.rowNumbers], null);
-  }, [applied, run]);
+  }, [applied, run, canContinue, optOutBlocks]);
 
   const handleRetry = useCallback(() => {
     const positions = retryPositions(submittedRef.current.length, outcomes);
