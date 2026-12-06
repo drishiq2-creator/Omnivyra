@@ -43,10 +43,7 @@ import {
   submitChunks,
   type SubmitProgress,
 } from '@/lib/prospects/import/submitChunks';
-import {
-  consentPolarityWarnings,
-  contactPreferenceBlocks,
-} from '@/lib/prospects/import/contactPreferenceGuard';
+import { contactPreferenceBlocks } from '@/lib/prospects/import/contactPreferenceGuard';
 import type { ImportOutcome, MappingProposalResponse } from '@/lib/prospects/import/types';
 import { invalidateLeadIntelligenceReads } from '@/components/lead-intelligence/leadIntelligenceClient';
 import {
@@ -108,6 +105,14 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   const [availability, setAvailability] = useState<ImportAvailability | 'checking'>('checking');
   const [availabilityAttempt, setAvailabilityAttempt] = useState(0);
   const [error, setError] = useState<string | null>(null);
+
+  /**
+   * Owner Q3: columns the tenant confirmed are NOT an opt-out. Clears only a
+   * yes/no VALUE block, never a heading or consent block. Kept client-side:
+   * the ingestion route has no field that persists it (parseSubmittedMapping
+   * reads only schemaFingerprint / profileId / fields).
+   */
+  const [notOptOut, setNotOptOut] = useState<Record<string, true>>({});
 
   const [rememberMapping, setRememberMapping] = useState(false);
   const [profileSaveNote, setProfileSaveNote] = useState<string | null>(null);
@@ -205,6 +210,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       setTransportError(null);
       setAborted(false);
       setProfileSaveNote(null);
+      setNotOptOut({});
       void propose(result.parsed.headers, result.samples, false);
     },
     [propose],
@@ -310,16 +316,28 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
     if (!p || !proposal) return [];
     const targets: Record<string, string | null> = {};
     for (const [field, d] of Object.entries(decisions)) targets[field] = d.target;
-    return contactPreferenceBlocks(p, targets);
-  }, [decisions, proposal]);
+    return contactPreferenceBlocks(p, targets, new Set(Object.keys(notOptOut)));
+  }, [decisions, proposal, notOptOut]);
 
-  const polarityWarnings = useMemo(() => {
+  const setColumnNotOptOut = useCallback((sourceField: string, confirmed: boolean) => {
+    setNotOptOut((current) => {
+      const next = { ...current };
+      if (confirmed) next[sourceField] = true;
+      else delete next[sourceField];
+      return next;
+    });
+  }, []);
+
+  /** The confirmations that still matter: columns that WOULD be value-blocked without them. */
+  const confirmedNotOptOut = useMemo(() => {
     const p = parsedRef.current;
-    if (!p) return [];
+    if (!p || !proposal) return [];
     const targets: Record<string, string | null> = {};
     for (const [field, d] of Object.entries(decisions)) targets[field] = d.target;
-    return consentPolarityWarnings(p.headers, targets);
-  }, [decisions]);
+    return contactPreferenceBlocks(p, targets)
+      .filter((b) => b.overridable && notOptOut[b.sourceField] === true)
+      .map((b) => b.sourceField);
+  }, [decisions, proposal, notOptOut]);
 
   const canContinue =
     fileIsImportable &&
@@ -485,6 +503,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
     submittedRef.current = [];
     rowNumbersRef.current = [];
     setUnknownCount(0);
+    setNotOptOut({});
     setPhase('choose');
     setFileName('');
     setSamples({});
@@ -583,7 +602,8 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           unansweredCount={unansweredCount}
           canContinue={canContinue}
           optOutBlocks={optOutBlocks}
-          polarityWarnings={polarityWarnings}
+          notOptOutColumns={confirmedNotOptOut}
+          onConfirmNotOptOut={setColumnNotOptOut}
           rowIssues={applied.rowIssues}
           reproposing={reproposing}
           onDecision={setDecision}
@@ -600,6 +620,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           mappedTargets={mappedTargets}
           allowedTargets={proposal.allowedTargets}
           notedFields={applied.notedFields}
+          notOptOutColumns={confirmedNotOptOut}
           fileName={fileName}
           running={running}
           progress={progress}

@@ -61,7 +61,8 @@ export default function MappingStep({
   unansweredCount,
   canContinue,
   optOutBlocks = [],
-  polarityWarnings = [],
+  notOptOutColumns = [],
+  onConfirmNotOptOut,
   rowIssues = [],
   reproposing,
   onDecision,
@@ -84,8 +85,9 @@ export default function MappingStep({
   canContinue: boolean;
   /** G-2: opt-out-like columns not mapped to a restriction. Each blocks Continue. */
   optOutBlocks?: readonly ContactPreferenceBlock[];
-  /** G-2: consent / opt-in columns mapped to a restriction, which read backwards. */
-  polarityWarnings?: readonly string[];
+  /** Owner Q3: value-detected columns the tenant confirmed are not opt-outs. */
+  notOptOutColumns?: readonly string[];
+  onConfirmNotOptOut?: (sourceField: string, confirmed: boolean) => void;
   /** Per-row problems, named by file row number. */
   rowIssues?: readonly RowIssue[];
   reproposing: boolean;
@@ -322,14 +324,6 @@ export default function MappingStep({
         </div>
       </div>
 
-      {polarityWarnings.length > 0 ? (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900" data-testid="consent-polarity-warnings">
-          {polarityWarnings.map((w) => (
-            <p key={w}>{w}</p>
-          ))}
-        </div>
-      ) : null}
-
       {optOutBlocks.length > 0 ? (
         <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4" data-testid="opt-out-blocks">
           <p className="text-sm font-semibold text-rose-800">
@@ -337,9 +331,40 @@ export default function MappingStep({
           </p>
           <ul className="mt-2 space-y-1 text-sm text-rose-700">
             {optOutBlocks.map((b) => (
-              <li key={b.sourceField}>{b.message}</li>
+              <li key={b.sourceField}>
+                {b.message}
+                {/* Owner Q3: ONLY a yes/no VALUE detection can be overridden -
+                    never a heading match, an exact field name or consent. */}
+                {b.overridable && onConfirmNotOptOut ? (
+                  <label className="mt-1 flex items-center gap-2 text-xs font-medium text-rose-800">
+                    <input
+                      type="checkbox"
+                      aria-label={`Column '${b.sourceField}' is not an opt-out`}
+                      checked={false}
+                      onChange={(e) => onConfirmNotOptOut(b.sourceField, e.target.checked)}
+                    />
+                    This column is not an opt-out
+                  </label>
+                ) : null}
+              </li>
             ))}
           </ul>
+        </div>
+      ) : null}
+
+      {notOptOutColumns.length > 0 ? (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900" data-testid="not-opt-out-confirmed">
+          {notOptOutColumns.map((field) => (
+            <label key={field} className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                aria-label={`Column '${field}' is not an opt-out`}
+                checked
+                onChange={(e) => onConfirmNotOptOut?.(field, e.target.checked)}
+              />
+              You confirmed column &apos;{field}&apos; is not an opt-out.
+            </label>
+          ))}
         </div>
       ) : null}
 

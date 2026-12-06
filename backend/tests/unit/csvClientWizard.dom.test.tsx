@@ -230,7 +230,7 @@ describe('1 - an opt-out column is never dropped', () => {
     expect(continueButton()).toBeEnabled();
   });
 
-  it('a consent column mapped to a restriction shows the polarity warning', async () => {
+  it('Q1: a consent column blocks even when mapped to a restriction, with no override', async () => {
     const text = ['Email,GDPR Consent', 'ada@example.com,yes'].join('\n');
     requestMappingProposal.mockResolvedValue(proposalFor([confident('Email', 'email', 'lowercase_email'), unmapped('GDPR Consent')]));
     await upload(text);
@@ -238,8 +238,41 @@ describe('1 - an opt-out column is never dropped', () => {
     await act(async () => {
       fireEvent.change(screen.getByLabelText('Destination for GDPR Consent'), { target: { value: 'consentWithdrawn' } });
     });
+    expect(continueButton()).toBeDisabled();
+    expect(screen.getByTestId('opt-out-blocks')).toHaveTextContent(
+      "Column 'GDPR Consent' records consent (the opposite of an opt-out). Remove it or convert it to an opt-out column (yes = do not contact), then upload again.",
+    );
+    expect(screen.queryByRole('checkbox', { name: /not an opt-out/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('consent-polarity-warnings')).not.toBeInTheDocument();
+  });
+
+  it('Q3: a VALUE-detected column can be confirmed "not an opt-out", which unblocks Continue and imports without it', async () => {
+    const text = ['Email,Flag', 'ada@example.com,Y', 'grace@navy.mil,N'].join('\n');
+    requestMappingProposal.mockResolvedValue(proposalFor([confident('Email', 'email', 'lowercase_email'), unmapped('Flag')]));
+    await upload(text);
+    expect(continueButton()).toBeDisabled();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('checkbox', { name: "Column 'Flag' is not an opt-out" }));
+    });
     await waitFor(() => expect(continueButton()).toBeEnabled());
-    expect(screen.getByTestId('consent-polarity-warnings')).toHaveTextContent(/backwards/);
+    await act(async () => { fireEvent.click(continueButton()); });
+    await waitFor(() => expect(screen.getByText(/Ready to import/i)).toBeInTheDocument());
+    expect(screen.getByTestId('not-opt-out-confirmations')).toHaveTextContent(/Flag/);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Import 2 records$/ })); });
+    await waitFor(() => expect(submitChunks).toHaveBeenCalledTimes(1));
+    expect(submitChunks.mock.calls[0][0].records).toEqual([{ email: 'ada@example.com' }, { email: 'grace@navy.mil' }]);
+  });
+
+  it('Q3: a HEADING-matched opt-out column and an exact field name have NO override', async () => {
+    const text = ['Email,Unsubscribe,optOut', 'ada@example.com,yes,no'].join('\n');
+    requestMappingProposal.mockResolvedValue(
+      proposalFor([confident('Email', 'email', 'lowercase_email'), unmapped('Unsubscribe'), unmapped('optOut')]),
+    );
+    await upload(text);
+    expect(continueButton()).toBeDisabled();
+    expect(screen.getByTestId('opt-out-blocks')).toHaveTextContent(/Unsubscribe/);
+    expect(screen.getByTestId('opt-out-blocks')).toHaveTextContent(/optOut/);
+    expect(screen.queryByRole('checkbox', { name: /not an opt-out/i })).not.toBeInTheDocument();
   });
 });
 

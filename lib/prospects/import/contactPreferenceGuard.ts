@@ -44,7 +44,16 @@ const tokenOf = (v: string) => v.trim().toLowerCase().replace(/\s+/g, ' ');
 
 export interface ContactPreferenceBlock {
   sourceField: string;
-  reason: 'heading' | 'values';
+  /**
+   * 'heading' - the heading reads as an opt-out (or is one of the four names):
+   *             satisfied only by mapping it to one of the four.
+   * 'consent' - the heading reads as consent / opt-in (owner 2026-12-06): the
+   *             FILE is refused whatever the mapping; remove or convert it.
+   * 'values'  - an unmapped column whose values are mostly yes/no.
+   */
+  reason: 'heading' | 'consent' | 'values';
+  /** True ONLY for 'values': the tenant may confirm "this column is not an opt-out". */
+  overridable: boolean;
   message: string;
 }
 
@@ -64,59 +73,57 @@ export function looksLikeYesNoColumn(rows: readonly (readonly string[])[], index
 /**
  * Every column that blocks Continue, each with a message naming it.
  * `targets` is the tenant's current destination per heading (null = ignored or
- * kept as a note).
+ * kept as a note). `notOptOut` holds the headings the tenant confirmed are NOT
+ * an opt-out; it can clear a 'values' block and nothing else.
  */
 export function contactPreferenceBlocks(
   parsed: { headers: readonly string[]; rows: readonly (readonly string[])[] },
   targets: Readonly<Record<string, string | null | undefined>>,
+  notOptOut: ReadonlySet<string> = new Set(),
 ): ContactPreferenceBlock[] {
   const blocks: ContactPreferenceBlock[] = [];
   parsed.headers.forEach((heading, index) => {
     const target = targets[heading] ?? null;
+    const kind = contactPreferenceHeadingKind(heading);
+
+    // Owner Q1: consent reads the opposite way to an opt-out and has no field
+    // of its own, so it is not mappable at all - not even to the four.
+    if (kind === 'consent') {
+      blocks.push({
+        sourceField: heading,
+        reason: 'consent',
+        overridable: false,
+        message:
+          `Column '${heading}' records consent (the opposite of an opt-out). Remove it or convert it to an ` +
+          'opt-out column (yes = do not contact), then upload again.',
+      });
+      return;
+    }
+
     if (target !== null && isContactPreferenceField(target)) return;
 
-    if (contactPreferenceHeadingKind(heading) !== null) {
+    if (kind !== null) {
       blocks.push({
         sourceField: heading,
         reason: 'heading',
+        overridable: false,
         message:
-          `Column '${heading}' may be an opt-out or consent column. Map it to one of: ${FOUR}. ` +
+          `Column '${heading}' may be an opt-out column. Map it to one of: ${FOUR}. ` +
           'It cannot be ignored or kept as a note: dropping it would import people who opted out as contactable.',
       });
       return;
     }
 
-    if (target === null && looksLikeYesNoColumn(parsed.rows, index)) {
+    if (target === null && !notOptOut.has(heading) && looksLikeYesNoColumn(parsed.rows, index)) {
       blocks.push({
         sourceField: heading,
         reason: 'values',
+        overridable: true,
         message:
           `Column '${heading}' holds yes/no values, so it may be an opt-out. Map it to one of: ${FOUR}, ` +
-          'or remove the column from your file and upload it again.',
+          'remove the column from your file and upload it again, or confirm below that it is not an opt-out.',
       });
     }
   });
   return blocks;
-}
-
-/**
- * A consent / opt-in heading that IS mapped to a restriction reads the other
- * way round: "consent = no" means opted out, but "no" is read as "no
- * restriction". Named so the tenant can check before importing.
- */
-export function consentPolarityWarnings(
-  headers: readonly string[],
-  targets: Readonly<Record<string, string | null | undefined>>,
-): string[] {
-  return headers
-    .filter((h) => contactPreferenceHeadingKind(h) === 'consent')
-    .filter((h) => {
-      const t = targets[h] ?? null;
-      return t !== null && isContactPreferenceField(t);
-    })
-    .map(
-      (h) =>
-        `Column '${h}' looks like a consent or opt-in column. These fields read "yes" as OPTED OUT. ` +
-        `If '${h}' = yes means the person agreed to be contacted, the values are backwards: invert them in your file first.`,
-    );
 }

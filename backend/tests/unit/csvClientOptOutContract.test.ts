@@ -23,7 +23,8 @@ import { proposeFieldMappings } from '../../services/leadMapping/mappingEngine';
 const CORPUS = [
   'Unsubscribe', 'Unsubscribed', 'opt_out', 'OptOut', 'Opt-Out', 'Opted Out', 'HasOptedOutOfEmail',
   'DoNotEmail', 'DoNotCall', 'do_not_contact', 'DNC', 'Email Opt Out', 'Consent Withdrawn',
-  'GDPR_Consent', 'marketing_consent', 'email_opt_in', 'OptIn',
+  'GDPR_Consent', 'marketing_consent', 'email_opt_in', 'OptIn', 'Opted In', 'Permission to contact',
+  'Withdrew Consent', 'Consent Revoked',
   'optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn',
   'Email', 'Phone', 'Company', 'Notes', 'Status', 'TodoNotes',
 ];
@@ -53,6 +54,17 @@ describe('one key screen for client and server', () => {
     // Vacuity guard: the corpus exercises both outcomes.
     expect(flagged).toBeGreaterThan(10);
     expect(CORPUS.filter((h) => shared.contactPreferenceHeadingKind(h) === null).length).toBeGreaterThan(3);
+  });
+});
+
+describe('owner Q1: consent vs withdrawal headings', () => {
+  it('consent / opt-in / permission headings screen as consent; withdrawals as opt-out', () => {
+    for (const h of ['GDPR Consent', 'Marketing Consent', 'Opted In', 'opt-in', 'Permission to contact']) {
+      expect(shared.contactPreferenceHeadingKind(h)).toBe('consent');
+    }
+    for (const h of ['Withdrew Consent', 'Consent Revoked', 'Consent Withdrawn']) {
+      expect(shared.contactPreferenceHeadingKind(h)).toBe('opt_out');
+    }
   });
 });
 

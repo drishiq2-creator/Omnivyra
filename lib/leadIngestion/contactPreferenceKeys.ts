@@ -27,7 +27,12 @@ export type ContactPreferenceField = (typeof CONTACT_PREFERENCE_FIELDS)[number];
  * standard Salesforce / Dynamics DoNotCall, DoNotEmail, DoNotPhone,
  * DoNotBulkEmail and donotsms (and do_not_contact).
  */
-const OPT_OUT_KEY_FRAGMENTS = ['optout', 'optedout', 'unsubscribe', 'donot', 'consentwithdrawn', 'dnc'] as const;
+const OPT_OUT_KEY_FRAGMENTS = [
+  'optout', 'optedout', 'unsubscribe', 'donot', 'consentwithdrawn', 'dnc',
+  // Owner 2026-12-06: a WITHDRAWAL of consent is an opt-out (checked before the
+  // consent fragments below, which would otherwise claim it).
+  'withdrewconsent', 'consentrevoked',
+] as const;
 
 /**
  * G-2 (delta, SAFE DEFAULT pending an owner decision) - INVERTED-POLARITY keys:
@@ -36,7 +41,7 @@ const OPT_OUT_KEY_FRAGMENTS = ['optout', 'optedout', 'unsubscribe', 'donot', 'co
  * consent and cannot read it as an opt-out either, so such a key is refused
  * rather than ignored. Over-blocks on purpose; the owner may relax it.
  */
-const CONSENT_KEY_FRAGMENTS = ['consent', 'optin'] as const;
+const CONSENT_KEY_FRAGMENTS = ['consent', 'optin', 'optedin', 'permission'] as const;
 
 /** Lower-case, with spaces, '_', '-', '.' and '/' removed: Opt.Out, opt/out and opt_out all read 'optout'. */
 export const normalizeKeyForScreen = (key: string): string => key.toLowerCase().replace(/[\s_\-./]+/g, '');
