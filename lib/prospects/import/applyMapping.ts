@@ -115,8 +115,8 @@ export interface RowIssue {
     /** Nothing in the row could be used, so it is not sent at all. */
     | 'not_sent'
     /**
-     * G review F-1: two columns feeding ONE restriction disagree (one says
-     * opted out, the other not). The row is NOT sent - never last-wins.
+     * G review F-1 / G-C C-3: two columns feeding ONE restriction disagree (one
+     * says opted out, the other not). The row is NOT SENT - never last-wins.
      */
     | 'opt_out_conflict';
   sourceField?: string;
@@ -639,7 +639,7 @@ export function describeRowIssue(issue: RowIssue): string {
     case 'no_identity':
       return `Row ${issue.row} will be rejected: no usable identity (needs an email, a phone or your reference)`;
     case 'opt_out_conflict':
-      return `Row ${issue.row} will be rejected: '${issue.sourceField ?? ''}' and '${issue.otherSourceField ?? ''}' disagree about ${
+      return `Row ${issue.row} will not be sent: '${issue.sourceField ?? ''}' and '${issue.otherSourceField ?? ''}' disagree about ${
         CONTACT_PREFERENCE_LABELS[issue.target ?? ''] ?? issue.target
       }`;
     case 'opt_out_unreadable':

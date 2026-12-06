@@ -47,6 +47,12 @@ const OPT_OUT_KEY_FRAGMENTS = [
   'disiscritt', 'noncontattare',
   'descadastr', 'naocontatar',
   'afgemeld', 'uitgeschreven', 'nietbenaderen',
+  // G-C C-2 (2026-12-06), trivially safe heading additions: zh, ja, ru, and the
+  // "no entry" emoji. KNOWN LIMIT (not in launch scope): other non-Latin
+  // scripts and emoji headings are NOT recognised, and non-English VALUES
+  // (是 / 否, да / нет, ja / nein) are not yes/no tokens - the server's
+  // parseOptOutValue is English-only, so such values are forecast as rejected.
+  '退订', '取消订阅', '配信停止', '受信拒否', 'отписк', '🚫',
 ] as const;
 
 /**
@@ -61,25 +67,40 @@ const OPT_OUT_EXACT_KEYS: ReadonlySet<string> = new Set(['remove', 'removed', 'r
  * a consent or opt-in field (GDPR_Consent, marketing_consent, email_opt_in,
  * OptIn) whose FALSE means "opted out". This import never reads a value as
  * consent and cannot read it as an opt-out either, so such a key is refused
- * rather than ignored. Over-blocks on purpose; the owner may relax it.
+ * rather than ignored.
  *
- * G review F-3: Shopify AcceptsEmailMarketing, Subscribed, Email Subscription,
- * Contactable, GDPR.
+ * OWNER C-1b (2026-12-06, "tighten it"): a consent heading must carry a
+ * contact / marketing meaning. Three tiers:
+ *   - inherently consent (no channel needed): consent, opt-in, opted-in, gdpr,
+ *     contactable - and a bare "Subscribed" / "IsSubscribed";
+ *   - consent only NEXT TO A CHANNEL word: accepts, subscribed, subscription,
+ *     allow(ed), permission ("Email subscription", "SMS subscribed", "Accepts
+ *     email marketing", "Marketing permission"; NOT "Subscription Plan",
+ *     "Plan subscribed", "Accepts Terms", "Permissions");
+ *   - never consent when the heading names METADATA about it: a date or time,
+ *     a plan / tier / level, a domain, a count, a URL or a source ("Opt-in
+ *     date", "Opt in at", "Subscription Start Date", "Allowed Email Domains").
  */
-const CONSENT_KEY_FRAGMENTS = [
-  'consent', 'optin', 'optedin',
-  'accepts', 'subscribed', 'subscription', 'gdpr', 'contactable',
+const CONSENT_INHERENT_FRAGMENTS = ['consent', 'optin', 'optedin', 'gdpr', 'contactable'] as const;
+const CONSENT_EXACT_KEYS: ReadonlySet<string> = new Set(['subscribed', 'issubscribed']);
+const CONSENT_CHANNEL_FRAGMENTS = ['accepts', 'subscribed', 'subscription', 'allow', 'permission'] as const;
+const CONSENT_CHANNELS = [
+  'contact', 'email', 'mail', 'marketing', 'sms', 'text', 'call', 'phone', 'newsletter', 'whatsapp', 'push', 'promo',
+] as const;
+const CONSENT_METADATA_WORDS = [
+  'date', 'time', 'timestamp', 'domain', 'plan', 'tier', 'level', 'count', 'version', 'url', 'source',
 ] as const;
 
-/** 'allow' / 'allowed' is consent only next to a channel word (AllowEmail, allow_marketing, sms_allowed). */
-const ALLOW_CHANNELS = ['contact', 'email', 'marketing', 'sms', 'call'] as const;
-
-/**
- * G review S-8: 'permission' is consent only next to a channel word (Marketing
- * permission, Permission to contact, email_permission) - a bare "Permissions" or
- * "Permission Level" column is an access-rights column, not consent.
- */
-const PERMISSION_CHANNELS = ['contact', 'email', 'mail', 'marketing', 'sms', 'call', 'phone', 'newsletter'] as const;
+/** C-1b: the consent tiers above, on an already-normalised key that is not an opt-out. */
+function isConsentKey(normalized: string): boolean {
+  if (CONSENT_METADATA_WORDS.some((w) => normalized.includes(w)) || normalized.endsWith('at')) return false;
+  if (CONSENT_EXACT_KEYS.has(normalized)) return true;
+  if (CONSENT_INHERENT_FRAGMENTS.some((f) => normalized.includes(f))) return true;
+  return (
+    CONSENT_CHANNEL_FRAGMENTS.some((f) => normalized.includes(f)) &&
+    CONSENT_CHANNELS.some((c) => normalized.includes(c))
+  );
+}
 
 /**
  * The screen's key normaliser. Compatibility-normalised with diacritics removed
@@ -109,9 +130,7 @@ export function screenContactPreferenceKey(key: string): 'opt_out' | 'consent' |
   const normalized = normalizeKeyForScreen(key);
   if (OPT_OUT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return 'opt_out';
   if (OPT_OUT_EXACT_KEYS.has(normalized)) return 'opt_out';
-  if (CONSENT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return 'consent';
-  if (normalized.includes('allow') && ALLOW_CHANNELS.some((c) => normalized.includes(c))) return 'consent';
-  if (normalized.includes('permission') && PERMISSION_CHANNELS.some((c) => normalized.includes(c))) return 'consent';
+  if (isConsentKey(normalized)) return 'consent';
   return null;
 }
 

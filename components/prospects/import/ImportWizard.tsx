@@ -681,6 +681,10 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           transportError={transportError}
           unknownCount={unknownCount}
           rowNumbers={rowNumbersRef.current}
+          withheldRows={(applied?.rowIssues ?? [])
+            .filter((i) => i.kind === 'opt_out_conflict')
+            .map((i) => ({ row: i.row, reason: 'conflicting_opt_out' as const }))
+            .filter((w, k, all) => all.findIndex((x) => x.row === w.row) === k)}
           aborted={aborted}
           profileSaveNote={profileSaveNote}
           excludedRows={parsedRef.current?.excludedRows ?? 0}

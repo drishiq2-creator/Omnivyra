@@ -40,11 +40,11 @@ describe('F-1 - two columns mapped to the same restriction', () => {
       columns: [col('Email', 'email', 'lowercase_email', 'email'), col('A', 'optOut'), col('B', 'optOut')],
     });
 
-  it.each([['yes', 'no'], ['no', 'yes'], ['1', 'false']])('applyMapping: %s vs %s disagree -> the row is rejected (not sent), never last-wins', (a, b) => {
+  it.each([['yes', 'no'], ['no', 'yes'], ['1', 'false']])('applyMapping: %s vs %s disagree -> the row is withheld (not sent), never last-wins', (a, b) => {
     const out = apply(a, b);
     expect(out.records).toEqual([]);
     expect(out.rowIssues.map(describeRowIssue)).toContain(
-      "Row 2 will be rejected: 'A' and 'B' disagree about Opted out (all channels)",
+      "Row 2 will not be sent: 'A' and 'B' disagree about Opted out (all channels)",
     );
   });
 
