@@ -12,7 +12,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 /** The signed-in user's companies and name, from Omnivyra's own session (null outside the provider, e.g. a test). */
 function useTrustedIdentity(): {
   companies: ReadonlyArray<{ company_id: string; name: string }>; userId: string | null; userName: string;
-  selectedCompanyId: string; userRole: string | null;
+  selectedCompanyId: string; userRole: string | null; serverUserId: string | null;
 } | null {
   try {
     // eslint-disable-next-line react-hooks/rules-of-hooks
@@ -20,6 +20,8 @@ function useTrustedIdentity(): {
     return {
       companies: ctx.companies ?? [], userId: ctx.user?.userId ?? null, userName: ctx.userName ?? '',
       selectedCompanyId: ctx.selectedCompanyId ?? '', userRole: ctx.userRole ?? null,
+      // the #503 F-1 rule: only a server-supplied user id keys the auto-reconnect stop
+      serverUserId: ctx.user?.userIdSource === 'server' ? ctx.user.userId ?? null : null,
     };
   } catch {
     return null;
@@ -203,7 +205,7 @@ export function ExtensionStatusPanel({
   const handleConnect = async () => {
     if (!onConnect) return;
     // An explicit Connect for the selected company ends the post-revoke "no automatic reconnect" (G F-W2).
-    if (trusted?.selectedCompanyId) clearExtensionAutoPairSuppression(trusted.userId, trusted.selectedCompanyId);
+    if (trusted?.selectedCompanyId) clearExtensionAutoPairSuppression(trusted.serverUserId, trusted.selectedCompanyId);
     setConnectError(null);
     setCooldownUntil(null);
     try {
@@ -230,7 +232,7 @@ export function ExtensionStatusPanel({
   // Owner 2026-12-06 (G F-W2 / D-2, "stop auto-reconnect", whole browser): a revoke the SERVER CONFIRMED that covers
   // MY LinkedIn Engagement sessions (scope self, or the whole company, or me chosen by name; product LinkedIn Engagement
   // or both) stops automatic pairing in this browser for me and THAT company, until Connect extension is pressed.
-  const myUserId = trusted?.userId ?? null;
+  const myUserId = trusted?.serverUserId ?? null;
   const onRevoked = (r: { companyId: string; scope: string; product: string; userId?: string }) => {
     if (r.product === 'salesnav' || !myUserId) return;
     const coversMe = r.scope === 'self' || r.scope === 'company' || (r.scope === 'user' && r.userId === myUserId);

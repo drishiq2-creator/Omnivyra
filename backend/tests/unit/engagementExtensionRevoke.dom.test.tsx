@@ -34,7 +34,7 @@ const base = {
 };
 const res = (body: unknown, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const ctx = (over: Record<string, unknown> = {}) => ({
-  companies: [{ company_id: COMPANY, name: 'Omnivyra' }], selectedCompanyId: COMPANY, user: { userId: 'u1' },
+  companies: [{ company_id: COMPANY, name: 'Omnivyra' }], selectedCompanyId: COMPANY, user: { userId: 'u1', userIdSource: 'server' },
   userName: 'K', userRole: 'CONTENT_CREATOR', ...over,
 });
 
@@ -264,5 +264,39 @@ describe('G delta 2: which confirmed revokes stop auto-reconnect (W1-W4), and on
     await confirmAndWait();
     expect(screen.getByTestId('revoke-result')).toHaveAttribute('role', 'alert');
     expect(suppressed()).toBe(false);
+  });
+});
+
+describe('CT delta: L-2 the flag lands on the REVOKED company; L-1 only a server-supplied user id', () => {
+  beforeEach(() => { window.localStorage.clear(); });
+
+  it('L-2: confirm for A, switch to B, the server answers 200 -> ONLY A is flagged', async () => {
+    let finish: (v: unknown) => void = () => undefined;
+    mockApiFetch.mockImplementation((url: string) => (url === '/api/extension-sessions/revoke'
+      ? new Promise((r) => { finish = r; }) : Promise.resolve(res({ users: [] }))));
+    mockCompanyCtx.value = twoCompanies(COMPANY);
+    const { rerender } = render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-self'));
+    fireEvent.click(screen.getByTestId('revoke-confirm'));
+    await waitFor(() => expect(revokePosts()).toHaveLength(1));
+    mockCompanyCtx.value = twoCompanies(COMPANY_B);
+    rerender(<ExtensionStatusPanel {...base} />);
+    finish(res({ success: true, scope: 'self', revoked_before: '2026-12-06T04:00:00.000Z' }));
+    await screen.findByTestId('revoke-carried');
+    expect(suppression.isExtensionAutoPairSuppressed('u1', COMPANY)).toBe(true);
+    expect(suppression.isExtensionAutoPairSuppressed('u1', COMPANY_B)).toBe(false);
+  });
+
+  it.each(['auth_fallback', 'legacy', undefined])('L-1: user id source %s -> a confirmed self revoke sets NO flag', async (source) => {
+    mockApiFetch.mockImplementation(async (url: string) => (url === '/api/extension-sessions/revoke'
+      ? res({ success: true, scope: 'self', revoked_before: '2026-12-06T04:00:00.000Z' }) : res({ users: [] })));
+    mockCompanyCtx.value = ctx({ user: { userId: 'u1', userIdSource: source } });
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-self'));
+    fireEvent.click(screen.getByTestId('revoke-confirm'));
+    await waitFor(() => expect(screen.getByTestId('revoke-result')).toHaveAttribute('role', 'status'));
+    expect(window.localStorage.length).toBe(0);
   });
 });

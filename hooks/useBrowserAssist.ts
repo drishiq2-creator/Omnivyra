@@ -27,11 +27,15 @@ import { PairingRefusalError } from '@/hooks/extensionPairingRefusal';
 import { isExtensionAutoPairSuppressed } from '@/lib/extensionAutoPairSuppression';
 import { useCompanyContext } from '@/components/CompanyContext';
 
-/** The signed-in Omnivyra user's id from the page's own session; null outside the provider (e.g. a hook test). */
+/**
+ * The signed-in Omnivyra user's id from the page's own session, ONLY when the server supplied it (userIdSource
+ * 'server', the #503 F-1 rule); null otherwise and outside the provider (e.g. a hook test) - then nothing is suppressed.
+ */
 function useSignedInUserIdSafe(): string | null {
   try {
     // eslint-disable-next-line react-hooks/rules-of-hooks
-    return useCompanyContext().user?.userId ?? null;
+    const u = useCompanyContext().user;
+    return u?.userIdSource === 'server' ? u.userId ?? null : null;
   } catch {
     return null;
   }

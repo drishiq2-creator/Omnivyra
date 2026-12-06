@@ -40,7 +40,7 @@ function harness(organizationId: string, authenticate: jest.Mock) {
   });
 }
 
-beforeEach(() => { window.localStorage.clear(); mockCompanyCtx.value = { user: { userId: 'u1' } }; });
+beforeEach(() => { window.localStorage.clear(); mockCompanyCtx.value = { user: { userId: 'u1', userIdSource: 'server' } }; });
 
 describe('auto-pairing after a self-revoke on this page', () => {
   it('CONTROL: signed out and nothing suppressed = the page pairs automatically', async () => {
@@ -79,7 +79,15 @@ describe('auto-pairing after a self-revoke on this page', () => {
 
   it('D-3: another person signed in on this browser is NOT affected by my suppression', async () => {
     suppression.suppressExtensionAutoPair('u1', COMPANY);
-    mockCompanyCtx.value = { user: { userId: 'u2' } };
+    mockCompanyCtx.value = { user: { userId: 'u2', userIdSource: 'server' } };
+    const authenticate = jest.fn(async () => ({ success: true }));
+    harness(COMPANY, authenticate);
+    await waitFor(() => expect(authenticate).toHaveBeenCalledTimes(1));
+  });
+
+  it.each(['auth_fallback', 'legacy'])('L-1: a %s user id is never used to suppress (the page pairs as before)', async (source) => {
+    suppression.suppressExtensionAutoPair('u1', COMPANY);
+    mockCompanyCtx.value = { user: { userId: 'u1', userIdSource: source } };
     const authenticate = jest.fn(async () => ({ success: true }));
     harness(COMPANY, authenticate);
     await waitFor(() => expect(authenticate).toHaveBeenCalledTimes(1));
