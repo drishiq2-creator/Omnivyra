@@ -153,3 +153,20 @@ describe('C-14: sent_unverified -> sent_unconfirmed (amber "posted but not confi
     expect(outcome.classifyReplyResponse(200, { success: false, status: 'sent_unverified' })).toBe('outcome_unknown');
   });
 });
+
+// G D11 C-27 / K4 + C-26: the client classification of 409 IDEMPOTENCY_KEY_REUSED
+describe('K4: 409 IDEMPOTENCY_KEY_REUSED is never outcome_unknown (which would keep the key and 409 forever)', () => {
+  it('prior_posted:true -> already_posted (amber, renew + clear: the reply exists)', () => {
+    expect(outcome.classifyReplyResponse(409, { code: 'IDEMPOTENCY_KEY_REUSED', prior_posted: true })).toBe('already_posted');
+    expect(outcome.replyDraftDisposition('already_posted')).toEqual({ renewKey: true, clearText: true });
+  });
+  it('prior_posted:false / absent -> failed (red, renew: nothing was sent under the new text)', () => {
+    expect(outcome.classifyReplyResponse(409, { code: 'IDEMPOTENCY_KEY_REUSED', prior_posted: false })).toBe('failed');
+    expect(outcome.classifyReplyResponse(409, { code: 'IDEMPOTENCY_KEY_REUSED' })).toBe('failed');
+  });
+  it('neither is ever outcome_unknown', () => {
+    for (const b of [{ code: 'IDEMPOTENCY_KEY_REUSED' }, { code: 'IDEMPOTENCY_KEY_REUSED', prior_posted: true }]) {
+      expect(outcome.classifyReplyResponse(409, b)).not.toBe('outcome_unknown');
+    }
+  });
+});

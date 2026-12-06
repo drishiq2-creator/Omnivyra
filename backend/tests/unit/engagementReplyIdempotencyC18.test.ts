@@ -355,3 +355,33 @@ describe('C-25: a key reused for a different text is refused, never replayed', (
     expect(res.body).toMatchObject({ status: 'executed', replayed: true });
   });
 });
+
+// G D11 C-26: an OPERATOR EDIT (community-ai/actions/execute.ts executing the row with an edited final_text) must not turn
+// the user's resend of the ORIGINAL draft into KEY_REUSED -> renew -> a second public reply (G's probe).
+describe('C-26: the same draft matches final_text OR suggested_text; KEY_REUSED never invites a duplicate', () => {
+  it('G probe: prior EXECUTED, operator-edited final_text, original suggested_text = the resend -> 200 replay, no call', async () => {
+    db.community_ai_actions.push(row({ status: 'executed', final_text: 'Edited by the operator', suggested_text: TEXT }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ status: 'executed', replayed: true });
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+  it('neither text matches, prior EXECUTED (posted) -> 409 IDEMPOTENCY_KEY_REUSED with prior_posted:true (already-posted semantics), no call', async () => {
+    db.community_ai_actions.push(row({ status: 'executed', final_text: 'Edited', suggested_text: 'Other draft' }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED', prior_posted: true });
+    expect(res.body.error).not.toMatch(/send again/i);
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+  it('neither matches, prior UNKNOWN (pending, may be in flight) -> KEY_REUSED with prior_posted:true', async () => {
+    db.community_ai_actions.push(row({ status: 'pending', final_text: 'Edited', suggested_text: 'Other draft' }));
+    expect((await send(POST())).body).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED', prior_posted: true });
+  });
+  it('CONTROL: neither matches, prior a DEFINITE failure (confirmed not sent) -> KEY_REUSED with prior_posted:false (a new key may send)', async () => {
+    db.community_ai_actions.push(row({ status: 'failed', final_text: 'Edited', suggested_text: 'Other draft' }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED', prior_posted: false });
+  });
+});
