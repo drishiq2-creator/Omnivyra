@@ -21,13 +21,13 @@ jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (S
     ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
 // integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
 // checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
-jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+jest.mock('../../../components/prospects/salesnav/request/SalesNavReadinessSummary', () => ({
   __esModule: true,
   default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const R = require('react');
     R.useEffect(() => { onSubmissionChange?.(true); }, [onSubmissionChange]);
-    return R.createElement('div', { 'data-testid': 'sn-onboarding' });
+    return R.createElement('div', { 'data-testid': 'sn-readiness-summary' });
   },
 }));
 

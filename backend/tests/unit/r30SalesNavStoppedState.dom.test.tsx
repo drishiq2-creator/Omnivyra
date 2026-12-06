@@ -13,7 +13,7 @@
  *     file check left out.
  */
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
@@ -46,13 +46,18 @@ describe('Sales Navigator page under the legal stop', () => {
     ['not yet acknowledged', { acked: false }],
     ['acknowledged', { acked: true }],
     ['ack unreadable', { acked: null }],
-  ])('%s: the stopped state, NO Accept; the list field is shown but Extract stays DISABLED and nothing is posted', async (_label, over) => {
+  ])('%s: NOT READY with provider authorisation named, NO Accept; the list field is shown but Extract stays DISABLED and nothing is posted', async (_label, over) => {
     // integration 2026-12-04 (owner): the page always shows the whole workflow - the field is visible, submit is
-    // disabled with the legal stop named, and the SERVER refuses anyway (snCompleteWorkflowPage.dom.test.tsx)
+    // disabled with the legal stop named, and the SERVER refuses anyway (snCompleteWorkflowPage.dom.test.tsx).
+    // UAT-23/24 (2026-12-06): the stopped-state detail moved to /settings/integrations/sales-navigator; the operational
+    // page says "not ready" in its readiness summary, names provider authorisation, and links to the settings page.
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ ...over, ...LEGAL })));
     render(<SalesNavExtract companyId={COMPANY} />);
-    expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
-    expect(screen.getByText('Direct Sales Navigator extraction is not available')).toBeInTheDocument();
+    const summary = await screen.findByTestId('sn-readiness-summary');
+    expect(screen.queryByTestId('salesnav-stopped')).toBeNull();
+    await waitFor(() => expect(summary).toHaveAttribute('data-state', 'not_ready'));
+    expect(screen.getByTestId('sn-prereq-provider_authorisation')).toBeInTheDocument();
+    expect(screen.getByTestId('sn-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator');
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(screen.queryByTestId('ack-text')).toBeNull();

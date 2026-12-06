@@ -23,9 +23,9 @@ jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (S
   ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) })
   : String(u).startsWith('/api/salesnav/runs?') && !((init as { method?: string } | undefined)?.method)
     ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
-// integration 2026-12-04: this suite pins the READINESS PANEL's own bridge traffic, so the onboarding checklist (which
-// sends its own status request) is a passive double here; the real checklist on the page: snCompleteWorkflowPage.
-jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+// integration 2026-12-04: this suite pins the READINESS PANEL's own bridge traffic, so the page's readiness summary
+// (which sends its own status request) is a passive double here; the real summary on the page: snOperationalPage.
+jest.mock('../../../components/prospects/salesnav/request/SalesNavReadinessSummary', () => ({
   __esModule: true, default: () => null,
 }));
 
@@ -158,7 +158,10 @@ describe('SalesNavReadinessPanel under the legal stop', () => {
   });
 });
 
-describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () => {
+// UAT-23/24 (2026-12-06): the readiness panel (extension sign-in + revoke) and the stopped state left the operational
+// page (/prospects/salesnav) for /settings/integrations/sales-navigator. The bridge behaviour these tests pinned through
+// the page is now pinned on the panel itself, mounted the way a page mounts it (the REAL bridge: no probe / pair props).
+describe('the readiness panel under the legal stop, through the REAL bridge (as a page mounts it)', () => {
   let posted: any[] = [];
   beforeEach(() => {
     mockApiFetch.mockReset(); posted = [];
@@ -168,15 +171,20 @@ describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () =
   afterEach(() => { (window.postMessage as any).mockRestore?.(); });
   const reply = (data: unknown) => act(async () => { window.dispatchEvent(new MessageEvent('message', { data, source: window })); });
 
-  it('shows readiness + the stopped explanation; no Accept; the list field is shown with Extract DISABLED; the status probe is addressed to salesnav only', async () => {
+  it('the operational page under the stop: NO readiness panel, NO stopped state, no Accept; the list field is shown with Extract DISABLED', async () => {
     mockApiFetch.mockResolvedValue(json(200, stopSetup));
     render(<SalesNavExtract companyId={COMPANY} />);
-    expect(await screen.findByTestId('salesnav-readiness')).toBeInTheDocument();
-    expect(screen.getByTestId('salesnav-stopped')).toBeInTheDocument();
+    expect(await screen.findByLabelText('Sales Navigator list or search link')).toBeInTheDocument();
+    expect(screen.queryByTestId('salesnav-readiness')).toBeNull();
+    expect(screen.queryByTestId('salesnav-stopped')).toBeNull();
+    expect(screen.queryByTestId('readiness-pair')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();              // integration 2026-12-04
-    expect(screen.getByLabelText('Sales Navigator list or search link')).toBeInTheDocument();
     expect(screen.queryByTestId('ack-text')).toBeNull();
+  });
+
+  it('the status probe is addressed to salesnav only; engagement / combined replies are not the Sales Navigator extension', async () => {
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} />);
     await waitFor(() => expect(posted).toHaveLength(1));
     expect(posted[0]).toEqual({ type: 'OMNIVYRA_EXTENSION_STATUS_REQUEST', product: 'salesnav' });
     // an engagement / combined reply is not the Sales Navigator extension
@@ -189,8 +197,7 @@ describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () =
   });
 
   it('review I-2 through the REAL bridge: a salesnav reply with success:false (worker could not answer) is "couldn\'t check", not "not signed in"', async () => {
-    mockApiFetch.mockResolvedValue(json(200, stopSetup));
-    render(<SalesNavExtract companyId={COMPANY} />);
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} />);
     await waitFor(() => expect(posted).toHaveLength(1));
     await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav', data: { success: false, message: 'Extension context invalidated.' } });
     await waitFor(() => expect(tone('extension')).toBe('ready'));
@@ -198,9 +205,9 @@ describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () =
     expect(screen.queryByTestId('readiness-pair')).toBeNull();
   });
 
-  it('pairing from the stopped page: a claim code for salesnav only; the only API calls are setup reads (no /bind, /ack, /runs)', async () => {
+  it('pairing under the stop: a claim code for salesnav only; no /bind, /ack or /runs call', async () => {
     mockApiFetch.mockResolvedValue(json(200, stopSetup));
-    render(<SalesNavExtract companyId={COMPANY} />);
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} />);
     await waitFor(() => expect(posted).toHaveLength(1));
     await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav', data: { success: true, version: '1.0.2', auth: { isAuthenticated: false } } });
     fireEvent.click(await screen.findByTestId('readiness-pair'));
@@ -209,6 +216,6 @@ describe('the Sales Navigator page under the legal stop (SalesNavExtract)', () =
     await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'salesnav', data: { success: true } });
     expect(await screen.findByRole('status')).toHaveTextContent('signed in to Omnivyra for this company');
     expect((global as any).fetch).toHaveBeenCalledWith('/api/extension/bootstrap', expect.objectContaining({ method: 'POST' }));
-    expect(mockApiFetch.mock.calls.map((c) => c[0]).every((u: string) => u.startsWith('/api/salesnav/setup'))).toBe(true);
+    expect(mockApiFetch.mock.calls.map((c) => String(c[0])).filter((u) => /\/api\/salesnav\/(bind|ack|runs)/.test(u))).toEqual([]);
   });
 });
