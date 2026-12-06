@@ -14,7 +14,7 @@
  *  - a read that did not answer is 'unknown' ("Couldn't check"), never "not done";
  *  - customer agreement, account association, subscription eligibility and provider authorisation are SEPARATE: no
  *    step is derived from another (acceptance never satisfies provider authorisation);
- *  - step 9 (saved-list submission) passes ONLY when every mandatory step before it passes. Even then the server
+ *  - the saved-list submission step passes ONLY when every mandatory step before it passes. Even then the server
  *    re-checks everything at submission (salesNavRouteGate + TPIG + Control Tower); this checklist opens nothing.
  */
 import type { ProductExtensionStatus } from '@/hooks/useExtensionBridge';
@@ -253,7 +253,7 @@ function acceptedStep(i: OnboardingInput, presented: Draft, adminView: boolean |
     return block('unknown', "We couldn't check whether your company accepted the agreement.", 'Reload the page to try again.', 'customer');
   }
   if (presented.status !== 'complete' || g.surface !== 'enabled') {
-    return block('unavailable', 'The agreement cannot be accepted until Omnivyra can present it (step 3).', null, 'omnivyra_admin');
+    return block('unavailable', 'The agreement cannot be accepted until Omnivyra can present it (Customer agreement presented).', null, 'omnivyra_admin');
   }
   const d = g.decision;
   if (!d) return block('unknown', "We couldn't check whether your company accepted the agreement.", 'Reload the page to try again.', 'customer');
@@ -352,7 +352,7 @@ function subscriptionStep(account: SalesNavAccountReadinessSignal): Draft {
         return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Ask your Omnivyra Super Admin to record your Sales Navigator seat.', 'omnivyra_admin');
       }
       if (s.reason === 'no_account_associated') {
-        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Associate your Sales Navigator account first (step 5); then ask your Omnivyra Super Admin to record its seat.', 'customer');
+        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Associate your Sales Navigator account first (Sales Navigator account association); then ask your Omnivyra Super Admin to record its seat.', 'customer');
       }
       const actor: OnboardingActor = s.reason === 'signal_not_provided' ? 'omnivyra_admin' : 'external_provider';
       return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], null, actor);
@@ -442,14 +442,15 @@ export function buildOnboardingSteps(i: OnboardingInput): OnboardingStep[] {
   const submission: Draft = open.length === 0
     ? pass('complete', ['Every prerequisite is met. Omnivyra checks them all again when you submit a list.'], 'customer')
     : checking
-      ? block('checking', 'Still checking the steps above.', null, open[0].actor)
-      : block('unavailable', `Submission stays off until every step above is complete. Still open: step${open.length > 1 ? 's' : ''} ${open.map((s) => s.number).join(', ')}.`,
-        open[0].nextAction ? `Next: step ${open[0].number} (${open[0].title}).` : null, open[0].actor);
+      ? block('checking', 'Still checking the prerequisites above.', null, open[0].actor)
+      // follow-up 2026-12-06 (UAT-20): open prerequisites are NAMED, never numbered, in every user-visible text
+      : block('unavailable', `Submission stays off until every prerequisite above is complete. Still open: ${open.map((s) => s.title).join(', ')}.`,
+        open[0].nextAction ? `Next: ${open[0].title}.` : null, open[0].actor);
   steps.push({ id: 'submission', number: 9, ...META.submission, mandatory: true, ...submission });
   return steps;
 }
 
-/** For the extraction form (Agent B): true ONLY when step 9 is complete. */
+/** For the extraction form (Agent B): true ONLY when the saved-list submission step (id 'submission') is complete. */
 export function submissionEnabled(steps: readonly OnboardingStep[]): boolean {
   const s = steps.find((x) => x.id === 'submission');
   return !!s && s.status === 'complete' && steps.filter((x) => x.mandatory && x.id !== 'submission').every((x) => PASSING_STATUSES.has(x.status));

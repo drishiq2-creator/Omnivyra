@@ -68,6 +68,8 @@ function responsibleFor(s: OnboardingStep): ResponsibleParty {
 }
 
 /**
+ * Follow-up 2026-12-06: onboardingSteps.ts now names its cross-references itself, so this is a harmless GUARD (a
+ * no-op today) against a numbered text coming back.
  * A step's own text may point at another step by number ("(step 3)"). The operational page names it instead, from
  * the steps' own number -> title mapping (structured, not a guess). The aggregate submission sentence is never used.
  */
@@ -79,7 +81,7 @@ export function nameStepReferences(text: string, steps: readonly OnboardingStep[
 }
 
 /** Every mandatory prerequisite that does not pass, in the state machine's order, as a named line. */
-export function openPrerequisites(steps: readonly OnboardingStep[]): PrerequisiteLine[] {
+export function operationalPrerequisites(steps: readonly OnboardingStep[]): PrerequisiteLine[] {
   return steps
     .filter((s): s is OnboardingStep & { id: Exclude<OnboardingStepId, 'submission'> } => s.id !== 'submission' && s.mandatory && !PASSING_STATUSES.has(s.status))
     .map((s) => {
@@ -114,7 +116,7 @@ export type OperationalReadiness =
  */
 export function operationalReadiness(steps: readonly OnboardingStep[]): OperationalReadiness {
   if (submissionEnabled(steps)) return { state: 'ready', open: [] };
-  const open = openPrerequisites(steps);
+  const open = operationalPrerequisites(steps);
   const checking = (l: PrerequisiteLine) => steps.find((s) => s.id === l.id)?.status === 'checking';
   if (open.length === 0 || open.every(checking)) return { state: 'checking', open };
   return { state: 'not_ready', open };

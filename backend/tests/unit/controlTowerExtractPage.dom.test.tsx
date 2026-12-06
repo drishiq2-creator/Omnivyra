@@ -100,7 +100,7 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
     expect(screen.queryByTestId('needs-action')).toBeNull();
   });
 
-  it('needs your action: a queued run says what to do (not "Starting…"), offers pairing and "Check again", which resubmits the SAME list', async () => {
+  it('needs your action: a queued run says what to do (not "Starting…"), links to the settings sign-in and offers "Check again", which resubmits the SAME list', async () => {
     mockApiFetch
       .mockResolvedValueOnce(json(200, SETUP))
       .mockResolvedValueOnce(json(202, { runId: 'run-1', idempotent: false, execution: NEEDS }))
@@ -112,7 +112,9 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
     await waitFor(() => expect(msg).toHaveTextContent('Needs your action'));
     expect(msg).not.toHaveTextContent('Starting');
     expect(screen.getByTestId('needs-action-list')).toHaveTextContent('Sign in the Omnivyra Sales Navigator extension');
-    expect(screen.getByTestId('needs-action-pair')).toBeInTheDocument();
+    // UAT-17 (follow-up 2026-12-06): ONE sign-in action - a link to the settings page's sign-in, never a pair button here
+    expect(screen.getByTestId('needs-action-connect-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-browser-extension');
+    expect(screen.queryByTestId('needs-action-pair')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
     await waitFor(() => expect(screen.getByTestId('engine-choice')).toHaveTextContent('Omnivyra extension'));
     const resubmit = mockApiFetch.mock.calls.find((c, i) => i > 2 && c[1]?.method === 'POST');

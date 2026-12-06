@@ -112,6 +112,11 @@ export interface SalesNavReadinessPanelProps {
   /** Passed to the revoke controls (#504): the selected company's name, and the product they open on. */
   companyName?: string;
   revokeDefaultProduct?: ExtensionProductChoice;
+  /**
+   * Follow-up 2026-12-06 (UAT-17): called after a SUCCESSFUL sign-in, so the page re-reads GET /api/salesnav/setup (the
+   * operational page did this before its pairing button moved here). Never called for a refusal or a lost reply.
+   */
+  onPaired?: () => Promise<void> | void;
 }
 
 /** CT gap E-2 / G F-3: signed in for THIS company, and not as a DIFFERENT Omnivyra user ('unknown' is not different). */
@@ -122,7 +127,7 @@ function signedInHereOf(s: ProductExtensionStatus | null, companyId: string, cur
 
 export default function SalesNavReadinessPanel({
   companyId, readiness, bound, isCompanyAdmin = false, currentUserId = null, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode,
-  retryDelaysMs, extensionAuth, variant = 'full', companyName, revokeDefaultProduct,
+  retryDelaysMs, extensionAuth, variant = 'full', companyName, revokeDefaultProduct, onPaired,
 }: SalesNavReadinessPanelProps) {
   // UAT-16: the shared state when the page gives one; else a private one (idle when shared - no second probe)
   const ownAuth = useSalesNavExtensionAuth({ probe, retryDelaysMs, autoCheck: !extensionAuth });
@@ -158,8 +163,10 @@ export default function SalesNavReadinessPanel({
 
   async function signIn() {
     setPairNote(null); setPairing(true);
+    let paired = false;
     try {
       const r = await pair(companyId, 'salesnav');
+      paired = r?.success === true;
       const now = Date.now();
       setNowMs(now);
       setPairNote(r?.success
@@ -170,8 +177,9 @@ export default function SalesNavReadinessPanel({
       setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
     } finally {
       setPairing(false);
-      // UAT-16: re-read the (shared) state at once, in the background - the rows never flip back to "Checking"
-      await auth.refresh({ background: true });
+      // UAT-16: re-read the (shared) state at once, in the background - the rows never flip back to "Checking";
+      // UAT-17: and the page's /setup after a success (bound / readiness may have moved)
+      await Promise.all([auth.refresh({ background: true }), paired && onPaired ? Promise.resolve(onPaired()) : Promise.resolve()]);
     }
   }
 

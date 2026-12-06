@@ -137,7 +137,9 @@ describe('submission (step 9) opens ONLY when every mandatory step passes', () =
     expect(['complete', 'reported', 'no_blocker_known']).not.toContain(s[stepId].status);
     expect(s.submission.status).not.toBe('complete');
     expect(submissionEnabled(steps)).toBe(false);
-    expect(s.submission.whyUnavailable).toContain(String(s[stepId].number));
+    // follow-up 2026-12-06 (UAT-20): the submission NAMES the failing step (was its number)
+    expect(s.submission.whyUnavailable).toContain(s[stepId].title);
+    expect(s.submission.whyUnavailable).not.toMatch(/steps? \d/);
   });
 });
 
@@ -174,10 +176,11 @@ describe("today's posture (legal/provider stop): honest, actionable, nothing mis
     expect(s.account_association.status).toBe('unavailable');
     expect(s.account_association.actor).toBe('external_provider');
   });
-  it('the submission names the open steps', () => {
+  it('the submission names the open steps (by title, never by number - follow-up 2026-12-06)', () => {
     expect(s.submission.status).toBe('unavailable');
-    expect(s.submission.whyUnavailable).toMatch(/3/);
-    expect(s.submission.whyUnavailable).toMatch(/7/);
+    expect(s.submission.whyUnavailable).toContain(s.agreement_presented.title);
+    expect(s.submission.whyUnavailable).toContain(s.provider_authorisation.title);
+    expect(s.submission.whyUnavailable).not.toMatch(/steps? \d/);
   });
 });
 

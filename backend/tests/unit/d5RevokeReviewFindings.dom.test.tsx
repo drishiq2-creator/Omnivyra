@@ -14,15 +14,15 @@
  *
  * UAT-23/24 (2026-12-06, Agent C): the revoke controls and the carry-over left the OPERATIONAL page
  * (/prospects/salesnav) for /settings/integrations/sales-navigator. F-1 now pins that the operational page has NO
- * revoke control in any gate state (reachability itself must be pinned where the controls now live, on the settings
- * page); F-4 runs on the controls + RevokeResultCarryOver directly (the same composition the settings page must use:
- * the carry-over OUTSIDE the per-company key); the F-5 role-set unit tests are unchanged, its page cases now pin that
- * no role sees revoke controls on the operational page.
+ * revoke control in any gate state; the F-5 role-set unit tests are unchanged, its page cases now pin that no role
+ * sees revoke controls on the operational page. Follow-up 2026-12-06: the re-hosted pins live in
+ * snuxSettingsSalesNavPins.dom.test.tsx - F-1 reachable in every gate state on the settings page, F-4 (the carry-over
+ * outside the per-company key) on the settings ROUTE, F-5 page cases on the settings route.
  */
 import React from 'react';
 import { readFileSync } from 'fs';
 import path from 'path';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
@@ -43,14 +43,13 @@ jest.mock('next/link', () => ({
 }));
 
 /* eslint-disable @typescript-eslint/no-var-requires */
-const { default: Controls, RevokeResultCarryOver } = require('../../../components/prospects/salesnav/ExtensionSessionRevokeControls');
+const { default: Controls } = require('../../../components/prospects/salesnav/ExtensionSessionRevokeControls');
 const { default: SalesNavExtract } = require('../../../components/prospects/salesnav/SalesNavExtract');
 const { default: SalesNavPage } = require('../../../pages/prospects/salesnav');
 const client = require('../../../components/prospects/salesnav/extensionSessionRevokeClient');
 /* eslint-enable @typescript-eslint/no-var-requires */
 
 const A = '11111111-2222-4333-8444-555555555555';
-const B = '22222222-2222-4333-8444-555555555555';
 const BOB = 'bbbbbbbb-2222-4333-8444-555555555555';
 const TS = '2026-12-03T10:15:00.000Z';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
@@ -93,7 +92,8 @@ describe('F-1 (UAT-23/24): the operational page carries NO revoke control in any
     expect(screen.queryByTestId('extension-sessions')).toBeNull();
     expect(screen.queryByTestId('readiness-revocation')).toBeNull();
     expect(revokeCalls()).toHaveLength(0);
-    if (gate.allowed) expect(screen.getByTestId('pair-extension')).toBeInTheDocument();   // control: the open-gate layout is intact
+    // control: the open-gate layout is intact (UAT-17: the sign-in is a link to the settings page, not a pair button)
+    if (gate.allowed) expect(screen.getByTestId('connect-extension-link')).toBeInTheDocument();
   });
 });
 
@@ -131,61 +131,9 @@ describe('F-3: success needs success === true', () => {
   });
 });
 
-describe('F-4: a revoke in flight across a company switch', () => {
-  const companies = [{ company_id: A, name: 'Acme' }, { company_id: B, name: 'Beta' }];
-  const REVOKED = json(200, { success: true, scope: 'self', revoked_before: TS });
-  // the settings page's composition: the carry-over OUTSIDE the per-company key, the controls inside it
-  const Harness = ({ companyId }: { companyId: string }) => (
-    <>
-      <RevokeResultCarryOver companies={companies} />
-      <Controls key={companyId} companyId={companyId} isCompanyAdmin={false} />
-    </>
-  );
-  async function startThenMaybeSwitch(switchCompany: boolean, answer: unknown = REVOKED) {
-    let release: (v: unknown) => void = () => {};
-    serve(setup(OPEN), () => new Promise((r) => { release = r; }));
-    const view = render(<Harness companyId={A} />);
-    fireEvent.click(await screen.findByTestId('revoke-self'));
-    fireEvent.click(within(await screen.findByRole('dialog')).getByTestId('revoke-confirm'));
-    await waitFor(() => expect(revokeCalls()).toHaveLength(1));
-    if (switchCompany) {
-      view.rerender(<Harness companyId={B} />);
-      await screen.findByTestId('revoke-self');                          // B's controls are mounted
-    }
-    await act(async () => { release(answer); });
-  }
-  it("the result is shown labelled with the ORIGINAL company, and B's controls show no result", async () => {
-    await startThenMaybeSwitch(true);
-    const note = await screen.findByTestId('revoke-carried');
-    expect(note).toHaveTextContent('Revocation for Acme:');
-    expect(note).toHaveTextContent('Done. Your Sales Navigator and LinkedIn Engagement extension sessions in this company were revoked.');
-    expect(note).not.toHaveTextContent('Beta');
-    expect(screen.queryByTestId('revoke-result')).toBeNull();
-    expect(note).not.toHaveTextContent('safe to repeat');                 // control for the unknown case below
-    fireEvent.click(within(note).getByRole('button', { name: 'Dismiss' }));
-    expect(screen.queryByTestId('revoke-carried')).toBeNull();
-  });
-  it('G delta-1: a carried UNKNOWN result says exactly how to retry, labelled with its company', async () => {
-    await startThenMaybeSwitch(true, json(503, { error: 'Network unreachable' }));
-    const note = await screen.findByTestId('revoke-carried');
-    expect(note).toHaveAttribute('role', 'alert');
-    expect(note).toHaveTextContent('Revocation for Acme:');
-    expect(note).toHaveTextContent('state is unknown');
-    expect(note).toHaveTextContent('To retry, select Acme again and repeat the revocation; it is safe to repeat.');
-    expect(note).not.toHaveTextContent(/Done\./);
-  });
-  it('CONTROL a carried REFUSAL (403) has no retry instruction', async () => {
-    await startThenMaybeSwitch(true, json(403, { error: 'Tenant access denied', code: 'NOT_A_MEMBER' }));
-    const note = await screen.findByTestId('revoke-carried');
-    expect(note).toHaveTextContent('Nothing was revoked.');
-    expect(note).not.toHaveTextContent('safe to repeat');
-  });
-  it('CONTROL no switch: the result is shown in the controls, nothing is carried', async () => {
-    await startThenMaybeSwitch(false);
-    expect(await screen.findByTestId('revoke-result')).toHaveTextContent('Done.');
-    expect(screen.queryByTestId('revoke-carried')).toBeNull();
-  });
-});
+// F-4 (a revoke in flight across a company switch, labelled with ITS company; unknown -> how to retry; refusal -> no
+// retry; no switch -> nothing carried) moved to snuxSettingsSalesNavPins.dom.test.tsx, on the settings ROUTE, where the
+// carry-over now lives outside the per-company key.
 
 // G delta-1 F5-a: the role SET equals the server's, but a legacy platform super-admin session gets a SYNTHETIC
 // SUPER_ADMIN for every company (company-profile mode=list legacy branch; CompanyContext user.userId

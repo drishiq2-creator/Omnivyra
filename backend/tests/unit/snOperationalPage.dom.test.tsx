@@ -202,3 +202,89 @@ describe('the operational parts stay', () => {
     expect(within(row).getByTestId('recent-pi-link-run-done')).toHaveAttribute('href', '/prospects?source=linkedin_sales_navigator&run=run-done');
   });
 });
+
+// -- follow-up 2026-12-06 (UAT-17 + the notice) ------------------------------------------------------------------------
+const EXT_LINK = `${SETTINGS}#sn-browser-extension`;
+const AGREEMENT_LINK = `${SETTINGS}#sn-customer-agreement`;
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const bridge = require('@/hooks/useExtensionBridge');
+const PAIR_ACTION = { code: 'pair_extension', text: 'Sign in the Omnivyra Sales Navigator extension in Chrome and keep Chrome open.' };
+const NEEDS = { state: 'needs_action', engine: null, engineMessage: null, actions: [PAIR_ACTION], message: 'Needs your action.' };
+const noPairingControl = () => {
+  expect(screen.queryByTestId('pair-extension')).toBeNull();
+  expect(screen.queryByTestId('needs-action-pair')).toBeNull();
+  expect(screen.queryByTestId('readiness-pair')).toBeNull();
+  expect(screen.queryAllByRole('button').filter((b) => /sign in|pair/i.test(b.textContent ?? ''))).toHaveLength(0);
+};
+
+describe('UAT-17: ONE sign-in action - the operational page holds NO pairing control, only a link to it', () => {
+  it('open gate, no account connected: the connection line links to the settings sign-in; nothing pairs from here', async () => {
+    serve({ ...OPEN_SETUP, bound: false }, { agreements: AGREEMENTS });
+    render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
+    const connection = await screen.findByTestId('connection');
+    const link = screen.getByTestId('connect-extension-link');
+    expect(link).toHaveTextContent('Connect the extension in Sales Navigator settings');
+    expect(link).toHaveAttribute('href', EXT_LINK);
+    expect(connection.parentElement).toContainElement(link);
+    noPairingControl();
+    expect(bridge.pairExtensionWithClaimCode).not.toHaveBeenCalled();
+  });
+  it('a run waiting for the extension ("needs your action") links to the settings sign-in instead of a pair button', async () => {
+    mockApiFetch.mockImplementation(async (u: string, init?: { method?: string }) => {
+      const url = String(u);
+      if (url.startsWith('/api/salesnav/setup')) return json(200, OPEN_SETUP);
+      if (url.startsWith('/api/integration-governance/agreements')) return json(200, AGREEMENTS);
+      if (url.startsWith('/api/salesnav/runs?') && (init?.method ?? 'GET') === 'GET') return json(200, { runs: [RUN('run-q', 'queued', { closedAt: null, pagesRead: 0, leadsRead: 0 })] });
+      if (url.startsWith('/api/salesnav/extractions/run-q')) return json(200, { ...RUN('run-q', 'queued', { closedAt: null, pagesRead: 0, leadsRead: 0 }), neverStarted: true, execution: NEEDS });
+      return json(404, { error: 'NOT_FOUND' });
+    });
+    render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
+    const needs = await screen.findByTestId('needs-action');
+    const link = within(needs).getByTestId('needs-action-connect-link');
+    expect(link).toHaveTextContent('Connect the extension in Sales Navigator settings');
+    expect(link).toHaveAttribute('href', EXT_LINK);
+    noPairingControl();
+  });
+  it('CONTROL: a connected account shows no link and no pairing control', async () => {
+    serve(OPEN_SETUP, { agreements: AGREEMENTS });
+    render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
+    expect(await screen.findByTestId('connection')).toHaveTextContent('connected');
+    expect(screen.queryByTestId('connect-extension-link')).toBeNull();
+    noPairingControl();
+  });
+});
+
+describe('the LinkedIn notice is accepted in settings (#sn-customer-agreement), never on the operational page', () => {
+  const noAckControl = () => {
+    expect(screen.queryByTestId('ack-panel')).toBeNull();
+    expect(screen.queryByTestId('ack-text')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
+  };
+  it('not accepted: the named prerequisite with a link to the Customer agreement section; no text, checkbox or Accept; nothing posted', async () => {
+    serve({ ...OPEN_SETUP, acked: false, gate: { allowed: false, reason: 'ack_missing' } }, { agreements: AGREEMENTS });
+    render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
+    const needed = await screen.findByTestId('ack-needed');
+    expect(needed).toHaveTextContent('LinkedIn notice');
+    expect(within(needed).getByTestId('ack-settings-link')).toHaveAttribute('href', AGREEMENT_LINK);
+    noAckControl();
+    expect(screen.getByTestId('submit-unmet').textContent).not.toMatch(/below/);
+    expect(mockApiFetch.mock.calls.some(([u]) => String(u).startsWith('/api/salesnav/ack'))).toBe(false);
+  });
+  it('acceptance unreadable: "couldn\'t check" (never "not accepted"), with the link; no Accept', async () => {
+    serve({ ...OPEN_SETUP, acked: null }, { agreements: AGREEMENTS });
+    render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
+    const needed = await screen.findByTestId('ack-needed');
+    expect(needed).toHaveTextContent("couldn't check whether you've already accepted");
+    expect(needed).not.toHaveTextContent('has not been accepted');
+    expect(within(needed).getByTestId('ack-settings-link')).toHaveAttribute('href', AGREEMENT_LINK);
+    noAckControl();
+  });
+  it('under the legal stop the notice is not offered at all (the server refuses /ack)', async () => {
+    serve(STOP_SETUP);
+    render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
+    await screen.findByTestId('request-form');
+    expect(screen.queryByTestId('ack-needed')).toBeNull();
+    noAckControl();
+  });
+});

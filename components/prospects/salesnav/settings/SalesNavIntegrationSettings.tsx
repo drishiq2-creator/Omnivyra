@@ -22,7 +22,7 @@ import { pairExtensionWithClaimCode, requestProductExtensionStatus } from '@/hoo
 import SalesNavAccountsPanel from '@/components/prospects/salesnav/accounts/SalesNavAccountsPanel';
 import SalesNavReadinessPanel from '../SalesNavReadinessPanel';
 import { useSalesNavExtensionAuth } from '../useSalesNavExtensionAuth';
-import type { SalesNavReadinessReason } from '../salesNavClient';
+import { acceptSalesNavRestriction, SalesNavApiError, type SalesNavReadinessReason } from '../salesNavClient';
 import SalesNavOnboardingChecklist from '../onboarding/SalesNavOnboardingChecklist';
 import { SalesNavAgreementHistory, SalesNavAgreementPanel } from '../onboarding/SalesNavAgreementPanel';
 import { loadSetupState } from '../onboarding/onboardingClient';
@@ -87,12 +87,13 @@ export default function SalesNavIntegrationSettings({
 
       <Section id="agreement" anchor={SN_SECTION_ANCHORS.agreement} title="Customer agreement" testId="sn-settings-agreement">
         <AgreementSection companyId={companyId} governance={governance} steps={steps} />
+        <LinkedInNoticeAck companyId={companyId} setup={setup} onChanged={loadSetup} />
       </Section>
 
       <Section id="extension" anchor={SN_SECTION_ANCHORS.extension} title="Browser extension" testId="sn-settings-extension">
         <SalesNavReadinessPanel companyId={companyId} readiness={readiness} bound={setup.state === 'ok' ? setup.setup.bound : null}
           isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId} extensionAuth={extensionAuth} pair={pair} variant="extension"
-          revokeDefaultProduct="salesnav" {...(companyName ? { companyName } : {})} />
+          revokeDefaultProduct="salesnav" onPaired={loadSetup} {...(companyName ? { companyName } : {})} />
       </Section>
 
       <Section id="accounts" title="Accounts, seats & allowance" testId="sn-settings-accounts">
@@ -208,6 +209,60 @@ function AgreementSection({ companyId, governance, steps }: { companyId: string;
         <SalesNavAgreementHistory companyId={companyId} history={history}
           canWithdraw={serverAdmin && history?.state === 'ok' && history.audience === 'company_admin'} onChanged={async () => { await reload(); }} />
       )}
+    </div>
+  );
+}
+
+// -- the LinkedIn notice acknowledgement (moved here from /prospects/salesnav, 2026-12-06) -----------------------
+
+/**
+ * The user reads the EXACT LinkedIn notice (setup.ack) and accepts it for the company; the acceptance records the SHOWN
+ * version and fingerprint (POST /api/salesnav/ack via acceptSalesNavRestriction). Same conditions as on the old
+ * operational page: never offered under the legal stop (the server refuses /ack); an unreadable acceptance state is
+ * "couldn't check", never "not accepted"; nothing is offered once accepted.
+ */
+function LinkedInNoticeAck({ companyId, setup, onChanged }: { companyId: string; setup: SetupState; onChanged: () => Promise<void> }) {
+  const [agreed, setAgreed] = useState(false);
+  const [accepting, setAccepting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (setup.state !== 'ok') return null;
+  const s = setup.setup;
+  const legalStop = s.gate?.allowed !== true && s.gate?.reason === 'legal_not_cleared';
+  if (legalStop || s.acked === true) return null;
+
+  async function accept() {
+    setAccepting(true); setError(null);
+    try {
+      await acceptSalesNavRestriction(companyId, { version: s.ack.version, textSha256: s.ack.textSha256 });
+    } catch (e) {
+      setError(e instanceof SalesNavApiError && e.code === 'ACK_TEXT_STALE'
+        ? 'The notice changed while you were reading it. Please read the new text.'
+        : "We couldn't record your acceptance. Please try again.");
+    } finally {
+      setAccepting(false); setAgreed(false);
+      await onChanged();
+    }
+  }
+
+  return (
+    <div className={CARD} data-testid="ack-panel">
+      <h3 className="text-base font-semibold text-gray-900">LinkedIn notice</h3>
+      {s.acked === null
+        ? <p className="mt-2 text-sm text-amber-700" role="alert">We couldn&apos;t check whether you&apos;ve already accepted this notice. Please try again.</p>
+        : (
+          <>
+            <p className="mt-3 whitespace-pre-line text-sm text-gray-700" data-testid="ack-text">{s.ack.text}</p>
+            <label className="mt-4 flex items-center gap-2 text-sm text-gray-800">
+              <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
+              I have read this and accept it for my company.
+            </label>
+            <button type="button" disabled={!agreed || accepting} onClick={() => { void accept(); }}
+              className="mt-3 rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
+              {accepting ? 'Saving…' : 'Accept'}
+            </button>
+          </>
+        )}
+      {error && <p className="mt-2 text-sm text-red-700" role="alert">{error}</p>}
     </div>
   );
 }
