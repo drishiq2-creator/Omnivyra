@@ -13,7 +13,7 @@
  */
 import { accountKeyFor, allocationHandler, type AllocationDeps } from '../../apiHandlers/salesNav/allocationRoutes';
 import { resolveAllowanceActor } from '../../services/salesNav/allowanceActor';
-import { setCentralPolicy, setCompanyAllowance } from '../../services/salesNav/allowancePolicy';
+import { recordSeatEvidence, setCentralPolicy, setCompanyAllowance } from '../../services/salesNav/allowancePolicy';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 
@@ -177,7 +177,7 @@ describe('suspension and the read', () => {
     const g = (await get(e.deps))._json;
     expect(g.accounts.map((a: any) => a.accountKey)).toEqual([KEY1()]);              // never company B's account
     expect(g.accounts[0]).toMatchObject({ accountKey: KEY1(), label: `LinkedIn account ending ${M1.slice(-4)}`, state: 'unverified', dailyAllocation: null, suspended: false, usedToday: 7, allowance: 150 });
-    expect(g.company).toEqual({ cap: 300, usedToday: 7, entitlementDaily: 180, policyMax: 200, policyDefault: 150 });
+    expect(g.company).toEqual({ cap: 300, usedToday: 7, entitlementDaily: 180, policyMax: 200, policyDefault: 150, eligibleAllocationTotal: 0 });
   });
   it('an unreadable store is 503, never an empty list', async () => {
     const e = await env({ [ORG]: 'COMPANY_ADMIN' });
@@ -241,5 +241,38 @@ describe('G review Q2: the LinkedIn member id never reaches a Company Admin', ()
     const r = await postRaw(e.deps, { accountKey: KEY1(), suspended: true }, { companyId: ORG });
     expect(JSON.stringify(r._json)).not.toMatch(/ACoAA/);
     expect(r._json.account).toMatchObject({ accountKey: KEY1(), suspended: true });
+  });
+});
+
+describe('UAT-19/21/22 (accounts panel): the read fields the accounts section needs', () => {
+  it('each account names its OWNER(S) - the company user(s) who bound it - and its seat evidence mechanism / dates (never the reference)', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const g = (await get(e.deps))._json;
+    expect(g.accounts[0].ownerUserIds).toEqual(['u1']);
+    expect(g.accounts[0].seat).toEqual({ mechanism: null, verifiedAt: null, expiresAt: null });
+    expect(JSON.stringify(g)).not.toMatch(/ACoAA/);
+  });
+  it('the aggregate of ELIGIBLE accounts\' effective allocations is reported separately from the entitlement-capped company allowance', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    expect((await get(e.deps))._json.company.eligibleAllocationTotal).toBe(0);              // no seat evidence: 0
+    const superActor = await resolveAllowanceActor(call('GET').req, call('GET').res, { organizationId: ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: SUPER_ID }) });
+    expect(await recordSeatEvidence(superActor!, { organizationId: ORG, memberId: M1, evidenceRef: 'SN-SEAT-1', expiresAt: '2027-06-01T00:00:00Z' }, e.store)).toEqual({ ok: true });
+    let g = (await get(e.deps))._json;
+    expect(g.company.eligibleAllocationTotal).toBe(150);                                    // default allocation
+    expect(g.accounts[0].seat).toMatchObject({ mechanism: 'super_admin_seat_evidence', expiresAt: '2027-06-01T00:00:00.000Z' });
+    expect(JSON.stringify(g)).not.toContain('SN-SEAT-1');
+    await post(e.deps, { companyId: ORG, memberId: M1, dailyAllocation: 120 });
+    expect((await get(e.deps))._json.company.eligibleAllocationTotal).toBe(120);
+    await post(e.deps, { companyId: ORG, memberId: M1, suspended: true });
+    g = (await get(e.deps))._json;
+    expect(g.company.eligibleAllocationTotal).toBe(0);                                      // suspended: not counted
+  });
+  it('an unreadable OWNER read says so (ownerUserIds null) and never "no owner"; the numbers still load', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const table = (n: string) => (n === 'salesnav_member_bindings' ? (() => { throw new Error('down'); })() : e.db.table(n));
+    const g = await get({ ...e.deps, store: { ...e.store, table } } as never);
+    expect(g._status).toBe(200);
+    expect(g._json.accounts[0].ownerUserIds).toBeNull();
+    expect(g._json.accounts[0].allowance).toBe(150);
   });
 });

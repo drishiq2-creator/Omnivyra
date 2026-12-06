@@ -2,8 +2,9 @@
  * Gap (a), CT 2026-12-04: the Company Admin's PER-ACCOUNT Sales Navigator allocation.
  *
  *   GET  /api/salesnav/allocation?companyId=<uuid>
- *        -> { company: { cap, usedToday, entitlementDaily, policyMax, policyDefault },
- *             accounts: [{ accountKey, label, state, dailyAllocation, suspended, allowance, usedToday, refusal }] }
+ *        -> { company: { cap, usedToday, entitlementDaily, policyMax, policyDefault, eligibleAllocationTotal },
+ *             accounts: [{ accountKey, label, state, dailyAllocation, suspended, allowance, usedToday, refusal,
+ *                          ownerUserIds, seat: { mechanism, verifiedAt, expiresAt } }] }
  *   POST /api/salesnav/allocation?companyId=<uuid> { accountKey, dailyAllocation: integer | null } | { ..., suspended }
  *        -> { ok: true, account }
  *
@@ -38,6 +39,7 @@ import {
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
 import { allowanceStatusToday, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { ownedDbTable } from '../../db/writeOwner';
 
 export interface AllocationDeps extends AllowanceActorDeps {
   /** Tests only (the live-membership guard). */
@@ -50,7 +52,29 @@ const STATUS: Record<string, number> = { FORBIDDEN: 403, INVALID: 400, OUT_OF_BO
   WRITE_FAILED: 503, COMPANY_NOT_ENTITLED: 409 };
 
 type Account = { accountKey: string; label: string; state: string; dailyAllocation: number | null; suspended: boolean;
-  allowance: number | null; usedToday: number | null; refusal: string | null };
+  allowance: number | null; usedToday: number | null; refusal: string | null;
+  /** SNUX-B (UAT-19/22): the company user(s) who bound this account; null = the binding read failed (never "nobody"). */
+  ownerUserIds: string[] | null;
+  /** SNUX-B: the seat record's mechanism and dates (the evidence REFERENCE stays with the seat-attestation route). */
+  seat: { mechanism: string | null; verifiedAt: string | null; expiresAt: string | null } };
+
+/** The absolute per-account ceiling (050 CHECK), as salesnav_allowance_limits applies it. */
+const ACCOUNT_CEILING = 200;
+
+/**
+ * SNUX-B (UAT-19/22, a read field the accounts panel needs and no route returned): who owns each account = the
+ * company users bound to it in salesnav_member_bindings (memberBinding.ts PATH 2, the active store; any transport).
+ * A failed read is null, never an empty list.
+ */
+async function readOwners(org: string, store: SalesNavStoreDeps): Promise<Array<{ memberId: string; userId: string }> | null> {
+  try {
+    const r = await (store.table ?? ownedDbTable)('salesnav_member_bindings').select('member_id, user_id').eq('organization_id', org);
+    if (!r || r.error || !Array.isArray(r.data)) return null;
+    return (r.data as Array<Record<string, unknown>>)
+      .filter((x) => typeof x.member_id === 'string' && typeof x.user_id === 'string' && x.user_id)
+      .map((x) => ({ memberId: String(x.member_id), userId: String(x.user_id) }));
+  } catch { return null; }
+}
 
 /** G review Q2: the opaque, per-company account key (never the LinkedIn member id). */
 export function accountKeyFor(companyId: string, memberId: string): string {
@@ -66,6 +90,11 @@ async function readAll(org: string, store: SalesNavStoreDeps) {
   const policy = await readCentralPolicy(store);
   if (policy === 'unreadable') return 'unreadable' as const;
   let cap: number | null = null; let companyUsed: number | null = null;
+  const owners = await readOwners(org, store);
+  // SNUX-B (UAT-21): the SUM of the eligible (seat evidence verified), unsuspended accounts' effective allocations -
+  // 050 salesnav_allowance_limits' own formula, least(coalesce(allocation, default), max, 200) - shown BESIDE the
+  // company allowance (which is that sum capped by the entitlement), so an admin sees which of the two binds.
+  let eligibleAllocationTotal = 0;
   const accounts: Account[] = [];
   for (const m of members) {
     const s = await allowanceStatusToday(org, m.memberId, store);
@@ -75,11 +104,16 @@ async function readAll(org: string, store: SalesNavStoreDeps) {
       accountKey: accountKeyFor(org, m.memberId), label: labelFor(m.memberId), state: m.state, dailyAllocation: m.dailyAllocation, suspended: m.suspended,
       allowance: s === 'unreadable' ? null : s.memberAllowance, usedToday: s === 'unreadable' ? null : s.memberConsumed,
       refusal: s === 'unreadable' ? null : s.refusal,
+      ownerUserIds: owners === null ? null : Array.from(new Set(owners.filter((o) => o.memberId === m.memberId).map((o) => o.userId))),
+      seat: { mechanism: m.mechanism, verifiedAt: m.verifiedAt, expiresAt: m.expiresAt },
     });
+    if (m.state === 'verified' && !m.suspended) {
+      eligibleAllocationTotal += Math.min(m.dailyAllocation ?? policy.defaultDaily, policy.maxDaily, ACCOUNT_CEILING);
+    }
   }
   return {
     company: { cap, usedToday: companyUsed, entitlementDaily: entitlement.state === 'entitled' ? entitlement.entitlementDaily : null,
-      policyMax: policy.maxDaily, policyDefault: policy.defaultDaily },
+      policyMax: policy.maxDaily, policyDefault: policy.defaultDaily, eligibleAllocationTotal },
     accounts,
   };
 }
