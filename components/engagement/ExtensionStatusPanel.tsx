@@ -3,15 +3,26 @@ import PlatformIcon from '@/components/ui/PlatformIcon';
 import { getPlatformLabel } from '@/utils/platformIcons';
 import { useCompanyContext } from '@/components/CompanyContext';
 import { PairingRefusalError, cooldownSecondsLeft, cooldownText } from '@/hooks/extensionPairingRefusal';
+import ExtensionSessionRevokeControls, { RevokeResultCarryOver } from '@/components/prospects/salesnav/ExtensionSessionRevokeControls';
+import { canSeeRevokeAdminControls } from '@/components/prospects/salesnav/extensionSessionRevokeClient';
+import { clearExtensionAutoPairSuppression, suppressExtensionAutoPair } from '@/lib/extensionAutoPairSuppression';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The signed-in user's companies and name, from Omnivyra's own session (null outside the provider, e.g. a test). */
-function useTrustedIdentity(): { companies: ReadonlyArray<{ company_id: string; name: string }>; userId: string | null; userName: string } | null {
+function useTrustedIdentity(): {
+  companies: ReadonlyArray<{ company_id: string; name: string }>; userId: string | null; userName: string;
+  selectedCompanyId: string; userRole: string | null; serverUserId: string | null;
+} | null {
   try {
     // eslint-disable-next-line react-hooks/rules-of-hooks
     const ctx = useCompanyContext();
-    return { companies: ctx.companies ?? [], userId: ctx.user?.userId ?? null, userName: ctx.userName ?? '' };
+    return {
+      companies: ctx.companies ?? [], userId: ctx.user?.userId ?? null, userName: ctx.userName ?? '',
+      selectedCompanyId: ctx.selectedCompanyId ?? '', userRole: ctx.userRole ?? null,
+      // the #503 F-1 rule: only a server-supplied user id keys the auto-reconnect stop
+      serverUserId: ctx.user?.userIdSource === 'server' ? ctx.user.userId ?? null : null,
+    };
   } catch {
     return null;
   }
@@ -193,6 +204,8 @@ export function ExtensionStatusPanel({
   }, [authenticated]);
   const handleConnect = async () => {
     if (!onConnect) return;
+    // An explicit Connect for the selected company ends the post-revoke "no automatic reconnect" (G F-W2).
+    if (trusted?.selectedCompanyId) clearExtensionAutoPairSuppression(trusted.serverUserId, trusted.selectedCompanyId);
     setConnectError(null);
     setCooldownUntil(null);
     try {
@@ -208,6 +221,22 @@ export function ExtensionStatusPanel({
         ? 'The extension did not respond. Check that "Omnivyra for LinkedIn" is installed and enabled in this Chrome profile, reload this page, then press Connect extension again.'
         : message || 'The extension could not be connected. Please try again.');
     }
+  };
+  // Owner 2026-12-05 (LinkedIn Engagement): "Revoke extension access" opens the SAME server-side revoke controls as the
+  // Sales Navigator panel (D5 ExtensionSessionRevokeControls over POST /api/extension-sessions/revoke), opening on
+  // LinkedIn Engagement. The company is ONLY the one selected on this page (CompanyContext), never the org the
+  // extension reports; no selected company = no revoke action. Admin scopes are display-gated exactly as there.
+  const revokeCompanyId = trusted?.selectedCompanyId && UUID_RE.test(trusted.selectedCompanyId) ? trusted.selectedCompanyId : null;
+  const [revokeOpen, setRevokeOpen] = React.useState(false);
+  const revokeCompanyName = revokeCompanyId ? trusted?.companies.find((c) => c.company_id === revokeCompanyId)?.name?.trim() || undefined : undefined;
+  // Owner 2026-12-06 (G F-W2 / D-2, "stop auto-reconnect", whole browser): a revoke the SERVER CONFIRMED that covers
+  // MY LinkedIn Engagement sessions (scope self, or the whole company, or me chosen by name; product LinkedIn Engagement
+  // or both) stops automatic pairing in this browser for me and THAT company, until Connect extension is pressed.
+  const myUserId = trusted?.serverUserId ?? null;
+  const onRevoked = (r: { companyId: string; scope: string; product: string; userId?: string }) => {
+    if (r.product === 'salesnav' || !myUserId) return;
+    const coversMe = r.scope === 'self' || r.scope === 'company' || (r.scope === 'user' && r.userId === myUserId);
+    if (coversMe) suppressExtensionAutoPair(myUserId, r.companyId);
   };
   // In the pairing-only view an unreachable extension is usually simply not installed in this browser: say that,
   // neutrally, instead of a red "Disconnected".
@@ -303,8 +332,37 @@ export function ExtensionStatusPanel({
           >
             Refresh extension
           </button>
+          {revokeCompanyId ? (
+            <button
+              type="button"
+              aria-expanded={revokeOpen}
+              onClick={() => setRevokeOpen((v) => !v)}
+              className="inline-flex items-center rounded-full border border-red-200 bg-white px-4 py-2 text-sm font-medium text-red-700 transition hover:bg-red-50"
+            >
+              Revoke extension access
+            </button>
+          ) : null}
         </div>
       </div>
+      {trusted ? <RevokeResultCarryOver companies={trusted.companies} /> : null}
+      {revokeCompanyId && revokeOpen ? (
+        <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700" data-testid="engagement-revoke">
+          <p>
+            Signing out in the extension&apos;s own menu ends the session in this browser only. Revoking here ends it on
+            Omnivyra&apos;s servers, in every browser where it is signed in{revokeCompanyName ? <> for {revokeCompanyName}</> : null}.
+            After you revoke your own access, Omnivyra pages in this browser no longer reconnect the extension
+            automatically; press Connect extension when you want to use it again.
+          </p>
+          <ExtensionSessionRevokeControls
+            key={revokeCompanyId}
+            companyId={revokeCompanyId}
+            defaultProduct="linkedin_engagement"
+            companyName={revokeCompanyName}
+            onRevoked={onRevoked}
+            isCompanyAdmin={canSeeRevokeAdminControls({ userRole: trusted?.userRole, userId: trusted?.userId })}
+          />
+        </div>
+      ) : null}
 
       {showPlatformGrid ? (
       <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
