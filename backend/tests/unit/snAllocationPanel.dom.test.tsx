@@ -118,3 +118,22 @@ it('the server refusing the role (403) says so; a failed read is "couldn\'t load
   expect(await screen.findByRole('alert')).toHaveTextContent("couldn't load");
   expect(screen.queryByText('No Sales Navigator accounts are linked')).toBeNull();
 });
+
+it('UAT-21/22: no "unknown" - no linked accounts says why the company allowance is 0; an unreadable figure says "temporarily unavailable"; control: numbers', async () => {
+  mockApiFetch.mockResolvedValueOnce(json(200, { company: { ...VIEW.company, cap: null, usedToday: null }, accounts: [] }));
+  const { unmount } = render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  const company = await screen.findByTestId('allocation-company');
+  expect(company).toHaveTextContent('Company allowance today: 0 (no eligible linked accounts)');
+  expect(company).not.toHaveTextContent(/unknown/i);
+  unmount();
+  mockApiFetch.mockResolvedValueOnce(json(200, { company: { ...VIEW.company, cap: null, usedToday: null },
+    accounts: [{ ...VIEW.accounts[0], allowance: null, usedToday: null }, { ...VIEW.accounts[0], accountKey: K2, usedToday: null }] }));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  const c2 = await screen.findByTestId('allocation-company');
+  expect(c2).toHaveTextContent('Company allowance today: temporarily unavailable');
+  expect(screen.getByTestId(`allocation-row-${K1}`)).toHaveTextContent("today's figures temporarily unavailable");
+  expect(screen.getByTestId(`allocation-row-${K2}`)).toHaveTextContent('temporarily unavailable of 120 used today');
+  expect(screen.getByTestId('allocation-panel')).not.toHaveTextContent(/unknown/i);
+});
