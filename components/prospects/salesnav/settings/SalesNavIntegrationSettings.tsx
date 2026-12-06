@@ -283,7 +283,7 @@ const PROVIDER_TONE_CLASS: Record<ProviderTone, string> = {
 };
 const LEGAL_WHO = 'Omnivyra legal / LinkedIn (provider)';
 const LEGAL_TEXT = "Legal clearance is outstanding: Omnivyra has not completed its legal review of LinkedIn's terms for this use, and LinkedIn's permission (or a LinkedIn-approved mechanism) is not in place.";
-const LEGAL_NEXT = 'Nothing for your company to do. Omnivyra switches this on per route once it is cleared; this page then shows it.';
+const LEGAL_NEXT = 'Nothing for your company to do. Omnivyra switches each route on once it is cleared; this page updates when it is cleared.';
 /** Who acts on each of the server's closed reasons (readiness.ts). */
 const REASON_WHO: Record<SalesNavReadinessReason, string> = {
   legal_not_cleared: LEGAL_WHO, notice_not_accepted: 'Your Company Admin', tenant_flag_off: 'Omnivyra', notice_not_final: 'Omnivyra (legal)',
@@ -309,11 +309,21 @@ function ProviderReadiness({ setup }: { setup: SetupState }) {
   const routes = [['extension', 'Provider authorisation: Chrome extension'], ['playwright', "Provider authorisation: Omnivyra's managed browser"]] as const;
   const engines = [['chrome', 'Execution: Chrome extension'], ['playwright', "Execution: Omnivyra's managed browser (Playwright)"]] as const;
   const noRead = setup.state === 'loading' ? 'checking' : 'unknown';
+  // follow-up 2026-12-06: the legal stop is explained ONCE for the whole section; each line is a short status row
+  const legalApplies = (!!pa && (pa.extension === false || pa.playwright === false))
+    || engines.some(([k]) => r?.engines?.[k]?.status === 'unavailable' && Array.isArray(r.engines[k].reasons) && r.engines[k].reasons.includes('legal_not_cleared'));
   return (
     <div className={CARD}>
       <p className="text-sm text-gray-600">
-        Provider authorisation is Omnivyra&apos;s decision per route, separate from your company&apos;s agreement. Each execution route is shown on its own line.
+        Provider authorisation is Omnivyra&apos;s decision per route, separate from your company&apos;s agreement.
       </p>
+      {legalApplies && (
+        <div className="mt-3 rounded-xl border border-gray-200 bg-gray-50 p-3 text-sm text-gray-700" data-testid="sn-provider-legal-note">
+          <p>{LEGAL_TEXT}</p>
+          <p className="mt-1 text-xs text-gray-500">Who acts: {LEGAL_WHO} · Outside your company</p>
+          <p className="mt-1 font-medium">Next: {LEGAL_NEXT}</p>
+        </div>
+      )}
       <ul className="mt-3">
         {routes.map(([k, title]) => {
           if (!pa || typeof pa[k] !== 'boolean') {
@@ -321,11 +331,7 @@ function ProviderReadiness({ setup }: { setup: SetupState }) {
           }
           if (pa[k] === true) return <ProviderLine key={k} id={`auth-${k}`} title={title} tone="ready"><p>Omnivyra has cleared Sales Navigator use through this route.</p></ProviderLine>;
           return (
-            <ProviderLine key={k} id={`auth-${k}`} title={title} tone="legal">
-              <p>{LEGAL_TEXT}</p>
-              <p>Who acts: {LEGAL_WHO}. Outside your company.</p>
-              <p className="font-medium">Next: {LEGAL_NEXT}</p>
-            </ProviderLine>
+            <ProviderLine key={k} id={`auth-${k}`} title={title} tone="legal">{null}</ProviderLine>
           );
         })}
         {engines.map(([k, title]) => {
@@ -340,14 +346,13 @@ function ProviderReadiness({ setup }: { setup: SetupState }) {
           const others = e.reasons.filter((x) => x !== 'legal_not_cleared');
           return (
             <ProviderLine key={k} id={`engine-${k}`} title={title} tone={legal ? 'legal' : 'blocked'}>
-              {legal && <p>{LEGAL_TEXT} Who acts: {LEGAL_WHO}.</p>}
               {others.length > 0 && (
                 <ul className="list-disc pl-5">
                   {others.map((x) => <li key={x}>{ENGINE_REASON_TEXT[x] ?? 'Omnivyra could not say why right now.'} Who acts: {REASON_WHO[x] ?? 'Omnivyra'}.</li>)}
                 </ul>
               )}
               {!legal && others.length === 0 && <p>Omnivyra could not say why right now. Who acts: Omnivyra.</p>}
-              <p className="font-medium">Next: {legal ? LEGAL_NEXT : others.includes('notice_not_accepted') ? 'A Company Admin acknowledges the LinkedIn notice when it is offered.' : 'Nothing for your company to do; Omnivyra acts.'}</p>
+              {!legal && <p className="font-medium">Next: {others.includes('notice_not_accepted') ? 'A Company Admin acknowledges the LinkedIn notice when it is offered.' : 'Nothing for your company to do; Omnivyra acts.'}</p>}
             </ProviderLine>
           );
         })}

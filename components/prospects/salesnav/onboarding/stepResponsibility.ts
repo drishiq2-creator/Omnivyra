@@ -62,3 +62,18 @@ export function stepResponsibility(step: OnboardingStep, viewerIsCompanyAdmin = 
 export function openPrerequisites(steps: readonly OnboardingStep[]): OnboardingStep[] {
   return steps.filter((s) => s.id !== 'submission' && s.mandatory && !PASSING_STATUSES.has(s.status));
 }
+
+/**
+ * Follow-up 2026-12-06 (owner: "a usable product, not a readiness dashboard"): an open step whose ONLY blocker is
+ * outside the customer's company - Omnivyra's legal/provider clearance or an Omnivyra publication/switch - with nothing
+ * for the customer or a Company Admin to do. The overview lists these together in ONE card (named, never hidden; the
+ * step's status is unchanged). A step with a button, an "ask someone" next action, or a "couldn't check" is NOT one.
+ */
+export function waitsOnClearance(step: OnboardingStep): boolean {
+  if (step.id === 'submission' || !step.mandatory) return false;
+  if (step.status !== 'unavailable' && step.status !== 'not_yet_verifiable') return false;
+  if (step.action !== null) return false;
+  const party = partyOf(step);
+  if (party !== 'provider_legal' && party !== 'omnivyra') return false;
+  return step.nextAction === null || /^Nothing for you/.test(step.nextAction);
+}

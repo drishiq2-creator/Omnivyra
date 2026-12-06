@@ -21,7 +21,7 @@ import { type OnboardingStep, type OnboardingStepStatus, PASSING_STATUSES, type 
 import { SalesNavAgreementHistory, SalesNavAgreementPanel } from './SalesNavAgreementPanel';
 import SalesNavTeamSeatsPanel from './SalesNavTeamSeatsPanel';
 import { reReadAcceptance, requestAdminAcceptanceNotice, type SalesNavGovernance, useSalesNavGovernance } from './useSalesNavGovernance';
-import { openPrerequisites, stepResponsibility } from './stepResponsibility';
+import { openPrerequisites, stepResponsibility, waitsOnClearance } from './stepResponsibility';
 import type { SalesNavExtensionAuth } from '../useSalesNavExtensionAuth';
 
 const STATUS_CLASS: Record<OnboardingStepStatus, string> = {
@@ -162,9 +162,61 @@ export default function SalesNavOnboardingChecklist({
     const r = stepResponsibility(s.id === 'submission' && openSteps.length ? openSteps[0] : s, viewerIsAdmin);
     return { ...r, next: submissionNext(s) ?? r.next };
   };
-  const shownSteps = overview
-    ? [...steps.filter((s) => !PASSING_STATUSES.has(s.status)), ...steps.filter((s) => PASSING_STATUSES.has(s.status))]
-    : steps;
+  // follow-up 2026-12-06 (overview): actionable steps first, as their own cards; the steps whose ONLY blocker is outside
+  // the company in ONE card (named, never hidden, status unchanged); the submission step; completed steps collapsed.
+  const grouped = overview ? steps.filter(waitsOnClearance) : [];
+  const groupedIds = new Set(grouped.map((s) => s.id));
+  const passing = (s: OnboardingStep) => PASSING_STATUSES.has(s.status);
+  const firstSteps = overview ? steps.filter((s) => !passing(s) && !groupedIds.has(s.id) && s.id !== 'submission') : steps;
+  const submissionStep = overview ? steps.filter((s) => s.id === 'submission' && !passing(s)) : [];
+  const completed = overview ? steps.filter(passing) : [];
+  const legalGroup = grouped.some((s) => stepResponsibility(s).party === 'provider_legal');
+
+  const renderStep = (s: OnboardingStep) => {
+    const open = !PASSING_STATUSES.has(s.status) && s.status !== 'checking';
+    const r = responsibilityOf(s);
+    const link = linkFor(s);
+    const why = submissionWhy(s);
+    return (
+      <li key={s.id} data-testid={`onboarding-step-${s.id}`} data-status={s.status}
+        className="flex flex-col gap-1 border-t border-gray-100 py-3 first:border-t-0 sm:flex-row sm:items-start sm:gap-4">
+        <div className="w-60 shrink-0">
+          <p className="text-sm font-medium text-gray-900" data-testid={`onboarding-step-${s.id}-title`}>{overview ? s.title : `${s.number}. ${s.title}`}</p>
+          <p className="text-xs text-gray-500">Who acts: <span data-testid={`onboarding-step-${s.id}-actor`}>{r.label}</span></p>
+          {open && <p className="text-xs text-gray-500" data-testid={`onboarding-step-${s.id}-scope`}>{r.scope}</p>}
+        </div>
+        <div className="flex-1 space-y-1 text-sm text-gray-700">
+          <span className={`inline-block rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[s.status]}`} data-testid={`onboarding-step-${s.id}-status`}>{STATUS_LABEL[s.status]}</span>
+          {!(overview && passing(s)) && <p className="text-xs text-gray-500">{s.purpose}</p>}
+          {s.detail.map((d) => <p key={d}>{d}</p>)}
+          {why && <p data-testid={`onboarding-step-${s.id}-why`}>{why}</p>}
+          {open
+            ? <p className="font-medium" data-testid={`onboarding-step-${s.id}-next`}>Next: {r.next.replace(/^Next: /, '')}</p>
+            : s.nextAction && <p className="font-medium" data-testid={`onboarding-step-${s.id}-next`}>Next: {s.nextAction}</p>}
+          {link ? (
+            <a href={link.href} data-testid={`onboarding-step-${s.id}-link`} className="mt-1 inline-block text-sm font-medium text-purple-700 hover:underline">{link.label}</a>
+          ) : s.action && (
+            <button type="button" onClick={() => { void act(s); }} data-testid={`onboarding-step-${s.id}-action`}
+              className="mt-1 rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700">{s.action.label}</button>
+          )}
+        </div>
+      </li>
+    );
+  };
+  /** A grouped step: its name and status on one line; its own reason behind "Why" (the group says the shared one once). */
+  const renderGroupedStep = (s: OnboardingStep) => (
+    <li key={s.id} data-testid={`onboarding-step-${s.id}`} data-status={s.status} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-1 text-sm">
+      <span className="font-medium text-gray-900" data-testid={`onboarding-step-${s.id}-title`}>{s.title}</span>
+      <span className={`inline-block rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[s.status]}`} data-testid={`onboarding-step-${s.id}-status`}>{STATUS_LABEL[s.status]}</span>
+      {s.whyUnavailable && (
+        <details className="w-full text-xs text-gray-600">
+          <summary className="cursor-pointer text-gray-500">Why</summary>
+          <p data-testid={`onboarding-step-${s.id}-why`}>{s.whyUnavailable}</p>
+          {s.detail.map((d) => <p key={d}>{d}</p>)}
+        </details>
+      )}
+    </li>
+  );
 
   return (
     <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="sn-onboarding">
@@ -173,7 +225,7 @@ export default function SalesNavOnboardingChecklist({
           <h2 className="text-base font-semibold text-gray-900">{overview ? 'Outstanding prerequisites' : 'Set up Sales Navigator'}</h2>
           <p className="mt-1 text-sm text-gray-600">
             {overview
-              ? 'What still has to happen before your company can submit a saved lead list: why, who acts, and what to do next. Completed steps are listed after them.'
+              ? 'What still has to happen before your company can submit a saved lead list. What you can do comes first.'
               : 'Every step below must be complete before you can submit a saved lead list. Each step says who needs to act.'}
           </p>
         </div>
@@ -183,39 +235,35 @@ export default function SalesNavOnboardingChecklist({
 
       {notice && <p role={notice.ok ? 'status' : 'alert'} data-testid="sn-onboarding-notice" className={`mt-3 text-sm ${notice.ok ? 'text-gray-700' : 'text-red-700'}`}>{notice.text}</p>}
 
-      <ol className="mt-4">
-        {shownSteps.map((s) => {
-          const open = !PASSING_STATUSES.has(s.status) && s.status !== 'checking';
-          const r = responsibilityOf(s);
-          const link = linkFor(s);
-          const why = submissionWhy(s);
-          return (
-            <li key={s.id} data-testid={`onboarding-step-${s.id}`} data-status={s.status}
-              className="flex flex-col gap-1 border-t border-gray-100 py-3 first:border-t-0 sm:flex-row sm:items-start sm:gap-4">
-              <div className="w-60 shrink-0">
-                <p className="text-sm font-medium text-gray-900" data-testid={`onboarding-step-${s.id}-title`}>{overview ? s.title : `${s.number}. ${s.title}`}</p>
-                <p className="text-xs text-gray-500">Who acts: <span data-testid={`onboarding-step-${s.id}-actor`}>{r.label}</span></p>
-                {open && <p className="text-xs text-gray-500" data-testid={`onboarding-step-${s.id}-scope`}>{r.scope}</p>}
-              </div>
-              <div className="flex-1 space-y-1 text-sm text-gray-700">
-                <span className={`inline-block rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[s.status]}`} data-testid={`onboarding-step-${s.id}-status`}>{STATUS_LABEL[s.status]}</span>
-                <p className="text-xs text-gray-500">{s.purpose}</p>
-                {s.detail.map((d) => <p key={d}>{d}</p>)}
-                {why && <p data-testid={`onboarding-step-${s.id}-why`}>{why}</p>}
-                {open
-                  ? <p className="font-medium" data-testid={`onboarding-step-${s.id}-next`}>Next: {r.next.replace(/^Next: /, '')}</p>
-                  : s.nextAction && <p className="font-medium" data-testid={`onboarding-step-${s.id}-next`}>Next: {s.nextAction}</p>}
-                {link ? (
-                  <a href={link.href} data-testid={`onboarding-step-${s.id}-link`} className="mt-1 inline-block text-sm font-medium text-purple-700 hover:underline">{link.label}</a>
-                ) : s.action && (
-                  <button type="button" onClick={() => { void act(s); }} data-testid={`onboarding-step-${s.id}-action`}
-                    className="mt-1 rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700">{s.action.label}</button>
-                )}
-              </div>
-            </li>
-          );
-        })}
-      </ol>
+      <ol className="mt-4">{firstSteps.map(renderStep)}</ol>
+
+      {grouped.length > 0 && (
+        <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-4" data-testid="sn-outstanding-legal-group">
+          <h3 className="text-sm font-semibold text-gray-900">
+            {legalGroup ? 'Waiting on legal clearance and LinkedIn permission' : 'Waiting on Omnivyra'}
+          </h3>
+          <p className="mt-1 text-sm text-gray-700">
+            {legalGroup
+              ? "These steps cannot move until Omnivyra completes its legal review and LinkedIn's permission (or a LinkedIn-approved mechanism) is in place. Your company's own setup does not change this."
+              : 'These steps cannot move until Omnivyra acts. Your company\'s own setup does not change this.'}
+          </p>
+          <p className="mt-1 text-xs text-gray-500">
+            Who acts: <span data-testid="sn-outstanding-legal-group-actor">{legalGroup ? 'LinkedIn / legal clearance (Omnivyra legal and LinkedIn)' : 'Omnivyra'}</span>
+            {' · '}<span data-testid="sn-outstanding-legal-group-scope">Outside your company</span>
+          </p>
+          <p className="mt-1 text-sm font-medium" data-testid="sn-outstanding-legal-group-next">Next: Nothing for your company to do. This page updates when it changes.</p>
+          <ul className="mt-2 border-t border-gray-200 pt-2">{grouped.map(renderGroupedStep)}</ul>
+        </div>
+      )}
+
+      {submissionStep.length > 0 && <ol className="mt-4">{submissionStep.map(renderStep)}</ol>}
+
+      {completed.length > 0 && (
+        <details className="mt-4" data-testid="sn-outstanding-completed">
+          <summary className="cursor-pointer text-sm font-medium text-gray-700">Completed ({completed.length})</summary>
+          <ol className="mt-2">{completed.map(renderStep)}</ol>
+        </details>
+      )}
 
       {!overview && panelOpen && shownAgreement && (
         <div className="mt-4">

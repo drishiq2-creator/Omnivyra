@@ -225,17 +225,23 @@ describe('UAT-18: every open step is actionable', () => {
     await waitFor(() => expect(stepStatus('extension')).toBe('action_needed'));
     const open = screen.getAllByTestId(/^onboarding-step-[a-z_]+$/).filter((n) => !['complete', 'reported', 'no_blocker_known'].includes(n.getAttribute('data-status') ?? ''));
     expect(open.length).toBeGreaterThan(3);
+    const group = screen.getByTestId('sn-outstanding-legal-group');
     for (const n of open) {
       const id = n.getAttribute('data-testid')!.replace('onboarding-step-', '');
       expect(within(n).getByTestId(`onboarding-step-${id}-title`).textContent).not.toMatch(/^\d/);
+      // every open step keeps its own reason (a grouped step's is behind "Why", not repeated on screen)
       expect(within(n).getByTestId(`onboarding-step-${id}-why`).textContent!.length).toBeGreaterThan(5);
-      expect(within(n).getByTestId(`onboarding-step-${id}-actor`).textContent).toMatch(/^(You|Your Company Admin|Omnivyra|LinkedIn \/ legal clearance)/);
-      expect(within(n).getByTestId(`onboarding-step-${id}-next`).textContent!.length).toBeGreaterThan(5);
-      expect(within(n).getByTestId(`onboarding-step-${id}-scope`).textContent).toMatch(/^(Inside|Outside) your company$/);
+      // a grouped step's responsible party / next action / scope are the group's (said ONCE)
+      const holder = group.contains(n) ? group : n;
+      const pre = group.contains(n) ? 'sn-outstanding-legal-group' : `onboarding-step-${id}`;
+      expect(within(holder).getAllByTestId(`${pre}-actor`)[0].textContent).toMatch(/^(You|Your Company Admin|Omnivyra|LinkedIn \/ legal clearance)/);
+      expect(within(holder).getAllByTestId(`${pre}-next`)[0].textContent!.length).toBeGreaterThan(5);
+      expect(within(holder).getAllByTestId(`${pre}-scope`)[0].textContent).toMatch(/^(Inside|Outside) your company$/);
     }
     // the legal stop is named with its responsible party and is outside the company
-    expect(within(step('provider_authorisation')).getByTestId('onboarding-step-provider_authorisation-actor')).toHaveTextContent('LinkedIn / legal clearance');
-    expect(within(step('provider_authorisation')).getByTestId('onboarding-step-provider_authorisation-scope')).toHaveTextContent('Outside your company');
+    expect(group).toContainElement(step('provider_authorisation'));
+    expect(within(group).getByTestId('sn-outstanding-legal-group-actor')).toHaveTextContent('LinkedIn / legal clearance');
+    expect(within(group).getByTestId('sn-outstanding-legal-group-scope')).toHaveTextContent('Outside your company');
     expect(within(step('extension')).getByTestId('onboarding-step-extension-scope')).toHaveTextContent('Inside your company');
     // the submission step names the open steps instead of numbering them
     expect(within(step('submission')).getByTestId('onboarding-step-submission-why')).toHaveTextContent('Connect the extension');
@@ -283,8 +289,9 @@ describe('Provider authorisation & execution readiness', () => {
       const line = within(sec).getByTestId(id);
       expect(line.getAttribute('data-tone')).not.toBe('ready');
       expect(line).toHaveTextContent(/legal clearance/i);
-      expect(line).toHaveTextContent(/Who acts: Omnivyra legal \/ LinkedIn/);
     }
+    // who acts is said ONCE for the section (follow-up 2026-12-06), not on every line
+    expect(within(sec).getByTestId('sn-provider-legal-note')).toHaveTextContent(/Who acts: Omnivyra legal \/ LinkedIn/);
     expect(sec).not.toHaveTextContent('Not available');
   });
   it('CONTROL: extension route cleared + chrome engine open -> only those lines move; managed browser stays blocked', async () => {
@@ -305,5 +312,107 @@ describe('Provider authorisation & execution readiness', () => {
     renderPage({ probe: async () => notSignedIn });
     const sec = screen.getByTestId('sn-settings-provider');
     await waitFor(() => expect(within(sec).getByTestId('sn-provider-auth-extension').getAttribute('data-tone')).toBe('unknown'));
+  });
+});
+
+// -- follow-up 2026-12-06: one explanation, not eight (owner: "a usable product, not a readiness dashboard") ---------
+
+/** What a reader SEES: closed <details> bodies removed. */
+function visibleText(el: HTMLElement): string {
+  const c = el.cloneNode(true) as HTMLElement;
+  c.querySelectorAll('details:not([open])').forEach((d) => { Array.from(d.children).forEach((x) => { if (x.tagName !== 'SUMMARY') x.remove(); }); });
+  return c.textContent ?? '';
+}
+const count = (text: string, re: RegExp) => (text.match(new RegExp(re.source, 'gi')) ?? []).length;
+const LEGAL_PHRASE = /legal review|legal clearance is outstanding|legal and provider review/;
+const GROUPED = ['agreement_presented', 'agreement_accepted', 'account_association', 'subscription_eligibility', 'provider_authorisation', 'execution_engine'];
+
+async function renderStop() {
+  serve({ 'GET /api/salesnav/setup': json(200, stopSetup) });
+  renderPage({ probe: async () => notSignedIn });
+  await waitFor(() => expect(stepStatus('membership')).toBe('complete'));
+  await waitFor(() => expect(stepStatus('extension')).toBe('action_needed'));
+  await waitFor(() => expect(screen.getByTestId('sn-provider-engine-playwright').getAttribute('data-tone')).toBe('legal'));
+}
+
+describe('Provider section: ONE shared legal explanation, four short status rows', () => {
+  it('under the stop: one note (who acts, next), each line just "Waiting on legal clearance"; other blockers stay short bullets', async () => {
+    await renderStop();
+    const sec = screen.getByTestId('sn-settings-provider');
+    const note = within(sec).getByTestId('sn-provider-legal-note');
+    expect(note).toHaveTextContent(/Who acts: Omnivyra legal \/ LinkedIn/);
+    expect(note).toHaveTextContent(/Nothing for your company to do/);
+    expect(note).toHaveTextContent(/this page (updates|shows)/i);
+    expect(count(visibleText(sec), /legal clearance is outstanding/)).toBe(1);
+    for (const id of ['sn-provider-auth-extension', 'sn-provider-auth-playwright', 'sn-provider-engine-chrome', 'sn-provider-engine-playwright']) {
+      const line = within(sec).getByTestId(id);
+      expect(line.getAttribute('data-tone')).toBe('legal');
+      expect(line).toHaveTextContent('Waiting on legal clearance');
+      expect(line).not.toHaveTextContent(/Legal clearance is outstanding|Who acts: Omnivyra legal/);
+    }
+    // a blocker other than the legal stop stays on its own line, short
+    expect(within(sec).getByTestId('sn-provider-engine-playwright')).toHaveTextContent('secure session storage');
+    expect(within(sec).getByTestId('sn-provider-engine-chrome')).not.toHaveTextContent('secure session storage');
+  });
+  it('CONTROL: nothing waits on legal clearance -> no shared note', async () => {
+    const cleared = { ...stopSetup, readiness: { ...STOP_READINESS, providerAuthorisation: { extension: true, playwright: true },
+      engines: { chrome: { status: 'decided_at_submission', reasons: [] }, playwright: { status: 'unavailable', reasons: ['browser_login_disabled'] } } } };
+    serve({ 'GET /api/salesnav/setup': json(200, cleared) });
+    renderPage({ probe: async () => notSignedIn });
+    await waitFor(() => expect(screen.getByTestId('sn-provider-auth-extension').getAttribute('data-tone')).toBe('ready'));
+    expect(screen.queryByTestId('sn-provider-legal-note')).toBeNull();
+  });
+});
+
+describe('Outstanding prerequisites: actionable first, ONE card for what waits on legal/provider clearance', () => {
+  it('groups the externally-blocked steps into one card that NAMES each of them, says why once, who acts and what next', async () => {
+    await renderStop();
+    const group = screen.getByTestId('sn-outstanding-legal-group');
+    expect(group).toHaveTextContent('Waiting on legal clearance and LinkedIn permission');
+    for (const id of GROUPED) {
+      expect(group).toContainElement(step(id));
+      expect(within(step(id)).getByTestId(`onboarding-step-${id}-title`).textContent!.length).toBeGreaterThan(3);
+      expect(visibleText(group)).toContain(within(step(id)).getByTestId(`onboarding-step-${id}-title`).textContent!);
+    }
+    expect(within(group).getByTestId('sn-outstanding-legal-group-next')).toHaveTextContent(/Nothing for your company to do/);
+    // nothing turns green: every grouped step keeps its own (open) status
+    for (const id of GROUPED) expect(['complete', 'reported', 'no_blocker_known']).not.toContain(stepStatus(id));
+    // one explanation on screen, not one per step
+    expect(count(visibleText(group), LEGAL_PHRASE)).toBeLessThanOrEqual(1);
+  });
+  it('steps you or a Company Admin can act on come FIRST, as their own cards (not in the group)', async () => {
+    await renderStop();
+    const group = screen.getByTestId('sn-outstanding-legal-group');
+    expect(group).not.toContainElement(step('extension'));
+    // DOCUMENT_POSITION_FOLLOWING = 4: the group follows the extension card
+    expect(step('extension').compareDocumentPosition(group) & 4).toBe(4);
+    expect(within(step('extension')).getByTestId('onboarding-step-extension-link')).toBeInTheDocument();
+  });
+  it('completed steps are collapsed at the END; every open step name is still on the page', async () => {
+    await renderStop();
+    const done = screen.getByTestId('sn-outstanding-completed');
+    expect(done.tagName).toBe('DETAILS');
+    expect(done.hasAttribute('open')).toBe(false);
+    expect(done).toContainElement(step('membership'));
+    expect(screen.getByTestId('sn-outstanding-legal-group').compareDocumentPosition(done) & 4).toBe(4);
+    const shown = visibleText(screen.getByTestId('sn-settings-outstanding'));
+    for (const id of ['extension', ...GROUPED, 'submission']) {
+      expect(shown).toContain(within(step(id)).getByTestId(`onboarding-step-${id}-title`).textContent!);
+    }
+  });
+  it('the whole page says the legal explanation far fewer times (was ~8 paragraphs)', async () => {
+    await renderStop();
+    expect(count(visibleText(screen.getByTestId('sn-settings-provider')) + visibleText(screen.getByTestId('sn-settings-outstanding')), /legal clearance is outstanding/)).toBeLessThanOrEqual(2);
+    expect(count(visibleText(screen.getByTestId('sn-settings-outstanding')), /Omnivyra's legal and provider review is pending/)).toBe(0);
+  });
+  it('CONTROL: a step the customer acts on is never grouped, even when other steps wait on legal (seat not recorded -> own card)', async () => {
+    const withSignal = { ...stopSetup, eligibility: { accountReadiness: {
+      association: { state: 'associated', accountLabel: 'me' }, subscription: { state: 'not_yet_verifiable', reason: 'seat_not_recorded' } } } };
+    serve({ 'GET /api/salesnav/setup': json(200, withSignal) });
+    renderPage({ probe: async () => notSignedIn });
+    await waitFor(() => expect(stepStatus('subscription_eligibility')).toBe('not_yet_verifiable'));
+    await waitFor(() => expect(screen.getByTestId('sn-outstanding-legal-group')).toBeInTheDocument());
+    expect(screen.getByTestId('sn-outstanding-legal-group')).not.toContainElement(step('subscription_eligibility'));
+    expect(within(step('subscription_eligibility')).getByTestId('onboarding-step-subscription_eligibility-next')).toHaveTextContent(/Super Admin/);
   });
 });
