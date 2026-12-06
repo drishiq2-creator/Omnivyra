@@ -25,6 +25,7 @@ const ERROR_TEXT: Record<string, string> = {
 const REFUSAL_TEXT: Record<string, string> = {
   account_suspended: 'suspended by your company', not_eligible: 'no seat on record', eligibility_expired: 'seat record expired',
   company_not_entitled: 'company not entitled', company_suspended: 'company suspended', not_owner: 'not this company\'s account',
+  attestation_agreement_lapsed: 'Seat attestation paused: the company\'s Sales Navigator agreement must be accepted again.',
 };
 
 export default function SalesNavAllocationPanel({ companyId, isCompanyAdmin }: { companyId: string; isCompanyAdmin: boolean }) {
