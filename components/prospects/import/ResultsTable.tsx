@@ -57,6 +57,7 @@ export default function ResultsTable({
   transportError,
   unknownCount = 0,
   rowNumbers = [],
+  withheldRows = [],
   aborted,
   profileSaveNote,
   excludedRows = 0,
@@ -73,6 +74,8 @@ export default function ResultsTable({
   unknownCount?: number;
   /** The FILE row number of each outcome's record (parallel). Client-only. */
   rowNumbers?: readonly number[];
+  /** G-C C-3: rows the browser withheld (never sent), by FILE row number. */
+  withheldRows?: ReadonlyArray<{ row: number; reason: 'conflicting_opt_out' }>;
   aborted: boolean;
   /** e.g. "Saving this mapping for reuse is not available yet." */
   profileSaveNote: string | null;
@@ -147,7 +150,7 @@ export default function ResultsTable({
       {/* Headline counts. */}
       <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
         <h2 className="text-lg font-semibold text-gray-900">
-          {failed === 0 && unknownCount === 0 && notProjected.length === 0 && !transportError && !aborted
+          {failed === 0 && unknownCount === 0 && withheldRows.length === 0 && notProjected.length === 0 && !transportError && !aborted
             ? 'Import complete'
             : 'Import finished with problems'}
         </h2>
@@ -245,6 +248,15 @@ export default function ResultsTable({
               ? ' Records marked "outcome unknown" were already on their way and may have landed.'
               : ''}{' '}
             Records with no result were not sent. All of them can be retried.
+          </p>
+        ) : null}
+
+        {withheldRows.length > 0 ? (
+          <p className="mt-4 rounded-lg bg-amber-50 px-4 py-3 text-xs text-amber-900" data-testid="withheld-rows">
+            {withheldRows.length.toLocaleString()} row{withheldRows.length === 1 ? '' : 's'} not sent: conflicting
+            opt-out values (row{withheldRows.length === 1 ? '' : 's'} {withheldRows.map((w) => w.row).join(', ')}). Two
+            columns disagreed about whether {withheldRows.length === 1 ? 'this person' : 'these people'} opted out; fix
+            the file and import {withheldRows.length === 1 ? 'it' : 'them'} again.
           </p>
         ) : null}
 

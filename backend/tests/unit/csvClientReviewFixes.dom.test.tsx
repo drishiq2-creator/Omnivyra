@@ -271,3 +271,24 @@ describe('F-6 in the wizard', () => {
     expect(screen.getByTestId('opt-out-blocks')).toHaveTextContent(/longer than 200/);
   });
 });
+
+describe('C-3 on the results page', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const ResultsTable = require('../../../components/prospects/import/ResultsTable').default;
+  const base = {
+    outcomes: [{ externalId: 'csv:0', ok: true, prospectId: 'p-0' }],
+    succeeded: 1, failed: 0, retryableCount: 0, retrying: false, transportError: null,
+    aborted: false, profileSaveNote: null, rowNumbers: [2], onRetry: () => undefined, onStartOver: () => undefined,
+  };
+
+  it('rows withheld for conflicting opt-out values are listed as "not sent: conflicting opt-out values"', () => {
+    render(<ResultsTable {...base} withheldRows={[{ row: 3, reason: 'conflicting_opt_out' }, { row: 7, reason: 'conflicting_opt_out' }]} />);
+    expect(screen.getByTestId('withheld-rows')).toHaveTextContent(/2 rows not sent: conflicting opt-out values \(rows 3, 7\)/);
+    expect(screen.getByText(/Import finished with problems/)).toBeInTheDocument();
+  });
+
+  it('control: with none withheld there is no such line', () => {
+    render(<ResultsTable {...base} />);
+    expect(screen.queryByTestId('withheld-rows')).not.toBeInTheDocument();
+  });
+});

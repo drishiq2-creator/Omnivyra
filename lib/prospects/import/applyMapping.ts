@@ -31,6 +31,7 @@
  */
 
 import type { CsvParseResult } from '@/lib/leadIngestion/csvParser';
+import { asSuppliedPhone, combinePhone } from '@/lib/leadIngestion/phoneNumber';
 import {
   isSubmittableTarget,
   nonSubmittableReason,
@@ -115,10 +116,18 @@ export interface RowIssue {
     /** Nothing in the row could be used, so it is not sent at all. */
     | 'not_sent'
     /**
-     * G review F-1: two columns feeding ONE restriction disagree (one says
-     * opted out, the other not). The row is NOT sent - never last-wins.
+     * G review F-1 / G-C C-3: two columns feeding ONE restriction disagree (one
+     * says opted out, the other not). The row is NOT SENT - never last-wins.
      */
-    | 'opt_out_conflict';
+    | 'opt_out_conflict'
+    /** Owner phone feature: the phone was combined with its code column (informational). */
+    | 'phone_combined'
+    /** Owner phone feature: a national number with no code - saved exactly as entered. */
+    | 'phone_no_code'
+    /** The phone's code column held something that is not a calling code - phone saved as entered. */
+    | 'phone_bad_code'
+    /** The phone code contradicts the number, or the number may already contain it: the server refuses the row. */
+    | 'phone_refused';
   sourceField?: string;
   target?: string;
   failureKind?: string;
@@ -128,6 +137,8 @@ export interface RowIssue {
   importedOn?: string[];
   /** The other column of an `opt_out_conflict`. */
   otherSourceField?: string;
+  /** `phone_combined`: the number that will be stored. `phone_refused`: the server's reason. */
+  detail?: string;
 }
 
 export interface ApplyMappingResult {
@@ -141,6 +152,12 @@ export interface ApplyMappingResult {
   rowNumbers: number[];
   /** Per-row problems, in file order. */
   rowIssues: RowIssue[];
+  /**
+   * Owner phone feature: the phone each record will be STORED with (parallel to
+   * `records`), computed by the same `combinePhone` the server uses - E.164 when
+   * a code column was combined, otherwise today's digits. Client-only.
+   */
+  phonePreview: Array<string | null>;
   /** Per-column advisory outcome, in the mapping's column order. */
   columns: ColumnOutcome[];
   /** Rows that produced no usable field at all and would be rejected. */
@@ -480,6 +497,7 @@ export function applyMapping(
   }
 
   const records: Array<Record<string, unknown>> = [];
+  const phonePreview: Array<string | null> = [];
   const rowNumbers: number[] = [];
   const rowIssues: RowIssue[] = [];
   let emptyRows = 0;
@@ -496,6 +514,7 @@ export function applyMapping(
     /** Which column supplied each restriction value in this row. */
     const restrictionFrom: Record<string, string> = {};
     let assigned = 0;
+    let phonePlan: { plan: Plan; raw: string } | null = null;
 
     for (const plan of plans) {
       const raw = row[plan.index] ?? '';
@@ -560,7 +579,10 @@ export function applyMapping(
         continue;
       }
 
-      const failure = typeFailure(value, plan.dataType, plan.target);
+      // The phone is checked AFTER the row, once its code column is known: the
+      // server validates the COMBINED number (owner phone feature).
+      const failure = plan.target === 'phone' ? null : typeFailure(value, plan.dataType, plan.target);
+      if (plan.target === 'phone') phonePlan = { plan, raw };
       if (failure) {
         plan.outcome.failed += 1;
         plan.outcome.failureKind = plan.outcome.failureKind ?? failure;
@@ -583,6 +605,49 @@ export function applyMapping(
       assigned += 1;
     }
 
+    // ── Owner phone feature: the same combine the server applies ───────────
+    const phoneIssues: RowIssue[] = [];
+    let storedPhone: string | null = null;
+    if (phonePlan && typeof record.phone === 'string') {
+      const { plan, raw } = phonePlan;
+      const code = typeof record.phoneCountryCode === 'string' && record.phoneCountryCode.trim() !== ''
+        ? record.phoneCountryCode
+        : undefined;
+      const r = combinePhone(record.phone, { callingCode: code });
+      if (r?.kind === 'refused') {
+        // Sent unchanged so the SERVER refuses the row with this reason.
+        storedPhone = asSuppliedPhone(record.phone);
+        phoneIssues.push({ row: fileRow, kind: 'phone_refused', sourceField: plan.sourceField, value: shorten(raw.trim()), detail: r.message });
+      } else {
+        const effective = r && code !== undefined && r.kind !== 'unchanged' ? r.phone : record.phone;
+        const failure = typeFailure(effective, 'phone', 'phone');
+        if (failure) {
+          plan.outcome.failed += 1;
+          plan.outcome.failureKind = plan.outcome.failureKind ?? failure;
+          dropped.push({
+            row: fileRow, kind: 'value_dropped', sourceField: plan.sourceField, target: 'phone',
+            failureKind: failure, value: shorten(raw.trim()),
+          });
+          delete record.phone;
+          assigned -= 1;
+        } else {
+          storedPhone = asSuppliedPhone(effective);
+          if (r?.kind === 'combined' && code !== undefined) {
+            phoneIssues.push({ row: fileRow, kind: 'phone_combined', sourceField: plan.sourceField, value: shorten(raw.trim()), detail: r.phone });
+          } else if (r?.kind === 'unchanged' && r.why === 'bad_code') {
+            phoneIssues.push({ row: fileRow, kind: 'phone_bad_code', sourceField: plan.sourceField, value: shorten(String(code)) });
+          } else if (r?.kind === 'unchanged' && !record.phone.trim().startsWith('+')) {
+            phoneIssues.push({ row: fileRow, kind: 'phone_no_code', sourceField: plan.sourceField });
+          }
+        }
+      }
+    }
+    // A code with no phone to apply it to is not data on its own.
+    if (record.phoneCountryCode !== undefined && record.phone === undefined) {
+      delete record.phoneCountryCode;
+      assigned -= 1;
+    }
+
     const fitted = fitMetadata(notes);
     if (fitted.truncated) metadataTruncated = true;
     if (fitted.metadata) record.metadata = fitted.metadata;
@@ -599,9 +664,11 @@ export function applyMapping(
     }
     records.push(record);
     rowNumbers.push(fileRow);
+    phonePreview.push(storedPhone);
 
     const importedOn = IDENTITY_FIELDS.filter((k) => record[k] !== undefined);
     for (const issue of dropped) rowIssues.push({ ...issue, importedOn: [...importedOn] });
+    rowIssues.push(...phoneIssues);
     rowIssues.push(...unreadableOptOut);
     if (importedOn.length === 0) rowIssues.push({ row: fileRow, kind: 'no_identity' });
   });
@@ -610,6 +677,7 @@ export function applyMapping(
     records,
     rowNumbers,
     rowIssues,
+    phonePreview,
     columns: outcomes,
     emptyRows,
     blocked,
@@ -638,8 +706,16 @@ export function describeRowIssue(issue: RowIssue): string {
     }
     case 'no_identity':
       return `Row ${issue.row} will be rejected: no usable identity (needs an email, a phone or your reference)`;
+    case 'phone_combined':
+      return `Row ${issue.row}: phone ${issue.value ?? ''} → ${issue.detail ?? ''}`;
+    case 'phone_no_code':
+      return `Row ${issue.row}: phone has no country code; saved as entered`;
+    case 'phone_bad_code':
+      return `Row ${issue.row}: phone country code '${issue.value ?? ''}' is not a calling code; phone saved as entered`;
+    case 'phone_refused':
+      return `Row ${issue.row} will be rejected: phone '${issue.value ?? ''}': ${issue.detail ?? ''}`;
     case 'opt_out_conflict':
-      return `Row ${issue.row} will be rejected: '${issue.sourceField ?? ''}' and '${issue.otherSourceField ?? ''}' disagree about ${
+      return `Row ${issue.row} will not be sent: '${issue.sourceField ?? ''}' and '${issue.otherSourceField ?? ''}' disagree about ${
         CONTACT_PREFERENCE_LABELS[issue.target ?? ''] ?? issue.target
       }`;
     case 'opt_out_unreadable':

@@ -31,6 +31,7 @@ import {
   isContactPreferenceField,
 } from '@/lib/leadIngestion/contactPreferenceKeys';
 import { CONTACT_PREFERENCE_LABELS, OPT_OUT_TOKENS } from './applyMapping';
+import { parseCallingCode } from '@/lib/leadIngestion/phoneNumber';
 
 export { CONTACT_PREFERENCE_LABELS };
 
@@ -43,8 +44,25 @@ export const YES_NO_SHARE = 0.8;
 export const MAX_CONFIRMATIONS = 50;
 export const MAX_CONFIRMATION_COLUMN_CHARS = 200;
 
-const TOKENS = new Set(OPT_OUT_TOKENS);
-const tokenOf = (v: string) => v.trim().toLowerCase().replace(/\s+/g, ' ');
+/**
+ * G-C C-2: DETECTION tokens are punctuation-tolerant ("Y.", "N.", "yes!") and
+ * include "x" (a tick column). This only decides whether a column LOOKS like a
+ * yes/no column. Whether a value will be ACCEPTED is decided by the server's
+ * strict parseOptOutValue, mirrored by applyMapping's isReadableOptOutValue:
+ * "Y." or "x" mapped to a restriction is forecast "will be rejected".
+ */
+const TOKENS = new Set([...OPT_OUT_TOKENS, 'x']);
+const tokenOf = (v: string) =>
+  v.toLowerCase().replace(/[\p{P}\p{S}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+
+/**
+ * OWNER C-1a ("tighten it"): word detection REFUSES only a short, status-like
+ * column - at most this many distinct values, none longer than this. A longer
+ * or more varied column is free text ("Do not call before 10am"): a word hit
+ * there is an overridable block the tenant may tick "not an opt-out".
+ */
+export const STATUS_MAX_DISTINCT = 12;
+export const STATUS_MAX_LENGTH = 30;
 
 /**
  * G review F-2: words that mark a VALUE as an opt-out status (Mailchimp
@@ -84,8 +102,13 @@ export interface ContactPreferenceBlock {
    * 'duplicate_restriction' - two columns feed one restriction (F-1).
    * 'confirmation_limit'    - the Q3 confirmations exceed the server's limits (F-6).
    */
-  reason: 'heading' | 'consent' | 'status_values' | 'word_values' | 'values' | 'duplicate_restriction' | 'confirmation_limit';
-  /** True ONLY for 'values': the tenant may confirm "this column is not an opt-out". */
+  reason:
+    | 'heading' | 'consent' | 'status_values' | 'word_values' | 'word_freetext' | 'values'
+    | 'duplicate_restriction' | 'confirmation_limit';
+  /**
+   * True ONLY for 'values' and 'word_freetext' (owner C-1a): the tenant may
+   * confirm "this column is not an opt-out".
+   */
   overridable: boolean;
   message: string;
 }
@@ -103,21 +126,31 @@ export function looksLikeYesNoColumn(rows: readonly (readonly string[])[], index
   return filled > 0 && yesNo / filled >= YES_NO_SHARE;
 }
 
-/** The first non-empty value carrying an opt-out word, and whether EVERY non-empty value is a yes/no token. */
-function scanValues(rows: readonly (readonly string[])[], index: number): { wordHit: string | null; allYesNo: boolean } {
+/**
+ * The first non-empty value carrying an opt-out word, whether EVERY non-empty
+ * value is a yes/no token, and whether the column is short and status-like
+ * (C-1a: at most STATUS_MAX_DISTINCT distinct values, none over STATUS_MAX_LENGTH).
+ */
+function scanValues(
+  rows: readonly (readonly string[])[],
+  index: number,
+): { wordHit: string | null; allYesNo: boolean; statusLike: boolean } {
   let wordHit: string | null = null;
   let allYesNo = true;
+  let longest = 0;
+  const distinct = new Set<string>();
   for (const row of rows) {
     const v = (row[index] ?? '').trim();
     if (v === '') continue;
     if (!TOKENS.has(tokenOf(v))) allYesNo = false;
+    if (v.length > longest) longest = v.length;
+    if (distinct.size <= STATUS_MAX_DISTINCT) distinct.add(v.toLowerCase());
     if (wordHit === null) {
       const n = normalizeValueForWords(v);
       if (OPT_OUT_VALUE_WORDS.some((w) => w.test(n))) wordHit = v.length > 60 ? `${v.slice(0, 60)}…` : v;
     }
-    if (wordHit !== null && !allYesNo) break;
   }
-  return { wordHit, allYesNo };
+  return { wordHit, allYesNo, statusLike: distinct.size <= STATUS_MAX_DISTINCT && longest <= STATUS_MAX_LENGTH };
 }
 
 const quoteList = (names: readonly string[]): string => {
@@ -159,8 +192,8 @@ export function contactPreferenceBlocks(
 
     // F-2: a status column mixing states cannot be read as a yes/no restriction
     // (the server would refuse every row it reaches), so the FILE is refused.
-    const { wordHit, allYesNo } = scanValues(parsed.rows, index);
-    if (wordHit !== null && !allYesNo) {
+    const { wordHit, allYesNo, statusLike } = scanValues(parsed.rows, index);
+    if (wordHit !== null && !allYesNo && statusLike) {
       blocks.push({
         sourceField: heading,
         reason: 'status_values',
@@ -187,6 +220,22 @@ export function contactPreferenceBlocks(
       return;
     }
 
+    if (wordHit !== null && !allYesNo) {
+      // C-1a: free text mentioning an opt-out word - not refused; the tenant
+      // maps it, removes it, or confirms it is not an opt-out.
+      if (!notOptOut.has(heading)) {
+        blocks.push({
+          sourceField: heading,
+          reason: 'word_freetext',
+          overridable: true,
+          message:
+            `Column '${heading}' mentions opt-out words (e.g. '${wordHit}'). If it records opt-outs, convert it to a ` +
+            'yes/no opt-out column and upload again; otherwise confirm below that it is not an opt-out.',
+        });
+      }
+      return;
+    }
+
     if (wordHit !== null) {
       blocks.push({
         sourceField: heading,
@@ -197,8 +246,14 @@ export function contactPreferenceBlocks(
       return;
     }
 
-    // F-4: applies whatever the column is mapped to, unless it is a restriction.
-    if (!notOptOut.has(heading) && looksLikeYesNoColumn(parsed.rows, index)) {
+    // F-4: applies whatever the column is mapped to, unless it is a restriction -
+    // or a phone calling-code column whose every value IS a calling code (an
+    // all-US file's "1"s; a 0/1 opt-out column fails this, '0' is no code).
+    const allCallingCodes = target === 'phoneCountryCode' && parsed.rows.every((row) => {
+      const v = (row[index] ?? '').trim();
+      return v === '' || parseCallingCode(v) !== null;
+    });
+    if (!allCallingCodes && !notOptOut.has(heading) && looksLikeYesNoColumn(parsed.rows, index)) {
       blocks.push({
         sourceField: heading,
         reason: 'values',
