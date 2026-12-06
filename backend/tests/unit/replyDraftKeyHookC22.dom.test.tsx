@@ -66,3 +66,45 @@ describe('replyDraftDisposition: when a surface renews the key and clears the te
     expect(outcome.replyDraftDisposition(kind)).toEqual(expected);
   });
 });
+
+// G D10 J13: a stored value that is not a valid key (tampered / truncated) is never sent - a fresh key replaces it
+describe('J13: the stored key shape is checked', () => {
+  it.each(['bad key!', 'short', ''])('a stored %p is replaced by a fresh, valid key', (stored) => {
+    window.sessionStorage.setItem(draft.replyDraftStorageKey('th-1', 'hello there'), stored);
+    const { result } = renderHook(() => draft.useReplyDraftKey('th-1'));
+    const k = result.current.keyFor('hello there');
+    expect(k).not.toBe(stored);
+    expect(k).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+  });
+  it('CONTROL: a stored VALID key is reused', () => {
+    window.sessionStorage.setItem(draft.replyDraftStorageKey('th-1', 'hello there'), 'k-0123456789abcdef');
+    const { result } = renderHook(() => draft.useReplyDraftKey('th-1'));
+    expect(result.current.keyFor('hello there')).toBe('k-0123456789abcdef');
+  });
+});
+
+// G D10 C-24: the pages' send step is ONE helper (sendDraftReply) - key for the draft, POST it, apply the disposition
+describe('C-24: sendDraftReply (the send step of both reply pages)', () => {
+  const ok = { kind: 'sent', status: 200, json: { success: true, status: 'executed' } };
+  const lost = { kind: 'outcome_unknown', status: null, json: null };
+  it('a lost response, then Send again (same text) -> the SAME key; after a confirmed send the same text gets a NEW key', async () => {
+    const { result } = renderHook(() => draft.useReplyDraftKey('sig-1'));
+    const send = jest.fn().mockResolvedValueOnce(lost).mockResolvedValueOnce(ok).mockResolvedValueOnce(ok);
+    await act(async () => { await outcome.sendDraftReply({ draftKey: result.current, text: 'hello there', body: { a: 1 }, send }); });
+    await act(async () => { await outcome.sendDraftReply({ draftKey: result.current, text: 'hello there', body: { a: 1 }, send }); });
+    await act(async () => { await outcome.sendDraftReply({ draftKey: result.current, text: 'hello there', body: { a: 1 }, send }); });
+    const keys = send.mock.calls.map((c: any[]) => c[0].idempotency_key);
+    expect(keys[0]).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+    expect(keys[1]).toBe(keys[0]);          // J5 / J5b: a renew before the send or an extra renew breaks this
+    expect(keys[2]).not.toBe(keys[1]);
+    expect(send.mock.calls[0][0]).toMatchObject({ a: 1 });
+  });
+  it('returns the answer and the disposition (clear the text on a confirmed send; keep it after a lost response)', async () => {
+    const { result } = renderHook(() => draft.useReplyDraftKey('sig-2'));
+    const r1 = await outcome.sendDraftReply({ draftKey: result.current, text: 'x text', body: {}, send: jest.fn().mockResolvedValue(lost) });
+    expect(r1.disposition).toEqual({ renewKey: false, clearText: false });
+    const r2 = await outcome.sendDraftReply({ draftKey: result.current, text: 'x text', body: {}, send: jest.fn().mockResolvedValue(ok) });
+    expect(r2.sent.kind).toBe('sent');
+    expect(r2.disposition).toEqual({ renewKey: true, clearText: true });
+  });
+});
