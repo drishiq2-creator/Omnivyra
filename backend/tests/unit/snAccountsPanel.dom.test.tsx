@@ -262,13 +262,14 @@ describe('the accounts table (Company Admin)', () => {
     expect(await screen.findByTestId('sn-accounts-action-error')).toHaveTextContent(/no Sales Navigator entitlement/i);
   });
 
-  it('REUSES the seat-attestation panel and the revoke controls (scope user lives there), with this company', async () => {
+  it('REUSES the seat-attestation panel; revoke is NOT duplicated here (UAT-15) - it links to the Browser extension section', async () => {
     serve({ allocation: json(200, view()), setup: json(200, setup()), users: json(200, USERS) });
     admin();
     await screen.findByTestId(`sn-account-row-${K1}`);
     expect(screen.getByTestId('stub-team-seats')).toHaveTextContent(COMPANY);
     expect(mockSeats).toHaveBeenCalledWith(expect.objectContaining({ companyId: COMPANY }));
-    expect(mockRevoke).toHaveBeenCalledWith(expect.objectContaining({ companyId: COMPANY, isCompanyAdmin: true, defaultProduct: 'salesnav' }));
+    expect(mockRevoke).not.toHaveBeenCalled();
+    expect(screen.getByTestId('sn-accounts-revoke-link').querySelector('a')).toHaveAttribute('href', '#sn-browser-extension');
     expect(screen.getByTestId('sn-seat-evidence-note')).toHaveTextContent(/not LinkedIn's authorisation/i);
     expect(screen.getByTestId('sn-seat-evidence-note')).toHaveTextContent(/Omnivyra revoked.*only by Omnivyra/i);
   });

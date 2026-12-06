@@ -11,7 +11,8 @@
  *                                   readiness and the provider-authorisation state (getSalesNavSetup).
  *   GET  /api/company/users         Company Admin: member names, and the members who have not connected an account.
  *   SalesNavTeamSeatsPanel          Company Admin seat attestation (POST /api/salesnav/seat-attestation; its authority).
- *   ExtensionSessionRevokeControls  Company Admin "request reconnection / revoke" (scope user), unchanged.
+ *   Reconnection / revoke           NOT embedded here (UAT-15: one control per page): a link to the settings page's
+ *                                   Browser extension section (#sn-browser-extension), whose revoke controls hold scope user.
  *
  * Rules: a failed read is "temporarily unavailable" and never a zero or an empty list; every state has its own words
  * (nothing says "Unknown"); seat evidence and account ownership are never presented as LinkedIn's authorisation;
@@ -23,12 +24,11 @@ import { apiFetch } from '@/lib/apiFetch';
 import { getSalesNavSetup, type SalesNavSetup } from '../salesNavClient';
 import { ERROR_TEXT, REFUSAL_TEXT } from '../allocation/SalesNavAllocationPanel';
 import SalesNavTeamSeatsPanel from '../onboarding/SalesNavTeamSeatsPanel';
-import ExtensionSessionRevokeControls from '../ExtensionSessionRevokeControls';
 
 export interface SalesNavAccountsPanelProps { companyId: string; isCompanyAdmin: boolean; currentUserId: string | null }
 
 /** Where a member connects their OWN account (this settings page: extension pairing + onboarding). */
-export const MEMBER_CONNECT_PATH = '/settings/integrations/sales-navigator';
+export const MEMBER_CONNECT_PATH = '/settings/integrations/sales-navigator#sn-browser-extension';
 
 type Account = {
   accountKey: string; label: string; state: string; dailyAllocation: number | null; suspended: boolean;
@@ -425,8 +425,11 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
           </div>
           <div>
             <h3 className="text-base font-semibold text-gray-900">Request reconnection or revoke</h3>
-            <p className="text-sm text-gray-600">Revoking signs a member&apos;s extension out; they reconnect by pairing their own extension again.</p>
-            <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin defaultProduct="salesnav" />
+            <p className="text-sm text-gray-600" data-testid="sn-accounts-revoke-link">
+              Revoking signs a member&apos;s extension out; they reconnect by pairing their own extension again. Use the revoke
+              controls in{' '}<a href="#sn-browser-extension" className="text-purple-700 underline">Browser extension</a>{' '}
+              (choose &quot;Revoke a user&apos;s extension sessions&quot; for one person).
+            </p>
           </div>
         </>
       )}

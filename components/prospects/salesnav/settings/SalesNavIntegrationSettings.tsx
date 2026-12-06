@@ -51,7 +51,7 @@ export interface SalesNavIntegrationSettingsProps {
 
 function Section({ id, anchor, title, testId, children }: { id: string; anchor?: string; title: string; testId: string; children: React.ReactNode }) {
   return (
-    <section id={anchor} data-sn-settings-section={id} data-testid={testId} className="scroll-mt-6 space-y-3">
+    <section id={anchor ?? `sn-${id}`} data-sn-settings-section={id} data-testid={testId} className="scroll-mt-6 space-y-3">
       <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-500">{title}</h2>
       {children}
     </section>
