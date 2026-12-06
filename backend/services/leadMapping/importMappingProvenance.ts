@@ -81,6 +81,44 @@ export function parseSubmittedMapping(raw: unknown): SubmittedImportMapping | nu
   return { schemaFingerprint: m.schemaFingerprint, profileId: typeof m.profileId === 'string' ? m.profileId : null, fields };
 }
 
+/**
+ * Owner decision Q3 (2026-12-06) - the uploader's "This column is not an opt-out" confirmations, RECORDED with the
+ * import. The wizard asks for one per column that only its yes/no VALUE detector flagged (the column's header is not
+ * an opt-out spelling, so the server's key screen does not refuse it). This is a RECORD of a human decision, never a
+ * parser input: nothing here changes how a row is read or ingested.
+ *
+ * Body shape: `mapping.notOptOutConfirmations?: Array<{ column: string }>`, at most 50 entries, each column a
+ * non-blank string of at most 200 characters, no other keys. Absent = none. Unlike the rest of `mapping` (which
+ * only downgrades provenance when malformed), a malformed confirmation list is REFUSED: a record of a compliance
+ * decision that was silently dropped or truncated would be worse than none. Duplicates collapse; order is kept.
+ */
+export const MAX_NOT_OPT_OUT_CONFIRMATIONS = 50;
+export const MAX_CONFIRMATION_COLUMN_CHARS = 200;
+export type NotOptOutConfirmationsParse =
+  | { ok: true; columns: string[] }
+  | { ok: false; error: string };
+
+export function parseNotOptOutConfirmations(mapping: unknown): NotOptOutConfirmationsParse {
+  if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return { ok: true, columns: [] };
+  if (!('notOptOutConfirmations' in mapping)) return { ok: true, columns: [] };
+  const raw = (mapping as Record<string, unknown>).notOptOutConfirmations;
+  const bad = (why: string) => ({ ok: false as const, error: `mapping.notOptOutConfirmations ${why}` });
+  if (raw === undefined) return { ok: true, columns: [] };
+  if (!Array.isArray(raw)) return bad('must be an array of { column }');
+  if (raw.length > MAX_NOT_OPT_OUT_CONFIRMATIONS) return bad(`may hold at most ${MAX_NOT_OPT_OUT_CONFIRMATIONS} entries`);
+  const columns: string[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return bad('entries must be objects { column }');
+    const keys = Object.keys(entry);
+    if (keys.length !== 1 || keys[0] !== 'column') return bad('entries must have exactly one key, column');
+    const column = (entry as Record<string, unknown>).column;
+    if (typeof column !== 'string' || !column.trim()) return bad('column must be a non-blank string');
+    if (column.length > MAX_CONFIRMATION_COLUMN_CHARS) return bad(`column may be at most ${MAX_CONFIRMATION_COLUMN_CHARS} characters`);
+    if (!columns.includes(column)) columns.push(column);
+  }
+  return { ok: true, columns };
+}
+
 export async function verifyImportMapping(input: VerifyImportMappingInput): Promise<VerifiedImportProvenance> {
   const out = EMPTY();
   const mapping = parseSubmittedMapping(input.mapping);

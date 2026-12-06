@@ -9,7 +9,7 @@ import {
   resolveProspectImportAvailability,
 } from '../../../backend/services/leadIngestion/prospectImportGate';
 import { createHash } from 'crypto';
-import { verifyImportMapping } from '../../../backend/services/leadMapping/importMappingProvenance';
+import { verifyImportMapping, parseNotOptOutConfirmations } from '../../../backend/services/leadMapping/importMappingProvenance';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { trackEvent } from '../../../backend/services/telemetry/telemetryDispatcher';
@@ -221,6 +221,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
   }
 
+  // Owner decision Q3: the uploader's "not an opt-out" column confirmations. Validated BEFORE anything is written,
+  // and a malformed list refuses the batch (never silently dropped). Recorded below in the batch event; it is
+  // deliberately NOT passed to ingestLeadBatch - it is a record of a decision, not a parser input.
+  const confirmations = parseNotOptOutConfirmations(body.mapping);
+  if (confirmations.ok === false) {
+    return res.status(400).json({ error: confirmations.error, code: 'INVALID_NOT_OPT_OUT_CONFIRMATIONS' });
+  }
+
   const ingestionRunId = typeof body.ingestionRunId === 'string' ? body.ingestionRunId : null;
 
   // PI-LDB D: field-level mapping provenance. The browser's description is
@@ -263,6 +271,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         // Counts only - no record identity reaches telemetry.
         projected: result.projected,
         notProjected: result.notProjected,
+        // Owner decision Q3: column NAMES the uploader confirmed are not opt-outs. Names only - never a cell value.
+        // Present only when the uploader confirmed at least one, so an import without any keeps its exact shape.
+        ...(confirmations.columns.length ? { notOptOutConfirmations: confirmations.columns } : {}),
       },
     });
 
