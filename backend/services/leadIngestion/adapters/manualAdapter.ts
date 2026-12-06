@@ -31,6 +31,17 @@ import { createHash } from 'node:crypto';
 import { normalizeEmail, normalizePhone } from '../../identityResolutionService';
 import { normalizeCountryCode, normalizeDisplayText } from '../../prospectIdentity/attributes';
 import type { AdapterResult, LeadSourceAdapter, NormalizedAccount, NormalizedIngestionRecord } from '../contracts';
+// G-2 - the opt-out / consent key screen lives in a shared pure module so the
+// browser import wizard applies the SAME screen to a file's headings. Re-exported
+// here unchanged: every existing caller (csv route, tests) keeps its import.
+import {
+  CONTACT_PREFERENCE_FIELDS,
+  findUnsupportedOptOutKey,
+  unsupportedOptOutKeyMessage,
+  type ContactPreferenceField,
+} from '../../../../lib/leadIngestion/contactPreferenceKeys';
+
+export { CONTACT_PREFERENCE_FIELDS, findUnsupportedOptOutKey, unsupportedOptOutKeyMessage };
 
 export const MANUAL_SOURCE = 'manual';
 
@@ -171,10 +182,6 @@ const trimmed = (v: unknown): string | null => {
   return t.length ? t : null;
 };
 
-/** G-2 - the opt-out fields, in the order they are parsed. */
-export const CONTACT_PREFERENCE_FIELDS = ['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn'] as const;
-type ContactPreferenceField = (typeof CONTACT_PREFERENCE_FIELDS)[number];
-
 const OPT_OUT_TRUE = new Set(['true', 'yes', 'y', '1', 'opted out', 'unsubscribed']);
 const OPT_OUT_FALSE = new Set(['false', 'no', 'n', '0', '']);
 
@@ -197,61 +204,6 @@ export function parseOptOutValue(value: unknown, field: string): boolean {
     if (OPT_OUT_FALSE.has(token)) return false;
   }
   throw new ManualInputError(`'${field}' is not a yes/no value`, field);
-}
-
-/**
- * G-2 (review C-2, delta D1-1) - fragments that mark a key as an opt-out of some
- * kind, matched against the NORMALISED key (see `normalizeKeyForScreen`). Small
- * and explicit on purpose: 'emailoptout' / 'phoneoptout' are covered by 'optout';
- * 'optedout' catches Salesforce's HasOptedOutOfEmail; 'donot' catches the
- * standard Salesforce / Dynamics DoNotCall, DoNotEmail, DoNotPhone,
- * DoNotBulkEmail and donotsms (and do_not_contact).
- */
-const OPT_OUT_KEY_FRAGMENTS = ['optout', 'optedout', 'unsubscribe', 'donot', 'consentwithdrawn', 'dnc'] as const;
-
-/**
- * G-2 (delta, SAFE DEFAULT pending an owner decision) - INVERTED-POLARITY keys:
- * a consent or opt-in field (GDPR_Consent, marketing_consent, email_opt_in,
- * OptIn) whose FALSE means "opted out". This import never reads a value as
- * consent and cannot read it as an opt-out either, so such a key is refused
- * rather than ignored. Over-blocks on purpose; the owner may relax it.
- */
-const CONSENT_KEY_FRAGMENTS = ['consent', 'optin'] as const;
-
-/** Lower-case, with spaces, '_', '-', '.' and '/' removed: Opt.Out, opt/out and opt_out all read 'optout'. */
-const normalizeKeyForScreen = (key: string): string => key.toLowerCase().replace(/[\s_\-./]+/g, '');
-
-/** Why a key is refused, or null when it is not. The four exact fields are never refused. */
-function screenKey(key: string): 'opt_out' | 'consent' | null {
-  if ((CONTACT_PREFERENCE_FIELDS as readonly string[]).includes(key)) return null;
-  const normalized = normalizeKeyForScreen(key);
-  if (OPT_OUT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return 'opt_out';
-  if (CONSENT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return 'consent';
-  return null;
-}
-
-/**
- * G-2 (review C-2) - the first key of `raw` that LOOKS like an opt-out (or a
- * consent / opt-in, see above) but is not one of the four exact fields, or null.
- * A variant spelling (opt_out, OptOut, Unsubscribed, DoNotCall, DNC, ...) would
- * otherwise be silently ignored and the person imported as contactable, so every
- * caller REFUSES on a hit.
- */
-export function findUnsupportedOptOutKey(raw: Record<string, unknown> | null | undefined): string | null {
-  if (!raw || typeof raw !== 'object') return null;
-  for (const key of Object.keys(raw)) {
-    if (screenKey(key)) return key;
-  }
-  return null;
-}
-
-/**
- * The refusal text: names the key and the four accepted fields. Says "MAY be",
- * never "is": the screen deliberately over-matches (TodoNotes contains 'donot'),
- * so it must not tell the operator their column is something it is not.
- */
-export function unsupportedOptOutKeyMessage(key: string): string {
-  return `Column '${key}' may be an opt-out or consent field and is not supported by this import. Use one of: ${CONTACT_PREFERENCE_FIELDS.join(', ')}, or rename the column.`;
 }
 
 /**

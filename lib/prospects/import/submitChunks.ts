@@ -67,8 +67,21 @@ export interface SubmitResult {
   succeeded: number;
   failed: number;
   recordsSent: number;
-  /** Set when a chunk failed as a whole rather than per record. */
+  /**
+   * Set when a chunk was REFUSED as a whole (a 4xx: the gate, a malformed
+   * batch). A refusal happens before anything is written, so its records were
+   * not imported. A lost or 5xx chunk is NOT a refusal: see `unknownCount`.
+   */
   transportError: string | null;
+  /**
+   * Records whose outcome is not known: their chunk was sent but the answer was
+   * lost (network failure, a 5xx, or the operator stopped the import while it
+   * was in flight), or the server returned fewer outcomes than records. They
+   * may or may not have landed. Each has an outcome with `outcomeUnknown: true`
+   * at its position. Retrying them is safe: the CSV external id is
+   * deterministic, so a row that did land is updated, never imported twice.
+   */
+  unknownCount: number;
   /** True when the operator aborted; partial results are still returned. */
   aborted: boolean;
 }
@@ -104,7 +117,14 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
   let failed = 0;
   let recordsSent = 0;
   let transportError: string | null = null;
+  let unknownCount = 0;
   let aborted = false;
+
+  /** Marks every record of an in-flight chunk as "outcome unknown". */
+  const markUnknown = (count: number) => {
+    for (let k = 0; k < count; k += 1) outcomes.push(unknownOutcome());
+    unknownCount += count;
+  };
 
   const report = (chunksDone: number) =>
     args.onProgress?.({
@@ -132,12 +152,13 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
         { records: batch, ingestionRunId: args.ingestionRunId, ...(args.mapping ? { mapping: args.mapping } : {}) },
         args.signal,
       );
-    } catch (error) {
-      if (args.signal?.aborted) {
-        aborted = true;
-        break;
-      }
-      transportError = error instanceof Error ? error.message : 'the import request failed';
+    } catch {
+      // The request LEFT: whether the server ingested it is unknown. Never
+      // "refused", never "not sent" - including when the operator stopped the
+      // import while this chunk was in flight.
+      markUnknown(batch.length);
+      recordsSent += batch.length;
+      if (args.signal?.aborted) aborted = true;
       break;
     }
 
@@ -149,6 +170,14 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
       failed?: unknown;
     };
 
+    if (!response.ok && response.status >= 500) {
+      // A 5xx can come from anywhere after the batch was accepted (a timeout
+      // in front of a slow batch, a crash part-way). Unknown, not refused.
+      markUnknown(batch.length);
+      recordsSent += batch.length;
+      break;
+    }
+
     if (!response.ok) {
       // The gate's own answer is passed through verbatim so the UI can tell
       // "not enabled for this company" apart from a genuine failure.
@@ -159,16 +188,25 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
     }
 
     const chunkOutcomes = Array.isArray(body.outcomes)
-      ? (body.outcomes as ImportOutcome[])
+      ? (body.outcomes as ImportOutcome[]).slice(0, batch.length)
       : [];
     outcomes.push(...chunkOutcomes);
+    // Outcome i describes record i ONLY if every chunk contributes exactly
+    // batch.length outcomes. A short answer is padded with "unknown" so later
+    // positions never shift onto the wrong record; a long one was truncated.
+    if (chunkOutcomes.length < batch.length) markUnknown(batch.length - chunkOutcomes.length);
     succeeded += typeof body.succeeded === 'number' ? body.succeeded : 0;
     failed += typeof body.failed === 'number' ? body.failed : 0;
     recordsSent += batch.length;
     report(i + 1);
   }
 
-  return { outcomes, succeeded, failed, recordsSent, transportError, aborted };
+  return { outcomes, succeeded, failed, recordsSent, transportError, unknownCount, aborted };
+}
+
+/** A client-made outcome for a record whose result was lost. Never from the server. */
+export function unknownOutcome(): ImportOutcome {
+  return { externalId: null, ok: false, outcomeUnknown: true };
 }
 
 /**
@@ -214,6 +252,66 @@ async function defaultPost(
  * safe because `csvExternalId` is deterministic — re-submitting a row that did
  * land is an idempotent repeat, not a duplicate.
  */
+/**
+ * Rejections a retry cannot change: the row itself is wrong (it failed
+ * validation or could not be interpreted), or its evidence contradicts the
+ * person it would attach to. Re-sending them would fail identically, so they
+ * are left out of the retry set and the tenant fixes the file instead.
+ */
+export const PERMANENT_REJECTIONS: ReadonlySet<string> = new Set([
+  'validation_failed',
+  'normalization_failed',
+  'identity_conflict',
+]);
+
+/** True when retrying this record could change its outcome. */
+function isRetryable(outcome: ImportOutcome | undefined): boolean {
+  // No outcome => never submitted (an earlier chunk failed, or the operator
+  // aborted). Those are exactly as much "not yet imported" as a rejection.
+  if (!outcome) return true;
+  if (outcome.outcomeUnknown === true) return true;
+  if (outcome.ok !== true) return !PERMANENT_REJECTIONS.has(outcome.rejection ?? '');
+  return false;
+}
+
+/** The POSITIONS (indexes into `records`) a retry should send. */
+export function retryPositions(
+  recordCount: number,
+  outcomes: readonly ImportOutcome[],
+): number[] {
+  const positions: number[] = [];
+  for (let i = 0; i < recordCount; i += 1) {
+    const outcome = outcomes[i];
+    if (isRetryable(outcome)) {
+      positions.push(i);
+      continue;
+    }
+    if (outcome && outcome.ok === true && outcome.leadProjection && needsAttention(outcome.leadProjection)) {
+      positions.push(i);
+    }
+  }
+  return positions;
+}
+
+/**
+ * Merges a retry's outcomes into the ORIGINAL results by position. A retried
+ * record's new outcome replaces its old one; every other record - and a
+ * retried record the retry never reached - keeps what it had. The original
+ * results are never replaced wholesale.
+ */
+export function mergeRetryOutcomes(
+  previous: readonly ImportOutcome[],
+  positions: readonly number[],
+  retried: readonly ImportOutcome[],
+): ImportOutcome[] {
+  const merged = [...previous];
+  positions.forEach((position, k) => {
+    const outcome = retried[k];
+    if (outcome !== undefined) merged[position] = outcome;
+  });
+  return merged;
+}
+
 export function recordsForRetry(
   records: ReadonlyArray<Record<string, unknown>>,
   outcomes: readonly ImportOutcome[],
@@ -221,12 +319,11 @@ export function recordsForRetry(
   const retry: Array<Record<string, unknown>> = [];
   for (let i = 0; i < records.length; i += 1) {
     const outcome = outcomes[i];
-    // No outcome => never submitted (an earlier chunk failed, or the operator
-    // aborted). Those are exactly as much "not yet imported" as a rejection.
-    if (!outcome || outcome.ok !== true) {
+    if (isRetryable(outcome)) {
       retry.push(records[i]);
       continue;
     }
+    if (!outcome || outcome.ok !== true) continue;
     // PI-LDB P0. A record that ingested but did not reach the Lead Database
     // has `ok: true`, so it used to be excluded from the retry batch — while
     // the results screen told the operator "retrying those rows is safe and

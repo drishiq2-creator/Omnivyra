@@ -98,9 +98,42 @@ export interface ColumnOutcome {
   blockedReason: string | null;
 }
 
+/**
+ * A problem with ONE row, named by its FILE row number so the tenant can find
+ * it in their spreadsheet. Advisory, like every count here.
+ */
+export interface RowIssue {
+  /** The file row number (header = row 1). */
+  row: number;
+  kind:
+    /** A value failed its destination's check and is NOT sent; the row still imports. */
+    | 'value_dropped'
+    /** The row will be sent but the server will refuse it: no email, phone or reference survived. */
+    | 'no_identity'
+    /** The row will be sent but the server will refuse it: an opt-out value is not a yes/no. */
+    | 'opt_out_unreadable'
+    /** Nothing in the row could be used, so it is not sent at all. */
+    | 'not_sent';
+  sourceField?: string;
+  target?: string;
+  failureKind?: string;
+  /** The offending value, shortened. Shown only to the tenant, in their own browser. */
+  value?: string;
+  /** The identity fields the row still imports on (`value_dropped` only). */
+  importedOn?: string[];
+}
+
 export interface ApplyMappingResult {
   /** One per data row, in file order. Ready to POST as `records[]`. */
   records: Array<Record<string, unknown>>;
+  /**
+   * The FILE row number of each entry in `records` (parallel, same length).
+   * CLIENT-ONLY: kept beside the records, never inside them, so it cannot be
+   * sent to the server by accident.
+   */
+  rowNumbers: number[];
+  /** Per-row problems, in file order. */
+  rowIssues: RowIssue[];
   /** Per-column advisory outcome, in the mapping's column order. */
   columns: ColumnOutcome[];
   /** Rows that produced no usable field at all and would be rejected. */
@@ -131,6 +164,42 @@ const NUMERIC_TARGETS = new Set<string>([
 ]);
 
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+/**
+ * The server's phone floor (manualAdapter `PHONE_DIGITS`: optional +, then
+ * 8-15 digits). A client floor below it would forecast as importable a number
+ * the server refuses.
+ */
+const PHONE_MIN_DIGITS = 8;
+const PHONE_MAX_DIGITS = 15;
+
+/** The fields the server accepts as an identity (manualAdapter `validateManualInput`). */
+const IDENTITY_FIELDS = ['email', 'phone', 'referenceId'] as const;
+
+/** The opt-out destinations. Their values are passed through trimmed and unchecked. */
+const OPT_OUT_TARGETS = new Set<string>(['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn']);
+
+/**
+ * The yes/no tokens the server's `parseOptOutValue` accepts (manualAdapter.ts),
+ * restated because this bundle cannot import the server module. A contract test
+ * (`csvClientOptOutContract.test.ts`) proves every token here parses on the
+ * server and that a value outside it is refused there. Used ONLY to FORECAST a
+ * refusal: the value is still sent unchanged and the server decides.
+ */
+export const OPT_OUT_TOKENS: readonly string[] = [
+  'true', 'yes', 'y', '1', 'opted out', 'unsubscribed',
+  'false', 'no', 'n', '0',
+];
+const OPT_OUT_TOKEN_SET = new Set(OPT_OUT_TOKENS);
+
+/** True when the server will read `raw` as a yes/no (same normalisation as the server). */
+export function isReadableOptOutValue(raw: string): boolean {
+  const token = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  return token === '' || OPT_OUT_TOKEN_SET.has(token);
+}
+
+const MAX_SHOWN_VALUE = 60;
+const shorten = (v: string): string => (v.length > MAX_SHOWN_VALUE ? `${v.slice(0, MAX_SHOWN_VALUE)}…` : v);
 const DIGITS = /\d/g;
 
 /* ────────────────────────────────────────────────────────────────────────────
@@ -245,8 +314,8 @@ function typeFailure(
   }
   if (dataType === 'phone' || target === 'phone') {
     const digits = typeof value === 'string' ? value.replace(/\D/g, '') : '';
-    // The contract's own floor: fewer than 7 digits is not a dialable number.
-    return digits.length >= 7 ? null : 'phone_digits';
+    // The server's own floor and ceiling: 8-15 digits.
+    return digits.length >= PHONE_MIN_DIGITS && digits.length <= PHONE_MAX_DIGITS ? null : 'phone_digits';
   }
   if (dataType === 'integer' || NUMERIC_TARGETS.has(target)) {
     const n = typeof value === 'number' ? value : Number(value);
@@ -304,7 +373,7 @@ function fitMetadata(notes: Record<string, string>): {
  * orchestrator instead.
  */
 export function applyMapping(
-  parsed: Pick<CsvParseResult, 'headers' | 'rows'>,
+  parsed: Pick<CsvParseResult, 'headers' | 'rows'> & { rowNumbers?: readonly number[] },
   mapping: ResolvedMapping,
 ): ApplyMappingResult {
   const blocked: ApplyMappingResult['blocked'] = [];
@@ -384,12 +453,18 @@ export function applyMapping(
   }
 
   const records: Array<Record<string, unknown>> = [];
+  const rowNumbers: number[] = [];
+  const rowIssues: RowIssue[] = [];
   let emptyRows = 0;
   let metadataTruncated = false;
 
-  for (const row of parsed.rows) {
+  parsed.rows.forEach((row, rowIndex) => {
+    // Header is row 1, so the first data row is row 2 when the parser gave no numbers.
+    const fileRow = parsed.rowNumbers?.[rowIndex] ?? rowIndex + 2;
     const record: Record<string, unknown> = {};
     const notes: Record<string, string> = {};
+    const dropped: RowIssue[] = [];
+    const unreadableOptOut: RowIssue[] = [];
     let assigned = 0;
 
     for (const plan of plans) {
@@ -403,10 +478,30 @@ export function applyMapping(
 
       if (plan.target === null) continue;
 
+      // Opt-out values: trimmed and sent as they are. NO client type check -
+      // the server's strict parser is the only one, so a value the browser
+      // dislikes is never dropped (dropping would import the person as
+      // contactable). An unreadable one is only FORECAST as a refusal.
+      if (OPT_OUT_TARGETS.has(plan.target)) {
+        record[plan.target] = raw.trim();
+        assigned += 1;
+        if (!isReadableOptOutValue(raw)) {
+          unreadableOptOut.push({
+            row: fileRow, kind: 'opt_out_unreadable', sourceField: plan.sourceField,
+            target: plan.target, value: shorten(raw.trim()),
+          });
+        }
+        continue;
+      }
+
       const value = transform(raw, plan.transformation, plan.target);
       if (value === null) {
         plan.outcome.failed += 1;
         plan.outcome.failureKind = plan.outcome.failureKind ?? 'not_transformable';
+        dropped.push({
+          row: fileRow, kind: 'value_dropped', sourceField: plan.sourceField, target: plan.target,
+          failureKind: 'not_transformable', value: shorten(raw.trim()),
+        });
         continue;
       }
 
@@ -414,6 +509,10 @@ export function applyMapping(
       if (failure) {
         plan.outcome.failed += 1;
         plan.outcome.failureKind = plan.outcome.failureKind ?? failure;
+        dropped.push({
+          row: fileRow, kind: 'value_dropped', sourceField: plan.sourceField, target: plan.target,
+          failureKind: failure, value: shorten(raw.trim()),
+        });
         continue;
       }
 
@@ -435,17 +534,54 @@ export function applyMapping(
 
     if (assigned === 0) {
       emptyRows += 1;
-      continue;
+      rowIssues.push(...dropped, { row: fileRow, kind: 'not_sent' });
+      return;
     }
     records.push(record);
-  }
+    rowNumbers.push(fileRow);
+
+    const importedOn = IDENTITY_FIELDS.filter((k) => record[k] !== undefined);
+    for (const issue of dropped) rowIssues.push({ ...issue, importedOn: [...importedOn] });
+    rowIssues.push(...unreadableOptOut);
+    if (importedOn.length === 0) rowIssues.push({ row: fileRow, kind: 'no_identity' });
+  });
 
   return {
     records,
+    rowNumbers,
+    rowIssues,
     columns: outcomes,
     emptyRows,
     blocked,
     notedFields,
     metadataTruncated,
   };
+}
+
+/** Plain words for an identity field, for "imported on …". */
+const IDENTITY_WORDS: Readonly<Record<string, string>> = {
+  email: 'email',
+  phone: 'phone',
+  referenceId: 'your reference',
+};
+
+/** One line per issue, naming the file row. */
+export function describeRowIssue(issue: RowIssue): string {
+  const column = issue.sourceField ?? issue.target ?? 'a column';
+  switch (issue.kind) {
+    case 'value_dropped': {
+      const on = issue.importedOn ?? [];
+      const tail = on.length > 0
+        ? `imported on ${on.map((k) => IDENTITY_WORDS[k] ?? k).join(' and ')}`
+        : 'the row has no other identity (see below)';
+      return `Row ${issue.row}: ${column} '${issue.value ?? ''}' is not valid, dropped; ${tail}`;
+    }
+    case 'no_identity':
+      return `Row ${issue.row} will be rejected: no usable identity (needs an email, a phone or your reference)`;
+    case 'opt_out_unreadable':
+      return `Row ${issue.row} will be rejected: ${column} '${issue.value ?? ''}' is not a yes/no value, and an opt-out is never guessed`;
+    case 'not_sent':
+    default:
+      return `Row ${issue.row} will not be sent: nothing in it could be used`;
+  }
 }

@@ -37,6 +37,7 @@ import {
   CheckCircle2,
   Copy,
   EyeOff,
+  HelpCircle,
   RotateCcw,
   XCircle,
 } from 'lucide-react';
@@ -54,6 +55,8 @@ export default function ResultsTable({
   retryableCount,
   retrying,
   transportError,
+  unknownCount = 0,
+  rowNumbers = [],
   aborted,
   profileSaveNote,
   excludedRows = 0,
@@ -66,6 +69,10 @@ export default function ResultsTable({
   retryableCount: number;
   retrying: boolean;
   transportError: string | null;
+  /** Records whose chunk was sent but whose answer was lost. */
+  unknownCount?: number;
+  /** The FILE row number of each outcome's record (parallel). Client-only. */
+  rowNumbers?: readonly number[];
   aborted: boolean;
   /** e.g. "Saving this mapping for reuse is not available yet." */
   profileSaveNote: string | null;
@@ -116,26 +123,31 @@ export default function ResultsTable({
   const byRejection = useMemo(() => {
     const groups = new Map<string, number>();
     for (const o of outcomes) {
-      if (o.ok) continue;
+      if (!o || o.ok || o.outcomeUnknown) continue;
       const key = o.rejection ?? 'unknown';
       groups.set(key, (groups.get(key) ?? 0) + 1);
     }
     return [...groups.entries()].sort((a, b) => b[1] - a[1]);
   }, [outcomes]);
 
-  const visible = useMemo(() => {
-    const filtered = showOnlyFailed ? outcomes.filter((o) => !o.ok) : outcomes;
-    return filtered.slice(0, limit);
-  }, [outcomes, showOnlyFailed, limit]);
-
-  const totalFiltered = showOnlyFailed ? outcomes.filter((o) => !o.ok).length : outcomes.length;
+  // Each outcome keeps its POSITION, so its file row number survives filtering.
+  const indexed = useMemo(
+    () => outcomes.map((outcome, position) => ({ outcome, position })).filter((x) => x.outcome),
+    [outcomes],
+  );
+  const filtered = useMemo(
+    () => (showOnlyFailed ? indexed.filter((x) => !x.outcome.ok) : indexed),
+    [indexed, showOnlyFailed],
+  );
+  const visible = useMemo(() => filtered.slice(0, limit), [filtered, limit]);
+  const totalFiltered = filtered.length;
 
   return (
     <section className="space-y-6">
       {/* Headline counts. */}
       <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
         <h2 className="text-lg font-semibold text-gray-900">
-          {failed === 0 && notProjected.length === 0 && !transportError && !aborted
+          {failed === 0 && unknownCount === 0 && notProjected.length === 0 && !transportError && !aborted
             ? 'Import complete'
             : 'Import finished with problems'}
         </h2>
@@ -228,8 +240,24 @@ export default function ResultsTable({
 
         {aborted ? (
           <p className="mt-4 rounded-lg bg-gray-50 px-4 py-3 text-xs text-gray-700">
-            You stopped this import. The records above are imported and stay imported; the rest were
-            not sent and can be retried.
+            You stopped this import. Records marked imported stay imported.
+            {unknownCount > 0
+              ? ' Records marked "outcome unknown" were already on their way and may have landed.'
+              : ''}{' '}
+            Records with no result were not sent. All of them can be retried.
+          </p>
+        ) : null}
+
+        {unknownCount > 0 ? (
+          <p
+            role="alert"
+            data-testid="outcome-unknown"
+            className="mt-4 rounded-lg bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900"
+          >
+            Outcome unknown for {unknownCount.toLocaleString()} record{unknownCount === 1 ? '' : 's'}: the
+            connection or the server failed after {unknownCount === 1 ? 'it was' : 'they were'} sent, so{' '}
+            {unknownCount === 1 ? 'it' : 'they'} may or may not have been imported. Retry is safe
+            (idempotent) and will not double-import.
           </p>
         ) : null}
 
@@ -387,6 +415,9 @@ export default function ResultsTable({
             <thead>
               <tr className="border-b border-gray-200 text-xs uppercase tracking-wide text-gray-500">
                 <th scope="col" className="py-2 pr-4 font-medium">
+                  File row
+                </th>
+                <th scope="col" className="py-2 pr-4 font-medium">
                   Row reference
                 </th>
                 <th scope="col" className="py-2 pr-4 font-medium">
@@ -398,8 +429,11 @@ export default function ResultsTable({
               </tr>
             </thead>
             <tbody>
-              {visible.map((outcome, index) => (
-                <tr key={`${outcome.externalId ?? 'row'}-${index}`} className="border-b border-gray-100 last:border-0">
+              {visible.map(({ outcome, position }) => (
+                <tr key={`${outcome.externalId ?? 'row'}-${position}`} className="border-b border-gray-100 last:border-0">
+                  <td className="py-2 pr-4 text-xs text-gray-600" data-testid="result-file-row">
+                    {rowNumbers[position] !== undefined ? `Row ${rowNumbers[position]}` : '—'}
+                  </td>
                   <td className="py-2 pr-4">
                     {outcome.externalId ? (
                       <span className="font-mono text-xs text-gray-600">{outcome.externalId}</span>
@@ -412,6 +446,11 @@ export default function ResultsTable({
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700">
                         <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                         Imported
+                      </span>
+                    ) : outcome.outcomeUnknown ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800">
+                        <HelpCircle className="h-3 w-3" aria-hidden="true" />
+                        Outcome unknown
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-700">
@@ -450,6 +489,10 @@ export default function ResultsTable({
                           </span>
                         ) : null}
                       </>
+                    ) : outcome.outcomeUnknown ? (
+                      <span className="text-amber-800">
+                        Sent, but the answer was lost. Retry is safe and will not double-import.
+                      </span>
                     ) : (
                       <>
                         <span className="text-rose-700">
