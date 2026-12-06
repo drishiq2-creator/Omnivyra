@@ -74,6 +74,12 @@ export const SUBMITTABLE_TARGETS = [
   'companyCountryCode',
   'companyRegion',
   'companyCity',
+  // contact restrictions (G-2). Submitted trimmed and unchecked: the server's
+  // strict `parseOptOutValue` is the only parser of these values.
+  'optOut',
+  'emailOptOut',
+  'phoneOptOut',
+  'consentWithdrawn',
 ] as const;
 
 export type SubmittableTarget = (typeof SUBMITTABLE_TARGETS)[number];

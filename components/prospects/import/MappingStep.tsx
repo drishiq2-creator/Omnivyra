@@ -23,7 +23,8 @@
 
 import React, { useMemo } from 'react';
 import { RefreshCw, Sparkles, Terminal } from 'lucide-react';
-import type { ColumnOutcome } from '@/lib/prospects/import/applyMapping';
+import { describeRowIssue, type ColumnOutcome, type RowIssue } from '@/lib/prospects/import/applyMapping';
+import type { ContactPreferenceBlock } from '@/lib/prospects/import/contactPreferenceGuard';
 import type {
   AllowedTargetView,
   FieldMappingProposalView,
@@ -34,6 +35,9 @@ import AmbiguityQuestionCard from './AmbiguityQuestionCard';
 import MappingPreviewTable from './MappingPreviewTable';
 import MappingRow from './MappingRow';
 import ValidationSummary from './ValidationSummary';
+
+/** How many per-row issues are listed before "and N more". */
+const ROW_ISSUES_SHOWN = 50;
 
 /** The tenant's effective decision for one column. */
 export interface Decision {
@@ -56,6 +60,9 @@ export default function MappingStep({
   blockedByColumn,
   unansweredCount,
   canContinue,
+  optOutBlocks = [],
+  polarityWarnings = [],
+  rowIssues = [],
   reproposing,
   onDecision,
   onKeepAsNote,
@@ -75,6 +82,12 @@ export default function MappingStep({
   blockedByColumn: Readonly<Record<string, string>>;
   unansweredCount: number;
   canContinue: boolean;
+  /** G-2: opt-out-like columns not mapped to a restriction. Each blocks Continue. */
+  optOutBlocks?: readonly ContactPreferenceBlock[];
+  /** G-2: consent / opt-in columns mapped to a restriction, which read backwards. */
+  polarityWarnings?: readonly string[];
+  /** Per-row problems, named by file row number. */
+  rowIssues?: readonly RowIssue[];
   reproposing: boolean;
   onDecision: (sourceField: string, target: string | null) => void;
   onKeepAsNote: (sourceField: string, keep: boolean) => void;
@@ -277,6 +290,24 @@ export default function MappingStep({
             metadataTruncated={metadataTruncated}
           />
         </div>
+
+        {rowIssues.length > 0 ? (
+          <details className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-4" open data-testid="row-issues">
+            <summary className="cursor-pointer text-sm font-semibold text-amber-800">
+              {rowIssues.length.toLocaleString()} row-level issue{rowIssues.length === 1 ? '' : 's'}
+            </summary>
+            <ul className="mt-2 space-y-1 text-sm text-amber-900">
+              {rowIssues.slice(0, ROW_ISSUES_SHOWN).map((issue, i) => (
+                <li key={`${issue.row}-${issue.kind}-${issue.sourceField ?? ''}-${i}`}>{describeRowIssue(issue)}</li>
+              ))}
+            </ul>
+            {rowIssues.length > ROW_ISSUES_SHOWN ? (
+              <p className="mt-2 text-xs text-amber-800">
+                …and {(rowIssues.length - ROW_ISSUES_SHOWN).toLocaleString()} more.
+              </p>
+            ) : null}
+          </details>
+        ) : null}
       </div>
 
       {/* Preview. */}
@@ -290,6 +321,27 @@ export default function MappingStep({
           />
         </div>
       </div>
+
+      {polarityWarnings.length > 0 ? (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900" data-testid="consent-polarity-warnings">
+          {polarityWarnings.map((w) => (
+            <p key={w}>{w}</p>
+          ))}
+        </div>
+      ) : null}
+
+      {optOutBlocks.length > 0 ? (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4" data-testid="opt-out-blocks">
+          <p className="text-sm font-semibold text-rose-800">
+            {optOutBlocks.length} column{optOutBlocks.length === 1 ? '' : 's'} may record that people must not be contacted
+          </p>
+          <ul className="mt-2 space-y-1 text-sm text-rose-700">
+            {optOutBlocks.map((b) => (
+              <li key={b.sourceField}>{b.message}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button

@@ -27,6 +27,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { contactPreferenceHeadingKind } from '../../../lib/leadIngestion/contactPreferenceKeys';
 
 import {
   CANONICAL_FIELDS,
@@ -323,6 +324,20 @@ export async function proposeFieldMappings(
         nameEvidence || result.evidence.includes('approved_profile') || result.evidence.includes('model_vote');
       if (!nominated) continue;
 
+      // G-2: a contact restriction is nominated only by a heading that itself
+      // reads as a restriction (the shared opt-out screen, or an exact synonym /
+      // key). Token overlap alone is not enough: "Email" shares a token with
+      // "email opt out", and an email column must never be offered as an opt-out.
+      if (
+        field.contactRestriction &&
+        !result.evidence.includes('exact_synonym') &&
+        !result.evidence.includes('canonical_key_match') &&
+        !result.evidence.includes('approved_profile') &&
+        contactPreferenceHeadingKind(header) === null
+      ) {
+        continue;
+      }
+
       // Among nominated candidates, keep those that clear the floor OR carry
       // unambiguous header evidence. The second clause is what lets a
       // mislabelled column be reported as mislabelled: `email` at 0.20 is
@@ -517,6 +532,15 @@ export async function proposeFieldMappings(
               `This file's columns differ from the ones you approved before, so we are not reusing that ` +
               `mapping without checking. Is "${header}" still ` +
               `${canonicalField(top.target)?.label ?? top.target}?`,
+            options: [optionFor(top.target), ...alternatives.map((a) => optionFor(a.target)), IGNORE_OPTION],
+          } satisfies AmbiguityQuestion)
+        : null) ??
+      (canonicalField(top.target)?.contactRestriction
+        ? ({
+            reason: 'contact_restriction',
+            question:
+              `"${header}" would record that people must not be contacted. Please confirm it is ` +
+              `${canonicalField(top.target)?.label ?? top.target} (yes = opted out).`,
             options: [optionFor(top.target), ...alternatives.map((a) => optionFor(a.target)), IGNORE_OPTION],
           } satisfies AmbiguityQuestion)
         : null) ??

@@ -40,6 +40,8 @@ const DIAGNOSTIC_LABELS: Readonly<Record<CsvDiagnostic['kind'], string>> = {
   empty_header: 'a column has no heading, so it cannot be mapped',
   unterminated_quote: 'a quoted value was never closed, so the rest of the file ran together',
   truncated: 'the file was larger than the limit and was read only up to it',
+  truncated_row: 'the size limit cut this row part-way through, so it was left out rather than imported cut short',
+  not_utf8: 'this file may not be UTF-8; export as UTF-8 CSV',
 };
 
 export default function ValidationSummary({
@@ -65,7 +67,10 @@ export default function ValidationSummary({
   // already decided which kinds those are, so this only groups them.
   const blockingKinds = new Set(['duplicate_header', 'empty_header', 'unterminated_quote']);
   const blocking = diagnostics.filter((d) => blockingKinds.has(d.kind));
-  const advisory = diagnostics.filter((d) => !blockingKinds.has(d.kind));
+  // A probable encoding problem damages values silently, so it is shown
+  // prominently rather than folded into the collapsed file notes.
+  const encoding = diagnostics.find((d) => d.kind === 'not_utf8');
+  const advisory = diagnostics.filter((d) => !blockingKinds.has(d.kind) && d.kind !== 'not_utf8');
 
   // The engine records ONE degraded entry for the whole call when the model
   // could not be reached. That is not a per-column problem and must not be
@@ -86,7 +91,8 @@ export default function ValidationSummary({
     blocking.length === 0 &&
     emptyRows === 0 &&
     advisory.length === 0 &&
-    degradedColumns.length === 0;
+    degradedColumns.length === 0 &&
+    !encoding;
 
   return (
     <div className="space-y-3">
@@ -97,6 +103,13 @@ export default function ValidationSummary({
             All {recordCount.toLocaleString()} record{recordCount === 1 ? '' : 's'} look importable.
             The server checks each one again as it imports.
           </span>
+        </p>
+      ) : null}
+
+      {encoding ? (
+        <p role="alert" className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900" data-testid="encoding-warning">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{encoding.message}</span>
         </p>
       ) : null}
 
@@ -180,7 +193,8 @@ export default function ValidationSummary({
             {advisory.map((d, i) => (
               <li key={`${d.kind}-${i}`}>
                 {d.row ? <strong>Row {d.row}: </strong> : null}
-                {DIAGNOSTIC_LABELS[d.kind]}
+                {/* The cut-row note names the FILE row in its own message. */}
+                {d.kind === 'truncated_row' ? d.message : DIAGNOSTIC_LABELS[d.kind]}
               </li>
             ))}
           </ul>
