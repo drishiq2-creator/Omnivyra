@@ -70,6 +70,24 @@ export type KnownChannel = typeof KNOWN_CHANNELS[number];
 export type GovernanceChannel = string;
 
 /**
+ * D7 F-6 (owner decision 2026-12-06): a PHONE restriction also governs WHATSAPP to that number - WhatsApp reaches the
+ * same phone. Applied on the READ side (CT), so every phone restriction already stored is honoured too, with no
+ * backfill. One direction only: a whatsapp-only restriction does not stop a phone call, and nothing else changes.
+ */
+const IMPLIED_RESTRICTION_CHANNELS: ReadonlyMap<GovernanceChannel, readonly GovernanceChannel[]> = new Map([
+  ['whatsapp', Object.freeze(['phone'])],
+]);
+
+/**
+ * Every record channel that governs a request on `requested`: the channel itself, any channel whose restriction
+ * implies it (whatsapp <- phone), and `*`. The ONE list every reader uses - the evaluator below, both repository
+ * loaders and the legacy suppression read - so they cannot drift.
+ */
+export function governingChannels(requested: GovernanceChannel): GovernanceChannel[] {
+  return [...new Set([requested, ...(IMPLIED_RESTRICTION_CHANNELS.get(requested) ?? []), ALL_CHANNELS])];
+}
+
+/**
  * ADR §14 gate bands, in evaluation order. A record's band decides when it is
  * considered, not how strongly it blocks.
  */
@@ -171,7 +189,7 @@ export function isGovernanceType(v: unknown): v is GovernanceType {
  * or is the unqualified `*`.
  */
 function channelApplies(recordChannel: GovernanceChannel, requested: GovernanceChannel): boolean {
-  return recordChannel === ALL_CHANNELS || recordChannel === requested;
+  return governingChannels(requested).includes(recordChannel);
 }
 
 /**

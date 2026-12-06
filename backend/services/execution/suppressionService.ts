@@ -106,7 +106,7 @@
  */
 
 import { ownedDbTable } from '../../db/writeOwner';
-import { type GovernanceType } from '../prospectIdentity/contactGovernance';
+import { governingChannels, type GovernanceType } from '../prospectIdentity/contactGovernance';
 import {
   evaluateCanonicalGovernance,
   type GovernanceScopeEvaluated,
@@ -415,7 +415,7 @@ export async function isSuppressed(companyId: string, channel: string, target: s
       .select('reason, scope, company_id, channel')
       .eq('target', t)
       .eq('active', true)
-      .in('channel', ['*', channel])
+      .in('channel', governingChannels(channel))   // D7 F-6: ['*', channel] + implied (whatsapp <- phone)
       .in('company_id', [GLOBAL, companyId])
       .limit(1);
     // PHASE 4C-2 — the legacy read did NOT complete, so `suppression_entries`

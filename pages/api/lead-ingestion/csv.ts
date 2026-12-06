@@ -2,7 +2,13 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { ingestLeadBatch, isLeadIngestionEnabled, MAX_BATCH_SIZE } from '../../../backend/services/leadIngestion/orchestrator';
-import { resolveProspectImportGate, prospectImportClosedMessage } from '../../../backend/services/leadIngestion/prospectImportGate';
+import {
+  resolveProspectImportGate,
+  prospectImportClosedMessage,
+  isProspectImportGateEvaluationFailure,
+  resolveProspectImportAvailability,
+} from '../../../backend/services/leadIngestion/prospectImportGate';
+import { createHash } from 'crypto';
 import { verifyImportMapping } from '../../../backend/services/leadMapping/importMappingProvenance';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
@@ -17,6 +23,13 @@ import { findUnsupportedOptOutKey, unsupportedOptOutKeyMessage } from '../../../
  *   POST /api/lead-ingestion/csv?company_id=<uuid>
  *   body: { records: CsvLeadInput[], ingestionRunId?: string }
  *   →  { source, total, succeeded, failed, outcomes[] }
+ *
+ *   GET  /api/lead-ingestion/csv?company_id=<uuid>      (read-only availability status)
+ *   →  200 { allowed, reason, message }   message = prospectImportClosedMessage(reason) when closed, else null
+ *   →  503 { code: 'IMPORT_STATUS_UNAVAILABLE' }  a flag could not be READ - unknown, never "not enabled"
+ *   →  404 LEAD_INGESTION_DISABLED                 the global switch is off, exactly as POST
+ *   Same kill switch, uuid check, membership and PROSPECT_INGEST capability as POST, in the same order, so a
+ *   caller who may not import learns nothing about the company. It writes no import data and no telemetry.
  *
  * ─── NO FILE EVER REACHES THIS ROUTE ──────────────────────────────────────
  * By the approved W02 design the client parses the CSV/XLSX and posts the rows
@@ -60,9 +73,31 @@ const TENANT_OVERRIDE_KEYS = ['organizationId', 'organization_id', 'companyId', 
  */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/**
+ * Telemetry under-count fix. Every chunk of one import shares `ingestionRunId` (submitChunks.ts), and the store
+ * inserts with ON CONFLICT DO NOTHING on (organization_id, event_type, dedup_key) - so a key of the run id alone kept
+ * chunk 1 and silently discarded chunks 2..N. The key is now the run id plus a digest of THIS chunk's records:
+ *   - distinct chunks of one run carry different records -> different keys -> every chunk is counted;
+ *   - a re-sent identical chunk (same run, same records: a transport retry) -> the same key -> counted once.
+ * The body carries no chunk sequence number, so content is the only stable per-chunk identity the server has.
+ * Only a digest reaches telemetry - never a record value. Key order inside a record does not change the digest.
+ */
+function stableStringify(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(',')}]`;
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(o[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v) ?? 'null';
+}
+function csvBatchDedupKey(ingestionRunId: string, records: ReadonlyArray<Record<string, unknown>>): string {
+  const digest = createHash('sha256').update(stableStringify(records)).digest('hex').slice(0, 32);
+  return `lead.ingestion_batch:${ingestionRunId}:${digest}`;
+}
+
 async function handler(req: NextApiRequest, res: NextApiResponse) {
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    res.setHeader('Allow', 'GET, POST');
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
@@ -92,7 +127,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const guard = await requireCapability(req, res, {
     capability: PROSPECT_INGEST,
     organizationId: companyId,
-    reason: 'csv/spreadsheet lead ingestion into the prospect identity spine',
+    reason: req.method === 'GET'
+      ? 'csv/spreadsheet prospect import availability status (read-only)'
+      : 'csv/spreadsheet lead ingestion into the prospect identity spine',
   });
   if (guard.ok !== true) return;
 
@@ -113,6 +150,25 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // routes fold that case into PROSPECT_IMPORT_DISABLED; this route does not,
   // so existing callers see no change), and a closed import gate answers
   // PROSPECT_IMPORT_DISABLED with the same body shape as the mapping routes.
+  //
+  // The wizard's availability question. Answered by the SAME gate the POST below enforces (same conditions, same
+  // order), read with the STRICT flag reader, so a flag that could not be read (PL-165) is UNKNOWN: 503, never a
+  // confident allowed:false. The POST keeps resolveProspectImportGate exactly as it was.
+  if (req.method === 'GET') {
+    const status = await resolveProspectImportAvailability(companyId);
+    if (!status.allowed && isProspectImportGateEvaluationFailure(status.reason)) {
+      return res.status(503).json({
+        error: prospectImportClosedMessage(status.reason),
+        code: 'IMPORT_STATUS_UNAVAILABLE',
+      });
+    }
+    return res.status(200).json({
+      allowed: status.allowed,
+      reason: status.reason,
+      message: status.allowed ? null : prospectImportClosedMessage(status.reason),
+    });
+  }
+
   const gate = await resolveProspectImportGate(companyId);
   if (!gate.allowed) {
     if (gate.reason.startsWith('ingestion:')) {
@@ -196,7 +252,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       organizationId: companyId,          // VERIFIED, never the body's
       actorId: guard.principal.userId,
       entityId: ingestionRunId,
-      dedupKey: ingestionRunId ? `lead.ingestion_batch:${ingestionRunId}` : null,
+      dedupKey: ingestionRunId ? csvBatchDedupKey(ingestionRunId, records as Array<Record<string, unknown>>) : null,
       metadata: {
         source: result.source,
         total: result.total,

@@ -200,6 +200,9 @@ export interface IngestionGateDecision {
  */
 export async function resolveLeadIngestionGate(
   organizationId: string | null | undefined,
+  // PL-165: the availability status passes featureFlagService.evaluateFeatureFlagStrict so a read error surfaces as
+  // flag_evaluation_failed. Every other caller passes nothing and gets the unchanged reader.
+  deps: { evaluate?: typeof evaluateFeatureFlag } = {},
 ): Promise<IngestionGateDecision> {
   if (!isLeadIngestionEnabled()) {
     return { allowed: false, reason: 'global_kill_switch_off' };
@@ -212,7 +215,7 @@ export async function resolveLeadIngestionGate(
   }
 
   try {
-    const result = await evaluateFeatureFlag({
+    const result = await (deps.evaluate ?? evaluateFeatureFlag)({
       organizationId: org,
       flagKey: LEAD_INGESTION_FLAG_KEY,
       // Ingestion is per-ORGANISATION, not per-user, so there is no cohort key
