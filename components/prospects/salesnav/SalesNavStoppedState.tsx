@@ -26,10 +26,11 @@ export default function SalesNavStoppedState({ importEnabled = isProspectImportU
           and there is no date for it to return.
         </p>
         {/* UAT-001, revised by the owner 2026-12-01: the extension's Omnivyra sign-in is testable under the stop (the
-            readiness panel above); reading the LinkedIn account and extraction are not. No control is rendered here. */}
+            settings page, linked below - owner 2026-12-06); reading the LinkedIn account and extraction are not. No control here. */}
         <p className="mt-2 text-sm text-amber-900" data-testid="salesnav-extension-note">
-          You can still sign the Omnivyra Sales Navigator extension in to Omnivyra (see the integration status on this
-          page) to check its connection; it reads nothing from LinkedIn while this is switched off. The Omnivyra for
+          You can still sign the Omnivyra Sales Navigator extension in to Omnivyra (in{' '}
+          <a href="/settings/integrations/sales-navigator#sn-browser-extension" className="font-medium underline">Sales Navigator settings</a>
+          ) to check its connection; it reads nothing from LinkedIn while this is switched off. The Omnivyra for
           LinkedIn extension is separate and is connected from the Engagement Center.
         </p>
       </section>

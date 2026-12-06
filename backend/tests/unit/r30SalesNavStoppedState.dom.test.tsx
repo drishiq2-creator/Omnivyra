@@ -96,6 +96,12 @@ describe('Sales Navigator page under the legal stop', () => {
 });
 
 describe('SalesNavStoppedState copy', () => {
+  it('G N2: the sign-in note links to the ONE sign-in on the settings page (no "on this page")', () => {
+    render(<SalesNavStoppedState importEnabled={false} />);
+    const note = screen.getByTestId('salesnav-extension-note');
+    expect(note.querySelector('a')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-browser-extension');
+    expect(note).not.toHaveTextContent(/on this page/);
+  });
   it('links to the import wizard when the import page is enabled', () => {
     render(<SalesNavStoppedState importEnabled />);
     expect(screen.getByRole('link', { name: 'Import prospects from a file' })).toHaveAttribute('href', '/prospects/import');

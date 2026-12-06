@@ -98,6 +98,12 @@ async function readAll(org: string, store: SalesNavStoreDeps) {
   // Admin attestation whose TPIG acceptance lapsed arrives as C-state 'verified' but status refusal
   // 'attestation_agreement_lapsed' - not counted). One unreadable status makes the total unknown (null), never a
   // partial sum shown as fact.
+  // KNOWN EDGE (G N1, documented on purpose): 060 checks refusals in the order not_owner, company_not_entitled,
+  // company_suspended, account_suspended, expired, then lapsed. In a company that is NOT entitled or is SUSPENDED, a
+  // lapsed Company Admin attestation reports the company-level refusal, not 'attestation_agreement_lapsed', so it is
+  // still counted here while 060's own sum would exclude it. Display only: the company allowance (cap) is 0 then, and
+  // the panel shows "Company entitlement not configured" / suspended. The seat's own category (060 v_cat) is not exposed
+  // by allowanceStatusToday; pinned by salesNavAllocationRoute "G N1".
   let eligibleAllocationTotal: number | null = 0;
   const accounts: Account[] = [];
   for (const m of members) {

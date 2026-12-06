@@ -281,6 +281,21 @@ describe('UAT-19/21/22 (accounts panel): the read fields the accounts section ne
     (e.store as any).rpc = async () => ({ data: null, error: { message: 'boom' }, status: 500 });
     expect((await get(e.deps))._json.company.eligibleAllocationTotal).toBeNull();           // unreadable: unknown, not 0 / 150
   });
+  it('G N1 (documented edge, pinned): a verified seat whose status refusal is COMPANY-level (not entitled / suspended) is still counted in the sum, while the company allowance is 0', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const superActor = await resolveAllowanceActor(call('GET').req, call('GET').res, { organizationId: ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: SUPER_ID }) });
+    expect(await recordSeatEvidence(superActor!, { organizationId: ORG, memberId: M1, evidenceRef: 'SN-SEAT-N1', expiresAt: '2027-06-01T00:00:00Z' }, e.store)).toEqual({ ok: true });
+    const real = (e.store as any).rpc;
+    for (const refusal of ['company_not_entitled', 'company_suspended']) {
+      (e.store as any).rpc = async (fn: string, a: any) => {
+        const r = await real(fn, a);
+        return { ...r, data: [{ ...r.data[0], member_allowance: 0, member_remaining: 0, company_allowance: 0, company_remaining: 0, refusal }] };
+      };
+      const g = (await get(e.deps))._json;
+      expect(g.company.eligibleAllocationTotal).toBe(150);   // counted (060's own sum may exclude a lapsed attestation here)
+      expect(g.company.cap).toBe(0);                          // ...but nothing can run: the company allowance is 0
+    }
+  });
   it('an unreadable OWNER read says so (ownerUserIds null) and never "no owner"; the numbers still load', async () => {
     const e = await env({ [ORG]: 'COMPANY_ADMIN' });
     const table = (n: string) => (n === 'salesnav_member_bindings' ? (() => { throw new Error('down'); })() : e.db.table(n));
