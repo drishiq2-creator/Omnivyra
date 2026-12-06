@@ -334,6 +334,37 @@ describe.each(SOURCES)('G-2 opt-out preservation through the shared ingestion pa
       expect(t.store.get(key(ORG_A, '*', PHONE))).toMatchObject({ reason: 'unsubscribe', metadata: { source: `${source}_import` } });
     });
 
+    // G-S delta LOW (pre-existing race): the standing restriction is RELEASED between the import's read and the end
+    // of the record. It used to be skipped as preserved and the import's own opt-out was lost; it is now re-checked.
+    it('a concurrent RELEASE of the preserving row -> the re-check sees it gone and writes the import opt-out', async () => {
+      const t = load();
+      seedDsar(t);
+      const real = t.isSuppressed.getMockImplementation()!;
+      let firstRead = true;
+      t.isSuppressed.mockImplementation(async (companyId: string, channel: string, target: string) => {
+        const answer = await real(companyId, channel, target);
+        if (firstRead && channel === '*' && norm(target) === EMAIL) {
+          firstRead = false;
+          t.store.get(key(ORG_A, '*', EMAIL))!.active = false;   // an operator's release lands right after this read
+        }
+        return answer;
+      });
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(firstRead).toBe(false);                                                       // scenario: the race happened
+      expect(r.outcomes[0].ok).toBe(true);
+      expect(t.addSuppression).toHaveBeenCalledWith(expect.objectContaining({ channel: '*', target: EMAIL, reason: 'unsubscribe' }));
+      expect((await t.isSuppressed(ORG_A, 'email', EMAIL)).suppressed).toBe(true);
+      expect(r.outcomes[0].suppressionsPreserved).toBeUndefined();
+    });
+
+    it('CONTROL (race): the preserving row still stands at the re-check -> left byte-identical, counted as preserved', async () => {
+      const t = load();
+      seedDsar(t);
+      const r = await ingest(t.orch, ORG_A, [row({ optOut: 'yes' })]);
+      expect(t.store.get(key(ORG_A, '*', EMAIL))).toEqual(DSAR);
+      expect(r.outcomes[0].suppressionsPreserved).toBe(1);
+    });
+
     it('CONTROL: no existing row -> written, nothing counted as preserved', async () => {
       const t = load();
       expect(t.store.size).toBe(0);                                                       // scenario: nothing there

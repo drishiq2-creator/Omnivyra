@@ -52,8 +52,10 @@ jest.mock('../../db/writeOwner', () => ({
     const run = async () => {
       await Promise.resolve();
       if (st.op === 'update') {
-        rows().filter(match).forEach((r) => Object.assign(r, st.patch));
-        return { data: null, error: null };
+        // Like PostgREST with a representation: the rows the update moved (the send CLAIM reads this - 2026-12-06).
+        const moved = rows().filter(match);
+        moved.forEach((r) => Object.assign(r, st.patch));
+        return { data: moved.map((r) => ({ ...r })), error: null };
       }
       db.selects[table] = (db.selects[table] ?? 0) + 1;
       db.queries.push({ table, filters: st.filters });

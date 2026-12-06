@@ -44,6 +44,8 @@ jest.mock('../../db/writeOwner', () => ({
         if (kind === 'eq') return r[col] === val;
         if (kind === 'is') return (r[col] ?? null) === val;
         if (kind === 'in') return Array.isArray(val) && (val as unknown[]).includes(r[col] ?? null);
+        // CT/G (2026-12-06): the governance readers widen a phone target to a SQL LIKE pattern ('%' = any run).
+        if (kind === 'like') return new RegExp(`^${String(val).split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, (m) => `\\${m}`)).join('.*')}$`).test(String(r[col] ?? ''));
         return true;
       });
 
@@ -89,6 +91,7 @@ jest.mock('../../db/writeOwner', () => ({
       eq: (c: string, v: unknown) => { st.filters.push(['eq', c, v]); return b; },
       is: (c: string, v: unknown) => { st.filters.push(['is', c, v]); return b; },
       in: (c: string, v: unknown) => { st.filters.push(['in', c, v]); return b; },
+      like: (c: string, v: unknown) => { st.filters.push(['like', c, v]); return b; },
       order: () => b,
       limit: () => exec('many'),
       maybeSingle: () => exec('maybe'),
@@ -170,27 +173,30 @@ describe('R3-A′ — a release names the spelling the record recorded', () => {
 });
 
 // ── 3-4. No equivalence was invented ───────────────────────────────────────
-describe('R3-A′ — no phone-identity policy was changed', () => {
-  it('5. the leading + is still significant: +1555… is not 1555…', async () => {
+describe('R3-A′ — phone identity for governance (CT/G 2026-12-06: one shared phone match)', () => {
+  // RETARGETED (CT/G 2026-12-06): +1555… and 1555… are now the SAME contact for governance (shared phone match), so a
+  // release named either way finds the canonical record, and R3-A' then recovers the legacy key from that record's own
+  // provenance, so BOTH stores are released and the result says complete.
+  it('5. +1555… and 1555… are one contact: a release by either spelling releases both stores', async () => {
     await addSuppression({ companyId: ORG_A, channel: 'phone', target: COMPACT, reason: 'manual' });
 
-    // Canonical keys differ, so NOTHING is revoked and no provenance is recovered.
     const r = await releaseSuppression(ORG_A, 'phone', NOPLUS);
 
-    expect(r.canonicalRevoked).toBe(0);
-    expect(r).toMatchObject({ legacyOutcome: 'no_match', complete: false });
-    expect(activeLegacy()).toHaveLength(1);                       // still suppressed
-    expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(true);
+    expect(r.canonicalRevoked).toBe(1);
+    expect(r).toMatchObject({ legacyOutcome: 'deactivated', complete: true });
+    expect(activeLegacy()).toHaveLength(0);
+    expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(false);
   });
 
-  it('6. NATIONAL and INTERNATIONAL remain different subjects', async () => {
+  // RETARGETED (CT/G 2026-12-06): NATIONAL and INTERNATIONAL spellings are now one contact (shared phone match).
+  it('6. NATIONAL and INTERNATIONAL are one contact: a release by the national spelling releases both stores', async () => {
     await addSuppression({ companyId: ORG_A, channel: 'phone', target: COMPACT, reason: 'manual' });
 
     const r = await releaseSuppression(ORG_A, 'phone', NATIONAL);
 
-    expect(r.canonicalRevoked).toBe(0);
-    expect(r).toMatchObject({ legacyOutcome: 'no_match', complete: false });
-    expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(true);
+    expect(r.canonicalRevoked).toBe(1);
+    expect(r).toMatchObject({ legacyOutcome: 'deactivated', complete: true });
+    expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(false);
   });
 
   it('7. only the revoked records’ OWN spellings are used — an unrelated row is untouched', async () => {

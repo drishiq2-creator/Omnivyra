@@ -22,7 +22,7 @@
 
 import { ownedDbTable } from '../../db/writeOwner';
 import { normalizeEmail, normalizePhone } from '../identityResolutionService';
-import { ALL_CHANNELS, governingChannels, type GovernanceChannel, type GovernanceRecord, type GovernanceType } from './contactGovernance';
+import { ALL_CHANNELS, governingChannels, governanceTargetsMatch, phoneLikePattern, type GovernanceChannel, type GovernanceRecord, type GovernanceType } from './contactGovernance';
 import { sendAlert, AlertSeverity, AlertType } from '../../../lib/observability/alerts';
 
 export interface GovernanceLookup {
@@ -233,10 +233,14 @@ export async function loadGovernanceRecords(lookup: GovernanceLookup): Promise<G
   }
 
   if (target) {
-    const res = await base().eq('target_normalized', target);
+    // CT/G: a PHONE-shaped target is read by the shared phone pattern (every stored spelling of the number) and then
+    // kept only when governanceTargetsMatch agrees; anything else is read exactly, as before. Still one query.
+    const like = phoneLikePattern(target);
+    const res = like ? await base().like('target_normalized', like) : await base().eq('target_normalized', target);
     if (res.error) return { ok: false, records: [], error: res.error.message };
     for (const r of (res.data ?? []) as Array<Record<string, unknown>>) {
       const rec = asRecord(r);
+      if (like && !governanceTargetsMatch(rec.targetNormalized, target)) continue;
       if (!seen.has(rec.id)) { seen.add(rec.id); collected.push(rec); }
     }
   }

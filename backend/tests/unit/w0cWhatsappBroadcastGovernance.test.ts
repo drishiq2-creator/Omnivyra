@@ -56,8 +56,10 @@ jest.mock('../../db/writeOwner', () => ({
           return { data: null, error: { code: '22P02', message: 'invalid input syntax for type integer' } };
         }
         db.updates.push({ table, patch: st.patch as Row });
-        rows().filter(match).forEach((r) => Object.assign(r, st.patch));
-        return { data: null, error: null };
+        // Like PostgREST with a representation: the rows the update moved (the send CLAIM reads this - 2026-12-06).
+        const moved = rows().filter(match);
+        moved.forEach((r) => Object.assign(r, st.patch));
+        return { data: moved.map((r) => ({ ...r })), error: null };
       }
       return { data: rows().filter(match), error: null };
     };

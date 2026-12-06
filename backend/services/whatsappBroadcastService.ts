@@ -35,6 +35,36 @@ import {
 } from './prospectIdentity/contactGovernanceRepository';
 // G review item 1: the LEGACY store too (suppression_entries: __global__ rows, rows older than the dual write).
 import { loadLegacyPhoneSuppressions, legacyPhoneRefusal } from './execution/suppressionService';
+import { recordGovernanceFailClosed } from './prospectIdentity/telemetry';
+import { logger } from './logger';
+import { sendAlert, AlertSeverity, AlertType } from '../../lib/observability/alerts';
+
+/**
+ * OWNER DECISION 2026-12-06 - a LEGACY suppression read failure means "RETRY LATER", not a terminal refusal.
+ *
+ *   - HELD recipient: stays status 'pending' (non-terminal; the next run of the job selects it again and re-evaluates
+ *     it against BOTH stores, so a canonical opt-out recorded meanwhile wins). It is marked
+ *     error_message 'governance_held: legacy suppression unreadable (<code>)' and next_retry_at, with a CAS on
+ *     status = 'pending' so a row another worker already moved is never touched.
+ *   - BROADCAST: status set to WHATSAPP_GOVERNANCE_HELD_STATUS ('governance_held'), an ERROR log
+ *     'whatsapp_broadcast_governance_held' and a CRITICAL alert, and the governance fail-closed counter
+ *     (prospectIdentity telemetry, stage 'legacy_read') is incremented once per held run.
+ *   - RETRY + CAP: the batch then THROWS WhatsAppGovernanceHeldError, so BullMQ retries the job with its own bound:
+ *     attempts 3 (enqueueBroadcast; exponential backoff from 5 s) or 2 (retryFailed; from 10 s). After the last
+ *     attempt nothing retries on its own: the recipients stay 'pending' + held marker and the broadcast stays
+ *     'governance_held' until an operator re-enqueues it (enqueueBroadcast picks up every 'pending' recipient).
+ *     A later run that reads the legacy store successfully returns the broadcast to 'running'.
+ */
+export const WHATSAPP_GOVERNANCE_HELD_STATUS = 'governance_held';
+export const GOVERNANCE_HELD_PREFIX = 'governance_held:';
+const GOVERNANCE_HELD_RETRY_MS = 15 * 60 * 1000;
+export class WhatsAppGovernanceHeldError extends Error {
+  readonly code = 'WHATSAPP_GOVERNANCE_HELD';
+  readonly retryable = true;
+  constructor(readonly broadcastId: string, readonly held: number, readonly cause_: string) {
+    super(`WhatsApp broadcast ${broadcastId}: ${held} recipient(s) held - legacy suppression unreadable (${cause_}); retry later`);
+  }
+}
 
 const META_GRAPH = 'https://graph.facebook.com/v22.0';
 
@@ -401,6 +431,7 @@ export async function processBatch(
 
   let sentCount = 0;
   let failedCount = 0;
+  let heldCount = 0;
 
   for (const recipient of recipients) {
     const phone = decryptPhone(recipient.encrypted_phone);
@@ -447,6 +478,21 @@ export async function processBatch(
       })
       : null;
 
+    // OWNER DECISION: the canonical store ALLOWED but the legacy store could not be read -> HELD, not refused.
+    // Still 'pending' (CAS: only a row that is still pending is marked), never claimed, never sent this run.
+    if (verdict?.decision === 'allowed' && legacy.ok === false) {
+      await ownedDbTable('whatsapp_broadcast_recipients')
+        .update({
+          error_code: null,
+          error_message: `${GOVERNANCE_HELD_PREFIX} legacy suppression unreadable (${legacy.error})`,
+          next_retry_at: new Date(Date.now() + GOVERNANCE_HELD_RETRY_MS).toISOString(),
+        })
+        .eq('id', recipient.id)
+        .eq('status', 'pending');
+      heldCount++;
+      continue;
+    }
+
     // Consulted only when the canonical store allowed: a canonical refusal already names its own cause.
     const legacyRefusal = verdict?.decision === 'allowed' ? legacyPhoneRefusal(legacy, phone) : null;
 
@@ -467,6 +513,23 @@ export async function processBatch(
       failedCount++;
       continue;
     }
+
+    // NO DOUBLE SEND (CT condition 2): CLAIM the recipient with a compare-and-set pending -> 'sending' that returns
+    // the rows it moved. Exactly one worker can win it; a recipient another worker is sending, or has already sent
+    // (or blocked, or held and then claimed by a retry), matches zero rows here and is skipped, never re-sent. A
+    // claim whose result cannot be read is treated as LOST (not sent): the row stays wherever it is.
+    let claimed = false;
+    try {
+      const claim = await ownedDbTable('whatsapp_broadcast_recipients')
+        .update({ status: 'sending', error_message: null, next_retry_at: null })
+        .eq('id', recipient.id)
+        .eq('status', 'pending')
+        .select('id');
+      claimed = !claim?.error && Array.isArray(claim?.data) && claim.data.length === 1;
+    } catch {
+      claimed = false;
+    }
+    if (!claimed) continue;
 
     try {
       const messageBody = buildMessageBody(broadcast, phone);
@@ -512,6 +575,34 @@ export async function processBatch(
       p_sent:         sentCount,
       p_failed:       failedCount,
     });
+  }
+
+  if (heldCount > 0) {
+    const cause = legacy.ok === false ? legacy.error : 'unknown';
+    await ownedDbTable('whatsapp_broadcasts')
+      .update({ status: WHATSAPP_GOVERNANCE_HELD_STATUS, updated_at: new Date().toISOString() })
+      .eq('id', broadcastId);
+    try { recordGovernanceFailClosed('legacy_read'); } catch { /* observation never breaks the send path */ }
+    logger.error('whatsapp_broadcast_governance_held', { broadcastId, companyId: broadcast.company_id, held: heldCount, cause });
+    try {
+      void sendAlert(
+        AlertType.CUSTOM,
+        AlertSeverity.CRITICAL,
+        'WhatsApp broadcast held: legacy suppression unreadable',
+        `${heldCount} recipient(s) of broadcast ${broadcastId} were held (not sent) because suppression_entries could not be read; the job retries, then waits for an operator.`,
+        { code: 'whatsapp_broadcast_governance_held', broadcastId, companyId: broadcast.company_id, held: heldCount, cause },
+      ).catch(() => undefined);
+    } catch { /* an alert never breaks the send path */ }
+    // Retryable: BullMQ re-runs this job (its attempts are the cap) and the held recipients are re-evaluated.
+    throw new WhatsAppGovernanceHeldError(broadcastId, heldCount, cause);
+  }
+
+  // A run that could read every store releases a broadcast an earlier run held (CAS: only from 'governance_held').
+  if (broadcast.status === WHATSAPP_GOVERNANCE_HELD_STATUS) {
+    await ownedDbTable('whatsapp_broadcasts')
+      .update({ status: 'running', updated_at: new Date().toISOString() })
+      .eq('id', broadcastId)
+      .eq('status', WHATSAPP_GOVERNANCE_HELD_STATUS);
   }
 }
 

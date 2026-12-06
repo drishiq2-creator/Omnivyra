@@ -88,6 +88,45 @@ export function governingChannels(requested: GovernanceChannel): GovernanceChann
 }
 
 /**
+ * CT/G (2026-12-06) - THE ONE PHONE MATCH used on every governance read. The owner's phone-country-code feature
+ * stores NEW imports as E.164 (+447700900123) while OLD rows hold what was typed (07700900123, "+1 555 010 0001"),
+ * so exact comparison would let an old-format opt-out miss a new-format contact and the reverse.
+ *
+ * phoneMatchKey: a target that is PHONE-SHAPED (only digits, '+', spaces and ( ) . - /) with at least 7 digits keys
+ * on its LAST PHONE_MATCH_TAIL (9) digits - the subscriber part, identical in national and international spellings;
+ * 7-8 digit numbers key whole. Anything else (an email, a handle, a profile URL) has no key and matches exactly, as
+ * before. Two different numbers collide only when their last 9 digits are equal (same subscriber digits under
+ * different country codes): OVER-blocking, the safe direction for an opt-out.
+ */
+export const PHONE_MATCH_TAIL = 9;
+const PHONE_MIN_DIGITS = 7;
+const PHONE_SHAPED = /^[+\d\s().\-/]+$/;
+export function phoneMatchKey(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (!s || !PHONE_SHAPED.test(s)) return null;
+  const d = s.replace(/\D/g, '');
+  if (d.length < PHONE_MIN_DIGITS) return null;
+  return d.length > PHONE_MATCH_TAIL ? d.slice(-PHONE_MATCH_TAIL) : d;
+}
+/** Do two governance targets name the same contact? Exact, or the same phone match key. */
+export function governanceTargetsMatch(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ka = phoneMatchKey(a);
+  return ka !== null && ka === phoneMatchKey(b);
+}
+/**
+ * A SQL LIKE pattern that every stored spelling of this phone number satisfies (its match-key digits in order,
+ * anything between them), or null when the target is not phone-shaped. Readers that filtered by EXACT target widen
+ * to it and then keep only governanceTargetsMatch rows, so the read stays bounded by the same tenant / channel /
+ * active filters and is still one query.
+ */
+export function phoneLikePattern(v: unknown): string | null {
+  const key = phoneMatchKey(v);
+  return key ? `%${key.split('').join('%')}%` : null;
+}
+
+/**
  * The restriction types that mean the PERSON OBJECTED (owner decision 2026-12-06, "opt-outs only"): unsubscribe,
  * do-not-contact (dnc_permanent / dnc_channel - legacy dsar, legal_hold and manual map here via toGovernanceType),
  * consent withdrawn and complaint. The same set as the import preservation rule (orchestrator.ts, kept as its own copy
@@ -231,7 +270,8 @@ function anchorMatches(
   target: string | null | undefined,
 ): 'person' | 'target' | null {
   if (personId && record.personId && record.personId === personId) return 'person';
-  if (target && record.targetNormalized && record.targetNormalized === target) return 'target';
+  // CT/G: the shared phone match, so an old-format record governs a new-format contact and the reverse.
+  if (target && record.targetNormalized && governanceTargetsMatch(record.targetNormalized, target)) return 'target';
   return null;
 }
 
