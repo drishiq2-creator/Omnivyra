@@ -14,10 +14,12 @@
  *   - capability rows come from GET /api/salesnav/setup `readiness` (backend/services/salesNav/readiness.ts). An
  *     engine is either "Not available" with its reasons, or "Checked when you submit a list" - never "Ready".
  */
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { pairExtensionWithClaimCode, probeProductWithRetry, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
+import React, { useEffect, useState } from 'react';
+import { pairExtensionWithClaimCode, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
 import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
+import type { ExtensionProductChoice } from './extensionSessionRevokeClient';
+import { type SalesNavExtensionAuth, useSalesNavExtensionAuth } from './useSalesNavExtensionAuth';
 import { cooldownDeadlineMs, cooldownSecondsLeft, cooldownText, pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 import { sameOmnivyraUser } from './onboarding/onboardingSteps';
 
@@ -95,6 +97,21 @@ export interface SalesNavReadinessPanelProps {
   pair?: typeof pairExtensionWithClaimCode;
   /** Tests only: the re-read schedule (UAT-01) - defaults to the bridge's bounded schedule. */
   retryDelaysMs?: readonly number[];
+  /**
+   * UAT-16: the page's ONE extension-auth state (useSalesNavExtensionAuth), shared with the onboarding checklist. A
+   * sign-in here and a server-confirmed revoke re-read it in the background, so the checklist follows at once.
+   * Absent: the panel keeps its own private state (unchanged behaviour).
+   */
+  extensionAuth?: SalesNavExtensionAuth;
+  /**
+   * 'full' (default): every readiness row. 'extension' (the integration settings page, UAT-15): only the extension's
+   * own rows - installation, sign-in, membership, connection, ending the session - because the page shows agreement,
+   * account and provider/engine readiness in their own sections.
+   */
+  variant?: 'full' | 'extension';
+  /** Passed to the revoke controls (#504): the selected company's name, and the product they open on. */
+  companyName?: string;
+  revokeDefaultProduct?: ExtensionProductChoice;
 }
 
 /** CT gap E-2 / G F-3: signed in for THIS company, and not as a DIFFERENT Omnivyra user ('unknown' is not different). */
@@ -103,31 +120,23 @@ function signedInHereOf(s: ProductExtensionStatus | null, companyId: string, cur
     && sameOmnivyraUser(s.auth.userId, currentUserId) !== 'different';
 }
 
-export default function SalesNavReadinessPanel({ companyId, readiness, bound, isCompanyAdmin = false, currentUserId = null, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode, retryDelaysMs }: SalesNavReadinessPanelProps) {
-  const [ext, setExt] = useState<ProductExtensionStatus | null>(null);   // null = checking
+export default function SalesNavReadinessPanel({
+  companyId, readiness, bound, isCompanyAdmin = false, currentUserId = null, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode,
+  retryDelaysMs, extensionAuth, variant = 'full', companyName, revokeDefaultProduct,
+}: SalesNavReadinessPanelProps) {
+  // UAT-16: the shared state when the page gives one; else a private one (idle when shared - no second probe)
+  const ownAuth = useSalesNavExtensionAuth({ probe, retryDelaysMs, autoCheck: !extensionAuth });
+  const auth = extensionAuth ?? ownAuth;
+  const ext = auth.status;   // null = checking
   const [pairing, setPairing] = useState(false);
   // UAT-04: a revocation refusal carries the server's cooldown deadline (cooldownUntil); its text counts down to it
   const [pairNote, setPairNote] = useState<{ ok: boolean; text: string; cooldownUntil?: number | null } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const lastExtRef = useRef<ProductExtensionStatus | null>(null);
-  const checkSeqRef = useRef(0);
 
   // UAT-01: a request posted before the extension's page bridge is listening is lost (the bridge loads at
   // document_idle), and a woken worker can answer before it restored its session - so a check re-reads on a bounded
-  // schedule instead of needing a hard refresh. Only the newest check may update the page.
-  const check = useCallback(async () => {
-    const seq = ++checkSeqRef.current;
-    const previous = lastExtRef.current;
-    setExt(null);
-    const show = (s: ProductExtensionStatus) => {
-      if (seq !== checkSeqRef.current) return;
-      lastExtRef.current = s;
-      setExt(s);
-    };
-    // a check that throws must never leave the rows on "Checking" forever: it reads as not detected
-    try { await probeProductWithRetry(probe, 'salesnav', previous, show, retryDelaysMs); } catch { show({ detected: false }); }
-  }, [probe, retryDelaysMs]);
-  useEffect(() => { void check(); }, [check]);
+  // schedule instead of needing a hard refresh (useSalesNavExtensionAuth). Only the newest check may update the page.
+  const check = () => auth.refresh();
 
   // UAT-04: the warning ends when the server's deadline passes, or at once when the extension reports a session for
   // this company (a successful re-pair here or elsewhere). Check again cannot keep an expired warning alive.
@@ -161,9 +170,15 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
       setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
     } finally {
       setPairing(false);
-      await check();
+      // UAT-16: re-read the (shared) state at once, in the background - the rows never flip back to "Checking"
+      await auth.refresh({ background: true });
     }
   }
+
+  // UAT-16: a revoke the SERVER confirmed for THIS company re-reads the state at once (a refused / unknown outcome
+  // never reaches onRevoked; a revoke for another company - finished after a switch - is not this page's)
+  const onRevoked = (r: { companyId: string }) => { if (r.companyId === companyId) void auth.refresh({ background: true }); };
+  const full = variant === 'full';
 
   const checking = ext === null;
   const answered = ext?.detected === true ? ext : null;
@@ -193,9 +208,10 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
     <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="salesnav-readiness">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold text-gray-900">Sales Navigator integration status</h2>
+          <h2 className="text-base font-semibold text-gray-900">{full ? 'Sales Navigator integration status' : 'Browser extension'}</h2>
           <p className="mt-1 text-sm text-gray-600">
-            What is ready, what is not, and why. Signing the extension in to Omnivyra does not read anything from LinkedIn.
+            {full ? 'What is ready, what is not, and why. ' : 'Sign the Omnivyra Sales Navigator extension in to Omnivyra, check it, or end its sessions. '}
+            Signing the extension in to Omnivyra does not read anything from LinkedIn.
           </p>
         </div>
         <button type="button" onClick={() => { void check(); }} disabled={checking} data-testid="readiness-check-again"
@@ -268,8 +284,11 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
           <p>Sign out my extension sessions (below) ends them on Omnivyra&apos;s servers: every call they make is refused, each extension signs out at its next server call (about a minute), and pairing again is blocked for 60 seconds.</p>
           <p>Removing a person from this company stops their extension at its next call, because Omnivyra re-checks membership on every call.</p>
           {/* D5: server-side revocation through POST /api/extension-sessions/revoke */}
-          <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
+          <ExtensionSessionRevokeControls companyId={companyId} isCompanyAdmin={isCompanyAdmin} onRevoked={onRevoked}
+            {...(companyName ? { companyName } : {})} {...(revokeDefaultProduct ? { defaultProduct: revokeDefaultProduct } : {})} />
         </Row>
+
+        {full && (<>
 
         {/* 6. LinkedIn account connection */}
         {!readiness ? (
@@ -319,6 +338,7 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
           if (e.status === 'unavailable') return <Row key={k} id={k} title={title} tone="unavailable"><Reasons reasons={e.reasons} /></Row>;
           return <Row key={k} id={k} title={title} tone="info"><p>No blocker is known here. Omnivyra checks this engine when you submit a list.</p></Row>;
         })}
+        </>)}
       </ul>
     </section>
   );
