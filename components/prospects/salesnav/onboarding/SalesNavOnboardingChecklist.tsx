@@ -6,17 +6,23 @@
  * Reads only existing routes (onboardingClient.ts). The agreement step opens the TPIG agreement panel; the extension
  * step defers sign-in to the readiness panel's pairing control (Agent E owns pairing) via onPairRequested, or scrolls
  * to it. Submission (step 9) is reported to the page through onSubmissionChange; this component opens nothing.
+ *
+ * UAT-15/-16/-17/-18 (owner 2026-12-06), layout 'overview' (the integration settings page): the checklist reads the
+ * page's SHARED extension-auth and agreement state (no second probe, no second governance read), and its extension and
+ * agreement steps LINK in-page to the one section that owns that control - it renders no second sign-in, accept or
+ * history control. Open steps come first, by NAME (not number). In every layout each open step shows its reason, the
+ * responsible party, inside/outside your company, and a next action (stepResponsibility.ts).
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
-import {
-  type GovernanceLoad, type HistoryLoad, loadGovernance, loadSalesNavHistory, loadSetupState, refusalText,
-  requestSalesNavAcceptance,
-} from './onboardingClient';
+import { loadSetupState } from './onboardingClient';
 import { buildOnboardingSteps, type SetupState, STATUS_LABEL, submissionEnabled } from './onboardingSteps';
-import { ACTOR_LABEL, type OnboardingStep, type OnboardingStepStatus, type SalesNavAccountReadinessSignal } from './readinessTypes';
+import { type OnboardingStep, type OnboardingStepStatus, PASSING_STATUSES, type SalesNavAccountReadinessSignal } from './readinessTypes';
 import { SalesNavAgreementHistory, SalesNavAgreementPanel } from './SalesNavAgreementPanel';
 import SalesNavTeamSeatsPanel from './SalesNavTeamSeatsPanel';
+import { reReadAcceptance, requestAdminAcceptanceNotice, type SalesNavGovernance, useSalesNavGovernance } from './useSalesNavGovernance';
+import { openPrerequisites, stepResponsibility } from './stepResponsibility';
+import type { SalesNavExtensionAuth } from '../useSalesNavExtensionAuth';
 
 const STATUS_CLASS: Record<OnboardingStepStatus, string> = {
   checking: 'bg-gray-50 text-gray-600 border-gray-200',
@@ -48,46 +54,68 @@ export interface SalesNavOnboardingChecklistProps {
    */
   setupState?: SetupState;
   onRefreshSetup?: () => Promise<void> | void;
+  /** UAT-16: the page's ONE extension-auth state (useSalesNavExtensionAuth). Given: the checklist never probes itself. */
+  extensionAuth?: SalesNavExtensionAuth;
+  /** UAT-16: the page's ONE agreement state (useSalesNavGovernance). Given: the checklist never reads it on mount. */
+  governance?: SalesNavGovernance;
+  /**
+   * 'standalone' (default): the checklist as before (its own agreement panel, history and team seats).
+   * 'overview' (UAT-15/-17): open steps first, by name; the extension and agreement steps are in-page LINKS to the
+   * sections given in `links` (the one sign-in / accept / history control lives there).
+   */
+  layout?: 'standalone' | 'overview';
+  links?: { extension: string; agreement: string };
   /** Tests only. */
   probe?: (product: 'salesnav') => Promise<ProductExtensionStatus>;
 }
 
 export default function SalesNavOnboardingChecklist({
   companyId, isCompanyAdmin = false, currentUserId = null, accountSignal, onPairRequested, onSubmissionChange, probe = requestProductExtensionStatus,
-  setupState, onRefreshSetup,
+  setupState, onRefreshSetup, extensionAuth, governance, layout = 'standalone', links,
 }: SalesNavOnboardingChecklistProps) {
-  const [ext, setExt] = useState<ProductExtensionStatus | null>(null);
+  const [ownExt, setExt] = useState<ProductExtensionStatus | null>(null);
+  const ext = extensionAuth ? extensionAuth.status : ownExt;
   const [ownSetup, setSetup] = useState<SetupState>({ state: 'loading' });
   const setup = setupState ?? ownSetup;
   const pageOwnsSetup = setupState !== undefined;
-  const [gov, setGov] = useState<GovernanceLoad>({ state: { surface: 'loading' }, authorityDeclaration: null });
-  // N4: the last governance view that ANSWERED. An open agreement form keeps it while a re-read fails, so the admin can
-  // retry with the SAME attempt (same slot, same key) instead of the form disappearing. Steps always use the live read.
-  const [lastEnabled, setLastEnabled] = useState<GovernanceLoad | null>(null);
-  const [history, setHistory] = useState<HistoryLoad | null>(null);
+  // N4 (useSalesNavGovernance): `lastEnabled` is the last governance view that ANSWERED; steps use the live read
+  const ownGov = useSalesNavGovernance(companyId, { autoLoad: false });
+  const govApi = governance ?? ownGov;
+  const { gov, lastEnabled, history } = govApi;
+  const reloadGov = govApi.reload;
+  const govShared = governance !== undefined;
+  const overview = layout === 'overview' && !!links;
   const [panelOpen, setPanelOpen] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const refreshPageSetup = useRef(onRefreshSetup);
   refreshPageSetup.current = onRefreshSetup;
-  // refreshPage: only an explicit "Check again" asks the page to re-read /setup (the page already read it on mount)
-  const loadServer = useCallback(async (refreshPage = false): Promise<GovernanceLoad> => {
-    const [s, g] = await Promise.all([
+  // refreshPage: only an explicit "Check again" asks the page to re-read /setup (the page already read it on mount).
+  // A shared governance state is read by its owner on mount; the checklist re-reads it on "Check again" only.
+  const loadServer = useCallback(async (refreshPage = false): Promise<void> => {
+    const [s] = await Promise.all([
       pageOwnsSetup ? Promise.resolve(null) : loadSetupState(companyId),
-      loadGovernance(companyId),
+      govShared && !refreshPage ? Promise.resolve() : reloadGov(),
       pageOwnsSetup && refreshPage && refreshPageSetup.current ? refreshPageSetup.current() : Promise.resolve(),
     ]);
     if (s) setSetup(s);
-    setGov(g);
-    if (g.state.surface === 'enabled' && g.state.readable) setLastEnabled(g);
-    setHistory(g.state.surface === 'enabled' ? await loadSalesNavHistory(companyId) : null);
+  }, [companyId, pageOwnsSetup, govShared, reloadGov]);
+  // after an acceptance / withdrawal: the agreement state (and this checklist's own /setup read, as before)
+  const reloadAfterWrite = useCallback(async () => {
+    const [g, s] = await Promise.all([reloadGov(), pageOwnsSetup ? Promise.resolve(null) : loadSetupState(companyId)]);
+    if (s) setSetup(s);
     return g;
-  }, [companyId, pageOwnsSetup]);
-  const checkExtension = useCallback(async () => {
+  }, [companyId, pageOwnsSetup, reloadGov]);
+  const sharedAuth = useRef(extensionAuth);
+  sharedAuth.current = extensionAuth;
+  const extShared = extensionAuth !== undefined;
+  const checkExtension = useCallback(async (explicit = false) => {
+    // UAT-16: a shared state is probed by its owner on mount; "Check again" re-reads it in the background
+    if (extShared) { if (explicit) await sharedAuth.current?.refresh({ background: true }); return; }
     setExt(null);
     try { setExt(await probe('salesnav')); } catch { setExt({ detected: false }); }
-  }, [probe]);
-  const refreshAll = useCallback(async (refreshPage = false) => { await Promise.all([checkExtension(), loadServer(refreshPage)]); }, [checkExtension, loadServer]);
+  }, [probe, extShared]);
+  const refreshAll = useCallback(async (refreshPage = false) => { await Promise.all([checkExtension(refreshPage), loadServer(refreshPage)]); }, [checkExtension, loadServer]);
   useEffect(() => { void refreshAll(); }, [refreshAll]);
 
   const steps = useMemo(() => buildOnboardingSteps({
@@ -98,6 +126,8 @@ export default function SalesNavOnboardingChecklist({
 
   const g = gov.state.surface === 'enabled' ? gov.state : null;
   const serverAdmin = g?.isCompanyAdmin === true;
+  // UAT-18: whether "Company Admin" means the viewer (the server's answer wins; the page role only when it has none)
+  const viewerIsAdmin = g ? g.isCompanyAdmin === true || (g.isCompanyAdmin === null && isCompanyAdmin) : isCompanyAdmin;
   const agreement = g?.agreement ?? null;
   const shown = g ?? (lastEnabled?.state.surface === 'enabled' ? lastEnabled.state : null);
   const shownAgreement = agreement ?? shown?.agreement ?? null;
@@ -112,22 +142,40 @@ export default function SalesNavOnboardingChecklist({
       return;
     }
     if (kind === 'review_agreement') { setPanelOpen(true); return; }
-    if (kind === 'request_admin_acceptance') {
-      const out = await requestSalesNavAcceptance(companyId);
-      setNotice(out.outcome === 'done'
-        ? { ok: true, text: 'Your Company Admins were asked to review the Sales Navigator agreement.' }
-        : out.outcome === 'unknown'
-          ? { ok: false, text: "We couldn't confirm the request was sent. Please try again." }
-          : { ok: false, text: refusalText(out.code) });
-    }
+    if (kind === 'request_admin_acceptance') setNotice(await requestAdminAcceptanceNotice(companyId));
   }
+
+  // UAT-15/-17 (overview): the extension and agreement actions are in-page links to the ONE section that owns them
+  const linkFor = (s: OnboardingStep): { href: string; label: string } | null => {
+    if (!overview || !links || !s.action) return null;
+    if (s.action.kind === 'pair_extension') return { href: links.extension, label: 'Go to Browser extension' };
+    if (s.action.kind === 'review_agreement' || s.action.kind === 'request_admin_acceptance') return { href: links.agreement, label: 'Go to Customer agreement' };
+    return null;
+  };
+  const openSteps = openPrerequisites(steps);
+  // UAT-18 (overview): the submission step NAMES what is still open, never step numbers
+  const submissionWhy = (s: OnboardingStep): string | null => (overview && s.id === 'submission' && openSteps.length
+    ? `Submission stays off until every prerequisite is complete. Still open: ${openSteps.map((o) => o.title).join(', ')}.` : s.whyUnavailable);
+  const submissionNext = (s: OnboardingStep): string | null => (overview && s.id === 'submission' && openSteps.length
+    ? `Next: ${openSteps[0].title}.` : s.nextAction);
+  const responsibilityOf = (s: OnboardingStep) => {
+    const r = stepResponsibility(s.id === 'submission' && openSteps.length ? openSteps[0] : s, viewerIsAdmin);
+    return { ...r, next: submissionNext(s) ?? r.next };
+  };
+  const shownSteps = overview
+    ? [...steps.filter((s) => !PASSING_STATUSES.has(s.status)), ...steps.filter((s) => PASSING_STATUSES.has(s.status))]
+    : steps;
 
   return (
     <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="sn-onboarding">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold text-gray-900">Set up Sales Navigator</h2>
-          <p className="mt-1 text-sm text-gray-600">Every step below must be complete before you can submit a saved lead list. Each step says who needs to act.</p>
+          <h2 className="text-base font-semibold text-gray-900">{overview ? 'Outstanding prerequisites' : 'Set up Sales Navigator'}</h2>
+          <p className="mt-1 text-sm text-gray-600">
+            {overview
+              ? 'What still has to happen before your company can submit a saved lead list: why, who acts, and what to do next. Completed steps are listed after them.'
+              : 'Every step below must be complete before you can submit a saved lead list. Each step says who needs to act.'}
+          </p>
         </div>
         <button type="button" onClick={() => { void refreshAll(true); }} data-testid="sn-onboarding-check-again"
           className="shrink-0 rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700">Check again</button>
@@ -136,29 +184,40 @@ export default function SalesNavOnboardingChecklist({
       {notice && <p role={notice.ok ? 'status' : 'alert'} data-testid="sn-onboarding-notice" className={`mt-3 text-sm ${notice.ok ? 'text-gray-700' : 'text-red-700'}`}>{notice.text}</p>}
 
       <ol className="mt-4">
-        {steps.map((s) => (
-          <li key={s.id} data-testid={`onboarding-step-${s.id}`} data-status={s.status}
-            className="flex flex-col gap-1 border-t border-gray-100 py-3 first:border-t-0 sm:flex-row sm:items-start sm:gap-4">
-            <div className="w-60 shrink-0">
-              <p className="text-sm font-medium text-gray-900">{s.number}. {s.title}</p>
-              <p className="text-xs text-gray-500">Who acts: <span data-testid={`onboarding-step-${s.id}-actor`}>{ACTOR_LABEL[s.actor]}</span></p>
-            </div>
-            <div className="flex-1 space-y-1 text-sm text-gray-700">
-              <span className={`inline-block rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[s.status]}`} data-testid={`onboarding-step-${s.id}-status`}>{STATUS_LABEL[s.status]}</span>
-              <p className="text-xs text-gray-500">{s.purpose}</p>
-              {s.detail.map((d) => <p key={d}>{d}</p>)}
-              {s.whyUnavailable && <p data-testid={`onboarding-step-${s.id}-why`}>{s.whyUnavailable}</p>}
-              {s.nextAction && <p className="font-medium" data-testid={`onboarding-step-${s.id}-next`}>Next: {s.nextAction}</p>}
-              {s.action && (
-                <button type="button" onClick={() => { void act(s); }} data-testid={`onboarding-step-${s.id}-action`}
-                  className="mt-1 rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700">{s.action.label}</button>
-              )}
-            </div>
-          </li>
-        ))}
+        {shownSteps.map((s) => {
+          const open = !PASSING_STATUSES.has(s.status) && s.status !== 'checking';
+          const r = responsibilityOf(s);
+          const link = linkFor(s);
+          const why = submissionWhy(s);
+          return (
+            <li key={s.id} data-testid={`onboarding-step-${s.id}`} data-status={s.status}
+              className="flex flex-col gap-1 border-t border-gray-100 py-3 first:border-t-0 sm:flex-row sm:items-start sm:gap-4">
+              <div className="w-60 shrink-0">
+                <p className="text-sm font-medium text-gray-900" data-testid={`onboarding-step-${s.id}-title`}>{overview ? s.title : `${s.number}. ${s.title}`}</p>
+                <p className="text-xs text-gray-500">Who acts: <span data-testid={`onboarding-step-${s.id}-actor`}>{r.label}</span></p>
+                {open && <p className="text-xs text-gray-500" data-testid={`onboarding-step-${s.id}-scope`}>{r.scope}</p>}
+              </div>
+              <div className="flex-1 space-y-1 text-sm text-gray-700">
+                <span className={`inline-block rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[s.status]}`} data-testid={`onboarding-step-${s.id}-status`}>{STATUS_LABEL[s.status]}</span>
+                <p className="text-xs text-gray-500">{s.purpose}</p>
+                {s.detail.map((d) => <p key={d}>{d}</p>)}
+                {why && <p data-testid={`onboarding-step-${s.id}-why`}>{why}</p>}
+                {open
+                  ? <p className="font-medium" data-testid={`onboarding-step-${s.id}-next`}>Next: {r.next.replace(/^Next: /, '')}</p>
+                  : s.nextAction && <p className="font-medium" data-testid={`onboarding-step-${s.id}-next`}>Next: {s.nextAction}</p>}
+                {link ? (
+                  <a href={link.href} data-testid={`onboarding-step-${s.id}-link`} className="mt-1 inline-block text-sm font-medium text-purple-700 hover:underline">{link.label}</a>
+                ) : s.action && (
+                  <button type="button" onClick={() => { void act(s); }} data-testid={`onboarding-step-${s.id}-action`}
+                    className="mt-1 rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700">{s.action.label}</button>
+                )}
+              </div>
+            </li>
+          );
+        })}
       </ol>
 
-      {panelOpen && shownAgreement && (
+      {!overview && panelOpen && shownAgreement && (
         <div className="mt-4">
           <SalesNavAgreementPanel
             companyId={companyId}
@@ -169,24 +228,21 @@ export default function SalesNavOnboardingChecklist({
             withdrawnConsentId={shown?.decision?.state === 'withdrawn' ? shown.decision.consentRecordId : null}
             reRead={async () => {
               // F7(c) / N4: accepted is shown ONLY from a re-read decision that answered, for THIS version
-              const fresh = await loadServer();
-              if (fresh.state.surface !== 'enabled' || fresh.state.readable === false) return 'unreadable';
-              const d = fresh.state.decision;
-              if (!d || d.state === 'unreadable') return 'unreadable';
-              const ok = d.allowed === true && d.acceptedVersion === shownAgreement.version;
-              if (ok) { setPanelOpen(false); setNotice({ ok: true, text: 'The acceptance was recorded for your company.' }); }
-              return ok ? 'accepted' : 'not_accepted';
+              const out = await reReadAcceptance(reloadAfterWrite, shownAgreement.version);
+              if (out === 'accepted') { setPanelOpen(false); setNotice({ ok: true, text: 'The acceptance was recorded for your company.' }); }
+              return out;
             }}
             onClose={() => setPanelOpen(false)}
           />
         </div>
       )}
-      {g && (
+      {!overview && g && (
         <SalesNavAgreementHistory companyId={companyId} history={history}
-          canWithdraw={serverAdmin && history?.state === 'ok' && history.audience === 'company_admin'} onChanged={async () => { await loadServer(); }} />
+          canWithdraw={serverAdmin && history?.state === 'ok' && history.audience === 'company_admin'} onChanged={async () => { await reloadAfterWrite(); }} />
       )}
-      {/* 060 (owner D-3 changed): Team seats - the SERVER-confirmed Company Admin attests its team's seats */}
-      {serverAdmin && <SalesNavTeamSeatsPanel companyId={companyId} />}
+      {/* 060 (owner D-3 changed): Team seats - the SERVER-confirmed Company Admin attests its team's seats. On the
+          settings page (overview) seats belong to the Accounts, seats & allowance section. */}
+      {!overview && (<>{serverAdmin && <SalesNavTeamSeatsPanel companyId={companyId} />}</>)}
     </section>
   );
 }
