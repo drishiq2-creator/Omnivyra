@@ -356,3 +356,22 @@ describe('UAT-22 / owner 2026-12-06: allowance never "Unknown"; no repeated prer
     expect(screen.getByTestId('submit-blockers')).toHaveTextContent("We couldn't check whether your account can submit a list right now.");
   });
 });
+
+describe('G F1: a READ FAILURE of the account is never rendered as absence ("no eligible account")', () => {
+  it.each([
+    ['providerIdentity unreadable', { signals: { ...OPEN_ELIGIBILITY.signals, providerIdentity: 'unreadable' } }, 'identity_unreadable'],
+    ['identity_unreadable refusal', {}, 'identity_unreadable'],
+    ['membership_unreadable refusal', {}, 'membership_unreadable'],
+    ['subscription_unreadable refusal', {}, 'subscription_unreadable'],
+  ])('%s -> "Temporarily unavailable", never "0 today: no eligible account"', (_n, over, refusal) => {
+    renderForm({ ...closedEligibility([refusal as never], { account: { eligible: false, refusal } }), allowance: null, ...over });
+    const a = screen.getByTestId('request-allowance');
+    expect(a.querySelector('[data-allowance="unreadable"]')).not.toBeNull();
+    expect(a.querySelector('[data-allowance="no_account"]')).toBeNull();
+  });
+  it('CONTROL: a definite absence (account_not_connected / unbound) still says "no eligible account"', () => {
+    renderForm({ ...closedEligibility(['account_not_connected'], { account: { eligible: false, refusal: 'account_not_connected' } }), allowance: null,
+      signals: { ...OPEN_ELIGIBILITY.signals, providerIdentity: 'unbound' } });
+    expect(screen.getByTestId('request-allowance').querySelector('[data-allowance="no_account"]')).not.toBeNull();
+  });
+});

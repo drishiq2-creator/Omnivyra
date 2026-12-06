@@ -94,7 +94,11 @@ async function readAll(org: string, store: SalesNavStoreDeps) {
   // SNUX-B (UAT-21): the SUM of the eligible (seat evidence verified), unsuspended accounts' effective allocations -
   // 050 salesnav_allowance_limits' own formula, least(coalesce(allocation, default), max, 200) - shown BESIDE the
   // company allowance (which is that sum capped by the entitlement), so an admin sees which of the two binds.
-  let eligibleAllocationTotal = 0;
+  // G F2: counted only for a verified, unsuspended seat whose status the database ALSO reads as usable (a 060 Company
+  // Admin attestation whose TPIG acceptance lapsed arrives as C-state 'verified' but status refusal
+  // 'attestation_agreement_lapsed' - not counted). One unreadable status makes the total unknown (null), never a
+  // partial sum shown as fact.
+  let eligibleAllocationTotal: number | null = 0;
   const accounts: Account[] = [];
   for (const m of members) {
     const s = await allowanceStatusToday(org, m.memberId, store);
@@ -108,7 +112,10 @@ async function readAll(org: string, store: SalesNavStoreDeps) {
       seat: { mechanism: m.mechanism, verifiedAt: m.verifiedAt, expiresAt: m.expiresAt },
     });
     if (m.state === 'verified' && !m.suspended) {
-      eligibleAllocationTotal += Math.min(m.dailyAllocation ?? policy.defaultDaily, policy.maxDaily, ACCOUNT_CEILING);
+      if (s === 'unreadable') eligibleAllocationTotal = null;
+      else if (s.refusal !== 'attestation_agreement_lapsed' && eligibleAllocationTotal !== null) {
+        eligibleAllocationTotal += Math.min(m.dailyAllocation ?? policy.defaultDaily, policy.maxDaily, ACCOUNT_CEILING);
+      }
     }
   }
   return {

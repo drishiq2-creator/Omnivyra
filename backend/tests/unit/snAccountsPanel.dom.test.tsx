@@ -350,3 +350,44 @@ describe('members (not Company Admin): their OWN row and allowance, read-only', 
     expect(screen.queryByText(/not connected/i)).toBeNull();
   });
 });
+
+describe('G F2 (UI): an unknown combined total says so, never a number', () => {
+  it('eligibleAllocationTotal null -> "Temporarily unavailable"; CONTROL: a number shows the number', async () => {
+    serve({ allocation: json(200, view({ company: { eligibleAllocationTotal: null } })), setup: json(200, setup()), users: json(200, USERS) });
+    const a = admin();
+    await waitFor(() => expect(screen.getByTestId('sn-allow-eligible-total')).toHaveTextContent('Temporarily unavailable'));
+    a.unmount();
+    serve({ allocation: json(200, view()), setup: json(200, setup()), users: json(200, USERS) });
+    admin();
+    await waitFor(() => expect(screen.getByTestId('sn-allow-eligible-total')).toHaveTextContent('270'));
+  });
+});
+
+describe('G F6: clearing the allocation never silently resets it to the policy default', () => {
+  const postsOf = () => calls('/api/salesnav/allocation?').filter(([, i]) => (i as { method?: string })?.method === 'POST');
+  it('a custom allocation cleared + Save asks to confirm "reset to the default"; nothing is sent until confirmed; Cancel sends nothing', async () => {
+    const posts: Array<Record<string, unknown>> = [];
+    serve({ allocation: json(200, view()), setup: json(200, setup()), users: json(200, USERS), post: (b) => { posts.push(b); return json(200, { ok: true, account: null }); } });
+    admin();
+    const r1 = await screen.findByTestId(`sn-account-row-${K1}`);                       // K1 has a custom 120
+    fireEvent.change(within(r1).getByLabelText('Daily allocation'), { target: { value: '' } });
+    fireEvent.click(within(r1).getByRole('button', { name: 'Save' }));
+    const ask = await within(r1).findByTestId('sn-alloc-reset-confirm');
+    expect(ask).toHaveTextContent(/default \(150\)/);
+    expect(postsOf()).toHaveLength(0);
+    fireEvent.click(within(ask).getByRole('button', { name: 'Cancel' }));
+    expect(within(r1).queryByTestId('sn-alloc-reset-confirm')).toBeNull();
+    expect(postsOf()).toHaveLength(0);
+    fireEvent.click(within(r1).getByRole('button', { name: 'Save' }));
+    fireEvent.click(within(await within(r1).findByTestId('sn-alloc-reset-confirm')).getByRole('button', { name: /reset to default/i }));
+    await waitFor(() => expect(posts).toEqual([{ companyId: COMPANY, accountKey: K1, dailyAllocation: null }]));
+  });
+  it('an account ALREADY on the default: an empty Save sends nothing and asks nothing', async () => {
+    serve({ allocation: json(200, view()), setup: json(200, setup()), users: json(200, USERS), post: () => json(200, { ok: true, account: null }) });
+    admin();
+    const r2 = await screen.findByTestId(`sn-account-row-${K2}`);                       // K2 dailyAllocation null
+    fireEvent.click(within(r2).getByRole('button', { name: 'Save' }));
+    expect(within(r2).queryByTestId('sn-alloc-reset-confirm')).toBeNull();
+    expect(postsOf()).toHaveLength(0);
+  });
+});

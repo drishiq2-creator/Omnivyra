@@ -36,7 +36,7 @@ type Account = {
   ownerUserIds?: string[] | null; seat?: { mechanism: string | null; verifiedAt: string | null; expiresAt: string | null };
 };
 type AllocationView = {
-  company: { cap: number | null; usedToday: number | null; entitlementDaily: number | null; policyMax: number; policyDefault: number; eligibleAllocationTotal?: number };
+  company: { cap: number | null; usedToday: number | null; entitlementDaily: number | null; policyMax: number; policyDefault: number; eligibleAllocationTotal?: number | null };
   accounts: Account[];
 };
 type Load<T> = { s: 'loading' } | { s: 'ok'; v: T } | { s: 'unavailable' } | { s: 'forbidden' } | { s: 'skipped' };
@@ -138,6 +138,8 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
   const [setup, setSetup] = useState<Load<SalesNavSetup>>({ s: 'loading' });
   const [users, setUsers] = useState<Load<User[]>>(isCompanyAdmin ? { s: 'loading' } : { s: 'skipped' });
   const [draft, setDraft] = useState<Record<string, string>>({});
+  // G F6: an emptied allocation is a RESET to the policy default - never sent without an explicit confirmation
+  const [resetAsk, setResetAsk] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const allocUrl = `/api/salesnav/allocation?companyId=${encodeURIComponent(companyId)}`;
@@ -228,7 +230,8 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
               {company.entitlementDaily === null ? 'Not configured (set by Omnivyra)' : company.entitlementDaily}
             </Figure>
             <Figure id="sn-allow-eligible-total" label="Eligible accounts' allocations, combined">
-              {typeof company.eligibleAllocationTotal === 'number' ? company.eligibleAllocationTotal : 'Not reported by this server version'}
+              {typeof company.eligibleAllocationTotal === 'number' ? company.eligibleAllocationTotal
+                : company.eligibleAllocationTotal === null ? 'Temporarily unavailable' : 'Not reported by this server version'}
             </Figure>
             <Figure id="sn-allow-company" label="Company allowance today (the lower of the two above)">
               {capKnown ? company.cap : noAccounts ? '0: no eligible linked accounts' : UNAVAILABLE}
@@ -330,11 +333,27 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
                               onChange={(e) => setDraft((d) => ({ ...d, [a.accountKey]: e.target.value }))} className="w-20 rounded border border-gray-300 px-2 py-1" />
                           </label>
                           <button type="button" disabled={busy === a.accountKey}
-                            onClick={() => { const v = (draft[a.accountKey] ?? '').trim(); void change(a.accountKey, { dailyAllocation: v === '' ? null : Number(v) }); }}
+                            onClick={() => {
+                              const v = (draft[a.accountKey] ?? '').trim();
+                              if (v !== '') { setResetAsk(null); void change(a.accountKey, { dailyAllocation: Number(v) }); return; }
+                              // empty: already on the default -> nothing to do; a custom allocation -> ask first
+                              if (a.dailyAllocation !== null) setResetAsk(a.accountKey);
+                            }}
                             className="rounded-lg bg-purple-600 px-3 py-1 text-white disabled:opacity-50">Save</button>
                           <button type="button" disabled={busy === a.accountKey} onClick={() => { void change(a.accountKey, { suspended: !a.suspended }); }}
                             className="rounded-lg border border-gray-300 px-3 py-1 text-gray-700 disabled:opacity-50">{a.suspended ? 'Resume' : 'Suspend'}</button>
                         </div>
+                        {resetAsk === a.accountKey && (
+                          <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-2 text-sm text-gray-800" role="dialog" aria-label="Reset allocation" data-testid="sn-alloc-reset-confirm">
+                            <p>Reset this account&apos;s allocation to the default ({company.policyDefault})? Its custom allocation of {a.dailyAllocation} is removed.</p>
+                            <div className="mt-1 flex gap-2">
+                              <button type="button" disabled={busy === a.accountKey}
+                                onClick={() => { setResetAsk(null); void change(a.accountKey, { dailyAllocation: null }); }}
+                                className="rounded-lg bg-purple-600 px-3 py-1 text-white disabled:opacity-50">Reset to default</button>
+                              <button type="button" onClick={() => setResetAsk(null)} className="rounded-lg border border-gray-300 px-3 py-1 text-gray-700">Cancel</button>
+                            </div>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

@@ -82,6 +82,10 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
   const allowance = eligibility?.allowance ?? null;
   const refusal = allowance && typeof allowance.refusal === 'string' && allowance.refusal ? allowanceRefusalText(allowance.refusal) : null;
   const compact = readinessShownAbove && !!readiness;
+  // G F1: a READ FAILURE of the account (identity / membership / subscription unreadable) is "temporarily
+  // unavailable", never rendered as the absence "no eligible account" (backend accountRefusal: *_unreadable).
+  const accountUnreadable = eligibility?.signals?.providerIdentity === 'unreadable'
+    || /_unreadable$/.test(String(readiness?.account?.refusal ?? ''));
   const unmet = gatesOpen && urlOk ? [] : unmetPrerequisites({ hardStops, readable: !!readiness, blockers: compact ? [] : blockers, urlOk });
   const disabledReason = unmet.length ? `Submit is unavailable until: ${unmet.length} prerequisite${unmet.length > 1 ? 's are' : ' is'} met.` : '';
 
@@ -124,7 +128,7 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
                 {typeof allowance.companyCap === 'number' && typeof allowance.companyRemaining === 'number'
                   ? ` (company: ${allowance.companyRemaining} of ${allowance.companyCap} left)` : ''}
               </span>
-            ) : readiness && (eligibility?.signals?.providerIdentity !== 'bound' || !readiness.account.eligible)
+            ) : readiness && !accountUnreadable && (eligibility?.signals?.providerIdentity !== 'bound' || !readiness.account.eligible)
               ? <span data-allowance="no_account">0 today: no eligible Sales Navigator account is connected for you. The allowance is set per eligible connected account.</span>
               : <span data-allowance="unreadable">Temporarily unavailable: Omnivyra could not read it right now (never assumed). Press &quot;Check again&quot;.</span>}
           </dd>
