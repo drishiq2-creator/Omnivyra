@@ -128,3 +128,21 @@ describe('malformed -> 400 INVALID_NOT_OPT_OUT_CONFIRMATIONS, nothing ingested, 
     expect(parseNotOptOutConfirmations({ notOptOutConfirmations: 'x' }).ok).toBe(false);
   });
 });
+
+describe('G review item 5 - an opt-out / consent heading can never be confirmed "not an opt-out"', () => {
+  it.each(['Opt Out', 'unsubscribed', 'DoNotCall', 'GDPR_Consent', 'email_opt_in', 'optOut', 'phoneOptOut'])(
+    'column %p -> 400, nothing ingested or recorded',
+    async (column) => {
+      const res = await post({ records: RECORDS, ingestionRunId: 'run-1', mapping: mapping({ notOptOutConfirmations: [{ column }] }) });
+      expect(res._status).toBe(400);
+      expect(res._json.code).toBe('INVALID_NOT_OPT_OUT_CONFIRMATIONS');
+      expect(String(res._json.error)).toContain('opt-out or consent heading');
+      expect(ingestLeadBatch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('CONTROL: a heading only the VALUE detector would flag (marketing_flag, Active?) is accepted', async () => {
+    const res = await post({ records: RECORDS, ingestionRunId: 'run-1', mapping: mapping({ notOptOutConfirmations: [{ column: 'marketing_flag' }, { column: 'Active?' }] }) });
+    expect(res._status).toBe(200);
+  });
+});
