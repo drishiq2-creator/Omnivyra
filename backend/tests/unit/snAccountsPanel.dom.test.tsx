@@ -181,12 +181,12 @@ describe('UAT-22: DISTINCT states, never a generic "Unknown"', () => {
   });
   it('allowance exhausted: company used up, or an account refused "exhausted" (control: room left)', async () => {
     expect(await states(view({ company: { usedToday: 270 } }))).toContain('exhausted');
-    expect(await states(view({ accounts: [{ ...view().accounts[0], refusal: 'exhausted' }] }))).toContain('exhausted');
+    expect(await states(view({ accounts: [{ ...(view().accounts[0] as Record<string, unknown>), refusal: 'exhausted' }] }))).toContain('exhausted');
     expect(await states(view())).not.toContain('exhausted');
   });
   it('execution restricted: provider authorisation not cleared, or the company suspended (control: cleared and not suspended)', async () => {
     expect(await states(view())).toContain('restricted');
-    expect(await states(view({ accounts: [{ ...view().accounts[0], refusal: 'company_suspended' }] }), setup({ providerAuthorisation: { extension: true, playwright: false } }))).toContain('restricted');
+    expect(await states(view({ accounts: [{ ...(view().accounts[0] as Record<string, unknown>), refusal: 'company_suspended' }] }), setup({ providerAuthorisation: { extension: true, playwright: false } }))).toContain('restricted');
     expect(await states(view(), setup({ providerAuthorisation: { extension: true, playwright: false } }))).not.toContain('restricted');
   });
 });
