@@ -115,7 +115,7 @@ describe('C2: a closed gate keeps submit disabled and says exactly why, what is 
     typeUrl(REF_SHAPE);
     expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
     expect(screen.getByTestId('submit-blockers')).toHaveTextContent("We couldn't check whether your account can submit a list right now.");
-    expect(screen.getByTestId('request-allowance')).toHaveTextContent('Unknown');
+    expect(screen.getByTestId('request-allowance')).toHaveTextContent('Temporarily unavailable');
   });
   it('an inconsistent answer (canSubmit true WITH a blocker) is still closed (both must agree)', () => {
     renderForm({ ...OPEN_ELIGIBILITY, readiness: { ...OPEN_ELIGIBILITY.readiness, blockers: ['subscription_unverified'], canSubmit: true } });
@@ -321,7 +321,38 @@ describe('integration 2026-12-04: the URL field is always usable; submit is disa
   it('CONTROL: a bound account whose allowance read failed shows "Couldn\'t check"', () => {
     renderForm({ ...closedEligibility(['allowance_unreadable']), allowance: null });
     const a = screen.getByTestId('request-allowance');
-    expect(a.querySelector('[data-allowance="unreadable"]')).toHaveTextContent('Unknown');
+    expect(a.querySelector('[data-allowance="unreadable"]')).toHaveTextContent('Temporarily unavailable');
     expect(a.textContent).not.toMatch(/\d/);
+  });
+});
+
+describe('UAT-22 / owner 2026-12-06: allowance never "Unknown"; no repeated prerequisite lists', () => {
+  it('a BOUND account that is NOT eligible (no allowance from the server) says why, never "Unknown" or "could not check"', () => {
+    renderForm({ ...closedEligibility(['account_not_connected'], { account: { eligible: false, refusal: 'account_not_connected' } }), allowance: null });
+    const a = screen.getByTestId('request-allowance');
+    expect(a.querySelector('[data-allowance="no_account"]')).not.toBeNull();
+    expect(a.textContent).not.toMatch(/unknown|couldn.t check/i);
+  });
+  it('no state anywhere in the allowance cell says "Unknown"', () => {
+    renderForm(undefined);
+    expect(screen.getByTestId('request-allowance').textContent).not.toMatch(/unknown/i);
+  });
+  it('readinessShownAbove: the blockers are NOT repeated (no "Before you can submit" box, no per-blocker bullets); one pointer to Readiness instead', () => {
+    renderForm({ ...closedEligibility(['subscription_unverified', 'agreement_pending']) }, { readinessShownAbove: true, hardStops: ['Every Sales Navigator prerequisite listed under Readiness above must be met (see Sales Navigator settings).'] });
+    expect(screen.queryByTestId('submit-blockers')).toBeNull();
+    const unmet = within(screen.getByTestId('submit-unmet')).getAllByRole('listitem').map((li) => li.textContent);
+    expect(unmet).toEqual([
+      'Every Sales Navigator prerequisite listed under Readiness above must be met (see Sales Navigator settings).',
+      'Paste a Sales Navigator saved lead list, saved search or people search link.',
+    ]);
+  });
+  it('CONTROL: without readinessShownAbove the blockers box and bullets are still shown', () => {
+    renderForm({ ...closedEligibility(['subscription_unverified', 'agreement_pending']) });
+    expect(screen.getByTestId('submit-blockers')).not.toBeNull();
+    expect(within(screen.getByTestId('submit-unmet')).getAllByRole('listitem').length).toBeGreaterThan(2);
+  });
+  it('readinessShownAbove but the readiness could NOT be read: the "could not check" box stays (nothing to point to)', () => {
+    renderForm(undefined, { readinessShownAbove: true });
+    expect(screen.getByTestId('submit-blockers')).toHaveTextContent("We couldn't check whether your account can submit a list right now.");
   });
 });

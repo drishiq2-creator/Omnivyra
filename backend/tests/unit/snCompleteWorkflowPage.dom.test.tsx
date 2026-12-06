@@ -100,7 +100,10 @@ describe('under the legal stop the page shows the whole workflow, in order', () 
     const unmet = within(screen.getByTestId('submit-unmet')).getAllByRole('listitem').map((li) => li.textContent);
     expect(unmet[0]).toBe(LEGAL_STOP_PREREQUISITE);
     expect(unmet).toContain(ONBOARDING_PREREQUISITE);
-    expect(unmet.length).toBeGreaterThanOrEqual(4);
+    // owner 2026-12-06: the per-blocker lines are listed ONCE, in Readiness above (named, with who acts); the form's
+    // list keeps only the legal stop and the pointer to Readiness (the link is valid here)
+    expect(unmet).toEqual([LEGAL_STOP_PREREQUISITE, ONBOARDING_PREREQUISITE]);
+    expect(screen.getByTestId('sn-readiness-summary')).toBeInTheDocument();
   });
   it('CLIENT REFUSAL: under the legal stop Extract never enables - even if the server readiness wrongly says canSubmit - and no extraction POST is made', async () => {
     serve(stopSetup({ eligibility: OPEN_ELIGIBILITY }));                      // an inconsistent server answer

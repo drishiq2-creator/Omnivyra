@@ -272,7 +272,7 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false, cur
 
       {/* 2. the saved-list request form - ALWAYS shown; submit disabled until every prerequisite passes */}
       <SalesNavRequestForm eligibility={setup.eligibility} starting={starting} onSubmit={(u) => { void start(u); }}
-        onCheckAgain={() => { void checkAgain(); }} checking={checking} hardStops={hardStops} />
+        onCheckAgain={() => { void checkAgain(); }} checking={checking} hardStops={hardStops} readinessShownAbove={!onboardingComplete} />
       {startError && <p className="text-sm text-red-700" role="alert">{startError}</p>}
       {startError && startActions.length > 0 && <ActionList actions={startActions} testId="start-actions" />}
 

@@ -164,6 +164,12 @@ describe('UAT-20: open prerequisites are named, never numbered', () => {
     expect(screen.getByTestId('submit-unmet').textContent).not.toMatch(STEP_NUMBER);
     expect(screen.getByTestId('submit-unmet').textContent).not.toMatch(/checklist above/);
   });
+  it('owner 2026-12-06: the open prerequisites are listed ONCE (in Readiness) - the form does not repeat them', async () => {
+    await renderStop();
+    expect(screen.queryByTestId('submit-blockers')).toBeNull();
+    expect(screen.getByTestId('submit-unmet').querySelectorAll('li').length).toBeLessThanOrEqual(3);
+    expect(screen.getByTestId('request-allowance').textContent).not.toMatch(/unknown/i);
+  });
 });
 
 describe('CONTROL: every prerequisite met (fixture only) -> Ready, nothing listed', () => {
