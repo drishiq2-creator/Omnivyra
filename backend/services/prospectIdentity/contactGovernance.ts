@@ -88,6 +88,34 @@ export function governingChannels(requested: GovernanceChannel): GovernanceChann
 }
 
 /**
+ * The restriction types that mean the PERSON OBJECTED (owner decision 2026-12-06, "opt-outs only"): unsubscribe,
+ * do-not-contact (dnc_permanent / dnc_channel - legacy dsar, legal_hold and manual map here via toGovernanceType),
+ * consent withdrawn and complaint. The same set as the import preservation rule (orchestrator.ts, kept as its own copy
+ * there by the LI-4D import pin: ingestion never imports this evaluator). NOT here: invalid_contact and bounce_hard (facts about the endpoint on THAT channel) and
+ * deferred (temporal backpressure) - a phone that bounced says nothing about the same number on WhatsApp.
+ */
+export const OBJECTION_GOVERNANCE_TYPES: ReadonlySet<string> = new Set<GovernanceType>([
+  'dnc_permanent', 'dnc_channel', 'unsubscribe', 'consent_withdrawn', 'complaint',
+]);
+
+/**
+ * Does a restriction stored on `recordChannel` govern a request on `requested`?
+ *   - '*' or the same channel: always, whatever its type (unchanged).
+ *   - an IMPLIED channel (whatsapp <- phone): ONLY an objection type (owner decision 2026-12-06).
+ *   - anything else: no.
+ * `governanceType` null means "the type could not be read" and counts as an objection: the safe direction.
+ */
+export function restrictionGoverns(
+  recordChannel: GovernanceChannel,
+  governanceType: string | null,
+  requested: GovernanceChannel,
+): boolean {
+  if (recordChannel === ALL_CHANNELS || recordChannel === requested) return true;
+  if (!(IMPLIED_RESTRICTION_CHANNELS.get(requested) ?? []).includes(recordChannel)) return false;
+  return governanceType === null || OBJECTION_GOVERNANCE_TYPES.has(governanceType);
+}
+
+/**
  * ADR §14 gate bands, in evaluation order. A record's band decides when it is
  * considered, not how strongly it blocks.
  */
@@ -188,8 +216,8 @@ export function isGovernanceType(v: unknown): v is GovernanceType {
  * ADR §10: a record applies to the requested channel when it names that channel
  * or is the unqualified `*`.
  */
-function channelApplies(recordChannel: GovernanceChannel, requested: GovernanceChannel): boolean {
-  return governingChannels(requested).includes(recordChannel);
+function channelApplies(record: GovernanceRecord, requested: GovernanceChannel): boolean {
+  return restrictionGoverns(record.channel, record.governanceType, requested);
 }
 
 /**
@@ -238,7 +266,7 @@ export function mayContact(input: MayContactInput): MayContactResult {
 
   const applicable = (input.records ?? [])
     .filter((r) => r.organizationId === input.organizationId)   // defence in depth: never cross a tenant
-    .filter((r) => channelApplies(r.channel, input.channel))
+    .filter((r) => channelApplies(r, input.channel))
     .filter((r) => isInForce(r, input.now))
     .map((r) => ({ record: r, matchedBy: anchorMatches(r, input.personId, input.targetNormalized) }))
     .filter((x) => x.matchedBy !== null)

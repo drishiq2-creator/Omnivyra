@@ -195,5 +195,9 @@ export async function evaluateFeatureFlagStrict(args: {
     .eq('flag_key', args.flagKey)
     .maybeSingle();
   if (error) throw new Error(`feature_flag_read_failed:${error.message}`);
+  // G review item 7 (INFO) - KNOWN LIMIT: postgrest-js turns a BLANK 404 (e.g. a proxy answering with no body) into
+  // { data: null, error: null }, which is indistinguishable here from "no row". It therefore reads as no_flag_row,
+  // i.e. "not enabled" - a CLOSED answer, never an open one, so the gate still fails closed; only the wording
+  // ("not enabled" rather than "temporarily unavailable") can be wrong in that case.
   return decideFeatureFlag(data as FeatureFlag | null, args);
 }

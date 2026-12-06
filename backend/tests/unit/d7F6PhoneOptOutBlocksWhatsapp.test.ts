@@ -92,10 +92,10 @@ jest.mock('../../../lib/observability/alerts', () => ({
 
 
 import { processBatch } from '../../services/whatsappBroadcastService';
-import { isSuppressed } from '../../services/execution/suppressionService';
+import { isSuppressed, releaseSuppression, addSuppression, normalizeSuppressionChannel } from '../../services/execution/suppressionService';
 import { checkCommunityActionContactGovernance } from '../../services/communityAiContactGovernanceGate';
 import { evaluateCanonicalGovernance } from '../../services/prospectIdentity/contactGovernanceEvaluation';
-import { governingChannels, mayContact } from '../../services/prospectIdentity/contactGovernance';
+import { governingChannels, mayContact, restrictionGoverns } from '../../services/prospectIdentity/contactGovernance';
 
 
 const ORG = '00000000-0000-4000-8000-0000000000aa';
@@ -271,5 +271,166 @@ describe('D7 F-6 - the evaluator and the channel list', () => {
     const base = { organizationId: ORG, personId: null, targetNormalized: PHONE, now: '2026-12-06T00:00:00.000Z', records };
     expect(mayContact({ ...base, channel: 'whatsapp' }).decision).toBe('blocked');
     expect(mayContact({ ...base, channel: 'email' }).decision).toBe('allowed');
+  });
+});
+
+// ── G review (csv-int @4d57a6404) item 1 (MED): the broadcast also reads the LEGACY store, batched ───────────────
+describe('G item 1 - processBatch consults legacy suppression_entries (one batched read, fail closed)', () => {
+  const sent = () => recipient().status === 'sent';
+
+  it('a LEGACY-ONLY tenant phone unsubscribe -> blocked, nothing reaches fetch', async () => {
+    seed();
+    db.tables.suppression_entries = [legacyPhoneRow()];
+    expect(db.tables.contact_governance_records).toHaveLength(0);                 // scenario: canonical is empty
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(0);
+    expect(recipient().status).toBe('blocked_governance');
+    expect(String(recipient().error_message)).toContain('legacy tenant phone suppression');
+  });
+
+  it('a __global__ row (legacy-only by design) -> blocked, exactly as isSuppressed honours it', async () => {
+    seed();
+    db.tables.suppression_entries = [legacyPhoneRow({ company_id: '__global__', scope: 'global', channel: '*' })];
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(0);
+    expect(String(recipient().error_message)).toContain('legacy global * suppression');
+  });
+
+  it.each(['+1 555 010 0001', '15550100001', '+1-555-010-0001'])(
+    'a stored number spelled %p (legacy target is trim+lowercase only) still matches the E.164 recipient -> blocked',
+    async (stored) => {
+      seed();
+      db.tables.suppression_entries = [legacyPhoneRow({ target: stored })];
+      await processBatch('b1', ['r1']);
+      expect(fetchCalls).toHaveLength(0);
+    },
+  );
+
+  it('a legacy READ FAILURE -> the recipient is NOT sent (held as blocked_governance with the reason)', async () => {
+    seed();
+    db.failOn.suppression_entries = 0;
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(0);
+    expect(recipient().status).toBe('blocked_governance');
+    expect(String(recipient().error_message)).toContain('legacy suppression unreadable');
+  });
+
+  it('CONTROL: no restriction in either store -> sent', async () => {
+    seed();
+    await processBatch('b1', ['r1']);
+    expect(sent()).toBe(true);
+    expect(db.queries.some((q) => q.table === 'suppression_entries')).toBe(true);    // scenario: legacy WAS read
+  });
+
+  it('CONTROL: another tenant\'s legacy row does not block', async () => {
+    seed();
+    db.tables.suppression_entries = [legacyPhoneRow({ company_id: ORG_B })];
+    await processBatch('b1', ['r1']);
+    expect(sent()).toBe(true);
+  });
+
+  it('ONE bounded read per batch: 3 recipients cost the same suppression_entries reads as 1, filtered by tenant + global + governing channels', async () => {
+    seed();
+    await processBatch('b1', ['r1']);
+    const one = db.queries.filter((q) => q.table === 'suppression_entries').length;
+    db.queries = [];
+    for (const id of ['r2', 'r3', 'r4']) {
+      db.tables.whatsapp_broadcast_recipients.push({ id, encrypted_phone: encrypt(`+1555010000${id.slice(1)}`), contact_name: 'B', status: 'pending', retry_count: 0 });
+    }
+    await processBatch('b1', ['r2', 'r3', 'r4']);
+    const reads = db.queries.filter((q) => q.table === 'suppression_entries');
+    expect(reads).toHaveLength(one);
+    const f = reads[0].filters;
+    expect(f).toContainEqual(['in', 'company_id', ['__global__', ORG]]);
+    expect([...(f.find(([k, c]) => k === 'in' && c === 'channel')![2] as string[])].sort()).toEqual(['*', 'phone', 'whatsapp']);
+    expect(f).toContainEqual(['eq', 'active', true]);
+  });
+});
+
+// ── G review item 4: OWNER DECISION "opt-outs only" - a PHONE restriction governs WhatsApp only when it is an objection
+describe('G item 4 - a phone restriction governs WhatsApp ONLY when it is an objection; "*" still applies fully', () => {
+  it.each(['unsubscribe', 'dnc_channel', 'consent_withdrawn', 'complaint'])('canonical phone %s -> blocks a broadcast', async (t) => {
+    seed();
+    db.tables.contact_governance_records.push(phoneOptOut({ governance_type: t }));
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  it.each(['bounce_hard', 'invalid_contact', 'deferred'])('canonical phone %s -> does NOT block WhatsApp (sent; isSuppressed false)', async (t) => {
+    seed();
+    db.tables.contact_governance_records.push(phoneOptOut({ governance_type: t }));
+    expect(await isSuppressed(ORG, 'whatsapp', PHONE)).toMatchObject({ suppressed: false });
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(1);
+    // CONTROL: the same record still governs the PHONE channel itself.
+    expect((await isSuppressed(ORG, 'phone', PHONE)).suppressed).toBe(true);
+  });
+
+  it.each(['bounce_hard', 'invalid_contact'])('"*" %s still blocks WhatsApp (unchanged)', async (t) => {
+    seed();
+    db.tables.contact_governance_records.push(phoneOptOut({ channel: '*', governance_type: t }));
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  it('legacy phone "bounce" -> does NOT block WhatsApp; legacy phone "dsar" does (same rule on legacy rows)', async () => {
+    db.tables.suppression_entries = [legacyPhoneRow({ reason: 'bounce' })];
+    expect(await isSuppressed(ORG, 'whatsapp', PHONE)).toMatchObject({ suppressed: false });
+    seed();
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(1);
+    db.tables.suppression_entries = [legacyPhoneRow({ reason: 'dsar' })];
+    expect(await isSuppressed(ORG, 'whatsapp', PHONE)).toMatchObject({ suppressed: true, store: 'legacy' });
+  });
+
+  it('a non-governing legacy row cannot hide a governing one (phone bounce + "*" unsubscribe -> suppressed)', async () => {
+    db.tables.suppression_entries = [
+      legacyPhoneRow({ id: 'l-a', reason: 'bounce' }),
+      legacyPhoneRow({ id: 'l-b', channel: '*', reason: 'unsubscribe' }),
+    ];
+    expect(await isSuppressed(ORG, 'whatsapp', PHONE)).toMatchObject({ suppressed: true, reason: 'unsubscribe' });
+  });
+
+  it('a legacy reason the service does not recognise counts as an objection (safe direction)', async () => {
+    db.tables.suppression_entries = [legacyPhoneRow({ reason: 'something_new' })];
+    expect((await isSuppressed(ORG, 'whatsapp', PHONE)).suppressed).toBe(true);
+  });
+
+  it('restrictionGoverns: the rule in one table', () => {
+    expect(restrictionGoverns('phone', 'unsubscribe', 'whatsapp')).toBe(true);
+    expect(restrictionGoverns('phone', 'bounce_hard', 'whatsapp')).toBe(false);
+    expect(restrictionGoverns('phone', null, 'whatsapp')).toBe(true);
+    expect(restrictionGoverns('*', 'bounce_hard', 'whatsapp')).toBe(true);
+    expect(restrictionGoverns('whatsapp', 'bounce_hard', 'whatsapp')).toBe(true);
+    expect(restrictionGoverns('whatsapp', 'unsubscribe', 'phone')).toBe(false);
+    expect(restrictionGoverns('phone', 'unsubscribe', 'email')).toBe(false);
+  });
+});
+
+describe('G review items 2 and 3 - service level', () => {
+  it('item 3: releasing WHATSAPP while a phone opt-out stands -> stillGovernedBy names the phone record', async () => {
+    db.tables.contact_governance_records.push(phoneOptOut());
+    const r = await releaseSuppression(ORG, 'whatsapp', PHONE);
+    expect(r.stillGovernedBy).toEqual([{ channel: 'phone', governanceType: 'unsubscribe' }]);
+  });
+
+  it('item 3 CONTROL: a phone BOUNCE does not govern whatsapp, so it is not reported; nothing else -> []', async () => {
+    db.tables.contact_governance_records.push(phoneOptOut({ governance_type: 'bounce_hard' }));
+    expect((await releaseSuppression(ORG, 'whatsapp', PHONE)).stillGovernedBy).toEqual([]);
+  });
+
+  it('item 2: addSuppression refuses a channel no reader consults, before either store is written', async () => {
+    await expect(addSuppression({ companyId: ORG, channel: 'sms', target: PHONE, reason: 'unsubscribe' })).rejects.toThrow(/unsupported channel/);
+    expect(db.tables.contact_governance_records ?? []).toHaveLength(0);
+    expect(db.tables.suppression_entries ?? []).toHaveLength(0);
+  });
+
+  it('item 2: normaliseSuppressionChannel - lower-case, platform aliases, no invented phone aliases', () => {
+    expect(normalizeSuppressionChannel(' Phone ')).toBe('phone');
+    expect(normalizeSuppressionChannel('ig')).toBe('instagram');
+    expect(normalizeSuppressionChannel('*')).toBe('*');
+    expect(normalizeSuppressionChannel('sms')).toBeNull();
+    expect(normalizeSuppressionChannel('mobile')).toBeNull();
+    expect(normalizeSuppressionChannel(7)).toBeNull();
   });
 });

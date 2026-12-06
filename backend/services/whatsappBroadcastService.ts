@@ -33,6 +33,8 @@ import {
   loadTenantGovernanceRecords,
   normalizeGovernanceTarget,
 } from './prospectIdentity/contactGovernanceRepository';
+// G review item 1: the LEGACY store too (suppression_entries: __global__ rows, rows older than the dual write).
+import { loadLegacyPhoneSuppressions, legacyPhoneRefusal } from './execution/suppressionService';
 
 const META_GRAPH = 'https://graph.facebook.com/v22.0';
 
@@ -392,6 +394,9 @@ export async function processBatch(
   // One tenant-scoped read per batch, then the PURE evaluator per recipient.
   // FAIL CLOSED: if the store cannot be read, NOTHING in this batch is sent.
   const governance = await loadTenantGovernanceRecords(broadcast.company_id, ['whatsapp']);
+  // ONE batched, bounded legacy read for the whole batch (tenant + __global__, governingChannels('whatsapp'),
+  // "opt-outs only" for a phone row). A failed read refuses every recipient below - never "not suppressed".
+  const legacy = await loadLegacyPhoneSuppressions(broadcast.company_id, 'whatsapp');
   const governanceNow = new Date().toISOString();
 
   let sentCount = 0;
@@ -442,8 +447,13 @@ export async function processBatch(
       })
       : null;
 
-    if (!verdict || verdict.decision !== 'allowed') {
-      const reason = verdict
+    // Consulted only when the canonical store allowed: a canonical refusal already names its own cause.
+    const legacyRefusal = verdict?.decision === 'allowed' ? legacyPhoneRefusal(legacy, phone) : null;
+
+    if (!verdict || verdict.decision !== 'allowed' || legacyRefusal) {
+      const reason = legacyRefusal
+        ? legacyRefusal
+        : verdict
         ? `${verdict.governanceType ?? verdict.decision}: ${verdict.reason}`
         : !governance.ok
           ? `governance unreadable: ${governance.error ?? 'unknown'}`

@@ -29,6 +29,7 @@ import { normaliseHeader } from './mappingScorer';
 import { loadActiveProfile } from './mappingProfileStore';
 import type { StoredMappingProfile } from './mappingTypes';
 import type { AssertionMappingProvenance } from '../prospectIdentity/ingestionBoundary';
+import { contactPreferenceHeadingKind } from '../../../lib/leadIngestion/contactPreferenceKeys';
 
 const FINGERPRINT = /^[a-f0-9]{64}$/;
 const MAX_FIELDS = 200;
@@ -47,9 +48,15 @@ export interface VerifiedImportProvenance {
   person: Record<string, AssertionMappingProvenance>;
   /** Keyed by the ACCOUNT attribute column. */
   account: Record<string, AssertionMappingProvenance>;
-  /** The server-loaded profile that verified at least one field, else null. */
+  /**
+   * The server-loaded profile that verified at least one field, else null.
+   * G review item 9 - DIAGNOSTIC ONLY: no route or store consumes this or `unstamped` today (csv.ts reads only
+   * person/account). Kept because they are the verifier's observable outcome, asserted by
+   * piLdbImportMappingProvenance.test.ts; nothing is persisted from them. (Note also that the per-attribute
+   * provenance itself is not written yet: ingestionBoundary MAPPING_PROVENANCE_WRITES_ENABLED = false.)
+   */
   verifiedProfileId: string | null;
-  /** Fields that got no provenance, by reason (counts only). */
+  /** Fields that got no provenance, by reason (counts only). Diagnostic only - see verifiedProfileId. */
   unstamped: { invalid: number; duplicateTarget: number };
 }
 
@@ -114,6 +121,10 @@ export function parseNotOptOutConfirmations(mapping: unknown): NotOptOutConfirma
     const column = (entry as Record<string, unknown>).column;
     if (typeof column !== 'string' || !column.trim()) return bad('column must be a non-blank string');
     if (column.length > MAX_CONFIRMATION_COLUMN_CHARS) return bad(`column may be at most ${MAX_CONFIRMATION_COLUMN_CHARS} characters`);
+    // G review item 5 - a heading the shared key screen calls an opt-out / consent heading, or one of the four exact
+    // opt-out field names, can never be confirmed "not an opt-out": the confirmation exists only for columns that
+    // the VALUE detector alone flagged. The same screen the wizard and the server's key refusal use.
+    if (contactPreferenceHeadingKind(column) !== null) return bad('column is an opt-out or consent heading and cannot be confirmed as not an opt-out');
     if (!columns.includes(column)) columns.push(column);
   }
   return { ok: true, columns };

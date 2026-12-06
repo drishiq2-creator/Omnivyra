@@ -80,6 +80,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  *   - distinct chunks of one run carry different records -> different keys -> every chunk is counted;
  *   - a re-sent identical chunk (same run, same records: a transport retry) -> the same key -> counted once.
  * The body carries no chunk sequence number, so content is the only stable per-chunk identity the server has.
+ * G review item 6 - ACCEPTED LIMIT: two chunks of one run with byte-identical records (after key ordering) share a
+ * key, so telemetry under-counts such exact-duplicate chunks by one event each. No cheap position key exists: the
+ * route never learns a chunk's offset (submitChunks.ts sends records, ingestionRunId and mapping only), and a
+ * position key would also stop a transport retry of the same chunk from deduplicating. Telemetry only; ingestion
+ * is unaffected (every record is still ingested and reported per record).
  * Only a digest reaches telemetry - never a record value. Key order inside a record does not change the digest.
  */
 function stableStringify(v: unknown): string {
