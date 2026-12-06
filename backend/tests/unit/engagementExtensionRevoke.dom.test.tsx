@@ -124,7 +124,7 @@ const twoCompanies = (selected: string, over: Record<string, unknown> = {}) => c
 const revokePosts = () => mockApiFetch.mock.calls.filter(([u]) => u === '/api/extension-sessions/revoke');
 
 describe('G delta: company switch, admin roles, carry-over, company name, no auto-reconnect', () => {
-  beforeEach(() => { window.sessionStorage.clear(); });
+  beforeEach(() => { window.localStorage.clear(); });
 
   it('M7: a confirmation opened for company A is discarded when the page switches to B (never POSTs B under A\'s question)', () => {
     mockCompanyCtx.value = twoCompanies(COMPANY);
@@ -171,7 +171,7 @@ describe('G delta: company switch, admin roles, carry-over, company name, no aut
     expect(screen.queryByTestId('revoke-result')).toBeNull();
   });
 
-  it('F-W2: a confirmed self revoke stops auto-reconnect for THIS company only; Connect clears it', async () => {
+  it('F-W2/D-2: a confirmed self revoke stops auto-reconnect for ME and THIS company only (browser-wide); Connect clears it', async () => {
     mockApiFetch.mockImplementation(async (url: string) => (url === '/api/extension-sessions/revoke'
       ? res({ success: true, scope: 'self', revoked_before: '2026-12-06T04:00:00.000Z' }) : res({ users: [] })));
     const onConnect = jest.fn(async () => undefined);
@@ -179,11 +179,12 @@ describe('G delta: company switch, admin roles, carry-over, company name, no aut
     openRevoke();
     fireEvent.click(screen.getByTestId('revoke-self'));
     fireEvent.click(screen.getByTestId('revoke-confirm'));
-    await waitFor(() => expect(suppression.isExtensionAutoPairSuppressed(COMPANY)).toBe(true));
-    expect(suppression.isExtensionAutoPairSuppressed(COMPANY_B)).toBe(false);
+    await waitFor(() => expect(suppression.isExtensionAutoPairSuppressed('u1', COMPANY)).toBe(true));
+    expect(suppression.isExtensionAutoPairSuppressed('u1', COMPANY_B)).toBe(false);
+    expect(suppression.isExtensionAutoPairSuppressed('u2', COMPANY)).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: /connect extension/i }));
     await waitFor(() => expect(onConnect).toHaveBeenCalledTimes(1));
-    expect(suppression.isExtensionAutoPairSuppressed(COMPANY)).toBe(false);
+    expect(suppression.isExtensionAutoPairSuppressed('u1', COMPANY)).toBe(false);
   });
 
   it('F-W2 control: a Sales Navigator-only revoke does NOT stop the LinkedIn auto-reconnect', async () => {
@@ -195,13 +196,73 @@ describe('G delta: company switch, admin roles, carry-over, company name, no aut
     fireEvent.click(screen.getByTestId('revoke-self'));
     fireEvent.click(screen.getByTestId('revoke-confirm'));
     await waitFor(() => expect(revokePosts()).toHaveLength(1));
-    expect(suppression.isExtensionAutoPairSuppressed(COMPANY)).toBe(false);
+    expect(suppression.isExtensionAutoPairSuppressed('u1', COMPANY)).toBe(false);
   });
 
   it('F-W2 wording: the panel says this page will not reconnect automatically, and names the company', () => {
     render(<ExtensionStatusPanel {...base} />);
     openRevoke();
-    expect(screen.getByTestId('engagement-revoke')).toHaveTextContent(/no longer reconnects the extension automatically/);
+    expect(screen.getByTestId('engagement-revoke')).toHaveTextContent(/in this browser no longer reconnect the extension automatically/);
     expect(screen.getByTestId('engagement-revoke')).toHaveTextContent(/for Omnivyra/);
+  });
+});
+
+describe('G delta 2: which confirmed revokes stop auto-reconnect (W1-W4), and only confirmed ones (D-3)', () => {
+  const MEMBERS = { users: [{ user_id: 'u1', name: 'Me', email: 'me@x.test' }, { user_id: 'u2', name: 'Other', email: 'o@x.test' }] };
+  const REVOKED_OK = res({ success: true, scope: 'x', revoked_before: '2026-12-06T04:00:00.000Z' });
+  beforeEach(() => {
+    window.localStorage.clear();
+    mockCompanyCtx.value = ctx({ userRole: 'COMPANY_ADMIN' });
+  });
+  const answer = (revoke: () => Promise<unknown>) => mockApiFetch.mockImplementation(async (url: string) =>
+    (url === '/api/extension-sessions/revoke' ? revoke() : res(MEMBERS)));
+  async function confirmAndWait() {
+    fireEvent.click(screen.getByTestId('revoke-confirm'));
+    await screen.findByTestId('revoke-result');
+  }
+  const suppressed = () => suppression.isExtensionAutoPairSuppressed('u1', COMPANY);
+
+  it('W3: a company-wide revoke (covers me) stops auto-reconnect', async () => {
+    answer(async () => REVOKED_OK);
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-company'));
+    await confirmAndWait();
+    expect(suppressed()).toBe(true);
+  });
+
+  it('W4: product Both (covers LinkedIn Engagement) stops auto-reconnect', async () => {
+    answer(async () => REVOKED_OK);
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-product-both'));
+    fireEvent.click(screen.getByTestId('revoke-self'));
+    await confirmAndWait();
+    expect(suppressed()).toBe(true);
+  });
+
+  it.each([['u2', false], ['u1', true]])('W1/W2: an admin revoking user %s -> my auto-reconnect stopped = %s', async (who, expected) => {
+    answer(async () => REVOKED_OK);
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    const select = await screen.findByTestId('revoke-user-select');
+    fireEvent.change(select, { target: { value: who } });
+    fireEvent.click(screen.getByTestId('revoke-user'));
+    await confirmAndWait();
+    expect(suppressed()).toBe(expected);
+  });
+
+  it.each([
+    ['refused (403)', async () => res({ error: 'Forbidden', code: 'INSUFFICIENT_ROLE' }, 403)],
+    ['unknown (503)', async () => res({ error: 'REVOCATION_UNAVAILABLE' }, 503)],
+    ['unknown (network)', async () => { throw new TypeError('Failed to fetch'); }],
+  ])('D-3: a %s self revoke does NOT stop auto-reconnect', async (_n, revoke) => {
+    answer(revoke);
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-self'));
+    await confirmAndWait();
+    expect(screen.getByTestId('revoke-result')).toHaveAttribute('role', 'alert');
+    expect(suppressed()).toBe(false);
   });
 });

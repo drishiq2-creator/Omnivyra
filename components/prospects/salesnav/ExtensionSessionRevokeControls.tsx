@@ -139,11 +139,14 @@ export interface ExtensionSessionRevokeControlsProps {
   defaultProduct?: ExtensionProductChoice;
   /** The selected company's name, shown in the confirmation (G F-W3). Omitted: "this company". */
   companyName?: string;
-  /** Called once per confirmed revoke, just BEFORE the request is sent (the outcome may stay unknown). */
-  onRevokeConfirmed?: (r: { scope: RevokeScope; product: ExtensionProductChoice; userId?: string }) => void;
+  /**
+   * Called once per revoke the SERVER CONFIRMED (outcome 'revoked'), with the company it was for - also when the
+   * controls were unmounted meanwhile (company switch). Never called for a refused or unknown outcome.
+   */
+  onRevoked?: (r: { companyId: string; scope: RevokeScope; product: ExtensionProductChoice; userId?: string }) => void;
 }
 
-export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdmin, defaultProduct = 'both', companyName, onRevokeConfirmed }: ExtensionSessionRevokeControlsProps) {
+export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdmin, defaultProduct = 'both', companyName, onRevoked }: ExtensionSessionRevokeControlsProps) {
   const [product, setProduct] = useState<ExtensionProductChoice>(defaultProduct);
   const [members, setMembers] = useState<MembersState>({ state: 'loading' });
   const [userId, setUserId] = useState('');
@@ -169,7 +172,6 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
     const request = pending;
     setPending(null); setBusy(true); setResult(null);
     const req: RevokeRequest = { organizationId: companyId, scope: request.scope, product: request.product, userId: request.userId };
-    try { onRevokeConfirmed?.({ scope: request.scope, product: request.product, userId: request.userId }); } catch { /* the page's hook never blocks a revoke */ }
     let outcome: RevokeOutcome;
     try {
       outcome = await revokeExtensionSessions(req);
@@ -177,6 +179,9 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
       outcome = { kind: 'unknown', status: null, code: null, message: "We couldn't reach Omnivyra, so the revocation state is unknown. Please try again." };
     }
     inFlight.current = false;
+    if (outcome.kind === 'revoked') {
+      try { onRevoked?.({ companyId, scope: request.scope, product: request.product, userId: request.userId }); } catch { /* never blocks the result */ }
+    }
     if (!mounted.current) {
       // G F-4: the company changed while this was in flight - report it labelled with ITS company, never here
       publishCarried({ companyId, ok: outcome.kind === 'revoked', unknown: outcome.kind === 'unknown', text: resultText(outcome, request) });

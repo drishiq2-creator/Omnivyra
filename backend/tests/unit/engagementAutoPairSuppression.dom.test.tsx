@@ -8,6 +8,11 @@
  */
 import { act, renderHook, waitFor } from '@testing-library/react';
 
+const mockCompanyCtx: { value: Record<string, unknown> | null } = { value: null };
+jest.mock('@/components/CompanyContext', () => ({
+  useCompanyContext: () => { if (!mockCompanyCtx.value) throw new Error('no provider'); return mockCompanyCtx.value; },
+}));
+
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const assist = require('../../../hooks/useBrowserAssist');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -35,7 +40,7 @@ function harness(organizationId: string, authenticate: jest.Mock) {
   });
 }
 
-beforeEach(() => window.sessionStorage.clear());
+beforeEach(() => { window.localStorage.clear(); mockCompanyCtx.value = { user: { userId: 'u1' } }; });
 
 describe('auto-pairing after a self-revoke on this page', () => {
   it('CONTROL: signed out and nothing suppressed = the page pairs automatically', async () => {
@@ -45,7 +50,7 @@ describe('auto-pairing after a self-revoke on this page', () => {
   });
 
   it('suppressed for this company: no automatic pairing on load, focus or Refresh', async () => {
-    suppression.suppressExtensionAutoPair(COMPANY);
+    suppression.suppressExtensionAutoPair('u1', COMPANY);
     const authenticate = jest.fn(async () => ({ success: true }));
     const { result } = harness(COMPANY, authenticate);
     await act(async () => {
@@ -58,15 +63,31 @@ describe('auto-pairing after a self-revoke on this page', () => {
   });
 
   it('suppression for one company never affects another company', async () => {
-    suppression.suppressExtensionAutoPair(OTHER);
+    suppression.suppressExtensionAutoPair('u1', OTHER);
+    const authenticate = jest.fn(async () => ({ success: true }));
+    harness(COMPANY, authenticate);
+    await waitFor(() => expect(authenticate).toHaveBeenCalledTimes(1));
+  });
+
+  it('D-2: suppression is browser-wide - a flag written by ANOTHER tab (storage) stops this page too', async () => {
+    window.localStorage.setItem(`omnivyra.extension.autoPairSuppressed.v1.u1.${COMPANY}`, '1');
+    const authenticate = jest.fn(async () => ({ success: true }));
+    harness(COMPANY, authenticate);
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(authenticate).not.toHaveBeenCalled();
+  });
+
+  it('D-3: another person signed in on this browser is NOT affected by my suppression', async () => {
+    suppression.suppressExtensionAutoPair('u1', COMPANY);
+    mockCompanyCtx.value = { user: { userId: 'u2' } };
     const authenticate = jest.fn(async () => ({ success: true }));
     harness(COMPANY, authenticate);
     await waitFor(() => expect(authenticate).toHaveBeenCalledTimes(1));
   });
 
   it('cleared (what Connect extension does) = automatic pairing works again', async () => {
-    suppression.suppressExtensionAutoPair(COMPANY);
-    suppression.clearExtensionAutoPairSuppression(COMPANY);
+    suppression.suppressExtensionAutoPair('u1', COMPANY);
+    suppression.clearExtensionAutoPairSuppression('u1', COMPANY);
     const authenticate = jest.fn(async () => ({ success: true }));
     harness(COMPANY, authenticate);
     await waitFor(() => expect(authenticate).toHaveBeenCalledTimes(1));

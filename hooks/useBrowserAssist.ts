@@ -25,6 +25,17 @@ import { isBrowserAssistRuntimeEnabled } from '@/lib/featureFlags';
 import { useEngagementPlatformHealth } from '@/hooks/useEngagementPlatformHealth';
 import { PairingRefusalError } from '@/hooks/extensionPairingRefusal';
 import { isExtensionAutoPairSuppressed } from '@/lib/extensionAutoPairSuppression';
+import { useCompanyContext } from '@/components/CompanyContext';
+
+/** The signed-in Omnivyra user's id from the page's own session; null outside the provider (e.g. a hook test). */
+function useSignedInUserIdSafe(): string | null {
+  try {
+    // eslint-disable-next-line react-hooks/rules-of-hooks
+    return useCompanyContext().user?.userId ?? null;
+  } catch {
+    return null;
+  }
+}
 import { useExtensionBridge } from '@/hooks/useExtensionBridge';
 import { useEngagementPlatformPreferences } from '@/hooks/useEngagementPlatformPreferences';
 import { useLinkedInEngagementWorkspace } from '@/hooks/useLinkedInEngagementWorkspace';
@@ -308,6 +319,7 @@ export function useBrowserAssistHandlers(
     refreshWorkQueue,
     refreshMessages,
   } = deps;
+  const signedInUserId = useSignedInUserIdSafe();
 
   // primitives, so a re-read with the same answer does not re-run the pairing callbacks
   const extensionAuthKnown = extensionAuth != null;
@@ -339,7 +351,7 @@ export function useBrowserAssistHandlers(
 
     if (pairingCooldownUntil > Date.now()) return false;
     // Owner 2026-12-06 (G F-W2): after a self-revoke on this page, never re-pair automatically (Connect clears it).
-    if (isExtensionAutoPairSuppressed(organizationId)) return false;
+    if (isExtensionAutoPairSuppressed(signedInUserId, organizationId)) return false;
 
     const attemptKey = `${organizationId}:${extensionStatus.runtimeId}`;
     if (attemptedExtensionAuthRef.current === attemptKey) return false;
@@ -367,6 +379,7 @@ export function useBrowserAssistHandlers(
     extensionStatus?.runtimeId,
     organizationId,
     attemptedExtensionAuthRef,
+    signedInUserId,
   ]);
 
   const handleRefreshExtensionPanel = useCallback(() => {
