@@ -131,6 +131,20 @@ function indexModelProposals(
   return byHeader;
 }
 
+/** Headings whose meaning (person's country vs the phone's calling code) is read from the values. */
+const COUNTRY_CODE_HEADINGS: ReadonlySet<string> = new Set(['country', 'country code', 'countrycode']);
+
+/** 'calling' for +44 / 44 / 0044 / 1-684 values; 'country' for ISO letters or country names; else null. */
+function countryCodeShape(values: readonly string[]): 'calling' | 'country' | null {
+  const present = values.map((v) => v.trim()).filter((v) => v !== '');
+  if (present.length === 0) return null;
+  const calling = present.filter((v) => /^(\+|00)?\s*\d{1,4}([\s-]\d{1,4})?$/.test(v)).length;
+  const letters = present.filter((v) => /^\p{L}[\p{L} .'-]*$/u.test(v)).length;
+  if (calling / present.length >= 0.8) return 'calling';
+  if (letters / present.length >= 0.8) return 'country';
+  return null;
+}
+
 function buildCandidate(field: CanonicalFieldDef, score: number, evidence: readonly string[], compat: MappingCandidate['dataTypeCompatibility']): MappingCandidate {
   return {
     target: field.key,
@@ -350,6 +364,24 @@ export async function proposeFieldMappings(
       }
     }
     candidates.sort((a, b) => b.score - a.score || a.target.localeCompare(b.target));
+    // Owner phone feature: a "Country" / "Country code" heading is decided by
+    // its VALUES - calling codes suggest the phone's code, letters the person's
+    // country. Only the SUGGESTION moves; the heading is polysemous, so it is
+    // always asked and never auto-applied.
+    if (COUNTRY_CODE_HEADINGS.has(norm)) {
+      const shape = countryCodeShape(input.samples[header] ?? []);
+      const wanted: CanonicalFieldKey | null = shape === 'calling' ? 'phoneCountryCode' : shape === 'country' ? 'countryCode' : null;
+      const field = wanted ? canonicalField(wanted) : undefined;
+      if (field) {
+        const at = candidates.findIndex((c) => c.target === field.key);
+        const topScore = Math.max(candidates[0]?.score ?? 0, PLAUSIBILITY_FLOOR);
+        const lifted = at >= 0
+          ? { ...candidates[at], score: topScore, evidence: [...candidates[at].evidence, 'value_shape'] }
+          : buildCandidate(field, topScore, ['value_shape'], 'compatible');
+        if (at >= 0) candidates.splice(at, 1);
+        candidates.unshift(lifted);
+      }
+    }
     ranked.set(header, candidates);
   }
 

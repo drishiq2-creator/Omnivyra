@@ -31,6 +31,7 @@ import {
   isContactPreferenceField,
 } from '@/lib/leadIngestion/contactPreferenceKeys';
 import { CONTACT_PREFERENCE_LABELS, OPT_OUT_TOKENS } from './applyMapping';
+import { parseCallingCode } from '@/lib/leadIngestion/phoneNumber';
 
 export { CONTACT_PREFERENCE_LABELS };
 
@@ -245,8 +246,14 @@ export function contactPreferenceBlocks(
       return;
     }
 
-    // F-4: applies whatever the column is mapped to, unless it is a restriction.
-    if (!notOptOut.has(heading) && looksLikeYesNoColumn(parsed.rows, index)) {
+    // F-4: applies whatever the column is mapped to, unless it is a restriction -
+    // or a phone calling-code column whose every value IS a calling code (an
+    // all-US file's "1"s; a 0/1 opt-out column fails this, '0' is no code).
+    const allCallingCodes = target === 'phoneCountryCode' && parsed.rows.every((row) => {
+      const v = (row[index] ?? '').trim();
+      return v === '' || parseCallingCode(v) !== null;
+    });
+    if (!allCallingCodes && !notOptOut.has(heading) && looksLikeYesNoColumn(parsed.rows, index)) {
       blocks.push({
         sourceField: heading,
         reason: 'values',

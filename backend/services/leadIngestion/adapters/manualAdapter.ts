@@ -28,6 +28,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { combinePhone, type CombinePhoneResult } from '../../../../lib/leadIngestion/phoneNumber';
 import { normalizeEmail, normalizePhone } from '../../identityResolutionService';
 import { normalizeCountryCode, normalizeDisplayText } from '../../prospectIdentity/attributes';
 import type { AdapterResult, LeadSourceAdapter, NormalizedAccount, NormalizedIngestionRecord } from '../contracts';
@@ -70,6 +71,13 @@ export interface ManualLeadInput {
   fullName?: string | null;
   email?: string | null;
   phone?: string | null;
+  /**
+   * Owner phone feature (2026-12-06): the phone's calling code from a SEPARATE
+   * column ("+44", "44", "0044", "+1-684"). Combined into `phone` as E.164 by the
+   * shared `combinePhone`; never stored on its own. Never inferred from a
+   * country ("DON'T GUESS").
+   */
+  phoneCountryCode?: string | number | null;
   jobTitle?: string | null;
   department?: string | null;
   companyName?: string | null;
@@ -151,7 +159,7 @@ export interface ManualLeadInput {
  */
 const MANUAL_INPUT_FIELD_SET = {
   organizationId: true, referenceId: true, firstName: true, lastName: true, fullName: true,
-  email: true, phone: true, jobTitle: true, department: true, companyName: true,
+  email: true, phone: true, phoneCountryCode: true, jobTitle: true, department: true, companyName: true,
   companyDomain: true, companyExternalId: true, countryCode: true, region: true, city: true,
   observedAt: true, metadata: true, industry: true, employeeCount: true, employeeBand: true,
   annualRevenue: true, revenueBand: true, foundedYear: true, technologies: true,
@@ -258,7 +266,14 @@ export function validateManualInput(input: ManualLeadInput): void {
 
   const rawPhone = trimmed(input.phone);
   if (rawPhone) {
-    const normalized = normalizePhone(rawPhone);
+    // Owner phone feature: combine with an explicit calling code BEFORE the
+    // 8-15 check. A conflicting or ambiguous code refuses the row.
+    const combined = combinedPhoneOf(input);
+    if (combined?.kind === 'refused') {
+      throw new ManualInputError(`'${rawPhone}': ${combined.message}`, 'phone');
+    }
+    const effective = combined && combined.kind !== 'unchanged' && hasCallingCode(input) ? combined.phone : rawPhone;
+    const normalized = normalizePhone(effective);
     if (!normalized || !PHONE_DIGITS.test(normalized)) {
       throw new ManualInputError(`'${rawPhone}' is not a usable phone number`, 'phone');
     }
@@ -304,6 +319,31 @@ export function validateManualInput(input: ManualLeadInput): void {
   if (variant) throw new ManualInputError(unsupportedOptOutKeyMessage(variant), variant);
 }
 
+const hasCallingCode = (input: ManualLeadInput): boolean =>
+  input.phoneCountryCode !== undefined && input.phoneCountryCode !== null && String(input.phoneCountryCode).trim() !== '';
+
+/** The phone combined with the row's explicit calling code, or null with no phone. */
+function combinedPhoneOf(input: ManualLeadInput): CombinePhoneResult | null {
+  const rawPhone = trimmed(input.phone);
+  if (!rawPhone) return null;
+  return combinePhone(rawPhone, { callingCode: hasCallingCode(input) ? input.phoneCountryCode : undefined });
+}
+
+/**
+ * The phone to STORE: the E.164 form when an explicit code was combined (or
+ * agreed with the number's own prefix), otherwise exactly today's value. With
+ * the typed digits as an exact alternate for identity resolution.
+ */
+function storedPhoneOf(input: ManualLeadInput): { phone: string | null; alternates: string[] } {
+  const rawPhone = trimmed(input.phone);
+  const combined = combinedPhoneOf(input);
+  if (!rawPhone || !combined || !hasCallingCode(input) || combined.kind === 'unchanged' || combined.kind === 'refused') {
+    return { phone: rawPhone, alternates: [] };
+  }
+  const typed = normalizePhone(rawPhone);
+  return { phone: combined.phone, alternates: typed && typed !== combined.phone ? [typed] : [] };
+}
+
 /**
  * The record's stable identity.
  *
@@ -334,9 +374,12 @@ export function manualExternalId(input: ManualLeadInput): string {
 export function toNormalizedManualRecord(input: ManualLeadInput): NormalizedIngestionRecord {
   validateManualInput(input);
 
+  // The external id is computed from the AS-SUPPLIED phone (manualExternalId /
+  // csvExternalId read input.phone), never the combined E.164, so a re-import
+  // keys to the same record whether or not a code column is present.
   const externalId = manualExternalId(input);
   const email = trimmed(input.email);
-  const phone = trimmed(input.phone);
+  const { phone, alternates: phoneAlternates } = storedPhoneOf(input);
 
   return {
     organizationId: input.organizationId.trim(),
@@ -346,6 +389,7 @@ export function toNormalizedManualRecord(input: ManualLeadInput): NormalizedInge
     person: {
       email,
       phone,
+      ...(phoneAlternates.length > 0 ? { phoneAlternates } : {}),
       fullName: normalizeDisplayText(input.fullName)
         ?? normalizeDisplayText([trimmed(input.firstName), trimmed(input.lastName)].filter(Boolean).join(' ')),
       firstName: normalizeDisplayText(input.firstName),

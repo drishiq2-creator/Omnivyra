@@ -33,6 +33,7 @@ export type CanonicalFieldKey =
   | 'referenceId'
   | 'email'
   | 'phone'
+  | 'phoneCountryCode'
   // ── contact detail
   | 'fullName'
   | 'firstName'
@@ -138,7 +139,11 @@ export const POLYSEMOUS_HEADERS: Readonly<Record<string, readonly CanonicalField
   descriptions: ['description'],
   value: ['annualRevenue'],
   location: ['city', 'companyCity', 'countryCode', 'companyCountryCode'],
-  country: ['countryCode', 'companyCountryCode'],
+  country: ['countryCode', 'companyCountryCode', 'phoneCountryCode'],
+  // Owner phone feature: a bare "Country code" may be the person's country OR
+  // the phone's calling code. The VALUES decide which is suggested (+44 / 1-4
+  // digits vs letters); it is always asked, never auto-applied.
+  'country code': ['countryCode', 'phoneCountryCode'],
   region: ['region', 'companyRegion'],
   city: ['city', 'companyCity'],
   name: ['fullName', 'companyName'],
@@ -171,6 +176,25 @@ export const CANONICAL_FIELDS: readonly CanonicalFieldDef[] = [
     dataType: 'phone',
     synonyms: ['phone', 'phone number', 'telephone', 'mobile', 'cell', 'contact number', 'tel', 'mobile number'],
     defaultTransformation: 'digits_only_phone',
+    identityCritical: true,
+    sensitivity: 'personal',
+  },
+  {
+    // Owner phone feature (2026-12-06). Combined with the phone into one
+    // international number (E.164) by lib/leadIngestion/phoneNumber; never
+    // stored on its own. Identity-critical because it changes the phone the
+    // person is recognised by, so a tenant always confirms it.
+    key: 'phoneCountryCode',
+    entity: 'contact',
+    column: 'phone',
+    label: 'Phone country code',
+    description: "The calling code for the person's phone number, such as +44 or 1. Combined with the phone number into one international number. Not the person's country.",
+    dataType: 'text',
+    synonyms: [
+      'phone country code', 'dial code', 'dialing code', 'dialling code', 'calling code', 'country calling code',
+      'isd code', 'phone prefix', 'phone code',
+    ],
+    defaultTransformation: 'trim',
     identityCritical: true,
     sensitivity: 'personal',
   },

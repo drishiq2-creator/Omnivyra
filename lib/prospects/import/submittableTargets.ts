@@ -46,6 +46,9 @@ export const SUBMITTABLE_TARGETS = [
   'referenceId',
   'email',
   'phone',
+  // owner phone feature: combined with `phone` into E.164 (server and client
+  // use lib/leadIngestion/phoneNumber); never stored on its own.
+  'phoneCountryCode',
   // contact detail
   'fullName',
   'firstName',
@@ -119,6 +122,7 @@ export const IDENTITY_TARGETS: readonly SubmittableTarget[] = [
   'referenceId',
   'email',
   'phone',
+  'phoneCountryCode',
   'companyName',
   'companyDomain',
   'companyExternalId',
