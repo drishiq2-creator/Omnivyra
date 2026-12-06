@@ -18,7 +18,7 @@
  * turned on yet, and requiring it here would only close /manual and /crm for everyone until it is.
  * The wizard routes and /csv keep the default (true): the wizard's mapping profiles ARE PI-LDB objects.
  */
-import { evaluateFeatureFlag } from '../featureFlagService';
+import { evaluateFeatureFlag, evaluateFeatureFlagStrict } from '../featureFlagService';
 import { isPiLdbSchemaReady } from '../leadIntelligence/piLdbSchemaReady';
 import { resolveLeadIngestionGate } from './orchestrator';
 
@@ -33,8 +33,20 @@ export interface ProspectImportGateDecision { allowed: boolean; reason: string }
  */
 export const PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE =
   "Prospect import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.";
+/**
+ * PL-165 - a flag that could not be READ is not a flag that is off. Either layer can fail to read: this gate's own
+ * `prospect_import` read (`flag_evaluation_failed:...`) or the wrapped lead-ingestion gate's (`ingestion:flag_evaluation_failed:...`).
+ * Nothing was decided about the company, so the honest answer is "unavailable right now", never "not enabled".
+ */
+export const PROSPECT_IMPORT_STATUS_UNREADABLE_MESSAGE =
+  "Prospect import is temporarily unavailable (its settings could not be read). Your company's access is unchanged; please try again shortly.";
+export function isProspectImportGateEvaluationFailure(reason: string): boolean {
+  return /^(ingestion:)?flag_evaluation_failed(:|$)/.test(reason);
+}
 export function prospectImportClosedMessage(reason: string): string {
-  return reason === 'schema_not_ready' ? PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE : 'Prospect import is not enabled.';
+  if (reason === 'schema_not_ready') return PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE;
+  if (isProspectImportGateEvaluationFailure(reason)) return PROSPECT_IMPORT_STATUS_UNREADABLE_MESSAGE;
+  return 'Prospect import is not enabled.';
 }
 
 export async function resolveProspectImportGate(
@@ -63,4 +75,28 @@ export async function resolveProspectImportGate(
   } catch (e) {
     return { allowed: false, reason: `flag_evaluation_failed:${e instanceof Error ? e.message : String(e)}` };
   }
+}
+
+/**
+ * PL-165 - the AVAILABILITY STATUS (GET /api/lead-ingestion/csv). The SAME gate, the same order and the same
+ * fail-closed rules as resolveProspectImportGate, but both flag reads (the tenant's lead_ingestion flag and its
+ * prospect_import flag) use the STRICT reader, so a read failure answers `flag_evaluation_failed` /
+ * `ingestion:flag_evaluation_failed` (isProspectImportGateEvaluationFailure) instead of a confident `no_flag_row`.
+ * Used only for the status answer; every write route keeps resolveProspectImportGate unchanged.
+ */
+export async function resolveProspectImportAvailability(
+  organizationId: string | null | undefined,
+  deps: {
+    ingestionGate?: typeof resolveLeadIngestionGate;
+    schemaReady?: () => boolean;
+    evaluate?: typeof evaluateFeatureFlagStrict;
+  } = {},
+): Promise<ProspectImportGateDecision> {
+  const evaluate = deps.evaluate ?? evaluateFeatureFlagStrict;
+  const ingestionGate = deps.ingestionGate ?? resolveLeadIngestionGate;
+  return resolveProspectImportGate(organizationId, {
+    ingestionGate: (org) => ingestionGate(org, { evaluate }),
+    evaluate,
+    ...(deps.schemaReady ? { schemaReady: deps.schemaReady } : {}),
+  });
 }
