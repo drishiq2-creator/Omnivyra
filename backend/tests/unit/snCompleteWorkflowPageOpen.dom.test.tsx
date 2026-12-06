@@ -19,13 +19,13 @@ jest.mock('@/hooks/useExtensionBridge', () => ({
   probeProductWithRetry: jest.fn(async () => ({ detected: false })),
 }));
 let mockOnboardingComplete = true;
-jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+jest.mock('../../../components/prospects/salesnav/request/SalesNavReadinessSummary', () => ({
   __esModule: true,
   default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const R = require('react');
     R.useEffect(() => { onSubmissionChange?.(mockOnboardingComplete); }, [onSubmissionChange]);
-    return R.createElement('div', { 'data-testid': 'sn-onboarding' });
+    return R.createElement('div', { 'data-testid': 'sn-readiness-summary' });
   },
 }));
 

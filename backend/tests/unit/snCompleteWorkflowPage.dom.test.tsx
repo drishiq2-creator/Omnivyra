@@ -10,6 +10,10 @@
  * Under the legal stop (gate reason legal_not_cleared) submit can NEVER enable and no extraction POST is ever made
  * (client refusal), and the server ALSO refuses POST /extractions with GATE_CLOSED legal_not_cleared (server
  * refusal) - each with a control where the gate is open in a test fixture only. Revoke stays reachable (G F-1).
+ *
+ * UAT-23/24 (2026-12-06, Agent C): item 1 is now the compact READINESS SUMMARY (the REAL one, from the same state
+ * machine); the checklist itself, allocation, the readiness panel, the stopped state and revoke moved to
+ * /settings/integrations/sales-navigator, so their "on this page" assertions became "not on this page".
  */
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -70,15 +74,18 @@ const typeUrl = (v: string) => fireEvent.change(screen.getByLabelText('Sales Nav
 beforeEach(() => mockApiFetch.mockReset());
 
 describe('under the legal stop the page shows the whole workflow, in order', () => {
-  it('checklist, then the request form with the URL field, then the readiness panel and the stopped state - in that order', async () => {
+  it('readiness summary, then the request form with the URL field, then the recent runs - in that order; no setup sections', async () => {
     serve(stopSetup());
     render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin />);
     const form = await screen.findByTestId('request-form');
-    const checklist = screen.getByTestId('sn-onboarding');
-    const stopped = screen.getByTestId('salesnav-stopped');
+    const summary = screen.getByTestId('sn-readiness-summary');
+    const recent = screen.getByTestId('recent-runs');
     // DOCUMENT_POSITION_FOLLOWING = 4
-    expect(checklist.compareDocumentPosition(form) & 4).toBeTruthy();
-    expect(form.compareDocumentPosition(stopped) & 4).toBeTruthy();
+    expect(summary.compareDocumentPosition(form) & 4).toBeTruthy();
+    expect(form.compareDocumentPosition(recent) & 4).toBeTruthy();
+    expect(screen.queryByTestId('sn-onboarding')).toBeNull();
+    // G review F3 (2026-12-06): under the legal stop the OPERATIONAL page says what is unavailable and offers the supported import route (SalesNavStoppedState, R30 P0-1)
+    expect(form.compareDocumentPosition(screen.getByTestId('salesnav-stopped')) & 4).toBeTruthy();
     expect(screen.getByLabelText('Sales Navigator list or search link')).toBeInTheDocument();
     // no acknowledgement is offered under the stop (the server refuses /ack)
     expect(screen.queryByTestId('ack-panel')).toBeNull();
@@ -94,7 +101,10 @@ describe('under the legal stop the page shows the whole workflow, in order', () 
     const unmet = within(screen.getByTestId('submit-unmet')).getAllByRole('listitem').map((li) => li.textContent);
     expect(unmet[0]).toBe(LEGAL_STOP_PREREQUISITE);
     expect(unmet).toContain(ONBOARDING_PREREQUISITE);
-    expect(unmet.length).toBeGreaterThanOrEqual(4);
+    // owner 2026-12-06: the per-blocker lines are listed ONCE, in Readiness above (named, with who acts); the form's
+    // list keeps only the legal stop and the pointer to Readiness (the link is valid here)
+    expect(unmet).toEqual([LEGAL_STOP_PREREQUISITE, ONBOARDING_PREREQUISITE]);
+    expect(screen.getByTestId('sn-readiness-summary')).toBeInTheDocument();
   });
   it('CLIENT REFUSAL: under the legal stop Extract never enables - even if the server readiness wrongly says canSubmit - and no extraction POST is made', async () => {
     serve(stopSetup({ eligibility: OPEN_ELIGIBILITY }));                      // an inconsistent server answer
@@ -108,29 +118,30 @@ describe('under the legal stop the page shows the whole workflow, in order', () 
     await waitFor(() => expect(mockApiFetch).toHaveBeenCalled());
     expect(extractionPosts()).toHaveLength(0);
   });
-  it('the checklist names provider authorisation as Omnivyra\'s pending legal and provider review, separately from the customer agreement', async () => {
+  it('the readiness summary names provider authorisation as Omnivyra\'s pending legal and provider review, separately from the customer agreement', async () => {
     serve(stopSetup());
     render(<SalesNavExtract companyId={COMPANY} />);
-    const provider = await screen.findByTestId('onboarding-step-provider_authorisation');
+    const provider = await screen.findByTestId('sn-prereq-provider_authorisation');
     await waitFor(() => expect(provider).toHaveTextContent("Omnivyra's legal and provider review is pending"));
-    expect(screen.getByTestId('onboarding-step-provider_authorisation-actor')).toHaveTextContent('Omnivyra');
-    expect(screen.getByTestId('onboarding-step-agreement_accepted')).not.toHaveTextContent("legal and provider review is pending");
+    expect(screen.getByTestId('sn-prereq-provider_authorisation-responsible')).toHaveTextContent('Omnivyra');
+    expect(screen.getByTestId('sn-prereq-agreement_accepted')).not.toHaveTextContent("legal and provider review is pending");
   });
-  it('gap (a): the allocation control is on the page for a company admin and absent for anyone else', async () => {
+  it('gap (a) / UAT-23: the allocation control is NOT on the operational page, for a company admin or anyone else (settings page)', async () => {
     serve(stopSetup());
     const { unmount } = render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin />);
     await screen.findByTestId('request-form');
-    expect(screen.getByTestId('allocation-panel')).toBeInTheDocument();
+    expect(screen.queryByTestId('allocation-panel')).toBeNull();
     unmount();
     render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin={false} />);
     await screen.findByTestId('request-form');
     expect(screen.queryByTestId('allocation-panel')).toBeNull();
   });
-  it('the revoke controls stay reachable under the stop (G F-1)', async () => {
+  it('UAT-23: the revoke controls are not on the operational page under the stop (G F-1 reachability: settings page); the settings link is', async () => {
     serve(stopSetup());
     render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin />);
     await screen.findByTestId('request-form');
-    expect(screen.getAllByTestId('revoke-controls').length).toBeGreaterThan(0);
+    expect(screen.queryAllByTestId('revoke-controls')).toHaveLength(0);
+    expect(screen.getByTestId('sn-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator');
   });
 });
 

@@ -15,7 +15,8 @@
  *  - CONTROL: same company, SAME user -> reported (the closed result is not vacuous);
  *  - a user id that cannot be compared (absent, or a legacy display sentinel such as 'legacy_super_admin') is never
  *    called "a different user" (no false lock-out) - the company check still applies;
- *  - the page threads the signed-in user's id to the checklist and the readiness panel.
+ *  - the page threads the signed-in user's id to its readiness summary (UAT-23/24, 2026-12-06: the checklist and the
+ *    readiness panel moved to the settings page; the operational page's summary runs THE same state machine).
  * The company switch (another company) is pinned elsewhere (snOnboardingSteps / r31SalesNavReadinessPanel).
  */
 import React from 'react';
@@ -27,10 +28,6 @@ jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (S
   ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) })
   : String(u).startsWith('/api/salesnav/runs?') && !((init as { method?: string } | undefined)?.method)
     ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
-const checklistProps: any[] = [];
-jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
-  __esModule: true, default: (p: unknown) => { checklistProps.push(p); return null; },
-}));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { buildOnboardingSteps, submissionEnabled, sameOmnivyraUser } = require('../../../components/prospects/salesnav/onboarding/onboardingSteps');
@@ -143,27 +140,32 @@ describe('readiness panel: a session of ANOTHER user of this company is not "sig
   });
 });
 
-describe('the page threads the signed-in user to the checklist and the panel (SalesNavExtract)', () => {
+describe('the page threads the signed-in user to its readiness summary (SalesNavExtract, the REAL summary + bridge)', () => {
   let posted: any[] = [];
   beforeEach(() => {
-    mockApiFetch.mockReset(); posted = []; checklistProps.length = 0;
+    mockApiFetch.mockReset(); posted = [];
     jest.spyOn(window, 'postMessage').mockImplementation(((msg: any) => { posted.push(msg); }) as never);
   });
   afterEach(() => { (window.postMessage as any).mockRestore?.(); });
   const reply = (data: unknown) => act(async () => { window.dispatchEvent(new MessageEvent('message', { data, source: window })); });
 
-  // the page shows the readiness panel under the legal stop (today's production posture); once the stop lifts the
-  // checklist is the only extension-state surface, so both must get the user
+  // today's production posture (the legal stop); the summary is the operational page's only extension-state surface
   const stopSetup = { ...setupOk.setup, acked: false, gate: { allowed: false, reason: 'legal_not_cleared' }, bound: false,
     readiness: { ...CLEARED_READINESS, providerAuthorisation: { extension: false, playwright: false } } };
-  it('user B on the page, the extension signed in as user A of the same company -> pairing is an action; the checklist gets B', async () => {
+  async function signedInAs(userId: string) {
     mockApiFetch.mockResolvedValue({ ok: true, status: 200, json: async () => stopSetup });
     render(<SalesNavExtract companyId={COMPANY} currentUserId={USER_B} />);
     await waitFor(() => expect(posted.some((m) => m.type === 'OMNIVYRA_EXTENSION_STATUS_REQUEST')).toBe(true));
     await reply({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav',
-      data: { success: true, version: '1.0.7', auth: { isAuthenticated: true, orgId: COMPANY, userId: USER_A } } });
-    await waitFor(() => expect(tone('pairing')).toBe('action'));
-    expect(checklistProps.length).toBeGreaterThan(0);
-    expect(checklistProps[checklistProps.length - 1].currentUserId).toBe(USER_B);
+      data: { success: true, version: '1.0.7', auth: { isAuthenticated: true, orgId: COMPANY, userId } } });
+  }
+  it('user B on the page, the extension signed in as user A of the same company -> "Connect the extension" is open, naming the other user', async () => {
+    await signedInAs(USER_A);
+    await waitFor(() => expect(screen.getByTestId('sn-prereq-extension-reason')).toHaveTextContent('different Omnivyra user'));
+  });
+  it('CONTROL: the extension signed in as user B -> the extension prerequisite is not open', async () => {
+    await signedInAs(USER_B);
+    await waitFor(() => expect(screen.getByTestId('sn-readiness-summary')).toHaveAttribute('data-state', 'not_ready'));
+    await waitFor(() => expect(screen.queryByTestId('sn-prereq-extension')).toBeNull());
   });
 });
