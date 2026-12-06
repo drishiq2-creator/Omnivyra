@@ -332,3 +332,26 @@ describe('F4: a replayed definite pre-send refusal answers as the ORIGINAL refus
     expect((await send(POST())).statusCode).toBe(409);
   });
 });
+
+// G D10 C-25: the key names ONE draft. A prior row with the same key but a DIFFERENT (normalised) text is another
+// draft - never replay its state (above all 'executed' for text that was never posted).
+describe('C-25: a key reused for a different text is refused, never replayed', () => {
+  it('same key, prior EXECUTED with a different text -> 409 IDEMPOTENCY_KEY_REUSED, executeAction NOT called', async () => {
+    db.community_ai_actions.push(row({ status: 'executed', final_text: 'Some other reply', suggested_text: 'Some other reply' }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(res.body.status).toBeUndefined();
+    expect(executeActionMock).not.toHaveBeenCalled();
+  });
+  it('the prior text is read from final_text, falling back to suggested_text', async () => {
+    db.community_ai_actions.push(row({ status: 'executed', final_text: null, suggested_text: 'Some other reply' }));
+    expect((await send(POST())).body).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+  });
+  it('CONTROL: the same text (normalised: case / whitespace) -> the replay as before (200 executed, replayed)', async () => {
+    db.community_ai_actions.push(row({ status: 'executed', final_text: '  thanks for SHARING this!  ' }));
+    const res = await send(POST());
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ status: 'executed', replayed: true });
+  });
+});
