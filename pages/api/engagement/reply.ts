@@ -801,12 +801,24 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
       if (prior) {
         const p = prior as { id?: string; status?: string; skip_reason?: string | null; execution_result?: { platform_id?: unknown } | null; final_text?: string | null; suggested_text?: string | null };
-        // G D10 C-25: the key names ONE draft. A prior row with this key but another (normalised) text is a different
-        // draft - never replay its state (above all 'executed' for text that was never posted). The client renews its key.
-        if (normaliseReplyText(p.final_text ?? p.suggested_text) !== normaliseReplyText(replyText)) {
+        // G D10 C-25 / G D11 C-26: the key names ONE draft. It is the SAME draft when the request text matches EITHER the
+        // prior's final_text (what was sent, possibly an operator's edit) OR its suggested_text (the user's original
+        // draft) - so an operator edit never turns the user's resend into KEY_REUSED -> renew -> a second reply.
+        const requestText = normaliseReplyText(replyText);
+        const sameDraft = requestText === normaliseReplyText(p.final_text) || requestText === normaliseReplyText(p.suggested_text);
+        if (!sameDraft) {
+          // Another draft under this key: never replay its state. If that prior may be POSTED (anything but a definite
+          // failure), answer with already-posted semantics - no invitation to send again.
+          // (a pending / approved row is NOT proof of not-sent here: it is G's PERSIST_FAILED leftover state (a))
+          const priorDefinitelyNotSent = (p.status === 'failed' || p.status === 'skipped')
+            && classifyPersistedCertainty(prior as never) === 'confirmed_not_sent';
+          const priorPosted = !priorDefinitelyNotSent;
           return res.status(409).json({
-            error: 'This idempotency key was already used for a different reply. Nothing was sent; send again to use a new key.',
+            error: priorPosted
+              ? 'A reply was already submitted with this draft key and may already be posted. Check the conversation before replying again.'
+              : 'This idempotency key was already used for a different reply that was not sent. Nothing was sent now; a new attempt uses a new key.',
             code: 'IDEMPOTENCY_KEY_REUSED',
+            prior_posted: priorPosted,
           });
         }
         const priorPlatformId = typeof p.execution_result?.platform_id === 'string' ? p.execution_result.platform_id : null;

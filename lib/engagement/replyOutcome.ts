@@ -48,6 +48,9 @@ export function classifyReplyResponse(status: number, json: unknown): ReplyRespo
   const j = (json && typeof json === 'object' ? json : null) as
     { code?: unknown; error?: unknown; outcome_unknown?: unknown; status?: unknown; mode?: unknown; success?: unknown } | null;
   if (status === 409 && j && j.code === REPLY_DUPLICATE_PENDING_CODE) return 'already_posted';
+  // G D11 C-26 / K4: a key reused for another draft whose prior may be POSTED is already_posted (renew + clear, amber);
+  // otherwise it is a definite 4xx failure (renew, red). Never outcome_unknown (that keeps the key -> 409 forever).
+  if (status === 409 && j && j.code === 'IDEMPOTENCY_KEY_REUSED' && (j as { prior_posted?: unknown }).prior_posted === true) return 'already_posted';
   if (status >= 400 && status < 500) return 'failed';
   if (status >= 500) {
     if (!j || j.code === REPLY_OUTCOME_UNKNOWN_CODE || j.outcome_unknown === true) return 'outcome_unknown';
