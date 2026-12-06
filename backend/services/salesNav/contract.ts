@@ -69,11 +69,16 @@ export const DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE = 200;
 export const SALESNAV_ACCOUNT_DAILY_CEILING = 200;
 /** The ONE unit the allowance counts: leads reserved for import. Search pages and profile views are not this unit. */
 export const SALESNAV_ALLOWANCE_UNIT = 'imported_lead' as const;
-/** G-3 (owner decision 2026-12-04): the ONLY subscription-eligibility mechanism - Super Admin seat evidence. */
+/** G-3 (owner decision 2026-12-04): Super Admin seat evidence (20270316000050). */
 export const SALESNAV_ELIGIBILITY_MECHANISM = 'super_admin_seat_evidence' as const;
+/**
+ * 060 (owner D-3 changed 2026-12-04): a Company Admin of the OWNING company attests the seat. It counts only while the
+ * company's Sales Navigator TPIG acceptance it was made under is active and current (else 'attestation_agreement_lapsed').
+ */
+export const SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM = 'company_admin_seat_attestation' as const;
 /** Why the database granted 0 (salesnav_allowance_reserve.refusal). Only 'exhausted' is today's limit. */
 export const SALESNAV_ALLOWANCE_REFUSALS = ['exhausted', 'not_owner', 'company_not_entitled', 'company_suspended',
-  'account_suspended', 'not_eligible', 'eligibility_expired'] as const;
+  'account_suspended', 'not_eligible', 'eligibility_expired', 'attestation_agreement_lapsed'] as const;
 export type SalesNavAllowanceRefusal = (typeof SALESNAV_ALLOWANCE_REFUSALS)[number];
 
 /** A run id (uuid in the database); the same charset the popup accepts. */

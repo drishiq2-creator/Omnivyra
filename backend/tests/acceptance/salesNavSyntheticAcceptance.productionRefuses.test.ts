@@ -54,7 +54,7 @@ describe('production configuration refuses the synthetic authorisation', () => {
   });
 
   it('integration (CT/G ruling): seat evidence is authorised ONLY through the adapter over C\'s read - a hand-built "verified" is refused; no record is refused', async () => {
-    ev.check('8 Production refuses', 'AUTHORISED_SUBSCRIPTION_MECHANISMS (production) = the Super Admin seat evidence only', [SALESNAV_ELIGIBILITY_MECHANISM], [...AUTHORISED_SUBSCRIPTION_MECHANISMS]);
+    ev.check('8 Production refuses', 'AUTHORISED_SUBSCRIPTION_MECHANISMS (production) = the Super Admin seat evidence and (060) the Company Admin attestation only', [SALESNAV_ELIGIBILITY_MECHANISM, 'company_admin_seat_attestation'],[...AUTHORISED_SUBSCRIPTION_MECHANISMS]);
     const forged = await checkAccountEligibility(ORG, USER, { membership: ACTIVE, binding: BOUND, subscription: VERIFIED_SEAT });
     ev.check('8 Production refuses', 'account gate, a HAND-BUILT verified answer (not from the adapter)', { eligible: false, reason: 'subscription_unverified' }, { eligible: forged.eligible, reason: (forged as any).reason });
     // the production default port over a database with NO seat record (an empty table double: no live client)

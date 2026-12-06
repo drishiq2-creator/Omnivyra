@@ -68,6 +68,8 @@ export const BLOCKER_TEXT: Readonly<Record<RequestBlockerCode, BlockerText>> = O
 export const ALLOWANCE_REFUSAL_TEXT: Readonly<Record<string, BlockerText>> = Object.freeze({
   not_eligible: { why: 'No Sales Navigator seat is recorded for this account, so its allowance is 0.', next: 'Ask your Omnivyra Super Admin to record your Sales Navigator seat.', owner: 'omnivyra' },
   eligibility_expired: { why: 'The Sales Navigator seat record for this account has expired, so its allowance is 0.', next: 'Ask your Omnivyra Super Admin to renew your Sales Navigator seat record.', owner: 'omnivyra' },
+  // 060: a Company Admin attestation counts only while the company's agreement acceptance it was made under is current
+  attestation_agreement_lapsed: { why: "Your company administrator attested this account's Sales Navigator seat, but your company's acceptance of the Sales Navigator agreement was withdrawn or a new version has not been accepted, so its allowance is 0.", next: 'Ask your company administrator to accept the current Sales Navigator agreement.', owner: 'company_admin' },
   company_not_entitled: { why: 'Your company has no Sales Navigator entitlement yet, so every account reads 0.', next: 'Ask your Omnivyra Super Admin to set your company\'s Sales Navigator entitlement.', owner: 'omnivyra' },
   company_suspended: { why: "Your company's Sales Navigator allowance is suspended.", next: 'Contact Omnivyra support.', owner: 'omnivyra' },
   account_suspended: { why: "Your company administrator suspended this account's Sales Navigator allowance.", next: 'Ask your company administrator to resume it.', owner: 'company_admin' },
