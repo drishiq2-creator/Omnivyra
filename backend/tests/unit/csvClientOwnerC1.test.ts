@@ -82,7 +82,7 @@ describe('C-1a - word detection refuses only short, status-like columns', () => 
 describe('C-1b - consent headings must name a channel / marketing meaning', () => {
   it.each([
     'Email subscription', 'Marketing opt-in', 'SMS subscribed', 'Accepts email marketing', 'GDPR consent',
-    'Consent', 'Opt-in', 'OptIn', 'Subscribed', 'Newsletter subscribed', 'Allow Email', 'Marketing permission',
+    'Consent', 'Opt-in', 'OptIn', 'Subscribed', 'GDPR', 'Contactable', 'Newsletter subscribed', 'Allow Email', 'Marketing permission',
   ])('"%s" is still consent on the client and the server', (h) => {
     expect(contactPreferenceHeadingKind(h)).toBe('consent');
     expect(findUnsupportedOptOutKey({ [h]: 'x' })).toBe(h);
@@ -107,6 +107,12 @@ describe('C-2 - punctuation-tolerant detection, strict forecast', () => {
   it('"Y." / "N." / "yes!" / "x" / blank still read as a yes/no column for DETECTION', () => {
     const p = csv('Email,Flag', 'a@x.com,Y.', 'b@x.com,N.', 'c@x.com,yes!', 'd@x.com,x', 'e@x.com,', 'f@x.com,  no ');
     expect(contactPreferenceBlocks(p, { Email: 'email', Flag: null }).map((b) => b.reason)).toEqual(['values']);
+  });
+
+  it('a tick column ("x" or blank only) is a yes/no column for detection', () => {
+    const p = csv('Email,Do Mail', 'a@x.com,x', 'b@x.com,', 'c@x.com,X', 'd@x.com,x');
+    // heading 'Do Mail' is not screened; only the values make it a yes/no column
+    expect(contactPreferenceBlocks(p, { Email: 'email', 'Do Mail': null }).map((b) => b.reason)).toEqual(['values']);
   });
 
   it('control: an ordinary short-text column is not a yes/no column', () => {
