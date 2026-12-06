@@ -20,6 +20,19 @@ export default function CommunityAiTab({
 }: CommunityAiTabProps) {
   return (
     <div className="space-y-6">
+      {/* Owner 2026-12-05: one click to the Sales Navigator seat evidence + allowance page (no URL to remember). */}
+      <div className="flex items-center justify-between rounded-md border border-indigo-200 bg-indigo-50 p-4">
+        <div>
+          <p className="font-semibold text-indigo-900">Sales Navigator</p>
+          <p className="text-sm text-indigo-800">Global allowance policy, company entitlement and seat evidence.</p>
+        </div>
+        <a
+          href="/super-admin/salesnav-seat-evidence"
+          className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+        >
+          Sales Navigator seats and allowance
+        </a>
+      </div>
       {(communityPolicy?.execution_enabled ?? defaultPolicy.execution_enabled) === false && (
         <div className="rounded-md bg-yellow-50 border border-yellow-200 p-4">
           <div className="flex items-start gap-2">

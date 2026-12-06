@@ -17,7 +17,10 @@ $pre$;
 
 DO $pol$
 BEGIN
-  IF to_regclass('storage.objects') IS NOT NULL THEN
+  -- Symmetric with the conditional policy step of 0312-2: drop ONLY if it exists (DROP POLICY IF EXISTS on a table the
+  -- role does not own fails even when there is no such policy - the Production case).
+  IF to_regclass('storage.objects') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = to_regclass('storage.objects') AND polname = 'tpig_agreements_deny_client_all') THEN
     EXECUTE 'DROP POLICY IF EXISTS tpig_agreements_deny_client_all ON storage.objects';
   END IF;
 END

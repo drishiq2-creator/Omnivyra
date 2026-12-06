@@ -55,6 +55,18 @@ it('CONTROL (admin): on expand, lists each account (allocation, today\'s use, al
   expect(suspended).toHaveTextContent('0 today: suspended by your company');
 });
 
+it('G-REL-1: the 060 refusal attestation_agreement_lapsed has a plain label (never the raw word); control: an existing label', async () => {
+  const K3 = 'acct_00000000000000000000aaa3';
+  mockApiFetch.mockResolvedValueOnce(json(200, { ...VIEW, accounts: [...VIEW.accounts,
+    { accountKey: K3, label: 'LinkedIn account ending 0003', state: 'verified', dailyAllocation: null, suspended: false, allowance: 0, usedToday: 0, refusal: 'attestation_agreement_lapsed' }] }));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  const lapsed = await screen.findByTestId(`allocation-row-${K3}`);
+  expect(lapsed).toHaveTextContent("0 today: Seat attestation paused: the company's Sales Navigator agreement must be accepted again.");
+  expect(lapsed).not.toHaveTextContent('attestation_agreement_lapsed');
+  expect(screen.getByTestId(`allocation-row-${K2}`)).toHaveTextContent('0 today: suspended by your company');   // control
+});
+
 it('saving POSTs { companyId, memberId, dailyAllocation } and re-reads; an empty field resets to the policy default (null)', async () => {
   mockApiFetch.mockResolvedValueOnce(json(200, VIEW)).mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW))
     .mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW));

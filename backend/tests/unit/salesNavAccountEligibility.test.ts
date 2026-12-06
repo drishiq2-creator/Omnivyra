@@ -132,8 +132,8 @@ describe('the rules (section 5), each against the control', () => {
 });
 
 describe('subscription verification: only an AUTHORISED mechanism verifies; unverified fails closed', () => {
-  it('CT/G ruling: the production list is exactly Super Admin seat evidence; any OTHER mechanism is still unverified', () => {
-    expect(AUTHORISED_SUBSCRIPTION_MECHANISMS).toEqual(['super_admin_seat_evidence']);
+  it('CT/G ruling + 060 (owner D-3 changed): the production list is exactly Super Admin seat evidence and the Company Admin attestation; any OTHER mechanism is still unverified', () => {
+    expect(AUTHORISED_SUBSCRIPTION_MECHANISMS).toEqual(['super_admin_seat_evidence', 'company_admin_seat_attestation']);
     expect(normaliseSubscription({ state: 'verified', mechanism: MECH, verifiedAt: NOW.toISOString() }, NOW).state).toBe('unverified');
   });
   it('control: the same answer from an authorised mechanism verifies', () => {
