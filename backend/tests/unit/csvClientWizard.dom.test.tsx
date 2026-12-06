@@ -261,6 +261,19 @@ describe('1 - an opt-out column is never dropped', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Import 2 records$/ })); });
     await waitFor(() => expect(submitChunks).toHaveBeenCalledTimes(1));
     expect(submitChunks.mock.calls[0][0].records).toEqual([{ email: 'ada@example.com' }, { email: 'grace@navy.mil' }]);
+    // owner Q3: the confirmation is RECORDED with the import (server: mapping.notOptOutConfirmations)
+    expect(submitChunks.mock.calls[0][0].mapping.notOptOutConfirmations).toEqual([{ column: 'Flag' }]);
+  });
+
+  it('Q3 CONTROL: with no confirmation the mapping carries no notOptOutConfirmations key', async () => {
+    const text = ['Email,Name', 'ada@example.com,Ada', 'grace@navy.mil,Grace'].join(String.fromCharCode(10));
+    requestMappingProposal.mockResolvedValue(proposalFor([confident('Email', 'email', 'lowercase_email'), unmapped('Name')]));
+    await upload(text);
+    await waitFor(() => expect(continueButton()).toBeEnabled());
+    await act(async () => { fireEvent.click(continueButton()); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Import 2 records$/ })); });
+    await waitFor(() => expect(submitChunks).toHaveBeenCalledTimes(1));
+    expect(submitChunks.mock.calls[0][0].mapping).not.toHaveProperty('notOptOutConfirmations');
   });
 
   it('Q3: a HEADING-matched opt-out column and an exact field name have NO override', async () => {

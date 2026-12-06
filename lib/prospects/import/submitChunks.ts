@@ -105,6 +105,12 @@ export interface ImportMappingDescription {
   schemaFingerprint: string;
   profileId: string | null;
   fields: ReadonlyArray<{ sourceField: string; target: string; method: string }>;
+  /**
+   * Owner Q3 (2026-12-06): the uploader's "this column is not an opt-out" confirmations for columns caught ONLY by
+   * the yes/no value detector. Recorded by the server with the import (csv.ts, telemetry metadata); never a parser input.
+   * Server limits: at most 50 entries, each { column } with a non-blank column of at most 200 characters.
+   */
+  notOptOutConfirmations?: ReadonlyArray<{ column: string }>;
 }
 
 export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {

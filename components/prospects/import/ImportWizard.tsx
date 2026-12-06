@@ -436,6 +436,10 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
               .map((p) => ({ p, target: decisions[p.sourceField]?.target ?? null }))
               .filter((x): x is { p: typeof x.p; target: string } => x.target !== null)
               .map(({ p, target }) => ({ sourceField: p.sourceField, target, method: decisionMethod(p, target) })),
+            // owner Q3: record the uploader's "not an opt-out" confirmations with the import (server limits: 50 x 200)
+            ...(confirmedNotOptOut.length > 0
+              ? { notOptOutConfirmations: confirmedNotOptOut.slice(0, 50).map((c) => ({ column: c.slice(0, 200) })) }
+              : {}),
           },
         } : {}),
         onProgress: setProgress,
@@ -476,7 +480,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       if (!isRetry) await saveProfileIfAsked();
       setPhase('results');
     },
-    [companyId, mutate, saveProfileIfAsked],
+    [companyId, mutate, saveProfileIfAsked, confirmedNotOptOut],
   );
 
   const handleImport = useCallback(() => {
