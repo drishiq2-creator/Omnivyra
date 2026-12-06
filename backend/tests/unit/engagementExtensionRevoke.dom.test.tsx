@@ -113,3 +113,95 @@ describe('Engagement extension panel: Revoke extension access', () => {
     expect(screen.getByTestId('revoke-product-both')).toBeChecked();
   });
 });
+
+// ---------------------------------------------------------------- G review delta (F-W1 M4-M7, F-W2, F-W3)
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const suppression = require('../../../lib/extensionAutoPairSuppression');
+const COMPANY_B = '99999999-8888-4777-8666-555555555555';
+const twoCompanies = (selected: string, over: Record<string, unknown> = {}) => ctx({
+  companies: [{ company_id: COMPANY, name: 'Omnivyra' }, { company_id: COMPANY_B, name: 'Beta Co' }], selectedCompanyId: selected, ...over,
+});
+const revokePosts = () => mockApiFetch.mock.calls.filter(([u]) => u === '/api/extension-sessions/revoke');
+
+describe('G delta: company switch, admin roles, carry-over, company name, no auto-reconnect', () => {
+  beforeEach(() => { window.sessionStorage.clear(); });
+
+  it('M7: a confirmation opened for company A is discarded when the page switches to B (never POSTs B under A\'s question)', () => {
+    mockCompanyCtx.value = twoCompanies(COMPANY);
+    const { rerender } = render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-self'));
+    expect(screen.getByTestId('revoke-dialog')).toHaveTextContent('in Omnivyra');
+    mockCompanyCtx.value = twoCompanies(COMPANY_B);
+    rerender(<ExtensionStatusPanel {...base} />);
+    expect(screen.queryByTestId('revoke-dialog')).toBeNull();
+    expect(revokePosts()).toHaveLength(0);
+  });
+
+  it('M4: the legacy platform super-admin session (synthetic SUPER_ADMIN) gets NO admin scopes', () => {
+    mockCompanyCtx.value = ctx({ userRole: 'SUPER_ADMIN', user: { userId: 'legacy_super_admin' } });
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    expect(screen.queryByTestId('revoke-admin')).toBeNull();
+    expect(screen.getByTestId('revoke-self')).toBeInTheDocument();
+  });
+
+  it.each(['ADMIN', 'SUPER_ADMIN', 'COMPANY_ADMIN'])('M5: role %s (a real member) gets the admin scopes', (role) => {
+    mockCompanyCtx.value = ctx({ userRole: role });
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    expect(screen.getByTestId('revoke-admin')).toBeInTheDocument();
+  });
+
+  it('M6: a revoke still in flight when the company switches is reported once, labelled with ITS company', async () => {
+    let finish: (v: unknown) => void = () => undefined;
+    mockApiFetch.mockImplementation((url: string) => (url === '/api/extension-sessions/revoke'
+      ? new Promise((r) => { finish = r; }) : Promise.resolve(res({ users: [] }))));
+    mockCompanyCtx.value = twoCompanies(COMPANY);
+    const { rerender } = render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-self'));
+    fireEvent.click(screen.getByTestId('revoke-confirm'));
+    await waitFor(() => expect(revokePosts()).toHaveLength(1));
+    mockCompanyCtx.value = twoCompanies(COMPANY_B);
+    rerender(<ExtensionStatusPanel {...base} />);
+    finish(res({ success: true, scope: 'self', revoked_before: '2026-12-06T04:00:00.000Z' }));
+    const carried = await screen.findByTestId('revoke-carried');
+    expect(carried).toHaveTextContent('Revocation for Omnivyra');
+    expect(screen.queryByTestId('revoke-result')).toBeNull();
+  });
+
+  it('F-W2: a confirmed self revoke stops auto-reconnect for THIS company only; Connect clears it', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => (url === '/api/extension-sessions/revoke'
+      ? res({ success: true, scope: 'self', revoked_before: '2026-12-06T04:00:00.000Z' }) : res({ users: [] })));
+    const onConnect = jest.fn(async () => undefined);
+    render(<ExtensionStatusPanel {...base} authenticated={false} onConnect={onConnect} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-self'));
+    fireEvent.click(screen.getByTestId('revoke-confirm'));
+    await waitFor(() => expect(suppression.isExtensionAutoPairSuppressed(COMPANY)).toBe(true));
+    expect(suppression.isExtensionAutoPairSuppressed(COMPANY_B)).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: /connect extension/i }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledTimes(1));
+    expect(suppression.isExtensionAutoPairSuppressed(COMPANY)).toBe(false);
+  });
+
+  it('F-W2 control: a Sales Navigator-only revoke does NOT stop the LinkedIn auto-reconnect', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => (url === '/api/extension-sessions/revoke'
+      ? res({ success: true, scope: 'self', revoked_before: '2026-12-06T04:00:00.000Z' }) : res({ users: [] })));
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    fireEvent.click(screen.getByTestId('revoke-product-salesnav'));
+    fireEvent.click(screen.getByTestId('revoke-self'));
+    fireEvent.click(screen.getByTestId('revoke-confirm'));
+    await waitFor(() => expect(revokePosts()).toHaveLength(1));
+    expect(suppression.isExtensionAutoPairSuppressed(COMPANY)).toBe(false);
+  });
+
+  it('F-W2 wording: the panel says this page will not reconnect automatically, and names the company', () => {
+    render(<ExtensionStatusPanel {...base} />);
+    openRevoke();
+    expect(screen.getByTestId('engagement-revoke')).toHaveTextContent(/no longer reconnects the extension automatically/);
+    expect(screen.getByTestId('engagement-revoke')).toHaveTextContent(/for Omnivyra/);
+  });
+});

@@ -5,6 +5,7 @@ import { useCompanyContext } from '@/components/CompanyContext';
 import { PairingRefusalError, cooldownSecondsLeft, cooldownText } from '@/hooks/extensionPairingRefusal';
 import ExtensionSessionRevokeControls, { RevokeResultCarryOver } from '@/components/prospects/salesnav/ExtensionSessionRevokeControls';
 import { canSeeRevokeAdminControls } from '@/components/prospects/salesnav/extensionSessionRevokeClient';
+import { clearExtensionAutoPairSuppression, suppressExtensionAutoPair } from '@/lib/extensionAutoPairSuppression';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -201,6 +202,8 @@ export function ExtensionStatusPanel({
   }, [authenticated]);
   const handleConnect = async () => {
     if (!onConnect) return;
+    // An explicit Connect for the selected company ends the post-revoke "no automatic reconnect" (G F-W2).
+    if (trusted?.selectedCompanyId) clearExtensionAutoPairSuppression(trusted.selectedCompanyId);
     setConnectError(null);
     setCooldownUntil(null);
     try {
@@ -223,6 +226,15 @@ export function ExtensionStatusPanel({
   // extension reports; no selected company = no revoke action. Admin scopes are display-gated exactly as there.
   const revokeCompanyId = trusted?.selectedCompanyId && UUID_RE.test(trusted.selectedCompanyId) ? trusted.selectedCompanyId : null;
   const [revokeOpen, setRevokeOpen] = React.useState(false);
+  const revokeCompanyName = revokeCompanyId ? trusted?.companies.find((c) => c.company_id === revokeCompanyId)?.name?.trim() || undefined : undefined;
+  // Owner 2026-12-06 (G F-W2, option "stop auto-reconnect"): a confirmed revoke that covers MY LinkedIn Engagement
+  // sessions (scope self, or the whole company, or me chosen by name; product LinkedIn Engagement or both) stops this
+  // page re-pairing automatically for THIS company in THIS tab session, until Connect extension is pressed.
+  const onRevokeConfirmed = (r: { scope: string; product: string; userId?: string }) => {
+    if (!revokeCompanyId || r.product === 'salesnav') return;
+    const coversMe = r.scope === 'self' || r.scope === 'company' || (r.scope === 'user' && !!trusted?.userId && r.userId === trusted.userId);
+    if (coversMe) suppressExtensionAutoPair(revokeCompanyId);
+  };
   // In the pairing-only view an unreachable extension is usually simply not installed in this browser: say that,
   // neutrally, instead of a red "Disconnected".
   // CT gap E-3: another company's session is neither "Connected" nor a plain sign-in; reconnecting is the user's choice
@@ -334,12 +346,16 @@ export function ExtensionStatusPanel({
         <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700" data-testid="engagement-revoke">
           <p>
             Signing out in the extension&apos;s own menu ends the session in this browser only. Revoking here ends it on
-            Omnivyra&apos;s servers, in every browser where it is signed in.
+            Omnivyra&apos;s servers, in every browser where it is signed in{revokeCompanyName ? <> for {revokeCompanyName}</> : null}.
+            After you revoke your own access, this page no longer reconnects the extension automatically; press Connect
+            extension when you want to use it again.
           </p>
           <ExtensionSessionRevokeControls
             key={revokeCompanyId}
             companyId={revokeCompanyId}
             defaultProduct="linkedin_engagement"
+            companyName={revokeCompanyName}
+            onRevokeConfirmed={onRevokeConfirmed}
             isCompanyAdmin={canSeeRevokeAdminControls({ userRole: trusted?.userRole, userId: trusted?.userId })}
           />
         </div>

@@ -94,11 +94,13 @@ type MembersState = { state: 'loading' } | { state: 'error' } | { state: 'ok'; m
 
 interface Pending { scope: RevokeScope; product: ExtensionProductChoice; userId?: string; userLabel?: string }
 
-function question(p: Pending): string {
+function question(p: Pending, companyName?: string): string {
   const product = PRODUCT_LABEL[p.product];
-  if (p.scope === 'self') return `Sign out your own ${product} extension sessions in this company?`;
-  if (p.scope === 'user') return `Revoke ${p.userLabel}'s ${product} extension sessions in this company?`;
-  return `Revoke every ${product} extension session for everyone in this company?`;
+  // G F-W3: name the company the revoke acts on when the page knows it (it may differ from the extension's company)
+  const where = companyName ? `in ${companyName}` : 'in this company';
+  if (p.scope === 'self') return `Sign out your own ${product} extension sessions ${where}?`;
+  if (p.scope === 'user') return `Revoke ${p.userLabel}'s ${product} extension sessions ${where}?`;
+  return `Revoke every ${product} extension session for everyone ${where}?`;
 }
 
 function successText(p: Pending): string {
@@ -135,9 +137,13 @@ export interface ExtensionSessionRevokeControlsProps {
   isCompanyAdmin: boolean;
   /** The product chosen when the controls open (default 'both'). The Engagement page opens on LinkedIn Engagement. */
   defaultProduct?: ExtensionProductChoice;
+  /** The selected company's name, shown in the confirmation (G F-W3). Omitted: "this company". */
+  companyName?: string;
+  /** Called once per confirmed revoke, just BEFORE the request is sent (the outcome may stay unknown). */
+  onRevokeConfirmed?: (r: { scope: RevokeScope; product: ExtensionProductChoice; userId?: string }) => void;
 }
 
-export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdmin, defaultProduct = 'both' }: ExtensionSessionRevokeControlsProps) {
+export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdmin, defaultProduct = 'both', companyName, onRevokeConfirmed }: ExtensionSessionRevokeControlsProps) {
   const [product, setProduct] = useState<ExtensionProductChoice>(defaultProduct);
   const [members, setMembers] = useState<MembersState>({ state: 'loading' });
   const [userId, setUserId] = useState('');
@@ -163,6 +169,7 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
     const request = pending;
     setPending(null); setBusy(true); setResult(null);
     const req: RevokeRequest = { organizationId: companyId, scope: request.scope, product: request.product, userId: request.userId };
+    try { onRevokeConfirmed?.({ scope: request.scope, product: request.product, userId: request.userId }); } catch { /* the page's hook never blocks a revoke */ }
     let outcome: RevokeOutcome;
     try {
       outcome = await revokeExtensionSessions(req);
@@ -267,7 +274,7 @@ export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdm
       {pending && (
         <div role="dialog" aria-modal="true" aria-labelledby="revoke-dialog-title" data-testid="revoke-dialog"
           className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-gray-800">
-          <p id="revoke-dialog-title" className="font-medium">{question(pending)}</p>
+          <p id="revoke-dialog-title" className="font-medium">{question(pending, companyName)}</p>
           <p className="mt-1">{REVOKE_EFFECT_TEXT}</p>
           {legacySessionText(pending.product) && <p className="mt-1" data-testid="revoke-dialog-legacy">{legacySessionText(pending.product)}</p>}
           <div className="mt-2 flex gap-2">

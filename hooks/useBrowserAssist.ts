@@ -24,6 +24,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { isBrowserAssistRuntimeEnabled } from '@/lib/featureFlags';
 import { useEngagementPlatformHealth } from '@/hooks/useEngagementPlatformHealth';
 import { PairingRefusalError } from '@/hooks/extensionPairingRefusal';
+import { isExtensionAutoPairSuppressed } from '@/lib/extensionAutoPairSuppression';
 import { useExtensionBridge } from '@/hooks/useExtensionBridge';
 import { useEngagementPlatformPreferences } from '@/hooks/useEngagementPlatformPreferences';
 import { useLinkedInEngagementWorkspace } from '@/hooks/useLinkedInEngagementWorkspace';
@@ -337,6 +338,8 @@ export function useBrowserAssistHandlers(
     }
 
     if (pairingCooldownUntil > Date.now()) return false;
+    // Owner 2026-12-06 (G F-W2): after a self-revoke on this page, never re-pair automatically (Connect clears it).
+    if (isExtensionAutoPairSuppressed(organizationId)) return false;
 
     const attemptKey = `${organizationId}:${extensionStatus.runtimeId}`;
     if (attemptedExtensionAuthRef.current === attemptKey) return false;
