@@ -57,6 +57,7 @@ import {
 } from '@/components/engagement/inbox/helpers';
 import { getRecommendedThread } from '@/components/engagement/threadQueueModel';
 import { BROWSER_SYNC_SUSPENDED, BROWSER_SYNC_SUSPENDED_NOTICE } from '@/lib/engagement/browserSyncSuspension';
+import { EXTENSION_OTHER_COMPANY_MESSAGE } from '@/hooks/useBrowserAssist';
 import {
   deriveInboxSyncNotice,
   LinkedInSyncError,
@@ -139,6 +140,8 @@ export interface UseInboxOrchestratorDeps {
   // (POST /api/engagement/linkedin/sync). Optional; without syncLinkedInNow no check is offered.
   linkedInConnection?: LinkedInConnectionState;
   syncLinkedInNow?: () => Promise<LinkedInSyncResult | null>;
+  /** G D2 C-5: the extension's session belongs to ANOTHER company - nothing may wake, queue or sync through it. */
+  extensionForOtherCompany?: boolean;
 }
 
 // =====================================================================
@@ -182,6 +185,7 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     handleLike,
     linkedInConnection = 'unknown',
     syncLinkedInNow,
+    extensionForOtherCompany = false,
   } = deps;
 
   // ── Recommendation state ──
@@ -324,6 +328,19 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
       );
       if (uniquePlatforms.length === 0) return;
 
+      // G D2 C-5 - THE choke point for every caller (Refresh workspace, the sync notice, the initial / background
+      // sync): another company's extension session wakes nothing, queues nothing and syncs nothing here. Checked
+      // before the suspension so it holds on the day browser sync is un-suspended. The inbox DATA refresh for this
+      // company is the caller's and still runs (handleRefresh refreshes before calling this).
+      if (extensionForOtherCompany) {
+        setPlatformSyncTrust((current) => ({
+          status: 'warning',
+          lastSyncedAt: current.lastSyncedAt,
+          message: EXTENSION_OTHER_COMPANY_MESSAGE,
+        }));
+        return;
+      }
+
       // R-3: browser sync is suspended. Queue nothing, wake nothing, and say
       // so plainly rather than reporting a failed sync.
       if (BROWSER_SYNC_SUSPENDED) {
@@ -459,6 +476,7 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     },
     [
       organizationId,
+      extensionForOtherCompany,
       pollExtensionCommandsNow,
       refresh,
       refreshCounts,

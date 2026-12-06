@@ -148,6 +148,14 @@ export function classifyResultCertainty(result: ResultLike | null | undefined): 
   if (status === 'sent_unverified') return 'sent_unconfirmed';
   if (status === 'dispatched') return 'in_flight';
   if (reasonCode(result) === OUTCOME_UNKNOWN_SKIP_REASON) return 'outcome_unknown';
+  // G D6 C-14 / G D7 finding 3: a result whose TERMINAL WRITE failed (response.persist_error) is outcome_unknown when the
+  // run WAS a send - the executor marks that with reason OUTCOME_UNKNOWN (handled just above); a provider platform id is
+  // the same evidence from an older executor. A pre-provider refusal whose write failed stays confirmed_not_sent
+  // (matching postExecuteDisposition: before the send boundary = provably unsent).
+  const response = (result as { response?: unknown }).response;
+  const platformId = (result as { platform_id?: unknown }).platform_id;
+  if (response && typeof response === 'object' && (response as { persist_error?: unknown }).persist_error
+      && typeof platformId === 'string' && platformId.length > 0) return 'outcome_unknown';
   if (status === 'failed' || status === 'blocked' || status === 'skipped') return 'confirmed_not_sent';
   return 'outcome_unknown';
 }

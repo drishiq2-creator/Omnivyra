@@ -155,15 +155,25 @@ export async function waitForBrowserActionTerminalStatus(
   return latestStatus;
 }
 
+/**
+ * Best-effort cancel of a queued action the extension has not claimed. G D2 C-6: the answer says whether the cancel
+ * was CONFIRMED (res.ok). false = not confirmed (no action id, a network error or a non-OK answer): the action may
+ * still be queued and delivered later, so a caller must never invite the user to send again.
+ */
 export async function cancelUnclaimedQueuedAction(
   organizationId: string,
   actionId: string | null | undefined
-): Promise<void> {
-  if (!actionId) return;
-  await fetch('/api/engagement/cancel-queued', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({ organization_id: organizationId, action_id: actionId }),
-  }).catch(() => {});
+): Promise<boolean> {
+  if (!actionId) return false;
+  try {
+    const res = await fetch('/api/engagement/cancel-queued', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ organization_id: organizationId, action_id: actionId }),
+    });
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
 }

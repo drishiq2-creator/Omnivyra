@@ -26,6 +26,7 @@ import {
   useBrowserAssistData,
   useBrowserAssistHandlers,
   useBrowserAssistEffects,
+  extensionPanelAuth,
 } from '@/hooks/useBrowserAssist';
 import { useInboxOrchestrator } from '@/hooks/useInboxOrchestrator';
 import { InboxSyncNoticeCard } from '@/components/engagement/inbox/InboxSyncNoticeCard';
@@ -177,6 +178,9 @@ function InboxDashboardComponent({
     refreshLinkedInOverview,
     syncLinkedInNow,
   } = useBrowserAssistData({ organizationId, integrations, hasLinkedInConnection });
+  // CT gap E-3 / G C-4 / C-5: "signed in" means signed in for THIS company. Computed here so the orchestrator's sync
+  // choke point (C-5) and the panels read the same answer. The auto-pair keeps reading the raw extensionAuth.
+  const extensionHere = extensionPanelAuth(extensionAuth, organizationId);
   const { items, loading, error, refresh, patchThread } = useEngagementInbox(organizationId, filters);
   useEffect(() => {
     if (isFirstFilterRender.current) {
@@ -527,6 +531,7 @@ function InboxDashboardComponent({
     handleLike,
     linkedInConnection: linkedInConnectionFromList(integrationsListState, hasLinkedInConnection),
     syncLinkedInNow,
+    extensionForOtherCompany: extensionHere.signedInForOtherCompany,
   });
   const { runPlatformSyncAndRefresh, handleRefresh } = orchestrator;
   const {
@@ -626,6 +631,7 @@ function InboxDashboardComponent({
   const {
     handleToggleExtensionPlatform,
     bootstrapExtensionAuth,
+    ensureExtensionForThisCompany,
     handleRefreshExtensionPanel,
     handleSyncLinkedIn,
     handleRunLinkedInBrowserAssist,
@@ -662,9 +668,13 @@ function InboxDashboardComponent({
     organizationId,
     getBrowserPlatformState,
     hideThreadAfterResponse,
+    // G C-4: a browser-mode reply never polls / dispatches through another company's session; the throw makes useReply
+    // cancel its own unclaimed action and say delivery could not start
     bootstrapExtensionAuth: async () => {
+      ensureExtensionForThisCompany();
       await bootstrapExtensionAuth();
     },
+    ensureExtensionForThisCompany,
     pollExtensionCommandsNow,
     refresh,
     refreshMessages,
@@ -716,7 +726,8 @@ function InboxDashboardComponent({
           extensionPanel: {
             loading: extensionLoading || workspacePreferencesLoading || extensionAuthenticating,
             error: extensionError,
-            authenticated: Boolean(extensionAuth?.isAuthenticated),
+            authenticated: extensionHere.authenticated,
+            signedInForOtherCompany: extensionHere.signedInForOtherCompany,
             orgId: extensionAuth?.orgId ?? null,
             userLabel: extensionUserLabel,
             runtimeId: extensionStatus?.runtimeId ?? null,
@@ -739,7 +750,8 @@ function InboxDashboardComponent({
             surfaceActionStatus: linkedInSurfaceActionStatus,
             overview: linkedinOverview,
             lastSyncResult: linkedinLastSyncResult,
-            extensionAuthenticated: Boolean(extensionAuth?.isAuthenticated),
+            extensionAuthenticated: extensionHere.authenticated,
+            extensionSignedInForOtherCompany: extensionHere.signedInForOtherCompany,
             browserAssistAvailable: Boolean(linkedInBrowserState?.browserEnabled),
             browserTabOpen: Boolean(linkedInBrowserState?.hasOpenTab),
             browserMessagingTabOpen: Boolean(linkedInBrowserState?.hasMessagingTab),
@@ -758,7 +770,7 @@ function InboxDashboardComponent({
           },
           browserOpsPanel: {
             loading: extensionLoading || extensionAuthenticating,
-            authenticated: Boolean(extensionAuth?.isAuthenticated),
+            authenticated: extensionHere.authenticated,
             platforms: genericBrowserPlatforms,
             busyPlatform: browserAssistBusyPlatform,
             statusByPlatform: browserAssistStatusByPlatform,

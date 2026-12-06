@@ -19,6 +19,7 @@ import { pairExtensionWithClaimCode, probeProductWithRetry, requestProductExtens
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
 import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
 import { cooldownDeadlineMs, cooldownSecondsLeft, cooldownText, pairingRefusalText } from '@/hooks/extensionPairingRefusal';
+import { sameOmnivyraUser } from './onboarding/onboardingSteps';
 
 /** 'reported': what the EXTENSION says about itself (its cached state) - Omnivyra has not re-checked it for this page. */
 type Tone = 'ready' | 'reported' | 'action' | 'unavailable' | 'unknown' | 'info';
@@ -87,6 +88,8 @@ export interface SalesNavReadinessPanelProps {
   bound: boolean | null;
   /** canSeeRevokeAdminControls (from the page): shows the Company Admin revoke controls (display only; the server re-checks the role). */
   isCompanyAdmin?: boolean;
+  /** CT gap E-2: the signed-in Omnivyra user's id; a session of ANOTHER user of this company is not "signed in here". */
+  currentUserId?: string | null;
   /** Tests only. */
   probe?: typeof requestProductExtensionStatus;
   pair?: typeof pairExtensionWithClaimCode;
@@ -94,7 +97,13 @@ export interface SalesNavReadinessPanelProps {
   retryDelaysMs?: readonly number[];
 }
 
-export default function SalesNavReadinessPanel({ companyId, readiness, bound, isCompanyAdmin = false, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode, retryDelaysMs }: SalesNavReadinessPanelProps) {
+/** CT gap E-2 / G F-3: signed in for THIS company, and not as a DIFFERENT Omnivyra user ('unknown' is not different). */
+function signedInHereOf(s: ProductExtensionStatus | null, companyId: string, currentUserId: string | null): boolean {
+  return !!s && s.detected === true && s.readable === true && s.auth.isAuthenticated && s.auth.orgId === companyId
+    && sameOmnivyraUser(s.auth.userId, currentUserId) !== 'different';
+}
+
+export default function SalesNavReadinessPanel({ companyId, readiness, bound, isCompanyAdmin = false, currentUserId = null, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode, retryDelaysMs }: SalesNavReadinessPanelProps) {
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);   // null = checking
   const [pairing, setPairing] = useState(false);
   // UAT-04: a revocation refusal carries the server's cooldown deadline (cooldownUntil); its text counts down to it
@@ -132,7 +141,8 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
     }, 1000);
     return () => window.clearInterval(id);
   }, [cooldownUntil]);
-  const pairedHere = !!ext && ext.detected === true && ext.readable === true && ext.auth.isAuthenticated && ext.auth.orgId === companyId;
+  // ONE expression decides "signed in here" for the effect below and for the rows (G F-3)
+  const pairedHere = signedInHereOf(ext, companyId, currentUserId);
   useEffect(() => {
     if (pairedHere) setPairNote((n) => (n && !n.ok ? null : n));
   }, [pairedHere]);
@@ -160,7 +170,10 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
   // I-2: an extension that answered but could not report its state is "couldn't check" - never "not signed in".
   const detected = answered && answered.readable === true ? answered : null;
   const unreadable = !!answered && answered.readable === false;
-  const signedInHere = !!detected && detected.auth.isAuthenticated && detected.auth.orgId === companyId;
+  // CT gap E-2: this company but ANOTHER Omnivyra user (a user switch in this browser) is not "signed in here"
+  const signedInAsOtherUser = !!detected && detected.auth.isAuthenticated && detected.auth.orgId === companyId
+    && sameOmnivyraUser(detected.auth.userId, currentUserId) === 'different';
+  const signedInHere = signedInHereOf(detected, companyId, currentUserId);
   const signedInElsewhere = !!detected && detected.auth.isAuthenticated && detected.auth.orgId !== companyId;
   const signedOutCode = detected?.signedOut?.code ?? null;
   const signedOutText = signedOutCode ? SIGNED_OUT_TEXT[signedOutCode] ?? null : null;
@@ -217,9 +230,12 @@ export default function SalesNavReadinessPanel({ companyId, readiness, bound, is
           <Row id="pairing" title="Signed in to Omnivyra" tone="reported"><p>The extension reports an Omnivyra session for this company.</p></Row>
         ) : (
           <Row id="pairing" title="Signed in to Omnivyra" tone="action">
-            <p>{signedInElsewhere ? 'The extension is signed in for a different company.' : 'The extension is not signed in to Omnivyra.'}</p>
+            <p>{signedInElsewhere ? 'The extension is signed in for a different company.'
+              : signedInAsOtherUser ? 'The extension is signed in for this company as a different Omnivyra user.'
+                : 'The extension is not signed in to Omnivyra.'}</p>
             {signedOutText && <p data-testid="readiness-signed-out">{signedOutText}</p>}
-            {pairButton(signedInElsewhere ? 'Sign in the Sales Navigator extension for this company' : 'Sign in the Sales Navigator extension')}
+            {pairButton(signedInElsewhere ? 'Sign in the Sales Navigator extension for this company'
+              : signedInAsOtherUser ? 'Sign in the Sales Navigator extension as you' : 'Sign in the Sales Navigator extension')}
           </Row>
         )}
         {pairNote && (

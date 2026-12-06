@@ -124,9 +124,13 @@ const EXT_OWNER = 'ext:e2e0000000000000000000000000000000000001';
 const q = (sql: string, params: unknown[] = []) => db.query(sql, params);
 const LEADS = [
   { lead_key: 'ACwAAAe2eLead001', full_name: 'Ada Lovelace', title: 'Head of Analytics', company_name: 'Engine Co',
-    account_external_id: 'urn:li:fs_salesCompany:4242', public_profile_url: 'https://www.linkedin.com/in/ada-e2e/' },
+    account_external_id: 'urn:li:fs_salesCompany:4242', public_profile_url: 'https://www.linkedin.com/in/ada-e2e/',
+    // CT gap B-1: an unambiguous LinkedIn "City, Region, Country" -> GB / England / London
+    location: 'London, England, United Kingdom' },
   { lead_key: 'ACwAAAe2eLead002', full_name: 'Charles Babbage', title: 'Founder', company_name: 'Engine Co',
-    account_external_id: 'urn:li:fs_salesCompany:4242' },
+    account_external_id: 'urn:li:fs_salesCompany:4242',
+    // CT gap B-1: a US state code is never a country (G-1): no country / region / city, the text kept verbatim
+    location: 'Pittsburgh, PA' },
   { lead_key: 'ACwAAAe2eLead003', full_name: 'Mary Somerville', title: 'Researcher',
     public_profile_url: 'https://www.linkedin.com/sales/lead/X,NAME_SEARCH,secretAuthToken' },
 ];
@@ -185,10 +189,12 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
     expect(d0).toMatchObject({ kind: 'read', pageIndex: 0, pageUrl: LIST, maxLeads: 25 });
     expect((await q(`SELECT consumed FROM public.salesnav_daily_quota WHERE member_id = $1`, [MEMBER])).rows[0].consumed).toBe(25);
 
+    const t0 = Date.now();
     const s0 = await submitPage(ctx, runId, {
       route: 'extension', pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 3,
       leads: LEADS, readerVersion: 'snr-1', attestedMemberId: URN, lease,
     });
+    const t1 = Date.now();
     expect(s0).toMatchObject({ kind: 'ok', body: { accepted: 3, quotaRefused: 0 } });
     const body = (s0 as { body: Record<string, number> }).body;
     // every accepted lead is accounted for - and on a failure the WHOLE body is printed, so the cause is named
@@ -207,6 +213,47 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
     expect(evidence.rows[0].n).toBeGreaterThanOrEqual(1);
     const stored = await q(`SELECT raw_payload::text AS t FROM public.source_records WHERE organization_id = $1`, [ORG]);
     for (const r of stored.rows) expect(r.t).not.toContain('secretAuthToken');   // review NEW 1, on the real store
+
+    // CT gap B-1 (2026-12-05): EXACT values on the real tables, not "at least one". Every value below comes from the
+    // LEADS fixture through fromWire -> the adapter -> ingestLeadBatch; a wrong source, a lost run id, a fabricated
+    // or shifted field, an invented location or a stored /sales/ URL each fails one line.
+    const KEYS = ['ACwAAAe2eLead001', 'ACwAAAe2eLead002', 'ACwAAAe2eLead003'];
+    const people = await q(
+      `SELECT external_keys->'linkedin_sales_navigator'->>'external_id' AS key, full_name, job_title, country_code, region, city
+         FROM public.unified_persons WHERE company_id = $1 AND external_keys ? 'linkedin_sales_navigator'
+        ORDER BY 1`, [ORG]);
+    expect(people.rows).toEqual([
+      { key: KEYS[0], full_name: 'Ada Lovelace', job_title: 'Head of Analytics', country_code: 'GB', region: 'England', city: 'London' },
+      { key: KEYS[1], full_name: 'Charles Babbage', job_title: 'Founder', country_code: null, region: null, city: null },
+      { key: KEYS[2], full_name: 'Mary Somerville', job_title: 'Researcher', country_code: null, region: null, city: null },
+    ]);
+    const records = await q(
+      `SELECT source_record_id, provider, ingestion_run_id::text AS run, (person_id IS NOT NULL) AS linked, observed_at,
+              raw_payload->>'lead_key' AS lead_key, raw_payload->>'capture_transport' AS transport,
+              raw_payload->>'full_name' AS full_name, raw_payload->>'title' AS title, raw_payload->>'company_name' AS company,
+              raw_payload->>'public_profile_url' AS profile_url, raw_payload->>'location' AS location,
+              raw_payload ? 'captured_at' AS has_captured_at, raw_payload ? '__observed_at' AS has_observed_key
+         FROM public.source_records
+        WHERE organization_id = $1 AND source_entity_type = 'person' ORDER BY source_record_id`, [ORG]);
+    expect(records.rows.map(({ observed_at: _o, ...r }: Record<string, unknown>) => r)).toEqual([
+      { source_record_id: `salesnav:${KEYS[0]}`, provider: 'linkedin_sales_navigator', run: runId, linked: true, lead_key: KEYS[0],
+        transport: 'extension', full_name: 'Ada Lovelace', title: 'Head of Analytics', company: 'Engine Co',
+        profile_url: 'https://www.linkedin.com/in/ada-e2e/', location: 'London, England, United Kingdom',
+        has_captured_at: false, has_observed_key: false },
+      { source_record_id: `salesnav:${KEYS[1]}`, provider: 'linkedin_sales_navigator', run: runId, linked: true, lead_key: KEYS[1],
+        transport: 'extension', full_name: 'Charles Babbage', title: 'Founder', company: 'Engine Co',
+        profile_url: null, location: 'Pittsburgh, PA', has_captured_at: false, has_observed_key: false },
+      // the /sales/ URL can carry an auth token: never stored (review NEW 1); no location shown -> none stored
+      { source_record_id: `salesnav:${KEYS[2]}`, provider: 'linkedin_sales_navigator', run: runId, linked: true, lead_key: KEYS[2],
+        transport: 'extension', full_name: 'Mary Somerville', title: 'Researcher', company: null,
+        profile_url: null, location: null, has_captured_at: false, has_observed_key: false },
+    ]);
+    // acquisition time = the SERVER clock at submission (the client sends none), within this call's window
+    for (const r of records.rows) {
+      const at = new Date(r.observed_at).getTime();
+      expect(at).toBeGreaterThanOrEqual(t0 - 1000);
+      expect(at).toBeLessThanOrEqual(t1 + 1000);
+    }
 
     const run = await loadRun(ORG, runId);
     expect(run).toMatchObject({ status: 'running', next_page_index: 1, pending_page_index: null, pending_granted: null, pages_read: 1 });

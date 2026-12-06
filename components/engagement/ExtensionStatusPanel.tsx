@@ -52,6 +52,8 @@ interface ExtensionStatusPanelProps {
   loading: boolean;
   error: string | null;
   authenticated: boolean;
+  /** CT gap E-3: the extension is signed in, but for ANOTHER company than the active one (authenticated is then false). */
+  signedInForOtherCompany?: boolean;
   orgId?: string | null;
   userLabel?: string | null;
   runtimeId?: string | null;
@@ -156,6 +158,7 @@ export function ExtensionStatusPanel({
   loading,
   error,
   authenticated,
+  signedInForOtherCompany = false,
   orgId,
   userLabel,
   runtimeId,
@@ -208,9 +211,11 @@ export function ExtensionStatusPanel({
   };
   // In the pairing-only view an unreachable extension is usually simply not installed in this browser: say that,
   // neutrally, instead of a red "Disconnected".
+  // CT gap E-3: another company's session is neither "Connected" nor a plain sign-in; reconnecting is the user's choice
+  const otherCompany = !error && !authenticated && signedInForOtherCompany;
   const statusText = error
     ? (pairingOnly ? 'Not detected' : 'Disconnected')
-    : authenticated ? 'Connected' : 'Needs sign-in';
+    : authenticated ? 'Connected' : otherCompany ? 'Signed in for another company' : 'Needs sign-in';
   const statusTone = error
     ? (pairingOnly ? 'bg-slate-100 text-slate-700' : 'bg-red-50 text-red-700')
     : authenticated ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700';
@@ -223,6 +228,8 @@ export function ExtensionStatusPanel({
       ? (pairingOnly
         ? 'The Omnivyra for LinkedIn extension is connected to Omnivyra.'
         : 'The browser extension is connected and ready to manage supported social platforms.')
+      : otherCompany
+        ? 'The extension is signed in to Omnivyra for another company, so it is not working for this company. Press Reconnect extension for this company to connect it here; it then stops working for the other company.'
       : (pairingOnly
         ? 'The extension is installed but not yet connected to Omnivyra. Press Connect extension.'
         : 'The extension is reachable, but it still needs to be authenticated to Omnivyra.');
@@ -247,6 +254,11 @@ export function ExtensionStatusPanel({
                 </>
               ) : authenticated ? (
                 <li>Reload any LinkedIn tab that was open before you connected, so it picks up the connection.</li>
+              ) : otherCompany ? (
+                <>
+                  <li>Press Reconnect extension for this company.</li>
+                  <li>When the status shows Connected, reload any open LinkedIn tabs.</li>
+                </>
               ) : (
                 <>
                   <li>Press Connect extension.</li>
@@ -281,7 +293,7 @@ export function ExtensionStatusPanel({
                 ? 'Connecting…'
                 : authenticated
                   ? 'Reconnect extension'
-                  : 'Connect extension'}
+                  : otherCompany ? 'Reconnect extension for this company' : 'Connect extension'}
             </button>
           )}
           <button
