@@ -133,10 +133,12 @@ export interface ExtensionSessionRevokeControlsProps {
   companyId: string;
   /** canSeeRevokeAdminControls for the selected company (computed by the page). Display only: the server is the authority. */
   isCompanyAdmin: boolean;
+  /** The product chosen when the controls open (default 'both'). The Engagement page opens on LinkedIn Engagement. */
+  defaultProduct?: ExtensionProductChoice;
 }
 
-export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdmin }: ExtensionSessionRevokeControlsProps) {
-  const [product, setProduct] = useState<ExtensionProductChoice>('both');
+export default function ExtensionSessionRevokeControls({ companyId, isCompanyAdmin, defaultProduct = 'both' }: ExtensionSessionRevokeControlsProps) {
+  const [product, setProduct] = useState<ExtensionProductChoice>(defaultProduct);
   const [members, setMembers] = useState<MembersState>({ state: 'loading' });
   const [userId, setUserId] = useState('');
   const [pending, setPending] = useState<Pending | null>(null);        // the confirmation dialog
