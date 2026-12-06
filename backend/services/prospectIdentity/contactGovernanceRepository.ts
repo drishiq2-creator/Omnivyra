@@ -22,7 +22,7 @@
 
 import { ownedDbTable } from '../../db/writeOwner';
 import { normalizeEmail, normalizePhone } from '../identityResolutionService';
-import { ALL_CHANNELS, type GovernanceChannel, type GovernanceRecord, type GovernanceType } from './contactGovernance';
+import { ALL_CHANNELS, governingChannels, type GovernanceChannel, type GovernanceRecord, type GovernanceType } from './contactGovernance';
 import { sendAlert, AlertSeverity, AlertType } from '../../../lib/observability/alerts';
 
 export interface GovernanceLookup {
@@ -137,7 +137,8 @@ export async function loadTenantGovernanceRecords(
   if (!organizationId || !String(organizationId).trim()) {
     throw new Error('loadTenantGovernanceRecords: organizationId is required — governance is never read without a tenant');
   }
-  const wanted = [...new Set([...channels.filter((c) => c && String(c).trim()), ALL_CHANNELS])];
+  // D7 F-6: each asked channel brings the channels that govern it (whatsapp <- phone), via governingChannels.
+  const wanted = [...new Set([...channels.filter((c) => c && String(c).trim()).flatMap(governingChannels), ALL_CHANNELS])];
   if (wanted.length === 1) return { ok: true, records: [] };   // only the wildcard: no channel asked for
 
   // A THROW is a failure like any other, reported rather than propagated: the
@@ -215,7 +216,7 @@ export async function loadGovernanceRecords(lookup: GovernanceLookup): Promise<G
     .select('id, organization_id, person_id, target_normalized, channel, governance_type, effective_from, effective_until, revoked_at, purpose_scope')
     .eq('organization_id', organizationId)          // TENANT FIRST, always
     .is('revoked_at', null)
-    .in('channel', [channel, ALL_CHANNELS]);
+    .in('channel', governingChannels(channel));   // D7 F-6: [channel, implied (whatsapp <- phone), '*']
 
   const collected: GovernanceRecord[] = [];
   const seen = new Set<string>();
