@@ -83,7 +83,7 @@ describe('F-2 - a column whose values contain opt-out words', () => {
     expect(blocks[0].message).toBe(MSG('Marketing status', 'No consent'));
   });
 
-  it.each(['Opted-Out', 'opt out', 'DNC', 'do not mail', 'Blacklisted', 'suppressed', 'Bounced'])('one cell "%s" among free text is enough', (v) => {
+  it.each(['Opted-Out', 'opt out', 'DNC', 'do not mail', 'Blacklisted', 'suppressed', 'Bounced', 'Cleaned', 'No consent'])('one cell "%s" among free text is enough', (v) => {
     const p = csv('Email,Notes', 'a@x.com,met at expo', 'b@x.com,call back', `c@x.com,${v}`, 'd@x.com,vip');
     expect(contactPreferenceBlocks(p, { Email: 'email', Notes: null }).map((b) => b.reason)).toEqual(['status_values']);
   });
