@@ -82,7 +82,9 @@ type FetchLike = (url: string, init: RequestInit) => Promise<{ status: number; j
  * become outcome_unknown - never an exception that a caller would show as "failed, try again".
  */
 export async function sendReplyRequest(body: unknown, fetchImpl?: FetchLike): Promise<ReplyRequestResult> {
-  const doFetch: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init) as unknown as ReturnType<FetchLike>);
+  // SSRF guard (check-outbound-ssrf): the default transport calls fetch with the same-origin CONSTANT path, never a
+  // variable URL - this helper only ever POSTs /api/engagement/reply.
+  const doFetch: FetchLike = fetchImpl ?? ((_url, init) => fetch('/api/engagement/reply', init) as unknown as ReturnType<FetchLike>);
   let res: { status: number; json: () => Promise<unknown> };
   try {
     res = await doFetch('/api/engagement/reply', {
