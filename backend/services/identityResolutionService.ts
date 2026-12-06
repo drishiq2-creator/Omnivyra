@@ -136,13 +136,14 @@ const comparableName = (v?: string | null): string | null => {
 function findIdentityConflict(
   person: UnifiedPersonRow,
   matchedBy: IdentityResolutionResult['matchedBy'],
-  incoming: { email: string | null; phone: string | null; phoneAlternates?: readonly string[]; fullName: string | null },
+  incoming: { email: string | null; phone: string | null; fullName: string | null },
 ): IdentityConflictError | null {
   if (matchedBy === 'external_keys') {
+    // (A person stored under an alternate phone form is found by the PHONE
+    // stage first - findExistingPerson tries every exact form - so this branch
+    // never sees the two forms of one input as a contradiction.)
     const emailDiffers = Boolean(incoming.email && person.primary_email && incoming.email !== person.primary_email);
-    // Two exact forms of the SAME input are the same phone, not a contradiction.
-    const samePhone = (stored: string) => stored === incoming.phone || (incoming.phoneAlternates ?? []).includes(stored);
-    const phoneDiffers = Boolean(incoming.phone && person.primary_phone && !samePhone(person.primary_phone));
+    const phoneDiffers = Boolean(incoming.phone && person.primary_phone && incoming.phone !== person.primary_phone);
     if (emailDiffers || phoneDiffers) {
       return new IdentityConflictError('external_key_contact_mismatch', person.id, 'external_keys');
     }
@@ -489,7 +490,7 @@ export async function resolveUnifiedPerson(input: IdentityResolutionInput): Prom
   const externalKeys = cleanExternalKeys(input.externalKeys);
 
   const guard = input.conflictGuard
-    ? { email, phone, phoneAlternates, fullName: input.conflictGuard.fullName ?? null }
+    ? { email, phone, fullName: input.conflictGuard.fullName ?? null }
     : null;
 
   const found = await findExistingPerson(input.companyId, email, phone, externalKeys, phoneAlternates);
