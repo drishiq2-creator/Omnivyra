@@ -11,11 +11,18 @@
  *   F-5 the admin controls follow the server's role set exactly (revoke.ts ADMIN_ROLES);
  *   F-6 the member picker lists active members only;
  *   F-7 revoked_before is shown in local time with the zone; the ISO value is the title.
+ *
+ * UAT-23/24 (2026-12-06, Agent C): the revoke controls and the carry-over left the OPERATIONAL page
+ * (/prospects/salesnav) for /settings/integrations/sales-navigator. F-1 now pins that the operational page has NO
+ * revoke control in any gate state; the F-5 role-set unit tests are unchanged, its page cases now pin that no role
+ * sees revoke controls on the operational page. Follow-up 2026-12-06: the re-hosted pins live in
+ * snuxSettingsSalesNavPins.dom.test.tsx - F-1 reachable in every gate state on the settings page, F-4 (the carry-over
+ * outside the per-company key) on the settings ROUTE, F-5 page cases on the settings route.
  */
 import React from 'react';
 import { readFileSync } from 'fs';
 import path from 'path';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
@@ -43,7 +50,6 @@ const client = require('../../../components/prospects/salesnav/extensionSessionR
 /* eslint-enable @typescript-eslint/no-var-requires */
 
 const A = '11111111-2222-4333-8444-555555555555';
-const B = '22222222-2222-4333-8444-555555555555';
 const BOB = 'bbbbbbbb-2222-4333-8444-555555555555';
 const TS = '2026-12-03T10:15:00.000Z';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
@@ -71,33 +77,23 @@ function serve(setupBody: unknown, revoke: unknown = json(200, { success: true, 
   });
 }
 
-describe('F-1: revoke is reachable whatever the gate says', () => {
+describe('F-1 (UAT-23/24): the operational page carries NO revoke control in any gate state (they live on the settings page)', () => {
   it.each([
     ['open gate', OPEN],
     ['gate closed for another reason', { allowed: false, reason: 'tenant_flag_off' }],
-  ])('%s: the revoke controls are shown once, and the open-gate flow is unchanged', async (_n, gate) => {
+    ['legal stop', LEGAL_STOP],
+  ])('%s: no revoke control, no Extension sessions section, no readiness-panel revocation row; the settings link is there', async (_n, gate) => {
     serve(setup(gate));
-    render(<SalesNavExtract companyId={A} />);
-    const section = await screen.findByTestId('extension-sessions');
-    expect(within(section).getByTestId('revoke-self')).toBeInTheDocument();
-    expect(screen.getAllByTestId('revoke-self')).toHaveLength(1);
-    if (gate.allowed) {
-      expect(screen.getByTestId('pair-extension')).toBeInTheDocument();        // control: the open-gate layout is intact
-      expect(screen.getByRole('button', { name: 'Extract' })).toBeInTheDocument();
-    }
-  });
-  it('CONTROL legal stop: the controls are in the readiness panel, once, and the extra section is not rendered', async () => {
-    serve(setup(LEGAL_STOP));
-    render(<SalesNavExtract companyId={A} />);
-    const row = await screen.findByTestId('readiness-revocation');
-    expect(within(row).getByTestId('revoke-self')).toBeInTheDocument();
-    expect(screen.getAllByTestId('revoke-self')).toHaveLength(1);
-    expect(screen.queryByTestId('extension-sessions')).toBeNull();
-  });
-  it('admin flag reaches the open-gate section', async () => {
-    serve(setup(OPEN));
     render(<SalesNavExtract companyId={A} isCompanyAdmin />);
-    expect(within(await screen.findByTestId('extension-sessions')).getByTestId('revoke-admin')).toBeInTheDocument();
+    await screen.findByTestId('request-form');
+    expect(screen.getByTestId('sn-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator');
+    expect(screen.queryByTestId('revoke-self')).toBeNull();
+    expect(screen.queryByTestId('revoke-admin')).toBeNull();
+    expect(screen.queryByTestId('extension-sessions')).toBeNull();
+    expect(screen.queryByTestId('readiness-revocation')).toBeNull();
+    expect(revokeCalls()).toHaveLength(0);
+    // control: the open-gate layout is intact (UAT-17: the sign-in is a link to the settings page, not a pair button)
+    if (gate.allowed) expect(screen.getByTestId('connect-extension-link')).toBeInTheDocument();
   });
 });
 
@@ -135,56 +131,9 @@ describe('F-3: success needs success === true', () => {
   });
 });
 
-describe('F-4: a revoke in flight across a company switch', () => {
-  const companies = [{ company_id: A, name: 'Acme' }, { company_id: B, name: 'Beta' }];
-  const REVOKED = json(200, { success: true, scope: 'self', revoked_before: TS });
-  async function startThenMaybeSwitch(switchCompany: boolean, answer: unknown = REVOKED) {
-    let release: (v: unknown) => void = () => {};
-    serve(setup(OPEN), () => new Promise((r) => { release = r; }));
-    mockCompany = { selectedCompanyId: A, companies, userRole: 'CONTENT_CREATOR', isAdmin: false };
-    const view = render(<SalesNavPage />);
-    fireEvent.click(await screen.findByTestId('revoke-self'));
-    fireEvent.click(within(await screen.findByRole('dialog')).getByTestId('revoke-confirm'));
-    await waitFor(() => expect(revokeCalls()).toHaveLength(1));
-    if (switchCompany) {
-      mockCompany = { ...mockCompany, selectedCompanyId: B };
-      view.rerender(<SalesNavPage />);
-      await screen.findByTestId('revoke-self');                          // B's controls are mounted
-    }
-    await act(async () => { release(answer); });
-  }
-  it("the result is shown labelled with the ORIGINAL company, and B's controls show no result", async () => {
-    await startThenMaybeSwitch(true);
-    const note = await screen.findByTestId('revoke-carried');
-    expect(note).toHaveTextContent('Revocation for Acme:');
-    expect(note).toHaveTextContent('Done. Your Sales Navigator and LinkedIn Engagement extension sessions in this company were revoked.');
-    expect(note).not.toHaveTextContent('Beta');
-    expect(screen.queryByTestId('revoke-result')).toBeNull();
-    expect(note).not.toHaveTextContent('safe to repeat');                 // control for the unknown case below
-    fireEvent.click(within(note).getByRole('button', { name: 'Dismiss' }));
-    expect(screen.queryByTestId('revoke-carried')).toBeNull();
-  });
-  it('G delta-1: a carried UNKNOWN result says exactly how to retry, labelled with its company', async () => {
-    await startThenMaybeSwitch(true, json(503, { error: 'Network unreachable' }));
-    const note = await screen.findByTestId('revoke-carried');
-    expect(note).toHaveAttribute('role', 'alert');
-    expect(note).toHaveTextContent('Revocation for Acme:');
-    expect(note).toHaveTextContent('state is unknown');
-    expect(note).toHaveTextContent('To retry, select Acme again and repeat the revocation; it is safe to repeat.');
-    expect(note).not.toHaveTextContent(/Done\./);
-  });
-  it('CONTROL a carried REFUSAL (403) has no retry instruction', async () => {
-    await startThenMaybeSwitch(true, json(403, { error: 'Tenant access denied', code: 'NOT_A_MEMBER' }));
-    const note = await screen.findByTestId('revoke-carried');
-    expect(note).toHaveTextContent('Nothing was revoked.');
-    expect(note).not.toHaveTextContent('safe to repeat');
-  });
-  it('CONTROL no switch: the result is shown in the controls, nothing is carried', async () => {
-    await startThenMaybeSwitch(false);
-    expect(await screen.findByTestId('revoke-result')).toHaveTextContent('Done.');
-    expect(screen.queryByTestId('revoke-carried')).toBeNull();
-  });
-});
+// F-4 (a revoke in flight across a company switch, labelled with ITS company; unknown -> how to retry; refusal -> no
+// retry; no switch -> nothing carried) moved to snuxSettingsSalesNavPins.dom.test.tsx, on the settings ROUTE, where the
+// carry-over now lives outside the per-company key.
 
 // G delta-1 F5-a: the role SET equals the server's, but a legacy platform super-admin session gets a SYNTHETIC
 // SUPER_ADMIN for every company (company-profile mode=list legacy branch; CompanyContext user.userId
@@ -204,24 +153,17 @@ describe("F-5: the admin controls follow the server's role set (a synthetic lega
   it.each(['COMPANY_ADMIN', 'ADMIN', 'SUPER_ADMIN'])('%s is an admin', (r) => expect(client.isRevokeAdminRole(r)).toBe(true));
   it.each(['CONTENT_CREATOR', 'VIEW_ONLY', 'admin', '', null, undefined])('CONTROL %p is not', (r) => expect(client.isRevokeAdminRole(r)).toBe(false));
   it.each([
-    ['ADMIN (isAdmin false in the context)', 'ADMIN', false, true],
-    ['CONTROL CONTENT_CREATOR', 'CONTENT_CREATOR', false, false],
-  ])('page: %s', async (_n, userRole, isAdmin, shown) => {
+    ['ADMIN', { userRole: 'ADMIN', isAdmin: false }],
+    ['CONTENT_CREATOR', { userRole: 'CONTENT_CREATOR', isAdmin: false }],
+    ['legacy platform super-admin', { userRole: 'SUPER_ADMIN', isAdmin: true, user: { userId: 'legacy_super_admin' } }],
+    ['a real SUPER_ADMIN member', { userRole: 'SUPER_ADMIN', isAdmin: true, user: { userId: 'aaaaaaaa-2222-4333-8444-555555555555' } }],
+  ])('operational page (UAT-23/24): %s sees no revoke control - admin or not, they are on the settings page', async (_n, ctx) => {
     serve(setup(OPEN));
-    mockCompany = { selectedCompanyId: A, companies: [], userRole, isAdmin };
+    mockCompany = { selectedCompanyId: A, companies: [], ...ctx };
     render(<SalesNavPage />);
-    await screen.findByTestId('revoke-self');
-    expect(!!screen.queryByTestId('revoke-admin')).toBe(shown);
-  });
-  it.each([
-    ['legacy platform super-admin (synthetic SUPER_ADMIN): hidden', 'legacy_super_admin', false],
-    ['CONTROL a real member whose role is SUPER_ADMIN: shown', 'aaaaaaaa-2222-4333-8444-555555555555', true],
-  ])('page: %s', async (_n, userId, shown) => {
-    serve(setup(OPEN));
-    mockCompany = { selectedCompanyId: A, companies: [], userRole: 'SUPER_ADMIN', isAdmin: true, user: { userId } };
-    render(<SalesNavPage />);
-    await screen.findByTestId('revoke-self');
-    expect(!!screen.queryByTestId('revoke-admin')).toBe(shown);
+    await screen.findByTestId('request-form');
+    expect(screen.queryByTestId('revoke-self')).toBeNull();
+    expect(screen.queryByTestId('revoke-admin')).toBeNull();
   });
   it.each([
     [{ userRole: 'SUPER_ADMIN', userId: 'legacy_super_admin' }, false],

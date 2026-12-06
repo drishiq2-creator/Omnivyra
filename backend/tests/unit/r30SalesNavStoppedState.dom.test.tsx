@@ -13,7 +13,7 @@
  *     file check left out.
  */
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
@@ -46,13 +46,21 @@ describe('Sales Navigator page under the legal stop', () => {
     ['not yet acknowledged', { acked: false }],
     ['acknowledged', { acked: true }],
     ['ack unreadable', { acked: null }],
-  ])('%s: the stopped state, NO Accept; the list field is shown but Extract stays DISABLED and nothing is posted', async (_label, over) => {
+  ])('%s: NOT READY with provider authorisation named, NO Accept; the list field is shown but Extract stays DISABLED and nothing is posted', async (_label, over) => {
     // integration 2026-12-04 (owner): the page always shows the whole workflow - the field is visible, submit is
-    // disabled with the legal stop named, and the SERVER refuses anyway (snCompleteWorkflowPage.dom.test.tsx)
+    // disabled with the legal stop named, and the SERVER refuses anyway (snCompleteWorkflowPage.dom.test.tsx).
+    // UAT-23/24 (2026-12-06): the operational page says "not ready" in its readiness summary, names provider
+    // authorisation, and links to the settings page.
+    // G review F3 (2026-12-06): under the legal stop the OPERATIONAL page says what is unavailable and offers the supported import route (SalesNavStoppedState, R30 P0-1)
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ ...over, ...LEGAL })));
     render(<SalesNavExtract companyId={COMPANY} />);
+    const summary = await screen.findByTestId('sn-readiness-summary');
     expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
     expect(screen.getByText('Direct Sales Navigator extraction is not available')).toBeInTheDocument();
+    expect(screen.getByTestId('salesnav-stopped')).toHaveTextContent(/does not currently read, extract or sync leads/);
+    await waitFor(() => expect(summary).toHaveAttribute('data-state', 'not_ready'));
+    expect(screen.getByTestId('sn-prereq-provider_authorisation')).toBeInTheDocument();
+    expect(screen.getByTestId('sn-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator');
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(screen.queryByTestId('ack-text')).toBeNull();
@@ -88,6 +96,12 @@ describe('Sales Navigator page under the legal stop', () => {
 });
 
 describe('SalesNavStoppedState copy', () => {
+  it('G N2: the sign-in note links to the ONE sign-in on the settings page (no "on this page")', () => {
+    render(<SalesNavStoppedState importEnabled={false} />);
+    const note = screen.getByTestId('salesnav-extension-note');
+    expect(note.querySelector('a')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-browser-extension');
+    expect(note).not.toHaveTextContent(/on this page/);
+  });
   it('links to the import wizard when the import page is enabled', () => {
     render(<SalesNavStoppedState importEnabled />);
     expect(screen.getByRole('link', { name: 'Import prospects from a file' })).toHaveAttribute('href', '/prospects/import');

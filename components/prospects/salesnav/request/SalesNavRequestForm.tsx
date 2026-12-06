@@ -49,7 +49,7 @@ export function validateListUrl(raw: string): { ok: true; kind: SalesNavUrlKind 
 
 const UNCHECKED = "We couldn't check whether your account can submit a list right now.";
 
-export default function SalesNavRequestForm({ eligibility, starting, onSubmit, onCheckAgain, checking, hardStops = [] }: {
+export default function SalesNavRequestForm({ eligibility, starting, onSubmit, onCheckAgain, checking, hardStops = [], readinessShownAbove = false }: {
   eligibility: SalesNavEligibility | undefined;
   starting: boolean;
   onSubmit: (url: string) => void;
@@ -60,6 +60,13 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
    * stop; an incomplete onboarding checklist). Each is shown in the unmet list. The server still refuses on its own.
    */
   hardStops?: readonly string[];
+  /**
+   * Owner 2026-12-06: the operational page's Readiness section above already names every open prerequisite (with who
+   * acts and the next action). Then this form does not list the blockers again (no box, no per-blocker bullets); its
+   * unmet list keeps the hard stops (which point to Readiness) and the link. A readiness that could not be read keeps
+   * the "couldn't check" box - there is nothing above to point to.
+   */
+  readinessShownAbove?: boolean;
 }) {
   const [url, setUrl] = useState('');
   const [reviewing, setReviewing] = useState(false);
@@ -74,7 +81,12 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
   const urlOk = !!parsed && parsed.ok === true;
   const allowance = eligibility?.allowance ?? null;
   const refusal = allowance && typeof allowance.refusal === 'string' && allowance.refusal ? allowanceRefusalText(allowance.refusal) : null;
-  const unmet = gatesOpen && urlOk ? [] : unmetPrerequisites({ hardStops, readable: !!readiness, blockers, urlOk });
+  const compact = readinessShownAbove && !!readiness;
+  // G F1: a READ FAILURE of the account (identity / membership / subscription unreadable) is "temporarily
+  // unavailable", never rendered as the absence "no eligible account" (backend accountRefusal: *_unreadable).
+  const accountUnreadable = eligibility?.signals?.providerIdentity === 'unreadable'
+    || /_unreadable$/.test(String(readiness?.account?.refusal ?? ''));
+  const unmet = gatesOpen && urlOk ? [] : unmetPrerequisites({ hardStops, readable: !!readiness, blockers: compact ? [] : blockers, urlOk });
   const disabledReason = unmet.length ? `Submit is unavailable until: ${unmet.length} prerequisite${unmet.length > 1 ? 's are' : ' is'} met.` : '';
 
   const engineStates = (readiness?.states ?? []).filter((s) => s.startsWith('chrome_') || s.startsWith('managed_browser_')) as RequestReadinessStateCode[];
@@ -116,9 +128,9 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
                 {typeof allowance.companyCap === 'number' && typeof allowance.companyRemaining === 'number'
                   ? ` (company: ${allowance.companyRemaining} of ${allowance.companyCap} left)` : ''}
               </span>
-            ) : readiness && eligibility?.signals?.providerIdentity !== 'bound'
-              ? <span data-allowance="no_account">Set per connected Sales Navigator account: connect your account to see it.</span>
-              : <span data-allowance="unreadable">Unknown (couldn&apos;t check) - never assumed</span>}
+            ) : readiness && !accountUnreadable && (eligibility?.signals?.providerIdentity !== 'bound' || !readiness.account.eligible)
+              ? <span data-allowance="no_account">0 today: no eligible Sales Navigator account is connected for you. The allowance is set per eligible connected account.</span>
+              : <span data-allowance="unreadable">Temporarily unavailable: Omnivyra could not read it right now (never assumed). Press &quot;Check again&quot;.</span>}
           </dd>
         </div>
         <div>
@@ -138,7 +150,7 @@ export default function SalesNavRequestForm({ eligibility, starting, onSubmit, o
         </div>
       </dl>
 
-      {(!readiness || blockers.length > 0) && (
+      {(!readiness || (blockers.length > 0 && !compact)) && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-3" data-testid="submit-blockers">
           <p className="text-sm font-semibold text-amber-900">Before you can submit</p>
           {!readiness ? <p className="text-sm text-amber-900">{UNCHECKED}</p> : (

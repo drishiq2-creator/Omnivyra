@@ -18,7 +18,7 @@ jest.mock('@/hooks/useExtensionBridge', () => ({
   requestProductExtensionStatus: jest.fn(async () => ({ detected: false })),
   probeProductWithRetry: jest.fn(async () => ({ detected: false })),
 }));
-jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+jest.mock('../../../components/prospects/salesnav/request/SalesNavReadinessSummary', () => ({
   __esModule: true, default: () => null,
 }));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -60,7 +60,7 @@ it('the recent runs are listed newest first (the server\'s order) and any one ca
   const list = await screen.findByTestId('recent-runs');
   const rows = within(list).getAllByTestId(/^recent-run-/);
   expect(rows.map((r) => r.getAttribute('data-testid'))).toEqual(['recent-run-run-b', 'recent-run-run-a']);
-  expect(rows[0]).toHaveTextContent('42 imported');
+  expect(rows[0]).toHaveTextContent('42 accepted');               // UAT-24: accepted / duplicates / rejected per run (snOperationalPage)
   expect(screen.queryByTestId('run-panel')).toBeNull();                  // CONTROL: nothing open -> nothing auto-monitored
   fireEvent.click(within(rows[1]).getByRole('button', { name: 'Monitor' }));
   expect(await screen.findByTestId('run-panel')).toBeInTheDocument();

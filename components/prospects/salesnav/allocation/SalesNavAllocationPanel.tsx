@@ -15,14 +15,14 @@ type View = { company: { cap: number | null; usedToday: number | null; entitleme
   accounts: Account[] };
 
 const API = '/api/salesnav/allocation';
-const ERROR_TEXT: Record<string, string> = {
+export const ERROR_TEXT: Record<string, string> = {
   OUT_OF_BOUNDS: 'That allocation is above the policy maximum or the company entitlement (or not a whole number).',
   COMPANY_NOT_ENTITLED: 'Your company has no Sales Navigator entitlement yet. Ask your Omnivyra Super Admin to set it first.',
   NOT_OWNED: 'That account is not linked to this company.',
   FORBIDDEN: 'Only a company administrator of this company can change allocations.',
   ALLOWANCE_ADMIN_REQUIRED: 'Only a company administrator of this company can change allocations.',
 };
-const REFUSAL_TEXT: Record<string, string> = {
+export const REFUSAL_TEXT: Record<string, string> = {
   account_suspended: 'suspended by your company', not_eligible: 'no seat on record', eligibility_expired: 'seat record expired',
   company_not_entitled: 'company not entitled', company_suspended: 'company suspended', not_owner: 'not this company\'s account',
   attestation_agreement_lapsed: 'Seat attestation paused: the company\'s Sales Navigator agreement must be accepted again.',
@@ -76,7 +76,9 @@ export default function SalesNavAllocationPanel({ companyId, isCompanyAdmin }: {
       {open && view && (
         <>
           <p className="text-sm text-gray-700" data-testid="allocation-company">
-            {`Company cap today: ${view.company.cap ?? 'unknown'} (${view.company.usedToday ?? 'unknown'} used). `}
+            {/* SNUX-B (UAT-21/22): never "unknown" - no linked accounts says why it is 0; an unreadable figure says so */}
+            {view.company.cap !== null ? `Company cap today: ${view.company.cap} (${view.company.usedToday ?? 'temporarily unavailable'} used). `
+              : view.accounts.length === 0 ? 'Company allowance today: 0 (no eligible linked accounts). ' : 'Company allowance today: temporarily unavailable. '}
             {view.company.entitlementDaily === null ? 'Entitlement: not set. ' : `Entitlement: ${view.company.entitlementDaily} per day. `}
             {`Policy: default ${view.company.policyDefault}, max ${view.company.policyMax} per account.`}
           </p>
@@ -87,8 +89,8 @@ export default function SalesNavAllocationPanel({ companyId, isCompanyAdmin }: {
                   <span className="text-gray-800">{a.label}</span>
                   <span className="text-gray-600">{a.state}{a.suspended ? ' · Suspended' : ''}</span>
                   <span className="text-gray-700">
-                    {a.refusal ? `0 today: ${REFUSAL_TEXT[a.refusal] ?? a.refusal}` : a.allowance === null ? 'today: unknown'
-                      : `${a.usedToday ?? 'unknown'} of ${a.allowance} used today`}
+                    {a.refusal ? `0 today: ${REFUSAL_TEXT[a.refusal] ?? a.refusal}` : a.allowance === null ? "today's figures temporarily unavailable"
+                      : `${a.usedToday ?? 'temporarily unavailable'} of ${a.allowance} used today`}
                   </span>
                   <label className="flex items-center gap-1 text-gray-700">Daily allocation
                     <input type="number" min={0} max={view.company.policyMax} value={draft[a.accountKey] ?? ''} placeholder={`default ${view.company.policyDefault}`}
