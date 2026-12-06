@@ -284,6 +284,9 @@ describe('provider authorisation is a SEPARATE prerequisite (never implied by se
     expect(p).toHaveTextContent(/LinkedIn/);
     expect(p).toHaveTextContent(/Omnivyra legal/i);
     expect(p).toHaveTextContent(/seat evidence and account ownership are not provider authorisation/i);
+    // owner 2026-12-06: one line here; the full explanation lives once in the settings page's Provider section
+    expect(screen.getByTestId('sn-provider-authorisation-link')).toHaveAttribute('href', '#sn-provider');
+    expect(p.textContent!.length).toBeLessThan(260);
     a.unmount();
     serve({ allocation: json(200, view()), setup: json(200, setup({ providerAuthorisation: { extension: true, playwright: false } })), users: json(200, USERS) });
     const b = admin();

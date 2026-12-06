@@ -384,7 +384,7 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
   const providerBody = setup.s === 'loading' ? 'Checking LinkedIn provider authorisation...'
     : cleared === null ? 'LinkedIn provider authorisation could not be checked right now.'
       : cleared ? `LinkedIn provider authorisation: cleared for ${[pa?.extension ? 'the Chrome extension' : null, pa?.playwright ? 'Omnivyra\'s managed browser' : null].filter(Boolean).join(' and ')}.`
-        : 'Outstanding prerequisite: LinkedIn\'s authorisation for automated Sales Navigator access is not cleared. Responsible: LinkedIn (external provider), with Omnivyra legal. Until it is cleared no account runs, whatever its seat evidence or allocation.';
+        : 'Outstanding: LinkedIn provider authorisation (LinkedIn, with Omnivyra legal). No account runs until it is cleared, whatever its seat evidence or allocation.';
 
   return (
     <section className="space-y-4 rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="sn-accounts-panel">
@@ -400,7 +400,8 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
 
       <div className="rounded-xl border border-gray-200 p-3 text-sm" data-testid="sn-provider-authorisation">
         <p className={cleared === false ? 'text-amber-800' : 'text-gray-700'}>{providerBody}</p>
-        <p className="mt-1 text-xs text-gray-500">Seat evidence and account ownership are not provider authorisation.</p>
+        <p className="mt-1 text-xs text-gray-500">Seat evidence and account ownership are not provider authorisation.{' '}
+          <a href="#sn-provider" className="text-purple-700 underline" data-testid="sn-provider-authorisation-link">Details and who acts</a></p>
       </div>
 
       <div>
