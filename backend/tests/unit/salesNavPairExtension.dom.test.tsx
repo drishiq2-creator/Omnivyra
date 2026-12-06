@@ -1,9 +1,13 @@
 /**
  * @jest-environment jsdom
  *
- * Review 2 S4-10: the Sales Navigator page can sign in (pair) the Omnivyra SALES NAVIGATOR extension - the claim code
- * is addressed to product 'salesnav' and only that package's reply counts. Pairing starts nothing: no run, no read.
- * Under the legal stop the page shows only the stopped state (no pairing either).
+ * Review 2 S4-10: the Omnivyra SALES NAVIGATOR extension is signed in (paired) with a claim code addressed to product
+ * 'salesnav'; only that package's reply counts; pairing starts nothing.
+ *
+ * Follow-up 2026-12-06 (UAT-17, ONE sign-in action): the operational page (/prospects/salesnav) holds NO pairing control.
+ * It links to the settings page's one sign-in (/settings/integrations/sales-navigator#sn-browser-extension). The pairing
+ * pins that were here (salesnav-addressed claim code, combined / engagement replies ignored, refusal = alert, nothing
+ * started, /setup re-read after a success) moved to snuxSettingsSalesNavPins.dom.test.tsx, on that one sign-in.
  */
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -40,40 +44,30 @@ afterEach(() => { (window.postMessage as any).mockRestore?.(); });
 const claims = () => posted.filter((m) => m?.type === 'OMNIVYRA_CLAIM_CODE');
 const reply = (data: unknown) => act(async () => { window.dispatchEvent(new MessageEvent('message', { data, source: window })); });
 
-describe('pairing the Sales Navigator extension from the Sales Navigator page', () => {
-  it('posts a claim code ADDRESSED to salesnav; a combined / engagement reply is ignored; the salesnav reply signs in; NO run is started', async () => {
-    mockApiFetch.mockResolvedValueOnce(json(200, setup())).mockResolvedValueOnce(json(200, setup()));
+describe('the operational page holds NO pairing control (UAT-17) - it links to the settings sign-in', () => {
+  it('an unconnected account: the link to #sn-browser-extension, no pair button, and nothing is redeemed', async () => {
+    mockApiFetch.mockResolvedValue(json(200, setup()));
     render(<SalesNavExtract companyId={COMPANY} />);
-    fireEvent.click(await screen.findByTestId('pair-extension'));
-    await waitFor(() => expect(claims()).toHaveLength(1));
-    expect(claims()[0]).toEqual({ type: 'OMNIVYRA_CLAIM_CODE', product: 'salesnav', data: { claim_code: 'CLAIM-1' } });
-    expect((global as any).fetch).toHaveBeenCalledWith('/api/extension/bootstrap', expect.objectContaining({ method: 'POST', body: JSON.stringify({ organization_id: COMPANY }) }));
-    await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'combined', data: { success: true } });
-    await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'linkedin_engagement', data: { success: true } });
-    expect(screen.queryByRole('status')).toBeNull();                       // still waiting for THE salesnav reply
-    await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'salesnav', data: { success: true } });
-    expect(await screen.findByRole('status')).toHaveTextContent('Sales Navigator extension is signed in');
-    // pairing started nothing: the only API calls are the two setup reads (no POST /runs)
-    await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(2));
-    expect(mockApiFetch.mock.calls.map((c) => c[0]).every((u: string) => u.startsWith('/api/salesnav/setup'))).toBe(true);
-  });
-  it('a refused redemption says so (alert), and nothing is started', async () => {
-    mockApiFetch.mockResolvedValueOnce(json(200, setup()));
-    render(<SalesNavExtract companyId={COMPANY} />);
-    fireEvent.click(await screen.findByTestId('pair-extension'));
-    await waitFor(() => expect(claims()).toHaveLength(1));
-    await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'salesnav', data: { success: false } });
-    expect(await screen.findByText(/couldn't sign in/)).toHaveAttribute('role', 'alert');
-    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+    const link = await screen.findByTestId('connect-extension-link');
+    expect(link).toHaveTextContent('Connect the extension in Sales Navigator settings');
+    expect(link).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-browser-extension');
+    expect(screen.queryByTestId('pair-extension')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Sign in the Sales Navigator extension/ })).toBeNull();
+    fireEvent.click(link);
+    expect(claims()).toHaveLength(0);
+    expect((global as any).fetch).not.toHaveBeenCalled();                   // no /api/extension/bootstrap
+    await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'salesnav', data: { success: true } });   // a stray reply changes nothing
+    expect(screen.queryByRole('status')).toBeNull();
   });
   // Owner 2026-12-01: under the LEGAL stop the setup panel's pairing (`pair-extension`) stays absent; the readiness
   // panel offers Omnivyra sign-in instead (r31SalesNavReadinessPanel.dom.test.tsx). The only message the page posts
   // by itself under the stop is the read-only status request addressed to salesnav - never a claim code.
-  it('control: a connected account shows no pairing button; under the LEGAL stop the setup pairing is absent and nothing is redeemed unasked', async () => {
+  it('control: a connected account shows no pairing button and no link; under the LEGAL stop there is no pairing and nothing is redeemed unasked', async () => {
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ bound: true })));
     const { unmount } = render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByTestId('connection')).toHaveTextContent('connected');
     expect(screen.queryByTestId('pair-extension')).toBeNull();
+    expect(screen.queryByTestId('connect-extension-link')).toBeNull();
     unmount();
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ gate: { allowed: false, reason: 'legal_not_cleared' } })));
     render(<SalesNavExtract companyId={COMPANY} />);

@@ -21,13 +21,13 @@ jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (S
     ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
 // integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
 // checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
-jest.mock('../../../components/prospects/salesnav/onboarding/SalesNavOnboardingChecklist', () => ({
+jest.mock('../../../components/prospects/salesnav/request/SalesNavReadinessSummary', () => ({
   __esModule: true,
   default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const R = require('react');
     R.useEffect(() => { onSubmissionChange?.(true); }, [onSubmissionChange]);
-    return R.createElement('div', { 'data-testid': 'sn-onboarding' });
+    return R.createElement('div', { 'data-testid': 'sn-readiness-summary' });
   },
 }));
 
@@ -46,22 +46,19 @@ const RUN = { runId: 'run-1', transport: 'extension', urlKind: 'lead_list', stat
 beforeEach(() => mockApiFetch.mockReset());
 
 describe('SalesNavExtract', () => {
-  it('shows the EXACT acknowledgement text and records acceptance with the SHOWN version + hash', async () => {
-    mockApiFetch
-      .mockResolvedValueOnce(json(200, setup({ acked: false, gate: { allowed: false, reason: 'ack_missing' } })))
-      .mockResolvedValueOnce(json(200, {}))                                    // POST /ack
-      .mockResolvedValueOnce(json(200, setup()));                              // setup again
+  // Follow-up 2026-12-06: the notice is read and accepted in the settings page's Customer agreement section (the
+  // exact text, the checkbox, the SHOWN version + hash: snuxSettingsSalesNavPins.dom.test.tsx). Here it is a named
+  // prerequisite with a link, and nothing is posted.
+  it('the LinkedIn notice is named with a link to #sn-customer-agreement; no text, checkbox or Accept; nothing is posted', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ acked: false, gate: { allowed: false, reason: 'ack_missing' } })));
     render(<SalesNavExtract companyId={COMPANY} />);
-    expect(await screen.findByTestId('ack-text')).toHaveTextContent('PLACEHOLDER - pending legal review');
-    const accept = screen.getByRole('button', { name: 'Accept' });
-    expect(accept).toBeDisabled();                                             // not without the checkbox
-    fireEvent.click(screen.getByRole('checkbox'));
-    fireEvent.click(accept);
-    await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(3));
-    const [url, init] = mockApiFetch.mock.calls[1];
-    expect(url).toBe(`/api/salesnav/ack?companyId=${COMPANY}`);
-    expect(JSON.parse(init.body)).toEqual({ transport: 'extension', shownVersion: ACK.version, shownTextSha256: ACK.textSha256 });
-    expect(await screen.findByRole('button', { name: 'Extract' })).toBeInTheDocument();
+    const needed = await screen.findByTestId('ack-needed');
+    expect(needed).toHaveTextContent('has not been accepted');
+    expect(screen.getByTestId('ack-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-customer-agreement');
+    expect(screen.queryByTestId('ack-text')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
+    expect(mockApiFetch.mock.calls.some(([u]) => String(u).startsWith('/api/salesnav/ack'))).toBe(false);
   });
 
   it('an UNREADABLE ack state says "couldn\'t check" and offers NO accept button - never "not accepted"', async () => {
@@ -69,6 +66,7 @@ describe('SalesNavExtract', () => {
     render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByText(/couldn't check whether you've already accepted/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
+    expect(screen.getByTestId('ack-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-customer-agreement');
   });
 
   it('a closed gate (acked) explains itself; Extract is shown DISABLED with the gate as an unmet prerequisite; nothing is posted', async () => {
