@@ -32,6 +32,7 @@ export default function ConfirmStep({
   mappedTargets,
   allowedTargets,
   notedFields,
+  notOptOutColumns = [],
   fileName,
   running,
   progress,
@@ -47,6 +48,8 @@ export default function ConfirmStep({
   mappedTargets: readonly string[];
   allowedTargets: readonly AllowedTargetView[];
   notedFields: readonly string[];
+  /** Columns the tenant confirmed are NOT an opt-out (yes/no values only). Client-side record. */
+  notOptOutColumns?: readonly string[];
   fileName: string;
   running: boolean;
   progress: SubmitProgress | null;
@@ -124,6 +127,11 @@ export default function ConfirmStep({
           {notedFields.length > 0 ? (
             <p className="mt-1 text-xs text-gray-500">
               Kept as notes: {notedFields.join(', ')}
+            </p>
+          ) : null}
+          {notOptOutColumns.length > 0 ? (
+            <p className="mt-1 text-xs text-amber-800" data-testid="not-opt-out-confirmations">
+              You confirmed these yes/no columns are not opt-outs: {notOptOutColumns.join(', ')}
             </p>
           ) : null}
         </div>

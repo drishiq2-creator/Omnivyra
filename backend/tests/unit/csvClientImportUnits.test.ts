@@ -13,10 +13,7 @@ import {
   isReadableOptOutValue,
   type ResolvedColumn,
 } from '../../../lib/prospects/import/applyMapping';
-import {
-  consentPolarityWarnings,
-  contactPreferenceBlocks,
-} from '../../../lib/prospects/import/contactPreferenceGuard';
+import { contactPreferenceBlocks } from '../../../lib/prospects/import/contactPreferenceGuard';
 import {
   mergeRetryOutcomes,
   PERMANENT_REJECTIONS,
@@ -95,9 +92,59 @@ describe('1b - the wizard guard', () => {
     expect(blocks).toEqual([]);
   });
 
-  it('consent headings mapped to a restriction carry a polarity warning; unmapped they do not', () => {
-    expect(consentPolarityWarnings(['Marketing Consent'], { 'Marketing Consent': 'consentWithdrawn' })).toHaveLength(1);
-    expect(consentPolarityWarnings(['Marketing Consent'], { 'Marketing Consent': null })).toHaveLength(0);
+});
+
+/* ── owner decisions 2026-12-06: Q1 consent refuses, Q3 value-only override ── */
+
+describe('Q1 - a consent / opt-in column refuses the file, whatever it is mapped to', () => {
+  const CONSENT = ['GDPR Consent', 'Marketing Consent', 'Opted In', 'opt-in', 'email_opt_in', 'Permission to contact'];
+  const parsed = parseDelimitedText([['Email', ...CONSENT].join(','), ['a@x.com', ...CONSENT.map(() => 'yes')].join(',')].join('\n'));
+
+  it.each([
+    ['unmapped', null],
+    ['mapped to consentWithdrawn', 'consentWithdrawn'],
+    ['mapped to optOut', 'optOut'],
+    ['mapped to a normal field', 'fullName'],
+  ])('%s: every consent heading blocks with the owner message', (_l, t) => {
+    const targets: Record<string, string | null> = { Email: 'email' };
+    for (const h of CONSENT) targets[h] = t;
+    const blocks = contactPreferenceBlocks(parsed, targets, new Set(CONSENT));
+    expect(blocks.map((b) => [b.sourceField, b.reason, b.overridable])).toEqual(CONSENT.map((h) => [h, 'consent', false]));
+    expect(blocks[0].message).toBe(
+      "Column 'GDPR Consent' records consent (the opposite of an opt-out). Remove it or convert it to an opt-out column (yes = do not contact), then upload again.",
+    );
+  });
+
+  it('control: a consent WITHDRAWAL heading is an opt-out and is satisfied by mapping it', () => {
+    const p = parseDelimitedText(['Withdrew Consent,Consent Revoked,Consent Withdrawn', 'yes,no,yes'].join('\n'));
+    const unmapped = contactPreferenceBlocks(p, {});
+    expect(unmapped.map((b) => b.reason)).toEqual(['heading', 'heading', 'heading']);
+    expect(contactPreferenceBlocks(p, {
+      'Withdrew Consent': 'consentWithdrawn', 'Consent Revoked': 'consentWithdrawn', 'Consent Withdrawn': 'consentWithdrawn',
+    })).toEqual([]);
+  });
+});
+
+describe('Q3 - "this column is not an opt-out" is offered ONLY for a value-detected column', () => {
+  const parsed = parseDelimitedText(['Email,Flag,Unsubscribe,optOut', 'a@x.com,Y,yes,no', 'b@x.com,N,no,no'].join('\n'));
+  const targets = { Email: 'email', Flag: null, Unsubscribe: null, optOut: null };
+
+  it('only the value block is overridable', () => {
+    const blocks = contactPreferenceBlocks(parsed, targets);
+    expect(blocks.map((b) => [b.sourceField, b.reason, b.overridable])).toEqual([
+      ['Flag', 'values', true],
+      ['Unsubscribe', 'heading', false],
+      ['optOut', 'heading', false],
+    ]);
+  });
+
+  it('the confirmation clears the value block and NOTHING else', () => {
+    const blocks = contactPreferenceBlocks(parsed, targets, new Set(['Flag', 'Unsubscribe', 'optOut']));
+    expect(blocks.map((b) => b.sourceField)).toEqual(['Unsubscribe', 'optOut']);
+  });
+
+  it('control: without the confirmation the value block stands', () => {
+    expect(contactPreferenceBlocks(parsed, targets, new Set()).map((b) => b.sourceField)).toContain('Flag');
   });
 });
 
