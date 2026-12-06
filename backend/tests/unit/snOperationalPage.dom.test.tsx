@@ -104,18 +104,20 @@ async function renderStop() {
 }
 
 describe('setup/admin is not on the operational page (it lives on the settings page)', () => {
-  it('no checklist, allocation, readiness panel, pairing, revoke, or stopped-state detail - under the legal stop', async () => {
+  it('no checklist, allocation, readiness panel, pairing or revoke - under the legal stop; the stopped state IS shown (operational info)', async () => {
     await renderStop();
-    for (const id of ['sn-onboarding', 'allocation-panel', 'readiness-pairing', 'readiness-revocation', 'extension-sessions', 'revoke-controls', 'revoke-self', 'salesnav-stopped']) {
+    for (const id of ['sn-onboarding', 'allocation-panel', 'readiness-pairing', 'readiness-revocation', 'extension-sessions', 'revoke-controls', 'revoke-self']) {
       expect(screen.queryByTestId(id)).toBeNull();
     }
+    // G review F3 (2026-12-06): under the legal stop the OPERATIONAL page says what is unavailable and offers the supported import route (SalesNavStoppedState, R30 P0-1)
+    expect(screen.getByTestId('salesnav-stopped')).toHaveTextContent('Direct Sales Navigator extraction is not available');
   });
   it('...and with the gate open (the revoke section was shown there before)', async () => {
     serve(OPEN_SETUP, { agreements: AGREEMENTS });
     mockExt = EXT_SIGNED_IN;
     render(<SalesNavExtract companyId={COMPANY} isCompanyAdmin currentUserId={USER} />);
     await screen.findByTestId('request-form');
-    for (const id of ['sn-onboarding', 'allocation-panel', 'extension-sessions', 'revoke-controls', 'revoke-self', 'readiness-pairing']) {
+    for (const id of ['sn-onboarding', 'allocation-panel', 'extension-sessions', 'revoke-controls', 'revoke-self', 'readiness-pairing', 'salesnav-stopped']) {
       expect(screen.queryByTestId(id)).toBeNull();
     }
   });

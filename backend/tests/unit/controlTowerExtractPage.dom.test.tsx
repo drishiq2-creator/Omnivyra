@@ -150,9 +150,9 @@ describe('the Control Tower picks the engine - the customer only submits a URL',
       .mockResolvedValueOnce(json(403, { error: 'GATE_CLOSED', reason: 'legal_not_cleared' }))
       .mockResolvedValueOnce(json(200, { ...SETUP, gate: { allowed: false, reason: 'legal_not_cleared' } }));
     await extract();
-    // UAT-23/24: the stopped-state detail moved to the settings page; the operational page names the stop next to submit
+    // the operational page names the stop next to submit, and (G review F3) shows the stopped state again
     await waitFor(() => expect(screen.getByTestId('submit-unmet')).toHaveTextContent("Omnivyra's legal and provider review is pending"));
-    expect(screen.queryByTestId('salesnav-stopped')).toBeNull();
+    expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
     // integration 2026-12-04: the workflow stays visible; submit can never enable under the legal stop
     expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
   });

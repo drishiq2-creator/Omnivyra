@@ -84,7 +84,8 @@ describe('under the legal stop the page shows the whole workflow, in order', () 
     expect(summary.compareDocumentPosition(form) & 4).toBeTruthy();
     expect(form.compareDocumentPosition(recent) & 4).toBeTruthy();
     expect(screen.queryByTestId('sn-onboarding')).toBeNull();
-    expect(screen.queryByTestId('salesnav-stopped')).toBeNull();
+    // G review F3 (2026-12-06): under the legal stop the OPERATIONAL page says what is unavailable and offers the supported import route (SalesNavStoppedState, R30 P0-1)
+    expect(form.compareDocumentPosition(screen.getByTestId('salesnav-stopped')) & 4).toBeTruthy();
     expect(screen.getByLabelText('Sales Navigator list or search link')).toBeInTheDocument();
     // no acknowledgement is offered under the stop (the server refuses /ack)
     expect(screen.queryByTestId('ack-panel')).toBeNull();

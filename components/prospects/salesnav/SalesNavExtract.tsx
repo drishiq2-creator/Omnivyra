@@ -29,8 +29,10 @@
  * stop (the server refuses /ack).
  *
  * UAT-20 / UAT-23 / UAT-24 (2026-12-06, Agent C): this is the OPERATIONAL lead-acquisition page only. Setup and admin
- * (the onboarding checklist, allocation, the readiness panel with extension pairing + revoke, the stopped-state detail,
- * extension-session revoke) moved to /settings/integrations/sales-navigator. Item 1 above is now a compact readiness
+ * (the onboarding checklist, allocation, the readiness panel with extension pairing + revoke, extension-session revoke)
+ * moved to /settings/integrations/sales-navigator. The stopped state (SalesNavStoppedState: under the legal stop,
+ * Omnivyra does not read / extract / sync leads, and the supported import route) STAYS here - it is operational
+ * information about what the customer can do instead (G review F3, R30 P0-1). Item 1 above is now a compact readiness
  * summary (request/SalesNavReadinessSummary.tsx) computed from THE same state machine (onboarding/onboardingSteps.ts):
  * ready / not ready, each open prerequisite BY NAME (never a step number) with reason, responsible party, next action,
  * internal/external dependency and a link to the matching settings section. Recent runs show accepted / duplicate /
@@ -50,6 +52,7 @@ import {
 } from './salesNavClient';
 import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_SOURCE } from '@/backend/services/salesNav/contract';
 import SalesNavRequestForm from './request/SalesNavRequestForm';
+import SalesNavStoppedState from './SalesNavStoppedState';
 import SalesNavRunMonitor from './run/SalesNavRunMonitor';
 import { runMessage } from './run/runMonitorModel';
 import SalesNavReadinessSummary from './request/SalesNavReadinessSummary';
@@ -327,6 +330,9 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false, cur
               )}
       </section>
 
+      {/* G review F3 (R30 P0-1): under the legal stop, what is unavailable (Omnivyra does not read, extract or sync
+          leads) and what to do instead (the supported file-import route) - operational information, so it stays here */}
+      {legalStop && <SalesNavStoppedState />}
     </div>
   );
 }

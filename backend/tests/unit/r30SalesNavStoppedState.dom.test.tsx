@@ -49,12 +49,15 @@ describe('Sales Navigator page under the legal stop', () => {
   ])('%s: NOT READY with provider authorisation named, NO Accept; the list field is shown but Extract stays DISABLED and nothing is posted', async (_label, over) => {
     // integration 2026-12-04 (owner): the page always shows the whole workflow - the field is visible, submit is
     // disabled with the legal stop named, and the SERVER refuses anyway (snCompleteWorkflowPage.dom.test.tsx).
-    // UAT-23/24 (2026-12-06): the stopped-state detail moved to /settings/integrations/sales-navigator; the operational
-    // page says "not ready" in its readiness summary, names provider authorisation, and links to the settings page.
+    // UAT-23/24 (2026-12-06): the operational page says "not ready" in its readiness summary, names provider
+    // authorisation, and links to the settings page.
+    // G review F3 (2026-12-06): under the legal stop the OPERATIONAL page says what is unavailable and offers the supported import route (SalesNavStoppedState, R30 P0-1)
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ ...over, ...LEGAL })));
     render(<SalesNavExtract companyId={COMPANY} />);
     const summary = await screen.findByTestId('sn-readiness-summary');
-    expect(screen.queryByTestId('salesnav-stopped')).toBeNull();
+    expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
+    expect(screen.getByText('Direct Sales Navigator extraction is not available')).toBeInTheDocument();
+    expect(screen.getByTestId('salesnav-stopped')).toHaveTextContent(/does not currently read, extract or sync leads/);
     await waitFor(() => expect(summary).toHaveAttribute('data-state', 'not_ready'));
     expect(screen.getByTestId('sn-prereq-provider_authorisation')).toBeInTheDocument();
     expect(screen.getByTestId('sn-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator');

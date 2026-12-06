@@ -304,7 +304,9 @@ describe('G F-4 (re-hosted on the route): a revoke in flight across a company sw
     await startThenMaybeSwitch(true);
     const note = await screen.findByTestId('revoke-carried');
     expect(note).toHaveTextContent('Revocation for Acme:');
-    expect(note).toHaveTextContent('Done.');
+    // G review F4: the exact sentence, with the PRODUCT revoked (the settings page opens on Sales Navigator, #504)
+    expect(note).toHaveTextContent('Done. Your Sales Navigator extension sessions in this company were revoked.');
+    expect(JSON.parse((revokeCalls()[0][1] as { body: string }).body)).toEqual({ organization_id: A, scope: 'self', product: 'salesnav' });
     expect(note).not.toHaveTextContent('Beta');
     expect(screen.queryByTestId('revoke-result')).toBeNull();
     expect(note).not.toHaveTextContent('safe to repeat');
@@ -316,7 +318,9 @@ describe('G F-4 (re-hosted on the route): a revoke in flight across a company sw
     const note = await screen.findByTestId('revoke-carried');
     expect(note).toHaveAttribute('role', 'alert');
     expect(note).toHaveTextContent('Revocation for Acme:');
+    expect(note).toHaveTextContent('state is unknown');                     // G review F4: restored
     expect(note).toHaveTextContent('To retry, select Acme again and repeat the revocation; it is safe to repeat.');
+    expect(note).not.toHaveTextContent(/Done\./);                          // G review F4: restored
   });
   it('CONTROL a carried REFUSAL (403) has no retry instruction', async () => {
     await startThenMaybeSwitch(true, json(403, { error: 'Tenant access denied', code: 'NOT_A_MEMBER' }));
@@ -345,5 +349,44 @@ describe('G F-5 (re-hosted on the route): the admin revoke controls follow the s
     render(<SettingsRoute />);
     await screen.findByTestId('revoke-self');
     expect(!!screen.queryByTestId('revoke-admin')).toBe(shown);
+  });
+});
+
+// -- G review F4: only a SERVER-CONFIRMED revoke re-reads the extension state --------------------------------------
+
+describe('G review F4: a revoke whose outcome is not confirmed never triggers a background re-read', () => {
+  async function revokeWith(answer: () => unknown) {
+    const probe = jest.fn(async () => notSignedIn);
+    serve({ 'GET /api/salesnav/setup': json(200, setup(OPEN)), 'POST /api/extension-sessions/revoke': answer });
+    renderSettings({ probe });
+    const box = await screen.findByTestId('revoke-controls');
+    await waitFor(() => expect(probe).toHaveBeenCalled());
+    await act(async () => { await Promise.resolve(); });
+    const before = { probes: probe.mock.calls.length, setups: calls('/api/salesnav/setup').length };
+    fireEvent.click(within(box).getByRole('button', { name: 'Sign out my extension sessions' }));
+    fireEvent.click(within(await within(box).findByRole('dialog')).getByTestId('revoke-confirm'));
+    await waitFor(() => expect(revokeCalls()).toHaveLength(1));
+    const result = await within(box).findByTestId('revoke-result');
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    return { probe, before, result };
+  }
+  it('a 503 -> "state is unknown", and NO re-read of the extension state or /setup', async () => {
+    const { probe, before, result } = await revokeWith(() => json(503, { error: 'Service unavailable' }));
+    expect(result).toHaveTextContent('state is unknown');
+    expect(result).not.toHaveTextContent(/Done\./);
+    expect(probe.mock.calls.length).toBe(before.probes);
+    expect(calls('/api/salesnav/setup')).toHaveLength(before.setups);
+  });
+  it('a lost response (the request throws) -> "state is unknown", and NO re-read of the extension state or /setup', async () => {
+    const { probe, before, result } = await revokeWith(() => { throw new TypeError('Failed to fetch'); });
+    expect(result).toHaveTextContent('state is unknown');
+    expect(result).not.toHaveTextContent(/Done\./);
+    expect(probe.mock.calls.length).toBe(before.probes);
+    expect(calls('/api/salesnav/setup')).toHaveLength(before.setups);
+  });
+  it('CONTROL: a server-confirmed revoke DOES re-read the extension state (the observation is not vacuous)', async () => {
+    const { probe, before, result } = await revokeWith(() => json(200, { success: true, scope: 'self', revoked_before: TS }));
+    expect(result).toHaveTextContent('Done. Your Sales Navigator extension sessions in this company were revoked.');
+    await waitFor(() => expect(probe.mock.calls.length).toBeGreaterThan(before.probes));
   });
 });

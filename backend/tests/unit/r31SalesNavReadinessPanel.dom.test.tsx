@@ -171,12 +171,12 @@ describe('the readiness panel under the legal stop, through the REAL bridge (as 
   afterEach(() => { (window.postMessage as any).mockRestore?.(); });
   const reply = (data: unknown) => act(async () => { window.dispatchEvent(new MessageEvent('message', { data, source: window })); });
 
-  it('the operational page under the stop: NO readiness panel, NO stopped state, no Accept; the list field is shown with Extract DISABLED', async () => {
+  it('the operational page under the stop: NO readiness panel, the stopped state (G F3), no Accept; the list field is shown with Extract DISABLED', async () => {
     mockApiFetch.mockResolvedValue(json(200, stopSetup));
     render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByLabelText('Sales Navigator list or search link')).toBeInTheDocument();
     expect(screen.queryByTestId('salesnav-readiness')).toBeNull();
-    expect(screen.queryByTestId('salesnav-stopped')).toBeNull();
+    expect(await screen.findByTestId('salesnav-stopped')).toBeInTheDocument();
     expect(screen.queryByTestId('readiness-pair')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();              // integration 2026-12-04
