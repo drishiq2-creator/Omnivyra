@@ -115,7 +115,7 @@ const PAGES = ['pages/engagement-inbox.tsx', 'pages/whatsapp/inbox.tsx'];
 // Wired: the request goes through sendReplyRequest, the branch through replyPageOutcome, a notice is shown amber from
 // its own state, and no bare res.json() / res.ok reading of the reply answer remains.
 const wired = (src: string) =>
-  /const sent = await sendReplyRequest\(/.test(src) && /replyPageOutcome\(sent\)/.test(src)
+  /const \{ sent, disposition \} = await sendDraftReply\(/.test(src) && /replyPageOutcome\(sent\)/.test(src)
   // G D6 C-15 (K12b): the notice line's RENDER CONDITION is exactly the notice state (a `false && ...` cannot hide it)
   && /\{replyNotice && !replyError && \(\s*\n\s*<p className="text-xs text-amber-[0-9]+[^"]*" role="alert" data-testid="reply-notice">\{replyNotice\}/.test(src)
   && /if \(outcome\.kind === 'notice'\) \{\s*setReplyNotice\(outcome\.message\);/.test(src)

@@ -9,7 +9,7 @@
  *   POST /api/engagement/reply  { organization_id, message_id, reply_text, platform }
  */
 
-import { replyDraftDisposition, replyPageOutcome, sendReplyRequest } from '@/lib/engagement/replyOutcome';
+import { replyPageOutcome, sendDraftReply } from '@/lib/engagement/replyOutcome';
 import { useReplyDraftKey } from '@/hooks/useReplyDraftKey';
 import { useState, useEffect, useCallback } from 'react';
 import ChatVoiceButton from '../../components/ChatVoiceButton';
@@ -142,17 +142,18 @@ export default function WhatsAppInboxPage() {
       // G D5 C-12/C-13: ONE request + ONE page branch (lib/engagement/replyOutcome). A dropped request, an unparsable
       // body, an unnamed 5xx, a queued or an outcome-unknown answer is an AMBER notice (text kept) - never "sent" and
       // never a red failure that invites a resend.
-      const sent = await sendReplyRequest({
-        organization_id: companyId,
-        thread_id: selectedThread.id,
-        message_id: lastInbound.id,
-        reply_text: replyText.trim(),
-        platform: 'whatsapp',
-        // G D9 C-22: the shared draft key - reused on a resend after an unknown outcome / a lost response
-        idempotency_key: draftKey.keyFor(replyText.trim()),
+      // G D9 C-22 / G D10 C-24: the shared, tested send step (the draft key is handled only inside sendDraftReply)
+      const { sent, disposition } = await sendDraftReply({
+        draftKey,
+        text: replyText,
+        body: {
+          organization_id: companyId,
+          thread_id: selectedThread.id,
+          message_id: lastInbound.id,
+          reply_text: replyText.trim(),
+          platform: 'whatsapp',
+        },
       });
-      const disposition = replyDraftDisposition(sent.kind);
-      if (disposition.renewKey) draftKey.renew(replyText.trim());
       if (disposition.clearText) setReplyText('');
       const outcome = replyPageOutcome(sent);
       if (outcome.kind === 'error') throw new Error(outcome.message);

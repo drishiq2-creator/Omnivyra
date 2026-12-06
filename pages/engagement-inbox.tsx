@@ -4,7 +4,7 @@
  * Data source: GET /api/engagement/campaign-signals
  */
 
-import { replyDraftDisposition, replyPageOutcome, sendReplyRequest } from '@/lib/engagement/replyOutcome';
+import { replyPageOutcome, sendDraftReply } from '@/lib/engagement/replyOutcome';
 import { useReplyDraftKey } from '@/hooks/useReplyDraftKey';
 import React, { useEffect, useState, useCallback } from 'react';
 import ChatVoiceButton from '../components/ChatVoiceButton';
@@ -129,8 +129,6 @@ export default function EngagementInboxPage() {
         signal_id: selectedSignal.id,
         reply_text: replyText.trim(),
         platform: selectedSignal.platform,
-        // G D9 C-22: the shared draft key - reused on a resend after an unknown outcome / a lost response
-        idempotency_key: draftKey.keyFor(replyText.trim()),
       };
       if (verbatim && suggestionId) body.suggestion_id = suggestionId;
       if (suggestionCorrelationId) body.correlation_id = suggestionCorrelationId;
@@ -159,9 +157,9 @@ export default function EngagementInboxPage() {
       // G D5 C-12/C-13: ONE request + ONE page branch (lib/engagement/replyOutcome). A dropped request, an unparsable
       // body, an unnamed 5xx, a queued or an outcome-unknown answer is an AMBER notice (text kept) - never "sent" and
       // never a red failure that invites a resend.
-      const sent = await sendReplyRequest(body);
-      const disposition = replyDraftDisposition(sent.kind);
-      if (disposition.renewKey) draftKey.renew(replyText.trim());
+      // G D9 C-22 / G D10 C-24: the shared, tested send step - the draft key (reused after an unknown outcome / a lost
+      // response, renewed per replyDraftDisposition) is handled ONLY inside sendDraftReply
+      const { sent, disposition } = await sendDraftReply({ draftKey, text: replyText, body });
       if (disposition.clearText) setReplyText('');
       const outcome = replyPageOutcome(sent);
       if (outcome.kind === 'error') throw new Error(outcome.message);
