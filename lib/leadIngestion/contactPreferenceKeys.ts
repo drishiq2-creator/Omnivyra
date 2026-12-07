@@ -134,11 +134,27 @@ const TIMEZONE_WORDS: ReadonlySet<string> = new Set(['utc', 'gmt', 'ist', 'local
  * "yes" / "no" / "true" means the column is really consent and is refused.
  */
 const YES_NO_VALUES: ReadonlySet<string> = new Set(['yes', 'no', 'y', 'n', 'true', 'false', 't', 'f', '1', '0', 'on', 'off', 'x']);
-export function isYesNoLikeValue(value: unknown): boolean {
+/**
+ * G 9f880df01 item 1: for a heading whose metadata is NUMERIC by nature (a version, count, level, source,
+ * number or id), a digit is that metadata, never a yes/no answer: 'Consent Version' = 1 and
+ * consent_count = 0 pass exactly as before this change. Words (yes / no / true ...) still count.
+ */
+const NUMERIC_METADATA_WORDS: ReadonlySet<string> = new Set(['version', 'count', 'level', 'source', 'number', 'id']);
+export function isYesNoLikeValue(value: unknown, heading?: string): boolean {
   if (typeof value === 'boolean') return true;
   if (typeof value !== 'string' && typeof value !== 'number') return false;
   const v = String(value).toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
-  return v !== '' && YES_NO_VALUES.has(v);
+  if (v === '' || !YES_NO_VALUES.has(v)) return false;
+  if (/^\d+$/.test(v) && heading !== undefined && headingNamesNumericMetadata(heading)) return false;
+  return true;
+}
+
+function headingNamesNumericMetadata(key: string): boolean {
+  const words = headingWords(key);
+  if (words.length >= 2 && TIMEZONE_WORDS.has(words[words.length - 1])) words.pop();
+  const last = words[words.length - 1];
+  if (last === undefined) return false;
+  return NUMERIC_METADATA_WORDS.has(last) || (last.endsWith('s') && NUMERIC_METADATA_WORDS.has(last.slice(0, -1)));
 }
 
 /**
@@ -211,7 +227,7 @@ export function findUnsupportedOptOutKey(raw: Record<string, unknown> | null | u
   for (const key of Object.keys(raw)) {
     if (screenContactPreferenceKey(key)) return key;
     // G-C f5b232c7b 4: a metadata-named consent key carrying a yes/no value is consent after all.
-    if (isConsentMetadataHeading(key) && isYesNoLikeValue((raw as Record<string, unknown>)[key])) return key;
+    if (isConsentMetadataHeading(key) && isYesNoLikeValue((raw as Record<string, unknown>)[key], key)) return key;
   }
   return null;
 }

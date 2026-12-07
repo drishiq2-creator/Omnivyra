@@ -24,7 +24,8 @@ import {
   contactPreferenceHeadingKind,
   findUnsupportedOptOutKey,
 } from '../../../lib/leadIngestion/contactPreferenceKeys';
-import { parseOptOutValue } from '../../services/leadIngestion/adapters/manualAdapter';
+import { parseOptOutValue, toNormalizedManualRecord } from '../../services/leadIngestion/adapters/manualAdapter';
+import { toNormalizedCrmRecord } from '../../services/leadIngestion/adapters/crmAdapter';
 
 const csv = (...lines: string[]) => parseDelimitedText(lines.join('\n'));
 const col = (sourceField: string, target: string | null, transformation = 'trim', dataType: string | null = 'text'): ResolvedColumn =>
@@ -77,7 +78,7 @@ describe('C-1a - word detection refuses only short, status-like columns', () => 
   it.each([
     'Unsubscribed on 2026-03-01 via email', 'Opted out via form', 'DNC', 'Do not contact', 'Hard bounced', 'Suppressed 01/03/2026',
   ])('G-C 3: an opt-out STATUS value "%s" in a varied column is refused (no override)', (status) => {
-    const p = csv('Email,Status', `a@x.com,${status}`, `b@x.com,${'Customer since the spring 2024 renewal cycle'}`, 'c@x.com,active');
+    const p = csv('Email,Status', `a@x.com,"${status}"`, `b@x.com,${'Customer since the spring 2024 renewal cycle'}`, 'c@x.com,active');
     expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
       ['status_values', false],
     ]);
@@ -181,7 +182,7 @@ describe('G-C f5b232c7b 5 + 6: more opt-out STATUS phrasings are refused', () =>
   it.each(['Email unsubscribed on 2026-03-01', 'Unsubscribed (email) - March 2026', 'unsub', 'SMS opted out via keyword'])(
     '"%s" in a varied column -> status_values (refused)',
     (status) => {
-      const p = csv('Email,Status', `a@x.com,${status}`, 'b@x.com,Customer since the spring 2024 renewal cycle', 'c@x.com,active');
+      const p = csv('Email,Status', `a@x.com,"${status}"`, 'b@x.com,Customer since the spring 2024 renewal cycle', 'c@x.com,active');
       expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
         ['status_values', false],
       ]);
@@ -191,7 +192,7 @@ describe('G-C f5b232c7b 5 + 6: more opt-out STATUS phrasings are refused', () =>
   it.each(['Customer asked to be unsubscribed', 'Do not call before 10am', 'Email them about the unsubscribe page redesign'])(
     'control (owner residual / free text): "%s" stays overridable',
     (note) => {
-      const p = csv('Email,Notes', `a@x.com,${note}`, 'b@x.com,met at expo');
+      const p = csv('Email,Notes', `a@x.com,"${note}"`, 'b@x.com,met at expo');
       expect(contactPreferenceBlocks(p, { Email: 'email', Notes: null }).map((b) => [b.reason, b.overridable])).toEqual([
         ['word_freetext', true],
       ]);
@@ -208,6 +209,97 @@ describe('G-C f5b232c7b 7: a timezone after the metadata word keeps the exemptio
   it.each(['Consent (UTC)', 'GDPR Consent GMT'])('control: "%s" (no metadata word) is still consent', (h) => {
     expect(contactPreferenceHeadingKind(h)).toBe('consent');
   });
+});
+
+/* ── G 9f880df01 round: over-blocks on the live routes ─────────────────── */
+
+describe('G 9f880df01 item 1: digits are never yes/no for a numeric metadata heading (live /manual and /crm unchanged)', () => {
+  it.each([
+    [{ consent_version: 1 }], [{ consent_count: 0 }], [{ 'Consent Version': '3' }], [{ consent_level: '1' }],
+    [{ 'Consent Source': '1' }],
+  ])('%j is accepted by the server key screen, exactly as at fd9d548b1', (rec) => {
+    expect(findUnsupportedOptOutKey(rec)).toBeNull();
+  });
+
+  it('the /manual and /crm adapters accept consent_version:1 and consent_count:0 records', () => {
+    const base = { organizationId: '00000000-0000-4000-8000-0000000000aa', fullName: 'Dana Example', email: 'dana@example.invalid' };
+    expect(() => toNormalizedManualRecord({ ...base, consent_version: 1, consent_count: 0 } as never)).not.toThrow();
+    expect(() => toNormalizedCrmRecord({ ...base, externalId: 'CRM-1', consent_version: 1, consent_count: 0 } as never)).not.toThrow();
+  });
+
+  it('control: emailConsentAt:true (a date-metadata heading holding a boolean) is still refused on both adapters', () => {
+    const base = { organizationId: '00000000-0000-4000-8000-0000000000aa', fullName: 'Dana Example', email: 'dana@example.invalid' };
+    expect(findUnsupportedOptOutKey({ emailConsentAt: true })).toBe('emailConsentAt');
+    expect(() => toNormalizedManualRecord({ ...base, emailConsentAt: true } as never)).toThrow();
+    expect(() => toNormalizedCrmRecord({ ...base, externalId: 'CRM-1', emailConsentAt: true } as never)).toThrow();
+  });
+
+  it('control: words still count for a numeric metadata heading ("Consent Version" = yes is refused)', () => {
+    expect(findUnsupportedOptOutKey({ 'Consent Version': 'yes' })).toBe('Consent Version');
+  });
+
+  it('client: a "Consent Version" column of 1,2,3 passes; a "Consent Count" of 0,4 passes', () => {
+    expect(contactPreferenceBlocks(csv('Email,Consent Version', 'a@x.com,1', 'b@x.com,2', 'c@x.com,3'), { Email: 'email', 'Consent Version': null })).toEqual([]);
+    expect(contactPreferenceBlocks(csv('Email,Consent Count', 'a@x.com,0', 'b@x.com,4'), { Email: 'email', 'Consent Count': null })).toEqual([]);
+  });
+});
+
+describe('G 9f880df01 item 2: a metadata consent column is refused only when yes/no values are the MAJORITY', () => {
+  it('owner must-pass: "Allowed Email Domains" with one stray "x" among domains is NOT refused - an overridable block naming the stray value', () => {
+    const p = csv('Email,Allowed Email Domains', 'a@x.com,acme.com', 'b@x.com,x', 'c@x.com,example.org', 'd@x.com,foo.io');
+    const blocks = contactPreferenceBlocks(p, { Email: 'email', 'Allowed Email Domains': null });
+    expect(blocks.map((b) => [b.reason, b.overridable])).toEqual([['consent_values', true]]);
+    expect(blocks[0].message).toContain("'x'");
+    expect(contactPreferenceBlocks(p, { Email: 'email', 'Allowed Email Domains': null }, new Set(['Allowed Email Domains']))).toEqual([]);
+  });
+
+  it('a stray "Y" in a consent date column is overridable, not refused', () => {
+    const p = csv('Email,Consent Date', 'a@x.com,2026-03-01', 'b@x.com,Y', 'c@x.com,2026-04-02');
+    expect(contactPreferenceBlocks(p, { Email: 'email', 'Consent Date': null }).map((b) => [b.reason, b.overridable])).toEqual([
+      ['consent_values', true],
+    ]);
+  });
+
+  it('control: MOSTLY yes/no values in a metadata consent column are refused (consent, no override)', () => {
+    const p = csv('Email,Consent Date', 'a@x.com,yes', 'b@x.com,no', 'c@x.com,2026-04-02');
+    expect(contactPreferenceBlocks(p, { Email: 'email', 'Consent Date': null }).map((b) => [b.reason, b.overridable])).toEqual([
+      ['consent', false],
+    ]);
+  });
+});
+
+describe('G 9f880df01 item 3: month qualifiers are whole month words only', () => {
+  it.each(['Bounced back once, may retry', 'Bounced - decided to keep', 'Bounced, junior market'])(
+    '"%s" is free text (overridable), not a status',
+    (note) => {
+      const p = csv('Email,Notes', `a@x.com,"${note}"`, 'b@x.com,met at expo');
+      expect(contactPreferenceBlocks(p, { Email: 'email', Notes: null }).map((b) => [b.reason, b.overridable])).toEqual([
+        ['word_freetext', true],
+      ]);
+    },
+  );
+
+  it.each(['Unsubscribed (email) - March 2026', 'Bounced 3 May', 'Unsubscribed May 2026', 'Opted out - Sept'])(
+    'control: "%s" is still a status (refused)',
+    (status) => {
+      const p = csv('Email,Status', `a@x.com,"${status}"`, 'b@x.com,active');
+      expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
+        ['status_values', false],
+      ]);
+    },
+  );
+});
+
+describe('G 9f880df01 item 5: cheap residuals', () => {
+  it.each(['unsubbed', 'Email and SMS unsubscribed on 2026-03-01', 'Email & SMS opted out via form', 'email, sms unsubscribed 01/03/2026'])(
+    '"%s" is a status (refused)',
+    (status) => {
+      const p = csv('Email,Status', `a@x.com,"${status}"`, 'b@x.com,Customer since the spring 2024 renewal cycle');
+      expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
+        ['status_values', false],
+      ]);
+    },
+  );
 });
 
 /* ── C-2 ───────────────────────────────────────────────────────────────── */

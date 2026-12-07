@@ -75,13 +75,18 @@ const STATUS_PHRASES: ReadonlySet<string> = new Set([
   'do not message', 'do not whatsapp', 'opted out of email', 'opted out of sms', 'opted out of calls',
   'unsubscribed from all', 'unsubscribed from email', 'no marketing consent',
 ]);
-// G-C f5b232c7b 5: one leading CHANNEL word is allowed ("Email unsubscribed on 2026-03-01", "SMS opted out
-// via keyword"), and a month name counts as a date qualifier ("Unsubscribed (email) - March 2026").
+// G-C f5b232c7b 5 + G 9f880df01 items 3 and 5: up to two leading CHANNEL words joined by and / & / , are
+// allowed ("Email unsubscribed on 2026-03-01", "Email and SMS opted out via form"); a month counts as a
+// date qualifier only as a WHOLE month name or 3-4 letter abbreviation ("March 2026", "Sept"), never inside
+// a word ('decided', 'market', 'junior'); 'may' only next to a day or year number ("3 May", "May 2026").
+const STATUS_CHANNEL = '(?:email|e-mail|sms|text|phone|call|whatsapp|mail|marketing|newsletter|push)';
+const STATUS_MONTH =
+  '\\b(?:january|february|march|april|june|july|august|september|october|november|december|' +
+  'jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\\b|\\b\\d{1,2}\\s+may\\b|\\bmay\\s+\\d{1,4}\\b';
 const LEADING_STATUS_WITH_QUALIFIER = new RegExp(
-  '^(?:(?:email|e-mail|sms|text|phone|call|whatsapp|mail|marketing|newsletter|push)\\s+)?' +
-    '(unsubscri\\w*|unsub|opted[ -]?out|opt[ -]?out|dnc|blacklisted|blocklisted|suppressed|cleaned|bounced|hard[ -]bounced?)\\b' +
-    '.*(\\d{4}-\\d{2}|\\d{1,2}[/.-]\\d{1,2}|\\bvia\\b|\\bon\\b|\\bat\\b|\\bby\\b|' +
-    '\\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\b)',
+  `^(?:${STATUS_CHANNEL}(?:\\s*(?:and|&|,)\\s*${STATUS_CHANNEL})?\\s+)?` +
+    '(unsubscri\\w*|unsub(?:bed)?|opted[ -]?out|opt[ -]?out|dnc|blacklisted|blocklisted|suppressed|cleaned|bounced|hard[ -]bounced?)\\b' +
+    `.*(\\d{4}-\\d{2}|\\d{1,2}[/.-]\\d{1,2}|\\bvia\\b|\\bon\\b|\\bat\\b|\\bby\\b|${STATUS_MONTH})`,
 );
 
 /** Is this value (already known to carry an opt-out word) an opt-out STATUS rather than a free-text note? */
@@ -100,7 +105,7 @@ function isStatusValue(normalized: string): boolean {
  * enough. Over-matches on purpose ("do not" in a free-text note).
  */
 const OPT_OUT_VALUE_WORDS: readonly RegExp[] = [
-  /unsubscri/, /\bunsub\b/, /opted[ -]?out/, /opt[ -]?out/, /do[ -]not/, /\bdnc\b/, /blacklist/, /blocklist/,
+  /unsubscri/, /\bunsub(?:bed)?\b/, /opted[ -]?out/, /opt[ -]?out/, /do[ -]not/, /\bdnc\b/, /blacklist/, /blocklist/,
   /suppress/, /bounced/, /no consent/, /cleaned/,
 ];
 
@@ -132,19 +137,35 @@ export interface ContactPreferenceBlock {
    * 'confirmation_limit'    - the Q3 confirmations exceed the server's limits (F-6).
    */
   reason:
-    | 'heading' | 'consent' | 'status_values' | 'word_values' | 'word_freetext' | 'values'
+    | 'heading' | 'consent' | 'consent_values' | 'status_values' | 'word_values' | 'word_freetext' | 'values'
     | 'duplicate_restriction' | 'confirmation_limit';
   /**
-   * True ONLY for 'values' and 'word_freetext' (owner C-1a): the tenant may
+   * True ONLY for 'values', 'word_freetext' and 'consent_values' (owner C-1a; G 9f880df01 item 2): the tenant may
    * confirm "this column is not an opt-out".
    */
   overridable: boolean;
   message: string;
 }
 
-/** True when any non-empty value of the column is a yes/no answer (isYesNoLikeValue, as the server reads it). */
-function columnLooksYesNo(rows: readonly (readonly string[])[], index: number): boolean {
-  return rows.some((row) => isYesNoLikeValue(row[index] ?? ''));
+/**
+ * G 9f880df01 item 2: the yes/no answers (isYesNoLikeValue, as the server reads them, heading-aware) among
+ * a column's non-empty values. A metadata consent heading is refused as consent only when they are the
+ * MAJORITY; a minority (a stray 'x' in "Allowed Email Domains") is an overridable block naming them.
+ */
+function yesNoValuesOf(
+  rows: readonly (readonly string[])[],
+  index: number,
+  heading: string,
+): { filled: number; yesNo: string[] } {
+  let filled = 0;
+  const yesNo: string[] = [];
+  for (const row of rows) {
+    const v = (row[index] ?? '').trim();
+    if (v === '') continue;
+    filled += 1;
+    if (isYesNoLikeValue(v, heading)) yesNo.push(v);
+  }
+  return { filled, yesNo };
 }
 
 /** True when most non-empty values of the column are yes/no tokens. */
@@ -212,9 +233,27 @@ export function contactPreferenceBlocks(
   parsed.headers.forEach((heading, index) => {
     const target = targets[heading] ?? null;
     let kind = contactPreferenceHeadingKind(heading);
-    // G-C f5b232c7b 4: a metadata-named consent heading ("Consent Status Date") whose values are mostly
-    // yes/no answers is consent after all - the same rule the server applies per value.
-    if (kind === null && isConsentMetadataHeading(heading) && columnLooksYesNo(parsed.rows, index)) kind = 'consent';
+    // G-C f5b232c7b 4 + G 9f880df01 item 2: a metadata-named consent heading ("Consent Status Date") whose
+    // values are MOSTLY yes/no answers is consent after all; a minority of yes/no values is overridable.
+    if (kind === null && isConsentMetadataHeading(heading)) {
+      const { filled, yesNo } = yesNoValuesOf(parsed.rows, index, heading);
+      if (yesNo.length > 0 && yesNo.length * 2 > filled) {
+        kind = 'consent';
+      } else if (yesNo.length > 0) {
+        if (!notOptOut.has(heading)) {
+          const stray = [...new Set(yesNo)].slice(0, 3).map((v) => `'${v}'`).join(', ');
+          blocks.push({
+            sourceField: heading,
+            reason: 'consent_values',
+            overridable: true,
+            message:
+              `Column '${heading}' looks like consent details but has yes/no answers (${stray}). If it records ` +
+              'consent, remove it and upload again; otherwise confirm below that it is not consent.',
+          });
+        }
+        return;
+      }
+    }
 
     // Owner Q1: consent reads the opposite way to an opt-out and has no field
     // of its own, so it is not mappable at all - not even to the four.
