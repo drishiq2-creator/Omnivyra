@@ -33,6 +33,10 @@ Route: `POST /api/salesnav/remote-login/disconnect`. It is always mounted, whate
 - **Save window:** a revoke that lands while a sign-in is saving still wins. The sealed row is revoked at once, and the session finishes `revoked`.
 - **Limits:** rate-limited to 10 calls per minute per (company, caller), using the shared rate limiter in strict mode. An admin's target must be a UUID and must belong to the company.
 
+### 5. Disconnect during a drive: one page of slack, and a re-sign-in pauses the run (G-FLOW N-5)
+- **One page of slack.** `salesNavReaderSessionPort` checks that the stored session is still the same active version inside `readPage`, before each page. A page that has already passed that check when the disconnect lands completes: its leads are submitted and counted. That is **at most one page (25 leads or fewer)**. The next page pauses the run `auth_expired` / `logged_out` as `not_attempted`. Its allowance reservation is released, never refunded. A retry with the same (run, page) key replays, so nothing is counted twice.
+- **A legitimate re-sign-in mid-drive also pauses the run.** Signing in again changes the stored session's version (`updated_at`), so the same per-page check pauses a running drive even though nothing was revoked. The run then needs a **manual resume**.
+
 ## Owner and operator steps (none done)
 
 1. **Daily contact limit, owner decision: 150 default, 200 max.** No code or migration change; the database default with no policy row stays 200. A Super Admin records one policy row:
