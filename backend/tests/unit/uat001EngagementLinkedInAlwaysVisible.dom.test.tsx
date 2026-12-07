@@ -14,54 +14,13 @@ import '@testing-library/jest-dom';
 
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { buildEngagementTabPlatforms } = require('../../../lib/engagement/engagementTabPlatforms');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { PlatformTabs } = require('../../../components/engagement/PlatformTabs');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const { InboxHeader } = require('../../../components/engagement/inbox/InboxHeader');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { ExtensionStatusPanel } = require('../../../components/engagement/ExtensionStatusPanel');
 
-// UAT-05 (owner 2026-12-03) + G-UAT-D1 D-W1: the canonical registry's other inbox platforms (Facebook, Instagram,
-// YouTube, Reddit here) also get tabs; without a recorded successful operation they are caveated
-// ('unverified_not_connected'; a connected one 'not_yet_verified') - see uatD1EvidencedBadge.dom.test.tsx.
-describe('buildEngagementTabPlatforms', () => {
-  test('CONTROL: connected LinkedIn is a plain tab', () => {
-    const r = buildEngagementTabPlatforms({ connected: ['linkedin', 'twitter'], reconnect: [], readFailed: false });
-    expect(r.slugs.slice(0, 2)).toEqual(['linkedin', 'twitter']);
-    expect(r.state).toEqual({ facebook: 'unverified_not_connected', instagram: 'unverified_not_connected', youtube: 'unverified_not_connected', reddit: 'unverified_not_connected', twitter: 'not_yet_verified' });
-  });
-  test('LinkedIn not connected: still a tab, labelled not_connected', () => {
-    const r = buildEngagementTabPlatforms({ connected: ['twitter'], reconnect: [], readFailed: false });
-    expect(r.slugs.slice(0, 2)).toEqual(['twitter', 'linkedin']);
-    expect(r.state).toEqual({ facebook: 'unverified_not_connected', instagram: 'unverified_not_connected', youtube: 'unverified_not_connected', reddit: 'unverified_not_connected', twitter: 'not_yet_verified', linkedin: 'not_connected' });
-  });
-  test('LinkedIn parked: a tab labelled reconnect (not not_connected)', () => {
-    const r = buildEngagementTabPlatforms({ connected: ['twitter'], reconnect: ['linkedin'], readFailed: false });
-    expect(r.slugs.slice(0, 2)).toEqual(['twitter', 'linkedin']);
-    expect(r.state).toEqual({ facebook: 'unverified_not_connected', instagram: 'unverified_not_connected', youtube: 'unverified_not_connected', reddit: 'unverified_not_connected', twitter: 'not_yet_verified', linkedin: 'reconnect' });
-  });
-  test('read failed: LinkedIn still has a tab but is not claimed "not connected"', () => {
-    expect(buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: true }))
-      .toEqual({ slugs: ['linkedin'], state: {}, connectable: [] });
-  });
-});
-
-describe('PlatformTabs connection badge', () => {
-  const base = { counts: {}, selectedPlatform: 'all', onSelectPlatform: jest.fn() };
-  test('a not-connected LinkedIn tab shows "Not connected"; a parked one "Reconnect"', () => {
-    const { rerender } = render(<PlatformTabs {...base} platforms={['linkedin']} connectionState={{ linkedin: 'not_connected' }} />);
-    expect(screen.getByTestId('tab-connection-linkedin')).toHaveTextContent('Not connected');
-    rerender(<PlatformTabs {...base} platforms={['linkedin']} connectionState={{ linkedin: 'reconnect' }} />);
-    expect(screen.getByTestId('tab-connection-linkedin')).toHaveTextContent('Reconnect');
-  });
-  test('CONTROL: a connected tab carries no badge', () => {
-    render(<PlatformTabs {...base} platforms={['linkedin']} connectionState={{}} />);
-    expect(screen.getByText('LinkedIn')).toBeInTheDocument();
-    expect(screen.queryByTestId('tab-connection-linkedin')).not.toBeInTheDocument();
-  });
-});
-
+// The old tab builder + PlatformTabs were removed (dead code after the redesign); "LinkedIn is always there, labelled
+// when it is not a working connection, and a failed read claims nothing" is pinned on the chip row in
+// engagementChipsC8 / uatE05EngagementTabsRegistry, and on the header below.
 describe('InboxHeader: a not-connected LinkedIn keeps its chip with a warning dot (Engagement redesign D2)', () => {
   // The "not connected" notice became the chip's dot, linking to LinkedIn settings (which links on to /social-platforms).
   // eslint-disable-next-line @typescript-eslint/no-var-requires
