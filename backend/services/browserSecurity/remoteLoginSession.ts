@@ -115,6 +115,14 @@ export function cdpCallFor(i: RemoteLoginInput): { method: 'Input.dispatchMouseE
   if (i.t === 'mouse') return { method: 'Input.dispatchMouseEvent', params: { type: i.type, x: i.x, y: i.y, button: i.button, clickCount: i.clickCount } };
   if (i.t === 'wheel') return { method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: i.x, y: i.y, deltaX: i.deltaX, deltaY: i.deltaY } };
   if (i.t === 'key') {
+    // B-5: Enter's keyDown carries text '\r' (type 'keyDown' = rawKeyDown + char in Chromium) so a form submits; a
+    // rawKeyDown without text raises no keypress and no implicit submit. The text is fixed here, never the client's.
+    if (i.key === 'Enter' && i.type === 'keyDown') {
+      return { method: 'Input.dispatchKeyEvent', params: {
+        type: 'keyDown', key: 'Enter', code: 'Enter', modifiers: i.modifiers, text: '\r', unmodifiedText: '\r',
+        windowsVirtualKeyCode: KEY_CODES.Enter, nativeVirtualKeyCode: KEY_CODES.Enter,
+      } };
+    }
     return { method: 'Input.dispatchKeyEvent', params: {
       type: i.type === 'keyDown' ? 'rawKeyDown' : 'keyUp', key: i.key, code: i.key, modifiers: i.modifiers,
       windowsVirtualKeyCode: KEY_CODES[i.key], nativeVirtualKeyCode: KEY_CODES[i.key],
