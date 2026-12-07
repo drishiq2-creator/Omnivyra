@@ -8,16 +8,18 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
-import { getUserRole } from '../../../backend/services/rbacService';
+import { getUserRole, isSuperAdmin } from '../../../backend/services/rbacService';
 import { hasCommunityAiCapability } from '../../../backend/services/rbac/communityAiCapabilities';
 import {
   activateFlag,
   evaluateFeatureFlag,
   listFeatureFlags,
+  readFeatureFlagKeyById,
   revertFlag,
   upsertFeatureFlag,
 } from '../../../backend/services/featureFlagService';
 import { publishRealtime } from '../../../backend/services/realtimePublisherService';
+import { companyAdminMayWriteFlag, type FeatureFlagWriteAction } from '../../../backend/services/featureFlagWritePolicy';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method === 'GET') return handleGet(req, res);
@@ -61,11 +63,37 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
   }
   const ctx = await enforceCompanyAccess({ req, res, companyId });
   if (!ctx) return;
+  // CSV GA G1 (finding 1): the key a non-Super-Admin was authorised for; activate/revert then match it too.
+  let authorisedFlagKey: string | undefined;
   if (action !== 'evaluate') {
     const { role, error: roleError } = await getUserRole(ctx.userId, companyId);
     if (roleError || !role) return res.status(403).json({ error: roleError ?? 'FORBIDDEN_ROLE' });
     if (!hasCommunityAiCapability(role, 'MANAGE_LISTENING_CAPABILITIES')) {
       return res.status(403).json({ error: 'FORBIDDEN_ROLE' });
+    }
+    // CSV GA G1 (finding 1): entitlement and governance flags are Super-Admin only. Anyone else may write only an
+    // allow-listed (key, action) pair - see featureFlagWritePolicy.ts. For activate/revert the row's flag_key is
+    // resolved FIRST; a row that cannot be read refuses (503), never proceeds.
+    if (!(await isSuperAdmin(ctx.userId))) {
+      const writeAction = action as FeatureFlagWriteAction;
+      let flagKey: string;
+      if (writeAction === 'upsert') {
+        flagKey = String(body.flagKey ?? '');
+      } else {
+        let found: Awaited<ReturnType<typeof readFeatureFlagKeyById>>;
+        try {
+          found = await readFeatureFlagKeyById({ organizationId: companyId, flagId: String(body.flagId ?? '') });
+        } catch (err: any) {
+          console.error('[feature-flags POST] flag key unreadable:', err?.message);
+          return res.status(503).json({ error: 'FLAG_UNREADABLE', code: 'flag_evaluation_failed' });
+        }
+        if (found.state !== 'present') return res.status(404).json({ error: 'FLAG_NOT_FOUND' });
+        flagKey = found.flagKey;
+      }
+      if (!companyAdminMayWriteFlag(flagKey, writeAction)) {
+        return res.status(403).json({ error: 'FORBIDDEN_FLAG_KEY', code: 'SUPER_ADMIN_ONLY_FLAG' });
+      }
+      authorisedFlagKey = flagKey;
     }
   }
   try {
@@ -95,7 +123,10 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
       return res.status(200).json({ ok: true, flag: result });
     }
     if (action === 'activate') {
-      const result = await activateFlag({ organizationId: companyId, flagId: String(body.flagId ?? ''), actorUserId: ctx.userId });
+      const result = await activateFlag({
+        organizationId: companyId, flagId: String(body.flagId ?? ''), actorUserId: ctx.userId,
+        ...(authorisedFlagKey !== undefined ? { expectedFlagKey: authorisedFlagKey } : {}),
+      });
       void publishRealtime({
         organizationId: companyId,
         topic: 'rollout',
@@ -105,7 +136,10 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
       return res.status(200).json({ ok: true, flag: result });
     }
     if (action === 'revert') {
-      const result = await revertFlag({ organizationId: companyId, flagId: String(body.flagId ?? ''), actorUserId: ctx.userId });
+      const result = await revertFlag({
+        organizationId: companyId, flagId: String(body.flagId ?? ''), actorUserId: ctx.userId,
+        ...(authorisedFlagKey !== undefined ? { expectedFlagKey: authorisedFlagKey } : {}),
+      });
       void publishRealtime({
         organizationId: companyId,
         topic: 'rollout',
