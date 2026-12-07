@@ -992,3 +992,123 @@ describe('mappingProfileStore · platform (vendor) profiles, step E', () => {
     expect((await loadPlatformProfile({ source: 'apollo', schemaFingerprint: FP }))!.entries[0].target).toBe('department');
   });
 });
+
+/* ── 10. CSV GA §11: templates are tenant-private IN THE QUERY; governance mappings are always re-reviewed ── */
+
+describe('CSV GA §11 · a saved mapping template is private to its tenant, enforced in the store query', () => {
+  /** Records every filter each query applies, per table, so isolation is asserted on the QUERY, not the result. */
+  const recordQueries = () => {
+    const seen: Array<{ table: string; filters: Array<[string, unknown]> }> = [];
+    const original = db.table.bind(db);
+    db.table = ((name: string) => {
+      const q = original(name) as unknown as Record<string, (...a: unknown[]) => unknown>;
+      const entry = { table: name, filters: [] as Array<[string, unknown]> };
+      seen.push(entry);
+      for (const m of ['eq', 'is'] as const) {
+        const real = q[m].bind(q);
+        q[m] = (c: unknown, v: unknown) => { entry.filters.push([String(c), v]); return real(c, v); };
+      }
+      return q as unknown as ReturnType<FakeDb['table']>;
+    }) as FakeDb['table'];
+    return seen;
+  };
+
+  it("SCENARIO EXISTS: tenant A's template for this file shape is readable by A", async () => {
+    await save();
+    expect((await loadActiveProfile(key))!.entries[0].target).toBe('jobTitle');
+  });
+
+  it('every read a tenant key issues filters scope=tenant AND organization_id=<that tenant> (or scope=platform AND organization_id IS NULL)', async () => {
+    await save();
+    const seen = recordQueries();
+    await loadProfileContext({ ...key, organizationId: OTHER_ORG }, HEADERS);
+    await loadProfileContext(key, HEADERS);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const q of seen) {
+      const has = (c: string, v: unknown) => q.filters.some(([fc, fv]) => fc === c && fv === v);
+      const tenantScoped = has('scope', 'tenant') && q.filters.some(([c, v]) => c === 'organization_id' && (v === ORG || v === OTHER_ORG));
+      const platformScoped = has('scope', 'platform') && has('organization_id', null);
+      expect({ table: q.table, filters: q.filters, ok: tenantScoped || platformScoped }).toMatchObject({ ok: true });
+    }
+  });
+
+  it("tenant B, uploading the SAME file shape, can neither read nor be proposed tenant A's template", async () => {
+    await save();
+    expect(await loadActiveProfile({ ...key, organizationId: OTHER_ORG })).toBeNull();
+    const ctx = await loadProfileContext({ ...key, organizationId: OTHER_ORG }, HEADERS);
+    expect(ctx.profile).toBeNull();
+    expect(ctx.rejectionSource).toBeNull();
+  });
+
+  it("GUESSED ID: an entry row of tenant A attached to tenant B's own profile id is still never returned to B", async () => {
+    // The database's composite FK refuses such a row; the store does not rely on it. If the entries query
+    // filtered by profile id alone (the guessed/leaked id), A's decision would surface in B's template.
+    await save({ organizationId: OTHER_ORG });
+    const bProfile = db.profiles.find((p) => p.organization_id === OTHER_ORG && p.status === 'active')!;
+    db.entries.push({
+      id: 'smuggled', profile_id: bProfile.id, organization_id: ORG, scope: 'tenant',
+      source_field: 'Work Email', source_field_normalized: 'work email', target_field: 'email',
+      decision: 'approved', transformation: null, approved_by: USER, approved_at: '2026-11-01T00:00:00Z',
+    });
+    const loaded = await loadActiveProfile({ ...key, organizationId: OTHER_ORG });
+    expect(loaded).not.toBeNull();
+    expect(loaded!.entries.map((e) => e.sourceField)).toEqual(['Designation']);
+  });
+});
+
+describe('CSV GA §11 · governance-sensitive template entries always need a renewed review', () => {
+  const GOV_HEADERS = ['Work Email', 'Unsubscribe', 'Internal Ref', 'Email Opt Out'];
+  // The REAL fingerprint of this header set, so the engine treats the template as matching (state 'applied').
+  const GOV_FP: string = jest.requireActual('../../services/leadMapping/mappingEngine').fingerprintSchema(GOV_HEADERS);
+  const govKey = { ...key, schemaFingerprint: GOV_FP };
+  const saveGov = () => save({
+    schemaFingerprint: GOV_FP,
+    headers: GOV_HEADERS,
+    entries: [
+      approve({ sourceField: 'Work Email', target: 'email', transformation: 'lowercase_email' }),
+      approve({ sourceField: 'Unsubscribe', target: 'optOut', transformation: 'none' }),
+      approve({ sourceField: 'Internal Ref', target: null, transformation: 'none', decision: 'ignored' }),
+      // An opt-out heading the tenant once chose to IGNORE: reusing that silently would discard a restriction.
+      approve({ sourceField: 'Email Opt Out', target: null, transformation: 'none', decision: 'ignored' }),
+    ],
+  });
+
+  it('SCENARIO EXISTS: the approval stored all four decisions', async () => {
+    await saveGov();
+    expect(db.entries.filter((e) => e.profile_id === db.profiles[0].id)).toHaveLength(4);
+  });
+
+  it('an approved contact-restriction destination is NOT handed back as a reusable decision', async () => {
+    await saveGov();
+    const p = (await loadActiveProfile(govKey))!;
+    expect(p.entries.find((e) => e.sourceField === 'Unsubscribe')).toBeUndefined();
+    // CONTROL: the ordinary approved mapping is reused.
+    expect(p.entries.find((e) => e.sourceField === 'Work Email')?.target).toBe('email');
+  });
+
+  it('an IGNORED opt-out/consent heading is not reused either; an ordinary ignored column still is (control)', async () => {
+    await saveGov();
+    const p = (await loadActiveProfile(govKey))!;
+    expect(p.entries.find((e) => e.sourceField === 'Email Opt Out')).toBeUndefined();
+    expect(p.entries.find((e) => e.sourceField === 'Internal Ref')).toMatchObject({ target: null });
+  });
+
+  it('END TO END with the real engine: the reused template re-asks the opt-out column and applies the email column', async () => {
+    const { proposeFieldMappings } = await import('../../services/leadMapping/mappingEngine');
+    await saveGov();
+    const ctx = await loadProfileContext(govKey, GOV_HEADERS);
+    const result = await proposeFieldMappings({
+      sourceType: 'csv', tenantId: ORG, headers: GOV_HEADERS,
+      samples: { 'Work Email': ['a@b.co'], Unsubscribe: ['yes', 'no'], 'Internal Ref': ['x1'], 'Email Opt Out': ['no'] },
+      storedProfile: ctx.profile, rejectedTargets: ctx.rejectedTargets,
+    });
+    const byField = new Map(result.proposals.map((p) => [p.sourceField, p]));
+    expect(byField.get('Work Email')).toMatchObject({ status: 'approved_profile_match', requiresTenantApproval: false });
+    for (const f of ['Unsubscribe', 'Email Opt Out']) {
+      const p = byField.get(f)!;
+      expect(p.status).not.toBe('approved_profile_match');
+      expect(p.status).not.toBe('unmapped');
+      expect(p.requiresTenantApproval).toBe(true);
+    }
+  });
+});
