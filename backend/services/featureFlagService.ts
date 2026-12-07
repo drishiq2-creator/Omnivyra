@@ -201,3 +201,40 @@ export async function evaluateFeatureFlagStrict(args: {
   // ("not enabled" rather than "temporarily unavailable") can be wrong in that case.
   return decideFeatureFlag(data as FeatureFlag | null, args);
 }
+
+/**
+ * CSV import GA (Agent B, 2026-12-07) - the TRI-STATE reader. Under general availability an ABSENT row is no longer
+ * "off": it defers to the tenant's subscription entitlement, while a PRESENT row is the Super Admin's explicit word
+ * about this tenant (enabled = explicit grant, anything else = explicit restriction that nothing overrides). So
+ * "absent" must be PROVEN, never inferred:
+ *   - a LIST read (no maybeSingle), accepted only with status 200 and an array - postgrest-js turns a blank 404 into
+ *     { status: 204, error: null }, which here is unreadable, not absent (closes the KNOWN LIMIT noted above for
+ *     this reader's callers);
+ *   - more than one row for (org, key) breaks the UNIQUE the table declares: unreadable, not a guess.
+ * Unreadable throws `feature_flag_read_failed:<why>`; callers fail closed. The decision about a present row is
+ * decideFeatureFlag, exactly as the other two readers. Reads only; writes nothing.
+ */
+export type FeatureFlagTriState =
+  | { state: 'absent' }
+  | { state: 'present'; enabled: boolean; reason: string };
+
+export async function evaluateFeatureFlagTriState(args: {
+  organizationId: string;
+  flagKey: string;
+  cohortKey: string | null;
+  cohortValue?: string;
+}): Promise<FeatureFlagTriState> {
+  const answer = (await ownedDbTable('feature_flags')
+    .select('*')
+    .eq('organization_id', args.organizationId)
+    .eq('flag_key', args.flagKey)) as { data?: unknown; error?: { message?: string } | null; status?: number } | null;
+  if (!answer) throw new Error('feature_flag_read_failed:no_answer');
+  if (answer.error) throw new Error(`feature_flag_read_failed:${answer.error.message ?? 'error'}`);
+  if (answer.status !== 200 || !Array.isArray(answer.data)) {
+    throw new Error(`feature_flag_read_failed:unexpected_answer_${String(answer.status)}`);
+  }
+  if (answer.data.length > 1) throw new Error('feature_flag_read_failed:duplicate_rows');
+  if (answer.data.length === 0) return { state: 'absent' };
+  const decision = decideFeatureFlag(answer.data[0] as FeatureFlag, args);
+  return { state: 'present', enabled: decision.enabled === true, reason: decision.reason };
+}
