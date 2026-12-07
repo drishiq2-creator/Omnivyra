@@ -2,7 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess, resolveUserContext } from '../../../backend/services/userContextService';
 import { dispatchGuarded, previewDispatch } from '../../../backend/services/execution/executionBridge';
-import { addSuppression, releaseSuppression, isSuppressed, isSuppressionReason, SUPPRESSION_REASONS } from '../../../backend/services/execution/suppressionService';
+import { addSuppression, releaseSuppression, isSuppressed, isSuppressionReason, SUPPRESSION_REASONS, normalizeSuppressionChannel, WRITABLE_SUPPRESSION_CHANNELS } from '../../../backend/services/execution/suppressionService';
 import { setControl, killSwitch, isExecutionEnabled } from '../../../backend/services/execution/executionControlService';
 import { recordApproval, revokeApproval } from '../../../backend/services/execution/executionApprovalService';
 import { recordExecutionAudit } from '../../../backend/services/execution/executionAuditService';
@@ -117,7 +117,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           if (b.reason !== undefined && b.reason !== null && !isSuppressionReason(b.reason)) {
             return res.status(400).json({ error: 'unsupported_reason', allowed: [...SUPPRESSION_REASONS] });
           }
-          const added = await addSuppression({ companyId, channel: str(b.channel) ?? '*', target: String(b.target), reason: isSuppressionReason(b.reason) ? b.reason : 'manual', actor });
+          // G review item 2 - the channel is CLIENT INPUT too: normalised (trim, lower-case, platform alias) and refused
+          // when no reader consults it, rather than stored as a restriction that governs nothing.
+          const channel = normalizeSuppressionChannel(str(b.channel) ?? '*');
+          if (channel === null) {
+            return res.status(400).json({ error: 'unsupported_channel', allowed: [...WRITABLE_SUPPRESSION_CHANNELS] });
+          }
+          const added = await addSuppression({ companyId, channel, target: String(b.target), reason: isSuppressionReason(b.reason) ? b.reason : 'manual', actor });
           const complete = added?.complete !== false;
           return res.status(201).json(complete
             ? { ok: true, complete: true }
@@ -155,6 +161,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
               legacy_deactivated: complete,
               legacy_outcome: outcome,
               legacy_error: released?.legacyError ?? null,
+              still_governed_by: released?.stillGovernedBy ?? [],
             },
             correlationId: str(b.correlation_id),
           });
@@ -173,9 +180,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
               complete: false,
               legacyOutcome: 'no_match',
               canonicalRevoked: released.canonicalRevoked,
+              stillGovernedBy: released.stillGovernedBy ?? [],
             });
           }
-          return res.status(200).json({ ok: true, complete: true, legacyOutcome: outcome, canonicalRevoked: released.canonicalRevoked });
+          // G review item 3 - "complete" is about THIS channel's records; stillGovernedBy names any broader restriction
+          // (a '*' record, or a phone opt-out for whatsapp) that still blocks the target on this channel.
+          return res.status(200).json({ ok: true, complete: true, legacyOutcome: outcome, canonicalRevoked: released.canonicalRevoked, stillGovernedBy: released.stillGovernedBy ?? [] });
         }
         case 'check_suppression': return res.status(200).json(await isSuppressed(companyId, str(b.channel) ?? 'email', String(b.target)));
 

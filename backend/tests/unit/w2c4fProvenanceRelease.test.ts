@@ -44,6 +44,8 @@ jest.mock('../../db/writeOwner', () => ({
         if (kind === 'eq') return r[col] === val;
         if (kind === 'is') return (r[col] ?? null) === val;
         if (kind === 'in') return Array.isArray(val) && (val as unknown[]).includes(r[col] ?? null);
+        // CT/G (2026-12-06): the governance readers widen a phone target to a SQL LIKE pattern ('%' = any run).
+        if (kind === 'like') return new RegExp(`^${String(val).split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, (m) => `\\${m}`)).join('.*')}$`).test(String(r[col] ?? ''));
         return true;
       });
 
@@ -89,6 +91,7 @@ jest.mock('../../db/writeOwner', () => ({
       eq: (c: string, v: unknown) => { st.filters.push(['eq', c, v]); return b; },
       is: (c: string, v: unknown) => { st.filters.push(['is', c, v]); return b; },
       in: (c: string, v: unknown) => { st.filters.push(['in', c, v]); return b; },
+      like: (c: string, v: unknown) => { st.filters.push(['like', c, v]); return b; },
       order: () => b,
       limit: () => exec('many'),
       maybeSingle: () => exec('maybe'),
@@ -170,26 +173,38 @@ describe('R3-A′ — a release names the spelling the record recorded', () => {
 });
 
 // ── 3-4. No equivalence was invented ───────────────────────────────────────
-describe('R3-A′ — no phone-identity policy was changed', () => {
-  it('5. the leading + is still significant: +1555… is not 1555…', async () => {
+describe('R3-A′ — phone identity for governance (CT/G 2026-12-06: one shared phone match)', () => {
+  // RETARGETED AGAIN (G-S NO on b0fbc4dae, BLOCKING 1): the shared phone match is for READS only. A REVOKE needs the
+  // exact stored key or proof from the record's own raw target (both sides carry an explicit country code and the
+  // full digits agree). 1555... and 07700... carry no country code, so the release is NOT applied to the +1 record:
+  // it stays in force, the READ still blocks it, and the result NAMES it (stillGovernedBy) instead of claiming done.
+  it('5. a release spelled WITHOUT a country code (1555...) does not revoke the +1555... record; it is named', async () => {
     await addSuppression({ companyId: ORG_A, channel: 'phone', target: COMPACT, reason: 'manual' });
 
-    // Canonical keys differ, so NOTHING is revoked and no provenance is recovered.
     const r = await releaseSuppression(ORG_A, 'phone', NOPLUS);
 
     expect(r.canonicalRevoked).toBe(0);
-    expect(r).toMatchObject({ legacyOutcome: 'no_match', complete: false });
-    expect(activeLegacy()).toHaveLength(1);                       // still suppressed
+    expect(r.complete).toBe(false);
+    expect(r.stillGovernedBy).toContainEqual({ channel: 'phone', governanceType: 'dnc_channel', store: 'canonical' });
     expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(true);
   });
 
-  it('6. NATIONAL and INTERNATIONAL remain different subjects', async () => {
+  it('5 CONTROL: the same number spelled WITH its country code releases both stores', async () => {
+    await addSuppression({ companyId: ORG_A, channel: 'phone', target: COMPACT, reason: 'manual' });
+
+    const r = await releaseSuppression(ORG_A, 'phone', SPACED);
+
+    expect(r).toMatchObject({ canonicalRevoked: 1, legacyOutcome: 'deactivated', complete: true });
+    expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(false);
+  });
+
+  it('6. a NATIONAL spelling does not revoke the INTERNATIONAL record (no country code to prove it); it is named', async () => {
     await addSuppression({ companyId: ORG_A, channel: 'phone', target: COMPACT, reason: 'manual' });
 
     const r = await releaseSuppression(ORG_A, 'phone', NATIONAL);
 
     expect(r.canonicalRevoked).toBe(0);
-    expect(r).toMatchObject({ legacyOutcome: 'no_match', complete: false });
+    expect(r.stillGovernedBy).toContainEqual({ channel: 'phone', governanceType: 'dnc_channel', store: 'canonical' });
     expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(true);
   });
 

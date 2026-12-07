@@ -28,6 +28,7 @@ import '@testing-library/jest-dom';
 const requestMappingProposal = jest.fn();
 const approveMappingProfile = jest.fn();
 const submitChunks = jest.fn();
+const getImportAvailability = jest.fn();
 
 jest.mock('@/lib/apiFetch', () => ({ apiFetch: jest.fn() }));
 
@@ -50,6 +51,7 @@ jest.mock('@/components/prospects/import/importClient', () => {
   return {
     ImportApiError,
     requestMappingProposal: (...a: unknown[]) => requestMappingProposal(...a),
+    getImportAvailability: (...a: unknown[]) => getImportAvailability(...a),
     approveMappingProfile: (...a: unknown[]) => approveMappingProfile(...a),
     newRunId: () => 'run-test',
     // The real one is exercised in its own describe block below, against the
@@ -185,6 +187,7 @@ async function uploadAndMap() {
   const { file, reads } = countingFile();
   const view = render(<ImportWizard companyId={COMPANY} />);
 
+  await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
   const input = document.querySelector('input[type="file"]') as HTMLInputElement;
   await act(async () => {
     fireEvent.change(input, { target: { files: [file] } });
@@ -196,6 +199,7 @@ async function uploadAndMap() {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  getImportAvailability.mockResolvedValue({ state: 'allowed' });
   requestMappingProposal.mockResolvedValue(proposal());
   approveMappingProfile.mockRejectedValue(
     new ImportApiError('not available', 'MAPPING_PROFILE_STORE_UNAVAILABLE', 501),
@@ -251,6 +255,7 @@ describe('parsing happens in the browser', () => {
 
   it('refuses a spreadsheet with an explanation instead of failing confusingly', async () => {
     render(<ImportWizard companyId={COMPANY} />);
+    await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
     const xlsx = { name: 'book.xlsx', text: async () => '' } as unknown as File;
 
@@ -483,16 +488,18 @@ describe('the feature gate is a state, not an error', () => {
     );
     const { file } = countingFile();
     render(<ImportWizard companyId={COMPANY} />);
+    await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
 
     await act(async () => {
       fireEvent.change(input, { target: { files: [file] } });
     });
 
+    // CSV-client 5: the SERVER's own words are shown, not a fixed sentence.
     await waitFor(() =>
-      expect(screen.getByText(/Importing is not enabled for this company/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Importing is not available for this company/i)).toBeInTheDocument(),
     );
-    expect(screen.getByText(/Nothing is wrong with your file/i)).toBeInTheDocument();
+    expect(screen.getByText('Lead ingestion is not enabled.')).toBeInTheDocument();
     // Not rendered as a failure the tenant should retry.
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
@@ -608,7 +615,9 @@ describe('importing', () => {
     submitChunks.mockResolvedValue({
       outcomes: [
         { externalId: 'csv:0', ok: true, prospectId: 'p-1', duplicatesParked: 1, leadProjection: { status: 'persisted', leadId: 'lead-1', reason: null, warnings: [], error: null } },
-        { externalId: 'csv:1', ok: false, rejection: 'validation_failed', error: 'email is not usable' },
+        // A RETRYABLE rejection: validation failures are permanent (CSV-client 3d)
+        // and are left out of the retry set.
+        { externalId: 'csv:1', ok: false, rejection: 'duplicate_detection_failed', error: 'duplicate check timed out' },
       ],
       succeeded: 1,
       failed: 1,

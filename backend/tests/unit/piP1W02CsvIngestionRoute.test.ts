@@ -133,11 +133,21 @@ describe('PI-P1-W02 — the feature gate', () => {
     expect(ingestLeadBatch).not.toHaveBeenCalled();
   });
 
-  it('disabled: the method check still comes FIRST — a GET is 405, not 404', async () => {
+  // RETARGETED (2026-12-06): GET is now the read-only availability status (csvImportStatusRoute.test.ts), so the
+  // unsupported-method case moves to PUT. The property is unchanged: the method check comes FIRST, before the gate.
+  it('disabled: the method check still comes FIRST — a PUT is 405, not 404', async () => {
+    ingestionEnabled = false;
+    const res = await call({ method: 'PUT' });
+    expect(res._status).toBe(405);
+    expect(res._headers.Allow).toBe('GET, POST');
+  });
+
+  it('disabled: a GET (availability status) answers the SAME 404 LEAD_INGESTION_DISABLED as POST', async () => {
     ingestionEnabled = false;
     const res = await call({ method: 'GET' });
-    expect(res._status).toBe(405);
-    expect(res._headers.Allow).toBe('POST');
+    expect(res._status).toBe(404);
+    expect(res._json).toEqual({ error: 'Lead ingestion is not enabled.', code: 'LEAD_INGESTION_DISABLED' });
+    expect(enforceCompanyAccess).not.toHaveBeenCalled();
   });
 
   it('answers with the SAME code as the other entry points — one gate, not one per transport', async () => {

@@ -35,12 +35,26 @@
  */
 import { ownedDbTable } from '../../db/writeOwner';
 import { contactClaimTypesForChannel } from './erasurePlan';
+import { governanceTargetsMatchOnChannel, phoneLikePatternOnChannel } from './contactGovernance';
+
+/**
+ * G-S item 6 - the claim lookup is a READ, so it uses the shared phone match (contactGovernance) on a phone channel:
+ * a claim stored as typed ("07700900123") is found for the E.164 recipient (+447700900123) and the reverse. Bounded
+ * explicitly; a full page is "possibly truncated" and fails closed (ok:false), never a silent cut at max_rows. Two
+ * different persons behind the match are AMBIGUOUS, exactly as before: fail closed, never a guess. Nothing is written.
+ */
+export const RECIPIENT_CLAIM_READ_LIMIT = 100;
 
 export interface RecipientOwnerResolution {
   /** FALSE means the person is UNKNOWN and the caller must fail closed. */
   ok: boolean;
   personId: string | null;
   reason: string | null;
+  /**
+   * The DISTINCT person ids behind an `ambiguous_contact_point` answer (sorted), so an operator can find and merge
+   * or erase the duplicate. Person ids only - never a name or an endpoint. Absent on every other outcome.
+   */
+  conflictingPersonIds?: string[];
 }
 
 export async function resolveRecipientOwner(
@@ -52,26 +66,32 @@ export async function resolveRecipientOwner(
   // nothing to look up.
   if (!normalizedTarget) return { ok: true, personId: null, reason: 'no_target_to_resolve' };
 
+  const like = phoneLikePatternOnChannel(channel, normalizedTarget);
   let res: { data?: unknown; error?: unknown };
   try {
-    res = await ownedDbTable('identity_claims')
-      .select('person_id')
-      .eq('organization_id', companyId)          // TENANT FIRST, always
-      .eq('normalized_value', normalizedTarget)
+    const q = ownedDbTable('identity_claims')
+      .select('person_id, normalized_value')
+      .eq('organization_id', companyId);         // TENANT FIRST, always
+    res = await (like ? q.like('normalized_value', like) : q.eq('normalized_value', normalizedTarget))
       .is('revoked_at', null)
-      .in('claim_type', [...contactClaimTypesForChannel(channel)]);
+      .in('claim_type', [...contactClaimTypesForChannel(channel)])
+      .limit(RECIPIENT_CLAIM_READ_LIMIT);
   } catch {
     return { ok: false, personId: null, reason: 'contact_point_read_failed' };
   }
   if (res?.error) return { ok: false, personId: null, reason: 'contact_point_read_failed' };
+  if (Array.isArray(res?.data) && (res.data as unknown[]).length >= RECIPIENT_CLAIM_READ_LIMIT) {
+    return { ok: false, personId: null, reason: 'contact_point_read_truncated' };
+  }
 
   const ids = [...new Set(
     ((res?.data ?? []) as Array<Record<string, unknown>>)
+      .filter((r) => !like || governanceTargetsMatchOnChannel(channel, String(r.normalized_value ?? ''), normalizedTarget))
       .map((r) => (typeof r.person_id === 'string' && r.person_id.trim() ? r.person_id : null))
       .filter((v): v is string => v !== null),
   )];
 
-  if (ids.length > 1) return { ok: false, personId: null, reason: 'ambiguous_contact_point' };
+  if (ids.length > 1) return { ok: false, personId: null, reason: 'ambiguous_contact_point', conflictingPersonIds: [...ids].sort() };
   if (ids.length === 1) return { ok: true, personId: ids[0], reason: null };
   // The table answered: no person claims this endpoint. Target matching stands.
   return { ok: true, personId: null, reason: 'no_person_claim' };

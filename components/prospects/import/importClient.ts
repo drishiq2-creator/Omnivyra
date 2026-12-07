@@ -43,6 +43,46 @@ async function readError(res: Response): Promise<ImportApiError> {
 }
 
 /**
+ * Whether THIS company may import, asked before a file is chosen.
+ *
+ * Three answers, never two: `allowed`, `blocked` (the server said no, with its
+ * own message), or `unavailable` (the check itself could not be completed: a
+ * 503 IMPORT_STATUS_UNAVAILABLE, any other non-200, a network failure, or a
+ * malformed body). `unavailable` is NEVER presented as "not enabled" - the
+ * import may well be enabled - and it is never read as `allowed` either.
+ */
+export type ImportAvailability =
+  | { state: 'allowed' }
+  | { state: 'blocked'; reason: string; message: string }
+  | { state: 'unavailable' };
+
+export async function getImportAvailability(companyId: string, signal?: AbortSignal): Promise<ImportAvailability> {
+  let res: Response;
+  try {
+    res = await apiFetch(`/api/lead-ingestion/csv?company_id=${encodeURIComponent(companyId)}`, {
+      method: 'GET',
+      signal,
+    });
+  } catch {
+    return { state: 'unavailable' };
+  }
+  if (res.status !== 200) return { state: 'unavailable' };
+  const body = (await res.json().catch(() => null)) as
+    | { allowed?: unknown; reason?: unknown; message?: unknown }
+    | null;
+  if (!body || typeof body.allowed !== 'boolean') return { state: 'unavailable' };
+  if (body.allowed) return { state: 'allowed' };
+  return {
+    state: 'blocked',
+    reason: typeof body.reason === 'string' ? body.reason : '',
+    message:
+      typeof body.message === 'string' && body.message.trim() !== ''
+        ? body.message
+        : 'Prospect importing is not available for this company.',
+  };
+}
+
+/**
  * Asks the server what the columns mean.
  *
  * Sends headings and a few representative values per column — never the rows.

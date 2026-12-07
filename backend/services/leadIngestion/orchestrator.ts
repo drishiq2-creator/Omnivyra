@@ -200,6 +200,9 @@ export interface IngestionGateDecision {
  */
 export async function resolveLeadIngestionGate(
   organizationId: string | null | undefined,
+  // PL-165: the availability status passes featureFlagService.evaluateFeatureFlagStrict so a read error surfaces as
+  // flag_evaluation_failed. Every other caller passes nothing and gets the unchanged reader.
+  deps: { evaluate?: typeof evaluateFeatureFlag } = {},
 ): Promise<IngestionGateDecision> {
   if (!isLeadIngestionEnabled()) {
     return { allowed: false, reason: 'global_kill_switch_off' };
@@ -212,7 +215,7 @@ export async function resolveLeadIngestionGate(
   }
 
   try {
-    const result = await evaluateFeatureFlag({
+    const result = await (deps.evaluate ?? evaluateFeatureFlag)({
       organizationId: org,
       flagKey: LEAD_INGESTION_FLAG_KEY,
       // Ingestion is per-ORGANISATION, not per-user, so there is no cohort key
@@ -438,6 +441,9 @@ export async function ingestNormalizedRecord(
         companyId: record.organizationId,
         email: record.person?.email ?? null,
         phone: record.person?.phone ?? null,
+        // The as-typed form of a number the adapter combined with an explicit country code, so a person
+        // stored before the code was supplied is still found (no duplicate person for one phone).
+        phoneAlternates: record.person?.phoneAlternates ?? null,
         externalKeys: (record.person?.externalKeys ?? {}) as Record<string, { external_id?: string }>,
         // Operator-asserted evidence is refused, not attached, when it
         // contradicts the person it matched. Declared by the adapter on the
@@ -934,6 +940,29 @@ async function recordSourceRestrictions(
 
   let count = 0;
   let preserved = 0;
+  // G-S delta LOW (pre-existing race): a restriction skipped as "preserved" is RE-CHECKED after the other writes
+  // (see the loop below). Without it, a releaseSuppression of that standing restriction between this read and the
+  // end of the record lost the import's own opt-out: nothing was written because something stronger "was there".
+  const preservedWrites: Array<{ channel: string; target: string; reason: SuppressionReason }> = [];
+  const write = async (w: { channel: string; target: string; reason: SuppressionReason }): Promise<Error | null> => {
+    try {
+      const written = await addSuppression({
+        companyId: record.organizationId,
+        channel: w.channel,
+        target: w.target,
+        reason: w.reason,
+        actor: null,
+        metadata: { source: `${record.source}_import` },
+      });
+      if (written?.complete !== true) {
+        return new Error(`the suppression was not recorded completely (${written?.legacyError ?? 'incomplete'})`);
+      }
+    } catch (e) {
+      const code = (e as { code?: unknown } | null)?.code;
+      return new Error(`the suppression write failed (${typeof code === 'string' && code ? code : (e as Error)?.name ?? 'error'})`);
+    }
+    return null;
+  };
   for (const w of writes.values()) {
     // ── READ BEFORE WRITE: an existing restriction is never rewritten ──
     let existing: Awaited<ReturnType<typeof isSuppressed>>;
@@ -947,26 +976,40 @@ async function recordSourceRestrictions(
       if (!reason || reason.endsWith('_failclosed')) {
         return { ok: false, error: new Error(`the existing suppression state could not be read (${reason || 'no_reason'})`) };
       }
-      if (coversImportOptOut(existing.store, reason, w.channel)) { preserved += 1; continue; }
+      if (coversImportOptOut(existing.store, reason, w.channel)) { preservedWrites.push(w); continue; }
     } else if (existing?.suppressed !== false) {
       return { ok: false, error: new Error('the existing suppression state could not be read (malformed_answer)') };
     }
+    const failed = await write(w);
+    if (failed) return { ok: false, error: failed };
+    count += 1;
+  }
+
+  // The re-check. A restriction that STILL covers the import's opt-out is left exactly as it is (never overwritten:
+  // a stronger reason stays the reason). One that was released meanwhile - or whose state can no longer be read as
+  // covering - is no longer a reason to skip, so the import's own opt-out is written now. A failed re-read refuses
+  // the record (fail closed), exactly as the first read does. The window that remains is the time between this
+  // re-read and the write itself, instead of the whole record.
+  for (const w of preservedWrites) {
+    let again: Awaited<ReturnType<typeof isSuppressed>>;
     try {
-      const written = await addSuppression({
-        companyId: record.organizationId,
-        channel: w.channel,
-        target: w.target,
-        reason: w.reason,
-        actor: null,
-        metadata: { source: `${record.source}_import` },
-      });
-      if (written?.complete !== true) {
-        return { ok: false, error: new Error(`the suppression was not recorded completely (${written?.legacyError ?? 'incomplete'})`) };
-      }
+      again = await isSuppressed(record.organizationId, w.channel, w.target);
     } catch (e) {
-      const code = (e as { code?: unknown } | null)?.code;
-      return { ok: false, error: new Error(`the suppression write failed (${typeof code === 'string' && code ? code : (e as Error)?.name ?? 'error'})`) };
+      return { ok: false, error: new Error(`the existing suppression state could not be read (${(e as Error)?.name ?? 'error'})`) };
     }
+    const againReason = typeof again?.reason === 'string' ? again.reason : '';
+    if (again?.suppressed === true && againReason && !againReason.endsWith('_failclosed') && coversImportOptOut(again.store, againReason, w.channel)) {
+      preserved += 1;
+      continue;
+    }
+    if (again?.suppressed === true && (!againReason || againReason.endsWith('_failclosed'))) {
+      return { ok: false, error: new Error(`the existing suppression state could not be read (${againReason || 'no_reason'})`) };
+    }
+    if (again?.suppressed !== true && again?.suppressed !== false) {
+      return { ok: false, error: new Error('the existing suppression state could not be read (malformed_answer)') };
+    }
+    const failed = await write(w);
+    if (failed) return { ok: false, error: failed };
     count += 1;
   }
   return { ok: true, count, preserved };

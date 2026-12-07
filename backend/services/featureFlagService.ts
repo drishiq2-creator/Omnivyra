@@ -148,7 +148,14 @@ export async function evaluateFeatureFlag(args: {
     .eq('organization_id', args.organizationId)
     .eq('flag_key', args.flagKey)
     .maybeSingle();
-  const flag = data as FeatureFlag | null;
+  return decideFeatureFlag(data as FeatureFlag | null, args);
+}
+
+/** The decision, shared by both readers so they can never disagree about a row they both read. */
+function decideFeatureFlag(
+  flag: FeatureFlag | null,
+  args: { cohortKey: string | null; cohortValue?: string },
+): { enabled: boolean; reason: string } {
   if (!flag) return { enabled: false, reason: 'no_flag_row' };
   if (!flag.enabled) return { enabled: false, reason: 'flag_disabled' };
 
@@ -165,4 +172,32 @@ export async function evaluateFeatureFlag(args: {
     return { enabled: true, reason: `bucket_${bucket}_below_${flag.rollout_percent}` };
   }
   return { enabled: true, reason: 'flag_enabled_full_rollout' };
+}
+
+/**
+ * PL-165 - the STRICT reader. Identical to evaluateFeatureFlag in every answer it gives about a row, except that a
+ * failed READ throws `feature_flag_read_failed:<message>` instead of answering `no_flag_row`.
+ *
+ * evaluateFeatureFlag ignores the read error (an outage reads as an absent row). That is left unchanged on purpose
+ * (CT 2026-12-06): every gate that consumes it already fails closed, and changing it would change every consumer,
+ * billing included. This reader exists for the one caller that must tell "off" from "unknown": the prospect-import
+ * availability status (GET /api/lead-ingestion/csv -> 503 IMPORT_STATUS_UNAVAILABLE).
+ */
+export async function evaluateFeatureFlagStrict(args: {
+  organizationId: string;
+  flagKey: string;
+  cohortKey: string | null;
+  cohortValue?: string;
+}): Promise<{ enabled: boolean; reason: string }> {
+  const { data, error } = await ownedDbTable('feature_flags')
+    .select('*')
+    .eq('organization_id', args.organizationId)
+    .eq('flag_key', args.flagKey)
+    .maybeSingle();
+  if (error) throw new Error(`feature_flag_read_failed:${error.message}`);
+  // G review item 7 (INFO) - KNOWN LIMIT: postgrest-js turns a BLANK 404 (e.g. a proxy answering with no body) into
+  // { data: null, error: null }, which is indistinguishable here from "no row". It therefore reads as no_flag_row,
+  // i.e. "not enabled" - a CLOSED answer, never an open one, so the gate still fails closed; only the wording
+  // ("not enabled" rather than "temporarily unavailable") can be wrong in that case.
+  return decideFeatureFlag(data as FeatureFlag | null, args);
 }
