@@ -1,0 +1,64 @@
+import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
+
+/**
+ * POST /api/engagement/thread-seen - the company-wide "seen" record for the /engagement queues
+ * (owner queue rules 2026-12-07; rules in lib/engagement/queueRules.ts, storage in engagementThreadSeenService).
+ *
+ * Body: { organization_id, record: boolean, threads: [{ thread_id, seen_key, kind: 'message' | 'reaction' }] }
+ * Answer: { available, seen: [{ thread_id, seen_key, first_seen_at }], is_admin, recorded, record_error }
+ *   - read for any member of the company (enforceCompanyAccess);
+ *   - record:true writes first-seen rows ONLY for an active COMPANY_ADMIN, only for this company's threads;
+ *   - available:false (table absent / read error) = "nothing is seen": the client shows every thread.
+ */
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { enforceCompanyAccess } from '../../../backend/services/userContextService';
+import {
+  isCompanyAdmin,
+  parseSeenRequest,
+  readThreadSeen,
+  recordThreadSeen,
+} from '../../../backend/services/engagementThreadSeenService';
+
+async function handler(req: NextApiRequest, res: NextApiResponse) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  const parsed = parseSeenRequest(req.body);
+  if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+
+  const access = await enforceCompanyAccess({ req, res, companyId: parsed.organizationId, requireCampaignId: false });
+  if (!access) return;
+
+  const read = await readThreadSeen(parsed.organizationId, parsed.items);
+
+  let isAdmin = false;
+  let recorded = 0;
+  let recordError = false;
+  // Recording needs a working read (to know what is already seen); a failed read records nothing.
+  if (parsed.record && read.available && parsed.items.length > 0) {
+    isAdmin = await isCompanyAdmin(access.userId, parsed.organizationId);
+    if (isAdmin) {
+      const outcome = await recordThreadSeen({
+        organizationId: parsed.organizationId,
+        userId: access.userId,
+        items: parsed.items,
+        alreadySeen: read.rows,
+      });
+      recorded = outcome.recorded;
+      recordError = outcome.error;
+    }
+  }
+
+  return res.status(200).json({
+    available: read.available,
+    seen: read.rows,
+    is_admin: isAdmin,
+    recorded,
+    record_error: recordError,
+  });
+}
+
+// W0-1 (Gate A): canonical route pipeline - pass-through observability + request context.
+export default __createApiRoute(handler, { route: '/api/engagement/thread-seen' });
