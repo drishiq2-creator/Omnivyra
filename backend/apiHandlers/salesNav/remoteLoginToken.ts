@@ -1,0 +1,68 @@
+import { randomUUID } from 'crypto';
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { requireTenantAccess } from '../../security/TenantGuard';
+import { normalizePermissionRole, Role } from '../../services/rbacService';
+import { salesNavRouteGate } from '../../services/salesNav/gate';
+import { issueRemoteLoginToken } from '../../services/rpaWorker/rpaAuthTokens';
+
+/**
+ * C6 (option A1): POST /api/salesnav/remote-login/token?companyId=... - mints the SINGLE-USE token the browser presents
+ * to the worker's sign-in WebSocket (backend/workers/remoteLoginGateway.ts). Nothing is launched here.
+ *
+ * Order (each step refuses; nothing is minted before the last):
+ *   1. the web switch SALESNAV_REMOTE_LOGIN_ENABLED is exactly 'true'           else 404 (indistinguishable from absent)
+ *   2. POST                                                                     else 405
+ *   3. the caller is a member of the company (requireTenantAccess, NO platform-admin bypass: a user signs in only for
+ *      themselves) with a role in REMOTE_LOGIN_ROLES                            else 401 / 403
+ *   4. the Sales Navigator RPA route gate for this company: SALESNAV_RPA_LEGAL_CLEARED, the company flags
+ *      salesnav_extraction + salesnav_transport_rpa, a FINAL notice and the acknowledgement for transport 'rpa'
+ *                                                                               else 403 GATE_CLOSED (+ reason)
+ *   5. the worker endpoint is configured (SALESNAV_REMOTE_LOGIN_WS_URL, wss:// only)  else 503 NOT_CONFIGURED
+ *   6. a token bound to (company, user, a NEW login-session id, salesnav_read), 60 s, single use.
+ * The response is no-store; the token is never logged.
+ */
+
+export const REMOTE_LOGIN_WEB_SWITCH = 'SALESNAV_REMOTE_LOGIN_ENABLED';
+export const REMOTE_LOGIN_WS_URL_ENV = 'SALESNAV_REMOTE_LOGIN_WS_URL';
+/** OPEN QUESTION (owner): who may connect a LinkedIn account for Sales Navigator. Default: admins and publishers. */
+export const REMOTE_LOGIN_ROLES: readonly string[] = [Role.COMPANY_ADMIN, Role.CONTENT_PUBLISHER];
+
+export interface RemoteLoginTokenDeps {
+  readonly env?: Record<string, string | undefined>;
+  readonly requireTenant?: typeof requireTenantAccess;
+  readonly gate?: typeof salesNavRouteGate;
+  readonly issue?: typeof issueRemoteLoginToken;
+  readonly newId?: () => string;
+}
+
+export async function remoteLoginTokenHandler(req: NextApiRequest, res: NextApiResponse, deps: RemoteLoginTokenDeps = {}) {
+  const env = deps.env ?? process.env;
+  if (env[REMOTE_LOGIN_WEB_SWITCH] !== 'true') return res.status(404).json({ error: 'NOT_FOUND' });
+  if ((req.method ?? 'GET').toUpperCase() !== 'POST') { res.setHeader('Allow', 'POST'); return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' }); }
+  const raw = req.query?.companyId ?? req.query?.company_id;
+  const companyId = typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  // ROUTE-AUTH-001: the primitive is INVOKED directly; deps only for tests
+  const tenant = deps.requireTenant
+    ? await deps.requireTenant(req, res, companyId, { noPlatformBypass: true })
+    : await requireTenantAccess(req, res, companyId, { noPlatformBypass: true });
+  if (!tenant) return;
+  const role = tenant.role ? normalizePermissionRole(tenant.role) : null;
+  if (!role || !REMOTE_LOGIN_ROLES.includes(role)) return res.status(403).json({ error: 'ROLE_NOT_ALLOWED' });
+  const gate = await (deps.gate ?? salesNavRouteGate)({ organizationId: String(companyId), initiatedBy: tenant.userId }, 'rpa');
+  if (!gate || gate.allowed !== true) return res.status(403).json({ error: 'GATE_CLOSED', reason: gate?.reason ?? 'unknown' });
+  const wsUrl = String(env[REMOTE_LOGIN_WS_URL_ENV] ?? '').trim();
+  let okUrl = false;
+  try { const u = new URL(wsUrl); okUrl = u.protocol === 'wss:' && !u.username && !u.password && !u.search && !u.hash; } catch { okUrl = false; }
+  if (!okUrl) return res.status(503).json({ error: 'NOT_CONFIGURED' });
+  const loginSessionId = (deps.newId ?? randomUUID)();
+  let minted: { token: string; expires_at: number };
+  try {
+    minted = (deps.issue ?? issueRemoteLoginToken)({ organization_id: String(companyId), user_id: tenant.userId, login_session_id: loginSessionId });
+  } catch {
+    return res.status(503).json({ error: 'TOKEN_UNAVAILABLE' });
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  return res.status(200).json({
+    token: minted.token, expiresAt: minted.expires_at, loginSessionId, wsUrl, protocol: 'omnivyra.remote-login.v1',
+  });
+}

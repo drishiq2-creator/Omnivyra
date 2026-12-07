@@ -24,7 +24,7 @@ import { assertQueueConsumerRuntimeAllowed } from '../queue/queueNamespace';
 
 // Start health server immediately — before anything else so Railway healthchecks
 // always get a response even if Redis/workers fail to initialise.
-startHealthServer(config.PORT ? parseInt(config.PORT, 10) : undefined);
+const healthServer = startHealthServer(config.PORT ? parseInt(config.PORT, 10) : undefined);
 
 // Fail fast if any required env var is missing
 validateWorkerEnv();
@@ -666,6 +666,18 @@ async function main(): Promise<void> {
     const dispatch = salesNavDispatch;
     if (dispatch) runtimeStops.push({ label: 'salesnav dispatch', stop: () => dispatch.stop() });
     if (bootAbortedByShutdown('salesnav dispatch')) { dispatch?.stop(); return; }
+  }
+
+  // C6 (option A1): the Sales Navigator server-browser SIGN-IN WebSocket on this worker's HTTP server. Browser worker
+  // only, SALESNAV_REMOTE_LOGIN_WS_ENABLED strictly 'true' (default OFF: the module is never loaded and no 'upgrade'
+  // listener exists). Needs a Railway public domain on this service (REMOTE-LOGIN-THREAT-MODEL.md). Non-fatal.
+  if (isBrowserWorkerRuntime() && process.env.SALESNAV_REMOTE_LOGIN_WS_ENABLED === 'true') {
+    try {
+      const { mountRemoteLoginGateway } = await import('./remoteLoginWiring');
+      mountRemoteLoginGateway(healthServer, withHeavyJobSlot);
+    } catch (err) {
+      console.error('[main] remote sign-in endpoint failed to mount (non-fatal):', err instanceof Error ? err.message : String(err));
+    }
   }
 
   // Scheduler — runs the 10-min social-account token refresh (X tokens

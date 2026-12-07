@@ -96,3 +96,96 @@ export function verifyRpaAuthToken(token: string | null | undefined):
   }
   return { ok: true, payload };
 }
+
+// -- C6: the remote-login WebSocket token (server-browser sign-in; SALESNAV-PLAYWRIGHT-READINESS 6 option A1) --------
+//
+// Minted by the web route POST /api/salesnav/remote-login/token AFTER the legal switch, the flags, the acknowledgement
+// and the role are checked; presented ONCE to the worker's WebSocket (Sec-WebSocket-Protocol, never the URL). Same
+// secret chain as above, but DOMAIN-SEPARATED (the HMAC input is prefixed), so a remote-login token never verifies as
+// a hand-over token (verifyRpaAuthToken) and a hand-over token never verifies here. Bound to company + user +
+// login-session id + purpose salesnav_read + platform linkedin; TTL 60 s; SINGLE USE: the worker records each nonce
+// it consumed until the token's expiry (in process: the worker runs ONE replica - railway.json numReplicas 1; a
+// second replica would need a shared nonce store).
+
+export const REMOTE_LOGIN_TOKEN_TTL_MS = 60_000;
+const REMOTE_LOGIN_DOMAIN = 'omnivyra.remote_login.v1.';
+
+export type RemoteLoginTokenPayload = {
+  kind: 'remote_login';
+  organization_id: string;
+  user_id: string;
+  login_session_id: string;
+  platform: 'linkedin';
+  purpose: 'salesnav_read';
+  nonce: string;
+  issued_at: number;
+  expires_at: number;
+};
+
+const ID_SHAPE = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function issueRemoteLoginToken(
+  input: { organization_id: string; user_id: string; login_session_id: string },
+  nowMs: number = Date.now(),
+): { token: string; expires_at: number } {
+  if (!ID_SHAPE.test(String(input.organization_id ?? '')) || !ID_SHAPE.test(String(input.user_id ?? ''))
+    || !ID_SHAPE.test(String(input.login_session_id ?? ''))) {
+    throw new Error('REMOTE_LOGIN_TOKEN_FIELDS_INVALID');
+  }
+  const payload: RemoteLoginTokenPayload = {
+    kind: 'remote_login', organization_id: input.organization_id, user_id: input.user_id,
+    login_session_id: input.login_session_id, platform: 'linkedin', purpose: 'salesnav_read',
+    nonce: randomBytes(16).toString('hex'), issued_at: nowMs, expires_at: nowMs + REMOTE_LOGIN_TOKEN_TTL_MS,
+  };
+  const payloadB64 = b64url(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const sig = createHmac('sha256', getSecret()).update(REMOTE_LOGIN_DOMAIN + payloadB64).digest('base64url');
+  return { token: `${payloadB64}.${sig}`, expires_at: payload.expires_at };
+}
+
+/** Verify (signature, shape, binding fields, expiry). Does NOT consume: the worker uses consumeRemoteLoginToken. */
+export function verifyRemoteLoginToken(token: string | null | undefined, nowMs: number = Date.now()):
+  | { ok: true; payload: RemoteLoginTokenPayload }
+  | { ok: false; reason: string } {
+  if (!token || typeof token !== 'string') return { ok: false, reason: 'MISSING_TOKEN' };
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return { ok: false, reason: 'BAD_TOKEN_SHAPE' };
+  const [payloadB64, sig] = parts;
+  let expected: string;
+  try {
+    expected = createHmac('sha256', getSecret()).update(REMOTE_LOGIN_DOMAIN + payloadB64).digest('base64url');
+  } catch (err) {
+    if (isSigningSecretUnavailable(err)) return { ok: false, reason: 'SIGNING_SECRET_UNAVAILABLE' };
+    throw err;
+  }
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return { ok: false, reason: 'BAD_TOKEN_SIGNATURE' };
+  let p: Partial<RemoteLoginTokenPayload>;
+  try { p = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')); } catch { return { ok: false, reason: 'BAD_TOKEN_PAYLOAD' }; }
+  if (!p || p.kind !== 'remote_login' || p.platform !== 'linkedin' || p.purpose !== 'salesnav_read'
+    || !ID_SHAPE.test(String(p.organization_id ?? '')) || !ID_SHAPE.test(String(p.user_id ?? ''))
+    || !ID_SHAPE.test(String(p.login_session_id ?? '')) || typeof p.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(p.nonce)
+    || typeof p.expires_at !== 'number' || typeof p.issued_at !== 'number'
+    || p.expires_at - p.issued_at > REMOTE_LOGIN_TOKEN_TTL_MS) {
+    return { ok: false, reason: 'BAD_TOKEN_FIELDS' };
+  }
+  if (nowMs > p.expires_at) return { ok: false, reason: 'TOKEN_EXPIRED' };
+  return { ok: true, payload: p as RemoteLoginTokenPayload };
+}
+
+const consumedNonces = new Map<string, number>();
+
+/** Verify AND consume: the second presentation of the same token is TOKEN_REPLAYED. */
+export function consumeRemoteLoginToken(token: string | null | undefined, nowMs: number = Date.now()):
+  | { ok: true; payload: RemoteLoginTokenPayload }
+  | { ok: false; reason: string } {
+  const v = verifyRemoteLoginToken(token, nowMs);
+  if (v.ok === false) return v;
+  for (const [n, exp] of consumedNonces) if (exp < nowMs) consumedNonces.delete(n);
+  if (consumedNonces.has(v.payload.nonce)) return { ok: false, reason: 'TOKEN_REPLAYED' };
+  consumedNonces.set(v.payload.nonce, v.payload.expires_at);
+  return v;
+}
+
+/** Tests only. */
+export function __resetConsumedRemoteLoginTokensForTests(): void { consumedNonces.clear(); }
