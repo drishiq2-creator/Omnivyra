@@ -258,6 +258,8 @@ describe('1 - an opt-out column is never dropped', () => {
     await act(async () => { fireEvent.click(continueButton()); });
     await waitFor(() => expect(screen.getByText(/Ready to import/i)).toBeInTheDocument());
     expect(screen.getByTestId('not-opt-out-confirmations')).toHaveTextContent(/Flag/);
+    // G-C b0fbc4dae finding 4: the confirmation also covers free-text columns, so it must not say "yes/no columns"
+    expect(screen.getByTestId('not-opt-out-confirmations')).toHaveTextContent('You confirmed these columns are not opt-outs: Flag');
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Import 2 records$/ })); });
     await waitFor(() => expect(submitChunks).toHaveBeenCalledTimes(1));
     expect(submitChunks.mock.calls[0][0].records).toEqual([{ email: 'ada@example.com' }, { email: 'grace@navy.mil' }]);

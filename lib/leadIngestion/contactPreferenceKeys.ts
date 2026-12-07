@@ -91,9 +91,42 @@ const CONSENT_METADATA_WORDS = [
   'date', 'time', 'timestamp', 'domain', 'plan', 'tier', 'level', 'count', 'version', 'url', 'source',
 ] as const;
 
-/** C-1b: the consent tiers above, on an already-normalised key that is not an opt-out. */
-function isConsentKey(normalized: string): boolean {
-  if (CONSENT_METADATA_WORDS.some((w) => normalized.includes(w)) || normalized.endsWith('at')) return false;
+/**
+ * The words of the ORIGINAL heading: split on spaces, punctuation (any '_', '.', '/', dash, brackets) and
+ * camelCase boundaries, each normalised like the screen (compatibility form, no diacritics or invisible
+ * characters, lower-case). 'OptInDate' -> opt, in, date; 'Consent (Country)' -> consent, country.
+ */
+function headingWords(key: string): string[] {
+  return key
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/(\p{Ll}|\p{N})(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, '$1 $2')
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((w) => w !== '');
+}
+
+/**
+ * G-C (b0fbc4dae) BLOCKING 1: a heading names METADATA about consent only when its LAST whole word is a
+ * metadata word (or its plural) or 'at' ("Opt-in date", "Opt in at", "Allowed Email Domains"). Never a
+ * substring: 'count' inside Account/Country, 'date' inside Updated, 'time' inside Lifetime and a trailing
+ * 'at' in Chat/Format must not exempt a consent heading.
+ */
+function namesConsentMetadata(key: string): boolean {
+  const words = headingWords(key);
+  const last = words[words.length - 1];
+  if (last === undefined) return false;
+  if (last === 'at') return true;
+  const isMeta = (w: string) => (CONSENT_METADATA_WORDS as readonly string[]).includes(w);
+  return isMeta(last) || (last.endsWith('s') && isMeta(last.slice(0, -1)));
+}
+
+/** C-1b: the consent tiers above, for a key that is not an opt-out (`normalized` is its screen form). */
+function isConsentKey(key: string, normalized: string): boolean {
+  if (namesConsentMetadata(key)) return false;
   if (CONSENT_EXACT_KEYS.has(normalized)) return true;
   if (CONSENT_INHERENT_FRAGMENTS.some((f) => normalized.includes(f))) return true;
   return (
@@ -130,7 +163,7 @@ export function screenContactPreferenceKey(key: string): 'opt_out' | 'consent' |
   const normalized = normalizeKeyForScreen(key);
   if (OPT_OUT_KEY_FRAGMENTS.some((f) => normalized.includes(f))) return 'opt_out';
   if (OPT_OUT_EXACT_KEYS.has(normalized)) return 'opt_out';
-  if (isConsentKey(normalized)) return 'consent';
+  if (isConsentKey(key, normalized)) return 'consent';
   return null;
 }
 

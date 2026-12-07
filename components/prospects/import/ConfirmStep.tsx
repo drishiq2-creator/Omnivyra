@@ -131,7 +131,7 @@ export default function ConfirmStep({
           ) : null}
           {notOptOutColumns.length > 0 ? (
             <p className="mt-1 text-xs text-amber-800" data-testid="not-opt-out-confirmations">
-              You confirmed these yes/no columns are not opt-outs: {notOptOutColumns.join(', ')}
+              You confirmed these columns are not opt-outs: {notOptOutColumns.join(', ')}
             </p>
           ) : null}
         </div>

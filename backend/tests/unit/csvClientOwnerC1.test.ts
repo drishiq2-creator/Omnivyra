@@ -58,16 +58,43 @@ describe('C-1a - word detection refuses only short, status-like columns', () => 
     expect(blocks.map((b) => [b.reason, b.overridable])).toEqual([['status_values', false]]);
   });
 
-  it('a status column with more than 12 distinct values is free text (overridable)', () => {
+  // G-C b0fbc4dae non-blocking 2 + 3: status-likeness is decided from the VALUES THAT CARRY an opt-out
+  // word, never from the whole column (other values' count or length no longer matter).
+  it('G-C 3: a 13-value lifecycle column with "unsubscribed" is a STATUS column (refused, no override)', () => {
     const p = csv('Email,Status', ...Array.from({ length: 13 }, (_, i) => `p${i}@x.com,state ${i}`), 'z@x.com,unsubscribed');
     expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
-      ['word_freetext', true],
+      ['status_values', false],
     ]);
   });
 
-  it('a value longer than 30 characters makes the column free text (overridable)', () => {
+  it('G-C 3: one unrelated value over 30 characters no longer makes a Mailchimp status column overridable', () => {
     const p = csv('Email,Status', 'a@x.com,unsubscribed', `b@x.com,${'x'.repeat(31)}`);
-    expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => b.reason)).toEqual(['word_freetext']);
+    expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
+      ['status_values', false],
+    ]);
+  });
+
+  it.each([
+    'Unsubscribed on 2026-03-01 via email', 'Opted out via form', 'DNC', 'Do not contact', 'Hard bounced', 'Suppressed 01/03/2026',
+  ])('G-C 3: an opt-out STATUS value "%s" in a varied column is refused (no override)', (status) => {
+    const p = csv('Email,Status', `a@x.com,${status}`, `b@x.com,${'Customer since the spring 2024 renewal cycle'}`, 'c@x.com,active');
+    expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
+      ['status_values', false],
+    ]);
+  });
+
+  it('G-C 2: a SHORT notes column (no padding) mentioning "Do not call before 10am" is overridable, not refused', () => {
+    const p = csv('Email,Notes', 'a@x.com,Do not call before 10am', 'b@x.com,met at expo', 'c@x.com,CFO');
+    const blocks = contactPreferenceBlocks(p, { Email: 'email', Notes: null });
+    expect(blocks.map((b) => [b.reason, b.overridable])).toEqual([['word_freetext', true]]);
+    expect(contactPreferenceBlocks(p, { Email: 'email', Notes: null }, new Set(['Notes']))).toEqual([]);
+  });
+
+  it('G-C 2 control: the same short column with a bare "unsubscribed" value is refused', () => {
+    const p = csv('Email,Notes', 'a@x.com,unsubscribed', 'b@x.com,met at expo', 'c@x.com,CFO');
+    expect(contactPreferenceBlocks(p, { Email: 'email', Notes: null }).map((b) => [b.reason, b.overridable])).toEqual([
+      ['status_values', false],
+    ]);
   });
 
   it('a heading-matched opt-out column stays MANDATORY even with free-text values', () => {
@@ -92,6 +119,26 @@ describe('C-1b - consent headings must name a channel / marketing meaning', () =
     'Subscription Plan', 'Subscription Start Date', 'Opt-in date', 'Opt in at', 'Allowed Email Domains',
     'Plan subscribed', 'Accepts Terms', 'Subscription Tier', 'Consent date',
   ])('"%s" passes (client and server)', (h) => {
+    expect(contactPreferenceHeadingKind(h)).toBeNull();
+    expect(findUnsupportedOptOutKey({ [h]: 'x' })).toBeNull();
+  });
+
+  // G-C b0fbc4dae BLOCKING 1: metadata words exempt a heading only as a whole TRAILING word of the
+  // original heading, never as a substring ('count' in account/country, 'date' in updated, 'time' in
+  // lifetime, 'at' at the end of chat/format).
+  it.each([
+    'Account Email Consent', 'Marketing Consent Account', 'Contactable (Account)', 'Consent (Country)',
+    'Email Consent Updated', 'Consent to contact (updated)', 'Opt-in to chat', 'GDPR Consent Format', 'Opt-In Lifetime',
+    'email_consent_updated', 'AccountEmailConsent', 'optInToChat', 'consent_country',
+  ])('G-C probe: "%s" stays CONSENT on the client and the server (metadata is a whole trailing word only)', (h) => {
+    expect(contactPreferenceHeadingKind(h)).toBe('consent');
+    expect(findUnsupportedOptOutKey({ [h]: 'x' })).toBe(h);
+  });
+
+  it.each([
+    'OptInDate', 'opt_in_at', 'consent_timestamp', 'Consent Version', 'GDPR consent source', 'Allowed Email Domains',
+    'Email Subscription Dates',
+  ])('control: "%s" (metadata as the whole trailing word) still passes on the client and the server', (h) => {
     expect(contactPreferenceHeadingKind(h)).toBeNull();
     expect(findUnsupportedOptOutKey({ [h]: 'x' })).toBeNull();
   });

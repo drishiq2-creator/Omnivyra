@@ -56,13 +56,34 @@ const tokenOf = (v: string) =>
   v.toLowerCase().replace(/[\p{P}\p{S}]+/gu, ' ').replace(/\s+/g, ' ').trim();
 
 /**
- * OWNER C-1a ("tighten it"): word detection REFUSES only a short, status-like
- * column - at most this many distinct values, none longer than this. A longer
- * or more varied column is free text ("Do not call before 10am"): a word hit
- * there is an overridable block the tenant may tick "not an opt-out".
+ * OWNER C-1a ("tighten it") as corrected by G-C (b0fbc4dae, findings 2 + 3): word detection REFUSES a
+ * column when ANY value carrying an opt-out word reads as an opt-out STATUS. Status-likeness is decided
+ * from those values alone - never from the rest of the column (its other values' number or length):
+ *   - at most STATUS_MAX_WORDS words ("unsubscribed", "opted out", "DNC", "hard bounced", "No consent");
+ *   - or a known status phrase ("Do not contact", "Do not call", ...);
+ *   - or an opt-out status word FIRST, followed by a date or a via / on / at / by qualifier
+ *     ("Unsubscribed on 2026-03-01 via email", "Opted out via form", "Suppressed 01/03/2026").
+ * Anything else is free text ("Do not call before 10am", "Bounced back once"): an overridable block the
+ * tenant may tick "not an opt-out". Known residual: a status written as a longer sentence that does not
+ * START with the status word ("Customer asked to be unsubscribed") reads as free text (overridable).
  */
-export const STATUS_MAX_DISTINCT = 12;
-export const STATUS_MAX_LENGTH = 30;
+export const STATUS_MAX_WORDS = 2;
+const STATUS_PHRASES: ReadonlySet<string> = new Set([
+  'do not contact', 'do not call', 'do not email', 'do not mail', 'do not phone', 'do not text', 'do not sms',
+  'do not message', 'do not whatsapp', 'opted out of email', 'opted out of sms', 'opted out of calls',
+  'unsubscribed from all', 'unsubscribed from email', 'no marketing consent',
+]);
+const LEADING_STATUS_WITH_QUALIFIER =
+  /^(unsubscri\w*|opted[ -]?out|opt[ -]?out|dnc|blacklisted|blocklisted|suppressed|cleaned|bounced|hard[ -]bounced?)\b.*(\d{4}-\d{2}|\d{1,2}[/.-]\d{1,2}|\bvia\b|\bon\b|\bat\b|\bby\b)/;
+
+/** Is this value (already known to carry an opt-out word) an opt-out STATUS rather than a free-text note? */
+function isStatusValue(normalized: string): boolean {
+  const plain = normalized.replace(/[\p{P}\p{S}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  if (plain === '') return false;
+  if (plain.split(' ').length <= STATUS_MAX_WORDS) return true;
+  if (STATUS_PHRASES.has(plain)) return true;
+  return LEADING_STATUS_WITH_QUALIFIER.test(normalized);
+}
 
 /**
  * G review F-2: words that mark a VALUE as an opt-out status (Mailchimp
@@ -127,9 +148,10 @@ export function looksLikeYesNoColumn(rows: readonly (readonly string[])[], index
 }
 
 /**
- * The first non-empty value carrying an opt-out word, whether EVERY non-empty
- * value is a yes/no token, and whether the column is short and status-like
- * (C-1a: at most STATUS_MAX_DISTINCT distinct values, none over STATUS_MAX_LENGTH).
+ * A value carrying an opt-out word (a STATUS one when there is any, so the
+ * message quotes it), whether EVERY non-empty value is a yes/no token, and
+ * whether any value carrying an opt-out word is an opt-out status (G-C 2 + 3:
+ * decided from those values only, see isStatusValue).
  */
 function scanValues(
   rows: readonly (readonly string[])[],
@@ -137,20 +159,22 @@ function scanValues(
 ): { wordHit: string | null; allYesNo: boolean; statusLike: boolean } {
   let wordHit: string | null = null;
   let allYesNo = true;
-  let longest = 0;
-  const distinct = new Set<string>();
+  let statusLike = false;
+  const quote = (v: string) => (v.length > 60 ? `${v.slice(0, 60)}…` : v);
   for (const row of rows) {
     const v = (row[index] ?? '').trim();
     if (v === '') continue;
     if (!TOKENS.has(tokenOf(v))) allYesNo = false;
-    if (v.length > longest) longest = v.length;
-    if (distinct.size <= STATUS_MAX_DISTINCT) distinct.add(v.toLowerCase());
-    if (wordHit === null) {
-      const n = normalizeValueForWords(v);
-      if (OPT_OUT_VALUE_WORDS.some((w) => w.test(n))) wordHit = v.length > 60 ? `${v.slice(0, 60)}…` : v;
+    const n = normalizeValueForWords(v);
+    if (!OPT_OUT_VALUE_WORDS.some((w) => w.test(n))) continue;
+    if (!statusLike && isStatusValue(n)) {
+      statusLike = true;
+      wordHit = quote(v);
+    } else if (wordHit === null) {
+      wordHit = quote(v);
     }
   }
-  return { wordHit, allYesNo, statusLike: distinct.size <= STATUS_MAX_DISTINCT && longest <= STATUS_MAX_LENGTH };
+  return { wordHit, allYesNo, statusLike };
 }
 
 const quoteList = (names: readonly string[]): string => {
