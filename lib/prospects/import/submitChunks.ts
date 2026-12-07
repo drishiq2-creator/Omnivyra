@@ -97,6 +97,12 @@ export interface SubmitResult {
    * gives the server the same derived idempotency key.
    */
   authRequired: boolean;
+  /**
+   * G-1 (6): a chunk answered 409 IDEMPOTENCY_IN_PROGRESS - the server is STILL running those rows. Their outcome is
+   * unknown and a retry right now could race that run, so the wizard holds Retry for a while. Optional for callers
+   * that build a result by hand.
+   */
+  inProgress?: boolean;
 }
 
 function chunk<T>(items: readonly T[], size: number): T[][] {
@@ -139,6 +145,7 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
   let unknownCount = 0;
   let aborted = false;
   let authRequired = false;
+  let inProgress = false;
 
   /** Marks every record of an in-flight chunk as "outcome unknown". */
   const markUnknown = (count: number) => {
@@ -200,6 +207,7 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
     // CSV GA (B-2): the same chunk is still running server-side under the idempotency key. Whether it lands
     // is unknown - never a refusal, and never re-sent automatically.
     if (response.status === 409 && body.code === 'IDEMPOTENCY_IN_PROGRESS') {
+      inProgress = true;
       markUnknown(batch.length);
       recordsSent += batch.length;
       break;
@@ -242,7 +250,7 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
     report(i + 1);
   }
 
-  return { outcomes, succeeded, failed, recordsSent, transportError, unknownCount, aborted, authRequired };
+  return { outcomes, succeeded, failed, recordsSent, transportError, unknownCount, aborted, authRequired, inProgress };
 }
 
 /** A client-made outcome for a record whose result was lost. Never from the server. */

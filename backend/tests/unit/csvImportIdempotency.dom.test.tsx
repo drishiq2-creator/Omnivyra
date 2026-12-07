@@ -155,6 +155,39 @@ describe('409 IDEMPOTENCY_IN_PROGRESS', () => {
   });
 });
 
+describe('G-1 (6): after a 409 IDEMPOTENCY_IN_PROGRESS, Retry is not offered as always safe', () => {
+  afterEach(() => { jest.useRealTimers(); });
+
+  it('RED-FIRST: Retry is held with the reason shown, the copy never claims "safe (idempotent)", and Retry returns after the hold', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    await mapAndConfirm();
+    apiFetch.mockResolvedValueOnce(respond(409, { error: 'still running', code: 'IDEMPOTENCY_IN_PROGRESS' }));
+    await act(async () => { fireEvent.click(importButton()); });
+    await waitFor(() => expect(screen.getByTestId('outcome-unknown')).toBeInTheDocument());
+
+    const retry = screen.getByRole('button', { name: /^Retry 2 records$/ });
+    expect(retry).toBeDisabled();
+    expect(screen.getByTestId('retry-hold')).toHaveTextContent(/still being imported/);
+    expect(screen.getByTestId('retry-hold')).toHaveTextContent(/Retry is paused for 45 more seconds/);
+    // database-level deduplication covers email only: nothing may promise a safe, never-duplicating retry
+    expect(document.body).not.toHaveTextContent(/Retry is safe|idempotent|will not double-import|Retrying is safe/i);
+
+    await act(async () => { jest.advanceTimersByTime(46_000); });
+    expect(screen.queryByTestId('retry-hold')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Retry 2 records$/ })).toBeEnabled();
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('CONTROL: a lost answer (5xx) is not held - Retry is enabled at once', async () => {
+    await mapAndConfirm();
+    apiFetch.mockResolvedValueOnce(respond(502, { error: 'bad gateway' }));
+    await act(async () => { fireEvent.click(importButton()); });
+    await waitFor(() => expect(screen.getByTestId('outcome-unknown')).toBeInTheDocument());
+    expect(screen.queryByTestId('retry-hold')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Retry 2 records$/ })).toBeEnabled();
+  });
+});
+
 describe('CONTROL: an ordinary refusal', () => {
   it('a 400 is still a refusal, not a sign-in request', async () => {
     await mapAndConfirm();

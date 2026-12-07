@@ -171,6 +171,9 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
   const [transportError, setTransportError] = useState<string | null>(null);
   const [unknownCount, setUnknownCount] = useState(0);
   const [aborted, setAborted] = useState(false);
+  /** G-1 (6): until when Retry is held after a 409 IDEMPOTENCY_IN_PROGRESS (epoch ms), and the clock that counts it down. */
+  const [retryHoldUntil, setRetryHoldUntil] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
   /**
    * CSV GA (B-2): a chunk answered 401. Nothing ran for it, so this is NOT a failure. The EXACT submission
@@ -687,6 +690,8 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       }
       setTransportError(result.transportError);
       setAborted(result.aborted);
+      // G-1 (6): the server said those rows are STILL being imported - hold Retry, with the reason, for a while.
+      setRetryHoldUntil(result.inProgress === true ? Date.now() + IN_PROGRESS_RETRY_HOLD_MS : null);
       setRunning(false);
       setRetrying(false);
       abortRef.current = null;
@@ -744,6 +749,22 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
     [outcomes],
   );
 
+  // G-1 (6): a once-a-second clock while Retry is held, so the remaining time is shown and Retry returns on its own.
+  useEffect(() => {
+    if (retryHoldUntil === null) return undefined;
+    setNow(Date.now());
+    const timer = setInterval(() => {
+      const t = Date.now();
+      setNow(t);
+      if (t >= retryHoldUntil) {
+        clearInterval(timer);
+        setRetryHoldUntil(null);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [retryHoldUntil]);
+  const retryHoldSeconds = retryHoldUntil === null ? 0 : Math.max(0, Math.ceil((retryHoldUntil - now) / 1000));
+
   const handleStartOver = useCallback(() => {
     fileEpochRef.current += 1;
     parsedRef.current = null;
@@ -753,6 +774,8 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
     submittedRef.current = [];
     rowNumbersRef.current = [];
     setUnknownCount(0);
+    setRetryHoldUntil(null);
+    // G-2 F-6: THE reset of the per-file confirmations (handleParsed no longer repeats it).
     setNotOptOut({});
     setGovernanceConfirmed({});
     setPhase('choose');
@@ -965,6 +988,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
           profileSaveNote={profileSaveNote}
           excludedRows={parsedRef.current?.excludedRows ?? 0}
           counts={counts ?? undefined}
+          retryHoldSeconds={retryHoldSeconds}
           onRetry={handleRetry}
           onStartOver={handleStartOver}
         />

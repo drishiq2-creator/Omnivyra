@@ -359,7 +359,9 @@ describe('3 - results', () => {
     await importAll(3);
     const callout = screen.getByTestId('outcome-unknown');
     expect(callout).toHaveTextContent(/Outcome unknown for 2 records/);
-    expect(callout).toHaveTextContent(/Retry is safe \(idempotent\) and will not double-import/);
+    // G-1 (6): database-level deduplication covers email only - the copy says what a retry does, never "safe".
+    expect(callout).toHaveTextContent(/a row with an email address that did land is matched and updated, but a row without one could be added a second time/);
+    expect(callout).not.toHaveTextContent(/Retry is safe|idempotent|will not double-import/);
     expect(callout).not.toHaveTextContent(/refused|not sent/i);
     expect(screen.getAllByText('Outcome unknown')).toHaveLength(2);
   });

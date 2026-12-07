@@ -63,6 +63,7 @@ export default function ResultsTable({
   profileSaveNote,
   excludedRows = 0,
   counts,
+  retryHoldSeconds = 0,
   onRetry,
   onStartOver,
 }: {
@@ -85,6 +86,11 @@ export default function ResultsTable({
   excludedRows?: number;
   /** Owner UAT 6: the same row counts the mapping and confirm pages showed. */
   counts?: ImportRowCounts;
+  /**
+   * G-1 (6): seconds Retry is still held after a 409 IDEMPOTENCY_IN_PROGRESS (the server was still running those
+   * rows). While above 0 the button is disabled and the reason is shown.
+   */
+  retryHoldSeconds?: number;
   onRetry: () => void;
   onStartOver: () => void;
 }) {
@@ -295,8 +301,9 @@ export default function ResultsTable({
           >
             Outcome unknown for {unknownCount.toLocaleString()} record{unknownCount === 1 ? '' : 's'}: the
             connection or the server failed after {unknownCount === 1 ? 'it was' : 'they were'} sent, so{' '}
-            {unknownCount === 1 ? 'it' : 'they'} may or may not have been imported. Retry is safe
-            (idempotent) and will not double-import.
+            {unknownCount === 1 ? 'it' : 'they'} may or may not have been imported. A retry sends{' '}
+            {unknownCount === 1 ? 'it' : 'them'} again: a row with an email address that did land is matched and
+            updated, but a row without one could be added a second time - check your Lead Database first.
           </p>
         ) : null}
 
@@ -357,7 +364,7 @@ export default function ResultsTable({
               </ul>
             ) : null}
             <p className="mt-2 text-xs text-amber-800">
-              Retrying these rows is safe — a row that did land is updated, not duplicated.
+              Retrying sends these rows again; a row with an email address is matched and updated, not duplicated.
             </p>
           </div>
         ) : null}
@@ -367,7 +374,7 @@ export default function ResultsTable({
             <button
               type="button"
               onClick={onRetry}
-              disabled={retrying}
+              disabled={retrying || retryHoldSeconds > 0}
               className="inline-flex items-center gap-2 rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-700 disabled:cursor-not-allowed disabled:bg-gray-300"
             >
               <RotateCcw
@@ -378,6 +385,13 @@ export default function ResultsTable({
                 ? 'Retrying…'
                 : `Retry ${retryableCount.toLocaleString()} record${retryableCount === 1 ? '' : 's'}`}
             </button>
+          ) : null}
+          {retryableCount > 0 && retryHoldSeconds > 0 ? (
+            <p className="w-full text-xs font-medium text-amber-900" data-testid="retry-hold" role="status">
+              Retry is paused for {retryHoldSeconds} more second{retryHoldSeconds === 1 ? '' : 's'}: the server said these
+              records were still being imported, so sending them again now could race that import. Check your Lead
+              Database once it is available again.
+            </p>
           ) : null}
 
           <Link
@@ -406,8 +420,8 @@ export default function ResultsTable({
 
         {retryableCount > 0 ? (
           <p className="mt-2 text-xs text-gray-500">
-            Retrying is safe: each row keeps the same identity, so a row that did import is updated
-            rather than duplicated.
+            Retrying sends only the rows without a confirmed import. A row with an email address that did
+            import is matched and updated; a row without an email address could be added a second time.
           </p>
         ) : null}
       </div>
@@ -530,7 +544,7 @@ export default function ResultsTable({
                       </>
                     ) : outcome.outcomeUnknown ? (
                       <span className="text-amber-800">
-                        Sent, but the answer was lost. Retry is safe and will not double-import.
+                        Sent, but the answer was lost. It may have been imported - check before retrying.
                       </span>
                     ) : (
                       <>
