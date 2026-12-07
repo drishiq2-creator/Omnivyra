@@ -51,7 +51,7 @@ jest.mock('@/hooks/useBrowserAssist', () => {
     useBrowserAssistData: () => ({
       platformHealth: [{ platform: 'linkedin' }, { platform: 'twitter' }, { platform: 'youtube' }], platformHealthLoading: false, refreshPlatformHealth: jest.fn(),
       extensionStatus: { runtimeId: 'rt-1', version: '1.5.9' }, extensionAuth: bridge.auth, extensionLoading: false,
-      extensionError: null, refreshExtension: jest.fn(), mergedPlatforms: [{ platform: 'x', browserEnabled: true, hasOpenTab: true }],
+      extensionError: null, refreshExtension: jest.fn(), mergedPlatforms: [{ platform: 'x', browserEnabled: true, hasOpenTab: true }, { platform: 'linkedin', browserEnabled: true, hasOpenTab: true, hasSalesNavigatorTab: true }],
       updatingBrowserPlatform: null, extensionAuthenticating: false,
       setBrowserPlatformEnabled: jest.fn(), authenticateExtensionViaClaimCode: authenticate, pollExtensionCommandsNow: jest.fn(),
       triggerPlatformSync, executePlatformAction: jest.fn(), workspacePreferenceMap: {}, workspacePreferencesLoading: false,
@@ -187,6 +187,15 @@ describe('C7: browser assist, toggles, other platforms', () => {
     bridge.auth = { isAuthenticated: true, orgId: OTHER };
     render(<EngagementPlatformSettings companyId={COMPANY} platform="linkedin" />);
     expect(screen.getByRole('button', { name: 'Run browser assist' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Capture Sales Navigator' })).toBeDisabled();
+    expect(screen.getByText('Extension signed in for another company')).toBeInTheDocument();
+  });
+  it('CONTROL flag on, this company: LinkedIn Run and Capture are enabled', () => {
+    process.env[FLAG] = 'true';
+    bridge.auth = { isAuthenticated: true, orgId: COMPANY };
+    render(<EngagementPlatformSettings companyId={COMPANY} platform="linkedin" />);
+    expect(screen.getByRole('button', { name: 'Run browser assist' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Capture Sales Navigator' })).toBeEnabled();
   });
   it('flag on, X page: the run is refused for another company\'s session and nothing is triggered', async () => {
     process.env[FLAG] = 'true';
