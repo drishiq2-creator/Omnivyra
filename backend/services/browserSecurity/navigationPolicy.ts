@@ -13,7 +13,11 @@ import { parseSalesNavUrl } from '../salesNav/contract';
  * makes the page fail to render, which fails SAFE (page unrecognised / unconfirmed), never open.
  */
 
-export type BrowsingPurpose = 'salesnav_read' | 'rpa_linkedin_action';
+/**
+ * C4: 'linkedin_login' is the server-browser SIGN-IN (browserSecurity/remoteLoginSession): the user signs in
+ * themselves; sign-in, checkpoint and two-step pages are navigable, never a list, a profile or a post.
+ */
+export type BrowsingPurpose = 'salesnav_read' | 'rpa_linkedin_action' | 'linkedin_login';
 
 const LINKEDIN_HOSTS: ReadonlySet<string> = new Set(['www.linkedin.com', 'linkedin.com']);
 /** Sub-resource host suffixes (a label must precede the suffix: 'licdn.com' itself is not matched). */
@@ -21,6 +25,24 @@ const SUBRESOURCE_SUFFIXES: readonly string[] = ['.licdn.com'];
 
 /** LinkedIn sign-in / checkpoint pages: a redirect TARGET only (the reader reports auth_expired); never commanded. */
 export const LINKEDIN_AUTH_PATH = /^\/(login|checkpoint|authwall|uas\/login|uas\/request-password-reset|sales\/login|signup\/cold-join)(\/|$)/i;
+
+/** C4: THE page a sign-in starts on (the only URL remoteLoginSession commands besides SALESNAV_IDENTITY_PAGE). */
+export const LINKEDIN_LOGIN_START_URL = 'https://www.linkedin.com/login';
+/**
+ * C4: the main-frame paths of LinkedIn's sign-in flow for 'linkedin_login': sign-in, the login submit, checkpoint /
+ * challenge / two-step verification, and /feed/ (where a successful sign-in lands before the identity check).
+ */
+export const LINKEDIN_LOGIN_FLOW_PATH = /^\/(?:(?:login|checkpoint|uas|authwall|sales\/login)(?:\/|$)|feed\/?$)/i;
+/**
+ * C4 - UNVERIFIED: the hosts LinkedIn's sign-in CHALLENGE (CAPTCHA) is believed to load in a frame and fetch from.
+ * NOT observed against live LinkedIn; to be CONFIRMED (or corrected) in the owner-run first sign-in from the egress
+ * proxy's refused-host diagnostics. Allowed for 'linkedin_login' ONLY (never for a read or an action).
+ */
+export const LINKEDIN_LOGIN_CHALLENGE_HOSTS_UNVERIFIED: readonly string[] = Object.freeze([
+  'client-api.arkoselabs.com',
+  'linkedin-api.arkoselabs.com',
+]);
+const LOGIN_CHALLENGE_HOSTS: ReadonlySet<string> = new Set(LINKEDIN_LOGIN_CHALLENGE_HOSTS_UNVERIFIED);
 
 /** The neutral page the logged-in identity is read on, BEFORE any target (5th review finding 3). Nothing is "viewed". */
 export const RPA_IDENTITY_PAGE: Readonly<Record<string, string>> = Object.freeze({ linkedin: 'https://www.linkedin.com/feed/' });
@@ -48,10 +70,11 @@ export function parseSafeHttpsUrl(raw: unknown): URL | null {
 }
 
 /** May a request to `host` (any non-main-frame resource, or the proxy's CONNECT) leave the browser? */
-export function isAllowedSubresourceHost(_purpose: BrowsingPurpose, host: string): boolean {
+export function isAllowedSubresourceHost(purpose: BrowsingPurpose, host: string): boolean {
   const h = String(host ?? '').toLowerCase().replace(/\.$/, '');
   if (!h || isIpLiteralHost(h)) return false;
   if (LINKEDIN_HOSTS.has(h)) return true;
+  if (purpose === 'linkedin_login' && LOGIN_CHALLENGE_HOSTS.has(h)) return true;
   return SUBRESOURCE_SUFFIXES.some((s) => h.endsWith(s) && h.length > s.length);
 }
 
@@ -77,7 +100,10 @@ const samePage = (u: URL, page: string) => {
  */
 export function isAllowedNavigation(purpose: BrowsingPurpose, url: unknown): boolean {
   const u = parseSafeHttpsUrl(url);
+  // C4: a sign-in CHALLENGE frame (UNVERIFIED hosts) - for the sign-in purpose only
+  if (u && purpose === 'linkedin_login' && LOGIN_CHALLENGE_HOSTS.has(u.hostname.toLowerCase())) return true;
   if (!u || !LINKEDIN_HOSTS.has(u.hostname.toLowerCase())) return false;
+  if (purpose === 'linkedin_login') return LINKEDIN_LOGIN_FLOW_PATH.test(u.pathname) || samePage(u, SALESNAV_IDENTITY_PAGE);
   if (isAuthPage(u)) return true;
   if (purpose === 'salesnav_read') return parseSalesNavUrl(u.href).ok || samePage(u, SALESNAV_IDENTITY_PAGE);
   if (purpose === 'rpa_linkedin_action') return isAllowedRpaTarget('linkedin', u.href) || samePage(u, RPA_IDENTITY_PAGE.linkedin);
