@@ -23,7 +23,7 @@ import { usePlatformCounts } from '@/hooks/usePlatformCounts';
 import { useWorkQueue } from '@/hooks/useWorkQueue';
 import { useCompanyIntegrations } from '@/hooks/useCompanyIntegrations';
 import { buildEngagementChips } from '@/lib/engagement/engagementChips';
-import { engagementSettingsHref, SOCIAL_ACCOUNTS_HREF } from '@/lib/engagement/engagementPlatformSettings';
+import { engagementSettingsHref, engagementSettingsTarget, SOCIAL_ACCOUNTS_HREF } from '@/lib/engagement/engagementPlatformSettings';
 import { BROWSER_SYNC_SUSPENDED } from '@/lib/engagement/browserSyncSuspension';
 import { InboxSuspendedLine } from '@/components/engagement/inbox/InboxSuspendedLine';
 import { useEngagementMessages } from '@/hooks/useEngagementMessages';
@@ -237,7 +237,11 @@ function InboxDashboardComponent({
   // a skipped message stays 2 days after a company admin first saw it; a seen reaction is not shown in a later view.
   // No seen answer hides nothing. The displayed rows are recorded below (visibleQueueItems).
   const seenCandidates = useMemo(() => [...allDmThreads, ...allPostThreads], [allDmThreads, allPostThreads]);
-  const { isHidden: isSeenHidden, recordDisplayed: recordSeenDisplayed } = useThreadSeen(organizationId, seenCandidates);
+  const {
+    isHidden: isSeenHidden,
+    recordDisplayed: recordSeenDisplayed,
+    isCompanyAdmin,
+  } = useThreadSeen(organizationId, seenCandidates);
   const queuedDmThreads = useMemo(
     () => allDmThreads.filter((t) => !isSeenHidden(t)),
     [allDmThreads, isSeenHidden]
@@ -328,9 +332,15 @@ function InboxDashboardComponent({
       reconnect: reconnectPlatformSlugs,
       listState: integrationsListState,
       readFailed: Boolean(integrationsError),
-      linkedIn: { extension: linkedInExtensionState, blockers: linkedInBlockerCount },
+      // owner 2026-12-07: the extension dot is for company admins only (the seen route's COMPANY_ADMIN resolution);
+      // connection problems (not connected, needs reconnecting) and server blockers still show to everyone
+      linkedIn: { extension: isCompanyAdmin ? linkedInExtensionState : 'unknown', blockers: linkedInBlockerCount },
     }),
-    [connectedPlatformSlugs, reconnectPlatformSlugs, integrationsListState, integrationsError, linkedInExtensionState, linkedInBlockerCount]
+    [connectedPlatformSlugs, reconnectPlatformSlugs, integrationsListState, integrationsError, isCompanyAdmin, linkedInExtensionState, linkedInBlockerCount]
+  );
+  const settingsHref = useMemo(
+    () => engagementSettingsTarget(selectedPlatform, connectedPlatformSlugs),
+    [selectedPlatform, connectedPlatformSlugs]
   );
   const extensionPanelPlatforms = useMemo(() => {
     return connectedPlatformSlugs.map((platform) => {
@@ -666,6 +676,7 @@ function InboxDashboardComponent({
         onRetryPlatforms={() => { void refreshIntegrations(); }}
         refreshDisabled={loading || countsLoading || workQueueLoading}
         onRefresh={handleRefresh}
+        settingsHref={settingsHref}
       />
 
       <div className="shrink-0 border-b border-slate-200 bg-white md:hidden">

@@ -18,7 +18,8 @@ import '@testing-library/jest-dom';
 
 const push = jest.fn();
 jest.mock('next/router', () => ({ useRouter: () => ({ query: {}, push, replace: jest.fn(), pathname: '/engagement' }) }));
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: jest.fn(async () => ({ ok: true, status: 200, json: async () => ({ available: true, seen: [], is_admin: false, recorded: 0, record_error: false }) })) }));
+const role = { admin: true };
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: jest.fn(async () => ({ ok: true, status: 200, json: async () => ({ available: true, seen: [], is_admin: role.admin, recorded: 0, record_error: false }) })) }));
 jest.mock('@/components/engagement/inbox/InboxLayout', () => ({
   InboxLayout: (p: Record<string, unknown>) => {
     const R = jest.requireActual('react');
@@ -99,6 +100,7 @@ beforeEach(() => {
   bridge.error = null;
   bridge.blockers = [];
   empty.value = {};
+  role.admin = true;
   push.mockClear(); handleRefresh.mockClear();
   jest.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -155,10 +157,10 @@ describe('C8: the clean /engagement view', () => {
     ['extension signed out', () => { bridge.auth = { isAuthenticated: false }; }, 'extension_not_connected', '#browser-extension'],
     ['extension not detected', () => { bridge.error = 'not reachable'; }, 'extension_not_detected', '#browser-extension'],
     ['server blockers', () => { bridge.blockers = ['No LinkedIn post has been published from this workspace in the last 30 days.']; }, 'blockers', '#readiness'],
-  ])('LinkedIn dot: %s', (_l, arrange, reason, anchor) => {
+  ])('LinkedIn dot: %s (company admin)', async (_l, arrange, reason, anchor) => {
     arrange();
     render(<InboxDashboard organizationId={ORG} />);
-    const dot = screen.getByTestId('chip-attention-linkedin');
+    const dot = await screen.findByTestId('chip-attention-linkedin');
     expect(dot).toHaveAttribute('data-reason', reason);
     expect(dot).toHaveAttribute('href', `/settings/integrations/linkedin${anchor}`);
   });
@@ -192,5 +194,55 @@ describe('C8: the clean /engagement view', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^X:/ })); });
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect platform' }));
     expect(push).toHaveBeenCalledWith('/settings/integrations/x#connection');
+  });
+
+  // owner 2026-12-07: the extension dot is for company admins only; real connection problems show to everyone
+  it.each([
+    ['extension signed out', () => { bridge.auth = { isAuthenticated: false }; }],
+    ['extension not detected', () => { bridge.error = 'not reachable'; }],
+    ['extension signed in for another company', () => { bridge.auth = { isAuthenticated: true, orgId: 'other' }; }],
+  ])('a non-admin never gets the extension dot: %s (admin control above)', async (_l, arrange) => {
+    role.admin = false;
+    arrange();
+    render(<InboxDashboard organizationId={ORG} />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    expect(screen.queryByTestId('chip-attention-linkedin')).toBeNull();
+  });
+
+  it.each([[true], [false]])('CONTROL: LinkedIn not connected shows the dot to admin=%s', async (admin) => {
+    role.admin = admin;
+    integ.value = ready(['x']);
+    bridge.auth = { isAuthenticated: false };
+    render(<InboxDashboard organizationId={ORG} />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    expect(screen.getByTestId('chip-attention-linkedin')).toHaveAttribute('data-reason', 'not_connected');
+  });
+
+  it.each([[true], [false]])('CONTROL: a parked account shows its dot to admin=%s', async (admin) => {
+    role.admin = admin;
+    integ.value = ready(['linkedin'], ['instagram']);
+    render(<InboxDashboard organizationId={ORG} />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    expect(screen.getByTestId('chip-attention-instagram')).toHaveAttribute('data-reason', 'reconnect');
+  });
+
+  describe('settings gear next to refresh', () => {
+    const gear = () => screen.getByRole('link', { name: 'Platform settings' });
+    it('All with LinkedIn connected -> LinkedIn settings', () => {
+      render(<InboxDashboard organizationId={ORG} />);
+      expect(gear()).toHaveAttribute('href', '/settings/integrations/linkedin');
+    });
+    it('a selected chip -> that platform', async () => {
+      render(<InboxDashboard organizationId={ORG} />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^X:/ })); });
+      expect(gear()).toHaveAttribute('href', '/settings/integrations/x');
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^All:/ })); });
+      expect(gear()).toHaveAttribute('href', '/settings/integrations/linkedin');
+    });
+    it('All without LinkedIn -> the first connected platform', () => {
+      integ.value = ready(['facebook', 'x']);
+      render(<InboxDashboard organizationId={ORG} />);
+      expect(gear()).toHaveAttribute('href', '/settings/integrations/x');
+    });
   });
 });

@@ -7,13 +7,15 @@
  * Also C-4: the reply path's bootstrap (useReply deps) refuses another company's session.
  */
 import React from 'react';
-import { render } from '@testing-library/react';
+import { act, render } from '@testing-library/react';
 
 const headerProps: any[] = [];
 const replyDeps: any[] = [];
 const orchestratorDeps: any[] = [];
 const mockBrowserData: { auth: unknown } = { auth: null };
 
+// owner 2026-12-07: the extension dot is admin-only; the role answer comes from the seen route (here: an admin)
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: jest.fn(async () => ({ ok: true, status: 200, json: async () => ({ available: true, seen: [], is_admin: true, recorded: 0, record_error: false }) })) }));
 jest.mock('next/router', () => ({ useRouter: () => ({ query: {}, push: jest.fn(), replace: jest.fn(), pathname: '/engagement' }) }));
 jest.mock('@/components/engagement/inbox/InboxHeader', () => ({ InboxHeader: (p: unknown) => { headerProps.push(p); return null; } }));
 jest.mock('@/components/engagement/inbox/InboxLayout', () => ({
@@ -82,17 +84,24 @@ function renderWith(auth: unknown) {
 // Engagement redesign C8: the extension panels left /engagement (they are on /settings/integrations/linkedin, where
 // engagementPlatformSettingsC4C7 pins "signed in for THIS company"). On /engagement the same answer drives the LinkedIn
 // chip's warning dot.
-describe('InboxDashboard: the LinkedIn chip dot reads "signed in for THIS company", not "signed in anywhere"', () => {
-  it('another company: the LinkedIn chip carries the extension dot', () => {
-    const { linkedInDot } = renderWith({ isAuthenticated: true, orgId: OTHER });
+async function settledDot(auth: unknown) {
+  renderWith(auth);
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+  const last = headerProps[headerProps.length - 1];
+  return ((last.chips as Array<{ slug: string; attention: { reason: string } | null }>).find((c) => c.slug === 'linkedin')?.attention?.reason) ?? null;
+}
+
+describe('InboxDashboard: the LinkedIn chip dot reads "signed in for THIS company", not "signed in anywhere" (company admin)', () => {
+  it('another company: the LinkedIn chip carries the extension dot', async () => {
+    const linkedInDot = await settledDot({ isAuthenticated: true, orgId: OTHER });
     expect(linkedInDot).toBe('extension_not_connected');
   });
-  it('CONTROL: this company -> no dot', () => {
-    const { linkedInDot } = renderWith({ isAuthenticated: true, orgId: COMPANY });
+  it('CONTROL: this company -> no dot', async () => {
+    const linkedInDot = await settledDot({ isAuthenticated: true, orgId: COMPANY });
     expect(linkedInDot).toBeNull();
   });
-  it('CONTROL: an older build (no orgId) keeps the old behaviour: authenticated, no dot', () => {
-    const { linkedInDot } = renderWith({ isAuthenticated: true });
+  it('CONTROL: an older build (no orgId) keeps the old behaviour: authenticated, no dot', async () => {
+    const linkedInDot = await settledDot({ isAuthenticated: true });
     expect(linkedInDot).toBeNull();
   });
 });

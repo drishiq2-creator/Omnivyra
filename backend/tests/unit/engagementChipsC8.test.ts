@@ -58,3 +58,22 @@ describe('buildEngagementChips', () => {
     }
   });
 });
+
+describe('engagementSettingsTarget (owner 2026-12-07: the gear next to refresh)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { engagementSettingsTarget } = require('../../../lib/engagement/engagementPlatformSettings');
+  it('a selected platform opens its own settings (x keeps its public URL name)', () => {
+    expect(engagementSettingsTarget('twitter', ['linkedin'])).toBe('/settings/integrations/x');
+    expect(engagementSettingsTarget('youtube', [])).toBe('/settings/integrations/youtube');
+  });
+  it('All: LinkedIn when connected', () => {
+    expect(engagementSettingsTarget('all', ['reddit', 'linkedin'])).toBe('/settings/integrations/linkedin');
+  });
+  it('All, LinkedIn not connected: the first connected in-scope platform (canonical order)', () => {
+    expect(engagementSettingsTarget('all', ['tiktok', 'reddit', 'x'])).toBe('/settings/integrations/x');
+  });
+  it('All, nothing in scope connected: LinkedIn', () => {
+    expect(engagementSettingsTarget('all', ['tiktok'])).toBe('/settings/integrations/linkedin');
+    expect(engagementSettingsTarget('all', [])).toBe('/settings/integrations/linkedin');
+  });
+});

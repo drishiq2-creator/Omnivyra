@@ -26,6 +26,21 @@ export function engagementSettingsHref(platform: string, anchor?: string): strin
   return `/settings/integrations/${URL_NAME[slug] ?? slug}${anchor ? `#${anchor}` : ''}`;
 }
 
+/**
+ * Owner 2026-12-07: where the settings gear next to refresh on /engagement points. A selected platform opens its own
+ * page; with "All" selected: LinkedIn when connected, else the first connected in-scope platform (canonical order),
+ * else LinkedIn.
+ */
+export function engagementSettingsTarget(selected: string, connected: readonly string[]): string {
+  const own = selected && selected !== 'all' ? engagementSettingsHref(selected) : null;
+  if (own) return own;
+  const inScope = new Set(connected.map((p) => engagementSettingsPlatform(p)).filter(Boolean));
+  const target = inScope.has('linkedin')
+    ? 'linkedin'
+    : ENGAGEMENT_SETTINGS_PLATFORMS.find((p) => inScope.has(p)) ?? 'linkedin';
+  return engagementSettingsHref(target) as string;
+}
+
 /** Section anchors of the settings page (a chip's warning dot links to the section that explains it). */
 export const ENGAGEMENT_SETTINGS_ANCHORS = Object.freeze({
   connection: 'connection',

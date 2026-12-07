@@ -22,6 +22,8 @@ export interface InboxHeaderProps {
   onRetryPlatforms: () => void;
   refreshDisabled: boolean;
   onRefresh: () => void;
+  /** Owner 2026-12-07: the settings gear next to refresh (engagementSettingsTarget). */
+  settingsHref: string;
 }
 
 export const InboxHeader = React.memo(function InboxHeader({
@@ -33,25 +35,40 @@ export const InboxHeader = React.memo(function InboxHeader({
   onRetryPlatforms,
   refreshDisabled,
   onRefresh,
+  settingsHref,
 }: InboxHeaderProps) {
   return (
     <header className="shrink-0 border-b border-slate-200 bg-white px-4 py-3">
       <div className="flex items-center justify-between gap-3">
         <h1 className="text-lg font-semibold text-slate-900">Engagement</h1>
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={refreshDisabled}
-          aria-label="Refresh"
-          title="Refresh"
-          data-testid="engagement-refresh"
-          className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <svg viewBox="0 0 20 20" aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6" />
-            <path d="M16.5 3.5v3.2h-3.2" />
-          </svg>
-        </button>
+        <div className="flex items-center gap-2">
+          <a
+            href={settingsHref}
+            aria-label="Platform settings"
+            title="Platform settings"
+            data-testid="engagement-settings"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50"
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="10" cy="10" r="2.6" />
+              <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M4.7 15.3l1.4-1.4M13.9 6.1l1.4-1.4" />
+            </svg>
+          </a>
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={refreshDisabled}
+            aria-label="Refresh"
+            title="Refresh"
+            data-testid="engagement-refresh"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6" />
+              <path d="M16.5 3.5v3.2h-3.2" />
+            </svg>
+          </button>
+        </div>
       </div>
 
       {platformsReadError ? (

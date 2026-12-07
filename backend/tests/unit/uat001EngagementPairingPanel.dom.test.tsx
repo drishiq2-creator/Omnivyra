@@ -58,7 +58,7 @@ function renderHeader(over: { reconnect?: string[]; error?: string | null; onRet
       chips={buildEngagementChips({ connected: ['linkedin'], reconnect: over.reconnect ?? [], listState: over.error ? 'unknown' : 'ready', readFailed: Boolean(over.error) })}
       counts={{ all: { messages: 0, reactions: 0 }, byPlatform: {} }}
       selectedPlatform="all" onSelectPlatform={jest.fn()}
-      platformsReadError={over.error ?? null} onRetryPlatforms={over.onRetry ?? jest.fn()} refreshDisabled={false} onRefresh={jest.fn()}
+      platformsReadError={over.error ?? null} onRetryPlatforms={over.onRetry ?? jest.fn()} refreshDisabled={false} onRefresh={jest.fn()} settingsHref="/settings/integrations/linkedin"
     />,
   );
 }

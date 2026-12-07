@@ -71,7 +71,7 @@ describe('InboxHeader: a not-connected LinkedIn keeps its chip with a warning do
       chips={buildEngagementChips({ connected, reconnect: [], listState: 'ready', readFailed: false })}
       counts={{ all: { messages: 0, reactions: 0 }, byPlatform: {} }}
       selectedPlatform="all" onSelectPlatform={jest.fn()}
-      platformsReadError={null} onRetryPlatforms={jest.fn()} refreshDisabled={false} onRefresh={jest.fn()}
+      platformsReadError={null} onRetryPlatforms={jest.fn()} refreshDisabled={false} onRefresh={jest.fn()} settingsHref="/settings/integrations/linkedin"
     />,
   );
   test('LinkedIn not connected: chip + dot linking to LinkedIn settings', () => {
