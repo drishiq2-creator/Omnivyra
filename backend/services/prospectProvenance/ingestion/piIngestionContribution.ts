@@ -19,7 +19,6 @@ import type { SourceContributionResult } from '../../../../lib/prospectProvenanc
 import { piAdapterProfile, prospectKeyCandidates, toNamespacedRef } from './sourceProfiles';
 import { recordObservedContribution, sourceObservedAt, type ContributionRecorder } from './recordContribution';
 import { recordProvenanceOutcome } from './provenanceTelemetry';
-import { isImportBatchRef, sanitizeImportFileName } from '../../../../lib/prospects/import/importFileReference';
 
 /** Keys for `ProspectCandidate`: `{ externalLeadKey: legacy raw, namespacedExternalLeadKey }`. */
 export function piProspectCandidateKeys(
@@ -56,23 +55,11 @@ export interface PiContributionInput {
   sourceUrl?: string | null;
   personId?: string | null;
   accountId?: string | null;
-  /** Owner UAT 3 (CSV): the original file name and the file's batch reference. Re-sanitized here. */
-  importFile?: { fileName: string | null; batchRef: string | null } | null;
 }
 
 export type PiContributionOutcome =
   | SourceContributionResult
   | { status: 'skipped'; reason: 'unmapped_source' | 'no_prospect' | 'no_external_id' };
-
-/** Only keys with a usable value; a file name is re-sanitized (user content), a batch ref shape-checked. */
-function importFileMetadata(ref: PiContributionInput['importFile']): Record<string, string> {
-  if (!ref) return {};
-  const fileName = sanitizeImportFileName(ref.fileName);
-  return {
-    ...(fileName ? { importFileName: fileName } : {}),
-    ...(isImportBatchRef(ref.batchRef) ? { importBatchRef: ref.batchRef } : {}),
-  };
-}
 
 export async function recordPiIngestionContribution(
   input: PiContributionInput,
@@ -110,7 +97,6 @@ export async function recordPiIngestionContribution(
       adapterSource: input.adapterSource,
       observedAtBasis,
       prospectMatchedBy: input.prospect.matchedKey ?? null,
-      ...importFileMetadata(input.importFile),
       ...(profile.sourceCategory === 'pi_discovery' && input.ingestionRunId
         ? { discoveryExecutionId: input.ingestionRunId }
         : {}),

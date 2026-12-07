@@ -120,7 +120,6 @@ import type { CanonicalLeadInput, IdentityResolverPort } from '../../../lib/lead
 import { isSourceCategory } from '../../../lib/prospectProvenance/contract';
 import { durableLeadIntelligenceSink } from '../leadIntelligence/durableLeadIntelligenceSink';
 import { evaluateFeatureFlag } from '../featureFlagService';
-import type { ImportFileReference } from '../../../lib/prospects/import/importFileReference';
 
 /**
  * Records per SYNCHRONOUS ingestion request. NOT a maximum CSV size —
@@ -252,11 +251,6 @@ export interface IngestBatchInput {
    * Keyed per entity by attribute column. Never built from a request as-is.
    */
   mappingProvenance?: BatchMappingProvenance;
-  /**
-   * Owner UAT 3 (CSV): the original file name (already sanitized by the route) and the file's batch reference.
-   * Recorded ONLY in this tenant's prospect_source_contributions.source_metadata (existing jsonb).
-   */
-  importFile?: ImportFileReference;
 }
 
 /** Per-entity, per-attribute-column provenance (see ingestionBoundary). */
@@ -356,8 +350,6 @@ export async function ingestNormalizedRecord(
     now?: string;
     /** PI-LDB D: verified batch mapping provenance (see IngestBatchInput). */
     mappingProvenance?: BatchMappingProvenance;
-    /** Owner UAT 3: see IngestBatchInput.importFile. */
-    importFile?: ImportFileReference;
     /**
      * WS-2 seam ports. OPTIONAL by design: without them no enrichment planning
      * happens and ingestion behaves exactly as before, so wiring the planner
@@ -664,7 +656,6 @@ export async function ingestNormalizedRecord(
       ingestionRunId: options.ingestionRunId ?? null,
       personId,
       accountId,
-      ...(options.importFile ? { importFile: options.importFile } : {}),
     });
   }
 
@@ -1160,7 +1151,6 @@ export async function ingestLeadBatch(input: IngestBatchInput): Promise<Ingestio
         // record inside, so a mid-batch flip still stops the next one.
         gateDecision,
         ...(input.mappingProvenance ? { mappingProvenance: input.mappingProvenance } : {}),
-        ...(input.importFile ? { importFile: input.importFile } : {}),
       }), raw));
     } catch (e) {
       outcomes.push(withIgnored(fail(translated.normalized.externalId ?? null, 'unexpected_failure', e), raw));
