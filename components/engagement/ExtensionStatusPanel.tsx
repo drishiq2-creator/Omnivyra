@@ -91,7 +91,7 @@ interface ExtensionStatusPanelProps {
 
 /** UAT-001: what the pairing-only view says about scope - accurate about what this extension does and does not do. */
 export const PAIRING_SCOPE_NOTE =
-  'This connects the "Omnivyra for LinkedIn" extension, which works on LinkedIn only. The separate Omnivyra Sales Navigator extension is signed in from Prospects → Sales Navigator, once Sales Navigator is enabled after legal review.';
+  'This connects the "Omnivyra for LinkedIn" extension, which works on LinkedIn only. The separate Omnivyra Sales Navigator extension is signed in from Settings → Integrations → Sales Navigator, when Sales Navigator is enabled.';
 
 function getPlatformStateMeta(platform: PlatformRow, authenticated: boolean) {
   if (!platform.workspaceEnabled) {
@@ -258,7 +258,7 @@ export function ExtensionStatusPanel({
   const description = error
     ? (pairingOnly
       ? 'The Omnivyra for LinkedIn extension was not detected in this browser. Install it, then press Refresh extension.'
-      : 'The Engagement Center cannot currently reach the browser extension on this page.')
+      : 'Omnivyra cannot currently reach the browser extension on this page.')
     : authenticated
       ? (pairingOnly
         ? 'The Omnivyra for LinkedIn extension is connected to Omnivyra.'

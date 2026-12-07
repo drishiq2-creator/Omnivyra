@@ -31,7 +31,8 @@ export default function SalesNavStoppedState({ importEnabled = isProspectImportU
           You can still sign the Omnivyra Sales Navigator extension in to Omnivyra (in{' '}
           <a href="/settings/integrations/sales-navigator#sn-browser-extension" className="font-medium underline">Sales Navigator settings</a>
           ) to check its connection; it reads nothing from LinkedIn while this is switched off. The Omnivyra for
-          LinkedIn extension is separate and is connected from the Engagement Center.
+          LinkedIn extension is separate and is connected in{' '}
+          <a href="/settings/integrations/linkedin#browser-extension" className="font-medium underline">LinkedIn settings</a>.
         </p>
       </section>
 
