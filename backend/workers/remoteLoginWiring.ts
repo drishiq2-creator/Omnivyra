@@ -9,7 +9,9 @@ import { revokeRpaSession, rpaAuditCompanyId } from '../services/rpaWorker/rpaSe
 import { assertTenantAccess } from '../security/TenantGuard';
 import { normalizePermissionRole, Role } from '../services/rbacService';
 import type { RemoteLoginTokenPayload } from '../services/rpaWorker/rpaAuthTokens';
-import { activeExtensionBinding, bindServerLoginMember, checkServerLoginMember } from '../services/salesNav/memberBinding';
+import {
+  activeExtensionBinding, bindServerLoginMember, checkServerLoginMember, serverLoginBindPreState, unbindServerLoginMemberWritten,
+} from '../services/salesNav/memberBinding';
 import type { SalesNavStoreDeps } from '../services/salesNav/store';
 
 /**
@@ -49,6 +51,8 @@ export interface SignInHookDeps extends SalesNavStoreDeps {
 export function hooksForToken(p: RemoteLoginTokenPayload, store: SignInHookDeps = {}): RemoteLoginHooks {
   const admin = withAdminTimeout(store.admin ?? isActiveCompanyAdmin, store.adminTimeoutMs);
   const key = (member: string) => ({ organizationId: p.organization_id, platform: 'linkedin', providerAccountId: member, purpose: 'salesnav_read' as const });
+  /** B-2b: what THIS sign-in's bind wrote (per token = per session); null until a bind succeeded. */
+  let written: { member: string; binding: boolean; owner: boolean; certain: boolean } | null = null;
   return {
     audit: loginAuditHook(p),
     beforeSave: async (member) => {
@@ -72,13 +76,38 @@ export function hooksForToken(p: RemoteLoginTokenPayload, store: SignInHookDeps 
       if (revoked !== false) {
         return (await undo('revoked_during_save')) ? { ok: false, code: 'revoke_requested' } : { ok: false, code: 'revoke_not_proven' };
       }
+      // B-2b: read what exists first, so an undo after a close during this bind removes only what the bind wrote
+      const pre = await serverLoginBindPreState(p.organization_id, p.user_id, member, store);
       const r = await bindServerLoginMember({ organizationId: p.organization_id, initiatedBy: p.user_id }, member, store);
+      if (r.bound === true) {
+        written = {
+          member, binding: pre.binding === null, owner: pre.owner === 'none',
+          certain: pre.binding !== 'unreadable' && pre.owner !== 'unreadable',
+        };
+      }
       if (r.bound !== true) {
         // N-3: the session is never left usable without its binding
         if (!(await undo('binding_not_recorded'))) return { ok: false, code: 'revoke_not_proven' };
         return { ok: false, code: `binding_${(r as { reason?: string }).reason ?? 'unknown'}` };
       }
       return { ok: true };
+    },
+    // B-2b: the session ended while afterSave (the bind) was in flight - revoke the sealed row and remove ONLY what this
+    // sign-in's bind wrote. ok only when the wipe is proven and every removal succeeded (and what was written is known).
+    undoAfterSave: async (member) => {
+      let sessionGone = false;
+      try {
+        const out = await (store.revoke ?? revokeRpaSession)(key(member), { actorUserId: p.user_id, source: 'salesnav_server_login:ended_during_bind' });
+        sessionGone = out?.credentials_deleted === true;
+      } catch { sessionGone = false; }
+      let bindingGone = true;
+      if (written && written.member === member) {
+        bindingGone = written.certain && await unbindServerLoginMemberWritten(
+          { organizationId: p.organization_id, initiatedBy: p.user_id }, member, written, store,
+        );
+        if (bindingGone) written = null;
+      }
+      return sessionGone && bindingGone ? { ok: true } : { ok: false, code: 'revoke_not_proven' };
     },
   };
 }

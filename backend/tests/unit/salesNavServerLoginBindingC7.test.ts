@@ -128,3 +128,67 @@ describe('G-FLOW N-2 pin: the extension bind fails CLOSED when the server-login 
     expect(await activeExtensionBinding.bind(ctx(), M1, { table: db.table })).toEqual({ bound: true });
   });
 });
+
+describe('B-2b (SN Agent C): undoAfterSave removes ONLY what this sign-in wrote (never an existing binding)', () => {
+  const noRevokes = () => { const q: any = { select: () => q, eq: () => q, is: () => q, gte: () => q, order: () => q, limit: async () => ({ data: [], error: null }) }; return q; };
+  const setup = () => {
+    const db = fakeDb();
+    const table = (n: string) => (n === 'audit_events' ? noRevokes() : db.table(n));
+    const revoke = jest.fn(async (..._a: unknown[]) => ({ credentials_deleted: true }));
+    const hooks = hooksForToken({ organization_id: ORG, user_id: U, issued_at: Date.now() } as never, { table, admin: async () => true, revoke: revoke as never });
+    return { db, hooks, revoke };
+  };
+  const rpaRows = (db: ReturnType<typeof fakeDb>) => db.t.salesnav_member_bindings.filter((r) => r.transport === 'rpa');
+
+  it('a FRESH bind (this sign-in wrote the binding and claimed the owner) -> both removed, the sealed row revoked, ok', async () => {
+    const { db, hooks, revoke } = setup();
+    expect(await hooks.afterSave!(M1)).toEqual({ ok: true });
+    expect(rpaRows(db)).toHaveLength(1);                                         // CONTROL: the bind was written
+    expect(db.t.salesnav_member_owner).toEqual([expect.objectContaining({ member_id: M1, organization_id: ORG })]);
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });
+    expect(rpaRows(db)).toEqual([]);
+    expect(db.t.salesnav_member_owner).toEqual([]);
+    expect(revoke).toHaveBeenCalledWith(
+      { organizationId: ORG, platform: 'linkedin', providerAccountId: M1, purpose: 'salesnav_read' },
+      { actorUserId: U, source: 'salesnav_server_login:ended_during_bind' },
+    );
+  });
+
+  it('CONTROL: a binding that EXISTED before this sign-in (an earlier server login, same member) is never removed', async () => {
+    const { db, hooks, revoke } = setup();
+    await bindServerLoginMember(ctx(), M1, { table: db.table });                 // the earlier sign-in's binding
+    const before = JSON.stringify(db.t.salesnav_member_bindings) + JSON.stringify(db.t.salesnav_member_owner);
+    expect(await hooks.afterSave!(M1)).toEqual({ ok: true });                    // a no-op bind (same member)
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });
+    expect(JSON.stringify(db.t.salesnav_member_bindings) + JSON.stringify(db.t.salesnav_member_owner)).toBe(before);
+    expect(revoke).toHaveBeenCalledTimes(1);                                     // the sealed row is still revoked
+  });
+
+  it('CONTROL: an owner row another user of the company holds a binding under is never removed (only this rpa row is)', async () => {
+    const { db, hooks } = setup();
+    await bindSalesNavMember(ctx(ORG, U2), 'extension', M1, { table: db.table }); // U2 claimed the owner
+    expect(await hooks.afterSave!(M1)).toEqual({ ok: true });
+    expect(rpaRows(db)).toHaveLength(1);
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });
+    expect(rpaRows(db)).toEqual([]);
+    expect(db.t.salesnav_member_bindings).toEqual([expect.objectContaining({ user_id: U2, transport: 'extension', member_id: M1 })]);
+    expect(db.t.salesnav_member_owner).toEqual([expect.objectContaining({ member_id: M1, organization_id: ORG })]);
+  });
+
+  it('the sealed row revoke is not proven -> { ok: false, revoke_not_proven } (the binding written is still removed)', async () => {
+    const { db, hooks, revoke } = setup();
+    revoke.mockImplementation(async () => ({ credentials_deleted: false }));
+    await hooks.afterSave!(M1);
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: false, code: 'revoke_not_proven' });
+    expect(rpaRows(db)).toEqual([]);
+  });
+
+  it('undo without a prior successful bind by this sign-in -> removes nothing, still revokes the sealed row', async () => {
+    const { db, hooks, revoke } = setup();
+    await bindServerLoginMember(ctx(), M1, { table: db.table });
+    const before = JSON.stringify(db.t);
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });
+    expect(JSON.stringify(db.t)).toBe(before);
+    expect(revoke).toHaveBeenCalledTimes(1);
+  });
+});

@@ -192,6 +192,11 @@ export interface RemoteLoginHooks {
    * means the hook already REVOKED the sealed row; the session then finishes 'revoked' / 'binding_refused'.
    */
   readonly afterSave?: (memberId: string) => Promise<{ ok: true } | { ok: false; code: string } | void>;
+  /**
+   * B-2b: the session ended WHILE afterSave (the bind) was in flight and the bind went through: revoke the sealed row and
+   * undo ONLY what this session's bind wrote. ok only when that is proven. Absent: the sealed row is revoked (B-2 path).
+   */
+  readonly undoAfterSave?: (memberId: string) => Promise<{ ok: true } | { ok: false; code: string }>;
   /** C8: one audit event per lifecycle step (started, succeeded, failed). */
   readonly audit?: (event: RemoteLoginAuditEvent) => Promise<void> | void;
 }
@@ -423,18 +428,35 @@ export async function startRemoteLogin(
     // B-2 (the G-SEC F4 class): a close / TTL / revoke that landed DURING the save. The user was already told the sign-in
     // ended without saving, so the just-sealed row is revoked at once and the member is NOT bound (afterSave skipped).
     // The outcome stays the one finish() already reported; a wipe that cannot be PROVEN is audited as revoke_not_proven.
-    if (ended) {
-      let proven = false;
+    const revokeSealed = async (reason: string): Promise<boolean> => {
       try {
-        const out = await (input.deps?.revoke ?? defaultRevoke)(sessionKey, { actorUserId: user, source: 'salesnav_server_login:ended_during_save' });
-        proven = (out as { credentials_deleted?: unknown } | null)?.credentials_deleted === true;
-      } catch { proven = false; }
+        const out = await (input.deps?.revoke ?? defaultRevoke)(sessionKey, { actorUserId: user, source: `salesnav_server_login:${reason}` });
+        return (out as { credentials_deleted?: unknown } | null)?.credentials_deleted === true;
+      } catch { return false; }
+    };
+    if (ended) {
+      const proven = await revokeSealed('ended_during_save');
       dropLiveMember();
       await audit('revoked', proven ? 'ended_during_save' : 'revoke_not_proven', memberId);
       return;
     }
     let after: { ok: true } | { ok: false; code: string } | void;
     try { after = await hooks.afterSave?.(memberId); } catch { after = { ok: false, code: 'after_save_threw' }; }
+    // B-2b (the B-2 class, one step later): a close / TTL that landed DURING afterSave. finish() already reported the end,
+    // so the end wins: a bind that went through is undone (only what this session wrote) with the sealed row; a refusal
+    // from afterSave has already revoked - it is audited. Never "saved" after the end.
+    if (ended) {
+      dropLiveMember();
+      if (after && after.ok === false) { await audit('revoked', after.code, memberId); return; }
+      let proven = false;
+      if (hooks.undoAfterSave) {
+        try { proven = (await hooks.undoAfterSave(memberId)).ok === true; } catch { proven = false; }
+      } else {
+        proven = await revokeSealed('ended_during_bind');
+      }
+      await audit('revoked', proven ? 'ended_during_bind' : 'revoke_not_proven', memberId);
+      return;
+    }
     if (after && after.ok === false) {
       // G-SEC N2: a wipe that could not be PROVEN is its own outcome - the sealed row may still be live
       const code = after.code === 'revoke_requested' ? 'revoked' : after.code === 'revoke_not_proven' ? 'revoke_not_proven' : 'binding_refused';

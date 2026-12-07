@@ -329,3 +329,74 @@ describe('G-4 (SN Agent C): the heavy-slot wait is bounded; BUSY frees the regis
     expect(sem.active()).toBe(0);
   });
 });
+
+describe('B-2b (SN Agent C): a close DURING afterSave (the bind) - the end state wins, only this session\'s writes are undone', () => {
+  it('BUG B-2b: close() lands while afterSave is awaited -> outcome closed; the hook undoes the bind + the sealed row; audited', async () => {
+    const g = gate();
+    const w = world();
+    const audit = jest.fn();
+    const undoAfterSave = jest.fn(async () => ({ ok: true as const }));
+    w.afterSave.mockImplementation(async () => { g.reached(); await g.opened; return { ok: true as const }; });
+    const r = await startRemoteLogin(w.input({ hooks: { audit, beforeSave: async () => ({ ok: true }), afterSave: w.afterSave, undoAfterSave } as never }), createRemoteLoginRegistry(1));
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;                                        // the bind is in flight
+    await r.handle.close();                                    // the user closes / the TTL fires during the bind
+    expect(await r.handle.done).toEqual({ code: 'closed_by_user', memberId: null });
+    g.open();                                                  // the bind completes after the session ended
+    await tick(50);
+    expect(undoAfterSave).toHaveBeenCalledTimes(1);
+    expect(undoAfterSave).toHaveBeenCalledWith(M);
+    expect(audit.mock.calls.map((c) => c[0])).toContainEqual({ action: 'revoked', code: 'ended_during_bind', memberId: M });
+    expect(audit.mock.calls.map((c) => c[0])).not.toContainEqual(expect.objectContaining({ action: 'succeeded' }));
+  });
+
+  it('B-2b: the undo cannot be PROVEN -> audited revoke_not_proven', async () => {
+    const g = gate();
+    const w = world();
+    const audit = jest.fn();
+    const undoAfterSave = jest.fn(async () => ({ ok: false as const, code: 'revoke_not_proven' }));
+    w.afterSave.mockImplementation(async () => { g.reached(); await g.opened; return { ok: true as const }; });
+    const r = await startRemoteLogin(w.input({ hooks: { audit, beforeSave: async () => ({ ok: true }), afterSave: w.afterSave, undoAfterSave } as never }), createRemoteLoginRegistry(1));
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;
+    await r.handle.close();
+    g.open();
+    await tick(50);
+    expect(audit.mock.calls.map((c) => c[0])).toContainEqual({ action: 'revoked', code: 'revoke_not_proven', memberId: M });
+  });
+
+  it('B-2b: without an undo hook the sealed row is still revoked (the B-2 path)', async () => {
+    const g = gate();
+    const w = world();
+    w.afterSave.mockImplementation(async () => { g.reached(); await g.opened; return { ok: true as const }; });
+    const r = await startRemoteLogin(w.input(), createRemoteLoginRegistry(1));
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;
+    await r.handle.close();
+    g.open();
+    await tick(50);
+    expect(w.revoke).toHaveBeenCalledTimes(1);
+    expect(w.revoke).toHaveBeenCalledWith(
+      { organizationId: ORG, platform: 'linkedin', providerAccountId: M, purpose: 'salesnav_read' },
+      { actorUserId: USER, source: 'salesnav_server_login:ended_during_bind' },
+    );
+  });
+
+  it('CONTROL B-2b: no close -> the slow bind completes, saved, nothing undone', async () => {
+    const g = gate();
+    const w = world();
+    const undoAfterSave = jest.fn(async () => ({ ok: true as const }));
+    w.afterSave.mockImplementation(async () => { g.reached(); await g.opened; return { ok: true as const }; });
+    const r = await startRemoteLogin(w.input({ hooks: { audit: async () => undefined, beforeSave: async () => ({ ok: true }), afterSave: w.afterSave, undoAfterSave } as never }), createRemoteLoginRegistry(1));
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;
+    g.open();
+    expect(await r.handle.done).toEqual({ code: 'saved', memberId: M });
+    expect(undoAfterSave).not.toHaveBeenCalled();
+    expect(w.revoke).not.toHaveBeenCalled();
+  });
+});
