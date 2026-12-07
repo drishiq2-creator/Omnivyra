@@ -62,6 +62,9 @@ export async function remoteLoginTokenHandler(req: NextApiRequest, res: NextApiR
     ? await deps.requireTenant(req, res, companyId, { noPlatformBypass: true })
     : await requireTenantAccess(req, res, companyId, { noPlatformBypass: true });
   if (!tenant) return;
+  // TODO(B2): who may START a sign-in is decided here (today: the caller's own Company Admin role). The owner-redeemed
+  // invitation model - the sign-in bound to the account OWNER, not the admin who starts it - replaces this check once
+  // its migration version is assigned. Do not change the role model before that (SN Agent C rework, 2026-12-08).
   const role = tenant.role ? normalizePermissionRole(tenant.role) : null;
   if (!role || !REMOTE_LOGIN_ROLES.includes(role)) return res.status(403).json({ error: 'ROLE_NOT_ALLOWED' });
   const gate = await (deps.gate ?? salesNavRouteGate)({ organizationId: String(companyId), initiatedBy: tenant.userId }, 'rpa');
