@@ -60,6 +60,8 @@ function extDeps(db = fakeDb(), over: Partial<SalesNavExtensionDeps> = {}) {
     ingest: ingest as never,
     secretFor: () => 'test-only-secret',
     now: () => NOW,
+    // SN B1: the caller is the company's admin, so the CLEARED controls bind (the role gate: salesNavBindRoleGate.test.ts)
+    companyRole: async () => 'COMPANY_ADMIN',
     ...over,
   };
   return { db, deps, ingest, screen, table };

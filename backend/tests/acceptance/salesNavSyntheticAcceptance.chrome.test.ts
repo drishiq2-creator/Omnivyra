@@ -140,6 +140,9 @@ function extDeps(userId: string, orgId = ids.ORG): SalesNavExtensionDeps {
   return {
     auth: async () => ({ session: sessionOf(userId, orgId) }), gate: w.gate, governance: w.governance, legalCleared: w.legalCleared,
     store: w.store, screen: w.pi.screen as any, ingest: w.pi.ingest as any, secretFor: () => 'test-only-secret',
+    // SN B1: /bind needs a Company Admin or a live account invitation. The role is the production read (getUserRole
+    // over the FakeTpigDb roles); the invitation is B2's, not built yet - stand-in: the account owner holds one.
+    hasAccountInvitation: async () => true,
   };
 }
 function engineDeps(): EngineSelectionDeps {
