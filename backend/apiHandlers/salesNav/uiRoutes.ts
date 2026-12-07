@@ -161,6 +161,7 @@ export async function ackHandler(req: NextApiRequest, res: NextApiResponse, deps
   } catch (e) {
     if (e instanceof SalesNavAckRefused) {
       if (e.code === 'stale_text') return res.status(409).json({ error: 'ACK_TEXT_STALE' });
+      if (e.code === 'notice_not_final') return res.status(409).json({ error: 'NOTICE_NOT_FINAL' });
       if (e.code === 'no_user') return res.status(401).json({ error: 'NO_USER' });
       return res.status(503).json({ error: 'ACK_WRITE_FAILED' });
     }

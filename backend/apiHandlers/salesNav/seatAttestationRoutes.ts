@@ -40,11 +40,13 @@ export interface SeatAttestationDeps extends AllowanceActorDeps {
   readonly requireTenant?: (req: NextApiRequest, res: NextApiResponse, companyId: string) => Promise<{ userId: string } | null>;
   readonly decideAgreement?: DecideAgreement;
   readonly rateLimit?: (req: NextApiRequest, res: NextApiResponse) => Promise<boolean>;
+  /** SN B1: the attestation wording status (default: seatAttestationText.SALESNAV_SEAT_ATTESTATION_TEXT_STATUS). Tests only. */
+  readonly attestationTextStatus?: string;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STATUS: Record<string, number> = { FORBIDDEN: 403, INVALID: 400, CONSENT_TEXT_MISMATCH: 400, NOT_OWNED: 404, NO_RECORD: 409,
-  AGREEMENT_NOT_ACCEPTED: 409, SUPER_ADMIN_REVOKED: 409, EVIDENCE_HISTORY_FULL: 409, NEW_EVIDENCE_REQUIRED: 422,
+  AGREEMENT_NOT_ACCEPTED: 409, ATTESTATION_TEXT_NOT_APPROVED: 409, SUPER_ADMIN_REVOKED: 409, EVIDENCE_HISTORY_FULL: 409, NEW_EVIDENCE_REQUIRED: 422,
   UNREADABLE: 503, WRITE_FAILED: 503 };
 const defaultDecide: DecideAgreement = async (req) => (await import('../../services/tpig/governanceService')).decideIntegrationAgreement(req);
 const defaultTenant = async (req: NextApiRequest, res: NextApiResponse, companyId: string) => {
@@ -91,7 +93,7 @@ export async function seatAttestationHandler(req: NextApiRequest, res: NextApiRe
       organizationId: companyId, memberId, evidenceRef: body.evidenceRef as string,
       consentTextVersion: body.consentTextVersion as string, consentTextHash: body.consentTextHash as string,
       termDays: body.termDays === undefined ? undefined : body.termDays as number, mustExist: body.action === 'renew',
-    }, { ...store, decideAgreement });
+    }, { ...store, decideAgreement, ...(deps.attestationTextStatus !== undefined ? { attestationTextStatus: deps.attestationTextStatus } : {}) });
   } else if (body.action === 'revoke') {
     r = await revokeSeatEvidence(actor, { organizationId: companyId, memberId }, store);
   } else {

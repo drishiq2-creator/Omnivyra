@@ -27,6 +27,7 @@ const ERROR_TEXT: Record<string, string> = {
   NEW_EVIDENCE_REQUIRED: 'This reference was used before for this account. Give a new evidence reference.',
   AGREEMENT_NOT_ACCEPTED: 'Accept the current Sales Navigator agreement for your company first.',
   CONSENT_TEXT_MISMATCH: 'The attestation wording changed. Reload the page and read it again.',
+  ATTESTATION_TEXT_NOT_APPROVED: 'The attestation wording is awaiting final approval by Omnivyra, so seats cannot be attested yet. Omnivyra can still record seat evidence.',
   NOT_OWNED: 'This LinkedIn account is no longer linked to your company.',
   NO_RECORD: 'There is no seat record to renew for this account.',
   EVIDENCE_HISTORY_FULL: 'This account has too many past references. Contact Omnivyra support.',

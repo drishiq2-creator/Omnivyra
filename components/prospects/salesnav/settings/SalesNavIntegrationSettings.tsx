@@ -241,7 +241,9 @@ function LinkedInNoticeAck({ companyId, setup, onChanged, isCompanyAdmin }: {
     } catch (e) {
       setError(e instanceof SalesNavApiError && e.code === 'ACK_TEXT_STALE'
         ? 'The notice changed while you were reading it. Please read the new text.'
-        : "We couldn't record your acceptance. Please try again.");
+        : e instanceof SalesNavApiError && e.code === 'NOTICE_NOT_FINAL'
+          ? 'This notice is not final yet, so it cannot be accepted. Omnivyra will publish the approved wording.'
+          : "We couldn't record your acceptance. Please try again.");
     } finally {
       setAccepting(false); setAgreed(false);
       await onChanged();

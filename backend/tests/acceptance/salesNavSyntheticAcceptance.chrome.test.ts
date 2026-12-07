@@ -131,7 +131,7 @@ function uiDeps(): SalesNavUiDeps {
         capability: c.capability, consent_version: c.consentVersion, granted_by: c.grantedBy, granted_at: c.grantedAt, revoked_at: null, revoked_by: null,
         scope_snapshot: c.scopeSnapshot, metadata: c.metadata });
       return { id: 'ack' };
-    }) as any }),
+    }) as any, notice: SALESNAV_RESTRICTION_ACK }),   // SN B1: the notice in force here (the switchable TEST-ONLY status)
     readiness: { env: { ...LEGAL_TEST_ENV, ...TPIG_TEST_ENV }, rpaLoginDisabled: true },
     eligibility: {
       // integration: no subscription / authorised-list DI - the read's production default port (C's seat evidence)
@@ -324,20 +324,27 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     const memberAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
     await ackHandler(memberAck.req, memberAck.res, uiDeps());
     ev.check('3 Eligibility', 'an ordinary member cannot acknowledge the company notice (POST /api/salesnav/ack)', 403, memberAck.res._status);
+    // SN B1: the REPOSITORY notice is a placeholder, so even the Company Admin's acknowledgement is refused (nothing written)
+    mockActor.user = ids.ADMIN;
+    const placeholderAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
+    await ackHandler(placeholderAck.req, placeholderAck.res, uiDeps());
+    mockActor.user = ids.USER;
+    ev.check('3 Eligibility', 'the placeholder notice cannot be acknowledged (409 NOTICE_NOT_FINAL)',
+      { status: 409, body: { error: 'NOTICE_NOT_FINAL' } }, { status: placeholderAck.res._status, body: placeholderAck.res._json });
+    const s0 = await checklist('C0. Extension paired, account bound - the REPOSITORY notice is still a placeholder (not acknowledgeable)');
+    ev.check('1 Onboarding', 'with the repository (placeholder) notice: agreement step', 'unavailable', statusOf(s0, 'agreement_accepted'));
+    ev.check('1 Onboarding', 'with the repository (placeholder) notice: submission OFF', false, s0.submissionEnabled);
+    // CT SAFETY ruling: with the PLACEHOLDER notice the SERVER gate refuses too (not only the checklist), even with the
+    // legal switch open in the test env
+    ev.check('3 Eligibility', 'server gate with the placeholder notice (legal open in the TEST env)',
+      { allowed: false, reason: 'notice_not_final' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
+    mockNotice.v = { ...mockNotice.v, status: 'final' };          // TEST ONLY: the notice wording treated as final (same version and text)
     mockActor.user = ids.ADMIN;
     const ack = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
     await ackHandler(ack.req, ack.res, uiDeps());
     mockActor.user = ids.USER;
     ev.put('ackResponse', { status: ack.res._status, body: ack.res._json });
-    ev.check('3 Eligibility', 'LinkedIn notice acknowledged (POST /api/salesnav/ack)', 200, ack.res._status);
-    const s0 = await checklist('C0. Extension paired, account bound, notice acknowledged - the REPOSITORY notice is still a placeholder');
-    ev.check('1 Onboarding', 'with the repository (placeholder) notice: agreement step', 'unavailable', statusOf(s0, 'agreement_accepted'));
-    ev.check('1 Onboarding', 'with the repository (placeholder) notice: submission OFF', false, s0.submissionEnabled);
-    // CT SAFETY ruling: with the PLACEHOLDER notice the SERVER gate refuses too (not only the checklist), even with the
-    // legal switch open in the test env and the notice acknowledged at its version
-    ev.check('3 Eligibility', 'server gate with the placeholder notice (legal open in the TEST env, notice acknowledged)',
-      { allowed: false, reason: 'notice_not_final' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
-    mockNotice.v = { ...mockNotice.v, status: 'final' };          // TEST ONLY: the notice wording treated as final (same version and text)
+    ev.check('3 Eligibility', 'LinkedIn notice (final, TEST ONLY) acknowledged by the Company Admin (POST /api/salesnav/ack)', 200, ack.res._status);
     ev.check('3 Eligibility', 'CONTROL: server gate with the notice marked final (TEST ONLY)',
       { allowed: true, reason: 'cleared' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
     const s1 = await checklist('C. Same, with the notice wording marked final (TEST ONLY); no seat evidence yet');

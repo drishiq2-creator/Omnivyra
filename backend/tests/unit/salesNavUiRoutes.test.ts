@@ -8,7 +8,7 @@ import {
   ackHandler, cancelRunSessionHandler, resumeRunHandler, runStatusHandler, setupHandler, startRunHandler,
   type SalesNavUiDeps,
 } from '../../apiHandlers/salesNav/uiRoutes';
-import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
@@ -118,7 +118,10 @@ describe('POST /ack', () => {
   });
   it('a stale text -> 409 ACK_TEXT_STALE (real recorder)', async () => {
     const { req, res } = call('POST', { companyId: ORG }, { ...shown, shownVersion: 'old' });
-    await ackHandler(req, res, deps());
+    // SN B1: the real recorder refuses a non-final notice first; the stale-text check runs on a FINAL one (TEST ONLY)
+    const record = jest.fn();
+    await ackHandler(req, res, deps(fakeDb(), { recordAck: (c, i) => recordSalesNavAck(c, i, { record: record as never, notice: { ...SALESNAV_RESTRICTION_ACK, status: 'final' } }) }));
+    expect(record).not.toHaveBeenCalled();
     expect(res._status).toBe(409);
     expect(res._json.error).toBe('ACK_TEXT_STALE');
   });
