@@ -55,7 +55,8 @@ const URN = `urn:li:fsd_profile:${M1}`;
 const LIST = 'https://www.linkedin.com/sales/lists/people/9000000000000000002?sortCriteria=CREATED_TIME&sortOrder=DESCENDING';
 const SECRET_COOKIE = 'synthetic-li-at-cookie-value-r32-DO-NOT-LEAK';
 const STATE: PlaywrightStorageState = { cookies: [{ name: 'li_at', value: SECRET_COOKIE, domain: '.linkedin.com', path: '/' }], origins: [] } as never;
-const KEY = (org = ORG, member = M1) => ({ organizationId: org, platform: 'linkedin', providerAccountId: member });
+// C1: a Sales Navigator READ session (the purpose is sealed inside the ciphertext)
+const KEY = (org = ORG, member = M1) => ({ organizationId: org, platform: 'linkedin', providerAccountId: member, purpose: 'salesnav_read' as const });
 const NOW = Date.parse('2026-12-03T12:00:00Z');
 
 /** An rpa_sessions row sealed by the REAL store code under the CURRENT (mocked) key. */

@@ -48,7 +48,7 @@ const USER_B = 'user-b';
 const STATE = { cookies: [{ name: 'synthetic', value: 'SYNTHETIC-ELIGIBILITY-VALUE', domain: '.example.invalid', path: '/' }], origins: [] };
 
 function activeRow(org: string, member: string, over: Row = {}): Row {
-  const { envelope, keyId } = sealRpaSession({ organizationId: org, platform: 'linkedin', providerAccountId: member }, STATE);
+  const { envelope, keyId } = sealRpaSession({ organizationId: org, platform: 'linkedin', providerAccountId: member, purpose: 'salesnav_read' }, STATE);
   return {
     organization_id: org, platform: 'linkedin', provider_account_id: member, session_state: 'active',
     encryption_key_id: keyId, expires_at: null, storage_state: envelope, bound_by_user_id: USER_A, ...over,
@@ -174,5 +174,21 @@ describe('through the Control Plane decision (the port as Agent A consumes it)',
     expect(await evaluateEngineEligibility(ctx, M1, gates, deps)).toMatchObject({ engine: 'rpa', reason: 'playwright_eligible' });
     mockRows[0].expires_at = new Date(Date.now() - 1000).toISOString();
     expect((await evaluateEngineEligibility(ctx, M1, gates, deps)).detail).toContain('playwright:session_session_invalid');
+  });
+});
+
+describe('C1: only a session sealed for Sales Navigator READS is eligible (block lifted in the test only)', () => {
+  it('a session sealed for LinkedIn ACTIONS -> session_invalid/purpose_mismatch; control: the same member sealed salesnav_read is eligible', async () => {
+    const { envelope, keyId } = sealRpaSession({ organizationId: ORG_A, platform: 'linkedin', providerAccountId: M1, purpose: 'rpa_linkedin_action' }, STATE);
+    mockRows.push({ ...activeRow(ORG_A, M1), storage_state: envelope, encryption_key_id: keyId });
+    expect(await ask(ORG_A, M1)).toEqual({ eligible: false, reason: 'session_invalid', detail: 'purpose_mismatch' });
+    mockRows.length = 0;
+    mockRows.push(activeRow(ORG_A, M1));
+    expect(await ask(ORG_A, M1)).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${M1}` });
+  });
+  it('an UNSCOPED (legacy-shape) seal is not eligible either', async () => {
+    const { envelope, keyId } = sealRpaSession({ organizationId: ORG_A, platform: 'linkedin', providerAccountId: M1 }, STATE);
+    mockRows.push({ ...activeRow(ORG_A, M1), storage_state: envelope, encryption_key_id: keyId });
+    expect(await ask(ORG_A, M1)).toEqual({ eligible: false, reason: 'session_invalid', detail: 'purpose_mismatch' });
   });
 });

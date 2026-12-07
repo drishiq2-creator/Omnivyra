@@ -67,7 +67,8 @@ export function rpaTenantSessionEligibility(deps: RpaTenantSessionEligibilityDep
       // P0-5: the session must be the RUN USER's own login - an unknown run user is never eligible
       const user = typeof input?.userId === 'string' ? input.userId.trim() : '';
       if (!user) return { eligible: false, reason: 'no_session', detail: 'user_missing' };
-      const key = { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: member };
+      // C1: eligible only for a session sealed for Sales Navigator reads (an action session is purpose_mismatch)
+      const key = { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: member, purpose: 'salesnav_read' as const };
       let row: Record<string, unknown> | null;
       try {
         const { data, error } = await (deps.table ?? ownedDbTable)('rpa_sessions')

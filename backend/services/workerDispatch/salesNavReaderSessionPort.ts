@@ -71,7 +71,8 @@ export function salesNavReaderSessionPort(deps: SalesNavReaderSessionPortDeps = 
       if (typeof userId !== 'string' || !userId) return { ok: false, code: 'no_session' };   // P0-5: no run user
       const kind = readerUrlKind(urlKind);
       if (!kind) return { ok: false, code: 'reader_missing' };
-      const key: RpaSessionKey = { organizationId, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: member };
+      // C1: only a session sealed for Sales Navigator READS (purpose salesnav_read) is restored for a drive
+      const key: RpaSessionKey = { organizationId, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: member, purpose: 'salesnav_read' };
 
       let restored: Awaited<ReturnType<typeof Restore>>;
       try { restored = await (deps.restore ?? defaultRestore)(key); } catch { restored = { ok: false, reason: 'read_failed' }; }
