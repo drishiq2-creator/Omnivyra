@@ -236,6 +236,21 @@ export async function resolveLeadIngestionGate(
   }
 }
 
+/**
+ * CSV GA (B-1): evaluates a route-supplied tenant gate, fail-closed. The kill switch comes first (free, and it must
+ * close every tenant whatever a route decided); a thrown error or any answer other than `allowed === true` refuses.
+ */
+async function resolveRouteTenantGate(gate: () => Promise<IngestionGateDecision>): Promise<IngestionGateDecision> {
+  if (!isLeadIngestionEnabled()) return { allowed: false, reason: 'global_kill_switch_off' };
+  try {
+    const d = await gate();
+    const reason = typeof d?.reason === 'string' && d.reason ? d.reason : 'malformed_answer';
+    return d?.allowed === true ? { allowed: true, reason: `route_gate:${reason}` } : { allowed: false, reason: `route_gate:${reason}` };
+  } catch (e) {
+    return { allowed: false, reason: `route_gate:evaluation_failed:${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
 export interface IngestBatchInput {
   /** TENANT. Authoritative; a record claiming a different tenant is rejected. */
   organizationId: string;
@@ -257,6 +272,15 @@ export interface IngestBatchInput {
    * Recorded ONLY in this tenant's prospect_source_contributions.source_metadata (existing jsonb).
    */
   importFile?: ImportFileReference;
+  /**
+   * CSV GA (B-1): the CALLING ROUTE's own tenant gate (e.g. the prospect-import gate, which under general
+   * availability admits an entitled company that has no per-company `lead_ingestion` row). When supplied it
+   * REPLACES `resolveLeadIngestionGate` for this batch; it is still evaluated here, once, at batch time (a fresh
+   * read, so a suspension between the route check and the batch still stops it). Only a gated route passes it.
+   * It never widens access: the global kill switch is checked first, and a refusing, throwing or malformed answer
+   * fails the whole batch closed. Absent = exactly today's gate.
+   */
+  tenantGate?: () => Promise<IngestionGateDecision>;
 }
 
 /** Per-entity, per-attribute-column provenance (see ingestionBoundary). */
@@ -1053,7 +1077,9 @@ export async function ingestLeadBatch(input: IngestBatchInput): Promise<Ingestio
   // passed down so every record is judged by the same decision. A refused
   // tenant fails the WHOLE batch before a single adapter runs — there is
   // nothing to translate for a tenant that may not ingest.
-  const gateDecision = await resolveLeadIngestionGate(organizationId);
+  const gateDecision = input.tenantGate
+    ? await resolveRouteTenantGate(input.tenantGate)
+    : await resolveLeadIngestionGate(organizationId);
   if (!gateDecision.allowed) {
     return {
       organizationId,
