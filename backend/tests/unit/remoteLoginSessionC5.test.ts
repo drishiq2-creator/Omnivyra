@@ -140,6 +140,7 @@ describe('C5: the sign-in session', () => {
     if (!r.ok) throw new Error(r.code);
     await r.handle.close('revoked');
     expect(await r.handle.done).toEqual({ code: 'revoked', memberId: null });
+    expect(w.audit.mock.calls.map((c) => c[0])).toContainEqual({ action: 'revoked', code: 'revoked', memberId: null });   // C8
     expect(await r.handle.input({ t: 'text', text: 'x' })).toBe('closed');
     expect(w.save).not.toHaveBeenCalled();
   });

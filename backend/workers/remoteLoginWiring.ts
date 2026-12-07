@@ -1,7 +1,9 @@
 import type http from 'http';
 import { createRemoteLoginGateway, remoteLoginWsEnabled, type RemoteLoginGateway } from './remoteLoginGateway';
 import { salesNavRouteGate } from '../services/salesNav/gate';
-import type { RemoteLoginHooks } from '../services/browserSecurity/remoteLoginSession';
+import type { RemoteLoginAuditEvent, RemoteLoginHooks } from '../services/browserSecurity/remoteLoginSession';
+import { recordAuditEvent } from '../services/auditEventService';
+import { rpaAuditCompanyId } from '../services/rpaWorker/rpaSessionStore';
 import type { RemoteLoginTokenPayload } from '../services/rpaWorker/rpaAuthTokens';
 import { activeExtensionBinding, bindServerLoginMember, checkServerLoginMember } from '../services/salesNav/memberBinding';
 import type { SalesNavStoreDeps } from '../services/salesNav/store';
@@ -20,11 +22,40 @@ import type { SalesNavStoreDeps } from '../services/salesNav/store';
  */
 export function hooksForToken(p: RemoteLoginTokenPayload, store: SalesNavStoreDeps = {}): RemoteLoginHooks {
   return {
+    audit: loginAuditHook(p),
     beforeSave: (member) => checkServerLoginMember(p.organization_id, p.user_id, member, activeExtensionBinding, store),
     afterSave: async (member) => {
       const r = await bindServerLoginMember({ organizationId: p.organization_id, initiatedBy: p.user_id }, member, store);
       if (r.bound !== true) console.warn('[remote-login] binding not recorded', { code: (r as { reason?: string }).reason ?? 'unknown' });
     },
+  };
+}
+
+/**
+ * C8: the sign-in (session-capture) audit through the EXISTING writer (recordAuditEvent -> audit_events; free-text
+ * action, no migration). One row per step: salesnav_login.started | succeeded | failed | revoked. The metadata is
+ * built from a FIXED key list - a caller cannot add a field - and never holds a password, cookie, frame or token.
+ * company_id only when the organization is a companies row (the FK; rpaAuditCompanyId), else null.
+ */
+export function loginAuditHook(p: RemoteLoginTokenPayload): (e: RemoteLoginAuditEvent) => Promise<void> {
+  return async (e) => {
+    const action = e.action === 'started' || e.action === 'succeeded' || e.action === 'revoked' ? e.action : 'failed';
+    await recordAuditEvent({
+      companyId: await rpaAuditCompanyId(p.organization_id),
+      actorUserId: p.user_id,
+      actorType: 'user',
+      action: `salesnav_login.${action}`,
+      resourceType: 'salesnav_login',
+      resourceId: p.login_session_id,
+      severity: action === 'failed' || action === 'revoked' ? 'warning' : 'info',
+      metadata: {
+        code: typeof e.code === 'string' ? e.code.slice(0, 60) : null,
+        member_id: typeof e.memberId === 'string' ? e.memberId : null,
+        login_session_id: p.login_session_id,
+        organization_id: p.organization_id,
+        source: 'salesnav_server_login',
+      },
+    });
   };
 }
 

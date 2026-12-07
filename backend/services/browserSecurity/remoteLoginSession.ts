@@ -134,6 +134,13 @@ export function stillSigningIn(url: string): boolean {
 export interface RemoteLoginFrame { readonly data: string; readonly width: number; readonly height: number }
 export interface RemoteLoginOutcome { readonly code: RemoteLoginEndCode; readonly memberId: string | null; readonly detail?: string }
 
+/** C8: one sign-in lifecycle step (codes and the member id only - never a secret). */
+export interface RemoteLoginAuditEvent {
+  readonly action: 'started' | 'succeeded' | 'failed' | 'revoked';
+  readonly code: string;
+  readonly memberId: string | null;
+}
+
 /** C7 / C8 hooks: never given a secret (the member id and codes only). */
 export interface RemoteLoginHooks {
   /** C7: may this member be bound by this user in this company? Called BEFORE anything is saved. */
@@ -141,7 +148,7 @@ export interface RemoteLoginHooks {
   /** C7: record the binding after the session is sealed (a failure is reported, the session stays sealed). */
   readonly afterSave?: (memberId: string) => Promise<void>;
   /** C8: one audit event per lifecycle step (started, succeeded, failed). */
-  readonly audit?: (event: { readonly action: 'started' | 'succeeded' | 'failed'; readonly code: string; readonly memberId: string | null }) => Promise<void> | void;
+  readonly audit?: (event: RemoteLoginAuditEvent) => Promise<void> | void;
 }
 
 export interface StartRemoteLoginInput {
@@ -220,7 +227,7 @@ export async function startRemoteLogin(
     endLifetime();
   };
   const hooks = input.hooks ?? {};
-  const audit = async (action: 'started' | 'succeeded' | 'failed', code: string, memberId: string | null = null) => {
+  const audit = async (action: RemoteLoginAuditEvent['action'], code: string, memberId: string | null = null) => {
     try { await hooks.audit?.({ action, code, memberId }); } catch { /* an audit failure never changes the outcome */ }
   };
   const state = (s: RemoteLoginState, code?: string) => { try { input.onState?.(s, code); } catch { /* client gone */ } };
@@ -290,7 +297,10 @@ export async function startRemoteLogin(
     for (const t of timers) clearTimeout(t);
     await closeBrowser();
     release();
-    if (o.code === 'saved') { state('succeeded'); await audit('succeeded', o.code, o.memberId); } else { state(o.code === 'closed_by_user' ? 'closed' : 'failed', o.code); await audit('failed', o.code, o.memberId); }
+    if (o.code === 'saved') { state('succeeded'); await audit('succeeded', o.code, o.memberId); } else {
+      state(o.code === 'closed_by_user' ? 'closed' : 'failed', o.code);
+      await audit(o.code === 'revoked' ? 'revoked' : 'failed', o.code, o.memberId);
+    }
     resolveDone(o);
   };
 
