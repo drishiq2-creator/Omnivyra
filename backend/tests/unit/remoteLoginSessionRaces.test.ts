@@ -161,6 +161,38 @@ describe('B-2: a close during the save must not bind the member (afterSave) afte
   });
 });
 
+describe('B-4 (SN Agent C): the poll timers never hold the process open and stop with the session', () => {
+  it('every poll timer is unref\'d; after close no poll tick runs (CONTROL: polls do run while the session is live)', async () => {
+    const POLL = 7;                                            // a delay no other timer in this path uses
+    const real = global.setTimeout;
+    const polls: Array<{ hasRef?: () => boolean }> = [];
+    const spy = jest.spyOn(global, 'setTimeout').mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      const t = real(fn, ms, ...rest) as unknown as { hasRef?: () => boolean };
+      if (ms === POLL) polls.push(t);
+      return t;
+    }) as never);
+    try {
+      const w = world();
+      const urlCalls = jest.fn();
+      const url0 = w.page.url as () => string;
+      w.page.url = () => { urlCalls(); return url0(); };
+      const r = await startRemoteLogin(w.input({ pollMs: POLL }), createRemoteLoginRegistry(1));
+      if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+      await tick(80);
+      expect(polls.length).toBeGreaterThan(3);                 // CONTROL: the poll is alive and re-armed
+      for (const t of polls) expect(t.hasRef?.()).toBe(false); // RED at 60b821330: poll timers keep a ref
+      await r.handle.close();
+      const after = urlCalls.mock.calls.length;
+      const armed = polls.length;
+      await tick(60);
+      expect(urlCalls.mock.calls.length).toBe(after);          // no tick after the end
+      expect(polls.length).toBe(armed);                        // and no re-arm
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 describe('B-3: a hung page/context close must not keep the session (and the process slot) forever', () => {
   const BOUND_MS = 12_000;                                     // generous: the launcher's own close bound is 5 s per step
   const within = <T>(p: Promise<T>, ms: number) =>

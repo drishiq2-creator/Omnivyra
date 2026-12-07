@@ -334,10 +334,13 @@ export async function startRemoteLogin(
   let lastInput = Date.now();
   let verifying = false;
   const timers: Array<ReturnType<typeof setTimeout>> = [];
+  // B-4: ONE poll timer at a time (re-armed after each tick), unref'd - never an array that grows ~300 per session
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
   const finish = async (o: RemoteLoginOutcome) => {
     if (ended) return;
     ended = o;
     for (const t of timers) clearTimeout(t);
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     await closeBrowser();
     release();
     if (o.code === 'saved') { state('succeeded'); await audit('succeeded', o.code, o.memberId); } else {
@@ -414,6 +417,7 @@ export async function startRemoteLogin(
   const poll = () => {
     if (ended) return;
     const t = setTimeout(async () => {
+      pollTimer = null;
       if (ended || verifying) return;
       let closed = false;
       try { closed = h.target.isClosed(); } catch { closed = true; }
@@ -425,7 +429,8 @@ export async function startRemoteLogin(
       if (stillSigningIn(url)) { poll(); return; }
       try { await verifyAndSave(); } catch { await finish({ code: 'save_failed', memberId: null, detail: 'verify_threw' }); }
     }, input.pollMs ?? REMOTE_LOGIN_POLL_MS);
-    timers.push(t);
+    if (typeof (t as any).unref === 'function') (t as any).unref();
+    pollTimer = t;
   };
   const ttl = setTimeout(() => { void finish({ code: 'ttl_expired', memberId: null }); }, input.ttlMs ?? REMOTE_LOGIN_TTL_MS);
   timers.push(ttl);
