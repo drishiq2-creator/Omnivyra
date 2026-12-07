@@ -26,7 +26,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
 
   const parsed = parseSeenRequest(req.body);
-  if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+  if (parsed.ok !== true) return res.status(400).json({ error: (parsed as { error: string }).error });
 
   const access = await enforceCompanyAccess({ req, res, companyId: parsed.organizationId, requireCampaignId: false });
   if (!access) return;
