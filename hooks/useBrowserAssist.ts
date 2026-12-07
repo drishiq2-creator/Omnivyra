@@ -673,6 +673,8 @@ export function useBrowserAssistEffects(
     if (!organizationId || syncableBrowserPlatforms.length === 0) return;
 
     const runIfDue = () => {
+      // G B-2: no background refresh while the tab is hidden (it resumes on visibilitychange / focus)
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (Date.now() - lastPlatformSyncAtRef.current < BACKGROUND_PLATFORM_SYNC_INTERVAL_MS) return;
       void (async () => {
         const authenticated = await bootstrapExtensionAuth();

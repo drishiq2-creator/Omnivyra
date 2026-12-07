@@ -156,11 +156,10 @@ describe('C2: fetch once, filter by chip on the client, count the full lists', (
     expect(shown).toContain(uuid(2));
   });
 
-  it('the displayed rows (and only those) are sent for recording', async () => {
+  it('G B-2: rendering the list records nothing by itself (rows must come on screen - engagementSeenOnScreenB2)', async () => {
     render(<InboxDashboard organizationId={ORG} />);
-    await waitFor(() => expect(seenPosts.some((b) => b.record === true)).toBe(true));
-    const recorded = seenPosts.filter((b) => b.record === true).flatMap((b) => b.threads.map((t: any) => t.thread_id));
-    expect(recorded).toEqual(last(listProps).items.map((t: any) => t.thread_id));
-    expect(recorded).toHaveLength(10);
+    await waitFor(() => expect(seenPosts.some((b) => b.record === false && b.threads.length > 0)).toBe(true));
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    expect(seenPosts.filter((b) => b.record === true)).toHaveLength(0);
   });
 });

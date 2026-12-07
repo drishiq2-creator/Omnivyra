@@ -13,6 +13,7 @@ import {
 } from '@/lib/engagement/queueRules';
 import { countPlatformChips, filterThreadsByChip } from '@/lib/engagement/platformChipCounts';
 import { seenListKey, useThreadSeen } from '@/hooks/useThreadSeen';
+import { useViewportSeen } from '@/hooks/useViewportSeen';
 import { ThreadList } from '@/components/engagement/ThreadList';
 import { ThreadView } from '@/components/engagement/ThreadView';
 import { AIEngagementAssistant } from '@/components/engagement/AIEngagementAssistant';
@@ -57,6 +58,21 @@ export interface InboxDashboardProps {
    *  per-thread assignment / reply-lock collaboration UI. */
   actingUserId?: string;
   className?: string;
+}
+
+/** matchMedia as state; false when matchMedia is unavailable (then only the mobile tab decides). */
+function useMediaQuery(query: string): boolean {
+  const get = () => (typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia(query).matches : false);
+  const [matches, setMatches] = useState(get);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia(query);
+    const onChange = () => setMatches(mql.matches);
+    onChange();
+    mql.addEventListener?.('change', onChange);
+    return () => mql.removeEventListener?.('change', onChange);
+  }, [query]);
+  return matches;
 }
 
 function InboxDashboardComponent({
@@ -281,14 +297,23 @@ function InboxDashboardComponent({
       ? needsResponseQueueItems
       : filterThreadsForQueue(dmThreads, activeQueueFilter).slice(0, NEEDS_RESPONSE_VISIBLE_LIMIT);
   }, [activeQueueFilter, dmThreads, needsResponseQueueItems, postThreads]);
-  // Record what is actually on screen as "seen" (the server records only for a company admin). Keyed by content, not
-  // array identity: the inbox hook hands a fresh [] on every render while loading.
-  const visibleSeenKey = seenListKey(visibleQueueItems);
-  const visibleQueueItemsRef = useRef(visibleQueueItems);
-  visibleQueueItemsRef.current = visibleQueueItems;
+  // G B-2 (owner rule "seen = rows actually displayed"): a row is recorded as seen only after it has intersected the
+  // viewport while the tab is visible AND the list pane is shown (on a phone the list is hidden while the Conversation
+  // or AI pane is open). The server records only for a company admin.
+  const isMdUp = useMediaQuery('(min-width: 768px)');
+  const listPaneShown = mobileTab === 'threads' || isMdUp;
+  const { rowRef: seenRowRef, onScreen: rowsOnScreen } = useViewportSeen(listPaneShown);
+  const rowsSeenOnScreen = useMemo(
+    () => visibleQueueItems.filter((t) => rowsOnScreen.has(t.thread_id)),
+    [visibleQueueItems, rowsOnScreen]
+  );
+  // Keyed by content, not array identity: the inbox hook hands a fresh [] on every render while loading.
+  const onScreenSeenKey = seenListKey(rowsSeenOnScreen);
+  const rowsSeenOnScreenRef = useRef(rowsSeenOnScreen);
+  rowsSeenOnScreenRef.current = rowsSeenOnScreen;
   useEffect(() => {
-    recordSeenDisplayed(visibleQueueItemsRef.current);
-  }, [recordSeenDisplayed, visibleSeenKey]);
+    recordSeenDisplayed(rowsSeenOnScreenRef.current);
+  }, [recordSeenDisplayed, onScreenSeenKey]);
 
   const peopleReactedCount = postThreads.length;
 
@@ -771,6 +796,7 @@ function InboxDashboardComponent({
             </div>
             <ThreadList
               items={visibleQueueItems}
+              rowRef={seenRowRef}
               loading={loading}
               selectedThreadId={selectedThread?.thread_id}
               recommendedThreadId={recommendedThread?.thread_id ?? null}
