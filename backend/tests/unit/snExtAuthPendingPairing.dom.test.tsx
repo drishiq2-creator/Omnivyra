@@ -341,6 +341,40 @@ describe('1B/1C: a sign-in is confirmed by reading the extension, never by one e
     expect(screen.getByTestId('readiness-pair')).not.toBeDisabled();
   });
 
+  // G review of 3204fcaed (a, b): after the confirm window ends UNCONFIRMED the row must not promise "a few seconds",
+  // and the sign-in button next to the "wait" note must say when to use it.
+  it('G a: after an unconfirmed window the row says "Still checking … Check again in a minute", not "a few seconds"', async () => {
+    statusReplies = [NOT_SIGNED_IN];
+    pairReply = { atMs: 100, data: { success: false, pending: true, retryable: true, code: 'ACCEPT_UNVERIFIED', message: 'x' } };
+    renderPanel();
+    await advance(2);
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(15000);
+    expect(tone('pairing')).toBe('checking');
+    expect(pairingText()).toMatch(/Still checking the sign-in\. Press Check again in a minute\./);
+    expect(pairingText()).not.toMatch(/a few seconds/);
+  });
+
+  it('G a CONTROL: a pending answer with no sign-in here keeps "restoring … a few seconds" and offers no button', async () => {
+    statusReplies = [PENDING];
+    renderPanel();
+    await advance(2);
+    expect(pairingText()).toMatch(/still restoring its Omnivyra session\. This usually takes a few seconds\./);
+    expect(screen.queryByTestId('readiness-pair')).toBeNull();
+  });
+
+  it('G b: the button beside the "wait" note is labelled for when to use it', async () => {
+    statusReplies = [NOT_SIGNED_IN];
+    pairReply = null;
+    renderPanel();
+    await advance(2);
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(60000);
+    const btn = screen.getByTestId('readiness-pair');
+    expect(btn).toHaveTextContent('Sign in again (only if still not signed in after a minute)');
+    expect(btn).not.toBeDisabled();
+  });
+
   it('G 5: while the pairing wait runs, a checking note appears after 5 s (not only a disabled button)', async () => {
     statusReplies = [NOT_SIGNED_IN];
     pairReply = null;
@@ -421,5 +455,27 @@ describe('G 6: the operational page readiness summary re-reads a pending extensi
     await advance(2000);
     expect(probe).toHaveBeenCalledTimes(2);
     expect(screen.queryByTestId('sn-prereq-extension')).toBeNull();
+  });
+});
+
+describe('G c: the readiness summary shows only the NEWEST extension read', () => {
+  it('a slow older read (signed out) that lands after a newer Check again read (signed in) does not overwrite it', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { default: SalesNavReadinessSummary } = require('../../../components/prospects/salesnav/request/SalesNavReadinessSummary');
+    mockApiFetch.mockResolvedValue({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) });
+    let releaseOld: (v: unknown) => void = () => undefined;
+    const OLD = { detected: true, readable: true, version: '1.0.3', runtimeId: 'rt', auth: { isAuthenticated: false, orgId: null, userId: null }, signedOut: { code: 'SIGNED_OUT', at: 1 } };
+    const NEW = { detected: true, readable: true, version: '1.0.3', runtimeId: 'rt', auth: { isAuthenticated: true, orgId: COMPANY, userId: 'u' }, signedOut: null };
+    const probe = jest.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseOld = resolve; }))
+      .mockResolvedValue(NEW);
+    render(<SalesNavReadinessSummary companyId={COMPANY} setupState={{ state: 'loading' }} probe={probe} />);
+    await advance(10);
+    fireEvent.click(screen.getByTestId('sn-readiness-check-again'));
+    await advance(10);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId('sn-prereq-extension')).toBeNull();         // the newer read: signed in here
+    await act(async () => { releaseOld(OLD); await jest.advanceTimersByTimeAsync(10); });
+    expect(screen.queryByTestId('sn-prereq-extension')).toBeNull();         // the older read did not overwrite it
   });
 });

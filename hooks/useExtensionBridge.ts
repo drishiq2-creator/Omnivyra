@@ -650,6 +650,11 @@ export function isSettledProductStatus(s: ProductExtensionStatus, previous: Prod
  * G review of ffed85885 (BLOCKING 1): a readable "signed out" whose recorded reason is dated AFTER `sinceMs`. The
  * extension keeps its last sign-out reason ({ code, at: Date.now() }, same machine clock) until a session is VERIFIED,
  * so during a pairing an older reason is stale. A missing or unparseable `at` is NOT after anything.
+ *
+ * Known cost (G review of 3204fcaed, d): a GENUINE revocation whose reply carries no `at` is not recognised during a
+ * watched sign-in, so the page shows "Checking" for up to PAIR_WATCH_MS (180 s, useSalesNavExtensionAuth) before
+ * today's rule shows it as signed out. That fails closed (a pending / checking answer is never a session), and RC8.4
+ * writes `at` on every sign-out (core/authBridge.js:916), so only an extension that omits it is affected.
  */
 export function isSignOutSince(s: ProductExtensionStatus | null, sinceMs: number): boolean {
   if (!s || !s.detected || !s.readable || s.auth.isAuthenticated || !s.signedOut?.code) return false;

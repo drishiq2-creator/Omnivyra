@@ -323,9 +323,13 @@ export default function SalesNavReadinessPanel({
           <Row id="pairing" title="Signed in to Omnivyra" tone="unknown"><p>Checking…</p></Row>
         ) : restoring ? (
           <Row id="pairing" title="Signed in to Omnivyra" tone="checking">
-            <p>The extension is still restoring its Omnivyra session. This usually takes a few seconds.</p>
-            {/* G 4: after a sign-in here the button stays (the note says to wait first) */}
-            {pairNote && !pairing && pairButton('Sign in the Sales Navigator extension again')}
+            {/* G review of 3204fcaed (a): after a sign-in here that ended unconfirmed, no "a few seconds" promise -
+                wording only, no automatic re-read at the watch deadline */}
+            <p>{pairNote && !pairing
+              ? 'Still checking the sign-in. Press Check again in a minute.'
+              : 'The extension is still restoring its Omnivyra session. This usually takes a few seconds.'}</p>
+            {/* G 4 / (b): after a sign-in here the button stays, labelled for when to use it (the note says to wait first) */}
+            {pairNote && !pairing && pairButton('Sign in again (only if still not signed in after a minute)')}
           </Row>
         ) : unreadable ? (
           <Row id="pairing" title="Signed in to Omnivyra" tone="unknown"><p>The extension answered but couldn&apos;t report whether it is signed in. Reload this tab, then press Check again.</p></Row>
