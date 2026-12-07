@@ -42,7 +42,9 @@ function whySentence(state: Exclude<AiMappingState, 'assisted'>, reason: AiMappi
   if (reason === 'input_too_large') {
     return `${AI_MAPPING_REASON_COPY.input_too_large} AI suggestions work for files of up to ${AI_MAPPING_COLUMN_LIMIT} columns.`;
   }
-  return AI_MAPPING_REASON_COPY[reason];
+  // The shared copy for a repeat / unknown-outcome request ends by saying where the suggestions came from; the note
+  // says that once, in its own closing sentence.
+  return AI_MAPPING_REASON_COPY[reason].replace(/ The suggestions shown come from column names and values\.$/, '');
 }
 
 /**

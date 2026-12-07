@@ -390,7 +390,7 @@ export default function ResultsTable({
             <p className="w-full text-xs font-medium text-amber-900" data-testid="retry-hold" role="status">
               Retry is paused for {retryHoldSeconds} more second{retryHoldSeconds === 1 ? '' : 's'}: the server said these
               records were still being imported, so sending them again now could race that import. Check your Lead
-              Database once it is available again.
+              Database before retrying.
             </p>
           ) : null}
 
