@@ -17,6 +17,7 @@
  * Never green without the real prerequisite: provider authorisation is shown cleared ONLY when the server's legal flag
  * for that route is true; an engine with no known blocker is "checked when you submit", never "Ready".
  */
+import ServerSignInPanel, { isServerSignInUiEnabled } from './ServerSignInPanel';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { pairExtensionWithClaimCode, requestProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import SalesNavAccountsPanel from '@/components/prospects/salesnav/accounts/SalesNavAccountsPanel';
@@ -95,6 +96,14 @@ export default function SalesNavIntegrationSettings({
           isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId} extensionAuth={extensionAuth} pair={pair} variant="extension"
           revokeDefaultProduct="salesnav" onPaired={loadSetup} {...(companyName ? { companyName } : {})} />
       </Section>
+
+      {/* C9: the server-browser sign-in - default OFF (NEXT_PUBLIC_SALESNAV_SERVER_LOGIN_ENABLED), button only when the
+          RPA gate is open; the token route and the worker re-check everything */}
+      {isServerSignInUiEnabled() && (
+        <Section id="server-signin" title="Secure browser sign-in" testId="sn-settings-server-signin">
+          <ServerSignInPanel companyId={companyId} />
+        </Section>
+      )}
 
       <Section id="accounts" title="Accounts, seats & allowance" testId="sn-settings-accounts">
         <SalesNavAccountsPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId} />
