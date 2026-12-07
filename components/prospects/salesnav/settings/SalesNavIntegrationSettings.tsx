@@ -18,7 +18,7 @@
  * for that route is true; an engine with no known blocker is "checked when you submit", never "Ready".
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { pairExtensionWithClaimCode, requestProductExtensionStatus } from '@/hooks/useExtensionBridge';
+import { pairExtensionWithClaimCode, pairProductExtension, requestProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import SalesNavAccountsPanel from '@/components/prospects/salesnav/accounts/SalesNavAccountsPanel';
 import SalesNavReadinessPanel from '../SalesNavReadinessPanel';
 import { useSalesNavExtensionAuth } from '../useSalesNavExtensionAuth';
@@ -62,7 +62,7 @@ const CARD = 'rounded-2xl border border-gray-200 bg-white p-6 shadow-sm';
 
 export default function SalesNavIntegrationSettings({
   companyId, companyName = null, userName = null, isCompanyAdmin, currentUserId, probe = requestProductExtensionStatus,
-  pair = pairExtensionWithClaimCode, retryDelaysMs,
+  pair = pairProductExtension, retryDelaysMs,
 }: SalesNavIntegrationSettingsProps) {
   const [setup, setSetup] = useState<SetupState>({ state: 'loading' });
   const loadSetup = useCallback(async () => { setSetup(await loadSetupState(companyId)); }, [companyId]);

@@ -169,6 +169,11 @@ function extensionStep(i: OnboardingInput): Draft {
     return block('action_needed', 'The Omnivyra Sales Navigator extension was not detected in this Chrome profile.',
       'Install the extension in this Chrome profile, then press Check again.', 'customer', { kind: 'check_again', label: 'Check again' });
   }
+  // 2026-12-07 (1A): the worker is still restoring its stored session - neutral "Checking", never "not signed in"
+  if (e.readable !== true && e.pending === true) {
+    return block('checking', 'The extension is still restoring its Omnivyra session. This usually takes a few seconds.',
+      'Press Check again if this does not change.', 'customer', { kind: 'check_again', label: 'Check again' });
+  }
   if (e.readable !== true) {
     return block('unknown', "The extension answered but couldn't report whether it is signed in.",
       'Reload this tab, then press Check again.', 'customer', { kind: 'check_again', label: 'Check again' });

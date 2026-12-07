@@ -17,6 +17,8 @@ export interface ClaimCodeResult {
   code?: string;
   retryable?: boolean;
   retryAfterSeconds?: number;
+  /** Extension RC8.4: the session was kept but is not verified yet (code ACCEPT_UNVERIFIED) - not a refusal. */
+  pending?: boolean;
 }
 
 const DEFAULT_RETRY_AFTER_SECONDS = 60;
