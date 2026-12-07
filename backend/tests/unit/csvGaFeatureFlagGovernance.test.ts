@@ -207,3 +207,32 @@ describe('G1 finding 1 - CONTROL: a company-manageable (key, action) is still al
     expect(res._json.error).toBe('FORBIDDEN_ROLE');
   });
 });
+
+describe('G1 item (5) - a DB error never reaches the feature-flag route body', () => {
+  // No quote characters: JSON.stringify escapes them and a body check on the escaped text would pass vacuously.
+  const SECRET = 'ZZQ7_RAW_PG duplicate key violates ff_secret_constraint on host db-internal-7';
+  it('Super Admin upsert whose INSERT fails -> 500 with a stable message; the DB text only in the server log', async () => {
+    const original = db.table.bind(db);
+    const spy = jest.spyOn(db, 'table').mockImplementation((name: string) => {
+      const b = original(name) as Record<string, any>;
+      if (name !== 'feature_flags') return b;
+      let inserting = false;
+      const insert = b.insert, single = b.single;
+      b.insert = (p: unknown) => { inserting = true; insert(p); return b; };
+      b.single = async () => (inserting ? { data: null, error: { message: SECRET }, status: 500 } : single());
+      return b;
+    });
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await isSuperAdmin(SA)).toBe(true);
+      const res = await post({ action: 'upsert', flagKey: 'prospect_import', enabled: true }, SA);
+      // The scenario exists: the write really failed with the injected DB text (logged), and nothing was stored.
+      expect(logged.mock.calls.some((c) => c.map(String).join(' ').includes(SECRET))).toBe(true);
+      expect(db.rows('feature_flags')).toHaveLength(0);
+      expect(res._status).toBe(500);
+      expect(JSON.stringify(res._json)).not.toContain(SECRET);
+      expect(JSON.stringify(res._json)).not.toContain('ZZQ7');
+      expect(res._json.error).toBe('Feature flag action failed');
+    } finally { spy.mockRestore(); logged.mockRestore(); }
+  });
+});

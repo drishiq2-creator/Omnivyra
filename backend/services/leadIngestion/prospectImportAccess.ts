@@ -24,6 +24,7 @@ import { enforceCompanyAccess } from '../userContextService';
 import { requireCapability } from '../../security/requireCapability';
 import { PROSPECT_INGEST, type AuthenticatedPrincipal } from '../../../shared/contracts/security';
 import { isLeadIngestionEnabled } from './orchestrator';
+import { toPublicGateReason } from './publicGateReason';
 import {
   prospectImportClosedMessage,
   resolveProspectImportGate,
@@ -80,14 +81,14 @@ export function respondProspectImportClosed(
     res.status(404).json({
       error: 'Lead ingestion is not enabled.',
       code: 'LEAD_INGESTION_DISABLED',
-      reason: gate.reason.slice('ingestion:'.length),
+      reason: toPublicGateReason(gate.reason.slice('ingestion:'.length), { route: 'prospectImportAccess' }),
     });
     return;
   }
   res.status(404).json({
     error: prospectImportClosedMessage(gate.reason),
     code: 'PROSPECT_IMPORT_DISABLED',
-    reason: gate.reason,
+    reason: toPublicGateReason(gate.reason, { route: 'prospectImportAccess' }),
   });
 }
 

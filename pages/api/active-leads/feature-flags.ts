@@ -157,7 +157,9 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
     return res.status(200).json(result);
   } catch (err: any) {
     console.error('[feature-flags POST] failed:', err?.message);
-    return res.status(500).json({ error: err?.message ?? 'Feature flag action failed' });
+    // G1 item (5): the thrown message carries raw database text (feature_flag_*_failed:<db message>); it stays in
+    // the server log above and never reaches the body.
+    return res.status(500).json({ error: 'Feature flag action failed' });
   }
 }
 
