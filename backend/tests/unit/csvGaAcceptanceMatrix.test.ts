@@ -25,6 +25,8 @@ const db = new CsvGaFakeDb();
 const ingestLeadBatch = jest.fn();
 const trackEvent = jest.fn();
 const loadProfileContext = jest.fn();
+const listCsvImportHistory = jest.fn();
+const getCsvBatchRecords = jest.fn();
 
 jest.mock('../../db/writeOwner', () => ({ ownedDbTable: (t: string) => db.table(t) }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => db.table(t) } }));
@@ -37,6 +39,11 @@ jest.mock('../../services/leadIngestion', () => ({ registerBuiltInLeadSources: (
 jest.mock('../../middleware/withIdempotency', () => ({ withIdempotency: (h: unknown) => h }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 jest.mock('../../../lib/auth/rateLimit', () => ({ checkRateLimit: async () => ({ allowed: true, resetAt: 0 }) }));
+jest.mock('../../services/leadIngestion/csvImportHistory', () => ({
+  ...jest.requireActual('../../services/leadIngestion/csvImportHistory'),
+  listCsvImportHistory: (...a: unknown[]) => listCsvImportHistory(...a),
+  getCsvBatchRecords: (...a: unknown[]) => getCsvBatchRecords(...a),
+}));
 jest.mock('../../services/leadMapping/gatewayProposer', () => ({ createGatewayMappingProposer: () => async () => ({ proposals: [] }) }));
 jest.mock('../../services/leadMapping/mappingProfileStore', () => ({
   loadProfileContext: (...a: unknown[]) => loadProfileContext(...a),
@@ -71,6 +78,7 @@ import manualRoute from '../../../pages/api/lead-ingestion/manual';
 import crmRoute from '../../../pages/api/lead-ingestion/crm';
 import proposalRoute from '../../../pages/api/lead-ingestion/mapping-proposal';
 import approvalRoute from '../../../pages/api/lead-ingestion/mapping-approval';
+import historyRoute from '../../../pages/api/lead-ingestion/import-history';
 import { requireProspectImportAccess } from '../../services/leadIngestion/prospectImportAccess';
 import type { NextApiRequest, NextApiResponse } from 'next';
 
@@ -128,6 +136,7 @@ const ROUTES: Record<string, { handler: H; method: string; body: Record<string, 
   'mapping-proposal POST': { handler: proposalRoute as unknown as H, method: 'POST', body: {} },
   'mapping-approval POST': { handler: approvalRoute as unknown as H, method: 'POST', body: {} },
   'guard (history route)': { handler: guardRoute, method: 'GET', body: undefined },
+  'import-history GET': { handler: historyRoute as unknown as H, method: 'GET', body: undefined },
 };
 const call = async (route: string, tenant: string, user: string | null, body?: Record<string, unknown>) => {
   const r: Partial<Res> = { _status: 0, _json: {} };
@@ -170,6 +179,8 @@ beforeEach(() => {
   db.writes = [];
   ingestLeadBatch.mockImplementation(async (i: { records: unknown[] }) => ({ source: 'x', total: i.records.length, succeeded: i.records.length, failed: 0, projected: 0, notProjected: 0, outcomes: [] }));
   loadProfileContext.mockResolvedValue({ profile: null, history: [] });
+  listCsvImportHistory.mockResolvedValue({ entries: [], truncated: false, actorNamesUnavailable: false });
+  getCsvBatchRecords.mockResolvedValue({ batchRef: 'x', sourceRecords: [], prospects: [], truncated: false });
 });
 afterEach(() => { for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
 
@@ -251,6 +262,32 @@ describe('records go only to the VERIFIED tenant (direct API calls cannot redire
     await call('mapping-proposal POST', T.newco, 'newco-admin', { source: 'csv', headers: ['Email'], samples: { Email: ['a@example.test'] } });
     expect(loadProfileContext).toHaveBeenCalled();   // the scenario exists (not a vacuous loop)
     for (const c of loadProfileContext.mock.calls) expect(c[0].organizationId).toBe(T.newco);
+  });
+});
+
+describe('import history is read only for the VERIFIED tenant', () => {
+  it('the history list and a batch lookup query ONLY the verified company (scenario asserted to exist)', async () => {
+    expect((await call('import-history GET', T.newco, 'newco-auth'))._status).toBe(200);
+    const r: Partial<Res> = { _status: 0, _json: {} };
+    r.status = ((c: number) => { (r as Res)._status = c; return r as Res; }) as Res['status'];
+    r.json = ((b: Record<string, unknown>) => { (r as Res)._json = b; return r as Res; }) as Res['json'];
+    r.setHeader = (() => r) as unknown as Res['setHeader'];
+    const req = { method: 'GET', query: { company_id: T.newco, batch_ref: 'imp_000000000000000000000001' }, headers: { 'x-test-user': 'newco-admin' }, url: '/x' } as unknown as NextApiRequest;
+    await (historyRoute as unknown as H)(req, r as Res);
+    expect((r as Res)._status).toBe(200);
+    expect(listCsvImportHistory).toHaveBeenCalledTimes(1);
+    expect(getCsvBatchRecords).toHaveBeenCalledTimes(1);
+    expect(listCsvImportHistory.mock.calls[0][0].organizationId).toBe(T.newco);
+    expect(getCsvBatchRecords.mock.calls[0][0].organizationId).toBe(T.newco);
+  });
+
+  it('a refused caller (cross-tenant, unauthorised, suspended, unentitled) never reaches a history read', async () => {
+    expect((await call('import-history GET', T.newco, 'omnivyra-admin'))._status).toBe(403);
+    expect((await call('import-history GET', T.newco, 'newco-unauth'))._status).toBe(403);
+    expect((await call('import-history GET', T.suspended, 'suspended-admin'))._status).toBe(404);
+    expect((await call('import-history GET', T.unentitled, 'unentitled-admin'))._status).toBe(404);
+    expect(listCsvImportHistory).not.toHaveBeenCalled();
+    expect(getCsvBatchRecords).not.toHaveBeenCalled();
   });
 });
 

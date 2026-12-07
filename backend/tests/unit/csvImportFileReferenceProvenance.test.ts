@@ -28,6 +28,9 @@ jest.mock('../../services/leadIngestion/prospectImportGate', () => ({
   resolveProspectImportGate: async () => ({ allowed: true, reason: 'tenant_flag:test' }),
 }));
 jest.mock('../../services/leadIngestion', () => ({ registerBuiltInLeadSources: () => undefined }));
+// CSV GA §14 (B): the csv POST is wrapped in withIdempotency (proven in csvImportIdempotency.test.ts); this suite tests
+// the handler, so the wrapper is a pass-through here - the repository's convention for wrapped routes.
+jest.mock('../../middleware/withIdempotency', () => ({ withIdempotency: (h: unknown) => h }));
 jest.mock('../../services/leadMapping/mappingProfileStore', () => ({ loadActiveProfile: async () => null }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 

@@ -1,10 +1,6 @@
 import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { enforceCompanyAccess } from '../../../backend/services/userContextService';
-import { isLeadIngestionEnabled } from '../../../backend/services/leadIngestion/orchestrator';
-import { resolveProspectImportGate, prospectImportClosedMessage } from '../../../backend/services/leadIngestion/prospectImportGate';
-import { requireCapability } from '../../../backend/security/requireCapability';
-import { PROSPECT_INGEST } from '../../../shared/contracts/security';
+import { requireProspectImportAccess } from '../../../backend/services/leadIngestion/prospectImportAccess';
 import {
   CsvImportHistoryError,
   getCsvBatchRecords,
@@ -25,44 +21,19 @@ import {
  * verified `company_id` and every store query filters on it (csvImportHistory.ts), so a batch reference of
  * another tenant answers an empty result for this one — never that tenant's records.
  *
- * TODO(csv-ga Agent B): when the Company Admin "import history visibility" permission lands, replace the
- * PROSPECT_INGEST capability check below with B's guard (contract in C:/tmp/release-prep/csv-ga/C-needs.md).
- * Until then history is visible exactly to those who may import for the company.
+ * CSV GA (Agent B, integration): that sequence is the shared import guard requireProspectImportAccess
+ * ('folded' contract), so history is visible exactly to those who may import for the company, under the same
+ * platform availability, suspension and entitlement rules as the import itself.
  */
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
     res.setHeader('Allow', 'GET');
     return res.status(405).json({ error: 'Method not allowed' });
   }
-  if (!isLeadIngestionEnabled()) {
-    return res.status(404).json({ error: 'Lead ingestion is not enabled.', code: 'LEAD_INGESTION_DISABLED' });
-  }
-
-  const companyId = typeof req.query.company_id === 'string' ? req.query.company_id : null;
-  if (!companyId) return res.status(400).json({ error: 'company_id is required' });
-  if (!UUID.test(companyId)) return res.status(400).json({ error: 'company_id must be a uuid' });
-
-  const access = await enforceCompanyAccess({ req, res, companyId });
+  const access = await requireProspectImportAccess(req, res, { reason: 'csv prospect import history (read-only)', contract: 'folded' });
   if (!access) return;
-
-  // TODO(csv-ga Agent B): history-visibility guard (see header).
-  const guard = await requireCapability(req, res, {
-    capability: PROSPECT_INGEST,
-    organizationId: companyId,
-    reason: 'csv prospect import history (read-only)',
-  });
-  if (guard.ok !== true) return;
-
-  const gate = await resolveProspectImportGate(companyId);
-  if (!gate.allowed) {
-    return res.status(404).json({
-      error: prospectImportClosedMessage(gate.reason),
-      code: 'PROSPECT_IMPORT_DISABLED',
-      reason: gate.reason,
-    });
-  }
+  const companyId = access.companyId;
 
   const batchRef = typeof req.query.batch_ref === 'string' ? req.query.batch_ref : null;
   const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
