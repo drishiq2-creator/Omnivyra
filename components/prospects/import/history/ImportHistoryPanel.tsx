@@ -23,14 +23,12 @@ const STATUS_LABEL: Record<CsvImportStatus, string> = {
   completed: 'Completed',
   completed_with_rejections: 'Completed with rejected rows',
   failed: 'Failed (nothing imported)',
-  incomplete: 'Incomplete (not every part was recorded)',
 };
 
 const STATUS_CLASS: Record<CsvImportStatus, string> = {
   completed: 'text-green-800',
   completed_with_rejections: 'text-amber-800',
   failed: 'text-red-800',
-  incomplete: 'text-amber-800',
 };
 
 const show = (v: number | null): string => (v === null ? 'Unknown' : v.toLocaleString());
@@ -143,7 +141,10 @@ export default function ImportHistoryPanel({ companyId, load = fetchCsvImportHis
                   <td className="px-2 py-1 text-right">{show(e.rejected)}</td>
                   <td className="px-2 py-1 text-right">{show(e.duplicatesParked)}</td>
                   <td className="px-2 py-1 text-right">{show(e.recordsWithSuppression)}</td>
-                  <td className={`px-2 py-1 ${STATUS_CLASS[e.status]}`}>{STATUS_LABEL[e.status]}</td>
+                  <td className={`px-2 py-1 ${STATUS_CLASS[e.status]}`}>
+                    {STATUS_LABEL[e.status]}
+                    {e.attempts > 1 ? <span className="block text-xs text-gray-500">{e.attempts} attempts; counts are from the latest</span> : null}
+                  </td>
                   <td className="px-2 py-1">
                     {e.batchRef ? (
                       <button type="button" className="text-xs underline" aria-expanded={open === e.batchRef}

@@ -3,20 +3,27 @@
  *
  * ─── WHERE EACH FACT ALREADY LIVES ────────────────────────────────────────
  *   telemetry_events  (append-only, LIFETIME retention, unique (organization_id, event_type, dedup_key))
- *       one `lead.ingestion_batch` event per admitted CHUNK of an import, written by the CSV route:
- *       organization_id (verified tenant), actor_id (verified importer), entity_id = the import's ingestionRunId
- *       (the batch reference shared by every chunk), occurred_at, and counts in metadata. This module adds, through
- *       `csvBatchHistoryMetadata`, the original file name (sanitised) and the outcome breakdown to that SAME event.
+ *       one `lead.ingestion_batch` event per admitted CHUNK, written by the CSV route: organization_id (verified
+ *       tenant), actor_id (verified importer), entity_id = the attempt's ingestionRunId, occurred_at, counts, and —
+ *       from Agent A's `importFile` contract (lib/prospects/import/importFileReference.ts) — `importFileName`
+ *       (sanitised) and `importBatchRef` (`imp_<24 hex>`, minted once per chosen FILE, so a retry of the same file,
+ *       which gets a new run id by design, keeps it). `csvBatchHistoryMetadata` adds the outcome breakdown.
  *   source_records.ingestion_run_id            the run that FIRST observed each source record (insert-only column).
- *   prospect_source_contributions.ingestion_run_id + contribution_role
+ *   prospect_source_contributions.ingestion_run_id + contribution_role (+ source_metadata.importFileName/BatchRef)
  *       append-only lead-level provenance; ONE `originating` row per lead is a database invariant
  *       (uq_psc_one_originating_per_lead), so the original CSV attribution survives any later enrichment.
  *
- * ─── KNOWN LIMIT (no migration taken; see C-migration-needed.md) ─────────
- * A person re-imported in a LATER batch with the same CSV identity converges on the existing source record and
- * contribution (idempotency by design), and neither table records that later run. So "the records of a batch" here
- * means the records that batch first brought in or first attributed; re-matched records are counted in the batch
- * summary (`matched`) but cannot be listed per batch without a per-observation run link.
+ * ─── ONE HISTORY ENTRY PER FILE, COUNTS FROM ITS LATEST ATTEMPT ───────────
+ * Entries are keyed by importBatchRef (else, for imports recorded before it existed, by run id). A file retried by
+ * the operator has several attempts (run ids); summing them would count the same rows twice, so the counts are the
+ * LATEST attempt's and `attempts` says how many there were.
+ *
+ * ─── KNOWN LIMITS (no migration taken; see C-migration-needed.md) ────────
+ * - A person re-imported in a LATER batch converges on the existing source record and contribution (idempotency by
+ *   design) and neither table records that later run, so "the records of a batch" are those it first brought in or
+ *   first attributed; re-matched ones are counted (`matched`), not listed.
+ * - The client does not report how many chunks an attempt had, so a chunk whose telemetry write failed (telemetry is
+ *   fail-soft) or that was never sent cannot be detected here; counts are "as recorded".
  *
  * ─── READ FAILURE IS NEVER "NO HISTORY" ───────────────────────────────────
  * Unlike queryTelemetryEvents (fail-soft, answers [] on any error — right for dashboards, wrong here), every read
@@ -26,13 +33,14 @@
  */
 import { ownedDbTable } from '../../db/writeOwner';
 import { tallyProspectOutcomes, type ProspectOutcomeLike } from '../../../lib/prospects/prospectOutcomeTally';
+import { isImportBatchRef, sanitizeImportFileName } from '../../../lib/prospects/import/importFileReference';
 
 export const CSV_BATCH_EVENT = 'lead.ingestion_batch';
-export const MAX_FILE_NAME_CHARS = 180;
-/** Events scanned per history request. A batch of N chunks is N events. */
+/** Events scanned per history request. One attempt of N chunks is N events. */
 export const MAX_HISTORY_EVENTS = 2_000;
 export const DEFAULT_HISTORY_BATCHES = 50;
 export const MAX_BATCH_RECORDS = 1_000;
+const MAX_RUNS_PER_BATCH = 50;
 
 export class CsvImportHistoryError extends Error {
   constructor(message: string, readonly kind: 'read_failed' | 'invalid_argument') {
@@ -47,67 +55,21 @@ const RUN_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /* ── writing: what the CSV route adds to its existing batch event ─────────── */
 
-/**
- * The original file name, made safe to store and display: the last path segment only (a browser may send a full
- * path), Unicode-normalised, control and bidirectional-override characters removed (a name that renders
- * "evil‮fdp.csv" as "evilvsc.pdf" misleads an auditor), whitespace collapsed, length-bounded. Null when
- * nothing usable remains. Only ever stored on the importing tenant's own event.
- */
-export function sanitiseImportFileName(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const lastSegment = raw.split(/[\\/]/).pop() ?? '';
-  const cleaned = lastSegment
-    .normalize('NFC')
-    // C0/C1 controls, DEL, and the bidi embedding/override/isolate marks.
-    .replace(/[\u0000-\u001F\u007F-\u009F‎‏‪-‮⁦-⁩]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return null;
-  return cleaned.length > MAX_FILE_NAME_CHARS ? `${cleaned.slice(0, MAX_FILE_NAME_CHARS - 1)}…` : cleaned;
-}
-
-export interface CsvImportContext {
-  fileName: string | null;
-  /** 0-based index of this chunk within the import, when the client reports it. */
-  chunkIndex: number | null;
-  /** How many chunks the import was split into, when the client reports it. */
-  chunkCount: number | null;
-}
-
-const smallInt = (v: unknown, min: number, max: number): number | null =>
-  typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : null;
-
-/**
- * `body.importContext` is DISPLAY metadata, never an ingestion input: a malformed or absent one yields nulls and
- * never refuses an import (the records are unaffected; history then shows the file name as unknown).
- */
-export function parseCsvImportContext(raw: unknown): CsvImportContext {
-  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-  const chunkCount = smallInt(o.chunkCount, 1, 10_000);
-  const chunkIndex = smallInt(o.chunkIndex, 0, 9_999);
-  return {
-    fileName: sanitiseImportFileName(o.fileName),
-    chunkCount,
-    chunkIndex: chunkIndex !== null && (chunkCount === null || chunkIndex < chunkCount) ? chunkIndex : null,
-  };
-}
-
 interface OutcomeForHistory extends ProspectOutcomeLike {
   duplicatesParked?: number;
   suppressionsRecorded?: number;
   suppressionsPreserved?: number;
 }
 
-const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+const positive = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
 
 /**
- * The metadata the CSV route adds to its existing `lead.ingestion_batch` event. COUNTS and the sanitised file name
- * only — no record identity, no cell value (the event's existing rule).
+ * The outcome breakdown the CSV route adds to its existing `lead.ingestion_batch` event, from the canonical
+ * prospect tally (lib/prospects/prospectOutcomeTally.ts — the same one the wizard's results use). COUNTS only.
  */
 export function csvBatchHistoryMetadata(
   outcomesIn: readonly OutcomeForHistory[] | null | undefined,
-  context: CsvImportContext,
-): Record<string, unknown> {
+): Record<string, number> {
   // Telemetry must never fail an admitted import: a missing outcomes array summarises as nothing.
   const outcomes = Array.isArray(outcomesIn) ? outcomesIn : [];
   const tally = tallyProspectOutcomes(outcomes);
@@ -116,17 +78,14 @@ export function csvBatchHistoryMetadata(
   let suppressionsPreserved = 0;
   let recordsWithSuppression = 0;
   for (const o of outcomes) {
-    duplicatesParked += count(o?.duplicatesParked);
-    const rec = count(o?.suppressionsRecorded);
-    const pre = count(o?.suppressionsPreserved);
+    duplicatesParked += positive(o?.duplicatesParked);
+    const rec = positive(o?.suppressionsRecorded);
+    const pre = positive(o?.suppressionsPreserved);
     suppressionsRecorded += rec;
     suppressionsPreserved += pre;
     if (rec + pre > 0) recordsWithSuppression += 1;
   }
   return {
-    ...(context.fileName ? { fileName: context.fileName } : {}),
-    ...(context.chunkIndex !== null ? { chunkIndex: context.chunkIndex } : {}),
-    ...(context.chunkCount !== null ? { chunkCount: context.chunkCount } : {}),
     created: tally.newProspects,
     matched: tally.updated + tally.unchanged,
     withoutProspect: tally.withoutProspect,
@@ -140,18 +99,23 @@ export function csvBatchHistoryMetadata(
 
 /* ── reading: the history list ────────────────────────────────────────────── */
 
-export type CsvImportStatus = 'completed' | 'completed_with_rejections' | 'failed' | 'incomplete';
+export type CsvImportStatus = 'completed' | 'completed_with_rejections' | 'failed';
 
 export interface CsvImportHistoryEntry {
-  /** The batch reference (ingestionRunId). Null only for a legacy event recorded without one. */
+  /**
+   * The file's batch reference (`imp_…`), or the run id for an import recorded before batch references existed;
+   * null for a legacy event recorded with no run id (its records cannot be looked up).
+   */
   batchRef: string | null;
   /** Sanitised original file name, or null when the import predates file-name capture. */
   fileName: string | null;
   companyId: string;
   importedBy: { userId: string | null; name: string | null; email: string | null };
-  /** First chunk recorded. */
+  /** First chunk recorded for this file. */
   importedAt: string;
   lastRecordedAt: string;
+  /** Operator attempts (run ids) recorded for this file. Counts below are the LATEST attempt's. */
+  attempts: number;
   total: number;
   succeeded: number;
   failed: number;
@@ -162,15 +126,13 @@ export interface CsvImportHistoryEntry {
   duplicatesParked: number | null;
   recordsWithSuppression: number | null;
   status: CsvImportStatus;
-  chunksRecorded: number;
-  chunksExpected: number | null;
 }
 
 export interface CsvImportHistoryPage {
   entries: CsvImportHistoryEntry[];
   /** More events existed than one page scans; the oldest entries may be partial. */
   truncated: boolean;
-  /** User names could not be read; ids are still present. Never rendered as "unknown user" silently. */
+  /** User names could not be read; ids are still present. */
   actorNamesUnavailable: boolean;
 }
 
@@ -182,91 +144,104 @@ interface EventRow {
   dedup_key: string | null;
 }
 
-const n = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
 function requireTenant(organizationId: string) {
   if (!UUID.test(organizationId ?? '')) throw new CsvImportHistoryError('organizationId must be a uuid', 'invalid_argument');
 }
 
+function strictRows<T>(res: { data: unknown; error: { message?: string } | null }, what: string): T[] {
+  // A null error is not an answer: only an array body is.
+  if (res.error || !Array.isArray(res.data)) {
+    throw new CsvImportHistoryError(`${what} read failed: ${res.error?.message ?? 'no rows array returned'}`, 'read_failed');
+  }
+  return res.data as T[];
+}
+
+async function readCsvBatchEvents(organizationId: string, extra?: { column: string; value: string }): Promise<EventRow[]> {
+  let q = ownedDbTable('telemetry_events')
+    .select('actor_id, entity_id, metadata, occurred_at, dedup_key')
+    .eq('organization_id', organizationId)
+    .eq('event_type', CSV_BATCH_EVENT)
+    .eq('metadata->>source', 'csv');
+  if (extra) q = q.eq(extra.column, extra.value);
+  const res = await q.order('occurred_at', { ascending: false }).limit(MAX_HISTORY_EVENTS);
+  return strictRows<EventRow>(res as never, 'import history');
+}
+
+interface AttemptAcc {
+  runKey: string;
+  firstAt: string;
+  lastAt: string;
+  actor: string | null;
+  total: number; succeeded: number; failed: number;
+  created: number; matched: number; rejected: number; duplicatesParked: number; recordsWithSuppression: number;
+  breakdownComplete: boolean;
+}
+
 export async function listCsvImportHistory(args: { organizationId: string; limit?: number }): Promise<CsvImportHistoryPage> {
   requireTenant(args.organizationId);
   const limit = Math.min(Math.max(1, Math.floor(args.limit ?? DEFAULT_HISTORY_BATCHES)), 200);
+  const rows = await readCsvBatchEvents(args.organizationId);
 
-  const res = await ownedDbTable('telemetry_events')
-    .select('actor_id, entity_id, metadata, occurred_at, dedup_key')
-    .eq('organization_id', args.organizationId)
-    .eq('event_type', CSV_BATCH_EVENT)
-    .eq('metadata->>source', 'csv')
-    .order('occurred_at', { ascending: false })
-    .limit(MAX_HISTORY_EVENTS);
-  // A null error is not an answer: only an array body is.
-  if (res.error || !Array.isArray(res.data)) {
-    throw new CsvImportHistoryError(`import history read failed: ${res.error?.message ?? 'no rows array returned'}`, 'read_failed');
-  }
-  const rows = res.data as unknown as EventRow[];
-
-  type Acc = {
-    entry: CsvImportHistoryEntry;
-    chunkIndexes: Set<number>;
-    breakdownComplete: boolean;
-  };
-  const groups = new Map<string, Acc>();
+  // file key -> { fileName, attempts by run key }
+  const files = new Map<string, { fileName: string | null; attempts: Map<string, AttemptAcc> }>();
   rows.forEach((row, i) => {
     const m = row.metadata ?? {};
-    // Defence in depth: the query already filtered on source.
-    if (m.source !== 'csv') return;
-    const key = row.entity_id ? `run:${row.entity_id}` : `legacy:${row.dedup_key ?? i}`;
-    let acc = groups.get(key);
-    if (!acc) {
-      acc = {
-        entry: {
-          batchRef: row.entity_id, fileName: null, companyId: args.organizationId,
-          importedBy: { userId: row.actor_id, name: null, email: null },
-          importedAt: row.occurred_at, lastRecordedAt: row.occurred_at,
-          total: 0, succeeded: 0, failed: 0,
-          created: 0, matched: 0, rejected: 0, duplicatesParked: 0, recordsWithSuppression: 0,
-          status: 'completed', chunksRecorded: 0, chunksExpected: null,
-        },
-        chunkIndexes: new Set<number>(),
-        breakdownComplete: true,
+    if (m.source !== 'csv') return; // defence in depth: the query already filtered on source
+    const batchRef = isImportBatchRef(m.importBatchRef) ? m.importBatchRef : null;
+    const runKey = row.entity_id ?? `legacy:${row.dedup_key ?? i}`;
+    const fileKey = batchRef ?? runKey;
+    let file = files.get(fileKey);
+    if (!file) { file = { fileName: null, attempts: new Map() }; files.set(fileKey, file); }
+    if (!file.fileName) file.fileName = sanitizeImportFileName(m.importFileName);
+    let a = file.attempts.get(runKey);
+    if (!a) {
+      a = {
+        runKey, firstAt: row.occurred_at, lastAt: row.occurred_at, actor: row.actor_id,
+        total: 0, succeeded: 0, failed: 0, created: 0, matched: 0, rejected: 0, duplicatesParked: 0,
+        recordsWithSuppression: 0, breakdownComplete: true,
       };
-      groups.set(key, acc);
+      file.attempts.set(runKey, a);
     }
-    const e = acc.entry;
-    e.chunksRecorded += 1;
-    if (row.occurred_at < e.importedAt) e.importedAt = row.occurred_at;
-    if (row.occurred_at > e.lastRecordedAt) e.lastRecordedAt = row.occurred_at;
-    if (!e.fileName && typeof m.fileName === 'string') e.fileName = sanitiseImportFileName(m.fileName);
-    if (!e.importedBy.userId && row.actor_id) e.importedBy.userId = row.actor_id;
-    e.total += n(m.total) ?? 0;
-    e.succeeded += n(m.succeeded) ?? 0;
-    e.failed += n(m.failed) ?? 0;
-    const created = n(m.created);
-    if (created === null) acc.breakdownComplete = false;
-    e.created = (e.created ?? 0) + (created ?? 0);
-    e.matched = (e.matched ?? 0) + (n(m.matched) ?? 0);
-    e.rejected = (e.rejected ?? 0) + (n(m.rejected) ?? 0);
-    e.duplicatesParked = (e.duplicatesParked ?? 0) + (n(m.duplicatesParked) ?? 0);
-    e.recordsWithSuppression = (e.recordsWithSuppression ?? 0) + (n(m.recordsWithSuppression) ?? 0);
-    const expected = n(m.chunkCount);
-    if (expected !== null) e.chunksExpected = Math.max(e.chunksExpected ?? 0, expected);
-    const idx = n(m.chunkIndex);
-    if (idx !== null) acc.chunkIndexes.add(idx);
+    if (row.occurred_at < a.firstAt) a.firstAt = row.occurred_at;
+    if (row.occurred_at > a.lastAt) a.lastAt = row.occurred_at;
+    if (!a.actor && row.actor_id) a.actor = row.actor_id;
+    a.total += num(m.total) ?? 0;
+    a.succeeded += num(m.succeeded) ?? 0;
+    a.failed += num(m.failed) ?? 0;
+    if (num(m.created) === null) a.breakdownComplete = false;
+    a.created += num(m.created) ?? 0;
+    a.matched += num(m.matched) ?? 0;
+    a.rejected += num(m.rejected) ?? 0;
+    a.duplicatesParked += num(m.duplicatesParked) ?? 0;
+    a.recordsWithSuppression += num(m.recordsWithSuppression) ?? 0;
   });
 
-  const entries = [...groups.values()].map(({ entry, chunkIndexes, breakdownComplete }) => {
-    if (!breakdownComplete) {
-      // A chunk recorded before the breakdown existed: partial sums would understate, so say unknown.
-      entry.created = null; entry.matched = null; entry.rejected = null;
-      entry.duplicatesParked = null; entry.recordsWithSuppression = null;
-    }
-    const seenChunks = chunkIndexes.size > 0 ? chunkIndexes.size : entry.chunksRecorded;
-    entry.status =
-      entry.chunksExpected !== null && seenChunks < entry.chunksExpected ? 'incomplete'
-        : entry.total > 0 && entry.succeeded === 0 ? 'failed'
-          : entry.failed > 0 ? 'completed_with_rejections'
-            : 'completed';
-    return entry;
+  const entries: CsvImportHistoryEntry[] = [...files.entries()].map(([fileKey, file]) => {
+    const attempts = [...file.attempts.values()];
+    const latest = attempts.reduce((x, y) => (y.lastAt > x.lastAt ? y : x));
+    const firstAt = attempts.reduce((x, y) => (y.firstAt < x ? y.firstAt : x), latest.firstAt);
+    const known = latest.breakdownComplete;
+    return {
+      batchRef: fileKey.startsWith('legacy:') ? null : fileKey,
+      fileName: file.fileName,
+      companyId: args.organizationId,
+      importedBy: { userId: latest.actor, name: null, email: null },
+      importedAt: firstAt,
+      lastRecordedAt: latest.lastAt,
+      attempts: attempts.length,
+      total: latest.total,
+      succeeded: latest.succeeded,
+      failed: latest.failed,
+      created: known ? latest.created : null,
+      matched: known ? latest.matched : null,
+      rejected: known ? latest.rejected : null,
+      duplicatesParked: known ? latest.duplicatesParked : null,
+      recordsWithSuppression: known ? latest.recordsWithSuppression : null,
+      status: latest.total > 0 && latest.succeeded === 0 ? 'failed'
+        : latest.failed > 0 ? 'completed_with_rejections' : 'completed',
+    };
   });
   entries.sort((a, b) => (a.importedAt < b.importedAt ? 1 : a.importedAt > b.importedAt ? -1 : 0));
   const page = entries.slice(0, limit);
@@ -294,6 +269,8 @@ export async function listCsvImportHistory(args: { organizationId: string; limit
 
 export interface CsvBatchRecords {
   batchRef: string;
+  /** The attempts (run ids) of this file, as recorded for THIS tenant. */
+  runIds: string[];
   /** Source records this batch FIRST observed (source_records.ingestion_run_id). */
   sourceRecords: Array<{ sourceRecordId: string; entityType: string; personId: string | null; accountId: string | null }>;
   /** Prospects this batch attributed (prospect_source_contributions.ingestion_run_id), with the role it had. */
@@ -301,35 +278,47 @@ export interface CsvBatchRecords {
   truncated: boolean;
 }
 
+/**
+ * `batchRef` is a file batch reference (`imp_…`) or, for an import recorded before those existed, its run id.
+ * A file reference is resolved to run ids through THIS tenant's own events only, so another tenant's reference
+ * (guessed or leaked) resolves to nothing here.
+ */
 export async function getCsvBatchRecords(args: { organizationId: string; batchRef: string }): Promise<CsvBatchRecords> {
   requireTenant(args.organizationId);
-  if (typeof args.batchRef !== 'string' || !RUN_ID.test(args.batchRef)) {
+  const ref = args.batchRef;
+  if (typeof ref !== 'string' || !(isImportBatchRef(ref) || RUN_ID.test(ref))) {
     throw new CsvImportHistoryError('batchRef is not a valid import reference', 'invalid_argument');
   }
+
+  let runIds: string[];
+  if (isImportBatchRef(ref)) {
+    const events = await readCsvBatchEvents(args.organizationId, { column: 'metadata->>importBatchRef', value: ref });
+    runIds = [...new Set(events.map((e) => e.entity_id).filter((v): v is string => typeof v === 'string' && RUN_ID.test(v)))]
+      .slice(0, MAX_RUNS_PER_BATCH);
+  } else {
+    runIds = [ref];
+  }
+  if (runIds.length === 0) return { batchRef: ref, runIds: [], sourceRecords: [], prospects: [], truncated: false };
 
   const [src, psc] = await Promise.all([
     ownedDbTable('source_records')
       .select('id, source_entity_type, person_id, account_id')
       .eq('organization_id', args.organizationId)
       .eq('provider', 'csv')
-      .eq('ingestion_run_id', args.batchRef)
+      .in('ingestion_run_id', runIds)
       .limit(MAX_BATCH_RECORDS + 1),
     ownedDbTable('prospect_source_contributions')
       .select('canonical_lead_id, contribution_role')
       .eq('organization_id', args.organizationId)
       .eq('source_category', 'csv')
-      .eq('ingestion_run_id', args.batchRef)
+      .in('ingestion_run_id', runIds)
       .limit(MAX_BATCH_RECORDS + 1),
   ]);
-  for (const r of [src, psc]) {
-    if (r.error || !Array.isArray(r.data)) {
-      throw new CsvImportHistoryError(`batch records read failed: ${r.error?.message ?? 'no rows array returned'}`, 'read_failed');
-    }
-  }
-  const srcRows = src.data as unknown as Array<{ id: string; source_entity_type: string; person_id: string | null; account_id: string | null }>;
-  const pscRows = psc.data as unknown as Array<{ canonical_lead_id: string; contribution_role: string }>;
+  const srcRows = strictRows<{ id: string; source_entity_type: string; person_id: string | null; account_id: string | null }>(src as never, 'batch records');
+  const pscRows = strictRows<{ canonical_lead_id: string; contribution_role: string }>(psc as never, 'batch records');
   return {
-    batchRef: args.batchRef,
+    batchRef: ref,
+    runIds,
     sourceRecords: srcRows.slice(0, MAX_BATCH_RECORDS).map((r) => ({
       sourceRecordId: r.id, entityType: r.source_entity_type, personId: r.person_id ?? null, accountId: r.account_id ?? null,
     })),

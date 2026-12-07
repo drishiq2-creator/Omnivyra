@@ -3,10 +3,10 @@
  * source_records.ingestion_run_id, prospect_source_contributions). No migration.
  *
  * Pinned here:
- *   1. the WRITER: the CSV route's existing batch event now carries the sanitised original file name, the chunk
- *      position and the outcome breakdown — counts only, never a row value;
+ *   1. the WRITER: the CSV route's existing batch event now carries Agent A's file reference (sanitised name
+ *      + imp_ batch ref) and the outcome breakdown — counts only, never a row value;
  *   2. the READER is tenant-isolated IN THE QUERY (red controls: a reader that forgot the tenant filter would
- *      return tenant A's batches to tenant B, and these tests would fail), aggregates chunks into one batch, and
+ *      return tenant A's batches to tenant B, and these tests would fail), aggregates chunks and retries into one entry per file, and
  *      reports a read failure as a failure (503), never as "no history";
  *   3. the batch -> Prospect Intelligence records lookup is tenant-isolated too, by guessed batch reference.
  */
@@ -81,9 +81,6 @@ import {
   csvBatchHistoryMetadata,
   getCsvBatchRecords,
   listCsvImportHistory,
-  parseCsvImportContext,
-  sanitiseImportFileName,
-  MAX_FILE_NAME_CHARS,
 } from '../../services/leadIngestion/csvImportHistory';
 import historyHandler from '../../../pages/api/lead-ingestion/import-history';
 import csvHandler from '../../../pages/api/lead-ingestion/csv';
@@ -122,66 +119,59 @@ beforeEach(() => {
   requireCapability.mockResolvedValue({ ok: true, principal: { userId: USER_A } });
 });
 
+const REF_A = 'imp_aaaaaaaaaaaaaaaaaaaaaaaa';
+const REF_B = 'imp_bbbbbbbbbbbbbbbbbbbbbbbb';
+
 describe('the writer — the CSV batch event carries the history facts, counts only', () => {
-  it('sanitises the original file name: last path segment, no controls / bidi overrides, bounded', () => {
-    expect(sanitiseImportFileName('C:\\Users\\dana\\Leads Q4.csv')).toBe('Leads Q4.csv');
-    expect(sanitiseImportFileName('/home/x/leads.csv')).toBe('leads.csv');
-    expect(sanitiseImportFileName('evil\u202Efdp.csv')).toBe('evilfdp.csv');
-    expect(sanitiseImportFileName('a\u0000b\nc.csv')).toBe('abc.csv');
-    expect(sanitiseImportFileName('x'.repeat(500) + '.csv')!.length).toBe(MAX_FILE_NAME_CHARS);
-    for (const bad of ['', '   ', '\u202E', 42, null, undefined, {}]) expect(sanitiseImportFileName(bad)).toBeNull();
-  });
-
-  it('importContext is display metadata: malformed parts become null, never a refusal', () => {
-    expect(parseCsvImportContext({ fileName: 'a.csv', chunkIndex: 1, chunkCount: 3 })).toEqual({ fileName: 'a.csv', chunkIndex: 1, chunkCount: 3 });
-    expect(parseCsvImportContext({ chunkIndex: 5, chunkCount: 3 })).toEqual({ fileName: null, chunkIndex: null, chunkCount: 3 });
-    expect(parseCsvImportContext('nonsense')).toEqual({ fileName: null, chunkIndex: null, chunkCount: null });
-  });
-
   it('the outcome breakdown: created / matched / rejected / duplicates / suppression, from the canonical tally', () => {
     const meta = csvBatchHistoryMetadata([
       { ok: true, prospectId: 'p1', prospectOutcome: 'created', provenanceOutcome: 'created', suppressionsRecorded: 2 },
       { ok: true, prospectId: 'p2', prospectOutcome: 'matched', provenanceOutcome: 'unchanged', duplicatesParked: 1 },
       { ok: true, prospectId: 'p3', prospectOutcome: 'matched', provenanceOutcome: 'changed', suppressionsPreserved: 1 },
       { ok: false },
-    ], { fileName: 'a.csv', chunkIndex: 0, chunkCount: 1 });
+    ]);
     expect(meta).toEqual({
-      fileName: 'a.csv', chunkIndex: 0, chunkCount: 1,
       created: 1, matched: 2, withoutProspect: 0, rejected: 1,
       duplicatesParked: 1, recordsWithSuppression: 2, suppressionsRecorded: 2, suppressionsPreserved: 1,
     });
+    // A missing outcomes array never fails an admitted import.
+    expect(csvBatchHistoryMetadata(undefined)).toMatchObject({ created: 0, rejected: 0 });
   });
 
-  it('the CSV ROUTE writes them on its existing event, and no cell value reaches telemetry', async () => {
+  it("the CSV ROUTE writes A's file reference (sanitised) and the breakdown on its existing event; no cell value", async () => {
     ingestLeadBatch.mockResolvedValue({
       source: 'csv', total: 1, succeeded: 1, failed: 0, projected: 1, notProjected: 0,
       outcomes: [{ ok: true, externalId: 'csv:x', prospectId: 'p1', prospectOutcome: 'created', provenanceOutcome: 'created' }],
     });
     const res = await run(csvHandler, {
       method: 'POST', query: { company_id: ORG_A }, url: '/api/lead-ingestion/csv',
-      body: { records: [{ email: 'dana@example.com' }], ingestionRunId: 'run-a1', importContext: { fileName: 'C:\\x\\Q4 leads.csv', chunkIndex: 0, chunkCount: 1 } },
+      body: { records: [{ email: 'dana@example.com' }], ingestionRunId: 'run-a1', importFile: { fileName: 'C:\\x\\Q4 leads.csv', batchRef: REF_A } },
     });
     expect(res._status).toBe(200);
     const ev = trackEvent.mock.calls[0][0];
     expect(ev).toMatchObject({ type: 'lead.ingestion_batch', organizationId: ORG_A, actorId: USER_A, entityId: 'run-a1' });
-    expect(ev.metadata).toMatchObject({ source: 'csv', fileName: 'Q4 leads.csv', chunkIndex: 0, chunkCount: 1, created: 1, matched: 0, rejected: 0 });
+    expect(ev.metadata).toMatchObject({ source: 'csv', importFileName: 'Q4 leads.csv', importBatchRef: REF_A, created: 1, matched: 0, rejected: 0 });
     expect(JSON.stringify(ev)).not.toContain('dana@example.com');
+    // ...and the reference reaches the orchestrator for lead-level provenance.
+    expect(ingestLeadBatch.mock.calls[0][0].importFile).toEqual({ fileName: 'Q4 leads.csv', batchRef: REF_A });
   });
 
-  it('CONTROL: an import without importContext is still admitted, and the event simply has no file name', async () => {
+  it('CONTROL: an import without importFile is still admitted, and the event simply names no file', async () => {
     ingestLeadBatch.mockResolvedValue({ source: 'csv', total: 1, succeeded: 1, failed: 0, projected: 1, notProjected: 0, outcomes: [] });
     const res = await run(csvHandler, { method: 'POST', query: { company_id: ORG_A }, url: '/x', body: { records: [{ email: 'a@b.co' }], ingestionRunId: 'r' } });
     expect(res._status).toBe(200);
-    expect(trackEvent.mock.calls[0][0].metadata).not.toHaveProperty('fileName');
+    expect(trackEvent.mock.calls[0][0].metadata).not.toHaveProperty('importFileName');
   });
 });
 
 describe('the reader — history is tenant-isolated in the query, and honest about what it does not know', () => {
   beforeEach(() => {
     db.tables.telemetry_events = [
-      event(ORG_A, { entity_id: 'run-a1', occurred_at: '2026-12-07T10:00:00.000Z' }, { fileName: 'a.csv', chunkIndex: 0, chunkCount: 2 }),
-      event(ORG_A, { entity_id: 'run-a1', occurred_at: '2026-12-07T10:00:05.000Z' }, { chunkIndex: 1, chunkCount: 2, failed: 1, succeeded: 1, rejected: 1, created: 0, matched: 1 }),
-      event(ORG_B, { entity_id: 'run-b1' }, { fileName: 'tenant-b-secret.csv' }),
+      // Tenant A, one file, attempt 1 (two chunks) then a retry (attempt 2, one chunk).
+      event(ORG_A, { entity_id: 'run-a1', occurred_at: '2026-12-07T10:00:00.000Z' }, { importFileName: 'a.csv', importBatchRef: REF_A }),
+      event(ORG_A, { entity_id: 'run-a1', occurred_at: '2026-12-07T10:00:05.000Z' }, { importBatchRef: REF_A, failed: 1, succeeded: 1, rejected: 1, created: 0, matched: 1 }),
+      event(ORG_A, { entity_id: 'run-a2', occurred_at: '2026-12-07T10:05:00.000Z' }, { importBatchRef: REF_A, total: 4, succeeded: 4, created: 0, matched: 4, recordsWithSuppression: 0 }),
+      event(ORG_B, { entity_id: 'run-b1' }, { importFileName: 'tenant-b-secret.csv', importBatchRef: REF_B }),
       // Another source's batch for tenant A: not a CSV import.
       event(ORG_A, { entity_id: 'run-crm' }, { source: 'crm' }),
     ];
@@ -195,17 +185,23 @@ describe('the reader — history is tenant-isolated in the query, and honest abo
     expect(db.tables.telemetry_events.some((r) => r.organization_id === ORG_B)).toBe(true);
   });
 
-  it("tenant A sees its own CSV batch only, chunks aggregated into ONE entry, with file name, importer and counts", async () => {
+  it('tenant A sees ONE entry for its file: name, importer, first time, attempts, and the LATEST attempt counts', async () => {
     const page = await listCsvImportHistory({ organizationId: ORG_A });
     expect(page.entries).toHaveLength(1);
     expect(page.entries[0]).toMatchObject({
-      batchRef: 'run-a1', fileName: 'a.csv', companyId: ORG_A,
+      batchRef: REF_A, fileName: 'a.csv', companyId: ORG_A,
       importedBy: { userId: USER_A, name: 'Ana Admin', email: 'ana@a.test' },
-      importedAt: '2026-12-07T10:00:00.000Z', total: 4, succeeded: 3, failed: 1,
-      created: 1, matched: 2, rejected: 1, status: 'completed_with_rejections', chunksRecorded: 2, chunksExpected: 2,
+      importedAt: '2026-12-07T10:00:00.000Z', lastRecordedAt: '2026-12-07T10:05:00.000Z', attempts: 2,
+      total: 4, succeeded: 4, failed: 0, created: 0, matched: 4, rejected: 0, status: 'completed',
     });
     expect(JSON.stringify(page)).not.toContain('tenant-b-secret');
     expect(JSON.stringify(page)).not.toContain('bo@b.test');
+  });
+
+  it('chunks of ONE attempt are summed (attempt 1 alone: 2 chunks -> total 4, one rejected row)', async () => {
+    db.tables.telemetry_events = db.tables.telemetry_events.filter((r) => r.entity_id !== 'run-a2');
+    const e = (await listCsvImportHistory({ organizationId: ORG_A })).entries[0];
+    expect(e).toMatchObject({ attempts: 1, total: 4, succeeded: 3, failed: 1, rejected: 1, status: 'completed_with_rejections' });
   });
 
   it('every telemetry read is filtered by the verified tenant and the CSV source IN THE QUERY', async () => {
@@ -218,15 +214,10 @@ describe('the reader — history is tenant-isolated in the query, and honest abo
     ]));
   });
 
-  it('a missing chunk is INCOMPLETE, and a pre-breakdown event leaves the breakdown unknown (null), not zero', async () => {
-    db.tables.telemetry_events = [
-      event(ORG_A, { entity_id: 'run-x' }, { chunkIndex: 0, chunkCount: 3 }),
-      event(ORG_A, { entity_id: 'run-old', dedup_key: 'old' }, { created: undefined, matched: undefined, rejected: undefined }),
-    ];
-    const page = await listCsvImportHistory({ organizationId: ORG_A });
-    const byRef = new Map(page.entries.map((e) => [e.batchRef, e]));
-    expect(byRef.get('run-x')!.status).toBe('incomplete');
-    expect(byRef.get('run-old')).toMatchObject({ created: null, matched: null, rejected: null, fileName: null });
+  it('a pre-breakdown event leaves the breakdown unknown (null), not zero; no file reference -> keyed by run id', async () => {
+    db.tables.telemetry_events = [event(ORG_A, { entity_id: 'run-old' }, { created: undefined, matched: undefined, rejected: undefined })];
+    const e = (await listCsvImportHistory({ organizationId: ORG_A })).entries[0];
+    expect(e).toMatchObject({ batchRef: 'run-old', created: null, matched: null, rejected: null, fileName: null });
   });
 
   it('a read failure THROWS (route: 503), never an empty history', async () => {
@@ -244,31 +235,47 @@ describe('the reader — history is tenant-isolated in the query, and honest abo
 
 describe('batch -> Prospect Intelligence records, tenant-isolated even for a guessed batch reference', () => {
   beforeEach(() => {
+    db.tables.telemetry_events = [
+      event(ORG_A, { entity_id: 'run-a1' }, { importBatchRef: REF_A }),
+      event(ORG_A, { entity_id: 'run-a2' }, { importBatchRef: REF_A }),
+      event(ORG_B, { entity_id: 'run-b1' }, { importBatchRef: REF_B }),
+    ];
     db.tables.source_records = [
-      { id: 'sr-a', organization_id: ORG_A, provider: 'csv', ingestion_run_id: 'run-a1', source_entity_type: 'person', person_id: 'per-a', account_id: null },
-      { id: 'sr-b', organization_id: ORG_B, provider: 'csv', ingestion_run_id: 'run-a1', source_entity_type: 'person', person_id: 'per-b', account_id: null },
+      { id: 'sr-a1', organization_id: ORG_A, provider: 'csv', ingestion_run_id: 'run-a1', source_entity_type: 'person', person_id: 'per-a', account_id: null },
+      { id: 'sr-a2', organization_id: ORG_A, provider: 'csv', ingestion_run_id: 'run-a2', source_entity_type: 'person', person_id: 'per-a2', account_id: null },
+      { id: 'sr-b', organization_id: ORG_B, provider: 'csv', ingestion_run_id: 'run-b1', source_entity_type: 'person', person_id: 'per-b', account_id: null },
+      // Tenant B rows under tenant A's RUN id (run ids are client-minted, so a collision must not leak).
+      { id: 'sr-b-collide', organization_id: ORG_B, provider: 'csv', ingestion_run_id: 'run-a1', source_entity_type: 'person', person_id: 'per-bx', account_id: null },
       { id: 'sr-sn', organization_id: ORG_A, provider: 'salesnav', ingestion_run_id: 'run-a1', source_entity_type: 'person', person_id: 'per-sn', account_id: null },
     ];
     db.tables.prospect_source_contributions = [
       { organization_id: ORG_A, source_category: 'csv', ingestion_run_id: 'run-a1', canonical_lead_id: 'lead-a', contribution_role: 'originating' },
-      { organization_id: ORG_B, source_category: 'csv', ingestion_run_id: 'run-a1', canonical_lead_id: 'lead-b', contribution_role: 'originating' },
+      { organization_id: ORG_B, source_category: 'csv', ingestion_run_id: 'run-a1', canonical_lead_id: 'lead-bx', contribution_role: 'originating' },
+      { organization_id: ORG_B, source_category: 'csv', ingestion_run_id: 'run-b1', canonical_lead_id: 'lead-b', contribution_role: 'originating' },
     ];
   });
 
-  it('SCENARIO EXISTS: tenant B has records under the SAME batch reference', () => {
+  it('SCENARIO EXISTS: tenant B has records under tenant A\'s run id and its own file reference', () => {
     expect(db.tables.source_records.some((r) => r.organization_id === ORG_B && r.ingestion_run_id === 'run-a1')).toBe(true);
   });
 
-  it("tenant A gets only its own CSV records of the batch, with the originating attribution", async () => {
-    const out = await getCsvBatchRecords({ organizationId: ORG_A, batchRef: 'run-a1' });
-    expect(out.sourceRecords.map((r) => r.sourceRecordId)).toEqual(['sr-a']);
+  it("tenant A, by its FILE reference, gets every attempt's own CSV records and the originating attribution", async () => {
+    const out = await getCsvBatchRecords({ organizationId: ORG_A, batchRef: REF_A });
+    expect(out.runIds.sort()).toEqual(['run-a1', 'run-a2']);
+    expect(out.sourceRecords.map((r) => r.sourceRecordId).sort()).toEqual(['sr-a1', 'sr-a2']);
     expect(out.prospects).toEqual([{ prospectId: 'lead-a', role: 'originating' }]);
   });
 
-  it('tenant B, guessing tenant A\'s batch reference, gets ONLY its own rows', async () => {
+  it("tenant B, guessing tenant A's FILE reference, resolves no run and reads no records", async () => {
+    const out = await getCsvBatchRecords({ organizationId: ORG_B, batchRef: REF_A });
+    expect(out).toEqual({ batchRef: REF_A, runIds: [], sourceRecords: [], prospects: [], truncated: false });
+    expect(db.queries.some((q) => q.table === 'source_records')).toBe(false);
+  });
+
+  it("tenant B, using tenant A's RUN id, gets ONLY its own rows under that id", async () => {
     const out = await getCsvBatchRecords({ organizationId: ORG_B, batchRef: 'run-a1' });
-    expect(out.sourceRecords.map((r) => r.sourceRecordId)).toEqual(['sr-b']);
-    expect(out.prospects.map((p) => p.prospectId)).toEqual(['lead-b']);
+    expect(out.sourceRecords.map((r) => r.sourceRecordId)).toEqual(['sr-b-collide']);
+    expect(out.prospects.map((p) => p.prospectId)).toEqual(['lead-bx']);
   });
 
   it('refuses a malformed batch reference before any read', async () => {
@@ -279,7 +286,10 @@ describe('batch -> Prospect Intelligence records, tenant-isolated even for a gue
 
 describe('the history ROUTE', () => {
   beforeEach(() => {
-    db.tables.telemetry_events = [event(ORG_A, {}, { fileName: 'a.csv' }), event(ORG_B, { entity_id: 'run-b1' }, { fileName: 'b.csv' })];
+    db.tables.telemetry_events = [
+      event(ORG_A, {}, { importFileName: 'a.csv', importBatchRef: REF_A }),
+      event(ORG_B, { entity_id: 'run-b1' }, { importFileName: 'b.csv', importBatchRef: REF_B }),
+    ];
     db.tables.users = [];
   });
 
@@ -311,7 +321,7 @@ describe('the history ROUTE', () => {
     expect(res._json.code).toBe('IMPORT_HISTORY_UNAVAILABLE');
   });
 
-  it('GET only; a body naming another tenant is irrelevant (the tenant is the query company)', async () => {
+  it('GET only', async () => {
     expect((await run(historyHandler, { method: 'POST', query: { company_id: ORG_A } }))._status).toBe(405);
   });
 });

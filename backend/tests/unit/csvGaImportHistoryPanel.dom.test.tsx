@@ -19,7 +19,7 @@ const entry = (over: Partial<CsvImportHistoryEntryView> = {}): CsvImportHistoryE
   importedBy: { userId: 'u1', name: 'Ana Admin', email: 'ana@a.test' },
   importedAt: '2026-12-07T10:00:00.000Z', lastRecordedAt: '2026-12-07T10:00:05.000Z',
   total: 10, succeeded: 9, failed: 1, created: 6, matched: 3, rejected: 1, duplicatesParked: 2, recordsWithSuppression: 1,
-  status: 'completed_with_rejections', chunksRecorded: 1, chunksExpected: 1, ...over,
+  status: 'completed_with_rejections', attempts: 1, ...over,
 });
 
 it('renders a recorded import with file name, importer, counts and a WORDED status', async () => {
@@ -28,6 +28,11 @@ it('renders a recorded import with file name, importer, counts and a WORDED stat
   expect(screen.getByText('Ana Admin')).toBeInTheDocument();
   expect(screen.getByText('Completed with rejected rows')).toBeInTheDocument();
   expect(screen.getByRole('table', { name: 'CSV import history' })).toBeInTheDocument();
+});
+
+it('a retried file says so: the counts are from the latest attempt', async () => {
+  render(<ImportHistoryPanel companyId={ORG} load={async () => ({ state: 'ok', data: { entries: [entry({ attempts: 3 })], truncated: false, actorNamesUnavailable: false } })} />);
+  expect(await screen.findByText('3 attempts; counts are from the latest')).toBeInTheDocument();
 });
 
 it('a read failure is an alert that says it is NOT an empty history', async () => {

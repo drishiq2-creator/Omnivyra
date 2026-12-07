@@ -6,7 +6,7 @@
  */
 import { apiFetch } from '@/lib/apiFetch';
 
-export type CsvImportStatus = 'completed' | 'completed_with_rejections' | 'failed' | 'incomplete';
+export type CsvImportStatus = 'completed' | 'completed_with_rejections' | 'failed';
 
 export interface CsvImportHistoryEntryView {
   batchRef: string | null;
@@ -15,6 +15,8 @@ export interface CsvImportHistoryEntryView {
   importedBy: { userId: string | null; name: string | null; email: string | null };
   importedAt: string;
   lastRecordedAt: string;
+  /** Operator attempts recorded for this file; the counts are the latest attempt's. */
+  attempts: number;
   total: number;
   succeeded: number;
   failed: number;
@@ -24,8 +26,6 @@ export interface CsvImportHistoryEntryView {
   duplicatesParked: number | null;
   recordsWithSuppression: number | null;
   status: CsvImportStatus;
-  chunksRecorded: number;
-  chunksExpected: number | null;
 }
 
 export interface CsvImportHistoryPageView {
@@ -36,6 +36,7 @@ export interface CsvImportHistoryPageView {
 
 export interface CsvBatchRecordsView {
   batchRef: string;
+  runIds: string[];
   sourceRecords: Array<{ sourceRecordId: string; entityType: string; personId: string | null; accountId: string | null }>;
   prospects: Array<{ prospectId: string; role: 'originating' | 'contributing' }>;
   truncated: boolean;
