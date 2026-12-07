@@ -1,7 +1,7 @@
 import { ownedDbTable } from '../../db/writeOwner';
 import type { TenantSessionEligibility } from '../automationControlPlane/salesNavEngineSelection';
 import { canonicalMemberId } from '../salesNav/contract';
-import { RPA_LOGIN_DISABLED } from './rpaLoginBlock';
+import { SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED } from './rpaLoginBlock';
 import { RPA_LINKEDIN_PLATFORM } from './rpaProviderAccountResolver';
 import { checkRpaSessionRow, type RpaSessionReauthReason } from './rpaSessionStore';
 
@@ -15,7 +15,8 @@ import { checkRpaSessionRow, type RpaSessionReauthReason } from './rpaSessionSto
  * Order (each step short-circuits):
  *   1. RPA login disabled (owner decision #17)       -> ineligible 'login_disabled', detail 'rpa_login_disabled'
  *      (the port's own reason since Agent E 2026-11-28; it was 'unavailable', which also meant "no source")
- *      TODAY THIS IS ALWAYS THE ANSWER: RPA_LOGIN_DISABLED is true, so no session can be eligible, whatever is stored.
+ *      C11 (2026-12-07): SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED is false - the server-browser sign-in is the one login path;
+ *      only a session it sealed (purpose salesnav_read) can pass step 3 (an unscoped / action session: purpose_mismatch).
  *   2. the member id is not a canonical LinkedIn member -> 'no_session', detail 'member_invalid'
  *      P0-5: no run user (the Omnivyra user who owns the run) -> 'no_session', detail 'user_missing' (fail closed)
  *   3. the row for (organization, 'linkedin', member) - read by ALL THREE key columns (tenant match is the query, and
@@ -60,7 +61,7 @@ export function rpaTenantSessionEligibility(deps: RpaTenantSessionEligibilityDep
 } {
   return {
     async forMember(input) {
-      if (deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED) return { eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' };
+      if (deps.rpaLoginDisabled ?? SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED) return { eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' };
       const org = typeof input?.organizationId === 'string' ? input.organizationId.trim() : '';
       const member = canonicalMemberId(input?.memberId);
       if (!org || !member) return { eligible: false, reason: 'no_session', detail: 'member_invalid' };

@@ -198,10 +198,12 @@ describe('4-5. engine selection through D\'s REAL availability composition', () 
     expect((r as any).detail).toContain(token);
     expect(w.runs()[0]).toMatchObject({ status: 'queued', engine_selection_reason: 'customer_intervention_required' });
   });
-  it('5. the production default Playwright eligibility (no deps at all) answers rpa_login_disabled before reading anything', async () => {
+  it('5. C11: with the login block SET the Playwright eligibility answers rpa_login_disabled before reading anything; the production default no longer does (it still refuses with no worker)', async () => {
     const table = jest.fn(() => { throw new Error('must not read'); });
-    expect(await playwrightEligibilityFor({ organizationId: ORG, memberId: M1 }, { table: table as never })).toEqual({ eligible: false, reason: 'rpa_login_disabled' });
+    expect(await playwrightEligibilityFor({ organizationId: ORG, memberId: M1 }, { table: table as never, rpaLoginDisabled: true })).toEqual({ eligible: false, reason: 'rpa_login_disabled' });
     expect(table).not.toHaveBeenCalled();
+    expect(await playwrightEligibilityFor({ organizationId: ORG, memberId: M1 }, { table: table as never, worker: { available: async () => false } }))
+      .toEqual({ eligible: false, reason: 'worker_unavailable' });
   });
 });
 
@@ -369,21 +371,22 @@ describe('19. governance + legal gates on EVERY path, with the REAL defaults (le
 
 // =====================================================================================================================
 describe('20. restricted provider operations stay blocked with the real defaults', () => {
-  it('RPA login disabled; worker dispatch OFF; both legal flags closed; TPIG off; tenant sessions answer login_disabled without a read', async () => {
+  it('hand-over login disabled; worker dispatch OFF; both legal flags closed; TPIG off; tenant sessions refuse a run with no user without a read', async () => {
     expect(RPA_LOGIN_DISABLED).toBe(true);
     expect(salesNavWorkerDispatchEnabled()).toBe(false);
     for (const v of ['TRUE', '1', ' true', 'yes', '']) expect(salesNavWorkerDispatchEnabled({ SALESNAV_WORKER_DISPATCH_ENABLED: v })).toBe(false);
     expect(salesNavWorkerDispatchEnabled({ SALESNAV_WORKER_DISPATCH_ENABLED: 'true' })).toBe(true);   // control
     expect(tpigEnforcementMode()).toBe('off');
     const table = jest.fn(() => { throw new Error('must not read'); });
+    // C11: the Playwright login block is lifted for server-sign-in sessions; a run with no user is still refused unread
     expect(await rpaTenantSessionEligibility({ table: table as never }).forMember({ organizationId: ORG, memberId: M1 }))
-      .toMatchObject({ eligible: false, reason: 'login_disabled' });
+      .toMatchObject({ eligible: false, reason: 'no_session', detail: 'user_missing' });
     expect(table).not.toHaveBeenCalled();
   });
-  it('the production wiring never selects Playwright today, even with a live worker and a tenant session row', async () => {
+  it('the production wiring never selects Playwright here (C11: no readable live worker heartbeat in this suite)', async () => {
     const deps = controlTowerEngineDeps();
     const r = await deps.availability!.rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' });
-    expect(r).toEqual({ eligible: false, reason: 'rpa_login_disabled' });
+    expect(r).toMatchObject({ eligible: false });
   });
 });
 

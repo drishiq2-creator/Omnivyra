@@ -153,7 +153,7 @@ describe('engine selection (gate stubbed open)', () => {
     w.presence.liveSessions.mockResolvedValue([{ userId: USER2, product: 'salesnav' }]);
     // P0-5: another user's session is never a candidate (its member is not even consulted)
     expect(await submit(w)).toMatchObject({ outcome: 'customer_intervention_required',
-      detail: 'extension:session_user_mismatch,playwright:rpa_login_disabled' });
+      detail: 'extension:session_user_mismatch,playwright:worker_unavailable' });
     expect(w.runs()[0]).toMatchObject({ status: 'queued', engine_selection_reason: 'customer_intervention_required' });
   });
   it('ACCOUNT MISMATCH: the run user\'s OWN live session is bound to a different member -> member_mismatch', async () => {
@@ -167,7 +167,7 @@ describe('engine selection (gate stubbed open)', () => {
   it('a live session of ANOTHER product (or an unstated one) is not eligible: product must be exactly salesnav', async () => {
     const w = await world();
     w.presence.liveSessions.mockResolvedValue([{ userId: USER, product: 'linkedin_engagement' }, { userId: USER, product: null }]);
-    expect(await submit(w)).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:product_not_salesnav,playwright:rpa_login_disabled' });
+    expect(await submit(w)).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:product_not_salesnav,playwright:worker_unavailable' });
   });
   it('the DEFAULT presence reads the heartbeat PRODUCT (20270315000030): a legacy row is null (never eligible), a salesnav row says so', async () => {
     // Agent E: this case used to pin the gap ("cannot state the product"); the product is now recorded on the heartbeat
@@ -178,11 +178,11 @@ describe('engine selection (gate stubbed open)', () => {
     const failing = () => { const b: any = { select: () => b, eq: () => b, gte: () => b, order: () => b, limit: async () => ({ data: null, error: { message: 'down' } }) }; return b; };
     expect(await extensionSessionsPresence(failing as never, () => NOW).liveSessions(ORG)).toBe('unreadable');
   });
-  it('no live extension; Playwright today: RPA login is disabled (owner decision #17) -> customer intervention, nothing runs', async () => {
+  it('no live extension; Playwright: no worker runtime (C11: the login block no longer answers first) -> customer intervention, nothing runs', async () => {
     const w = await world();
     w.presence.liveSessions.mockResolvedValue([]);
     const out = await submit(w);
-    expect(out).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:no_live_session,playwright:rpa_login_disabled' });
+    expect(out).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:no_live_session,playwright:worker_unavailable' });
     const run = w.runs()[0];
     expect(run).toMatchObject({ status: 'queued', lease_owner: null });
     // a queued intervention run executes NOWHERE: no lease, no page

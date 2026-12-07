@@ -15,9 +15,12 @@ operational while `RPA_LOGIN_DISABLED` is true.
 
 ## What happens today
 
-- `RPA_LOGIN_DISABLED` is true, so no stored session can exist that is usable: the login routes answer 410. The
-  Control Plane's Playwright eligibility (`rpaWorker/tenantSessionEligibility.ts`) answers
-  `{ eligible: false, reason: 'unavailable', detail: 'rpa_login_disabled' }` whatever is stored.
+- C11 (2026-12-07, local branch feat/salesnav-server-login-20261207): `RPA_LOGIN_DISABLED` stays true for the three
+  SESSION HAND-OVER routes, which answer 410 forever (owner). The one login path is the Sales Navigator server-browser
+  sign-in (`browserSecurity/remoteLoginSession.ts`, transport `backend/workers/remoteLoginGateway.ts`, default OFF).
+  `SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED` is false: the Control Plane's Playwright eligibility
+  (`rpaWorker/tenantSessionEligibility.ts`) accepts ONLY a session sealed with purpose `salesnav_read`, which only the
+  server sign-in seals. An unscoped (legacy) or action-purpose session answers `session_invalid/purpose_mismatch`.
 - Workstream B: a task's provider account is now resolved server-side (item 2). An RPA task whose acting user has
   no binding is still refused before a browser starts, with `RPA_SESSION_ACCOUNT_UNBOUND`. The refusal shows up in
   three places:
@@ -157,7 +160,7 @@ operational while `RPA_LOGIN_DISABLED` is true.
 12. **Linux browser soak.** Run `docs/automation-control-plane/PLAYWRIGHT-SOAK-PLAN.md`. That covers launch and
     close, the close latency against the 2 s shutdown grace, force-kill of a hung browser, tini, the hard-exit
     backstop and restart. Record the results "@ sha". It is prepared and has not been run.
-13. **Driver parity for pause and close** (salesNav `loop.ts` owner). The in-process driver has no channel for the
+13. **DONE (dee64661f, `salesNavDriverEngineStops.test.ts`; noted by C11).** **Driver parity for pause and close** (salesNav `loop.ts` owner). The in-process driver has no channel for the
     reader's `auth_expired`, `rate_limited` and `refused` outcomes; the extension sends these to `/pause` and
     `/close`. The Playwright reader submits them as unknown `page_unconfirmed` with no leads. Nothing is ingested,
     but the run ends `unknown` instead of pausing for re-authentication.

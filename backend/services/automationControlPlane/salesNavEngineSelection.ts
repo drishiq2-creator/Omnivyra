@@ -29,7 +29,7 @@
 import { memberCooldown as readMemberCooldown, type MemberCooldown } from '../salesNav/memberCooldown';
 import { createHash, randomUUID } from 'crypto';
 import { assertTenantAccess } from '../../security/TenantGuard';
-import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
+import { SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED } from '../rpaWorker/rpaLoginBlock';
 import { rpaTenantSessionEligibility } from '../rpaWorker/tenantSessionEligibility';
 import { ownedDbTable } from '../../db/writeOwner';
 import { emitOrchestrationEvent, type OrchestrationEvent } from '../orchestration/orchestrationEventService';
@@ -317,7 +317,7 @@ function extensionEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligibi
 function playwrightEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligibilityRead {
   return {
     async eligibilityFor({ organizationId, memberId, userId }) {
-      if (deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED) return { eligible: false, reason: 'rpa_login_disabled' };
+      if (deps.rpaLoginDisabled ?? SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED) return { eligible: false, reason: 'rpa_login_disabled' };
       let avail: boolean | 'unreadable';
       try { avail = await (deps.worker ?? WORKER_RUNTIME_NOT_WIRED).available(); } catch { avail = 'unreadable'; }
       if (avail !== true) return { eligible: false, reason: avail === 'unreadable' ? 'worker_unreadable' : 'worker_unavailable' };
