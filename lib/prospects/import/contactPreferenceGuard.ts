@@ -28,7 +28,9 @@
 import {
   CONTACT_PREFERENCE_FIELDS,
   contactPreferenceHeadingKind,
+  isConsentMetadataHeading,
   isContactPreferenceField,
+  isYesNoLikeValue,
 } from '@/lib/leadIngestion/contactPreferenceKeys';
 import { CONTACT_PREFERENCE_LABELS, OPT_OUT_TOKENS } from './applyMapping';
 import { parseCallingCode } from '@/lib/leadIngestion/phoneNumber';
@@ -73,8 +75,14 @@ const STATUS_PHRASES: ReadonlySet<string> = new Set([
   'do not message', 'do not whatsapp', 'opted out of email', 'opted out of sms', 'opted out of calls',
   'unsubscribed from all', 'unsubscribed from email', 'no marketing consent',
 ]);
-const LEADING_STATUS_WITH_QUALIFIER =
-  /^(unsubscri\w*|opted[ -]?out|opt[ -]?out|dnc|blacklisted|blocklisted|suppressed|cleaned|bounced|hard[ -]bounced?)\b.*(\d{4}-\d{2}|\d{1,2}[/.-]\d{1,2}|\bvia\b|\bon\b|\bat\b|\bby\b)/;
+// G-C f5b232c7b 5: one leading CHANNEL word is allowed ("Email unsubscribed on 2026-03-01", "SMS opted out
+// via keyword"), and a month name counts as a date qualifier ("Unsubscribed (email) - March 2026").
+const LEADING_STATUS_WITH_QUALIFIER = new RegExp(
+  '^(?:(?:email|e-mail|sms|text|phone|call|whatsapp|mail|marketing|newsletter|push)\\s+)?' +
+    '(unsubscri\\w*|unsub|opted[ -]?out|opt[ -]?out|dnc|blacklisted|blocklisted|suppressed|cleaned|bounced|hard[ -]bounced?)\\b' +
+    '.*(\\d{4}-\\d{2}|\\d{1,2}[/.-]\\d{1,2}|\\bvia\\b|\\bon\\b|\\bat\\b|\\bby\\b|' +
+    '\\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\b)',
+);
 
 /** Is this value (already known to carry an opt-out word) an opt-out STATUS rather than a free-text note? */
 function isStatusValue(normalized: string): boolean {
@@ -92,7 +100,7 @@ function isStatusValue(normalized: string): boolean {
  * enough. Over-matches on purpose ("do not" in a free-text note).
  */
 const OPT_OUT_VALUE_WORDS: readonly RegExp[] = [
-  /unsubscri/, /opted[ -]?out/, /opt[ -]?out/, /do[ -]not/, /\bdnc\b/, /blacklist/, /blocklist/,
+  /unsubscri/, /\bunsub\b/, /opted[ -]?out/, /opt[ -]?out/, /do[ -]not/, /\bdnc\b/, /blacklist/, /blocklist/,
   /suppress/, /bounced/, /no consent/, /cleaned/,
 ];
 
@@ -132,6 +140,11 @@ export interface ContactPreferenceBlock {
    */
   overridable: boolean;
   message: string;
+}
+
+/** True when any non-empty value of the column is a yes/no answer (isYesNoLikeValue, as the server reads it). */
+function columnLooksYesNo(rows: readonly (readonly string[])[], index: number): boolean {
+  return rows.some((row) => isYesNoLikeValue(row[index] ?? ''));
 }
 
 /** True when most non-empty values of the column are yes/no tokens. */
@@ -198,7 +211,10 @@ export function contactPreferenceBlocks(
 
   parsed.headers.forEach((heading, index) => {
     const target = targets[heading] ?? null;
-    const kind = contactPreferenceHeadingKind(heading);
+    let kind = contactPreferenceHeadingKind(heading);
+    // G-C f5b232c7b 4: a metadata-named consent heading ("Consent Status Date") whose values are mostly
+    // yes/no answers is consent after all - the same rule the server applies per value.
+    if (kind === null && isConsentMetadataHeading(heading) && columnLooksYesNo(parsed.rows, index)) kind = 'consent';
 
     // Owner Q1: consent reads the opposite way to an opt-out and has no field
     // of its own, so it is not mappable at all - not even to the four.

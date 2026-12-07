@@ -117,6 +117,8 @@ function headingWords(key: string): string[] {
  */
 function namesConsentMetadata(key: string): boolean {
   const words = headingWords(key);
+  // G-C f5b232c7b 7: a timezone after the metadata word ("Consent Date (UTC)") keeps the exemption.
+  if (words.length >= 2 && TIMEZONE_WORDS.has(words[words.length - 1])) words.pop();
   const last = words[words.length - 1];
   if (last === undefined) return false;
   if (last === 'at') return true;
@@ -124,15 +126,45 @@ function namesConsentMetadata(key: string): boolean {
   return isMeta(last) || (last.endsWith('s') && isMeta(last.slice(0, -1)));
 }
 
-/** C-1b: the consent tiers above, for a key that is not an opt-out (`normalized` is its screen form). */
-function isConsentKey(key: string, normalized: string): boolean {
-  if (namesConsentMetadata(key)) return false;
+const TIMEZONE_WORDS: ReadonlySet<string> = new Set(['utc', 'gmt', 'ist', 'local', 'tz']);
+
+/**
+ * G-C f5b232c7b 4: VALUES that read as a yes/no answer. A consent heading that names metadata ("Consent
+ * Status Date", "Consent Version") is exempt only while its values are NOT yes/no: a date passes, a
+ * "yes" / "no" / "true" means the column is really consent and is refused.
+ */
+const YES_NO_VALUES: ReadonlySet<string> = new Set(['yes', 'no', 'y', 'n', 'true', 'false', 't', 'f', '1', '0', 'on', 'off', 'x']);
+export function isYesNoLikeValue(value: unknown): boolean {
+  if (typeof value === 'boolean') return true;
+  if (typeof value !== 'string' && typeof value !== 'number') return false;
+  const v = String(value).toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
+  return v !== '' && YES_NO_VALUES.has(v);
+}
+
+/**
+ * A heading that is consent EXCEPT for its metadata exemption ("Consent Date", "emailConsentAt"): callers
+ * refuse it when its values are yes/no (see isYesNoLikeValue). Never true for an opt-out heading.
+ */
+export function isConsentMetadataHeading(key: string): boolean {
+  if (isContactPreferenceField(key)) return false;
+  const normalized = normalizeKeyForScreen(key);
+  if (OPT_OUT_KEY_FRAGMENTS.some((f) => normalized.includes(f)) || OPT_OUT_EXACT_KEYS.has(normalized)) return false;
+  return namesConsentMetadata(key) && consentTiers(normalized);
+}
+
+function consentTiers(normalized: string): boolean {
   if (CONSENT_EXACT_KEYS.has(normalized)) return true;
   if (CONSENT_INHERENT_FRAGMENTS.some((f) => normalized.includes(f))) return true;
   return (
     CONSENT_CHANNEL_FRAGMENTS.some((f) => normalized.includes(f)) &&
     CONSENT_CHANNELS.some((c) => normalized.includes(c))
   );
+}
+
+/** C-1b: the consent tiers above, for a key that is not an opt-out (`normalized` is its screen form). */
+function isConsentKey(key: string, normalized: string): boolean {
+  if (namesConsentMetadata(key)) return false;
+  return consentTiers(normalized);
 }
 
 /**
@@ -178,6 +210,8 @@ export function findUnsupportedOptOutKey(raw: Record<string, unknown> | null | u
   if (!raw || typeof raw !== 'object') return null;
   for (const key of Object.keys(raw)) {
     if (screenContactPreferenceKey(key)) return key;
+    // G-C f5b232c7b 4: a metadata-named consent key carrying a yes/no value is consent after all.
+    if (isConsentMetadataHeading(key) && isYesNoLikeValue((raw as Record<string, unknown>)[key])) return key;
   }
   return null;
 }

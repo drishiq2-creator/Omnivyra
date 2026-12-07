@@ -120,7 +120,8 @@ describe('C-1b - consent headings must name a channel / marketing meaning', () =
     'Plan subscribed', 'Accepts Terms', 'Subscription Tier', 'Consent date',
   ])('"%s" passes (client and server)', (h) => {
     expect(contactPreferenceHeadingKind(h)).toBeNull();
-    expect(findUnsupportedOptOutKey({ [h]: 'x' })).toBeNull();
+    // G-C f5b232c7b 4: a metadata heading passes only with non-yes/no values ('x' is a tick = yes/no), so test with a date
+    expect(findUnsupportedOptOutKey({ [h]: '2026-03-01' })).toBeNull();
   });
 
   // G-C b0fbc4dae BLOCKING 1: metadata words exempt a heading only as a whole TRAILING word of the
@@ -140,11 +141,72 @@ describe('C-1b - consent headings must name a channel / marketing meaning', () =
     'Email Subscription Dates',
   ])('control: "%s" (metadata as the whole trailing word) still passes on the client and the server', (h) => {
     expect(contactPreferenceHeadingKind(h)).toBeNull();
-    expect(findUnsupportedOptOutKey({ [h]: 'x' })).toBeNull();
+    expect(findUnsupportedOptOutKey({ [h]: '2026-03-01' })).toBeNull();
   });
 
   it.each(['Unsubscribed', 'Email Opt Out', 'DoNotEmail', 'Unsubscribed At'])('control: "%s" is still an OPT-OUT', (h) => {
     expect(contactPreferenceHeadingKind(h)).toBe('opt_out');
+  });
+});
+
+/* ── G-C f5b232c7b non-blocking 4-7 ─────────────────────────────────── */
+
+describe('G-C f5b232c7b 4: a metadata-named consent column holding YES/NO values is still consent', () => {
+  const heads = [
+    'Consent Status Date', 'email_consent_date', 'emailConsentAt', 'Consent At', 'Consent_Timestamps',
+    'Email Opt-in Time', 'SMS Opt-in Timestamp', 'GDPR Consent Source', 'Marketing Consent Level', 'Consent Version',
+    'Accepts Email Marketing Date',
+  ];
+
+  it.each(heads)('"%s" with yes/no values -> refused as consent on the client (no override)', (h) => {
+    const p = csv(`Email,${h}`, 'a@x.com,yes', 'b@x.com,no', 'c@x.com,Y');
+    const blocks = contactPreferenceBlocks(p, { Email: 'email', [h]: null });
+    expect(blocks.map((b) => [b.reason, b.overridable])).toEqual([['consent', false]]);
+  });
+
+  it.each(heads)('"%s" with a yes/no VALUE -> refused by the server key screen', (h) => {
+    expect(findUnsupportedOptOutKey({ [h]: 'yes' })).toBe(h);
+    expect(findUnsupportedOptOutKey({ [h]: 'FALSE' })).toBe(h);
+  });
+
+  it.each(heads)('control: "%s" with DATE / text values still passes (client and server)', (h) => {
+    const p = csv(`Email,${h}`, 'a@x.com,2026-03-01', 'b@x.com,2026-04-02T10:00:00Z', 'c@x.com,');
+    expect(contactPreferenceBlocks(p, { Email: 'email', [h]: null })).toEqual([]);
+    expect(findUnsupportedOptOutKey({ [h]: '2026-03-01' })).toBeNull();
+    expect(findUnsupportedOptOutKey({ [h]: '' })).toBeNull();
+  });
+});
+
+describe('G-C f5b232c7b 5 + 6: more opt-out STATUS phrasings are refused', () => {
+  it.each(['Email unsubscribed on 2026-03-01', 'Unsubscribed (email) - March 2026', 'unsub', 'SMS opted out via keyword'])(
+    '"%s" in a varied column -> status_values (refused)',
+    (status) => {
+      const p = csv('Email,Status', `a@x.com,${status}`, 'b@x.com,Customer since the spring 2024 renewal cycle', 'c@x.com,active');
+      expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
+        ['status_values', false],
+      ]);
+    },
+  );
+
+  it.each(['Customer asked to be unsubscribed', 'Do not call before 10am', 'Email them about the unsubscribe page redesign'])(
+    'control (owner residual / free text): "%s" stays overridable',
+    (note) => {
+      const p = csv('Email,Notes', `a@x.com,${note}`, 'b@x.com,met at expo');
+      expect(contactPreferenceBlocks(p, { Email: 'email', Notes: null }).map((b) => [b.reason, b.overridable])).toEqual([
+        ['word_freetext', true],
+      ]);
+    },
+  );
+});
+
+describe('G-C f5b232c7b 7: a timezone after the metadata word keeps the exemption', () => {
+  it.each(['Consent Date (UTC)', 'Opt-in Time GMT', 'consent_timestamp_utc'])('"%s" passes (client and server)', (h) => {
+    expect(contactPreferenceHeadingKind(h)).toBeNull();
+    expect(findUnsupportedOptOutKey({ [h]: '2026-03-01' })).toBeNull();
+  });
+
+  it.each(['Consent (UTC)', 'GDPR Consent GMT'])('control: "%s" (no metadata word) is still consent', (h) => {
+    expect(contactPreferenceHeadingKind(h)).toBe('consent');
   });
 });
 
