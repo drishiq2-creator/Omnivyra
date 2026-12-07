@@ -116,6 +116,49 @@ export function governanceTargetsMatch(a: string | null | undefined, b: string |
   return ka !== null && ka === phoneMatchKey(b);
 }
 /**
+ * G-S NO on b0fbc4dae (BLOCKING 1) - the phone match is for PHONE channels only. An all-digit platform id (a Discord
+ * snowflake, a Facebook id) is "phone-shaped" too, so keying it on its last 9 digits made two different accounts one
+ * contact. The phone match now applies only when the REQUESTED channel reaches a phone: 'phone', 'whatsapp' (and '*',
+ * a request on every channel, where over-blocking is the safe direction). Every other channel matches EXACTLY.
+ */
+const PHONE_MATCH_CHANNELS: ReadonlySet<string> = new Set(['phone', 'whatsapp', ALL_CHANNELS]);
+export function phoneMatchApplies(channel: GovernanceChannel | null | undefined): boolean {
+  return PHONE_MATCH_CHANNELS.has(String(channel ?? '').trim().toLowerCase());
+}
+/** governanceTargetsMatch, restricted to the channels a phone match is meaningful on (READS only - see below). */
+export function governanceTargetsMatchOnChannel(
+  channel: GovernanceChannel,
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return phoneMatchApplies(channel) && governanceTargetsMatch(a, b);
+}
+/** phoneLikePattern, or null on a channel where the phone match does not apply (the read is then exact). */
+export function phoneLikePatternOnChannel(channel: GovernanceChannel, v: unknown): string | null {
+  return phoneMatchApplies(channel) ? phoneLikePattern(v) : null;
+}
+
+/**
+ * G-S NO on b0fbc4dae (BLOCKING 1) - the WRITE-side proof. The 9-digit match key is for READS (fail-safe blocking);
+ * it never decides a REVOKE: +15550100001 and +445550100001 share it and are different people. Two spellings are the
+ * SAME number for a revoke only when BOTH carry an explicit country code ('+', after trimming) and their full digit
+ * strings are equal - "+1 555 010 0001" and "+15550100001" are; "07700 900123" (no code) and "+447700900123" are
+ * not provably so, and are left in force. Nothing here infers a country code. Not phone-shaped -> false.
+ */
+export function explicitE164Digits(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (!s.startsWith('+') || !PHONE_SHAPED.test(s)) return null;
+  const d = s.replace(/\D/g, '');
+  return d.length >= PHONE_MIN_DIGITS && d.length <= 15 ? d : null;
+}
+export function provenSamePhoneNumber(a: unknown, b: unknown): boolean {
+  const da = explicitE164Digits(a);
+  return da !== null && da === explicitE164Digits(b);
+}
+
+/**
  * A SQL LIKE pattern that every stored spelling of this phone number satisfies (its match-key digits in order,
  * anything between them), or null when the target is not phone-shaped. Readers that filtered by EXACT target widen
  * to it and then keep only governanceTargetsMatch rows, so the read stays bounded by the same tenant / channel /
@@ -268,10 +311,12 @@ function anchorMatches(
   record: GovernanceRecord,
   personId: string | null | undefined,
   target: string | null | undefined,
+  channel: GovernanceChannel,
 ): 'person' | 'target' | null {
   if (personId && record.personId && record.personId === personId) return 'person';
-  // CT/G: the shared phone match, so an old-format record governs a new-format contact and the reverse.
-  if (target && record.targetNormalized && governanceTargetsMatch(record.targetNormalized, target)) return 'target';
+  // CT/G: the shared phone match, so an old-format record governs a new-format contact and the reverse - on a PHONE
+  // channel only (G-S BLOCKING 1: a platform id is matched exactly).
+  if (target && record.targetNormalized && governanceTargetsMatchOnChannel(channel, record.targetNormalized, target)) return 'target';
   return null;
 }
 
@@ -308,7 +353,7 @@ export function mayContact(input: MayContactInput): MayContactResult {
     .filter((r) => r.organizationId === input.organizationId)   // defence in depth: never cross a tenant
     .filter((r) => channelApplies(r, input.channel))
     .filter((r) => isInForce(r, input.now))
-    .map((r) => ({ record: r, matchedBy: anchorMatches(r, input.personId, input.targetNormalized) }))
+    .map((r) => ({ record: r, matchedBy: anchorMatches(r, input.personId, input.targetNormalized, input.channel) }))
     .filter((x) => x.matchedBy !== null)
     // PG-001. Applicability, NOT severity — which is why it sits here, after
     // tenant, channel and anchor, and BEFORE the band sort. Folding purpose

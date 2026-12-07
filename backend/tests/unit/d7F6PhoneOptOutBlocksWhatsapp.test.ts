@@ -102,6 +102,10 @@ jest.mock('../../db/supabaseClient', () => ({ supabase: { rpc: async () => ({ da
 jest.mock('../../auth/metaAuthService', () => ({ getValidAccessToken: async () => 'test-token' }));
 jest.mock('../../auth/credentialEncryption', () => ({ requireEncryptionKey: () => Buffer.from('11'.repeat(32), 'hex') }));
 jest.mock('../../middleware/queueBackpressure', () => ({ safeEnqueue: async () => undefined }));
+// G-S NO on b0fbc4dae: a held run schedules its re-check through this queue; here it is absent (no enqueueOrThrow),
+// so scheduling fails and the held run throws WhatsAppGovernanceHeldError (the BullMQ-retry path these tests pin).
+// The scheduled path is pinned in gsB0fbc4daeReleaseProbe.test.ts.
+jest.mock('../../queue/contentGenerationQueues', () => ({ getContentQueue: () => ({}) }));
 jest.mock('../../services/whatsappTemplateService', () => ({ getActiveTemplate: async () => ({ name: 'tpl', language: 'en' }) }));
 jest.mock('../../services/whatsappRateLimiter', () => ({
   checkAndConsume: async () => ({ allowed: true }),

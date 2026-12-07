@@ -22,7 +22,7 @@
 
 import { ownedDbTable } from '../../db/writeOwner';
 import { normalizeEmail, normalizePhone } from '../identityResolutionService';
-import { ALL_CHANNELS, governingChannels, governanceTargetsMatch, phoneLikePattern, type GovernanceChannel, type GovernanceRecord, type GovernanceType } from './contactGovernance';
+import { ALL_CHANNELS, governingChannels, governanceTargetsMatchOnChannel, phoneLikePatternOnChannel, type GovernanceChannel, type GovernanceRecord, type GovernanceType } from './contactGovernance';
 import { sendAlert, AlertSeverity, AlertType } from '../../../lib/observability/alerts';
 
 export interface GovernanceLookup {
@@ -197,6 +197,13 @@ export async function loadTenantGovernanceRecords(
   return { ok: true, records: collected };
 }
 
+/**
+ * G-S item 4 - the per-target read's explicit bound. Below production max_rows (1000), so a full page is OBSERVED and
+ * fails closed instead of being silently cut. A LIKE over a leading wildcard cannot use a btree index; that needs a
+ * stored phone-key column (a migration, not made here) and is reported, not hidden.
+ */
+export const GOVERNANCE_TARGET_READ_LIMIT = 500;
+
 export async function loadGovernanceRecords(lookup: GovernanceLookup): Promise<GovernanceLoadResult> {
   const { organizationId, channel } = lookup;
   if (!organizationId || !String(organizationId).trim()) {
@@ -233,14 +240,21 @@ export async function loadGovernanceRecords(lookup: GovernanceLookup): Promise<G
   }
 
   if (target) {
-    // CT/G: a PHONE-shaped target is read by the shared phone pattern (every stored spelling of the number) and then
-    // kept only when governanceTargetsMatch agrees; anything else is read exactly, as before. Still one query.
-    const like = phoneLikePattern(target);
-    const res = like ? await base().like('target_normalized', like) : await base().eq('target_normalized', target);
+    // CT/G: a PHONE-shaped target on a PHONE channel is read by the shared phone pattern (every stored spelling of the
+    // number) and then kept only when the match agrees; anything else - including an all-digit platform id on its own
+    // channel (G-S BLOCKING 1) - is read exactly, as before. Still one query.
+    const like = phoneLikePatternOnChannel(channel, target);
+    // G-S item 4: an EXPLICIT bound, never the server's silent max_rows. A full page means "possibly truncated" and
+    // FAILS CLOSED (the caller treats ok:false as suppressed), the same rule as the legacy per-target read.
+    const res = await (like ? base().like('target_normalized', like) : base().eq('target_normalized', target))
+      .limit(GOVERNANCE_TARGET_READ_LIMIT);
     if (res.error) return { ok: false, records: [], error: res.error.message };
+    if (Array.isArray(res.data) && res.data.length >= GOVERNANCE_TARGET_READ_LIMIT) {
+      return { ok: false, records: [], error: 'governance_target_read_truncated' };
+    }
     for (const r of (res.data ?? []) as Array<Record<string, unknown>>) {
       const rec = asRecord(r);
-      if (like && !governanceTargetsMatch(rec.targetNormalized, target)) continue;
+      if (like && !governanceTargetsMatchOnChannel(channel, rec.targetNormalized, target)) continue;
       if (!seen.has(rec.id)) { seen.add(rec.id); collected.push(rec); }
     }
   }

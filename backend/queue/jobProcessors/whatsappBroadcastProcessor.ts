@@ -12,6 +12,8 @@ import { processBatch } from '../../services/whatsappBroadcastService';
 export interface WaBroadcastBatchJob {
   broadcast_id:  string;
   recipient_ids: string[];
+  /** G-S BLOCKING 2: set on a delayed governance re-check job (1..GOVERNANCE_HELD_MAX_RECHECKS). */
+  held_recheck?: number;
 }
 
 export async function processWhatsAppBroadcastJob(job: Job<WaBroadcastBatchJob>): Promise<void> {
@@ -27,7 +29,10 @@ export async function processWhatsAppBroadcastJob(job: Job<WaBroadcastBatchJob>)
     recipient_count: recipient_ids.length,
   });
 
-  await processBatch(broadcast_id, recipient_ids);
+  const heldRecheck = Number.isInteger(job.data.held_recheck) && (job.data.held_recheck as number) > 0
+    ? (job.data.held_recheck as number)
+    : 0;
+  await processBatch(broadcast_id, recipient_ids, { heldRecheck });
 
   console.info('[wa-broadcast-processor][done]', {
     jobId:         job.id,

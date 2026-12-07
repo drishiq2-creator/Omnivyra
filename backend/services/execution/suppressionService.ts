@@ -110,13 +110,16 @@ import {
   ALL_CHANNELS,
   KNOWN_CHANNELS,
   governingChannels,
-  governanceTargetsMatch,
-  phoneLikePattern,
+  governanceTargetsMatchOnChannel,
+  phoneLikePatternOnChannel,
   phoneMatchKey,
+  phoneMatchApplies,
+  provenSamePhoneNumber,
   restrictionGoverns,
   type GovernanceType,
 } from '../prospectIdentity/contactGovernance';
 import { CANONICAL_PLATFORMS, normalizePlatform } from '../../constants/platforms';
+import { PLATFORM_ADAPTER_KEYS } from '../platformAdapters/adapterKeys';
 import {
   evaluateCanonicalGovernance,
   type GovernanceScopeEvaluated,
@@ -155,15 +158,26 @@ const norm = (v: string): string => String(v ?? '').trim().toLowerCase();
  * the phone look-alikes 'sms' and 'mobile' (nothing treats either as 'phone'; a restriction on them governs nothing).
  * WRITABLE_SUPPRESSION_CHANNELS is the list the 400 answer names as examples; it is not the acceptance rule.
  */
-const CHANNEL_TOKEN = /^[a-z0-9_]{1,40}$/;
-const REFUSED_PHONE_LOOKALIKES: ReadonlySet<string> = new Set(['sms', 'mobile']);
-export const WRITABLE_SUPPRESSION_CHANNELS: ReadonlySet<string> = new Set<string>([ALL_CHANNELS, ...KNOWN_CHANNELS, ...CANONICAL_PLATFORMS]);
+/**
+ * G-S NO on b0fbc4dae (item 3) - the SHAPE rule above accepted 'wa', 'tel', 'mail', 'cell', 'text': each was stored
+ * (201, complete:true) and governed nothing, because no reader asks for that channel. The rule is now an ALLOW-LIST of
+ * the channels some reader consults: '*', KNOWN_CHANNELS (email, phone, whatsapp), CANONICAL_PLATFORMS and every
+ * community adapter key (platformAdapters/adapterKeys.ts - the community gate reads normalizePlatform(platform), so
+ * threads / pinterest / quora / slack / discord / github / stackoverflow / producthunt stay accepted, as the previous
+ * round required). After normalizePlatform (li, fb, ig, tw, x, meta) one extra alias: 'wa' -> 'whatsapp'. Everything
+ * else is refused (null), which the route answers with its existing 400.
+ */
+const SUPPRESSION_CHANNEL_ALIASES: Readonly<Record<string, string>> = { wa: 'whatsapp' };
+export const WRITABLE_SUPPRESSION_CHANNELS: ReadonlySet<string> = new Set<string>([
+  ALL_CHANNELS, ...KNOWN_CHANNELS, ...CANONICAL_PLATFORMS,
+  ...PLATFORM_ADAPTER_KEYS.map((k) => normalizePlatform(k)),
+]);
 export function normalizeSuppressionChannel(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   if (raw.trim() === ALL_CHANNELS) return ALL_CHANNELS;
-  const channel = normalizePlatform(raw);
-  if (!CHANNEL_TOKEN.test(channel) || REFUSED_PHONE_LOOKALIKES.has(channel)) return null;
-  return channel;
+  const platform = normalizePlatform(raw);
+  const channel = SUPPRESSION_CHANNEL_ALIASES[platform] ?? platform;
+  return WRITABLE_SUPPRESSION_CHANNELS.has(channel) ? channel : null;
 }
 
 /**
@@ -468,7 +482,7 @@ export async function isSuppressed(companyId: string, channel: string, target: s
     // CT/G: a phone-shaped target is read by the shared phone pattern (the legacy column is stored trim+lowercase,
     // never phone-normalised, so "+1 555 010 0001" and "07700 900123" are real spellings) and filtered below by
     // governanceTargetsMatch; any other target is read exactly, as before.
-    const legacyLike = phoneLikePattern(target);
+    const legacyLike = phoneLikePatternOnChannel(channel, target);   // G-S BLOCKING 1: phone channels only
     const legacyQ = ownedDbTable(T).select('reason, scope, company_id, channel, target');
     const { data, error } = await (legacyLike ? legacyQ.like('target', legacyLike) : legacyQ.eq('target', t))
       .eq('active', true)
@@ -489,7 +503,7 @@ export async function isSuppressed(companyId: string, channel: string, target: s
     // rows and the `__global__` sentinel together.
     const legacyScopes: readonly GovernanceScopeEvaluated[] = [...scopes, 'suppression_entries'];
     const row = (Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [])
-      .filter((r) => !legacyLike || governanceTargetsMatch(String(r.target ?? ''), target))
+      .filter((r) => !legacyLike || governanceTargetsMatchOnChannel(channel, String(r.target ?? ''), target))
       .find((r) => legacyRowGoverns(String(r.channel), r.reason, channel)) ?? null;
     if (row) {
       recordGovernanceGateDecision('suppressed', 'legacy');
@@ -803,6 +817,24 @@ async function legacyKeysFromProvenance(
 }
 
 /**
+ * G-S BLOCKING 1 - the raw target of each candidate record, read BEFORE any revoke so a revoke can be proven from the
+ * record's own provenance. Tenant-scoped and limited to the exact ids. A failed read THROWS: nothing has been revoked
+ * yet, and an unprovable revoke is never made on a guess (the caller's route already maps a throw to an error).
+ */
+async function canonicalRawTargets(companyId: string, ids: readonly string[]): Promise<Map<string, string | null>> {
+  const res = await ownedDbTable('contact_governance_records')
+    .select('id, target_raw')
+    .eq('organization_id', companyId)
+    .in('id', [...ids]);
+  if (res?.error) throw new Error('canonical governance provenance unreadable');
+  const out = new Map<string, string | null>();
+  for (const row of (res?.data ?? []) as Array<Record<string, unknown>>) {
+    out.set(String(row.id), typeof row.target_raw === 'string' ? row.target_raw : null);
+  }
+  return out;
+}
+
+/**
  * R2 — what the legacy half of a release actually did, as three distinct facts
  * rather than two.
  *
@@ -889,14 +921,33 @@ export async function releaseSuppression(companyId: string | null, channel: stri
   const revokedIds: string[] = [];
   const stillGovernedBy: Array<{ channel: string; governanceType: string; store: 'canonical' | 'legacy' }> = [];
   if (companyId) {
+    // The READ stays broad (the shared phone match on a phone channel): it is what finds every record that still
+    // blocks this target, so the caller can be told. The REVOKE below is narrow (G-S NO on b0fbc4dae, BLOCKING 1).
     const loaded = await loadGovernanceRecords({ organizationId: companyId, target, channel });
     if (!loaded.ok) throw new Error(loaded.error ?? 'canonical governance read failed');
+    const exactTarget = normalizeGovernanceTarget(channel, target);
+    const sameChannel = loaded.records.filter((r) => r.channel === channel);
+    // A record whose stored target is not the exact requested key is revoked only on PROOF from its own raw target.
+    const needProof = sameChannel.filter((r) => r.targetNormalized !== exactTarget);
+    const rawById = needProof.length > 0 && phoneMatchApplies(channel)
+      ? await canonicalRawTargets(companyId, needProof.map((r) => r.id))
+      : new Map<string, string | null>();
     for (const record of loaded.records) {
       if (record.channel !== channel) {
         // Not this release's to lift, but the caller must hear that it still applies (item 3).
         if (restrictionGoverns(record.channel, record.governanceType, channel)) {
           stillGovernedBy.push({ channel: record.channel, governanceType: record.governanceType, store: 'canonical' });
         }
+        continue;
+      }
+      // G-S BLOCKING 1 - REVOKE ONLY THE SAME CONTACT: the exact stored key, or (phone channels) a record whose own
+      // raw target carries an explicit country code with the same full digits as the request. Never the 9-digit
+      // key: +15550100001 must not lift +445550100001's opt-out. A record not proven the same is left in force and
+      // NAMED, because the broad read still applies it to this target.
+      const proven = record.targetNormalized !== null && record.targetNormalized === exactTarget
+        || (rawById.has(record.id) && provenSamePhoneNumber(rawById.get(record.id), target));
+      if (!proven) {
+        stillGovernedBy.push({ channel: record.channel, governanceType: record.governanceType, store: 'canonical' });
         continue;
       }
       const { revoked } = await revokeContactGovernance({
@@ -955,7 +1006,7 @@ export async function releaseSuppression(companyId: string | null, channel: stri
   // whatsapp, including a __global__ row) is named too. Same filters as isSuppressed's legacy read. If that read
   // fails the answer is "unknown", reported as such - never as "nothing else applies".
   try {
-    const like = phoneLikePattern(target);       // CT/G: the shared phone match, as isSuppressed
+    const like = phoneLikePatternOnChannel(channel, target);   // CT/G: the shared phone match, as isSuppressed
     const q = ownedDbTable(T).select('reason, channel, target');
     const { data, error } = await (like ? q.like('target', like) : q.eq('target', norm(target)))
       .eq('active', true)
@@ -965,9 +1016,11 @@ export async function releaseSuppression(companyId: string | null, channel: stri
     if (error) throw new Error('legacy_read_failed');
     if (Array.isArray(data) && data.length >= LEGACY_TARGET_READ_LIMIT) throw new Error('legacy_read_truncated');
     for (const r of (Array.isArray(data) ? data : []) as Array<Record<string, unknown>>) {
-      if (like && !governanceTargetsMatch(String(r.target ?? ''), target)) continue;
+      if (like && !governanceTargetsMatchOnChannel(channel, String(r.target ?? ''), target)) continue;
       const rowChannel = String(r.channel);
-      if (rowChannel === channel) continue;          // this release's own channel: handled below
+      // G-S item 7: a SAME-channel row is named too. This read runs AFTER the deactivation above, so a row still
+      // active here was not released: a __global__ row (a tenant release never clears one), or another spelling of
+      // the number the exact-key update did not match. It still blocks, so the caller must hear it.
       if (legacyRowGoverns(rowChannel, r.reason, channel)) {
         stillGovernedBy.push({ channel: rowChannel, governanceType: String(r.reason), store: 'legacy' });
       }
