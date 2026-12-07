@@ -38,3 +38,10 @@ fdb2d86b6cfdfcefd627f89009776777225357ce:backend/tests/unit/r26SuperAdminCredent
 #    engagementSuspendedSyncUxDelta2 builds a mocked sync reply { platform: 'linkedin', processed... }: the word 'linkedin'
 #    followed by a long variable name. No credential or client id is present.
 eaf6a33432919b6a457f7442e2fe0599931dfc54:backend/tests/unit/engagementSuspendedSyncUxDelta2.dom.test.tsx:linkedin-client-id:42
+# 2026-12-07, owner approval pending (PR #507, CSV import release): FALSE POSITIVE of the discord-client-id rule. The
+#    G-S probe gsB0fbc4daeReleaseProbe.test.ts in commit ef2573c0d carried two SYNTHETIC 18-digit Discord-style
+#    snowflakes (two ids sharing their last 9 digits, to prove an exact-match release) next to the word 'discord'.
+#    No credential or client id is present. Fixed forward in 268645b68 (ids built at runtime); these two fingerprints
+#    cover only that historic commit. Precedent: a75dcef25, bbbca00e6, 4a957d29e.
+ef2573c0ddf2cf97d6f023300c2a66bb100a6079:backend/tests/unit/gsB0fbc4daeReleaseProbe.test.ts:discord-client-id:302
+ef2573c0ddf2cf97d6f023300c2a66bb100a6079:backend/tests/unit/gsB0fbc4daeReleaseProbe.test.ts:discord-client-id:303
