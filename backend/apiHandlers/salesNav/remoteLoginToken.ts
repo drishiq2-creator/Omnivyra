@@ -24,8 +24,8 @@ import { issueRemoteLoginToken } from '../../services/rpaWorker/rpaAuthTokens';
 
 export const REMOTE_LOGIN_WEB_SWITCH = 'SALESNAV_REMOTE_LOGIN_ENABLED';
 export const REMOTE_LOGIN_WS_URL_ENV = 'SALESNAV_REMOTE_LOGIN_WS_URL';
-/** OPEN QUESTION (owner): who may connect a LinkedIn account for Sales Navigator. Default: admins and publishers. */
-export const REMOTE_LOGIN_ROLES: readonly string[] = [Role.COMPANY_ADMIN, Role.CONTENT_PUBLISHER];
+/** Owner 2026-12-07: only a Company Admin may connect a LinkedIn account for Sales Navigator (server sign-in). */
+export const REMOTE_LOGIN_ROLES: readonly string[] = [Role.COMPANY_ADMIN];
 
 export interface RemoteLoginTokenDeps {
   readonly env?: Record<string, string | undefined>;

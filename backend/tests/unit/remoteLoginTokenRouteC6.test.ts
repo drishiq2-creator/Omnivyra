@@ -54,7 +54,8 @@ describe('C6 token route', () => {
     expect(res.statusCode).toBe(401);
     expect(res.body?.token).toBeUndefined();
   });
-  it.each(['VIEW_ONLY', 'CONTENT_CREATOR', null])('role %p -> 403 ROLE_NOT_ALLOWED; gate never asked', async (role) => {
+  // owner 2026-12-07: Company Admin only (CONTENT_PUBLISHER removed); CONTROL: COMPANY_ADMIN is the first test
+  it.each(['CONTENT_PUBLISHER', 'VIEW_ONLY', 'CONTENT_CREATOR', null])('role %p -> 403 ROLE_NOT_ALLOWED; gate never asked', async (role) => {
     const { res, gate } = await call({ role });
     expect(res.statusCode).toBe(403);
     expect(res.body).toEqual({ error: 'ROLE_NOT_ALLOWED' });
