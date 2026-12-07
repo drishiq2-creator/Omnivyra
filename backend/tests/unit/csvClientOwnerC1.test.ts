@@ -215,7 +215,7 @@ describe('G-C f5b232c7b 7: a timezone after the metadata word keeps the exemptio
 
 describe('OWNER 2026-12-07 "keep refusing digits": a number under a numeric consent-metadata heading is refused, as on main', () => {
   const base = { organizationId: '00000000-0000-4000-8000-0000000000aa', fullName: 'Dana Example', email: 'dana@example.invalid' };
-  const RECS = [[{ consent_version: 1 }], [{ consent_count: 0 }], [{ consent_level: '1' }], [{ 'Consent Source': '1' }], [{ 'Consent Version': '3' }]];
+  const RECS: Array<[Record<string, unknown>]> = [[{ consent_version: 1 }], [{ consent_count: 0 }], [{ consent_level: '1' }], [{ 'Consent Source': '1' }], [{ 'Consent Version': '3' }]];
 
   it.each(RECS)('%j is REFUSED by the server key screen (matches main fd9d548b1)', (rec) => {
     expect(findUnsupportedOptOutKey(rec)).toBe(Object.keys(rec)[0]);
