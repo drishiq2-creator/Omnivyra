@@ -56,11 +56,24 @@ export function isNeedsResponseThread(
     && isWithinActionableWindow(thread, nowMs);
 }
 
+/**
+ * Owner 2026-12-07: "Reactions" = every stored reaction-like message_type, identical on all platforms. Writers:
+ * 'comment' (every API comment normaliser, the extension comment route, bulk engagement, community channels);
+ * 'reply' and 'mention' (the generic extension event route, extensionEventIngestionService normalizeEventType).
+ * 'reaction' is read by ConversationView but no writer stores it, so it is not listed.
+ */
+export const REACTION_MESSAGE_TYPES: ReadonlySet<string> = new Set(['comment', 'reply', 'mention']);
+
+export function isReactionMessageType(messageType: string | null | undefined): boolean {
+  if (!messageType) return false;
+  return REACTION_MESSAGE_TYPES.has(messageType.toString().toLowerCase());
+}
+
 export function isPeopleReactionThread(
   thread: EngagementQueueThread,
   nowMs = Date.now(),
 ): boolean {
-  return thread.latest_message_type === 'comment'
+  return isReactionMessageType(thread.latest_message_type)
     && !latestMessageFromSelf(thread)
     && !hasConfirmedOutboundAction(thread)
     && isWithinActionableWindow(thread, nowMs);
@@ -96,4 +109,48 @@ export function selectPeopleReactionThreads<T extends EngagementQueueThread>(
   nowMs = Date.now(),
 ): T[] {
   return sortThreadsForAction(items.filter((thread) => isPeopleReactionThread(thread, nowMs)));
+}
+
+// =====================================================================
+// "Seen" (owner 2026-12-07): company-wide, recorded by a company admin's view
+// =====================================================================
+// A thread counts as seen the first time it is displayed to a company admin on /engagement. The record is per
+// (company, thread, LATEST MESSAGE): a new message from the other party is a new key, so it is shown again and its
+// clock starts again. Storage: engagement_thread_seen (server route /api/engagement/thread-seen).
+//   - Message seen and not replied ("skipped"): stays SKIPPED_MESSAGE_VISIBLE_MS from first_seen_at, then drops out.
+//   - Reaction seen and not responded: not shown again in any later view (it stays in the view that first showed it).
+// Fail safe: no seen answer (table absent, read error, not loaded yet) never hides anything.
+
+export const SKIPPED_MESSAGE_VISIBLE_MS = 2 * 24 * 60 * 60 * 1000;
+
+export type QueueKind = 'message' | 'reaction';
+
+export function queueKindOf(thread: Pick<EngagementQueueThread, 'latest_message_type'>): QueueKind | null {
+  if (isDmMessageType(thread.latest_message_type)) return 'message';
+  if (isReactionMessageType(thread.latest_message_type)) return 'reaction';
+  return null;
+}
+
+/** The latest-message part of the seen key: its id when known, else its time; null when neither exists. */
+export function seenKeyOf(thread: { latest_message_id?: string | null; latest_message_time?: string | null }): string | null {
+  const id = (thread.latest_message_id ?? '').toString().trim();
+  if (id) return `id:${id}`;
+  const time = (thread.latest_message_time ?? '').toString().trim();
+  if (time) return `time:${time}`;
+  return null;
+}
+
+export type ThreadSeenState = {
+  /** When a company admin first saw THIS latest message (server time), or null when never. */
+  firstSeenAt: string | null;
+  /** True when the record existed before the current page view first loaded it. */
+  seenBeforeThisView: boolean;
+};
+
+export function hiddenBySeen(kind: QueueKind, seen: ThreadSeenState | undefined, nowMs = Date.now()): boolean {
+  if (!seen) return false;
+  if (kind === 'reaction') return seen.seenBeforeThisView === true;
+  const firstSeenMs = parseTimeMs(seen.firstSeenAt);
+  if (firstSeenMs === null) return false;
+  return nowMs - firstSeenMs >= SKIPPED_MESSAGE_VISIBLE_MS;
 }
