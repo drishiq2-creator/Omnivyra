@@ -277,7 +277,7 @@ describe('§6 stale confirmation: ONE authoritative mapping + confirmation state
       // ...including the engine's original question in the explanation (it was answered)
       expect(within(r).getByTestId(`explanation-${col}`)).not.toHaveTextContent(/Please confirm|could be the employer|Below high confidence/);
       // the original AI confidence is kept, separately
-      expect(within(r).getByTestId(`confidence-${col}`)).toHaveTextContent('Original AI confidence: 89%');
+      expect(within(r).getByTestId(`confidence-${col}`)).toHaveTextContent('Original confidence: 89%');
     }
     expect(screen.getByTestId('mapping-category-counts')).toHaveTextContent('2 user confirmed');
     // the one left is the governance row, still asking
@@ -378,7 +378,7 @@ describe('§4 AI status is reported honestly', () => {
 
   it('CONTROL: AI assisted -> the AI badge and wording, and the row says the AI suggested it', async () => {
     await upload('mixed-bands.csv', FILE, proposalFor([green, amber, red, governance, none]));
-    expect(screen.getByTestId('mapping-source-note')).toHaveTextContent('AI proposed a destination for each column');
+    expect(screen.getByTestId('mapping-source-note')).toHaveTextContent('AI suggested destinations where it could; only rows marked "AI suggested it" include its suggestion');
     expect(screen.getByText('AI-assisted mapping')).toBeInTheDocument();
     expect(within(rowEl('Job Title')).getByTestId('explanation-Job Title')).toHaveTextContent('AI suggested it');
   });

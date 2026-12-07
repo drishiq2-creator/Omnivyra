@@ -35,6 +35,7 @@ import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 import type { ColumnConfidence } from '@/lib/prospects/import/mappingConfidence';
 import MappingPreviewTable from './MappingPreviewTable';
 import MappingRow from './MappingRow';
+import { aiMappingNotice } from './aiMappingNotices';
 import ValidationSummary from './ValidationSummary';
 
 /** How many per-row issues are listed before "and N more". */
@@ -167,6 +168,9 @@ export default function MappingStep({
       : null;
   };
 
+  // G-2 F-2: ONE reading of the server's aiStatus - badge, tooltip and note.
+  const ai = aiMappingNotice(proposal);
+
   const mappedCount = Object.values(decisions).filter((d) => d.target !== null).length;
 
   const [filter, setFilter] = useState<Filter>('all');
@@ -216,18 +220,26 @@ export default function MappingStep({
             </p>
           </div>
 
-          {proposal.aiAssisted ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-purple-100 px-3 py-1 text-xs font-semibold text-purple-700">
+          {ai.assisted ? (
+            <span
+              className="inline-flex items-center gap-1.5 rounded-full bg-purple-100 px-3 py-1 text-xs font-semibold text-purple-700"
+              title={ai.tooltip}
+              data-testid="ai-status-badge"
+              data-ai-state={ai.state}
+            >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              AI-assisted mapping
+              {ai.badge}
             </span>
           ) : (
             <span
               className="inline-flex items-center gap-1.5 rounded-full bg-gray-100 px-3 py-1 text-xs font-semibold text-gray-600"
-              title="The AI mapping service was not reached for this file, so these suggestions come from column names and value shapes alone."
+              title={ai.tooltip}
+              data-testid="ai-status-badge"
+              data-ai-state={ai.state}
+              data-ai-reason={ai.reason ?? ''}
             >
               <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
-              Mapped from column names only
+              {ai.badge}
             </span>
           )}
         </div>
@@ -269,10 +281,8 @@ export default function MappingStep({
           <div>
             <h3 className="text-base font-semibold text-gray-900">Review the mapping</h3>
             <p className="mt-1 text-sm text-gray-600" data-testid="mapping-source-note">
-              {/* Owner brief §4: never present deterministic mappings as AI. */}
-              {proposal.aiAssisted
-                ? 'AI proposed a destination for each column; you review it.'
-                : 'AI assistance was not available for this file, so these destinations come only from column names, sample values and your saved templates - nothing here is AI-assisted.'}{' '}
+              {/* Owner brief §4 / G-2 F-2: never present deterministic mappings as AI; THE one AI-status message. */}
+              {ai.note}{' '}
               High-confidence columns are applied and can be changed; the others need your confirmation or a decision.
               Opt-out columns always need you to confirm what they mean.
             </p>

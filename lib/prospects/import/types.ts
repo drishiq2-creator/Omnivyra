@@ -19,6 +19,7 @@
  */
 
 import type { LeadProjectionResult } from '@/lib/leadIntelligence/projectionResult';
+import type { AiMappingStatus } from '@/shared/leadMapping/aiMappingStatus';
 
 /* ── mapping proposal (from /api/lead-ingestion/mapping-proposal) ──────────*/
 
@@ -133,6 +134,11 @@ export interface MappingProposalResponse {
    * AI-assisted mapping when this is false.
    */
   aiAssisted: boolean;
+  /**
+   * CSV GA §4 / G-2 F-2: WHY AI did or did not assist (shared/leadMapping/aiMappingStatus.ts). The server derives
+   * `aiAssisted` from it. Optional for older servers; the wizard words it in ONE place (aiMappingNotice).
+   */
+  aiStatus?: AiMappingStatus;
 }
 
 /* ── ingestion outcome (from /api/lead-ingestion/csv) ──────────────────────*/

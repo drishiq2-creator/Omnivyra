@@ -202,7 +202,8 @@ export default function MappingRow({
         {userDecided ? (
           // The tenant's decision is the status now; the AI's original confidence is kept, separately.
           <span className="block text-xs text-gray-500" data-testid={`confidence-${proposal.sourceField}`}>
-            Original AI confidence: {percentText}
+            {/* G-2 F-3: the % is evidence-based; "AI" is never claimed for it. */}
+            Original confidence: {percentText}
           </span>
         ) : (
           <>
