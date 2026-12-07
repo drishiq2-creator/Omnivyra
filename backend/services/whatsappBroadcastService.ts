@@ -98,17 +98,35 @@ export const STUCK_SENDING_ALERT_LIMIT = 1000;
  */
 const heldAlertSentAt = new Map<string, number>();
 const heldAlertInFlight = new Set<string>();
-export async function sendHeldAlertOnce(key: string, send: () => Promise<unknown>, now = Date.now()): Promise<boolean> {
+/**
+ * PL-199 hardening (G 1ce2a0adb): a held/ambiguous alert send is abandoned after this long, so a hung alert
+ * handler can never hold a worker slot. An abandoned send counts as NOT delivered (not recorded).
+ */
+export const HELD_ALERT_SEND_TIMEOUT_MS = 5000;
+
+export async function sendHeldAlertOnce(
+  key: string,
+  send: () => Promise<unknown>,
+  now = Date.now(),
+  timeoutMs = HELD_ALERT_SEND_TIMEOUT_MS,
+): Promise<boolean> {
   for (const [k, at] of heldAlertSentAt) if (now - at >= GOVERNANCE_HELD_RETRY_MS) heldAlertSentAt.delete(k);
   if (heldAlertSentAt.has(key) || heldAlertInFlight.has(key)) return false;
   heldAlertInFlight.add(key);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await send();
+    await Promise.race([
+      send(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('held alert send timed out')), timeoutMs);
+      }),
+    ]);
     heldAlertSentAt.set(key, now);
     return true;
   } catch {
-    return false;   // not recorded: the next attempt alerts
+    return false;   // not recorded (failed or timed out): the next attempt alerts
   } finally {
+    if (timer !== undefined) clearTimeout(timer);
     heldAlertInFlight.delete(key);
   }
 }

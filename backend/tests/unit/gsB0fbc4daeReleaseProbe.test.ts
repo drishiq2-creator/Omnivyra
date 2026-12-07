@@ -768,6 +768,25 @@ describe('fix4 (a) - the dedupe key is recorded only after the alert was deliver
     expect(await broadcastService.sendHeldAlertOnce('x', async () => undefined, 2)).toBe(false);
   });
 
+  it('PL-199 hardening: a HUNG send is abandoned after the timeout, returns false and is not recorded', async () => {
+    const hung = () => new Promise<unknown>(() => undefined);   // never settles
+    const started = Date.now();
+    expect(await broadcastService.sendHeldAlertOnce('h', hung, 0, 30)).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2000);
+    // not recorded, and not left "in flight": the next attempt sends
+    expect(await broadcastService.sendHeldAlertOnce('h', async () => undefined, 1, 30)).toBe(true);
+  });
+
+  it('control: a send that settles within the timeout is recorded as before', async () => {
+    const quick = () => new Promise<unknown>((r) => setTimeout(r, 5));
+    expect(await broadcastService.sendHeldAlertOnce('q', quick, 0, 1000)).toBe(true);
+    expect(await broadcastService.sendHeldAlertOnce('q', quick, 1, 1000)).toBe(false);
+  });
+
+  it('the default timeout is about 5 s', () => {
+    expect(broadcastService.HELD_ALERT_SEND_TIMEOUT_MS).toBe(5000);
+  });
+
   it('the ambiguity alert follows the same rule', async () => {
     seedB();
     db.tables.identity_claims.push(claim(), claim({ person_id: PERSON_2, normalized_value: OTHER }));
