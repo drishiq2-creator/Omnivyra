@@ -147,3 +147,41 @@ describe('(c) templates', () => {
     expect(c.cap).toMatch(/differ from the ones you approved/);
   });
 });
+
+describe('G-2 F-7: any failed sample disqualifies GREEN (defence in depth)', () => {
+  const failing = { samplesConsidered: 8, samplesFailed: 1, failureKind: 'email_shape' };
+
+  it('RED-FIRST: 85 from evidence (one of 8 samples failed) + a full AI vote is NOT lifted to GREEN', () => {
+    const c = columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 1, validation: failing }));
+    expect(c.band).toBe('amber');
+    expect(c.percent).toBe(89);
+    expect(c.requiresDecision).toBe(true);
+    expect(c.cap).toBe('some sample values failed validation');
+  });
+
+  it('RED-FIRST: the 89/90 boundary - exactly 90 points with a failed sample shows 89, AMBER', () => {
+    const c = columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 0, validation: failing }));
+    expect(c.percent).toBe(GREEN_FLOOR - 1);
+    expect(c.band).toBe('amber');
+  });
+
+  it('CONTROL: the same 90 with NO failed sample is GREEN; the failed sample alone (85, no AI) stays AMBER', () => {
+    expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 0 }))).toMatchObject({ percent: 95, band: 'green' });
+    expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform'], validation: { samplesConsidered: 8, samplesFailed: 0, failureKind: 'email_shape' } }))).toMatchObject({ percent: 90, band: 'green' });
+    expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform'], validation: failing }))).toMatchObject({ percent: 85, band: 'amber' });
+  });
+});
+
+describe('G-2 F-5: governance is decided by heading / value detection / the CURRENT restriction, not an AI suggestion alone', () => {
+  it('RED-FIRST: a weak optOut suggestion on an ordinary heading, column not set to it -> not governance', () => {
+    const p = proposal({ sourceField: 'Org', target: 'optOut', status: 'review_required', evidence: ['token_overlap:0.20', 'model_vote'], self: 0.9 });
+    expect(columnConfidence(p, null).governance).toBe(false);
+  });
+
+  it('CONTROL: the same column SET to the restriction, an opt-out heading, or value-detected IS governance', () => {
+    const p = proposal({ sourceField: 'Org', target: 'optOut', status: 'review_required', evidence: ['token_overlap:0.20', 'model_vote'], self: 0.9 });
+    expect(columnConfidence(p, 'optOut').governance).toBe(true);
+    expect(columnConfidence(p, null, { optOutDetected: true }).governance).toBe(true);
+    expect(columnConfidence({ ...p, sourceField: 'Unsubscribe' }, null).governance).toBe(true);
+  });
+});

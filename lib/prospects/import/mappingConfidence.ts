@@ -105,12 +105,18 @@ export function isGovernanceColumn(sourceField: string, target: string | null): 
   return contactPreferenceHeadingKind(sourceField) !== null;
 }
 
+/**
+ * `currentTarget` is the destination the column has NOW (default: the engine's suggestion). G-2 F-5: governance is
+ * decided by the heading, by the opt-out guard's VALUE detection (`opts.optOutDetected`, computed by the wizard from
+ * the file) or by a restriction the column is actually set to - never by an AI suggestion the column is not set to.
+ */
 export function columnConfidence(
   proposal: FieldMappingProposalView,
   currentTarget: string | null = proposal.candidate?.target ?? null,
+  opts: { optOutDetected?: boolean } = {},
 ): ColumnConfidence {
   const candidate = proposal.candidate;
-  const governance = isGovernanceColumn(proposal.sourceField, currentTarget ?? candidate?.target ?? null);
+  const governance = opts.optOutDetected === true || isGovernanceColumn(proposal.sourceField, currentTarget);
   const evidence = candidate?.evidence ?? [];
   const template = proposal.status === 'approved_profile_match' || evidence.includes('approved_profile');
 
@@ -148,6 +154,9 @@ export function columnConfidence(
   if (desc > 0) { points += WEIGHTS.description * desc; deterministic = true; }
 
   const validation = proposal.validation;
+  // G-2 F-7: ANY failed sample disqualifies GREEN (below), whatever the points - so the capped AI vote can never
+  // lift a column with failing values over the floor on its own.
+  const anySampleFailed = validation !== null && validation !== undefined && validation.samplesFailed > 0;
   if (validation && validation.samplesConsidered > 0 && validation.samplesFailed > 0) {
     points += WEIGHTS.validationFailure * (validation.samplesFailed / validation.samplesConsidered);
     deterministic = true;
@@ -174,7 +183,7 @@ export function columnConfidence(
   let cap: string | null = null;
 
   const engineApplied = proposal.status === 'high_confidence_suggestion' || proposal.status === 'approved_profile_match';
-  const greenEvidence = (headerExact || template) && (conform || template) && !incompatible;
+  const greenEvidence = (headerExact || template) && (conform || template) && !incompatible && !anySampleFailed;
   if (proposal.status === 'validation_failed' || proposal.status === 'rejected_by_tenant') {
     if (percent >= AMBER_FLOOR) {
       percent = AMBER_FLOOR - 1;
@@ -183,7 +192,8 @@ export function columnConfidence(
   } else if (percent >= GREEN_FLOOR && !(engineApplied && proposal.ambiguity === null && greenEvidence)) {
     percent = GREEN_FLOOR - 1;
     cap = proposal.ambiguity?.question
-      ?? (!greenEvidence ? 'not enough column-name and value evidence' : 'the engine asks for a check');
+      ?? (anySampleFailed ? 'some sample values failed validation'
+        : !greenEvidence ? 'not enough column-name and value evidence' : 'the engine asks for a check');
   }
 
   const band = bandForPercent(percent, engineApplied && proposal.ambiguity === null && greenEvidence);
