@@ -15,7 +15,7 @@
 import {
   bindSalesNavMember, boundMember, memberBoundInCompany, type BindOutcome, type SalesNavStoreDeps,
 } from './store';
-import type { SalesNavCallerContext } from './contract';
+import { canonicalMemberId, type SalesNavCallerContext } from './contract';
 
 export interface ExtensionMemberBindingPort {
   readonly path: 'salesnav_member_bindings' | 'extension_account_bindings';
@@ -35,8 +35,71 @@ export const salesNavStoreBindingPort: ExtensionMemberBindingPort = {
   bind: (ctx, raw, deps) => bindSalesNavMember(ctx, 'extension', raw, deps),
 };
 
-/** THE switch (b3): path 2 until the stage-0 merge puts a9's writer on main; then a9's table reader goes here. */
-export const activeExtensionBinding: ExtensionMemberBindingPort = salesNavStoreBindingPort;
+// -- C7: the member bound by the SERVER-BROWSER sign-in (remoteLoginSession; binding source transport 'rpa') -----------
+//
+// The server sign-in reads the member from LinkedIn's SERVER bytes on the Sales Navigator page; it is recorded in the
+// same store (salesnav_member_bindings, transport 'rpa' - already allowed by 073's CHECK, no migration) with the same
+// rules (one member per (company, user, source); a different member -> refused; one owning company per member).
+// The two sources must agree: a user whose extension binding names member A can never bind B by server sign-in, and
+// the reverse.
+
+export type ServerLoginBindingCheck = { ok: true } | { ok: false; code: 'member_mismatch' | 'binding_unreadable' };
+
+/** BEFORE the server sign-in saves anything: may this user bind `member` in this company? */
+export async function checkServerLoginMember(
+  organizationId: string, userId: string, member: string, port: ExtensionMemberBindingPort = salesNavStoreBindingPort,
+  deps: SalesNavStoreDeps = {},
+): Promise<ServerLoginBindingCheck> {
+  const id = canonicalMemberId(member);
+  if (!id || !organizationId || !userId) return { ok: false, code: 'member_mismatch' };
+  const [ext, srv] = await Promise.all([port.memberFor(organizationId, userId, deps), boundMember(organizationId, userId, 'rpa', deps)]);
+  if (ext === 'unreadable' || srv === 'unreadable') return { ok: false, code: 'binding_unreadable' };
+  if ((ext && ext !== id) || (srv && srv !== id)) return { ok: false, code: 'member_mismatch' };
+  return { ok: true };
+}
+
+/** AFTER the session is sealed: record the server-login binding (transport 'rpa'), the store's rules. */
+export function bindServerLoginMember(ctx: SalesNavCallerContext, member: string, deps: SalesNavStoreDeps = {}): Promise<BindOutcome> {
+  return bindSalesNavMember(ctx, 'rpa', member, deps);
+}
+
+/**
+ * C7: a port that ALSO answers from the server-login binding: memberFor = the extension binding, else the server-login
+ * one; boundInCompany = bound by either; bind (the extension's) is refused while a server-login binding of this user
+ * names ANOTHER member. The Control Plane, the reservation and the account gate then accept a member bound either way.
+ */
+export function withServerLoginBindings(port: ExtensionMemberBindingPort): ExtensionMemberBindingPort {
+  return {
+    path: port.path,
+    async memberFor(org, userId, deps) {
+      const ext = await port.memberFor(org, userId, deps);
+      if (ext !== null) return ext;                                 // a member, or 'unreadable'
+      return boundMember(org, userId, 'rpa', deps);
+    },
+    async boundInCompany(org, member, deps) {
+      const ext = await port.boundInCompany(org, member, deps);
+      if (ext === true) return true;
+      const srv = await memberBoundInCompany(org, 'rpa', member, deps);
+      if (srv === true) return true;
+      return ext === 'unreadable' || srv === 'unreadable' ? 'unreadable' : false;
+    },
+    async bind(ctx, raw, deps) {
+      const id = canonicalMemberId(raw);
+      if (ctx.initiatedBy && id) {
+        const srv = await boundMember(ctx.organizationId, ctx.initiatedBy, 'rpa', deps);
+        if (srv === 'unreadable') return { bound: false, reason: 'store_unreadable' };
+        if (srv && srv !== id) return { bound: false, reason: 'account_binding_conflict' };
+      }
+      return port.bind(ctx, raw, deps);
+    },
+  };
+}
+
+/**
+ * THE switch (b3): path 2 until the stage-0 merge puts a9's writer on main; then a9's table reader goes here.
+ * C7: wrapped so a member bound by the server-browser sign-in counts too (withServerLoginBindings).
+ */
+export const activeExtensionBinding: ExtensionMemberBindingPort = withServerLoginBindings(salesNavStoreBindingPort);
 
 /** Store deps that send EVERY binding question for the extension through the port (other transports: the store). */
 export function storeDepsFor(port: ExtensionMemberBindingPort, base: SalesNavStoreDeps = {}): SalesNavStoreDeps {
