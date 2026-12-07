@@ -162,12 +162,13 @@ describe('G F3 + CT decision: readiness is on the token-gated /metrics, never on
   const metrics = () => get('/metrics', { authorization: `Bearer ${TOKEN}` });
   const gaugeLine = (text: string) => text.split('\n').filter((l) => l.startsWith('omnivyra_rpa_env_ready'));
 
-  it('/health carries NO rpa field in any state (exactly status, uptime, cron_status, ts)', async () => {
+  it('/health carries NO rpa field in any state (exactly status, uptime, cron_status, browser_runtime (C10), ts)', async () => {
     for (const step of [async () => undefined, async () => { fail(LEAKY); await rpaEnv.rpaEnvReady(); }]) {
       await step();
       const { status, text } = await get('/health');
       expect(status).toBe(200);
-      expect(Object.keys(JSON.parse(text)).sort()).toEqual(['cron_status', 'status', 'ts', 'uptime']);
+      // server-login branch C10: + browser_runtime (one coarse word; G-reviewed there); still no rpa field
+      expect(Object.keys(JSON.parse(text)).sort()).toEqual(['browser_runtime', 'cron_status', 'status', 'ts', 'uptime']);
       expect(text).not.toMatch(/rpa/i);
     }
   });
