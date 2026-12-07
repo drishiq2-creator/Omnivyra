@@ -380,8 +380,10 @@ describe('AI assistance is never claimed falsely', () => {
 
     expect(screen.getByText(/Mapped from column names only/i)).toBeInTheDocument();
     expect(screen.queryByText(/AI-assisted mapping/i)).not.toBeInTheDocument();
-    // And it explains itself where the tenant is reading the outcome.
-    expect(screen.getByText(/AI assistance was unavailable for this file/i)).toBeInTheDocument();
+    // And it explains itself where the tenant is reading the outcome - in ONE message (G-2 F-2: the forecast
+    // panel's second, differently worded "AI assistance was unavailable" sentence is gone).
+    expect(screen.getByText(/AI assistance was not available for this file/i)).toBeInTheDocument();
+    expect((document.body.textContent ?? '').match(/AI assistance was (un|not )available/gi) ?? []).toHaveLength(1);
   });
 
   it('claims AI assistance only when the server reports it', async () => {
