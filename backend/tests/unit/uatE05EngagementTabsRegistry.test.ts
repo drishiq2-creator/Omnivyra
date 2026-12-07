@@ -1,14 +1,22 @@
 /**
- * UAT-05 / UAT-06 (owner 2026-12-03): the Engagement tabs reconcile the canonical registry
- * (lib/engagementCapabilities.ts VERIFIED_ENGAGEMENT_PLATFORMS) with the company's REAL connected accounts, and the
- * integrations route never derives Threads from Instagram / Meta.
+ * UAT-05 / UAT-06 (owner 2026-12-03), retargeted to the Engagement redesign chip row (owner 2026-12-07,
+ * lib/engagement/engagementChips.ts; the old tab builder and PlatformTabs were removed as dead code):
+ *   - INBOX_CAPABLE_PLATFORMS stays exactly the platforms with a comment normaliser in the ingestion service;
+ *   - D3: a connected platform the inbox cannot read (Pinterest, Threads, TikTok) gets no chip;
+ *   - D4: an unconnected platform other than LinkedIn gets no chip (the old "Not connected" registry tabs are gone);
+ *   - a list that was not read claims nothing; a successful empty read flags LinkedIn as not connected;
+ *   - W-1: the chips do NOT depend on app approval (VERIFIED_ENGAGEMENT_PLATFORMS mocked empty).
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { buildEngagementTabPlatforms, INBOX_CAPABLE_PLATFORMS } from '../../../lib/engagement/engagementTabPlatforms';
+import { INBOX_CAPABLE_PLATFORMS } from '../../../lib/engagement/engagementTabPlatforms';
+import { buildEngagementChips } from '../../../lib/engagement/engagementChips';
 import { ENGAGEMENT_PLATFORMS } from '../../../lib/engagementCapabilities';
 
-describe('UAT-05 buildEngagementTabPlatforms', () => {
+const chips = (connected: string[], listState: 'loading' | 'ready' | 'unknown' = 'ready', readFailed = false) =>
+  buildEngagementChips({ connected, reconnect: [], listState, readFailed });
+
+describe('UAT-05 registry facts behind the chips', () => {
   it('the canonical registry includes YouTube and Reddit (guards the premise of the next tests)', () => {
     expect(ENGAGEMENT_PLATFORMS).toEqual(expect.arrayContaining(['linkedin', 'youtube', 'reddit', 'tiktok', 'pinterest']));
   });
@@ -18,65 +26,42 @@ describe('UAT-05 buildEngagementTabPlatforms', () => {
     expect(normalised.length).toBeGreaterThan(0);
     expect([...INBOX_CAPABLE_PLATFORMS].sort()).toEqual(normalised);
   });
-  // G-UAT-D1 D-W1 (owner): an inbox platform without a recorded successful operation carries the caveat badge.
-  it('YouTube and Reddit get "not connected, not yet verified" tabs; LinkedIn alone feeds the Connect notice', () => {
-    const { slugs, state, connectable } = buildEngagementTabPlatforms({ connected: ['facebook', 'instagram', 'twitter', 'pinterest'], reconnect: [], readFailed: false });
-    expect(slugs).toEqual(expect.arrayContaining(['youtube', 'reddit', 'linkedin']));
-    expect(state.youtube).toBe('unverified_not_connected');
-    expect(state.reddit).toBe('unverified_not_connected');
-    expect(state.linkedin).toBe('not_connected');
-    // the page's Connect notice takes exactly the 'not_connected' tabs (InboxDashboard): YouTube / Reddit get no action
-    expect(Object.keys(state).filter((k) => state[k] === 'not_connected')).toEqual(['linkedin']);
-    expect(connectable).toEqual(['linkedin']);
-    // connected inbox platforms without evidence carry the caveat; Pinterest stays "no inbox"
-    expect(state.facebook).toBe('not_yet_verified');
-    expect(state.twitter).toBe('not_yet_verified');
-    expect(state.pinterest).toBe('connected_no_inbox');
+});
+
+describe('UAT-05 rules on the chip row', () => {
+  it('D4: unconnected YouTube / Reddit get no chip; only LinkedIn is kept (with its dot)', () => {
+    const c = chips(['facebook', 'instagram', 'twitter']);
+    expect(c.map((x) => x.slug)).toEqual(['linkedin', 'twitter', 'facebook', 'instagram']);
+    expect(c[0].attention?.reason).toBe('not_connected');
   });
-  it('TikTok (no verified inbox action, not configured) gets NO tab unless an account is connected', () => {
-    expect(buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: false }).slugs).not.toContain('tiktok');
-    const withTikTok = buildEngagementTabPlatforms({ connected: ['tiktok'], reconnect: [], readFailed: false });
-    expect(withTikTok.state.tiktok).toBe('connected_no_inbox');
+  it('D3: TikTok, Pinterest, Threads connected -> no chip', () => {
+    expect(chips(['tiktok', 'pinterest', 'threads', 'linkedin']).map((x) => x.slug)).toEqual(['linkedin']);
   });
-  it('a connected platform outside the registry (Pinterest, real Threads) keeps its tab, labelled no-inbox', () => {
-    const { slugs, state } = buildEngagementTabPlatforms({ connected: ['pinterest', 'threads'], reconnect: [], readFailed: false });
-    expect(slugs).toEqual(expect.arrayContaining(['pinterest', 'threads']));
-    expect(state.pinterest).toBe('connected_no_inbox');
-    expect(state.threads).toBe('connected_no_inbox');
+  it.each(['loading', 'unknown'] as const)('listState %s -> LinkedIn chip only, no "not connected" dot', (listState) => {
+    const c = chips([], listState);
+    expect(c.map((x) => x.slug)).toEqual(['linkedin']);
+    expect(c[0].attention).toBeNull();
   });
-  it.each(['loading', 'unknown'] as const)('listState %s (not read yet / unreadable) -> NO "not connected" badge, no registry tabs', (listState) => {
-    const { slugs, state } = buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: false, listState });
-    expect(slugs).toEqual(['linkedin']);
-    expect(state).toEqual({});
+  it('CONTROL: a SUCCESSFUL empty read flags LinkedIn as not connected', () => {
+    expect(chips([])[0].attention?.reason).toBe('not_connected');
   });
-  it('CONTROL: a SUCCESSFUL empty read (listState ready) does show "not connected" and the registry tabs', () => {
-    const { state } = buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: false, listState: 'ready' });
-    expect(state.linkedin).toBe('not_connected');
-    expect(state.youtube).toBe('unverified_not_connected');
-    expect(state.reddit).toBe('unverified_not_connected');
-  });
-  it('CONTROL: a failed read labels nothing "not connected" and adds no registry tabs', () => {
-    const { slugs, state } = buildEngagementTabPlatforms({ connected: [], reconnect: [], readFailed: true });
-    expect(slugs).toEqual(['linkedin']);
-    expect(state).toEqual({});
+  it('CONTROL: a failed read flags nothing', () => {
+    expect(chips([], 'unknown', true)[0].attention).toBeNull();
   });
 });
 
-describe('W-1: the tabs do NOT depend on app approval (VERIFIED_ENGAGEMENT_PLATFORMS mocked EMPTY)', () => {
-  it('LinkedIn keeps its inbox; YouTube and Reddit still get their (caveated) "Not connected" tabs', () => {
+describe('W-1: the chips do NOT depend on app approval (VERIFIED_ENGAGEMENT_PLATFORMS mocked EMPTY)', () => {
+  it('connected LinkedIn and Facebook keep their chips without a dot', () => {
     jest.isolateModules(() => {
       jest.doMock('@/lib/engagementCapabilities', () => ({ ...jest.requireActual('@/lib/engagementCapabilities'), VERIFIED_ENGAGEMENT_PLATFORMS: [] }));
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const caps = require('@/lib/engagementCapabilities');
       expect(caps.VERIFIED_ENGAGEMENT_PLATFORMS).toEqual([]);           // scenario exists: the set IS empty
       // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { buildEngagementTabPlatforms: build } = require('@/lib/engagement/engagementTabPlatforms');
-      const { slugs, state } = build({ connected: ['linkedin', 'facebook'], reconnect: [], readFailed: false, listState: 'ready' });
-      expect(state.linkedin).toBeUndefined();                           // a plain, working tab - not "Connected, no inbox"
-      expect(state.facebook).toBe('not_yet_verified');                  // the caveat (D-W1), never "no inbox"
-      expect(slugs).toEqual(expect.arrayContaining(['youtube', 'reddit']));
-      expect(state.youtube).toBe('unverified_not_connected');
-      expect(state.reddit).toBe('unverified_not_connected');
+      const { buildEngagementChips: build } = require('@/lib/engagement/engagementChips');
+      const c = build({ connected: ['linkedin', 'facebook'], reconnect: [], readFailed: false, listState: 'ready' });
+      expect(c.map((x: { slug: string }) => x.slug)).toEqual(['linkedin', 'facebook']);
+      expect(c.every((x: { attention: unknown }) => x.attention === null)).toBe(true);
     });
   });
 });
