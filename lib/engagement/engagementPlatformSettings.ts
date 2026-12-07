@@ -26,6 +26,16 @@ export function engagementSettingsHref(platform: string, anchor?: string): strin
   return `/settings/integrations/${URL_NAME[slug] ?? slug}${anchor ? `#${anchor}` : ''}`;
 }
 
+/** Section anchors of the settings page (a chip's warning dot links to the section that explains it). */
+export const ENGAGEMENT_SETTINGS_ANCHORS = Object.freeze({
+  connection: 'connection',
+  extension: 'browser-extension',
+  officialCheck: 'official-api-check',
+  readiness: 'readiness',
+  browserAssist: 'browser-assist',
+  diagnostics: 'diagnostics',
+});
+
 /** Where an account is actually connected / reconnected (OAuth). The settings page links there; it never duplicates it. */
 export const SOCIAL_ACCOUNTS_HREF = '/social-platforms';
 

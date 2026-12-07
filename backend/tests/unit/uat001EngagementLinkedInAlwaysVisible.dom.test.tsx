@@ -5,16 +5,13 @@
  *   - LinkedIn ALWAYS has an Engagement Center tab - connected, needing reconnection, or not connected - and a tab
  *     that is not a working connection carries a visible badge; connected platforms are unlabelled (CONTROL);
  *   - when the platform read failed, LinkedIn is not mislabelled "not connected" (state unknown);
- *   - the header shows a "not connected" notice with a Connect link;
+ *   - the header shows LinkedIn's chip with a warning dot to LinkedIn settings (was a "not connected" notice; redesign D2);
  *   - the pairing panel gives step-by-step guidance per state, and a timed-out Connect says what to do.
  */
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
-jest.mock('@/components/engagement/LinkedInOperationsPanel', () => ({ LinkedInOperationsPanel: () => null }));
-jest.mock('@/components/engagement/BrowserOperationsPanel', () => ({ BrowserOperationsPanel: () => null }));
-jest.mock('@/components/engagement/PlatformHealthStrip', () => ({ PlatformHealthStrip: () => null }));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { buildEngagementTabPlatforms } = require('../../../lib/engagement/engagementTabPlatforms');
@@ -65,30 +62,26 @@ describe('PlatformTabs connection badge', () => {
   });
 });
 
-describe('InboxHeader not-connected notice', () => {
-  const header = (notConnectedPlatforms: string[]) => render(
+describe('InboxHeader: a not-connected LinkedIn keeps its chip with a warning dot (Engagement redesign D2)', () => {
+  // The "not connected" notice became the chip's dot, linking to LinkedIn settings (which links on to /social-platforms).
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { buildEngagementChips } = require('../../../lib/engagement/engagementChips');
+  const header = (connected: string[]) => render(
     <InboxHeader
-      queueStats={{ activeQueueFilter: 'Needs Response', actionableThreads: 0, connectedPlatformsCount: 0, visibleThreadCount: 0, refreshDisabled: false }}
-      platformConnections={{ reconnectPlatforms: [], notConnectedPlatforms, error: null, onRetry: jest.fn() }}
-      browserAssist={{
-        enabled: false, hasLinkedInConnection: false,
-        extensionPanel: { loading: false, error: null, authenticated: false, platforms: [], onRefresh: jest.fn(), onTogglePlatform: jest.fn(), onConnect: jest.fn() },
-        linkedinPanel: {} as any, browserOpsPanel: {} as any,
-      }}
-      platformTabs={{ counts: {}, selectedPlatform: 'all', onSelectPlatform: jest.fn(), platforms: ['linkedin'] }}
-      platformHealth={{ platforms: [], selectedPlatform: 'all' } as any}
-      onRefreshWorkspace={jest.fn()}
-      onSetQueueFilter={jest.fn()}
+      chips={buildEngagementChips({ connected, reconnect: [], listState: 'ready', readFailed: false })}
+      counts={{ all: { messages: 0, reactions: 0 }, byPlatform: {} }}
+      selectedPlatform="all" onSelectPlatform={jest.fn()}
+      platformsReadError={null} onRetryPlatforms={jest.fn()} refreshDisabled={false} onRefresh={jest.fn()}
     />,
   );
-  test('LinkedIn not connected: notice with a Connect link to /social-platforms', () => {
-    header(['linkedin']);
-    expect(screen.getByTestId('platform-not-connected')).toHaveTextContent('LinkedIn is not connected for this company');
-    expect(screen.getByRole('link', { name: 'Connect' })).toHaveAttribute('href', '/social-platforms');
-  });
-  test('CONTROL: nothing not-connected renders no notice', () => {
+  test('LinkedIn not connected: chip + dot linking to LinkedIn settings', () => {
     header([]);
-    expect(screen.queryByTestId('platform-not-connected')).not.toBeInTheDocument();
+    expect(screen.getByTestId('chip-linkedin')).toBeInTheDocument();
+    expect(screen.getByTestId('chip-attention-linkedin')).toHaveAttribute('href', '/settings/integrations/linkedin#connection');
+  });
+  test('CONTROL: connected LinkedIn has no dot', () => {
+    header(['linkedin']);
+    expect(screen.queryByTestId('chip-attention-linkedin')).not.toBeInTheDocument();
   });
 });
 

@@ -75,30 +75,25 @@ function renderWith(auth: unknown) {
   render(<InboxDashboard organizationId={COMPANY} />);
   const last = headerProps[headerProps.length - 1];
   if (!last) throw new Error('InboxHeader was not rendered - the double set-up is incomplete');
-  return { ba: last.browserAssist, reply: replyDeps[replyDeps.length - 1], orch: orchestratorDeps[orchestratorDeps.length - 1] };
+  const linkedInChip = (last.chips as Array<{ slug: string; attention: { reason: string } | null }>).find((c) => c.slug === 'linkedin');
+  return { linkedInDot: linkedInChip?.attention?.reason ?? null, reply: replyDeps[replyDeps.length - 1], orch: orchestratorDeps[orchestratorDeps.length - 1] };
 }
 
-describe('InboxDashboard hands the panels "signed in for THIS company", not "signed in anywhere"', () => {
-  it('another company: extension panel not authenticated + signedInForOtherCompany; LinkedIn + browser-ops not authenticated', () => {
-    const { ba } = renderWith({ isAuthenticated: true, orgId: OTHER });
-    expect(ba.extensionPanel.authenticated).toBe(false);
-    expect(ba.extensionPanel.signedInForOtherCompany).toBe(true);
-    expect(ba.linkedinPanel.extensionAuthenticated).toBe(false);
-    expect(ba.linkedinPanel.extensionSignedInForOtherCompany).toBe(true);
-    expect(ba.browserOpsPanel.authenticated).toBe(false);
+// Engagement redesign C8: the extension panels left /engagement (they are on /settings/integrations/linkedin, where
+// engagementPlatformSettingsC4C7 pins "signed in for THIS company"). On /engagement the same answer drives the LinkedIn
+// chip's warning dot.
+describe('InboxDashboard: the LinkedIn chip dot reads "signed in for THIS company", not "signed in anywhere"', () => {
+  it('another company: the LinkedIn chip carries the extension dot', () => {
+    const { linkedInDot } = renderWith({ isAuthenticated: true, orgId: OTHER });
+    expect(linkedInDot).toBe('extension_not_connected');
   });
-  it('CONTROL: this company -> authenticated everywhere, not "another company"', () => {
-    const { ba } = renderWith({ isAuthenticated: true, orgId: COMPANY });
-    expect(ba.extensionPanel.authenticated).toBe(true);
-    expect(ba.extensionPanel.signedInForOtherCompany).toBe(false);
-    expect(ba.linkedinPanel.extensionAuthenticated).toBe(true);
-    expect(ba.linkedinPanel.extensionSignedInForOtherCompany).toBe(false);
-    expect(ba.browserOpsPanel.authenticated).toBe(true);
+  it('CONTROL: this company -> no dot', () => {
+    const { linkedInDot } = renderWith({ isAuthenticated: true, orgId: COMPANY });
+    expect(linkedInDot).toBeNull();
   });
-  it('CONTROL: an older build (no orgId) keeps today\'s behaviour: authenticated', () => {
-    const { ba } = renderWith({ isAuthenticated: true });
-    expect(ba.extensionPanel.authenticated).toBe(true);
-    expect(ba.extensionPanel.signedInForOtherCompany).toBe(false);
+  it('CONTROL: an older build (no orgId) keeps the old behaviour: authenticated, no dot', () => {
+    const { linkedInDot } = renderWith({ isAuthenticated: true });
+    expect(linkedInDot).toBeNull();
   });
 });
 

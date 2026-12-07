@@ -40,19 +40,13 @@ import {
   type OfficialApiCheckState,
 } from '@/lib/engagement/inboxSyncNotice';
 import {
+  ENGAGEMENT_SETTINGS_ANCHORS,
   platformConnectionStatus,
   SOCIAL_ACCOUNTS_HREF,
   type EngagementSettingsPlatform,
 } from '@/lib/engagement/engagementPlatformSettings';
 
-export const ENGAGEMENT_SETTINGS_ANCHORS = Object.freeze({
-  connection: 'connection',
-  extension: 'browser-extension',
-  officialCheck: 'official-api-check',
-  readiness: 'readiness',
-  browserAssist: 'browser-assist',
-  diagnostics: 'diagnostics',
-});
+export { ENGAGEMENT_SETTINGS_ANCHORS };
 
 export const OFFICIAL_CHECK_BUTTON_LABEL = 'Check LinkedIn post comments now';
 export const OFFICIAL_CHECK_BUSY_LABEL = 'Checking LinkedIn post comments…';

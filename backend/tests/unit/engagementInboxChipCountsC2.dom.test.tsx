@@ -97,7 +97,13 @@ const { InboxDashboard } = require('../../../components/engagement/InboxDashboar
 const ORG = '11111111-2222-4333-8444-555555555555';
 
 const last = <T,>(a: T[]) => a[a.length - 1];
-const counts = () => last(headerProps).platformTabs.counts as Record<string, { thread_count: number }>;
+// C8: the header receives the chip counts ({ messages, reactions } per platform); thread_count = messages + reactions
+const counts = () => {
+  const by = last(headerProps).counts.byPlatform as Record<string, { messages: number; reactions: number }>;
+  return Object.fromEntries(Object.entries(by).map(([k, v]) => [k, { thread_count: v.messages + v.reactions }])) as Record<string, { thread_count: number }>;
+};
+/** The Messages tab badge (rendered by InboxDashboard itself). */
+const messagesBadge = () => Number((document.querySelector('button[aria-pressed] span:last-child')?.textContent ?? 'NaN'));
 
 beforeEach(() => {
   headerProps.length = 0; listProps.length = 0; inboxFilters.length = 0; seenPosts.length = 0; seenRows = [];
@@ -113,7 +119,7 @@ afterEach(() => jest.restoreAllMocks());
 describe('C2: fetch once, filter by chip on the client, count the full lists', () => {
   it('the inbox query carries no platform, before and after a chip is selected', async () => {
     render(<InboxDashboard organizationId={ORG} />);
-    await act(async () => { last(headerProps).platformTabs.onSelectPlatform('linkedin'); });
+    await act(async () => { last(headerProps).onSelectPlatform('linkedin'); });
     expect(inboxFilters.length).toBeGreaterThan(1);
     expect(inboxFilters.every((f) => !f?.platform)).toBe(true);
   });
@@ -123,18 +129,18 @@ describe('C2: fetch once, filter by chip on the client, count the full lists', (
     await waitFor(() => expect(counts().linkedin?.thread_count).toBe(25));
     expect(counts().twitter?.thread_count).toBe(5);
     expect(counts().x).toBeUndefined();
-    expect(last(headerProps).queueStats.actionableThreads).toBe(28);
+    expect(messagesBadge()).toBe(28);
     expect(last(listProps).items).toHaveLength(10); // the displayed list is still cut to 10
   });
 
   it('selecting LinkedIn leaves the X count unchanged and filters the list on the client', async () => {
     render(<InboxDashboard organizationId={ORG} />);
-    await act(async () => { last(headerProps).platformTabs.onSelectPlatform('linkedin'); });
+    await act(async () => { last(headerProps).onSelectPlatform('linkedin'); });
     expect(counts().twitter?.thread_count).toBe(5);
     expect(counts().linkedin?.thread_count).toBe(25);
-    expect(last(headerProps).queueStats.actionableThreads).toBe(25);
+    expect(messagesBadge()).toBe(25);
     expect(last(listProps).items.every((t: any) => t.platform === 'linkedin')).toBe(true);
-    await act(async () => { last(headerProps).platformTabs.onSelectPlatform('twitter'); });
+    await act(async () => { last(headerProps).onSelectPlatform('twitter'); });
     expect(last(listProps).items.map((t: any) => t.platform).sort()).toEqual(['x', 'x', 'x']);
   });
 
