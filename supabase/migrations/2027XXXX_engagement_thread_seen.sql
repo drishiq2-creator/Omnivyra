@@ -49,11 +49,14 @@ ALTER TABLE public.engagement_thread_seen ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.engagement_thread_seen FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT, INSERT ON TABLE public.engagement_thread_seen TO service_role;
 
--- postconditions (both directions)
+-- postconditions (both directions). Supabase default privileges may auto-grant ALL on new public tables to anon,
+-- authenticated and service_role; the REVOKE above must have removed them. Checked two ways:
+--   1. has_table_privilege for PUBLIC, anon, authenticated, service_role x every table privilege;
+--   2. the relacl itself: apart from the owner, exactly {service_role SELECT, service_role INSERT}.
 DO $$
-DECLARE r text; p text;
+DECLARE r text; p text; v_extra text; v_missing text;
 BEGIN
-  FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+  FOREACH r IN ARRAY ARRAY['public', 'anon', 'authenticated'] LOOP
     FOREACH p IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'] LOOP
       IF has_table_privilege(r, 'public.engagement_thread_seen', p) THEN
         RAISE EXCEPTION 'ETS postcondition: % has % on engagement_thread_seen', r, p;
@@ -65,11 +68,30 @@ BEGIN
       RAISE EXCEPTION 'ETS postcondition: service_role lacks %', p;
     END IF;
   END LOOP;
-  FOREACH p IN ARRAY ARRAY['UPDATE', 'DELETE', 'TRUNCATE'] LOOP
+  FOREACH p IN ARRAY ARRAY['UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'] LOOP
     IF has_table_privilege('service_role', 'public.engagement_thread_seen', p) THEN
-      RAISE EXCEPTION 'ETS postcondition: service_role has % (first_seen_at must be write-once)', p;
+      RAISE EXCEPTION 'ETS postcondition: service_role has % (only SELECT + INSERT; first_seen_at is write-once)', p;
     END IF;
   END LOOP;
+
+  WITH acl AS (
+    SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee, a.privilege_type
+      FROM pg_class c, aclexplode(c.relacl) a
+     WHERE c.oid = 'public.engagement_thread_seen'::regclass
+       AND a.grantee <> c.relowner
+  ), want(grantee, privilege_type) AS (
+    VALUES ('service_role', 'SELECT'), ('service_role', 'INSERT')
+  )
+  SELECT (SELECT string_agg(grantee || ':' || privilege_type, ', ') FROM (SELECT * FROM acl EXCEPT SELECT * FROM want) x),
+         (SELECT string_agg(grantee || ':' || privilege_type, ', ') FROM (SELECT * FROM want EXCEPT SELECT * FROM acl) y)
+    INTO v_extra, v_missing;
+  IF v_extra IS NOT NULL THEN
+    RAISE EXCEPTION 'ETS postcondition: unexpected grants in relacl: %', v_extra;
+  END IF;
+  IF v_missing IS NOT NULL THEN
+    RAISE EXCEPTION 'ETS postcondition: missing grants in relacl: %', v_missing;
+  END IF;
+
   IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.engagement_thread_seen'::regclass) THEN
     RAISE EXCEPTION 'ETS postcondition: RLS is not enabled';
   END IF;
