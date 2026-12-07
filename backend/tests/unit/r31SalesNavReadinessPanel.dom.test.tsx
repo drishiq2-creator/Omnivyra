@@ -98,12 +98,24 @@ describe('SalesNavReadinessPanel under the legal stop', () => {
     expect(screen.getByTestId('readiness-membership')).toHaveTextContent('Company Admin');
   });
 
-  it('a failed pairing is an alert, and nothing reports signed in', async () => {
+  // 2026-12-07 (1C): "Is it installed?" only when the extension ALSO does not answer the status read; a failed pairing
+  // with an answering extension is a failed sign-in. Either way it is an alert and nothing reports signed in.
+  it('a failed pairing is an alert, and nothing reports signed in (the extension answers: "couldn\'t sign in")', async () => {
     const pair = jest.fn(async () => { throw new Error('timeout'); });
     render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={async () => ext(null, false)} pair={pair} />);
     fireEvent.click(await screen.findByTestId('readiness-pair'));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Is it installed');
+    expect(await screen.findByRole('alert')).toHaveTextContent("couldn't sign in. Please try again.");
+    expect(screen.getByRole('alert')).not.toHaveTextContent('Is it installed');
     expect(tone('pairing')).toBe('action');
+  });
+
+  it('a failed pairing whose status read then gets NO answer says "Is it installed?"', async () => {
+    const pair = jest.fn(async () => { throw new Error('timeout'); });
+    const probe = jest.fn().mockResolvedValueOnce(ext(null, false)).mockResolvedValue({ detected: false });
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={STOP_READINESS} bound={false} probe={probe} pair={pair} retryDelaysMs={[1]} />);
+    fireEvent.click(await screen.findByTestId('readiness-pair'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Is it installed');
+    expect(screen.queryByText(/Reported by extension/)).toBeNull();
   });
 
   it('review I-2: an extension that answers but cannot report its state is "couldn\'t check" - never "not signed in", no sign-in offered', async () => {

@@ -61,7 +61,10 @@ describe('the hook uses both (source pin)', () => {
   const src = readFileSync('hooks/useExtensionBridge.ts', 'utf8');
   it('redeemWithClaimCode posts the addressed message and waits for the addressed reply', () => {
     expect(src).toMatch(/window\.postMessage\(buildClaimCodeMessage\(claimCode, product\)/);
-    expect(src).toMatch(/'OMNIVYRA_CLAIM_CODE_RESULT',\s*AUTH_RESPONSE_TIMEOUT_MS,\s*product,/);
+    // 2026-12-07 (1C): the wait is a parameter; its default stays the legacy 15 s (the engagement path is unchanged)
+    expect(src).toMatch(/redeemWithClaimCode\(claimCode: string, product\?: ExtensionProduct, timeoutMs: number = AUTH_RESPONSE_TIMEOUT_MS\)/);
+    expect(src).toMatch(/'OMNIVYRA_CLAIM_CODE_RESULT',\s*timeoutMs,\s*product,/);
+    expect(src).toMatch(/const AUTH_RESPONSE_TIMEOUT_MS = 15000;/);
     expect(src).toMatch(/isReplyFor\(event\.data, responseType, product\)/);
   });
 });

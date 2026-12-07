@@ -42,6 +42,8 @@ jest.mock('../../db/writeOwner', () => ({
         if (kind === 'eq') return r[col] === val;
         if (kind === 'is') return (r[col] ?? null) === val;
         if (kind === 'in') return Array.isArray(val) && (val as unknown[]).includes(r[col] ?? null);
+        // CT/G (2026-12-06): the governance readers widen a phone target to a SQL LIKE pattern ('%' = any run).
+        if (kind === 'like') return new RegExp(`^${String(val).split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, (m) => `\\${m}`)).join('.*')}$`).test(String(r[col] ?? ''));
         return true;
       });
 
@@ -86,6 +88,7 @@ jest.mock('../../db/writeOwner', () => ({
       eq: (c: string, v: unknown) => { st.filters.push(['eq', c, v]); return b; },
       is: (c: string, v: unknown) => { st.filters.push(['is', c, v]); return b; },
       in: (c: string, v: unknown) => { st.filters.push(['in', c, v]); return b; },
+      like: (c: string, v: unknown) => { st.filters.push(['like', c, v]); return b; },
       order: () => b,
       limit: () => exec('many'),
       maybeSingle: () => exec('maybe'),

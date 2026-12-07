@@ -111,7 +111,9 @@ describe('unmapped columns are reported, not dropped', () => {
   it('the runtime vocabulary is exactly the declared field set', () => {
     // 30: PI-LDB carries `description` end to end (manualAdapter key set).
     // 34: G-2 (2026-12-03) adds the four strict yes/no contact-restriction fields.
-    expect(MANUAL_INPUT_FIELDS).toHaveLength(34);
+    // 35: owner phone feature (2026-12-06) adds phoneCountryCode (combined into phone, never stored alone).
+    expect(MANUAL_INPUT_FIELDS).toHaveLength(35);
+    expect(MANUAL_INPUT_FIELDS).toContain('phoneCountryCode');
     expect(MANUAL_INPUT_FIELDS).toContain('description');
     for (const f of ['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn']) expect(MANUAL_INPUT_FIELDS).toContain(f);
     expect(unmappedManualFields(Object.fromEntries(MANUAL_INPUT_FIELDS.map((f) => [f, 'x'])))).toEqual([]);
