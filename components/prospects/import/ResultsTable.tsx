@@ -107,6 +107,9 @@ export default function ResultsTable({
 
   // Sent records with no outcome at all (the run stopped, or a chunk was refused before them).
   const notAttempted = counts ? Math.max(0, counts.sent - succeeded - failed - unknownCount) : 0;
+  // Overlapping sub-counts of the imported rows, from the per-record outcomes (never added to the total).
+  const importedWithDuplicates = outcomes.filter((o) => o?.ok && ((o.duplicatesParked ?? 0) > 0 || (o.duplicatesAlreadyOpen ?? 0) > 0)).length;
+  const importedSuppressed = outcomes.filter((o) => o?.ok && ((o.suppressionsRecorded ?? 0) + (o.suppressionsPreserved ?? 0)) > 0).length;
 
   // The fail-open projection gap: imported, but not in the Lead Database.
   // `needsAttention` is the shared predicate, so the screen and the server
@@ -169,6 +172,13 @@ export default function ResultsTable({
             {unknownCount > 0 ? ` + ${unknownCount.toLocaleString()} outcome unknown` : ''}
             {notAttempted > 0 ? ` + ${notAttempted.toLocaleString()} not attempted` : ''}
             {' + '}{counts.withheld.toLocaleString()} not sent
+          </p>
+        ) : null}
+        {counts ? (
+          <p className="mt-1 text-xs text-gray-600" data-testid="results-overlaps">
+            Of the {succeeded.toLocaleString()} imported: {(tally.updated + tally.unchanged).toLocaleString()} matched existing
+            prospects · {importedWithDuplicates.toLocaleString()} with possible duplicates parked for review ·{' '}
+            {importedSuppressed.toLocaleString()} with a do-not-contact restriction recorded or kept (stored, never contacted).
           </p>
         ) : null}
 

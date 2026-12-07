@@ -91,7 +91,7 @@ const ALLOWED = [
 const confident = (sourceField: string, key: string, transformation = 'trim') => ({
   sourceField,
   status: 'high_confidence_suggestion',
-  candidate: { target: key, entity: 'contact', score: 0.95, evidence: [], dataTypeCompatibility: 'compatible', transformation },
+  candidate: { target: key, entity: 'contact', score: 0.95, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation },
   alternatives: [],
   ambiguity: null,
   reasoning: 'r',

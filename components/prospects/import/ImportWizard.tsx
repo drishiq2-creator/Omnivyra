@@ -67,6 +67,7 @@ import ResultsTable from './ResultsTable';
 import ImportFileSummary, { type ImportStage } from './ImportFileSummary';
 import { importRowCounts } from '@/lib/prospects/import/importRowCounts';
 import { newImportBatchRef, sanitizeImportFileName } from '@/lib/prospects/import/importFileReference';
+import { columnConfidence, type ColumnConfidence } from '@/lib/prospects/import/mappingConfidence';
 
 const SOURCE = 'csv';
 
@@ -105,6 +106,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
 
   const [phase, setPhase] = useState<Phase>('choose');
   const [fileName, setFileName] = useState('');
+  const [fileSize, setFileSize] = useState(0);
   const [samples, setSamples] = useState<Record<string, string[]>>({});
   const [proposal, setProposal] = useState<MappingProposalResponse | null>(null);
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
@@ -125,6 +127,13 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
    * reads only schemaFingerprint / profileId / fields).
    */
   const [notOptOut, setNotOptOut] = useState<Record<string, true>>({});
+
+  /**
+   * Owner brief 2026-12-07: a governance (restriction) column's meaning, scope and value interpretation are
+   * confirmed EXPLICITLY, per column and per destination (column -> the restriction it was confirmed for).
+   * Never seeded, never carried to another file, never implied by a confidence.
+   */
+  const [governanceConfirmed, setGovernanceConfirmed] = useState<Record<string, string>>({});
 
   const [rememberMapping, setRememberMapping] = useState(false);
   const [profileSaveNote, setProfileSaveNote] = useState<string | null>(null);
@@ -157,14 +166,18 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
   const seedDecisions = useCallback((response: MappingProposalResponse): Record<string, Decision> => {
     const seeded: Record<string, Decision> = {};
     for (const p of response.proposals) {
-      // A column the engine will not decide starts UNANSWERED and ignored, so
-      // nothing is silently applied on the tenant's behalf. A confident
-      // suggestion is pre-selected but still fully editable.
-      const autoApplied =
-        p.status === 'approved_profile_match' || p.status === 'high_confidence_suggestion';
+      // Owner brief 2026-12-07 - AI maps, the user reviews, by evidence-based band (mappingConfidence.ts):
+      //   GREEN (not governance) -> applied, no confirmation required, still editable;
+      //   AMBER                  -> pre-selected, UNANSWERED until confirmed or corrected;
+      //   governance             -> a suggested restriction is pre-selected, NEVER answered: confirm meaning;
+      //   RED / review / none    -> nothing selected; RED and review need an explicit decision.
+      const c = columnConfidence(p);
+      const suggestion = p.candidate?.target ?? null;
+      const green = c.band === 'green' && !c.governance;
+      const preselect = suggestion !== null && (green || c.band === 'amber' || (c.governance && isContactPreferenceField(suggestion)));
       seeded[p.sourceField] = {
-        target: autoApplied && p.candidate ? p.candidate.target : null,
-        answered: autoApplied,
+        target: preselect ? suggestion : null,
+        answered: green,
         keepAsNote: false,
       };
     }
@@ -237,12 +250,14 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       parsedRef.current = result.parsed;
       importBatchRefRef.current = newImportBatchRef();
       setFileName(result.fileName);
+      setFileSize(result.fileSize);
       setSamples(result.samples);
       setOutcomes([]);
       setTransportError(null);
       setAborted(false);
       setProfileSaveNote(null);
       setNotOptOut({});
+      setGovernanceConfirmed({});
       void propose(result.parsed.headers, result.samples, false);
     },
     [propose],
@@ -261,6 +276,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       [sourceField]: {
         target,
         answered: true,
+        byUser: true,
         // Choosing a destination makes "keep as a note" meaningless.
         keepAsNote: target === null ? (d[sourceField]?.keepAsNote ?? false) : false,
       },
@@ -273,6 +289,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       [sourceField]: {
         target: d[sourceField]?.target ?? null,
         answered: d[sourceField]?.answered ?? true,
+        byUser: true,
         keepAsNote: keep,
       },
     }));
@@ -324,13 +341,60 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
     return map;
   }, [applied]);
 
-  const unansweredCount = useMemo(
-    () =>
-      (proposal?.proposals ?? []).filter(
-        (p) => p.ambiguity !== null && decisions[p.sourceField]?.answered !== true,
-      ).length,
-    [proposal, decisions],
-  );
+  /** Evidence-based confidence of each column's suggestion; governance judged on the CURRENT destination too. */
+  const confidences = useMemo(() => {
+    const out: Record<string, ColumnConfidence> = {};
+    for (const p of proposal?.proposals ?? []) out[p.sourceField] = columnConfidence(p, decisions[p.sourceField]?.target ?? null);
+    return out;
+  }, [proposal, decisions]);
+
+  /** Columns whose band or governance requires a decision the tenant has not yet given. */
+  const undecidedColumns = useMemo(() => {
+    const out: string[] = [];
+    for (const p of proposal?.proposals ?? []) {
+      const c = confidences[p.sourceField];
+      const d = decisions[p.sourceField];
+      if (!c?.requiresDecision) continue;
+      const target = d?.target ?? null;
+      const decided = c.governance
+        ? target !== null && isContactPreferenceField(target)
+          ? governanceConfirmed[p.sourceField] === target
+          : d?.answered === true
+        : d?.answered === true;
+      if (!decided) out.push(p.sourceField);
+    }
+    return out;
+  }, [proposal, decisions, confidences, governanceConfirmed]);
+  const unansweredCount = undecidedColumns.length;
+
+  /**
+   * Owner brief §6 - THE confirmation state, one per column, used by every surface (row, counts, filters,
+   * summary, Continue). `decidedByUser`: the tenant's own decision is in force (for a restriction: its meaning
+   * confirmed for the CURRENT destination). `needsAction`: the band / governance still requires them.
+   */
+  const columnStates = useMemo(() => {
+    const undecided = new Set(undecidedColumns);
+    const out: Record<string, { decidedByUser: boolean; needsAction: boolean }> = {};
+    for (const p of proposal?.proposals ?? []) {
+      const c = confidences[p.sourceField];
+      const d = decisions[p.sourceField];
+      const target = d?.target ?? null;
+      const decidedByUser = c?.governance
+        ? target !== null && isContactPreferenceField(target) && governanceConfirmed[p.sourceField] === target
+        : d?.byUser === true;
+      out[p.sourceField] = { decidedByUser, needsAction: undecided.has(p.sourceField) };
+    }
+    return out;
+  }, [proposal, decisions, confidences, governanceConfirmed, undecidedColumns]);
+
+  const setColumnGovernanceConfirmed = useCallback((sourceField: string, target: string | null) => {
+    setGovernanceConfirmed((current) => {
+      const next = { ...current };
+      if (target !== null) next[sourceField] = target;
+      else delete next[sourceField];
+      return next;
+    });
+  }, []);
 
   const parsed = parsedRef.current;
   const fileIsImportable = parsed?.importable ?? false;
@@ -385,13 +449,11 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
   /** Owner UAT 2: columns still needing a decision or blocking the import (each column once). */
   const unresolvedCount = useMemo(() => {
     const columns = new Set<string>();
-    for (const p of proposal?.proposals ?? []) {
-      if (p.ambiguity !== null && decisions[p.sourceField]?.answered !== true) columns.add(p.sourceField);
-    }
+    for (const field of undecidedColumns) columns.add(field);
     for (const b of optOutBlocks) columns.add(b.sourceField);
     for (const field of Object.keys(blockedByColumn)) columns.add(field);
     return columns.size;
-  }, [proposal, decisions, optOutBlocks, blockedByColumn]);
+  }, [undecidedColumns, optOutBlocks, blockedByColumn]);
 
   const canContinue =
     fileIsImportable &&
@@ -576,8 +638,10 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
     rowNumbersRef.current = [];
     setUnknownCount(0);
     setNotOptOut({});
+    setGovernanceConfirmed({});
     setPhase('choose');
     setFileName('');
+    setFileSize(0);
     setSamples({});
     setProposal(null);
     setDecisions({});
@@ -642,8 +706,12 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
     );
   }
 
+  // Owner brief §9 stages. The mapping page also holds the validation forecast and the preview: while any column
+  // still needs a decision the stage is Mapping; once none does, validation has run and the tenant is previewing.
   const summaryStage: ImportStage =
-    phase === 'results' ? 'results' : phase === 'confirm' ? (running ? 'running' : 'confirm') : 'map';
+    phase === 'results' ? 'results'
+      : phase === 'confirm' ? (running ? 'running' : 'confirm')
+        : unresolvedCount > 0 ? 'map' : 'preview';
 
   return (
     <div className="space-y-6">
@@ -666,6 +734,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       {phase !== 'choose' && proposal && applied && counts ? (
         <ImportFileSummary
           fileName={fileName}
+          fileSize={fileSize}
           columnCount={parsed?.headers.length ?? proposal.proposals.length}
           excludedRows={parsed?.excludedRows ?? 0}
           companyName={companyName}
@@ -695,6 +764,10 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
           notOptOutColumns={confirmedNotOptOut}
           onConfirmNotOptOut={setColumnNotOptOut}
           rowIssues={applied.rowIssues}
+          confidences={confidences}
+          governanceConfirmed={governanceConfirmed}
+          onGovernanceConfirm={setColumnGovernanceConfirmed}
+          columnStates={columnStates}
           reproposing={reproposing}
           onDecision={setDecision}
           onKeepAsNote={setKeepAsNote}

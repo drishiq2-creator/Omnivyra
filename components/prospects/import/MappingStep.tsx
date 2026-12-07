@@ -21,19 +21,19 @@
  * reported from evidence rather than assumed from the fact that we asked.
  */
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { RefreshCw, Sparkles, Terminal } from 'lucide-react';
 import { describeRowIssue, type ColumnOutcome, type RowIssue } from '@/lib/prospects/import/applyMapping';
 import type { ContactPreferenceBlock } from '@/lib/prospects/import/contactPreferenceGuard';
 import type {
   AllowedTargetView,
-  FieldMappingProposalView,
   MappingProposalResponse,
 } from '@/lib/prospects/import/types';
 import type { CsvDiagnostic } from '@/lib/leadIngestion/csvParser';
 import { contactPreferenceHeadingKind } from '@/lib/leadIngestion/contactPreferenceKeys';
 import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
-import AmbiguityQuestionCard from './AmbiguityQuestionCard';
+import { isContactPreferenceField } from '@/lib/leadIngestion/contactPreferenceKeys';
+import type { ColumnConfidence } from '@/lib/prospects/import/mappingConfidence';
 import MappingPreviewTable from './MappingPreviewTable';
 import MappingRow from './MappingRow';
 import ValidationSummary from './ValidationSummary';
@@ -41,12 +41,42 @@ import ValidationSummary from './ValidationSummary';
 /** How many per-row issues are listed before "and N more". */
 const ROW_ISSUES_SHOWN = 50;
 
+type Category = 'auto' | 'confirmed' | 'review' | 'unresolved' | 'notMapped';
+type Filter = 'all' | Exclude<Category, 'notMapped'> | 'governance';
+const FILTERS: ReadonlyArray<{ key: Filter; label: string }> = [
+  { key: 'all', label: 'All' },
+  { key: 'auto', label: 'Automatically mapped' },
+  { key: 'confirmed', label: 'User confirmed' },
+  { key: 'review', label: 'Review required' },
+  { key: 'unresolved', label: 'Unresolved' },
+  { key: 'governance', label: 'Governance-sensitive' },
+];
+
+export interface ColumnState {
+  decidedByUser: boolean;
+  needsAction: boolean;
+}
+
+/**
+ * Which group a column is in, from THE confirmation state (owner brief §6) and its confidence. A tenant's own
+ * decision always wins; a column still needing action is review (AMBER / governance) or unresolved (RED / no
+ * evidence); otherwise a GREEN column was mapped automatically.
+ */
+export function columnCategory(c: ColumnConfidence | undefined, state: ColumnState | undefined): Category {
+  if (state?.decidedByUser) return 'confirmed';
+  if (state?.needsAction) return !c || c.band === 'red' || c.band === 'review' || c.band === 'none' ? 'unresolved' : 'review';
+  if (c?.band === 'green') return 'auto';
+  return 'notMapped';
+}
+
 /** The tenant's effective decision for one column. */
 export interface Decision {
   target: string | null;
   /** True once the tenant has touched this column, so "unanswered" is knowable. */
   answered: boolean;
   keepAsNote: boolean;
+  /** The TENANT made this decision (vs. an automatic GREEN seed). Owner brief §6. */
+  byUser?: boolean;
 }
 
 export default function MappingStep({
@@ -67,6 +97,10 @@ export default function MappingStep({
   notOptOutColumns = [],
   onConfirmNotOptOut,
   rowIssues = [],
+  confidences = {},
+  governanceConfirmed = {},
+  columnStates = {},
+  onGovernanceConfirm,
   reproposing,
   onDecision,
   onKeepAsNote,
@@ -95,6 +129,13 @@ export default function MappingStep({
   onConfirmNotOptOut?: (sourceField: string, confirmed: boolean) => void;
   /** Per-row problems, named by file row number. */
   rowIssues?: readonly RowIssue[];
+  /** Evidence-based confidence of each column's AI suggestion (mappingConfidence.ts). */
+  confidences?: Readonly<Record<string, ColumnConfidence>>;
+  /** Governance: the restriction each column's meaning was explicitly confirmed for. */
+  governanceConfirmed?: Readonly<Record<string, string>>;
+  onGovernanceConfirm?: (sourceField: string, target: string | null) => void;
+  /** Owner brief §6: THE per-column confirmation state, from the wizard. */
+  columnStates?: Readonly<Record<string, ColumnState>>;
   reproposing: boolean;
   onDecision: (sourceField: string, target: string | null) => void;
   onKeepAsNote: (sourceField: string, keep: boolean) => void;
@@ -110,14 +151,33 @@ export default function MappingStep({
   // Owner UAT 5: an opt-out HEADING (or an exact restriction field name) can never be ignored or kept as a note -
   // the guard (contactPreferenceGuard 'heading') refuses it - so the row does not offer either. The guard itself
   // is unchanged and still refuses such a column whenever it is unmapped.
+  // Owner brief 2026-12-07: likewise for a column the AI proposes as a restriction - no Ignore that could discard one.
   const ignoreRefusedReason = (sourceField: string): string | null => {
     const kind = contactPreferenceHeadingKind(sourceField);
-    return kind === 'opt_out' || kind === 'exact'
+    const suggested = proposal.proposals.find((p) => p.sourceField === sourceField)?.candidate?.target ?? null;
+    return kind === 'opt_out' || kind === 'exact' || (suggested !== null && isContactPreferenceField(suggested))
       ? 'This looks like an opt-out column, so it cannot be ignored or kept as a note: dropping it would import people who opted out as contactable. Map it to one of the opt-out destinations.'
       : null;
   };
 
   const mappedCount = Object.values(decisions).filter((d) => d.target !== null).length;
+
+  const [filter, setFilter] = useState<Filter>('all');
+  const categoryCounts = useMemo(() => {
+    const counts: Record<Category | 'governance', number> = { auto: 0, confirmed: 0, review: 0, unresolved: 0, notMapped: 0, governance: 0 };
+    for (const p of proposal.proposals) {
+      counts[columnCategory(confidences[p.sourceField], columnStates[p.sourceField])] += 1;
+      if (confidences[p.sourceField]?.governance) counts.governance += 1;
+    }
+    return counts;
+  }, [proposal.proposals, confidences, columnStates]);
+  const visibleProposals = useMemo(
+    () => proposal.proposals.filter((p) =>
+      filter === 'all' ? true
+        : filter === 'governance' ? confidences[p.sourceField]?.governance === true
+          : columnCategory(confidences[p.sourceField], columnStates[p.sourceField]) === filter),
+    [filter, proposal.proposals, confidences, columnStates],
+  );
   const targetsByKey = useMemo(() => {
     const map = new Map<string, AllowedTargetView>();
     for (const t of proposal.allowedTargets) map.set(t.key, t);
@@ -196,98 +256,112 @@ export default function MappingStep({
         ) : null}
       </div>
 
-      {/* Questions the engine refused to guess. */}
-      {needsReview.length > 0 ? (
-        <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-          <h3 className="text-base font-semibold text-gray-900">
-            {needsReview.length} question{needsReview.length === 1 ? '' : 's'} for you
-          </h3>
-          <p className="mt-1 text-sm text-gray-600">
-            These columns could mean more than one thing. We would rather ask than guess.
-          </p>
-          <div className="mt-4 space-y-3">
-            {needsReview.map((p: FieldMappingProposalView) => {
-              const decision = decisions[p.sourceField];
-              return (
-                <div key={p.sourceField}>
-                  <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-gray-500">
-                    {p.sourceField}
-                  </p>
-                  <AmbiguityQuestionCard
-                    question={p.ambiguity!}
-                    selected={decision?.answered ? decision.target : undefined}
-                    onAnswer={(target) => onDecision(p.sourceField, target)}
-                  />
-                </div>
-              );
-            })}
+      {/* ONE compact, editable mapping table (owner brief 2026-12-07): replaces the per-question cards. */}
+      <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="mapping-review">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-gray-900">Review the mapping</h3>
+            <p className="mt-1 text-sm text-gray-600" data-testid="mapping-source-note">
+              {/* Owner brief §4: never present deterministic mappings as AI. */}
+              {proposal.aiAssisted
+                ? 'AI proposed a destination for each column; you review it.'
+                : 'AI assistance was not available for this file, so these destinations come only from column names, sample values and your saved templates - nothing here is AI-assisted.'}{' '}
+              High-confidence columns are applied and can be changed; the others need your confirmation or a decision.
+              Opt-out columns always need you to confirm what they mean.
+            </p>
           </div>
-
-          <button
-            type="button"
-            onClick={onRepropose}
-            disabled={reproposing}
-            className="mt-4 inline-flex items-center gap-2 rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            <RefreshCw
-              className={`h-4 w-4 ${reproposing ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            {reproposing ? 'Re-checking…' : 'Re-check the other columns with these answers'}
-          </button>
-          <p className="mt-1 text-xs text-gray-500">
-            Optional. Your file is not uploaded again — only the column names and a few sample
-            values are sent.
-          </p>
         </div>
-      ) : null}
 
-      {/* Every column, correctable. */}
-      <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-        <h3 className="text-base font-semibold text-gray-900">All columns</h3>
+        <p className="mt-3 text-sm text-gray-700" data-testid="mapping-category-counts">
+          {proposal.proposals.length} column{proposal.proposals.length === 1 ? '' : 's'}: {categoryCounts.auto} automatically mapped ·{' '}
+          {categoryCounts.confirmed} user confirmed · {categoryCounts.review} review required ·{' '}
+          {categoryCounts.unresolved} unresolved · {categoryCounts.notMapped} not mapped ·{' '}
+          {categoryCounts.governance} governance-sensitive
+        </p>
+
+        <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="Filter columns">
+          {FILTERS.map((f) => (
+            <button
+              key={f.key}
+              type="button"
+              aria-pressed={filter === f.key}
+              onClick={() => setFilter(f.key)}
+              className={`rounded-full border px-3 py-1 text-xs font-medium ${
+                filter === f.key ? 'border-purple-500 bg-purple-50 text-purple-800' : 'border-gray-300 text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              {f.label} ({f.key === 'all' ? proposal.proposals.length : categoryCounts[f.key]})
+            </button>
+          ))}
+        </div>
+
         <div className="mt-3 overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead>
               <tr className="border-b border-gray-200 text-xs uppercase tracking-wide text-gray-500">
-                <th scope="col" className="py-2 pr-4 font-medium">
-                  Column in your file
-                </th>
-                <th scope="col" className="w-64 py-2 pr-4 font-medium">
-                  Destination
-                </th>
-                <th scope="col" className="py-2 pr-4 font-medium">
-                  How we decided
-                </th>
+                <th scope="col" className="py-2 pr-3 font-medium">CSV column</th>
+                <th scope="col" className="py-2 pr-3 font-medium">Destination</th>
+                <th scope="col" className="py-2 pr-3 font-medium">Confidence</th>
+                <th scope="col" className="py-2 pr-3 font-medium">Your action</th>
+                <th scope="col" className="py-2 pr-3 font-medium">Why</th>
               </tr>
             </thead>
             <tbody>
-              {proposal.proposals.map((p) => {
+              {visibleProposals.map((p) => {
                 const decision = decisions[p.sourceField];
+                const target = decision?.target ?? null;
                 return (
                   <MappingRow
                     key={p.sourceField}
                     proposal={p}
                     allowedTargets={proposal.allowedTargets}
-                    selected={decision?.target ?? null}
+                    selected={target}
                     samples={samples[p.sourceField] ?? []}
                     blockedReason={blockedByColumn[p.sourceField] ?? null}
                     keepAsNote={decision?.keepAsNote ?? false}
                     ignoreRefusedReason={ignoreRefusedReason(p.sourceField)}
-                    onChange={(target) => onDecision(p.sourceField, target)}
+                    confidence={confidences[p.sourceField]}
+                    answered={decision?.answered ?? false}
+                    governanceConfirmed={target !== null && governanceConfirmed[p.sourceField] === target}
+                    decidedByUser={columnStates[p.sourceField]?.decidedByUser}
+                    needsAction={columnStates[p.sourceField]?.needsAction}
+                    onChange={(next) => onDecision(p.sourceField, next)}
                     onKeepAsNoteChange={(keep) => onKeepAsNote(p.sourceField, keep)}
+                    onConfirm={() => onDecision(p.sourceField, target)}
+                    onGovernanceConfirm={(checked) => onGovernanceConfirm?.(p.sourceField, checked ? target : null)}
                   />
                 );
               })}
             </tbody>
           </table>
+          {visibleProposals.length === 0 ? (
+            <p className="mt-3 text-sm text-gray-500">No columns in this group.</p>
+          ) : null}
         </div>
+
+        {needsReview.length > 0 ? (
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={onRepropose}
+              disabled={reproposing}
+              className="inline-flex items-center gap-2 rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <RefreshCw className={`h-4 w-4 ${reproposing ? 'animate-spin' : ''}`} aria-hidden="true" />
+              {reproposing ? 'Re-checking…' : 'Re-check the other columns with these answers'}
+            </button>
+            <p className="mt-1 text-xs text-gray-500">
+              Optional. Your file is not uploaded again — only the column names and a few sample values are sent.
+            </p>
+          </div>
+        ) : null}
 
         {collisions.length > 0 ? (
           <div className="mt-4 rounded-lg bg-amber-50 px-4 py-3 text-xs text-amber-800">
-            {collisions.map(([target, fields]) => (
-              <p key={target}>
+            {collisions.map(([collided, fields]) => (
+              <p key={collided}>
                 <strong>{fields.join(' and ')}</strong> both point at{' '}
-                {targetsByKey.get(target)?.label ?? target}. Only one value per row can be stored
+                {targetsByKey.get(collided)?.label ?? collided}. Only one value per row can be stored
                 there — ignore one, or pick a different destination.
               </p>
             ))}

@@ -13,19 +13,38 @@ import React from 'react';
 import { Building2, FileText } from 'lucide-react';
 import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 
-export type ImportStage = 'map' | 'confirm' | 'running' | 'results';
+export type ImportStage = 'map' | 'preview' | 'confirm' | 'running' | 'results';
 
-const STAGE_LABELS: Readonly<Record<ImportStage, string>> = {
-  map: 'Mapping columns',
-  confirm: 'Confirm and import',
-  running: 'Importing',
+/** Owner brief §9: Upload -> Mapping -> Validation -> Preview -> Confirmation -> Results. */
+const STEPS = ['Upload', 'Mapping', 'Validation', 'Preview', 'Confirmation', 'Results'] as const;
+const CURRENT_STEP: Readonly<Record<ImportStage, (typeof STEPS)[number]>> = {
+  map: 'Mapping',
+  preview: 'Preview',
+  confirm: 'Confirmation',
+  running: 'Confirmation',
   results: 'Results',
 };
+const STAGE_LABELS: Readonly<Record<ImportStage, string>> = {
+  map: 'Mapping',
+  preview: 'Preview',
+  confirm: 'Confirmation',
+  running: 'Confirmation - importing',
+  results: 'Results',
+};
+
+/** Bytes as a person reads them. */
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const plural = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 export default function ImportFileSummary({
   fileName,
+  fileSize = 0,
   columnCount,
   excludedRows = 0,
   companyName,
@@ -35,6 +54,8 @@ export default function ImportFileSummary({
   onChangeFile,
 }: {
   fileName: string;
+  /** The original file's size in bytes. */
+  fileSize?: number;
   columnCount: number;
   /** Rows the file check left out before mapping (more values than headings). Not part of `counts`. */
   excludedRows?: number;
@@ -60,6 +81,7 @@ export default function ImportFileSummary({
             <span className="truncate" title={fileName} data-testid="summary-file-name">{fileName}</span>
           </p>
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-600">
+            <span data-testid="summary-file-size">{formatFileSize(fileSize)}</span>
             <span data-testid="summary-rows">
               {plural(counts.total, 'row', 'rows')}
               {excludedRows > 0 ? ` (+${plural(excludedRows, 'row', 'rows')} left out by the file check)` : ''}
@@ -91,6 +113,25 @@ export default function ImportFileSummary({
         </div>
       </div>
 
+      <ol className="mt-3 flex flex-wrap items-center gap-1 text-xs" aria-label="Import stages" data-testid="summary-steps">
+        {STEPS.map((step, i) => {
+          const current = STEPS.indexOf(CURRENT_STEP[stage]);
+          const state = i < current ? 'done' : i === current ? 'current' : 'todo';
+          return (
+            <li
+              key={step}
+              aria-current={state === 'current' ? 'step' : undefined}
+              className={`rounded-full px-2 py-0.5 ${
+                state === 'current' ? 'bg-purple-600 font-semibold text-white'
+                  : state === 'done' ? 'bg-purple-50 text-purple-800' : 'bg-gray-100 text-gray-500'
+              }`}
+            >
+              {state === 'done' ? '✓ ' : ''}{step}
+            </li>
+          );
+        })}
+      </ol>
+
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-gray-100 pt-3 text-xs">
         <p className="text-gray-700" data-testid="import-row-counts">
           <span className="font-semibold" data-testid="count-total">{counts.total.toLocaleString()}</span>
@@ -101,6 +142,12 @@ export default function ImportFileSummary({
           {' will be rejected + '}
           <span className="font-semibold text-amber-700" data-testid="count-withheld">{counts.withheld.toLocaleString()}</span>
           {' will not be sent'}
+        </p>
+        <p className="text-gray-600" data-testid="import-row-overlaps">
+          Of the {counts.importable.toLocaleString()} importable: {counts.suppressed.toLocaleString()} marked do-not-contact
+          (imported as suppressed) · {counts.needsReview.toLocaleString()} with values to review
+          {counts.suppressedAndNeedsReview > 0 ? ` (${counts.suppressedAndNeedsReview.toLocaleString()} in both)` : ''} ·
+          duplicates are checked during the import. A blank opt-out is never treated as consent.
         </p>
         <p
           className={unresolvedCount > 0 ? 'font-medium text-amber-700' : 'text-gray-500'}

@@ -50,6 +50,7 @@ describe('6 - importRowCounts reconciles', () => {
     const c = importRowCounts(applied);
     expect(c).toEqual({
       total: 6, importable: 2, rejected: 2, withheld: 2, withheldConflicting: 1, withheldEmpty: 1, sent: 4,
+      suppressed: 0, needsReview: 0, suppressedAndNeedsReview: 0,
     });
     expect(c.importable + c.rejected + c.withheld).toBe(c.total);
     expect(c.importable + c.rejected).toBe(applied.records.length);
@@ -71,7 +72,29 @@ describe('6 - importRowCounts reconciles', () => {
     );
     expect(importRowCounts(applied)).toEqual({
       total: 2, importable: 2, rejected: 0, withheld: 0, withheldConflicting: 0, withheldEmpty: 0, sent: 2,
+      suppressed: 0, needsReview: 0, suppressedAndNeedsReview: 0,
     });
+  });
+});
+
+describe('6 / brief §10 - overlapping sub-counts of the importable rows', () => {
+  it('a do-not-contact row is IMPORTABLE (suppressed, stored), a dropped-value row needs review, overlaps counted once', () => {
+    const applied = applyMapping(
+      {
+        headers: ['Email', 'Phone', 'Unsub'],
+        rows: [
+          ['ada@example.com', '', 'yes'],          // importable, suppressed
+          ['bob@example.com', '12', 'no'],         // importable, phone dropped -> review
+          ['cy@example.com', '12', 'Opted Out'],   // importable, both
+          ['dee@example.com', '', ''],             // importable, blank opt-out: NOT consent, not suppressed
+          ['', '', 'yes'],                         // no identity -> rejected (never counted as suppressed)
+        ],
+      },
+      { columns: [col('Email', 'email', 'lowercase_email'), { sourceField: 'Phone', target: 'phone', transformation: 'digits_only_phone', dataType: 'phone' }, col('Unsub', 'optOut')] },
+    );
+    const c = importRowCounts(applied);
+    expect(c).toMatchObject({ total: 5, importable: 4, rejected: 1, suppressed: 2, needsReview: 2, suppressedAndNeedsReview: 1 });
+    expect(c.suppressed).toBeLessThanOrEqual(c.importable);
   });
 });
 

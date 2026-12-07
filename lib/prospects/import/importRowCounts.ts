@@ -13,10 +13,17 @@
  *   withheld    rows that are NOT sent: a yes/no disagreement between two opt-out columns (never last-wins), or
  *               nothing in the row could be used
  *
+ * OVERLAPPING sub-counts of `importable` (owner brief 2026-12-07: "overlaps distinguished"), never added to the total:
+ *   suppressed   importable rows carrying an opt-out value the server reads as YES - imported as do-not-contact
+ *                (a blank or "no" is NOT consent and is never counted as anything but "no restriction from this file")
+ *   needsReview  importable rows that import with a value dropped or a phone saved as entered
+ *   suppressedAndNeedsReview  rows in both
+ * Duplicates are NOT forecast: the platform checks them during import, so the results page reports them.
+ *
  * Advisory, like every forecast in applyMapping: the server validates independently and is the authority.
  */
 
-import type { ApplyMappingResult, RowIssue } from './applyMapping';
+import { OPT_OUT_TRUE_TOKENS, type ApplyMappingResult, type RowIssue } from './applyMapping';
 
 export interface ImportRowCounts {
   total: number;
@@ -29,7 +36,21 @@ export interface ImportRowCounts {
   withheldEmpty: number;
   /** importable + rejected: the records that will be sent. */
   sent: number;
+  /** Of `importable`: imported as do-not-contact (an opt-out value read as yes). */
+  suppressed: number;
+  /** Of `importable`: imported with a value dropped / a phone saved as entered - worth a look. */
+  needsReview: number;
+  /** Of `importable`: in both of the above. */
+  suppressedAndNeedsReview: number;
 }
+
+const RESTRICTIONS = ['optOut', 'emailOptOut', 'phoneOptOut', 'consentWithdrawn'] as const;
+const TRUE_TOKENS = new Set(OPT_OUT_TRUE_TOKENS);
+const REVIEW_KINDS: ReadonlySet<RowIssue['kind']> = new Set<RowIssue['kind']>(['value_dropped', 'phone_no_code', 'phone_bad_code']);
+
+/** Same normalisation as the server's yes/no reading (applyMapping optOutClass). */
+const readsYes = (v: unknown): boolean =>
+  typeof v === 'string' && TRUE_TOKENS.has(v.trim().toLowerCase().replace(/\s+/g, ' '));
 
 /** Row issues that mean the SERVER will refuse a sent row (applyMapping's "will be rejected" forecasts). */
 const REJECTED_KINDS: ReadonlySet<RowIssue['kind']> = new Set<RowIssue['kind']>([
@@ -48,6 +69,20 @@ export function importRowCounts(
     if (issue.kind === 'opt_out_conflict') conflictRows.add(issue.row);
     else if (REJECTED_KINDS.has(issue.kind) && sentRows.has(issue.row)) rejectedRows.add(issue.row);
   }
+  const reviewRows = new Set<number>();
+  for (const issue of applied.rowIssues) if (REVIEW_KINDS.has(issue.kind)) reviewRows.add(issue.row);
+  let suppressed = 0;
+  let needsReview = 0;
+  let both = 0;
+  applied.records.forEach((record, i) => {
+    const row = applied.rowNumbers[i];
+    if (rejectedRows.has(row)) return;
+    const s = RESTRICTIONS.some((k) => readsYes(record[k]));
+    const r = reviewRows.has(row);
+    if (s) suppressed += 1;
+    if (r) needsReview += 1;
+    if (s && r) both += 1;
+  });
   const sent = applied.records.length;
   const rejected = rejectedRows.size;
   const withheldConflicting = conflictRows.size;
@@ -61,5 +96,8 @@ export function importRowCounts(
     withheldConflicting,
     withheldEmpty,
     sent,
+    suppressed,
+    needsReview,
+    suppressedAndNeedsReview: both,
   };
 }

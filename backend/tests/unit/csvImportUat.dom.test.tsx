@@ -93,7 +93,7 @@ const ALLOWED = [
 const confident = (sourceField: string, key: string, transformation = 'trim') => ({
   sourceField,
   status: 'high_confidence_suggestion',
-  candidate: { target: key, entity: 'contact', score: 0.95, evidence: [], dataTypeCompatibility: 'compatible', transformation },
+  candidate: { target: key, entity: 'contact', score: 0.95, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation },
   alternatives: [],
   ambiguity: null,
   reasoning: 'r',
@@ -127,7 +127,7 @@ const proposalFor = (proposals: unknown[]) => ({
   aiAssisted: false,
 });
 
-const fileOf = (name: string, text: string) => ({ name, type: 'text/csv', text: async () => text }) as unknown as File;
+const fileOf = (name: string, text: string) => ({ name, size: text.length, type: 'text/csv', text: async () => text }) as unknown as File;
 
 async function chooseFile(name: string, text: string) {
   await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
@@ -185,20 +185,28 @@ describe('1/2 - one persistent file summary on every step', () => {
     expect(within(summary()).getByTestId('summary-rows')).toHaveTextContent('2 rows');
     expect(within(summary()).getByTestId('summary-columns')).toHaveTextContent('3 columns');
     expect(within(summary()).getByTestId('summary-company')).toHaveTextContent(COMPANY_NAME);
-    expect(within(summary()).getByTestId('summary-stage')).toHaveTextContent('Mapping columns');
+    expect(within(summary()).getByTestId('summary-stage')).toHaveTextContent('Mapping');
+    // §9: file size and the six stages, with the current one marked
+    expect(within(summary()).getByTestId('summary-file-size')).toHaveTextContent(`${SUMMARY_FILE.length} B`);
+    expect(within(summary()).getByTestId('summary-steps')).toHaveTextContent('✓ UploadMappingValidationPreviewConfirmationResults');
+    expect(within(summary()).getByRole('listitem', { current: 'step' })).toHaveTextContent('Mapping');
     expect(within(summary()).getByTestId('summary-unresolved')).toHaveTextContent('1 column needs a decision');
     expect(continueButton()).toBeDisabled(); // the scenario: the count names a REAL blocker
 
     await act(async () => {
       fireEvent.change(destination('Unsubscribe'), { target: { value: 'optOut' } });
     });
+    // Owner brief 2026-12-07: a restriction column's meaning is confirmed explicitly, whatever the confidence.
+    await act(async () => { fireEvent.click(screen.getByRole('checkbox', { name: 'Confirm the meaning of Unsubscribe' })); });
     await waitFor(() => expect(within(summary()).getByTestId('summary-unresolved')).toHaveTextContent('No columns need a decision'));
+    // every column decided: validation has run, the tenant is previewing
+    expect(within(summary()).getByRole('listitem', { current: 'step' })).toHaveTextContent('Preview');
     expect(continueButton()).toBeEnabled();
 
     await act(async () => { fireEvent.click(continueButton()); });
     await waitFor(() => expect(screen.getByText(/Ready to import/i)).toBeInTheDocument());
     expect(within(summary()).getByTestId('summary-file-name')).toHaveTextContent('spring-leads.csv');
-    expect(within(summary()).getByTestId('summary-stage')).toHaveTextContent('Confirm and import');
+    expect(within(summary()).getByTestId('summary-stage')).toHaveTextContent('Confirmation');
 
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Import 2 records$/ })); });
     await waitFor(() => expect(screen.getByText(/Import complete/i)).toBeInTheDocument());
