@@ -50,9 +50,11 @@ export function acceptRefusalStatus(code: AcceptRefusal): number {
     case 'agreement_unavailable':
     case 'platform_selection_unresolved':
     case 'idempotency_conflict':
+    case 'already_accepted_current_version':
       return 409;
     case 'membership_unknown':
     case 'write_failed':
+    case 'acceptance_state_unreadable':
       return 503;
     default:
       // tenant_unresolved, no_user, provider_unresolved, authority_not_confirmed, legal_name_required, name_required,

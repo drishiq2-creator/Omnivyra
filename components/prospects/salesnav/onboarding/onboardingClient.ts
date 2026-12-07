@@ -143,6 +143,8 @@ export const REFUSAL_TEXT: Record<string, string> = {
   invalid_timezone: 'Please choose a valid timezone.',
   scope_not_covered: 'This agreement version does not cover the requested activities.',
   idempotency_conflict: 'This acceptance conflicts with an earlier one. Reload and check the history.',
+  already_accepted_current_version: 'Your company has already accepted this version. Reload to see the current acceptance.',
+  acceptance_state_unreadable: "We couldn't check your company's current acceptance. Nothing was recorded. Please try again.",
   not_a_member: 'You are not an active member of this company.',
   membership_unknown: 'We could not verify your membership. Please try again.',
   not_found_or_already_withdrawn: 'That acceptance is not current (already withdrawn or not found). Reload to see the history.',
