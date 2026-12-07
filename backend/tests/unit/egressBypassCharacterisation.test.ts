@@ -62,9 +62,11 @@ jest.mock('../../services/prospectIdentity/contactGovernanceRepository', () => {
 const db: Record<string, Row[]> = {};
 
 function table(name: string) {
-  const st = { op: 'select' as 'select' | 'update' | 'insert', patch: null as Row | null, eq: [] as Array<[string, unknown]>, ins: [] as Array<[string, unknown[]]> };
+  const st = { op: 'select' as 'select' | 'update' | 'insert', patch: null as Row | null, eq: [] as Array<[string, unknown]>, ins: [] as Array<[string, unknown[]]>, likes: [] as Array<[string, unknown]> };
   const rows = (): Row[] => (db[name] ??= []);
-  const match = (r: Row) => st.eq.every(([c, v]) => (v === null ? r[c] == null : r[c] === v)) && st.ins.every(([c, vs]) => vs.includes(r[c]));
+  const match = (r: Row) => st.eq.every(([c, v]) => (v === null ? r[c] == null : r[c] === v)) && st.ins.every(([c, vs]) => vs.includes(r[c]))
+    // G-S NO on b0fbc4dae: the code under test now issues LIKE (phone-shaped claim / held-marker reads) and NEQ; the double honours them.
+    && st.likes.every(([c, v]) => new RegExp(`^${String(v).split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, (m) => `\\${m}`)).join('.*')}$`).test(String(r[c] ?? '')));
   const run = async (): Promise<{ data: unknown; error: unknown; count?: number }> => {
     if (st.op === 'insert') {
       const list = Array.isArray(st.patch) ? (st.patch as Row[]) : [st.patch as Row];
@@ -94,6 +96,7 @@ function table(name: string) {
     eq: chain((c: string, v: unknown) => { st.eq.push([c, v]); }),
     is: chain((c: string, v: unknown) => { st.eq.push([c, v]); }),
     in: chain((c: string, vs: unknown[]) => { st.ins.push([c, vs]); }),
+    like: chain((c: string, v: unknown) => { st.likes.push([c, v]); }),
     single: first,
     maybeSingle: first,
     then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => run().then(res, rej),

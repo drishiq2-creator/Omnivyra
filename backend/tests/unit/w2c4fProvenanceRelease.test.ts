@@ -174,29 +174,38 @@ describe('R3-A′ — a release names the spelling the record recorded', () => {
 
 // ── 3-4. No equivalence was invented ───────────────────────────────────────
 describe('R3-A′ — phone identity for governance (CT/G 2026-12-06: one shared phone match)', () => {
-  // RETARGETED (CT/G 2026-12-06): +1555… and 1555… are now the SAME contact for governance (shared phone match), so a
-  // release named either way finds the canonical record, and R3-A' then recovers the legacy key from that record's own
-  // provenance, so BOTH stores are released and the result says complete.
-  it('5. +1555… and 1555… are one contact: a release by either spelling releases both stores', async () => {
+  // RETARGETED AGAIN (G-S NO on b0fbc4dae, BLOCKING 1): the shared phone match is for READS only. A REVOKE needs the
+  // exact stored key or proof from the record's own raw target (both sides carry an explicit country code and the
+  // full digits agree). 1555... and 07700... carry no country code, so the release is NOT applied to the +1 record:
+  // it stays in force, the READ still blocks it, and the result NAMES it (stillGovernedBy) instead of claiming done.
+  it('5. a release spelled WITHOUT a country code (1555...) does not revoke the +1555... record; it is named', async () => {
     await addSuppression({ companyId: ORG_A, channel: 'phone', target: COMPACT, reason: 'manual' });
 
     const r = await releaseSuppression(ORG_A, 'phone', NOPLUS);
 
-    expect(r.canonicalRevoked).toBe(1);
-    expect(r).toMatchObject({ legacyOutcome: 'deactivated', complete: true });
-    expect(activeLegacy()).toHaveLength(0);
+    expect(r.canonicalRevoked).toBe(0);
+    expect(r.complete).toBe(false);
+    expect(r.stillGovernedBy).toContainEqual({ channel: 'phone', governanceType: 'dnc_channel', store: 'canonical' });
+    expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(true);
+  });
+
+  it('5 CONTROL: the same number spelled WITH its country code releases both stores', async () => {
+    await addSuppression({ companyId: ORG_A, channel: 'phone', target: COMPACT, reason: 'manual' });
+
+    const r = await releaseSuppression(ORG_A, 'phone', SPACED);
+
+    expect(r).toMatchObject({ canonicalRevoked: 1, legacyOutcome: 'deactivated', complete: true });
     expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(false);
   });
 
-  // RETARGETED (CT/G 2026-12-06): NATIONAL and INTERNATIONAL spellings are now one contact (shared phone match).
-  it('6. NATIONAL and INTERNATIONAL are one contact: a release by the national spelling releases both stores', async () => {
+  it('6. a NATIONAL spelling does not revoke the INTERNATIONAL record (no country code to prove it); it is named', async () => {
     await addSuppression({ companyId: ORG_A, channel: 'phone', target: COMPACT, reason: 'manual' });
 
     const r = await releaseSuppression(ORG_A, 'phone', NATIONAL);
 
-    expect(r.canonicalRevoked).toBe(1);
-    expect(r).toMatchObject({ legacyOutcome: 'deactivated', complete: true });
-    expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(false);
+    expect(r.canonicalRevoked).toBe(0);
+    expect(r.stillGovernedBy).toContainEqual({ channel: 'phone', governanceType: 'dnc_channel', store: 'canonical' });
+    expect((await isSuppressed(ORG_A, 'phone', COMPACT)).suppressed).toBe(true);
   });
 
   it('7. only the revoked records’ OWN spellings are used — an unrelated row is untouched', async () => {

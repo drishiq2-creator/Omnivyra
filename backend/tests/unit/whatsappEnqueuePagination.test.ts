@@ -65,7 +65,11 @@ describe('enqueueBroadcast', () => {
     seed(['r5', 'r3', 'r1', 'r4', 'r2']);
     await enqueueBroadcast('b1', 'free');
     expect(mockBatches.map((b) => b.ids)).toEqual([['r1', 'r2'], ['r3', 'r4'], ['r5']]);
-    expect(mockBatches.map((b) => b.jobId)).toEqual(['wa-batch-b1-0', 'wa-batch-b1-1', 'wa-batch-b1-2']);
+    // RETARGETED (G-S NO on b0fbc4dae, BLOCKING 2a): one fresh run token per enqueue, so a re-enqueue is never
+    // deduped by BullMQ against a kept job; within a run the batch index still orders the jobs.
+    const token = /^wa-batch-b1-(.+)-0$/.exec(mockBatches[0].jobId)?.[1];
+    expect(token).toBeTruthy();
+    expect(mockBatches.map((b) => b.jobId)).toEqual([0, 1, 2].map((n) => `wa-batch-b1-${token}-${n}`));
     expect(mockBatches.map((b) => b.delay)).toEqual([0, 1000, 2000]);
   });
 
@@ -85,6 +89,28 @@ describe('enqueueBroadcast', () => {
     );
     await enqueueBroadcast('b1', 'free');
     expect(queued()).toEqual(['r1', 'r2']);
+  });
+
+  it('G-S BLOCKING 2a: a second enqueue of the same broadcast gets DIFFERENT jobIds (never a silent BullMQ dedup)', async () => {
+    seed(['r1']);
+    await enqueueBroadcast('b1', 'free');
+    fakeDb.tables.whatsapp_broadcast_recipients[0].status = 'pending';   // e.g. held, then re-enqueued
+    await enqueueBroadcast('b1', 'free');
+    expect(mockBatches).toHaveLength(2);
+    expect(mockBatches[0].jobId).not.toBe(mockBatches[1].jobId);
+  });
+
+  it('G-S BLOCKING 2b: enqueue never overwrites governance_held (only a run with no held recipient releases it)', async () => {
+    seed(['r1']);
+    fakeDb.tables.whatsapp_broadcasts[0].status = 'governance_held';
+    await enqueueBroadcast('b1', 'free');
+    expect(fakeDb.tables.whatsapp_broadcasts[0].status).toBe('governance_held');
+  });
+
+  it('CONTROL: a draft broadcast is set running by the enqueue', async () => {
+    seed(['r1']);
+    await enqueueBroadcast('b1', 'free');
+    expect(fakeDb.tables.whatsapp_broadcasts[0].status).toBe('running');
   });
 
   it('a failed recipient read fails the enqueue rather than marking a partial broadcast running', async () => {

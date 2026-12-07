@@ -20,8 +20,10 @@ import { stackoverflowAdapter } from './stackoverflowAdapter';
 import { productHuntAdapter } from './productHuntAdapter';
 import { threadsAdapter } from './threadsAdapter';
 import { tiktokAdapter } from './tiktokAdapter';
+import type { PlatformAdapterKey } from './adapterKeys';
 
-const ADAPTER_MAP: Record<string, IPlatformAdapter> = {
+// Keyed by PlatformAdapterKey: a key missing here, or one not in adapterKeys.ts, is a compile error.
+const ADAPTER_MAP: Record<PlatformAdapterKey, IPlatformAdapter> = {
   linkedin: linkedinAdapter,
   twitter: twitterAdapter,
   x: twitterAdapter,
@@ -45,7 +47,7 @@ const ADAPTER_MAP: Record<string, IPlatformAdapter> = {
 export function getPlatformAdapter(platformKey: string): IPlatformAdapter | null {
   const key = (platformKey || '').toString().trim().toLowerCase();
   const normalized = key === 'x' ? 'twitter' : key;
-  return ADAPTER_MAP[normalized] ?? null;
+  return (ADAPTER_MAP as Record<string, IPlatformAdapter>)[normalized] ?? null;
 }
 
 export {

@@ -55,14 +55,48 @@ import { sendAlert, AlertSeverity, AlertType } from '../../lib/observability/ale
  *     'governance_held' until an operator re-enqueues it (enqueueBroadcast picks up every 'pending' recipient).
  *     A later run that reads the legacy store successfully returns the broadcast to 'running'.
  */
+/**
+ * G-S NO on b0fbc4dae (BLOCKING 2) - the held state, made real. What changed against the note above:
+ *
+ *   - WHAT IS HELD: a recipient whose governance could not be READ - the legacy store (as before), the CANONICAL store
+ *     (loadTenantGovernanceRecords failed; it used to be a terminal blocked_governance), or the recipient's identity
+ *     claims (contact_point_read_failed). A store that ANSWERED and refused still blocks terminally. Nothing whose
+ *     governance was not read is ever sent: a held recipient is not claimed, so it cannot reach fetch.
+ *   - THE RE-CHECK: a held run schedules ONE delayed job (GOVERNANCE_HELD_RETRY_MS, 15 min) for exactly its held
+ *     recipients, with a FRESH jobId (wa-held-<broadcast>-<n>-<unique>), so BullMQ cannot dedup it into a no-op against
+ *     a kept failed job. next_retry_at on each held row is that job's due time. Up to GOVERNANCE_HELD_MAX_RECHECKS
+ *     re-checks (2 h); then the job FAILS visibly with a CRITICAL alert and the recipients wait for the operator action.
+ *     If the re-check cannot be scheduled, the run throws (BullMQ attempts/backoff retry the run, as before).
+ *   - STATUS: the broadcast leaves 'governance_held' only when NO recipient of it is still held (a sibling batch's
+ *     successful read no longer releases it while batch 0 is held); enqueueBroadcast never overwrites it.
+ *   - OPERATOR ACTION: retryFailed (POST /api/whatsapp/broadcasts/<id>?action=retry) re-enqueues held 'pending'
+ *     recipients as well as failed ones, with fresh jobIds, and THROWS WhatsAppNothingToRetryError when nothing was
+ *     enqueued (the route answers 400 with that message) - never a silent "retried".
+ */
 export const WHATSAPP_GOVERNANCE_HELD_STATUS = 'governance_held';
 export const GOVERNANCE_HELD_PREFIX = 'governance_held:';
-const GOVERNANCE_HELD_RETRY_MS = 15 * 60 * 1000;
+export const GOVERNANCE_HELD_RETRY_MS = 15 * 60 * 1000;
+export const GOVERNANCE_HELD_MAX_RECHECKS = 8;
+/** Recipients per re-enqueued job on the operator path (keeps the `in (...)` read of processBatch small). */
+export const RETRY_JOB_BATCH = 100;
+/** Item 8: a row still 'sending' this long after its claim is surfaced (never re-sent: it may have been sent). */
+export const STUCK_SENDING_ALERT_LIMIT = 1000;
+
+/** A unique suffix for a jobId: never reused, so BullMQ never dedups a re-enqueue into a no-op. */
+const freshJobSuffix = (): string => `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+
+export class WhatsAppNothingToRetryError extends Error {
+  readonly code = 'WHATSAPP_NOTHING_TO_RETRY';
+  constructor(readonly broadcastId: string, readonly stuckSending: number) {
+    super(`WhatsApp broadcast ${broadcastId}: nothing was enqueued - no failed (retry_count < 3) or governance-held recipients`
+      + (stuckSending > 0 ? `; ${stuckSending} recipient(s) are stuck in 'sending' and are NOT retried (they may have been sent)` : ''));
+  }
+}
 export class WhatsAppGovernanceHeldError extends Error {
   readonly code = 'WHATSAPP_GOVERNANCE_HELD';
   readonly retryable = true;
   constructor(readonly broadcastId: string, readonly held: number, readonly cause_: string) {
-    super(`WhatsApp broadcast ${broadcastId}: ${held} recipient(s) held - legacy suppression unreadable (${cause_}); retry later`);
+    super(`WhatsApp broadcast ${broadcastId}: ${held} recipient(s) held - governance unreadable (${cause_}); retry later`);
   }
 }
 
@@ -344,6 +378,10 @@ export async function enqueueBroadcast(
   }
 
   let batchIndex = 0;
+  // G-S BLOCKING 2(a): one token per enqueue RUN. A re-enqueue of the same broadcast used to reuse
+  // wa-batch-<id>-<n>; BullMQ keeps failed jobs 7 days and dedups an add with a known jobId into a no-op that still
+  // reports 'enqueued'. A double run is harmless: the pending -> sending claim lets exactly one job send a recipient.
+  const runToken = freshJobSuffix();
 
   for (let i = 0; i < pendingIds.length; i += batch_size) {
     const recipientIds = pendingIds.slice(i, i + batch_size);
@@ -354,7 +392,7 @@ export async function enqueueBroadcast(
       'wa-broadcast-batch',
       { broadcast_id: broadcastId, recipient_ids: recipientIds },
       {
-        jobId:    `wa-batch-${broadcastId}-${batchIndex}`,
+        jobId:    `wa-batch-${broadcastId}-${runToken}-${batchIndex}`,
         delay:    batchIndex * delay_ms,
         priority: 6,
         attempts: 3,
@@ -365,9 +403,11 @@ export async function enqueueBroadcast(
     batchIndex += 1;
   }
 
+  // G-S BLOCKING 2(b): never over a held broadcast - only processBatch releases it, once no recipient is held.
   await ownedDbTable('whatsapp_broadcasts')
     .update({ status: 'running', started_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-    .eq('id', broadcastId);
+    .eq('id', broadcastId)
+    .neq('status', WHATSAPP_GOVERNANCE_HELD_STATUS);
 }
 
 // ── Process a single batch (called by queue processor) ───────────────────────
@@ -375,6 +415,7 @@ export async function enqueueBroadcast(
 export async function processBatch(
   broadcastId:  string,
   recipientIds: string[],
+  opts: { heldRecheck?: number } = {},
 ): Promise<void> {
   // Launch gate (b3, 11-18) at the ONLY Meta send seam: a job queued before the flag went off sends
   // nothing; its recipients stay `pending` (the read below never runs) and the job fails loudly.
@@ -409,12 +450,19 @@ export async function processBatch(
   // (or `blocked_governance`). processBatch must be idempotent however it is
   // re-entered. retryFailed resets failed rows to `pending` before it enqueues,
   // so that path still reaches them.
+  // G-S item 8: a recipient of THIS job still 'sending' was claimed by an earlier run that never recorded the
+  // outcome (a crash, a lost update). It may have been sent, so it is NEVER re-sent; it is surfaced instead.
+  await surfaceStuckSending(broadcastId, broadcast.company_id, recipientIds);
+
   const { data: recipients } = await ownedDbTable('whatsapp_broadcast_recipients')
     .select('id, encrypted_phone, contact_name')
     .in('id', recipientIds)
     .eq('status', 'pending');
 
-  if (!recipients?.length) return;
+  if (!recipients?.length) {
+    await releaseHeldBroadcastIfClear(broadcastId, broadcast.status);
+    return;
+  }
 
   // ── W0-C. CONTACT GOVERNANCE, before any external send ───────────────────
   // This path reaches Meta Graph without ever passing the outreach dispatch
@@ -432,6 +480,25 @@ export async function processBatch(
   let sentCount = 0;
   let failedCount = 0;
   let heldCount = 0;
+  const heldIds: string[] = [];
+  const heldStages = new Set<'legacy_read' | 'canonical_read' | 'person_resolution'>();
+  const heldCauses = new Set<string>();
+  // The due time of the re-check this run will schedule (null when the re-check cap is already reached).
+  const recheckNumber = (opts.heldRecheck ?? 0) + 1;
+  const recheckAt = recheckNumber <= GOVERNANCE_HELD_MAX_RECHECKS
+    ? new Date(Date.now() + GOVERNANCE_HELD_RETRY_MS).toISOString()
+    : null;
+  /** HOLD one recipient: still 'pending' (CAS), never claimed, never sent this run. */
+  const hold = async (recipientId: string, stage: 'legacy_read' | 'canonical_read' | 'person_resolution', cause: string) => {
+    await ownedDbTable('whatsapp_broadcast_recipients')
+      .update({ error_code: null, error_message: `${GOVERNANCE_HELD_PREFIX} ${cause}`, next_retry_at: recheckAt })
+      .eq('id', recipientId)
+      .eq('status', 'pending');
+    heldIds.push(recipientId);
+    heldStages.add(stage);
+    heldCauses.add(cause);
+    heldCount++;
+  };
 
   for (const recipient of recipients) {
     const phone = decryptPhone(recipient.encrypted_phone);
@@ -464,9 +531,21 @@ export async function processBatch(
       failedCount++;
       continue;
     }
+    // G-S item 8 decision: a CANONICAL read failure is HELD like the legacy one (it used to be a terminal
+    // blocked_governance): governance that could not be read is "retry later", never "refused for ever" and never
+    // "sent". Same for an identity-claims read failure. An AMBIGUOUS or TRUNCATED claim set is an answer about the
+    // data, not an outage, and still refuses terminally.
+    if (!governance.ok) {
+      await hold(recipient.id, 'canonical_read', `canonical governance unreadable (${governance.error ?? 'unknown'})`);
+      continue;
+    }
     const owner = governance.ok
       ? await resolveRecipientOwner(broadcast.company_id, 'whatsapp', targetNormalized)
       : null;
+    if (owner?.ok === false && owner.reason === 'contact_point_read_failed') {
+      await hold(recipient.id, 'person_resolution', 'recipient identity unreadable (contact_point_read_failed)');
+      continue;
+    }
     const verdict = governance.ok && owner?.ok === true
       ? mayContact({
         organizationId: broadcast.company_id,
@@ -481,15 +560,7 @@ export async function processBatch(
     // OWNER DECISION: the canonical store ALLOWED but the legacy store could not be read -> HELD, not refused.
     // Still 'pending' (CAS: only a row that is still pending is marked), never claimed, never sent this run.
     if (verdict?.decision === 'allowed' && legacy.ok === false) {
-      await ownedDbTable('whatsapp_broadcast_recipients')
-        .update({
-          error_code: null,
-          error_message: `${GOVERNANCE_HELD_PREFIX} legacy suppression unreadable (${legacy.error})`,
-          next_retry_at: new Date(Date.now() + GOVERNANCE_HELD_RETRY_MS).toISOString(),
-        })
-        .eq('id', recipient.id)
-        .eq('status', 'pending');
-      heldCount++;
+      await hold(recipient.id, 'legacy_read', `legacy suppression unreadable (${legacy.error})`);
       continue;
     }
 
@@ -543,9 +614,12 @@ export async function processBatch(
       const result = await res.json().catch(() => ({}));
 
       if (res.ok && result?.messages?.[0]?.id) {
-        await ownedDbTable('whatsapp_broadcast_recipients')
+        const recorded = await ownedDbTable('whatsapp_broadcast_recipients')
           .update({ status: 'sent', wa_message_id: result.messages[0].id, sent_at: new Date().toISOString() })
           .eq('id', recipient.id);
+        // G-S item 8: the message WAS sent; if its outcome could not be written the row stays 'sending'. It is never
+        // re-sent (only 'pending' is claimed); it is surfaced now, and again by any later run of this job.
+        if (recorded?.error) alertStuckSending(broadcastId, broadcast.company_id, 1, 'outcome_write_failed');
         sentCount++;
       } else {
         const errCode    = result?.error?.code ?? res.status;
@@ -578,31 +652,118 @@ export async function processBatch(
   }
 
   if (heldCount > 0) {
-    const cause = legacy.ok === false ? legacy.error : 'unknown';
+    const cause = [...heldCauses].join('; ');
     await ownedDbTable('whatsapp_broadcasts')
       .update({ status: WHATSAPP_GOVERNANCE_HELD_STATUS, updated_at: new Date().toISOString() })
       .eq('id', broadcastId);
-    try { recordGovernanceFailClosed('legacy_read'); } catch { /* observation never breaks the send path */ }
-    logger.error('whatsapp_broadcast_governance_held', { broadcastId, companyId: broadcast.company_id, held: heldCount, cause });
+    for (const stage of heldStages) {
+      try { recordGovernanceFailClosed(stage); } catch { /* observation never breaks the send path */ }
+    }
+
+    // G-S BLOCKING 2(a)/(c): the REAL re-check - a delayed job, fresh jobId, exactly the held recipients.
+    let recheck: 'scheduled' | 'cap_reached' | 'schedule_failed' = 'cap_reached';
+    let recheckJobId: string | null = null;
+    if (recheckAt !== null) {
+      recheckJobId = `wa-held-${broadcastId}-${recheckNumber}-${freshJobSuffix()}`;
+      try {
+        const { getContentQueue } = await import('../queue/contentGenerationQueues');
+        await enqueueOrThrow(getContentQueue('whatsapp-broadcast'), 'whatsapp-broadcast', 'wa-broadcast-batch',
+          { broadcast_id: broadcastId, recipient_ids: heldIds, held_recheck: recheckNumber },
+          { jobId: recheckJobId, delay: GOVERNANCE_HELD_RETRY_MS, priority: 6, attempts: 3, backoff: { type: 'exponential', delay: 5000 } });
+        recheck = 'scheduled';
+      } catch {
+        recheck = 'schedule_failed';
+        recheckJobId = null;
+        // next_retry_at must not name a re-check that does not exist.
+        try {
+          await ownedDbTable('whatsapp_broadcast_recipients')
+            .update({ next_retry_at: null })
+            .in('id', heldIds)
+            .eq('status', 'pending');
+        } catch { /* best effort: the throw below is the signal */ }
+      }
+    }
+
+    logger.error('whatsapp_broadcast_governance_held', { broadcastId, companyId: broadcast.company_id, held: heldCount, cause, recheck, recheckNumber, recheckJobId });
+    const operatorStep = 'operator: POST /api/whatsapp/broadcasts/<id>?action=retry (retryFailed) re-enqueues held recipients';
     try {
       void sendAlert(
         AlertType.CUSTOM,
         AlertSeverity.CRITICAL,
-        'WhatsApp broadcast held: legacy suppression unreadable',
-        `${heldCount} recipient(s) of broadcast ${broadcastId} were held (not sent) because suppression_entries could not be read; the job retries, then waits for an operator.`,
-        { code: 'whatsapp_broadcast_governance_held', broadcastId, companyId: broadcast.company_id, held: heldCount, cause },
+        recheck === 'cap_reached'
+          ? 'WhatsApp broadcast held: automatic re-checks exhausted, operator action required'
+          : 'WhatsApp broadcast held: governance unreadable',
+        `${heldCount} recipient(s) of broadcast ${broadcastId} were held (not sent) because governance could not be read (${cause}). `
+          + (recheck === 'scheduled'
+            ? `Re-check ${recheckNumber}/${GOVERNANCE_HELD_MAX_RECHECKS} scheduled in ${GOVERNANCE_HELD_RETRY_MS / 60000} min.`
+            : recheck === 'schedule_failed'
+              ? 'The re-check could not be scheduled; the job retries with its own backoff.'
+              : `No further automatic re-check. ${operatorStep}.`),
+        { code: recheck === 'cap_reached' ? 'whatsapp_broadcast_governance_held_operator_required' : 'whatsapp_broadcast_governance_held',
+          broadcastId, companyId: broadcast.company_id, held: heldCount, cause, recheck, recheckNumber },
       ).catch(() => undefined);
     } catch { /* an alert never breaks the send path */ }
-    // Retryable: BullMQ re-runs this job (its attempts are the cap) and the held recipients are re-evaluated.
-    throw new WhatsAppGovernanceHeldError(broadcastId, heldCount, cause);
+
+    // Scheduled: this job is done; the delayed job re-evaluates the held recipients. Otherwise the job FAILS visibly
+    // (schedule failure -> BullMQ retries this run; cap reached -> dead letter + the alert above).
+    if (recheck !== 'scheduled') throw new WhatsAppGovernanceHeldError(broadcastId, heldCount, cause);
+    return;
   }
 
-  // A run that could read every store releases a broadcast an earlier run held (CAS: only from 'governance_held').
-  if (broadcast.status === WHATSAPP_GOVERNANCE_HELD_STATUS) {
-    await ownedDbTable('whatsapp_broadcasts')
-      .update({ status: 'running', updated_at: new Date().toISOString() })
-      .eq('id', broadcastId)
-      .eq('status', WHATSAPP_GOVERNANCE_HELD_STATUS);
+  await releaseHeldBroadcastIfClear(broadcastId, broadcast.status);
+}
+
+/**
+ * G-S BLOCKING 2(b) - a held broadcast returns to 'running' only when NO recipient of it is still held
+ * ('pending' with the governance_held marker), whichever batch is asking. An unreadable answer keeps it held.
+ */
+async function releaseHeldBroadcastIfClear(broadcastId: string, currentStatus: unknown): Promise<void> {
+  if (currentStatus !== WHATSAPP_GOVERNANCE_HELD_STATUS) return;
+  let stillHeld: boolean;
+  try {
+    const res = await ownedDbTable('whatsapp_broadcast_recipients')
+      .select('id')
+      .eq('broadcast_id', broadcastId)
+      .eq('status', 'pending')
+      .like('error_message', `${GOVERNANCE_HELD_PREFIX}%`)
+      .limit(1);
+    stillHeld = !!res?.error || !Array.isArray(res?.data) || res.data.length > 0;
+  } catch {
+    stillHeld = true;
+  }
+  if (stillHeld) return;
+  await ownedDbTable('whatsapp_broadcasts')
+    .update({ status: 'running', updated_at: new Date().toISOString() })
+    .eq('id', broadcastId)
+    .eq('status', WHATSAPP_GOVERNANCE_HELD_STATUS);
+}
+
+/** G-S item 8 - tell an operator about rows stuck in 'sending'. Counts only: never a phone number. */
+function alertStuckSending(broadcastId: string, companyId: unknown, count: number, cause: string): void {
+  try {
+    logger.error('whatsapp_broadcast_recipients_stuck_sending', { broadcastId, companyId, count, cause });
+    void sendAlert(
+      AlertType.CUSTOM,
+      AlertSeverity.WARNING,
+      'WhatsApp broadcast recipients stuck in sending',
+      `${count} recipient(s) of broadcast ${broadcastId} are in 'sending' (${cause}): the send may have happened, so they are NOT retried. Check Meta delivery webhooks / wa_message_id before any manual action.`,
+      { code: 'whatsapp_broadcast_recipients_stuck_sending', broadcastId, companyId, count, cause },
+    ).catch(() => undefined);
+  } catch { /* observation never breaks the send path */ }
+}
+
+/** G-S item 8 - surface (never touch) recipients of this job that an earlier run left in 'sending'. */
+async function surfaceStuckSending(broadcastId: string, companyId: unknown, recipientIds: string[]): Promise<number> {
+  try {
+    const res = await ownedDbTable('whatsapp_broadcast_recipients')
+      .select('id')
+      .in('id', recipientIds)
+      .eq('status', 'sending');
+    const n = !res?.error && Array.isArray(res?.data) ? res.data.length : 0;
+    if (n > 0) alertStuckSending(broadcastId, companyId, n, 'claimed_by_an_earlier_run_outcome_unrecorded');
+    return n;
+  } catch {
+    return 0;
   }
 }
 
@@ -628,33 +789,93 @@ function buildMessageBody(broadcast: any, toPhone: string): Record<string, unkno
 
 // ── Retry failed recipients ───────────────────────────────────────────────────
 
-export async function retryFailed(broadcastId: string): Promise<void> {
+export interface RetryFailedResult {
+  /** Failed recipients (retry_count < 3) reset to 'pending' and re-enqueued. */
+  failedRequeued: number;
+  /** Governance-held recipients ('pending' + governance_held marker) re-enqueued (G-S BLOCKING 2). */
+  heldRequeued: number;
+  /** Jobs actually accepted by the queue, each with a fresh jobId. */
+  jobIds: string[];
+  /** Recipients in 'sending' for this broadcast: surfaced, NEVER retried (they may have been sent). */
+  stuckSending: number;
+}
+
+/** Every id matching a recipients query, paged by key (never one silent max_rows page). */
+async function readRecipientIds(
+  broadcastId: string,
+  narrow: (q: any) => any,
+): Promise<string[]> {
+  const ids: string[] = [];
+  for (;;) {
+    let page = narrow(ownedDbTable('whatsapp_broadcast_recipients').select('id').eq('broadcast_id', broadcastId));
+    if (ids.length > 0) page = page.gt('id', ids[ids.length - 1]);
+    const { data, error } = await page.order('id', { ascending: true }).limit(RECIPIENT_ID_PAGE);
+    if (error) throw new Error(`Broadcast recipients unreadable: ${error.message}`);
+    if (!data?.length) break;
+    ids.push(...(data as Array<{ id: string }>).map((r) => r.id));
+  }
+  return ids;
+}
+
+/**
+ * THE OPERATOR RECOVERY ACTION (POST /api/whatsapp/broadcasts/<id>?action=retry).
+ *
+ *   - failed recipients (retry_count < 3) are reset to 'pending' (CAS on 'failed') and re-enqueued, as before;
+ *   - G-S BLOCKING 2: governance-HELD recipients ('pending' + governance_held marker) are re-enqueued too - they were
+ *     never reachable here, because this used to select only status 'failed';
+ *   - every job gets a FRESH jobId (wa-retry-<id>-<unique>-<n>), RETRY_JOB_BATCH recipients each;
+ *   - recipients in 'sending' are counted, alerted and NEVER touched (lost-response rule: they may have been sent);
+ *   - NOTHING enqueued -> throws WhatsAppNothingToRetryError (the route answers 400 with the message), never a
+ *     silent success. Each re-enqueued recipient is re-evaluated against every governance store before any send.
+ */
+export async function retryFailed(broadcastId: string): Promise<RetryFailedResult> {
   assertWhatsAppEnabled();   // launch gate (b3, 11-18): no row is reset to `pending` while disabled
-  const { data: failed } = await ownedDbTable('whatsapp_broadcast_recipients')
-    .select('id')
-    .eq('broadcast_id', broadcastId)
-    .eq('status', 'failed')
-    .lt('retry_count', 3);
+  const { data: broadcast } = await ownedDbTable('whatsapp_broadcasts')
+    .select('id, company_id')
+    .eq('id', broadcastId)
+    .maybeSingle();
+  const companyId = (broadcast as { company_id?: unknown } | null)?.company_id ?? null;
 
-  if (!failed?.length) return;
+  const failedIds = await readRecipientIds(broadcastId, (q) => q.eq('status', 'failed').lt('retry_count', 3));
+  const heldIds = await readRecipientIds(broadcastId, (q) => q.eq('status', 'pending').like('error_message', `${GOVERNANCE_HELD_PREFIX}%`));
+  const stuckIds = await readRecipientIds(broadcastId, (q) => q.eq('status', 'sending'));
+  if (stuckIds.length > 0) alertStuckSending(broadcastId, companyId, stuckIds.length, 'found_by_operator_retry');
 
-  // Reset to pending for re-enqueue
-  await ownedDbTable('whatsapp_broadcast_recipients')
-    .update({ status: 'pending', next_retry_at: null })
-    .in('id', failed.map((r) => r.id));
+  // Reset failed -> pending (CAS: only a row that is still 'failed'), and re-enqueue only the rows that moved.
+  const resetIds: string[] = [];
+  for (let i = 0; i < failedIds.length; i += RETRY_JOB_BATCH) {
+    const chunk = failedIds.slice(i, i + RETRY_JOB_BATCH);
+    const { data, error } = await ownedDbTable('whatsapp_broadcast_recipients')
+      .update({ status: 'pending', next_retry_at: null })
+      .in('id', chunk)
+      .eq('status', 'failed')
+      .select('id');
+    if (error) throw new Error(`Failed recipients could not be reset: ${error.message}`);
+    resetIds.push(...((data ?? []) as Array<{ id: string }>).map((r) => r.id));
+  }
 
-  // Re-enqueue as a single batch
+  const toEnqueue = [...new Set([...resetIds, ...heldIds])];
+  if (toEnqueue.length === 0) throw new WhatsAppNothingToRetryError(broadcastId, stuckIds.length);
+
   const { getContentQueue } = await import('../queue/contentGenerationQueues');
   const queue = getContentQueue('whatsapp-broadcast');
-  await enqueueOrThrow(queue, 'whatsapp-broadcast', 'wa-broadcast-batch', {
-    broadcast_id:  broadcastId,
-    recipient_ids: failed.map((r) => r.id),
-  }, {
-    jobId:    `wa-retry-${broadcastId}-${Date.now()}`,
-    priority: 7,
-    attempts: 2,
-    backoff:  { type: 'exponential', delay: 10000 },
-  });
+  const token = freshJobSuffix();
+  const jobIds: string[] = [];
+  for (let i = 0, n = 0; i < toEnqueue.length; i += RETRY_JOB_BATCH, n += 1) {
+    const jobId = `wa-retry-${broadcastId}-${token}-${n}`;
+    // enqueueOrThrow throws on anything but a real enqueue (dedup, backpressure, Redis): never a false "retried".
+    await enqueueOrThrow(queue, 'whatsapp-broadcast', 'wa-broadcast-batch', {
+      broadcast_id:  broadcastId,
+      recipient_ids: toEnqueue.slice(i, i + RETRY_JOB_BATCH),
+    }, {
+      jobId,
+      priority: 7,
+      attempts: 2,
+      backoff:  { type: 'exponential', delay: 10000 },
+    });
+    jobIds.push(jobId);
+  }
+  return { failedRequeued: resetIds.length, heldRequeued: heldIds.length, jobIds, stuckSending: stuckIds.length };
 }
 
 // ── Update delivery status (called by deliveryTracker) ───────────────────────

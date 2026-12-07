@@ -47,6 +47,8 @@ jest.mock('../../db/writeOwner', () => ({
       if (k === 'is') return (r[c] ?? null) === v;
       if (k === 'in') return Array.isArray(v) && (v as unknown[]).includes(r[c] ?? null);
       if (k === 'gt') return db.ignoreGt || String(r[c]) > String(v);
+      // G-S NO on b0fbc4dae: the code under test now issues LIKE (phone-shaped claim / held-marker reads) and NEQ; the double honours them.
+      if (k === 'like') return new RegExp(`^${String(v).split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, (m) => `\\${m}`)).join('.*')}$`).test(String(r[c] ?? ''));
       return true;
     });
     const run = async () => {
@@ -76,6 +78,7 @@ jest.mock('../../db/writeOwner', () => ({
       is: (c: string, v: unknown) => { st.filters.push(['is', c, v]); return api; },
       in: (c: string, v: unknown[]) => { st.filters.push(['in', c, v]); return api; },
       gt: (c: string, v: unknown) => { st.filters.push(['gt', c, v]); return api; },
+      like: (c: string, v: unknown) => { st.filters.push(['like', c, v]); return api; },
       order: (c: string) => { st.order = c; return api; },
       limit: (n: number) => { st.limit = n; return api; },
       single: async () => { const r = await run(); return { data: Array.isArray(r.data) ? (r.data as Row[])[0] ?? null : r.data, error: r.error }; },
@@ -90,6 +93,9 @@ jest.mock('../../db/supabaseClient', () => ({ supabase: { rpc: async () => ({ da
 jest.mock('../../auth/metaAuthService', () => ({ getValidAccessToken: async () => 'test-token' }));
 jest.mock('../../auth/credentialEncryption', () => ({ requireEncryptionKey: () => Buffer.from('11'.repeat(32), 'hex') }));
 jest.mock('../../middleware/queueBackpressure', () => ({ safeEnqueue: async () => undefined }));
+// G-S NO on b0fbc4dae: a held run schedules its re-check through this queue; here it is absent (no enqueueOrThrow),
+// so scheduling fails and the run throws WhatsAppGovernanceHeldError - the BullMQ-retry path.
+jest.mock('../../queue/contentGenerationQueues', () => ({ getContentQueue: () => ({}) }));
 jest.mock('../../services/whatsappTemplateService', () => ({ getActiveTemplate: async () => ({ name: 'tpl', language: 'en' }) }));
 jest.mock('../../services/whatsappRateLimiter', () => ({
   checkAndConsume: async () => ({ allowed: true }),
@@ -222,14 +228,16 @@ describe('G6-1: a PERSON-anchored opt-out blocks a WhatsApp broadcast to that pe
     expect(String(recipient().error_message)).toContain('ambiguous_contact_point');
   });
 
-  it('the identity read FAILS -> refused (fail closed), reason recorded, no fetch', async () => {
+  // RETARGETED (G-S NO on b0fbc4dae, item 8 decision): an identity READ failure is HELD (retry later), no longer a
+  // terminal blocked_governance. Kept: nothing is sent and the reason is recorded.
+  it('the identity read FAILS -> HELD (not sent, still pending), reason recorded, no fetch', async () => {
     seed();
     db.failOn.identity_claims = 0;
-    await processBatch('b1', ['r1']);
+    await expect(processBatch('b1', ['r1'])).rejects.toMatchObject({ code: 'WHATSAPP_GOVERNANCE_HELD' });
     expect(db.queries.some((q) => q.table === 'identity_claims')).toBe(true);
     expect(fetchCalls).toHaveLength(0);
-    expect(recipient().status).toBe('blocked_governance');
-    expect(String(recipient().error_message)).toContain('contact_point_read_failed');
+    expect(recipient().status).toBe('pending');
+    expect(String(recipient().error_message)).toMatch(/^governance_held: .*contact_point_read_failed/);
   });
 
   it('G-DNC A-2: a number that cannot be normalised is BLOCKED (never evaluated with no anchor), nothing reaches fetch', async () => {
@@ -299,13 +307,15 @@ describe('C-A: the tenant-wide governance read is not truncated at max_rows', ()
     expect(loaded.records).toEqual([]);
   });
 
-  it('a page error during a broadcast -> nothing is sent', async () => {
+  // RETARGETED (G-S NO on b0fbc4dae, item 8 decision): a canonical read failure is HELD, not terminal. Kept: not sent.
+  it('a page error during a broadcast -> nothing is sent (held, still pending)', async () => {
     seed();
     many(1500, -1);
     db.failOn.contact_governance_records = 2;
-    await processBatch('b1', ['r1']);
+    await expect(processBatch('b1', ['r1'])).rejects.toMatchObject({ code: 'WHATSAPP_GOVERNANCE_HELD' });
     expect(fetchCalls).toHaveLength(0);
-    expect(recipient().status).toBe('blocked_governance');
+    expect(recipient().status).toBe('pending');
+    expect(String(recipient().error_message)).toMatch(/^governance_held: canonical governance unreadable/);
   });
 
   it('an INCONSISTENT page (a row at or before the cursor, e.g. the keyset ignored) FAILS CLOSED instead of looping or truncating', async () => {
