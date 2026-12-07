@@ -104,19 +104,32 @@ describe.each([['csv'], ['manual'], ['crm']])('%s POST - the route gate reaches 
   });
 
   it('a suspension landing BETWEEN the route check and the batch still stops it (the orchestrator re-evaluates the route gate)', async () => {
+    // G1 finding (1), CSV GA G1 2026-12-07: this company holds an ENABLED lead_ingestion row. Without it the
+    // orchestrator's PRE-wiring check (resolveLeadIngestionGate: no lead_ingestion row = refused) would also refuse,
+    // and this test passed before the tenantGate wiring for the wrong reason (G1 probe g1ProbeBatchGate). With the
+    // row, the old check PASSES, so only the route-gate re-evaluation can refuse the batch. Red evidence: with
+    // f6e893dfc's `tenantGate:` lines removed, the batch ingests (no ingestion_disabled).
+    db.rows('feature_flags').push({ id: 'li', organization_id: ORG, flag_key: 'lead_ingestion', enabled: true, rollout_cohort: null, rollout_percent: null });
     let flagReads = 0;
+    let suspended = false;
     const original = db.table.bind(db);
     const spy = jest.spyOn(db, 'table').mockImplementation((name: string) => {
       if (name === 'feature_flags' && ++flagReads === 3) {
         // reads 1-2 = the route's gate (lead_ingestion, prospect_import); the suspension lands before the batch gate
         db.rows('feature_flags').push({ id: 's', organization_id: ORG, flag_key: 'prospect_import', enabled: false, rollout_cohort: null, rollout_percent: null });
+        suspended = true;
       }
       return original(name);
     });
     try {
       const res = await post(route);
+      // The scenario exists: the route admitted the batch (200, so its own gate saw no suspension) and the
+      // suspension really landed between the route's check and the batch.
       expect(res._status).toBe(200);
+      expect(suspended).toBe(true);
+      expect(rejections(res).length).toBeGreaterThan(0);
       expect(rejections(res).every((r) => r === 'ingestion_disabled')).toBe(true);
+      expect(pastGate()).toBe(false);
     } finally { spy.mockRestore(); }
   });
 });

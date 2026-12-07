@@ -101,6 +101,10 @@ type GateDeps = {
  *   5. the tenant's `prospect_import` row: PRESENT and not enabled = SUSPENDED by the Super Admin -> tenant_restricted:<r>
  *      PRESENT and enabled = an explicit Super Admin grant (e.g. a pilot tenant) -> allowed tenant_grant:<r>
  *   6. absent -> the subscription entitlement (plan model)                  -> allowed entitlement:<r> | not_entitled:<r>
+ * PRECEDENCE (G1 item 4, pinned by csvGaEntitlement "tenant grant beats a plan override of 0"): the TENANT ROW is
+ * decided FIRST. An explicit ENABLED prospect_import row is the Super Admin's per-tenant grant and beats every plan
+ * answer, including an organization_plan_overrides value of 0 - the plan tables are not even read. Only a tenant
+ * with NO row is decided by the plan model. Both rows are writable by a Super Admin only (featureFlagWritePolicy.ts).
  * Both row reads use the TRI-STATE reader, so "absent" is proven (status 200, an empty list); an unreadable row is
  * `(ingestion:)flag_evaluation_failed`, an unreadable entitlement `entitlement_unavailable` - closed, and the
  * availability status answers 503 for both. User permission (PROSPECT_INGEST) is enforced before this gate by the

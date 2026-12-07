@@ -3,6 +3,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { ingestLeadBatch, isLeadIngestionEnabled, MAX_BATCH_SIZE } from '../../../backend/services/leadIngestion/orchestrator';
 import { resolveProspectImportGate, prospectImportClosedMessage } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { toPublicGateReason } from '../../../backend/services/leadIngestion/publicGateReason';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { trackEvent } from '../../../backend/services/telemetry/telemetryDispatcher';
@@ -123,13 +124,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(404).json({
         error: 'Lead ingestion is not enabled.',
         code: 'LEAD_INGESTION_DISABLED',
-        reason: gate.reason.slice('ingestion:'.length),
+        reason: toPublicGateReason(gate.reason.slice('ingestion:'.length), { companyId, route: 'manual' }),
       });
     }
     return res.status(404).json({
       error: prospectImportClosedMessage(gate.reason),
       code: 'PROSPECT_IMPORT_DISABLED',
-      reason: gate.reason,
+      reason: toPublicGateReason(gate.reason, { companyId, route: 'manual' }),
     });
   }
 

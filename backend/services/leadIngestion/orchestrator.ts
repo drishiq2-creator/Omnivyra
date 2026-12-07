@@ -31,6 +31,7 @@
  */
 
 import { ingestSourceRecord } from '../prospectIdentity/ingestionBoundary';
+import { toPublicGateReason } from './publicGateReason';
 import { resolveUnifiedPerson, normalizeEmail, normalizePhone, type IdentityConflictError } from '../identityResolutionService';
 // G-2: opt-outs carried by an import are recorded through the ONE existing
 // suppression engine (canonical contact_governance_records + legacy mirror).
@@ -1081,6 +1082,9 @@ export async function ingestLeadBatch(input: IngestBatchInput): Promise<Ingestio
     ? await resolveRouteTenantGate(input.tenantGate)
     : await resolveLeadIngestionGate(organizationId);
   if (!gateDecision.allowed) {
+    // G1 item (5): the outcomes are returned to the caller, so they carry only the stable code; the detail
+    // (a thrown DB message, if any) is logged once by toPublicGateReason.
+    const publicReason = toPublicGateReason(gateDecision.reason, { organizationId, source });
     return {
       organizationId,
       source,
@@ -1092,7 +1096,7 @@ export async function ingestLeadBatch(input: IngestBatchInput): Promise<Ingestio
       outcomes: records.map(() => fail(
         null,
         'ingestion_disabled',
-        new Error(`lead ingestion is not enabled for this tenant (${gateDecision.reason})`),
+        new Error(`lead ingestion is not enabled for this tenant (${publicReason})`),
       )),
     };
   }

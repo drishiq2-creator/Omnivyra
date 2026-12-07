@@ -8,6 +8,7 @@ import {
   isProspectImportGateEvaluationFailure,
   resolveProspectImportAvailability,
 } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { toPublicGateReason } from '../../../backend/services/leadIngestion/publicGateReason';
 import { createHash } from 'crypto';
 import { verifyImportMapping, parseNotOptOutConfirmations } from '../../../backend/services/leadMapping/importMappingProvenance';
 import { requireCapability } from '../../../backend/security/requireCapability';
@@ -172,7 +173,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
     return res.status(200).json({
       allowed: status.allowed,
-      reason: status.reason,
+      reason: toPublicGateReason(status.reason, { companyId, route: 'csv GET' }),
       message: status.allowed ? null : prospectImportClosedMessage(status.reason),
     });
   }
@@ -183,13 +184,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(404).json({
         error: 'Lead ingestion is not enabled.',
         code: 'LEAD_INGESTION_DISABLED',
-        reason: gate.reason.slice('ingestion:'.length),
+        reason: toPublicGateReason(gate.reason.slice('ingestion:'.length), { companyId, route: 'csv' }),
       });
     }
     return res.status(404).json({
       error: prospectImportClosedMessage(gate.reason),
       code: 'PROSPECT_IMPORT_DISABLED',
-      reason: gate.reason,
+      reason: toPublicGateReason(gate.reason, { companyId, route: 'csv' }),
     });
   }
 

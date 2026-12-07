@@ -26,6 +26,10 @@
  *      only the exact value 'included' includes; unset or anything else EXCLUDES (fail closed). The owner chooses.
  * Values above 1 are accepted as "entitled" and are NOT enforced as a quota here (no usage metering is added).
  *
+ * PRECEDENCE vs the tenant flag (G1 item 4): this layer is consulted ONLY for a tenant with NO prospect_import row.
+ * An explicit ENABLED row (Super Admin grant) beats even an override of 0 here, and an explicit DISABLED row
+ * (suspension) beats an entitled plan - tenant row first, plan model second (prospectImportGate.ts, GA steps 5-6).
+ *
  * FAIL CLOSED: any read error, non-200 status, non-array answer, duplicate assignment, an assignment naming a plan
  * that cannot be read, or a garbled value is `{ ok: false }` - never "entitled", never "not entitled".
  */
