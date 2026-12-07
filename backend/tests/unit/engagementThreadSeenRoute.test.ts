@@ -24,7 +24,7 @@ const db: {
   failRead: { code?: string; message: string } | null;
   failInsert: { message: string } | null;
   upserts: Array<{ rows: Row[]; options: Row }>;
-} = { seen: [], threads: [], failRead: null, failInsert: null, upserts: [] };
+} = { seen: [], threads: [], messages: [], failMessages: false, failRead: null, failInsert: null, upserts: [] };
 
 const messageSelects: string[] = [];
 function makeQuery(table: string) {

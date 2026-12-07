@@ -39,7 +39,8 @@ describe('platform chip counts (C1)', () => {
   });
 
   it('threads with no platform are counted in All only', () => {
-    const counts = countPlatformChips([{ thread_id: 'a', platform: '' }], []);
+    const noPlatform: T[] = [{ thread_id: 'a', platform: '' }];
+    const counts = countPlatformChips(noPlatform, []);
     expect(counts.all.messages).toBe(1);
     expect(Object.keys(counts.byPlatform)).toEqual([]);
   });
