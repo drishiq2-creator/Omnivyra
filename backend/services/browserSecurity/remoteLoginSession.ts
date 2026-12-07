@@ -255,9 +255,11 @@ export async function startRemoteLogin(
       void input.heavySlot!(async () => { acquired(); await lifetime; }).catch(() => acquired());
     });
   }
+  /** B-1: drop every liveMembers entry this sign-in holds (release() and every early return after the claim). */
+  const dropLiveMember = () => { for (const [m, ls] of registry.liveMembers) if (ls === loginId) registry.liveMembers.delete(m); };
   const release = () => {
     if (registry.open.get(uk) === placeholder || registry.open.get(uk)?.loginSessionId === loginId) registry.open.delete(uk);
-    for (const [m, ls] of registry.liveMembers) if (ls === loginId) registry.liveMembers.delete(m);
+    dropLiveMember();
     endLifetime();
   };
   const hooks = input.hooks ?? {};
@@ -352,15 +354,19 @@ export async function startRemoteLogin(
     // the SERVER's bytes decide; the DOM can only refuse (serverIdentity.reconcileMember)
     const serverMember = memberFromServerBytes(nav.serverBytes, readerScript);
     const dom = await observeRpaPageIdentity(RPA_LINKEDIN_PLATFORM, h.target.evaluator, readerScript);
+    // B-1: a close / TTL that landed during the DOM read: release() has already run - never claim the member after it
+    if (ended) return;
     const { member } = reconcileMember(serverMember, dom.kind === 'linkedin_member' ? dom.memberUrn : null);
     const memberId = canonicalMemberId(member ?? '');
     if (!memberId) return finish({ code: 'identity_unreadable', memberId: null });
     // N-9: one live sign-in per LinkedIn member (another admin of the company signing in as the same account is refused)
     const holder = registry.liveMembers.get(memberId);
     if (holder && holder !== loginId) return finish({ code: 'binding_refused', memberId, detail: 'member_signin_in_progress' });
+    // synchronous with the `ended` check above (no await between): set only while the session is live, so release()
+    // (which drops every entry of this login id) always runs AFTER it
     registry.liveMembers.set(memberId, loginId);
     const allowed = hooks.beforeSave ? await hooks.beforeSave(memberId).catch(() => ({ ok: false as const, code: 'binding_unreadable' })) : { ok: true as const };
-    if (ended) return;
+    if (ended) { dropLiveMember(); return; }
     if (allowed.ok !== true) {
       const code = (allowed as { code: string }).code;
       return finish({ code: code === 'revoke_requested' ? 'revoked' : 'binding_refused', memberId, detail: code });
@@ -368,7 +374,7 @@ export async function startRemoteLogin(
     let storage: PlaywrightStorageState;
     try { storage = linkedinOnlyStorageState(await h.context.storageState()); } catch { return finish({ code: 'save_failed', memberId, detail: 'storage_state_unreadable' }); }
     // F4: a close / revoke that landed while the state was read: nothing is saved
-    if (ended) return;
+    if (ended) { dropLiveMember(); return; }
     try {
       await (input.deps?.save ?? defaultSave)(
         { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: memberId, purpose: 'salesnav_read' },
