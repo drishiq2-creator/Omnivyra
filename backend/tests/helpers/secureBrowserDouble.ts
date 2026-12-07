@@ -22,6 +22,13 @@ export interface SecureBrowserDoubleOptions {
   readonly responseUrlFor?: (gotoUrl: string) => string;
   /** C2: the response headers for one navigation (lower-case names, as Playwright's response.headers()). */
   readonly headersFor?: (gotoUrl: string) => Record<string, string>;
+  /**
+   * C5: extra CDP methods the double answers (Page.startScreencast, Input.*, ...): every call is recorded in
+   * `cdpCalls`; a method listed here returns its value, any other unknown method still throws.
+   */
+  readonly cdpMethods?: Record<string, (params: any) => unknown>;
+  /** C5: what context.storageState() returns (absent: the method is missing, as in older doubles). */
+  readonly storageState?: () => unknown;
 }
 
 export interface SecureBrowserDouble {
@@ -32,12 +39,18 @@ export interface SecureBrowserDouble {
   readonly evaluations: string[];
   /** Isolated worlds created, with their grantUniveralAccess flag. */
   readonly worlds: Array<{ worldName: string; grantUniveralAccess: unknown }>;
+  /** C5: every CDP call answered through `cdpMethods` (method + params), in order. */
+  readonly cdpCalls: Array<{ method: string; params: any }>;
+  /** C5: deliver a CDP event (e.g. Page.screencastFrame) to every listener registered with cdp.on. */
+  emitCdp(event: string, payload: unknown): void;
 }
 
 export function secureBrowserDouble(fakePage: any, opts: SecureBrowserDoubleOptions = {}): SecureBrowserDouble {
   const visited: string[] = [];
   const evaluations: string[] = [];
   const worlds: Array<{ worldName: string; grantUniveralAccess: unknown }> = [];
+  const cdpCalls: Array<{ method: string; params: any }> = [];
+  const listeners: Array<[string, (p: unknown) => void]> = [];
   let current = 'about:blank';
   let closed = false;
   const mainFrame = { id: 'main-frame' };
@@ -82,8 +95,13 @@ export function secureBrowserDouble(fakePage: any, opts: SecureBrowserDoubleOpti
           return { exceptionDetails: { text: String((e as Error)?.message ?? e) } };
         }
       }
+      if (opts.cdpMethods && Object.prototype.hasOwnProperty.call(opts.cdpMethods, method)) {
+        cdpCalls.push({ method, params });
+        return opts.cdpMethods[method](params);
+      }
       throw new Error(`unexpected CDP method ${method}`);
     },
+    on(event: string, fn: (p: unknown) => void) { listeners.push([event, fn]); },
     async detach() { /* nothing */ },
   };
   const context = {
@@ -92,6 +110,7 @@ export function secureBrowserDouble(fakePage: any, opts: SecureBrowserDoubleOpti
     on() { /* no events */ },
     async newPage() { return page; },
     async newCDPSession() { return cdp; },
+    ...(opts.storageState ? { async storageState() { return opts.storageState!(); } } : {}),
     async close() { /* nothing */ },
   };
   return {
@@ -99,7 +118,8 @@ export function secureBrowserDouble(fakePage: any, opts: SecureBrowserDoubleOpti
       async newContext(o?: unknown) { opts.onNewContext?.(o); return context; },
       async close() { /* nothing */ },
     },
-    visited, evaluations, worlds,
+    visited, evaluations, worlds, cdpCalls,
+    emitCdp(event: string, payload: unknown) { for (const [e, fn] of listeners) if (e === event) fn(payload); },
   };
 }
 

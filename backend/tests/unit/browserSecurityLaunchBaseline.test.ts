@@ -338,6 +338,7 @@ describe('launch-site inventory (server code under backend/, lib/, pages/)', () 
       'rpa-env-probe': ['backend/services/rpaWorker/rpaEnv.ts'],
       'rpa-script': ['backend/services/rpaWorker/rpaPlaywrightRunner.ts'],
       'salesnav-reader': ['backend/services/browserSecurity/salesNavReaderSession.ts'],
+      'salesnav-login': ['backend/services/browserSecurity/remoteLoginSession.ts'],
     });
     for (const p of Object.keys(purposes)) expect(BROWSER_LAUNCH_PROFILES[p]?.purpose).toBe(p);
     expect(direct).toEqual({

@@ -1,0 +1,368 @@
+import { launchBrowser, releaseBrowserResources, type PlaywrightLike } from '../browserRuntime/browserLauncher';
+import { canonicalMemberId } from '../salesNav/contract';
+import { loadSalesNavReaderScript } from '../rpaWorker/salesNavReaderScript';
+import { observeRpaPageIdentity } from '../rpaWorker/rpaSessionIdentity';
+import type { PlaywrightStorageState, RpaSessionActor, RpaSessionKey, RpaSessionMetadata } from '../rpaWorker/rpaSessionStore';
+import { RPA_LINKEDIN_PLATFORM } from '../rpaWorker/rpaProviderAccountResolver';
+import { isLinkedinAuthPage, LINKEDIN_LOGIN_FLOW_PATH, LINKEDIN_LOGIN_START_URL, SALESNAV_IDENTITY_PAGE } from './navigationPolicy';
+import { createSecureContext, navigationVerdict, secureLaunchOptions, type SecureContextHandle, type SecureLaunch } from './secureBrowserContext';
+import { memberFromServerBytes, reconcileMember } from './serverIdentity';
+import type { EgressProxyOptions } from './egressProxy';
+
+/**
+ * C5 (SALESNAV-PLAYWRIGHT-READINESS 2 option A; owner 2026-12-07): the user signs in to LinkedIn ONCE, themselves, in
+ * a browser Omnivyra runs on the worker. No cookie / session is ever handed over by the client (the hand-over routes
+ * rpa/auth/start, save-session, complete stay 410).
+ *
+ *   1. launch through the gated launcher + the egress allow-list proxy (purpose linkedin_login), ONE secure context
+ *      with NO storageState, goto THE login page (LINKEDIN_LOGIN_START_URL) - the only URL this module commands
+ *      besides the identity page in step 4;
+ *   2. CDP screencast: JPEG frames go to `onFrame` (the transport, C6) - never logged, never stored;
+ *   3. the client's input is WHITELISTED (validateLoginInput): mouse, key (named keys only), insertText (the password
+ *      and the 2FA code). There is no navigation, URL, eval, script or raw-CDP command; the main frame can only go
+ *      where the user's clicks take it AND the linkedin_login navigation allow-list permits (route guard + proxy);
+ *   4. when the page has left every sign-in / checkpoint page, ONE navigation to the neutral Sales Navigator page:
+ *      success ONLY when the SERVER's bytes name exactly one member (memberFromServerBytes; the DOM can only refuse);
+ *   5. success -> context.storageState() -> beforeSave (C7 binding check) -> saveRpaSession(purpose salesnav_read,
+ *      sealed) -> afterSave (C7 bind) -> close. Any other end (TTL, idle, identity unreadable, user cancel, a save
+ *      refusal, a crash) closes the browser and saves NOTHING.
+ * Bounds: absolute TTL (default 10 min), idle timeout (default 3 min without input), ONE session per (organization,
+ * user) and at most `maxConcurrent` per process; the whole lifetime runs inside the heavy slot when one is given.
+ * Never logs frames, keystrokes, text, cookies, URLs' queries or the storage state; events carry codes only.
+ */
+
+export const REMOTE_LOGIN_TTL_MS = 10 * 60_000;
+export const REMOTE_LOGIN_IDLE_MS = 3 * 60_000;
+export const REMOTE_LOGIN_POLL_MS = 2_000;
+export const REMOTE_LOGIN_VIEWPORT = Object.freeze({ width: 1280, height: 800 });
+export const REMOTE_LOGIN_MAX_TEXT = 256;
+/** Named keys only (characters arrive as insertText). No modifier other than Shift: no shortcuts. */
+export const REMOTE_LOGIN_KEYS: ReadonlySet<string> = new Set([
+  'Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'Shift',
+]);
+const KEY_CODES: Readonly<Record<string, number>> = {
+  Enter: 13, Tab: 9, Backspace: 8, Delete: 46, Escape: 27, ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35, Shift: 16,
+};
+const SHIFT = 8;
+
+export type RemoteLoginInput =
+  | { readonly t: 'mouse'; readonly type: 'mousePressed' | 'mouseReleased' | 'mouseMoved'; readonly x: number; readonly y: number; readonly button: 'left' | 'none'; readonly clickCount: number }
+  | { readonly t: 'wheel'; readonly x: number; readonly y: number; readonly deltaX: number; readonly deltaY: number }
+  | { readonly t: 'key'; readonly type: 'keyDown' | 'keyUp'; readonly key: string; readonly modifiers: number }
+  | { readonly t: 'text'; readonly text: string };
+
+const num = (v: unknown, min: number, max: number): number | null =>
+  (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : null);
+
+/**
+ * PURE: the ONLY client messages that reach the browser. Anything else (a navigation, a URL, an eval, a CDP method,
+ * an unknown key, a modifier shortcut, control characters, an oversize text, extra fields) is null = refused.
+ */
+export function validateLoginInput(raw: unknown): RemoteLoginInput | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  const only = (keys: string[]) => Object.keys(m).every((k) => keys.includes(k));
+  const { width, height } = REMOTE_LOGIN_VIEWPORT;
+  if (m.t === 'mouse') {
+    if (!only(['t', 'type', 'x', 'y', 'button', 'clickCount'])) return null;
+    const type = m.type === 'mousePressed' || m.type === 'mouseReleased' || m.type === 'mouseMoved' ? m.type : null;
+    const x = num(m.x, 0, width); const y = num(m.y, 0, height);
+    const button = m.button === 'left' || m.button === 'none' ? m.button : null;
+    const clickCount = num(m.clickCount, 0, 3);
+    if (!type || x === null || y === null || !button || clickCount === null || !Number.isInteger(clickCount)) return null;
+    return { t: 'mouse', type, x, y, button, clickCount };
+  }
+  if (m.t === 'wheel') {
+    if (!only(['t', 'x', 'y', 'deltaX', 'deltaY'])) return null;
+    const x = num(m.x, 0, width); const y = num(m.y, 0, height);
+    const deltaX = num(m.deltaX, -2000, 2000); const deltaY = num(m.deltaY, -2000, 2000);
+    if (x === null || y === null || deltaX === null || deltaY === null) return null;
+    return { t: 'wheel', x, y, deltaX, deltaY };
+  }
+  if (m.t === 'key') {
+    if (!only(['t', 'type', 'key', 'modifiers'])) return null;
+    const type = m.type === 'keyDown' || m.type === 'keyUp' ? m.type : null;
+    const key = typeof m.key === 'string' && REMOTE_LOGIN_KEYS.has(m.key) ? m.key : null;
+    const modifiers = m.modifiers === undefined ? 0 : m.modifiers;
+    if (!type || !key || (modifiers !== 0 && modifiers !== SHIFT)) return null;
+    return { t: 'key', type, key, modifiers: modifiers as number };
+  }
+  if (m.t === 'text') {
+    if (!only(['t', 'text'])) return null;
+    const text = typeof m.text === 'string' ? m.text : null;
+    // printable only: no control characters (no Enter / Tab smuggled through insertText), bounded
+    if (text === null || text.length === 0 || text.length > REMOTE_LOGIN_MAX_TEXT || /[\u0000-\u001f\u007f-\u009f]/.test(text)) return null;
+    return { t: 'text', text };
+  }
+  return null;
+}
+
+/** The CDP call for one validated input (the only methods this module ever sends on behalf of the client). */
+export function cdpCallFor(i: RemoteLoginInput): { method: 'Input.dispatchMouseEvent' | 'Input.dispatchKeyEvent' | 'Input.insertText'; params: Record<string, unknown> } {
+  if (i.t === 'mouse') return { method: 'Input.dispatchMouseEvent', params: { type: i.type, x: i.x, y: i.y, button: i.button, clickCount: i.clickCount } };
+  if (i.t === 'wheel') return { method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: i.x, y: i.y, deltaX: i.deltaX, deltaY: i.deltaY } };
+  if (i.t === 'key') {
+    return { method: 'Input.dispatchKeyEvent', params: {
+      type: i.type === 'keyDown' ? 'rawKeyDown' : 'keyUp', key: i.key, code: i.key, modifiers: i.modifiers,
+      windowsVirtualKeyCode: KEY_CODES[i.key], nativeVirtualKeyCode: KEY_CODES[i.key],
+    } };
+  }
+  return { method: 'Input.insertText', params: { text: i.text } };
+}
+
+export type RemoteLoginState = 'starting' | 'awaiting_user' | 'verifying' | 'succeeded' | 'failed' | 'closed';
+export type RemoteLoginEndCode =
+  | 'saved' | 'ttl_expired' | 'idle_timeout' | 'closed_by_user' | 'revoked' | 'identity_unreadable'
+  | 'identity_page_unconfirmed' | 'binding_refused' | 'save_failed' | 'browser_lost' | 'start_failed';
+export type RemoteLoginRefusal =
+  | 'REMOTE_LOGIN_ALREADY_OPEN' | 'REMOTE_LOGIN_CAPACITY' | 'RPA_EGRESS_GUARD_UNAVAILABLE' | 'RPA_BROWSER_LAUNCH_FAILED'
+  | 'RPA_ISOLATION_UNAVAILABLE' | 'REMOTE_LOGIN_SCREENCAST_UNAVAILABLE' | 'REMOTE_LOGIN_INPUT_INVALID';
+
+/**
+ * PURE: is the page still inside the sign-in flow (sign-in, submit, checkpoint, two-step, challenge)? Only when it is
+ * NOT does the session verify the identity (which navigates away). /feed/ - where a finished sign-in lands - is done.
+ */
+export function stillSigningIn(url: string): boolean {
+  if (!url || url === 'about:blank') return true;
+  if (isLinkedinAuthPage(url)) return true;
+  let u: URL;
+  try { u = new URL(url); } catch { return true; }
+  if (u.hostname.toLowerCase() !== 'www.linkedin.com' && u.hostname.toLowerCase() !== 'linkedin.com') return true;
+  return LINKEDIN_LOGIN_FLOW_PATH.test(u.pathname) && !/^\/feed\/?$/i.test(u.pathname);
+}
+
+export interface RemoteLoginFrame { readonly data: string; readonly width: number; readonly height: number }
+export interface RemoteLoginOutcome { readonly code: RemoteLoginEndCode; readonly memberId: string | null; readonly detail?: string }
+
+/** C7 / C8 hooks: never given a secret (the member id and codes only). */
+export interface RemoteLoginHooks {
+  /** C7: may this member be bound by this user in this company? Called BEFORE anything is saved. */
+  readonly beforeSave?: (memberId: string) => Promise<{ ok: true } | { ok: false; code: string }>;
+  /** C7: record the binding after the session is sealed (a failure is reported, the session stays sealed). */
+  readonly afterSave?: (memberId: string) => Promise<void>;
+  /** C8: one audit event per lifecycle step (started, succeeded, failed). */
+  readonly audit?: (event: { readonly action: 'started' | 'succeeded' | 'failed'; readonly code: string; readonly memberId: string | null }) => Promise<void> | void;
+}
+
+export interface StartRemoteLoginInput {
+  readonly organizationId: string;
+  readonly userId: string;
+  readonly loginSessionId: string;
+  readonly onFrame: (frame: RemoteLoginFrame) => void;
+  readonly onState?: (state: RemoteLoginState, code?: string) => void;
+  readonly hooks?: RemoteLoginHooks;
+  readonly ttlMs?: number;
+  readonly idleMs?: number;
+  readonly pollMs?: number;
+  readonly navTimeoutMs?: number;
+  readonly playwright?: PlaywrightLike;
+  /** The process-wide heavy slot (bullmqClient.withHeavyJobSlot): held from before the launch until the end. */
+  readonly heavySlot?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Tests only. */
+  readonly deps?: {
+    readonly launch?: typeof launchBrowser;
+    readonly proxy?: Partial<EgressProxyOptions>;
+    readonly readerScript?: () => string | null;
+    readonly save?: (key: RpaSessionKey, state: PlaywrightStorageState, metadata: RpaSessionMetadata, actor: RpaSessionActor) => Promise<unknown>;
+    readonly onContext?: (handle: SecureContextHandle) => Promise<void> | void;
+  };
+}
+
+export interface RemoteLoginHandle {
+  readonly loginSessionId: string;
+  /** A client message: validated, then dispatched. Refused input never reaches the browser. */
+  input(raw: unknown): Promise<'accepted' | 'refused' | 'closed'>;
+  close(code?: 'closed_by_user' | 'revoked'): Promise<void>;
+  readonly done: Promise<RemoteLoginOutcome>;
+}
+
+export interface RemoteLoginRegistry {
+  readonly maxConcurrent: number;
+  readonly open: Map<string, RemoteLoginHandle>;
+}
+export function createRemoteLoginRegistry(maxConcurrent = 1): RemoteLoginRegistry {
+  return { maxConcurrent: Math.max(1, Math.floor(maxConcurrent)), open: new Map() };
+}
+/** The process registry (the worker). */
+export const REMOTE_LOGIN_REGISTRY = createRemoteLoginRegistry(1);
+const userKey = (org: string, user: string) => `${org}:${user}`;
+
+const defaultSave = async (key: RpaSessionKey, state: PlaywrightStorageState, metadata: RpaSessionMetadata, actor: RpaSessionActor) =>
+  (await import('../rpaWorker/rpaSessionStore')).saveRpaSession(key, state, metadata, actor);
+
+/**
+ * Start one sign-in. Refused (nothing launched) when the user already has one open or the process is at capacity.
+ * Resolves once the login page is open and the screencast runs; `done` resolves when the session ends.
+ */
+export async function startRemoteLogin(
+  input: StartRemoteLoginInput, registry: RemoteLoginRegistry = REMOTE_LOGIN_REGISTRY,
+): Promise<{ ok: true; handle: RemoteLoginHandle } | { ok: false; code: RemoteLoginRefusal }> {
+  const org = typeof input.organizationId === 'string' ? input.organizationId.trim() : '';
+  const user = typeof input.userId === 'string' ? input.userId.trim() : '';
+  const loginId = typeof input.loginSessionId === 'string' ? input.loginSessionId.trim() : '';
+  if (!org || !user || !loginId) return { ok: false, code: 'REMOTE_LOGIN_INPUT_INVALID' };
+  const uk = userKey(org, user);
+  if (registry.open.has(uk)) return { ok: false, code: 'REMOTE_LOGIN_ALREADY_OPEN' };
+  if (registry.open.size >= registry.maxConcurrent) return { ok: false, code: 'REMOTE_LOGIN_CAPACITY' };
+  // reserve the slot synchronously (two concurrent starts for one user: the second is refused)
+  const placeholder = { loginSessionId: loginId } as RemoteLoginHandle;
+  registry.open.set(uk, placeholder);
+  // the heavy slot is taken BEFORE the launch and held for the whole lifetime (released by release())
+  let endLifetime: () => void = () => undefined;
+  const lifetime = new Promise<void>((r) => { endLifetime = r; });
+  if (input.heavySlot) {
+    await new Promise<void>((acquired) => {
+      void input.heavySlot!(async () => { acquired(); await lifetime; }).catch(() => acquired());
+    });
+  }
+  const release = () => {
+    if (registry.open.get(uk) === placeholder || registry.open.get(uk)?.loginSessionId === loginId) registry.open.delete(uk);
+    endLifetime();
+  };
+  const hooks = input.hooks ?? {};
+  const audit = async (action: 'started' | 'succeeded' | 'failed', code: string, memberId: string | null = null) => {
+    try { await hooks.audit?.({ action, code, memberId }); } catch { /* an audit failure never changes the outcome */ }
+  };
+  const state = (s: RemoteLoginState, code?: string) => { try { input.onState?.(s, code); } catch { /* client gone */ } };
+  state('starting');
+
+  let secure: SecureLaunch;
+  try { secure = await secureLaunchOptions('linkedin_login', input.deps?.proxy ?? {}); } catch {
+    release(); return { ok: false, code: 'RPA_EGRESS_GUARD_UNAVAILABLE' };
+  }
+  let browser: any = null;
+  let handle: SecureContextHandle | null = null;
+  let cdp: any = null;
+  const closeBrowser = async () => {
+    try { await cdp?.send?.('Page.stopScreencast'); } catch { /* gone */ }
+    try { await cdp?.detach?.(); } catch { /* gone */ }
+    try { await handle?.close(); } catch { /* bounded below */ }
+    try { await releaseBrowserResources({ browser }); } catch { /* never throws */ }
+    try { await secure.egress.close(); } catch { /* gone */ }
+  };
+  try {
+    browser = await (input.deps?.launch ?? launchBrowser)({
+      purpose: 'salesnav-login', playwright: input.playwright, proxy: secure.proxy, extraArgs: [...secure.extraArgs],
+    });
+  } catch {
+    await closeBrowser(); release(); return { ok: false, code: 'RPA_BROWSER_LAUNCH_FAILED' };
+  }
+  try {
+    // a FRESH context: no storageState is ever loaded into a sign-in browser
+    handle = await createSecureContext(browser, { purpose: 'linkedin_login' });
+    if (input.deps?.onContext) await input.deps.onContext(handle);
+    try { await handle.page.setViewportSize?.(REMOTE_LOGIN_VIEWPORT); } catch { /* the double / default viewport */ }
+    cdp = await handle.context.newCDPSession(handle.page);
+  } catch {
+    await closeBrowser(); release(); return { ok: false, code: 'RPA_ISOLATION_UNAVAILABLE' };
+  }
+  const h = handle;
+
+  // the login page (the one commanded URL of the interactive phase)
+  const first = await h.target.navigate(LINKEDIN_LOGIN_START_URL, input.navTimeoutMs ?? 30_000);
+  if (navigationVerdict('linkedin_login', first).verdict === 'off_allowlist') {
+    await closeBrowser(); release(); return { ok: false, code: 'RPA_ISOLATION_UNAVAILABLE' };
+  }
+  try {
+    cdp.on('Page.screencastFrame', (ev: any) => {
+      const sessionId = ev?.sessionId;
+      try {
+        if (typeof ev?.data === 'string') {
+          input.onFrame({ data: ev.data, width: Number(ev?.metadata?.deviceWidth) || REMOTE_LOGIN_VIEWPORT.width, height: Number(ev?.metadata?.deviceHeight) || REMOTE_LOGIN_VIEWPORT.height });
+        }
+      } catch { /* a slow / gone viewer never stops the ack */ }
+      cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => undefined);
+    });
+    await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 60, maxWidth: REMOTE_LOGIN_VIEWPORT.width, maxHeight: REMOTE_LOGIN_VIEWPORT.height, everyNthFrame: 1 });
+  } catch {
+    await closeBrowser(); release(); return { ok: false, code: 'REMOTE_LOGIN_SCREENCAST_UNAVAILABLE' };
+  }
+
+  let ended: RemoteLoginOutcome | null = null;
+  let resolveDone!: (o: RemoteLoginOutcome) => void;
+  const done = new Promise<RemoteLoginOutcome>((r) => { resolveDone = r; });
+  let lastInput = Date.now();
+  let verifying = false;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  const finish = async (o: RemoteLoginOutcome) => {
+    if (ended) return;
+    ended = o;
+    for (const t of timers) clearTimeout(t);
+    await closeBrowser();
+    release();
+    if (o.code === 'saved') { state('succeeded'); await audit('succeeded', o.code, o.memberId); } else { state(o.code === 'closed_by_user' ? 'closed' : 'failed', o.code); await audit('failed', o.code, o.memberId); }
+    resolveDone(o);
+  };
+
+  const verifyAndSave = async () => {
+    verifying = true;
+    state('verifying');
+    const readerScript = input.deps?.readerScript ?? loadSalesNavReaderScript;
+    const nav = await h.target.navigate(SALESNAV_IDENTITY_PAGE, input.navTimeoutMs ?? 30_000);
+    if (ended) return;
+    const v = navigationVerdict('linkedin_login', nav);
+    if (v.verdict !== 'ok' || nav.serverBytes?.readFailed === true) return finish({ code: 'identity_page_unconfirmed', memberId: null });
+    // the SERVER's bytes decide; the DOM can only refuse (serverIdentity.reconcileMember)
+    const serverMember = memberFromServerBytes(nav.serverBytes, readerScript);
+    const dom = await observeRpaPageIdentity(RPA_LINKEDIN_PLATFORM, h.target.evaluator, readerScript);
+    const { member } = reconcileMember(serverMember, dom.kind === 'linkedin_member' ? dom.memberUrn : null);
+    const memberId = canonicalMemberId(member ?? '');
+    if (!memberId) return finish({ code: 'identity_unreadable', memberId: null });
+    const allowed = hooks.beforeSave ? await hooks.beforeSave(memberId).catch(() => ({ ok: false as const, code: 'binding_unreadable' })) : { ok: true as const };
+    if (ended) return;
+    if (allowed.ok !== true) return finish({ code: 'binding_refused', memberId, detail: (allowed as { code: string }).code });
+    let storage: PlaywrightStorageState;
+    try { storage = await h.context.storageState(); } catch { return finish({ code: 'save_failed', memberId, detail: 'storage_state_unreadable' }); }
+    try {
+      await (input.deps?.save ?? defaultSave)(
+        { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: memberId, purpose: 'salesnav_read' },
+        storage, { last_login_at: new Date().toISOString() }, { actorUserId: user, source: 'salesnav_server_login' },
+      );
+    } catch (e) {
+      // the store's fixed codes only (never a value)
+      return finish({ code: 'save_failed', memberId, detail: String((e as Error)?.message ?? 'error').split(':')[0].slice(0, 60) });
+    }
+    try { await hooks.afterSave?.(memberId); } catch { /* reported by the hook's own audit; the sealed session stands */ }
+    return finish({ code: 'saved', memberId });
+  };
+
+  const poll = () => {
+    if (ended) return;
+    const t = setTimeout(async () => {
+      if (ended || verifying) return;
+      let closed = false;
+      try { closed = h.target.isClosed(); } catch { closed = true; }
+      if (closed) { await finish({ code: 'browser_lost', memberId: null }); return; }
+      if (Date.now() - lastInput >= (input.idleMs ?? REMOTE_LOGIN_IDLE_MS)) { await finish({ code: 'idle_timeout', memberId: null }); return; }
+      let url = '';
+      try { url = String(h.page.url()); } catch { url = ''; }
+      // still on a sign-in / checkpoint / 2FA page (or nowhere yet): the user is not done
+      if (stillSigningIn(url)) { poll(); return; }
+      try { await verifyAndSave(); } catch { await finish({ code: 'save_failed', memberId: null, detail: 'verify_threw' }); }
+    }, input.pollMs ?? REMOTE_LOGIN_POLL_MS);
+    timers.push(t);
+  };
+  const ttl = setTimeout(() => { void finish({ code: 'ttl_expired', memberId: null }); }, input.ttlMs ?? REMOTE_LOGIN_TTL_MS);
+  timers.push(ttl);
+  for (const t of timers) if (typeof (t as any).unref === 'function') (t as any).unref();
+
+  const handleObj: RemoteLoginHandle = {
+    loginSessionId: loginId,
+    async input(raw: unknown) {
+      if (ended || verifying) return 'closed';
+      const i = validateLoginInput(raw);
+      if (!i) return 'refused';
+      lastInput = Date.now();
+      const call = cdpCallFor(i);
+      try { await cdp.send(call.method, call.params); } catch { return 'refused'; }
+      return 'accepted';
+    },
+    async close(code = 'closed_by_user') { await finish({ code, memberId: null }); },
+    done,
+  };
+  registry.open.set(uk, handleObj);
+  await audit('started', 'started');
+  state('awaiting_user');
+  poll();
+  return { ok: true, handle: handleObj };
+}
