@@ -129,13 +129,6 @@ describe('G B-2: only rows really on screen are recorded as seen', () => {
     expect(recorded()).not.toContain(uuid(2));
   });
 
-  it('Reactions: the full list is rendered, but only the rows that came on screen are recorded', async () => {
-    await mount();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Reactions/ })); });
-    await intersect(uuid(11));
-    await waitFor(() => expect(recorded()).toEqual([uuid(11)]), { timeout: 5000 });
-    expect(recorded()).not.toEqual(expect.arrayContaining([uuid(12), uuid(13), uuid(14), uuid(15)]));
-  });
 
   it('a hidden tab records nothing; the same row counts once the tab is visible again (control)', async () => {
     visibility = 'hidden';
@@ -147,15 +140,6 @@ describe('G B-2: only rows really on screen are recorded as seen', () => {
     await waitFor(() => expect(recorded()).toEqual([uuid(1)]), { timeout: 5000 });
   });
 
-  it('the hidden mobile list pane records nothing; showing the list again counts the row (control)', async () => {
-    mdUp = false;
-    await mount();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Conversation' })); });
-    await intersect(uuid(1));
-    expect(recorded()).toEqual([]);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Threads' })); await new Promise((r) => setTimeout(r, DWELL)); });
-    await waitFor(() => expect(recorded()).toEqual([uuid(1)]), { timeout: 5000 });
-  });
 
   it('CONTROL: on a wide screen the Conversation tab does not hide the list (it is always shown there)', async () => {
     mdUp = true;
@@ -170,6 +154,75 @@ describe('G B-2: only rows really on screen are recorded as seen', () => {
     await mount();
     await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
     expect(recorded()).toEqual([]);
+  });
+});
+
+/**
+ * Deterministic negatives (fake timers). flushAll() advances past the ~1 s dwell (D-1) AND the ~1 s record-POST batch
+ * window (D-2) several times, and drains pending promises / microtasks between rounds, so a record that WOULD happen
+ * late has happened before the assertion. Each negative is paired with a positive control in the same harness and the
+ * same flush procedure, which proves the procedure catches a late record.
+ */
+describe('G B-2 deterministic: hidden pane and off-screen Reactions rows record nothing (fake timers)', () => {
+  async function drain() {
+    for (let k = 0; k < 20; k++) await Promise.resolve();
+  }
+  async function flushAll() {
+    for (let round = 0; round < 4; round++) {
+      await act(async () => { jest.advanceTimersByTime(1100); await drain(); });
+      await act(async () => { jest.runAllTicks(); await drain(); });
+    }
+  }
+  async function mountFake() {
+    render(<InboxDashboard organizationId={ORG} />);
+    await act(async () => { await drain(); });           // the seen read answers (microtasks only)
+    await flushAll();
+  }
+  function fire(threadId: string, ratio = 1) {
+    act(() => {
+      for (const o of observers) for (const el of o.els) {
+        if ((el as HTMLElement).dataset.seenThreadId === threadId) o.cb([{ target: el, isIntersecting: ratio > 0, intersectionRatio: ratio }]);
+      }
+    });
+  }
+  const recordPosts = () => seenPosts.filter((b) => b.record === true);
+
+  beforeEach(() => { jest.useFakeTimers(); });
+  afterEach(() => { jest.useRealTimers(); });
+
+  it('NEGATIVE: the hidden mobile list pane records nothing, even after the dwell and the batch window', async () => {
+    mdUp = false;
+    await mountFake();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Conversation' })); });
+    fire(uuid(1));
+    await flushAll();
+    expect(recordPosts()).toHaveLength(0);
+    expect(recorded()).toEqual([]);
+  });
+
+  it('CONTROL (same harness, same flush): the list pane shown -> the visible row IS recorded', async () => {
+    mdUp = false;
+    await mountFake();
+    fire(uuid(1));
+    await flushAll();
+    expect(recorded()).toEqual([uuid(1)]);
+  });
+
+  it('NEGATIVE: Reactions renders every row, but rows that never came on screen are not recorded', async () => {
+    await mountFake();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Reactions/ })); });
+    await flushAll();
+    expect(recordPosts()).toHaveLength(0);
+    for (const n of [11, 12, 13, 14, 15]) expect(screen.getByTestId(`thread-row-${uuid(n)}`)).toBeTruthy(); // rendered
+    expect(recorded()).toEqual([]);
+  });
+
+  it('CONTROL (same harness, same flush): one Reactions row on screen -> exactly that row is recorded', async () => {
+    await mountFake();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Reactions/ })); });
+    fire(uuid(11));
+    await flushAll();
+    expect(recorded()).toEqual([uuid(11)]);
   });
 });
 
