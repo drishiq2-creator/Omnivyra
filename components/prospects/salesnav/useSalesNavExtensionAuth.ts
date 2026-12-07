@@ -18,12 +18,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { probeProductWithRetry, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 
+export interface SalesNavExtensionAuthRefreshOptions {
+  background?: boolean;
+  /**
+   * 2026-12-07 (1B/1C): what counts as a settled answer for THIS read (default: isSettledProductStatus) and its re-read
+   * schedule (default: the hook's). After a pairing the panel passes "this company's session is reported" with
+   * PAIR_CONFIRM_DELAYS_MS, so a mid-pairing "not signed in, no reason" is re-read instead of believed.
+   */
+  settled?: (s: ProductExtensionStatus, previous: ProductExtensionStatus | null) => boolean;
+  delays?: readonly number[];
+}
+
+/** What one refresh learned: its final answer, and whether ANY read in it got an answer from the extension. */
+export interface SalesNavExtensionAuthRefreshOutcome {
+  readonly status: ProductExtensionStatus;
+  readonly answered: boolean;
+}
+
 export interface SalesNavExtensionAuth {
   /** null = the first read has not answered yet. */
   readonly status: ProductExtensionStatus | null;
   /** true while a background re-read is running (the last status stays shown). */
   readonly revalidating: boolean;
-  refresh: (opts?: { background?: boolean }) => Promise<void>;
+  /** Resolves with the outcome (older callers ignore it; a test double may resolve nothing). */
+  refresh: (opts?: SalesNavExtensionAuthRefreshOptions) => Promise<SalesNavExtensionAuthRefreshOutcome | void>;
 }
 
 export interface UseSalesNavExtensionAuthOptions {
@@ -40,7 +58,7 @@ export function useSalesNavExtensionAuth({ probe = requestProductExtensionStatus
   const lastRef = useRef<ProductExtensionStatus | null>(null);
   const seqRef = useRef(0);
 
-  const refresh = useCallback(async (opts?: { background?: boolean }) => {
+  const refresh = useCallback(async (opts?: SalesNavExtensionAuthRefreshOptions): Promise<SalesNavExtensionAuthRefreshOutcome> => {
     const seq = ++seqRef.current;
     const previous = lastRef.current;
     const background = opts?.background === true && previous !== null;
@@ -50,9 +68,19 @@ export function useSalesNavExtensionAuth({ probe = requestProductExtensionStatus
       lastRef.current = s;
       setStatus(s);
     };
+    let answered = false;
+    const counted = async (p: Parameters<typeof probe>[0]) => {
+      const s = await probe(p);
+      if (s.detected) answered = true;
+      return s;
+    };
+    let final: ProductExtensionStatus = { detected: false };
     // a read that throws must never leave the state on "Checking" forever: it reads as not detected
-    try { await probeProductWithRetry(probe, 'salesnav', previous, show, retryDelaysMs); } catch { show({ detected: false }); }
+    try {
+      final = await probeProductWithRetry(counted, 'salesnav', previous, show, opts?.delays ?? retryDelaysMs, undefined, opts?.settled);
+    } catch { show({ detected: false }); }
     if (seq === seqRef.current) setRevalidating(false);
+    return { status: final, answered };
   }, [probe, retryDelaysMs]);
 
   useEffect(() => { if (autoCheck) void refresh(); }, [autoCheck, refresh]);

@@ -15,7 +15,10 @@
  *     engine is either "Not available" with its reasons, or "Checked when you submit a list" - never "Ready".
  */
 import React, { useEffect, useState } from 'react';
-import { pairExtensionWithClaimCode, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
+import {
+  PAIR_CONFIRM_DELAYS_MS, PAIR_UNCONFIRMED, pairExtensionWithClaimCode, pairProductExtension, requestProductExtensionStatus,
+  type ProductExtensionStatus,
+} from '@/hooks/useExtensionBridge';
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
 import ExtensionSessionRevokeControls from './ExtensionSessionRevokeControls';
 import type { ExtensionProductChoice } from './extensionSessionRevokeClient';
@@ -23,12 +26,17 @@ import { type SalesNavExtensionAuth, useSalesNavExtensionAuth } from './useSales
 import { cooldownDeadlineMs, cooldownSecondsLeft, cooldownText, pairingRefusalText } from '@/hooks/extensionPairingRefusal';
 import { sameOmnivyraUser } from './onboarding/onboardingSteps';
 
-/** 'reported': what the EXTENSION says about itself (its cached state) - Omnivyra has not re-checked it for this page. */
-type Tone = 'ready' | 'reported' | 'action' | 'unavailable' | 'unknown' | 'info';
+/**
+ * 'reported': what the EXTENSION says about itself (its cached state) - Omnivyra has not re-checked it for this page.
+ * 'checking' (2026-12-07 1A): the extension answered "still restoring my session" (pending) - neutral, never an action.
+ */
+type Tone = 'ready' | 'reported' | 'action' | 'unavailable' | 'unknown' | 'info' | 'checking';
 const TONE_LABEL: Record<Tone, string> = {
   ready: 'Ready', reported: 'Reported by extension', action: 'Action needed', unavailable: 'Not available', unknown: "Couldn't check", info: 'Information',
+  checking: 'Checking',
 };
 const TONE_CLASS: Record<Tone, string> = {
+  checking: 'bg-gray-50 text-gray-600 border-gray-200',
   ready: 'bg-green-50 text-green-800 border-green-200',
   reported: 'bg-green-50 text-green-800 border-green-200',
   action: 'bg-amber-50 text-amber-800 border-amber-200',
@@ -94,9 +102,12 @@ export interface SalesNavReadinessPanelProps {
   currentUserId?: string | null;
   /** Tests only. */
   probe?: typeof requestProductExtensionStatus;
+  /** Defaults to pairProductExtension (2026-12-07 1C: a wait that runs out resolves PAIR_UNCONFIRMED, never throws). */
   pair?: typeof pairExtensionWithClaimCode;
   /** Tests only: the re-read schedule (UAT-01) - defaults to the bridge's bounded schedule. */
   retryDelaysMs?: readonly number[];
+  /** Tests only: the re-read schedule after a sign-in (1B/1C) - defaults to PAIR_CONFIRM_DELAYS_MS. */
+  pairConfirmDelaysMs?: readonly number[];
   /**
    * UAT-16: the page's ONE extension-auth state (useSalesNavExtensionAuth), shared with the onboarding checklist. A
    * sign-in here and a server-confirmed revoke re-read it in the background, so the checklist follows at once.
@@ -119,6 +130,17 @@ export interface SalesNavReadinessPanelProps {
   onPaired?: () => Promise<void> | void;
 }
 
+const SIGNED_IN_NOTE = { ok: true, text: 'The Sales Navigator extension is signed in to Omnivyra for this company. Nothing was read from LinkedIn.' } as const;
+const COULD_NOT_SIGN_IN = "The Sales Navigator extension couldn't sign in. Please try again.";
+const COULD_NOT_REACH = "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?";
+const CHECKING_NOTE = { ok: true, text: 'Checking whether the Sales Navigator extension finished signing in…' } as const;
+const REDEEM_TIMEOUT_NOTE = 'The Sales Navigator extension took too long to sign in. Nothing was changed. Sign in again.';
+/** A readable "not signed in" WITH the extension's recorded reason (SESSION_REVOKED, SIGNED_OUT, ...): final. */
+function definiteSignOut(s: ProductExtensionStatus): boolean {
+  return s.detected === true && s.readable === true && !s.auth.isAuthenticated && !!s.signedOut?.code;
+}
+const UNCONFIRMED_NOTE ="The Sales Navigator extension didn't confirm the sign-in yet. Press Check again in a moment; if it still isn't signed in, sign in again.";
+
 /** CT gap E-2 / G F-3: signed in for THIS company, and not as a DIFFERENT Omnivyra user ('unknown' is not different). */
 function signedInHereOf(s: ProductExtensionStatus | null, companyId: string, currentUserId: string | null): boolean {
   return !!s && s.detected === true && s.readable === true && s.auth.isAuthenticated && s.auth.orgId === companyId
@@ -126,8 +148,8 @@ function signedInHereOf(s: ProductExtensionStatus | null, companyId: string, cur
 }
 
 export default function SalesNavReadinessPanel({
-  companyId, readiness, bound, isCompanyAdmin = false, currentUserId = null, probe = requestProductExtensionStatus, pair = pairExtensionWithClaimCode,
-  retryDelaysMs, extensionAuth, variant = 'full', companyName, revokeDefaultProduct, onPaired,
+  companyId, readiness, bound, isCompanyAdmin = false, currentUserId = null, probe = requestProductExtensionStatus, pair = pairProductExtension,
+  retryDelaysMs, pairConfirmDelaysMs = PAIR_CONFIRM_DELAYS_MS, extensionAuth, variant = 'full', companyName, revokeDefaultProduct, onPaired,
 }: SalesNavReadinessPanelProps) {
   // UAT-16: the shared state when the page gives one; else a private one (idle when shared - no second probe)
   const ownAuth = useSalesNavExtensionAuth({ probe, retryDelaysMs, autoCheck: !extensionAuth });
@@ -163,24 +185,58 @@ export default function SalesNavReadinessPanel({
 
   async function signIn() {
     setPairNote(null); setPairing(true);
-    let paired = false;
-    try {
-      const r = await pair(companyId, 'salesnav');
-      paired = r?.success === true;
-      const now = Date.now();
-      setNowMs(now);
-      setPairNote(r?.success
-        ? { ok: true, text: 'The Sales Navigator extension is signed in to Omnivyra for this company. Nothing was read from LinkedIn.' }
-        // D5 item 3: a refusal after a revocation is said in its own words; no code keeps the existing message
-        : { ok: false, text: pairingRefusalText(r) ?? "The Sales Navigator extension couldn't sign in. Please try again.", cooldownUntil: cooldownDeadlineMs(r, now) });
-    } catch {
-      setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
-    } finally {
-      setPairing(false);
-      // UAT-16: re-read the (shared) state at once, in the background - the rows never flip back to "Checking";
-      // UAT-17: and the page's /setup after a success (bound / readiness may have moved)
-      await Promise.all([auth.refresh({ background: true }), paired && onPaired ? Promise.resolve(onPaired()) : Promise.resolve()]);
+    let r: Awaited<ReturnType<typeof pair>> | undefined;
+    let threw = false;
+    try { r = await pair(companyId, 'salesnav'); } catch { threw = true; }
+    const paired = !threw && r?.success === true;
+    // 1C: the extension did not answer the claim code in time - it may still be finishing the redeem. Not an error and
+    // not a success: the extension's own status decides below.
+    // Extension RC8.4: ACCEPT_UNVERIFIED (or any pending:true reply) = the token was kept and is verified in the
+    // background, with no re-pair - the same as PAIR_UNCONFIRMED: read the status, never redeem a second code.
+    const unconfirmed = !threw && !paired
+      && (r?.code === PAIR_UNCONFIRMED || r?.code === 'ACCEPT_UNVERIFIED' || r?.pending === true);
+    const now = Date.now();
+    setNowMs(now);
+    if (paired) setPairNote(SIGNED_IN_NOTE);
+    else if (unconfirmed) setPairNote(CHECKING_NOTE);
+    else if (!threw) {
+      // RC8.4 REDEEM_TIMEOUT: retryable, nothing destroyed - a fresh sign-in is offered (never retried automatically).
+      // D5 item 3: a refusal after a revocation is said in its own words; no code keeps the existing message
+      setPairNote({
+        ok: false,
+        text: r?.code === 'REDEEM_TIMEOUT' ? REDEEM_TIMEOUT_NOTE : pairingRefusalText(r) ?? COULD_NOT_SIGN_IN,
+        cooldownUntil: cooldownDeadlineMs(r, now),
+      });
     }
+
+    if (paired || unconfirmed) {
+      // 1B/1C: confirm by READING the extension, re-read on PAIR_CONFIRM_DELAYS_MS until it reports this company's
+      // session. A "not signed in, no reason" read inside that window (the worker answers at once while a pairing is in
+      // flight) is not final. Fail-closed: only the extension's own isAuthenticated for this company shows signed in.
+      // UAT-17: the page's /setup after a success (bound / readiness may have moved), alongside the confirming read;
+      // never for a refusal. An UNCONFIRMED pairing re-reads /setup only once the extension reports the session.
+      const [out] = await Promise.all([
+        auth.refresh({ background: true, delays: pairConfirmDelaysMs, settled: (s) => signedInHereOf(s, companyId, currentUserId) || definiteSignOut(s) }),
+        paired && onPaired ? Promise.resolve(onPaired()) : Promise.resolve(),
+      ]);
+      setPairing(false);
+      const confirmed = !!out && signedInHereOf(out.status, companyId, currentUserId);
+      if (unconfirmed) {
+        setPairNote(confirmed ? SIGNED_IN_NOTE
+          : out && definiteSignOut(out.status) ? { ok: false, text: COULD_NOT_SIGN_IN }
+            : out && !out.answered ? { ok: false, text: COULD_NOT_REACH }
+              : { ok: false, text: UNCONFIRMED_NOTE });
+        if (confirmed && onPaired) await Promise.resolve(onPaired());
+      }
+      return;
+    }
+
+    setPairing(false);
+    // UAT-16: re-read the (shared) state at once, in the background - the rows never flip back to "Checking"
+    const out = await auth.refresh({ background: true });
+    // 1C: "couldn't reach" only when the extension ALSO did not answer the status read (a claim-code failure with an
+    // answering extension is a failed sign-in, not a missing extension)
+    if (threw) setPairNote({ ok: false, text: out && out.answered ? COULD_NOT_SIGN_IN : COULD_NOT_REACH });
   }
 
   // UAT-16: a revoke the SERVER confirmed for THIS company re-reads the state at once (a refused / unknown outcome
@@ -192,7 +248,9 @@ export default function SalesNavReadinessPanel({
   const answered = ext?.detected === true ? ext : null;
   // I-2: an extension that answered but could not report its state is "couldn't check" - never "not signed in".
   const detected = answered && answered.readable === true ? answered : null;
-  const unreadable = !!answered && answered.readable === false;
+  // 1A: "still restoring its session" is a neutral Checking, never "couldn't report" and never "not signed in"
+  const restoring = !!answered && answered.readable === false && answered.pending === true;
+  const unreadable = !!answered && answered.readable === false && !restoring;
   // CT gap E-2: this company but ANOTHER Omnivyra user (a user switch in this browser) is not "signed in here"
   const signedInAsOtherUser = !!detected && detected.auth.isAuthenticated && detected.auth.orgId === companyId
     && sameOmnivyraUser(detected.auth.userId, currentUserId) === 'different';
@@ -246,6 +304,8 @@ export default function SalesNavReadinessPanel({
         {/* 2. pairing + Omnivyra session */}
         {checking ? (
           <Row id="pairing" title="Signed in to Omnivyra" tone="unknown"><p>Checking…</p></Row>
+        ) : restoring ? (
+          <Row id="pairing" title="Signed in to Omnivyra" tone="checking"><p>The extension is still restoring its Omnivyra session. This usually takes a few seconds.</p></Row>
         ) : unreadable ? (
           <Row id="pairing" title="Signed in to Omnivyra" tone="unknown"><p>The extension answered but couldn&apos;t report whether it is signed in. Reload this tab, then press Check again.</p></Row>
         ) : !detected ? (
@@ -276,8 +336,10 @@ export default function SalesNavReadinessPanel({
         </Row>
 
         {/* 4. connectivity / health */}
-        <Row id="connectivity" title="Connection to Omnivyra" tone={unreadable ? 'unknown' : signedInHere ? 'reported' : detected ? 'action' : 'unavailable'}>
-          <p>{unreadable
+        <Row id="connectivity" title="Connection to Omnivyra" tone={restoring ? 'checking' : unreadable ? 'unknown' : signedInHere ? 'reported' : detected ? 'action' : 'unavailable'}>
+          <p>{restoring
+            ? 'The extension answered this page and is still restoring its Omnivyra session.'
+            : unreadable
             ? "The extension answered this page but couldn't report its connection."
             : signedInHere
               ? 'The extension answered this page and reports an Omnivyra session for this company. Omnivyra re-checks that session and your membership on every call the extension makes; this page does not re-check it.'
