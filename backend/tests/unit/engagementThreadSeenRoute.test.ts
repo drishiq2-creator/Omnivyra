@@ -20,7 +20,7 @@ const T2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
 const FOREIGN_T = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
 
 const db: {
-  seen: Row[]; threads: Row[];
+  seen: Row[]; threads: Row[]; messages: Row[]; failMessages: boolean;
   failRead: { code?: string; message: string } | null;
   failInsert: { message: string } | null;
   upserts: Array<{ rows: Row[]; options: Row }>;
@@ -32,6 +32,8 @@ function makeQuery(table: string) {
     select: () => q,
     eq: (col: string, val: unknown) => { filters.push((r) => r[col] === val); return q; },
     in: (col: string, vals: unknown[]) => { filters.push((r) => vals.includes(r[col])); return q; },
+    order: () => q,
+    limit: () => q,
     upsert: (rows: Row[], options: Row) => {
       db.upserts.push({ rows, options });
       if (db.failInsert) return Promise.resolve({ data: null, error: db.failInsert });
@@ -46,7 +48,11 @@ function makeQuery(table: string) {
       if (table === 'engagement_thread_seen' && db.failRead) {
         return Promise.resolve({ data: null, error: db.failRead }).then(resolve, reject);
       }
-      const source = table === 'engagement_thread_seen' ? db.seen : table === 'engagement_threads' ? db.threads : [];
+      if (table === 'engagement_messages' && db.failMessages) {
+        return Promise.resolve({ data: null, error: { message: 'messages read failed' } }).then(resolve, reject);
+      }
+      const source = table === 'engagement_thread_seen' ? db.seen : table === 'engagement_threads' ? db.threads
+        : table === 'engagement_messages' ? db.messages : [];
       return Promise.resolve({ data: source.filter((r) => filters.every((f) => f(r))), error: null }).then(resolve, reject);
     },
   };
@@ -76,12 +82,24 @@ async function call(body: unknown) {
 }
 
 const item = (thread_id: string, seen_key: string, kind = 'message') => ({ thread_id, seen_key, kind });
+// times relative to the real clock (a key in the future is refused, G N-3)
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+const HOUR = 3_600_000;
+const T_M1 = ago(1 * HOUR);
+const T_M5 = ago(2 * HOUR);
 
 beforeEach(() => {
   db.seen = [];
   db.threads = [{ id: T1, organization_id: ORG }, { id: T2, organization_id: ORG }, { id: FOREIGN_T, organization_id: OTHER_ORG }];
   db.failRead = null;
   db.failInsert = null;
+  db.failMessages = false;
+  // each thread's REAL latest message (G N-3: a recorded key must match it)
+  db.messages = [
+    { id: 'm1', thread_id: T1, platform_created_at: T_M1, created_at: T_M1 },
+    { id: 'm0', thread_id: T1, platform_created_at: ago(48 * HOUR), created_at: ago(48 * HOUR) },
+    { id: 'm5', thread_id: T2, platform_created_at: T_M5, created_at: T_M5 },
+  ];
   db.upserts = [];
   mockRole.role = 'COMPANY_ADMIN';
   (enforceCompanyAccess as jest.Mock).mockImplementation(async () => ({ userId: 'u-admin' }));
@@ -121,14 +139,14 @@ describe('read', () => {
 
 describe('record', () => {
   it('a company admin records this company\'s threads only, write-once', async () => {
-    const res = await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:m1'), item(T2, 'time:2026-12-07T09:00:00.000Z', 'reaction'), item(FOREIGN_T, 'id:x')] });
+    const res = await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:m1'), item(T2, `time:${T_M1}`, 'reaction'), item(FOREIGN_T, 'id:x')] });
     expect(res.statusCode).toBe(200);
     expect(res.body).toMatchObject({ available: true, is_admin: true, recorded: 2, record_error: false });
     expect(db.upserts).toHaveLength(1);
     expect(db.upserts[0].options).toMatchObject({ onConflict: 'organization_id,thread_id,latest_message_key', ignoreDuplicates: true });
     expect(db.upserts[0].rows.map((r) => [r.thread_id, r.latest_message_key, r.queue_kind, r.first_seen_by, r.organization_id])).toEqual([
       [T1, 'id:m1', 'message', 'u-admin', ORG],
-      [T2, 'time:2026-12-07T09:00:00.000Z', 'reaction', 'u-admin', ORG],
+      [T2, `time:${T_M1}`, 'reaction', 'u-admin', ORG],
     ]);
     expect(db.upserts[0].rows.some((r) => 'first_seen_at' in r)).toBe(false); // the DB clock sets it
     expect(getUserRole).toHaveBeenCalledWith('u-admin', ORG);
@@ -172,6 +190,44 @@ describe('record', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body).toMatchObject({ recorded: 0, record_error: true });
     expect(console.warn).toHaveBeenCalled();
+  });
+});
+
+describe('G N-3: a recorded key must be the thread REAL latest message', () => {
+  it('a stale key (an older message of the thread) is refused and not recorded; control: the latest is recorded', async () => {
+    const res = await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:m0'), item(T2, 'id:m5')] });
+    expect(res.body).toMatchObject({ recorded: 1, rejected: 1 });
+    expect(db.upserts[0].rows.map((r) => r.latest_message_key)).toEqual(['id:m5']);
+  });
+  it('a forged key (a message id not in that thread) is refused', async () => {
+    const res = await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:m5'), item(T2, 'id:nope')] });
+    expect(res.body).toMatchObject({ recorded: 0, rejected: 2 });
+    expect(db.upserts).toHaveLength(0);
+  });
+  it('a time key older than the thread latest message, or in the future, is refused; control: a current one is recorded', async () => {
+    const res = await call({ organization_id: ORG, record: true, threads: [
+      item(T1, `time:${new Date(Date.parse(T_M1) - 1000).toISOString()}`),
+      item(T2, `time:${new Date(Date.now() + 3_600_000).toISOString()}`),
+    ] });
+    expect(res.body).toMatchObject({ recorded: 0, rejected: 2 });
+    const ok = await call({ organization_id: ORG, record: true, threads: [item(T1, `time:${T_M1}`)] });
+    expect(ok.body).toMatchObject({ recorded: 1, rejected: 0 });
+  });
+  it('a failed message read records nothing (never "seen" by default)', async () => {
+    db.failMessages = true;
+    const res = await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:m1')] });
+    expect(res.body).toMatchObject({ recorded: 0, record_error: true });
+    expect(db.upserts).toHaveLength(0);
+  });
+});
+
+describe('G N-2: a seen row is only ever written for a thread of the SAME company (code check; no DB constraint yet)', () => {
+  it('another company thread with its valid latest key is not recorded; control: our thread is', async () => {
+    db.messages.push({ id: 'x1', thread_id: FOREIGN_T, platform_created_at: T_M1, created_at: T_M1 });
+    const res = await call({ organization_id: ORG, record: true, threads: [item(FOREIGN_T, 'id:x1'), item(T1, 'id:m1')] });
+    expect(res.body.recorded).toBe(1);
+    expect(db.upserts[0].rows).toEqual([expect.objectContaining({ thread_id: T1, organization_id: ORG })]);
+    expect(db.upserts[0].rows.some((r) => r.thread_id === FOREIGN_T)).toBe(false);
   });
 });
 

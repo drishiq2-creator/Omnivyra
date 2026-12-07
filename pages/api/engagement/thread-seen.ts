@@ -39,6 +39,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const isAdmin = await isCompanyAdmin(access.userId, parsed.organizationId);
   let recorded = 0;
   let recordError = false;
+  let rejected = 0;
   // Recording needs a working read (to know what is already seen); a failed read records nothing.
   if (parsed.record && read.available && parsed.items.length > 0) {
     if (isAdmin) {
@@ -50,6 +51,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
       recorded = outcome.recorded;
       recordError = outcome.error;
+      rejected = outcome.rejected;
     }
   }
 
@@ -59,6 +61,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     is_admin: isAdmin,
     recorded,
     record_error: recordError,
+    // G N-3: keys refused because they are not the thread's real latest message (stale or forged)
+    rejected,
   });
 }
 
