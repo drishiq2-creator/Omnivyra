@@ -99,6 +99,11 @@ export default function MappingRow({
   const isIgnored = selected === null;
   const suggested = proposal.candidate?.target ?? null;
   const overridden = selected !== suggested;
+  // Owner brief §4: "AI" only when a model actually voted for the suggestion (the same test the confidence engine
+  // uses: evidence 'model_vote'); a template or column-name suggestion is never called an AI suggestion.
+  const suggestionSource = (proposal.candidate?.evidence ?? []).includes('model_vote')
+    ? 'the AI suggestion'
+    : proposal.provenance === 'approved_profile' ? 'your saved template' : 'the suggestion';
   const band = confidence?.band ?? 'none';
   const presentation = BAND_PRESENTATION[band];
   const BandIcon = presentation.icon;
@@ -241,7 +246,7 @@ export default function MappingRow({
             data-testid={`decision-${proposal.sourceField}`}
           >
             <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-            User confirmed{isIgnored && keepAsNote ? ' - kept as a note' : ''}{overridden ? ' (changed from the AI suggestion)' : ''}
+            User confirmed{isIgnored && keepAsNote ? ' - kept as a note' : ''}{overridden ? ` (changed from ${suggestionSource})` : ''}
           </span>
         ) : null}
         {governance && isRestriction && onGovernanceConfirm ? (

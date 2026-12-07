@@ -284,12 +284,21 @@ describe('§6 stale confirmation: ONE authoritative mapping + confirmation state
     expect(rowEl('Unsubscribe')).toHaveAttribute('data-needs-action', 'true');
   });
 
+  it('CONTROL: changing a row the AI DID vote for says "changed from the AI suggestion"', async () => {
+    await upload('leads.csv', FILE, proposalFor([green, amber, red, governance, none]));
+    expect(green.candidate.evidence).toContain('model_vote'); // the scenario exists: a real model vote
+    await act(async () => { fireEvent.change(destination('Job Title'), { target: { value: 'fullName' } }); });
+    expect(within(rowEl('Job Title')).getByTestId('decision-Job Title')).toHaveTextContent('changed from the AI suggestion');
+  });
+
   it('a later change is the user\'s new decision; a governance change asks again; nothing is confirmed twice', async () => {
     await upload('owner-uat.csv', OWNER_FILE, proposalFor([amber, company, governance]));
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Confirm Company' })); });
     await act(async () => { fireEvent.change(destination('Company'), { target: { value: 'companyDomain' } }); });
     expect(within(rowEl('Company')).getByTestId('decision-Company')).toHaveTextContent('User confirmed');
-    expect(within(rowEl('Company')).getByTestId('decision-Company')).toHaveTextContent('changed from the AI suggestion');
+    // Owner brief §4: this suggestion had NO model vote (exact_synonym + samples_conform), so it is never called AI.
+    expect(within(rowEl('Company')).getByTestId('decision-Company')).toHaveTextContent('changed from the suggestion');
+    expect(within(rowEl('Company')).getByTestId('decision-Company')).not.toHaveTextContent(/AI/);
 
     await act(async () => { fireEvent.click(screen.getByRole('checkbox', { name: 'Confirm the meaning of Unsubscribe' })); });
     expect(within(rowEl('Unsubscribe')).getByTestId('decision-Unsubscribe')).toHaveTextContent('User confirmed');
