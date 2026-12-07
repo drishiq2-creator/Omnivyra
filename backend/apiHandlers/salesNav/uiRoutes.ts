@@ -31,6 +31,7 @@ import { SALESNAV_TRANSPORTS, type SalesNavTransport } from '../../services/sale
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import { buildSalesNavReadiness, type SalesNavReadinessDeps } from '../../services/salesNav/readiness';
 import { readSalesNavEligibility, type EligibilityReadDeps } from '../../services/salesNav/accountEligibilityRead';
+import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
 import {
   ackCoversCurrentText, readLatestSalesNavAck, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
@@ -39,7 +40,7 @@ import {
   closeSalesNavRun, listUserRuns, loadRun, loadRunSubmission, toRunStatusView, type SalesNavStoreDeps,
 } from '../../services/salesNav/store';
 
-export interface SalesNavUiDeps {
+export interface SalesNavUiDeps extends AllowanceActorDeps {
   readonly requireTenant?: typeof requireTenantAccess;
   readonly gate?: typeof salesNavRouteGate;
   /** Round 30: the legal switch for /ack (default: the strict env read). Tests only. */
@@ -134,6 +135,12 @@ export async function ackHandler(req: NextApiRequest, res: NextApiResponse, deps
   // ROUTE-AUTH-001: the primitive is INVOKED directly (provenance-checked by check-route-auth); deps only for tests
   const tenant = deps.requireTenant ? await deps.requireTenant(req, res, companyId) : await requireTenantAccess(req, res, companyId);
   if (!tenant) return;
+  // SN B1 (owner brief 2026-12-08 §3/§6): the acknowledgement is recorded COMPANY-WIDE, so only the Company Admin of
+  // THIS company (or a platform Super Admin acting on it - the allocation convention) records it. The role comes from
+  // the session (allowanceActor -> rbacService.getUserCompanyRole), never the request. After the tenant check (a
+  // non-member learns nothing), BEFORE the legal stop and the write. 401 / 403 / 503 are answered by the resolver.
+  const actor = await resolveAllowanceActor(req, res, { organizationId: String(companyId) }, deps);
+  if (!actor) return;
   const b = body(req);
   if (!isTransport(b.transport)) return res.status(400).json({ error: 'TRANSPORT_INVALID' });
   if (typeof b.shownVersion !== 'string' || typeof b.shownTextSha256 !== 'string') {

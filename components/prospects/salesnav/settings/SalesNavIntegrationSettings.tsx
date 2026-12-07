@@ -87,7 +87,7 @@ export default function SalesNavIntegrationSettings({
 
       <Section id="agreement" anchor={SN_SECTION_ANCHORS.agreement} title="Customer agreement" testId="sn-settings-agreement">
         <AgreementSection companyId={companyId} governance={governance} steps={steps} />
-        <LinkedInNoticeAck companyId={companyId} setup={setup} onChanged={loadSetup} />
+        <LinkedInNoticeAck companyId={companyId} setup={setup} onChanged={loadSetup} isCompanyAdmin={isCompanyAdmin} />
       </Section>
 
       <Section id="extension" anchor={SN_SECTION_ANCHORS.extension} title="Browser extension" testId="sn-settings-extension">
@@ -220,8 +220,12 @@ function AgreementSection({ companyId, governance, steps }: { companyId: string;
  * version and fingerprint (POST /api/salesnav/ack via acceptSalesNavRestriction). Same conditions as on the old
  * operational page: never offered under the legal stop (the server refuses /ack); an unreadable acceptance state is
  * "couldn't check", never "not accepted"; nothing is offered once accepted.
+ * SN B1: the acceptance is company-wide and the server records it only for a Company Admin, so a non-admin is shown the
+ * notice with a neutral "Your Company Admin completes this step" line and is never offered Accept.
  */
-function LinkedInNoticeAck({ companyId, setup, onChanged }: { companyId: string; setup: SetupState; onChanged: () => Promise<void> }) {
+function LinkedInNoticeAck({ companyId, setup, onChanged, isCompanyAdmin }: {
+  companyId: string; setup: SetupState; onChanged: () => Promise<void>; isCompanyAdmin: boolean;
+}) {
   const [agreed, setAgreed] = useState(false);
   const [accepting, setAccepting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -252,14 +256,20 @@ function LinkedInNoticeAck({ companyId, setup, onChanged }: { companyId: string;
         : (
           <>
             <p className="mt-3 whitespace-pre-line text-sm text-gray-700" data-testid="ack-text">{s.ack.text}</p>
-            <label className="mt-4 flex items-center gap-2 text-sm text-gray-800">
-              <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-              I have read this and accept it for my company.
-            </label>
-            <button type="button" disabled={!agreed || accepting} onClick={() => { void accept(); }}
-              className="mt-3 rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
-              {accepting ? 'Saving…' : 'Accept'}
-            </button>
+            {!isCompanyAdmin
+              ? <p className="mt-4 text-sm text-gray-600" data-testid="ack-admin-only">Your Company Admin completes this step.</p>
+              : (
+                <>
+                  <label className="mt-4 flex items-center gap-2 text-sm text-gray-800">
+                    <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
+                    I have read this and accept it for my company.
+                  </label>
+                  <button type="button" disabled={!agreed || accepting} onClick={() => { void accept(); }}
+                    className="mt-3 rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
+                    {accepting ? 'Saving…' : 'Accept'}
+                  </button>
+                </>
+              )}
           </>
         )}
       {error && <p className="mt-2 text-sm text-red-700" role="alert">{error}</p>}

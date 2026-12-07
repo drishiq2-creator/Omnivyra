@@ -229,7 +229,9 @@ describe('POST /ack under the legal stop', () => {
   const body = { transport: 'extension', shownVersion: 'v', shownTextSha256: 'h' };
   const uiDeps = (over: Partial<SalesNavUiDeps> = {}) => {
     const recordAck = jest.fn(async () => ({ recorded: true }));
-    return { recordAck, deps: { requireTenant: signedIn, recordAck: recordAck as never, ...over } as SalesNavUiDeps };
+    // SN B1: /ack is Company Admin only (salesNavAckAdminOnly.test.ts); the caller here is the company's admin
+    const userCompanyRole = async () => ({ role: 'COMPANY_ADMIN' as never, userId: '00000000-0000-4000-8000-0000000000ad' });
+    return { recordAck, deps: { requireTenant: signedIn, userCompanyRole, recordAck: recordAck as never, ...over } as SalesNavUiDeps };
   };
 
   it.each(CLOSED)('switch %p -> 403 and NO acknowledgement is written', async (v) => {

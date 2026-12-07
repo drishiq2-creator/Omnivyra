@@ -120,6 +120,11 @@ function requireTenant() {
 function uiDeps(): SalesNavUiDeps {
   return {
     requireTenant: requireTenant(), gate: w.gate, legalCleared: w.legalCleared, store: w.store,
+    // SN B1: /ack is Company Admin only - the session actor's role from the FakeTpigDb roles (the rbac read's double)
+    userCompanyRole: async (_req, companyId) => ({
+      role: (mockTpig.tables.user_company_roles.find((r) => r.user_id === mockActor.user && r.company_id === companyId && r.status === 'active')?.role ?? null) as never,
+      userId: mockActor.user,
+    }),
     // the REAL recordSalesNavAck (version + text-hash check); only its consent-ledger write lands in the FakeTpigDb
     recordAck: (ctx, input) => recordSalesNavAck(ctx, input, { record: (async (c: any) => {
       mockTpig.tables.consent_records.push({ id: `ack-${mockTpig.tables.consent_records.length + 1}`, organization_id: c.organizationId, platform: c.platform,
@@ -314,9 +319,15 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     paired = true;
     const bound = await extCall(bindHandler, ids.USER, { memberId: urnOf(ids.M_EXT) });
     ev.check('3 Eligibility', 'extension binds the attested member (POST /api/salesnav/bind)', 200, bound.status);
+    // SN B1: the notice is acknowledged company-wide, so an ordinary member is refused and the Company Admin records it
     mockActor.user = ids.USER;
+    const memberAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
+    await ackHandler(memberAck.req, memberAck.res, uiDeps());
+    ev.check('3 Eligibility', 'an ordinary member cannot acknowledge the company notice (POST /api/salesnav/ack)', 403, memberAck.res._status);
+    mockActor.user = ids.ADMIN;
     const ack = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
     await ackHandler(ack.req, ack.res, uiDeps());
+    mockActor.user = ids.USER;
     ev.put('ackResponse', { status: ack.res._status, body: ack.res._json });
     ev.check('3 Eligibility', 'LinkedIn notice acknowledged (POST /api/salesnav/ack)', 200, ack.res._status);
     const s0 = await checklist('C0. Extension paired, account bound, notice acknowledged - the REPOSITORY notice is still a placeholder');

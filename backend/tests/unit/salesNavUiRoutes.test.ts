@@ -38,6 +38,8 @@ function deps(db = fakeDb(), over: Partial<SalesNavUiDeps> = {}): SalesNavUiDeps
     gate: gateOpen,
     // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
     legalCleared: () => true,
+    // SN B1: /ack is Company Admin only (salesNavAckAdminOnly.test.ts); the session user here is the company's admin
+    userCompanyRole: async () => ({ role: 'COMPANY_ADMIN' as never, userId: '00000000-0000-4000-8000-0000000000ad' }),
     readAck: async () => ({ consent_version: SALESNAV_RESTRICTION_ACK.version, granted_by: USER, granted_at: 'x' }),
     store: { table: db.table, rpc: leaseRpc(db, null, () => NOW) as never, now: () => NOW },
     now: () => NOW,
