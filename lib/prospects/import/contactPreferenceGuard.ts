@@ -30,6 +30,7 @@ import {
   contactPreferenceHeadingKind,
   isConsentMetadataHeading,
   isContactPreferenceField,
+  isNumericConsentMetadataValue,
   isYesNoLikeValue,
 } from '@/lib/leadIngestion/contactPreferenceKeys';
 import { CONTACT_PREFERENCE_LABELS, OPT_OUT_TOKENS } from './applyMapping';
@@ -159,7 +160,6 @@ const PLACEHOLDER_VALUES: ReadonlySet<string> = new Set([
 function yesNoValuesOf(
   rows: readonly (readonly string[])[],
   index: number,
-  heading: string,
 ): { filled: number; yesNo: string[] } {
   let filled = 0;
   const yesNo: string[] = [];
@@ -169,7 +169,7 @@ function yesNoValuesOf(
     // must not dilute the yes/no majority.
     if (v === '' || PLACEHOLDER_VALUES.has(v.toLowerCase())) continue;
     filled += 1;
-    if (isYesNoLikeValue(v, heading)) yesNo.push(v);
+    if (isYesNoLikeValue(v)) yesNo.push(v);
   }
   return { filled, yesNo };
 }
@@ -246,8 +246,11 @@ export function contactPreferenceBlocks(
     // nothing stricter matched - an overridable reason can never mask a non-overridable one.
     let strayConsent: string | null = null;
     if (kind === null && isConsentMetadataHeading(heading)) {
-      const { filled, yesNo } = yesNoValuesOf(parsed.rows, index, heading);
-      if (yesNo.length > 0 && yesNo.length * 2 > filled) {
+      const { filled, yesNo } = yesNoValuesOf(parsed.rows, index);
+      // OWNER 2026-12-07 ("keep refusing digits"): a NUMBER under a numeric consent-metadata heading
+      // (Consent Version / Count / Level / Source) refuses the column, no override - as main does.
+      const hasNumber = parsed.rows.some((row) => isNumericConsentMetadataValue((row[index] ?? '').trim(), heading));
+      if (hasNumber || (yesNo.length > 0 && yesNo.length * 2 > filled)) {
         kind = 'consent';
       } else if (yesNo.length > 0) {
         strayConsent = [...new Set(yesNo)].slice(0, 3).map((v) => `'${v}'`).join(', ');

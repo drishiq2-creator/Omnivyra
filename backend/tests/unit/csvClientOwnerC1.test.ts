@@ -213,34 +213,49 @@ describe('G-C f5b232c7b 7: a timezone after the metadata word keeps the exemptio
 
 /* ── G 9f880df01 round: over-blocks on the live routes ─────────────────── */
 
-describe('G 9f880df01 item 1: digits are never yes/no for a numeric metadata heading (live /manual and /crm: more permissive than main, owner C-1b)', () => {
-  it.each([
-    [{ consent_version: 1 }], [{ consent_count: 0 }], [{ 'Consent Version': '3' }], [{ consent_level: '1' }],
-    [{ 'Consent Source': '1' }],
-  ])('%j is accepted by the server key screen (MORE permissive than main fd9d548b1, which refused any consent-fragment key; owner C-1b metadata rule)', (rec) => {
-    expect(findUnsupportedOptOutKey(rec)).toBeNull();
+describe('OWNER 2026-12-07 "keep refusing digits": a number under a numeric consent-metadata heading is refused, as on main', () => {
+  const base = { organizationId: '00000000-0000-4000-8000-0000000000aa', fullName: 'Dana Example', email: 'dana@example.invalid' };
+  const RECS = [[{ consent_version: 1 }], [{ consent_count: 0 }], [{ consent_level: '1' }], [{ 'Consent Source': '1' }], [{ 'Consent Version': '3' }]];
+
+  it.each(RECS)('%j is REFUSED by the server key screen (matches main fd9d548b1)', (rec) => {
+    expect(findUnsupportedOptOutKey(rec)).toBe(Object.keys(rec)[0]);
   });
 
-  it('the /manual and /crm adapters accept consent_version:1 and consent_count:0 records', () => {
-    const base = { organizationId: '00000000-0000-4000-8000-0000000000aa', fullName: 'Dana Example', email: 'dana@example.invalid' };
-    expect(() => toNormalizedManualRecord({ ...base, consent_version: 1, consent_count: 0 } as never)).not.toThrow();
-    expect(() => toNormalizedCrmRecord({ ...base, externalId: 'CRM-1', consent_version: 1, consent_count: 0 } as never)).not.toThrow();
+  it.each(RECS)('%j is REFUSED by the /manual and /crm adapters', (rec) => {
+    expect(() => toNormalizedManualRecord({ ...base, ...rec } as never)).toThrow();
+    expect(() => toNormalizedCrmRecord({ ...base, externalId: 'CRM-1', ...rec } as never)).toThrow();
   });
 
   it('control: emailConsentAt:true (a date-metadata heading holding a boolean) is still refused on both adapters', () => {
-    const base = { organizationId: '00000000-0000-4000-8000-0000000000aa', fullName: 'Dana Example', email: 'dana@example.invalid' };
     expect(findUnsupportedOptOutKey({ emailConsentAt: true })).toBe('emailConsentAt');
     expect(() => toNormalizedManualRecord({ ...base, emailConsentAt: true } as never)).toThrow();
     expect(() => toNormalizedCrmRecord({ ...base, externalId: 'CRM-1', emailConsentAt: true } as never)).toThrow();
   });
 
-  it('control: words still count for a numeric metadata heading ("Consent Version" = yes is refused)', () => {
+  it('control: words still count ("Consent Version" = yes is refused)', () => {
     expect(findUnsupportedOptOutKey({ 'Consent Version': 'yes' })).toBe('Consent Version');
   });
 
-  it('client: a "Consent Version" column of 1,2,3 passes; a "Consent Count" of 0,4 passes', () => {
-    expect(contactPreferenceBlocks(csv('Email,Consent Version', 'a@x.com,1', 'b@x.com,2', 'c@x.com,3'), { Email: 'email', 'Consent Version': null })).toEqual([]);
-    expect(contactPreferenceBlocks(csv('Email,Consent Count', 'a@x.com,0', 'b@x.com,4'), { Email: 'email', 'Consent Count': null })).toEqual([]);
+  it('control (owner C-1b): TEXT under a numeric metadata heading still passes ("GDPR consent source" = web form)', () => {
+    expect(findUnsupportedOptOutKey({ 'GDPR consent source': 'web form' })).toBeNull();
+    expect(() => toNormalizedManualRecord({ ...base, 'GDPR consent source': 'web form' } as never)).not.toThrow();
+  });
+
+  it('client: a "Consent Version" column of 1,2,3 is REFUSED as consent, no override (ticked or not)', () => {
+    const p = csv('Email,Consent Version', 'a@x.com,1', 'b@x.com,2', 'c@x.com,3');
+    for (const ticked of [new Set<string>(), new Set(['Consent Version'])]) {
+      expect(contactPreferenceBlocks(p, { Email: 'email', 'Consent Version': null }, ticked).map((b) => [b.reason, b.overridable])).toEqual([
+        ['consent', false],
+      ]);
+    }
+    expect(contactPreferenceBlocks(csv('Email,Consent Count', 'a@x.com,0', 'b@x.com,4'), { Email: 'email', 'Consent Count': null }).map((b) => b.reason)).toEqual(['consent']);
+  });
+
+  it('control: Opt-in date with dates and Allowed Email Domains with domains still pass (client and server)', () => {
+    expect(contactPreferenceBlocks(csv('Email,Opt-in date', 'a@x.com,2026-03-01', 'b@x.com,2026-04-01'), { Email: 'email', 'Opt-in date': null })).toEqual([]);
+    expect(contactPreferenceBlocks(csv('Email,Allowed Email Domains', 'a@x.com,acme.com', 'b@x.com,foo.io'), { Email: 'email', 'Allowed Email Domains': null })).toEqual([]);
+    expect(findUnsupportedOptOutKey({ 'Opt-in date': '2026-03-01' })).toBeNull();
+    expect(findUnsupportedOptOutKey({ 'Allowed Email Domains': 'acme.com' })).toBeNull();
   });
 });
 

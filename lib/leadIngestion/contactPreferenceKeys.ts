@@ -134,23 +134,33 @@ const TIMEZONE_WORDS: ReadonlySet<string> = new Set(['utc', 'gmt', 'ist', 'local
  * "yes" / "no" / "true" means the column is really consent and is refused.
  */
 const YES_NO_VALUES: ReadonlySet<string> = new Set(['yes', 'no', 'y', 'n', 'true', 'false', 't', 'f', '1', '0', 'on', 'off', 'x']);
-/**
- * G 9f880df01 item 1: for a heading whose metadata is NUMERIC by nature (a version, count, level, source,
- * number or id), a digit is that metadata, never a yes/no answer: 'Consent Version' = 1 and
- * consent_count = 0 pass. NOTE: this is MORE permissive than main (fd9d548b1), which refused any key with a
- * consent fragment whatever its value; it follows the owner's C-1b metadata rule. Words (yes / no / true ...) still count.
- */
-const NUMERIC_METADATA_WORDS: ReadonlySet<string> = new Set(['version', 'count', 'level', 'source', 'number', 'id']);
-export function isYesNoLikeValue(value: unknown, heading?: string): boolean {
+export function isYesNoLikeValue(value: unknown): boolean {
   if (typeof value === 'boolean') return true;
   if (typeof value !== 'string' && typeof value !== 'number') return false;
   const v = String(value).toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
-  if (v === '' || !YES_NO_VALUES.has(v)) return false;
-  if (/^\d+$/.test(v) && heading !== undefined && headingNamesNumericMetadata(heading)) return false;
-  return true;
+  return v !== '' && YES_NO_VALUES.has(v);
 }
 
-function headingNamesNumericMetadata(key: string): boolean {
+/**
+ * OWNER 2026-12-07 ("keep refusing digits"; supersedes G 9f880df01 item 1): under a consent heading whose
+ * metadata is NUMERIC by nature (a version, count, level or source), a NUMBER is refused exactly as main
+ * (fd9d548b1) refuses it - "Marketing Consent Level: 0" may mean "no consent", so it is never imported as
+ * contactable. Text (a source name, a date) still passes under the owner's C-1b metadata rule.
+ */
+const NUMERIC_METADATA_WORDS: ReadonlySet<string> = new Set(['version', 'count', 'level', 'source', 'number', 'id']);
+const NUMBER_VALUE = /^[+-]?\d+(?:[.,]\d+)?$/;
+export function isNumericConsentMetadataValue(value: unknown, heading: string): boolean {
+  if (!headingNamesNumericMetadata(heading)) return false;
+  if (typeof value === 'number') return Number.isFinite(value);
+  return typeof value === 'string' && NUMBER_VALUE.test(value.trim());
+}
+
+/** A value that makes a consent-METADATA heading consent after all: a yes/no answer, or a number under a numeric heading. */
+export function isRefusedConsentMetadataValue(value: unknown, heading: string): boolean {
+  return isYesNoLikeValue(value) || isNumericConsentMetadataValue(value, heading);
+}
+
+export function headingNamesNumericMetadata(key: string): boolean {
   const words = headingWords(key);
   if (words.length >= 2 && TIMEZONE_WORDS.has(words[words.length - 1])) words.pop();
   const last = words[words.length - 1];
@@ -228,7 +238,7 @@ export function findUnsupportedOptOutKey(raw: Record<string, unknown> | null | u
   for (const key of Object.keys(raw)) {
     if (screenContactPreferenceKey(key)) return key;
     // G-C f5b232c7b 4: a metadata-named consent key carrying a yes/no value is consent after all.
-    if (isConsentMetadataHeading(key) && isYesNoLikeValue((raw as Record<string, unknown>)[key], key)) return key;
+    if (isConsentMetadataHeading(key) && isRefusedConsentMetadataValue((raw as Record<string, unknown>)[key], key)) return key;
   }
   return null;
 }
