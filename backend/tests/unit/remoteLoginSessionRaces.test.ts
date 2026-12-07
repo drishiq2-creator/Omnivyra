@@ -1,0 +1,164 @@
+/**
+ * Package D -> C rework (virality-38 routing): FAILING-FIRST tests for three races / hangs in
+ * backend/services/browserSecurity/remoteLoginSession.ts found by the remote-login soak work (B-1, B-2, B-3).
+ * Each bug test is RED at 60b821330 for the reason in its name; each is paired with a CONTROL that is green at
+ * 60b821330 and must stay green after the fix. No real browser, no network: the same secureBrowserDouble as C5.
+ *
+ * Author: virality-3e (failing-first patch remote-login-races-FAILING-FIRST-tests.patch, sha256 da669f57...dd558),
+ * routed via the Control Tower to virality-82 / SN Agent C, applied verbatim (only this provenance note added).
+ */
+import { createRemoteLoginRegistry, startRemoteLogin, type StartRemoteLoginInput } from '../../services/browserSecurity/remoteLoginSession';
+import { SALESNAV_IDENTITY_PAGE } from '../../services/browserSecurity/navigationPolicy';
+import { secureBrowserDouble } from '../helpers/secureBrowserDouble';
+
+const ORG = '00000000-0000-0000-0000-0000000000d5';
+const USER = 'user-d5';
+const M = 'ACoAAAd5raceMember01';
+const URN = `urn:li:fsd_profile:${M}`;
+const meCode = (u: string) => `<code style="display:none">${JSON.stringify({ data: { $type: 'com.linkedin.voyager.common.Me', dashEntityUrn: u, plainId: 1 }, included: [] })}</code>`;
+
+function gate() {
+  let open!: () => void;
+  let reached!: () => void;
+  const opened = new Promise<void>((r) => { open = r; });
+  const wasReached = new Promise<void>((r) => { reached = r; });
+  return { open, opened, reached, wasReached };
+}
+const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+function world(opts: { evaluate?: (expr: string) => Promise<unknown>; pageClose?: () => Promise<void> } = {}) {
+  let url = 'about:blank';
+  const page: Record<string, unknown> = {
+    url: () => url,
+    goto: jest.fn(async (u: string) => { url = u; }),
+    content: async () => (url === SALESNAV_IDENTITY_PAGE ? `<html><body>${meCode(URN)}</body></html>` : '<html></html>'),
+  };
+  if (opts.evaluate) page.evaluate = opts.evaluate;
+  if (opts.pageClose) page.close = opts.pageClose;
+  const d = secureBrowserDouble(page, {
+    storageState: () => ({ cookies: [{ name: 'li_at', value: 'SYNTHETIC', domain: '.linkedin.com', path: '/' }], origins: [] }),
+    cdpMethods: {
+      'Page.startScreencast': () => ({}), 'Page.stopScreencast': () => ({}), 'Page.screencastFrameAck': () => ({}),
+      'Input.dispatchMouseEvent': () => ({}), 'Input.dispatchKeyEvent': () => ({}), 'Input.insertText': () => ({}),
+    },
+  });
+  const launch = jest.fn(async () => d.browser as never);
+  const save = jest.fn(async () => ({ keyId: '0123abcd' }));
+  const afterSave = jest.fn(async () => ({ ok: true as const }));
+  const input = (over: Partial<StartRemoteLoginInput> = {}): StartRemoteLoginInput => ({
+    organizationId: ORG, userId: USER, loginSessionId: 'login-d5-1',
+    onFrame: () => undefined, onState: () => undefined,
+    hooks: { audit: async () => undefined, beforeSave: async () => ({ ok: true }), afterSave },
+    pollMs: 5, deps: { launch: launch as never, save: save as never }, ...over,
+  });
+  return { d, page, launch, save, afterSave, input, finish: () => { url = 'https://www.linkedin.com/feed/'; } };
+}
+
+let spies: jest.SpyInstance[] = [];
+beforeEach(() => { spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => jest.spyOn(console, m).mockImplementation(() => undefined)); });
+afterEach(() => spies.forEach((s) => s.mockRestore()));
+
+describe('B-1: a close during the DOM identity read must not leave a liveMembers entry behind', () => {
+  it('BUG B-1: close() lands while observeRpaPageIdentity is awaited -> liveMembers is empty afterwards and the member can sign in again', async () => {
+    const g = gate();
+    const w = world({
+      // only the identity DOM read (R.readMemberUrn) waits on the gate; any other evaluate answers at once
+      evaluate: async (expr: string) => { if (expr.includes('readMemberUrn')) { g.reached(); await g.opened; } return null; },
+    });
+    const reg = createRemoteLoginRegistry(1);
+    const r = await startRemoteLogin(w.input(), reg);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;                                        // verifyAndSave is now inside the identity read
+    await r.handle.close();                                    // the user closes (or the TTL fires) right there
+    expect(await r.handle.done).toEqual({ code: 'closed_by_user', memberId: null });
+    g.open();                                                  // the identity read returns after the session ended
+    await tick(50);
+    // RED at 60b821330: registry.liveMembers.set(memberId, loginId) runs after release() and is never removed
+    expect(reg.liveMembers.size).toBe(0);
+    // ... and its consequence: the next sign-in as the SAME member is refused until the worker restarts
+    const w2 = world();
+    const r2 = await startRemoteLogin(w2.input({ loginSessionId: 'login-d5-2' }), reg);
+    if (!r2.ok) throw new Error(String((r2 as { code?: unknown }).code));
+    w2.finish();
+    expect(await r2.handle.done).toEqual({ code: 'saved', memberId: M });
+    expect(w.save).not.toHaveBeenCalled();                     // the closed session saved nothing
+  });
+
+  it('CONTROL B-1: without the close, the same slow identity read saves, and liveMembers is empty afterwards', async () => {
+    const g = gate();
+    const w = world({ evaluate: async (expr: string) => { if (expr.includes('readMemberUrn')) { g.reached(); await g.opened; } return null; } });
+    const reg = createRemoteLoginRegistry(1);
+    const r = await startRemoteLogin(w.input(), reg);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;
+    g.open();
+    expect(await r.handle.done).toEqual({ code: 'saved', memberId: M });
+    expect(reg.liveMembers.size).toBe(0);
+    expect(reg.open.size).toBe(0);
+  });
+});
+
+describe('B-2: a close during the save must not bind the member (afterSave) after the session ended', () => {
+  it('BUG B-2: close() lands while save() is awaited -> afterSave (the binding) is NOT called', async () => {
+    const g = gate();
+    const w = world();
+    w.save.mockImplementation(async () => { g.reached(); await g.opened; return { keyId: '0123abcd' }; });
+    const r = await startRemoteLogin(w.input(), createRemoteLoginRegistry(1));
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;                                        // the sealed write is in flight
+    await r.handle.close();                                    // the user closes / the TTL fires during the save
+    expect(await r.handle.done).toEqual({ code: 'closed_by_user', memberId: null });
+    g.open();                                                  // the save completes after the session ended
+    await tick(50);
+    // RED at 60b821330: no `ended` check after the save, so the binding is recorded for a session the user was told
+    // was closed. The fix must also undo (revoke) the just-sealed row - asserted by whoever adopts the fix via its hook.
+    expect(w.afterSave).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL B-2: without the close, the same slow save completes and afterSave binds the member once', async () => {
+    const g = gate();
+    const w = world();
+    w.save.mockImplementation(async () => { g.reached(); await g.opened; return { keyId: '0123abcd' }; });
+    const r = await startRemoteLogin(w.input(), createRemoteLoginRegistry(1));
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;
+    g.open();
+    expect(await r.handle.done).toEqual({ code: 'saved', memberId: M });
+    expect(w.afterSave).toHaveBeenCalledTimes(1);
+    expect(w.afterSave).toHaveBeenCalledWith(M);
+  });
+});
+
+describe('B-3: a hung page/context close must not keep the session (and the process slot) forever', () => {
+  const BOUND_MS = 12_000;                                     // generous: the launcher's own close bound is 5 s per step
+  const within = <T>(p: Promise<T>, ms: number) =>
+    Promise.race([p.then((v) => ({ settled: true as const, v })), new Promise<{ settled: false }>((r) => setTimeout(() => r({ settled: false }), ms))]);
+
+  it('BUG B-3: page.close() never settles -> close() still ends the session and frees the registry within the bound', async () => {
+    const w = world({ pageClose: () => new Promise<void>(() => undefined) });     // hangs forever
+    const reg = createRemoteLoginRegistry(1);
+    const r = await startRemoteLogin(w.input(), reg);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    void r.handle.close();
+    // RED at 60b821330: closeBrowser awaits handle.close() (page.close, context.close) with no bound, so finish() never
+    // reaches release(): done never resolves and every later sign-in gets REMOTE_LOGIN_CAPACITY until a restart
+    const out = await within(r.handle.done, BOUND_MS);
+    expect(out.settled).toBe(true);
+    expect(reg.open.size).toBe(0);
+  }, BOUND_MS + 8_000);
+
+  it('CONTROL B-3: a page.close() that settles -> the session ends at once and the registry is free', async () => {
+    const w = world({ pageClose: async () => undefined });
+    const reg = createRemoteLoginRegistry(1);
+    const r = await startRemoteLogin(w.input(), reg);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    void r.handle.close();
+    const out = await within(r.handle.done, 2_000);
+    expect(out.settled).toBe(true);
+    expect(reg.open.size).toBe(0);
+  });
+});
