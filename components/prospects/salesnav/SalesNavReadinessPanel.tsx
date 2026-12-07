@@ -16,7 +16,7 @@
  */
 import React, { useEffect, useState } from 'react';
 import {
-  PAIR_CONFIRM_DELAYS_MS, PAIR_UNCONFIRMED, pairExtensionWithClaimCode, pairProductExtension, requestProductExtensionStatus,
+  PAIR_CONFIRM_DELAYS_MS, PAIR_UNCONFIRMED, isSignOutSince, pairExtensionWithClaimCode, pairProductExtension, requestProductExtensionStatus,
   type ProductExtensionStatus,
 } from '@/hooks/useExtensionBridge';
 import type { SalesNavReadiness, SalesNavReadinessReason } from './salesNavClient';
@@ -135,11 +135,16 @@ const COULD_NOT_SIGN_IN = "The Sales Navigator extension couldn't sign in. Pleas
 const COULD_NOT_REACH = "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?";
 const CHECKING_NOTE = { ok: true, text: 'Checking whether the Sales Navigator extension finished signing in…' } as const;
 const REDEEM_TIMEOUT_NOTE = 'The Sales Navigator extension took too long to sign in. Nothing was changed. Sign in again.';
-/** A readable "not signed in" WITH the extension's recorded reason (SESSION_REVOKED, SIGNED_OUT, ...): final. */
-function definiteSignOut(s: ProductExtensionStatus): boolean {
-  return s.detected === true && s.readable === true && !s.auth.isAuthenticated && !!s.signedOut?.code;
-}
-const UNCONFIRMED_NOTE ="The Sales Navigator extension didn't confirm the sign-in yet. Press Check again in a moment; if it still isn't signed in, sign in again.";
+/** G 5: while the pairing wait runs, the checking note appears after this long (not only a disabled button). */
+const EARLY_CHECKING_NOTE_MS = 5000;
+/**
+ * G 4: an unconfirmed outcome (no reply, ACCEPT_UNVERIFIED, or a success the extension has not reported yet). The
+ * extension finishes / verifies it by itself (RC8.4 revalidate alarm, every minute) - wait first; the button stays.
+ * Never "please try again" for an unconfirmed outcome.
+ */
+const UNCONFIRMED_NOTE = { ok: true, text: "The Sales Navigator extension hasn't confirmed the sign-in yet. It checks the sign-in automatically. Wait a minute, then press Check again. Sign in again only if it still isn't signed in." } as const;
+/** A sign-out the extension recorded AFTER this sign-in started (its reason is shown in the row). */
+const SIGNED_OUT_AFTER_NOTE = "The Sales Navigator extension was signed out after this sign-in started (the reason is shown above). Sign in again to continue.";
 
 /** CT gap E-2 / G F-3: signed in for THIS company, and not as a DIFFERENT Omnivyra user ('unknown' is not different). */
 function signedInHereOf(s: ProductExtensionStatus | null, companyId: string, currentUserId: string | null): boolean {
@@ -180,14 +185,22 @@ export default function SalesNavReadinessPanel({
   // ONE expression decides "signed in here" for the effect below and for the rows (G F-3)
   const pairedHere = signedInHereOf(ext, companyId, currentUserId);
   useEffect(() => {
-    if (pairedHere) setPairNote((n) => (n && !n.ok ? null : n));
+    // a waiting note ("hasn't confirmed yet" / "checking") ends too once the session is reported (e.g. Check again)
+    if (pairedHere) setPairNote((n) => (n && (!n.ok || n === UNCONFIRMED_NOTE || n === CHECKING_NOTE) ? null : n));
   }, [pairedHere]);
 
   async function signIn() {
     setPairNote(null); setPairing(true);
+    // G BLOCKING 1: the extension keeps its last sign-out reason until a session is verified, so a reason is news for
+    // THIS sign-in only when dated after it started (same machine clock as the extension's Date.now()).
+    const startedAt = Date.now();
+    auth.watchPairing?.(startedAt);
+    // G 5: the pairing wait can run 45 s - say what is happening after a few seconds
+    const early = window.setTimeout(() => setPairNote((n) => n ?? CHECKING_NOTE), EARLY_CHECKING_NOTE_MS);
     let r: Awaited<ReturnType<typeof pair>> | undefined;
     let threw = false;
     try { r = await pair(companyId, 'salesnav'); } catch { threw = true; }
+    window.clearTimeout(early);
     const paired = !threw && r?.success === true;
     // 1C: the extension did not answer the claim code in time - it may still be finishing the redeem. Not an error and
     // not a success: the extension's own status decides below.
@@ -216,22 +229,26 @@ export default function SalesNavReadinessPanel({
       // UAT-17: the page's /setup after a success (bound / readiness may have moved), alongside the confirming read;
       // never for a refusal. An UNCONFIRMED pairing re-reads /setup only once the extension reports the session.
       const [out] = await Promise.all([
-        auth.refresh({ background: true, delays: pairConfirmDelaysMs, settled: (s) => signedInHereOf(s, companyId, currentUserId) || definiteSignOut(s) }),
+        auth.refresh({
+          background: true, delays: pairConfirmDelaysMs,
+          // a reason ends the window only when dated after this sign-in started (a stale or undated one does not)
+          settled: (s) => signedInHereOf(s, companyId, currentUserId) || isSignOutSince(s, startedAt),
+        }),
         paired && onPaired ? Promise.resolve(onPaired()) : Promise.resolve(),
       ]);
       setPairing(false);
       const confirmed = !!out && signedInHereOf(out.status, companyId, currentUserId);
-      if (unconfirmed) {
-        setPairNote(confirmed ? SIGNED_IN_NOTE
-          : out && definiteSignOut(out.status) ? { ok: false, text: COULD_NOT_SIGN_IN }
-            : out && !out.answered ? { ok: false, text: COULD_NOT_REACH }
-              : { ok: false, text: UNCONFIRMED_NOTE });
-        if (confirmed && onPaired) await Promise.resolve(onPaired());
-      }
+      // G 3: the note follows what the extension reported in the window - for a success:true reply as well
+      setPairNote(confirmed ? SIGNED_IN_NOTE
+        : out && isSignOutSince(out.status, startedAt) ? { ok: false, text: SIGNED_OUT_AFTER_NOTE }
+          : unconfirmed && out && !out.answered ? { ok: false, text: COULD_NOT_REACH }
+            : UNCONFIRMED_NOTE);
+      if (unconfirmed && confirmed && onPaired) await Promise.resolve(onPaired());
       return;
     }
 
     setPairing(false);
+    auth.watchPairing?.(null);   // refused or failed: nothing is being signed in, today's rule applies again
     // UAT-16: re-read the (shared) state at once, in the background - the rows never flip back to "Checking"
     const out = await auth.refresh({ background: true });
     // 1C: "couldn't reach" only when the extension ALSO did not answer the status read (a claim-code failure with an
@@ -305,7 +322,11 @@ export default function SalesNavReadinessPanel({
         {checking ? (
           <Row id="pairing" title="Signed in to Omnivyra" tone="unknown"><p>Checking…</p></Row>
         ) : restoring ? (
-          <Row id="pairing" title="Signed in to Omnivyra" tone="checking"><p>The extension is still restoring its Omnivyra session. This usually takes a few seconds.</p></Row>
+          <Row id="pairing" title="Signed in to Omnivyra" tone="checking">
+            <p>The extension is still restoring its Omnivyra session. This usually takes a few seconds.</p>
+            {/* G 4: after a sign-in here the button stays (the note says to wait first) */}
+            {pairNote && !pairing && pairButton('Sign in the Sales Navigator extension again')}
+          </Row>
         ) : unreadable ? (
           <Row id="pairing" title="Signed in to Omnivyra" tone="unknown"><p>The extension answered but couldn&apos;t report whether it is signed in. Reload this tab, then press Check again.</p></Row>
         ) : !detected ? (

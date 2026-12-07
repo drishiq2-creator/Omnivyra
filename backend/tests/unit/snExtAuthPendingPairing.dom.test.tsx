@@ -64,7 +64,8 @@ beforeEach(() => {
     posted.push(msg);
     if (msg?.type === 'OMNIVYRA_EXTENSION_STATUS_REQUEST') {
       const r = statusReplies.length > 1 ? statusReplies.shift() : statusReplies[0];
-      if (r !== null && r !== undefined) setTimeout(() => dispatch({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav', data: r }), 1);
+      // a function reply is built when the request arrives (a sign-out dated "now", after the pairing started)
+      if (r !== null && r !== undefined) setTimeout(() => dispatch({ type: 'OMNIVYRA_EXTENSION_STATUS_RESPONSE', product: 'salesnav', data: typeof r === 'function' ? r() : r }), 1);
     }
     if (msg?.type === 'OMNIVYRA_CLAIM_CODE' && pairReply) {
       const p = pairReply;
@@ -255,15 +256,145 @@ describe('1B/1C: a sign-in is confirmed by reading the extension, never by one e
     expect(claims()).toHaveLength(1);
   });
 
-  it('a definite sign-out reason ends the confirming re-reads at once (shown with its reason)', async () => {
-    statusReplies = [NOT_SIGNED_IN, REVOKED];
+  // G review of ffed85885 (BLOCKING 1): the extension keeps omvx_signed_out { code, at: Date.now() } until a session is
+  // VERIFIED (RC8.4 core/authBridge.js:916 sets it, :435 adoptVerifiedSession removes it; getSignedOut returns it while
+  // unauthenticated). So after any earlier sign-out, every re-pair reads a STALE reason. Inside the confirm window a
+  // reason counts only when it is dated AFTER the pairing started. G's probe file was not found under
+  // release-gates/probes/ (no name contains ffed85885), so P1, P2 and P4 are written here from the review text.
+  const STALE_REVOKED = { ...NOT_SIGNED_IN, signedOut: { code: 'SESSION_REVOKED', at: 1 } };
+  const STALE_REVOKED_PENDING = { ...STALE_REVOKED, auth: { ...STALE_REVOKED.auth, pending: true } };
+  const FRESH_REVOKED = () => ({ ...NOT_SIGNED_IN, signedOut: { code: 'SESSION_REVOKED', at: Date.now() } });
+
+  it('G P1: ACCEPT_UNVERIFIED with a STALE SESSION_REVOKED (dated before the pairing) ends in "Checking", not "couldn\'t sign in"', async () => {
+    statusReplies = [STALE_REVOKED, STALE_REVOKED_PENDING];
+    pairReply = { atMs: 100, data: { success: false, pending: true, retryable: true, code: 'ACCEPT_UNVERIFIED', message: 'x' } };
+    renderPanel();
+    await advance(2);
+    expect(screen.getByTestId('readiness-signed-out')).toHaveTextContent('ended by Omnivyra');   // before: believed (today's rule)
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(15000);
+    expect(screen.queryByText(/Please try again/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByTestId('readiness-signed-out')).toBeNull();
+    expect(tone('pairing')).toBe('checking');
+    expect(claims()).toHaveLength(1);
+  });
+
+  it('G P2: no pair reply in 45 s with a STALE SESSION_REVOKED ends in "Checking", not "couldn\'t sign in"', async () => {
+    statusReplies = [STALE_REVOKED];
+    pairReply = null;
+    renderPanel();
+    await advance(2);
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(60000);
+    expect(screen.queryByText(/Please try again/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByTestId('readiness-signed-out')).toBeNull();
+    expect(tone('pairing')).toBe('checking');
+    expect(claims()).toHaveLength(1);
+  });
+
+  it('G CONTROL: a reason dated AFTER the pairing started still ends the window at once as signed out, with its reason', async () => {
+    statusReplies = [STALE_REVOKED, FRESH_REVOKED];
     pairReply = { atMs: 100, data: { success: true } };
     renderPanel();
     await advance(2);
     fireEvent.click(screen.getByTestId('readiness-pair'));
     await advance(10000);
-    expect(statusRequests()).toBe(2);
+    expect(statusRequests()).toBe(2);                                    // no further confirming re-reads
+    expect(tone('pairing')).toBe('action');
     expect(screen.getByTestId('readiness-signed-out')).toHaveTextContent('ended by Omnivyra');
+    expect(screen.queryByText(/signed in to Omnivyra for this company/)).toBeNull();
+  });
+
+  it('G CONTROL: outside a pairing a stale reason keeps today\'s rule (signed out, with its reason)', async () => {
+    statusReplies = [STALE_REVOKED_PENDING];
+    renderPanel();
+    await advance(2);
+    expect(tone('pairing')).toBe('action');
+    expect(screen.getByTestId('readiness-signed-out')).toHaveTextContent('ended by Omnivyra');
+  });
+
+  it('G P4: success:true but the extension never reports the session: the "signed in" note does not stay', async () => {
+    statusReplies = [NOT_SIGNED_IN];
+    pairReply = { atMs: 100, data: { success: true } };
+    renderPanel();
+    await advance(2);
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(15000);
+    expect(tone('pairing')).not.toBe('reported');
+    expect(screen.queryByText(/signed in to Omnivyra for this company/)).toBeNull();
+    expect(screen.queryByText(/Please try again/)).toBeNull();
+  });
+
+  it('G 4: an unconfirmed outcome says the extension checks automatically and to wait, keeping the sign-in button', async () => {
+    statusReplies = [NOT_SIGNED_IN];
+    pairReply = { atMs: 100, data: { success: false, pending: true, retryable: true, code: 'ACCEPT_UNVERIFIED', message: 'x' } };
+    renderPanel();
+    await advance(2);
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(15000);
+    const note = screen.getByTestId('readiness-pair-note');
+    expect(note).toHaveTextContent('checks the sign-in automatically');
+    expect(note).toHaveTextContent('Wait');
+    expect(note).not.toHaveTextContent(/try again/i);
+    expect(screen.getByTestId('readiness-pair')).not.toBeDisabled();
+  });
+
+  it('G 5: while the pairing wait runs, a checking note appears after 5 s (not only a disabled button)', async () => {
+    statusReplies = [NOT_SIGNED_IN];
+    pairReply = null;
+    renderPanel();
+    await advance(2);
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(1000);
+    expect(screen.queryByTestId('readiness-pair-note')).toBeNull();
+    await advance(5000);
+    expect(screen.getByTestId('readiness-pair-note')).toHaveTextContent('Checking');
+  });
+
+  // Coordinator RC8.4 addendum: RC8.4 adds `pending: acceptPending` to the GET_EXTENSION_STATUS reply (top level) as well
+  // as to publicAuthView (auth.pending), and hides a stale reason at the source. The web keeps its own timestamp rule.
+  it('RC8.4 status shape: a TOP-LEVEL pending:true is read (not settled, never a session, whatever auth says)', async () => {
+    statusReplies = [{ ...SIGNED_IN, pending: true }];
+    const p = bridge.requestProductExtensionStatus('salesnav');
+    await jest.advanceTimersByTimeAsync(2);
+    const s = await p;
+    expect(s.readable).toBe(false);
+    expect(s.pending).toBe(true);
+    expect(bridge.isSettledProductStatus(s, null)).toBe(false);
+  });
+
+  it('RC8.4 status shape during a sign-in: { pending:true, isAuthenticated:false, signedOut:{ code, at: before start } } shows "Checking"', async () => {
+    const RC84_PENDING_STALE = { ...NOT_SIGNED_IN, pending: true, auth: { ...NOT_SIGNED_IN.auth, pending: true }, signedOut: { code: 'SESSION_REVOKED', at: 1 } };
+    statusReplies = [NOT_SIGNED_IN, RC84_PENDING_STALE];
+    pairReply = { atMs: 100, data: { success: false, pending: true, retryable: true, code: 'ACCEPT_UNVERIFIED', message: 'x' } };
+    renderPanel();
+    await advance(2);
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(15000);
+    expect(tone('pairing')).toBe('checking');
+    expect(screen.queryByTestId('readiness-signed-out')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(claims()).toHaveLength(1);
+  });
+
+  it('G 2a (M3): pairProductExtension resolves PAIR_UNCONFIRMED after 46 s with no reply (never rejects)', async () => {
+    const p = bridge.pairProductExtension(COMPANY, 'salesnav');
+    const settled = p.then((r: { code?: string }) => r.code, (e: Error) => `rejected: ${e.message}`);
+    await jest.advanceTimersByTimeAsync(46000);
+    expect(await settled).toBe('PAIR_UNCONFIRMED');
+  });
+
+  it('G 2b (M3): no pair reply + NOT_SIGNED_IN x3 then SIGNED_IN: no alert after 47 s and the row is reported', async () => {
+    statusReplies = [NOT_SIGNED_IN, NOT_SIGNED_IN, NOT_SIGNED_IN, SIGNED_IN];
+    pairReply = null;
+    renderPanel();
+    await advance(2);
+    fireEvent.click(screen.getByTestId('readiness-pair'));
+    await advance(47000);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(tone('pairing')).toBe('reported');
   });
 
   it('CONTROL (engagement path unchanged): an unaddressed pairing still rejects after 15 s with no reply', async () => {
@@ -272,5 +403,23 @@ describe('1B/1C: a sign-in is confirmed by reading the extension, never by one e
     await jest.advanceTimersByTimeAsync(14000);
     await jest.advanceTimersByTimeAsync(1100);
     expect(await settled).toBe('Timed out waiting for OMNIVYRA_CLAIM_CODE_RESULT');
+  });
+});
+
+describe('G 6: the operational page readiness summary re-reads a pending extension (bounded)', () => {
+  it('pending then signed in: the extension prerequisite leaves "Still being checked" without pressing Check again', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { default: SalesNavReadinessSummary } = require('../../../components/prospects/salesnav/request/SalesNavReadinessSummary');
+    mockApiFetch.mockResolvedValue({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) });
+    const probe = jest.fn()
+      .mockResolvedValueOnce({ detected: true, readable: false, pending: true })
+      .mockResolvedValue({ detected: true, readable: true, version: '1.0.3', runtimeId: 'rt', auth: { isAuthenticated: true, orgId: COMPANY, userId: 'u' }, signedOut: null });
+    render(<SalesNavReadinessSummary companyId={COMPANY} setupState={{ state: 'loading' }} probe={probe} />);
+    await advance(10);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('sn-prereq-extension')).toBeInTheDocument();
+    await advance(2000);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId('sn-prereq-extension')).toBeNull();
   });
 });

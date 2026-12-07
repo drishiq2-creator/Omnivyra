@@ -219,7 +219,8 @@ export async function requestProductExtensionStatus(product: ExtensionProduct, t
   // 1A (the engagement path's classifyBridgeRead rule): a pending answer is not a sign-in state - unless the extension
   // recorded WHY it stopped (a definite sign-out reason is believed). Fail-closed: a pending answer is never a session,
   // whatever isAuthenticated it carries.
-  if (s?.auth?.pending === true) {
+  // RC8.4 also puts `pending` at the reply's top level (GET_EXTENSION_STATUS); either one means "not a state yet"
+  if (s?.auth?.pending === true || (s as { pending?: unknown }).pending === true) {
     if (!signedOut?.code) return { detected: true, readable: false, pending: true };
     return {
       detected: true,
@@ -643,6 +644,17 @@ export function isSettledProductStatus(s: ProductExtensionStatus, previous: Prod
   if (s.signedOut?.code) return true;
   const was = previous && previous.detected && previous.readable ? previous : null;
   return !(was && was.auth.isAuthenticated && was.runtimeId === s.runtimeId);
+}
+
+/**
+ * G review of ffed85885 (BLOCKING 1): a readable "signed out" whose recorded reason is dated AFTER `sinceMs`. The
+ * extension keeps its last sign-out reason ({ code, at: Date.now() }, same machine clock) until a session is VERIFIED,
+ * so during a pairing an older reason is stale. A missing or unparseable `at` is NOT after anything.
+ */
+export function isSignOutSince(s: ProductExtensionStatus | null, sinceMs: number): boolean {
+  if (!s || !s.detected || !s.readable || s.auth.isAuthenticated || !s.signedOut?.code) return false;
+  const at = s.signedOut.at;
+  return typeof at === 'number' && Number.isFinite(at) && at > sinceMs;
 }
 
 /**
