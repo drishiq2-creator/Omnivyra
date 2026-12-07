@@ -83,21 +83,43 @@ export const RETRY_JOB_BATCH = 100;
 export const STUCK_SENDING_ALERT_LIMIT = 1000;
 
 /**
- * G-C fix3 item 2 - held-alert dedupe. Keyed per broadcast per re-check round and outcome (and, for an identity
- * ambiguity, per conflict set); the first run to raise a key alerts, the rest only log. The window is one re-check
- * interval, so the next round alerts again. IN-PROCESS: the WhatsApp broadcast worker is one process (concurrency 2);
- * a second worker replica would raise at most one more alert per key - a duplicate page, never a missed one.
+ * G-C fix3 item 2 - held-alert dedupe. Keyed per broadcast, per re-check CHAIN, per round and outcome (and, for an
+ * identity ambiguity, per chain and conflict set); the first run to raise a key alerts, the rest only log. The window
+ * is one re-check interval. IN-PROCESS: the WhatsApp broadcast worker is one process (concurrency 2); a second worker
+ * replica would raise at most one more alert per key - a duplicate page, never a missed one.
+ *
+ * G-S 2 (fix4):
+ *   (a) the key is recorded only AFTER sendAlert resolves. A throw/rejection records nothing, so the next attempt
+ *       alerts. (lib/observability/alerts swallows a failing HANDLER inside sendAlert and resolves; that failure is
+ *       not observable from here.) A key whose alert is IN FLIGHT is skipped by concurrent runs.
+ *   (b) the CHAIN is the enqueue run that started the jobs (enqueueBroadcast's run token, retryFailed's token),
+ *       carried in the job payload as held_chain and on every re-check job. K batches of one enqueue share it (one
+ *       alert per round); an operator retry starts a NEW chain, so its round 1 alerts again.
  */
 const heldAlertSentAt = new Map<string, number>();
-export function shouldSendHeldAlert(key: string, now = Date.now()): boolean {
+const heldAlertInFlight = new Set<string>();
+export async function sendHeldAlertOnce(key: string, send: () => Promise<unknown>, now = Date.now()): Promise<boolean> {
   for (const [k, at] of heldAlertSentAt) if (now - at >= GOVERNANCE_HELD_RETRY_MS) heldAlertSentAt.delete(k);
-  if (heldAlertSentAt.has(key)) return false;
-  heldAlertSentAt.set(key, now);
-  return true;
+  if (heldAlertSentAt.has(key) || heldAlertInFlight.has(key)) return false;
+  heldAlertInFlight.add(key);
+  try {
+    await send();
+    heldAlertSentAt.set(key, now);
+    return true;
+  } catch {
+    return false;   // not recorded: the next attempt alerts
+  } finally {
+    heldAlertInFlight.delete(key);
+  }
+}
+/** A job's held_chain, if it is a well-formed token (anything else starts a new chain). */
+export function validHeldChain(v: unknown): string | null {
+  return typeof v === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(v) ? v : null;
 }
 /** Tests only: forget every dedupe key (module state otherwise survives between test cases). */
 export function resetHeldAlertDedupe(): void {
   heldAlertSentAt.clear();
+  heldAlertInFlight.clear();
 }
 
 /** A unique suffix for a jobId: never reused, so BullMQ never dedups a re-enqueue into a no-op. */
@@ -408,7 +430,7 @@ export async function enqueueBroadcast(
       queue,
       'whatsapp-broadcast',
       'wa-broadcast-batch',
-      { broadcast_id: broadcastId, recipient_ids: recipientIds },
+      { broadcast_id: broadcastId, recipient_ids: recipientIds, held_chain: runToken },
       {
         jobId:    `wa-batch-${broadcastId}-${runToken}-${batchIndex}`,
         delay:    batchIndex * delay_ms,
@@ -433,7 +455,7 @@ export async function enqueueBroadcast(
 export async function processBatch(
   broadcastId:  string,
   recipientIds: string[],
-  opts: { heldRecheck?: number } = {},
+  opts: { heldRecheck?: number; heldChain?: string | null } = {},
 ): Promise<void> {
   // Launch gate (b3, 11-18) at the ONLY Meta send seam: a job queued before the flag went off sends
   // nothing; its recipients stay `pending` (the read below never runs) and the job fails loudly.
@@ -727,15 +749,18 @@ export async function processBatch(
       try { recordGovernanceFailClosed(stage); } catch { /* observation never breaks the send path */ }
     }
 
+    // G-S 2 (fix4 b): the chain this run belongs to; a job without one (queued before this change) starts its own.
+    const chain = validHeldChain(opts.heldChain) ?? `run-${freshJobSuffix()}`;
+
     // G-C fix3 item 1: the identity-ambiguity alert - immediate, names the conflicting PERSON IDS only (no name, no
-    // number), deduped per broadcast and conflict set (see shouldSendHeldAlert).
+    // number), deduped per broadcast, chain and conflict set (see sendHeldAlertOnce).
     if (manualHeldIds.length > 0) {
       const conflicts = [...ambiguityConflicts.values()];
       logger.error('whatsapp_broadcast_recipient_ambiguous', { broadcastId, companyId: broadcast.company_id, held: manualHeldIds.length, conflicts, truncatedClaims });
-      const key = `ambiguous:${broadcastId}:${[...ambiguityConflicts.keys()].sort().join('|')}:${truncatedClaims > 0 ? 'T' : ''}`;
-      if (shouldSendHeldAlert(key)) {
+      const key = `ambiguous:${broadcastId}:${chain}:${[...ambiguityConflicts.keys()].sort().join('|')}:${truncatedClaims > 0 ? 'T' : ''}`;
+      {
         try {
-          void sendAlert(
+          await sendHeldAlertOnce(key, () => sendAlert(
             AlertType.CUSTOM,
             AlertSeverity.CRITICAL,
             'WhatsApp broadcast recipient held: identity ambiguous, operator action required',
@@ -743,7 +768,7 @@ export async function processBatch(
               + (truncatedClaims > 0 ? ' (or too many claims to read)' : '')
               + '. No automatic re-check. Merge or erase the duplicate person, then POST /api/whatsapp/broadcasts/<id>?action=retry.',
             { code: 'whatsapp_broadcast_recipient_ambiguous', broadcastId, companyId: broadcast.company_id, held: manualHeldIds.length, conflictingPersonIds: conflicts, truncatedClaims },
-          ).catch(() => undefined);
+          ));
         } catch { /* an alert never breaks the send path */ }
       }
     }
@@ -763,7 +788,7 @@ export async function processBatch(
       try {
         const { getContentQueue } = await import('../queue/contentGenerationQueues');
         await enqueueOrThrow(getContentQueue('whatsapp-broadcast'), 'whatsapp-broadcast', 'wa-broadcast-batch',
-          { broadcast_id: broadcastId, recipient_ids: heldIds, held_recheck: recheckNumber },
+          { broadcast_id: broadcastId, recipient_ids: heldIds, held_recheck: recheckNumber, held_chain: chain },
           { jobId: recheckJobId, delay: GOVERNANCE_HELD_RETRY_MS, priority: 6, attempts: 3, backoff: { type: 'exponential', delay: 5000 } });
         recheck = 'scheduled';
       } catch {
@@ -783,8 +808,8 @@ export async function processBatch(
     const operatorStep = 'operator: POST /api/whatsapp/broadcasts/<id>?action=retry (retryFailed) re-enqueues held recipients';
     // G-C fix3 item 2: K held batches of one broadcast run K re-check chains; the ALERT is sent once per broadcast per
     // re-check round and outcome (the per-batch log line above stays).
-    if (shouldSendHeldAlert(`held:${broadcastId}:${recheckNumber}:${recheck}`)) try {
-      void sendAlert(
+    try {
+      await sendHeldAlertOnce(`held:${broadcastId}:${chain}:${recheckNumber}:${recheck}`, () => sendAlert(
         AlertType.CUSTOM,
         AlertSeverity.CRITICAL,
         recheck === 'cap_reached'
@@ -797,8 +822,8 @@ export async function processBatch(
               ? 'The re-check could not be scheduled; the job retries with its own backoff.'
               : `No further automatic re-check. ${operatorStep}.`),
         { code: recheck === 'cap_reached' ? 'whatsapp_broadcast_governance_held_operator_required' : 'whatsapp_broadcast_governance_held',
-          broadcastId, companyId: broadcast.company_id, held: autoHeld, cause, recheck, recheckNumber },
-      ).catch(() => undefined);
+          broadcastId, companyId: broadcast.company_id, held: autoHeld, cause, recheck, recheckNumber, chain },
+      ));
     } catch { /* an alert never breaks the send path */ }
 
     // Scheduled: this job is done; the delayed job re-evaluates the held recipients. Otherwise the job FAILS visibly
@@ -964,6 +989,7 @@ export async function retryFailed(broadcastId: string): Promise<RetryFailedResul
     await enqueueOrThrow(queue, 'whatsapp-broadcast', 'wa-broadcast-batch', {
       broadcast_id:  broadcastId,
       recipient_ids: toEnqueue.slice(i, i + RETRY_JOB_BATCH),
+      held_chain:    token,   // G-S 2 (fix4 b): an operator retry is a NEW re-check chain
     }, {
       jobId,
       priority: 7,
