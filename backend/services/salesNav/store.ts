@@ -18,6 +18,7 @@
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 // Round 4 (Agent B): the internal run-transition event (emit lines only; a no-op while the workflow runtime is off)
 import { emitRunTransition } from '../orchestration/distributed/domain/browserExtractionRunEvents';
+import { recordMemberCooldownSignal } from './memberCooldown';
 import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
   parseSalesNavUrl, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ALLOWANCE_UNIT, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
@@ -568,7 +569,30 @@ export async function pauseSalesNavRun(
     updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
   if (r === 'ok') emitRunTransition(ctx.organizationId, input.runId, input.status, input.code);
+  if (r === 'ok') await recordStopSignal(ctx, input.runId, input.code, input.retryAfterAt ?? null, deps);
   return r;
+}
+
+/**
+ * G-FLOW B-1: a checkpoint pause or a site rate-limit close is recorded DURABLY (memberCooldown.recordMemberCooldownSignal)
+ * - a later resume (status_code null) or cancel (status_code overwritten) must not lift the member's cool-down. A failed
+ * signal write is logged loudly; the transition itself stands.
+ */
+async function recordStopSignal(
+  ctx: SalesNavCallerContext, runId: string, code: string, retryAfterAt: string | null, deps: SalesNavStoreDeps,
+): Promise<void> {
+  if (code !== 'checkpoint' && code !== 'site_rate_limit') return;
+  try {
+    const run = await loadRun(ctx.organizationId, runId, deps);
+    const member = run && run !== 'unreadable' ? run.member_id : null;
+    const ok = member
+      ? await recordMemberCooldownSignal({ organizationId: ctx.organizationId, memberId: member, cause: code, retryAfterAt, runId },
+        { table: deps.table, now: deps.now })
+      : false;
+    if (!ok) console.error('[salesnav-store] member cool-down signal NOT recorded', { organizationId: ctx.organizationId, runId, code });
+  } catch {
+    console.error('[salesnav-store] member cool-down signal NOT recorded', { organizationId: ctx.organizationId, runId, code });
+  }
 }
 
 /**
@@ -619,6 +643,7 @@ export async function closeSalesNavRun(
     closed_at: now, updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
   if (r === 'ok') emitRunTransition(ctx.organizationId, input.runId, input.status, input.code);
+  if (r === 'ok') await recordStopSignal(ctx, input.runId, input.code, input.retryAfterAt ?? null, deps);
   return r;
 }
 

@@ -11,10 +11,19 @@ import { processHealthStatus, readProcessHealth } from '../services/browserRunti
 
 let _startedAt = Date.now();
 
-/** C10: the browser-runtime process health as one word for /health; never throws. */
-function browserRuntimeStatus(): 'ok' | 'pressure' | 'unknown' {
-  try { return processHealthStatus(readProcessHealth()); } catch { return 'unknown'; }
+/** C10: the browser-runtime process health as one word for /health; never throws. G-FLOW N-6: cached 5 s (a /health
+ *  probe never re-scans /proc more often). */
+export const BROWSER_RUNTIME_STATUS_CACHE_MS = 5_000;
+let _browserRuntimeCache: { at: number; value: 'ok' | 'pressure' | 'unknown' } | null = null;
+export function browserRuntimeStatus(nowMs: number = Date.now(), read: () => ReturnType<typeof readProcessHealth> = readProcessHealth): 'ok' | 'pressure' | 'unknown' {
+  if (_browserRuntimeCache && nowMs - _browserRuntimeCache.at < BROWSER_RUNTIME_STATUS_CACHE_MS) return _browserRuntimeCache.value;
+  let value: 'ok' | 'pressure' | 'unknown';
+  try { value = processHealthStatus(read()); } catch { value = 'unknown'; }
+  _browserRuntimeCache = { at: nowMs, value };
+  return value;
 }
+/** Tests only. */
+export function __resetBrowserRuntimeStatusCacheForTests(): void { _browserRuntimeCache = null; }
 
 /**
  * Same token contract as pages/api/observability/metrics.ts — a Bearer token

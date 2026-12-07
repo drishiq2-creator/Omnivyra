@@ -98,12 +98,33 @@ describe('C7: the worker wiring hooks the binding around the save', () => {
     const db = fakeDb();
     await bindSalesNavMember(ctx(), 'extension', M2, { table: db.table });
     // the disconnect signal (audit_events) is read first: none recorded here
-    const noRevokes = () => { const q: any = { select: () => q, eq: () => q, gte: () => q, limit: async () => ({ data: [], error: null }) }; return q; };
+    const noRevokes = () => { const q: any = { select: () => q, eq: () => q, is: () => q, gte: () => q, order: () => q, limit: async () => ({ data: [], error: null }) }; return q; };
     const table = (n: string) => (n === 'audit_events' ? noRevokes() : db.table(n));
-    const hooks = hooksForToken({ organization_id: ORG, user_id: U, issued_at: Date.now() } as never, { table });
+    const hooks = hooksForToken({ organization_id: ORG, user_id: U, issued_at: Date.now() } as never, { table, admin: async () => true });
     expect(await hooks.beforeSave!(M1)).toEqual({ ok: false, code: 'member_mismatch' });
     expect(await hooks.beforeSave!(M2)).toEqual({ ok: true });                       // control
     await hooks.afterSave!(M2);
     expect(db.t.salesnav_member_bindings.filter((r) => r.transport === 'rpa')).toEqual([expect.objectContaining({ member_id: M2, user_id: U })]);
+  });
+});
+
+describe('G-FLOW N-2 pin: the extension bind fails CLOSED when the server-login binding cannot be read', () => {
+  it('rpa binding read error -> store_unreadable (the route answers 503, not 409 and not a bind); CONTROL: readable -> binds', async () => {
+    const db = fakeDb();
+    const rpaReadFails = (name: string) => {
+      const inner = db.table(name);
+      if (name !== 'salesnav_member_bindings') return inner;
+      let rpa = false;
+      const q: any = new Proxy(inner, { get(t, k) {
+        if (k === 'eq') return (c: string, v: unknown) => { if (c === 'transport' && v === 'rpa') rpa = true; (t as any).eq(c, v); return q; };
+        if (k === 'select') return (c?: string) => { (t as any).select(c); return q; };
+        if (k === 'limit') return (n: number) => (rpa ? Promise.resolve({ data: null, error: { message: 'down' }, status: 500 }) : (t as any).limit(n));
+        return (t as any)[k];
+      } });
+      return q;
+    };
+    expect(await activeExtensionBinding.bind(ctx(), M1, { table: rpaReadFails })).toEqual({ bound: false, reason: 'store_unreadable' });
+    expect(db.t.salesnav_member_bindings).toEqual([]);
+    expect(await activeExtensionBinding.bind(ctx(), M1, { table: db.table })).toEqual({ bound: true });
   });
 });

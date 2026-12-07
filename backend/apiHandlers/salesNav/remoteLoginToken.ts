@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireTenantAccess } from '../../security/TenantGuard';
+import { ownedDbTable } from '../../db/writeOwner';
 import { normalizePermissionRole, Role } from '../../services/rbacService';
 import { salesNavRouteGate } from '../../services/salesNav/gate';
 import { issueRemoteLoginToken } from '../../services/rpaWorker/rpaAuthTokens';
@@ -33,6 +34,21 @@ export interface RemoteLoginTokenDeps {
   readonly gate?: typeof salesNavRouteGate;
   readonly issue?: typeof issueRemoteLoginToken;
   readonly newId?: () => string;
+  /** G-FLOW N-7: can a sealed session be stored at all? (default: the 20270315000010 columns are readable) */
+  readonly storeReady?: (organizationId: string) => Promise<boolean>;
+}
+
+/**
+ * G-FLOW N-7: preflight - the session store must be the 20270315000010 shape (else the user would complete a LinkedIn
+ * sign-in that cannot be saved). Reads ONLY column names' worth: this company's rows, no storage_state, at most one.
+ */
+export async function sessionStoreReady(organizationId: string): Promise<boolean> {
+  try {
+    const { error } = await ownedDbTable('rpa_sessions')
+      .select('organization_id, provider_account_id, session_state, encryption_key_id, bound_by_user_id, reauth_reason, revoked_at')
+      .eq('organization_id', organizationId).limit(1);
+    return !error;
+  } catch { return false; }
 }
 
 export async function remoteLoginTokenHandler(req: NextApiRequest, res: NextApiResponse, deps: RemoteLoginTokenDeps = {}) {
@@ -54,6 +70,7 @@ export async function remoteLoginTokenHandler(req: NextApiRequest, res: NextApiR
   let okUrl = false;
   try { const u = new URL(wsUrl); okUrl = u.protocol === 'wss:' && !u.username && !u.password && !u.search && !u.hash; } catch { okUrl = false; }
   if (!okUrl) return res.status(503).json({ error: 'NOT_CONFIGURED' });
+  if (!(await (deps.storeReady ?? sessionStoreReady)(String(companyId)).catch(() => false))) return res.status(503).json({ error: 'STORE_NOT_READY' });
   const loginSessionId = (deps.newId ?? randomUUID)();
   let minted: { token: string; expires_at: number };
   try {

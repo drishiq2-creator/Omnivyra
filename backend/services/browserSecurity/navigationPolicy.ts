@@ -43,6 +43,13 @@ export const LINKEDIN_LOGIN_CHALLENGE_HOSTS_UNVERIFIED: readonly string[] = Obje
   'linkedin-api.arkoselabs.com',
 ]);
 const LOGIN_CHALLENGE_HOSTS: ReadonlySet<string> = new Set(LINKEDIN_LOGIN_CHALLENGE_HOSTS_UNVERIFIED);
+/**
+ * G-SEC F9 - UNVERIFIED: the challenge FRAME (document) paths on those hosts. A navigation to any other path there is
+ * refused. Sub-resources (scripts / images / XHR the frame loads) stay host-scoped: the egress proxy sees only a
+ * CONNECT host, so it cannot judge paths - the frame-path rule is the only path control possible. To be CONFIRMED in
+ * the owner-run first sign-in (the route guard's blocked-host diagnostics name what LinkedIn actually loads).
+ */
+export const LINKEDIN_LOGIN_CHALLENGE_FRAME_PATHS_UNVERIFIED: readonly RegExp[] = Object.freeze([/^\/fc\//, /^\/v2\//]);
 
 /** The neutral page the logged-in identity is read on, BEFORE any target (5th review finding 3). Nothing is "viewed". */
 export const RPA_IDENTITY_PAGE: Readonly<Record<string, string>> = Object.freeze({ linkedin: 'https://www.linkedin.com/feed/' });
@@ -101,7 +108,9 @@ const samePage = (u: URL, page: string) => {
 export function isAllowedNavigation(purpose: BrowsingPurpose, url: unknown): boolean {
   const u = parseSafeHttpsUrl(url);
   // C4: a sign-in CHALLENGE frame (UNVERIFIED hosts) - for the sign-in purpose only
-  if (u && purpose === 'linkedin_login' && LOGIN_CHALLENGE_HOSTS.has(u.hostname.toLowerCase())) return true;
+  if (u && purpose === 'linkedin_login' && LOGIN_CHALLENGE_HOSTS.has(u.hostname.toLowerCase())) {
+    return LINKEDIN_LOGIN_CHALLENGE_FRAME_PATHS_UNVERIFIED.some((re) => re.test(u.pathname));
+  }
   if (!u || !LINKEDIN_HOSTS.has(u.hostname.toLowerCase())) return false;
   if (purpose === 'linkedin_login') return LINKEDIN_LOGIN_FLOW_PATH.test(u.pathname) || samePage(u, SALESNAV_IDENTITY_PAGE);
   if (isAuthPage(u)) return true;

@@ -11,7 +11,9 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     // (the counters, ledger and audit are written only inside the database functions, faked through rpc)
     salesnav_allowance_policy: [], salesnav_company_allowance: [], salesnav_account_allowance: [],
     // G-3: Super Admin seat evidence (the ONLY eligibility record)
-    salesnav_account_eligibility: [] };
+    salesnav_account_eligibility: [],
+    // G-FLOW B-1: the durable member cool-down signal (audit_events) and its company lookup
+    companies: [], audit_events: [] };
   let seq = 0;
   const violation = (name: string, row: Row, self?: Row): string | null => {
     if (name === 'salesnav_member_owner' && t[name].some((r) => r.member_id === row.member_id)) return '23505';
@@ -82,6 +84,7 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
           ...(name === 'salesnav_extraction_runs' ? { lease_owner: null, lease_generation: 0, lease_expires_at: null, uncertain_page_index: null } : {}),
           ...payload };
         if (name !== 'salesnav_extraction_runs') delete row.id;
+        if (name === 'audit_events' && !row.created_at) row.created_at = new Date().toISOString();
         // 050 (G-SNDA-D2): the eligibility trigger ALWAYS computes prior_refs ('{}' on INSERT) - a caller value is ignored
         if (name === 'salesnav_account_eligibility') {
           row.prior_refs = [];

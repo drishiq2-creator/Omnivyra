@@ -422,3 +422,13 @@ describe('QA I-2 FIXED: D\'s ineligibility reasons each map to a customer action
     expect(revoked.runs()[0].engine_selection_detail).toContain('extension:membership_revoked');
   });
 });
+
+describe('G-FLOW N-11: Playwright gated by the worker after C11 - pinned exactly', () => {
+  it('no live worker -> worker_unavailable (an eligible session is not enough); CONTROL: a live worker -> eligible', async () => {
+    const sessions = { forMember: async () => ({ eligible: true as const, sessionRef: 's1' }) };
+    expect(await playwrightEligibilityFor({ organizationId: ORG, memberId: M1, userId: USER }, { worker: { available: async () => false }, sessions } as never))
+      .toEqual({ eligible: false, reason: 'worker_unavailable' });
+    expect(await playwrightEligibilityFor({ organizationId: ORG, memberId: M1, userId: USER }, { worker: { available: async () => true }, sessions } as never))
+      .toEqual({ eligible: true });
+  });
+});

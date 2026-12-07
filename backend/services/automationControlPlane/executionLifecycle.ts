@@ -198,6 +198,15 @@ export function describeSubmission(result: ControlPlaneSubmitResult): SubmitHttp
       case 'request_invalid':
       case 'execution_policy_not_permitted':
         return { status: 400, body: { error: 'REQUEST_INVALID', execution: execution('The request could not be accepted.') } };
+      case 'member_cooldown': {
+        // G-FLOW N-1: not a generic "try again": a dedicated status, the end time, not retryable before it
+        const until = typeof result.until === 'string' ? result.until : null;
+        return { status: 429, body: { error: 'MEMBER_COOLING_DOWN', until, cause: result.cause ?? null, retryable: false,
+          execution: execution(result.cause === 'checkpoint'
+            ? 'LinkedIn showed a security check for this account. To protect it, Omnivyra pauses Sales Navigator reading for this account until the time shown.'
+            : 'LinkedIn asked to slow down for this account. Omnivyra pauses Sales Navigator reading for this account until the time shown.',
+          [{ code: 'wait_until', text: until ? `You can start again after ${until}.` : 'You can start again later.' }]) } };
+      }
       case 'member_mismatch':
         return { status: 409, body: { error: 'MEMBER_MISMATCH', execution: execution('A different LinkedIn account is connected than the one expected.') } };
       default: break;

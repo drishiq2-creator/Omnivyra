@@ -17,14 +17,28 @@ type Row = Record<string, any>;
 const mockTables: Record<string, Row[]> = {};
 function mockFrom(table: string) {
   const filters: Array<(r: Row) => boolean> = [];
-  let op: 'select' | 'update' | 'insert' = 'select';
+  let op: 'select' | 'update' | 'insert' | 'upsert' | 'delete' = 'select';
+  let onConflict = '';
   let payload: Row | null = null;
   let single = false;
   let limitN = Infinity;
   const rows = () => (mockTables[table] ??= []);
   const run = () => {
     if (op === 'insert') {
+      if (table === 'salesnav_member_owner' && rows().some((r) => r.member_id === payload!.member_id)) return { data: null, error: { code: '23505' } };
+      if (table === 'salesnav_member_bindings' && rows().some((r) => r.organization_id === payload!.organization_id
+        && r.user_id === payload!.user_id && r.transport === payload!.transport)) return { data: null, error: { code: '23505' } };
       rows().push({ created_at: new Date().toISOString(), ...JSON.parse(JSON.stringify(payload)) });
+      return { data: null, error: null };
+    }
+    if (op === 'upsert') {
+      const keys = onConflict.split(',').map((k) => k.trim());
+      const hit = rows().find((r) => keys.every((k) => r[k] === payload![k]));
+      if (hit) Object.assign(hit, JSON.parse(JSON.stringify(payload))); else rows().push(JSON.parse(JSON.stringify(payload)));
+      return { data: null, error: null };
+    }
+    if (op === 'delete') {
+      mockTables[table] = rows().filter((r) => !filters.every((f) => f(r)));
       return { data: null, error: null };
     }
     if (op === 'update') {
@@ -41,8 +55,12 @@ function mockFrom(table: string) {
     eq(k: string, v: unknown) { filters.push((r) => r[k] === v); return q; },
     gte(k: string, v: string) { filters.push((r) => r[k] != null && String(r[k]) >= v); return q; },
     limit(n: number) { limitN = n; return q; },
+    is(k: string, v: unknown) { filters.push((r) => (r[k] ?? null) === v); return q; },
+    order() { return q; },
     update(p: Row) { op = 'update'; payload = p; return q; },
     insert(p: Row) { op = 'insert'; payload = p; return Promise.resolve(run()); },
+    upsert(p: Row, o?: { onConflict?: string }) { op = 'upsert'; payload = p; onConflict = o?.onConflict ?? ''; return q; },
+    delete() { op = 'delete'; return q; },
     maybeSingle() { single = true; return Promise.resolve(run()); },
     then(res: any, rej: any) { return Promise.resolve(run()).then(res, rej); },
   };
@@ -63,7 +81,7 @@ const WebSocket = require('ws');
 /* eslint-enable @typescript-eslint/no-var-requires */
 
 const ORG = 'org-disc'; const ORG_B = 'org-disc-b';
-const OWNER = 'user-owner'; const OTHER = 'user-other'; const ADMIN = 'user-admin';
+const OWNER = '00000000-0000-4000-8000-0000000000a1'; const OTHER = '00000000-0000-4000-8000-0000000000a2'; const ADMIN = '00000000-0000-4000-8000-0000000000a3';
 const M = 'ACoAAAdiscMember00001';
 const STATE = { cookies: [{ name: 'li_at', value: 'SYNTHETIC-DISC-COOKIE', domain: '.linkedin.com', path: '/' }], origins: [] };
 const KEY = (org = ORG, purpose?: string) => ({ organizationId: org, platform: 'linkedin', providerAccountId: M, ...(purpose ? { purpose } : {}) });
@@ -80,7 +98,7 @@ function seed(opts: { org?: string; purpose?: 'salesnav_read' | 'rpa_linkedin_ac
 const rowOf = (org = ORG) => mockTables.rpa_sessions.find((r) => r.organization_id === org);
 const audits = (action?: string) => mockTables.audit_events.filter((a) => !action || a.action === action);
 
-async function call(caller: { userId: string; role: string } | null, body: Row = {}, companyId = ORG) {
+async function call(caller: { userId: string; role: string } | null, body: Row = {}, companyId = ORG, extra: Row = {}) {
   const res: any = { statusCode: 0, body: undefined, headers: {} };
   res.setHeader = (k: string, v: string) => { res.headers[k] = v; return res; };
   res.status = (c: number) => { res.statusCode = c; return res; };
@@ -90,7 +108,8 @@ async function call(caller: { userId: string; role: string } | null, body: Row =
     if (!caller) { r.status(403).json({ error: 'TENANT_ACCESS_DENIED' }); return null; }
     return { userId: caller.userId, supabaseUid: 'x', organizationId: cid, role: caller.role, bypass: false, isPlatformSuperAdmin: false };
   };
-  await remoteLoginDisconnectHandler({ method: 'POST', query: { companyId }, body, headers: {} }, res, { requireTenant });
+  await remoteLoginDisconnectHandler({ method: 'POST', query: { companyId }, body, headers: {} }, res,
+    { requireTenant, rateLimit: async () => true, isMember: async () => true, ...extra });
   return res;
 }
 
@@ -176,7 +195,7 @@ describe('disconnect: a LIVE sign-in is closed within one worker re-check', () =
       env: { SALESNAV_REMOTE_LOGIN_WS_ENABLED: 'true', OMNIVYRA_BROWSER_RUNTIME: 'worker', SALESNAV_REMOTE_LOGIN_ALLOWED_ORIGINS: ORIGIN },
       registry: createRemoteLoginRegistry(2),
       // the PRODUCTION re-check, with the gate stubbed open (the revoke signal is the real audit_events read)
-      stillAllowed: (p: unknown) => stillAllowedFor(p, { gate: async () => ({ allowed: true, reason: 'cleared' }) }),
+      stillAllowed: (p: unknown) => stillAllowedFor(p, { gate: async () => ({ allowed: true, reason: 'cleared' }), admin: async () => true }),
       regateMs: 40,
       hooksFor: (p: unknown) => ({ audit: loginAuditHook(p) }),
       startOptions: { pollMs: 5, deps: { launch: async () => d.browser, save } },
@@ -205,12 +224,129 @@ describe('disconnect: a LIVE sign-in is closed within one worker re-check', () =
 
   it('a revoke requested before the save step refuses the save (beforeSave); CONTROL: without one the binding check runs', async () => {
     const p = { organization_id: ORG, user_id: OWNER, login_session_id: 'ls-x', issued_at: Date.now() - 5_000 };
-    const hooks = hooksForToken(p, { table: (t: string) => mockFrom(t) });
+    const hooks = hooksForToken(p, { table: (t: string) => mockFrom(t), admin: async () => true });
     expect(await hooks.beforeSave(M)).toEqual({ ok: true });
     await call({ userId: OWNER, role: 'CONTENT_PUBLISHER' });
     expect(await hooks.beforeSave(M)).toEqual({ ok: false, code: 'revoke_requested' });
     // a request for ANOTHER company does not affect this one
     const pB = { ...p, organization_id: ORG_B };
-    expect(await hooksForToken(pB, { table: (t: string) => mockFrom(t) }).beforeSave(M)).toEqual({ ok: true });
+    expect(await hooksForToken(pB, { table: (t: string) => mockFrom(t), admin: async () => true }).beforeSave(M)).toEqual({ ok: true });
+  });
+});
+
+// ── review fixes (G-SEC F3/F4/F6/F7/F8, G-FLOW N-3/N-9) ───────────────────────────────────────────────────────────
+describe('review fixes: the sign-in save window, roles and the disconnect route', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { startRemoteLogin } = require('../../services/browserSecurity/remoteLoginSession');
+  const meCode = (u: string) => `<code style="display:none">${JSON.stringify({ data: { $type: 'com.linkedin.voyager.common.Me', dashEntityUrn: u, plainId: 1 }, included: [] })}</code>`;
+  function signIn(opts: { save?: (...a: any[]) => Promise<unknown>; admin?: () => Promise<boolean | 'unreadable'>; userId?: string; registry?: unknown; holdBeforeSave?: Promise<void>; ls?: string } = {}) {
+    let url = 'about:blank';
+    const page = { url: () => url, goto: async (u: string) => { url = u; },
+      content: async () => (url.endsWith('/sales/home') ? `<html><body>${meCode(`urn:li:fsd_profile:${M}`)}</body></html>` : '<html></html>') };
+    const d = secureBrowserDouble(page, { storageState: () => ({ cookies: [
+      { name: 'li_at', value: 'SYNTHETIC-DISC-COOKIE', domain: '.linkedin.com', path: '/' },
+      { name: 'arkose', value: 'THIRD-PARTY', domain: '.arkoselabs.com', path: '/' }], origins: [] }),
+      cdpMethods: { 'Page.startScreencast': () => ({}), 'Page.stopScreencast': () => ({}), 'Page.screencastFrameAck': () => ({}) } });
+    const user = opts.userId ?? OWNER;
+    const p = { organization_id: ORG, user_id: user, login_session_id: opts.ls ?? 'ls-f', issued_at: Date.now() - 1_000 };
+    const hooks = hooksForToken(p, { table: (t: string) => mockFrom(t), admin: opts.admin ?? (async () => true) });
+    const wrapped = opts.holdBeforeSave
+      ? { ...hooks, beforeSave: async (m: string) => { await opts.holdBeforeSave; return hooks.beforeSave(m); } } : hooks;
+    const states: Array<[string, string | undefined]> = [];
+    const save = jest.fn(opts.save ?? ((k: any, s: any, md: any, a: any) => store.saveRpaSession(k, s, md, a)));
+    return {
+      save, states, finish: () => { url = 'https://www.linkedin.com/feed/'; },
+      start: () => startRemoteLogin({ organizationId: ORG, userId: user, loginSessionId: p.login_session_id, onFrame: () => undefined,
+        onState: (s: string, c?: string) => states.push([s, c]), hooks: wrapped, pollMs: 5, deps: { launch: async () => d.browser, save } },
+        opts.registry ?? createRemoteLoginRegistry(2)),
+    };
+  }
+
+  it('CONTROL: a full sign-in saves an ACTIVE salesnav_read session (only LinkedIn cookies sealed - F9) and binds it', async () => {
+    const s = signIn();
+    const r = await s.start(); s.finish();
+    expect(await r.handle.done).toEqual({ code: 'saved', memberId: M });
+    expect(rowOf()!.session_state).toBe('active');
+    const restored = await store.restoreRpaSession(KEY(ORG, 'salesnav_read'));
+    expect(restored.ok && restored.state.cookies.map((c: Row) => c.domain)).toEqual(['.linkedin.com']);
+    expect(mockTables.salesnav_member_bindings).toEqual([expect.objectContaining({ user_id: OWNER, transport: 'rpa', member_id: M })]);
+  });
+  it('F4: a disconnect landing between beforeSave and the save -> the sealed row is revoked at once, nothing usable; finish revoked; UI state and audit say revoked', async () => {
+    const s = signIn({ save: async (k: any, st: any, md: any, a: any) => {
+      // the user presses Disconnect while the save is in flight: the row does not exist yet
+      expect((await call({ userId: OWNER, role: 'COMPANY_ADMIN' })).body).toMatchObject({ live_revoke_requested: true });
+      return store.saveRpaSession(k, st, md, a);
+    } });
+    const r = await s.start(); s.finish();
+    expect(await r.handle.done).toMatchObject({ code: 'revoked', memberId: M });
+    expect(rowOf()!.session_state).toBe('revoked');
+    expect(await store.restoreRpaSession(KEY(ORG, 'salesnav_read'))).toEqual({ ok: false, reason: 'revoked' });
+    expect(s.states).toContainEqual(['failed', 'revoked']);
+    expect(audits().map((a) => a.action)).toContain('salesnav_login.revoked');
+    expect(mockTables.salesnav_member_bindings).toEqual([]);                          // the bind was skipped
+  });
+  it('F4: /disconnect revokes a salesnav_read row the user saved since the mint even before it is bound (never stored:none while one exists)', async () => {
+    const sealed = store.sealRpaSession(KEY(ORG, 'salesnav_read'), STATE);
+    mockTables.rpa_sessions.push({ organization_id: ORG, platform: 'linkedin', provider_account_id: M, session_state: 'active', storage_state: sealed.envelope,
+      encryption_key_id: sealed.keyId, expires_at: null, revoked_at: null, updated_at: '2026-12-07T10:00:00.000Z', bound_by_user_id: OWNER });
+    const res = await call({ userId: OWNER, role: 'COMPANY_ADMIN' });
+    expect(res.body).toEqual({ live_revoke_requested: true, stored: 'revoked', credentials_deleted: true });
+    expect(rowOf()!.session_state).toBe('revoked');
+  });
+  it('F3: demoted (no longer Company Admin) before the save -> nothing saved; CONTROL: admin saves (first test)', async () => {
+    const s = signIn({ admin: async () => false });
+    const r = await s.start(); s.finish();
+    expect(await r.handle.done).toEqual({ code: 'binding_refused', memberId: M, detail: 'not_company_admin' });
+    expect(s.save).not.toHaveBeenCalled();
+    expect(mockTables.rpa_sessions).toEqual([]);
+  });
+  it('F3: the 15 s re-check closes on demotion, removal or an unreadable membership; CONTROL: an active admin stays', async () => {
+    const p = { organization_id: ORG, user_id: OWNER, login_session_id: 'l', issued_at: Date.now() } as never;
+    const gate = async () => ({ allowed: true, reason: 'cleared' });
+    expect(await stillAllowedFor(p, { gate, admin: async () => true })).toBe(true);
+    expect(await stillAllowedFor(p, { gate, admin: async () => false })).toBe(false);          // demoted / removed
+    expect(await stillAllowedFor(p, { gate, admin: async () => 'unreadable' })).toBe(false);   // read error
+    expect(await stillAllowedFor(p, { gate, admin: async () => { throw new Error('x'); } })).toBe(false);
+  });
+  it('N-3: a member another company already owns -> refused before the save; nothing saved', async () => {
+    mockTables.salesnav_member_owner = [{ member_id: M, organization_id: ORG_B }];
+    const s = signIn();
+    const r = await s.start(); s.finish();
+    expect(await r.handle.done).toEqual({ code: 'binding_refused', memberId: M, detail: 'member_owned_by_another_company' });
+    expect(s.save).not.toHaveBeenCalled();
+  });
+  it('N-9: a second admin signing in as the SAME member while another admin\'s sign-in is live -> refused (control: the first one saves)', async () => {
+    const registry = createRemoteLoginRegistry(3);
+    let release!: () => void;
+    const hold = new Promise<void>((r) => { release = r; });
+    const first = signIn({ registry, holdBeforeSave: hold, ls: 'ls-1' });
+    const r1 = await first.start(); first.finish();
+    await new Promise((r) => setTimeout(r, 60));                                       // first holds the member
+    const second = signIn({ registry, userId: ADMIN, ls: 'ls-2' });
+    const r2 = await second.start(); second.finish();
+    expect(await r2.handle.done).toEqual({ code: 'binding_refused', memberId: M, detail: 'member_signin_in_progress' });
+    release();
+    expect(await r1.handle.done).toEqual({ code: 'saved', memberId: M });
+  });
+  it('F6: the live-revoke signal is a CHECKED write: when it fails -> 503 live_revoke_requested:false, never 200', async () => {
+    const failing = (t: string) => (t === 'audit_events' ? { insert: async () => ({ error: { message: 'down' } }) } : mockFrom(t));
+    const res = await call({ userId: OWNER, role: 'COMPANY_ADMIN' }, {}, ORG, { table: failing });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'REVOKE_SIGNAL_NOT_RECORDED', live_revoke_requested: false });
+  });
+  it('F7/F8: an admin target must be a UUID and belong to the company; the route is rate-limited per (company, caller)', async () => {
+    expect((await call({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { userId: 'not-a-uuid' })).statusCode).toBe(400);
+    const stranger = '00000000-0000-4000-8000-0000000000ff';
+    expect((await call({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { userId: stranger }, ORG, { isMember: async () => false })).statusCode).toBe(404);
+    expect(audits('salesnav_login.revoke_requested')).toEqual([]);                    // nothing written for a stranger
+    expect((await call({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { userId: stranger }, ORG, { isMember: async () => true })).statusCode).toBe(200);
+    const limited = await call({ userId: OWNER, role: 'COMPANY_ADMIN' }, {}, ORG, { rateLimit: async () => false });
+    expect(limited.statusCode).toBe(429);
+  });
+  it('F7: the live-revoke poll reads by company_id (the indexed column), not the metadata alone', async () => {
+    mockTables.audit_events.push({ company_id: ORG_B, action: 'salesnav_login.revoke_requested', resource_id: OWNER,
+      created_at: new Date().toISOString(), metadata: { organization_id: ORG } });    // a forged / misfiled row in ANOTHER company
+    const p = { organization_id: ORG, user_id: OWNER, login_session_id: 'l', issued_at: Date.now() - 5_000 } as never;
+    expect(await stillAllowedFor(p, { gate: async () => ({ allowed: true, reason: 'cleared' }), admin: async () => true, table: (t: string) => mockFrom(t) })).toBe(true);
   });
 });

@@ -265,7 +265,7 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
     // until it ends - before any session read, browser launch or reservation. Unreadable fails closed (transient).
     let cool: MemberCooldown | 'unreadable';
     try {
-      cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: deps.table, now })))(c.member_id);
+      cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: deps.table, now, organizationId: c.organization_id })))(c.member_id);
     } catch { cool = 'unreadable'; }
     if (!cool || cool === 'unreadable') return transient(c.id, 'member_cooldown_unreadable');
     if (cool.cooling === true) {

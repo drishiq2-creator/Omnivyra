@@ -243,7 +243,9 @@ export const RETRYABLE_SUBMIT_REFUSALS: readonly string[] = [
 ];
 
 export type ControlPlaneSubmitResult =
-  | { readonly outcome: 'refused'; readonly reason: string; readonly retryable: boolean; readonly gates?: Record<string, string> }
+  | { readonly outcome: 'refused'; readonly reason: string; readonly retryable: boolean; readonly gates?: Record<string, string>;
+      /** member_cooldown only: when the member's cool-down ends (ISO) and why. */
+      readonly until?: string; readonly cause?: string }
   | { readonly outcome: 'engine_selected'; readonly runId: string; readonly engine: LeaseEngine;
       readonly reason: EngineSelectionReason; readonly detail: string; readonly idempotent: boolean }
   | { readonly outcome: 'customer_intervention_required'; readonly runId: string; readonly detail: string; readonly idempotent: boolean }
@@ -480,10 +482,10 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
   // is created, adopted or (re)started meanwhile. Before any write; an unreadable answer refuses (store_unreadable).
   let cool: MemberCooldown | 'unreadable';
   try {
-    cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: store.table, now: store.now })))(member);
+    cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: store.table, now: store.now, organizationId: ctx.organizationId })))(member);
   } catch { cool = 'unreadable'; }
   if (!cool || cool === 'unreadable') return refuse('store_unreadable');
-  if (cool.cooling === true) return refuse('member_cooldown');
+  if (cool.cooling === true) return { outcome: 'refused', reason: 'member_cooldown', retryable: false, until: cool.until, cause: cool.cause };
 
   if (!run) {
     const open = await findOpenRun(ctx.organizationId, member, store);
@@ -547,7 +549,7 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
 
 export type ResumeExtractionResult =
   | { readonly resumed: true; readonly nextPageIndex: number }
-  | { readonly resumed: false; readonly reason: string; readonly gate?: string };
+  | { readonly resumed: false; readonly reason: string; readonly gate?: string; readonly until?: string; readonly cause?: string };
 
 /**
  * Resume a paused run (the web app's POST /runs/:id/resume; a workflow may call it too). The route gate AND TPIG for
@@ -565,6 +567,14 @@ export async function resumeExtraction(
   const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, run.active_route, deps);
   if (gov.decision === 'unreadable') return { resumed: false, reason: 'governance_unreadable', gate: gov.reason };
   if (gov.decision !== 'open') return { resumed: false, reason: 'gate_closed', gate: gov.reason };
+  // G-FLOW B-1: a member cooling down after a checkpoint / site rate limit is never resumed (the safe version: also when
+  // the user says the checkpoint is cleared - the owner may relax that later). Unreadable refuses.
+  let cool: MemberCooldown | 'unreadable';
+  try {
+    cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: store.table, now: store.now, organizationId: ctx.organizationId })))(run.member_id);
+  } catch { cool = 'unreadable'; }
+  if (!cool || cool === 'unreadable') return { resumed: false, reason: 'store_unreadable' };
+  if (cool.cooling === true) return { resumed: false, reason: 'member_cooldown', until: cool.until, cause: cool.cause };
   const ent = await entitlementRefusal(ctx.organizationId, run.id, deps);
   if (ent) return { resumed: false, reason: ent };
   return resumeSalesNavRun(ctx, { runId: run.id }, store);

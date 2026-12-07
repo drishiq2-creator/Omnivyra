@@ -196,6 +196,8 @@ export async function launchBrowser(opts: LaunchBrowserOptions): Promise<Browser
   // Only positive evidence refuses; an unreadable /proc or cgroup never does (processHealth.ts).
   let pressure: string | null = null;
   try { pressure = processHealthRefusal((processHealthReaderForTests ?? readProcessHealth)()); } catch { pressure = null; }
+  // G-FLOW N-6: a fallback that needs no /proc - this process's own registry of open browsers
+  if (!pressure && registry.size >= MAX_OPEN_BROWSERS) pressure = 'process_health:open_browsers';
   if (pressure) {
     console.warn(`[browserRuntime] launch refused: ${pressure} (purpose=${opts.purpose}, open=${registry.size})`);
     throw new BrowserRuntimeRefusedError(pressure, opts.purpose);
@@ -364,6 +366,9 @@ export async function releaseBrowserResources(
 }
 
 /** Test-only: replace the runtime env the gate reads (null restores process.env). */
+/** G-FLOW N-6: at most this many browsers open in one process, whatever /proc says (it may be unreadable). */
+export const MAX_OPEN_BROWSERS = 8;
+
 let processHealthReaderForTests: (() => ProcessHealth) | null = null;
 /** Tests only (C10): the process-health reader launchBrowser consults (null = the real /proc + cgroup read). */
 export function __setProcessHealthReaderForTests(fn: (() => ProcessHealth) | null): void {

@@ -125,3 +125,32 @@ describe('C10: /health carries the process health as ONE word (public port: no n
     expect(Object.keys(body).sort()).toEqual(['browser_runtime', 'cron_status', 'status', 'ts', 'uptime']);
   });
 });
+
+describe('G-FLOW N-6: fallback cap and /health cache', () => {
+  it('the registry cap refuses the (MAX+1)th open browser even when /proc is unreadable; CONTROL: under the cap launches', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const L = require('../../services/browserRuntime/browserLauncher');
+    L.__setBrowserRuntimeEnvForTests({ OMNIVYRA_BROWSER_RUNTIME: 'worker' });
+    L.__setProcessHealthReaderForTests(() => ({ zombies: null, pidsCurrent: null, pidsMax: null }));
+    const launch = jest.fn(async () => ({ close: jest.fn(async () => undefined), on: () => undefined }));
+    const opened: unknown[] = [];
+    for (let i = 0; i < L.MAX_OPEN_BROWSERS; i += 1) opened.push(await L.launchBrowser({ purpose: 'salesnav-reader', playwright: { chromium: { launch } } }));
+    const err = await L.launchBrowser({ purpose: 'salesnav-reader', playwright: { chromium: { launch } } }).catch((e: unknown) => e);
+    expect(L.isBrowserRuntimeRefused(err)).toBe(true);
+    expect(String((err as Error).message)).toContain('process_health:open_browsers');
+    expect(launch).toHaveBeenCalledTimes(L.MAX_OPEN_BROWSERS);
+    for (const b of opened) await L.releaseBrowserResources({ browser: b });
+  });
+  it('/health reads /proc at most once per 5 s', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const H = require('../../workers/healthServer');
+    H.__resetBrowserRuntimeStatusCacheForTests();
+    const read = jest.fn(() => ({ zombies: 0, pidsCurrent: 1, pidsMax: 100 }));
+    expect(H.browserRuntimeStatus(1_000, read)).toBe('ok');
+    expect(H.browserRuntimeStatus(5_999, read)).toBe('ok');
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(H.browserRuntimeStatus(6_000, read)).toBe('ok');                         // control: after 5 s it re-reads
+    expect(read).toHaveBeenCalledTimes(2);
+    H.__resetBrowserRuntimeStatusCacheForTests();
+  });
+});

@@ -21,7 +21,7 @@ const NAMED_KEYS = new Set(['Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'Ar
 const VIEW = { width: 1280, height: 800 };
 
 type Gate = { state: 'loading' } | { state: 'open' } | { state: 'closed'; reason: string } | { state: 'unknown' };
-type Phase = 'idle' | 'connecting' | 'live' | 'verifying' | 'succeeded' | 'failed';
+type Phase = 'idle' | 'connecting' | 'live' | 'verifying' | 'succeeded' | 'failed' | 'revoked';
 
 const STATUS_TEXT: Record<Phase, string> = {
   idle: '',
@@ -29,6 +29,7 @@ const STATUS_TEXT: Record<Phase, string> = {
   live: 'Sign in to LinkedIn below. Complete any verification LinkedIn asks for.',
   verifying: 'Checking your Sales Navigator account…',
   succeeded: 'Connected. Omnivyra can now read the Sales Navigator lists you submit, within your daily allowance.',
+  revoked: 'Disconnected. The sign-in was revoked and nothing was kept.',
   failed: 'The sign-in did not complete. Nothing was saved.',
 };
 
@@ -74,7 +75,7 @@ export default function ServerSignInPanel({ companyId, isCompanyAdmin, webSocket
     try { ws?.send(JSON.stringify({ t: 'close' })); } catch { /* closed */ }
     try { ws?.close(); } catch { /* closed */ }
     clearCanvas();
-    setPhase((p) => (p === 'succeeded' ? p : 'idle'));
+    setPhase((p) => (p === 'succeeded' || p === 'failed' || p === 'revoked' ? p : 'idle'));
   }, [clearCanvas]);
 
   useEffect(() => () => { try { wsRef.current?.close(); } catch { /* closed */ } }, []);
@@ -102,6 +103,7 @@ export default function ServerSignInPanel({ companyId, isCompanyAdmin, webSocket
         if (m?.type === 'state') {
           if (m.state === 'verifying') setPhase('verifying');
           else if (m.state === 'succeeded') { setPhase('succeeded'); disconnect(); }
+          else if ((m.state === 'failed' || m.state === 'closed') && m.code === 'revoked') { setCode(null); setPhase('revoked'); disconnect(); }
           else if (m.state === 'failed' || m.state === 'closed') { setCode(typeof m.code === 'string' ? m.code : null); setPhase('failed'); disconnect(); }
         }
         return;
@@ -113,7 +115,7 @@ export default function ServerSignInPanel({ companyId, isCompanyAdmin, webSocket
         .then((img) => { try { c.getContext('2d')?.drawImage(img, 0, 0, c.width, c.height); } catch { /* gone */ } })
         .catch(() => undefined);
     };
-    ws.onclose = () => { if (wsRef.current === ws) { wsRef.current = null; clearCanvas(); setPhase((p) => (p === 'live' || p === 'connecting' ? 'failed' : p)); } };
+    ws.onclose = () => { if (wsRef.current === ws) { wsRef.current = null; clearCanvas(); setPhase((p) => (p === 'live' || p === 'connecting' || p === 'verifying' ? 'failed' : p)); } };
   };
 
   // The notice: "You can disconnect it at any time, and it is then deleted". Always offered (whatever the gate says):

@@ -49,6 +49,12 @@ describe('C4: linkedin_login navigation', () => {
       expect(requestAllowed('salesnav_read', `https://${h}/fc/gc/`, true)).toBe(false);
     }
     expect(isAllowedSubresourceHost('linkedin_login', 'evil.example')).toBe(false);
+    // G-SEC F9: a challenge host as a FRAME only on the challenge paths (UNVERIFIED); CONTROL /fc/ above
+    for (const h of LINKEDIN_LOGIN_CHALLENGE_HOSTS_UNVERIFIED) {
+      expect(isAllowedNavigation('linkedin_login', `https://${h}/v2/abc/enforcement.html`)).toBe(true);
+      expect(isAllowedNavigation('linkedin_login', `https://${h}/redirect?to=https://evil.example`)).toBe(false);
+      expect(isAllowedNavigation('linkedin_login', `https://${h}/`)).toBe(false);
+    }
   });
 });
 

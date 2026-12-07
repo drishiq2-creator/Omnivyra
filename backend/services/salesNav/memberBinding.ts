@@ -16,6 +16,7 @@ import {
   bindSalesNavMember, boundMember, memberBoundInCompany, type BindOutcome, type SalesNavStoreDeps,
 } from './store';
 import { canonicalMemberId, type SalesNavCallerContext } from './contract';
+import { ownedDbTable } from '../../db/writeOwner';
 
 export interface ExtensionMemberBindingPort {
   readonly path: 'salesnav_member_bindings' | 'extension_account_bindings';
@@ -43,7 +44,7 @@ export const salesNavStoreBindingPort: ExtensionMemberBindingPort = {
 // The two sources must agree: a user whose extension binding names member A can never bind B by server sign-in, and
 // the reverse.
 
-export type ServerLoginBindingCheck = { ok: true } | { ok: false; code: 'member_mismatch' | 'binding_unreadable' };
+export type ServerLoginBindingCheck = { ok: true } | { ok: false; code: 'member_mismatch' | 'binding_unreadable' | 'member_owned_by_another_company' };
 
 /** BEFORE the server sign-in saves anything: may this user bind `member` in this company? */
 export async function checkServerLoginMember(
@@ -55,6 +56,15 @@ export async function checkServerLoginMember(
   const [ext, srv] = await Promise.all([port.memberFor(organizationId, userId, deps), boundMember(organizationId, userId, 'rpa', deps)]);
   if (ext === 'unreadable' || srv === 'unreadable') return { ok: false, code: 'binding_unreadable' };
   if ((ext && ext !== id) || (srv && srv !== id)) return { ok: false, code: 'member_mismatch' };
+  // G-FLOW N-3: one owning company per member (073 salesnav_member_owner) - refused BEFORE anything is saved
+  try {
+    const owner = await (deps.table ?? ownedDbTable)('salesnav_member_owner').select('organization_id').eq('member_id', id).limit(1);
+    if (owner.error || !Array.isArray(owner.data)) return { ok: false, code: 'binding_unreadable' };
+    const o = (owner.data[0] as { organization_id?: unknown } | undefined)?.organization_id;
+    if (typeof o === 'string' && o !== organizationId) return { ok: false, code: 'member_owned_by_another_company' };
+  } catch {
+    return { ok: false, code: 'binding_unreadable' };
+  }
   return { ok: true };
 }
 

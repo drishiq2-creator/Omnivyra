@@ -15,7 +15,7 @@ const ENV = { SALESNAV_REMOTE_LOGIN_ENABLED: 'true', SALESNAV_REMOTE_LOGIN_WS_UR
 const TENANT = { userId: 'user-1', supabaseUid: 'u', organizationId: 'org-1', role: 'COMPANY_ADMIN', bypass: false, isPlatformSuperAdmin: false };
 const OPEN = jest.fn(async () => ({ allowed: true, reason: 'cleared' }));
 
-function call(over: { env?: Record<string, string | undefined>; method?: string; role?: string | null; gate?: unknown; tenant?: unknown } = {}) {
+function call(over: { env?: Record<string, string | undefined>; method?: string; role?: string | null; gate?: unknown; tenant?: unknown; storeReady?: boolean } = {}) {
   const res: any = { statusCode: 0, body: undefined, headers: {} as Record<string, string> };
   res.setHeader = (k: string, v: string) => { res.headers[k] = v; return res; };
   res.status = (c: number) => { res.statusCode = c; return res; };
@@ -27,7 +27,8 @@ function call(over: { env?: Record<string, string | undefined>; method?: string;
   });
   const gate = jest.fn(async () => (over.gate ?? { allowed: true, reason: 'cleared' }));
   const req: any = { method: over.method ?? 'POST', query: { companyId: 'org-1' }, headers: {} };
-  return remoteLoginTokenHandler(req, res, { env: over.env ?? ENV, requireTenant: requireTenant as never, gate: gate as never, newId: () => 'ls-fixed' })
+  return remoteLoginTokenHandler(req, res, { env: over.env ?? ENV, requireTenant: requireTenant as never, gate: gate as never, newId: () => 'ls-fixed',
+    storeReady: async () => over.storeReady !== false })
     .then(() => ({ res, gate, requireTenant }));
 }
 
@@ -73,6 +74,14 @@ describe('C6 token route', () => {
   });
 });
 
+describe('G-FLOW N-7: store-readiness preflight', () => {
+  it('the session store is not ready (e.g. 20270315000010 not applied) -> 503 STORE_NOT_READY, no token; CONTROL: ready -> 200 (first test)', async () => {
+    const { res } = await call({ storeReady: false });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toEqual({ error: 'STORE_NOT_READY' });
+  });
+});
+
 describe('C6 worker wiring: mounted only when the switch is on', () => {
   it('switch off -> nothing mounted (no upgrade listener); CONTROL: on -> one listener', () => {
     const server = http.createServer();
@@ -80,6 +89,16 @@ describe('C6 worker wiring: mounted only when the switch is on', () => {
     expect(server.listenerCount('upgrade')).toBe(0);
     expect(mountRemoteLoginGateway(server, undefined, { OMNIVYRA_BROWSER_RUNTIME: 'worker', SALESNAV_REMOTE_LOGIN_WS_ENABLED: 'true' })).not.toBeNull();
     expect(server.listenerCount('upgrade')).toBe(1);
+  });
+  it('G-SEC F9: DEBUG with Playwright protocol logging -> never mounted (it would log typed text and cookies)', () => {
+    for (const DEBUG of ['pw:protocol', 'pw:*', '*', 'x,pw:protocol']) {
+      const server = http.createServer();
+      jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      expect(mountRemoteLoginGateway(server, undefined, { OMNIVYRA_BROWSER_RUNTIME: 'worker', SALESNAV_REMOTE_LOGIN_WS_ENABLED: 'true', DEBUG })).toBeNull();
+      expect(server.listenerCount('upgrade')).toBe(0);
+    }
+    const ok = http.createServer();
+    expect(mountRemoteLoginGateway(ok, undefined, { OMNIVYRA_BROWSER_RUNTIME: 'worker', SALESNAV_REMOTE_LOGIN_WS_ENABLED: 'true', DEBUG: 'pw:browser' })).not.toBeNull();
   });
 });
 void OPEN;

@@ -25,6 +25,14 @@ import { assertQueueConsumerRuntimeAllowed } from '../queue/queueNamespace';
 // Start health server immediately — before anything else so Railway healthchecks
 // always get a response even if Redis/workers fail to initialise.
 const healthServer = startHealthServer(config.PORT ? parseInt(config.PORT, 10) : undefined);
+// G-FLOW N-6: say at boot whether the browser process-health guard can see /proc and the pids cgroup ('unknown' = the
+// guard falls back to the open-browser cap only)
+try {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const ph = require('../services/browserRuntime/processHealth');
+  const status = ph.processHealthStatus(ph.readProcessHealth());
+  (status === 'unknown' ? console.warn : console.info)(`[browserRuntime] process health at boot: ${status}`);
+} catch { console.warn('[browserRuntime] process health at boot: unknown'); }
 
 // Fail fast if any required env var is missing
 validateWorkerEnv();

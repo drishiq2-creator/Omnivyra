@@ -32,6 +32,8 @@ export const REMOTE_LOGIN_WS_PROTOCOL = 'omnivyra.remote-login.v1';
 export const REMOTE_LOGIN_WS_SWITCH = 'SALESNAV_REMOTE_LOGIN_WS_ENABLED';
 export const REMOTE_LOGIN_ORIGINS_ENV = 'SALESNAV_REMOTE_LOGIN_ALLOWED_ORIGINS';
 export const REMOTE_LOGIN_TRUST_PROXY_ENV = 'SALESNAV_REMOTE_LOGIN_TRUST_PROXY';
+/** G-SEC F2: frames are dropped while this much is still queued on the socket (a stalled viewer). */
+export const MAX_BUFFERED_FRAME_BYTES = 4 * 1024 * 1024;
 export const RATE = Object.freeze({
   upgradesPerIpPerMinute: 10,
   connectionsPerIp: 2,
@@ -143,6 +145,8 @@ export function createRemoteLoginGateway(deps: RemoteLoginGatewayDeps = {}): Rem
     if (!origin || !allowedOrigins(env).has(origin)) { log('refused', { code: 'origin_not_allowed' }); return refuseUpgrade(socket, 403, 'Forbidden'); }
     const ip = clientAddress(req, env);
     const t = now();
+    // F9: prune the per-IP history (bounded memory; an IP with no attempt in the last minute is forgotten)
+    if (upgradesByIp.size > 1_000) for (const [k, v] of upgradesByIp) if (!v.some((x) => t - x < 60_000)) upgradesByIp.delete(k);
     const recent = (upgradesByIp.get(ip) ?? []).filter((x) => t - x < 60_000);
     recent.push(t);
     upgradesByIp.set(ip, recent);
@@ -173,7 +177,29 @@ export function createRemoteLoginGateway(deps: RemoteLoginGatewayDeps = {}): Rem
       sessions.delete(p.login_session_id); openByIp.set(ip, Math.max(0, (openByIp.get(ip) ?? 1) - 1));
       return refuseUpgrade(socket, 503, 'Service Unavailable');
     }
-    server.handleUpgrade(req, socket, head, (ws: any) => { void attach(ws, p, entry, ip); });
+    // G-SEC F1: a handshake the ws library refuses (e.g. a malformed Sec-WebSocket-Key -> 400) never calls back - release
+    // the session and the IP slot when the socket closes before the callback ran
+    let upgraded = false;
+    let releasedEarly = false;
+    const releaseUnupgraded = () => {
+      if (upgraded || releasedEarly) return;
+      releasedEarly = true;
+      if (sessions.get(p.login_session_id) === entry) sessions.delete(p.login_session_id);
+      openByIp.set(ip, Math.max(0, (openByIp.get(ip) ?? 1) - 1));
+    };
+    try { socket.once('close', releaseUnupgraded); } catch { /* a stub socket */ }
+    try {
+      server.handleUpgrade(req, socket, head, (ws: any) => {
+        upgraded = true;
+        try { socket.removeListener('close', releaseUnupgraded); } catch { /* gone */ }
+        void attach(ws, p, entry, ip);
+      });
+      // ws refuses a bad handshake SYNCHRONOUSLY (abortHandshake ends the socket): release at once, not on 'close'
+      if (!upgraded && ((socket as { destroyed?: boolean }).destroyed || (socket as { writableEnded?: boolean }).writableEnded)) releaseUnupgraded();
+    } catch {
+      releaseUnupgraded();
+      return refuseUpgrade(socket, 400, 'Bad Request');
+    }
   }
 
   async function attach(ws: any, p: RemoteLoginTokenPayload, entry: Entry, ip: string) {
@@ -190,6 +216,8 @@ export function createRemoteLoginGateway(deps: RemoteLoginGatewayDeps = {}): Rem
       try { ws.close(code === 'revoked' ? 4001 : 1000); } catch { /* gone */ }
     };
     entry.cleanup = cleanup;
+    let droppedFrames = 0;
+    void droppedFrames;
     const send = (obj: unknown) => { try { ws.send(JSON.stringify(obj)); } catch { /* gone */ } };
     ws.on('close', () => { void cleanup(); });
     ws.on('error', () => { void cleanup(); });
@@ -218,7 +246,14 @@ export function createRemoteLoginGateway(deps: RemoteLoginGatewayDeps = {}): Rem
 
     const started = await (deps.start ?? startRemoteLogin)({
       organizationId: p.organization_id, userId: p.user_id, loginSessionId: p.login_session_id,
-      onFrame: (f) => { try { if (!closed) ws.send(Buffer.from(f.data, 'base64'), { binary: true }); } catch { /* gone */ } },
+      // G-SEC F2: backpressure - a viewer that stops reading never makes the worker queue frames without bound
+      onFrame: (f) => {
+        try {
+          if (closed) return;
+          if (Number(ws.bufferedAmount) > MAX_BUFFERED_FRAME_BYTES) { droppedFrames += 1; return; }
+          ws.send(Buffer.from(f.data, 'base64'), { binary: true });
+        } catch { /* gone */ }
+      },
       onState: (state, code) => send({ type: 'state', state, ...(code ? { code } : {}) }),
       hooks: deps.hooksFor?.(p),
       ...(deps.startOptions ?? {}),

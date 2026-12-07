@@ -76,10 +76,15 @@ describe('C6 token: single-use, short TTL, bound, domain-separated', () => {
     expect(v).toMatchObject({ ok: true, payload: { organization_id: ORG, user_id: USER, login_session_id: 'ls-1', purpose: 'salesnav_read', platform: 'linkedin', kind: 'remote_login' } });
     expect(REMOTE_LOGIN_TOKEN_TTL_MS).toBe(60_000);
   });
-  it('expired -> TOKEN_EXPIRED (control: one ms before, ok)', () => {
+  it('expired -> TOKEN_EXPIRED, judged on the worker clock with a 5 s skew (control: at the skew edge, ok)', () => {
     const t = mint({}, 0);
-    expect(verifyRemoteLoginToken(t, REMOTE_LOGIN_TOKEN_TTL_MS)).toMatchObject({ ok: true });
-    expect(verifyRemoteLoginToken(t, REMOTE_LOGIN_TOKEN_TTL_MS + 1)).toEqual({ ok: false, reason: 'TOKEN_EXPIRED' });
+    expect(verifyRemoteLoginToken(t, REMOTE_LOGIN_TOKEN_TTL_MS + 5_000)).toMatchObject({ ok: true });
+    expect(verifyRemoteLoginToken(t, REMOTE_LOGIN_TOKEN_TTL_MS + 5_001)).toEqual({ ok: false, reason: 'TOKEN_EXPIRED' });
+  });
+  it('G-SEC F9: a token minted more than the skew in the worker clock future -> TOKEN_NOT_YET_VALID (control: within the skew, ok)', () => {
+    const t = mint({}, 100_000);
+    expect(verifyRemoteLoginToken(t, 100_000 - 5_000)).toMatchObject({ ok: true });
+    expect(verifyRemoteLoginToken(t, 100_000 - 5_001)).toEqual({ ok: false, reason: 'TOKEN_NOT_YET_VALID' });
   });
   it('tampered payload / signature -> BAD_TOKEN_SIGNATURE', () => {
     const [p, s] = mint().split('.');
@@ -147,7 +152,7 @@ describe('C6 endpoint: refusals BEFORE the upgrade (nothing is started)', () => 
   });
   it('expired token -> 401', async () => {
     const s = await serve(ON_ENV);
-    expect((await connect(s.url, { protocols: protos(mint({}, Date.now() - REMOTE_LOGIN_TOKEN_TTL_MS - 1_000)) })).status).toBe(401);
+    expect((await connect(s.url, { protocols: protos(mint({}, Date.now() - REMOTE_LOGIN_TOKEN_TTL_MS - 10_000)) })).status).toBe(401);
     expect(s.start).not.toHaveBeenCalled();
     await s.close();
   });

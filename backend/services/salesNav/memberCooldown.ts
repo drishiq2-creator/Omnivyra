@@ -3,19 +3,23 @@ import { canonicalMemberId } from './contract';
 
 /**
  * C3 (SALESNAV-PLAYWRIGHT-READINESS 5 "Member-wide cool-down"): after LinkedIn signals a rate limit or a security
- * checkpoint on a member's Sales Navigator reading, NO new reading starts for that LinkedIn member - by any transport,
- * in any company - until the cool-down ends. Read from the run registry's EXISTING columns (salesnav_extraction_runs
- * 073: member_id, status, status_code, retry_after_at, last_activity_at); no migration.
+ * checkpoint on a member's Sales Navigator reading, NO new reading starts for that LinkedIn member - by any transport -
+ * until the cool-down ends: submission, resume and worker dispatch all refuse (member_cooldown, with the end time).
  *
- *   a run closed rate_limited / site_rate_limit -> cool until its retry_after_at when the site STATED one (C2: an HTTP
- *        429 Retry-After), else for RATE_LIMIT_UNSTATED_COOLDOWN_MS after the event (a DOM rate notice states nothing)
- *   a run paused auth_expired / checkpoint      -> cool for CHECKPOINT_COOLDOWN_MS after the event
- * The event time is the run's last_activity_at (written by every close / pause). A run that a later resume moved on
- * (status_code cleared) no longer carries the signal.
+ * G-FLOW B-1 (review of cafeb12f4): the stop is recorded DURABLY, so a resume (which clears the run's status_code) or a
+ * cancel (which overwrites it) cannot erase it. The record is an audit_events row written by the store at the moment
+ * the run is paused 'checkpoint' or closed 'site_rate_limit' (recordMemberCooldownSignal) - no new table, no column:
+ *   action 'salesnav_member.cooldown', resource ('salesnav_member', <member id>), company_id = the run's company (when
+ *   a companies row), metadata { cause, until, organization_id }.
+ * It is read by company_id + created_at (the existing (company_id, created_at) index; a member is owned by ONE company,
+ * salesnav_member_owner, so company scope is member scope), newest first. The run registry rows that still carry the
+ * stop are read too (the pre-signal path). The LATEST end wins.
  *
- * Fail closed: a read error is 'unreadable', never "not cooling" (the caller refuses or releases, it never proceeds).
- * Enforced by: the Control Plane submission (salesNavEngineSelection submitInner, before a run is created) and the
- * worker dispatch (salesNavDispatchLoop prepare, under the lease, before any reservation or browser launch).
+ *   rate_limited / site_rate_limit -> until the STATED retry_after_at (clamped to 7 days), else 24 h after the event
+ *   auth_expired / checkpoint      -> 24 h after the event (the SAFE version: resume within 24 h is refused; the owner
+ *                                     may later allow a resume once the user cleared the checkpoint)
+ * Fail closed: any read error is 'unreadable' (callers refuse / release, never proceed). A signal WRITE error is
+ * reported to the caller (the store logs it): the run row itself still carries the stop until it is resumed.
  */
 
 export const RATE_LIMIT_UNSTATED_COOLDOWN_MS = 24 * 60 * 60_000;
@@ -25,6 +29,7 @@ export const MAX_STATED_COOLDOWN_MS = 7 * 24 * 60 * 60_000;
 /** The look-back: no signal older than the longest cool-down can still cool a member. */
 const LOOKBACK_MS = MAX_STATED_COOLDOWN_MS;
 const SCAN_LIMIT = 50;
+export const MEMBER_COOLDOWN_ACTION = 'salesnav_member.cooldown';
 
 export type MemberCooldownCause = 'site_rate_limit' | 'checkpoint';
 export type MemberCooldown =
@@ -34,9 +39,12 @@ export type MemberCooldown =
 export interface MemberCooldownDeps {
   readonly table?: (name: string) => any;
   readonly now?: () => Date;
+  /** The company whose durable signals are read (the run's / submitter's company). */
+  readonly organizationId?: string | null;
 }
 
 type RunSignal = { status?: unknown; status_code?: unknown; retry_after_at?: unknown; last_activity_at?: unknown };
+type StoredSignal = { metadata?: { cause?: unknown; until?: unknown } | null };
 
 /** PURE: when the cool-down one run's stop signal imposes ends (ms), or null when the run carries no signal. */
 export function cooldownEndOf(row: RunSignal): { endMs: number; cause: MemberCooldownCause } | null {
@@ -51,33 +59,98 @@ export function cooldownEndOf(row: RunSignal): { endMs: number; cause: MemberCoo
   return null;
 }
 
-/** PURE: the member's cool-down from its runs' signals at `nowMs` (the LATEST end wins). */
-export function memberCooldownFrom(rows: readonly RunSignal[], nowMs: number): MemberCooldown {
+/** PURE: the end a recorded signal states (its own `until`, already computed at the stop), or null. */
+export function signalEndOf(s: StoredSignal): { endMs: number; cause: MemberCooldownCause } | null {
+  const m = s?.metadata;
+  const cause = m?.cause === 'checkpoint' || m?.cause === 'site_rate_limit' ? m.cause : null;
+  const end = Date.parse(String(m?.until ?? ''));
+  return cause && Number.isFinite(end) ? { endMs: end, cause } : null;
+}
+
+/** PURE: the member's cool-down from run rows and recorded signals at `nowMs` (the LATEST end wins). */
+export function memberCooldownFrom(rows: readonly RunSignal[], nowMs: number, signals: readonly StoredSignal[] = []): MemberCooldown {
   let best: { endMs: number; cause: MemberCooldownCause } | null = null;
-  for (const r of rows) {
-    const e = cooldownEndOf(r);
+  for (const e of [...rows.map(cooldownEndOf), ...signals.map(signalEndOf)]) {
     if (e && e.endMs > nowMs && (!best || e.endMs > best.endMs)) best = e;
   }
   return best ? { cooling: true, until: new Date(best.endMs).toISOString(), cause: best.cause } : { cooling: false };
 }
 
-/** Is this LinkedIn member cooling down? Member-wide (every company, every transport). 'unreadable' on any failure. */
+/** The end a stop imposes, computed at the stop (what the durable signal records). */
+export function cooldownUntilFor(cause: MemberCooldownCause, atMs: number, retryAfterAt?: string | null): string {
+  if (cause === 'site_rate_limit') {
+    const stated = Date.parse(String(retryAfterAt ?? ''));
+    if (Number.isFinite(stated) && stated > atMs) return new Date(Math.min(stated, atMs + MAX_STATED_COOLDOWN_MS)).toISOString();
+    return new Date(atMs + RATE_LIMIT_UNSTATED_COOLDOWN_MS).toISOString();
+  }
+  return new Date(atMs + CHECKPOINT_COOLDOWN_MS).toISOString();
+}
+
+async function auditCompanyId(org: string, table: (name: string) => any): Promise<string | null> {
+  try {
+    const { data, error } = await table('companies').select('id').eq('id', org).limit(1);
+    const row = Array.isArray(data) ? (data[0] as { id?: unknown } | undefined) : undefined;
+    return !error && row && row.id === org ? org : null;
+  } catch { return null; }
+}
+
+/**
+ * B-1: record the stop durably (resume / cancel never touch it). Returns false when the write failed (the caller logs
+ * it; the stop itself stands on the run row until a resume).
+ */
+export async function recordMemberCooldownSignal(
+  input: { organizationId: string; memberId: string; cause: MemberCooldownCause; retryAfterAt?: string | null; runId?: string },
+  deps: { table?: (name: string) => any; now?: () => Date } = {},
+): Promise<boolean> {
+  const member = canonicalMemberId(input.memberId);
+  if (!member || !input.organizationId) return false;
+  const table = deps.table ?? ownedDbTable;
+  const nowMs = (deps.now ?? (() => new Date()))().getTime();
+  try {
+    const { error } = await table('audit_events').insert({
+      company_id: await auditCompanyId(input.organizationId, table),
+      actor_user_id: null, actor_type: 'system', action: MEMBER_COOLDOWN_ACTION,
+      resource_type: 'salesnav_member', resource_id: member, severity: 'warning',
+      metadata: {
+        cause: input.cause, until: cooldownUntilFor(input.cause, nowMs, input.retryAfterAt),
+        organization_id: input.organizationId, run_id: input.runId ?? null,
+      },
+    });
+    return !error;
+  } catch { return false; }
+}
+
+/** Is this LinkedIn member cooling down? 'unreadable' on any failure. */
 export async function memberCooldown(memberId: string, deps: MemberCooldownDeps = {}): Promise<MemberCooldown | 'unreadable'> {
   const member = canonicalMemberId(memberId);
   if (!member) return 'unreadable';
+  const table = deps.table ?? ownedDbTable;
   const nowMs = (deps.now ?? (() => new Date()))().getTime();
-  let r: { data?: unknown; error?: unknown } | null;
+  const since = new Date(nowMs - LOOKBACK_MS).toISOString();
+  let rows: unknown;
+  let signals: StoredSignal[] = [];
   try {
-    r = await (deps.table ?? ownedDbTable)('salesnav_extraction_runs')
+    const r = await table('salesnav_extraction_runs')
       .select('status, status_code, retry_after_at, last_activity_at')
       .eq('member_id', member)
       .in('status_code', ['site_rate_limit', 'checkpoint'])
-      .gte('last_activity_at', new Date(nowMs - LOOKBACK_MS).toISOString())
+      .gte('last_activity_at', since)
       .order('last_activity_at', { ascending: false })
       .limit(SCAN_LIMIT);
+    if (!r || r.error || !Array.isArray(r.data)) return 'unreadable';
+    rows = r.data;
+    if (deps.organizationId) {
+      const company = await auditCompanyId(deps.organizationId, table);
+      let q = table('audit_events').select('metadata, created_at');
+      q = company ? q.eq('company_id', company) : q.is('company_id', null);
+      const s = await q.eq('action', MEMBER_COOLDOWN_ACTION).eq('resource_id', member).gte('created_at', since)
+        .order('created_at', { ascending: false }).limit(SCAN_LIMIT);
+      if (!s || s.error || !Array.isArray(s.data)) return 'unreadable';
+      signals = (s.data as Array<StoredSignal & { metadata?: { organization_id?: unknown } }>)
+        .filter((x) => company !== null || x?.metadata?.organization_id === deps.organizationId);
+    }
   } catch {
     return 'unreadable';
   }
-  if (!r || r.error || !Array.isArray(r.data)) return 'unreadable';
-  return memberCooldownFrom(r.data as RunSignal[], nowMs);
+  return memberCooldownFrom(rows as RunSignal[], nowMs, signals);
 }

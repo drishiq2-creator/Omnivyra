@@ -274,7 +274,7 @@ describe('C3: a member cooling down after a rate limit / checkpoint gets NO new 
   it('a site rate limit with a stated Retry-After in the future -> refused member_cooldown, no run created', async () => {
     const w = await world();
     w.db.t.salesnav_extraction_runs.push(signal({ status: 'rate_limited', status_code: 'site_rate_limit', last_activity_at: '2026-11-28T11:00:00Z', retry_after_at: '2026-11-28T13:00:00Z' }));
-    expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'member_cooldown', retryable: false });
+    expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'member_cooldown', retryable: false, until: '2026-11-28T13:00:00.000Z', cause: 'site_rate_limit' });
     expect(w.runs()).toHaveLength(1);                                   // only the old run
   });
   it('a checkpoint pause within the window (in ANOTHER company) -> refused member_cooldown', async () => {
@@ -291,5 +291,52 @@ describe('C3: a member cooling down after a rate limit / checkpoint gets NO new 
     const w = await world({ memberCooldown: async () => 'unreadable' });
     expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'store_unreadable', retryable: true });
     expect(w.runs()).toHaveLength(0);
+  });
+});
+
+describe('G-FLOW B-1: the checkpoint / rate-limit cool-down survives resume and cancel (durable signal)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { pauseSalesNavRun, closeSalesNavRun, loadRun } = require('../../services/salesNav/store');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { resumeExtraction } = require('../../services/automationControlPlane/salesNavEngineSelection');
+  const H = 60 * 60_000;
+  const at = (ms: number) => new Date(NOW.getTime() + ms);
+  async function pausedOnCheckpoint() {
+    const w = await world();
+    w.db.t.companies.push({ id: ORG });
+    const out = await submit(w);
+    expect(out).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
+    const runId = (out as { runId: string }).runId;
+    const run = w.runs().find((r: any) => r.id === runId);
+    run.status = 'running'; run.active_route = 'extension';
+    expect(await pauseSalesNavRun(ctx, { runId, status: 'auth_expired', code: 'checkpoint' }, w.store)).toBe('ok');
+    return { w, runId };
+  }
+  const depsAt = (w: Awaited<ReturnType<typeof world>>, ms: number) => ({ ...w.deps, store: { ...w.store, now: () => at(ms) } });
+
+  it('a checkpoint pause records the durable signal (audit_events salesnav_member.cooldown, until +24 h)', async () => {
+    const { w } = await pausedOnCheckpoint();
+    expect(w.db.t.audit_events).toEqual([expect.objectContaining({
+      company_id: ORG, action: 'salesnav_member.cooldown', resource_id: M1,
+      metadata: expect.objectContaining({ cause: 'checkpoint', until: at(24 * H).toISOString() }),
+    })]);
+  });
+  it('pause on checkpoint, then RESUME within 24 h -> refused member_cooldown with the end time (resume clears status_code, the signal holds)', async () => {
+    const { w, runId } = await pausedOnCheckpoint();
+    expect(await resumeExtraction(ctx, runId, depsAt(w, 2 * H))).toEqual({ resumed: false, reason: 'member_cooldown', until: at(24 * H).toISOString(), cause: 'checkpoint' });
+    expect((await loadRun(ORG, runId, w.store)).status).toBe('auth_expired');
+  });
+  it('CONTROL: resume after 24 h succeeds', async () => {
+    const { w, runId } = await pausedOnCheckpoint();
+    expect(await resumeExtraction(ctx, runId, depsAt(w, 25 * H))).toMatchObject({ resumed: true });
+  });
+  it('cancel, then SUBMIT within 24 h -> refused member_cooldown (cancel overwrote status_code; the signal holds); CONTROL: after 24 h a run is created', async () => {
+    const { w, runId } = await pausedOnCheckpoint();
+    expect(await closeSalesNavRun(ctx, { runId, status: 'cancelled', code: 'user_cancelled' }, w.store)).toBe('ok');
+    expect((await loadRun(ORG, runId, w.store)).status_code).toBe('user_cancelled');
+    const refused = await submitSalesNavExtraction(req(ctx, { provider: 'linkedin_sales_navigator', url: LIST }), depsAt(w, 3 * H));
+    expect(refused).toEqual({ outcome: 'refused', reason: 'member_cooldown', retryable: false, until: at(24 * H).toISOString(), cause: 'checkpoint' });
+    expect(await submitSalesNavExtraction(req(ctx, { provider: 'linkedin_sales_navigator', url: LIST }), depsAt(w, 25 * H)))
+      .toMatchObject({ outcome: 'engine_selected' });
   });
 });

@@ -108,6 +108,12 @@ export function verifyRpaAuthToken(token: string | null | undefined):
 // second replica would need a shared nonce store).
 
 export const REMOTE_LOGIN_TOKEN_TTL_MS = 60_000;
+/** G-SEC F9: web (Vercel) and worker (Railway) clocks may differ by this much. */
+export const REMOTE_LOGIN_CLOCK_SKEW_MS = 5_000;
+// G-SEC F9 - KEY ROTATION PLAN (documented in docs/automation-control-plane/REMOTE-LOGIN-RELEASE-NOTES.md): the token is
+// signed with RPA_AUTH_SECRET (else AUTH_SECRET). Rotating it invalidates every outstanding token - harmless: a token
+// lives 60 s and is single-use, so a rotation only fails sign-ins started in that minute. Rotate by setting the new value
+// on BOTH Vercel and the Railway worker, then redeploying both; no dual-key window is needed.
 const REMOTE_LOGIN_DOMAIN = 'omnivyra.remote_login.v1.';
 
 export type RemoteLoginTokenPayload = {
@@ -169,7 +175,10 @@ export function verifyRemoteLoginToken(token: string | null | undefined, nowMs: 
     || p.expires_at - p.issued_at > REMOTE_LOGIN_TOKEN_TTL_MS) {
     return { ok: false, reason: 'BAD_TOKEN_FIELDS' };
   }
-  if (nowMs > p.expires_at) return { ok: false, reason: 'TOKEN_EXPIRED' };
+  // G-SEC F9: judged on the VERIFIER's (worker's) clock with a small skew allowance: a token minted "in the future"
+  // beyond the skew is refused, and expiry gets at most the skew - never more
+  if (p.issued_at > nowMs + REMOTE_LOGIN_CLOCK_SKEW_MS) return { ok: false, reason: 'TOKEN_NOT_YET_VALID' };
+  if (nowMs > p.expires_at + REMOTE_LOGIN_CLOCK_SKEW_MS) return { ok: false, reason: 'TOKEN_EXPIRED' };
   return { ok: true, payload: p as RemoteLoginTokenPayload };
 }
 

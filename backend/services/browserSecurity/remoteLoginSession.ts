@@ -119,6 +119,22 @@ export type RemoteLoginRefusal =
   | 'RPA_ISOLATION_UNAVAILABLE' | 'REMOTE_LOGIN_SCREENCAST_UNAVAILABLE' | 'REMOTE_LOGIN_INPUT_INVALID';
 
 /**
+ * G-SEC F9: only LinkedIn's own cookies and origins are sealed (a challenge host's cookies - Arkose - or anything else
+ * the sign-in touched is never kept). PURE.
+ */
+export function linkedinOnlyStorageState(state: unknown): PlaywrightStorageState {
+  const s = (state && typeof state === 'object' ? state : {}) as { cookies?: unknown; origins?: unknown };
+  const isLinkedinHost = (h: string) => { const x = h.replace(/^\./, '').toLowerCase(); return x === 'linkedin.com' || x.endsWith('.linkedin.com'); };
+  const cookies = Array.isArray(s.cookies)
+    ? (s.cookies as Array<Record<string, unknown>>).filter((c) => typeof c?.domain === 'string' && isLinkedinHost(c.domain as string)) : [];
+  const origins = Array.isArray(s.origins)
+    ? (s.origins as Array<Record<string, unknown>>).filter((o) => {
+      try { const u = new URL(String(o?.origin ?? '')); return u.protocol === 'https:' && isLinkedinHost(u.hostname); } catch { return false; }
+    }) : [];
+  return { cookies, origins };
+}
+
+/**
  * PURE: is the page still inside the sign-in flow (sign-in, submit, checkpoint, two-step, challenge)? Only when it is
  * NOT does the session verify the identity (which navigates away). /feed/ - where a finished sign-in lands - is done.
  */
@@ -146,7 +162,11 @@ export interface RemoteLoginHooks {
   /** C7: may this member be bound by this user in this company? Called BEFORE anything is saved. */
   readonly beforeSave?: (memberId: string) => Promise<{ ok: true } | { ok: false; code: string }>;
   /** C7: record the binding after the session is sealed (a failure is reported, the session stays sealed). */
-  readonly afterSave?: (memberId: string) => Promise<void>;
+  /**
+   * C7 + G-SEC F4 / G-FLOW N-3: after the session is sealed - re-check a disconnect and record the binding. A refusal
+   * means the hook already REVOKED the sealed row; the session then finishes 'revoked' / 'binding_refused'.
+   */
+  readonly afterSave?: (memberId: string) => Promise<{ ok: true } | { ok: false; code: string } | void>;
   /** C8: one audit event per lifecycle step (started, succeeded, failed). */
   readonly audit?: (event: RemoteLoginAuditEvent) => Promise<void> | void;
 }
@@ -186,9 +206,11 @@ export interface RemoteLoginHandle {
 export interface RemoteLoginRegistry {
   readonly maxConcurrent: number;
   readonly open: Map<string, RemoteLoginHandle>;
+  /** G-FLOW N-9: the LinkedIn member a live sign-in has verified -> its login-session id (one live sign-in per member). */
+  readonly liveMembers: Map<string, string>;
 }
 export function createRemoteLoginRegistry(maxConcurrent = 1): RemoteLoginRegistry {
-  return { maxConcurrent: Math.max(1, Math.floor(maxConcurrent)), open: new Map() };
+  return { maxConcurrent: Math.max(1, Math.floor(maxConcurrent)), open: new Map(), liveMembers: new Map() };
 }
 /** The process registry (the worker). */
 export const REMOTE_LOGIN_REGISTRY = createRemoteLoginRegistry(1);
@@ -224,6 +246,7 @@ export async function startRemoteLogin(
   }
   const release = () => {
     if (registry.open.get(uk) === placeholder || registry.open.get(uk)?.loginSessionId === loginId) registry.open.delete(uk);
+    for (const [m, ls] of registry.liveMembers) if (ls === loginId) registry.liveMembers.delete(m);
     endLifetime();
   };
   const hooks = input.hooks ?? {};
@@ -318,11 +341,20 @@ export async function startRemoteLogin(
     const { member } = reconcileMember(serverMember, dom.kind === 'linkedin_member' ? dom.memberUrn : null);
     const memberId = canonicalMemberId(member ?? '');
     if (!memberId) return finish({ code: 'identity_unreadable', memberId: null });
+    // N-9: one live sign-in per LinkedIn member (another admin of the company signing in as the same account is refused)
+    const holder = registry.liveMembers.get(memberId);
+    if (holder && holder !== loginId) return finish({ code: 'binding_refused', memberId, detail: 'member_signin_in_progress' });
+    registry.liveMembers.set(memberId, loginId);
     const allowed = hooks.beforeSave ? await hooks.beforeSave(memberId).catch(() => ({ ok: false as const, code: 'binding_unreadable' })) : { ok: true as const };
     if (ended) return;
-    if (allowed.ok !== true) return finish({ code: 'binding_refused', memberId, detail: (allowed as { code: string }).code });
+    if (allowed.ok !== true) {
+      const code = (allowed as { code: string }).code;
+      return finish({ code: code === 'revoke_requested' ? 'revoked' : 'binding_refused', memberId, detail: code });
+    }
     let storage: PlaywrightStorageState;
-    try { storage = await h.context.storageState(); } catch { return finish({ code: 'save_failed', memberId, detail: 'storage_state_unreadable' }); }
+    try { storage = linkedinOnlyStorageState(await h.context.storageState()); } catch { return finish({ code: 'save_failed', memberId, detail: 'storage_state_unreadable' }); }
+    // F4: a close / revoke that landed while the state was read: nothing is saved
+    if (ended) return;
     try {
       await (input.deps?.save ?? defaultSave)(
         { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: memberId, purpose: 'salesnav_read' },
@@ -332,7 +364,11 @@ export async function startRemoteLogin(
       // the store's fixed codes only (never a value)
       return finish({ code: 'save_failed', memberId, detail: String((e as Error)?.message ?? 'error').split(':')[0].slice(0, 60) });
     }
-    try { await hooks.afterSave?.(memberId); } catch { /* reported by the hook's own audit; the sealed session stands */ }
+    let after: { ok: true } | { ok: false; code: string } | void;
+    try { after = await hooks.afterSave?.(memberId); } catch { after = { ok: false, code: 'after_save_threw' }; }
+    if (after && after.ok === false) {
+      return finish({ code: after.code === 'revoke_requested' ? 'revoked' : 'binding_refused', memberId, detail: after.code });
+    }
     return finish({ code: 'saved', memberId });
   };
 

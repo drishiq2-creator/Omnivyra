@@ -206,3 +206,15 @@ describe('controlTowerEngineDeps: the production ports', () => {
       .toMatchObject({ eligible: false });
   });
 });
+
+describe('G-FLOW N-11: with the login block lifted, Playwright is gated by the worker - pinned exactly', () => {
+  it('no fresh worker heartbeat -> worker_unavailable even with an eligible session; CONTROL: a live worker -> eligible', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { controlTowerAvailability } = require('../../services/automationControlPlane/controlTowerWiring');
+    const sessions = { forMember: async () => ({ eligible: true as const, sessionRef: 'rpa_sessions:linkedin:m' }) };
+    const read = (available: boolean) => controlTowerAvailability({ worker: { available: async () => available }, sessions }).rpa!
+      .eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' });
+    expect(await read(false)).toEqual({ eligible: false, reason: 'worker_unavailable' });
+    expect(await read(true)).toEqual({ eligible: true });
+  });
+});

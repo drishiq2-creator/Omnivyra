@@ -30,10 +30,19 @@ describe('C11: the narrow un-block', () => {
       expect(src).not.toMatch(/SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED/);
     }
   });
-  it('ONLY the server-browser sign-in seals a salesnav_read session (no other production writer names the purpose with a save)', () => {
+  it('G-SEC F5: the FULL SET of production files that call saveRpaSession( / sealRpaSession( is pinned, whatever the purpose form', () => {
+    // a new writer (any purpose spelling: a constant, double quotes, a spread) fails here and must be reviewed. Of
+    // these, only remoteLoginSession seals 'salesnav_read'; the two hand-over routes answer 410 before any save
+    // (RPA_LOGIN_DISABLED, pinned above) and seal unscoped; rpaSessionStore defines both functions.
     const writers = [...walk(path.join(ROOT, 'backend')), ...walk(path.join(ROOT, 'pages')), ...walk(path.join(ROOT, 'lib'))]
-      .filter((f) => { const s = fs.readFileSync(f, 'utf8'); return /purpose:\s*'salesnav_read'/.test(s) && /saveRpaSession\(|sealRpaSession\(/.test(s); })
-      .map((f) => path.relative(ROOT, f).split(path.sep).join('/'));
-    expect(writers).toEqual(['backend/services/browserSecurity/remoteLoginSession.ts']);
+      .filter((f) => /saveRpaSession\(|sealRpaSession\(/.test(fs.readFileSync(f, 'utf8')))
+      .map((f) => path.relative(ROOT, f).split(path.sep).join('/'))
+      .sort();
+    expect(writers).toEqual([
+      'backend/services/browserSecurity/remoteLoginSession.ts',
+      'backend/services/rpaWorker/rpaSessionStore.ts',
+      'pages/api/rpa/auth/complete.ts',
+      'pages/api/rpa/auth/save-session.ts',
+    ]);
   });
 });

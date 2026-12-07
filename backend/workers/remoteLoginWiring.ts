@@ -4,7 +4,9 @@ import { salesNavRouteGate } from '../services/salesNav/gate';
 import type { RemoteLoginAuditEvent, RemoteLoginHooks } from '../services/browserSecurity/remoteLoginSession';
 import { recordAuditEvent } from '../services/auditEventService';
 import { ownedDbTable } from '../db/writeOwner';
-import { rpaAuditCompanyId } from '../services/rpaWorker/rpaSessionStore';
+import { revokeRpaSession, rpaAuditCompanyId } from '../services/rpaWorker/rpaSessionStore';
+import { assertTenantAccess } from '../security/TenantGuard';
+import { normalizePermissionRole, Role } from '../services/rbacService';
 import type { RemoteLoginTokenPayload } from '../services/rpaWorker/rpaAuthTokens';
 import { activeExtensionBinding, bindServerLoginMember, checkServerLoginMember } from '../services/salesNav/memberBinding';
 import type { SalesNavStoreDeps } from '../services/salesNav/store';
@@ -18,42 +20,88 @@ import type { SalesNavStoreDeps } from '../services/salesNav/store';
  * transport 'rpa') AND whether a disconnect was requested on the web (audit salesnav_login.revoke_requested): either
  * closes the WebSocket and the browser (revoke). The heavy slot is held for the session's lifetime.
  */
+/** G-SEC F3: is the user STILL an active member of the company AND a Company Admin? (sign-in is admin-only) */
+export type AdminCheck = (organizationId: string, userId: string) => Promise<boolean | 'unreadable'>;
+export const isActiveCompanyAdmin: AdminCheck = async (organizationId, userId) => {
+  try {
+    const r = await assertTenantAccess({ userId, organizationId, consultPlatformSuperAdmin: false });
+    if (r.ok === true) return r.access.bypass !== true && !!r.access.role && normalizePermissionRole(r.access.role) === Role.COMPANY_ADMIN;
+    return r.reason === 'TENANT_LOOKUP_ERROR' ? 'unreadable' : false;
+  } catch {
+    return 'unreadable';
+  }
+};
+
+export interface SignInHookDeps extends SalesNavStoreDeps {
+  readonly admin?: AdminCheck;
+  readonly revoke?: typeof revokeRpaSession;
+}
+
 /**
- * C7: the member read from LinkedIn's server bytes must agree with the user's existing binding (extension or an
- * earlier server login) BEFORE anything is saved; after the session is sealed it is bound (transport 'rpa').
+ * C7 + review fixes. BEFORE the save: no disconnect requested since the mint (F4), the user is STILL an active Company
+ * Admin (F3), the member agrees with the user's bindings and is not owned by another company (C7, N-3). AFTER the save
+ * (F4, N-3): a disconnect requested during the save window, or a binding that cannot be recorded, REVOKES the sealed row
+ * at once (nothing usable remains) and the session finishes 'revoked' / 'binding_refused' - never "Connected".
+ * Every read fails closed.
  */
-export function hooksForToken(p: RemoteLoginTokenPayload, store: SalesNavStoreDeps = {}): RemoteLoginHooks {
+export function hooksForToken(p: RemoteLoginTokenPayload, store: SignInHookDeps = {}): RemoteLoginHooks {
+  const admin = store.admin ?? isActiveCompanyAdmin;
+  const key = (member: string) => ({ organizationId: p.organization_id, platform: 'linkedin', providerAccountId: member, purpose: 'salesnav_read' as const });
   return {
     audit: loginAuditHook(p),
     beforeSave: async (member) => {
       // a disconnect requested since this sign-in was minted wins over the save (never save after a revoke request)
       const revoked = await revokeRequestedSince(p, store.table);
       if (revoked !== false) return { ok: false, code: revoked === true ? 'revoke_requested' : 'revoke_state_unreadable' };
+      const isAdmin = await admin(p.organization_id, p.user_id).catch(() => 'unreadable' as const);
+      if (isAdmin !== true) return { ok: false, code: isAdmin === 'unreadable' ? 'membership_unreadable' : 'not_company_admin' };
       return checkServerLoginMember(p.organization_id, p.user_id, member, activeExtensionBinding, store);
     },
     afterSave: async (member) => {
+      const undo = async (reason: string) => {
+        try {
+          await (store.revoke ?? revokeRpaSession)(key(member), { actorUserId: p.user_id, source: `salesnav_server_login:${reason}` });
+        } catch { /* the wipe audits its own failure (critical) */ }
+      };
+      // F4: a disconnect that landed between beforeSave and the save
+      const revoked = await revokeRequestedSince(p, store.table);
+      if (revoked !== false) { await undo('revoked_during_save'); return { ok: false, code: 'revoke_requested' }; }
       const r = await bindServerLoginMember({ organizationId: p.organization_id, initiatedBy: p.user_id }, member, store);
-      if (r.bound !== true) console.warn('[remote-login] binding not recorded', { code: (r as { reason?: string }).reason ?? 'unknown' });
+      if (r.bound !== true) {
+        // N-3: the session is never left usable without its binding
+        await undo('binding_not_recorded');
+        return { ok: false, code: `binding_${(r as { reason?: string }).reason ?? 'unknown'}` };
+      }
+      return { ok: true };
     },
   };
 }
 
+async function auditCompany(org: string, table: (name: string) => any): Promise<string | null> {
+  try {
+    const { data, error } = await table('companies').select('id').eq('id', org).limit(1);
+    const row = Array.isArray(data) ? (data[0] as { id?: unknown } | undefined) : undefined;
+    return !error && row && row.id === org ? org : null;
+  } catch { return null; }
+}
+
 /**
  * Disconnect (cross-process): has the web route (remoteLoginDisconnect) recorded salesnav_login.revoke_requested for this
- * company + user since this sign-in's token was minted? Read from audit_events (no new table): true / false /
- * 'unreadable' (the caller fails closed: an open sign-in is closed, a save is refused).
+ * company + user since this sign-in's token was minted? Read from audit_events by company_id + created_at (F7: the
+ * existing (company_id, created_at) index), newest first; true / false / 'unreadable' (the caller fails closed: an
+ * open sign-in is closed, a save is refused).
  */
 export async function revokeRequestedSince(
   p: Pick<RemoteLoginTokenPayload, 'organization_id' | 'user_id' | 'issued_at'>, table?: (name: string) => any,
 ): Promise<boolean | 'unreadable'> {
   try {
+    const t = table ?? ownedDbTable;
     const since = new Date(Number(p.issued_at) - 1_000).toISOString();
-    const { data, error } = await (table ?? ownedDbTable)('audit_events')
-      .select('metadata, created_at')
-      .eq('action', 'salesnav_login.revoke_requested')
-      .eq('resource_id', p.user_id)
-      .gte('created_at', since)
-      .limit(50);
+    const company = await auditCompany(p.organization_id, t);
+    let q = t('audit_events').select('metadata, created_at');
+    q = company ? q.eq('company_id', company) : q.is('company_id', null);
+    const { data, error } = await q.eq('action', 'salesnav_login.revoke_requested').eq('resource_id', p.user_id)
+      .gte('created_at', since).order('created_at', { ascending: false }).limit(50);
     if (error || !Array.isArray(data)) return 'unreadable';
     return (data as Array<{ metadata?: { organization_id?: unknown } }>).some((r) => r?.metadata?.organization_id === p.organization_id);
   } catch {
@@ -61,13 +109,21 @@ export async function revokeRequestedSince(
   }
 }
 
-/** The 15 s re-check of an open sign-in: the RPA gate still open AND no disconnect requested since it started. */
+/**
+ * The 15 s re-check of an open sign-in: no disconnect requested since it started, the user STILL an active Company
+ * Admin of the company (F3), and the RPA gate still open. Any read error closes it.
+ */
 export async function stillAllowedFor(
   p: RemoteLoginTokenPayload,
-  deps: { gate?: typeof salesNavRouteGate; table?: (name: string) => any } = {},
+  deps: { gate?: typeof salesNavRouteGate; table?: (name: string) => any; admin?: AdminCheck } = {},
 ): Promise<boolean> {
   if ((await revokeRequestedSince(p, deps.table)) !== false) return false;
-  return (await (deps.gate ?? salesNavRouteGate)({ organizationId: p.organization_id, initiatedBy: p.user_id }, 'rpa')).allowed === true;
+  let isAdmin: boolean | 'unreadable';
+  try { isAdmin = await (deps.admin ?? isActiveCompanyAdmin)(p.organization_id, p.user_id); } catch { isAdmin = 'unreadable'; }
+  if (isAdmin !== true) return false;
+  try {
+    return (await (deps.gate ?? salesNavRouteGate)({ organizationId: p.organization_id, initiatedBy: p.user_id }, 'rpa')).allowed === true;
+  } catch { return false; }
 }
 
 /**
@@ -102,6 +158,11 @@ export function mountRemoteLoginGateway(
   server: http.Server, heavySlot?: <T>(fn: () => Promise<T>) => Promise<T>, env: Record<string, string | undefined> = process.env,
 ): RemoteLoginGateway | null {
   if (!remoteLoginWsEnabled(env)) return null;
+  // F9: Playwright protocol logging would write every CDP message - typed text, cookies - to the logs: never mount then
+  if (/pw:protocol|pw:\*|^\*$|(^|,)\*(,|$)/.test(String(env.DEBUG ?? ''))) {
+    console.error('[remote-login] NOT mounted: DEBUG enables Playwright protocol logging (would log typed text and cookies)');
+    return null;
+  }
   const gateway = createRemoteLoginGateway({
     env,
     stillAllowed: (p) => stillAllowedFor(p),

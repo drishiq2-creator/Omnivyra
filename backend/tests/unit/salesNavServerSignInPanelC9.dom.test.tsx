@@ -147,3 +147,32 @@ describe('owner 2026-12-07: sign-in is Company Admin only; disconnect is always 
     await waitFor(() => expect(screen.getByTestId('sn-server-signin-disconnect-result')).toHaveTextContent('did not complete (NOT_PROVEN_DELETED)'));
   });
 });
+
+describe('review fixes: the panel never stays stuck and says "revoked" honestly', () => {
+  async function liveVerifying() {
+    routes({ allowed: true, reason: 'cleared' });
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
+    fireEvent.click(await screen.findByTestId('sn-server-signin-start'));
+    await waitFor(() => expect(FakeWs.last).not.toBeNull());
+    act(() => FakeWs.last!.open());
+    act(() => FakeWs.last!.onmessage?.({ data: JSON.stringify({ type: 'state', state: 'verifying' }) }));
+    expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('Checking your Sales Navigator account');
+  }
+  it('G-FLOW N-10: the socket drops during "verifying" -> the failed state is shown, the canvas cleared', async () => {
+    await liveVerifying();
+    act(() => FakeWs.last!.onclose?.());
+    expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('Nothing was saved');
+    expect(screen.queryByTestId('sn-server-signin-canvas')).toBeNull();
+  });
+  it('the worker reports failed/revoked -> "Disconnected ... revoked", never "Connected"; a plain failure stays failed (control)', async () => {
+    await liveVerifying();
+    act(() => FakeWs.last!.onmessage?.({ data: JSON.stringify({ type: 'state', state: 'failed', code: 'revoked' }) }));
+    expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('sign-in was revoked');
+    expect(screen.getByTestId('sn-server-signin-status')).not.toHaveTextContent('Connected');
+  });
+  it('CONTROL: a plain failure from the worker stays visible as failed (with its code)', async () => {
+    await liveVerifying();
+    act(() => FakeWs.last!.onmessage?.({ data: JSON.stringify({ type: 'state', state: 'failed', code: 'identity_unreadable' }) }));
+    expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('Nothing was saved. (identity_unreadable)');
+  });
+});
