@@ -7,7 +7,7 @@
  * recording fake that, like a free worker, completes each batch as soon as it is queued.
  */
 
-const mockBatches: Array<{ ids: string[]; jobId: string; delay: number }> = [];
+const mockBatches: Array<{ ids: string[]; jobId: string; delay: number; chain?: unknown }> = [];
 
 jest.mock('../../db/writeOwner', () => ({ ownedDbTable: (t: string) => require('../helpers/fakeWhatsappDb').fakeTable(t) }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => require('../helpers/fakeWhatsappDb').fakeTable(t) } }));
@@ -19,8 +19,8 @@ jest.mock('../../services/whatsappRateLimiter', () => ({
   getBroadcastChunkStrategy: () => ({ batch_size: 2, delay_ms: 1000 }),
 }));
 jest.mock('../../middleware/queueBackpressure', () => ({
-  enqueueOrThrow: async (_q: unknown, _n: unknown, _j: unknown, data: { recipient_ids: string[] }, opts: { jobId: string; delay: number }) => {
-    mockBatches.push({ ids: data.recipient_ids, jobId: opts.jobId, delay: opts.delay });
+  enqueueOrThrow: async (_q: unknown, _n: unknown, _j: unknown, data: { recipient_ids: string[]; held_chain?: unknown }, opts: { jobId: string; delay: number }) => {
+    mockBatches.push({ ids: data.recipient_ids, jobId: opts.jobId, delay: opts.delay, chain: data.held_chain });
     const { fakeDb } = require('../helpers/fakeWhatsappDb');
     for (const r of fakeDb.tables.whatsapp_broadcast_recipients) {
       if (data.recipient_ids.includes(r.id)) r.status = 'sent';
@@ -98,6 +98,19 @@ describe('enqueueBroadcast', () => {
     await enqueueBroadcast('b1', 'free');
     expect(mockBatches).toHaveLength(2);
     expect(mockBatches[0].jobId).not.toBe(mockBatches[1].jobId);
+  });
+
+  it('G-S 2 (fix4 b): every batch of one enqueue carries the SAME held_chain (the run token); a new enqueue a new one', async () => {
+    seed(['r1', 'r2', 'r3']);
+    await enqueueBroadcast('b1', 'free');
+    const first = mockBatches.map((b) => b.chain);
+    expect(first).toHaveLength(2);
+    expect(typeof first[0]).toBe('string');
+    expect(new Set(first).size).toBe(1);
+    for (const r of fakeDb.tables.whatsapp_broadcast_recipients) r.status = 'pending';
+    mockBatches.length = 0;
+    await enqueueBroadcast('b1', 'free');
+    expect(mockBatches[0].chain).not.toBe(first[0]);
   });
 
   it('G-S BLOCKING 2b: enqueue never overwrites governance_held (only a run with no held recipient releases it)', async () => {

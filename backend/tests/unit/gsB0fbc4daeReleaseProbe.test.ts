@@ -707,8 +707,8 @@ describe('fix3 item 2 - the held alert is sent once per broadcast per re-check r
   it('two held batches in round 1 -> ONE alert (two re-check jobs, two log lines)', async () => {
     twoBatches();
     const errSpy = jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
-    await processBatch('b1', ['r1']);
-    await processBatch('b1', ['r2']);
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });   // two batches of ONE enqueue run share its chain
+    await processBatch('b1', ['r2'], { heldChain: 'c1' });
     expect(heldJobs()).toHaveLength(2);
     expect(heldAlerts()).toHaveLength(1);
     expect(errSpy.mock.calls.filter((c) => c[0] === 'whatsapp_broadcast_governance_held')).toHaveLength(2);
@@ -717,10 +717,10 @@ describe('fix3 item 2 - the held alert is sent once per broadcast per re-check r
 
   it('the next round alerts again (once), for both re-check jobs', async () => {
     twoBatches();
-    await processBatch('b1', ['r1']);
-    await processBatch('b1', ['r2']);
-    await processBatch('b1', ['r1'], { heldRecheck: 1 });
-    await processBatch('b1', ['r2'], { heldRecheck: 1 });
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    await processBatch('b1', ['r2'], { heldChain: 'c1' });
+    await processBatch('b1', ['r1'], { heldRecheck: 1, heldChain: 'c1' });
+    await processBatch('b1', ['r2'], { heldRecheck: 1, heldChain: 'c1' });
     expect(heldAlerts()).toHaveLength(2);
   });
 
@@ -728,14 +728,103 @@ describe('fix3 item 2 - the held alert is sent once per broadcast per re-check r
     twoBatches();
     db.tables.whatsapp_broadcasts.push({ id: 'b2', company_id: ORG, social_account_id: 'sa1', status: 'running', template_name: 'tpl', language: 'en', body_params: [] });
     addRecipient('r3', '+15550100003', { broadcast_id: 'b2' });
-    await processBatch('b1', ['r1']);
-    await processBatch('b2', ['r3']);
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    await processBatch('b2', ['r3'], { heldChain: 'c1' });
     expect(heldAlerts()).toHaveLength(2);
   });
 
-  it('the dedupe window is one re-check interval', () => {
-    expect(broadcastService.shouldSendHeldAlert('k', 0)).toBe(true);
-    expect(broadcastService.shouldSendHeldAlert('k', broadcastService.GOVERNANCE_HELD_RETRY_MS - 1)).toBe(false);
-    expect(broadcastService.shouldSendHeldAlert('k', broadcastService.GOVERNANCE_HELD_RETRY_MS)).toBe(true);
+  it('the dedupe window is one re-check interval', async () => {
+    const ok = async () => undefined;
+    expect(await broadcastService.sendHeldAlertOnce('k', ok, 0)).toBe(true);
+    expect(await broadcastService.sendHeldAlertOnce('k', ok, broadcastService.GOVERNANCE_HELD_RETRY_MS - 1)).toBe(false);
+    expect(await broadcastService.sendHeldAlertOnce('k', ok, broadcastService.GOVERNANCE_HELD_RETRY_MS)).toBe(true);
+  });
+});
+
+// ═══ G-S 2 (fix4, on 9f880df01) ═════════════════════════════════════════════════════════════════════════════════════
+describe('fix4 (a) - the dedupe key is recorded only after the alert was delivered', () => {
+  const twoBatches = () => { seedB(); addRecipient('r2', '+15550100002'); db.failOn.suppression_entries = 0; };
+
+  it('a FAILED sendAlert records nothing: the next run of the same chain and round alerts', async () => {
+    twoBatches();
+    sendAlertSpy.mockImplementationOnce(async () => { throw new Error('alert sink down'); });
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    await processBatch('b1', ['r2'], { heldChain: 'c1' });
+    expect(heldAlerts()).toHaveLength(2);                 // attempt 1 failed, attempt 2 sent
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    expect(heldAlerts()).toHaveLength(2);                 // now delivered -> deduped
+  });
+
+  it('CONTROL: a delivered alert dedupes the same chain and round', async () => {
+    twoBatches();
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    await processBatch('b1', ['r2'], { heldChain: 'c1' });
+    expect(heldAlerts()).toHaveLength(1);
+  });
+
+  it('sendHeldAlertOnce: a rejected send returns false and is not recorded; a later send is', async () => {
+    expect(await broadcastService.sendHeldAlertOnce('x', async () => { throw new Error('down'); }, 0)).toBe(false);
+    expect(await broadcastService.sendHeldAlertOnce('x', async () => undefined, 1)).toBe(true);
+    expect(await broadcastService.sendHeldAlertOnce('x', async () => undefined, 2)).toBe(false);
+  });
+
+  it('the ambiguity alert follows the same rule', async () => {
+    seedB();
+    db.tables.identity_claims.push(claim(), claim({ person_id: PERSON_2, normalized_value: OTHER }));
+    sendAlertSpy.mockImplementationOnce(async () => { throw new Error('alert sink down'); });
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    expect(ambiguousAlerts()).toHaveLength(2);
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    expect(ambiguousAlerts()).toHaveLength(2);
+  });
+});
+
+describe('fix4 (b) - the key includes the re-check chain: an operator retry alerts again', () => {
+  it('jobs carry their chain: enqueue-run token -> re-check job keeps it; operator retry starts a new one', async () => {
+    seedB();
+    db.failOn.suppression_entries = 0;
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    expect(heldJobs()[0].data.held_chain).toBe('c1');
+    const r = await broadcastService.retryFailed('b1');
+    const retryJob = enqueued.find((e) => e.opts.jobId === r.jobIds[0])!;
+    expect(retryJob.data.held_chain).toEqual(expect.any(String));
+    expect(retryJob.data.held_chain).not.toBe('c1');
+  });
+
+  it('an operator retry (new chain) held again in round 1 -> alerts again', async () => {
+    seedB();
+    db.failOn.suppression_entries = 0;
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    expect(heldAlerts()).toHaveLength(1);
+    const r = await broadcastService.retryFailed('b1');
+    const retryJob = enqueued.find((e) => e.opts.jobId === r.jobIds[0])!;
+    await processBatch('b1', retryJob.data.recipient_ids as string[], { heldChain: String(retryJob.data.held_chain) });
+    expect(heldAlerts()).toHaveLength(2);
+  });
+
+  it('CONTROL: the same chain and round again -> still deduped', async () => {
+    seedB();
+    db.failOn.suppression_entries = 0;
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    expect(heldAlerts()).toHaveLength(1);
+  });
+
+  it('the ambiguity alert repeats after an operator retry (new chain), not within one chain', async () => {
+    seedB();
+    db.tables.identity_claims.push(claim(), claim({ person_id: PERSON_2, normalized_value: OTHER }));
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    await processBatch('b1', ['r1'], { heldChain: 'c1' });
+    expect(ambiguousAlerts()).toHaveLength(1);
+    await processBatch('b1', ['r1'], { heldChain: 'c2' });
+    expect(ambiguousAlerts()).toHaveLength(2);
+  });
+
+  it('the job processor passes a well-formed held_chain through and drops a malformed one', () => {
+    expect(broadcastService.validHeldChain('abc-123')).toBe('abc-123');
+    expect(broadcastService.validHeldChain('a b')).toBeNull();
+    expect(broadcastService.validHeldChain(7)).toBeNull();
+    expect(broadcastService.validHeldChain('x'.repeat(65))).toBeNull();
   });
 });
