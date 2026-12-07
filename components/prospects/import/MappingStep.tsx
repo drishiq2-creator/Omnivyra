@@ -471,7 +471,7 @@ export default function MappingStep({
         <div className="flex items-center gap-3">
           {unansweredCount > 0 ? (
             <span className="text-xs font-medium text-amber-700">
-              {unansweredCount} question{unansweredCount === 1 ? '' : 's'} still to answer
+              {unansweredCount} column{unansweredCount === 1 ? '' : 's'} still need{unansweredCount === 1 ? 's' : ''} a decision
             </span>
           ) : null}
           <button

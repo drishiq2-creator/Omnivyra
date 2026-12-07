@@ -180,7 +180,7 @@ export default function MappingRow({
           </p>
         ) : null}
 
-        {ignoreRefusedReason !== null ? (
+        {ignoreRefusedReason !== null && !isRestriction ? (
           <p className="mt-1 text-xs text-rose-700" data-testid={`ignore-refused-${proposal.sourceField}`}>
             {ignoreRefusedReason}
           </p>
@@ -250,8 +250,8 @@ export default function MappingRow({
               onChange={(e) => onGovernanceConfirm(e.target.checked)}
             />
             <span>
-              &apos;{proposal.sourceField}&apos; records {labelFor(selected ?? '')} for {RESTRICTION_SCOPE[selected ?? ''] ?? selected}: yes
-              means do not contact; blank or no records no restriction from this file (never consent).
+              &apos;{proposal.sourceField}&apos; records {labelFor(selected ?? '')} for {RESTRICTION_SCOPE[selected ?? ''] ?? selected}: yes = do not contact;
+              blank or no = no restriction from this file (never treated as consent).
             </span>
           </label>
         ) : needsAction && onConfirm && !governance ? (
@@ -275,7 +275,7 @@ export default function MappingRow({
       {/* Short explanation */}
       <td className="py-3 pr-3 text-xs text-gray-500" data-testid={`explanation-${proposal.sourceField}`}>
         {(confidence?.reasons ?? []).join(', ')}
-        {confidence?.cap ? <span className="block text-amber-700">Below high confidence: {confidence.cap}</span> : null}
+        {confidence?.cap && !userDecided ? <span className="block text-amber-700">Below high confidence: {confidence.cap}</span> : null}
       </td>
     </tr>
   );

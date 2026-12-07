@@ -438,7 +438,7 @@ describe('an ambiguity must be answered before continuing', () => {
     await uploadAndMap();
 
     expect(screen.getByRole('button', { name: /^Continue$/ })).toBeDisabled();
-    expect(screen.getByText(/1 question still to answer/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 column still needs a decision/i)).toBeInTheDocument();
 
     await act(async () => {
       // Owner brief 2026-12-07: the question cards became ONE review table; the answer is the row's destination.

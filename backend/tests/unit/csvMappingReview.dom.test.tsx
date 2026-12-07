@@ -66,6 +66,16 @@ const EVIDENCE_DIR = process.env.CSV_EVIDENCE_DIR ?? '';
 function snapshot(name: string) {
   if (!EVIDENCE_DIR) return;
   fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+  // A <select>'s current value is a DOM property, not markup: mark it so the static page shows what jsdom shows.
+  document.querySelectorAll('select').forEach((sel) => {
+    sel.querySelectorAll('option').forEach((o) => {
+      if (o.value === (sel as HTMLSelectElement).value) o.setAttribute('selected', '');
+      else o.removeAttribute('selected');
+    });
+  });
+  document.querySelectorAll('input[type="checkbox"]').forEach((c) => {
+    if ((c as HTMLInputElement).checked) c.setAttribute('checked', ''); else c.removeAttribute('checked');
+  });
   fs.writeFileSync(path.join(EVIDENCE_DIR, `${name}.html`), document.body.innerHTML);
 }
 
@@ -135,7 +145,7 @@ async function upload(name: string, text: string, proposal: unknown) {
   await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
   const input = document.querySelector('input[type="file"]') as HTMLInputElement;
   await act(async () => {
-    fireEvent.change(input, { target: { files: [{ name, type: 'text/csv', text: async () => text } as unknown as File] } });
+    fireEvent.change(input, { target: { files: [{ name, size: text.length, type: 'text/csv', text: async () => text } as unknown as File] } });
   });
   await waitFor(() => expect(screen.getByTestId('mapping-review')).toBeInTheDocument());
 }
@@ -264,6 +274,8 @@ describe('§6 stale confirmation: ONE authoritative mapping + confirmation state
       // no stale prompt, no second control
       expect(within(r).queryByText(/Needs (a|your) decision|Confirmation required|Check this suggestion/)).not.toBeInTheDocument();
       expect(within(r).queryByRole('button', { name: new RegExp(`^Confirm ${col}$`) })).not.toBeInTheDocument();
+      // ...including the engine's original question in the explanation (it was answered)
+      expect(within(r).getByTestId(`explanation-${col}`)).not.toHaveTextContent(/Please confirm|could be the employer|Below high confidence/);
       // the original AI confidence is kept, separately
       expect(within(r).getByTestId(`confidence-${col}`)).toHaveTextContent('Original AI confidence: 89%');
     }
