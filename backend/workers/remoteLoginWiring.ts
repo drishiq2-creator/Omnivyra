@@ -98,7 +98,9 @@ export async function revokeRequestedSince(
     const company = await resolveAuditCompany(p.organization_id, t);
     if (company === 'unreadable') return 'unreadable';                // G-SEC S2: fail closed, never "no revoke"
     let q = t('audit_events').select('metadata, created_at');
-    q = company ? q.eq('company_id', company) : q.is('company_id', null);
+    // G-SEC N2: the null-company bucket is shared by every non-companies org - filter the org IN SQL (before the
+    // limit), not only in JS after it
+    q = company ? q.eq('company_id', company) : q.is('company_id', null).eq('metadata->>organization_id', p.organization_id);
     const { data, error } = await q.eq('action', 'salesnav_login.revoke_requested').eq('resource_id', p.user_id)
       .gte('created_at', since).order('created_at', { ascending: false }).limit(50);
     if (error || !Array.isArray(data)) return 'unreadable';
@@ -161,9 +163,15 @@ export function loginAuditHook(p: RemoteLoginTokenPayload): (e: RemoteLoginAudit
  * braces - whenever DEBUG contains any regex metacharacter. Over-refusal is fine.
  */
 export const PLAYWRIGHT_LOGGING_NAMESPACES: readonly string[] = ['pw:protocol', 'pw:channel', 'pw:api'];
-export function debugEnablesPlaywrightLogging(debug: unknown): boolean {
+/** G-SEC N1 (review of 9df71975a): bounds that keep the guard's own work small (it runs at worker boot). */
+export const DEBUG_GUARD_MAX_LENGTH = 256;
+export const DEBUG_GUARD_MAX_WILDCARDS_PER_PATTERN = 8;
+
+export function debugEnablesPlaywrightLogging(debug: unknown, stats?: { compiled: number }): boolean {
   const raw = String(debug ?? '');
   if (!raw.trim()) return false;
+  // G-SEC N1: an over-long DEBUG is refused outright (over-refusal is fine; no regex is built)
+  if (raw.length > DEBUG_GUARD_MAX_LENGTH) return true;
   // belt and braces: ANY regex metacharacter refuses (the bundle compiles patterns UNESCAPED)
   if (/[.+?^$|()[\]{}\\]/.test(raw)) return true;
   // the bundle's exact algorithm (playwright-core 1.59.1 utilsBundleImpl debug.enable / debug.enabled)
@@ -172,7 +180,12 @@ export function debugEnablesPlaywrightLogging(debug: unknown): boolean {
   try {
     for (const part of raw.split(/[\s,]+/)) {
       if (!part) continue;
-      const p = part.replace(/\*/g, '.*?');
+      // G-SEC N1: a run of '*' means exactly one '*' (".*?.*?" == ".*?"); collapse it, and refuse - without
+      // compiling - a pattern whose remaining wildcards could make the lazy matcher backtrack for a long time
+      const collapsed = part.replace(/\*+/g, '*');
+      if ((collapsed.match(/\*/g) ?? []).length > DEBUG_GUARD_MAX_WILDCARDS_PER_PATTERN) return true;
+      const p = collapsed.replace(/\*/g, '.*?');
+      if (stats) stats.compiled += 1;
       if (p[0] === '-') skips.push(new RegExp('^' + p.slice(1) + '$'));
       else names.push(new RegExp('^' + p + '$'));
     }

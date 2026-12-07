@@ -18,7 +18,7 @@ The block holds through a resume and through a cancel (G-FLOW B-1). The stop is 
 - **Workflow cancel (not reordered):** `cancelBrowserExtractionWorkflow` (`browserExtractionResumeService.ts`) closes the suspended workflow execution FIRST, by design, so no wake-up can resume it, and then cancels the run. If that run cancel is refused (503, e.g. `COOLDOWN_SIGNAL_UNRECORDED` or a store read error), the workflow is already failed but **the run can stay paused**. It remains cancellable from the Sales Navigator page (Cancel).
 - **Monitor after release:** the rate of 503 `STORE_UNREADABLE` answers on `POST /api/salesnav/extractions` (and resume / cancel). The cool-down read now runs on every submit for every transport and fails closed, so a rise there means existing users are being refused.
 - **Fail-closed company key (G-SEC S2):** the `company_id` of a cool-down or revoke signal is null only when the companies read **succeeded** and found no row (an organisation that is not a companies row). A failed read refuses: the signal is not written, a reader answers unreadable, `/disconnect` answers 503 with `live_revoke_requested: false`, and the worker closes the sign-in.
- a partial index on `audit_events (resource_id, created_at DESC) WHERE action IN ('salesnav_member.cooldown', 'salesnav_member.cooldown_long', 'salesnav_login.revoke_requested')`.
+- **Follow-up at the next migration (not written now):** a partial index on `audit_events (resource_id, created_at DESC) WHERE action IN ('salesnav_member.cooldown', 'salesnav_member.cooldown_long', 'salesnav_login.revoke_requested')`.
 
 The owner may later allow a resume once the user has cleared the checkpoint. Today's version is the safe one.
 

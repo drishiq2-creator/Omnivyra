@@ -155,7 +155,8 @@ export async function readCooldownSignals(
     if (company === 'unreadable') return 'unreadable';                // S2: a failed companies read is not "no signal"
     const read = async (action: string, lookbackMs: number) => {
       let q = table('audit_events').select('metadata');
-      q = company ? q.eq('company_id', company) : q.is('company_id', null);
+      // G-SEC N2: the null-company bucket is shared by every non-companies org - the org is filtered IN SQL, before the limit
+      q = company ? q.eq('company_id', company) : q.is('company_id', null).eq('metadata->>organization_id', organizationId);
       return q.eq('action', action).eq('resource_id', member).gte('created_at', new Date(nowMs - lookbackMs).toISOString())
         .order('created_at', { ascending: false }).limit(SCAN_LIMIT);
     };
