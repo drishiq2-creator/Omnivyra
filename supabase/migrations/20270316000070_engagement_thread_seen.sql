@@ -1,7 +1,7 @@
 -- ============================================================================
--- 2027XXXX  engagement_thread_seen  (Engagement redesign, owner queue rules 2026-12-07; LOCAL ONLY.
---           PLACEHOLDER VERSION: the Control Tower assigns the final version; registering, pushing and applying need
---           SEPARATE owner approval)
+-- 20270316000070  engagement_thread_seen  (Engagement redesign, owner queue rules 2026-12-07; LOCAL ONLY.
+--                 Version assigned by the Control Tower (scripts/migrations/version-reservations.json); pushing and
+--                 applying need SEPARATE owner approval)
 --
 -- Company-wide "seen" for the /engagement queues. A Messages / Reactions thread counts as seen the first time it is
 -- displayed to a COMPANY ADMIN on /engagement. One row per (company, thread, latest message): a new message from the
@@ -27,12 +27,17 @@ BEGIN
   IF to_regclass('public.engagement_thread_seen') IS NOT NULL THEN
     RAISE EXCEPTION 'ETS preflight: public.engagement_thread_seen already exists - refusing to re-apply';
   END IF;
+  -- G B-1: with IF NOT EXISTS alone, a pre-existing relation of this name would silently leave the table with NO
+  -- unique index, and every ON CONFLICT write would then error. Refuse instead.
+  IF to_regclass('public.ets_one_per_latest_message') IS NOT NULL THEN
+    RAISE EXCEPTION 'ETS preflight: a relation named public.ets_one_per_latest_message already exists - refusing';
+  END IF;
   IF to_regclass('public.engagement_threads') IS NULL THEN
     RAISE EXCEPTION 'ETS preflight: public.engagement_threads missing';
   END IF;
 END $$;
 
-CREATE TABLE public.engagement_thread_seen (
+CREATE TABLE IF NOT EXISTS public.engagement_thread_seen (
   id                  uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id     uuid        NOT NULL,
   thread_id           uuid        NOT NULL REFERENCES public.engagement_threads(id) ON DELETE CASCADE,
@@ -42,7 +47,7 @@ CREATE TABLE public.engagement_thread_seen (
   first_seen_at       timestamptz NOT NULL DEFAULT now(),
   first_seen_by       uuid        NOT NULL
 );
-CREATE UNIQUE INDEX ets_one_per_latest_message
+CREATE UNIQUE INDEX IF NOT EXISTS ets_one_per_latest_message
   ON public.engagement_thread_seen (organization_id, thread_id, latest_message_key);
 
 ALTER TABLE public.engagement_thread_seen ENABLE ROW LEVEL SECURITY;
@@ -54,10 +59,17 @@ GRANT SELECT, INSERT ON TABLE public.engagement_thread_seen TO service_role;
 --   1. has_table_privilege for PUBLIC, anon, authenticated, service_role x every table privilege;
 --   2. the relacl itself: apart from the owner, exactly {service_role SELECT, service_role INSERT}.
 DO $$
-DECLARE r text; p text; v_extra text; v_missing text;
+DECLARE r text; p text; v_extra text; v_missing text; v_privs text[]; v_denied text[];
 BEGIN
+  v_privs := ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'];
+  v_denied := ARRAY['UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'];
+  -- N-5: MAINTAIN exists from PostgreSQL 17
+  IF current_setting('server_version_num')::int >= 170000 THEN
+    v_privs := array_append(v_privs, 'MAINTAIN');
+    v_denied := array_append(v_denied, 'MAINTAIN');
+  END IF;
   FOREACH r IN ARRAY ARRAY['public', 'anon', 'authenticated'] LOOP
-    FOREACH p IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'] LOOP
+    FOREACH p IN ARRAY v_privs LOOP
       IF has_table_privilege(r, 'public.engagement_thread_seen', p) THEN
         RAISE EXCEPTION 'ETS postcondition: % has % on engagement_thread_seen', r, p;
       END IF;
@@ -68,7 +80,7 @@ BEGIN
       RAISE EXCEPTION 'ETS postcondition: service_role lacks %', p;
     END IF;
   END LOOP;
-  FOREACH p IN ARRAY ARRAY['UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'] LOOP
+  FOREACH p IN ARRAY v_denied LOOP
     IF has_table_privilege('service_role', 'public.engagement_thread_seen', p) THEN
       RAISE EXCEPTION 'ETS postcondition: service_role has % (only SELECT + INSERT; first_seen_at is write-once)', p;
     END IF;
@@ -94,6 +106,19 @@ BEGIN
 
   IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.engagement_thread_seen'::regclass) THEN
     RAISE EXCEPTION 'ETS postcondition: RLS is not enabled';
+  END IF;
+
+  -- G B-1: the ON CONFLICT target must exist as THIS unique index on THIS table, with exactly this definition:
+  --   CREATE UNIQUE INDEX ets_one_per_latest_message ON public.engagement_thread_seen USING btree (organization_id, thread_id, latest_message_key)
+  -- (pg_get_indexdef schema-qualifies the table regardless of search_path; md5 eb39ff69a63e45182b4aff1e1c18b5ae)
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_index i
+     WHERE i.indexrelid = to_regclass('public.ets_one_per_latest_message')
+       AND i.indrelid = 'public.engagement_thread_seen'::regclass
+       AND i.indisunique
+       AND md5(pg_get_indexdef(i.indexrelid)) = 'eb39ff69a63e45182b4aff1e1c18b5ae'
+  ) THEN
+    RAISE EXCEPTION 'ETS postcondition: unique index ets_one_per_latest_message on engagement_thread_seen is missing or has the wrong definition';
   END IF;
 END $$;
 

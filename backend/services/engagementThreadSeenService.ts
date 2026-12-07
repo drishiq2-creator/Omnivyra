@@ -1,7 +1,7 @@
 /**
  * Engagement "seen" (owner queue rules 2026-12-07) - storage side. Rules: lib/engagement/queueRules.ts (hiddenBySeen).
  *
- * Table engagement_thread_seen (migration 2027XXXX_engagement_thread_seen.sql, NOT applied yet): one write-once row
+ * Table engagement_thread_seen (migration 20270316000070_engagement_thread_seen.sql, NOT applied yet): one write-once row
  * per (organization_id, thread_id, latest_message_key). Fail safe in both directions:
  *   - a failed or impossible read (table absent, any error) answers available:false and NO rows: nothing is hidden;
  *   - a failed write is logged and reported (record_error), never treated as seen.
