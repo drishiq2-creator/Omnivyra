@@ -688,6 +688,18 @@ async function main(): Promise<void> {
     }
   }
 
+  // Package D (e) (virality-3e, ORPHAN-CLEANUP.md): sweep live Chromium processes that left the launcher registry (C10
+  // only refuses new launches; this frees). Browser worker only; Linux only inside; never a tracked browser. Non-fatal.
+  if (isBrowserWorkerRuntime()) {
+    try {
+      const { startOrphanBrowserSweep } = await import('../services/browserRuntime/orphanBrowserSweep');
+      const stopSweep = startOrphanBrowserSweep();
+      runtimeStops.push({ label: 'orphan browser sweep', stop: stopSweep });
+    } catch (err) {
+      console.error('[main] orphan browser sweep failed to start (non-fatal):', err instanceof Error ? err.message : String(err));
+    }
+  }
+
   // Scheduler — runs the 10-min social-account token refresh (X tokens
   // expire in 2h) plus all other cron cycles. Co-located in the worker
   // process so a single Railway service (Dockerfile.worker CMD = main.js)
