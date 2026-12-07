@@ -202,6 +202,8 @@ export interface StartRemoteLoginInput {
     readonly proxy?: Partial<EgressProxyOptions>;
     readonly readerScript?: () => string | null;
     readonly save?: (key: RpaSessionKey, state: PlaywrightStorageState, metadata: RpaSessionMetadata, actor: RpaSessionActor) => Promise<unknown>;
+    /** B-2: the revoke used to undo a save that completed after the session ended (default rpaSessionStore.revokeRpaSession). */
+    readonly revoke?: (key: RpaSessionKey, actor: RpaSessionActor) => Promise<unknown>;
     readonly onContext?: (handle: SecureContextHandle) => Promise<void> | void;
   };
 }
@@ -229,6 +231,8 @@ const userKey = (org: string, user: string) => `${org}:${user}`;
 
 const defaultSave = async (key: RpaSessionKey, state: PlaywrightStorageState, metadata: RpaSessionMetadata, actor: RpaSessionActor) =>
   (await import('../rpaWorker/rpaSessionStore')).saveRpaSession(key, state, metadata, actor);
+const defaultRevoke = async (key: RpaSessionKey, actor: RpaSessionActor) =>
+  (await import('../rpaWorker/rpaSessionStore')).revokeRpaSession(key, actor);
 
 /**
  * Start one sign-in. Refused (nothing launched) when the user already has one open or the process is at capacity.
@@ -375,14 +379,27 @@ export async function startRemoteLogin(
     try { storage = linkedinOnlyStorageState(await h.context.storageState()); } catch { return finish({ code: 'save_failed', memberId, detail: 'storage_state_unreadable' }); }
     // F4: a close / revoke that landed while the state was read: nothing is saved
     if (ended) { dropLiveMember(); return; }
+    const sessionKey: RpaSessionKey = { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: memberId, purpose: 'salesnav_read' };
     try {
       await (input.deps?.save ?? defaultSave)(
-        { organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: memberId, purpose: 'salesnav_read' },
-        storage, { last_login_at: new Date().toISOString() }, { actorUserId: user, source: 'salesnav_server_login' },
+        sessionKey, storage, { last_login_at: new Date().toISOString() }, { actorUserId: user, source: 'salesnav_server_login' },
       );
     } catch (e) {
       // the store's fixed codes only (never a value)
       return finish({ code: 'save_failed', memberId, detail: String((e as Error)?.message ?? 'error').split(':')[0].slice(0, 60) });
+    }
+    // B-2 (the G-SEC F4 class): a close / TTL / revoke that landed DURING the save. The user was already told the sign-in
+    // ended without saving, so the just-sealed row is revoked at once and the member is NOT bound (afterSave skipped).
+    // The outcome stays the one finish() already reported; a wipe that cannot be PROVEN is audited as revoke_not_proven.
+    if (ended) {
+      let proven = false;
+      try {
+        const out = await (input.deps?.revoke ?? defaultRevoke)(sessionKey, { actorUserId: user, source: 'salesnav_server_login:ended_during_save' });
+        proven = (out as { credentials_deleted?: unknown } | null)?.credentials_deleted === true;
+      } catch { proven = false; }
+      dropLiveMember();
+      await audit('revoked', proven ? 'ended_during_save' : 'revoke_not_proven', memberId);
+      return;
     }
     let after: { ok: true } | { ok: false; code: string } | void;
     try { after = await hooks.afterSave?.(memberId); } catch { after = { ok: false, code: 'after_save_threw' }; }

@@ -45,13 +45,15 @@ function world(opts: { evaluate?: (expr: string) => Promise<unknown>; pageClose?
   const launch = jest.fn(async () => d.browser as never);
   const save = jest.fn(async () => ({ keyId: '0123abcd' }));
   const afterSave = jest.fn(async () => ({ ok: true as const }));
+  // B-2 (SN Agent C): the undo of a save that completed after the session ended
+  const revoke = jest.fn(async (..._a: unknown[]) => ({ credentials_deleted: true }));
   const input = (over: Partial<StartRemoteLoginInput> = {}): StartRemoteLoginInput => ({
     organizationId: ORG, userId: USER, loginSessionId: 'login-d5-1',
     onFrame: () => undefined, onState: () => undefined,
     hooks: { audit: async () => undefined, beforeSave: async () => ({ ok: true }), afterSave },
-    pollMs: 5, deps: { launch: launch as never, save: save as never }, ...over,
+    pollMs: 5, deps: { launch: launch as never, save: save as never, revoke: revoke as never }, ...over,
   });
-  return { d, page, launch, save, afterSave, input, finish: () => { url = 'https://www.linkedin.com/feed/'; } };
+  return { d, page, launch, save, afterSave, revoke, input, finish: () => { url = 'https://www.linkedin.com/feed/'; } };
 }
 
 let spies: jest.SpyInstance[] = [];
@@ -116,6 +118,31 @@ describe('B-2: a close during the save must not bind the member (afterSave) afte
     // RED at 60b821330: no `ended` check after the save, so the binding is recorded for a session the user was told
     // was closed. The fix must also undo (revoke) the just-sealed row - asserted by whoever adopts the fix via its hook.
     expect(w.afterSave).not.toHaveBeenCalled();
+    // SN Agent C: ... AND the just-sealed row is revoked (nothing usable remains for a session reported closed)
+    expect(w.revoke).toHaveBeenCalledTimes(1);
+    expect(w.revoke).toHaveBeenCalledWith(
+      { organizationId: ORG, platform: 'linkedin', providerAccountId: M, purpose: 'salesnav_read' },
+      { actorUserId: USER, source: 'salesnav_server_login:ended_during_save' },
+    );
+  });
+
+  it('B-2 (SN Agent C): the undo cannot be PROVEN -> audited revoke_not_proven (never silent); the outcome stays closed', async () => {
+    const g = gate();
+    const w = world();
+    const audit = jest.fn();
+    w.revoke.mockImplementation(async () => ({ credentials_deleted: false }));
+    w.save.mockImplementation(async () => { g.reached(); await g.opened; return { keyId: '0123abcd' }; });
+    const r = await startRemoteLogin(w.input({ hooks: { audit, beforeSave: async () => ({ ok: true }), afterSave: w.afterSave } }), createRemoteLoginRegistry(1));
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    w.finish();
+    await g.wasReached;
+    await r.handle.close();
+    expect(await r.handle.done).toEqual({ code: 'closed_by_user', memberId: null });
+    g.open();
+    await tick(50);
+    expect(w.afterSave).not.toHaveBeenCalled();
+    expect(w.revoke).toHaveBeenCalledTimes(1);
+    expect(audit.mock.calls.map((c) => c[0])).toContainEqual({ action: 'revoked', code: 'revoke_not_proven', memberId: M });
   });
 
   it('CONTROL B-2: without the close, the same slow save completes and afterSave binds the member once', async () => {
@@ -130,6 +157,7 @@ describe('B-2: a close during the save must not bind the member (afterSave) afte
     expect(await r.handle.done).toEqual({ code: 'saved', memberId: M });
     expect(w.afterSave).toHaveBeenCalledTimes(1);
     expect(w.afterSave).toHaveBeenCalledWith(M);
+    expect(w.revoke).not.toHaveBeenCalled();                   // SN Agent C: no undo of a save the session kept
   });
 });
 
