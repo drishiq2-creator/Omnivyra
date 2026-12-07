@@ -90,6 +90,13 @@ export interface SubmitResult {
   unknownCount: number;
   /** True when the operator aborted; partial results are still returned. */
   aborted: boolean;
+  /**
+   * CSV GA (B-2): a chunk answered 401 (incl. IDEMPOTENCY_PRINCIPAL_REQUIRED). The session could not be
+   * authenticated, so NOTHING ran for that chunk: it is neither failed nor refused nor unknown. The run stops
+   * there; records from that chunk on have no outcome, and resending them with the SAME run id (same records)
+   * gives the server the same derived idempotency key.
+   */
+  authRequired: boolean;
 }
 
 function chunk<T>(items: readonly T[], size: number): T[][] {
@@ -131,6 +138,7 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
   let transportError: string | null = null;
   let unknownCount = 0;
   let aborted = false;
+  let authRequired = false;
 
   /** Marks every record of an in-flight chunk as "outcome unknown". */
   const markUnknown = (count: number) => {
@@ -189,6 +197,20 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
       failed?: unknown;
     };
 
+    // CSV GA (B-2): the same chunk is still running server-side under the idempotency key. Whether it lands
+    // is unknown - never a refusal, and never re-sent automatically.
+    if (response.status === 409 && body.code === 'IDEMPOTENCY_IN_PROGRESS') {
+      markUnknown(batch.length);
+      recordsSent += batch.length;
+      break;
+    }
+
+    // CSV GA (B-2): not signed in (any 401). Nothing ran; the wizard asks for sign-in and resumes.
+    if (response.status === 401) {
+      authRequired = true;
+      break;
+    }
+
     if (!response.ok && response.status >= 500) {
       // A 5xx can come from anywhere after the batch was accepted (a timeout
       // in front of a slow batch, a crash part-way). Unknown, not refused.
@@ -220,7 +242,7 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
     report(i + 1);
   }
 
-  return { outcomes, succeeded, failed, recordsSent, transportError, unknownCount, aborted };
+  return { outcomes, succeeded, failed, recordsSent, transportError, unknownCount, aborted, authRequired };
 }
 
 /** A client-made outcome for a record whose result was lost. Never from the server. */

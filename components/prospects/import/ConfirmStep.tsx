@@ -45,6 +45,8 @@ export default function ConfirmStep({
   onBack,
   onImport,
   onCancel,
+  authRequired = false,
+  onResume,
 }: {
   recordCount: number;
   /** Owner UAT 6: the one set of row counts. `recordCount` (records sent) = counts.importable + counts.rejected. */
@@ -64,6 +66,9 @@ export default function ConfirmStep({
   onBack: () => void;
   onImport: () => void;
   onCancel: () => void;
+  /** CSV GA (B-2): the server answered 401 - nothing ran for the rest; sign in again, then resume. */
+  authRequired?: boolean;
+  onResume?: () => void;
 }) {
   const labelFor = (key: string) =>
     allowedTargets.find((t) => t.key === key)?.label ?? key;
@@ -213,6 +218,20 @@ export default function ConfirmStep({
         </div>
       ) : null}
 
+      {authRequired && !running ? (
+        <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900" data-testid="auth-required">
+          <p className="font-semibold">Please sign in again to continue this import.</p>
+          <p className="mt-1">
+            Your session could not be confirmed, so the rest of this import was not sent and nothing was imported from it.
+            Records already imported stay imported. Your file, mapping and confirmations are kept here: sign in again
+            in another tab, then choose Resume import.
+          </p>
+          <a href="/login" target="_blank" rel="noreferrer" className="mt-2 inline-block font-medium text-purple-700 hover:underline">
+            Sign in (opens a new tab)
+          </a>
+        </div>
+      ) : null}
+
       {error && !running ? (
         <p role="alert" className="text-sm text-rose-600">
           {error}
@@ -228,6 +247,15 @@ export default function ConfirmStep({
           >
             ← Change the mapping
           </button>
+          {authRequired && onResume ? (
+            <button
+              type="button"
+              onClick={onResume}
+              className="rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-700"
+            >
+              Resume import
+            </button>
+          ) : (
           <button
             type="button"
             onClick={onImport}
@@ -238,6 +266,7 @@ export default function ConfirmStep({
               ? `Send ${recordCount.toLocaleString()} record${recordCount === 1 ? '' : 's'} (${counts.importable.toLocaleString()} importable)`
               : `Import ${recordCount.toLocaleString()} record${recordCount === 1 ? '' : 's'}`}
           </button>
+          )}
         </div>
       ) : null}
     </section>

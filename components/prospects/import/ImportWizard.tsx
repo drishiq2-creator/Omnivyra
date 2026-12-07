@@ -41,7 +41,9 @@ import {
   mergeRetryOutcomes,
   retryPositions,
   submitChunks,
+  type SubmitArgs,
   type SubmitProgress,
+  type SubmitResult,
 } from '@/lib/prospects/import/submitChunks';
 import {
   confirmationLimitProblem,
@@ -148,6 +150,17 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
   const [transportError, setTransportError] = useState<string | null>(null);
   const [unknownCount, setUnknownCount] = useState(0);
   const [aborted, setAborted] = useState(false);
+
+  /**
+   * CSV GA (B-2): a chunk answered 401. Nothing ran for it, so this is NOT a failure. The EXACT submission
+   * (same run id, same records, same mapping) and what already landed are kept so the tenant can sign in again
+   * and resume - the server derives the same idempotency key - without re-mapping. Cleared if the mapping changes.
+   */
+  const [authResume, setAuthResume] = useState<{
+    args: Omit<SubmitArgs, 'onProgress' | 'signal'>;
+    prior: SubmitResult;
+    retry: { positions: number[]; previous: ImportOutcome[] } | null;
+  } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -516,13 +529,14 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       records: Array<Record<string, unknown>>,
       rowNumbers: number[],
       retry: { positions: number[]; previous: ImportOutcome[] } | null,
+      resume: NonNullable<typeof authResume> | null = null,
     ) => {
       const isRetry = retry !== null;
       if (records.length === 0) return;
 
       const controller = new AbortController();
       abortRef.current = controller;
-      if (!isRetry) {
+      if (!isRetry && !resume) {
         submittedRef.current = records;
         rowNumbersRef.current = rowNumbers;
       }
@@ -536,8 +550,9 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       setPhase('confirm');
 
       // A retry is a NEW decision by the operator, so it gets a new run id and
-      // is visible as its own unit of work in the audit trail.
-      const result = await submitChunks({
+      // is visible as its own unit of work in the audit trail. A RESUME after a 401 is not: it re-sends the
+      // same submission (same run id, same records) from the chunk that was not run.
+      const args: Omit<SubmitArgs, 'onProgress' | 'signal'> = resume ? resume.args : {
         companyId,
         records,
         ingestionRunId: newRunId(),
@@ -561,9 +576,35 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
               : {}),
           },
         } : {}),
+      };
+      const sent = await submitChunks({
+        ...args,
+        records: resume ? args.records.slice(resume.prior.outcomes.length) : args.records,
         onProgress: setProgress,
         signal: controller.signal,
       });
+      // A resume's answers follow what had already landed, position for position.
+      const result: SubmitResult = resume
+        ? {
+            ...sent,
+            outcomes: [...resume.prior.outcomes, ...sent.outcomes],
+            succeeded: resume.prior.succeeded + sent.succeeded,
+            failed: resume.prior.failed + sent.failed,
+            unknownCount: resume.prior.unknownCount + sent.unknownCount,
+            recordsSent: resume.prior.recordsSent + sent.recordsSent,
+          }
+        : sent;
+
+      if (result.authRequired === true) {
+        // Not an import failure: keep everything, ask for sign-in, offer Resume. No results page.
+        setAuthResume({ args, prior: result, retry });
+        setProgress(null);
+        setRunning(false);
+        setRetrying(false);
+        abortRef.current = null;
+        return;
+      }
+      setAuthResume(null);
 
       if (retry) {
         // Merged into the ORIGINAL results by position - a retry never
@@ -599,8 +640,18 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       if (!isRetry) await saveProfileIfAsked();
       setPhase('results');
     },
-    [companyId, mutate, saveProfileIfAsked, confirmedNotOptOut, fileName],
+    [companyId, mutate, saveProfileIfAsked, confirmedNotOptOut, fileName, proposal, decisions],
   );
+
+  const handleResume = useCallback(() => {
+    if (!authResume) return;
+    void run(authResume.args.records as Array<Record<string, unknown>>, [], authResume.retry, authResume);
+  }, [authResume, run]);
+
+  // A changed mapping makes the kept submission stale: a later Import starts afresh.
+  useEffect(() => {
+    setAuthResume(null);
+  }, [applied]);
 
   const handleImport = useCallback(() => {
     if (!applied) return;
@@ -794,6 +845,8 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
           onRememberMappingChange={setRememberMapping}
           onBack={() => setPhase('map')}
           onImport={handleImport}
+          authRequired={authResume !== null}
+          onResume={handleResume}
           onCancel={() => abortRef.current?.abort()}
         />
       ) : null}
