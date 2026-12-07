@@ -582,3 +582,28 @@ describe('G-2 source pins', () => {
     expect(src).not.toMatch(/ownedDbTable\('(suppression_entries|contact_governance_records)'\)/);
   });
 });
+
+describe('phone country code: the as-typed number reaches identity resolution as an alternate', () => {
+  it('csv row with phoneCountryCode -> resolveUnifiedPerson gets the E.164 phone AND the typed form as phoneAlternates', async () => {
+    const t = load();
+    const r = await t.orch.ingestLeadBatch({
+      organizationId: ORG_A, source: 'csv',
+      records: [{ referenceId: 'R-9', fullName: 'Dana Example', phone: '07700 900123', phoneCountryCode: '+44' }],
+    });
+    expect(r.outcomes[0].ok).toBe(true);
+    const arg = (t.resolveUnifiedPerson.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(arg.phone).toBe('+447700900123');
+    expect(arg.phoneAlternates).toEqual(['07700900123']);
+  });
+
+  it('CONTROL: no country code -> no alternates passed (null), phone as supplied', async () => {
+    const t = load();
+    await t.orch.ingestLeadBatch({
+      organizationId: ORG_A, source: 'csv',
+      records: [{ referenceId: 'R-10', fullName: 'Dana Example', phone: '07700 900123' }],
+    });
+    const arg = (t.resolveUnifiedPerson.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(arg.phone).toBe('07700 900123');
+    expect(arg.phoneAlternates ?? null).toBeNull();
+  });
+});

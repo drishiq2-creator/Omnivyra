@@ -441,6 +441,9 @@ export async function ingestNormalizedRecord(
         companyId: record.organizationId,
         email: record.person?.email ?? null,
         phone: record.person?.phone ?? null,
+        // The as-typed form of a number the adapter combined with an explicit country code, so a person
+        // stored before the code was supplied is still found (no duplicate person for one phone).
+        phoneAlternates: record.person?.phoneAlternates ?? null,
         externalKeys: (record.person?.externalKeys ?? {}) as Record<string, { external_id?: string }>,
         // Operator-asserted evidence is refused, not attached, when it
         // contradicts the person it matched. Declared by the adapter on the
