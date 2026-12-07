@@ -13,6 +13,7 @@ import { verifyImportMapping, parseNotOptOutConfirmations } from '../../../backe
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { trackEvent } from '../../../backend/services/telemetry/telemetryDispatcher';
+import { withIdempotency } from '../../../backend/middleware/withIdempotency';
 import { registerBuiltInLeadSources } from '../../../backend/services/leadIngestion';
 import { CSV_SOURCE } from '../../../backend/services/leadIngestion/adapters/csvAdapter';
 import { findUnsupportedOptOutKey, unsupportedOptOutKeyMessage } from '../../../backend/services/leadIngestion/adapters/manualAdapter';
@@ -304,4 +305,57 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
 }
 
-export default __createApiRoute(handler, { route: '/api/lead-ingestion/csv' });
+/**
+ * Owner brief 2026-12-07 §14 (Agent B) - A RETRIED CHUNK NEVER RUNS TWICE.
+ *
+ * The POST is wrapped in the EXISTING idempotency middleware (withIdempotency, the `api_idempotency_keys` store
+ * that 43 routes already use: caller-scoped, payload-hashed, in-flight lock, completed answers replayed). The key:
+ *   - the `Idempotency-Key` header when the client sends one (the wizard's per-chunk-attempt key, see B-needs.md);
+ *   - otherwise, derived from the client-generated per-import `ingestionRunId` the wizard ALREADY sends with every
+ *     chunk, plus a digest of THIS chunk's records (the same per-chunk identity the telemetry dedup key uses);
+ *   - a POST with neither has no import identity to dedupe on and runs exactly as before.
+ * So a re-sent chunk (a lost response, a proxy replay, a double submit) answers the FIRST execution's response and
+ * never ingests again, never emits a second `lead.ingestion_batch` event; a concurrent duplicate gets 409
+ * IDEMPOTENCY_IN_PROGRESS; the same key with a different payload gets 409 IDEMPOTENCY_CONFLICT.
+ *
+ * AUTH FIRST: the middleware refuses a caller it cannot authenticate (401 IDEMPOTENCY_PRINCIPAL_REQUIRED) before
+ * anything runs, and the handler still performs every check of its own (kill switch, membership, PROSPECT_INGEST,
+ * tenant gate). 401/403/429 and 5xx are never cached as completed. `authorize` reserves NOTHING when the tenant gate
+ * is closed, so a refusal is never replayed after the gate opens; the handler answers that refusal itself.
+ * The GET (availability status) is never wrapped.
+ */
+const CSV_IDEMPOTENCY_SCOPE = 'lead-ingestion-csv';
+
+function csvChunkIdempotencyKey(body: unknown): string | null {
+  if (!isRecord(body)) return null;
+  const runId = typeof body.ingestionRunId === 'string' ? body.ingestionRunId.trim() : '';
+  if (!runId || !Array.isArray(body.records) || !body.records.every(isRecord)) return null;
+  return csvBatchDedupKey(runId, body.records as Array<Record<string, unknown>>);
+}
+
+async function mayReserveCsvImport(req: NextApiRequest): Promise<boolean> {
+  if (!isLeadIngestionEnabled()) return false;
+  const companyId = typeof req.query.company_id === 'string' ? req.query.company_id : '';
+  if (!UUID.test(companyId)) return false;
+  return (await resolveProspectImportGate(companyId)).allowed === true;
+}
+
+const idempotentPost = withIdempotency(handler, {
+  scope: CSV_IDEMPOTENCY_SCOPE,
+  methods: ['POST'],
+  authorize: mayReserveCsvImport,
+});
+
+async function csvRoute(req: NextApiRequest, res: NextApiResponse) {
+  if (req.method !== 'POST') return handler(req, res);
+  const supplied = String(req.headers?.['idempotency-key'] ?? '').trim();
+  if (!supplied) {
+    const derived = csvChunkIdempotencyKey(isRecord(req.body) ? req.body : null);
+    if (!derived) return handler(req, res);
+    if (!req.headers) (req as { headers: NextApiRequest['headers'] }).headers = {};
+    req.headers['idempotency-key'] = derived;
+  }
+  return idempotentPost(req, res);
+}
+
+export default __createApiRoute(csvRoute, { route: '/api/lead-ingestion/csv' });

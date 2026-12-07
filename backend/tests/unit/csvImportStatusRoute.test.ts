@@ -38,6 +38,9 @@ jest.mock('../../services/leadIngestion/orchestrator', () => ({
   ingestLeadBatch: (...a: unknown[]) => ingestLeadBatch(...a),
 }));
 jest.mock('../../services/leadIngestion', () => ({ registerBuiltInLeadSources: () => undefined }));
+// CSV GA §14: the POST is wrapped in withIdempotency (replay is proven in csvImportIdempotency.test.ts); this suite
+// tests the handler, so the wrapper is a pass-through here - the repository's convention for wrapped routes.
+jest.mock('../../middleware/withIdempotency', () => ({ withIdempotency: (h: unknown) => h }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 
 import handler from '../../../pages/api/lead-ingestion/csv';
