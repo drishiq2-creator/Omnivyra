@@ -121,6 +121,8 @@ jest.mock('../../../lib/observability/alerts', () => ({
 
 
 import { processBatch, WhatsAppGovernanceHeldError } from '../../services/whatsappBroadcastService';
+// G-C fix3 item 2: the held-alert dedupe is module state; every case starts clean.
+import { resetHeldAlertDedupe } from '../../services/whatsappBroadcastService';
 import { logger } from '../../services/logger';
 import { isSuppressed, releaseSuppression, addSuppression, normalizeSuppressionChannel, phoneDigitsKey, loadLegacyPhoneSuppressions, legacyPhoneRefusal, LEGACY_BATCH_MAX_PAGES } from '../../services/execution/suppressionService';
 import { checkCommunityActionContactGovernance } from '../../services/communityAiContactGovernanceGate';
@@ -162,6 +164,7 @@ const gov = (over: Row = {}): Row => ({
 const personOnlyOptOut = (over: Row = {}) => gov({ id: 'g-person', person_id: PERSON, ...over });
 
 beforeEach(() => {
+  resetHeldAlertDedupe?.();   // optional call: lets this file also run against a base without the export (red-first control)
   db.tables = { whatsapp_broadcasts: [], social_accounts: [], whatsapp_broadcast_recipients: [], contact_governance_records: [], identity_claims: [] };
   db.failOn = {};
   db.selects = {};

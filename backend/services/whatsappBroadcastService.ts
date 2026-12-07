@@ -82,6 +82,24 @@ export const RETRY_JOB_BATCH = 100;
 /** Item 8: a row still 'sending' this long after its claim is surfaced (never re-sent: it may have been sent). */
 export const STUCK_SENDING_ALERT_LIMIT = 1000;
 
+/**
+ * G-C fix3 item 2 - held-alert dedupe. Keyed per broadcast per re-check round and outcome (and, for an identity
+ * ambiguity, per conflict set); the first run to raise a key alerts, the rest only log. The window is one re-check
+ * interval, so the next round alerts again. IN-PROCESS: the WhatsApp broadcast worker is one process (concurrency 2);
+ * a second worker replica would raise at most one more alert per key - a duplicate page, never a missed one.
+ */
+const heldAlertSentAt = new Map<string, number>();
+export function shouldSendHeldAlert(key: string, now = Date.now()): boolean {
+  for (const [k, at] of heldAlertSentAt) if (now - at >= GOVERNANCE_HELD_RETRY_MS) heldAlertSentAt.delete(k);
+  if (heldAlertSentAt.has(key)) return false;
+  heldAlertSentAt.set(key, now);
+  return true;
+}
+/** Tests only: forget every dedupe key (module state otherwise survives between test cases). */
+export function resetHeldAlertDedupe(): void {
+  heldAlertSentAt.clear();
+}
+
 /** A unique suffix for a jobId: never reused, so BullMQ never dedups a re-enqueue into a no-op. */
 const freshJobSuffix = (): string => `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
 
@@ -488,13 +506,26 @@ export async function processBatch(
   const recheckAt = recheckNumber <= GOVERNANCE_HELD_MAX_RECHECKS
     ? new Date(Date.now() + GOVERNANCE_HELD_RETRY_MS).toISOString()
     : null;
-  /** HOLD one recipient: still 'pending' (CAS), never claimed, never sent this run. */
-  const hold = async (recipientId: string, stage: 'legacy_read' | 'canonical_read' | 'person_resolution', cause: string) => {
+  // G-C fix3 item 1: recipients held for an IDENTITY AMBIGUITY (two persons behind the number, or too many claims to
+  // read) - not re-checked automatically (nothing changes until a human merges or erases the duplicate).
+  const manualHeldIds: string[] = [];
+  const ambiguityConflicts = new Map<string, string[]>();   // sorted person-id list key -> person ids
+  let truncatedClaims = 0;
+  /**
+   * HOLD one recipient: still 'pending' (CAS), never claimed, never sent this run. `autoRecheck: false` -> no delayed
+   * re-check is scheduled for it and next_retry_at stays null; only the operator retry re-evaluates it.
+   */
+  const hold = async (
+    recipientId: string,
+    stage: 'legacy_read' | 'canonical_read' | 'person_resolution',
+    cause: string,
+    autoRecheck = true,
+  ) => {
     await ownedDbTable('whatsapp_broadcast_recipients')
-      .update({ error_code: null, error_message: `${GOVERNANCE_HELD_PREFIX} ${cause}`, next_retry_at: recheckAt })
+      .update({ error_code: null, error_message: `${GOVERNANCE_HELD_PREFIX} ${cause}`, next_retry_at: autoRecheck ? recheckAt : null })
       .eq('id', recipientId)
       .eq('status', 'pending');
-    heldIds.push(recipientId);
+    (autoRecheck ? heldIds : manualHeldIds).push(recipientId);
     heldStages.add(stage);
     heldCauses.add(cause);
     heldCount++;
@@ -533,8 +564,8 @@ export async function processBatch(
     }
     // G-S item 8 decision: a CANONICAL read failure is HELD like the legacy one (it used to be a terminal
     // blocked_governance): governance that could not be read is "retry later", never "refused for ever" and never
-    // "sent". Same for an identity-claims read failure. An AMBIGUOUS or TRUNCATED claim set is an answer about the
-    // data, not an outage, and still refuses terminally.
+    // "sent". Same for an identity-claims read failure. An AMBIGUOUS or TRUNCATED claim set: see below (held for an
+    // operator, no automatic re-check, unless an attributable restriction already blocks).
     if (!governance.ok) {
       await hold(recipient.id, 'canonical_read', `canonical governance unreadable (${governance.error ?? 'unknown'})`);
       continue;
@@ -544,6 +575,42 @@ export async function processBatch(
       : null;
     if (owner?.ok === false && owner.reason === 'contact_point_read_failed') {
       await hold(recipient.id, 'person_resolution', 'recipient identity unreadable (contact_point_read_failed)');
+      continue;
+    }
+    // G-C fix3 item 1 - an AMBIGUOUS identity (two persons claim the number, e.g. through the shared 9-digit match)
+    // or a TRUNCATED claim set is no longer a terminal block with no recovery. It is still never SENT:
+    //   - first, every restriction we CAN attribute is applied: the number's own target records and each candidate
+    //     person's records. Any one that blocks -> terminal blocked_governance, exactly as a real opt-out would;
+    //   - otherwise the recipient is HELD (pending + governance_held marker, cause names the ambiguity), with an
+    //     operator alert naming the conflicting person ids, and NO automatic re-check: only the retry route
+    //     re-evaluates it, after a human has merged or erased the duplicate.
+    if (owner?.ok === false && (owner.reason === 'ambiguous_contact_point' || owner.reason === 'contact_point_read_truncated')) {
+      const candidates: Array<string | null> = [null, ...(owner.conflictingPersonIds ?? [])];
+      const blocking = candidates
+        .map((personId) => mayContact({
+          organizationId: broadcast.company_id,
+          personId,
+          targetNormalized,
+          channel: 'whatsapp',
+          now: governanceNow,
+          records: governance.records,
+        }))
+        .find((v) => v.decision !== 'allowed') ?? null;
+      if (blocking) {
+        await ownedDbTable('whatsapp_broadcast_recipients')
+          .update({ status: 'blocked_governance', error_code: null, error_message: `contact_governance: ${blocking.governanceType ?? blocking.decision}: ${blocking.reason} (identity ${owner.reason})` })
+          .eq('id', recipient.id);
+        failedCount++;
+        continue;
+      }
+      if (owner.reason === 'ambiguous_contact_point') {
+        const ids = owner.conflictingPersonIds ?? [];
+        ambiguityConflicts.set(ids.join(','), ids);
+        await hold(recipient.id, 'person_resolution', `recipient identity ambiguous (ambiguous_contact_point: ${ids.length} persons)`, false);
+      } else {
+        truncatedClaims += 1;
+        await hold(recipient.id, 'person_resolution', 'recipient identity ambiguous (contact_point_read_truncated)', false);
+      }
       continue;
     }
     const verdict = governance.ok && owner?.ok === true
@@ -660,6 +727,34 @@ export async function processBatch(
       try { recordGovernanceFailClosed(stage); } catch { /* observation never breaks the send path */ }
     }
 
+    // G-C fix3 item 1: the identity-ambiguity alert - immediate, names the conflicting PERSON IDS only (no name, no
+    // number), deduped per broadcast and conflict set (see shouldSendHeldAlert).
+    if (manualHeldIds.length > 0) {
+      const conflicts = [...ambiguityConflicts.values()];
+      logger.error('whatsapp_broadcast_recipient_ambiguous', { broadcastId, companyId: broadcast.company_id, held: manualHeldIds.length, conflicts, truncatedClaims });
+      const key = `ambiguous:${broadcastId}:${[...ambiguityConflicts.keys()].sort().join('|')}:${truncatedClaims > 0 ? 'T' : ''}`;
+      if (shouldSendHeldAlert(key)) {
+        try {
+          void sendAlert(
+            AlertType.CUSTOM,
+            AlertSeverity.CRITICAL,
+            'WhatsApp broadcast recipient held: identity ambiguous, operator action required',
+            `${manualHeldIds.length} recipient(s) of broadcast ${broadcastId} were held (not sent): more than one person in this tenant claims the number`
+              + (truncatedClaims > 0 ? ' (or too many claims to read)' : '')
+              + '. No automatic re-check. Merge or erase the duplicate person, then POST /api/whatsapp/broadcasts/<id>?action=retry.',
+            { code: 'whatsapp_broadcast_recipient_ambiguous', broadcastId, companyId: broadcast.company_id, held: manualHeldIds.length, conflictingPersonIds: conflicts, truncatedClaims },
+          ).catch(() => undefined);
+        } catch { /* an alert never breaks the send path */ }
+      }
+    }
+
+    if (heldIds.length === 0) {
+      // Only identity-ambiguity holds: nothing to re-check automatically, and nothing a BullMQ retry could change.
+      // The job completes; the broadcast stays governance_held until the operator retry resolves every recipient.
+      return;
+    }
+    const autoHeld = heldIds.length;
+
     // G-S BLOCKING 2(a)/(c): the REAL re-check - a delayed job, fresh jobId, exactly the held recipients.
     let recheck: 'scheduled' | 'cap_reached' | 'schedule_failed' = 'cap_reached';
     let recheckJobId: string | null = null;
@@ -684,29 +779,31 @@ export async function processBatch(
       }
     }
 
-    logger.error('whatsapp_broadcast_governance_held', { broadcastId, companyId: broadcast.company_id, held: heldCount, cause, recheck, recheckNumber, recheckJobId });
+    logger.error('whatsapp_broadcast_governance_held', { broadcastId, companyId: broadcast.company_id, held: autoHeld, cause, recheck, recheckNumber, recheckJobId });
     const operatorStep = 'operator: POST /api/whatsapp/broadcasts/<id>?action=retry (retryFailed) re-enqueues held recipients';
-    try {
+    // G-C fix3 item 2: K held batches of one broadcast run K re-check chains; the ALERT is sent once per broadcast per
+    // re-check round and outcome (the per-batch log line above stays).
+    if (shouldSendHeldAlert(`held:${broadcastId}:${recheckNumber}:${recheck}`)) try {
       void sendAlert(
         AlertType.CUSTOM,
         AlertSeverity.CRITICAL,
         recheck === 'cap_reached'
           ? 'WhatsApp broadcast held: automatic re-checks exhausted, operator action required'
           : 'WhatsApp broadcast held: governance unreadable',
-        `${heldCount} recipient(s) of broadcast ${broadcastId} were held (not sent) because governance could not be read (${cause}). `
+        `${autoHeld} recipient(s) of broadcast ${broadcastId} (this batch; other batches may add more) were held (not sent) because governance could not be read (${cause}). `
           + (recheck === 'scheduled'
             ? `Re-check ${recheckNumber}/${GOVERNANCE_HELD_MAX_RECHECKS} scheduled in ${GOVERNANCE_HELD_RETRY_MS / 60000} min.`
             : recheck === 'schedule_failed'
               ? 'The re-check could not be scheduled; the job retries with its own backoff.'
               : `No further automatic re-check. ${operatorStep}.`),
         { code: recheck === 'cap_reached' ? 'whatsapp_broadcast_governance_held_operator_required' : 'whatsapp_broadcast_governance_held',
-          broadcastId, companyId: broadcast.company_id, held: heldCount, cause, recheck, recheckNumber },
+          broadcastId, companyId: broadcast.company_id, held: autoHeld, cause, recheck, recheckNumber },
       ).catch(() => undefined);
     } catch { /* an alert never breaks the send path */ }
 
     // Scheduled: this job is done; the delayed job re-evaluates the held recipients. Otherwise the job FAILS visibly
     // (schedule failure -> BullMQ retries this run; cap reached -> dead letter + the alert above).
-    if (recheck !== 'scheduled') throw new WhatsAppGovernanceHeldError(broadcastId, heldCount, cause);
+    if (recheck !== 'scheduled') throw new WhatsAppGovernanceHeldError(broadcastId, autoHeld, cause);
     return;
   }
 

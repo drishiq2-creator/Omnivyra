@@ -132,6 +132,8 @@ jest.mock('../../../lib/observability/alerts', () => ({
 
 
 import { processBatch, WhatsAppGovernanceHeldError } from '../../services/whatsappBroadcastService';
+// G-C fix3 item 2: the held-alert dedupe is module state; every case starts clean.
+import { resetHeldAlertDedupe } from '../../services/whatsappBroadcastService';
 import { logger } from '../../services/logger';
 import { isSuppressed, releaseSuppression, addSuppression, normalizeSuppressionChannel, phoneDigitsKey, loadLegacyPhoneSuppressions, legacyPhoneRefusal, LEGACY_BATCH_MAX_PAGES } from '../../services/execution/suppressionService';
 import { checkCommunityActionContactGovernance } from '../../services/communityAiContactGovernanceGate';
@@ -177,6 +179,7 @@ const gov = (over: Row = {}): Row => ({
 const personOnlyOptOut = (over: Row = {}) => gov({ id: 'g-person', person_id: PERSON, ...over });
 
 beforeEach(() => {
+  resetHeldAlertDedupe?.();   // optional call: lets this file also run against a base without the export (red-first control)
   db.tables = { whatsapp_broadcasts: [], social_accounts: [], whatsapp_broadcast_recipients: [], contact_governance_records: [], identity_claims: [] };
   db.failOn = {};
   db.selects = {};
@@ -598,5 +601,141 @@ describe('item 8 - rows stuck in "sending" are surfaced, never re-sent', () => {
     await expect(broadcastService.retryFailed('b1')).rejects.toThrow(/1 recipient\(s\) are stuck in 'sending'/);
     expect(recipient().status).toBe('sending');
     expect(enqueued).toHaveLength(0);
+  });
+});
+
+// ═══ G-C fix3 (on 6518a4e92) ═══════════════════════════════════════════════════════════════════════════════════════
+const ambiguousAlerts = () => sendAlertSpy.mock.calls.filter((c) => (c[4] as Row | undefined)?.code === 'whatsapp_broadcast_recipient_ambiguous');
+const heldAlerts = () => sendAlertSpy.mock.calls.filter((c) => (c[4] as Row | undefined)?.code === 'whatsapp_broadcast_governance_held');
+
+describe('fix3 item 1 - an ambiguous recipient identity is HELD for an operator, never sent, never auto-re-checked', () => {
+  // PERSON claims PHONE; PERSON_2 claims +445550100001, which the shared 9-digit match also finds for PHONE.
+  const twoOwners = () => db.tables.identity_claims.push(claim(), claim({ person_id: PERSON_2, normalized_value: OTHER }));
+
+  it('scenario: the two claims really make the number ambiguous', async () => {
+    twoOwners();
+    const { resolveRecipientOwner } = await import('../../services/prospectIdentity/recipientOwner');
+    expect(await resolveRecipientOwner(ORG, 'whatsapp', PHONE)).toMatchObject({ ok: false, reason: 'ambiguous_contact_point' });
+  });
+
+  it('held: still pending, marker names the ambiguity, no fetch, NO re-check job, next_retry_at null, run completes', async () => {
+    seedB();
+    twoOwners();
+    await expect(processBatch('b1', ['r1'])).resolves.toBeUndefined();
+    expect(fetchCalls).toHaveLength(0);
+    expect(recipient().status).toBe('pending');
+    expect(String(recipient().error_message)).toMatch(/^governance_held: recipient identity ambiguous \(ambiguous_contact_point/);
+    expect(recipient().next_retry_at ?? null).toBeNull();
+    expect(heldJobs()).toHaveLength(0);
+    expect(bcast().status).toBe('governance_held');
+  });
+
+  it('immediate operator alert naming the conflicting PERSON IDS, and no phone number anywhere in it', async () => {
+    seedB();
+    twoOwners();
+    await processBatch('b1', ['r1']);
+    expect(ambiguousAlerts()).toHaveLength(1);
+    const ctx = ambiguousAlerts()[0][4] as Row;
+    expect(ctx).toMatchObject({ broadcastId: 'b1', conflictingPersonIds: [[PERSON, PERSON_2].sort()] });
+    expect(JSON.stringify(ambiguousAlerts()[0])).not.toMatch(/5550100001/);
+  });
+
+  it('CONTROL: an unambiguous recipient (one owner) is sent, no ambiguity alert', async () => {
+    seedB();
+    db.tables.identity_claims.push(claim());
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(1);
+    expect(recipient().status).toBe('sent');
+    expect(ambiguousAlerts()).toHaveLength(0);
+  });
+
+  it('an attributable opt-out still wins: a candidate person opted out -> terminal blocked_governance', async () => {
+    seedB();
+    twoOwners();
+    db.tables.contact_governance_records.push(gov({ person_id: PERSON_2 }));
+    await processBatch('b1', ['r1']);
+    expect(recipient().status).toBe('blocked_governance');
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  it('recovery: the operator resolves the duplicate, then the retry route re-checks and sends; broadcast back to running', async () => {
+    seedB();
+    twoOwners();
+    await processBatch('b1', ['r1']);
+    db.tables.identity_claims = db.tables.identity_claims.filter((c) => c.person_id !== PERSON_2);   // duplicate erased
+    const r = await broadcastService.retryFailed('b1');
+    expect(r.heldRequeued).toBe(1);
+    await processBatch('b1', enqueued[0].data.recipient_ids as string[]);
+    expect(fetchCalls).toHaveLength(1);
+    expect(bcast().status).toBe('running');
+  });
+
+  it('retry while STILL ambiguous -> held again, never sent', async () => {
+    seedB();
+    twoOwners();
+    await processBatch('b1', ['r1']);
+    await broadcastService.retryFailed('b1');
+    await processBatch('b1', enqueued[0].data.recipient_ids as string[]);
+    expect(fetchCalls).toHaveLength(0);
+    expect(recipient().status).toBe('pending');
+  });
+
+  it('too many claims to read (truncated) -> held the same way, no re-check job', async () => {
+    seedB();
+    for (let i = 0; i < 100; i += 1) db.tables.identity_claims.push(claim({ person_id: `p-${i}` }));
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(0);
+    expect(String(recipient().error_message)).toMatch(/^governance_held: recipient identity ambiguous \(contact_point_read_truncated\)/);
+    expect(heldJobs()).toHaveLength(0);
+  });
+
+  it('a batch mixing an ambiguous and an outage-held recipient re-checks ONLY the outage one', async () => {
+    seedB();
+    addRecipient('r2', '+15550100777');
+    twoOwners();
+    db.failOn.suppression_entries = 0;           // legacy unreadable -> r2 held for an outage
+    await processBatch('b1', ['r1', 'r2']);
+    expect(fetchCalls).toHaveLength(0);
+    expect(heldJobs()).toHaveLength(1);
+    expect(heldJobs()[0].data.recipient_ids).toEqual(['r2']);
+  });
+});
+
+describe('fix3 item 2 - the held alert is sent once per broadcast per re-check round', () => {
+  const twoBatches = () => { seedB(); addRecipient('r2', '+15550100002'); db.failOn.suppression_entries = 0; };
+
+  it('two held batches in round 1 -> ONE alert (two re-check jobs, two log lines)', async () => {
+    twoBatches();
+    const errSpy = jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
+    await processBatch('b1', ['r1']);
+    await processBatch('b1', ['r2']);
+    expect(heldJobs()).toHaveLength(2);
+    expect(heldAlerts()).toHaveLength(1);
+    expect(errSpy.mock.calls.filter((c) => c[0] === 'whatsapp_broadcast_governance_held')).toHaveLength(2);
+    errSpy.mockRestore();
+  });
+
+  it('the next round alerts again (once), for both re-check jobs', async () => {
+    twoBatches();
+    await processBatch('b1', ['r1']);
+    await processBatch('b1', ['r2']);
+    await processBatch('b1', ['r1'], { heldRecheck: 1 });
+    await processBatch('b1', ['r2'], { heldRecheck: 1 });
+    expect(heldAlerts()).toHaveLength(2);
+  });
+
+  it('CONTROL: two different broadcasts held in the same round -> two alerts', async () => {
+    twoBatches();
+    db.tables.whatsapp_broadcasts.push({ id: 'b2', company_id: ORG, social_account_id: 'sa1', status: 'running', template_name: 'tpl', language: 'en', body_params: [] });
+    addRecipient('r3', '+15550100003', { broadcast_id: 'b2' });
+    await processBatch('b1', ['r1']);
+    await processBatch('b2', ['r3']);
+    expect(heldAlerts()).toHaveLength(2);
+  });
+
+  it('the dedupe window is one re-check interval', () => {
+    expect(broadcastService.shouldSendHeldAlert('k', 0)).toBe(true);
+    expect(broadcastService.shouldSendHeldAlert('k', broadcastService.GOVERNANCE_HELD_RETRY_MS - 1)).toBe(false);
+    expect(broadcastService.shouldSendHeldAlert('k', broadcastService.GOVERNANCE_HELD_RETRY_MS)).toBe(true);
   });
 });

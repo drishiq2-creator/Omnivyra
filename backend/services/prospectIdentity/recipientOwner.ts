@@ -50,6 +50,11 @@ export interface RecipientOwnerResolution {
   ok: boolean;
   personId: string | null;
   reason: string | null;
+  /**
+   * The DISTINCT person ids behind an `ambiguous_contact_point` answer (sorted), so an operator can find and merge
+   * or erase the duplicate. Person ids only - never a name or an endpoint. Absent on every other outcome.
+   */
+  conflictingPersonIds?: string[];
 }
 
 export async function resolveRecipientOwner(
@@ -86,7 +91,7 @@ export async function resolveRecipientOwner(
       .filter((v): v is string => v !== null),
   )];
 
-  if (ids.length > 1) return { ok: false, personId: null, reason: 'ambiguous_contact_point' };
+  if (ids.length > 1) return { ok: false, personId: null, reason: 'ambiguous_contact_point', conflictingPersonIds: [...ids].sort() };
   if (ids.length === 1) return { ok: true, personId: ids[0], reason: null };
   // The table answered: no person claims this endpoint. Target matching stands.
   return { ok: true, personId: null, reason: 'no_person_claim' };

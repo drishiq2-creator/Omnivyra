@@ -110,6 +110,8 @@ jest.mock('../../../lib/observability/alerts', () => ({
 }));
 
 import { processBatch } from '../../services/whatsappBroadcastService';
+// G-C fix3 item 2: the held-alert dedupe is module state; every case starts clean.
+import { resetHeldAlertDedupe } from '../../services/whatsappBroadcastService';
 import { loadTenantGovernanceRecords } from '../../services/prospectIdentity/contactGovernanceRepository';
 
 const ORG = '00000000-0000-4000-8000-0000000000aa';
@@ -146,6 +148,7 @@ const gov = (over: Row = {}): Row => ({
 const personOnlyOptOut = (over: Row = {}) => gov({ id: 'g-person', person_id: PERSON, ...over });
 
 beforeEach(() => {
+  resetHeldAlertDedupe?.();   // optional call: lets this file also run against a base without the export (red-first control)
   db.tables = { whatsapp_broadcasts: [], social_accounts: [], whatsapp_broadcast_recipients: [], contact_governance_records: [], identity_claims: [] };
   db.failOn = {};
   db.selects = {};
@@ -219,9 +222,21 @@ describe('G6-1: a PERSON-anchored opt-out blocks a WhatsApp broadcast to that pe
     expect(fetchCalls).toHaveLength(0);
   });
 
-  it('AMBIGUOUS: two persons claim the number in this tenant -> refused (fail closed), reason recorded, no fetch', async () => {
+  // RETARGETED (G-C fix3 item 1): an ambiguous identity is HELD for an operator (no automatic re-check), no longer a
+  // terminal block with no recovery. Kept: FAIL CLOSED - not sent - and the reason recorded.
+  it('AMBIGUOUS: two persons claim the number in this tenant -> HELD (not sent), reason recorded, no fetch', async () => {
     seed();
     db.tables.identity_claims.push(claim(), claim({ person_id: PERSON_2 }));
+    await processBatch('b1', ['r1']);
+    expect(fetchCalls).toHaveLength(0);
+    expect(recipient().status).toBe('pending');
+    expect(String(recipient().error_message)).toMatch(/^governance_held: recipient identity ambiguous \(ambiguous_contact_point/);
+  });
+
+  it('AMBIGUOUS, and one of the candidate persons opted out -> terminal blocked_governance (an attributable opt-out wins)', async () => {
+    seed();
+    db.tables.identity_claims.push(claim(), claim({ person_id: PERSON_2 }));
+    db.tables.contact_governance_records.push(gov({ person_id: PERSON_2 }));
     await processBatch('b1', ['r1']);
     expect(fetchCalls).toHaveLength(0);
     expect(recipient().status).toBe('blocked_governance');
