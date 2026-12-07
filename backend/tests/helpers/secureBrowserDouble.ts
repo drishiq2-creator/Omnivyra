@@ -20,6 +20,8 @@ export interface SecureBrowserDoubleOptions {
   readonly statusFor?: (gotoUrl: string) => number;
   /** The NETWORK url the response reports for a navigation (default: the page's url) - to model pushState divergence. */
   readonly responseUrlFor?: (gotoUrl: string) => string;
+  /** C2: the response headers for one navigation (lower-case names, as Playwright's response.headers()). */
+  readonly headersFor?: (gotoUrl: string) => Record<string, string>;
 }
 
 export interface SecureBrowserDouble {
@@ -52,7 +54,7 @@ export function secureBrowserDouble(fakePage: any, opts: SecureBrowserDoubleOpti
       visited.push(url);
       if (typeof fakePage.goto === 'function') await fakePage.goto(url, o);
       current = url;
-      const r = response(opts.responseUrlFor ? opts.responseUrlFor(url) : urlNow());
+      const r = { ...response(opts.responseUrlFor ? opts.responseUrlFor(url) : urlNow()), headers: () => (opts.headersFor ? opts.headersFor(url) : {}) };
       return opts.statusFor ? { ...r, status: () => opts.statusFor!(url) } : r;
     },
     url: () => urlNow(),
