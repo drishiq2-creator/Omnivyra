@@ -823,11 +823,25 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
   }
 
   // Owner brief §9 stages. The mapping page also holds the validation forecast and the preview: while any column
-  // still needs a decision the stage is Mapping; once none does, validation has run and the tenant is previewing.
+  // still needs a decision the stage is Mapping; G-2 F-8: once none does, the stage is Validation while the forecast
+  // names rows that will be rejected or not sent (or row-level issues), and Preview when it names none.
+  const forecastHasIssues =
+    (counts?.rejected ?? 0) > 0 || (counts?.withheld ?? 0) > 0 || (applied?.rowIssues.length ?? 0) > 0;
   const summaryStage: ImportStage =
     phase === 'results' ? 'results'
       : phase === 'confirm' ? (running ? 'running' : 'confirm')
-        : unresolvedCount > 0 ? 'map' : 'preview';
+        : phase === 'choose' ? 'map'
+          : unresolvedCount > 0 ? 'map' : forecastHasIssues ? 'validate' : 'preview';
+  // G-2 F-8: the results summary shows what HAPPENED (the same numbers as the results' reconciliation line).
+  const actualOutcome = phase === 'results' && counts
+    ? {
+        imported: succeeded,
+        failed,
+        unknown: unknownCount,
+        notAttempted: Math.max(0, counts.sent - succeeded - failed - unknownCount),
+        notSent: counts.withheld,
+      }
+    : undefined;
 
   return (
     <div className="space-y-6">
@@ -846,6 +860,21 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
         </>
       ) : null}
 
+      {/* G-2 F-8: the persistent summary is there while the FIRST proposal is still being worked out. */}
+      {phase === 'choose' && proposing && parsed ? (
+        <ImportFileSummary
+          fileName={fileName}
+          fileSize={fileSize}
+          columnCount={parsed.headers.length}
+          rowCount={parsed.rows.length}
+          excludedRows={parsed.excludedRows ?? 0}
+          companyName={companyName}
+          stage="map"
+          unresolvedCount={0}
+          loading
+        />
+      ) : null}
+
       {/* Owner UAT 1/2: ONE summary, the same component on every step after the file is read. */}
       {phase !== 'choose' && proposal && applied && counts ? (
         <ImportFileSummary
@@ -857,6 +886,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
           stage={summaryStage}
           unresolvedCount={unresolvedCount}
           counts={counts}
+          actual={actualOutcome}
           onChangeFile={phase === 'map' || (phase === 'confirm' && !running) ? handleStartOver : undefined}
         />
       ) : null}

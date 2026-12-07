@@ -13,12 +13,13 @@ import React from 'react';
 import { Building2, FileText } from 'lucide-react';
 import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 
-export type ImportStage = 'map' | 'preview' | 'confirm' | 'running' | 'results';
+export type ImportStage = 'map' | 'validate' | 'preview' | 'confirm' | 'running' | 'results';
 
 /** Owner brief §9: Upload -> Mapping -> Validation -> Preview -> Confirmation -> Results. */
 const STEPS = ['Upload', 'Mapping', 'Validation', 'Preview', 'Confirmation', 'Results'] as const;
 const CURRENT_STEP: Readonly<Record<ImportStage, (typeof STEPS)[number]>> = {
   map: 'Mapping',
+  validate: 'Validation',
   preview: 'Preview',
   confirm: 'Confirmation',
   running: 'Confirmation',
@@ -26,6 +27,7 @@ const CURRENT_STEP: Readonly<Record<ImportStage, (typeof STEPS)[number]>> = {
 };
 const STAGE_LABELS: Readonly<Record<ImportStage, string>> = {
   map: 'Mapping',
+  validate: 'Validation',
   preview: 'Preview',
   confirm: 'Confirmation',
   running: 'Confirmation - importing',
@@ -51,6 +53,9 @@ export default function ImportFileSummary({
   stage,
   unresolvedCount,
   counts,
+  rowCount,
+  loading = false,
+  actual,
   onChangeFile,
 }: {
   fileName: string;
@@ -64,7 +69,17 @@ export default function ImportFileSummary({
   stage: ImportStage;
   /** Columns that still need a decision or block the import. */
   unresolvedCount: number;
-  counts: ImportRowCounts;
+  /** Absent only while the first mapping proposal is loading (G-2 F-8). */
+  counts?: ImportRowCounts;
+  /** The parsed row count, shown while the counts are not known yet. */
+  rowCount?: number;
+  /** G-2 F-8: the first mapping proposal is still being worked out. */
+  loading?: boolean;
+  /**
+   * G-2 F-8: on the results page, what actually HAPPENED. When given it replaces the forecast line, so the summary
+   * never shows a forecast after the import.
+   */
+  actual?: { imported: number; failed: number; unknown: number; notAttempted: number; notSent: number };
   /** Present only when changing the file is safe. */
   onChangeFile?: () => void;
 }) {
@@ -83,7 +98,7 @@ export default function ImportFileSummary({
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-600">
             <span data-testid="summary-file-size">{formatFileSize(fileSize)}</span>
             <span data-testid="summary-rows">
-              {plural(counts.total, 'row', 'rows')}
+              {plural(counts?.total ?? rowCount ?? 0, 'row', 'rows')}
               {excludedRows > 0 ? ` (+${plural(excludedRows, 'row', 'rows')} left out by the file check)` : ''}
             </span>
             <span data-testid="summary-columns">{plural(columnCount, 'column', 'columns')}</span>
@@ -133,30 +148,55 @@ export default function ImportFileSummary({
       </ol>
 
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-gray-100 pt-3 text-xs">
-        <p className="text-gray-700" data-testid="import-row-counts">
-          <span className="font-semibold" data-testid="count-total">{counts.total.toLocaleString()}</span>
-          {counts.total === 1 ? ' row = ' : ' rows = '}
-          <span className="font-semibold text-emerald-700" data-testid="count-importable">{counts.importable.toLocaleString()}</span>
-          {' importable + '}
-          <span className="font-semibold text-rose-700" data-testid="count-rejected">{counts.rejected.toLocaleString()}</span>
-          {' will be rejected + '}
-          <span className="font-semibold text-amber-700" data-testid="count-withheld">{counts.withheld.toLocaleString()}</span>
-          {' will not be sent'}
-        </p>
-        <p className="text-gray-600" data-testid="import-row-overlaps">
-          Of the {counts.importable.toLocaleString()} importable: {counts.suppressed.toLocaleString()} marked do-not-contact
-          (imported as suppressed) · {counts.needsReview.toLocaleString()} with values to review
-          {counts.suppressedAndNeedsReview > 0 ? ` (${counts.suppressedAndNeedsReview.toLocaleString()} in both)` : ''} ·
-          duplicates are checked during the import. A blank opt-out is never treated as consent.
-        </p>
-        <p
-          className={unresolvedCount > 0 ? 'font-medium text-amber-700' : 'text-gray-500'}
-          data-testid="summary-unresolved"
-        >
-          {unresolvedCount === 0
-            ? 'No columns need a decision'
-            : `${plural(unresolvedCount, 'column needs', 'columns need')} a decision`}
-        </p>
+        {loading || !counts ? (
+          <p className="text-gray-600" data-testid="summary-loading">
+            Working out the destinations for these columns. Nothing has been imported.
+          </p>
+        ) : actual ? (
+          // G-2 F-8: after the import, the actual outcome - never the forecast.
+          <p className="text-gray-700" data-testid="summary-actual">
+            <span className="font-semibold">{counts.total.toLocaleString()}</span>
+            {counts.total === 1 ? ' row = ' : ' rows = '}
+            <span className="font-semibold text-emerald-700">{actual.imported.toLocaleString()}</span>
+            {' imported + '}
+            <span className="font-semibold text-rose-700">{actual.failed.toLocaleString()}</span>
+            {' failed'}
+            {actual.unknown > 0 ? ` + ${actual.unknown.toLocaleString()} outcome unknown` : ''}
+            {actual.notAttempted > 0 ? ` + ${actual.notAttempted.toLocaleString()} not attempted` : ''}
+            {' + '}
+            <span className="font-semibold text-amber-700">{actual.notSent.toLocaleString()}</span>
+            {' not sent'}
+          </p>
+        ) : (
+          <>
+            <p className="text-gray-700" data-testid="import-row-counts">
+              <span className="font-semibold" data-testid="count-total">{counts.total.toLocaleString()}</span>
+              {counts.total === 1 ? ' row = ' : ' rows = '}
+              <span className="font-semibold text-emerald-700" data-testid="count-importable">{counts.importable.toLocaleString()}</span>
+              {' importable + '}
+              <span className="font-semibold text-rose-700" data-testid="count-rejected">{counts.rejected.toLocaleString()}</span>
+              {' will be rejected + '}
+              <span className="font-semibold text-amber-700" data-testid="count-withheld">{counts.withheld.toLocaleString()}</span>
+              {' will not be sent'}
+            </p>
+            <p className="text-gray-600" data-testid="import-row-overlaps">
+              Of the {counts.importable.toLocaleString()} importable: {counts.suppressed.toLocaleString()} marked do-not-contact
+              (imported as suppressed) · {counts.needsReview.toLocaleString()} with values to review
+              {counts.suppressedAndNeedsReview > 0 ? ` (${counts.suppressedAndNeedsReview.toLocaleString()} in both)` : ''} ·
+              duplicates are checked during the import. A blank opt-out is never treated as consent.
+            </p>
+          </>
+        )}
+        {loading || !counts ? null : (
+          <p
+            className={unresolvedCount > 0 ? 'font-medium text-amber-700' : 'text-gray-500'}
+            data-testid="summary-unresolved"
+          >
+            {unresolvedCount === 0
+              ? 'No columns need a decision'
+              : `${plural(unresolvedCount, 'column needs', 'columns need')} a decision`}
+          </p>
+        )}
       </div>
     </section>
   );

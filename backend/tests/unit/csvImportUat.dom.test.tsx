@@ -428,7 +428,9 @@ describe('6 - the row counts reconcile and agree on every page', () => {
 
     await act(async () => { fireEvent.click(send); });
     await waitFor(() => expect(screen.getByText(/Import finished with problems/i)).toBeInTheDocument());
-    expect(countsText()).toBe(onMapping);
+    // G-2 F-8: after the import the summary shows what HAPPENED, reconciling with the results line - not the forecast.
+    expect(within(summary()).getByTestId('summary-actual')).toHaveTextContent('4 rows = 2 imported + 1 failed + 1 not sent');
+    expect(within(summary()).queryByTestId('import-row-counts')).not.toBeInTheDocument();
     expect(screen.getByTestId('results-reconciliation')).toHaveTextContent(
       '4 rows in the file = 2 imported + 1 failed + 1 not sent',
     );
