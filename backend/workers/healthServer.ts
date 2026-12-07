@@ -7,8 +7,14 @@
 import http from 'http';
 import { renderPrometheusText, PROMETHEUS_CONTENT_TYPE } from '../observability';
 import { constantTimeEqual } from '../security/constantTimeEqual';
+import { processHealthStatus, readProcessHealth } from '../services/browserRuntime/processHealth';
 
 let _startedAt = Date.now();
+
+/** C10: the browser-runtime process health as one word for /health; never throws. */
+function browserRuntimeStatus(): 'ok' | 'pressure' | 'unknown' {
+  try { return processHealthStatus(readProcessHealth()); } catch { return 'unknown'; }
+}
 
 /**
  * Same token contract as pages/api/observability/metrics.ts — a Bearer token
@@ -152,6 +158,8 @@ export function startHealthServer(port = 8080): http.Server {
         status: 'ok',
         uptime: Math.floor((Date.now() - _startedAt) / 1000),
         cron_status: _cronStatus,
+        // C10: one coarse word (ok | pressure | unknown) - never counts, pids or paths on this PUBLIC port
+        browser_runtime: browserRuntimeStatus(),
         ts:     Date.now(),
       }));
     } else {

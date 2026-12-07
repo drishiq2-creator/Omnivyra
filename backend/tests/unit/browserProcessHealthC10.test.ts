@@ -1,0 +1,127 @@
+/**
+ * C10: the process-health guard (browserRuntime/processHealth) and its use in launchBrowser. A /proc + cgroup FIXTURE
+ * on disk (temp dir); no real Chromium. Over the threshold -> the launch is REFUSED (BROWSER_RUNTIME_REFUSED, not
+ * attempted); CONTROL: under it -> the launch happens. Unreadable values never refuse (no evidence of pressure).
+ */
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import {
+  countZombies, processHealthRefusal, processHealthStatus, readProcessHealth, PIDS_REFUSE_RATIO, ZOMBIE_REFUSE_COUNT,
+} from '../../services/browserRuntime/processHealth';
+import {
+  __setBrowserRuntimeEnvForTests, __setProcessHealthReaderForTests, isBrowserRuntimeRefused, launchBrowser, releaseBrowserResources,
+} from '../../services/browserRuntime/browserLauncher';
+
+let root: string;
+const proc = () => path.join(root, 'proc');
+const cg = () => path.join(root, 'cgroup');
+function fixture(opts: { zombies: number; running: number; pidsCurrent?: string; pidsMax?: string; v1?: boolean }) {
+  fs.mkdirSync(proc(), { recursive: true });
+  let pid = 100;
+  const add = (state: string, comm: string) => {
+    const d = path.join(proc(), String(pid++));
+    fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, 'stat'), `${pid} (${comm}) ${state} 1 1 1 0 -1`);
+  };
+  for (let i = 0; i < opts.zombies; i += 1) add('Z', 'chrome (zygote)');            // comm with a space and parens
+  for (let i = 0; i < opts.running; i += 1) add('S', 'node');
+  fs.mkdirSync(path.join(proc(), 'self'), { recursive: true });                       // non-numeric entries ignored
+  const dir = opts.v1 ? path.join(cg(), 'pids') : cg();
+  fs.mkdirSync(dir, { recursive: true });
+  if (opts.pidsCurrent !== undefined) fs.writeFileSync(path.join(dir, 'pids.current'), `${opts.pidsCurrent}\n`);
+  if (opts.pidsMax !== undefined) fs.writeFileSync(path.join(dir, 'pids.max'), `${opts.pidsMax}\n`);
+}
+beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'c10-')); });
+afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); __setProcessHealthReaderForTests(null); __setBrowserRuntimeEnvForTests(null); });
+
+describe('C10: reading /proc and the pids cgroup', () => {
+  it('counts zombies by the state after the comm (a comm with spaces / parens is handled)', () => {
+    fixture({ zombies: 3, running: 4 });
+    expect(countZombies(proc())).toBe(3);
+  });
+  it('cgroup v2 and v1 pids files; "max" (no limit) is null', () => {
+    fixture({ zombies: 0, running: 1, pidsCurrent: '120', pidsMax: '1000' });
+    expect(readProcessHealth({ procRoot: proc(), cgroupRoot: cg() })).toEqual({ zombies: 0, pidsCurrent: 120, pidsMax: 1000 });
+    fs.rmSync(root, { recursive: true, force: true }); root = fs.mkdtempSync(path.join(os.tmpdir(), 'c10-'));
+    fixture({ zombies: 0, running: 1, pidsCurrent: '7', pidsMax: 'max', v1: true });
+    expect(readProcessHealth({ procRoot: proc(), cgroupRoot: cg() })).toEqual({ zombies: 0, pidsCurrent: 7, pidsMax: null });
+  });
+  it('nothing readable -> all null, status unknown, NO refusal', () => {
+    const h = readProcessHealth({ procRoot: path.join(root, 'nope'), cgroupRoot: path.join(root, 'nope') });
+    expect(h).toEqual({ zombies: null, pidsCurrent: null, pidsMax: null });
+    expect(processHealthRefusal(h)).toBeNull();
+    expect(processHealthStatus(h)).toBe('unknown');
+  });
+});
+
+describe('C10: the thresholds (pure)', () => {
+  const max = 1000;
+  it(`pids at ${PIDS_REFUSE_RATIO * 100}% of max -> refused; CONTROL: one below -> allowed`, () => {
+    expect(processHealthRefusal({ zombies: 0, pidsCurrent: Math.floor(max * PIDS_REFUSE_RATIO), pidsMax: max })).toBe('process_health:pids_pressure');
+    expect(processHealthRefusal({ zombies: 0, pidsCurrent: Math.floor(max * PIDS_REFUSE_RATIO) - 1, pidsMax: max })).toBeNull();
+  });
+  it(`${ZOMBIE_REFUSE_COUNT} zombies -> refused; CONTROL: one fewer -> allowed`, () => {
+    expect(processHealthRefusal({ zombies: ZOMBIE_REFUSE_COUNT, pidsCurrent: null, pidsMax: null })).toBe('process_health:zombies');
+    expect(processHealthRefusal({ zombies: ZOMBIE_REFUSE_COUNT - 1, pidsCurrent: null, pidsMax: null })).toBeNull();
+    expect(processHealthStatus({ zombies: ZOMBIE_REFUSE_COUNT, pidsCurrent: null, pidsMax: null })).toBe('pressure');
+  });
+});
+
+describe('C10: launchBrowser refuses under pressure (not attempted); CONTROL: launches under the threshold', () => {
+  const pw = () => {
+    const launch = jest.fn(async () => ({ close: jest.fn(async () => undefined), on: () => undefined }));
+    return { launch, playwright: { chromium: { launch } } };
+  };
+  beforeEach(() => __setBrowserRuntimeEnvForTests({ OMNIVYRA_BROWSER_RUNTIME: 'worker' } as never));
+
+  it('the /proc fixture over the zombie threshold -> BROWSER_RUNTIME_REFUSED, Chromium never launched', async () => {
+    fixture({ zombies: ZOMBIE_REFUSE_COUNT, running: 2, pidsCurrent: '10', pidsMax: '1000' });
+    __setProcessHealthReaderForTests(() => readProcessHealth({ procRoot: proc(), cgroupRoot: cg() }));
+    const p = pw();
+    const err = await launchBrowser({ purpose: 'salesnav-reader', playwright: p.playwright as never }).catch((e) => e);
+    expect(isBrowserRuntimeRefused(err)).toBe(true);
+    expect(String(err.message)).toContain('process_health:zombies');
+    expect(p.launch).not.toHaveBeenCalled();
+  });
+  it('pids pressure -> refused', async () => {
+    fixture({ zombies: 0, running: 2, pidsCurrent: '900', pidsMax: '1000' });
+    __setProcessHealthReaderForTests(() => readProcessHealth({ procRoot: proc(), cgroupRoot: cg() }));
+    const p = pw();
+    expect(isBrowserRuntimeRefused(await launchBrowser({ purpose: 'salesnav-reader', playwright: p.playwright as never }).catch((e) => e))).toBe(true);
+    expect(p.launch).not.toHaveBeenCalled();
+  });
+  it('CONTROL: under both thresholds -> Chromium is launched', async () => {
+    fixture({ zombies: 2, running: 2, pidsCurrent: '100', pidsMax: '1000' });
+    __setProcessHealthReaderForTests(() => readProcessHealth({ procRoot: proc(), cgroupRoot: cg() }));
+    const p = pw();
+    const b = await launchBrowser({ purpose: 'salesnav-reader', playwright: p.playwright as never });
+    expect(p.launch).toHaveBeenCalledTimes(1);
+    await releaseBrowserResources({ browser: b });
+  });
+  it('a reader that THROWS never refuses (no evidence) and never breaks the launch', async () => {
+    __setProcessHealthReaderForTests(() => { throw new Error('boom'); });
+    const p = pw();
+    const b = await launchBrowser({ purpose: 'salesnav-reader', playwright: p.playwright as never });
+    expect(p.launch).toHaveBeenCalledTimes(1);
+    await releaseBrowserResources({ browser: b });
+  });
+});
+
+describe('C10: /health carries the process health as ONE word (public port: no numbers, no paths)', () => {
+  it('browser_runtime is ok | pressure | unknown', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { startHealthServer } = require('../../workers/healthServer');
+    const server = startHealthServer(0);
+    await new Promise<void>((r) => server.once('listening', () => r()));
+    const port = (server.address() as { port: number }).port;
+    const body = await new Promise<any>((resolve, reject) => {
+      require('http').get(`http://127.0.0.1:${port}/health`, (res: any) => {
+        let s = ''; res.on('data', (c: string) => { s += c; }); res.on('end', () => resolve(JSON.parse(s)));
+      }).on('error', reject);
+    });
+    await new Promise<void>((r) => server.close(() => r()));
+    expect(['ok', 'pressure', 'unknown']).toContain(body.browser_runtime);
+    expect(Object.keys(body).sort()).toEqual(['browser_runtime', 'cron_status', 'status', 'ts', 'uptime']);
+  });
+});

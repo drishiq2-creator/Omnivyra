@@ -32,6 +32,7 @@ import path from 'path';
 import type { Browser } from 'playwright';
 import { BROWSER_RUNTIME_REFUSED, browserRuntimeDecision } from './browserRuntimeEnv';
 import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';
+import { processHealthRefusal, readProcessHealth, type ProcessHealth } from './processHealth';
 
 /**
  * Chromium switches for the worker container. Each candidate was evaluated:
@@ -189,6 +190,15 @@ export async function launchBrowser(opts: LaunchBrowserOptions): Promise<Browser
   const decision = browserLaunchDecision();
   if (decision.allowed !== true) {
     throw new BrowserRuntimeRefusedError((decision as { reason: string }).reason, opts.purpose);
+  }
+  // C10: refuse (NOT attempted) under process pressure - pids near the cgroup limit or a pile of zombies - so a
+  // recurrence of the 2026-11-27 crash-loop is a visible, recoverable "engine unavailable", not a silent crash.
+  // Only positive evidence refuses; an unreadable /proc or cgroup never does (processHealth.ts).
+  let pressure: string | null = null;
+  try { pressure = processHealthRefusal((processHealthReaderForTests ?? readProcessHealth)()); } catch { pressure = null; }
+  if (pressure) {
+    console.warn(`[browserRuntime] launch refused: ${pressure} (purpose=${opts.purpose}, open=${registry.size})`);
+    throw new BrowserRuntimeRefusedError(pressure, opts.purpose);
   }
   const pw = opts.playwright ?? (await importPlaywright());
   const chromium = pw?.chromium;
@@ -354,6 +364,12 @@ export async function releaseBrowserResources(
 }
 
 /** Test-only: replace the runtime env the gate reads (null restores process.env). */
+let processHealthReaderForTests: (() => ProcessHealth) | null = null;
+/** Tests only (C10): the process-health reader launchBrowser consults (null = the real /proc + cgroup read). */
+export function __setProcessHealthReaderForTests(fn: (() => ProcessHealth) | null): void {
+  processHealthReaderForTests = fn;
+}
+
 export function __setBrowserRuntimeEnvForTests(env: Record<string, string | undefined> | null): void {
   envOverrideForTests = env;
 }
