@@ -33,6 +33,7 @@ import type { Browser } from 'playwright';
 import { BROWSER_RUNTIME_REFUSED, browserRuntimeDecision } from './browserRuntimeEnv';
 import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';
 import { processHealthRefusal, readProcessHealth, type ProcessHealth } from './processHealth';
+import { settleWithin, type Settled } from './settleWithin';
 import { scrubbedBrowserEnv } from '../browserSecurity/launchBaseline';
 
 /**
@@ -280,16 +281,6 @@ function forceKill(entry: OpenBrowser): number {
   return killed;
 }
 
-type Settled = 'ok' | 'timeout' | 'error';
-function settleWithin(work: () => Promise<unknown>, ms: number): Promise<Settled> {
-  return new Promise<Settled>((resolve) => {
-    const timer = setTimeout(() => resolve('timeout'), ms);
-    if (typeof timer.unref === 'function') timer.unref();
-    Promise.resolve()
-      .then(work)
-      .then(() => { clearTimeout(timer); resolve('ok'); }, () => { clearTimeout(timer); resolve('error'); });
-  });
-}
 
 export type BrowserCloseOutcome = 'closed' | 'force_killed' | 'failed';
 

@@ -1,4 +1,5 @@
 import { launchBrowser, releaseBrowserResources, type PlaywrightLike } from '../browserRuntime/browserLauncher';
+import { settleWithin } from '../browserRuntime/settleWithin';
 import { canonicalMemberId } from '../salesNav/contract';
 import { loadSalesNavReaderScript } from '../rpaWorker/salesNavReaderScript';
 import { observeRpaPageIdentity } from '../rpaWorker/rpaSessionIdentity';
@@ -36,6 +37,12 @@ export const REMOTE_LOGIN_IDLE_MS = 3 * 60_000;
 export const REMOTE_LOGIN_POLL_MS = 2_000;
 export const REMOTE_LOGIN_VIEWPORT = Object.freeze({ width: 1280, height: 800 });
 export const REMOTE_LOGIN_MAX_TEXT = 256;
+/**
+ * B-3: the bound on EACH teardown step (stop screencast, CDP detach, the secure context close, the egress proxy close).
+ * A hung step never keeps finish() from release(): with maxConcurrent 1 that would refuse every later sign-in
+ * (REMOTE_LOGIN_CAPACITY) until a restart. The browser itself is bounded (and force-killed) by releaseBrowserResources.
+ */
+export const REMOTE_LOGIN_CLOSE_STEP_MS = 5_000;
 /** Named keys only (characters arrive as insertText). No modifier other than Shift: no shortcuts. */
 export const REMOTE_LOGIN_KEYS: ReadonlySet<string> = new Set([
   'Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'Shift',
@@ -184,6 +191,8 @@ export interface StartRemoteLoginInput {
   readonly idleMs?: number;
   readonly pollMs?: number;
   readonly navTimeoutMs?: number;
+  /** B-3: per-step teardown bound (default REMOTE_LOGIN_CLOSE_STEP_MS). Tests only. */
+  readonly closeStepMs?: number;
   readonly playwright?: PlaywrightLike;
   /** The process-wide heavy slot (bullmqClient.withHeavyJobSlot): held from before the launch until the end. */
   readonly heavySlot?: <T>(fn: () => Promise<T>) => Promise<T>;
@@ -265,12 +274,15 @@ export async function startRemoteLogin(
   let browser: any = null;
   let handle: SecureContextHandle | null = null;
   let cdp: any = null;
+  // B-3: every step bounded (settleWithin never throws); the browser close is bounded + force-killed by the launcher
+  const stepMs = typeof input.closeStepMs === 'number' && input.closeStepMs > 0 ? input.closeStepMs : REMOTE_LOGIN_CLOSE_STEP_MS;
   const closeBrowser = async () => {
-    try { await cdp?.send?.('Page.stopScreencast'); } catch { /* gone */ }
-    try { await cdp?.detach?.(); } catch { /* gone */ }
-    try { await handle?.close(); } catch { /* bounded below */ }
+    await settleWithin(() => cdp?.send?.('Page.stopScreencast'), stepMs);
+    await settleWithin(() => cdp?.detach?.(), stepMs);
+    // the secure context close is itself 3 bounded steps (detach, page, context): room for all three, then cut
+    await settleWithin(() => handle?.close(), 3 * stepMs);
     try { await releaseBrowserResources({ browser }); } catch { /* never throws */ }
-    try { await secure.egress.close(); } catch { /* gone */ }
+    await settleWithin(() => secure.egress.close(), stepMs);
   };
   try {
     browser = await (input.deps?.launch ?? launchBrowser)({

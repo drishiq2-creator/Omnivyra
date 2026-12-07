@@ -151,6 +151,40 @@ describe('B-3: a hung page/context close must not keep the session (and the proc
     expect(reg.open.size).toBe(0);
   }, BOUND_MS + 8_000);
 
+  it('B-3 (SN Agent C): EVERY teardown step hangs (stopScreencast, cdp.detach, page close, context close) -> still ends within the per-step bounds', async () => {
+    const hang = () => new Promise<never>(() => undefined);
+    const w = world({ pageClose: hang });
+    // the double's context close and CDP detach / stopScreencast are made to hang too
+    const browser = {
+      ...w.d.browser,
+      newContext: async (o?: unknown) => {
+        const c = await w.d.browser.newContext(o);
+        return {
+          ...c,
+          close: hang,
+          newCDPSession: async (p: unknown) => {
+            const cdp = await c.newCDPSession(p);
+            return { ...cdp, send: (m: string, prm?: unknown) => (m === 'Page.stopScreencast' ? hang() : cdp.send(m, prm)), detach: hang };
+          },
+        };
+      },
+    };
+    const reg = createRemoteLoginRegistry(1);
+    const STEP = 50;
+    const r = await startRemoteLogin(w.input({
+      closeStepMs: STEP,
+      deps: { launch: (async () => browser) as never, save: w.save as never, onContext: () => undefined },
+    }), reg);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
+    // 3 hanging steps, each bounded at STEP (the secure context close is ONE bounded step for the session)
+    const t0 = Date.now();
+    void r.handle.close();
+    const out = await within(r.handle.done, 3_000);
+    expect(out.settled).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    expect(reg.open.size).toBe(0);
+  }, 15_000);
+
   it('CONTROL B-3: a page.close() that settles -> the session ends at once and the registry is free', async () => {
     const w = world({ pageClose: async () => undefined });
     const reg = createRemoteLoginRegistry(1);

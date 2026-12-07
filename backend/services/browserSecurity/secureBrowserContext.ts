@@ -1,4 +1,5 @@
 import type { BrowserLaunchProxy } from '../browserRuntime/browserLauncher';
+import { settleWithin } from '../browserRuntime/settleWithin';
 import { startEgressProxy, type EgressProxyHandle, type EgressProxyOptions } from './egressProxy';
 import { createIsolatedEvaluator, type IsolatedEvaluator } from './isolatedPageEval';
 import { SERVER_BYTES_MAX_CHARS, type ServerIdentityBytes } from './serverIdentity';
@@ -66,6 +67,9 @@ export const SECURE_BROWSER_ARGS: readonly string[] = Object.freeze([
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
   '--disable-quic',
 ]);
+
+/** B-3: the bound on each step of SecureContextHandle.close() (cdp detach, page close, context close). */
+export const SECURE_CONTEXT_CLOSE_STEP_MS = 5_000;
 
 /** Start the egress proxy for `purpose` and return the launch options that route every connection through it. */
 export async function secureLaunchOptions(
@@ -266,10 +270,11 @@ export async function createSecureContext(browser: any, opts: CreateSecureContex
     return {
       context, page, target,
       blockedHosts: () => blocked.slice(),
+      // B-3: every step bounded (a hung page / context close never keeps the caller - e.g. the sign-in registry slot)
       async close() {
-        try { await cdp.detach?.(); } catch { /* gone */ }
-        try { await page?.close(); } catch { /* gone */ }
-        try { await context.close(); } catch { /* gone */ }
+        await settleWithin(() => cdp.detach?.(), SECURE_CONTEXT_CLOSE_STEP_MS);
+        await settleWithin(() => page?.close(), SECURE_CONTEXT_CLOSE_STEP_MS);
+        await settleWithin(() => context.close(), SECURE_CONTEXT_CLOSE_STEP_MS);
       },
     };
   } catch (e) {
