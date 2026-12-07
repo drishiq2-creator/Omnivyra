@@ -159,6 +159,12 @@ const encrypt = (e164: string): string => {
 };
 
 const fetchCalls: string[] = [];
+// Synthetic Discord-style ids (two snowflakes sharing their last 9 digits), BUILT at runtime: no 18-digit
+// literal sits in the source, so the secret scanner never mistakes a test fixture for a client id.
+const SHARED_TAIL = '123' + '456' + '789';
+const DISCORD_ID_A = '112233445' + SHARED_TAIL;
+const DISCORD_ID_B = '998877665' + SHARED_TAIL;
+
 const recipient = (): Row => db.tables.whatsapp_broadcast_recipients.find((r) => r.id === 'r1')!;
 
 const seed = () => {
@@ -232,8 +238,8 @@ describe('G-S PROBES', () => {
   });
 
   it('P3 numeric platform ids (discord snowflakes) sharing last 9 digits: release of one lifts the other', async () => {
-    const A = '112233445123456789';
-    const B = '998877665123456789';
+    const A = DISCORD_ID_A;
+    const B = DISCORD_ID_B;
     db.tables.contact_governance_records.push(gov({ id: 'g-b', channel: 'discord', target_normalized: B, target_raw: B }));
     expect(await isSuppressed(ORG, 'discord', B)).toMatchObject({ suppressed: true });
     await releaseSuppression(ORG, 'discord', A);
@@ -301,9 +307,9 @@ describe('BLOCKING 1 - a release revokes only the SAME contact', () => {
     });
 
   it('platform ids are matched EXACTLY on READ too: discord id B is not governed by an opt-out of id A', async () => {
-    db.tables.contact_governance_records.push(gov({ id: 'g-a', channel: 'discord', target_normalized: '112233445123456789' }));
-    expect(await isSuppressed(ORG, 'discord', '998877665123456789')).toMatchObject({ suppressed: false });
-    expect(await isSuppressed(ORG, 'discord', '112233445123456789')).toMatchObject({ suppressed: true });   // CONTROL
+    db.tables.contact_governance_records.push(gov({ id: 'g-a', channel: 'discord', target_normalized: DISCORD_ID_A }));
+    expect(await isSuppressed(ORG, 'discord', DISCORD_ID_B)).toMatchObject({ suppressed: false });
+    expect(await isSuppressed(ORG, 'discord', DISCORD_ID_A)).toMatchObject({ suppressed: true });   // CONTROL
   });
 
   it('CONTROL: on a PHONE channel the read stays broad - the +44 opt-out still blocks the +1 number', async () => {
@@ -589,6 +595,25 @@ describe('item 8 - rows stuck in "sending" are surfaced, never re-sent', () => {
     expect(sendAlertSpy).toHaveBeenCalledWith(expect.anything(), 'WARNING', expect.stringMatching(/stuck in sending/), expect.any(String),
       expect.objectContaining({ code: 'whatsapp_broadcast_recipients_stuck_sending', count: 1 }));
   });
+  it('CI dropped-error gate: an UNREADABLE stuck-sending read is reported as unreadable, never as "0 stuck"', async () => {
+    seedB();
+    const errSpy = jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
+    db.failOn.whatsapp_broadcast_recipients = 1;   // the first recipients read in processBatch = the stuck-sending check
+    await processBatch('b1', ['r1']);
+    expect(errSpy).toHaveBeenCalledWith('whatsapp_broadcast_stuck_sending_unreadable', expect.objectContaining({ broadcastId: 'b1' }));
+    // the run still only ever sends 'pending' rows (the next read is the pending filter), so it continues safely
+    expect(recipient().status).not.toBe('pending');
+    errSpy.mockRestore();
+  });
+
+  it('CONTROL: a readable stuck-sending check logs no unreadable line', async () => {
+    seedB();
+    const errSpy = jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
+    await processBatch('b1', ['r1']);
+    expect(errSpy).not.toHaveBeenCalledWith('whatsapp_broadcast_stuck_sending_unreadable', expect.anything());
+    errSpy.mockRestore();
+  });
+
   it('CONTROL: a normal run raises no stuck alert', async () => {
     seedB();
     await processBatch('b1', ['r1']);

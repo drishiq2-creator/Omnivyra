@@ -893,18 +893,30 @@ function alertStuckSending(broadcastId: string, companyId: unknown, count: numbe
 }
 
 /** G-S item 8 - surface (never touch) recipients of this job that an earlier run left in 'sending'. */
-async function surfaceStuckSending(broadcastId: string, companyId: unknown, recipientIds: string[]): Promise<number> {
+async function surfaceStuckSending(
+  broadcastId: string,
+  companyId: unknown,
+  recipientIds: string[],
+): Promise<number | 'unreadable'> {
+  // CI dropped-error gate: a read failure is reported as UNREADABLE (its own ERROR line), never as "0 stuck".
+  // The run itself stays safe either way: the next read sends only rows still 'pending'.
+  const unreadable = (cause: string): 'unreadable' => {
+    logger.error('whatsapp_broadcast_stuck_sending_unreadable', { broadcastId, companyId, cause });
+    return 'unreadable';
+  };
+  let res: { data?: unknown; error?: { message?: string } | null } | null | undefined;
   try {
-    const res = await ownedDbTable('whatsapp_broadcast_recipients')
+    res = await ownedDbTable('whatsapp_broadcast_recipients')
       .select('id')
       .in('id', recipientIds)
       .eq('status', 'sending');
-    const n = !res?.error && Array.isArray(res?.data) ? res.data.length : 0;
-    if (n > 0) alertStuckSending(broadcastId, companyId, n, 'claimed_by_an_earlier_run_outcome_unrecorded');
-    return n;
-  } catch {
-    return 0;
+  } catch (err) {
+    return unreadable(err instanceof Error ? err.message : 'read threw');
   }
+  if (res?.error || !Array.isArray(res?.data)) return unreadable(res?.error?.message ?? 'no data');
+  const n = res.data.length;
+  if (n > 0) alertStuckSending(broadcastId, companyId, n, 'claimed_by_an_earlier_run_outcome_unrecorded');
+  return n;
 }
 
 // ── Build message body ────────────────────────────────────────────────────────
