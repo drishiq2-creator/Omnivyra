@@ -16,12 +16,13 @@ import { trackEvent } from '../../../backend/services/telemetry/telemetryDispatc
 import { registerBuiltInLeadSources } from '../../../backend/services/leadIngestion';
 import { CSV_SOURCE } from '../../../backend/services/leadIngestion/adapters/csvAdapter';
 import { findUnsupportedOptOutKey, unsupportedOptOutKeyMessage } from '../../../backend/services/leadIngestion/adapters/manualAdapter';
+import { csvBatchHistoryMetadata, parseCsvImportContext } from '../../../backend/services/leadIngestion/csvImportHistory';
 
 /**
  * PI-P1-W02 — the callable entry point for the CSV / spreadsheet adapter.
  *
  *   POST /api/lead-ingestion/csv?company_id=<uuid>
- *   body: { records: CsvLeadInput[], ingestionRunId?: string }
+ *   body: { records: CsvLeadInput[], ingestionRunId?: string, importContext?: { fileName?, chunkIndex?, chunkCount? } }
  *   →  { source, total, succeeded, failed, outcomes[] }
  *
  *   GET  /api/lead-ingestion/csv?company_id=<uuid>      (read-only availability status)
@@ -279,6 +280,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         // Owner decision Q3: column NAMES the uploader confirmed are not opt-outs. Names only - never a cell value.
         // Present only when the uploader confirmed at least one, so an import without any keeps its exact shape.
         ...(confirmations.columns.length ? { notOptOutConfirmations: confirmations.columns } : {}),
+        // CSV GA §12 (csvImportHistory.ts): the import history is read from THESE events. The sanitised original
+        // file name and chunk position (display metadata from `importContext`, never an ingestion input; malformed
+        // = omitted, never a refusal) and the outcome breakdown - counts only, never a record identity or value.
+        ...csvBatchHistoryMetadata(result.outcomes, parseCsvImportContext(body.importContext)),
       },
     });
 
