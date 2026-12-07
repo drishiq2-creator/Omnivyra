@@ -10,15 +10,23 @@ import { getPlatformLabel } from '@/utils/platformIcons';
 import { ALL_CHIP, chipSlug, type PlatformChipCounts } from '@/lib/engagement/platformChipCounts';
 import { CHIP_ATTENTION_TEXT, type EngagementChip } from '@/lib/engagement/engagementChips';
 
-function countLabel(label: string, messages: number, reactions: number): string {
-  return `${label}: ${messages} message${messages === 1 ? '' : 's'}, ${reactions} reaction${reactions === 1 ? '' : 's'}`;
+function countLabel(label: string, messages: number, reactions: number, lowerBound: boolean): string {
+  const atLeast = lowerBound ? 'at least ' : '';
+  return `${label}: ${atLeast}${messages} message${messages === 1 ? '' : 's'}, ${atLeast}${reactions} reaction${reactions === 1 ? '' : 's'}`;
 }
 
-export function EngagementChipRow({ chips, counts, selected, onSelect }: {
+/** G N-1: a count from a truncated inbox read is a lower bound: "12+". */
+export function formatQueueCount(n: number, lowerBound: boolean): string {
+  return lowerBound ? `${n}+` : String(n);
+}
+
+export function EngagementChipRow({ chips, counts, selected, onSelect, countsAreLowerBound = false }: {
   chips: EngagementChip[];
   counts: PlatformChipCounts;
   selected: string;
   onSelect: (platform: string) => void;
+  /** G N-1: the inbox read hit its 500-thread limit. */
+  countsAreLowerBound?: boolean;
 }) {
   const selectedSlug = selected === ALL_CHIP ? ALL_CHIP : chipSlug(selected);
   const items = [{ slug: ALL_CHIP, attention: null } as EngagementChip, ...chips];
@@ -34,13 +42,13 @@ export function EngagementChipRow({ chips, counts, selected, onSelect }: {
               type="button"
               onClick={() => onSelect(slug)}
               aria-pressed={active}
-              aria-label={countLabel(label, c.messages, c.reactions)}
+              aria-label={countLabel(label, c.messages, c.reactions, countsAreLowerBound)}
               className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium transition ${active ? 'border-slate-900 bg-slate-900 text-white' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`}
             >
               {slug !== ALL_CHIP ? <PlatformIcon platform={slug} size={14} /> : null}
               <span>{label}</span>
               <span data-testid={`chip-count-${slug}`} className={`text-xs ${active ? 'text-slate-200' : 'text-slate-500'}`}>
-                {c.messages} · {c.reactions}
+                {formatQueueCount(c.messages, countsAreLowerBound)} · {formatQueueCount(c.reactions, countsAreLowerBound)}
               </span>
             </button>
             {attention ? (

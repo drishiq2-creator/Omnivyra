@@ -27,6 +27,7 @@ import { buildEngagementChips } from '@/lib/engagement/engagementChips';
 import { engagementSettingsHref, engagementSettingsTarget, SOCIAL_ACCOUNTS_HREF } from '@/lib/engagement/engagementPlatformSettings';
 import { BROWSER_SYNC_SUSPENDED } from '@/lib/engagement/browserSyncSuspension';
 import { InboxSuspendedLine } from '@/components/engagement/inbox/InboxSuspendedLine';
+import { formatQueueCount } from '@/components/engagement/inbox/EngagementChipRow';
 import { useEngagementMessages } from '@/hooks/useEngagementMessages';
 import { useReply } from '@/hooks/useReply';
 import {
@@ -179,7 +180,7 @@ function InboxDashboardComponent({
   // CT gap E-3 / G C-4 / C-5: "signed in" means signed in for THIS company. Computed here so the orchestrator's sync
   // choke point (C-5) and the panels read the same answer. The auto-pair keeps reading the raw extensionAuth.
   const extensionHere = extensionPanelAuth(extensionAuth, organizationId);
-  const { items, loading, error, refresh, patchThread } = useEngagementInbox(organizationId, filters);
+  const { items, loading, error, refresh, patchThread, truncated: inboxTruncated } = useEngagementInbox(organizationId, filters);
   useEffect(() => {
     if (isFirstFilterRender.current) {
       isFirstFilterRender.current = false;
@@ -702,6 +703,7 @@ function InboxDashboardComponent({
         refreshDisabled={loading || countsLoading || workQueueLoading}
         onRefresh={handleRefresh}
         settingsHref={settingsHref}
+        countsAreLowerBound={inboxTruncated}
       />
 
       <div className="shrink-0 border-b border-slate-200 bg-white md:hidden">
@@ -760,7 +762,7 @@ function InboxDashboardComponent({
               >
                 <span>Messages</span>
                 <span className={`rounded-full px-2 py-0.5 text-xs ${activeQueueFilter !== 'People Reacted' ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                  {actionableThreads}
+                  <span data-testid="queue-badge-messages">{formatQueueCount(actionableThreads, inboxTruncated)}</span>
                 </span>
               </button>
               <button
@@ -771,7 +773,7 @@ function InboxDashboardComponent({
               >
                 <span>Reactions</span>
                 <span className={`rounded-full px-2 py-0.5 text-xs ${activeQueueFilter === 'People Reacted' ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                  {peopleReactedCount}
+                  <span data-testid="queue-badge-reactions">{formatQueueCount(peopleReactedCount, inboxTruncated)}</span>
                 </span>
               </button>
             </div>

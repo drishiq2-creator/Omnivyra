@@ -39,10 +39,10 @@ jest.mock('@/hooks/useWorkQueue', () => ({ useWorkQueue: () => ({ workQueue: [],
 
 const integ: { value: any } = { value: null };
 jest.mock('@/hooks/useCompanyIntegrations', () => ({ useCompanyIntegrations: () => integ.value }));
-const inbox: { items: any[]; error: string | null } = { items: [], error: null };
+const inbox: { items: any[]; error: string | null; truncated: boolean } = { items: [], error: null, truncated: false };
 jest.mock('@/hooks/useEngagementInbox', () => {
   const R = jest.requireActual('react');
-  return { useEngagementInbox: () => { const items = R.useMemo(() => inbox.items, []); return { items, loading: false, error: inbox.error, refresh: jest.fn(), patchThread: jest.fn() }; } };
+  return { useEngagementInbox: () => { const items = R.useMemo(() => inbox.items, []); return { items, loading: false, error: inbox.error, truncated: inbox.truncated, refresh: jest.fn(), patchThread: jest.fn() }; } };
 });
 jest.mock('@/hooks/useEngagementMessages', () => ({ useEngagementMessages: () => ({ messages: [], loading: false, refresh: jest.fn() }) }));
 jest.mock('@/hooks/useReply', () => ({ useReply: () => ({ executeReply: jest.fn(), retryQueuedDelivery: jest.fn() }) }));
@@ -96,6 +96,7 @@ beforeEach(() => {
   integ.value = ready(['linkedin', 'x', 'pinterest']);
   inbox.items = [t(1, 'linkedin', 'direct_message'), t(2, 'linkedin', 'comment'), t(3, 'x', 'mention'), t(4, 'linkedin', 'direct_message')];
   inbox.error = null;
+  inbox.truncated = false;
   bridge.auth = { isAuthenticated: true, orgId: ORG };
   bridge.error = null;
   bridge.blockers = [];
@@ -243,6 +244,24 @@ describe('C8: the clean /engagement view', () => {
       integ.value = ready(['facebook', 'x']);
       render(<InboxDashboard organizationId={ORG} />);
       expect(gear()).toHaveAttribute('href', '/settings/integrations/x');
+    });
+  });
+
+  describe('G N-1: counts are lower bounds when the inbox read hit its 500-thread limit', () => {
+    it('truncated: chips and the Messages / Reactions badges show "+"', () => {
+      inbox.truncated = true;
+      render(<InboxDashboard organizationId={ORG} />);
+      expect(screen.getByTestId('chip-count-all')).toHaveTextContent('2+ · 2+');
+      expect(screen.getByTestId('chip-count-linkedin')).toHaveTextContent('2+ · 1+');
+      expect(screen.getByRole('button', { name: /^All: at least 2 messages, at least 2 reactions/ })).toBeInTheDocument();
+      expect(screen.getByTestId('queue-badge-messages')).toHaveTextContent('2+');
+      expect(screen.getByTestId('queue-badge-reactions')).toHaveTextContent('2+');
+    });
+    it('CONTROL: not truncated: exact numbers, no "+"', () => {
+      render(<InboxDashboard organizationId={ORG} />);
+      expect(screen.getByTestId('chip-count-all')).toHaveTextContent(/^2 · 2$/);
+      expect(screen.getByTestId('queue-badge-messages')).toHaveTextContent(/^2$/);
+      expect(screen.getByTestId('queue-badge-reactions')).toHaveTextContent(/^2$/);
     });
   });
 });

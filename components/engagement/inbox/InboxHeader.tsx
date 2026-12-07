@@ -24,6 +24,8 @@ export interface InboxHeaderProps {
   onRefresh: () => void;
   /** Owner 2026-12-07: the settings gear next to refresh (engagementSettingsTarget). */
   settingsHref: string;
+  /** G N-1: the inbox read hit its limit; the chip counts are lower bounds. */
+  countsAreLowerBound?: boolean;
 }
 
 export const InboxHeader = React.memo(function InboxHeader({
@@ -36,6 +38,7 @@ export const InboxHeader = React.memo(function InboxHeader({
   refreshDisabled,
   onRefresh,
   settingsHref,
+  countsAreLowerBound = false,
 }: InboxHeaderProps) {
   return (
     <header className="shrink-0 border-b border-slate-200 bg-white px-4 py-3">
@@ -81,7 +84,7 @@ export const InboxHeader = React.memo(function InboxHeader({
       ) : null}
 
       <div className="mt-3">
-        <EngagementChipRow chips={chips} counts={counts} selected={selectedPlatform} onSelect={onSelectPlatform} />
+        <EngagementChipRow chips={chips} counts={counts} selected={selectedPlatform} onSelect={onSelectPlatform} countsAreLowerBound={countsAreLowerBound} />
       </div>
     </header>
   );
