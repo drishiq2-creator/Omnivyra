@@ -32,8 +32,10 @@ const STATUS_TEXT: Record<Phase, string> = {
   failed: 'The sign-in did not complete. Nothing was saved.',
 };
 
-export default function ServerSignInPanel({ companyId, webSocketImpl }: {
+export default function ServerSignInPanel({ companyId, isCompanyAdmin, webSocketImpl }: {
   companyId: string;
+  /** Owner 2026-12-07: only a Company Admin may start a sign-in (display only; the token route re-checks the role). */
+  isCompanyAdmin: boolean;
   /** Tests only. */
   webSocketImpl?: typeof WebSocket;
 }) {
@@ -41,6 +43,7 @@ export default function ServerSignInPanel({ companyId, webSocketImpl }: {
   const [phase, setPhase] = useState<Phase>('idle');
   const [code, setCode] = useState<string | null>(null);
   const [frames, setFrames] = useState(0);
+  const [disc, setDisc] = useState<{ state: 'idle' | 'working' | 'done' | 'failed'; text?: string }>({ state: 'idle' });
   const wsRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastMove = useRef(0);
@@ -113,6 +116,24 @@ export default function ServerSignInPanel({ companyId, webSocketImpl }: {
     ws.onclose = () => { if (wsRef.current === ws) { wsRef.current = null; clearCanvas(); setPhase((p) => (p === 'live' || p === 'connecting' ? 'failed' : p)); } };
   };
 
+  // The notice: "You can disconnect it at any time, and it is then deleted". Always offered (whatever the gate says):
+  // the server revokes and deletes the stored Sales Navigator session and closes a live sign-in within ~15 s.
+  const disconnectStored = async () => {
+    disconnect();
+    setDisc({ state: 'working' });
+    try {
+      const r = await apiFetch(`/api/salesnav/remote-login/disconnect?companyId=${encodeURIComponent(companyId)}`, { method: 'POST' });
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) { setDisc({ state: 'failed', text: `Disconnect did not complete (${String(b?.error ?? r.status)}). Try again.` }); return; }
+      setDisc({ state: 'done', text: b?.stored === 'revoked'
+        ? 'Disconnected. The stored LinkedIn session was deleted.'
+        : 'Disconnected. No stored LinkedIn session remained.' });
+      setPhase('idle');
+    } catch {
+      setDisc({ state: 'failed', text: 'Disconnect did not complete. Try again.' });
+    }
+  };
+
   const pos = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
     const x = Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * VIEW.width);
@@ -132,12 +153,22 @@ export default function ServerSignInPanel({ companyId, webSocketImpl }: {
       {gate.state === 'loading' && <p className="text-xs text-gray-500" data-testid="sn-server-signin-checking">Checking whether this is available…</p>}
       {gate.state === 'closed' && <p className="text-xs text-gray-600" data-testid="sn-server-signin-unavailable">Not available for this company yet ({gate.reason}).</p>}
       {gate.state === 'unknown' && <p className="text-xs text-gray-600" data-testid="sn-server-signin-unavailable">Availability could not be checked. Reload to try again.</p>}
-      {gate.state === 'open' && !connected && (
+      {gate.state === 'open' && !connected && !isCompanyAdmin && (
+        <p className="text-xs text-gray-600" data-testid="sn-server-signin-admin-only">Only a Company Admin can connect a LinkedIn account here.</p>
+      )}
+      {gate.state === 'open' && !connected && isCompanyAdmin && (
         <button type="button" data-testid="sn-server-signin-start" onClick={() => { void start(); }}
           className="rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-700">
           Sign in to LinkedIn
         </button>
       )}
+      {gate.state !== 'loading' && (
+        <button type="button" data-testid="sn-server-signin-disconnect-stored" disabled={disc.state === 'working'} onClick={() => { void disconnectStored(); }}
+          className="ml-2 rounded-lg border border-red-300 px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50">
+          Disconnect LinkedIn sign-in
+        </button>
+      )}
+      {disc.text && <p className="text-xs text-gray-700" data-testid="sn-server-signin-disconnect-result">{disc.text}</p>}
       {phase !== 'idle' && <p className="text-xs text-gray-700" data-testid="sn-server-signin-status">{STATUS_TEXT[phase]}{code ? ` (${code})` : ''}</p>}
       {connected && (
         <>

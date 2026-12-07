@@ -18,6 +18,7 @@
  * reader re-checks the member on every page (validateWorkerReadJson -> MEMBER_MISMATCH stop).
  */
 import { canonicalMemberId } from '../salesNav/contract';
+import { EngineNotAttemptedError } from '../salesNav/loop';
 import {
   openSalesNavReaderSession, type OpenSalesNavReaderSessionInput, type OpenSalesNavReaderSessionResult,
   type SalesNavReaderSessionRefusal,
@@ -50,6 +51,30 @@ export interface SalesNavReaderSessionPortDeps {
   readonly wipe?: typeof MarkReauth;
   readonly open?: (input: OpenSalesNavReaderSessionInput) => Promise<OpenSalesNavReaderSessionResult>;
   readonly readerScript?: () => string | null;
+  /**
+   * Disconnect: is the stored session the drive restored still THAT active row? Asked before EVERY page; 'gone' (revoked,
+   * re-authenticated, replaced or deleted) pauses auth_expired/logged_out, not attempted; 'unreadable' is a not-attempted
+   * engine stop (never "still active"). Default: a read of rpa_sessions by the three key columns.
+   */
+  readonly stillActive?: (key: RpaSessionKey, version: { updatedAt: string | null }) => Promise<'active' | 'gone' | 'unreadable'>;
+}
+
+/** The default per-page re-check: same row, still 'active', same version (updated_at) as restored. */
+export async function storedSessionStillActive(
+  key: RpaSessionKey, version: { updatedAt: string | null }, table?: (name: string) => any,
+): Promise<'active' | 'gone' | 'unreadable'> {
+  try {
+    const t = table ?? (await import('../../db/writeOwner')).ownedDbTable;
+    const { data, error } = await t('rpa_sessions').select('session_state, updated_at')
+      .eq('organization_id', key.organizationId).eq('platform', key.platform).eq('provider_account_id', key.providerAccountId)
+      .maybeSingle();
+    if (error) return 'unreadable';
+    const row = data as { session_state?: unknown; updated_at?: unknown } | null;
+    if (!row || row.session_state !== 'active' || !version.updatedAt || row.updated_at !== version.updatedAt) return 'gone';
+    return 'active';
+  } catch {
+    return 'unreadable';
+  }
 }
 
 const readerUrlKind = (k: unknown): 'lead_list' | 'search' | null =>
@@ -101,9 +126,19 @@ export function salesNavReaderSessionPort(deps: SalesNavReaderSessionPortDeps = 
         return { ok: false, code: READER_REFUSAL_TO_FAILURE[code] ?? 'launch_failed' };
       }
       const s = r;
+      const stillActive = deps.stillActive ?? ((k: RpaSessionKey, v: { updatedAt: string | null }) => storedSessionStillActive(k, v));
+      const version = restored.version;
+      // Disconnect: a drive stops at its NEXT page once the stored session was revoked (or replaced) - nothing more is read
+      const readPage: typeof s.readPage = async (cmd) => {
+        let st: 'active' | 'gone' | 'unreadable';
+        try { st = await stillActive(key, version); } catch { st = 'unreadable'; }
+        if (st === 'gone') return { engineStop: 'pause', status: 'auth_expired', code: 'logged_out', pageDisposition: 'not_attempted' };
+        if (st !== 'active') throw new EngineNotAttemptedError('engine_offline');
+        return s.readPage(cmd);
+      };
       return {
         ok: true,
-        session: { readPage: s.readPage, observedMemberId: member, readerVersion: s.readerVersion, close: () => s.close() },
+        session: { readPage, observedMemberId: member, readerVersion: s.readerVersion, close: () => s.close() },
       };
     },
   };

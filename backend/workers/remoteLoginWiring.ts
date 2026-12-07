@@ -3,6 +3,7 @@ import { createRemoteLoginGateway, remoteLoginWsEnabled, type RemoteLoginGateway
 import { salesNavRouteGate } from '../services/salesNav/gate';
 import type { RemoteLoginAuditEvent, RemoteLoginHooks } from '../services/browserSecurity/remoteLoginSession';
 import { recordAuditEvent } from '../services/auditEventService';
+import { ownedDbTable } from '../db/writeOwner';
 import { rpaAuditCompanyId } from '../services/rpaWorker/rpaSessionStore';
 import type { RemoteLoginTokenPayload } from '../services/rpaWorker/rpaAuthTokens';
 import { activeExtensionBinding, bindServerLoginMember, checkServerLoginMember } from '../services/salesNav/memberBinding';
@@ -13,8 +14,9 @@ import type { SalesNavStoreDeps } from '../services/salesNav/store';
  * when remoteLoginWsEnabled() (SALESNAV_REMOTE_LOGIN_WS_ENABLED exactly 'true' on the browser worker; default OFF).
  * Without it no 'upgrade' listener exists and Node closes every upgrade request.
  *
- * While a session is open, the gate is re-checked every 15 s (legal switch, flags, final notice, acknowledgement for
- * transport 'rpa'): a closed gate closes the session (revoke). The heavy slot is held for the session's lifetime.
+ * While a session is open, every 15 s it re-checks the gate (legal switch, flags, final notice, acknowledgement for
+ * transport 'rpa') AND whether a disconnect was requested on the web (audit salesnav_login.revoke_requested): either
+ * closes the WebSocket and the browser (revoke). The heavy slot is held for the session's lifetime.
  */
 /**
  * C7: the member read from LinkedIn's server bytes must agree with the user's existing binding (extension or an
@@ -23,12 +25,49 @@ import type { SalesNavStoreDeps } from '../services/salesNav/store';
 export function hooksForToken(p: RemoteLoginTokenPayload, store: SalesNavStoreDeps = {}): RemoteLoginHooks {
   return {
     audit: loginAuditHook(p),
-    beforeSave: (member) => checkServerLoginMember(p.organization_id, p.user_id, member, activeExtensionBinding, store),
+    beforeSave: async (member) => {
+      // a disconnect requested since this sign-in was minted wins over the save (never save after a revoke request)
+      const revoked = await revokeRequestedSince(p, store.table);
+      if (revoked !== false) return { ok: false, code: revoked === true ? 'revoke_requested' : 'revoke_state_unreadable' };
+      return checkServerLoginMember(p.organization_id, p.user_id, member, activeExtensionBinding, store);
+    },
     afterSave: async (member) => {
       const r = await bindServerLoginMember({ organizationId: p.organization_id, initiatedBy: p.user_id }, member, store);
       if (r.bound !== true) console.warn('[remote-login] binding not recorded', { code: (r as { reason?: string }).reason ?? 'unknown' });
     },
   };
+}
+
+/**
+ * Disconnect (cross-process): has the web route (remoteLoginDisconnect) recorded salesnav_login.revoke_requested for this
+ * company + user since this sign-in's token was minted? Read from audit_events (no new table): true / false /
+ * 'unreadable' (the caller fails closed: an open sign-in is closed, a save is refused).
+ */
+export async function revokeRequestedSince(
+  p: Pick<RemoteLoginTokenPayload, 'organization_id' | 'user_id' | 'issued_at'>, table?: (name: string) => any,
+): Promise<boolean | 'unreadable'> {
+  try {
+    const since = new Date(Number(p.issued_at) - 1_000).toISOString();
+    const { data, error } = await (table ?? ownedDbTable)('audit_events')
+      .select('metadata, created_at')
+      .eq('action', 'salesnav_login.revoke_requested')
+      .eq('resource_id', p.user_id)
+      .gte('created_at', since)
+      .limit(50);
+    if (error || !Array.isArray(data)) return 'unreadable';
+    return (data as Array<{ metadata?: { organization_id?: unknown } }>).some((r) => r?.metadata?.organization_id === p.organization_id);
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/** The 15 s re-check of an open sign-in: the RPA gate still open AND no disconnect requested since it started. */
+export async function stillAllowedFor(
+  p: RemoteLoginTokenPayload,
+  deps: { gate?: typeof salesNavRouteGate; table?: (name: string) => any } = {},
+): Promise<boolean> {
+  if ((await revokeRequestedSince(p, deps.table)) !== false) return false;
+  return (await (deps.gate ?? salesNavRouteGate)({ organizationId: p.organization_id, initiatedBy: p.user_id }, 'rpa')).allowed === true;
 }
 
 /**
@@ -65,7 +104,7 @@ export function mountRemoteLoginGateway(
   if (!remoteLoginWsEnabled(env)) return null;
   const gateway = createRemoteLoginGateway({
     env,
-    stillAllowed: async (p) => (await salesNavRouteGate({ organizationId: p.organization_id, initiatedBy: p.user_id }, 'rpa')).allowed === true,
+    stillAllowed: (p) => stillAllowedFor(p),
     hooksFor: (p) => hooksForToken(p),
     startOptions: heavySlot ? { heavySlot } : {},
   });

@@ -112,7 +112,9 @@ describe('W2 reader session: E\'s opener behind A\'s port', () => {
     const r = await openFor('people_search', `urn:li:fsd_profile:${MEMBER}`);
     expect(restore).toHaveBeenCalledWith(KEY);
     expect(openE).toHaveBeenCalledWith({ actingMemberUrn: `urn:li:fsd_profile:${MEMBER}`, urlKind: 'search', storageState: STATE });
-    expect(r).toMatchObject({ ok: true, session: { readPage, observedMemberId: MEMBER, readerVersion: 'v-reader' } });
+    // disconnect: E's readPage is wrapped by the per-page stored-session re-check (salesNavReaderSessionRevokedMidDrive.test.ts)
+    expect(r).toMatchObject({ ok: true, session: { observedMemberId: MEMBER, readerVersion: 'v-reader' } });
+    expect(typeof r.session.readPage).toBe('function');
     await r.session.close();
     expect(close).toHaveBeenCalledTimes(1);
     expect(wipe).not.toHaveBeenCalled();

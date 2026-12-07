@@ -97,7 +97,10 @@ describe('C7: the worker wiring hooks the binding around the save', () => {
   it('beforeSave refuses a mismatching member; afterSave binds (transport rpa)', async () => {
     const db = fakeDb();
     await bindSalesNavMember(ctx(), 'extension', M2, { table: db.table });
-    const hooks = hooksForToken({ organization_id: ORG, user_id: U } as never, { table: db.table });
+    // the disconnect signal (audit_events) is read first: none recorded here
+    const noRevokes = () => { const q: any = { select: () => q, eq: () => q, gte: () => q, limit: async () => ({ data: [], error: null }) }; return q; };
+    const table = (n: string) => (n === 'audit_events' ? noRevokes() : db.table(n));
+    const hooks = hooksForToken({ organization_id: ORG, user_id: U, issued_at: Date.now() } as never, { table });
     expect(await hooks.beforeSave!(M1)).toEqual({ ok: false, code: 'member_mismatch' });
     expect(await hooks.beforeSave!(M2)).toEqual({ ok: true });                       // control
     await hooks.afterSave!(M2);

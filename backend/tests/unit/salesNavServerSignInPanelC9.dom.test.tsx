@@ -42,30 +42,30 @@ describe('C9: the server sign-in panel', () => {
   it('default OFF: nothing renders when the switch is not exactly "true"', async () => {
     process.env.NEXT_PUBLIC_SALESNAV_SERVER_LOGIN_ENABLED = 'TRUE';
     routes({ allowed: true, reason: 'cleared' });
-    const { container } = render(<ServerSignInPanel companyId={COMPANY} webSocketImpl={FakeWs as never} />);
+    const { container } = render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
     await act(async () => { await Promise.resolve(); });
     expect(container).toBeEmptyDOMElement();
   });
   it('a CLOSED gate hides the button and says why; CONTROL: an open gate shows it', async () => {
     routes({ allowed: false, reason: 'legal_not_cleared' });
-    const { unmount } = render(<ServerSignInPanel companyId={COMPANY} webSocketImpl={FakeWs as never} />);
+    const { unmount } = render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
     expect(await screen.findByTestId('sn-server-signin-unavailable')).toHaveTextContent('legal_not_cleared');
     expect(screen.queryByTestId('sn-server-signin-start')).toBeNull();
     expect(mockApiFetch).toHaveBeenCalledWith(`/api/salesnav/setup?companyId=${COMPANY}&transport=rpa`, undefined);
     unmount();
     routes({ allowed: true, reason: 'cleared' });
-    render(<ServerSignInPanel companyId={COMPANY} webSocketImpl={FakeWs as never} />);
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
     expect(await screen.findByTestId('sn-server-signin-start')).toBeInTheDocument();
   });
   it('an unreadable gate hides the button too (never "available")', async () => {
     routes(null);
-    render(<ServerSignInPanel companyId={COMPANY} webSocketImpl={FakeWs as never} />);
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
     expect(await screen.findByTestId('sn-server-signin-unavailable')).toBeInTheDocument();
     expect(screen.queryByTestId('sn-server-signin-start')).toBeNull();
   });
   it('start: token minted, socket opened with [protocol, token] (never in the URL); input is whitelisted messages; disconnect closes the socket and CLEARS the canvas', async () => {
     routes({ allowed: true, reason: 'cleared' });
-    render(<ServerSignInPanel companyId={COMPANY} webSocketImpl={FakeWs as never} />);
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
     fireEvent.click(await screen.findByTestId('sn-server-signin-start'));
     await waitFor(() => expect(FakeWs.last).not.toBeNull());
     const ws = FakeWs.last!;
@@ -91,7 +91,7 @@ describe('C9: the server sign-in panel', () => {
   });
   it('a refused token (e.g. GATE_CLOSED) -> failed, no socket opened', async () => {
     routes({ allowed: true, reason: 'cleared' }, { status: 403, body: { error: 'GATE_CLOSED', reason: 'ack_missing' } });
-    render(<ServerSignInPanel companyId={COMPANY} webSocketImpl={FakeWs as never} />);
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
     fireEvent.click(await screen.findByTestId('sn-server-signin-start'));
     await waitFor(() => expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('Nothing was saved'));
     expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('GATE_CLOSED');
@@ -99,7 +99,7 @@ describe('C9: the server sign-in panel', () => {
   });
   it('the worker reports succeeded -> the canvas is cleared and "Connected" is shown', async () => {
     routes({ allowed: true, reason: 'cleared' });
-    render(<ServerSignInPanel companyId={COMPANY} webSocketImpl={FakeWs as never} />);
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
     fireEvent.click(await screen.findByTestId('sn-server-signin-start'));
     await waitFor(() => expect(FakeWs.last).not.toBeNull());
     act(() => FakeWs.last!.open());
@@ -116,5 +116,34 @@ describe('C9: the settings page shows the section only when the switch is on', (
     const { isServerSignInUiEnabled } = require('../../../components/prospects/salesnav/settings/ServerSignInPanel');
     expect(isServerSignInUiEnabled('true')).toBe(true);
     for (const v of ['', 'TRUE', '1', ' true', 'false']) expect(isServerSignInUiEnabled(v)).toBe(false);
+  });
+});
+
+describe('owner 2026-12-07: sign-in is Company Admin only; disconnect is always offered', () => {
+  it('a NON-admin (e.g. Content Publisher) sees no sign-in button even with the gate open; CONTROL: an admin does (other tests)', async () => {
+    routes({ allowed: true, reason: 'cleared' });
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin={false} webSocketImpl={FakeWs as never} />);
+    expect(await screen.findByTestId('sn-server-signin-admin-only')).toBeInTheDocument();
+    expect(screen.queryByTestId('sn-server-signin-start')).toBeNull();
+  });
+  it('"Disconnect LinkedIn sign-in" is offered even with a CLOSED gate, posts the disconnect and reports the deletion', async () => {
+    mockApiFetch.mockImplementation(async (u: string) => {
+      if (u.startsWith('/api/salesnav/setup')) return json(200, { gate: { allowed: false, reason: 'legal_not_cleared' } });
+      if (u.startsWith('/api/salesnav/remote-login/disconnect')) return json(200, { live_revoke_requested: true, stored: 'revoked', credentials_deleted: true });
+      throw new Error(`unexpected ${u}`);
+    });
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin={false} webSocketImpl={FakeWs as never} />);
+    fireEvent.click(await screen.findByTestId('sn-server-signin-disconnect-stored'));
+    await waitFor(() => expect(screen.getByTestId('sn-server-signin-disconnect-result')).toHaveTextContent('stored LinkedIn session was deleted'));
+    expect(mockApiFetch).toHaveBeenCalledWith(`/api/salesnav/remote-login/disconnect?companyId=${COMPANY}`, { method: 'POST' });
+  });
+  it('a failed disconnect says so (never "deleted")', async () => {
+    mockApiFetch.mockImplementation(async (u: string) => {
+      if (u.startsWith('/api/salesnav/setup')) return json(200, { gate: { allowed: true, reason: 'cleared' } });
+      return json(503, { error: 'NOT_PROVEN_DELETED' });
+    });
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
+    fireEvent.click(await screen.findByTestId('sn-server-signin-disconnect-stored'));
+    await waitFor(() => expect(screen.getByTestId('sn-server-signin-disconnect-result')).toHaveTextContent('did not complete (NOT_PROVEN_DELETED)'));
   });
 });

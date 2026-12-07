@@ -101,7 +101,7 @@ export default function SalesNavIntegrationSettings({
           RPA gate is open; the token route and the worker re-check everything */}
       {isServerSignInUiEnabled() && (
         <Section id="server-signin" title="Secure browser sign-in" testId="sn-settings-server-signin">
-          <ServerSignInPanel companyId={companyId} />
+          <ServerSignInPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
         </Section>
       )}
 

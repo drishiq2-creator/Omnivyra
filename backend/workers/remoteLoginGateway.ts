@@ -96,6 +96,8 @@ export interface RemoteLoginGatewayDeps {
   readonly registry?: RemoteLoginRegistry;
   /** The gate re-check while a session is open (legal switch, flags, ack, role): false closes the session (revoke). */
   readonly stillAllowed?: (p: RemoteLoginTokenPayload) => Promise<boolean>;
+  /** The re-check interval (default RATE.regateMs, 15 s). Tests only. */
+  readonly regateMs?: number;
   /** C7 / C8 hooks for a session (binding check / bind / audit), built per token. */
   readonly hooksFor?: (p: RemoteLoginTokenPayload) => RemoteLoginHooks;
   readonly startOptions?: Partial<StartRemoteLoginInput>;
@@ -237,7 +239,7 @@ export function createRemoteLoginGateway(deps: RemoteLoginGatewayDeps = {}): Rem
         let ok = false;
         try { ok = (await deps.stillAllowed!(p)) === true; } catch { ok = false; }
         if (!ok) await cleanup('revoked');
-      }, RATE.regateMs);
+      }, deps.regateMs ?? RATE.regateMs);
       if (typeof (regate as any).unref === 'function') (regate as any).unref();
     }
   }

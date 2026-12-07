@@ -263,7 +263,7 @@ export function sealRpaSession(
 }
 
 type OpenResult =
-  | { ok: true; state: PlaywrightStorageState; keyId: string }
+  | { ok: true; state: PlaywrightStorageState; keyId: string; purpose: RpaSessionPurpose | null }
   | { ok: false; reason: RpaSessionReauthReason };
 
 /**
@@ -304,7 +304,8 @@ function openRpaSessionDetailed(
   if (expectedKeyId !== undefined && expectedKeyId !== keyId) return { ok: false, reason: 'key_id_mismatch' };
   const state = parsed.state as PlaywrightStorageState | null | undefined;
   if (!state || typeof state !== 'object' || Array.isArray(state)) return { ok: false, reason: 'undecryptable' };
-  return { ok: true, state, keyId };
+  const sealedPurpose = parsed?.purpose === 'salesnav_read' || parsed?.purpose === 'rpa_linkedin_action' ? parsed.purpose : null;
+  return { ok: true, state, keyId, purpose: sealedPurpose };
 }
 
 const REFUSAL_CODE: Record<RpaSessionReauthReason, string> = {
@@ -335,6 +336,20 @@ export function openRpaSession(envelope: unknown, key: RpaSessionKey): Playwrigh
     return null;
   }
   return r.state;
+}
+
+/**
+ * Disconnect support: the purpose SEALED in a stored envelope for `key` (org / platform / account must match), without
+ * returning any state. 'unscoped' = a legacy seal without a purpose; 'not_envelope' = a marker / plaintext (nothing to
+ * destroy, purpose unknowable); 'unreadable' = does not open under the ring or is bound elsewhere. Never logs.
+ */
+export function storedEnvelopePurpose(
+  envelope: unknown, key: RpaSessionKey,
+): RpaSessionPurpose | 'unscoped' | 'not_envelope' | 'unreadable' {
+  if (!isEncryptedSessionEnvelope(envelope)) return 'not_envelope';
+  const r = openRpaSessionDetailed(envelope, { ...key, purpose: RPA_SESSION_ANY_PURPOSE });
+  if (r.ok === false) return 'unreadable';
+  return r.purpose ?? 'unscoped';
 }
 
 /** Row shape the classifier needs. Only format/alg/ciphertext of storage_state are read. */
