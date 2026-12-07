@@ -75,7 +75,7 @@ const STATUS_PHRASES: ReadonlySet<string> = new Set([
   'do not message', 'do not whatsapp', 'opted out of email', 'opted out of sms', 'opted out of calls',
   'unsubscribed from all', 'unsubscribed from email', 'no marketing consent',
 ]);
-// G-C f5b232c7b 5 + G 9f880df01 items 3 and 5: up to two leading CHANNEL words joined by and / & / , are
+// G-C f5b232c7b 5 + G 9f880df01 items 3 and 5 + G 1ce2a0adb 5: any list of leading CHANNEL words joined by and / & / , is
 // allowed ("Email unsubscribed on 2026-03-01", "Email and SMS opted out via form"); a month counts as a
 // date qualifier only as a WHOLE month name or 3-4 letter abbreviation ("March 2026", "Sept"), never inside
 // a word ('decided', 'market', 'junior'); 'may' only next to a day or year number ("3 May", "May 2026").
@@ -84,7 +84,7 @@ const STATUS_MONTH =
   '\\b(?:january|february|march|april|june|july|august|september|october|november|december|' +
   'jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\\b|\\b\\d{1,2}\\s+may\\b|\\bmay\\s+\\d{1,4}\\b';
 const LEADING_STATUS_WITH_QUALIFIER = new RegExp(
-  `^(?:${STATUS_CHANNEL}(?:\\s*(?:and|&|,)\\s*${STATUS_CHANNEL})?\\s+)?` +
+  `^(?:${STATUS_CHANNEL}(?:\\s*(?:,\\s*and|and|&|,)\\s*${STATUS_CHANNEL})*\\s+)?` +
     '(unsubscri\\w*|unsub(?:bed)?|opted[ -]?out|opt[ -]?out|dnc|blacklisted|blocklisted|suppressed|cleaned|bounced|hard[ -]bounced?)\\b' +
     `.*(\\d{4}-\\d{2}|\\d{1,2}[/.-]\\d{1,2}|\\bvia\\b|\\bon\\b|\\bat\\b|\\bby\\b|${STATUS_MONTH})`,
 );
@@ -152,6 +152,10 @@ export interface ContactPreferenceBlock {
  * a column's non-empty values. A metadata consent heading is refused as consent only when they are the
  * MAJORITY; a minority (a stray 'x' in "Allowed Email Domains") is an overridable block naming them.
  */
+const PLACEHOLDER_VALUES: ReadonlySet<string> = new Set([
+  'n/a', 'na', 'n.a.', 'unknown', 'pending', '-', '--', '—', 'none', 'null', 'tbd', '?',
+]);
+
 function yesNoValuesOf(
   rows: readonly (readonly string[])[],
   index: number,
@@ -161,7 +165,9 @@ function yesNoValuesOf(
   const yesNo: string[] = [];
   for (const row of rows) {
     const v = (row[index] ?? '').trim();
-    if (v === '') continue;
+    // G 1ce2a0adb non-blocking 3: placeholders (N/A, unknown, pending, -, none) are no answer at all and
+    // must not dilute the yes/no majority.
+    if (v === '' || PLACEHOLDER_VALUES.has(v.toLowerCase())) continue;
     filled += 1;
     if (isYesNoLikeValue(v, heading)) yesNo.push(v);
   }
@@ -235,23 +241,16 @@ export function contactPreferenceBlocks(
     let kind = contactPreferenceHeadingKind(heading);
     // G-C f5b232c7b 4 + G 9f880df01 item 2: a metadata-named consent heading ("Consent Status Date") whose
     // values are MOSTLY yes/no answers is consent after all; a minority of yes/no values is overridable.
+    // G 1ce2a0adb BLOCKING: that overridable block is only PENDING here. Every stricter check below
+    // (status values, opt-out word values) runs first and wins; it is pushed only at the very end, when
+    // nothing stricter matched - an overridable reason can never mask a non-overridable one.
+    let strayConsent: string | null = null;
     if (kind === null && isConsentMetadataHeading(heading)) {
       const { filled, yesNo } = yesNoValuesOf(parsed.rows, index, heading);
       if (yesNo.length > 0 && yesNo.length * 2 > filled) {
         kind = 'consent';
       } else if (yesNo.length > 0) {
-        if (!notOptOut.has(heading)) {
-          const stray = [...new Set(yesNo)].slice(0, 3).map((v) => `'${v}'`).join(', ');
-          blocks.push({
-            sourceField: heading,
-            reason: 'consent_values',
-            overridable: true,
-            message:
-              `Column '${heading}' looks like consent details but has yes/no answers (${stray}). If it records ` +
-              'consent, remove it and upload again; otherwise confirm below that it is not consent.',
-          });
-        }
-        return;
+        strayConsent = [...new Set(yesNo)].slice(0, 3).map((v) => `'${v}'`).join(', ');
       }
     }
 
@@ -303,13 +302,17 @@ export function contactPreferenceBlocks(
       // C-1a: free text mentioning an opt-out word - not refused; the tenant
       // maps it, removes it, or confirms it is not an opt-out.
       if (!notOptOut.has(heading)) {
+        // G 1ce2a0adb: one tick must be an INFORMED confirmation of everything it clears - name both.
+        const consentNote = strayConsent
+          ? ` It also looks like consent details with yes/no answers (${strayConsent}); confirming means it records neither opt-outs nor consent.`
+          : '';
         blocks.push({
           sourceField: heading,
           reason: 'word_freetext',
           overridable: true,
           message:
             `Column '${heading}' mentions opt-out words (e.g. '${wordHit}'). If it records opt-outs, convert it to a ` +
-            'yes/no opt-out column and upload again; otherwise confirm below that it is not an opt-out.',
+            'yes/no opt-out column and upload again; otherwise confirm below that it is not an opt-out.' + consentNote,
         });
       }
       return;
@@ -340,6 +343,19 @@ export function contactPreferenceBlocks(
         message:
           `Column '${heading}' holds yes/no values, so it may be an opt-out. Map it to one of: ${FOUR}, ` +
           'remove the column from your file and upload it again, or confirm below that it is not an opt-out.',
+      });
+      return;
+    }
+
+    // G 1ce2a0adb: the pending consent_values block, reached only when no stricter check matched.
+    if (strayConsent !== null && !notOptOut.has(heading)) {
+      blocks.push({
+        sourceField: heading,
+        reason: 'consent_values',
+        overridable: true,
+        message:
+          `Column '${heading}' looks like consent details but has yes/no answers (${strayConsent}). If it records ` +
+          'consent, remove it and upload again; otherwise confirm below that it records neither consent nor opt-outs.',
       });
     }
   });

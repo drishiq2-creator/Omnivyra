@@ -137,7 +137,8 @@ const YES_NO_VALUES: ReadonlySet<string> = new Set(['yes', 'no', 'y', 'n', 'true
 /**
  * G 9f880df01 item 1: for a heading whose metadata is NUMERIC by nature (a version, count, level, source,
  * number or id), a digit is that metadata, never a yes/no answer: 'Consent Version' = 1 and
- * consent_count = 0 pass exactly as before this change. Words (yes / no / true ...) still count.
+ * consent_count = 0 pass. NOTE: this is MORE permissive than main (fd9d548b1), which refused any key with a
+ * consent fragment whatever its value; it follows the owner's C-1b metadata rule. Words (yes / no / true ...) still count.
  */
 const NUMERIC_METADATA_WORDS: ReadonlySet<string> = new Set(['version', 'count', 'level', 'source', 'number', 'id']);
 export function isYesNoLikeValue(value: unknown, heading?: string): boolean {

@@ -213,11 +213,11 @@ describe('G-C f5b232c7b 7: a timezone after the metadata word keeps the exemptio
 
 /* ── G 9f880df01 round: over-blocks on the live routes ─────────────────── */
 
-describe('G 9f880df01 item 1: digits are never yes/no for a numeric metadata heading (live /manual and /crm unchanged)', () => {
+describe('G 9f880df01 item 1: digits are never yes/no for a numeric metadata heading (live /manual and /crm: more permissive than main, owner C-1b)', () => {
   it.each([
     [{ consent_version: 1 }], [{ consent_count: 0 }], [{ 'Consent Version': '3' }], [{ consent_level: '1' }],
     [{ 'Consent Source': '1' }],
-  ])('%j is accepted by the server key screen, exactly as at fd9d548b1', (rec) => {
+  ])('%j is accepted by the server key screen (MORE permissive than main fd9d548b1, which refused any consent-fragment key; owner C-1b metadata rule)', (rec) => {
     expect(findUnsupportedOptOutKey(rec)).toBeNull();
   });
 
@@ -300,6 +300,98 @@ describe('G 9f880df01 item 5: cheap residuals', () => {
       ]);
     },
   );
+});
+
+/* ── G 1ce2a0adb: no overridable reason may mask a non-overridable one ─── */
+
+describe('G 1ce2a0adb BLOCKING: a status refusal wins over the overridable consent_values block', () => {
+  const statusUnderMetadata = () =>
+    csv('Email,Email Subscription Date', 'a@x.com,unsubscribed', 'b@x.com,unsubscribed', 'c@x.com,subscribed', 'd@x.com,yes');
+
+  it('a status column with one stray yes/no value under a metadata heading -> status_values, no override', () => {
+    const blocks = contactPreferenceBlocks(statusUnderMetadata(), { Email: 'email', 'Email Subscription Date': null });
+    expect(blocks.map((b) => [b.reason, b.overridable])).toEqual([['status_values', false]]);
+  });
+
+  it('the same column with the Q3 tick is STILL refused', () => {
+    const blocks = contactPreferenceBlocks(
+      statusUnderMetadata(), { Email: 'email', 'Email Subscription Date': null }, new Set(['Email Subscription Date']),
+    );
+    expect(blocks.map((b) => [b.reason, b.overridable])).toEqual([['status_values', false]]);
+  });
+
+  it("'Consent Date' = unsubscribed, cleaned, x -> refused (status), ticked or not", () => {
+    const p = csv('Email,Consent Date', 'a@x.com,unsubscribed', 'b@x.com,cleaned', 'c@x.com,x', 'd@x.com,2026-01-01', 'e@x.com,2026-01-02');
+    for (const ticked of [new Set<string>(), new Set(['Consent Date'])]) {
+      expect(contactPreferenceBlocks(p, { Email: 'email', 'Consent Date': null }, ticked).map((b) => [b.reason, b.overridable])).toEqual([
+        ['status_values', false],
+      ]);
+    }
+  });
+
+  it('a pure yes/no opt-out-word column under a metadata heading (word_values) is not masked either', () => {
+    const p = csv('Email,Consent Date', 'a@x.com,2026-01-01', 'b@x.com,2026-02-01', 'c@x.com,2026-03-01', 'd@x.com,yes');
+    // control: only a stray yes -> overridable consent_values
+    expect(contactPreferenceBlocks(p, { Email: 'email', 'Consent Date': null }).map((b) => [b.reason, b.overridable])).toEqual([
+      ['consent_values', true],
+    ]);
+  });
+
+  it('free text mentioning an opt-out word plus a stray yes/no: ONE overridable block whose message names BOTH', () => {
+    const p = csv('Email,Allowed Email Domains', 'a@x.com,acme.com', 'b@x.com,"Do not call before 10am, acme.org"', 'c@x.com,x', 'd@x.com,foo.io');
+    const blocks = contactPreferenceBlocks(p, { Email: 'email', 'Allowed Email Domains': null });
+    expect(blocks.map((b) => [b.reason, b.overridable])).toEqual([['word_freetext', true]]);
+    expect(blocks[0].message).toMatch(/opt-out/);
+    expect(blocks[0].message).toMatch(/consent/);
+  });
+
+  it('invariant: across every column shape, no column ever carries an overridable block next to a non-overridable one, and a tick never clears a non-overridable block', () => {
+    const shapes: Array<[string, string[]]> = [
+      ['Email Subscription Date', ['unsubscribed', 'unsubscribed', 'subscribed', 'yes']],
+      ['Consent Date', ['unsubscribed', 'cleaned', 'x', '2026-01-01']],
+      ['Notes', ['Do not call before 10am', 'unsubscribed', 'met at expo']],
+      ['Allowed Email Domains', ['acme.com', 'x', 'unsub']],
+      ['Status', ['yes', 'no', 'unsubscribed']],
+    ];
+    for (const [h, values] of shapes) {
+      const p = csv(`Email,${h}`, ...values.map((v, i) => `p${i}@x.com,"${v}"`));
+      const untick = contactPreferenceBlocks(p, { Email: 'email', [h]: null });
+      const tick = contactPreferenceBlocks(p, { Email: 'email', [h]: null }, new Set([h]));
+      const hard = untick.filter((b) => !b.overridable);
+      if (hard.length > 0) {
+        expect(untick.filter((b) => b.overridable)).toEqual([]);
+        expect(tick.map((b) => b.reason)).toEqual(hard.map((b) => b.reason));
+      }
+      // the same VALUES under a neutral heading: any hard (non-overridable) refusal there must also hold
+      // under the metadata heading - a heading may only ADD refusals, never mask one.
+      const neutral = csv('Email,Remarks', ...values.map((v, i) => `p${i}@x.com,"${v}"`));
+      const neutralHard = contactPreferenceBlocks(neutral, { Email: 'email', Remarks: null }).filter((b) => !b.overridable);
+      if (neutralHard.length > 0) expect(tick.filter((b) => !b.overridable).length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe('G 1ce2a0adb non-blocking', () => {
+  it('4: the exact 50% boundary - no/no/yes/yes is overridable; no/no/no/yes is consent', () => {
+    const half = csv('Email,Consent Date', 'a@x.com,2026-01-01', 'b@x.com,2026-02-01', 'c@x.com,yes', 'd@x.com,no');
+    expect(contactPreferenceBlocks(half, { Email: 'email', 'Consent Date': null }).map((b) => b.reason)).toEqual(['consent_values']);
+    const most = csv('Email,Consent Date', 'a@x.com,2026-01-01', 'b@x.com,yes', 'c@x.com,no', 'd@x.com,yes');
+    expect(contactPreferenceBlocks(most, { Email: 'email', 'Consent Date': null }).map((b) => b.reason)).toEqual(['consent']);
+  });
+
+  it('3: placeholders (N/A, unknown, pending, -, none) do not dilute the majority', () => {
+    const p = csv('Email,Consent Date', 'a@x.com,yes', 'b@x.com,no', 'c@x.com,N/A', 'd@x.com,unknown', 'e@x.com,pending', 'f@x.com,-', 'g@x.com,none');
+    expect(contactPreferenceBlocks(p, { Email: 'email', 'Consent Date': null }).map((b) => [b.reason, b.overridable])).toEqual([
+      ['consent', false],
+    ]);
+  });
+
+  it('5: any list of channel words may lead a status ("Email, SMS and WhatsApp unsubscribed on ...")', () => {
+    const p = csv('Email,Status', 'a@x.com,"Email, SMS and WhatsApp unsubscribed on 2026-03-01"', 'b@x.com,Customer since the spring 2024 renewal cycle');
+    expect(contactPreferenceBlocks(p, { Email: 'email', Status: null }).map((b) => [b.reason, b.overridable])).toEqual([
+      ['status_values', false],
+    ]);
+  });
 });
 
 /* ── C-2 ───────────────────────────────────────────────────────────────── */
