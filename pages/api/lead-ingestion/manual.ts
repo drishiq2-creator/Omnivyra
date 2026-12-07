@@ -167,6 +167,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       source: MANUAL_SOURCE,
       records: records as Array<Record<string, unknown>>,
       ingestionRunId,
+      // CSV GA B-1: the orchestrator re-evaluates THIS route's own gate (same options as above) at batch time.
+      tenantGate: () => resolveProspectImportGate(companyId, { requireSchemaReady: false }),
     });
 
     // ONE durable event per ADMITTED batch — never per record, and never for a

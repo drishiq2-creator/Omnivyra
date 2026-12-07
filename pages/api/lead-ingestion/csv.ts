@@ -262,6 +262,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       source: CSV_SOURCE,
       records: records as Array<Record<string, unknown>>,
       ingestionRunId,
+      // CSV GA B-1: the orchestrator re-evaluates THIS route's gate at batch time (not the per-company
+      // lead_ingestion row alone), so a GA-eligible company ingests and a suspension still stops the batch.
+      tenantGate: () => resolveProspectImportGate(companyId),
       ...(importFile ? { importFile } : {}),
       ...(verified ? { mappingProvenance: { person: verified.person, account: verified.account } } : {}),
     });
