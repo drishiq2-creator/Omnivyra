@@ -324,6 +324,25 @@ describe('the GA gate (PROSPECT_IMPORT_AVAILABILITY=general) - order and fail-cl
       .toEqual({ allowed: false, reason: 'not_entitled:r' });
   });
 
+  // CSV GA G1 item (4): PRECEDENCE PIN - an explicit ENABLED prospect_import row (the Super Admin's per-tenant
+  // grant) beats a plan OVERRIDE of 0. Tenant grant is decided first; the plan model is consulted only when the
+  // tenant has no row. Documented in prospectImportGate.ts / prospectImportEntitlement.ts headers.
+  it('an explicit ENABLED prospect_import row (tenant grant) beats a plan override of 0', async () => {
+    assignPlan(PLAN_GROWTH);
+    planValue(PLAN_GROWTH, 1);
+    override(0);
+    // The scenario exists: the subscription layer ALONE says "not entitled" (the override of 0 wins over the plan)...
+    expect(await resolveProspectImportEntitlement(ORG)).toEqual({ ok: true, entitled: false, reason: 'override_excluded' });
+    // ...and without a tenant row the gate refuses on it (control).
+    expect(await gate()).toEqual({ allowed: false, reason: 'not_entitled:override_excluded' });
+    flag('prospect_import', true);
+    expect(await gate()).toEqual({ allowed: true, reason: 'tenant_grant:flag_enabled_full_rollout' });
+    // The grant is decided BEFORE the entitlement: the plan tables are not even read once the row is present.
+    db.reads = [];
+    await gate();
+    expect(db.reads.map((r) => r.table)).not.toContain('organization_plan_overrides');
+  });
+
   it('the availability status answers the SAME decision as the write gate in general mode', async () => {
     assignPlan(PLAN_GROWTH);
     planValue(PLAN_GROWTH, 1);
