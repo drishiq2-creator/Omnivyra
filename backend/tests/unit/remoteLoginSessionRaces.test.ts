@@ -178,7 +178,8 @@ describe('B-4 (SN Agent C): the poll timers never hold the process open and stop
       w.page.url = () => { urlCalls(); return url0(); };
       const r = await startRemoteLogin(w.input({ pollMs: POLL }), createRemoteLoginRegistry(1));
       if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
-      await tick(80);
+      // wait for the poll to re-arm a few times (bounded; a loaded machine runs fewer 7 ms ticks per wall-clock ms)
+      for (let i = 0; i < 100 && polls.length <= 3; i += 1) await tick(20);
       expect(polls.length).toBeGreaterThan(3);                 // CONTROL: the poll is alive and re-armed
       for (const t of polls) expect(t.hasRef?.()).toBe(false); // RED at 60b821330: poll timers keep a ref
       await r.handle.close();
