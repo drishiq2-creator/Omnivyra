@@ -20,6 +20,7 @@ import { AlertTriangle, Ban, CheckCircle2, Info } from 'lucide-react';
 import type { ColumnOutcome } from '@/lib/prospects/import/applyMapping';
 import type { DegradedFieldView } from '@/lib/prospects/import/types';
 import type { CsvDiagnostic } from '@/lib/leadIngestion/csvParser';
+import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 import { AI_MAPPING_COLUMN_LIMIT, AI_MAPPING_TOO_LARGE_CAUSE } from './aiMappingNotices';
 
 /** Plain language for the applier's rule names. */
@@ -47,6 +48,7 @@ const DIAGNOSTIC_LABELS: Readonly<Record<CsvDiagnostic['kind'], string>> = {
 export default function ValidationSummary({
   columns,
   recordCount,
+  counts,
   emptyRows,
   diagnostics,
   degraded,
@@ -54,6 +56,8 @@ export default function ValidationSummary({
 }: {
   columns: readonly ColumnOutcome[];
   recordCount: number;
+  /** Owner UAT 6: when given, "all look importable" is said only when no row is forecast rejected or withheld. */
+  counts?: ImportRowCounts;
   emptyRows: number;
   diagnostics: readonly CsvDiagnostic[];
   /** The engine's degraded entries — including an unavailable AI proposer. */
@@ -92,7 +96,8 @@ export default function ValidationSummary({
     emptyRows === 0 &&
     advisory.length === 0 &&
     degradedColumns.length === 0 &&
-    !encoding;
+    !encoding &&
+    (counts === undefined || (counts.rejected === 0 && counts.withheld === 0));
 
   return (
     <div className="space-y-3">
@@ -100,8 +105,18 @@ export default function ValidationSummary({
         <p className="flex items-start gap-2 text-sm text-emerald-700">
           <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <span>
-            All {recordCount.toLocaleString()} record{recordCount === 1 ? '' : 's'} look importable.
+            All {(counts?.importable ?? recordCount).toLocaleString()} record{(counts?.importable ?? recordCount) === 1 ? '' : 's'} look importable.
             The server checks each one again as it imports.
+          </span>
+        </p>
+      ) : null}
+
+      {counts !== undefined && counts.rejected > 0 ? (
+        <p className="flex items-start gap-2 text-sm text-rose-700" data-testid="forecast-rejected">
+          <Ban className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>
+            {counts.rejected.toLocaleString()} record{counts.rejected === 1 ? ' is' : 's are'} expected to be rejected by
+            the server (see the row-level issues below); the other {counts.importable.toLocaleString()} look importable.
           </span>
         </p>
       ) : null}

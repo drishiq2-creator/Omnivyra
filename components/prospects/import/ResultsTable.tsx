@@ -45,6 +45,7 @@ import Link from 'next/link';
 import { REJECTION_LABELS, type ImportOutcome } from '@/lib/prospects/import/types';
 import { needsAttention } from '@/lib/leadIntelligence/projectionResult';
 import { tallyProspectOutcomes } from '@/lib/prospects/prospectOutcomeTally';
+import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 
 const PAGE_SIZE = 25;
 
@@ -61,6 +62,7 @@ export default function ResultsTable({
   aborted,
   profileSaveNote,
   excludedRows = 0,
+  counts,
   onRetry,
   onStartOver,
 }: {
@@ -81,6 +83,8 @@ export default function ResultsTable({
   profileSaveNote: string | null;
   /** Round 30: rows the file check left out before submission (more values than headings). */
   excludedRows?: number;
+  /** Owner UAT 6: the same row counts the mapping and confirm pages showed. */
+  counts?: ImportRowCounts;
   onRetry: () => void;
   onStartOver: () => void;
 }) {
@@ -100,6 +104,9 @@ export default function ResultsTable({
   );
 
   const tally = useMemo(() => tallyProspectOutcomes(outcomes), [outcomes]);
+
+  // Sent records with no outcome at all (the run stopped, or a chunk was refused before them).
+  const notAttempted = counts ? Math.max(0, counts.sent - succeeded - failed - unknownCount) : 0;
 
   // The fail-open projection gap: imported, but not in the Lead Database.
   // `needsAttention` is the shared predicate, so the screen and the server
@@ -154,6 +161,16 @@ export default function ResultsTable({
             ? 'Import complete'
             : 'Import finished with problems'}
         </h2>
+
+        {counts ? (
+          <p className="mt-2 text-sm text-gray-700" data-testid="results-reconciliation">
+            {counts.total.toLocaleString()} row{counts.total === 1 ? '' : 's'} in the file = {succeeded.toLocaleString()} imported
+            {' + '}{failed.toLocaleString()} failed
+            {unknownCount > 0 ? ` + ${unknownCount.toLocaleString()} outcome unknown` : ''}
+            {notAttempted > 0 ? ` + ${notAttempted.toLocaleString()} not attempted` : ''}
+            {' + '}{counts.withheld.toLocaleString()} not sent
+          </p>
+        ) : null}
 
         <dl className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div className="rounded-xl bg-emerald-50 p-4">

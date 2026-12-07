@@ -31,6 +31,8 @@ import type {
   MappingProposalResponse,
 } from '@/lib/prospects/import/types';
 import type { CsvDiagnostic } from '@/lib/leadIngestion/csvParser';
+import { contactPreferenceHeadingKind } from '@/lib/leadIngestion/contactPreferenceKeys';
+import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 import AmbiguityQuestionCard from './AmbiguityQuestionCard';
 import MappingPreviewTable from './MappingPreviewTable';
 import MappingRow from './MappingRow';
@@ -54,6 +56,7 @@ export default function MappingStep({
   columnOutcomes,
   previewRecords,
   recordCount,
+  counts,
   emptyRows,
   diagnostics,
   metadataTruncated,
@@ -77,6 +80,8 @@ export default function MappingStep({
   columnOutcomes: readonly ColumnOutcome[];
   previewRecords: ReadonlyArray<Record<string, unknown>>;
   recordCount: number;
+  /** Owner UAT 6: the one set of row counts (importRowCounts over the same applied result). */
+  counts?: ImportRowCounts;
   emptyRows: number;
   diagnostics: readonly CsvDiagnostic[];
   metadataTruncated: boolean;
@@ -101,6 +106,16 @@ export default function MappingStep({
     () => proposal.proposals.filter((p) => p.ambiguity !== null),
     [proposal.proposals],
   );
+
+  // Owner UAT 5: an opt-out HEADING (or an exact restriction field name) can never be ignored or kept as a note -
+  // the guard (contactPreferenceGuard 'heading') refuses it - so the row does not offer either. The guard itself
+  // is unchanged and still refuses such a column whenever it is unmapped.
+  const ignoreRefusedReason = (sourceField: string): string | null => {
+    const kind = contactPreferenceHeadingKind(sourceField);
+    return kind === 'opt_out' || kind === 'exact'
+      ? 'This looks like an opt-out column, so it cannot be ignored or kept as a note: dropping it would import people who opted out as contactable. Map it to one of the opt-out destinations.'
+      : null;
+  };
 
   const mappedCount = Object.values(decisions).filter((d) => d.target !== null).length;
   const targetsByKey = useMemo(() => {
@@ -257,6 +272,7 @@ export default function MappingStep({
                     samples={samples[p.sourceField] ?? []}
                     blockedReason={blockedByColumn[p.sourceField] ?? null}
                     keepAsNote={decision?.keepAsNote ?? false}
+                    ignoreRefusedReason={ignoreRefusedReason(p.sourceField)}
                     onChange={(target) => onDecision(p.sourceField, target)}
                     onKeepAsNoteChange={(keep) => onKeepAsNote(p.sourceField, keep)}
                   />
@@ -286,6 +302,7 @@ export default function MappingStep({
           <ValidationSummary
             columns={columnOutcomes}
             recordCount={recordCount}
+            counts={counts}
             emptyRows={emptyRows}
             diagnostics={diagnostics}
             degraded={proposal.degraded}
@@ -374,7 +391,7 @@ export default function MappingStep({
           onClick={onBack}
           className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50"
         >
-          ← Choose a different file
+          ← Change file
         </button>
 
         <div className="flex items-center gap-3">

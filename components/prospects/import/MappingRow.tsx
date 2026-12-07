@@ -76,6 +76,7 @@ export default function MappingRow({
   samples,
   blockedReason,
   keepAsNote,
+  ignoreRefusedReason = null,
   onChange,
   onKeepAsNoteChange,
 }: {
@@ -87,6 +88,11 @@ export default function MappingRow({
   /** Set when the chosen destination cannot be submitted. */
   blockedReason: string | null;
   keepAsNote: boolean;
+  /**
+   * Owner UAT 5: set for an opt-out heading column. "Ignore this column" and "keep as a note" are then NOT
+   * offered - the guard would refuse either - and this reason is shown instead.
+   */
+  ignoreRefusedReason?: string | null;
   onChange: (target: string | null) => void;
   onKeepAsNoteChange: (keep: boolean) => void;
 }) {
@@ -140,7 +146,14 @@ export default function MappingRow({
             onChange(e.target.value === IGNORE_VALUE ? null : e.target.value)
           }
         >
-          <option value={IGNORE_VALUE}>Ignore this column</option>
+          {ignoreRefusedReason === null ? (
+            <option value={IGNORE_VALUE}>Ignore this column</option>
+          ) : isIgnored ? (
+            // Shown only as the current (unanswered) state; it cannot be chosen.
+            <option value={IGNORE_VALUE} disabled>
+              Choose an opt-out destination
+            </option>
+          ) : null}
           <optgroup label="About the person">{contactTargets.map(option)}</optgroup>
           <optgroup label="About their employer">{companyTargets.map(option)}</optgroup>
         </select>
@@ -151,7 +164,13 @@ export default function MappingRow({
           </p>
         ) : null}
 
-        {isIgnored ? (
+        {ignoreRefusedReason !== null ? (
+          <p className="mt-1 text-xs text-rose-700" data-testid={`ignore-refused-${proposal.sourceField}`}>
+            {ignoreRefusedReason}
+          </p>
+        ) : null}
+
+        {isIgnored && ignoreRefusedReason === null ? (
           <label className="mt-2 flex items-center gap-2 text-xs text-gray-600">
             <input
               type="checkbox"

@@ -555,7 +555,8 @@ describe('importing', () => {
   it('reports the results and links to the Lead Database', async () => {
     await runImport();
 
-    expect(screen.getByText('2')).toBeInTheDocument();
+    // Scoped to the "Imported" tile: the file summary on the results page also shows row counts (owner UAT 2/6).
+    expect(within(screen.getByText('Imported', { selector: 'dt' }).closest('div') as HTMLElement).getByText('2')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /View your Lead Database/i })).toHaveAttribute(
       'href',
       '/lead-intelligence?tab=leads',

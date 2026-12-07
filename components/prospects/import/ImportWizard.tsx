@@ -64,6 +64,9 @@ import ConfirmStep from './ConfirmStep';
 import FileDropStep, { type ParsedFile } from './FileDropStep';
 import MappingStep, { type Decision } from './MappingStep';
 import ResultsTable from './ResultsTable';
+import ImportFileSummary, { type ImportStage } from './ImportFileSummary';
+import { importRowCounts } from '@/lib/prospects/import/importRowCounts';
+import { newImportBatchRef, sanitizeImportFileName } from '@/lib/prospects/import/importFileReference';
 
 const SOURCE = 'csv';
 
@@ -82,7 +85,7 @@ function decisionMethod(
 
 type Phase = 'choose' | 'map' | 'confirm' | 'results';
 
-export default function ImportWizard({ companyId }: { companyId: string }) {
+export default function ImportWizard({ companyId, companyName }: { companyId: string; companyName?: string }) {
   const { mutate } = useSWRConfig();
 
   /** The retained parse. The reason a correction costs nothing. */
@@ -95,6 +98,10 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   const submittedRef = useRef<Array<Record<string, unknown>>>([]);
   const rowNumbersRef = useRef<number[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  /** Owner UAT 3: one batch reference per chosen FILE (a retry keeps it; a new file gets a new one). */
+  const importBatchRefRef = useRef<string | null>(null);
+  /** Owner UAT 4: bumped whenever the file changes, so a late mapping answer for the old file is discarded. */
+  const fileEpochRef = useRef(0);
 
   const [phase, setPhase] = useState<Phase>('choose');
   const [fileName, setFileName] = useState('');
@@ -167,6 +174,9 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   const propose = useCallback(
     async (headers: readonly string[], columnSamplesForCall: Record<string, string[]>, isRepropose: boolean) => {
       const setBusy = isRepropose ? setReproposing : setProposing;
+      // Owner UAT 4: an answer for a file that has since been changed is discarded, never applied to the new one.
+      const epoch = fileEpochRef.current;
+      const stale = () => fileEpochRef.current !== epoch;
       setBusy(true);
       setError(null);
       try {
@@ -176,6 +186,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           headers,
           samples: columnSamplesForCall,
         });
+        if (stale()) return;
         setProposal(response);
         setDecisions((previous) => {
           const seeded = seedDecisions(response);
@@ -202,6 +213,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
         });
         setPhase('map');
       } catch (e) {
+        if (stale()) return;
         if (e instanceof ImportApiError && e.isGateClosed) {
           setGateMessage(e.message || null);
           setGateClosed(true);
@@ -213,7 +225,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
             : 'The column mapping could not be worked out. Nothing has been imported.',
         );
       } finally {
-        setBusy(false);
+        if (!stale()) setBusy(false);
       }
     },
     [companyId, seedDecisions],
@@ -221,7 +233,9 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
 
   const handleParsed = useCallback(
     (result: ParsedFile) => {
+      fileEpochRef.current += 1;
       parsedRef.current = result.parsed;
+      importBatchRefRef.current = newImportBatchRef();
       setFileName(result.fileName);
       setSamples(result.samples);
       setOutcomes([]);
@@ -365,6 +379,20 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       : columnBlocks;
   }, [columnBlocks, confirmedNotOptOut]);
 
+  /** Owner UAT 6: THE row counts, from the one `applied` result, for every page. */
+  const counts = useMemo(() => (applied ? importRowCounts(applied) : null), [applied]);
+
+  /** Owner UAT 2: columns still needing a decision or blocking the import (each column once). */
+  const unresolvedCount = useMemo(() => {
+    const columns = new Set<string>();
+    for (const p of proposal?.proposals ?? []) {
+      if (p.ambiguity !== null && decisions[p.sourceField]?.answered !== true) columns.add(p.sourceField);
+    }
+    for (const b of optOutBlocks) columns.add(b.sourceField);
+    for (const field of Object.keys(blockedByColumn)) columns.add(field);
+    return columns.size;
+  }, [proposal, decisions, optOutBlocks, blockedByColumn]);
+
   const canContinue =
     fileIsImportable &&
     optOutBlocks.length === 0 &&
@@ -451,6 +479,9 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
         companyId,
         records,
         ingestionRunId: newRunId(),
+        // Owner UAT 3: the original file name (sanitized here AND again by the server) and this file's batch
+        // reference, recorded only in the tenant's own import event and provenance. Never inside a record.
+        importFile: { fileName: sanitizeImportFileName(fileName), batchRef: importBatchRefRef.current },
         // PI-LDB D: describe the mapping these records were produced with, so
         // the server can stamp per-field provenance. Advisory: the server
         // re-verifies it against the stored profile and trusts no id from here.
@@ -506,7 +537,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       if (!isRetry) await saveProfileIfAsked();
       setPhase('results');
     },
-    [companyId, mutate, saveProfileIfAsked, confirmedNotOptOut],
+    [companyId, mutate, saveProfileIfAsked, confirmedNotOptOut, fileName],
   );
 
   const handleImport = useCallback(() => {
@@ -536,7 +567,11 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   );
 
   const handleStartOver = useCallback(() => {
+    fileEpochRef.current += 1;
     parsedRef.current = null;
+    importBatchRefRef.current = null;
+    setProposing(false);
+    setReproposing(false);
     submittedRef.current = [];
     rowNumbersRef.current = [];
     setUnknownCount(0);
@@ -607,6 +642,9 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
     );
   }
 
+  const summaryStage: ImportStage =
+    phase === 'results' ? 'results' : phase === 'confirm' ? (running ? 'running' : 'confirm') : 'map';
+
   return (
     <div className="space-y-6">
       {phase === 'choose' ? (
@@ -624,6 +662,20 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
         </>
       ) : null}
 
+      {/* Owner UAT 1/2: ONE summary, the same component on every step after the file is read. */}
+      {phase !== 'choose' && proposal && applied && counts ? (
+        <ImportFileSummary
+          fileName={fileName}
+          columnCount={parsed?.headers.length ?? proposal.proposals.length}
+          excludedRows={parsed?.excludedRows ?? 0}
+          companyName={companyName}
+          stage={summaryStage}
+          unresolvedCount={unresolvedCount}
+          counts={counts}
+          onChangeFile={phase === 'map' || (phase === 'confirm' && !running) ? handleStartOver : undefined}
+        />
+      ) : null}
+
       {phase === 'map' && proposal && applied ? (
         <MappingStep
           proposal={proposal}
@@ -632,6 +684,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           columnOutcomes={applied.columns}
           previewRecords={applied.records}
           recordCount={applied.records.length}
+          counts={counts ?? undefined}
           emptyRows={applied.emptyRows}
           diagnostics={parsed?.diagnostics ?? []}
           metadataTruncated={applied.metadataTruncated}
@@ -654,6 +707,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       {phase === 'confirm' && proposal && applied ? (
         <ConfirmStep
           recordCount={applied.records.length}
+          counts={counts ?? undefined}
           mappedTargets={mappedTargets}
           allowedTargets={proposal.allowedTargets}
           notedFields={applied.notedFields}
@@ -688,6 +742,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           aborted={aborted}
           profileSaveNote={profileSaveNote}
           excludedRows={parsedRef.current?.excludedRows ?? 0}
+          counts={counts ?? undefined}
           onRetry={handleRetry}
           onStartOver={handleStartOver}
         />

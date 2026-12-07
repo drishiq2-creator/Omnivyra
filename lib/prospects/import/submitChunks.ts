@@ -20,6 +20,7 @@
  */
 
 import type { ImportOutcome } from './types';
+import type { ImportFileReference } from './importFileReference';
 import { needsAttention } from '@/lib/leadIntelligence/projectionResult';
 
 /**
@@ -51,13 +52,18 @@ export interface SubmitArgs {
   ingestionRunId: string;
   /** PI-LDB D: the mapping the records were produced with (advisory; server-verified). */
   mapping?: ImportMappingDescription;
+  /**
+   * Owner UAT 3: the original file name and this file's batch reference. Sent beside the records, never inside
+   * one; the server re-sanitizes it and records it only in the tenant's own import event and provenance.
+   */
+  importFile?: ImportFileReference;
   chunkSize?: number;
   onProgress?: (progress: SubmitProgress) => void;
   signal?: AbortSignal;
   /** Injected for tests; defaults to the authenticated browser fetch. */
   post?: (
     companyId: string,
-    body: { records: ReadonlyArray<Record<string, unknown>>; ingestionRunId: string; mapping?: ImportMappingDescription },
+    body: { records: ReadonlyArray<Record<string, unknown>>; ingestionRunId: string; mapping?: ImportMappingDescription; importFile?: ImportFileReference },
     signal?: AbortSignal,
   ) => Promise<{ ok: boolean; status: number; json: unknown }>;
 }
@@ -155,7 +161,14 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
     try {
       response = await post(
         args.companyId,
-        { records: batch, ingestionRunId: args.ingestionRunId, ...(args.mapping ? { mapping: args.mapping } : {}) },
+        {
+          records: batch,
+          ingestionRunId: args.ingestionRunId,
+          ...(args.mapping ? { mapping: args.mapping } : {}),
+          ...(args.importFile && (args.importFile.fileName !== null || args.importFile.batchRef !== null)
+            ? { importFile: args.importFile }
+            : {}),
+        },
         args.signal,
       );
     } catch {
@@ -221,7 +234,7 @@ export function unknownOutcome(): ImportOutcome {
  */
 async function defaultPost(
   companyId: string,
-  body: { records: ReadonlyArray<Record<string, unknown>>; ingestionRunId: string; mapping?: ImportMappingDescription },
+  body: { records: ReadonlyArray<Record<string, unknown>>; ingestionRunId: string; mapping?: ImportMappingDescription; importFile?: ImportFileReference },
   signal?: AbortSignal,
 ): Promise<{ ok: boolean; status: number; json: unknown }> {
   const { apiFetch } = await import('@/lib/apiFetch');

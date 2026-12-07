@@ -26,9 +26,11 @@ import { Info, Layers, ShieldCheck, Users } from 'lucide-react';
 import StepTracker, { type StepDef } from '@/components/progress/StepTracker';
 import type { SubmitProgress } from '@/lib/prospects/import/submitChunks';
 import type { AllowedTargetView } from '@/lib/prospects/import/types';
+import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 
 export default function ConfirmStep({
   recordCount,
+  counts,
   mappedTargets,
   allowedTargets,
   notedFields,
@@ -45,6 +47,8 @@ export default function ConfirmStep({
   onCancel,
 }: {
   recordCount: number;
+  /** Owner UAT 6: the one set of row counts. `recordCount` (records sent) = counts.importable + counts.rejected. */
+  counts?: ImportRowCounts;
   mappedTargets: readonly string[];
   allowedTargets: readonly AllowedTargetView[];
   notedFields: readonly string[];
@@ -95,11 +99,17 @@ export default function ConfirmStep({
           <div className="rounded-xl bg-gray-50 p-4">
             <dt className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-gray-500">
               <Users className="h-3.5 w-3.5" aria-hidden="true" />
-              Records
+              Importable records
             </dt>
-            <dd className="mt-1 text-2xl font-bold text-gray-900">
-              {recordCount.toLocaleString()}
+            <dd className="mt-1 text-2xl font-bold text-gray-900" data-testid="confirm-importable">
+              {(counts?.importable ?? recordCount).toLocaleString()}
             </dd>
+            {counts && (counts.rejected > 0 || counts.withheld > 0) ? (
+              <p className="mt-1 text-xs text-gray-600" data-testid="confirm-reconciliation">
+                {recordCount.toLocaleString()} sent ({counts.rejected.toLocaleString()} expected to be rejected);{' '}
+                {counts.withheld.toLocaleString()} not sent
+              </p>
+            ) : null}
           </div>
           <div className="rounded-xl bg-gray-50 p-4">
             <dt className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-gray-500">
@@ -224,7 +234,9 @@ export default function ConfirmStep({
             disabled={recordCount === 0}
             className="rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-700 disabled:cursor-not-allowed disabled:bg-gray-300"
           >
-            Import {recordCount.toLocaleString()} record{recordCount === 1 ? '' : 's'}
+            {counts && counts.rejected > 0
+              ? `Send ${recordCount.toLocaleString()} record${recordCount === 1 ? '' : 's'} (${counts.importable.toLocaleString()} importable)`
+              : `Import ${recordCount.toLocaleString()} record${recordCount === 1 ? '' : 's'}`}
           </button>
         </div>
       ) : null}
