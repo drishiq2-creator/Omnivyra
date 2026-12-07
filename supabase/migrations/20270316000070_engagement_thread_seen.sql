@@ -15,7 +15,10 @@
 --  - write-once: service_role gets SELECT + INSERT only (INSERT .. ON CONFLICT DO NOTHING); no UPDATE, no DELETE, so
 --    first_seen_at can never move;
 --  - RLS on, no policies: anon / authenticated have nothing;
---  - thread_id references engagement_threads(id) ON DELETE CASCADE (a deleted thread takes its seen rows with it).
+--  - G N-2: (thread_id, organization_id) references engagement_threads(id, organization_id) ON DELETE CASCADE
+--    (constraint ets_thread_org_fkey; it REPLACES a single-column thread FK): a seen row can only carry its own
+--    thread's company, and a deleted thread takes its seen rows with it. It needs ENG-004's
+--    engagement_threads_id_org_unique (20261221000000), checked by the preflight. The server's code check stays.
 -- Additive only: a new table; no existing table, column, constraint or grant is changed.
 -- ============================================================================
 BEGIN;
@@ -35,17 +38,35 @@ BEGIN
   IF to_regclass('public.engagement_threads') IS NULL THEN
     RAISE EXCEPTION 'ETS preflight: public.engagement_threads missing';
   END IF;
+  -- G N-2: the composite FK target. ENG-004's UNIQUE (id, organization_id) must be there: valid, unique, exactly
+  -- (id, organization_id) in that order, no expressions, no predicate, on engagement_threads.
+  IF NOT EXISTS (
+    SELECT 1
+      FROM pg_index i
+     WHERE i.indexrelid = to_regclass('public.engagement_threads_id_org_unique')
+       AND i.indrelid = 'public.engagement_threads'::regclass
+       AND i.indisunique AND i.indisvalid AND i.indisready
+       AND i.indexprs IS NULL AND i.indpred IS NULL
+       AND i.indnkeyatts = 2
+       AND (SELECT array_agg(a.attname::text ORDER BY k.ord)
+              FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum) = ARRAY['id', 'organization_id']
+  ) THEN
+    RAISE EXCEPTION 'ETS preflight: public.engagement_threads_id_org_unique is missing, invalid, not unique or not exactly (id, organization_id) - apply ENG-004 (20261221000000) first';
+  END IF;
 END $$;
 
 CREATE TABLE IF NOT EXISTS public.engagement_thread_seen (
   id                  uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id     uuid        NOT NULL,
-  thread_id           uuid        NOT NULL REFERENCES public.engagement_threads(id) ON DELETE CASCADE,
+  thread_id           uuid        NOT NULL,
   -- 'id:<engagement_messages.id>' or, when the thread has no latest message id, 'time:<latest message time>'
   latest_message_key  text        NOT NULL CONSTRAINT ets_key_chk CHECK (length(latest_message_key) BETWEEN 4 AND 300),
   queue_kind          text        NOT NULL CONSTRAINT ets_kind_chk CHECK (queue_kind IN ('message', 'reaction')),
   first_seen_at       timestamptz NOT NULL DEFAULT now(),
-  first_seen_by       uuid        NOT NULL
+  first_seen_by       uuid        NOT NULL,
+  CONSTRAINT ets_thread_org_fkey FOREIGN KEY (thread_id, organization_id)
+    REFERENCES public.engagement_threads (id, organization_id) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ets_one_per_latest_message
   ON public.engagement_thread_seen (organization_id, thread_id, latest_message_key);
@@ -119,6 +140,26 @@ BEGIN
        AND md5(pg_get_indexdef(i.indexrelid)) = 'eb39ff69a63e45182b4aff1e1c18b5ae'
   ) THEN
     RAISE EXCEPTION 'ETS postcondition: unique index ets_one_per_latest_message on engagement_thread_seen is missing or has the wrong definition';
+  END IF;
+
+  -- G N-2: the composite FK exists, is validated, cascades on delete, and has exactly this definition. search_path is
+  -- pinned for the rest of this transaction so pg_get_constraintdef schema-qualifies the referenced table.
+  PERFORM set_config('search_path', 'pg_catalog', true);
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint c
+     WHERE c.conname = 'ets_thread_org_fkey'
+       AND c.conrelid = 'public.engagement_thread_seen'::regclass
+       AND c.confrelid = 'public.engagement_threads'::regclass
+       AND c.contype = 'f' AND c.convalidated
+       AND c.confdeltype = 'c'
+       AND pg_get_constraintdef(c.oid) = 'FOREIGN KEY (thread_id, organization_id) REFERENCES public.engagement_threads(id, organization_id) ON DELETE CASCADE'
+  ) THEN
+    RAISE EXCEPTION 'ETS postcondition: ets_thread_org_fkey is missing or not FOREIGN KEY (thread_id, organization_id) REFERENCES public.engagement_threads(id, organization_id) ON DELETE CASCADE';
+  END IF;
+  -- no other FK to engagement_threads (the single-column one is replaced, not kept)
+  IF (SELECT count(*) FROM pg_constraint c
+       WHERE c.conrelid = 'public.engagement_thread_seen'::regclass AND c.contype = 'f') <> 1 THEN
+    RAISE EXCEPTION 'ETS postcondition: engagement_thread_seen must have exactly one foreign key (ets_thread_org_fkey)';
   END IF;
 END $$;
 
