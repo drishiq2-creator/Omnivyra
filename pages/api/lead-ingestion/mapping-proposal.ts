@@ -7,7 +7,7 @@ import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { fingerprintSchema, proposeFieldMappings } from '../../../backend/services/leadMapping/mappingEngine';
 import { allowedTargets } from '../../../backend/services/leadMapping/canonicalFieldRegistry';
-import { createGatewayMappingProposer } from '../../../backend/services/leadMapping/gatewayProposer';
+import { createObservedMappingProposer, deriveAiMappingStatus } from '../../../backend/services/leadMapping/aiMappingAvailability';
 import { loadProfileContext, type MappingProfileContext } from '../../../backend/services/leadMapping/mappingProfileStore';
 import { checkRateLimit } from '../../../lib/auth/rateLimit';
 import {
@@ -20,7 +20,7 @@ import {
  *
  *   POST /api/lead-ingestion/mapping-proposal?company_id=<uuid>
  *   body: { source, headers[], samples{}, fieldDescriptions? }
- *   →  { proposals[], requiresReview, profile, degraded, allowedTargets[], aiAssisted }
+ *   →  { proposals[], requiresReview, profile, degraded, allowedTargets[], aiAssisted, aiStatus }
  *
  * ─── SERVER PROPOSES, CLIENT APPLIES ──────────────────────────────────────
  * This route owns mapping SEMANTICS and the canonical destination allowlist;
@@ -243,7 +243,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
   const storedProfile = context.profile;
 
-  const proposer = createGatewayMappingProposer({
+  // CSV GA §4: the SAME approved gateway proposer, observed, so the response can say WHY AI did not assist
+  // (aiMappingAvailability.ts). Same context, same billed call, same degrade-to-deterministic behaviour.
+  const { proposer, observed } = createObservedMappingProposer({
     tenantId: companyId,
     actorUserId: guard.principal.userId,
     sourceType: source,
@@ -271,11 +273,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // honest way to answer "was this AI-assisted" is to look. Telling a tenant
     // their mapping was AI-assisted when the model was never reached is the
     // precise failure this field exists to prevent.
-    const proposerFailed = result.degraded.some(
-      (d) => d.sourceField === '*' || d.cause.startsWith('proposer_unavailable'),
-    );
-    const aiAssisted =
-      !proposerFailed && result.proposals.some((p) => p.model !== null);
+    //
+    // CSV GA §4: ONE authority. `aiStatus` names the reason when AI did not assist
+    // (shared/leadMapping/aiMappingStatus.ts); `aiAssisted` is derived from it, so the two cannot disagree.
+    const aiStatus = deriveAiMappingStatus({ observed: observed(), degraded: result.degraded, proposals: result.proposals });
+    const aiAssisted = aiStatus.state === 'assisted';
 
     return res.status(200).json({
       version: 'pi-ldb.mapping.1',
@@ -298,6 +300,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         };
       }),
       aiAssisted,
+      aiStatus,
     });
   } catch (error) {
     // `proposeFieldMappings` degrades rather than throwing for a model
