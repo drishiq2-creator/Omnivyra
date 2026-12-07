@@ -280,6 +280,8 @@ describe('the tenant is never taken from the body', () => {
     );
     expect(createGatewayMappingProposer).toHaveBeenCalledWith(
       expect.objectContaining({ tenantId: ORG_A, actorUserId: USER, sourceType: 'csv' }),
+      // CSV GA §4: the only dependency supplied is the OBSERVED billed-completion helper (aiMappingAvailability).
+      { runCompletion: expect.any(Function) },
     );
   });
 });

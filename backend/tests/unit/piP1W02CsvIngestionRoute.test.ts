@@ -251,11 +251,18 @@ describe('PI-P1-W02 — the response and telemetry', () => {
   });
 
   it('emits ONE batch event carrying counts only — never a row payload', async () => {
+    // CSV GA §12: the event also carries the outcome breakdown the import history reads, so the outcome here
+    // honours the contract (`ok` + the WS-1 prospect verdict) rather than leaving the breakdown to guess.
+    ingestLeadBatch.mockResolvedValue({
+      ...OK, outcomes: [{ externalId: 'csv:abc', ok: true, prospectId: 'p-1', prospectOutcome: 'created', provenanceOutcome: 'created' }],
+    });
     await call();
     expect(trackEvent).toHaveBeenCalledTimes(1);
     const meta = trackEvent.mock.calls[0][0].metadata;
     expect(meta).toEqual({
       source: 'csv', total: 1, succeeded: 1, failed: 0, projected: 1, notProjected: 0,
+      created: 1, matched: 0, withoutProspect: 0, rejected: 0,
+      duplicatesParked: 0, recordsWithSuppression: 0, suppressionsRecorded: 0, suppressionsPreserved: 0,
     });
     expect(JSON.stringify(trackEvent.mock.calls[0][0])).not.toContain('dana@example.com');
   });

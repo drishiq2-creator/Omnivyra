@@ -17,12 +17,14 @@ import { withIdempotency } from '../../../backend/middleware/withIdempotency';
 import { registerBuiltInLeadSources } from '../../../backend/services/leadIngestion';
 import { CSV_SOURCE } from '../../../backend/services/leadIngestion/adapters/csvAdapter';
 import { findUnsupportedOptOutKey, unsupportedOptOutKeyMessage } from '../../../backend/services/leadIngestion/adapters/manualAdapter';
+import { csvBatchHistoryMetadata } from '../../../backend/services/leadIngestion/csvImportHistory';
+import { parseImportFileReference } from '../../../lib/prospects/import/importFileReference';
 
 /**
  * PI-P1-W02 — the callable entry point for the CSV / spreadsheet adapter.
  *
  *   POST /api/lead-ingestion/csv?company_id=<uuid>
- *   body: { records: CsvLeadInput[], ingestionRunId?: string }
+ *   body: { records: CsvLeadInput[], ingestionRunId?: string, importFile?: { fileName?, batchRef? } }
  *   →  { source, total, succeeded, failed, outcomes[] }
  *
  *   GET  /api/lead-ingestion/csv?company_id=<uuid>      (read-only availability status)
@@ -237,6 +239,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const ingestionRunId = typeof body.ingestionRunId === 'string' ? body.ingestionRunId : null;
 
+  // Owner UAT 3: the original file name + the file's batch reference. RE-SANITIZED here (never trusted): no path,
+  // no control/format characters, bounded. A malformed value records nothing and never refuses the import. It is
+  // recorded only on THIS tenant's batch event and provenance rows - never in a record, a key or a digest.
+  const importFile = parseImportFileReference(body.importFile);
+
   // PI-LDB D: field-level mapping provenance. The browser's description is
   // RE-VERIFIED against the tenant's stored profile (a request-supplied profile
   // id is never used); a malformed or unverifiable description only downgrades
@@ -255,6 +262,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       source: CSV_SOURCE,
       records: records as Array<Record<string, unknown>>,
       ingestionRunId,
+      ...(importFile ? { importFile } : {}),
       ...(verified ? { mappingProvenance: { person: verified.person, account: verified.account } } : {}),
     });
 
@@ -280,6 +288,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         // Owner decision Q3: column NAMES the uploader confirmed are not opt-outs. Names only - never a cell value.
         // Present only when the uploader confirmed at least one, so an import without any keeps its exact shape.
         ...(confirmations.columns.length ? { notOptOutConfirmations: confirmations.columns } : {}),
+        // Owner UAT 3: which file this batch came from (tenant's own event only). Present only when sent.
+        ...(importFile?.fileName ? { importFileName: importFile.fileName } : {}),
+        ...(importFile?.batchRef ? { importBatchRef: importFile.batchRef } : {}),
+        // CSV GA §12 (csvImportHistory.ts): the import history is read from THESE events - the outcome breakdown,
+        // counts only, never a record identity or value.
+        ...csvBatchHistoryMetadata(result.outcomes),
       },
     });
 

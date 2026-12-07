@@ -72,7 +72,8 @@
  */
 
 import { ownedDbTable } from '../../db/writeOwner';
-import { isCanonicalFieldKey, type CanonicalFieldKey } from './canonicalFieldRegistry';
+import { canonicalField, isCanonicalFieldKey, type CanonicalFieldKey } from './canonicalFieldRegistry';
+import { contactPreferenceHeadingKind } from '../../../lib/leadIngestion/contactPreferenceKeys';
 import { normaliseHeader } from './mappingScorer';
 import { platformVendorKey } from './platformVendorSources';
 import {
@@ -379,6 +380,15 @@ async function resolveActive(
 }
 
 /**
+ * CSV GA §11: true for a template decision that must be re-confirmed on every import — a contact-restriction
+ * destination, or an opt-out/consent heading (the same shared screen the wizard and the CSV route use).
+ */
+export function isGovernanceSensitiveEntry(sourceField: string, target: string | null): boolean {
+  if (target !== null && isCanonicalFieldKey(target) && canonicalField(target)?.contactRestriction === true) return true;
+  return contactPreferenceHeadingKind(sourceField) !== null;
+}
+
+/**
  * Turns stored rows into the engine's shape.
  *
  * Only `approved` and `ignored` entries become profile entries. A `rejected`
@@ -404,6 +414,15 @@ function toStoredProfile(
     const target = entry.target_field;
     if (entry.decision === 'approved' && (target === null || !isCanonicalFieldKey(target))) continue;
     if (entry.decision === 'ignored' && target !== null) continue;
+
+    // CSV GA §11 (owner brief §7/§11): a GOVERNANCE-SENSITIVE decision is never reused silently. An approved
+    // contact restriction (opt-out / consent) and an IGNORED column whose heading reads as one are left out of the
+    // reusable profile, so the engine proposes that column afresh — where a restriction is always
+    // `review_required` with a contact_restriction question — and the uploader confirms its meaning, scope and
+    // values again for THIS file. The decision stays stored (versioned, auditable); it is only not auto-applied.
+    // importMappingProvenance then stamps such a field as confirmed by the uploader of this import, not as the old
+    // template's approval.
+    if (isGovernanceSensitiveEntry(entry.source_field, entry.decision === 'approved' ? target : null)) continue;
 
     mapped.push({
       sourceField: entry.source_field,
