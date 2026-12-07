@@ -178,6 +178,19 @@ describe('review fixes: the panel never stays stuck and says "revoked" honestly'
     expect(t).not.toHaveTextContent('nothing was kept');
     expect(t).not.toHaveTextContent('Connected');
   });
+  it('G-4: the worker refuses REMOTE_LOGIN_BUSY -> "busy, try again shortly", never "did not complete"; the canvas is gone', async () => {
+    routes({ allowed: true, reason: 'cleared' });
+    render(<ServerSignInPanel companyId={COMPANY} isCompanyAdmin webSocketImpl={FakeWs as never} />);
+    fireEvent.click(await screen.findByTestId('sn-server-signin-start'));
+    await waitFor(() => expect(FakeWs.last).not.toBeNull());
+    act(() => FakeWs.last!.open());
+    act(() => FakeWs.last!.onmessage?.({ data: JSON.stringify({ type: 'state', state: 'failed', code: 'REMOTE_LOGIN_BUSY' }) }));
+    expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('busy');
+    expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('try again shortly');
+    expect(screen.getByTestId('sn-server-signin-status')).not.toHaveTextContent('did not complete');
+    expect(screen.queryByTestId('sn-server-signin-canvas')).toBeNull();
+  });
+
   it('CONTROL: a plain failure from the worker stays visible as failed (with its code)', async () => {
     await liveVerifying();
     act(() => FakeWs.last!.onmessage?.({ data: JSON.stringify({ type: 'state', state: 'failed', code: 'identity_unreadable' }) }));

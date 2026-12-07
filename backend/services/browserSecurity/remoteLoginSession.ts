@@ -43,6 +43,12 @@ export const REMOTE_LOGIN_MAX_TEXT = 256;
  * (REMOTE_LOGIN_CAPACITY) until a restart. The browser itself is bounded (and force-killed) by releaseBrowserResources.
  */
 export const REMOTE_LOGIN_CLOSE_STEP_MS = 5_000;
+/**
+ * G-4: the longest a sign-in waits for the shared heavy slot (HEAVY_JOB_CONCURRENCY, shared with rendering, planning,
+ * RPA and dispatch) BEFORE anything launches. Past it the start is refused REMOTE_LOGIN_BUSY and the registry entry is
+ * released (a retry works); a slot granted after that is handed back at once.
+ */
+export const REMOTE_LOGIN_SLOT_WAIT_MS = 20_000;
 /** Named keys only (characters arrive as insertText). No modifier other than Shift: no shortcuts. */
 export const REMOTE_LOGIN_KEYS: ReadonlySet<string> = new Set([
   'Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'Shift',
@@ -125,7 +131,9 @@ export type RemoteLoginEndCode =
   | 'revoke_not_proven';
 export type RemoteLoginRefusal =
   | 'REMOTE_LOGIN_ALREADY_OPEN' | 'REMOTE_LOGIN_CAPACITY' | 'RPA_EGRESS_GUARD_UNAVAILABLE' | 'RPA_BROWSER_LAUNCH_FAILED'
-  | 'RPA_ISOLATION_UNAVAILABLE' | 'REMOTE_LOGIN_SCREENCAST_UNAVAILABLE' | 'REMOTE_LOGIN_INPUT_INVALID';
+  | 'RPA_ISOLATION_UNAVAILABLE' | 'REMOTE_LOGIN_SCREENCAST_UNAVAILABLE' | 'REMOTE_LOGIN_INPUT_INVALID'
+  /** G-4: no heavy slot within REMOTE_LOGIN_SLOT_WAIT_MS - nothing launched; try again shortly. */
+  | 'REMOTE_LOGIN_BUSY';
 
 /**
  * G-SEC F9: only LinkedIn's own cookies and origins are sealed (a challenge host's cookies - Arkose - or anything else
@@ -196,6 +204,8 @@ export interface StartRemoteLoginInput {
   readonly playwright?: PlaywrightLike;
   /** The process-wide heavy slot (bullmqClient.withHeavyJobSlot): held from before the launch until the end. */
   readonly heavySlot?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** G-4: the bound on the heavy-slot wait (default REMOTE_LOGIN_SLOT_WAIT_MS). Tests only. */
+  readonly slotWaitMs?: number;
   /** Tests only. */
   readonly deps?: {
     readonly launch?: typeof launchBrowser;
@@ -254,11 +264,6 @@ export async function startRemoteLogin(
   // the heavy slot is taken BEFORE the launch and held for the whole lifetime (released by release())
   let endLifetime: () => void = () => undefined;
   const lifetime = new Promise<void>((r) => { endLifetime = r; });
-  if (input.heavySlot) {
-    await new Promise<void>((acquired) => {
-      void input.heavySlot!(async () => { acquired(); await lifetime; }).catch(() => acquired());
-    });
-  }
   /** B-1: drop every liveMembers entry this sign-in holds (release() and every early return after the claim). */
   const dropLiveMember = () => { for (const [m, ls] of registry.liveMembers) if (ls === loginId) registry.liveMembers.delete(m); };
   const release = () => {
@@ -272,6 +277,22 @@ export async function startRemoteLogin(
   };
   const state = (s: RemoteLoginState, code?: string) => { try { input.onState?.(s, code); } catch { /* client gone */ } };
   state('starting');
+  if (input.heavySlot) {
+    // G-4: BOUNDED wait. 'timeout' -> refused BUSY, the registry entry released; a slot granted later is returned at
+    // once (its fn resolves immediately), so nothing is ever held for a sign-in that is no longer waiting.
+    const waitMs = typeof input.slotWaitMs === 'number' && input.slotWaitMs > 0 ? input.slotWaitMs : REMOTE_LOGIN_SLOT_WAIT_MS;
+    const got = await new Promise<boolean>((resolve) => {
+      let decided = false;
+      const timer = setTimeout(() => { if (!decided) { decided = true; resolve(false); } }, waitMs);
+      if (typeof (timer as any).unref === 'function') (timer as any).unref();
+      void input.heavySlot!(async () => {
+        if (decided) return;                                     // late grant: hand the slot straight back
+        decided = true; clearTimeout(timer); resolve(true);
+        await lifetime;
+      }).catch(() => { if (!decided) { decided = true; clearTimeout(timer); resolve(true); } });
+    });
+    if (!got) { release(); return { ok: false, code: 'REMOTE_LOGIN_BUSY' }; }
+  }
 
   let secure: SecureLaunch;
   try { secure = await secureLaunchOptions('linkedin_login', input.deps?.proxy ?? {}); } catch {

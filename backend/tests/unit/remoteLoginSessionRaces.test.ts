@@ -256,3 +256,76 @@ describe('B-3: a hung page/context close must not keep the session (and the proc
     expect(reg.open.size).toBe(0);
   });
 });
+
+describe('G-4 (SN Agent C): the heavy-slot wait is bounded; BUSY frees the registry; a late slot is handed back', () => {
+  /** A FIFO semaphore shaped like bullmqClient.withHeavyJobSlot. */
+  function semaphore(cap: number) {
+    let active = 0;
+    const q: Array<() => void> = [];
+    const slot = async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (active >= cap) await new Promise<void>((r) => q.push(r));
+      active += 1;
+      try { return await fn(); } finally { active -= 1; q.shift()?.(); }
+    };
+    return { slot, active: () => active, waiting: () => q.length };
+  }
+  const settleIn = <T>(p: Promise<T>, ms: number) =>
+    Promise.race([p.then((v) => ({ settled: true as const, v })), new Promise<{ settled: false }>((r) => setTimeout(() => r({ settled: false }), ms))]);
+  const WAIT = 60;
+
+  it('slots exhausted -> REMOTE_LOGIN_BUSY within the bound, nothing launched, the registry free; a retry after a slot frees succeeds', async () => {
+    const sem = semaphore(1);
+    const busy = gate();
+    void sem.slot(() => busy.opened);                          // another heavy job holds the only slot
+    const w = world();
+    const reg = createRemoteLoginRegistry(1);
+    const t0 = Date.now();
+    // RED at 60b821330: the wait is unbounded - start() never settles while the slot is held
+    const first = await settleIn(startRemoteLogin(w.input({ heavySlot: sem.slot, slotWaitMs: WAIT }), reg), WAIT + 1_500);
+    expect(first.settled).toBe(true);
+    expect(first.settled && first.v).toEqual({ ok: false, code: 'REMOTE_LOGIN_BUSY' });
+    expect(Date.now() - t0).toBeLessThan(WAIT + 1_500);
+    expect(reg.open.size).toBe(0);                             // a retry is not refused ALREADY_OPEN
+    expect(w.launch).not.toHaveBeenCalled();
+    // retry: queued behind the timed-out waiter; the slot frees -> the late grant is handed straight back -> retry runs
+    const retry = startRemoteLogin(w.input({ heavySlot: sem.slot, slotWaitMs: 5_000, loginSessionId: 'login-d5-retry' }), reg);
+    await tick(10);
+    busy.open();
+    const r = await retry;
+    expect(r.ok).toBe(true);
+    expect(w.launch).toHaveBeenCalledTimes(1);
+    expect(sem.active()).toBe(1);                              // held by the retry's lifetime only
+    if (r.ok) await r.handle.close();
+    await tick(10);
+    expect(sem.active()).toBe(0);
+    expect(reg.open.size).toBe(0);
+  });
+
+  it('a slot granted AFTER the timeout is released at once (never held for a sign-in that stopped waiting)', async () => {
+    const sem = semaphore(1);
+    const busy = gate();
+    void sem.slot(() => busy.opened);
+    const w = world();
+    const r = await settleIn(startRemoteLogin(w.input({ heavySlot: sem.slot, slotWaitMs: WAIT }), createRemoteLoginRegistry(1)), WAIT + 1_500);
+    expect(r.settled && r.v).toEqual({ ok: false, code: 'REMOTE_LOGIN_BUSY' });
+    expect(sem.waiting()).toBe(1);                             // the timed-out request is still queued
+    busy.open();                                               // ... and now gets the slot
+    await tick(20);
+    expect(sem.waiting()).toBe(0);
+    expect(sem.active()).toBe(0);                              // handed straight back
+    expect(w.launch).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL G-4: a slot that is free -> the sign-in starts normally and holds the slot for its lifetime', async () => {
+    const sem = semaphore(1);
+    const w = world();
+    const reg = createRemoteLoginRegistry(1);
+    const r = await startRemoteLogin(w.input({ heavySlot: sem.slot, slotWaitMs: WAIT }), reg);
+    expect(r.ok).toBe(true);
+    await tick(WAIT * 2);                                      // past the wait bound: no effect once acquired
+    expect(sem.active()).toBe(1);
+    if (r.ok) await r.handle.close();
+    await tick(10);
+    expect(sem.active()).toBe(0);
+  });
+});
