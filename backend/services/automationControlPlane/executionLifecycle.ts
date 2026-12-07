@@ -174,7 +174,8 @@ export async function cancelExtraction(
   if (run === 'unreadable') return 'unreadable';
   if (!run) return 'not_found';
   const r = await closeSalesNavRun(ctx, { runId, status: 'cancelled', code: 'user_cancelled' }, store);
-  return r === 'ok' ? 'cancelled' : r === 'unreadable' ? 'unreadable' : 'not_open';
+  // G-FLOW D2: a cancel refused because the cool-down signal could not be recorded is a 503 (unreadable), never 'not_open'
+  return r === 'ok' ? 'cancelled' : r === 'unreadable' || r === 'signal_unrecorded' ? 'unreadable' : 'not_open';
 }
 
 // -- the HTTP answer for a submission (the new refusals; everything else is describeSubmitResult) --------------------

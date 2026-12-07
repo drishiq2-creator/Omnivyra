@@ -34,6 +34,7 @@ export const REMOTE_LOGIN_ORIGINS_ENV = 'SALESNAV_REMOTE_LOGIN_ALLOWED_ORIGINS';
 export const REMOTE_LOGIN_TRUST_PROXY_ENV = 'SALESNAV_REMOTE_LOGIN_TRUST_PROXY';
 /** G-SEC F2: frames are dropped while this much is still queued on the socket (a stalled viewer). */
 export const MAX_BUFFERED_FRAME_BYTES = 4 * 1024 * 1024;
+export const FRAME_DRAIN_CHECK_MS = 200;
 export const RATE = Object.freeze({
   upgradesPerIpPerMinute: 10,
   connectionsPerIp: 2,
@@ -210,14 +211,29 @@ export function createRemoteLoginGateway(deps: RemoteLoginGatewayDeps = {}): Rem
       if (closed) return;
       closed = true;
       if (regate) clearInterval(regate);
+      stopDrain();
       sessions.delete(p.login_session_id);
       openByIp.set(ip, Math.max(0, (openByIp.get(ip) ?? 1) - 1));
       try { await entry.handle?.close(code); } catch { /* ended */ }
       try { ws.close(code === 'revoked' ? 4001 : 1000); } catch { /* gone */ }
     };
     entry.cleanup = cleanup;
-    let droppedFrames = 0;
-    void droppedFrames;
+    // G-SEC F2 / N5: while the viewer's buffer is full, frames are dropped and only the LATEST is kept; it is sent once the
+    // buffer drains (checked every 200 ms), so the picture never stays stale
+    let pendingFrame: Buffer | null = null;
+    let drainTimer: ReturnType<typeof setInterval> | null = null;
+    const stopDrain = () => { if (drainTimer) clearInterval(drainTimer); drainTimer = null; pendingFrame = null; };
+    const scheduleDrain = () => {
+      if (drainTimer) return;
+      drainTimer = setInterval(() => {
+        if (closed) { stopDrain(); return; }
+        if (Number(ws.bufferedAmount) > MAX_BUFFERED_FRAME_BYTES || !pendingFrame) return;
+        const f = pendingFrame;
+        stopDrain();
+        try { ws.send(f, { binary: true }); } catch { /* gone */ }
+      }, FRAME_DRAIN_CHECK_MS);
+      if (typeof (drainTimer as any).unref === 'function') (drainTimer as any).unref();
+    };
     const send = (obj: unknown) => { try { ws.send(JSON.stringify(obj)); } catch { /* gone */ } };
     ws.on('close', () => { void cleanup(); });
     ws.on('error', () => { void cleanup(); });
@@ -250,8 +266,10 @@ export function createRemoteLoginGateway(deps: RemoteLoginGatewayDeps = {}): Rem
       onFrame: (f) => {
         try {
           if (closed) return;
-          if (Number(ws.bufferedAmount) > MAX_BUFFERED_FRAME_BYTES) { droppedFrames += 1; return; }
-          ws.send(Buffer.from(f.data, 'base64'), { binary: true });
+          const frame = Buffer.from(f.data, 'base64');
+          if (Number(ws.bufferedAmount) > MAX_BUFFERED_FRAME_BYTES) { pendingFrame = frame; scheduleDrain(); return; }
+          if (drainTimer) stopDrain();
+          ws.send(frame, { binary: true });
         } catch { /* gone */ }
       },
       onState: (state, code) => send({ type: 'state', state, ...(code ? { code } : {}) }),

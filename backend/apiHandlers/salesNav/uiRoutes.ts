@@ -301,6 +301,8 @@ export async function cancelRunCore(
   const r = await closeSalesNavRun({ organizationId: org, initiatedBy: userId }, { runId, status: 'cancelled', code: 'user_cancelled' }, store);
   if (r === 'ok') return res.status(200).json({ cancelled: true });
   if (r === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  // G-FLOW D2: the member's cool-down could not be recorded durably - the cancel would erase it; refused, nothing changed
+  if (r === 'signal_unrecorded') return res.status(503).json({ error: 'COOLDOWN_SIGNAL_UNRECORDED' });
   return res.status(409).json({ error: 'RUN_NOT_OPEN' });
 }
 

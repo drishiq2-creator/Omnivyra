@@ -278,3 +278,49 @@ describe('R3-9: a never-started queued run closed by the stale window says it NE
     expect(isNeverStartedRun({ ...base, status: 'unknown', pages_read: 0 } as never)).toBe(false);
   });
 });
+
+describe('G-FLOW D1/D2 (review of 8a0025835): the cool-down survives a not-attempted pause and a cancel', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { submitSalesNavExtraction } = require('../../services/automationControlPlane/salesNavEngineSelection');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { closeSalesNavRun } = require('../../services/salesNav/store');
+  const submitDeps = (w: W, at: Date) => ({
+    gate: async () => ({ allowed: true, reason: 'cleared' }), governance: (async (_c: unknown, _t: unknown, g: unknown) => g) as never,
+    presence: { liveSessions: async () => [] }, entitlement: { decide: async () => ({ decision: 'allowed' as const }) }, emit: async () => undefined,
+    store: { ...w.store, now: () => at },
+  });
+  const req = { v: 1, source: 'manual', organizationId: ORG, actingUserId: USER, workflow: null, idempotencyKey: null,
+    requestedPolicy: 'interactive', provider: 'linkedin_sales_navigator', url: 'https://www.linkedin.com/sales/lists/people/4713' } as never;
+  const H = 3_600_000;
+
+  it('D1: pause on checkpoint as NOT_ATTEMPTED records the signal; then cancel; then submit within 24 h -> refused member_cooldown (control: after 24 h -> a run)', async () => {
+    const w = await world();
+    w.db.t.companies.push({ id: ORG });
+    await claimAndReserve(w);
+    expect((await pause(w, { ...held(), pageDisposition: 'not_attempted' }))._json).toEqual({ paused: true, pageDisposition: 'not_attempted' });
+    expect(w.db.t.audit_events).toEqual([expect.objectContaining({ action: 'salesnav_member.cooldown', resource_id: M1 })]);
+    expect(await closeSalesNavRun(ctx, { runId: w.runId, status: 'cancelled', code: 'user_cancelled' }, w.store)).toBe('ok');
+    expect(await submitSalesNavExtraction(req, submitDeps(w, new Date(T0.getTime() + 2 * H)))).toMatchObject({ outcome: 'refused', reason: 'member_cooldown' });
+    expect(await submitSalesNavExtraction(req, submitDeps(w, new Date(T0.getTime() + 25 * H)))).not.toMatchObject({ reason: 'member_cooldown' });
+  });
+  it('D2: the signal insert FAILS at the pause; the CANCEL is then refused (signal_unrecorded) and the run keeps its stop; CONTROL: once the signal can be written, cancel succeeds', async () => {
+    const w = await world();
+    w.db.t.companies.push({ id: ORG });
+    let auditDown = true;
+    const table = (n: string) => (n === 'audit_events' && auditDown
+      ? (() => { const q: any = { insert: async () => ({ error: { message: 'down' } }), select: () => q, eq: () => q, is: () => q, gte: () => q, order: () => q, limit: async () => ({ data: null, error: { message: 'down' } }) }; return q; })()
+      : w.db.table(n));
+    const store = { ...w.store, table };
+    await claimAndReserve(w);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const p = call({ status: 'auth_expired', code: 'checkpoint', ...held() }, { id: w.runId });
+    await pauseHandler(p.req, p.res, { ...w.extDeps, store });
+    expect(p.res._json).toEqual({ paused: true });                                   // the PAUSE itself is never refused
+    expect(w.db.t.audit_events).toEqual([]);
+    expect(await closeSalesNavRun(ctx, { runId: w.runId, status: 'cancelled', code: 'user_cancelled' }, store)).toBe('signal_unrecorded');
+    expect(w.run()).toMatchObject({ status: 'auth_expired', status_code: 'checkpoint' });
+    auditDown = false;
+    expect(await closeSalesNavRun(ctx, { runId: w.runId, status: 'cancelled', code: 'user_cancelled' }, store)).toBe('ok');
+    expect(w.db.t.audit_events).toEqual([expect.objectContaining({ action: 'salesnav_member.cooldown', resource_id: M1 })]);
+  });
+});

@@ -35,6 +35,7 @@ export const isActiveCompanyAdmin: AdminCheck = async (organizationId, userId) =
 export interface SignInHookDeps extends SalesNavStoreDeps {
   readonly admin?: AdminCheck;
   readonly revoke?: typeof revokeRpaSession;
+  readonly adminTimeoutMs?: number;
 }
 
 /**
@@ -45,7 +46,7 @@ export interface SignInHookDeps extends SalesNavStoreDeps {
  * Every read fails closed.
  */
 export function hooksForToken(p: RemoteLoginTokenPayload, store: SignInHookDeps = {}): RemoteLoginHooks {
-  const admin = store.admin ?? isActiveCompanyAdmin;
+  const admin = withAdminTimeout(store.admin ?? isActiveCompanyAdmin, store.adminTimeoutMs);
   const key = (member: string) => ({ organizationId: p.organization_id, platform: 'linkedin', providerAccountId: member, purpose: 'salesnav_read' as const });
   return {
     audit: loginAuditHook(p),
@@ -58,18 +59,22 @@ export function hooksForToken(p: RemoteLoginTokenPayload, store: SignInHookDeps 
       return checkServerLoginMember(p.organization_id, p.user_id, member, activeExtensionBinding, store);
     },
     afterSave: async (member) => {
-      const undo = async (reason: string) => {
+      /** true only when the wipe is PROVEN (read back as a content-free marker) - G-SEC N2 */
+      const undo = async (reason: string): Promise<boolean> => {
         try {
-          await (store.revoke ?? revokeRpaSession)(key(member), { actorUserId: p.user_id, source: `salesnav_server_login:${reason}` });
-        } catch { /* the wipe audits its own failure (critical) */ }
+          const out = await (store.revoke ?? revokeRpaSession)(key(member), { actorUserId: p.user_id, source: `salesnav_server_login:${reason}` });
+          return out?.credentials_deleted === true;
+        } catch { return false; }                                       // the wipe audits its own failure (critical)
       };
       // F4: a disconnect that landed between beforeSave and the save
       const revoked = await revokeRequestedSince(p, store.table);
-      if (revoked !== false) { await undo('revoked_during_save'); return { ok: false, code: 'revoke_requested' }; }
+      if (revoked !== false) {
+        return (await undo('revoked_during_save')) ? { ok: false, code: 'revoke_requested' } : { ok: false, code: 'revoke_not_proven' };
+      }
       const r = await bindServerLoginMember({ organizationId: p.organization_id, initiatedBy: p.user_id }, member, store);
       if (r.bound !== true) {
         // N-3: the session is never left usable without its binding
-        await undo('binding_not_recorded');
+        if (!(await undo('binding_not_recorded'))) return { ok: false, code: 'revoke_not_proven' };
         return { ok: false, code: `binding_${(r as { reason?: string }).reason ?? 'unknown'}` };
       }
       return { ok: true };
@@ -115,11 +120,11 @@ export async function revokeRequestedSince(
  */
 export async function stillAllowedFor(
   p: RemoteLoginTokenPayload,
-  deps: { gate?: typeof salesNavRouteGate; table?: (name: string) => any; admin?: AdminCheck } = {},
+  deps: { gate?: typeof salesNavRouteGate; table?: (name: string) => any; admin?: AdminCheck; adminTimeoutMs?: number } = {},
 ): Promise<boolean> {
   if ((await revokeRequestedSince(p, deps.table)) !== false) return false;
   let isAdmin: boolean | 'unreadable';
-  try { isAdmin = await (deps.admin ?? isActiveCompanyAdmin)(p.organization_id, p.user_id); } catch { isAdmin = 'unreadable'; }
+  try { isAdmin = await withAdminTimeout(deps.admin ?? isActiveCompanyAdmin, deps.adminTimeoutMs)(p.organization_id, p.user_id); } catch { isAdmin = 'unreadable'; }
   if (isAdmin !== true) return false;
   try {
     return (await (deps.gate ?? salesNavRouteGate)({ organizationId: p.organization_id, initiatedBy: p.user_id }, 'rpa')).allowed === true;
@@ -154,12 +159,41 @@ export function loginAuditHook(p: RemoteLoginTokenPayload): (e: RemoteLoginAudit
   };
 }
 
+/**
+ * G-SEC N3: would DEBUG enable a Playwright namespace that logs CDP traffic? The debug module splits DEBUG on commas and
+ * whitespace; '*' matches anything; a '-' prefix excludes. Exclusions are IGNORED here (over-refusal is fine): any
+ * included pattern matching pw:protocol / pw:channel / pw:api refuses; 'express:*' does not.
+ */
+export function debugEnablesPlaywrightLogging(debug: unknown): boolean {
+  const raw = String(debug ?? '').trim();
+  if (!raw) return false;
+  const targets = ['pw:protocol', 'pw:channel', 'pw:api'];
+  for (const pat of raw.split(/[\s,]+/)) {
+    if (!pat || pat.startsWith('-')) continue;
+    const escaped = pat.replace(/[.+?^$|()[\]{}\\]/g, (c) => '\\' + c).replace(/\*/g, '.*?');
+    const re = new RegExp('^' + escaped + '$');
+    if (targets.some((t) => re.test(t))) return true;
+  }
+  return false;
+}
+
+/** G-SEC N4: the admin read is bounded; a timeout is 'unreadable' (closes / refuses). */
+export const ADMIN_READ_TIMEOUT_MS = 5_000;
+export function withAdminTimeout(check: AdminCheck, timeoutMs: number = ADMIN_READ_TIMEOUT_MS): AdminCheck {
+  return (org, user) => new Promise<boolean | 'unreadable'>((resolve) => {
+    const t = setTimeout(() => resolve('unreadable'), timeoutMs);
+    if (typeof (t as any).unref === 'function') (t as any).unref();
+    check(org, user).then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve('unreadable'); });
+  });
+}
+
 export function mountRemoteLoginGateway(
   server: http.Server, heavySlot?: <T>(fn: () => Promise<T>) => Promise<T>, env: Record<string, string | undefined> = process.env,
 ): RemoteLoginGateway | null {
   if (!remoteLoginWsEnabled(env)) return null;
-  // F9: Playwright protocol logging would write every CDP message - typed text, cookies - to the logs: never mount then
-  if (/pw:protocol|pw:\*|^\*$|(^|,)\*(,|$)/.test(String(env.DEBUG ?? ''))) {
+  // F9 / G-SEC N3: Playwright protocol logging would write every CDP message - typed text, cookies - to the logs: never
+  // mount then (judged with the debug module's own pattern rules; over-refusal is fine)
+  if (debugEnablesPlaywrightLogging(env.DEBUG)) {
     console.error('[remote-login] NOT mounted: DEBUG enables Playwright protocol logging (would log typed text and cookies)');
     return null;
   }

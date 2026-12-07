@@ -170,6 +170,14 @@ describe('review fixes: the panel never stays stuck and says "revoked" honestly'
     expect(screen.getByTestId('sn-server-signin-status')).toHaveTextContent('sign-in was revoked');
     expect(screen.getByTestId('sn-server-signin-status')).not.toHaveTextContent('Connected');
   });
+  it('G-SEC N2: the worker reports revoke_not_proven -> the panel says the session MAY still exist (never "revoked" / "Connected")', async () => {
+    await liveVerifying();
+    act(() => FakeWs.last!.onmessage?.({ data: JSON.stringify({ type: 'state', state: 'failed', code: 'revoke_not_proven' }) }));
+    const t = screen.getByTestId('sn-server-signin-status');
+    expect(t).toHaveTextContent('may still exist');
+    expect(t).not.toHaveTextContent('nothing was kept');
+    expect(t).not.toHaveTextContent('Connected');
+  });
   it('CONTROL: a plain failure from the worker stays visible as failed (with its code)', async () => {
     await liveVerifying();
     act(() => FakeWs.last!.onmessage?.({ data: JSON.stringify({ type: 'state', state: 'failed', code: 'identity_unreadable' }) }));

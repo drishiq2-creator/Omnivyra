@@ -21,7 +21,7 @@ const NAMED_KEYS = new Set(['Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'Ar
 const VIEW = { width: 1280, height: 800 };
 
 type Gate = { state: 'loading' } | { state: 'open' } | { state: 'closed'; reason: string } | { state: 'unknown' };
-type Phase = 'idle' | 'connecting' | 'live' | 'verifying' | 'succeeded' | 'failed' | 'revoked';
+type Phase = 'idle' | 'connecting' | 'live' | 'verifying' | 'succeeded' | 'failed' | 'revoked' | 'revoke_not_proven';
 
 const STATUS_TEXT: Record<Phase, string> = {
   idle: '',
@@ -30,6 +30,7 @@ const STATUS_TEXT: Record<Phase, string> = {
   verifying: 'Checking your Sales Navigator account…',
   succeeded: 'Connected. Omnivyra can now read the Sales Navigator lists you submit, within your daily allowance.',
   revoked: 'Disconnected. The sign-in was revoked and nothing was kept.',
+  revoke_not_proven: 'The disconnect could not be confirmed: the stored LinkedIn session may still exist. Press "Disconnect LinkedIn sign-in" again.',
   failed: 'The sign-in did not complete. Nothing was saved.',
 };
 
@@ -75,7 +76,7 @@ export default function ServerSignInPanel({ companyId, isCompanyAdmin, webSocket
     try { ws?.send(JSON.stringify({ t: 'close' })); } catch { /* closed */ }
     try { ws?.close(); } catch { /* closed */ }
     clearCanvas();
-    setPhase((p) => (p === 'succeeded' || p === 'failed' || p === 'revoked' ? p : 'idle'));
+    setPhase((p) => (p === 'succeeded' || p === 'failed' || p === 'revoked' || p === 'revoke_not_proven' ? p : 'idle'));
   }, [clearCanvas]);
 
   useEffect(() => () => { try { wsRef.current?.close(); } catch { /* closed */ } }, []);
@@ -104,6 +105,7 @@ export default function ServerSignInPanel({ companyId, isCompanyAdmin, webSocket
           if (m.state === 'verifying') setPhase('verifying');
           else if (m.state === 'succeeded') { setPhase('succeeded'); disconnect(); }
           else if ((m.state === 'failed' || m.state === 'closed') && m.code === 'revoked') { setCode(null); setPhase('revoked'); disconnect(); }
+          else if ((m.state === 'failed' || m.state === 'closed') && m.code === 'revoke_not_proven') { setCode(null); setPhase('revoke_not_proven'); disconnect(); }
           else if (m.state === 'failed' || m.state === 'closed') { setCode(typeof m.code === 'string' ? m.code : null); setPhase('failed'); disconnect(); }
         }
         return;

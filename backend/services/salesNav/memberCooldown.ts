@@ -30,6 +30,12 @@ export const MAX_STATED_COOLDOWN_MS = 7 * 24 * 60 * 60_000;
 const LOOKBACK_MS = MAX_STATED_COOLDOWN_MS;
 const SCAN_LIMIT = 50;
 export const MEMBER_COOLDOWN_ACTION = 'salesnav_member.cooldown';
+/** G-FLOW E2: a signal whose end lies more than 24 h after the stop (a STATED long Retry-After) - read over 7 days. */
+export const MEMBER_COOLDOWN_LONG_ACTION = 'salesnav_member.cooldown_long';
+/** G-FLOW E2: the read window of an ordinary signal (every checkpoint / unstated rate limit ends within 24 h). */
+const SHORT_LOOKBACK_MS = 24 * 60 * 60_000;
+/** G-FLOW E2: the whole cool-down read is bounded; a slow read is 'unreadable' (fails closed). */
+export const MEMBER_COOLDOWN_READ_TIMEOUT_MS = 3_000;
 
 export type MemberCooldownCause = 'site_rate_limit' | 'checkpoint';
 export type MemberCooldown =
@@ -41,10 +47,12 @@ export interface MemberCooldownDeps {
   readonly now?: () => Date;
   /** The company whose durable signals are read (the run's / submitter's company). */
   readonly organizationId?: string | null;
+  /** G-FLOW E2: the read bound (default MEMBER_COOLDOWN_READ_TIMEOUT_MS). */
+  readonly timeoutMs?: number;
 }
 
 type RunSignal = { status?: unknown; status_code?: unknown; retry_after_at?: unknown; last_activity_at?: unknown };
-type StoredSignal = { metadata?: { cause?: unknown; until?: unknown } | null };
+export type StoredSignal = { metadata?: { cause?: unknown; until?: unknown } | null };
 
 /** PURE: when the cool-down one run's stop signal imposes ends (ms), or null when the run carries no signal. */
 export function cooldownEndOf(row: RunSignal): { endMs: number; cause: MemberCooldownCause } | null {
@@ -106,13 +114,15 @@ export async function recordMemberCooldownSignal(
   if (!member || !input.organizationId) return false;
   const table = deps.table ?? ownedDbTable;
   const nowMs = (deps.now ?? (() => new Date()))().getTime();
+  const until = cooldownUntilFor(input.cause, nowMs, input.retryAfterAt);
   try {
     const { error } = await table('audit_events').insert({
       company_id: await auditCompanyId(input.organizationId, table),
-      actor_user_id: null, actor_type: 'system', action: MEMBER_COOLDOWN_ACTION,
+      actor_user_id: null, actor_type: 'system',
+      action: Date.parse(until) - nowMs > SHORT_LOOKBACK_MS ? MEMBER_COOLDOWN_LONG_ACTION : MEMBER_COOLDOWN_ACTION,
       resource_type: 'salesnav_member', resource_id: member, severity: 'warning',
       metadata: {
-        cause: input.cause, until: cooldownUntilFor(input.cause, nowMs, input.retryAfterAt),
+        cause: input.cause, until,
         organization_id: input.organizationId, run_id: input.runId ?? null,
       },
     });
@@ -120,13 +130,53 @@ export async function recordMemberCooldownSignal(
   } catch { return false; }
 }
 
-/** Is this LinkedIn member cooling down? 'unreadable' on any failure. */
-export async function memberCooldown(memberId: string, deps: MemberCooldownDeps = {}): Promise<MemberCooldown | 'unreadable'> {
+/**
+ * The member's recorded signals in this company (G-FLOW E2: only the columns needed; action + resource_id + company_id
+ * filtered in SQL; ordinary signals over the last 24 h, long stated ones over 7 days). 'unreadable' on any failure.
+ */
+export async function readCooldownSignals(
+  organizationId: string, memberId: string, deps: { table?: (name: string) => any; now?: () => Date } = {},
+): Promise<StoredSignal[] | 'unreadable'> {
+  const member = canonicalMemberId(memberId);
+  if (!member || !organizationId) return 'unreadable';
+  const table = deps.table ?? ownedDbTable;
+  const nowMs = (deps.now ?? (() => new Date()))().getTime();
+  try {
+    const company = await auditCompanyId(organizationId, table);
+    const read = async (action: string, lookbackMs: number) => {
+      let q = table('audit_events').select('metadata');
+      q = company ? q.eq('company_id', company) : q.is('company_id', null);
+      return q.eq('action', action).eq('resource_id', member).gte('created_at', new Date(nowMs - lookbackMs).toISOString())
+        .order('created_at', { ascending: false }).limit(SCAN_LIMIT);
+    };
+    const out: StoredSignal[] = [];
+    for (const [action, lookback] of [[MEMBER_COOLDOWN_ACTION, SHORT_LOOKBACK_MS], [MEMBER_COOLDOWN_LONG_ACTION, LOOKBACK_MS]] as const) {
+      const s = await read(action, lookback);
+      if (!s || s.error || !Array.isArray(s.data)) return 'unreadable';
+      out.push(...(s.data as Array<StoredSignal & { metadata?: { organization_id?: unknown } }>)
+        .filter((x) => company !== null || x?.metadata?.organization_id === organizationId));
+    }
+    return out;
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/** Is this LinkedIn member cooling down? 'unreadable' on any failure or when the read exceeds its bound (E2). */
+export function memberCooldown(memberId: string, deps: MemberCooldownDeps = {}): Promise<MemberCooldown | 'unreadable'> {
+  const timeoutMs = deps.timeoutMs ?? MEMBER_COOLDOWN_READ_TIMEOUT_MS;
+  return new Promise((resolve) => {
+    const t = setTimeout(() => resolve('unreadable'), timeoutMs);
+    if (typeof (t as any).unref === 'function') (t as any).unref();
+    readMemberCooldown(memberId, deps).then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve('unreadable'); });
+  });
+}
+
+async function readMemberCooldown(memberId: string, deps: MemberCooldownDeps): Promise<MemberCooldown | 'unreadable'> {
   const member = canonicalMemberId(memberId);
   if (!member) return 'unreadable';
   const table = deps.table ?? ownedDbTable;
   const nowMs = (deps.now ?? (() => new Date()))().getTime();
-  const since = new Date(nowMs - LOOKBACK_MS).toISOString();
   let rows: unknown;
   let signals: StoredSignal[] = [];
   try {
@@ -134,20 +184,15 @@ export async function memberCooldown(memberId: string, deps: MemberCooldownDeps 
       .select('status, status_code, retry_after_at, last_activity_at')
       .eq('member_id', member)
       .in('status_code', ['site_rate_limit', 'checkpoint'])
-      .gte('last_activity_at', since)
+      .gte('last_activity_at', new Date(nowMs - LOOKBACK_MS).toISOString())
       .order('last_activity_at', { ascending: false })
       .limit(SCAN_LIMIT);
     if (!r || r.error || !Array.isArray(r.data)) return 'unreadable';
     rows = r.data;
     if (deps.organizationId) {
-      const company = await auditCompanyId(deps.organizationId, table);
-      let q = table('audit_events').select('metadata, created_at');
-      q = company ? q.eq('company_id', company) : q.is('company_id', null);
-      const s = await q.eq('action', MEMBER_COOLDOWN_ACTION).eq('resource_id', member).gte('created_at', since)
-        .order('created_at', { ascending: false }).limit(SCAN_LIMIT);
-      if (!s || s.error || !Array.isArray(s.data)) return 'unreadable';
-      signals = (s.data as Array<StoredSignal & { metadata?: { organization_id?: unknown } }>)
-        .filter((x) => company !== null || x?.metadata?.organization_id === deps.organizationId);
+      const s = await readCooldownSignals(deps.organizationId, member, { table, now: deps.now });
+      if (s === 'unreadable') return 'unreadable';
+      signals = s;
     }
   } catch {
     return 'unreadable';

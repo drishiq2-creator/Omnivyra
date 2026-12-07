@@ -113,7 +113,9 @@ export function cdpCallFor(i: RemoteLoginInput): { method: 'Input.dispatchMouseE
 export type RemoteLoginState = 'starting' | 'awaiting_user' | 'verifying' | 'succeeded' | 'failed' | 'closed';
 export type RemoteLoginEndCode =
   | 'saved' | 'ttl_expired' | 'idle_timeout' | 'closed_by_user' | 'revoked' | 'identity_unreadable'
-  | 'identity_page_unconfirmed' | 'binding_refused' | 'save_failed' | 'browser_lost' | 'start_failed';
+  | 'identity_page_unconfirmed' | 'binding_refused' | 'save_failed' | 'browser_lost' | 'start_failed'
+  /** G-SEC N2: the session was saved and its revoke could not be PROVEN - it may still be usable; disconnect again. */
+  | 'revoke_not_proven';
 export type RemoteLoginRefusal =
   | 'REMOTE_LOGIN_ALREADY_OPEN' | 'REMOTE_LOGIN_CAPACITY' | 'RPA_EGRESS_GUARD_UNAVAILABLE' | 'RPA_BROWSER_LAUNCH_FAILED'
   | 'RPA_ISOLATION_UNAVAILABLE' | 'REMOTE_LOGIN_SCREENCAST_UNAVAILABLE' | 'REMOTE_LOGIN_INPUT_INVALID';
@@ -367,7 +369,9 @@ export async function startRemoteLogin(
     let after: { ok: true } | { ok: false; code: string } | void;
     try { after = await hooks.afterSave?.(memberId); } catch { after = { ok: false, code: 'after_save_threw' }; }
     if (after && after.ok === false) {
-      return finish({ code: after.code === 'revoke_requested' ? 'revoked' : 'binding_refused', memberId, detail: after.code });
+      // G-SEC N2: a wipe that could not be PROVEN is its own outcome - the sealed row may still be live
+      const code = after.code === 'revoke_requested' ? 'revoked' : after.code === 'revoke_not_proven' ? 'revoke_not_proven' : 'binding_refused';
+      return finish({ code, memberId, detail: after.code });
     }
     return finish({ code: 'saved', memberId });
   };

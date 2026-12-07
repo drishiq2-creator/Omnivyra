@@ -1,6 +1,8 @@
 /**
- * G-SEC probes (independent security review, NOT part of the change). Each probe states the SAFE expectation; a red
- * probe is a finding. Every probe has a control that passes.
+ * PERMANENT security pins for the Sales Navigator server-browser sign-in, adopted from the independent G-SEC review of
+ * cafeb12f4 (probe file gsec-cafeb12f4-zzGSecProbes.test.ts, P5 adapted to the full writer-set pin). Each pin states the
+ * SAFE expectation and has a passing control; a red pin is a security regression. Starts real LOOPBACK http servers
+ * (127.0.0.1, ephemeral ports) - every one is closed in afterAll. No external network, no browser, no LinkedIn.
  */
 import http from 'http';
 import net from 'net';
@@ -21,6 +23,14 @@ let spies: jest.SpyInstance[] = [];
 beforeEach(() => { spies = (['log', 'info', 'warn', 'error'] as const).map((m) => jest.spyOn(console, m).mockImplementation(() => undefined)); });
 afterEach(() => spies.forEach((s) => s.mockRestore()));
 
+const openServers: http.Server[] = [];
+afterAll(async () => {
+  for (const s of openServers) {
+    try { (s as unknown as { closeAllConnections?: () => void }).closeAllConnections?.(); } catch { /* closed */ }
+    await new Promise<void>((r) => s.close(() => r()));
+  }
+});
+
 const mint = (ls: string) => issueRemoteLoginToken({ organization_id: 'org-g', user_id: 'user-g', login_session_id: ls }).token;
 
 function stubStart() {
@@ -33,6 +43,7 @@ describe('G-SEC P1: an aborted ws handshake leaks the gateway slot (user + IP lo
   async function serve() {
     const gw = createRemoteLoginGateway({ env: ON_ENV, start: stubStart() as never, registry: createRemoteLoginRegistry(5), log: () => undefined });
     const server = http.createServer((_q, r) => { r.writeHead(404); r.end(); });
+    openServers.push(server);
     server.on('upgrade', gw.onUpgrade);
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
     return { gw, server, port: (server.address() as AddressInfo).port };
@@ -54,14 +65,12 @@ describe('G-SEC P1: an aborted ws handshake leaks the gateway slot (user + IP lo
     const { server, port } = await serve();
     const line = await rawUpgrade(port, mint('ls-ok'), 'dGhlIHNhbXBsZSBub25jZQ==');
     expect(line).toMatch(/101/);
-    await new Promise<void>((r) => server.close(() => r()));
   });
   it('PROBE: a malformed Sec-WebSocket-Key (ws answers 400) must not leave the session reserved', async () => {
     const { gw, server, port } = await serve();
     const line = await rawUpgrade(port, mint('ls-bad'), 'not-a-valid-key');
     expect(line).toMatch(/400/);
     expect(gw.openCount()).toBe(0);                       // SAFE expectation
-    await new Promise<void>((r) => server.close(() => r()));
   });
 });
 

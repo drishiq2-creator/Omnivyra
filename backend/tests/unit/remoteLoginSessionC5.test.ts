@@ -58,7 +58,7 @@ describe('C5: the sign-in session', () => {
     const w = world();
     const reg = createRemoteLoginRegistry(1);
     const r = await startRemoteLogin(w.input(), reg);
-    if (!r.ok) throw new Error(r.code);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
     expect(w.page.goto).toHaveBeenCalledWith(LINKEDIN_LOGIN_START_URL, expect.anything());
     expect(w.contexts).toHaveLength(1);
     expect(w.contexts[0]).not.toHaveProperty('storageState');                 // never a restored session
@@ -84,7 +84,7 @@ describe('C5: the sign-in session', () => {
   it('identity UNREADABLE on the Sales Navigator page -> nothing saved (control: the success case above saves)', async () => {
     const w = world({ identityHtml: '<html><body>no identity here</body></html>' });
     const r = await startRemoteLogin(w.input(), createRemoteLoginRegistry(1));
-    if (!r.ok) throw new Error(r.code);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
     w.finish();
     expect(await r.handle.done).toEqual({ code: 'identity_unreadable', memberId: null });
     expect(w.save).not.toHaveBeenCalled();
@@ -94,7 +94,7 @@ describe('C5: the sign-in session', () => {
   it('still on a sign-in / checkpoint page -> no verification, nothing saved, TTL closes it', async () => {
     const w = world();
     const r = await startRemoteLogin(w.input({ ttlMs: 60 }), createRemoteLoginRegistry(1));
-    if (!r.ok) throw new Error(r.code);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
     expect(await r.handle.done).toEqual({ code: 'ttl_expired', memberId: null });
     expect(w.page.goto).not.toHaveBeenCalledWith(SALESNAV_IDENTITY_PAGE, expect.anything());
     expect(w.save).not.toHaveBeenCalled();
@@ -104,7 +104,7 @@ describe('C5: the sign-in session', () => {
   it('idle (no input) -> idle_timeout; nothing saved', async () => {
     const w = world();
     const r = await startRemoteLogin(w.input({ idleMs: 20 }), createRemoteLoginRegistry(1));
-    if (!r.ok) throw new Error(r.code);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
     expect(await r.handle.done).toMatchObject({ code: 'idle_timeout' });
     expect(w.save).not.toHaveBeenCalled();
   });
@@ -112,7 +112,7 @@ describe('C5: the sign-in session', () => {
   it('a binding refusal (C7 beforeSave) -> nothing saved', async () => {
     const w = world();
     const r = await startRemoteLogin(w.input({ hooks: { beforeSave: async () => ({ ok: false, code: 'member_mismatch' }) } }), createRemoteLoginRegistry(1));
-    if (!r.ok) throw new Error(r.code);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
     w.finish();
     expect(await r.handle.done).toEqual({ code: 'binding_refused', memberId: M, detail: 'member_mismatch' });
     expect(w.save).not.toHaveBeenCalled();
@@ -137,7 +137,7 @@ describe('C5: the sign-in session', () => {
   it('close() (user / revoke) ends it, nothing saved, later input is refused as closed', async () => {
     const w = world();
     const r = await startRemoteLogin(w.input(), createRemoteLoginRegistry(1));
-    if (!r.ok) throw new Error(r.code);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
     await r.handle.close('revoked');
     expect(await r.handle.done).toEqual({ code: 'revoked', memberId: null });
     expect(w.audit.mock.calls.map((c) => c[0])).toContainEqual({ action: 'revoked', code: 'revoked', memberId: null });   // C8
@@ -182,7 +182,7 @@ describe('C5: the input whitelist (only mouse, wheel, named keys, insertText)', 
   it('a refused message never reaches the browser; an accepted one does', async () => {
     const w = world();
     const r = await startRemoteLogin(w.input(), createRemoteLoginRegistry(1));
-    if (!r.ok) throw new Error(r.code);
+    if (!r.ok) throw new Error(String((r as { code?: unknown }).code));
     const before = w.d.cdpCalls.length;
     expect(await r.handle.input({ method: 'Page.navigate', params: { url: 'https://evil.example' } })).toBe('refused');
     expect(w.d.cdpCalls.length).toBe(before);

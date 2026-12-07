@@ -7,7 +7,7 @@ import { boundMember } from '../../services/salesNav/store';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 import { RPA_LINKEDIN_PLATFORM } from '../../services/rpaWorker/rpaProviderAccountResolver';
 import {
-  revokeRpaSession, rpaAuditCompanyId, storedEnvelopePurpose, type RpaSessionKey,
+  revokeRpaSession, storedEnvelopePurpose, type RpaSessionKey,
 } from '../../services/rpaWorker/rpaSessionStore';
 
 /**
@@ -20,7 +20,9 @@ import {
  *   1. caller: a member of the company (requireTenantAccess, NO platform-admin bypass); rate-limited per (company,
  *      caller) (F8);
  *   2. target user: the caller, or - for a Company Admin only - body.userId (a UUID, F8) that is an active member of
- *      THIS company or holds a server-login binding / session here (F7); anyone else: 403 / 404, nothing written;
+ *      THIS company or holds a server-login binding here (F7); anyone else: 403 / 404, nothing written;
+ *   G-SEC B1: the live-revoke signal (3) is inserted BEFORE any rpa_sessions row is read (4) - a sign-in saving in
+ *   between is either seen by the scan or sees the signal in its own after-save re-check;
  *   3. LIVE sign-in: the signal `salesnav_login.revoke_requested` is INSERTED directly into audit_events and its error is
  *      checked (F6): when it cannot be recorded the answer is 503 live_revoke_requested:false (never a 200). The worker's
  *      15 s re-check reads it by company_id + created_at and closes the WebSocket and the browser; the save steps check
@@ -88,38 +90,21 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   const table = deps.table ?? ownedDbTable;
   const key = (member: string): RpaSessionKey => ({ organizationId: org, platform: RPA_LINKEDIN_PLATFORM, providerAccountId: member });
 
-  // the stored rows to consider: the target's server-login member, and every ACTIVE row the target bound here (F4)
-  const member = await boundMember(org, requested, 'rpa', { table });
-  if (member === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: false });
-  let rows: SessionRow[];
-  try {
-    const { data, error } = await table('rpa_sessions')
-      .select('provider_account_id, session_state, storage_state, updated_at, bound_by_user_id')
-      .eq('organization_id', org).eq('platform', RPA_LINKEDIN_PLATFORM).eq('bound_by_user_id', requested).eq('session_state', 'active')
-      .limit(50);
-    if (error || !Array.isArray(data)) return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: false });
-    rows = data as SessionRow[];
-    if (member && !rows.some((r) => r.provider_account_id === member)) {
-      const one = await table('rpa_sessions').select('provider_account_id, session_state, storage_state, updated_at, bound_by_user_id')
-        .eq('organization_id', org).eq('platform', RPA_LINKEDIN_PLATFORM).eq('provider_account_id', member).limit(1);
-      if (one.error || !Array.isArray(one.data)) return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: false });
-      rows = [...(one.data as SessionRow[]), ...rows];
-    }
-  } catch {
-    return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: false });
-  }
-
-  // F7: an admin's target must belong here (an active member, or the holder of a binding / session in this company)
-  if (requested !== caller && !member && rows.length === 0) {
+  // F7: an admin's target must belong here - an active member, or the holder of a server-login binding here. Judged
+  // WITHOUT reading rpa_sessions (G-SEC B1: no session snapshot may precede the live-revoke signal).
+  if (requested !== caller) {
     const m = await (deps.isMember ?? defaultIsMember)(org, requested);
     if (m === 'unreadable') return res.status(503).json({ error: 'MEMBERSHIP_UNREADABLE', live_revoke_requested: false });
-    if (m !== true) return res.status(404).json({ error: 'TARGET_NOT_MEMBER' });
+    if (m !== true) {
+      const b = await boundMember(org, requested, 'rpa', { table });
+      if (b === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: false });
+      if (!b) return res.status(404).json({ error: 'TARGET_NOT_MEMBER' });
+    }
   }
-  // owner or Company Admin, for every row this call would touch
-  for (const r of rows) if (r.bound_by_user_id !== caller && !isAdmin) return res.status(403).json({ error: 'NOT_ALLOWED' });
 
-  const companyForAudit = await rpaAuditCompanyId(org).catch(() => null);
-  // 3. the live sign-in signal - a checked write (F6)
+  // 3. G-SEC B1: the live-revoke signal is INSERTED FIRST - a checked write (F6) - so a worker save that lands after this
+  //    point sees it (beforeSave / afterSave) and a save that landed before it is found by the scan below
+  const companyForAudit = await companyRow(org, table);
   let signalled = false;
   try {
     const { error } = await table('audit_events').insert({
@@ -130,7 +115,31 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
     signalled = !error;
   } catch { signalled = false; }
 
-  // 4./5. revoke every salesnav_read row in scope
+  // 4. the stored rows - read AFTER the signal: the target's server-login member, and every ACTIVE row the target bound
+  //    here (F4: a sign-in that saved but has not bound yet)
+  const member = await boundMember(org, requested, 'rpa', { table });
+  if (member === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: signalled });
+  let rows: SessionRow[];
+  try {
+    const { data, error } = await table('rpa_sessions')
+      .select('provider_account_id, session_state, storage_state, updated_at, bound_by_user_id')
+      .eq('organization_id', org).eq('platform', RPA_LINKEDIN_PLATFORM).eq('bound_by_user_id', requested).eq('session_state', 'active')
+      .limit(50);
+    if (error || !Array.isArray(data)) return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: signalled });
+    rows = data as SessionRow[];
+    if (member && !rows.some((r) => r.provider_account_id === member)) {
+      const one = await table('rpa_sessions').select('provider_account_id, session_state, storage_state, updated_at, bound_by_user_id')
+        .eq('organization_id', org).eq('platform', RPA_LINKEDIN_PLATFORM).eq('provider_account_id', member).limit(1);
+      if (one.error || !Array.isArray(one.data)) return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: signalled });
+      rows = [...(one.data as SessionRow[]), ...rows];
+    }
+  } catch {
+    return res.status(503).json({ error: 'STORE_UNREADABLE', live_revoke_requested: signalled });
+  }
+  // owner or Company Admin, for every row this call would touch
+  for (const r of rows) if (r.bound_by_user_id !== caller && !isAdmin) return res.status(403).json({ error: 'NOT_ALLOWED', live_revoke_requested: signalled });
+
+  // 5. revoke every salesnav_read row in scope
   let revoked = 0;
   let notProven: string | null = null;
   for (const r of rows) {
@@ -157,4 +166,13 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   if (notProven) return res.status(503).json({ error: 'NOT_PROVEN_DELETED', reason: notProven, live_revoke_requested: signalled, stored });
   if (!signalled) return res.status(503).json({ error: 'REVOKE_SIGNAL_NOT_RECORDED', live_revoke_requested: false, stored });
   return res.status(200).json({ live_revoke_requested: true, stored, ...(revoked > 0 ? { credentials_deleted: true } : {}) });
+}
+
+/** The audit company id (the FK target) read through the route's own table: the org when it is a companies row. */
+async function companyRow(org: string, table: (name: string) => any): Promise<string | null> {
+  try {
+    const { data, error } = await table('companies').select('id').eq('id', org).limit(1);
+    const row = Array.isArray(data) ? (data[0] as { id?: unknown } | undefined) : undefined;
+    return !error && row && row.id === org ? org : null;
+  } catch { return null; }
 }

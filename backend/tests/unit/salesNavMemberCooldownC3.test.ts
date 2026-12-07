@@ -120,3 +120,35 @@ describe('C3: the worker dispatch releases a cooling member BEFORE any session, 
     expect(h.sessions.forMember).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('G-FLOW E2: the cool-down read is narrow and bounded (it runs on every submit, resume and dispatch claim)', () => {
+  it('a SLOW read fails closed (unreadable) within the bound; CONTROL: a fast read answers', async () => {
+    const hang = () => { const q: any = {}; for (const m of ['select', 'eq', 'in', 'gte', 'order', 'is']) q[m] = () => q; q.limit = () => new Promise(() => undefined); return q; };
+    const t0 = Date.now();
+    expect(await memberCooldown(M, { table: hang, timeoutMs: 40, organizationId: 'org-x' })).toBe('unreadable');
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+  it('signals: only the needed column; company_id, action and resource_id in SQL; 24 h for ordinary signals, 7 d only for long stated ones', async () => {
+    const calls: Array<{ table: string; ops: Array<[string, unknown, unknown]> }> = [];
+    const table = (name: string) => {
+      const rec = { table: name, ops: [] as Array<[string, unknown, unknown]> };
+      calls.push(rec);
+      const q: any = {};
+      for (const m of ['select', 'eq', 'in', 'gte', 'order', 'is']) q[m] = (a: unknown, b: unknown) => { rec.ops.push([m, a, b]); return q; };
+      q.limit = async () => ({ data: name === 'companies' ? [{ id: 'org-x' }] : [], error: null });
+      return q;
+    };
+    expect(await memberCooldown(M, { table, now: () => new Date(T), organizationId: 'org-x' })).toEqual({ cooling: false });
+    const signalReads = calls.filter((c) => c.table === 'audit_events');
+    expect(signalReads).toHaveLength(2);
+    for (const r of signalReads) {
+      expect(r.ops).toContainEqual(['select', 'metadata', undefined]);
+      expect(r.ops).toContainEqual(['eq', 'company_id', 'org-x']);
+      expect(r.ops).toContainEqual(['eq', 'resource_id', M]);
+    }
+    const since = (r: typeof signalReads[0]) => r.ops.find((o) => o[0] === 'gte')![2];
+    const byAction = (a: string) => signalReads.find((r) => r.ops.some((o) => o[0] === 'eq' && o[1] === 'action' && o[2] === a))!;
+    expect(since(byAction('salesnav_member.cooldown'))).toBe(iso(T - 24 * 3_600_000));
+    expect(since(byAction('salesnav_member.cooldown_long'))).toBe(iso(T - 7 * 24 * 3_600_000));
+  });
+});

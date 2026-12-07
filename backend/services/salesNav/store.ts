@@ -18,7 +18,7 @@
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 // Round 4 (Agent B): the internal run-transition event (emit lines only; a no-op while the workflow runtime is off)
 import { emitRunTransition } from '../orchestration/distributed/domain/browserExtractionRunEvents';
-import { recordMemberCooldownSignal } from './memberCooldown';
+import { cooldownEndOf, readCooldownSignals, recordMemberCooldownSignal, signalEndOf } from './memberCooldown';
 import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
   parseSalesNavUrl, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ALLOWANCE_UNIT, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
@@ -578,7 +578,7 @@ export async function pauseSalesNavRun(
  * - a later resume (status_code null) or cancel (status_code overwritten) must not lift the member's cool-down. A failed
  * signal write is logged loudly; the transition itself stands.
  */
-async function recordStopSignal(
+export async function recordStopSignal(
   ctx: SalesNavCallerContext, runId: string, code: string, retryAfterAt: string | null, deps: SalesNavStoreDeps,
 ): Promise<void> {
   if (code !== 'checkpoint' && code !== 'site_rate_limit') return;
@@ -593,6 +593,26 @@ async function recordStopSignal(
   } catch {
     console.error('[salesnav-store] member cool-down signal NOT recorded', { organizationId: ctx.organizationId, runId, code });
   }
+}
+
+/** G-FLOW D2: before a cancel, make sure a live stop's cool-down signal exists. 'ok' also when there is nothing to keep. */
+async function ensureStopSignalBeforeCancel(
+  ctx: SalesNavCallerContext, runId: string, deps: SalesNavStoreDeps,
+): Promise<'ok' | 'unrecorded'> {
+  const run = await loadRun(ctx.organizationId, runId, deps);
+  if (!run || run === 'unreadable') return 'ok';                       // the close itself reports the read problem
+  const code = run.status_code;
+  if (code !== 'checkpoint' && code !== 'site_rate_limit') return 'ok';
+  const nowMs = (deps.now ?? (() => new Date()))().getTime();
+  const end = cooldownEndOf(run as unknown as Parameters<typeof cooldownEndOf>[0]);
+  if (!end || end.endMs <= nowMs) return 'ok';
+  const existing = await readCooldownSignals(ctx.organizationId, run.member_id, { table: deps.table, now: deps.now });
+  if (existing !== 'unreadable' && existing.some((s) => { const e = signalEndOf(s); return !!e && e.endMs >= end.endMs; })) return 'ok';
+  const ok = await recordMemberCooldownSignal(
+    { organizationId: ctx.organizationId, memberId: run.member_id, cause: code, retryAfterAt: run.retry_after_at ?? null, runId: run.id },
+    { table: deps.table, now: () => new Date(Date.parse(String(run.last_activity_at ?? '')) || nowMs) },
+  );
+  return ok ? 'ok' : 'unrecorded';
 }
 
 /**
@@ -635,8 +655,15 @@ export async function closeSalesNavRun(
     fence?: SalesNavEngineFence;
   },
   deps: SalesNavStoreDeps = {},
-): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
+): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed' | 'signal_unrecorded'> {
   if (!isAllowedClose(input.status, input.code)) return 'code_not_allowed';
+  // G-FLOW D2: a user's CANCEL overwrites status_code - if the run is still carrying a checkpoint / site rate-limit stop
+  // inside its cool-down, the durable signal must exist FIRST (read; write when absent). If it cannot be recorded the
+  // cancel is refused (503) - never the pause or close itself.
+  if (input.status === 'cancelled') {
+    const ensured = await ensureStopSignalBeforeCancel(ctx, input.runId, deps);
+    if (ensured === 'unrecorded') return 'signal_unrecorded';
+  }
   const now = (deps.now ?? (() => new Date()))().toISOString();
   const r = await guardedUpdate(ctx.organizationId, input.runId, { status: [...SALESNAV_OPEN_STATUSES], fence: input.fence }, {
     status: input.status, status_code: input.code, retry_after_at: input.retryAfterAt ?? null,
