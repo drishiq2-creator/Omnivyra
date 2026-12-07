@@ -50,7 +50,7 @@ import {
   contactPreferenceBlocks,
   type ContactPreferenceBlock,
 } from '@/lib/prospects/import/contactPreferenceGuard';
-import { isContactPreferenceField } from '@/lib/leadIngestion/contactPreferenceKeys';
+import { contactPreferenceHeadingKind, isContactPreferenceField } from '@/lib/leadIngestion/contactPreferenceKeys';
 import type { ImportOutcome, MappingProposalResponse } from '@/lib/prospects/import/types';
 import { invalidateLeadIntelligenceReads } from '@/components/lead-intelligence/leadIntelligenceClient';
 import {
@@ -72,6 +72,27 @@ import { newImportBatchRef, sanitizeImportFileName } from '@/lib/prospects/impor
 import { columnConfidence, type ColumnConfidence } from '@/lib/prospects/import/mappingConfidence';
 
 const SOURCE = 'csv';
+
+/**
+ * G-1 (6): after a 409 IDEMPOTENCY_IN_PROGRESS the server is STILL running those rows. Retry is held for this long
+ * (with the reason shown) so the same rows are not re-sent while that run may still land them.
+ */
+export const IN_PROGRESS_RETRY_HOLD_MS = 45_000;
+
+/**
+ * The parse's opt-out-like columns by heading or by VALUES (the guard with no destinations). With `definiteOnly`,
+ * only the guard's NON-overridable detections (heading, opt-out words in the values, status / consent columns):
+ * G-2 F-5 makes exactly those governance columns. An overridable yes/no detection stays an ordinary column that the
+ * guard blocks (owner UAT 5: it keeps Ignore, and the tenant may confirm "not an opt-out").
+ */
+function detectedOptOutColumns(parsed: CsvParseResult | null, definiteOnly = false): Set<string> {
+  if (!parsed) return new Set();
+  return new Set(
+    contactPreferenceBlocks(parsed, {})
+      .filter((b) => !definiteOnly || !b.overridable)
+      .map((b) => b.sourceField),
+  );
+}
 
 /**
  * How ONE column's destination was decided - the single rule used both for a
@@ -176,7 +197,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
   }, [companyId, availabilityAttempt]);
 
   /** Seeds one decision per column from the engine's verdict. */
-  const seedDecisions = useCallback((response: MappingProposalResponse): Record<string, Decision> => {
+  const seedDecisions = useCallback((response: MappingProposalResponse, detected: ReadonlySet<string>): Record<string, Decision> => {
     const seeded: Record<string, Decision> = {};
     for (const p of response.proposals) {
       // Owner brief 2026-12-07 - AI maps, the user reviews, by evidence-based band (mappingConfidence.ts):
@@ -184,10 +205,13 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       //   AMBER                  -> pre-selected, UNANSWERED until confirmed or corrected;
       //   governance             -> a suggested restriction is pre-selected, NEVER answered: confirm meaning;
       //   RED / review / none    -> nothing selected; RED and review need an explicit decision.
-      const c = columnConfidence(p);
+      // G-2 F-5: a column is an opt-out column by its HEADING or its VALUES; a weak (RED) AI restriction guess on an
+      // ordinary column is not pre-selected and does not make it one.
+      const optOutColumn = detected.has(p.sourceField) || contactPreferenceHeadingKind(p.sourceField) !== null;
+      const c = columnConfidence(p, p.candidate?.target ?? null, { optOutDetected: optOutColumn });
       const suggestion = p.candidate?.target ?? null;
       const green = c.band === 'green' && !c.governance;
-      const preselect = suggestion !== null && (green || c.band === 'amber' || (c.governance && isContactPreferenceField(suggestion)));
+      const preselect = suggestion !== null && (green || c.band === 'amber' || (optOutColumn && isContactPreferenceField(suggestion)));
       seeded[p.sourceField] = {
         target: preselect ? suggestion : null,
         answered: green,
@@ -215,14 +239,14 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
         if (stale()) return;
         setProposal(response);
         setDecisions((previous) => {
-          const seeded = seedDecisions(response);
+          const flagged = detectedOptOutColumns(parsedRef.current);
+          const seeded = seedDecisions(response, detectedOptOutColumns(parsedRef.current, true));
           // G review F-4: an AUTO-applied destination is never silently given to
           // a column the opt-out guard flags (by heading, words or yes/no
           // values) unless it is one of the four restrictions. Such a column
           // starts unanswered, so the tenant decides.
           const p = parsedRef.current;
           if (p) {
-            const flagged = new Set(contactPreferenceBlocks(p, {}).map((b) => b.sourceField));
             for (const [field, d] of Object.entries(seeded)) {
               if (flagged.has(field) && d.target !== null && !isContactPreferenceField(d.target)) {
                 seeded[field] = { target: null, answered: false, keepAsNote: false };
@@ -269,8 +293,8 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
       setTransportError(null);
       setAborted(false);
       setProfileSaveNote(null);
-      setNotOptOut({});
-      setGovernanceConfirmed({});
+      // G-2 F-6: the per-file confirmations (governance meaning, "not an opt-out") are cleared in ONE place,
+      // handleStartOver - the only way back to the file picker - so a test of "Change file" pins that reset.
       void propose(result.parsed.headers, result.samples, false);
     },
     [propose],
@@ -296,16 +320,25 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
     }));
   }, []);
 
+  /**
+   * G-2 F-1: "Keep the values as a note" IS the tenant's answer for the column (left out of the destinations, its
+   * values kept as a note), so ticking it sets answered AND byUser together - one state, every badge and count
+   * agreeing. Unticking restores exactly the state before the tick (an undecided column is undecided again).
+   */
   const setKeepAsNote = useCallback((sourceField: string, keep: boolean) => {
-    setDecisions((d) => ({
-      ...d,
-      [sourceField]: {
-        target: d[sourceField]?.target ?? null,
-        answered: d[sourceField]?.answered ?? true,
-        byUser: true,
-        keepAsNote: keep,
-      },
-    }));
+    setDecisions((d) => {
+      const current = d[sourceField] ?? { target: null, answered: false, keepAsNote: false };
+      if (keep) {
+        const before: Decision = {
+          target: current.target,
+          answered: current.answered,
+          keepAsNote: false,
+          ...(current.byUser === true ? { byUser: true } : {}),
+        };
+        return { ...d, [sourceField]: { target: null, answered: true, byUser: true, keepAsNote: true, beforeNote: before } };
+      }
+      return { ...d, [sourceField]: current.beforeNote ?? { target: current.target, answered: false, keepAsNote: false } };
+    });
   }, []);
 
   /**
@@ -354,12 +387,26 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
     return map;
   }, [applied]);
 
+  /**
+   * G-2 F-5: the columns that ARE opt-out columns by heading or by their values (the guard's non-overridable
+   * detections, whatever they are mapped to). These - and only these, plus a column set to a restriction - are
+   * governance: no Ignore / Keep-as-note, explicit confirmation. An AI suggestion alone never adds one.
+   */
+  const optOutDetected = useMemo(
+    () => (proposal ? detectedOptOutColumns(parsedRef.current, true) : new Set<string>()),
+    [proposal],
+  );
+
   /** Evidence-based confidence of each column's suggestion; governance judged on the CURRENT destination too. */
   const confidences = useMemo(() => {
     const out: Record<string, ColumnConfidence> = {};
-    for (const p of proposal?.proposals ?? []) out[p.sourceField] = columnConfidence(p, decisions[p.sourceField]?.target ?? null);
+    for (const p of proposal?.proposals ?? []) {
+      out[p.sourceField] = columnConfidence(p, decisions[p.sourceField]?.target ?? null, {
+        optOutDetected: optOutDetected.has(p.sourceField),
+      });
+    }
     return out;
-  }, [proposal, decisions]);
+  }, [proposal, decisions, optOutDetected]);
 
   /** Columns whose band or governance requires a decision the tenant has not yet given. */
   const undecidedColumns = useMemo(() => {
@@ -378,27 +425,6 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
     }
     return out;
   }, [proposal, decisions, confidences, governanceConfirmed]);
-  const unansweredCount = undecidedColumns.length;
-
-  /**
-   * Owner brief §6 - THE confirmation state, one per column, used by every surface (row, counts, filters,
-   * summary, Continue). `decidedByUser`: the tenant's own decision is in force (for a restriction: its meaning
-   * confirmed for the CURRENT destination). `needsAction`: the band / governance still requires them.
-   */
-  const columnStates = useMemo(() => {
-    const undecided = new Set(undecidedColumns);
-    const out: Record<string, { decidedByUser: boolean; needsAction: boolean }> = {};
-    for (const p of proposal?.proposals ?? []) {
-      const c = confidences[p.sourceField];
-      const d = decisions[p.sourceField];
-      const target = d?.target ?? null;
-      const decidedByUser = c?.governance
-        ? target !== null && isContactPreferenceField(target) && governanceConfirmed[p.sourceField] === target
-        : d?.byUser === true;
-      out[p.sourceField] = { decidedByUser, needsAction: undecided.has(p.sourceField) };
-    }
-    return out;
-  }, [proposal, decisions, confidences, governanceConfirmed, undecidedColumns]);
 
   const setColumnGovernanceConfirmed = useCallback((sourceField: string, target: string | null) => {
     setGovernanceConfirmed((current) => {
@@ -459,20 +485,59 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
   /** Owner UAT 6: THE row counts, from the one `applied` result, for every page. */
   const counts = useMemo(() => (applied ? importRowCounts(applied) : null), [applied]);
 
-  /** Owner UAT 2: columns still needing a decision or blocking the import (each column once). */
-  const unresolvedCount = useMemo(() => {
-    const columns = new Set<string>();
-    for (const field of undecidedColumns) columns.add(field);
-    for (const b of optOutBlocks) columns.add(b.sourceField);
-    for (const field of Object.keys(blockedByColumn)) columns.add(field);
-    return columns.size;
-  }, [undecidedColumns, optOutBlocks, blockedByColumn]);
+  /**
+   * G-2 F-4: the columns an opt-out block or an unsubmittable destination holds back. A block naming two columns
+   * (one restriction fed twice) holds back both. '(confirmations)' is not a column: it is counted on its own.
+   */
+  const blockedColumns = useMemo(() => {
+    const fields = new Set((proposal?.proposals ?? []).map((p) => p.sourceField));
+    const out = new Set<string>(Object.keys(blockedByColumn));
+    for (const b of optOutBlocks) {
+      if (fields.has(b.sourceField)) out.add(b.sourceField);
+      else for (const part of b.sourceField.split(' + ')) if (fields.has(part)) out.add(part);
+    }
+    return out;
+  }, [proposal, optOutBlocks, blockedByColumn]);
+  /** Blocks that belong to no single column (the confirmation limit). */
+  const fileLevelBlocks = optOutBlocks.filter((b) => b.reason === 'confirmation_limit').length;
+
+  /**
+   * Owner brief §6 + G-2 F-4 - THE confirmation state, one per column, used by every surface (row, counts, filters,
+   * summary, Continue). `decidedByUser`: the tenant's own decision is in force (for a restriction: its meaning
+   * confirmed for the CURRENT destination) and nothing holds the column back. `needsAction`: the band / governance
+   * still requires a decision, OR an opt-out block / unsubmittable destination holds it back (`blocked`).
+   */
+  const columnStates = useMemo(() => {
+    const undecided = new Set(undecidedColumns);
+    const out: Record<string, { decidedByUser: boolean; needsAction: boolean; blocked: boolean }> = {};
+    for (const p of proposal?.proposals ?? []) {
+      const c = confidences[p.sourceField];
+      const d = decisions[p.sourceField];
+      const target = d?.target ?? null;
+      const blocked = blockedColumns.has(p.sourceField);
+      const decided = c?.governance
+        ? target !== null && isContactPreferenceField(target) && governanceConfirmed[p.sourceField] === target
+        : d?.byUser === true && d.answered === true;
+      out[p.sourceField] = {
+        decidedByUser: decided && !blocked,
+        needsAction: undecided.has(p.sourceField) || blocked,
+        blocked,
+      };
+    }
+    return out;
+  }, [proposal, decisions, confidences, governanceConfirmed, undecidedColumns, blockedColumns]);
+
+  /** Owner UAT 2: columns still needing a decision or blocking the import (each column once) - from columnStates. */
+  const unresolvedCount = useMemo(
+    () => Object.values(columnStates).filter((s) => s.needsAction).length + fileLevelBlocks,
+    [columnStates, fileLevelBlocks],
+  );
 
   const canContinue =
     fileIsImportable &&
+    unresolvedCount === 0 &&
+    // Belt and braces: never continue past a block, even one that names no known column.
     optOutBlocks.length === 0 &&
-    unansweredCount === 0 &&
-    Object.keys(blockedByColumn).length === 0 &&
     mappedTargets.length > 0 &&
     (applied?.records.length ?? 0) > 0;
 
@@ -809,7 +874,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
           diagnostics={parsed?.diagnostics ?? []}
           metadataTruncated={applied.metadataTruncated}
           blockedByColumn={blockedByColumn}
-          unansweredCount={unansweredCount}
+          unansweredCount={unresolvedCount}
           canContinue={canContinue}
           optOutBlocks={optOutBlocks}
           notOptOutColumns={confirmedNotOptOut}
@@ -819,6 +884,7 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
           governanceConfirmed={governanceConfirmed}
           onGovernanceConfirm={setColumnGovernanceConfirmed}
           columnStates={columnStates}
+          optOutColumns={[...optOutDetected]}
           reproposing={reproposing}
           onDecision={setDecision}
           onKeepAsNote={setKeepAsNote}

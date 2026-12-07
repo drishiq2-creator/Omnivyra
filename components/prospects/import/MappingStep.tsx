@@ -32,7 +32,6 @@ import type {
 import type { CsvDiagnostic } from '@/lib/leadIngestion/csvParser';
 import { contactPreferenceHeadingKind } from '@/lib/leadIngestion/contactPreferenceKeys';
 import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
-import { isContactPreferenceField } from '@/lib/leadIngestion/contactPreferenceKeys';
 import type { ColumnConfidence } from '@/lib/prospects/import/mappingConfidence';
 import MappingPreviewTable from './MappingPreviewTable';
 import MappingRow from './MappingRow';
@@ -55,6 +54,8 @@ const FILTERS: ReadonlyArray<{ key: Filter; label: string }> = [
 export interface ColumnState {
   decidedByUser: boolean;
   needsAction: boolean;
+  /** G-2 F-4: an opt-out block or an unsubmittable destination holds this column back. */
+  blocked?: boolean;
 }
 
 /**
@@ -64,6 +65,7 @@ export interface ColumnState {
  */
 export function columnCategory(c: ColumnConfidence | undefined, state: ColumnState | undefined): Category {
   if (state?.decidedByUser) return 'confirmed';
+  if (state?.blocked) return 'unresolved';
   if (state?.needsAction) return !c || c.band === 'red' || c.band === 'review' || c.band === 'none' ? 'unresolved' : 'review';
   if (c?.band === 'green') return 'auto';
   return 'notMapped';
@@ -77,6 +79,8 @@ export interface Decision {
   keepAsNote: boolean;
   /** The TENANT made this decision (vs. an automatic GREEN seed). Owner brief §6. */
   byUser?: boolean;
+  /** G-2 F-1: the decision before "keep as a note" was ticked, restored when it is unticked. */
+  beforeNote?: Decision;
 }
 
 export default function MappingStep({
@@ -100,6 +104,7 @@ export default function MappingStep({
   confidences = {},
   governanceConfirmed = {},
   columnStates = {},
+  optOutColumns = [],
   onGovernanceConfirm,
   reproposing,
   onDecision,
@@ -136,6 +141,8 @@ export default function MappingStep({
   onGovernanceConfirm?: (sourceField: string, target: string | null) => void;
   /** Owner brief §6: THE per-column confirmation state, from the wizard. */
   columnStates?: Readonly<Record<string, ColumnState>>;
+  /** G-2 F-5: columns the opt-out guard detects by heading or VALUES (never by an AI suggestion alone). */
+  optOutColumns?: readonly string[];
   reproposing: boolean;
   onDecision: (sourceField: string, target: string | null) => void;
   onKeepAsNote: (sourceField: string, keep: boolean) => void;
@@ -151,11 +158,11 @@ export default function MappingStep({
   // Owner UAT 5: an opt-out HEADING (or an exact restriction field name) can never be ignored or kept as a note -
   // the guard (contactPreferenceGuard 'heading') refuses it - so the row does not offer either. The guard itself
   // is unchanged and still refuses such a column whenever it is unmapped.
-  // Owner brief 2026-12-07: likewise for a column the AI proposes as a restriction - no Ignore that could discard one.
+  // G-2 F-5: likewise for a column the guard detects by its VALUES. An AI restriction suggestion ALONE does not
+  // remove Ignore (a weak guess on an ordinary heading must stay ignorable); the column's band still asks for a decision.
   const ignoreRefusedReason = (sourceField: string): string | null => {
     const kind = contactPreferenceHeadingKind(sourceField);
-    const suggested = proposal.proposals.find((p) => p.sourceField === sourceField)?.candidate?.target ?? null;
-    return kind === 'opt_out' || kind === 'exact' || (suggested !== null && isContactPreferenceField(suggested))
+    return kind === 'opt_out' || kind === 'exact' || optOutColumns.includes(sourceField)
       ? 'This looks like an opt-out column, so it cannot be ignored or kept as a note: dropping it would import people who opted out as contactable. Map it to one of the opt-out destinations.'
       : null;
   };
@@ -325,6 +332,7 @@ export default function MappingStep({
                     governanceConfirmed={target !== null && governanceConfirmed[p.sourceField] === target}
                     decidedByUser={columnStates[p.sourceField]?.decidedByUser}
                     needsAction={columnStates[p.sourceField]?.needsAction}
+                    blocked={columnStates[p.sourceField]?.blocked === true}
                     onChange={(next) => onDecision(p.sourceField, next)}
                     onKeepAsNoteChange={(keep) => onKeepAsNote(p.sourceField, keep)}
                     onConfirm={() => onDecision(p.sourceField, target)}

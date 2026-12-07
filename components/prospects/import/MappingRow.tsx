@@ -46,6 +46,7 @@ export default function MappingRow({
   governanceConfirmed = false,
   decidedByUser,
   needsAction: needsActionProp,
+  blocked = false,
   onChange,
   onKeepAsNoteChange,
   onConfirm,
@@ -76,6 +77,8 @@ export default function MappingRow({
    */
   decidedByUser?: boolean;
   needsAction?: boolean;
+  /** G-2 F-4: an opt-out block or an unsubmittable destination holds this column back (part of THE state). */
+  blocked?: boolean;
   onChange: (target: string | null) => void;
   onKeepAsNoteChange: (keep: boolean) => void;
   /** Accept the current destination (or leaving the column out) as the tenant's decision. */
@@ -237,7 +240,7 @@ export default function MappingRow({
             data-testid={`decision-${proposal.sourceField}`}
           >
             <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-            User confirmed{overridden ? ' (changed from the AI suggestion)' : ''}
+            User confirmed{isIgnored && keepAsNote ? ' - kept as a note' : ''}{overridden ? ' (changed from the AI suggestion)' : ''}
           </span>
         ) : null}
         {governance && isRestriction && onGovernanceConfirm ? (
@@ -254,6 +257,11 @@ export default function MappingRow({
               blank or no = no restriction from this file (never treated as consent).
             </span>
           </label>
+        ) : needsAction && blocked && !governance ? (
+          // A confirmation cannot clear a block: say what does.
+          <span className="font-medium text-rose-700" data-testid={`action-blocked-${proposal.sourceField}`}>
+            {blockedReason ? 'Choose another destination' : 'Resolve the opt-out notice below'}
+          </span>
         ) : needsAction && onConfirm && !governance ? (
           <button
             type="button"
