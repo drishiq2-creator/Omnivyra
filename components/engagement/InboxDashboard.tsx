@@ -9,6 +9,8 @@ import {
   selectNeedsResponseThreads,
   selectPeopleReactionThreads,
 } from '@/lib/engagement/queueRules';
+import { countPlatformChips, filterThreadsByChip } from '@/lib/engagement/platformChipCounts';
+import { seenListKey, useThreadSeen } from '@/hooks/useThreadSeen';
 import { ThreadList } from '@/components/engagement/ThreadList';
 import { ThreadView } from '@/components/engagement/ThreadView';
 import { AIEngagementAssistant } from '@/components/engagement/AIEngagementAssistant';
@@ -100,12 +102,13 @@ function InboxDashboardComponent({
   // already runs there) and avoids a double-fetch on initial render.
   const isFirstFilterRender = useRef(true);
 
+  // Engagement redesign C2: the inbox is fetched ONCE, without a platform filter; the selected chip filters on the
+  // client. A platform in the server query made every other chip's count drop to 0 after a click.
   const filters = useMemo(
     () => ({
-      platform: selectedPlatform && selectedPlatform !== 'all' ? selectedPlatform : undefined,
       priority: undefined as 'high' | 'medium' | 'low' | undefined,
     }),
-    [selectedPlatform]
+    []
   );
 
   const {
@@ -231,7 +234,7 @@ function InboxDashboardComponent({
   // row exists), the thread drops out of the queue until the counterparty
   // sends something new — otherwise the operator sees their own replies
   // sitting in the inbox waiting for action that's already been taken.
-  const dmThreads = useMemo(
+  const allDmThreads = useMemo(
     () => selectNeedsResponseThreads(filteredItems),
     [filteredItems]
   );
@@ -247,9 +250,39 @@ function InboxDashboardComponent({
   // ms-level drift on every render would re-create the array reference,
   // invalidate visibleQueueItems, fire the recommendation useEffect, and
   // trigger an infinite re-render loop ("Maximum update depth exceeded").
-  const postThreads = useMemo(
+  const allPostThreads = useMemo(
     () => selectPeopleReactionThreads(filteredItems),
     [filteredItems]
+  );
+  // Owner queue rules 2026-12-07 - company-wide "seen" (hooks/useThreadSeen, lib/engagement/queueRules hiddenBySeen):
+  // a skipped message stays 2 days after a company admin first saw it; a seen reaction is not shown in a later view.
+  // No seen answer hides nothing. The displayed rows are recorded below (visibleQueueItems).
+  const seenCandidates = useMemo(() => [...allDmThreads, ...allPostThreads], [allDmThreads, allPostThreads]);
+  const { isHidden: isSeenHidden, recordDisplayed: recordSeenDisplayed } = useThreadSeen(organizationId, seenCandidates);
+  const queuedDmThreads = useMemo(
+    () => allDmThreads.filter((t) => !isSeenHidden(t)),
+    [allDmThreads, isSeenHidden]
+  );
+  const queuedPostThreads = useMemo(
+    () => allPostThreads.filter((t) => !isSeenHidden(t)),
+    [allPostThreads, isSeenHidden]
+  );
+  // C1: chip counts from the FULL lists of every platform (never the 10 displayed, never only the selected chip).
+  const chipCounts = useMemo(
+    () => countPlatformChips(queuedDmThreads, queuedPostThreads),
+    [queuedDmThreads, queuedPostThreads]
+  );
+  const dmThreads = useMemo(
+    () => filterThreadsByChip(queuedDmThreads, selectedPlatform),
+    [queuedDmThreads, selectedPlatform]
+  );
+  const postThreads = useMemo(
+    () => filterThreadsByChip(queuedPostThreads, selectedPlatform),
+    [queuedPostThreads, selectedPlatform]
+  );
+  const chipFilteredItems = useMemo(
+    () => filterThreadsByChip(filteredItems, selectedPlatform),
+    [filteredItems, selectedPlatform]
   );
 
   const needsResponseQueueItems = useMemo(
@@ -265,6 +298,14 @@ function InboxDashboardComponent({
       ? needsResponseQueueItems
       : filterThreadsForQueue(dmThreads, activeQueueFilter).slice(0, NEEDS_RESPONSE_VISIBLE_LIMIT);
   }, [activeQueueFilter, dmThreads, needsResponseQueueItems, postThreads]);
+  // Record what is actually on screen as "seen" (the server records only for a company admin). Keyed by content, not
+  // array identity: the inbox hook hands a fresh [] on every render while loading.
+  const visibleSeenKey = seenListKey(visibleQueueItems);
+  const visibleQueueItemsRef = useRef(visibleQueueItems);
+  visibleQueueItemsRef.current = visibleQueueItems;
+  useEffect(() => {
+    recordSeenDisplayed(visibleQueueItemsRef.current);
+  }, [recordSeenDisplayed, visibleSeenKey]);
 
   const peopleReactedCount = postThreads.length;
 
@@ -288,7 +329,11 @@ function InboxDashboardComponent({
   // tab: DM threads where the other party replied last. Computing from
   // filteredItems would inflate the badge with post threads (now under
   // People Reaction) and self-replied DMs that we already filter out.
-  const queueCounts = useMemo(() => getThreadQueueCounts(needsResponseQueueItems), [needsResponseQueueItems]);
+  // C1: the Needs Response badge counts every waiting message for the chip, not the 10 displayed.
+  const queueCounts = useMemo(
+    () => getThreadQueueCounts(filterThreadsForQueue(dmThreads, 'Needs Response')),
+    [dmThreads]
+  );
 
   // Per-platform counts for the platform tabs. These are derived client-side
   // from the same filtered universes the rest of the UI uses, so the tab
@@ -297,58 +342,21 @@ function InboxDashboardComponent({
   // Server-side `counts` is ignored here because it doesn't apply the
   // "I-replied-last" or DM/post split filters.
   const platformCounts = useMemo(() => {
-    type Tier = 'low' | 'medium' | 'high';
-    const tierFromScore = (score: number): Tier => {
-      if (score >= 60) return 'high';
-      if (score >= 30) return 'medium';
-      return 'low';
-    };
-    const tierRank: Record<Tier, number> = { low: 0, medium: 1, high: 2 };
-    const next: Record<string, { thread_count: number; unread_count: number; max_priority_tier: Tier }> = {};
-    const all = [...needsResponseQueueItems, ...postThreads];
-    for (const t of all) {
-      const slug = (t.platform || '').toLowerCase().trim();
-      if (!slug) continue;
-      const cell = next[slug] ?? { thread_count: 0, unread_count: 0, max_priority_tier: 'low' as Tier };
-      cell.thread_count += 1;
-      cell.unread_count += t.unread_count ?? 0;
-      const tier = tierFromScore(Number(t.priority_score ?? 0));
-      if (tierRank[tier] > tierRank[cell.max_priority_tier]) cell.max_priority_tier = tier;
-      next[slug] = cell;
+    const next: Record<string, { thread_count: number; unread_count: number; max_priority_tier: 'low' | 'medium' | 'high' }> = {};
+    for (const [slug, cell] of Object.entries(chipCounts.byPlatform)) {
+      next[slug] = { thread_count: cell.messages + cell.reactions, unread_count: 0, max_priority_tier: 'low' };
     }
     return next;
-  }, [needsResponseQueueItems, postThreads]);
+  }, [chipCounts]);
 
-  // Client-side workQueue replaces the server's stale per-platform actionable
-  // counts. Same filtered universe as platformCounts: actionable_threads =
-  // # of (DMs needing attention + posts with reactions) for that platform.
-  // The orange badge on the platform tabs reads from this.
-  const clientWorkQueue = useMemo(() => {
-    const byPlatform: Record<string, { actionable_threads: number; high_priority_threads: number }> = {};
-    for (const t of needsResponseQueueItems) {
-      const slug = (t.platform || '').toLowerCase().trim();
-      if (!slug) continue;
-      const cell = byPlatform[slug] ?? { actionable_threads: 0, high_priority_threads: 0 };
-      cell.actionable_threads += 1;
-      const isHigh = (t.triage_priority ?? 0) >= 7 || (t.priority_score ?? 0) >= 60;
-      if (isHigh) cell.high_priority_threads += 1;
-      byPlatform[slug] = cell;
-    }
-    for (const t of postThreads) {
-      const slug = (t.platform || '').toLowerCase().trim();
-      if (!slug) continue;
-      const cell = byPlatform[slug] ?? { actionable_threads: 0, high_priority_threads: 0 };
-      cell.actionable_threads += 1;
-      byPlatform[slug] = cell;
-    }
-    return {
-      platforms: Object.entries(byPlatform).map(([platform, v]) => ({
-        platform,
-        actionable_threads: v.actionable_threads,
-        high_priority_threads: v.high_priority_threads,
-      })),
-    };
-  }, [needsResponseQueueItems, postThreads]);
+  // Client-side workQueue: actionable_threads per platform = Messages + Reactions of the FULL lists (C1).
+  const clientWorkQueue = useMemo(() => ({
+    platforms: Object.entries(chipCounts.byPlatform).map(([platform, cell]) => ({
+      platform,
+      actionable_threads: cell.messages + cell.reactions,
+      high_priority_threads: 0,
+    })),
+  }), [chipCounts]);
   // UAT-001: LinkedIn is the Engagement Center's primary platform - it always has a tab, even when it is not
   // connected or needs reconnecting, so it never silently disappears. Connected counts stay honest (connected only).
   const { slugs: tabPlatformSlugs, state: tabConnectionState } = useMemo(
@@ -523,7 +531,7 @@ function InboxDashboardComponent({
     setAiDrawerOpen,
     authorFilter,
     threadIdFromUrl,
-    filteredItems,
+    filteredItems: chipFilteredItems,
     visibleQueueItems,
     actionableThreads,
     syncableBrowserPlatforms,
