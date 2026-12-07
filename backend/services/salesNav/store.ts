@@ -18,7 +18,7 @@
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 // Round 4 (Agent B): the internal run-transition event (emit lines only; a no-op while the workflow runtime is off)
 import { emitRunTransition } from '../orchestration/distributed/domain/browserExtractionRunEvents';
-import { cooldownEndOf, readCooldownSignals, recordMemberCooldownSignal, signalEndOf } from './memberCooldown';
+import { cooldownEndOf, MEMBER_COOLDOWN_READ_TIMEOUT_MS, readCooldownSignals, recordMemberCooldownSignal, signalEndOf } from './memberCooldown';
 import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
   parseSalesNavUrl, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ALLOWANCE_UNIT, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
@@ -57,6 +57,8 @@ export interface SalesNavStoreDeps {
   readonly now?: () => Date;
   /** The delay before re-checking a missing quota function (G delta1 N-3). Default: a real timer. Tests inject. */
   readonly sleep?: (ms: number) => Promise<void>;
+  /** The bound of the cancel's cool-down-signal check (default MEMBER_COOLDOWN_READ_TIMEOUT_MS). Tests inject. */
+  readonly cooldownTimeoutMs?: number;
 }
 
 /** G delta1 N-3: how long to wait before confirming a "function not found" (PostgREST reloads its schema cache). */
@@ -661,7 +663,12 @@ export async function closeSalesNavRun(
   // inside its cool-down, the durable signal must exist FIRST (read; write when absent). If it cannot be recorded the
   // cancel is refused (503) - never the pause or close itself.
   if (input.status === 'cancelled') {
-    const ensured = await ensureStopSignalBeforeCancel(ctx, input.runId, deps);
+    // G-FLOW (review of fe68a5f8b): bounded like the cool-down read - a slow read / write refuses the cancel (fail closed)
+    const ensured = await new Promise<'ok' | 'unrecorded'>((resolve) => {
+      const t = setTimeout(() => resolve('unrecorded'), deps.cooldownTimeoutMs ?? MEMBER_COOLDOWN_READ_TIMEOUT_MS);
+      if (typeof (t as { unref?: () => void }).unref === 'function') (t as { unref: () => void }).unref();
+      ensureStopSignalBeforeCancel(ctx, input.runId, deps).then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve('unrecorded'); });
+    });
     if (ensured === 'unrecorded') return 'signal_unrecorded';
   }
   const now = (deps.now ?? (() => new Date()))().toISOString();

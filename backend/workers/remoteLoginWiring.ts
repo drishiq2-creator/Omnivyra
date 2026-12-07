@@ -3,6 +3,7 @@ import { createRemoteLoginGateway, remoteLoginWsEnabled, type RemoteLoginGateway
 import { salesNavRouteGate } from '../services/salesNav/gate';
 import type { RemoteLoginAuditEvent, RemoteLoginHooks } from '../services/browserSecurity/remoteLoginSession';
 import { recordAuditEvent } from '../services/auditEventService';
+import { resolveAuditCompany } from '../services/salesNav/memberCooldown';
 import { ownedDbTable } from '../db/writeOwner';
 import { revokeRpaSession, rpaAuditCompanyId } from '../services/rpaWorker/rpaSessionStore';
 import { assertTenantAccess } from '../security/TenantGuard';
@@ -82,14 +83,6 @@ export function hooksForToken(p: RemoteLoginTokenPayload, store: SignInHookDeps 
   };
 }
 
-async function auditCompany(org: string, table: (name: string) => any): Promise<string | null> {
-  try {
-    const { data, error } = await table('companies').select('id').eq('id', org).limit(1);
-    const row = Array.isArray(data) ? (data[0] as { id?: unknown } | undefined) : undefined;
-    return !error && row && row.id === org ? org : null;
-  } catch { return null; }
-}
-
 /**
  * Disconnect (cross-process): has the web route (remoteLoginDisconnect) recorded salesnav_login.revoke_requested for this
  * company + user since this sign-in's token was minted? Read from audit_events by company_id + created_at (F7: the
@@ -102,7 +95,8 @@ export async function revokeRequestedSince(
   try {
     const t = table ?? ownedDbTable;
     const since = new Date(Number(p.issued_at) - 1_000).toISOString();
-    const company = await auditCompany(p.organization_id, t);
+    const company = await resolveAuditCompany(p.organization_id, t);
+    if (company === 'unreadable') return 'unreadable';                // G-SEC S2: fail closed, never "no revoke"
     let q = t('audit_events').select('metadata, created_at');
     q = company ? q.eq('company_id', company) : q.is('company_id', null);
     const { data, error } = await q.eq('action', 'salesnav_login.revoke_requested').eq('resource_id', p.user_id)
@@ -160,21 +154,37 @@ export function loginAuditHook(p: RemoteLoginTokenPayload): (e: RemoteLoginAudit
 }
 
 /**
- * G-SEC N3: would DEBUG enable a Playwright namespace that logs CDP traffic? The debug module splits DEBUG on commas and
- * whitespace; '*' matches anything; a '-' prefix excludes. Exclusions are IGNORED here (over-refusal is fine): any
- * included pattern matching pw:protocol / pw:channel / pw:api refuses; 'express:*' does not.
+ * G-SEC S1 (review of fe68a5f8b): would DEBUG enable a Playwright namespace that logs CDP traffic (Input.insertText =
+ * the password)? Reproduces Playwright 1.59.1's bundled debug EXACTLY: split on /[\s,]+/, only '*' -> '.*?', each
+ * pattern compiled UNESCAPED and case-sensitive, '-' prefix = skip; a namespace ending in '*' is always enabled.
+ * Refuses when that says any of PLAYWRIGHT_LOGGING_NAMESPACES is on, when a pattern does not compile, and - belt and
+ * braces - whenever DEBUG contains any regex metacharacter. Over-refusal is fine.
  */
+export const PLAYWRIGHT_LOGGING_NAMESPACES: readonly string[] = ['pw:protocol', 'pw:channel', 'pw:api'];
 export function debugEnablesPlaywrightLogging(debug: unknown): boolean {
-  const raw = String(debug ?? '').trim();
-  if (!raw) return false;
-  const targets = ['pw:protocol', 'pw:channel', 'pw:api'];
-  for (const pat of raw.split(/[\s,]+/)) {
-    if (!pat || pat.startsWith('-')) continue;
-    const escaped = pat.replace(/[.+?^$|()[\]{}\\]/g, (c) => '\\' + c).replace(/\*/g, '.*?');
-    const re = new RegExp('^' + escaped + '$');
-    if (targets.some((t) => re.test(t))) return true;
+  const raw = String(debug ?? '');
+  if (!raw.trim()) return false;
+  // belt and braces: ANY regex metacharacter refuses (the bundle compiles patterns UNESCAPED)
+  if (/[.+?^$|()[\]{}\\]/.test(raw)) return true;
+  // the bundle's exact algorithm (playwright-core 1.59.1 utilsBundleImpl debug.enable / debug.enabled)
+  const names: RegExp[] = [];
+  const skips: RegExp[] = [];
+  try {
+    for (const part of raw.split(/[\s,]+/)) {
+      if (!part) continue;
+      const p = part.replace(/\*/g, '.*?');
+      if (p[0] === '-') skips.push(new RegExp('^' + p.slice(1) + '$'));
+      else names.push(new RegExp('^' + p + '$'));
+    }
+  } catch {
+    return true;                                                       // a pattern that does not compile: refuse
   }
-  return false;
+  const enabled = (ns: string) => {
+    if (ns[ns.length - 1] === '*') return true;
+    if (skips.some((re) => re.test(ns))) return false;
+    return names.some((re) => re.test(ns));
+  };
+  return PLAYWRIGHT_LOGGING_NAMESPACES.some((ns) => enabled(ns));
 }
 
 /** G-SEC N4: the admin read is bounded; a timeout is 'unreadable' (closes / refuses). */

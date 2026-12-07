@@ -152,3 +152,70 @@ describe('G-FLOW E2: the cool-down read is narrow and bounded (it runs on every 
     expect(since(byAction('salesnav_member.cooldown_long'))).toBe(iso(T - 7 * 24 * 3_600_000));
   });
 });
+
+describe('G-SEC S2 (review of fe68a5f8b): a FAILED companies read never becomes a null company key', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const C = require('../../services/salesNav/memberCooldown');
+  /** companies: errors (or answers `companies`); audit_events: holds `signals`, records inserts */
+  function db(opts: { companiesFail?: boolean; companies?: unknown[]; signals?: unknown[] } = {}) {
+    const inserted: any[] = [];
+    const table = (name: string) => {
+      const filters: Array<[string, string, unknown]> = [];
+      const q: any = {};
+      for (const m of ['select', 'gte', 'order', 'in']) q[m] = () => q;
+      q.eq = (c: string, v: unknown) => { filters.push(['eq', c, v]); return q; };
+      q.is = (c: string, v: unknown) => { filters.push(['is', c, v]); return q; };
+      q.insert = async (row: unknown) => { inserted.push(row); return { error: null }; };
+      q.limit = async () => {
+        if (name === 'companies') return opts.companiesFail ? { data: null, error: { message: 'down' } } : { data: opts.companies ?? [{ id: 'org-x' }], error: null };
+        if (name === 'audit_events') {
+          const act = filters.find((f) => f[1] === 'action')?.[2];
+          return { data: (opts.signals ?? []).filter((s: any) => s.action === act).map((s: any) => ({ metadata: s.metadata })), error: null };
+        }
+        return { data: [], error: null };
+      };
+      return q;
+    };
+    return { table, inserted };
+  }
+  it('resolveAuditCompany: error -> unreadable; no row -> null (a non-companies org); a row -> the org', async () => {
+    expect(await C.resolveAuditCompany('org-x', db({ companiesFail: true }).table)).toBe('unreadable');
+    expect(await C.resolveAuditCompany('org-x', db({ companies: [] }).table)).toBeNull();
+    expect(await C.resolveAuditCompany('org-x', db().table)).toBe('org-x');
+  });
+  it('the signal WRITE refuses on a companies read error (nothing keyed null); CONTROL: readable -> written under the org', async () => {
+    const bad = db({ companiesFail: true });
+    expect(await C.recordMemberCooldownSignal({ organizationId: 'org-x', memberId: M, cause: 'checkpoint' }, { table: bad.table })).toBe(false);
+    expect(bad.inserted).toEqual([]);
+    const ok = db();
+    expect(await C.recordMemberCooldownSignal({ organizationId: 'org-x', memberId: M, cause: 'checkpoint' }, { table: ok.table })).toBe(true);
+    expect(ok.inserted).toEqual([expect.objectContaining({ company_id: 'org-x' })]);
+  });
+  it('the signal READ (memberCooldown / readCooldownSignals) is unreadable on a companies read error - never "not cooling"', async () => {
+    const until = iso(T + 3_600_000);
+    const signals = [{ action: 'salesnav_member.cooldown', metadata: { cause: 'checkpoint', until, organization_id: 'org-x' } }];
+    expect(await C.readCooldownSignals('org-x', M, { table: db({ companiesFail: true, signals }).table })).toBe('unreadable');
+    const runs = () => { const q: any = {}; for (const m of ['select', 'eq', 'in', 'gte', 'order', 'is']) q[m] = () => q; q.limit = async () => ({ data: [], error: null }); return q; };
+    const failing = db({ companiesFail: true, signals }).table;
+    expect(await memberCooldown(M, { table: (n: string) => (n === 'salesnav_extraction_runs' ? runs() : failing(n)), now: () => new Date(T), organizationId: 'org-x' })).toBe('unreadable');
+    const fine = db({ signals }).table;
+    expect(await memberCooldown(M, { table: (n: string) => (n === 'salesnav_extraction_runs' ? runs() : fine(n)), now: () => new Date(T), organizationId: 'org-x' }))
+      .toEqual({ cooling: true, until, cause: 'checkpoint' });                                 // control
+  });
+  it('G-FLOW: a LONG stated cool-down is written as salesnav_member.cooldown_long and read on its own (no run row at all)', async () => {
+    const w = db();
+    const at = T;
+    expect(await C.recordMemberCooldownSignal({ organizationId: 'org-x', memberId: M, cause: 'site_rate_limit', retryAfterAt: iso(at + 3 * 24 * 3_600_000) },
+      { table: w.table, now: () => new Date(at) })).toBe(true);
+    expect(w.inserted).toEqual([expect.objectContaining({ action: 'salesnav_member.cooldown_long', metadata: expect.objectContaining({ until: iso(at + 3 * 24 * 3_600_000) }) })]);
+    const signals = w.inserted.map((r: any) => ({ action: r.action, metadata: r.metadata }));
+    const runs = () => { const q: any = {}; for (const m of ['select', 'eq', 'in', 'gte', 'order', 'is']) q[m] = () => q; q.limit = async () => ({ data: [], error: null }); return q; };
+    const read = db({ signals }).table;
+    expect(await memberCooldown(M, { table: (n: string) => (n === 'salesnav_extraction_runs' ? runs() : read(n)), now: () => new Date(at + 2 * 24 * 3_600_000), organizationId: 'org-x' }))
+      .toEqual({ cooling: true, until: iso(at + 3 * 24 * 3_600_000), cause: 'site_rate_limit' });
+    // CONTROL: a 2 h stated wait is an ordinary signal
+    const s2 = db();
+    await C.recordMemberCooldownSignal({ organizationId: 'org-x', memberId: M, cause: 'site_rate_limit', retryAfterAt: iso(at + 2 * 3_600_000) }, { table: s2.table, now: () => new Date(at) });
+    expect(s2.inserted[0].action).toBe('salesnav_member.cooldown');
+  });
+});

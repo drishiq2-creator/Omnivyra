@@ -94,12 +94,19 @@ export function cooldownUntilFor(cause: MemberCooldownCause, atMs: number, retry
   return new Date(atMs + CHECKPOINT_COOLDOWN_MS).toISOString();
 }
 
-async function auditCompanyId(org: string, table: (name: string) => any): Promise<string | null> {
+/**
+ * G-SEC S2 (review of fe68a5f8b): the company_id an audit_events signal is keyed by. The org itself when it IS a
+ * companies row; null ONLY when the companies read SUCCEEDED and found no row (an organization that is not a companies
+ * row - rpaSessionStore.rpaAuditCompanyId, review2 S3-6: the FK would drop the row); 'unreadable' when the read FAILED -
+ * never null on an error (a signal keyed null is invisible to the company_id read, and a read keyed null misses it).
+ */
+export async function resolveAuditCompany(org: string, table: (name: string) => any): Promise<string | null | 'unreadable'> {
   try {
     const { data, error } = await table('companies').select('id').eq('id', org).limit(1);
-    const row = Array.isArray(data) ? (data[0] as { id?: unknown } | undefined) : undefined;
-    return !error && row && row.id === org ? org : null;
-  } catch { return null; }
+    if (error || !Array.isArray(data)) return 'unreadable';
+    const row = data[0] as { id?: unknown } | undefined;
+    return row && row.id === org ? org : null;
+  } catch { return 'unreadable'; }
 }
 
 /**
@@ -116,8 +123,10 @@ export async function recordMemberCooldownSignal(
   const nowMs = (deps.now ?? (() => new Date()))().getTime();
   const until = cooldownUntilFor(input.cause, nowMs, input.retryAfterAt);
   try {
+    const company = await resolveAuditCompany(input.organizationId, table);
+    if (company === 'unreadable') return false;                       // S2: never written under a null key on an error
     const { error } = await table('audit_events').insert({
-      company_id: await auditCompanyId(input.organizationId, table),
+      company_id: company,
       actor_user_id: null, actor_type: 'system',
       action: Date.parse(until) - nowMs > SHORT_LOOKBACK_MS ? MEMBER_COOLDOWN_LONG_ACTION : MEMBER_COOLDOWN_ACTION,
       resource_type: 'salesnav_member', resource_id: member, severity: 'warning',
@@ -142,7 +151,8 @@ export async function readCooldownSignals(
   const table = deps.table ?? ownedDbTable;
   const nowMs = (deps.now ?? (() => new Date()))().getTime();
   try {
-    const company = await auditCompanyId(organizationId, table);
+    const company = await resolveAuditCompany(organizationId, table);
+    if (company === 'unreadable') return 'unreadable';                // S2: a failed companies read is not "no signal"
     const read = async (action: string, lookbackMs: number) => {
       let q = table('audit_events').select('metadata');
       q = company ? q.eq('company_id', company) : q.is('company_id', null);

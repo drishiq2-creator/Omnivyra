@@ -4,6 +4,7 @@ import { ownedDbTable } from '../../db/writeOwner';
 import { normalizePermissionRole, Role } from '../../services/rbacService';
 import { recordAuditEvent } from '../../services/auditEventService';
 import { boundMember } from '../../services/salesNav/store';
+import { resolveAuditCompany } from '../../services/salesNav/memberCooldown';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 import { RPA_LINKEDIN_PLATFORM } from '../../services/rpaWorker/rpaProviderAccountResolver';
 import {
@@ -104,7 +105,10 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
 
   // 3. G-SEC B1: the live-revoke signal is INSERTED FIRST - a checked write (F6) - so a worker save that lands after this
   //    point sees it (beforeSave / afterSave) and a save that landed before it is found by the scan below
-  const companyForAudit = await companyRow(org, table);
+  // G-SEC S2: a FAILED companies read is never "not a company" - the signal would be keyed null and the worker (which
+  // reads by company_id) would never see it. 503, nothing recorded, live_revoke_requested:false.
+  const companyForAudit = await resolveAuditCompany(org, table);
+  if (companyForAudit === 'unreadable') return res.status(503).json({ error: 'COMPANY_UNREADABLE', live_revoke_requested: false });
   let signalled = false;
   try {
     const { error } = await table('audit_events').insert({
@@ -166,13 +170,4 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   if (notProven) return res.status(503).json({ error: 'NOT_PROVEN_DELETED', reason: notProven, live_revoke_requested: signalled, stored });
   if (!signalled) return res.status(503).json({ error: 'REVOKE_SIGNAL_NOT_RECORDED', live_revoke_requested: false, stored });
   return res.status(200).json({ live_revoke_requested: true, stored, ...(revoked > 0 ? { credentials_deleted: true } : {}) });
-}
-
-/** The audit company id (the FK target) read through the route's own table: the org when it is a companies row. */
-async function companyRow(org: string, table: (name: string) => any): Promise<string | null> {
-  try {
-    const { data, error } = await table('companies').select('id').eq('id', org).limit(1);
-    const row = Array.isArray(data) ? (data[0] as { id?: unknown } | undefined) : undefined;
-    return !error && row && row.id === org ? org : null;
-  } catch { return null; }
 }

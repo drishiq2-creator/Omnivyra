@@ -323,4 +323,20 @@ describe('G-FLOW D1/D2 (review of 8a0025835): the cool-down survives a not-attem
     expect(await closeSalesNavRun(ctx, { runId: w.runId, status: 'cancelled', code: 'user_cancelled' }, store)).toBe('ok');
     expect(w.db.t.audit_events).toEqual([expect.objectContaining({ action: 'salesnav_member.cooldown', resource_id: M1 })]);
   });
+  it('the cancel signal check is BOUNDED: a hanging audit read refuses the cancel (signal_unrecorded) within the bound; CONTROL above: a working store cancels', async () => {
+    const w = await world();
+    w.db.t.companies.push({ id: ORG });
+    await claimAndReserve(w);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const hang = () => { const q: any = { select: () => q, eq: () => q, is: () => q, gte: () => q, order: () => q, limit: () => new Promise(() => undefined), insert: () => new Promise(() => undefined) }; return q; };
+    const store = { ...w.store, table: (n: string) => (n === 'audit_events' ? hang() : w.db.table(n)) };
+    // the pause uses the working store (its signal is recorded), then that signal is removed to simulate a lost write
+    const p = call({ status: 'auth_expired', code: 'checkpoint', ...held() }, { id: w.runId });
+    await pauseHandler(p.req, p.res, w.extDeps);
+    w.db.t.audit_events.length = 0;                                                   // as if the pause's signal was lost
+    const t0 = Date.now();
+    expect(await closeSalesNavRun(ctx, { runId: w.runId, status: 'cancelled', code: 'user_cancelled' }, { ...store, cooldownTimeoutMs: 50 })).toBe('signal_unrecorded');
+    expect(Date.now() - t0).toBeLessThan(1_500);
+    expect(w.run()).toMatchObject({ status: 'auth_expired', status_code: 'checkpoint' });
+  });
 });
