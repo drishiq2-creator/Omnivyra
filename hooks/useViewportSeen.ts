@@ -1,14 +1,17 @@
 /**
- * G B-2 (owner rule "seen = rows actually displayed"): which queue rows have really been ON SCREEN for the viewer.
+ * G B-2 / D-1 (owner rule "seen = rows actually displayed"): which queue rows have really been ON SCREEN for the viewer.
  *
- * A row counts only after it has intersected the viewport while the page is visible
- * (document.visibilityState === 'visible') AND the list pane is shown (`enabled`: not the hidden mobile list while
- * the Conversation / AI pane is open). A row below the fold counts when it scrolls in; a background tab or a hidden
- * pane counts nothing. A row that is on screen while the tab is hidden counts when the tab becomes visible again.
+ * A row counts only after it has stayed at least VIEWPORT_SEEN_THRESHOLD (half) visible for VIEWPORT_SEEN_DWELL_MS
+ * (about 1 s) continuously, while the page is visible (document.visibilityState === 'visible') AND the list pane is
+ * shown (`enabled`: not the hidden mobile list while the Conversation / AI pane is open). A fly-by, a 1-px sliver, a
+ * hidden tab or a hidden pane resets the dwell; it starts again from zero when the row is back.
  *
  * Fail safe: without IntersectionObserver nothing counts (nothing is recorded, nothing is hidden by it).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+
+export const VIEWPORT_SEEN_THRESHOLD = 0.5;
+export const VIEWPORT_SEEN_DWELL_MS = 1000;
 
 function pageVisible(): boolean {
   return typeof document === 'undefined' || document.visibilityState === 'visible';
@@ -17,53 +20,79 @@ function pageVisible(): boolean {
 export function useViewportSeen(enabled: boolean): {
   /** Attach to each row: rowRef(threadId, element). */
   rowRef: (threadId: string, el: Element | null) => void;
-  /** Thread ids that have been on screen (visible tab, list pane shown) in this page view. */
+  /** Thread ids that dwelt on screen (visible tab, list pane shown) in this page view. */
   onScreen: ReadonlySet<string>;
 } {
   const [onScreen, setOnScreen] = useState<ReadonlySet<string>>(() => new Set());
+  const onScreenRef = useRef(onScreen);
+  onScreenRef.current = onScreen;
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
-  const intersecting = useRef<Map<string, boolean>>(new Map());
+  /** true = at least half visible right now */
+  const visibleEnough = useRef<Map<string, boolean>>(new Map());
+  const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const elements = useRef<Map<string, Element>>(new Map());
   const observerRef = useRef<IntersectionObserver | null>(null);
 
-  const markIntersectingNow = useCallback(() => {
-    if (!enabledRef.current || !pageVisible()) return;
-    const add: string[] = [];
-    intersecting.current.forEach((on, id) => { if (on) add.push(id); });
-    if (add.length === 0) return;
-    setOnScreen((cur) => {
-      if (add.every((id) => cur.has(id))) return cur;
-      const next = new Set(cur);
-      add.forEach((id) => next.add(id));
-      return next;
-    });
+  const eligible = (id: string) => enabledRef.current && pageVisible() && visibleEnough.current.get(id) === true;
+
+  const stopDwell = useCallback((id: string) => {
+    const t = timers.current.get(id);
+    if (t !== undefined) { clearTimeout(t); timers.current.delete(id); }
   }, []);
+
+  const updateRow = useCallback((id: string) => {
+    if (onScreenRef.current.has(id)) { stopDwell(id); return; }
+    if (!eligible(id)) { stopDwell(id); return; }
+    if (timers.current.has(id)) return;              // already dwelling
+    timers.current.set(id, setTimeout(() => {
+      timers.current.delete(id);
+      if (!eligible(id)) return;
+      setOnScreen((cur) => {
+        if (cur.has(id)) return cur;
+        const next = new Set(cur);
+        next.add(id);
+        return next;
+      });
+    }, VIEWPORT_SEEN_DWELL_MS));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stopDwell]);
+
+  const updateAll = useCallback(() => {
+    visibleEnough.current.forEach((_v, id) => updateRow(id));
+  }, [updateRow]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.IntersectionObserver !== 'function') return;
     const observer = new window.IntersectionObserver((entries) => {
       for (const entry of entries) {
         const id = (entry.target as HTMLElement).dataset?.seenThreadId;
-        if (id) intersecting.current.set(id, entry.isIntersecting);
+        if (!id) continue;
+        visibleEnough.current.set(id, entry.isIntersecting && entry.intersectionRatio >= VIEWPORT_SEEN_THRESHOLD);
+        updateRow(id);
       }
-      markIntersectingNow();
-    });
+    }, { threshold: VIEWPORT_SEEN_THRESHOLD });
     observerRef.current = observer;
     elements.current.forEach((el) => observer.observe(el));
-    return () => { observer.disconnect(); observerRef.current = null; };
-  }, [markIntersectingNow]);
+    const pending = timers.current;
+    return () => {
+      observer.disconnect();
+      observerRef.current = null;
+      pending.forEach((t) => clearTimeout(t));
+      pending.clear();
+    };
+  }, [updateRow]);
 
-  // the tab becomes visible again / the list pane is shown again: rows on screen now count
+  // hidden tab / hidden pane stop every dwell; visible again restarts them from zero
   useEffect(() => {
-    const onVisibility = () => markIntersectingNow();
+    const onVisibility = () => updateAll();
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [markIntersectingNow]);
-  useEffect(() => { if (enabled) markIntersectingNow(); }, [enabled, markIntersectingNow]);
+  }, [updateAll]);
+  useEffect(() => { updateAll(); }, [enabled, updateAll]);
 
-  // Callback refs churn (null then the same element) on every re-render; that must not forget an on-screen row. A
-  // null only schedules a check: the row is dropped when its element really left the document.
+  // Callback refs churn (null then the same element) on every re-render; that must not forget a row. A null only
+  // schedules a check: the row is dropped when its element really left the document.
   const rowRef = useCallback((threadId: string, el: Element | null) => {
     const previous = elements.current.get(threadId);
     if (!el) {
@@ -72,7 +101,8 @@ export function useViewportSeen(enabled: boolean): {
           if (elements.current.get(threadId) === previous && !previous.isConnected) {
             observerRef.current?.unobserve(previous);
             elements.current.delete(threadId);
-            intersecting.current.delete(threadId);
+            visibleEnough.current.delete(threadId);
+            stopDwell(threadId);
           }
         });
       }
@@ -80,14 +110,15 @@ export function useViewportSeen(enabled: boolean): {
     }
     if (previous && previous !== el) {
       observerRef.current?.unobserve(previous);
-      intersecting.current.delete(threadId);
+      visibleEnough.current.delete(threadId);
+      stopDwell(threadId);
     }
     if (previous !== el) {
       (el as HTMLElement).dataset.seenThreadId = threadId;
       elements.current.set(threadId, el);
       observerRef.current?.observe(el);
     }
-  }, []);
+  }, [stopDwell]);
 
   return { rowRef, onScreen };
 }

@@ -137,6 +137,36 @@ describe('useThreadSeen', () => {
     expect(result.current.isCompanyAdmin).toBe(false);
   });
 
+  it('G D-2: record calls in the same moment are coalesced into ONE POST', async () => {
+    const { result } = renderHook(() => useThreadSeen(ORG, [R1, R2, M1]));
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    act(() => {
+      result.current.recordDisplayed([R1]);
+      result.current.recordDisplayed([R2]);
+      result.current.recordDisplayed([M1, R1]);
+    });
+    await waitFor(() => expect(records()).toHaveLength(1));
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(records()).toHaveLength(1);
+    expect(records()[0].body.threads.map((t: any) => t.seen_key).sort()).toEqual(['id:c1', 'id:c2', 'id:m1']);
+  });
+
+  it('G D-2: at most about one record POST per second; later keys wait and are sent together', async () => {
+    const { result } = renderHook(() => useThreadSeen(ORG, [R1, R2, M1]));
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    act(() => { result.current.recordDisplayed([R1]); });
+    await waitFor(() => expect(records()).toHaveLength(1));
+    const firstAt = Date.now();
+    act(() => { result.current.recordDisplayed([R2]); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 150)); });
+    act(() => { result.current.recordDisplayed([M1]); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+    expect(records()).toHaveLength(1);                     // still inside the 1 s window
+    await waitFor(() => expect(records()).toHaveLength(2), { timeout: 2000 });
+    expect(Date.now() - firstAt).toBeGreaterThanOrEqual(900);
+    expect(records()[1].body.threads.map((t: any) => t.seen_key).sort()).toEqual(['id:c2', 'id:m1']);
+  });
+
   it('records displayed threads once, after the read answered', async () => {
     const { rerender } = renderHook(({ shown }) => useHarness(ORG, [R1, M1], shown), { initialProps: { shown: [R1, M1] } });
     await waitFor(() => expect(records()).toHaveLength(1));

@@ -31,6 +31,8 @@ type SeenThread = {
 type SeenItem = { thread_id: string; seen_key: string; kind: QueueKind };
 
 const ENDPOINT = '/api/engagement/thread-seen';
+/** G D-2: record POSTs are batched to at most about one per second. */
+export const RECORD_MIN_INTERVAL_MS = 1000;
 
 function toItem(thread: SeenThread): SeenItem | null {
   const kind = queueKindOf(thread);
@@ -108,6 +110,10 @@ export function useThreadSeen(
   const orgRef = useRef(organizationId);
   orgRef.current = organizationId;
   const recordedRef = useRef<Set<string>>(new Set());
+  const queueRef = useRef<Map<string, SeenItem>>(new Map());
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastFlushAtRef = useRef(0);
+  useEffect(() => () => { if (flushTimerRef.current !== null) clearTimeout(flushTimerRef.current); }, []);
 
   useEffect(() => {
     setFirstSeenAt({});
@@ -115,6 +121,8 @@ export function useThreadSeen(
     setReady(false);
     setIsCompanyAdmin(false);
     recordedRef.current = new Set();
+    queueRef.current = new Map();
+    if (flushTimerRef.current !== null) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
     if (!organizationId) return;
     // a role-only read (no threads): the admin answer must not depend on there being anything in the queue
     const org = organizationId;
@@ -160,16 +168,30 @@ export function useThreadSeen(
     if (!organizationId) return;
     const pending = toItems(displayed).filter((i) => itemId(i) in frozen && !recordedRef.current.has(itemId(i)));
     if (pending.length === 0) return;
+    for (const i of pending) {
+      recordedRef.current.add(itemId(i));
+      queueRef.current.set(itemId(i), i);
+    }
+    // G D-2: at most one record POST per RECORD_MIN_INTERVAL_MS; keys arriving meanwhile are coalesced into it
+    if (flushTimerRef.current !== null) return;
     const org = organizationId;
-    for (const i of pending) recordedRef.current.add(itemId(i));
-    void (async () => {
-      const answer = await postSeen(org, pending, true);
+    const wait = Math.max(0, lastFlushAtRef.current + RECORD_MIN_INTERVAL_MS - Date.now());
+    flushTimerRef.current = setTimeout(() => {
+      flushTimerRef.current = null;
       if (orgRef.current !== org) return;
-      if (!answer || !answer.available || answer.record_error) {
-        console.warn('[engagement] seen not recorded; will retry', { count: pending.length });
-        for (const i of pending) recordedRef.current.delete(itemId(i));
-      }
-    })();
+      const batch = Array.from(queueRef.current.values());
+      queueRef.current = new Map();
+      if (batch.length === 0) return;
+      lastFlushAtRef.current = Date.now();
+      void (async () => {
+        const answer = await postSeen(org, batch, true);
+        if (orgRef.current !== org) return;
+        if (!answer || !answer.available || answer.record_error) {
+          console.warn('[engagement] seen not recorded; will retry', { count: batch.length });
+          for (const i of batch) recordedRef.current.delete(itemId(i));
+        }
+      })();
+    }, wait);
   }, [organizationId, frozen]);
 
   const seenState = useCallback((thread: SeenThread): ThreadSeenState | undefined => {

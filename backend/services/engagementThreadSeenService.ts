@@ -79,6 +79,39 @@ export async function isCompanyAdmin(userId: string, organizationId: string): Pr
   }
 }
 
+/** Rows read per thread for the latest-message check (G D-3): enough to order low-confidence platform times. */
+export const LATEST_MESSAGE_ROWS_PER_THREAD = 20;
+const LATEST_READ_CONCURRENCY = 10;
+
+/**
+ * G D-3: each thread's latest message, read PER THREAD (a small limit each), so one busy thread can never push another
+ * thread's latest message out of a shared row cap. G D-2: only the columns the ordering needs; the timestamp
+ * confidence is read as one JSON field instead of the whole raw_payload. Ordering = engagementThreadService.getThreads.
+ */
+async function readLatestMessagePerThread(threadIds: string[]): Promise<
+  { ok: true; latest: Map<string, { id: string; ms: number }> } | { ok: false; message: string }
+> {
+  const latest = new Map<string, { id: string; ms: number }>();
+  for (let start = 0; start < threadIds.length; start += LATEST_READ_CONCURRENCY) {
+    const batch = threadIds.slice(start, start + LATEST_READ_CONCURRENCY);
+    const answers = await Promise.all(batch.map((threadId) => ownedDbTable('engagement_messages')
+      .select('id, thread_id, platform_created_at, created_at, timestamp_confidence:raw_payload->>timestamp_confidence')
+      .eq('thread_id', threadId)
+      .order('platform_created_at', { ascending: false, nullsFirst: false })
+      .order('created_at', { ascending: false, nullsFirst: false })
+      .limit(LATEST_MESSAGE_ROWS_PER_THREAD)));
+    for (const { data, error } of answers as Array<{ data: unknown; error: { message: string } | null }>) {
+      if (error) return { ok: false, message: error.message };
+      const rows = ((data ?? []) as Array<{ id: string; thread_id: string; platform_created_at?: string | null; created_at?: string | null; timestamp_confidence?: string | null }>)
+        .map((m) => ({ ...m, raw_payload: m.timestamp_confidence ? { timestamp_confidence: m.timestamp_confidence } : null }))
+        .sort(compareMessagesDescending);
+      const first = rows[0];
+      if (first && !latest.has(first.thread_id)) latest.set(first.thread_id, { id: first.id, ms: getEffectiveMessageTimeMs(first) });
+    }
+  }
+  return { ok: true, latest };
+}
+
 /**
  * Records first-seen rows for keys not already seen, for threads of THIS company only. Returns how many rows were
  * sent for insert (already-seen keys are never re-sent, so first_seen_at never moves) or an error flag.
@@ -115,20 +148,12 @@ export async function recordThreadSeen(input: {
     // G N-3: a key must name the thread's REAL latest message (same ordering as engagementThreadService.getThreads):
     // 'id:<id>' = that latest message's id; 'time:<t>' = no message newer than t, and t not in the future. A stale or
     // forged key is refused (not recorded, so the thread stays "not seen" = shown).
-    const { data: messages, error: messagesError } = await ownedDbTable('engagement_messages')
-      .select('id, thread_id, platform_created_at, created_at, raw_payload')
-      .in('thread_id', Array.from(new Set(ownedItems.map((i) => i.thread_id))))
-      .order('platform_created_at', { ascending: false, nullsFirst: false })
-      .order('created_at', { ascending: false, nullsFirst: false })
-      .limit(5000);
-    if (messagesError) {
-      console.warn('[engagement/thread-seen] latest-message read failed; nothing recorded', { message: messagesError.message });
+    const latestRead = await readLatestMessagePerThread(Array.from(new Set(ownedItems.map((i) => i.thread_id))));
+    if (latestRead.ok !== true) {
+      console.warn('[engagement/thread-seen] latest-message read failed; nothing recorded', { message: (latestRead as { message: string }).message });
       return { recorded: 0, error: true, rejected: 0 };
     }
-    const latestByThread = new Map<string, { id: string; ms: number }>();
-    for (const m of [...((messages ?? []) as Array<{ id: string; thread_id: string; platform_created_at?: string | null; created_at?: string | null }>)].sort(compareMessagesDescending)) {
-      if (!latestByThread.has(m.thread_id)) latestByThread.set(m.thread_id, { id: m.id, ms: getEffectiveMessageTimeMs(m) });
-    }
+    const latestByThread = latestRead.latest;
     const nowMs = Date.now();
     const keyIsCurrent = (i: SeenItem): boolean => {
       const latest = latestByThread.get(i.thread_id);

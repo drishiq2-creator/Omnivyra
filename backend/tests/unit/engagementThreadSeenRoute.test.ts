@@ -26,14 +26,18 @@ const db: {
   upserts: Array<{ rows: Row[]; options: Row }>;
 } = { seen: [], threads: [], failRead: null, failInsert: null, upserts: [] };
 
+const messageSelects: string[] = [];
 function makeQuery(table: string) {
   const filters: Array<(r: Row) => boolean> = [];
+  const orders: Array<{ col: string; asc: boolean }> = [];
+  let max: number | null = null;
   const q: any = {
-    select: () => q,
+    select: (cols?: string) => { if (table === 'engagement_messages') messageSelects.push(String(cols)); return q; },
     eq: (col: string, val: unknown) => { filters.push((r) => r[col] === val); return q; },
     in: (col: string, vals: unknown[]) => { filters.push((r) => vals.includes(r[col])); return q; },
-    order: () => q,
-    limit: () => q,
+    // honoured like PostgREST, so a row cap really drops rows (G D-3)
+    order: (col: string, opts?: { ascending?: boolean }) => { orders.push({ col, asc: opts?.ascending !== false }); return q; },
+    limit: (n: number) => { max = n; return q; },
     upsert: (rows: Row[], options: Row) => {
       db.upserts.push({ rows, options });
       if (db.failInsert) return Promise.resolve({ data: null, error: db.failInsert });
@@ -53,7 +57,18 @@ function makeQuery(table: string) {
       }
       const source = table === 'engagement_thread_seen' ? db.seen : table === 'engagement_threads' ? db.threads
         : table === 'engagement_messages' ? db.messages : [];
-      return Promise.resolve({ data: source.filter((r) => filters.every((f) => f(r))), error: null }).then(resolve, reject);
+      let rows = source.filter((r) => filters.every((f) => f(r)));
+      if (orders.length) {
+        rows = [...rows].sort((a, b) => {
+          for (const o of orders) {
+            const av = a[o.col] ?? ''; const bv = b[o.col] ?? '';
+            if (av !== bv) return (av < bv ? -1 : 1) * (o.asc ? 1 : -1);
+          }
+          return 0;
+        });
+      }
+      if (max !== null) rows = rows.slice(0, max);
+      return Promise.resolve({ data: rows, error: null }).then(resolve, reject);
     },
   };
   return q;
@@ -218,6 +233,27 @@ describe('G N-3: a recorded key must be the thread REAL latest message', () => {
     const res = await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:m1')] });
     expect(res.body).toMatchObject({ recorded: 0, record_error: true });
     expect(db.upserts).toHaveLength(0);
+  });
+});
+
+describe('G D-2 / D-3: the latest-message read', () => {
+  it('D-3: a busy thread cannot push a quiet thread out of the read (control: both latest keys recorded)', async () => {
+    const busy = Array.from({ length: 6000 }, (_, i) => ({
+      id: `b${i}`, thread_id: T2, platform_created_at: ago(10 * 60_000 - i), created_at: ago(10 * 60_000 - i),
+    }));
+    // T1's latest is OLDER than every busy-thread message, so one shared 5000-row read would drop it
+    db.messages = [{ id: 'q1', thread_id: T1, platform_created_at: ago(5 * HOUR), created_at: ago(5 * HOUR) }, ...busy];
+    const res = await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:q1'), item(T2, 'id:b5999')] });
+    expect(res.body).toMatchObject({ recorded: 2, rejected: 0 });
+  });
+  it('D-2: only the needed columns are read (no raw_payload); timestamp confidence comes as one JSON field', async () => {
+    messageSelects.length = 0;
+    await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:m1')] });
+    expect(messageSelects.length).toBeGreaterThan(0);
+    for (const sel of messageSelects) {
+      expect(sel).not.toMatch(/(^|,\s*)raw_payload(\s*,|$)/);
+      expect(sel).toMatch(/timestamp_confidence:raw_payload->>timestamp_confidence/);
+    }
   });
 });
 

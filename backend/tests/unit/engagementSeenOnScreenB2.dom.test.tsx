@@ -7,10 +7,12 @@
  * has none of them working).
  */
 import React from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 // ---- IntersectionObserver double -------------------------------------------------------------------------------
-type IOCallback = (entries: Array<{ target: Element; isIntersecting: boolean }>) => void;
+type IOCallback = (entries: Array<{ target: Element; isIntersecting: boolean; intersectionRatio: number }>) => void;
+// G D-1: a row counts after ~1 s of dwell at >= 0.5 visibility; these tests wait past it (real timers)
+const DWELL = 1150;
 const observers: Array<{ cb: IOCallback; els: Set<Element> }> = [];
 class FakeIO {
   private rec: { cb: IOCallback; els: Set<Element> };
@@ -23,10 +25,10 @@ async function intersect(threadId: string, isIntersecting = true) {
   await act(async () => {
     for (const o of observers) {
       for (const el of o.els) {
-        if ((el as HTMLElement).dataset.seenThreadId === threadId) o.cb([{ target: el, isIntersecting }]);
+        if ((el as HTMLElement).dataset.seenThreadId === threadId) o.cb([{ target: el, isIntersecting, intersectionRatio: isIntersecting ? 1 : 0 }]);
       }
     }
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, DWELL));
   });
 }
 let visibility: 'visible' | 'hidden' = 'visible';
@@ -121,9 +123,9 @@ describe('G B-2: only rows really on screen are recorded as seen', () => {
     await mount();
     expect(recorded()).toEqual([]);
     await intersect(uuid(1));
-    expect(recorded()).toEqual([uuid(1)]);
-    await intersect(uuid(3));
-    expect(recorded()).toEqual([uuid(1), uuid(3)]);
+    await waitFor(() => expect(recorded()).toEqual([uuid(1)]), { timeout: 5000 });
+    await intersect(uuid(3)); // D-1 dwell, then D-2 batching (at most one record POST per second): waitFor below
+    await waitFor(() => expect(recorded()).toEqual([uuid(1), uuid(3)]), { timeout: 5000 });
     expect(recorded()).not.toContain(uuid(2));
   });
 
@@ -131,7 +133,7 @@ describe('G B-2: only rows really on screen are recorded as seen', () => {
     await mount();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Reactions/ })); });
     await intersect(uuid(11));
-    expect(recorded()).toEqual([uuid(11)]);
+    await waitFor(() => expect(recorded()).toEqual([uuid(11)]), { timeout: 5000 });
     expect(recorded()).not.toEqual(expect.arrayContaining([uuid(12), uuid(13), uuid(14), uuid(15)]));
   });
 
@@ -141,8 +143,8 @@ describe('G B-2: only rows really on screen are recorded as seen', () => {
     await intersect(uuid(1));
     expect(recorded()).toEqual([]);
     visibility = 'visible';
-    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await new Promise((r) => setTimeout(r, 20)); });
-    expect(recorded()).toEqual([uuid(1)]);
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await new Promise((r) => setTimeout(r, DWELL)); });
+    await waitFor(() => expect(recorded()).toEqual([uuid(1)]), { timeout: 5000 });
   });
 
   it('the hidden mobile list pane records nothing; showing the list again counts the row (control)', async () => {
@@ -151,8 +153,8 @@ describe('G B-2: only rows really on screen are recorded as seen', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Conversation' })); });
     await intersect(uuid(1));
     expect(recorded()).toEqual([]);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Threads' })); await new Promise((r) => setTimeout(r, 20)); });
-    expect(recorded()).toEqual([uuid(1)]);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Threads' })); await new Promise((r) => setTimeout(r, DWELL)); });
+    await waitFor(() => expect(recorded()).toEqual([uuid(1)]), { timeout: 5000 });
   });
 
   it('CONTROL: on a wide screen the Conversation tab does not hide the list (it is always shown there)', async () => {
@@ -160,7 +162,7 @@ describe('G B-2: only rows really on screen are recorded as seen', () => {
     await mount();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Conversation' })); });
     await intersect(uuid(2));
-    expect(recorded()).toEqual([uuid(2)]);
+    await waitFor(() => expect(recorded()).toEqual([uuid(2)]), { timeout: 5000 });
   });
 
   it('fail safe: without IntersectionObserver nothing is recorded', async () => {
