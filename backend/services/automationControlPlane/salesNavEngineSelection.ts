@@ -26,6 +26,7 @@
  * execution governance (executionGovernance.ts: route gate + TPIG); C's entitlement (units 0) before a run is created
  * or restarted; D's availability read per engine (stand-in adapters over today's ports until it is wired).
  */
+import { memberCooldown as readMemberCooldown, type MemberCooldown } from '../salesNav/memberCooldown';
 import { createHash, randomUUID } from 'crypto';
 import { assertTenantAccess } from '../../security/TenantGuard';
 import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
@@ -206,6 +207,8 @@ export interface EngineSelectionDeps {
   /** The ONE orchestration event per submission (default: emitOrchestrationEvent, fire-and-forget). */
   readonly emit?: (e: OrchestrationEvent) => Promise<void>;
   readonly store?: SalesNavStoreDeps;
+  /** C3: the member-wide cool-down (salesNav/memberCooldown). Default: read from the run registry (store.table). */
+  readonly memberCooldown?: (memberId: string) => Promise<MemberCooldown | 'unreadable'>;
 }
 
 // -- the canonical request (contracts/WORKFLOW-SUBMISSION.md §1.1) ---------------------------------------------------
@@ -472,6 +475,15 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
   if (!gates.extension.allowed && !gates.rpa.allowed) {
     return refuse('gate_closed', { extension: gates.extension.reason, rpa: gates.rpa.reason });
   }
+
+  // C3: after a site rate limit / checkpoint the LinkedIn member cools down (every transport, every company): no run
+  // is created, adopted or (re)started meanwhile. Before any write; an unreadable answer refuses (store_unreadable).
+  let cool: MemberCooldown | 'unreadable';
+  try {
+    cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: store.table, now: store.now })))(member);
+  } catch { cool = 'unreadable'; }
+  if (!cool || cool === 'unreadable') return refuse('store_unreadable');
+  if (cool.cooling === true) return refuse('member_cooldown');
 
   if (!run) {
     const open = await findOpenRun(ctx.organizationId, member, store);

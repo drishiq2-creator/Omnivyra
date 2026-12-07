@@ -265,3 +265,31 @@ describe('exactly ONE canonical run, idempotent on repeat submit', () => {
     expect(w.runs()[0].status).toBe('queued');
   });
 });
+
+describe('C3: a member cooling down after a rate limit / checkpoint gets NO new run (default cool-down read)', () => {
+  const signal = (over: Record<string, unknown>) => ({
+    id: 'run-old', organization_id: 'org-other', transport: 'extension', member_id: M1, canonical_url: LIST2,
+    created_at: '2026-11-28T09:00:00Z', ...over,
+  });
+  it('a site rate limit with a stated Retry-After in the future -> refused member_cooldown, no run created', async () => {
+    const w = await world();
+    w.db.t.salesnav_extraction_runs.push(signal({ status: 'rate_limited', status_code: 'site_rate_limit', last_activity_at: '2026-11-28T11:00:00Z', retry_after_at: '2026-11-28T13:00:00Z' }));
+    expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'member_cooldown', retryable: false });
+    expect(w.runs()).toHaveLength(1);                                   // only the old run
+  });
+  it('a checkpoint pause within the window (in ANOTHER company) -> refused member_cooldown', async () => {
+    const w = await world();
+    w.db.t.salesnav_extraction_runs.push(signal({ status: 'auth_expired', status_code: 'checkpoint', last_activity_at: '2026-11-28T08:00:00Z', retry_after_at: null }));
+    expect(await submit(w)).toMatchObject({ outcome: 'refused', reason: 'member_cooldown' });
+  });
+  it('CONTROL: the stated wait is over -> a run is created and an engine selected', async () => {
+    const w = await world();
+    w.db.t.salesnav_extraction_runs.push(signal({ status: 'rate_limited', status_code: 'site_rate_limit', last_activity_at: '2026-11-28T10:00:00Z', retry_after_at: '2026-11-28T11:00:00Z' }));
+    expect(await submit(w)).toMatchObject({ outcome: 'engine_selected' });
+  });
+  it('an unreadable cool-down refuses (store_unreadable, retryable), never proceeds', async () => {
+    const w = await world({ memberCooldown: async () => 'unreadable' });
+    expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'store_unreadable', retryable: true });
+    expect(w.runs()).toHaveLength(0);
+  });
+});

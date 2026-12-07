@@ -1,0 +1,122 @@
+/**
+ * C3 (SALESNAV-PLAYWRIGHT-READINESS 5 "Member-wide cool-down"): after a site rate limit or a checkpoint, NO new
+ * reading starts for that LinkedIn member until the cool-down ends - refused at the Control Plane submission (before
+ * a run exists) and released at the worker dispatch (under the lease, before any reservation or browser launch).
+ * Every refusal has a CONTROL that differs only in time (after the window) or in the signal.
+ */
+import {
+  cooldownEndOf, memberCooldown, memberCooldownFrom, CHECKPOINT_COOLDOWN_MS, MAX_STATED_COOLDOWN_MS,
+  RATE_LIMIT_UNSTATED_COOLDOWN_MS,
+} from '../../services/salesNav/memberCooldown';
+import { createSalesNavDispatcher, type DispatchCandidate } from '../../services/workerDispatch/salesNavDispatchLoop';
+
+const M = 'ACoAAAcooldownMember1';
+const T = Date.parse('2026-12-07T10:00:00Z');
+const iso = (ms: number) => new Date(ms).toISOString();
+const rateRow = (atMs: number, retryAfterMs: number | null) =>
+  ({ status: 'rate_limited', status_code: 'site_rate_limit', last_activity_at: iso(atMs), retry_after_at: retryAfterMs === null ? null : iso(retryAfterMs) });
+const checkpointRow = (atMs: number) => ({ status: 'auth_expired', status_code: 'checkpoint', last_activity_at: iso(atMs), retry_after_at: null });
+
+describe('C3: the cool-down rule (pure)', () => {
+  it('rate limit with a STATED Retry-After cools until exactly then; control: one ms later it does not', () => {
+    const rows = [rateRow(T, T + 3_600_000)];
+    expect(memberCooldownFrom(rows, T + 3_599_999)).toEqual({ cooling: true, until: iso(T + 3_600_000), cause: 'site_rate_limit' });
+    expect(memberCooldownFrom(rows, T + 3_600_000)).toEqual({ cooling: false });
+  });
+  it('rate limit WITHOUT a stated time cools for the unstated window; control: after it, not cooling', () => {
+    const rows = [rateRow(T, null)];
+    expect(memberCooldownFrom(rows, T + RATE_LIMIT_UNSTATED_COOLDOWN_MS - 1)).toMatchObject({ cooling: true, cause: 'site_rate_limit' });
+    expect(memberCooldownFrom(rows, T + RATE_LIMIT_UNSTATED_COOLDOWN_MS)).toEqual({ cooling: false });
+  });
+  it('a stated time is clamped to 7 days, never ignored', () => {
+    expect(cooldownEndOf(rateRow(T, T + 30 * 86_400_000))).toEqual({ endMs: T + MAX_STATED_COOLDOWN_MS, cause: 'site_rate_limit' });
+  });
+  it('checkpoint cools for the checkpoint window; control: after it, not cooling', () => {
+    expect(memberCooldownFrom([checkpointRow(T)], T + CHECKPOINT_COOLDOWN_MS - 1)).toMatchObject({ cooling: true, cause: 'checkpoint' });
+    expect(memberCooldownFrom([checkpointRow(T)], T + CHECKPOINT_COOLDOWN_MS)).toEqual({ cooling: false });
+  });
+  it('CONTROL: other stops carry no signal (logged_out, a refused close, a resumed run with no code)', () => {
+    expect(memberCooldownFrom([
+      { status: 'auth_expired', status_code: 'logged_out', last_activity_at: iso(T) },
+      { status: 'refused', status_code: 'member_mismatch', last_activity_at: iso(T) },
+      { status: 'running', status_code: null, last_activity_at: iso(T) },
+    ], T + 1)).toEqual({ cooling: false });
+  });
+  it('the LATEST end wins across runs', () => {
+    expect(memberCooldownFrom([rateRow(T, T + 60_000), checkpointRow(T)], T + 120_000)).toMatchObject({ cooling: true, cause: 'checkpoint', until: iso(T + CHECKPOINT_COOLDOWN_MS) });
+  });
+});
+
+describe('C3: memberCooldown reads the run registry member-wide and fails closed', () => {
+  const tableWith = (result: { data?: unknown; error?: unknown } | 'throw', seen: Array<[string, unknown]> = []) => () => {
+    const q: any = {};
+    for (const m of ['select', 'eq', 'in', 'gte', 'order']) q[m] = (...a: unknown[]) => { seen.push([m, a[0] === 'member_id' ? a[1] : a[0]]); return q; };
+    q.limit = async () => { if (result === 'throw') throw new Error('x'); return result; };
+    return q;
+  };
+  it('by member only (every company, every transport); cooling from a stored rate limit', async () => {
+    const seen: Array<[string, unknown]> = [];
+    const r = await memberCooldown(M, { table: tableWith({ data: [rateRow(T, T + 60_000)], error: null }, seen), now: () => new Date(T + 1) });
+    expect(r).toMatchObject({ cooling: true, cause: 'site_rate_limit' });
+    expect(seen).toContainEqual(['eq', M]);
+    expect(seen.some(([m, v]) => m === 'eq' && v === 'organization_id')).toBe(false);
+  });
+  it('a read error, a throw or a bad member is unreadable - never "not cooling"', async () => {
+    expect(await memberCooldown(M, { table: tableWith({ data: null, error: { message: 'x' } }) })).toBe('unreadable');
+    expect(await memberCooldown(M, { table: tableWith('throw') })).toBe('unreadable');
+    expect(await memberCooldown('not a member', { table: tableWith({ data: [], error: null }) })).toBe('unreadable');
+    expect(await memberCooldown(M, { table: tableWith({ data: [], error: null }) })).toEqual({ cooling: false });   // control
+  });
+});
+
+describe('C3: the worker dispatch releases a cooling member BEFORE any session, launch or reservation', () => {
+  const cand: DispatchCandidate = {
+    id: 'run-1', organization_id: 'org-1', member_id: M, initiated_by: 'user-1', url_kind: 'lead_list',
+    engine_selected_at: iso(T), lease_owner: null, lease_expires_at: null,
+  };
+  function harness(cool: Awaited<ReturnType<typeof memberCooldown>>) {
+    const sessions = { forMember: jest.fn(async () => ({ eligible: true as const, sessionRef: 'x' })) };
+    const open = jest.fn(async () => ({ ok: false as const, code: 'launch_failed' as const }));
+    let prep: unknown = null;
+    const drive = jest.fn(async (_ctx: unknown, _id: unknown, input: any) => {
+      prep = await input.afterClaim({ lease: { generation: 1 } });
+      return { stoppedBy: 'test', pagesSubmitted: 0, released: true };
+    });
+    const d = createSalesNavDispatcher({
+      identity: { owner: 'w', workerId: 'w', bootId: 'b' } as never,
+      governance: async () => ({ allowed: true }) as never,
+      entitlement: async () => ({ decision: 'allowed' }) as never,
+      sessions: sessions as never,
+      readerSession: { ready: async () => true, open } as never,
+      memberCooldown: async () => cool,
+      table: ((name: string) => {
+        const q: any = { select: () => q, eq: () => q, order: () => q };
+        q.limit = async () => ({ data: name === 'salesnav_extraction_runs'
+          ? [{ ...cand, status: 'running', active_route: 'rpa', engine_selection_reason: 'playwright_eligible' }] : [], error: null });
+        return q;
+      }) as never,
+      drive: drive as never,
+      report: () => undefined,
+      now: () => new Date(T),
+    });
+    return { d, sessions, open, prep: () => prep };
+  }
+  it('cooling -> release member_cooldown; no session read, no reader opened', async () => {
+    const h = harness({ cooling: true, until: iso(T + 60_000), cause: 'site_rate_limit' });
+    await h.d.tick(); await h.d.idle();
+    expect(h.prep()).toEqual({ kind: 'release', reason: 'member_cooldown:site_rate_limit' });
+    expect(h.sessions.forMember).not.toHaveBeenCalled();
+    expect(h.open).not.toHaveBeenCalled();
+  });
+  it('unreadable -> a transient release (never proceeds)', async () => {
+    const h = harness('unreadable');
+    await h.d.tick(); await h.d.idle();
+    expect(h.prep()).toEqual({ kind: 'release', reason: 'member_cooldown_unreadable' });
+    expect(h.sessions.forMember).not.toHaveBeenCalled();
+  });
+  it('CONTROL: not cooling -> the session check runs', async () => {
+    const h = harness({ cooling: false });
+    await h.d.tick(); await h.d.idle();
+    expect(h.sessions.forMember).toHaveBeenCalledTimes(1);
+  });
+});
