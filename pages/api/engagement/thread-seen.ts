@@ -6,6 +6,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  *
  * Body: { organization_id, record: boolean, threads: [{ thread_id, seen_key, kind: 'message' | 'reaction' }] }
  * Answer: { available, seen: [{ thread_id, seen_key, first_seen_at }], is_admin, recorded, record_error }
+ *   - is_admin on every answer (threads may be empty: a role-only read);
  *   - read for any member of the company (enforceCompanyAccess);
  *   - record:true writes first-seen rows ONLY for an active COMPANY_ADMIN, only for this company's threads;
  *   - available:false (table absent / read error) = "nothing is seen": the client shows every thread.
@@ -33,12 +34,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const read = await readThreadSeen(parsed.organizationId, parsed.items);
 
-  let isAdmin = false;
+  // Owner 2026-12-07: every answer says whether the caller is an active COMPANY_ADMIN of the company - the same
+  // resolution that gates recording also gates the admin-only LinkedIn extension dot on /engagement.
+  const isAdmin = await isCompanyAdmin(access.userId, parsed.organizationId);
   let recorded = 0;
   let recordError = false;
   // Recording needs a working read (to know what is already seen); a failed read records nothing.
   if (parsed.record && read.available && parsed.items.length > 0) {
-    isAdmin = await isCompanyAdmin(access.userId, parsed.organizationId);
     if (isAdmin) {
       const outcome = await recordThreadSeen({
         organizationId: parsed.organizationId,

@@ -95,10 +95,16 @@ export function useThreadSeen(
   isHidden: (thread: SeenThread) => boolean;
   /** Call with the rows actually on screen (from an effect keyed by seenListKey(displayed) and this function). */
   recordDisplayed: (displayed: readonly SeenThread[]) => void;
+  /**
+   * Owner 2026-12-07: whether the viewer is an active COMPANY_ADMIN of the company, as the seen route resolves it
+   * (rbacService.getUserRole). False until the server says true; any failure stays false.
+   */
+  isCompanyAdmin: boolean;
 } {
   const [firstSeenAt, setFirstSeenAt] = useState<Record<string, string>>({});
   const [frozen, setFrozen] = useState<Record<string, boolean>>({});
   const [ready, setReady] = useState(false);
+  const [isCompanyAdmin, setIsCompanyAdmin] = useState(false);
   const orgRef = useRef(organizationId);
   orgRef.current = organizationId;
   const recordedRef = useRef<Set<string>>(new Set());
@@ -107,7 +113,18 @@ export function useThreadSeen(
     setFirstSeenAt({});
     setFrozen({});
     setReady(false);
+    setIsCompanyAdmin(false);
     recordedRef.current = new Set();
+    if (!organizationId) return;
+    // a role-only read (no threads): the admin answer must not depend on there being anything in the queue
+    const org = organizationId;
+    let cancelled = false;
+    void (async () => {
+      const answer = await postSeen(org, [], false);
+      if (cancelled || orgRef.current !== org) return;
+      setIsCompanyAdmin(answer?.is_admin === true);
+    })();
+    return () => { cancelled = true; };
   }, [organizationId]);
 
   const candidateItems = useMemo(() => toItems(candidates), [candidates]);
@@ -169,5 +186,5 @@ export function useThreadSeen(
     return hiddenBySeen(kind, seenState(thread), Date.now());
   }, [seenState]);
 
-  return { ready, seenState, isHidden, recordDisplayed };
+  return { ready, seenState, isHidden, recordDisplayed, isCompanyAdmin };
 }

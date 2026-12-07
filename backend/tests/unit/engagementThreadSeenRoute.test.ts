@@ -150,6 +150,17 @@ describe('record', () => {
     expect(db.upserts).toHaveLength(0);
   });
 
+  it('owner 2026-12-07: every answer says whether the caller is a company admin (record:false, even with no threads)', async () => {
+    const admin = await call({ organization_id: ORG, record: false, threads: [] });
+    expect(admin.statusCode).toBe(200);
+    expect(admin.body.is_admin).toBe(true);
+    expect(getUserRole).toHaveBeenCalledWith('u-admin', ORG);
+    mockRole.role = 'CONTENT_CREATOR';
+    const member = await call({ organization_id: ORG, record: false, threads: [item(T1, 'id:m1')] });
+    expect(member.body.is_admin).toBe(false);
+    expect(db.upserts).toHaveLength(0);
+  });
+
   it('record:false never writes, even for an admin', async () => {
     await call({ organization_id: ORG, record: false, threads: [item(T1, 'id:m1')] });
     expect(db.upserts).toHaveLength(0);

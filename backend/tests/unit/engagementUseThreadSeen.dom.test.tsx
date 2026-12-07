@@ -54,7 +54,8 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
-const reads = () => calls.filter((c) => c.body.record === false);
+// the role read (no threads) is not a seen read
+const reads = () => calls.filter((c) => c.body.record === false && c.body.threads.length > 0);
 const records = () => calls.filter((c) => c.body.record === true);
 
 describe('useThreadSeen', () => {
@@ -115,6 +116,25 @@ describe('useThreadSeen', () => {
     expect(result.current.isHidden(R1)).toBe(false);
     expect(result.current.isHidden(M2)).toBe(false);
     expect(records()).toHaveLength(0);
+  });
+
+  it('isCompanyAdmin comes from the server (the seen route COMPANY_ADMIN resolution), even with no candidates', async () => {
+    responder = (body) => ok({ available: true, seen: [], is_admin: true, recorded: 0, record_error: !body });
+    const { result } = renderHook(() => useHarness(ORG, [], []));
+    await waitFor(() => expect(result.current.isCompanyAdmin).toBe(true));
+    expect(calls[0].body).toEqual({ organization_id: ORG, record: false, threads: [] });
+  });
+
+  it.each([
+    ['a member', () => ok({ available: true, seen: [], is_admin: false, recorded: 0, record_error: false })],
+    ['a 500', () => ({ ok: false, status: 500, json: async () => ({}) }) as unknown as Response],
+    ['a network error', () => { throw new Error('network'); }],
+  ])('isCompanyAdmin is false for %s', async (_l, make) => {
+    responder = () => make();
+    const { result } = renderHook(() => useHarness(ORG, [], []));
+    await waitFor(() => expect(calls.length).toBeGreaterThan(0));
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(result.current.isCompanyAdmin).toBe(false);
   });
 
   it('records displayed threads once, after the read answered', async () => {
