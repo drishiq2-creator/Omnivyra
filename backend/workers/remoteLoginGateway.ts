@@ -35,6 +35,12 @@ export const REMOTE_LOGIN_TRUST_PROXY_ENV = 'SALESNAV_REMOTE_LOGIN_TRUST_PROXY';
 /** G-SEC F2: frames are dropped while this much is still queued on the socket (a stalled viewer). */
 export const MAX_BUFFERED_FRAME_BYTES = 4 * 1024 * 1024;
 export const FRAME_DRAIN_CHECK_MS = 200;
+/**
+ * G-2: a WebSocket ping this often on every open viewer socket. The screencast sends frames only on repaint, so a still
+ * sign-in page (the user reading an MFA prompt on their phone) is otherwise silent and a proxy idle timeout (Railway's
+ * is UNVERIFIED) could cut it. Well under the 3 min sign-in idle window. Cleared on close.
+ */
+export const REMOTE_LOGIN_WS_PING_MS = 25_000;
 export const RATE = Object.freeze({
   upgradesPerIpPerMinute: 10,
   connectionsPerIp: 2,
@@ -207,9 +213,16 @@ export function createRemoteLoginGateway(deps: RemoteLoginGatewayDeps = {}): Rem
     entry.ws = ws;
     let closed = false;
     let regate: ReturnType<typeof setInterval> | null = null;
+    // G-2: keepalive ping (a ping is a control frame: it never reaches the session as input)
+    const keepalive: ReturnType<typeof setInterval> = setInterval(() => {
+      if (closed) return;
+      try { ws.ping?.(); } catch { /* gone: 'close' / 'error' clean up */ }
+    }, REMOTE_LOGIN_WS_PING_MS);
+    if (typeof (keepalive as any).unref === 'function') (keepalive as any).unref();
     const cleanup = async (code: 'closed_by_user' | 'revoked' = 'closed_by_user') => {
       if (closed) return;
       closed = true;
+      clearInterval(keepalive);
       if (regate) clearInterval(regate);
       stopDrain();
       sessions.delete(p.login_session_id);
