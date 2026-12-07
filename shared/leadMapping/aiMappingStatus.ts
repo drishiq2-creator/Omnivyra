@@ -30,7 +30,11 @@ export const AI_MAPPING_UNAVAILABLE_REASONS = [
    * available for the repeat. Reached by re-checking a mapping or re-uploading the same file.
    */
   'already_requested',
-  /** An earlier attempt for this exact column set and samples was refused/failed and its hold released. */
+  /**
+   * An earlier attempt for this exact column set and samples had its credit hold RELEASED: it failed, or it was cut
+   * off (function kill) and the orphan-hold reaper released it. The two are indistinguishable, so the outcome is
+   * reported as unknown, never as a definite failure.
+   */
   'previous_attempt_failed',
   /** The platform AI request guard rate-limited the call (per org / user / burst). */
   'rate_limited',
@@ -96,7 +100,7 @@ export const AI_MAPPING_REASON_COPY: Readonly<Record<AiMappingUnavailableReason,
   not_a_member: 'AI suggestions were not used because your account is not a member of this company for billing.',
   pricing_unavailable: 'AI suggestions are temporarily unavailable (pricing could not be checked). No credits were charged; try again shortly.',
   already_requested: 'AI suggestions for this exact file were already provided earlier and are not repeated (no second charge). The suggestions shown come from column names and values.',
-  previous_attempt_failed: 'An earlier AI request for this exact file did not complete, so AI suggestions are not available for it. The suggestions shown come from column names and values.',
+  previous_attempt_failed: 'An earlier AI request for this exact file did not finish, or its outcome is unknown, so AI suggestions are not available for it. The suggestions shown come from column names and values.',
   rate_limited: 'AI suggestions are temporarily rate-limited. Try again shortly.',
   blocked_by_policy: 'AI suggestions were blocked by a platform usage policy for this request.',
   provider_timeout: 'The AI service did not respond in time. Try again shortly.',
