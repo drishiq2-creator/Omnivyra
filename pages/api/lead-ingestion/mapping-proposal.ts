@@ -31,8 +31,10 @@ import {
  * offer a destination this server would refuse. A field destination is never
  * accepted FROM the browser here — this endpoint writes no mapping, profile or
  * prospect data. Its ONLY write (D-1, 2026-12-08) is the company's cached first
- * AI answer for the file shape (mappingFirstAnswerCache.ts: model answer fields
- * only, never a sample).
+ * AI answer for the file shape (mappingFirstAnswerCache.ts: the vote fields
+ * only - heading, target keys, confidence number, uncertain flag; the model's
+ * free-text reasoning is not stored, so no model prose that could echo a
+ * sample is kept).
  *
  * ─── NO FILE AND NO ROWS REACH THIS ROUTE ─────────────────────────────────
  * Only headings and a handful of representative values per column. The rows
@@ -257,8 +259,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   });
   // D-1 (owner option (a), 2026-12-08): the company's FIRST AI answer for this file shape is reused for free
   // (mappingFirstAnswerCache.ts). A hit never reaches the observed proposer, so no model call, credit hold, charge
-  // or usage row; the engine still scores the vote against THIS file, so provenance (model echo, 'model_vote'
-  // evidence, aiStatus 'assisted') is exactly as on the first answer. A miss is today's call plus a stored copy.
+  // or usage row; the engine still scores the vote against THIS file, so provenance ('model_vote' evidence, the
+  // model echo's self-reported confidence, aiStatus 'assisted') is as on the first answer. The model's free-text
+  // reasoning is never stored (G N-1), so a hit's echo has reasoning null. A miss is today's call plus a stored copy
+  // of the vote fields only.
   const { proposer } = createFirstAnswerCachingProposer({ companyId }, observedProposer);
 
   try {

@@ -94,12 +94,19 @@ describe('first answer billed once, then reused for free', () => {
     expect(db.rows(TABLE)).toHaveLength(1);
   });
 
-  it('HIT: the same shape again returns a deep-equal response and does NOT call the billed completion (no model, no charge, no meter)', async () => {
+  it('HIT: the same shape again returns the same response except the never-stored model reasoning (null), and does NOT call the billed completion (no model, no charge, no meter)', async () => {
     const first = await call();
     expect(billed).toHaveBeenCalledTimes(1);
     const second = await call();
     expect(billed).toHaveBeenCalledTimes(1);
-    expect(second._json).toEqual(first._json);
+    // G N-1: the miss carried the model's reasoning; the hit's echo has reasoning null and is otherwise identical.
+    expect(proposalsOf(first).map((p) => (p.model as { reasoning: unknown } | null)?.reasoning)).toEqual(['A contact address.', 'The employer.']);
+    expect(proposalsOf(second).map((p) => (p.model as { reasoning: unknown } | null)?.reasoning)).toEqual([null, null]);
+    const strip = (j: Record<string, unknown>) => ({
+      ...j,
+      proposals: (j.proposals as Array<Record<string, unknown>>).map((p) => ({ ...p, model: p.model ? { ...(p.model as object), reasoning: null } : null })),
+    });
+    expect(strip(second._json)).toEqual(strip(first._json));
   });
 
   it('HIT keeps the AI provenance: aiStatus assisted, model echo present, evidence carries model_vote (MappingRow keys off it)', async () => {
@@ -109,7 +116,7 @@ describe('first answer billed once, then reused for free', () => {
     expect(hit._json.aiStatus).toEqual({ state: 'assisted', reason: null, retryable: false });
     expect(hit._json.aiAssisted).toBe(true);
     const p = proposalsOf(hit).find((x) => x.sourceField === 'Zq Contact Handle')!;
-    expect(p.model).toEqual({ selfReportedConfidence: 0.8, reasoning: 'A contact address.' });
+    expect(p.model).toEqual({ selfReportedConfidence: 0.8, reasoning: null }); // G N-1: reasoning is never stored
     expect(p.candidate?.evidence).toContain('model_vote');
   });
 
@@ -125,6 +132,10 @@ describe('first answer billed once, then reused for free', () => {
     await call();
     expect(JSON.stringify(db.rows(TABLE))).not.toContain(SAMPLE);
     expect(JSON.stringify(db.rows(TABLE))).not.toContain('zq-route-sample');
+    // G N-1: and no model reasoning (CONTROL: the response carried it).
+    expect(JSON.stringify(db.rows(TABLE))).not.toContain('A contact address.');
+    expect(JSON.stringify(db.rows(TABLE))).not.toContain('reasoning');
+    expect(JSON.stringify(db.rows(TABLE))).toContain('"target":"email"');
   });
 
   it('a failed model call is not cached: the next request calls the model again', async () => {

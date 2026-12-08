@@ -284,6 +284,26 @@ describe('§6 stale confirmation: ONE authoritative mapping + confirmation state
     expect(rowEl('Unsubscribe')).toHaveAttribute('data-needs-action', 'true');
   });
 
+  it('D-1 G N-1: a cached AI answer (model reasoning null) renders exactly like a fresh one (reasoning text) - same band, %, AI label', async () => {
+    const fresh = { ...green, model: { selfReportedConfidence: 0.97, reasoning: 'The heading names a job title.' } };
+    const cached = { ...green, model: { selfReportedConfidence: 0.97, reasoning: null } };
+    expect(cached.model.reasoning).toBeNull(); // the scenario: a hit's echo carries no reasoning
+    const view = async (p: unknown) => {
+      await upload('leads.csv', FILE, proposalFor([p, amber]));
+      const r = rowEl('Job Title');
+      const out = { confidence: within(r).getByTestId('confidence-Job Title').textContent, needs: r.getAttribute('data-needs-action') };
+      await act(async () => { fireEvent.change(destination('Job Title'), { target: { value: 'fullName' } }); });
+      const decision = within(rowEl('Job Title')).getByTestId('decision-Job Title').textContent;
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      require('@testing-library/react').cleanup();
+      return { ...out, decision };
+    };
+    const a = await view(fresh);
+    const b = await view(cached);
+    expect(a.decision).toContain('changed from the AI suggestion'); // CONTROL: the fresh answer is labelled AI
+    expect(b).toEqual(a);
+  });
+
   it('CONTROL: changing a row the AI DID vote for says "changed from the AI suggestion"', async () => {
     await upload('leads.csv', FILE, proposalFor([green, amber, red, governance, none]));
     expect(green.candidate.evidence).toContain('model_vote'); // the scenario exists: a real model vote

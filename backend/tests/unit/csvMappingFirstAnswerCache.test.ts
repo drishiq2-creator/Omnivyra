@@ -12,6 +12,7 @@
  */
 import { CsvGaFakeDb } from '../helpers/csvGaFakeDb';
 import {
+  CSV_MAPPING_FIRST_ANSWER_FORMAT,
   CSV_MAPPING_FIRST_ANSWER_SCOPE,
   CSV_MAPPING_FIRST_ANSWER_TTL_DAYS,
   createFirstAnswerCachingProposer,
@@ -45,6 +46,8 @@ const ANSWER: readonly ProposalFromModel[] = [
   { sourceField: 'Email', target: 'email', alternatives: undefined, reasoning: 'Heading names an email address.', selfReportedConfidence: 0.9, uncertain: false },
   { sourceField: 'Company', target: 'companyName', alternatives: ['companyDomain'], reasoning: 'Heading names the employer.', selfReportedConfidence: 0.7, uncertain: true },
 ];
+// G N-1 (owner decision): reasoning is NEVER stored, so a hit returns the answer without it (engine echo -> null).
+const HIT_ANSWER: readonly ProposalFromModel[] = ANSWER.map(({ reasoning: _dropped, ...rest }) => rest);
 
 let db: CsvGaFakeDb;
 let clock: number;
@@ -106,7 +109,7 @@ describe('key derivation (file SHAPE only)', () => {
 });
 
 describe('miss -> model called once and the answer stored; same shape again -> hit, model NOT called', () => {
-  it('replay returns a deep-equal answer and the second call does not reach the inner (billed) proposer', async () => {
+  it('replay returns the same answer WITHOUT reasoning (never stored) and the second call does not reach the inner (billed) proposer', async () => {
     const inner = jest.fn(async () => ANSWER);
     const p = make(COMPANY_A, inner);
     const first = await p.proposer(request());
@@ -118,7 +121,9 @@ describe('miss -> model called once and the answer stored; same shape again -> h
     const second = await p2.proposer(request({ samples: { Email: ['different@x.y'] } }));
     expect(inner).toHaveBeenCalledTimes(1); // NOT called again
     expect(p2.outcome()).toBe('hit');
-    expect(second).toEqual(first);
+    expect(first.some((a) => typeof a.reasoning === 'string')).toBe(true); // the miss carried reasoning (scenario)
+    expect(second).toEqual(HIT_ANSWER);
+    expect(second.every((a) => !('reasoning' in a))).toBe(true);
   });
 
   it('CONTROL: a different shape is a miss and calls the model', async () => {
@@ -162,10 +167,37 @@ describe('the stored value is mapping fields only - never a sample value', () =>
     expect(stored).not.toContain('rawRow');
     const body = db.rows(TABLE)[0].response_body as { answers: Array<Record<string, unknown>> };
     for (const a of body.answers) {
-      expect(Object.keys(a).every((k) => ['sourceField', 'target', 'alternatives', 'reasoning', 'selfReportedConfidence', 'uncertain'].includes(k))).toBe(true);
+      expect(Object.keys(a).every((k) => ['sourceField', 'target', 'alternatives', 'selfReportedConfidence', 'uncertain'].includes(k))).toBe(true);
     }
-    // CONTROL: the clean answer's fields ARE stored (the scrub is not "store nothing").
-    expect(body.answers[1]).toMatchObject({ sourceField: 'Company', target: 'companyName', alternatives: ['companyDomain'], selfReportedConfidence: 0.7, uncertain: true });
+    // G N-1: no reasoning at all, not even a clean one.
+    expect(stored).not.toContain('reasoning');
+    expect(stored).not.toContain('Heading names the employer.');
+    // CONTROL: the clean answer's fields ARE stored (not "store nothing").
+    expect(body.answers[1]).toEqual({ sourceField: 'Company', target: 'companyName', alternatives: ['companyDomain'], selfReportedConfidence: 0.7, uncertain: true });
+  });
+});
+
+describe("G N-1 / P5 INVERTED: no reasoning is stored for any of G's echo cases", () => {
+  // G's probe cases (g-csvd1-a72860504-probe.test.ts P5): the old scrub stored the partial, whitespace and short
+  // echoes. Now nothing of the reasoning is stored, whatever it contains.
+  const run = async (sample: string, reasoning: string) => {
+    const inner = jest.fn(async () => [{ sourceField: 'a', target: 'companyDomain', reasoning, selfReportedConfidence: 0.5 }]);
+    await make(COMPANY_A, inner).proposer({ headers: ['a'], samples: { a: [sample] }, allowedTargets: TARGETS });
+    expect(inner).toHaveBeenCalledTimes(1);
+    expect(db.rows(TABLE)).toHaveLength(1); // the scenario: a row WAS stored
+    return JSON.stringify(db.rows(TABLE)[0]);
+  };
+  it.each([
+    ['exact (case-different) echo', 'https://www.linkedin.com/in/jane-doe-4412', 'like HTTPS://WWW.LINKEDIN.COM/IN/JANE-DOE-4412', 'jane-doe'],
+    ['partial echo of a URL sample', 'https://www.linkedin.com/in/jane-doe-4412', 'profile URLs such as linkedin.com/in/jane-doe-4412', 'jane-doe-4412'],
+    ['internal-whitespace difference', 'Acme  Holdings  Ltd', 'values like Acme Holdings Ltd', 'Acme Holdings Ltd'],
+    ['a sample under 4 chars', 'Bob', 'values such as Bob', 'Bob'],
+    ['CONTROL: a reasoning with no echo at all', 'Bob', 'A company website.', 'A company website.'],
+  ])('%s -> neither the echo nor any reasoning is stored', async (_name, sample, reasoning, echoed) => {
+    const stored = await run(sample, reasoning);
+    expect(stored).not.toContain(echoed);
+    expect(stored).not.toContain('reasoning');
+    expect(stored).toContain('"target":"companyDomain"'); // CONTROL: the answer itself is stored
   });
 });
 
@@ -184,7 +216,7 @@ describe('tenant isolation', () => {
     expect(outB).toEqual([ANSWER[0]]);
     // CONTROL: A still hits its own row.
     const pA = make(COMPANY_A, jest.fn(async () => []));
-    expect(await pA.proposer(request())).toEqual(ANSWER);
+    expect(await pA.proposer(request())).toEqual(HIT_ANSWER);
     expect(pA.outcome()).toBe('hit');
   });
 });
@@ -218,7 +250,7 @@ describe('read-time expiry (CSV_MAPPING_FIRST_ANSWER_TTL_DAYS)', () => {
     clock = T0 + 30 * DAY - 1000;
     const inner = jest.fn(async () => []);
     const p = make(COMPANY_A, inner);
-    expect(await p.proposer(request())).toEqual(ANSWER);
+    expect(await p.proposer(request())).toEqual(HIT_ANSWER);
     expect(inner).not.toHaveBeenCalled();
   });
 });
@@ -277,6 +309,29 @@ describe('cache failures never fail the import', () => {
     const inner = jest.fn(async () => ANSWER);
     expect(await make(COMPANY_A, inner).proposer(request())).toEqual(ANSWER);
     expect(inner).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('G N-1: a stored body that carries reasoning is never read back', () => {
+  const seed = (answers: unknown[]) => db.rows(TABLE).push({
+    id: 'r', scope: CSV_MAPPING_FIRST_ANSWER_SCOPE, caller_id: firstAnswerCallerId(COMPANY_A),
+    idempotency_key: deriveFirstAnswerKey(request()), status: 'completed', created_at: new Date(T0).toISOString(),
+    response_body: { format: CSV_MAPPING_FIRST_ANSWER_FORMAT, answers },
+  });
+  it('with reasoning -> miss (model called); CONTROL: the same body without reasoning -> hit', async () => {
+    seed([{ sourceField: 'Email', target: 'email', reasoning: 'old prose' }]);
+    const inner = jest.fn(async () => ANSWER);
+    const p = make(COMPANY_A, inner);
+    await p.proposer(request());
+    expect(inner).toHaveBeenCalledTimes(1);
+    expect(p.outcome()).toBe('miss');
+
+    db = new CsvGaFakeDb();
+    seed([{ sourceField: 'Email', target: 'email' }]);
+    const inner2 = jest.fn(async () => ANSWER);
+    const p2 = make(COMPANY_A, inner2);
+    expect(await p2.proposer(request())).toEqual([{ sourceField: 'Email', target: 'email' }]);
+    expect(inner2).not.toHaveBeenCalled();
   });
 });
 

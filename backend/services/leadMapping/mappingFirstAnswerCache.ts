@@ -37,11 +37,15 @@
  * Sample values are deliberately NOT in the key (owner decision: the same shape reuses the first answer).
  *
  * ─── WHAT IS STORED, AND WHAT IS NOT ──────────────────────────────────────
- * Per column: sourceField, target, alternatives, reasoning, selfReportedConfidence, uncertain — the model's answer.
- * The transformation and the score/evidence the UI shows are NOT stored: the engine derives them deterministically
- * from this vote plus the current file on every request, which is what keeps a hit identical to the miss for the
- * same file. Never stored: any sample value or cell. The proposer only ever receives redacted samples, and as a last
- * guard a `reasoning` that contains any sample value it was given is dropped from the stored copy.
+ * Per column: sourceField (the heading), target, alternatives, selfReportedConfidence, uncertain — the model's vote.
+ * The model's free-text `reasoning` is NOT stored (G N-1, owner decision 2026-12-08): it is prose the model writes
+ * after reading the samples, and no scrub can prove it does not echo one (partial echoes, whitespace variants and
+ * short values all defeated the earlier substring scrub). A hit therefore returns no reasoning, and the engine's
+ * model echo carries `reasoning: null` (the review UI does not display it). The transformation and the
+ * score/evidence the UI shows are not stored either: the engine derives them deterministically from the vote plus
+ * the current file on every request, so a hit matches the miss for the same file except for that null reasoning.
+ * No sample value or cell is stored: nothing the model wrote as free text is kept, and the remaining fields are a
+ * heading, registry keys, a number and a boolean.
  *
  * ─── EXPIRY AND FAILURE ───────────────────────────────────────────────────
  *   - Read-time expiry: a row older than CSV_MAPPING_FIRST_ANSWER_TTL_DAYS is treated as absent (one constant; the
@@ -61,12 +65,13 @@ import { CSV_MAPPING_FIRST_ANSWER_SCOPE } from './mappingFirstAnswerScope';
 /** Read-time expiry AND purge age. The owner's retention confirmation is pending: keep it to this one constant. */
 export const CSV_MAPPING_FIRST_ANSWER_TTL_DAYS = 30;
 const TTL_MS = CSV_MAPPING_FIRST_ANSWER_TTL_DAYS * 24 * 60 * 60 * 1000;
-/** Bump to invalidate every stored answer (key AND body format). */
-export const CSV_MAPPING_FIRST_ANSWER_FORMAT = 'csv-mapping-first-answer.v1';
+/**
+ * Bump to invalidate every stored answer (key AND body format). v2 (G N-1): bodies no longer carry reasoning; a v1
+ * row (which could) is never read back.
+ */
+export const CSV_MAPPING_FIRST_ANSWER_FORMAT = 'csv-mapping-first-answer.v2';
 const TABLE = 'api_idempotency_keys';
 const ON_CONFLICT = 'scope,caller_id,idempotency_key';
-/** A sample shorter than this is too common a string to scrub reasoning on (it would match ordinary words). */
-const MIN_SCRUB_SAMPLE_CHARS = 4;
 
 export const firstAnswerCallerId = (companyId: string): string => `company:${companyId}`;
 
@@ -122,24 +127,15 @@ type StoredAnswer = {
   sourceField: string;
   target: string;
   alternatives?: string[];
-  reasoning?: string;
   selfReportedConfidence?: number;
   uncertain?: boolean;
 };
 
-/** Whitelist the answer fields and drop a reasoning that echoes a sample value. Never stores anything else. */
-function toStoredAnswers(answers: readonly ProposalFromModel[], request: ProposerRequest): StoredAnswer[] {
-  const samples = Object.values(request.samples ?? {})
-    .flat()
-    .filter((s): s is string => typeof s === 'string' && s.trim().length >= MIN_SCRUB_SAMPLE_CHARS)
-    .map((s) => s.trim().toLowerCase());
+/** Whitelist the vote fields. The model's free-text reasoning is never stored (G N-1); nothing else is either. */
+function toStoredAnswers(answers: readonly ProposalFromModel[]): StoredAnswer[] {
   return answers.map((a) => {
     const out: StoredAnswer = { sourceField: a.sourceField, target: a.target };
     if (Array.isArray(a.alternatives)) out.alternatives = a.alternatives.filter((x) => typeof x === 'string');
-    if (typeof a.reasoning === 'string') {
-      const lower = a.reasoning.toLowerCase();
-      if (!samples.some((s) => lower.includes(s))) out.reasoning = a.reasoning;
-    }
     if (typeof a.selfReportedConfidence === 'number') out.selfReportedConfidence = a.selfReportedConfidence;
     if (typeof a.uncertain === 'boolean') out.uncertain = a.uncertain;
     return out;
@@ -160,12 +156,12 @@ function validStoredAnswers(body: unknown, request: ProposerRequest): ProposalFr
     if (typeof a.sourceField !== 'string' || !headers.has(a.sourceField)) return null;
     if (typeof a.target !== 'string' || !targets.has(a.target)) return null;
     if (a.alternatives !== undefined && !(Array.isArray(a.alternatives) && a.alternatives.every((x) => typeof x === 'string' && targets.has(x)))) return null;
-    if (a.reasoning !== undefined && typeof a.reasoning !== 'string') return null;
+    // A body carrying reasoning was not written by this version: never read it back (G N-1).
+    if (a.reasoning !== undefined) return null;
     if (a.selfReportedConfidence !== undefined && !(typeof a.selfReportedConfidence === 'number' && a.selfReportedConfidence >= 0 && a.selfReportedConfidence <= 1)) return null;
     if (a.uncertain !== undefined && typeof a.uncertain !== 'boolean') return null;
     const p: ProposalFromModel = { sourceField: a.sourceField, target: a.target };
     if (a.alternatives !== undefined) p.alternatives = a.alternatives as string[];
-    if (a.reasoning !== undefined) p.reasoning = a.reasoning as string;
     if (a.selfReportedConfidence !== undefined) p.selfReportedConfidence = a.selfReportedConfidence as number;
     if (a.uncertain !== undefined) p.uncertain = a.uncertain as boolean;
     out.push(p);
@@ -246,7 +242,7 @@ export function createFirstAnswerCachingProposer(
     try {
       const table = await resolveTable(deps);
       const stamp = new Date(now()).toISOString();
-      const body = JSON.parse(JSON.stringify({ format: CSV_MAPPING_FIRST_ANSWER_FORMAT, answers: toStoredAnswers(answers, request) }));
+      const body = JSON.parse(JSON.stringify({ format: CSV_MAPPING_FIRST_ANSWER_FORMAT, answers: toStoredAnswers(answers) }));
       const { error } = await table(TABLE).upsert(
         {
           scope: CSV_MAPPING_FIRST_ANSWER_SCOPE,
