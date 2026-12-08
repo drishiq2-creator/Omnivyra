@@ -39,7 +39,7 @@ import {
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
 import { type SalesNavStoreDeps } from '../../services/salesNav/store';
-import { allowanceForDisplay } from '../../services/salesNav/allowanceDisplay';
+import { ALLOWANCE_CURRENCY_LAPSED, ALLOWANCE_NEWER_ACCEPTANCE_LIVE, allowanceForDisplay } from '../../services/salesNav/allowanceDisplay';
 import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
 import { ownedDbTable } from '../../db/writeOwner';
 
@@ -124,7 +124,8 @@ async function readAll(org: string, store: SalesNavStoreDeps, subscription?: Mem
     });
     if (m.state === 'verified' && !m.suspended) {
       if (s === 'unreadable') eligibleAllocationTotal = null;
-      else if (s.refusal !== 'attestation_agreement_lapsed' && eligibleAllocationTotal !== null) {
+      // neither lapse is counted: the app's (agreement not current) nor the database's (a newer acceptance row exists)
+      else if (s.refusal !== ALLOWANCE_CURRENCY_LAPSED && s.refusal !== ALLOWANCE_NEWER_ACCEPTANCE_LIVE && eligibleAllocationTotal !== null) {
         eligibleAllocationTotal += Math.min(m.dailyAllocation ?? policy.defaultDaily, policy.maxDaily, ACCOUNT_CEILING);
       }
     }

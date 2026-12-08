@@ -323,3 +323,27 @@ describe('owner §7: the allocation view applies the seat / agreement currency c
     expect(g._json.accounts[0]).toMatchObject({ allowance: 150, refusal: null });
   });
 });
+
+describe('owner §7: the allocation view names the SQL-side lapse the app does not see (revert loop)', () => {
+  const RL = 'revert_loop_live_A_live_B_catalogue_A';
+  const lapsed = (e: Awaited<ReturnType<typeof env>>) => ({ ...e.store, rpc: (async (fn: string) => (fn === 'salesnav_allowance_status'
+    ? { data: [{ eligibility: 'lapsed', member_allowance: 0, member_consumed: 0, member_remaining: 0, company_allowance: 300, company_consumed: 7,
+        company_remaining: 293, refusal: 'attestation_agreement_lapsed' }], error: null, status: 200 }
+    : { data: null, error: { message: fn }, status: 500 })) as never });
+  it('Node current, SQL lapsed: the account shows 0 + attestation_newer_acceptance_live', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const superActor = await resolveAllowanceActor(call('GET').req, call('GET').res, { organizationId: ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: SUPER_ID }) });
+    expect(await recordSeatEvidence(superActor!, { organizationId: ORG, memberId: M1, evidenceRef: 'SN-SEAT-RL', expiresAt: '2027-06-01T00:00:00Z' }, e.store)).toEqual({ ok: true });
+    // scenario exists: with the database NOT lapsing it, this verified account IS counted (150)
+    expect((await get({ ...e.deps, subscription: fixturePort(RL) } as never))._json.company.eligibleAllocationTotal).toBe(150);
+    const g = await get({ ...e.deps, store: lapsed(e), subscription: fixturePort(RL) } as never);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 0, refusal: 'attestation_newer_acceptance_live' });
+    // not counted in the eligible-allocation total (the database's own sum excludes it too)
+    expect(g._json.company.eligibleAllocationTotal).toBe(0);
+  });
+  it('CONTROL: Node lapsed too -> attestation_agreement_lapsed', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const g = await get({ ...e.deps, store: lapsed(e), subscription: fixturePort('forward_flow_A_stamped_then_B_accepted_A_live') } as never);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 0, refusal: 'attestation_agreement_lapsed' });
+  });
+});

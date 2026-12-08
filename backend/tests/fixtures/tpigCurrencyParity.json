@@ -1,5 +1,5 @@
 {
-  "_doc": "ONE fixture, read by BOTH sides of the TPIG currency parity check (20270316000100): the Node side (backend/tests/unit/tpigCurrencyParity.test.ts, through the real seat-evidence adapter and governanceService.decideFromRows / findCurrentAcceptance) and the SQL side (C:/tmp/release-prep/rel100/replay/replay.sh, which turns each case into consent_records + salesnav_account_eligibility rows and asks public.salesnav_allowance_limits). 'counts' = the Company Admin attestation stamped with 'stamped' is honoured. node = the end-to-end answer (the Node gate runs before every reservation); sql = salesnav_allowance_limits alone after 100 (option (a)); sql060 = the same function at its 060 pre-image. parity=false marks the ONE documented divergence class: the database cannot see the catalogue's current text, so a stamped acceptance whose text is no longer current still counts in SQL; the Node gate lapses it first. Rows may carry their own 'version' and a case its 'catalogueVersion' (default: 'version'); the attestation is stamped at the stamped row's version (G NB-4).",
+  "_doc": "ONE fixture, read by BOTH sides of the TPIG currency check: the Node side (backend/tests/unit/tpigCurrencyParity.test.ts, the real seat-evidence adapter -> governanceService.decideFromRows / findCurrentAcceptance) and the SQL side (backend/tests/realschema/tpig_currency_parity.test.ts and the package replay's parity-sql.js, which turn each case into consent_records + salesnav_account_eligibility rows and ask public.salesnav_allowance_limits AS APPLIED - 20270316000060; 20270316000100 does not change it, coordinator decision 2026-12-08). 'counts' = the Company Admin attestation stamped with 'stamped' is honoured. node = the Node answer (the run gate); sql = the database answer. INVARIANT: SQL is never LOOSER than Node (node false => sql false), except the cases listed in knownSqlLooser - the pre-existing 060 gap (G-SEATS060 F-3): the database cannot see the catalogue's current (version, text), so a stamped acceptance whose text or version the catalogue has moved past, with NO newer acceptance row, still counts in SQL; the Node run gate refuses it first and the §7 displays show 0. Rows may carry their own 'version' and a case its 'catalogueVersion' (default 'version').",
   "organizationId": "11111111-1111-4111-8111-111111111111",
   "memberId": "ACoAAparityMember0001",
   "agreementId": "provider-salesnav-linkedin_sales_navigator",
@@ -11,164 +11,46 @@
   },
   "rowIds": {
     "A": "c0000000-0000-4000-8000-00000000000a",
-    "B": "c0000000-0000-4000-8000-00000000000b"
+    "B": "c0000000-0000-4000-8000-00000000000b",
+    "C": "c0000000-0000-4000-8000-00000000000c"
   },
+  "knownSqlLooser": ["non_current_text_live_only", "version_published_not_accepted"],
   "cases": [
-    {
-      "name": "control_single_live_A",
-      "catalogue": "A",
-      "stamped": "A",
-      "rows": [
-        {
-          "id": "A",
-          "text": "A",
-          "grantedAt": "2027-03-02T00:00:00Z",
-          "revoked": false
-        }
-      ],
-      "node": true,
-      "sql": true,
-      "sql060": true,
-      "parity": true
-    },
-    {
-      "name": "revert_loop_live_A_live_B_catalogue_A",
-      "catalogue": "A",
-      "stamped": "A",
-      "rows": [
-        {
-          "id": "A",
-          "text": "A",
-          "grantedAt": "2027-03-02T00:00:00Z",
-          "revoked": false
-        },
-        {
-          "id": "B",
-          "text": "B",
-          "grantedAt": "2027-03-10T00:00:00Z",
-          "revoked": false
-        }
-      ],
-      "node": true,
-      "sql": true,
-      "sql060": false,
-      "parity": true
-    },
-    {
-      "name": "withdrawn_newest_B_with_A_live",
-      "catalogue": "A",
-      "stamped": "A",
-      "rows": [
-        {
-          "id": "A",
-          "text": "A",
-          "grantedAt": "2027-03-02T00:00:00Z",
-          "revoked": false
-        },
-        {
-          "id": "B",
-          "text": "B",
-          "grantedAt": "2027-03-10T00:00:00Z",
-          "revoked": true
-        }
-      ],
-      "node": true,
-      "sql": true,
-      "sql060": false,
-      "parity": true
-    },
-    {
-      "name": "non_current_text_live_only",
-      "catalogue": "A",
-      "stamped": "B",
-      "rows": [
-        {
-          "id": "B",
-          "text": "B",
-          "grantedAt": "2027-03-10T00:00:00Z",
-          "revoked": false
-        }
-      ],
-      "node": false,
-      "sql": true,
-      "sql060": true,
-      "parity": false
-    },
-    {
-      "name": "withdrawn_row_matching_the_pair",
-      "catalogue": "A",
-      "stamped": "A",
-      "rows": [
-        {
-          "id": "A",
-          "text": "A",
-          "grantedAt": "2027-03-02T00:00:00Z",
-          "revoked": true
-        }
-      ],
-      "node": false,
-      "sql": false,
-      "sql060": false,
-      "parity": true
-    },
-    {
-      "name": "no_rows",
-      "catalogue": "A",
-      "stamped": null,
+    { "name": "control_single_live_A", "catalogue": "A", "stamped": "A",
+      "rows": [ { "id": "A", "text": "A", "grantedAt": "2027-03-02T00:00:00Z", "revoked": false } ],
+      "node": true, "sql": true },
+    { "name": "revert_loop_live_A_live_B_catalogue_A", "catalogue": "A", "stamped": "A",
+      "rows": [ { "id": "A", "text": "A", "grantedAt": "2027-03-02T00:00:00Z", "revoked": false },
+                { "id": "B", "text": "B", "grantedAt": "2027-03-10T00:00:00Z", "revoked": false } ],
+      "node": true, "sql": false },
+    { "name": "withdrawn_newest_B_with_A_live", "catalogue": "A", "stamped": "A",
+      "rows": [ { "id": "A", "text": "A", "grantedAt": "2027-03-02T00:00:00Z", "revoked": false },
+                { "id": "B", "text": "B", "grantedAt": "2027-03-10T00:00:00Z", "revoked": true } ],
+      "node": true, "sql": false },
+    { "name": "revert_loop_recovered_withdraw_A_reaccept_C_reattest", "catalogue": "A", "stamped": "C",
+      "rows": [ { "id": "A", "text": "A", "grantedAt": "2027-03-02T00:00:00Z", "revoked": true },
+                { "id": "B", "text": "B", "grantedAt": "2027-03-10T00:00:00Z", "revoked": false },
+                { "id": "C", "text": "A", "grantedAt": "2027-03-14T00:00:00Z", "revoked": false } ],
+      "node": true, "sql": true },
+    { "name": "non_current_text_live_only", "catalogue": "A", "stamped": "B",
+      "rows": [ { "id": "B", "text": "B", "grantedAt": "2027-03-10T00:00:00Z", "revoked": false } ],
+      "node": false, "sql": true },
+    { "name": "version_published_not_accepted", "catalogue": "B", "catalogueVersion": "v2", "stamped": "A",
+      "rows": [ { "id": "A", "text": "A", "version": "v1", "grantedAt": "2027-03-02T00:00:00Z", "revoked": false } ],
+      "node": false, "sql": true },
+    { "name": "withdrawn_row_matching_the_pair", "catalogue": "A", "stamped": "A",
+      "rows": [ { "id": "A", "text": "A", "grantedAt": "2027-03-02T00:00:00Z", "revoked": true } ],
+      "node": false, "sql": false },
+    { "name": "no_rows", "catalogue": "A", "stamped": null,
       "rows": [],
-      "node": false,
-      "sql": false,
-      "sql060": false,
-      "parity": true
-    },
-    {
-      "name": "forward_flow_A_stamped_then_B_accepted_A_live",
-      "catalogue": "B",
-      "stamped": "A",
-      "rows": [
-        {
-          "id": "A",
-          "text": "A",
-          "grantedAt": "2027-03-02T00:00:00Z",
-          "revoked": false
-        },
-        {
-          "id": "B",
-          "text": "B",
-          "grantedAt": "2027-03-10T00:00:00Z",
-          "revoked": false
-        }
-      ],
-      "node": false,
-      "sql": true,
-      "sql060": false,
-      "parity": false
-    },
-    {
-      "name": "version_change_v1_stamped_v2_accepted",
-      "catalogue": "B",
-      "catalogueVersion": "v2",
-      "stamped": "A",
-      "rows": [
-        {
-          "id": "A",
-          "text": "A",
-          "version": "v1",
-          "grantedAt": "2027-03-02T00:00:00Z",
-          "revoked": false
-        },
-        {
-          "id": "B",
-          "text": "B",
-          "version": "v2",
-          "grantedAt": "2027-03-10T00:00:00Z",
-          "revoked": false
-        }
-      ],
-      "node": false,
-      "sql": true,
-      "sql060": false,
-      "parity": false
-    }
+      "node": false, "sql": false },
+    { "name": "forward_flow_A_stamped_then_B_accepted_A_live", "catalogue": "B", "stamped": "A",
+      "rows": [ { "id": "A", "text": "A", "grantedAt": "2027-03-02T00:00:00Z", "revoked": false },
+                { "id": "B", "text": "B", "grantedAt": "2027-03-10T00:00:00Z", "revoked": false } ],
+      "node": false, "sql": false },
+    { "name": "version_change_v1_stamped_v2_accepted", "catalogue": "B", "catalogueVersion": "v2", "stamped": "A",
+      "rows": [ { "id": "A", "text": "A", "version": "v1", "grantedAt": "2027-03-02T00:00:00Z", "revoked": false },
+                { "id": "B", "text": "B", "version": "v2", "grantedAt": "2027-03-10T00:00:00Z", "revoked": false } ],
+      "node": false, "sql": false }
   ]
 }

@@ -674,3 +674,26 @@ describe('owner §7: /status applies the seat / agreement currency check before 
       .toMatchObject({ cap: null, remaining_today: null, company_cap: null });
   });
 });
+
+// Coordinator 2026-12-08 (060 kept as applied): the database's "newest row" rule can lapse an attestation the app
+// still honours (the revert loop). The display names it, with the recovery: never 'agreement must be accepted again'.
+describe('owner §7: /status names the SQL-side lapse the app does not see (revert loop)', () => {
+  const RL = 'revert_loop_live_A_live_B_catalogue_A';
+  const lapsedRpc = (e: ReturnType<typeof env>) => (async (fn: string, a: any) => (fn === 'salesnav_allowance_status'
+    ? { data: [{ eligibility_category: 'sales_navigator', member_allowance: 0, member_consumed: 0, member_remaining: 0,
+        company_allowance: 150, company_consumed: 0, company_remaining: 150, refusal: 'attestation_agreement_lapsed' }], error: null, status: 200 }
+    : e.rpc(fn, a))) as never;
+  async function statusWith(subscription: unknown) {
+    const e = env();
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: e.db.table, now: () => NOW });
+    const { req, res } = call({});
+    await statusHandler(req, res, { ...e.deps, store: { ...e.deps.store, rpc: lapsedRpc(e) }, subscription } as never);
+    return res._json;
+  }
+  it('Node current (stamped A), SQL lapsed (B is newer): cap 0 + allowance_refusal attestation_newer_acceptance_live', async () => {
+    expect(await statusWith(fixturePort(RL))).toMatchObject({ cap: 0, remaining_today: 0, allowance_refusal: 'attestation_newer_acceptance_live' });
+  });
+  it('CONTROL: Node lapsed too (forward flow) -> the agreement word stays attestation_agreement_lapsed', async () => {
+    expect(await statusWith(fixturePort('forward_flow_A_stamped_then_B_accepted_A_live'))).toMatchObject({ cap: 0, allowance_refusal: 'attestation_agreement_lapsed' });
+  });
+});

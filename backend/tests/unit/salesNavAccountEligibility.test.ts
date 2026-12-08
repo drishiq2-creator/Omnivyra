@@ -365,3 +365,24 @@ describe('owner §7: the readiness read applies the seat / agreement currency ch
     expect(v.allowance).toMatchObject({ dailyLimit: 150, remaining: 110, refusal: null });
   });
 });
+
+describe('owner §7: the readiness read names the SQL-side lapse the app does not see (revert loop)', () => {
+  const RL = 'revert_loop_live_A_live_B_catalogue_A';
+  const base = (subscription: unknown): EligibilityReadDeps => ({
+    env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true' }, now: () => NOW, table: quotaDb(0).table,
+    membership: async () => 'active', oauth: async () => 'connected', agreement: async () => 'accepted',
+    gate: async () => ({ allowed: true, reason: 'cleared' }),
+    binding: { path: 'salesnav_member_bindings', memberFor: async () => M1, boundInCompany: async () => true, bind: async () => ({}) as never },
+    chrome: async () => 'ready', managed: async () => 'login_disabled',
+    subscription: subscription as never, store: { rpc: statusRpc({ member_allowance: 0, member_consumed: 0, refusal: 'attestation_agreement_lapsed' }) },
+  });
+  it('Node current, SQL lapsed: allowance 0 with refusal attestation_newer_acceptance_live; submit closed', async () => {
+    const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base(fixturePort(RL)));
+    expect(v.allowance).toMatchObject({ dailyLimit: 0, remaining: 0, refusal: 'attestation_newer_acceptance_live' });
+    expect(v.readiness.canSubmit).toBe(false);
+  });
+  it('CONTROL: Node lapsed too -> attestation_agreement_lapsed', async () => {
+    const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base(fixturePort('forward_flow_A_stamped_then_B_accepted_A_live')));
+    expect(v.allowance).toMatchObject({ dailyLimit: 0, refusal: 'attestation_agreement_lapsed' });
+  });
+});

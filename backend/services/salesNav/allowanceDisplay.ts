@@ -20,16 +20,29 @@ import type { MemberSubscriptionEligibilityPort } from './accountEligibilityGate
 
 export type AllowanceStatusRow = Exclude<Awaited<ReturnType<typeof allowanceStatusToday>>, 'unreadable'>;
 export const ALLOWANCE_CURRENCY_LAPSED = 'attestation_agreement_lapsed' as const;
+/**
+ * DISPLAY-only refusal (the database never emits it): the database lapsed a Company Admin attestation the app still
+ * honours, because a newer acceptance row of the agreement exists (060's newest-row rule). Copy: SalesNavAllocationPanel
+ * REFUSAL_TEXT and requestReadinessText ALLOWANCE_REFUSAL_TEXT.
+ */
+export const ALLOWANCE_NEWER_ACCEPTANCE_LIVE = 'attestation_newer_acceptance_live' as const;
 
 /** PURE: the database's allowance after the currency check (the adapter's answer for the same member). */
 export function allowanceAfterCurrency(
   status: AllowanceStatusRow | 'unreadable', evidence: unknown,
 ): AllowanceStatusRow | 'unreadable' {
   if (status === 'unreadable' || !status) return 'unreadable';
-  const e = (evidence && typeof evidence === 'object' ? evidence : null) as { state?: unknown; reason?: unknown } | null;
+  const e = (evidence && typeof evidence === 'object' ? evidence : null) as { state?: unknown; reason?: unknown; mechanism?: unknown } | null;
   if (!e || typeof e.state !== 'string' || e.state === 'unreadable') return 'unreadable';
   if (e.state !== 'verified' && e.reason === ALLOWANCE_CURRENCY_LAPSED) {
     return { ...status, memberAllowance: 0, refusal: ALLOWANCE_CURRENCY_LAPSED };
+  }
+  // The other direction (coordinator 2026-12-08, 060 kept as applied): the app honours the attestation (its acceptance
+  // is the current one), but the database lapses it because a NEWER acceptance row exists for the agreement (060's
+  // "newest row" rule; a withdrawn row counts as newer too). The database figure (0) stands - fail closed - and the
+  // reason is named so it is recoverable: withdraw the current acceptance, accept again, record the attestation again.
+  if (e.state === 'verified' && e.mechanism === 'company_admin_seat_attestation' && status.refusal === ALLOWANCE_CURRENCY_LAPSED) {
+    return { ...status, memberAllowance: 0, refusal: ALLOWANCE_NEWER_ACCEPTANCE_LIVE };
   }
   return status;
 }

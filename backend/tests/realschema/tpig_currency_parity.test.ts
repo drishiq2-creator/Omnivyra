@@ -1,20 +1,21 @@
 /**
- * 20270316000100 / owner option (a): the SQL side of the TPIG currency parity. Reads the SAME fixture as the Node side
- * (backend/tests/fixtures/tpigCurrencyParity.json; Node: backend/tests/unit/tpigCurrencyParity.test.ts) and asks the
- * real public.salesnav_allowance_limits whether the Company Admin attestation stamped with the case's acceptance counts
- * (eligibility 'verified'). Expected = fixture.sql060: the function AS APPLIED (20270316000060; 20270316000100 does not
- * change it - coordinator decision 2026-12-08). Every case runs in a rolled-back transaction.
+ * TPIG currency, the SQL side: reads the SAME fixture as the Node side (backend/tests/fixtures/tpigCurrencyParity.json;
+ * Node: backend/tests/unit/tpigCurrencyParity.test.ts) and asks the real public.salesnav_allowance_limits AS APPLIED
+ * (20270316000060; 20270316000100 does not change it - coordinator decision 2026-12-08) whether the Company Admin
+ * attestation stamped with the case's acceptance counts (eligibility 'verified'). Expected = fixture.sql, and the
+ * INVARIANT is checked on the REAL answers: SQL is never looser than Node (fixture.node), except fixture.knownSqlLooser.
+ * Every case runs in a rolled-back transaction.
  */
 import fixture from '../fixtures/tpigCurrencyParity.json';
 import { db, inRollback } from './setup';
 
 type Row = { id: string; text: string; grantedAt: string; revoked: boolean; version?: string };
-type Case = { name: string; catalogue: string; catalogueVersion?: string; stamped: string | null; rows: Row[]; node: boolean; sql: boolean; sql060: boolean; parity: boolean };
+type Case = { name: string; catalogue: string; catalogueVersion?: string; stamped: string | null; rows: Row[]; node: boolean; sql: boolean };
 const CASES = fixture.cases as Case[];
-const versionOfRow = (c: Case, id: string | null) => c.rows.find((r) => r.id === id)?.version ?? fixture.version;
 const USER = 'a0000000-0000-4000-8000-0000000000c1';
 const textOf = (k: string) => (fixture.texts as Record<string, string>)[k];
 const idOf = (k: string) => (fixture.rowIds as Record<string, string>)[k];
+const versionOfRow = (c: Case, id: string | null) => c.rows.find((r) => r.id === id)?.version ?? fixture.version;
 
 async function sqlCounts(c: Case): Promise<{ counts: boolean; eligibility: string }> {
   await db.query(`INSERT INTO public.companies (id, name) VALUES ($1, 'Parity Co') ON CONFLICT (id) DO NOTHING`, [fixture.organizationId]);
@@ -38,16 +39,24 @@ async function sqlCounts(c: Case): Promise<{ counts: boolean; eligibility: strin
   return { counts: rows[0].eligibility === 'verified', eligibility: rows[0].eligibility };
 }
 
-describe('TPIG currency parity: the SQL side (salesnav_allowance_limits as applied, 060)', () => {
+describe('TPIG currency: the SQL side (salesnav_allowance_limits as applied, 060)', () => {
+  const real: Array<{ name: string; node: boolean; sql: boolean }> = [];
+
   it('the function is the APPLIED 060 body (100 does not change it)', async () => {
     const { rows } = await db.query(`SELECT md5(prosrc) AS m FROM pg_proc WHERE oid = 'public.salesnav_allowance_limits(uuid, text)'::regprocedure`);
     expect(rows[0].m).toBe('5fcc843c4802147d8d39d30417c020f1');
   });
 
-  it.each(CASES.map((c) => [c.name, c] as const))('%s: SQL answer = fixture.sql060 (as applied)', (_n, c) => inRollback(async () => {
+  it.each(CASES.map((c) => [c.name, c] as const))('%s: SQL answer = fixture.sql', (_n, c) => inRollback(async () => {
     const r = await sqlCounts(c);
-    expect([c.name, r.counts]).toEqual([c.name, c.sql060]);
+    real.push({ name: c.name, node: c.node, sql: r.counts });
+    expect([c.name, r.counts]).toEqual([c.name, c.sql]);
     // a stamped attestation that does not count is 'lapsed' (never silently 'unverified'); no stamp -> 'unverified'
     if (!r.counts) expect(r.eligibility).toBe(c.stamped ? 'lapsed' : 'unverified');
   }));
+
+  it('INVARIANT on the REAL answers: SQL never looser than Node, except exactly fixture.knownSqlLooser', () => {
+    expect(real).toHaveLength(CASES.length);
+    expect(real.filter((x) => !x.node && x.sql).map((x) => x.name).sort()).toEqual([...fixture.knownSqlLooser].sort());
+  });
 });
