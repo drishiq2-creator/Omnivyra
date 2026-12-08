@@ -47,6 +47,22 @@ const VIDEO_URL = /\.(mp4|mov|avi|webm)(\?|#|$)/i;
  * (video by extension, otherwise image). Every row that passed before is unchanged;
  * only rows that were refused for this reason can now pass.
  */
+/** Formats no adapter can publish natively (G-04). */
+const UNPUBLISHABLE_FORMATS: Record<string, string> = {
+  story: 'Stories cannot be published automatically yet; it would have gone out as a permanent post. Change the format to an image, video or text post.',
+  poll: 'Polls cannot be published automatically yet; it would have gone out as plain text without its options. Change the format to a text post.',
+};
+
+export function unpublishableFormatRefusal(contentType: unknown): PublishResult | null {
+  const t = String(contentType ?? '').trim().toLowerCase();
+  const message = UNPUBLISHABLE_FORMATS[t];
+  if (!message) return null;
+  return {
+    success: false,
+    error: { code: 'FORMAT_NOT_PUBLISHABLE', message, retryable: false, delivery: 'not_sent' },
+  };
+}
+
 export function publishContentTypeFor(platform: unknown, contentType: unknown, mediaUrls: unknown): string | null | undefined {
   const raw = contentType as string | null | undefined;
   const t = String(contentType ?? '').trim().toLowerCase();
@@ -108,6 +124,12 @@ export async function publishToPlatform(
     // is the lowest-shared layer — every publish path (queue worker,
     // publishNow, API, scheduled jobs) routes through publishToPlatform, so
     // wiring the check here guarantees no caller can bypass it.
+    // G-04 (2026-12-08): no adapter publishes a STORY or a POLL. The capability map
+    // turned a story into a permanent feed post / Reel and a poll into a plain text
+    // post (its options dropped), silently. Refused explicitly, before anything is sent.
+    const formatRefusal = unpublishableFormatRefusal(scheduledPost.content_type);
+    if (formatRefusal) return formatRefusal;
+
     const compatibility = validatePlatformContentCompatibility({
       platform: scheduledPost.platform,
       contentSignals: { contentType: publishContentTypeFor(scheduledPost.platform, scheduledPost.content_type, scheduledPost.media_urls) },

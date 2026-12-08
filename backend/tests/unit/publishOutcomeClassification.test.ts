@@ -147,6 +147,19 @@ describe("publishToPlatform — 'not_sent' evidence", () => {
     expect(r.error).toMatchObject({ code: 'MEDIA_REQUIRED', delivery: 'not_sent' });
   });
 
+  it('G-04: a story or a poll is refused before sending (never a silent feed/text post)', async () => {
+    for (const content_type of ['story', 'poll', 'Story']) {
+      mockGetScheduledPost.mockResolvedValue({ ...post, content_type });
+      const r = await publishToPlatform('sp-1', 'acct-1');
+      expect(r.error).toMatchObject({ code: 'FORMAT_NOT_PUBLISHABLE', retryable: false, delivery: 'not_sent' });
+      expect(mockPublishToLinkedIn).not.toHaveBeenCalled();
+    }
+    // CONTROL: an ordinary post still reaches the adapter.
+    mockGetScheduledPost.mockResolvedValue(post);
+    mockPublishToLinkedIn.mockResolvedValue({ success: true, platform_post_id: 'urn:1' });
+    expect((await publishToPlatform('sp-1', 'acct-1')).success).toBe(true);
+  });
+
   it('G-08: a platform with no publish adapter (reddit, threads) is a definite not_sent refusal, never ambiguous', async () => {
     for (const platform of ['reddit', 'threads']) {
       mockGetScheduledPost.mockResolvedValue({ ...post, platform });
