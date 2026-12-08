@@ -237,6 +237,19 @@ describe('WS-5 — engagement (FR-20) is evidence, not a score', () => {
     expect(out!.timeline.find((e) => e.id === 'm-4')!.direction).toBeNull();
   });
 
+  it("E-10: the social vocabulary 'incoming' / 'outgoing' (every LinkedIn writer) counts as inbound / outbound", async () => {
+    seedMessage('m-1', 'thread-1', { direction: 'incoming' });
+    seedMessage('m-2', 'thread-1', { direction: 'outgoing' });
+    seedMessage('m-3', 'thread-1', { direction: 'Incoming' });
+    seedMessage('m-4', 'thread-1', { direction: 'sideways' });   // CONTROL: still not in the model
+
+    const out = await read();
+    expect(out!.engagement).toMatchObject({ inbound: 2, outbound: 1, directionUnknown: 1 });
+    expect(out!.timeline.find((e) => e.id === 'm-1')!.direction).toBe('inbound');
+    expect(out!.timeline.find((e) => e.id === 'm-2')!.direction).toBe('outbound');
+    expect(out!.timeline.find((e) => e.id === 'm-4')!.direction).toBeNull();
+  });
+
   it('passes signal scores through verbatim and combines nothing', async () => {
     seedSignal(ORG_A, 's-1', {
       intent_score: 70, urgency_score: 40, icp_score: 55, confidence_score: 0.8, total_score: 65,

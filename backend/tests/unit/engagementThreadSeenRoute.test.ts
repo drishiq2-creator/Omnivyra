@@ -78,7 +78,7 @@ const mockRole: { role: string | null } = { role: 'COMPANY_ADMIN' };
 jest.mock('../../db/writeOwner', () => ({ ownedDbTable: (table: string) => makeQuery(table) }));
 jest.mock('../../services/userContextService', () => ({
   enforceCompanyAccess: jest.fn(async () => ({ userId: 'u-admin' })),
-  resolveUserContext: jest.fn(),
+  resolveUserContext: jest.fn(async () => ({ userId: 'u-admin', authenticated: true })),
 }));
 jest.mock('../../services/rbacService', () => ({
   getUserRole: jest.fn(async () => ({ role: mockRole.role, error: null })),
@@ -86,7 +86,7 @@ jest.mock('../../services/rbacService', () => ({
 }));
 
 import handler from '../../../pages/api/engagement/thread-seen';
-import { enforceCompanyAccess } from '../../services/userContextService';
+import { enforceCompanyAccess, resolveUserContext } from '../../services/userContextService';
 import { getUserRole } from '../../services/rbacService';
 
 async function call(body: unknown) {
@@ -118,6 +118,7 @@ beforeEach(() => {
   db.upserts = [];
   mockRole.role = 'COMPANY_ADMIN';
   (enforceCompanyAccess as jest.Mock).mockImplementation(async () => ({ userId: 'u-admin' }));
+  (resolveUserContext as jest.Mock).mockImplementation(async () => ({ userId: 'u-admin', authenticated: true }));
   jest.spyOn(console, 'warn').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
 });
@@ -279,6 +280,47 @@ describe('input and access', () => {
     const res = await call(body);
     expect(res.statusCode).toBe(400);
     expect(db.upserts).toHaveLength(0);
+  });
+
+  describe('authentication is answered before the body is validated', () => {
+    /** What the real userContextService does for a caller with no session: resolveUserContext says unauthenticated,
+     *  and enforceCompanyAccess answers 401 (AUTH-CTX-001). */
+    const signedOut = () => {
+      messageSelects.length = 0;
+      (resolveUserContext as jest.Mock).mockImplementation(async () => ({ userId: '', authenticated: false, authError: 'MISSING_AUTH' }));
+      (enforceCompanyAccess as jest.Mock).mockImplementation(async (input: { res: any }) => {
+        input.res.status(401).json({ error: 'Authentication required. Please sign in again.', code: 'UNAUTHENTICATED' });
+        return null;
+      });
+    };
+
+    it.each([
+      [{ record: true, threads: [] }],
+      [{ organization_id: ORG, threads: 'x' }],
+      ['not json'],
+      [null],
+    ])('unauthenticated + malformed body %j -> 401, not 400; nothing read or written', async (body) => {
+      signedOut();
+      const res = await call(body);
+      expect(res.statusCode).toBe(401);
+      expect(res.body.code).toBe('UNAUTHENTICATED');
+      expect(res.body.seen).toBeUndefined();
+      expect(messageSelects).toHaveLength(0);
+      expect(db.upserts).toHaveLength(0);
+    });
+
+    it('CONTROL: unauthenticated + a well-formed body -> 401', async () => {
+      signedOut();
+      const res = await call({ organization_id: ORG, record: true, threads: [item(T1, 'id:m1')] });
+      expect(res.statusCode).toBe(401);
+      expect(db.upserts).toHaveLength(0);
+    });
+
+    it('CONTROL: authenticated + malformed body -> 400 (validation still runs, before the tenant check)', async () => {
+      const res = await call({ organization_id: ORG, threads: 'x' });
+      expect(res.statusCode).toBe(400);
+      expect(enforceCompanyAccess).not.toHaveBeenCalled();
+    });
   });
 
   it('a refused membership check reads and writes nothing', async () => {

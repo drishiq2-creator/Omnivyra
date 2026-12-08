@@ -27,6 +27,7 @@
 
 import { ownedDbTable } from '../db/writeOwner';
 import { normalizePlatform } from '../constants/platforms';
+import { normaliseStoredScopes } from '../auth/oauthScopePersistence';
 import type {
   IntegrationCapability,
   IntegrationCapabilityRecord,
@@ -279,7 +280,8 @@ export async function buildCapabilityAggregate(
   for (const platform of platformSet) {
     const sa = socialByPlatform.get(platform) ?? null;
     const isConnected = sa !== null;
-    const grantedScopes = Array.isArray(sa?.granted_scopes) ? (sa!.granted_scopes as string[]) : [];
+    // G N-2: normalised on read (a pre-E-9 row holds several scopes in one element; a string value is split, not dropped).
+    const grantedScopes = normaliseStoredScopes(sa?.granted_scopes);
 
     const platformCaps = capabilitiesByPlatform.get(platform) ?? [];
     const platformConsents = consentsByPlatform.get(platform) ?? [];
@@ -369,7 +371,8 @@ export async function buildCapabilityAggregate(
     const listenRow = platformRow.capabilities.find((c) => c.capability === 'listen');
     if (!listenRow || !listenRow.enabled) continue;
     const required = LISTENING_SCOPE_REQUIREMENTS[platformRow.platform] ?? [];
-    const missing = required.filter((s) => !platformRow.granted_scopes.includes(s));
+    const granted = normaliseStoredScopes(platformRow.granted_scopes);
+    const missing = required.filter((s) => !granted.includes(s));
     if (missing.length > 0) revokedScopeWarnings += 1;
   }
 
