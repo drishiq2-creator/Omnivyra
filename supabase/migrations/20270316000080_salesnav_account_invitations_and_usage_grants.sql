@@ -57,9 +57,10 @@
 --                                  sets owner_user_id + owner_consented_at only when the grant is in that company,
 --                                  unrevoked, not yet consented, AND p_owner_user_id currently holds a 073 binding of
 --                                  that member in that company (owner row and binding row locked FOR KEY SHARE first);
---                                  returns consented | invalid_arguments | grant_not_found | grant_revoked |
---                                  already_consented | owner_not_member (p_owner_user_id is not an ACTIVE member of
---                                  the company) | not_the_account_owner (no current binding), checked in that order.
+--                                  returns consented | invalid_arguments | owner_not_member (p_owner_user_id is not
+--                                  an ACTIVE member of the company; checked FIRST, it takes the membership lock) |
+--                                  grant_not_found | grant_revoked | already_consented | not_the_account_owner (no
+--                                  current binding), checked in that order.
 --                                  CONSENT = granted by a user who is CURRENTLY bound to the member (checked here, and
 --                                  re-checked live by usable()); IDENTITY is carried by the caller pin: p_owner_user_id
 --                                  must be the server-derived actor (the signed-in user), never request input
@@ -145,7 +146,21 @@
 -- tpig_record_acceptance (trim ALL leading / trailing whitespace, upper-case, whitespace runs -> '_'), is ADMIN,
 -- COMPANYADMIN or COMPANY_ADMIN; a member is any active row. Inviter and granter: active Company Admin; invitee (at
 -- create AND at redeem), grantee and consenting owner: active member. The preflight checks the table, its columns
--- and that the applying role (the definers' owner) can read it unfiltered by RLS.
+-- and that the applying role (the definers' owner) can read it unfiltered by RLS, and lock it (UPDATE privilege).
+-- MEMBERSHIP LOCK (G-080E NB-A1): every matched membership row is read FOR SHARE and held to the end of the calling
+-- transaction, so a removal or demotion cannot slip between the check and the CAS / INSERT / UPDATE that follows.
+-- WHY FOR SHARE, the weakest lock that blocks the real removal paths: the app removes a member with a DELETE
+-- (backend/services/userManagementService.ts, conditional .delete() on id + role) AND deactivates / demotes / re-invites
+-- with an UPDATE of status / role on the existing row (backend/apiHandlers/company/usersShared.ts and
+-- superAdmin/usersShared.ts, conditional .update()). The DELETE takes FOR UPDATE, which every row lock blocks; the
+-- UPDATE of non-key columns takes FOR NO KEY UPDATE, which does NOT conflict with FOR KEY SHARE (so FOR KEY SHARE
+-- would block only the DELETE) but DOES conflict with FOR SHARE. FOR NO KEY UPDATE / FOR UPDATE would also serialise concurrent definer calls on the same member; FOR SHARE
+-- does not (shared locks are compatible). A removal that waits on the lock proceeds when the definer commits; a
+-- definer that waits on a removal re-reads the committed row (READ COMMITTED re-check) and refuses.
+-- LOCK ORDER: the membership row(s) are always taken FIRST in every definer (consent moved its check before the
+-- grant row lock for this), then the invitation CAS / grant row, then the 073 owner row (FOR KEY SHARE), then the
+-- binding. A writer that removes a member and then revokes grants / invitations takes the membership row first too,
+-- so the orders agree and no cycle is introduced; the K1 / K2 concurrency replays still pass.
 -- Still checked by the WRITERS only: audit entries go to the existing audit path (as 060). No triggers. Every caller
 -- of every RPC, and every direct read of the grants / direct write of either table, is pinned by
 -- backend/tests/unit/salesnavRedeemCallerPopulation.test.ts (allow-lists).
@@ -246,6 +261,10 @@ BEGIN
   END IF;
   IF NOT has_table_privilege(current_user, 'public.user_company_roles', 'SELECT') THEN
     RAISE EXCEPTION 'SNIG preflight: the applying role % cannot SELECT public.user_company_roles', current_user;
+  END IF;
+  -- the definers lock the matched rows FOR SHARE, which needs UPDATE privilege on at least one column (G-080E NB-A1)
+  IF NOT has_any_column_privilege(current_user, 'public.user_company_roles', 'UPDATE') THEN
+    RAISE EXCEPTION 'SNIG preflight: the applying role % cannot lock rows of public.user_company_roles (no UPDATE privilege)', current_user;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles ro WHERE ro.rolname = current_user AND (ro.rolsuper OR ro.rolbypassrls))
      AND (SELECT c.relrowsecurity
@@ -358,8 +377,13 @@ BEGIN
   END IF;
   -- defence in depth (G-080D N-1): the invitee must STILL be an ACTIVE member of the company at redeem time. A user of
   -- another company holding (or guessing) this company's invitation id gets invitee_not_member and nothing is written.
-  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
-                  WHERE r.user_id = p_user_id AND r.company_id = p_organization_id AND r.status = 'active') THEN
+  -- G-080E NB-A1: the matched membership row is locked FOR SHARE until this transaction ends (see MEMBERSHIP LOCK in
+  -- the header): a concurrent removal / demotion (an UPDATE of status or role, or a DELETE) waits for this redeem,
+  -- and if it committed first this check re-reads the new row version and refuses.
+  PERFORM 1 FROM public.user_company_roles r
+   WHERE r.user_id = p_user_id AND r.company_id = p_organization_id AND r.status = 'active'
+     FOR SHARE;
+  IF NOT FOUND THEN
     RETURN 'invitee_not_member';
   END IF;
 
@@ -475,14 +499,19 @@ BEGIN
   -- defence in depth (G-080D N-1): the granter is an ACTIVE Company Admin of the company (the SAME role normalisation
   -- as 002's tpig_record_acceptance: trim ALL leading/trailing whitespace, upper-case, whitespace runs -> '_';
   -- ADMIN / COMPANYADMIN / COMPANY_ADMIN), and the grantee an ACTIVE member (any role)
-  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
-                  WHERE r.user_id = p_granted_by AND r.company_id = p_organization_id AND r.status = 'active'
-                    AND pg_catalog.regexp_replace(pg_catalog.upper(pg_catalog.regexp_replace(r.role, '^[[:space:]]+|[[:space:]]+$', '', 'g')),
-                                                  '[[:space:]]+', '_', 'g') IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')) THEN
+  -- G-080E NB-A1: both matched membership rows are locked FOR SHARE (MEMBERSHIP LOCK in the header)
+  PERFORM 1 FROM public.user_company_roles r
+   WHERE r.user_id = p_granted_by AND r.company_id = p_organization_id AND r.status = 'active'
+     AND pg_catalog.regexp_replace(pg_catalog.upper(pg_catalog.regexp_replace(r.role, '^[[:space:]]+|[[:space:]]+$', '', 'g')),
+                                   '[[:space:]]+', '_', 'g') IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')
+     FOR SHARE;
+  IF NOT FOUND THEN
     RETURN 'granter_not_company_admin';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
-                  WHERE r.user_id = p_grantee_user_id AND r.company_id = p_organization_id AND r.status = 'active') THEN
+  PERFORM 1 FROM public.user_company_roles r
+   WHERE r.user_id = p_grantee_user_id AND r.company_id = p_organization_id AND r.status = 'active'
+     FOR SHARE;
+  IF NOT FOUND THEN
     RETURN 'grantee_not_member';
   END IF;
   -- THIS company must own the account; the lock delays a concurrent give-back of the owner row until we commit
@@ -522,7 +551,14 @@ BEGIN
   IF p_grant_id IS NULL OR p_organization_id IS NULL OR p_owner_user_id IS NULL THEN
     RETURN 'invalid_arguments';
   END IF;
-  -- lock order: the grant row, then the 073 owner row, then the binding row
+  -- lock order (MEMBERSHIP LOCK in the header): the consenting owner's membership row FIRST (FOR SHARE; G-080E NB-A1),
+  -- then the grant row, then the 073 owner row, then the binding row
+  PERFORM 1 FROM public.user_company_roles r
+   WHERE r.user_id = p_owner_user_id AND r.company_id = p_organization_id AND r.status = 'active'
+     FOR SHARE;
+  IF NOT FOUND THEN
+    RETURN 'owner_not_member';
+  END IF;
   SELECT g.member_id, g.revoked_at, g.owner_user_id INTO v_g
     FROM public.salesnav_account_usage_grants g
    WHERE g.id = p_grant_id AND g.organization_id = p_organization_id
@@ -530,11 +566,6 @@ BEGIN
   IF NOT FOUND THEN RETURN 'grant_not_found'; END IF;
   IF v_g.revoked_at IS NOT NULL THEN RETURN 'grant_revoked'; END IF;
   IF v_g.owner_user_id IS NOT NULL THEN RETURN 'already_consented'; END IF;
-  -- defence in depth (G-080D N-1): the consenting owner is an ACTIVE member of the company (as well as bound below)
-  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
-                  WHERE r.user_id = p_owner_user_id AND r.company_id = p_organization_id AND r.status = 'active') THEN
-    RETURN 'owner_not_member';
-  END IF;
   SELECT o.organization_id INTO v_owner
     FROM public.salesnav_member_owner o WHERE o.member_id = v_g.member_id
      FOR KEY SHARE;
@@ -613,14 +644,19 @@ BEGIN
   END IF;
   -- defence in depth (G-080D N-1): the inviter is an ACTIVE Company Admin of the company (002's normalisation), the
   -- invitee an ACTIVE member (any role)
-  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
-                  WHERE r.user_id = p_invited_by AND r.company_id = p_organization_id AND r.status = 'active'
-                    AND pg_catalog.regexp_replace(pg_catalog.upper(pg_catalog.regexp_replace(r.role, '^[[:space:]]+|[[:space:]]+$', '', 'g')),
-                                                  '[[:space:]]+', '_', 'g') IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')) THEN
+  -- G-080E NB-A1: both matched membership rows are locked FOR SHARE (MEMBERSHIP LOCK in the header)
+  PERFORM 1 FROM public.user_company_roles r
+   WHERE r.user_id = p_invited_by AND r.company_id = p_organization_id AND r.status = 'active'
+     AND pg_catalog.regexp_replace(pg_catalog.upper(pg_catalog.regexp_replace(r.role, '^[[:space:]]+|[[:space:]]+$', '', 'g')),
+                                   '[[:space:]]+', '_', 'g') IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')
+     FOR SHARE;
+  IF NOT FOUND THEN
     code := 'inviter_not_company_admin'; RETURN;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
-                  WHERE r.user_id = p_invitee_user_id AND r.company_id = p_organization_id AND r.status = 'active') THEN
+  PERFORM 1 FROM public.user_company_roles r
+   WHERE r.user_id = p_invitee_user_id AND r.company_id = p_organization_id AND r.status = 'active'
+     FOR SHARE;
+  IF NOT FOUND THEN
     code := 'invitee_not_member'; RETURN;
   END IF;
   BEGIN
