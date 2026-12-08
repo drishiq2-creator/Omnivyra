@@ -3,7 +3,7 @@ import { assertTenantAccess, requireTenantAccess } from '../../security/TenantGu
 import { ownedDbTable } from '../../db/writeOwner';
 import { normalizePermissionRole, Role } from '../../services/rbacService';
 import { recordAuditEvent } from '../../services/auditEventService';
-import { boundMember } from '../../services/salesNav/store';
+import { boundMember, releaseMemberOwner } from '../../services/salesNav/store';
 import { resolveAuditCompany } from '../../services/salesNav/memberCooldown';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 import { RPA_LINKEDIN_PLATFORM } from '../../services/rpaWorker/rpaProviderAccountResolver';
@@ -35,7 +35,14 @@ import {
  *   5. revokeRpaSession: ciphertext replaced by a content-free marker, session_state 'revoked', revoked_at set, key id
  *      cleared, PROVEN by read-back, audited rpa_session.revoked; then audit salesnav_login.revoked. A run of that
  *      member stops at its next page (salesNavReaderSessionPort) or its next dispatch (eligibility: revoked).
- * The binding (which member this user signs in as) is kept: it holds no secret (operator unbind: release notes).
+ * The binding (which member this user signs in as) is kept: it holds no secret - unless the caller asks to UNLINK:
+ *   6. CT 12-08 (a), opt-in body { unlink: true } (literally true), only after 3-5 succeeded: the target's server-login
+ *      binding (transport 'rpa', the member read in 4) is removed with ONE conditional DELETE (company, user, 'rpa',
+ *      member), audited salesnav_member.unlinked; then the company's ownership of the member is released through the 090
+ *      RPC salesnav_release_member_owner - which locks the owner row, and releases it ONLY when no binding of the member
+ *      remains in this company (another user's extension binding keeps it: 'in_use'), never another company's row.
+ *      Released -> audited salesnav_member.owner_released. The RPC unavailable -> the owner row is kept ('unavailable').
+ *      Who may unlink whom is exactly who may disconnect whom (2): the user themselves, or a Company Admin.
  */
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -50,6 +57,8 @@ export interface RemoteLoginDisconnectDeps {
   readonly isMember?: (organizationId: string, userId: string) => Promise<boolean | 'unreadable'>;
   /** Per (company, caller) limit (default: lib/auth/rateLimit, sensitive). */
   readonly rateLimit?: (identifier: string) => Promise<boolean>;
+  /** The database-function caller (default: ownedDbRpc) - the 090 owner release. Tests only. */
+  readonly rpc?: (fn: string, args: Record<string, unknown>) => PromiseLike<any>;
 }
 
 const defaultIsMember = async (organizationId: string, userId: string): Promise<boolean | 'unreadable'> => {
@@ -169,5 +178,49 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   const stored = revoked > 0 ? 'revoked' : member && rows.some((r) => r.provider_account_id === member && r.session_state === 'revoked') ? 'already_revoked' : 'none';
   if (notProven) return res.status(503).json({ error: 'NOT_PROVEN_DELETED', reason: notProven, live_revoke_requested: signalled, stored });
   if (!signalled) return res.status(503).json({ error: 'REVOKE_SIGNAL_NOT_RECORDED', live_revoke_requested: false, stored });
-  return res.status(200).json({ live_revoke_requested: true, stored, ...(revoked > 0 ? { credentials_deleted: true } : {}) });
+  const done = { live_revoke_requested: true, stored, ...(revoked > 0 ? { credentials_deleted: true } : {}) };
+  if (body.unlink !== true) return res.status(200).json(done);
+
+  // 6. UNLINK (opt-in): the target's server-login binding, then the ownership if nothing else rests on it
+  if (!member) return res.status(200).json({ ...done, unlinked: false });
+  let removed = false;
+  try {
+    const del = await table('salesnav_member_bindings').delete()
+      .eq('organization_id', org).eq('user_id', requested).eq('transport', 'rpa').eq('member_id', member);
+    removed = !del?.error;
+  } catch { removed = false; }
+  if (!removed) return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE' });
+  const audit = deps.audit ?? recordAuditEvent;
+  await audit({
+    companyId: companyForAudit, actorUserId: caller, actorType: 'user', action: 'salesnav_member.unlinked',
+    resourceType: 'salesnav_member', resourceId: requested, severity: 'warning',
+    metadata: { member_id: member, organization_id: org, target_user_id: requested, transport: 'rpa', source: 'salesnav_disconnect' },
+  });
+  // 080 NB-1 (ii): the unlinked owner's unrevoked usage grants of this member are revoked (history kept, audited).
+  // Usability never depends on this write - salesnav_usage_grant_usable() already requires the owner's live binding -
+  // so a failure or a missing table (080 not applied) is reported, never a reason to undo the unlink.
+  let grantsRevoked: number | 'unavailable' = 0;
+  try {
+    const g = await table('salesnav_account_usage_grants')
+      .update({ revoked_at: new Date().toISOString(), revoked_by: caller, revoke_reason: 'owner_unlinked' })
+      .eq('organization_id', org).eq('member_id', member).eq('owner_user_id', requested).is('revoked_at', null)
+      .select('id');
+    grantsRevoked = g?.error ? 'unavailable' : Array.isArray(g?.data) ? g.data.length : 'unavailable';
+  } catch { grantsRevoked = 'unavailable'; }
+  if (typeof grantsRevoked === 'number' && grantsRevoked > 0) {
+    await audit({
+      companyId: companyForAudit, actorUserId: caller, actorType: 'user', action: 'salesnav_usage_grant.revoked',
+      resourceType: 'salesnav_member', resourceId: requested, severity: 'warning',
+      metadata: { member_id: member, organization_id: org, owner_user_id: requested, count: grantsRevoked, reason: 'owner_unlinked', source: 'salesnav_disconnect' },
+    });
+  }
+  const owner = await releaseMemberOwner(org, member, { table, ...(deps.rpc ? { rpc: deps.rpc } : {}) });
+  if (owner === 'released') {
+    await audit({
+      companyId: companyForAudit, actorUserId: caller, actorType: 'user', action: 'salesnav_member.owner_released',
+      resourceType: 'salesnav_member', resourceId: requested, severity: 'warning',
+      metadata: { member_id: member, organization_id: org, target_user_id: requested, reason: 'unlink', source: 'salesnav_disconnect' },
+    });
+  }
+  return res.status(200).json({ ...done, unlinked: true, owner, grants_revoked: grantsRevoked });
 }

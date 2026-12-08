@@ -350,3 +350,185 @@ describe('review fixes: the sign-in save window, roles and the disconnect route'
     expect(await stillAllowedFor(p, { gate: async () => ({ allowed: true, reason: 'cleared' }), admin: async () => true, table: (t: string) => mockFrom(t) })).toBe(true);
   });
 });
+
+/**
+ * CT 12-08 (a): an explicit, opt-in UNLINK on the disconnect route. After a successful disconnect, { unlink: true } removes
+ * the target's server-login binding (transport 'rpa') with ONE conditional DELETE, then releases the company's ownership of
+ * the member through the 090 RPC - only when no binding of it remains in the company (the extension binding is never
+ * touched). Audited: salesnav_member.unlinked and, when released, salesnav_member.owner_released.
+ * The RPC is faked faithfully here (lock + check + delete is one step); the SQL, incl. the two-session race and
+ * other_company, is proven on PG17 in the 090 replay and the realschema pin.
+ */
+describe('CT (a): disconnect { unlink: true } removes the binding and releases the owner when nothing else rests on it', () => {
+  const ORG_OWNER = (org = ORG, member = M) => ({ member_id: member, organization_id: org });
+  const rpcCalls: Array<Record<string, unknown>> = [];
+  const fakeRelease = async (fn: string, args: Record<string, unknown>) => {
+    rpcCalls.push({ fn, ...args });
+    if (fn !== 'salesnav_release_member_owner') return { data: null, error: { code: 'PGRST202' }, status: 404 };
+    const owners = mockTables.salesnav_member_owner;
+    const o = owners.find((r) => r.member_id === args.p_member);
+    if (!o) return { data: 'absent', error: null, status: 200 };
+    if (o.organization_id !== args.p_org) return { data: 'other_company', error: null, status: 200 };
+    if (mockTables.salesnav_member_bindings.some((b) => b.member_id === args.p_member && b.organization_id === args.p_org)) return { data: 'in_use', error: null, status: 200 };
+    mockTables.salesnav_member_owner = owners.filter((r) => r !== o);
+    return { data: 'released', error: null, status: 200 };
+  };
+  beforeEach(() => { rpcCalls.length = 0; mockTables.salesnav_member_owner = [ORG_OWNER()]; });
+  const rpaBinding = (user = OWNER, org = ORG) => mockTables.salesnav_member_bindings.find((b) => b.user_id === user && b.organization_id === org && b.transport === 'rpa');
+
+  it('the owner unlinks: session revoked, rpa binding removed, owner released, both audits; answer says so', async () => {
+    seed();
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ live_revoke_requested: true, stored: 'revoked', unlinked: true, owner: 'released' });
+    expect(rpaBinding()).toBeUndefined();
+    expect(mockTables.salesnav_member_owner).toEqual([]);
+    expect(rpcCalls).toEqual([{ fn: 'salesnav_release_member_owner', p_member: M, p_org: ORG }]);
+    expect(audits('salesnav_member.unlinked')).toEqual([expect.objectContaining({ actor_user_id: OWNER, resource_id: OWNER,
+      metadata: expect.objectContaining({ member_id: M, organization_id: ORG, target_user_id: OWNER }) })]);
+    expect(audits('salesnav_member.owner_released')).toEqual([expect.objectContaining({ actor_user_id: OWNER,
+      metadata: expect.objectContaining({ member_id: M, organization_id: ORG, reason: 'unlink' }) })]);
+  });
+
+  it('CONTROL: a plain disconnect (no unlink) keeps the binding and the owner row, calls no release, writes no unlink audit', async () => {
+    seed();
+    const res = await call({ userId: OWNER, role: 'USER' }, {}, ORG, { rpc: fakeRelease });
+    expect(res.statusCode).toBe(200);
+    expect(res.body.unlinked).toBeUndefined();
+    expect(rpaBinding()).toBeDefined();
+    expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER()]);
+    expect(rpcCalls).toEqual([]);
+    expect(audits('salesnav_member.unlinked')).toEqual([]);
+  });
+
+  it('unlink only when the flag is literally true ("true", 1 -> plain disconnect)', async () => {
+    for (const v of ['true', 1, 'yes']) {
+      mockTables.rpa_sessions = []; mockTables.salesnav_member_bindings = []; mockTables.audit_events = [];
+      seed();
+      const res = await call({ userId: OWNER, role: 'USER' }, { unlink: v }, ORG, { rpc: fakeRelease });
+      expect(res.statusCode).toBe(200);
+      expect(rpaBinding()).toBeDefined();
+    }
+    expect(rpcCalls).toEqual([]);
+  });
+
+  it('another user\'s EXTENSION binding of the member keeps the owner (in_use) and is never touched; no owner_released audit', async () => {
+    seed();
+    mockTables.salesnav_member_bindings.push({ organization_id: ORG, user_id: OTHER, transport: 'extension', member_id: M });
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: true, owner: 'in_use' });
+    expect(rpaBinding()).toBeUndefined();
+    expect(mockTables.salesnav_member_bindings).toEqual([{ organization_id: ORG, user_id: OTHER, transport: 'extension', member_id: M }]);
+    expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER()]);
+    expect(audits('salesnav_member.unlinked')).toHaveLength(1);
+    expect(audits('salesnav_member.owner_released')).toEqual([]);
+  });
+
+  it('a member who is NOT a Company Admin cannot unlink another user: 403, nothing removed; CONTROL: a Company Admin can', async () => {
+    seed();
+    const refused = await call({ userId: OTHER, role: 'USER' }, { unlink: true, userId: OWNER }, ORG, { rpc: fakeRelease });
+    expect(refused.statusCode).toBe(403);
+    expect(rpaBinding()).toBeDefined();
+    expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER()]);
+    expect(rpcCalls).toEqual([]);
+    const ok = await call({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { unlink: true, userId: OWNER }, ORG, { rpc: fakeRelease });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.body).toMatchObject({ unlinked: true, owner: 'released' });
+    expect(audits('salesnav_member.unlinked')[0]).toMatchObject({ actor_user_id: ADMIN, resource_id: OWNER });
+  });
+
+  it('cross-tenant: an unlink in company A never touches company B (B\'s owner row and bindings); the release is asked for A only', async () => {
+    const MB = 'ACoAAAdiscMemberBBBB1';
+    seed();
+    mockTables.salesnav_member_owner.push(ORG_OWNER(ORG_B, MB));
+    mockTables.salesnav_member_bindings.push({ organization_id: ORG_B, user_id: OWNER, transport: 'rpa', member_id: MB });
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(res.statusCode).toBe(200);
+    expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER(ORG_B, MB)]);
+    expect(mockTables.salesnav_member_bindings).toEqual([{ organization_id: ORG_B, user_id: OWNER, transport: 'rpa', member_id: MB }]);
+    expect(rpcCalls).toEqual([{ fn: 'salesnav_release_member_owner', p_member: M, p_org: ORG }]);
+    // and the function itself refuses another company's row (the SQL check is pinned in the 090 replay)
+    expect((await fakeRelease('salesnav_release_member_owner', { p_member: MB, p_org: ORG })).data).toBe('other_company');
+    expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER(ORG_B, MB)]);
+  });
+
+  it('the release unavailable (090 not applied / error) -> 200 unlinked, owner:"unavailable", the owner row KEPT, no owner_released audit', async () => {
+    seed();
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: async () => ({ data: null, error: { code: 'PGRST202' }, status: 404 }) });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: true, owner: 'unavailable' });
+    expect(rpaBinding()).toBeUndefined();
+    expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER()]);
+    expect(audits('salesnav_member.owner_released')).toEqual([]);
+  });
+
+  it('the stored session NOT proven deleted -> 503 as before and NOTHING is unlinked (the binding and owner stay)', async () => {
+    seed();
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {
+      rpc: fakeRelease, revoke: async () => ({ credentials_deleted: false, credentials_reason: 'read_back_mismatch' }) });
+    expect(res.statusCode).toBe(503);
+    expect(rpaBinding()).toBeDefined();
+    expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER()]);
+    expect(rpcCalls).toEqual([]);
+  });
+
+  it('the binding DELETE fails -> 503 UNLINK_NOT_DONE (the disconnect itself is reported done); no release, no unlink audit', async () => {
+    seed();
+    const failingDelete = (n: string) => {
+      const q = mockFrom(n);
+      if (n === 'salesnav_member_bindings') q.delete = () => ({ eq: function eq() { return { eq, then: (r: any) => Promise.resolve({ data: null, error: { code: '42501' } }).then(r) }; } });
+      return q;
+    };
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease, table: failingDelete });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'UNLINK_NOT_DONE', live_revoke_requested: true, stored: 'revoked' });
+    expect(rpaBinding()).toBeDefined();
+    expect(rpcCalls).toEqual([]);
+    expect(audits('salesnav_member.unlinked')).toEqual([]);
+  });
+
+  it('080 NB-1 (ii): the unlinked owner\'s unrevoked grants of THIS member are revoked + audited; other owners, members, companies and already-revoked rows untouched', async () => {
+    seed();
+    const G = (id: string, over: Row = {}) => ({ id, organization_id: ORG, member_id: M, grantee_user_id: OTHER, owner_user_id: OWNER,
+      owner_consented_at: '2026-12-01T00:00:00Z', revoked_at: null, revoked_by: null, revoke_reason: null, ...over });
+    mockTables.salesnav_account_usage_grants = [
+      G('g-mine'),
+      G('g-other-owner', { owner_user_id: ADMIN }),
+      G('g-other-member', { member_id: 'ACoAAAdiscMemberZZZZ9' }),
+      G('g-other-company', { organization_id: ORG_B }),
+      G('g-already', { revoked_at: '2026-12-02T00:00:00Z', revoked_by: ADMIN, revoke_reason: 'admin' }),
+    ];
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: true, grants_revoked: 1 });
+    const byId = (id: string) => mockTables.salesnav_account_usage_grants.find((g) => g.id === id)!;
+    expect(byId('g-mine')).toMatchObject({ revoked_by: OWNER, revoke_reason: 'owner_unlinked' });
+    expect(byId('g-mine').revoked_at).toEqual(expect.any(String));
+    for (const id of ['g-other-owner', 'g-other-member', 'g-other-company']) expect(byId(id).revoked_at).toBeNull();
+    expect(byId('g-already')).toMatchObject({ revoked_by: ADMIN, revoke_reason: 'admin' });
+    expect(audits('salesnav_usage_grant.revoked')).toEqual([expect.objectContaining({
+      metadata: expect.objectContaining({ member_id: M, owner_user_id: OWNER, count: 1, reason: 'owner_unlinked' }) })]);
+  });
+
+  it('080 NB-1 (ii): the grants write failing never undoes the unlink (usability already needs the live binding): grants_revoked "unavailable"', async () => {
+    seed();
+    const failingGrants = (n: string) => {
+      const q = mockFrom(n);
+      if (n === 'salesnav_account_usage_grants') q.update = () => { const c: any = { eq: () => c, is: () => c, select: () => c, then: (r: any) => Promise.resolve({ data: null, error: { code: '42P01' } }).then(r) }; return c; };
+      return q;
+    };
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease, table: failingGrants });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: true, owner: 'released', grants_revoked: 'unavailable' });
+    expect(rpaBinding()).toBeUndefined();
+    expect(audits('salesnav_usage_grant.revoked')).toEqual([]);
+  });
+
+  it('no server-login binding to unlink -> 200 unlinked:false, no release asked', async () => {
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: false });
+    expect(rpcCalls).toEqual([]);
+  });
+});
