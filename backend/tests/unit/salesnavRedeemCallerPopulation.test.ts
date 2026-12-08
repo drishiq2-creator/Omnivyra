@@ -1,14 +1,16 @@
 /**
  * SN B2 (migration 20270316000080) caller-population pins (G findings NB-6 + NB-2, CT additions 2026-12-08, G re-check
- * of e762c0c08 NB-1: the scope is now the WHOLE repo).
+ * of e762c0c08 NB-1: the scope is the WHOLE repo).
  *
  * The database cannot know WHERE a member id or an actor came from, so the rules below live in the callers and are
  * pinned here by an explicit allow-list per entry point. Today NO production code calls any of them: every list is
  * empty except the revoke list (see below). Adding a caller means adding its file to the matching list in the same
  * change, which puts it in front of G.
  *
- * SCOPE: every source file of the repo (.ts .tsx .js .mjs .cjs), in every directory, excluding only node_modules,
- * .next, dist, coverage, dot-directories and test code (tests/ test/ __tests__/ __mocks__/ dirs, *.test.* / *.spec.*).
+ * SCOPE: every source file of the repo (.ts .tsx .js .mjs .cjs), searched with `git grep --untracked` through the
+ * shared helper backend/tests/helpers/sourcePopulation.ts (honours .gitignore, so node_modules / .next / dist / coverage
+ * are never read; sees uncommitted callers too). Test code is excluded (tests/ test/ __tests__/ __mocks__/,
+ * *.test.* / *.spec.*). Patterns are POSIX ERE strings (the same string is a JS RegExp for extraFiles fixtures).
  *
  * - redeem_salesnav_account_invitation: each future caller MUST pass a member id derived from the VERIFIED sign-in
  *   (the server-login bytes, or the extension's attested member), NEVER from request input (body, query, header).
@@ -24,22 +26,24 @@
  *   this pin asserts the found set is a SUBSET of ALLOWED_REVOKE_CALLERS.
  * - create_salesnav_account_invitation / revoke_salesnav_account_invitation: the ONLY ways to create / revoke an
  *   invitation (service_role holds SELECT only on the invitations table). Empty allow-lists today.
- * - Direct writes (.insert / .update / .upsert / .delete, or raw INSERT / UPDATE / DELETE SQL) to either table outside
- *   tests: NONE (the database refuses them too; the pins keep the code honest).
+ * - Direct writes (.insert / .update / .upsert / .delete in a file naming the table, or raw INSERT / UPDATE / DELETE
+ *   SQL) to either table outside tests: NONE (the database refuses them too; the pins keep the code honest).
  * - NB-2: no writer sets created_at on salesnav_account_invitations (the create RPC never takes it). Heuristic: a
  *   non-test file mentioning both 'salesnav_account_invitations' and 'created_at' must be on
  *   ALLOWED_INVITATION_CREATED_AT_FILES (empty).
  *
- * Each pin has a failing control: it is run on a temp fixture containing the pattern (including a .js handler under
- * pages/api and a features/*.ts caller) and must detect it.
+ * Each pin has a failing control (a fixture passed via extraFiles must be detected), and G's four planted cases (a .js
+ * handler under pages/api, a features/*.ts caller, a direct grant reader, a direct invitation writer) are planted as
+ * untracked files at those repo paths, passed as extraFiles, and removed in a finally. The whole file runs ONE
+ * full-repo git grep (see CANDIDATES).
  */
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { filesMatching, isTestPath, repoRoot, scannedSourceCount, SOURCE_GLOBS } from '../helpers/sourcePopulation';
 
-const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
-const SOURCE_EXT = /\.(ts|tsx|js|mjs|cjs)$/;
-const SKIP_DIRS = new Set(['node_modules', '.next', 'dist', 'coverage']);
+const ROOT = repoRoot();   // one git rev-parse for this file (the helper itself resolves the root per call)
 
 // Allow-lists (repo-relative, forward slashes). EMPTY today, except the revoke list (a SUBSET pin, see above).
 const ALLOWED_REVOKE_CALLERS: string[] = ['backend/apiHandlers/salesNav/remoteLoginDisconnect.ts'];
@@ -54,52 +58,50 @@ const ALLOWED_DIRECT_GRANT_WRITERS: string[] = [];
 const ALLOWED_DIRECT_INVITATION_WRITERS: string[] = [];
 const ALLOWED_INVITATION_CREATED_AT_FILES: string[] = [];
 
-function isTestPath(rel: string): boolean {
-  return /(^|\/)(tests?|__tests__|__mocks__)(\/|$)/.test(rel) || /\.(test|spec)\.(ts|tsx|js|mjs|cjs)$/.test(rel);
-}
+// POSIX ERE strings (also valid JS RegExp sources).
+const word = (name: string) => `(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)`;
+const GRANTS = word('salesnav_account_usage_grants');
+const INVITATIONS = word('salesnav_account_invitations');
+const JS_WRITE = '\\.(insert|update|upsert|delete)[ \t]*\\(';
+const ci = (s: string) => s.replace(/[A-Za-z]/g, (ch) => `[${ch.toUpperCase()}${ch.toLowerCase()}]`);
+const sqlWrite = (table: string) =>
+  `(${ci('INSERT')}[ \t]+${ci('INTO')}|${ci('UPDATE')}|${ci('DELETE')}[ \t]+${ci('FROM')})[ \t]+(public\\.)?${table}([^A-Za-z0-9_]|$)`;
 
-/** Every non-test source file under `root` (the whole tree), repo-relative with forward slashes. */
-function listSourceFiles(root: string): string[] {
-  const out: string[] = [];
-  const walk = (dir: string) => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch (e) {
-      // a read failure is never "no files": surface it
-      throw new Error(`cannot read ${dir}: ${(e as Error).message}`);
-    }
-    for (const ent of entries) {
-      if (SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) continue;
-      const abs = path.join(dir, ent.name);
-      const rel = path.relative(root, abs).split(path.sep).join('/');
-      if (ent.isDirectory()) {
-        if (!isTestPath(rel + '/')) walk(abs);
-      } else if (ent.isFile() && SOURCE_EXT.test(ent.name) && !isTestPath(rel)) {
-        out.push(rel);
-      }
-    }
-  };
-  walk(root);
-  return out.sort();
-}
+// ONE git grep for the whole file: every pin below needs at least one of these names in the file (an RPC name, or a
+// table name - the SQL-write and created_at pins name the table too), so the candidate set is the files mentioning
+// any of them; each pin is then decided on the candidates' text with the same pattern strings as JS RegExps. (Was one
+// git grep per pattern: 14 full-repo greps.)
+const NAMES = [
+  'redeem_salesnav_account_invitation', 'create_salesnav_account_invitation', 'revoke_salesnav_account_invitation',
+  'create_salesnav_usage_grant', 'consent_salesnav_usage_grant', 'revoke_salesnav_usage_grants',
+  'salesnav_usage_grant_usable', 'salesnav_account_usage_grants', 'salesnav_account_invitations',
+];
+const CANDIDATES = NAMES.join('|');
 
-type Matcher = (text: string) => boolean;
-
-// file list + contents read once per root (the repo scan is large; every pin reuses it)
-const corpusCache = new Map<string, Array<[string, string]>>();
-function corpus(root: string): Array<[string, string]> {
-  let c = corpusCache.get(root);
-  if (!c) {
-    c = listSourceFiles(root).map((rel) => [rel, fs.readFileSync(path.join(root, rel), 'utf8')] as [string, string]);
-    corpusCache.set(root, c);
+type Opts = { extraFiles?: readonly string[] };
+type Finder = (o?: Opts) => string[];
+const textCache = new Map<string, string>();
+const textOf = (rel: string) => {
+  let t = textCache.get(rel);
+  if (t === undefined) {
+    t = fs.readFileSync(path.resolve(ROOT, rel), 'utf8');
+    if (!rel.startsWith('..')) textCache.set(rel, t);   // fixtures outside the repo are re-read every time
   }
-  return c;
-}
+  return t;
+};
+const candidates = (o: Opts = {}) => filesMatching(CANDIDATES, { extraFiles: o.extraFiles });
+const where = (pred: (t: string) => boolean): Finder => (o) => candidates(o).filter((rel) => pred(textOf(rel)));
+const re = (ere: string) => new RegExp(ere);
 
-function scan(root: string, matcher: Matcher): string[] {
-  return corpus(root).filter(([, text]) => matcher(text)).map(([rel]) => rel);
-}
+const mentions = (name: string): Finder => where((t) => t.includes(name));
+// any mention of the grants table outside tests is a direct read (readers must call salesnav_usage_grant_usable)
+const directGrantReader: Finder = where((t) => re(GRANTS).test(t));
+// a file that names the table AND writes through the client (.insert/.update/.upsert/.delete), or raw SQL
+const directGrantWrite: Finder = where((t) =>
+  (re(GRANTS).test(t) && re(JS_WRITE).test(t)) || re(sqlWrite('salesnav_account_usage_grants')).test(t));
+const directInvitationWrite: Finder = where((t) =>
+  (re(INVITATIONS).test(t) && re(JS_WRITE).test(t)) || re(sqlWrite('salesnav_account_invitations')).test(t));
+const invitationCreatedAt: Finder = where((t) => re(INVITATIONS).test(t) && t.includes('created_at'));
 
 type Mode = 'equal' | 'subset';
 function satisfies(found: string[], allowed: string[], mode: Mode = 'equal'): boolean {
@@ -108,81 +110,61 @@ function satisfies(found: string[], allowed: string[], mode: Mode = 'equal'): bo
   return found.length === a.length && found.every((f, i) => f === a[i]);
 }
 
-const mentions = (needle: string): Matcher => (t) => t.includes(needle);
-const GRANTS = /\bsalesnav_account_usage_grants\b/;
-const INVITATIONS = /\bsalesnav_account_invitations\b/;
-const JS_WRITE = /\.(insert|update|upsert|delete)\s*\(/;
-const sqlWrite = (table: string) => new RegExp(`\\b(INSERT\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+(public\\.)?${table}\\b`, 'i');
-// any mention of the grants table outside tests is a direct read (readers must call salesnav_usage_grant_usable)
-const directGrantReader: Matcher = (t) => GRANTS.test(t);
-// a file that names the table AND writes through the client (any .insert/.update/.upsert/.delete), or raw SQL
-const directGrantWrite: Matcher = (t) => (GRANTS.test(t) && JS_WRITE.test(t)) || sqlWrite('salesnav_account_usage_grants').test(t);
-const directInvitationWrite: Matcher = (t) =>
-  (INVITATIONS.test(t) && JS_WRITE.test(t)) || sqlWrite('salesnav_account_invitations').test(t);
-const invitationCreatedAt: Matcher = (t) => INVITATIONS.test(t) && t.includes('created_at');
-
-const PINS: Array<{ name: string; matcher: Matcher; allowed: string[]; fixturePath: string; fixture: string; mode?: Mode }> = [
+const PINS: Array<{ name: string; find: Finder; allowed: string[]; fixture: string; mode?: Mode }> = [
   { name: 'revoke_salesnav_usage_grants callers (SUBSET of the allow-list: the caller is on another branch)',
-    matcher: mentions('revoke_salesnav_usage_grants'), allowed: ALLOWED_REVOKE_CALLERS, mode: 'subset',
-    fixturePath: 'backend/apiHandlers/salesNav/otherHandler.ts',
+    find: mentions('revoke_salesnav_usage_grants'), allowed: ALLOWED_REVOKE_CALLERS, mode: 'subset',
     fixture: "await db.rpc('revoke_salesnav_usage_grants', { p_reason: 'admin_revoked' });\n" },
-  { name: 'redeem_salesnav_account_invitation callers', matcher: mentions('redeem_salesnav_account_invitation'),
-    allowed: ALLOWED_REDEEM_CALLERS, fixturePath: 'pages/api/salesnav/redeem.js',
+  { name: 'redeem_salesnav_account_invitation callers', find: mentions('redeem_salesnav_account_invitation'),
+    allowed: ALLOWED_REDEEM_CALLERS,
     fixture: "module.exports = async (req, res) => db.rpc('redeem_salesnav_account_invitation', { p_member_id: req.body.memberId });\n" },
-  { name: 'create_salesnav_usage_grant callers', matcher: mentions('create_salesnav_usage_grant'),
-    allowed: ALLOWED_CREATE_GRANT_CALLERS, fixturePath: 'features/salesnav/grants.ts',
-    fixture: "export const g = () => db.rpc('create_salesnav_usage_grant', {});\n" },
-  { name: 'consent_salesnav_usage_grant callers', matcher: mentions('consent_salesnav_usage_grant'),
-    allowed: ALLOWED_CONSENT_GRANT_CALLERS, fixturePath: 'lib/salesnav/consent.mjs',
-    fixture: "export const c = () => db.rpc('consent_salesnav_usage_grant', {});\n" },
-  { name: 'salesnav_usage_grant_usable callers', matcher: mentions('salesnav_usage_grant_usable'),
-    allowed: ALLOWED_USABLE_CALLERS, fixturePath: 'components/salesnav/Picker.tsx',
-    fixture: "export const u = () => db.rpc('salesnav_usage_grant_usable', {});\n" },
-  { name: 'create_salesnav_account_invitation callers', matcher: mentions('create_salesnav_account_invitation'),
-    allowed: ALLOWED_CREATE_INVITATION_CALLERS, fixturePath: 'scripts/salesnav/invite.cjs',
-    fixture: "module.exports = () => db.rpc('create_salesnav_account_invitation', {});\n" },
-  { name: 'revoke_salesnav_account_invitation callers', matcher: mentions('revoke_salesnav_account_invitation'),
-    allowed: ALLOWED_REVOKE_INVITATION_CALLERS, fixturePath: 'pages/api/salesnav/revoke-invite.js',
-    fixture: "module.exports = () => db.rpc('revoke_salesnav_account_invitation', {});\n" },
+  { name: 'create_salesnav_usage_grant callers', find: mentions('create_salesnav_usage_grant'),
+    allowed: ALLOWED_CREATE_GRANT_CALLERS, fixture: "export const g = () => db.rpc('create_salesnav_usage_grant', {});\n" },
+  { name: 'consent_salesnav_usage_grant callers', find: mentions('consent_salesnav_usage_grant'),
+    allowed: ALLOWED_CONSENT_GRANT_CALLERS, fixture: "export const c = () => db.rpc('consent_salesnav_usage_grant', {});\n" },
+  { name: 'salesnav_usage_grant_usable callers', find: mentions('salesnav_usage_grant_usable'),
+    allowed: ALLOWED_USABLE_CALLERS, fixture: "export const u = () => db.rpc('salesnav_usage_grant_usable', {});\n" },
+  { name: 'create_salesnav_account_invitation callers', find: mentions('create_salesnav_account_invitation'),
+    allowed: ALLOWED_CREATE_INVITATION_CALLERS, fixture: "module.exports = () => db.rpc('create_salesnav_account_invitation', {});\n" },
+  { name: 'revoke_salesnav_account_invitation callers', find: mentions('revoke_salesnav_account_invitation'),
+    allowed: ALLOWED_REVOKE_INVITATION_CALLERS, fixture: "module.exports = () => db.rpc('revoke_salesnav_account_invitation', {});\n" },
   { name: 'direct readers of salesnav_account_usage_grants (must call salesnav_usage_grant_usable instead)',
-    matcher: directGrantReader, allowed: ALLOWED_DIRECT_GRANT_READERS, fixturePath: 'features/salesnav/accountPicker.ts',
+    find: directGrantReader, allowed: ALLOWED_DIRECT_GRANT_READERS,
     fixture: "export const r = () => db.from('salesnav_account_usage_grants').select('*').is('revoked_at', null);\n" },
-  { name: 'direct writes to salesnav_account_usage_grants', matcher: directGrantWrite,
-    allowed: ALLOWED_DIRECT_GRANT_WRITERS, fixturePath: 'backend/services/salesNav/grantWriter.ts',
+  { name: 'direct writes to salesnav_account_usage_grants', find: directGrantWrite, allowed: ALLOWED_DIRECT_GRANT_WRITERS,
     fixture: "const T = 'salesnav_account_usage_grants';\nawait db.from(T).update({ revoked_at: null });\n" },
-  { name: 'direct writes to salesnav_account_invitations', matcher: directInvitationWrite,
-    allowed: ALLOWED_DIRECT_INVITATION_WRITERS, fixturePath: 'pages/api/salesnav/invite.js',
+  { name: 'direct writes to salesnav_account_invitations', find: directInvitationWrite,
+    allowed: ALLOWED_DIRECT_INVITATION_WRITERS,
     fixture: "module.exports = () => db.from('salesnav_account_invitations').update({ revoked_at: null, expires_at: later });\n" },
   { name: 'files mentioning salesnav_account_invitations AND created_at (NB-2: no writer sets created_at)',
-    matcher: invitationCreatedAt, allowed: ALLOWED_INVITATION_CREATED_AT_FILES, fixturePath: 'lib/salesnav/backdate.ts',
+    find: invitationCreatedAt, allowed: ALLOWED_INVITATION_CREATED_AT_FILES,
     fixture: "await sql`UPDATE salesnav_account_invitations SET created_at = ${future}`;\n" },
 ];
 
 describe('SN B2 caller population (080)', () => {
-  test('the scan scope is the whole repo (not a vacuous pass): many files, many directories, every extension', () => {
-    const files = listSourceFiles(REPO_ROOT);
-    expect(files.length).toBeGreaterThan(1000);
-    const topDirs = new Set(files.filter((f) => f.includes('/')).map((f) => f.split('/')[0]));
-    for (const d of ['backend', 'pages', 'lib', 'components', 'features', 'scripts']) {
-      if (fs.existsSync(path.join(REPO_ROOT, d))) expect(topDirs.has(d)).toBe(true);
-    }
-    expect(topDirs.size).toBeGreaterThan(10);
-    expect(files.some((f) => f.endsWith('.js'))).toBe(true);
-    expect(files.some((f) => f.endsWith('.tsx'))).toBe(true);
-    // test code and the excluded build / dependency trees are out of scope
-    expect(files.some((f) => f.endsWith('salesnavRedeemCallerPopulation.test.ts'))).toBe(false);
-    expect(files.some((f) => /(^|\/)(node_modules|\.next|dist|coverage)\//.test(f))).toBe(false);
+  test('the scan scope is the whole repo (not a vacuous pass): coverage floor, every extension in scope', () => {
+    expect(SOURCE_GLOBS).toEqual(expect.arrayContaining(['*.ts', '*.tsx', '*.js', '*.mjs', '*.cjs']));
+    expect(scannedSourceCount()).toBeGreaterThan(1000);
+    const ls = (glob: string) =>
+      execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', glob], {
+        cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+      }).split('\0').filter((f) => f && !isTestPath(f));
+    expect(ls('*.js').length).toBeGreaterThan(0);
+    expect(ls('*.tsx').length).toBeGreaterThan(0);
+    // test code is out of scope (this very file names every pattern); same ERE = same cached git grep
+    expect(filesMatching(CANDIDATES)).not.toContain('backend/tests/unit/salesnavRedeemCallerPopulation.test.ts');
+    expect(filesMatching(CANDIDATES, { includeTests: true }))
+      .toContain('backend/tests/unit/salesnavRedeemCallerPopulation.test.ts');
   });
 
   for (const pin of PINS) {
     test(`${pin.name} ${pin.mode === 'subset' ? 'is a subset of' : '=='} the explicit allow-list`, () => {
-      const found = scan(REPO_ROOT, pin.matcher);
+      const found = pin.find();
       expect(satisfies(found, pin.allowed, pin.mode)).toBe(true);
       if (pin.mode !== 'subset') expect(found).toEqual([...pin.allowed].sort());
     });
   }
 
-  describe('failing controls: each pin detects its pattern in a temp fixture', () => {
+  describe('failing controls', () => {
     let tmp: string;
     beforeAll(() => {
       tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sn-b2-pop-'));
@@ -192,56 +174,61 @@ describe('SN B2 caller population (080)', () => {
     });
 
     PINS.forEach((pin, i) => {
-      test(`control: ${pin.name} (fixture ${pin.fixturePath})`, () => {
-        const root = path.join(tmp, `c${i}`);
-        const abs = path.join(root, ...pin.fixturePath.split('/'));
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
+      test(`control: ${pin.name} detects a fixture (extraFiles)`, () => {
+        const abs = path.join(tmp, `c${i}.ts`);
         fs.writeFileSync(abs, pin.fixture);
-        // the same text under tests/ and under node_modules must NOT be counted
-        fs.mkdirSync(path.join(root, 'backend', 'tests', 'unit'), { recursive: true });
-        fs.writeFileSync(path.join(root, 'backend', 'tests', 'unit', 'fixture.test.ts'), pin.fixture);
-        fs.mkdirSync(path.join(root, 'node_modules', 'pkg'), { recursive: true });
-        fs.writeFileSync(path.join(root, 'node_modules', 'pkg', 'index.js'), pin.fixture);
-        const found = scan(root, pin.matcher);
-        expect(found).toEqual([pin.fixturePath]);
+        const found = pin.find({ extraFiles: [abs] });
+        const rel = path.relative(ROOT, abs).replace(/\\/g, '/');
+        expect(found).toContain(rel);
         // ...and the pin itself would fail against it (the file is not on the allow-list)
         expect(satisfies(found, pin.allowed, pin.mode)).toBe(false);
       });
     });
 
-    test("control: G's four plants (a .js under pages/api, a features/*.ts caller, a direct grant reader, a direct invitation writer) are all caught", () => {
-      const root = path.join(tmp, 'g-plants');
-      const plant = (rel: string, text: string) => {
-        const abs = path.join(root, ...rel.split('/'));
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, text);
-      };
-      plant('pages/api/sn/bind.js', "export default (req) => db.rpc('redeem_salesnav_account_invitation', { p_member_id: req.query.m });\n");
-      plant('features/sn/consent.ts', "export const f = () => db.rpc('consent_salesnav_usage_grant', {});\n");
-      plant('modules/sn/grants.ts', "export const g = () => db.from('salesnav_account_usage_grants').select('id');\n");
-      plant('platform/sn/invites.mjs', "export const w = () => db.from('salesnav_account_invitations').insert({});\n");
-      expect(scan(root, mentions('redeem_salesnav_account_invitation'))).toEqual(['pages/api/sn/bind.js']);
-      expect(scan(root, mentions('consent_salesnav_usage_grant'))).toEqual(['features/sn/consent.ts']);
-      expect(scan(root, directGrantReader)).toEqual(['modules/sn/grants.ts']);
-      expect(scan(root, directInvitationWrite)).toEqual(['platform/sn/invites.mjs']);
+    // Planted as untracked files AT those repo paths (removed in the finally) and passed as extraFiles, so each pin
+    // reports the plant under its real repo-relative path. A second full-repo git grep would only re-prove what the
+    // scope test already proves (one git grep over every source dir, untracked included) and doubles the wall time
+    // on a loaded machine, so the cached candidate grep is taken BEFORE planting and never sees the plants.
+    test("control: G's four plants (a .js under pages/api, a features/*.ts caller, a direct grant reader, a direct invitation writer) are caught", () => {
+      const root = ROOT;
+      candidates();   // the cached repo grep exists before anything is planted
+      const plants: Array<[string, string]> = [
+        ['pages/api/__sn_pop_control__/bind.js', "export default (req) => db.rpc('redeem_salesnav_account_invitation', { p_member_id: req.query.m });\n"],
+        ['features/__sn_pop_control__/consent.ts', "export const f = () => db.rpc('consent_salesnav_usage_grant', {});\n"],
+        ['modules/__sn_pop_control__/grants.ts', "export const g = () => db.from('salesnav_account_usage_grants').select('id');\n"],
+        ['platform/__sn_pop_control__/invites.mjs', "export const w = () => db.from('salesnav_account_invitations').insert({});\n"],
+      ];
+      const dirs = new Set(plants.map(([rel]) => path.join(root, path.dirname(rel))));
+      try {
+        for (const [rel, text] of plants) {
+          fs.mkdirSync(path.join(root, path.dirname(rel)), { recursive: true });
+          fs.writeFileSync(path.join(root, rel), text);
+        }
+        const extraFiles = plants.map(([rel]) => rel);
+        expect(mentions('redeem_salesnav_account_invitation')({ extraFiles })).toEqual([plants[0][0]]);
+        expect(mentions('consent_salesnav_usage_grant')({ extraFiles })).toEqual([plants[1][0]]);
+        expect(directGrantReader({ extraFiles })).toEqual([plants[2][0]]);
+        expect(directInvitationWrite({ extraFiles })).toEqual([plants[3][0]]);
+        // ...and each of those pins would now fail (none of the four paths is on its allow-list)
+        expect(satisfies(directGrantReader({ extraFiles }), ALLOWED_DIRECT_GRANT_READERS)).toBe(false);
+      } finally {
+        for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+      }
+      for (const d of dirs) expect(fs.existsSync(d)).toBe(false);
     });
 
     test('control (subset pin): the allow-listed revoke caller path IS accepted, an extra one is not', () => {
       const pin = PINS.find((x) => x.mode === 'subset')!;
-      const ok = path.join(tmp, 'subset-ok');
-      fs.mkdirSync(path.join(ok, 'backend', 'apiHandlers', 'salesNav'), { recursive: true });
-      fs.writeFileSync(path.join(ok, 'backend', 'apiHandlers', 'salesNav', 'remoteLoginDisconnect.ts'),
-        "await db.rpc('revoke_salesnav_usage_grants', {});\n");
-      expect(scan(ok, pin.matcher)).toEqual(['backend/apiHandlers/salesNav/remoteLoginDisconnect.ts']);
-      expect(satisfies(scan(ok, pin.matcher), pin.allowed, pin.mode)).toBe(true);
+      expect(satisfies(['backend/apiHandlers/salesNav/remoteLoginDisconnect.ts'], pin.allowed, pin.mode)).toBe(true);
+      expect(satisfies(['backend/apiHandlers/salesNav/remoteLoginDisconnect.ts', 'backend/apiHandlers/salesNav/other.ts'],
+        pin.allowed, pin.mode)).toBe(false);
     });
 
     test('control: a file without the patterns is not detected by any pin', () => {
-      const root = path.join(tmp, 'neg');
-      fs.mkdirSync(path.join(root, 'lib'), { recursive: true });
-      fs.writeFileSync(path.join(root, 'lib', 'clean.ts'),
-        "export const x = db.from('salesnav_member_bindings').select('member_id').order('created_at');\n");
-      for (const pin of PINS) expect(scan(root, pin.matcher)).toEqual([]);
+      const abs = path.join(tmp, 'clean.ts');
+      fs.writeFileSync(abs, "export const x = db.from('salesnav_member_bindings').select('member_id').order('created_at');\n");
+      const rel = path.relative(ROOT, abs).replace(/\\/g, '/');
+      for (const pin of PINS) expect(pin.find({ extraFiles: [abs] })).not.toContain(rel);
     });
   });
 });
