@@ -117,7 +117,8 @@ async function fetchFacebookComments(accessToken: string, platformPostId: string
     }
   );
   if (!response.ok) {
-    throw new Error(`Facebook comments fetch failed: ${response.statusText}`);
+    // G-16: typed, so an invalid token (Graph 400 + code 190/102) is an AUTH failure.
+    throw await providerErrorFromResponse(response, { provider: 'facebook', endpointCategory: 'comments' });
   }
   return response.json();
 }
@@ -135,7 +136,8 @@ async function fetchInstagramComments(accessToken: string, platformPostId: strin
     }
   );
   if (!response.ok) {
-    throw new Error(`Instagram comments fetch failed: ${response.statusText}`);
+    // G-16: typed, so an invalid token (Graph 400 + code 190/102) is an AUTH failure.
+    throw await providerErrorFromResponse(response, { provider: 'instagram', endpointCategory: 'comments' });
   }
   return response.json();
 }

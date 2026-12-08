@@ -23,6 +23,7 @@
  */
 
 import axios from 'axios';
+import { isMetaAuthErrorBody } from '../auth/metaLongLivedToken';
 import type { PublishResult } from './platformAdapterTypes';
 // Reuse the EXISTING pipeline error vocabulary (P3-A); no new media codes.
 import { PipelineErrorCode } from '../../lib/shared/pipelineErrorCodes';
@@ -544,6 +545,20 @@ export async function publishToFacebook(
           code: 'FACEBOOK_RATE_LIMIT',
           message: 'Rate limit exceeded. Please try again later.',
           retryable: true,
+        },
+      };
+    }
+
+    // G-16: Graph reports an invalid / expired / revoked token as HTTP 400 with
+    // error.code 190 (or 102). It was reported as "Invalid post content", which
+    // sent the user to edit a post when the connection was the problem.
+    if (isMetaAuthErrorBody(error.response?.data)) {
+      return {
+        success: false,
+        error: {
+          code: 'FACEBOOK_UNAUTHORIZED',
+          message: 'Facebook no longer accepts this connection (token invalid, expired or revoked). Please reconnect your Facebook account.',
+          retryable: false,
         },
       };
     }

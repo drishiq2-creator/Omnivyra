@@ -1,5 +1,6 @@
 import { createApiRoute as __createApiRoute } from '../../../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
+import { exchangeForLongLivedMetaUserToken } from '../../../../../backend/auth/metaLongLivedToken';
 import { saveToken } from '../../../../../backend/services/platformTokenService';
 import { isWhatsAppEnabled } from '../../../../../backend/services/whatsappAvailability';
 import { dualWriteSocialAccount } from '../../../../../backend/auth/tokenStore';
@@ -175,8 +176,26 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.redirect(`/community-ai/connectors?error=${encodeURIComponent('Meta did not return an access token.')}`);
     }
 
-    const expiresIn = Number(tokenData.expires_in || 0);
-    const expiresAt = expiresIn > 0 ? new Date(Date.now() + expiresIn * 1000).toISOString() : null;
+    // G-01: exchange for a long-lived user token. This connector never did, so it
+    // stored a token that died within hours, and Page tokens derived from it with it.
+    // A failed exchange is refused (fail honest), never stored as if it would last.
+    const longLived = await exchangeForLongLivedMetaUserToken(tokenData.access_token, credentials);
+    if (!longLived.ok) {
+      logOAuthEvent({
+        event: 'oauth_failure',
+        provider: 'meta',
+        callback_host: callbackHost,
+        company_id: organizationId,
+        user_id: access.userId,
+        state_flow: 'community-ai',
+        failure_point: 'token_exchange_failed',
+        failure_detail: `long_lived_exchange_failed HTTP ${longLived.httpStatus ?? 'network'}`,
+      });
+      return res.redirect(`/community-ai/connectors?error=${encodeURIComponent('Meta did not issue a long-lived token. Please try connecting again.')}`);
+    }
+    tokenData.access_token = longLived.accessToken;
+    if (!tokenData.scope && longLived.scope) tokenData.scope = longLived.scope;
+    const expiresAt: string | null = longLived.expiresAt;
 
     // Verify token and get Meta identity
     let metaUserId: string | null = null;
@@ -246,7 +265,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         userId: access.userId,
         companyId: organizationId,
         accessToken: tokenData.access_token,
-        expiresAt: expiresAt ?? new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString(),
+        expiresAt,
+        // Long-lived user token (exchanged above), so derived Page tokens have no expiry.
+        pageTokensFromLongLivedUserToken: true,
         permissions: grantedScopesList,
       });
       derivedInstagramCount = syncResult.instagramAccounts.length;

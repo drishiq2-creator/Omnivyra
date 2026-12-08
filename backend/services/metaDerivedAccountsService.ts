@@ -1,5 +1,6 @@
 import { supabase } from '../db/supabaseClient';
 import { encryptTokenColumns, setToken, type TokenObject } from '../auth/tokenStore';
+import { metaPageTokenExpiresAt } from '../auth/metaLongLivedToken';
 import { ownedDbTable } from '../db/writeOwner';
 import { assertIntegrationAgreements } from './tpig/integrationGate';
 
@@ -27,7 +28,8 @@ type DerivedAccountInput = {
   pageId: string | null;
   pageName: string | null;
   pageAccessToken: string;
-  expiresAt: string;
+  /** Expiry to store for this row's token; null = no expiry (Page token from a long-lived user token). */
+  expiresAt: string | null;
   permissions: string[];
   instagram: MetaInstagramAccount;
 };
@@ -36,7 +38,14 @@ type UpsertDerivedAccountsInput = {
   userId: string;
   companyId?: string | null;
   accessToken: string;
+  /** The USER token's expiry. */
   expiresAt: string;
+  /**
+   * G-01: true when `accessToken` is a long-lived user token, so the Page tokens
+   * read from /me/accounts have no expiry. Callers that hold only a short-lived
+   * token leave it false and the Page tokens get the user token's expiry.
+   */
+  pageTokensFromLongLivedUserToken?: boolean;
   permissions?: string[];
 };
 
@@ -253,7 +262,7 @@ async function upsertInstagramAndThreads(input: DerivedAccountInput): Promise<{
     : input.instagram.name || 'Instagram Account';
   const token: TokenObject = {
     access_token: input.pageAccessToken,
-    expires_at: input.expiresAt,
+    expires_at: input.expiresAt ?? undefined,
     token_type: 'Bearer',
     scope: input.permissions.join(','),
   };
@@ -367,7 +376,14 @@ export async function syncInstagramAndThreadsFromMeta(input: UpsertDerivedAccoun
         pageId: page.id,
         pageName: page.name ?? null,
         pageAccessToken: page.access_token || input.accessToken,
-        expiresAt: input.expiresAt,
+        // A real Page token from a long-lived user token: no expiry. The user-token
+        // fallback (no Page token returned) keeps the user token's expiry.
+        expiresAt: page.access_token
+          ? metaPageTokenExpiresAt({
+            derivedFromLongLivedUserToken: input.pageTokensFromLongLivedUserToken === true,
+            userTokenExpiresAt: input.expiresAt,
+          })
+          : input.expiresAt,
         permissions: input.permissions ?? [],
         instagram,
       });

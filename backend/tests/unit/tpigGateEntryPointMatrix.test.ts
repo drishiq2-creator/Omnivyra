@@ -259,7 +259,7 @@ const USE_ALLOWLIST: Record<string, string> = {
   'backend/adapters/platformAdapter.ts::publishToPlatform': 'the publish adapter itself; every publishToPlatform caller is gated or internal-only (scanned)',
   'backend/services/socialPlatformPublisher.ts::publishScheduledPost': 'deprecated module with no importer (asserted below)',
   'backend/services/integrationHealthService.ts::runIntegrationHealthCheck': 'credential-validity diagnostic (health check), same class as token refresh: verifies access, moves no tenant content',
-  'backend/services/integrations/healthProbeService.ts::runHealthProbeSweep>anon@143': 'credential-validity probe (same class as token refresh)',
+  'backend/services/integrations/healthProbeService.ts::runHealthProbeSweep>anon@169': 'credential-validity probe (same class as token refresh)',
   'pages/api/social-accounts/verify-config.ts::handler': 'credential-validity diagnostic for the connect screen',
   'pages/api/super-admin/linkedin-media-smoke-test.ts::handler': 'platform-operator smoke test (Super Admin), not tenant use',
   'pages/api/super-admin/threads/[threadId]/resume.ts::handler': 'resumeThreadPublish gates the TENANT agreement itself (company from the thread account) - pinned in the matrix and tested',
