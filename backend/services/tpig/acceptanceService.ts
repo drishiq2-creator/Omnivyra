@@ -210,6 +210,8 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   } catch (e) {
     if (e instanceof TpigLedgerWriteFailed && e.reason === 'not_company_admin') throw new TpigAcceptRefused('not_company_admin');
     if (e instanceof TpigLedgerWriteFailed && e.reason === 'idempotency_conflict') throw new TpigAcceptRefused('idempotency_conflict');
+    // 20270316000100: a concurrent request recorded this version and text first (DB TP410) - the same refusal as above.
+    if (e instanceof TpigLedgerWriteFailed && e.reason === 'already_accepted_current_version') throw new TpigAcceptRefused('already_accepted_current_version');
     throw new TpigAcceptRefused('write_failed');
   }
 

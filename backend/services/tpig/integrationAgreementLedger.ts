@@ -87,7 +87,16 @@ export interface RecordAcceptanceResult {
 }
 
 export class TpigLedgerWriteFailed extends Error {
-  constructor(readonly reason: 'not_company_admin' | 'idempotency_conflict' | 'write_failed') { super(`tpig ledger write failed: ${reason}`); this.name = 'TpigLedgerWriteFailed'; }
+  constructor(readonly reason: 'not_company_admin' | 'idempotency_conflict' | 'already_accepted_current_version' | 'write_failed') { super(`tpig ledger write failed: ${reason}`); this.name = 'TpigLedgerWriteFailed'; }
+}
+
+/** SQLSTATE -> reason. TP410 (20270316000100): the live once-per-version index refused a second acceptance of the same
+ * version and text under another key; it is a definite refusal (nothing was written), never a "try again". */
+function writeFailureReason(code: unknown): TpigLedgerWriteFailed['reason'] {
+  if (code === '42501') return 'not_company_admin';
+  if (code === 'TP409') return 'idempotency_conflict';
+  if (code === 'TP410') return 'already_accepted_current_version';
+  return 'write_failed';
 }
 
 /** Record ONE acceptance atomically (consent row + document row). Replays return the first acceptance. */
@@ -99,7 +108,7 @@ export async function recordTpigAcceptance(p: RecordAcceptancePayload): Promise<
     throw new TpigLedgerWriteFailed('write_failed');
   }
   if (res?.error) {
-    throw new TpigLedgerWriteFailed(res.error.code === '42501' ? 'not_company_admin' : res.error.code === 'TP409' ? 'idempotency_conflict' : 'write_failed');
+    throw new TpigLedgerWriteFailed(writeFailureReason(res.error.code));
   }
   const d = (res?.data ?? null) as { replayed?: unknown; consent_record_id?: unknown; document_id?: unknown; agreement_id?: unknown; agreement_version?: unknown } | null;
   if (!d || typeof d.consent_record_id !== 'string' || typeof d.document_id !== 'string' || typeof d.replayed !== 'boolean') {
