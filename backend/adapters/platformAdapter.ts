@@ -33,6 +33,30 @@ import { publishToStarMaker } from './starmakerAdapter';
 import { publishToSuno } from './sunoAdapter';
 import { publishToPinterest } from './pinterestAdapter';
 import { validatePlatformContentCompatibility } from '../services/platformContentValidator';
+import { getPlatformCapability } from '../../lib/shared/social/platformCapabilities';
+
+const GENERIC_POST_TYPES = new Set(['post', 'feed_post']);
+const VIDEO_URL = /\.(mp4|mov|avi|webm)(\?|#|$)/i;
+
+/**
+ * PUB-RDY-1 (2026-12-08): BOLT / structured plans store an Instagram image post as
+ * content_type 'feed_post' (or 'post'), which maps to the 'text' capability, and
+ * Instagram cannot publish text, so every such post was refused before sending.
+ * ONLY when the platform does not support text-only posts, the type is a generic
+ * post, and there is exactly ONE media file, the capability is taken from that file
+ * (video by extension, otherwise image). Every row that passed before is unchanged;
+ * only rows that were refused for this reason can now pass.
+ */
+export function publishContentTypeFor(platform: unknown, contentType: unknown, mediaUrls: unknown): string | null | undefined {
+  const raw = contentType as string | null | undefined;
+  const t = String(contentType ?? '').trim().toLowerCase();
+  if (!GENERIC_POST_TYPES.has(t)) return raw;
+  const media = Array.isArray(mediaUrls) ? mediaUrls.filter((u) => typeof u === 'string' && u.trim() !== '') : [];
+  if (media.length !== 1) return raw;
+  const cfg = getPlatformCapability(String(platform ?? ''));
+  if (!cfg || cfg.supportedContent.includes('text')) return raw;
+  return VIDEO_URL.test(media[0] as string) ? 'video' : 'image';
+}
 import { logger } from '../services/logger';
 import { CAPABILITY_LOG_EVENTS, type CapabilityLogPayload } from '../../lib/shared/social/capabilityEvents';
 import type { PublishResult } from './platformAdapterTypes';
@@ -86,7 +110,7 @@ export async function publishToPlatform(
     // wiring the check here guarantees no caller can bypass it.
     const compatibility = validatePlatformContentCompatibility({
       platform: scheduledPost.platform,
-      contentSignals: { contentType: scheduledPost.content_type },
+      contentSignals: { contentType: publishContentTypeFor(scheduledPost.platform, scheduledPost.content_type, scheduledPost.media_urls) },
       payload: {
         hasText: !!(scheduledPost.content && scheduledPost.content.trim().length > 0),
         mediaUrls: scheduledPost.media_urls ?? [],
