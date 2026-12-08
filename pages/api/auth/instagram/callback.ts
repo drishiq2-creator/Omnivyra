@@ -315,7 +315,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // G-01: the long-lived exchange is required (see metaLongLivedToken.ts); a failure
     // is refused, never stored as the short-lived token.
     const longLived = await exchangeForLongLivedMetaUserToken(tokenData.access_token, oauthCredentials);
-    if (!longLived.ok) {
+    if (longLived.ok === false) {
       logOAuthEvent({
         event: 'oauth_failure',
         provider: 'instagram',

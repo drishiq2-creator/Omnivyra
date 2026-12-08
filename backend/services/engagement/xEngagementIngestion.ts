@@ -276,11 +276,11 @@ export async function ingestXForTriggeredAccount(
       const dms = wantDms ? await ingestXDirectMessages(account, t.token, fetchImpl, X_DM_TRIGGER_PAGE_SIZE) : 0;
       return { skip: null as string | null, mentions, dms };
     });
-    if (!guarded.ok && guarded.reason === 'pressure_rejected') {
+    if (guarded.ok === false && guarded.reason === 'pressure_rejected') {
       // The company's ingestion slot is busy: retry via BullMQ (a webhook trigger must not be lost).
       throw new Error('[xEngagementIngest] tenant ingestion busy; retry');
     }
-    if (!guarded.ok) { out.skipped = `tenant_${guarded.reason}`; return out; }
+    if (guarded.ok === false) { out.skipped = `tenant_${guarded.reason}`; return out; }
     out.skipped = guarded.value.skip;
     out.mentions = guarded.value.mentions;
     out.dms = guarded.value.dms;
@@ -342,7 +342,7 @@ export async function ingestXEngagement(opts: { fetchImpl?: FetchLike; now?: () 
         const dms = wantDms ? await ingestXDirectMessages(account, t.token, fetchImpl) : 0;
         return { skip: null as string | null, mentions, dms };
       });
-      if (!guarded.ok) { skip(`tenant_${guarded.reason}`); continue; }
+      if (guarded.ok === false) { skip(`tenant_${guarded.reason}`); continue; }
       if (guarded.value.skip) skip(guarded.value.skip);
       summary.mentions += guarded.value.mentions;
       summary.dms += guarded.value.dms;

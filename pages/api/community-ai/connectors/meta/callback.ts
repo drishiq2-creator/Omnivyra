@@ -180,7 +180,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // stored a token that died within hours, and Page tokens derived from it with it.
     // A failed exchange is refused (fail honest), never stored as if it would last.
     const longLived = await exchangeForLongLivedMetaUserToken(tokenData.access_token, credentials);
-    if (!longLived.ok) {
+    if (longLived.ok === false) {
       logOAuthEvent({
         event: 'oauth_failure',
         provider: 'meta',

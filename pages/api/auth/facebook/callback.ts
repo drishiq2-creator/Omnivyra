@@ -177,7 +177,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // dies within about an hour, so a failed exchange is refused rather than stored
     // as if it would last (the old code silently fell back to the short-lived token).
     const longLived = await exchangeForLongLivedMetaUserToken(tokenData.access_token, oauthCredentials);
-    if (!longLived.ok) {
+    if (longLived.ok === false) {
       logOAuthEvent({
         event: 'oauth_failure',
         provider: 'facebook',
