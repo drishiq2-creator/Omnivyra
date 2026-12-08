@@ -41,6 +41,12 @@ export interface SalesNavIntegrationSettingsProps {
   userName?: string | null;
   /** canSeeRevokeAdminControls (display only; the server re-checks every role). */
   isCompanyAdmin: boolean;
+  /**
+   * G B-1: may this viewer ACCEPT company agreements (the LinkedIn notice)? Company Admin of the company ONLY - a platform
+   * Super Admin sees the revoke controls (isCompanyAdmin) but has no routine company-level role, and the server refuses
+   * it (403 COMPANY_ADMIN_REQUIRED). Display only; the server re-checks.
+   */
+  canAcceptCompanyAgreements?: boolean;
   /** The server-resolved Omnivyra user id (userIdSource 'server'), else null - never compared otherwise. */
   currentUserId: string | null;
   /** Tests only. */
@@ -61,7 +67,7 @@ function Section({ id, anchor, title, testId, children }: { id: string; anchor?:
 const CARD = 'rounded-2xl border border-gray-200 bg-white p-6 shadow-sm';
 
 export default function SalesNavIntegrationSettings({
-  companyId, companyName = null, userName = null, isCompanyAdmin, currentUserId, probe = requestProductExtensionStatus,
+  companyId, companyName = null, userName = null, isCompanyAdmin, canAcceptCompanyAgreements = false, currentUserId, probe = requestProductExtensionStatus,
   pair = pairProductExtension, retryDelaysMs,
 }: SalesNavIntegrationSettingsProps) {
   const [setup, setSetup] = useState<SetupState>({ state: 'loading' });
@@ -87,7 +93,7 @@ export default function SalesNavIntegrationSettings({
 
       <Section id="agreement" anchor={SN_SECTION_ANCHORS.agreement} title="Customer agreement" testId="sn-settings-agreement">
         <AgreementSection companyId={companyId} governance={governance} steps={steps} />
-        <LinkedInNoticeAck companyId={companyId} setup={setup} onChanged={loadSetup} isCompanyAdmin={isCompanyAdmin} />
+        <LinkedInNoticeAck companyId={companyId} setup={setup} onChanged={loadSetup} isCompanyAdmin={canAcceptCompanyAgreements} />
       </Section>
 
       <Section id="extension" anchor={SN_SECTION_ANCHORS.extension} title="Browser extension" testId="sn-settings-extension">

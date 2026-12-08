@@ -135,12 +135,16 @@ export async function ackHandler(req: NextApiRequest, res: NextApiResponse, deps
   // ROUTE-AUTH-001: the primitive is INVOKED directly (provenance-checked by check-route-auth); deps only for tests
   const tenant = deps.requireTenant ? await deps.requireTenant(req, res, companyId) : await requireTenantAccess(req, res, companyId);
   if (!tenant) return;
-  // SN B1 (owner brief 2026-12-08 §3/§6): the acknowledgement is recorded COMPANY-WIDE, so only the Company Admin of
-  // THIS company (or a platform Super Admin acting on it - the allocation convention) records it. The role comes from
-  // the session (allowanceActor -> rbacService.getUserCompanyRole), never the request. After the tenant check (a
-  // non-member learns nothing), BEFORE the legal stop and the write. 401 / 403 / 503 are answered by the resolver.
+  // SN B1 (owner brief 2026-12-08 §2/§3/§6): the acknowledgement is recorded COMPANY-WIDE, so only the Company Admin of
+  // THIS company records it. G B-1 (ea6cfb516): a platform Super Admin is REFUSED - it has no routine company-level role
+  // and requireTenantAccess lets it in without membership; the allocation convention does not extend to agreements.
+  // The role comes from the session (allowanceActor -> rbacService.getUserCompanyRole), never the request. After the
+  // tenant check (a non-member learns nothing), BEFORE the legal stop and the write. 401 / 503 come from the resolver.
   const actor = await resolveAllowanceActor(req, res, { organizationId: String(companyId) }, deps);
   if (!actor) return;
+  if (actor.role !== 'company_admin' || actor.organizationId !== String(companyId)) {
+    return res.status(403).json({ error: 'COMPANY_ADMIN_REQUIRED' });
+  }
   const b = body(req);
   if (!isTransport(b.transport)) return res.status(400).json({ error: 'TRANSPORT_INVALID' });
   if (typeof b.shownVersion !== 'string' || typeof b.shownTextSha256 !== 'string') {

@@ -1,7 +1,8 @@
 /**
  * SN B1 (owner brief 2026-12-08 §3/§6, gap analysis §2(b)): the LinkedIn notice acknowledgement is recorded
- * COMPANY-WIDE, so only a Company Admin (or a platform Super Admin acting on the named tenant - the allocation
- * convention, allowanceActor.resolveAllowanceActor) may record it. Ordinary users must not accept company-level notices.
+ * COMPANY-WIDE, so only a Company Admin OF THAT COMPANY may record it. G (ea6cfb516) B-1: a platform Super Admin has no
+ * routine company-level role (brief §2/§3/§6) and is REFUSED - the allocation convention does not apply to agreements.
+ * Ordinary users must not accept company-level notices.
  *
  * Order: tenant check -> admin check -> legal stop -> write. Each refusal asserts its scenario EXISTS first (the caller
  * passes the tenant check and the role lookup really answers a member role) and has an accepted control.
@@ -60,12 +61,35 @@ describe('POST /api/salesnav/ack: Company Admin only', () => {
     expect((e.recordAck.mock.calls[0] as unknown[])[0]).toEqual({ organizationId: ORG, initiatedBy: ADMIN_ID });
   });
 
-  it('CONTROL: a platform Super Admin acting on the named tenant -> 200 (the allocation convention)', async () => {
+  it('G B-1 RED-FIRST: a platform Super Admin -> 403 COMPANY_ADMIN_REQUIRED, NOTHING recorded (no routine company-level role)', async () => {
     const e = deps(SUPER_ID, 'SUPER_ADMIN');
+    expect(await e.userCompanyRole()).toEqual({ role: 'SUPER_ADMIN', userId: SUPER_ID });   // the scenario exists
     const { req, res } = call();
     await ackHandler(req, res, e.d);
-    expect(res._status).toBe(200);
-    expect(e.recordAck).toHaveBeenCalledTimes(1);
+    expect(res._status).toBe(403);
+    expect(res._json).toEqual({ error: 'COMPANY_ADMIN_REQUIRED' });
+    expect(e.recordAck).not.toHaveBeenCalled();
+  });
+
+  it('G B-1 probe P2 (adopted, inverted): a Super Admin with NO membership (TenantGuard bypass) -> 403 through the REAL recorder, no row written', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { recordSalesNavAck } = require('../../services/salesNav/restrictionAck');
+    const written: unknown[] = [];
+    const finalNotice = { version: SALESNAV_RESTRICTION_ACK.version, status: 'final', textSha256: SALESNAV_RESTRICTION_ACK.textSha256 };
+    const { req, res } = call({ transport: 'extension', shownVersion: finalNotice.version, shownTextSha256: finalNotice.textSha256 });
+    const recordAck = jest.fn((ctx: unknown, input: unknown) => recordSalesNavAck(ctx, input, {
+      notice: finalNotice, record: (async (row: unknown) => { written.push(row); return { id: 'x' }; }) as never,
+    }));
+    await ackHandler(req, res, {
+      // what requireTenantAccess returns for a platform Super Admin (TenantGuard.ts:257 bypass, no membership)
+      requireTenant: (async () => ({ userId: SUPER_ID, organizationId: ORG, role: null, bypass: true, isPlatformSuperAdmin: true })) as never,
+      userCompanyRole: async () => ({ role: 'SUPER_ADMIN' as never, userId: SUPER_ID }),
+      legalCleared: () => true,
+      recordAck: recordAck as never,
+    });
+    expect(res._status).toBe(403);
+    expect(recordAck).not.toHaveBeenCalled();
+    expect(written).toEqual([]);
   });
 
   it('the role lookup THROWS -> refused (503 ROLE_UNREADABLE), nothing recorded', async () => {
