@@ -6,21 +6,28 @@
  * Node seat-evidence adapter (seatEvidence.ts -> governanceService.findCurrentAcceptance) checks the text, inside the
  * account gate of the execution governance. So EVERY use of the database allowance that AUTHORISES an acquisition or an
  * import must run behind that governance. This suite pins:
- *   1. the population: every caller of the allowance in backend / pages / lib / components / scripts (tests excluded),
- *      matched on the RPC names and on the two store wrappers; anything new fails until classified here;
- *   2. the order: in loop.ts the execution governance runs BEFORE reserveSalesNavQuota (decideNextPage) and BEFORE
- *      allowanceStatusToday (submitPage);
- *   3. the SQL population: only salesnav_allowance_reserve / salesnav_allowance_status call salesnav_allowance_limits
+ *   1. the population: every NON-test source file of the repository (git grep via helpers/sourcePopulation.ts, which
+ *      honours .gitignore and sees untracked files) that names the RPCs or calls the two store wrappers - anything new
+ *      fails until classified here; candidates come from git grep, the count is taken on CODE only (comments dropped);
+ *   2. a coverage floor (scannedSourceCount), so an empty search is never vacuous;
+ *   3. the order: in loop.ts the execution governance runs BEFORE reserveSalesNavQuota (decideNextPage) and BEFORE
+ *      allowanceStatusToday (submitPage); the production governance includes the account gate by default;
+ *   4. the SQL population: only salesnav_allowance_reserve / salesnav_allowance_status call salesnav_allowance_limits
  *      (migration files; the package replay confirms it in pg_proc / pg_views);
- *   4. a FAILING CONTROL: a temporary caller file is reported as an unclassified caller.
+ *   5. a FAILING CONTROL: a caller in a fixture file outside the repository (extraFiles) is reported as unclassified.
  */
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { filesMatching, repoRoot, scannedSourceCount } from '../helpers/sourcePopulation';
 
-const ROOT = path.join(__dirname, '..', '..', '..');
-const SCAN_DIRS = ['backend', 'pages', 'lib', 'components', 'scripts'];
-const EXCLUDE = /(^|[\\/])(node_modules|\.next|tests|__tests__)([\\/]|$)|\.test\.[jt]sx?$/;
+const ROOT = repoRoot();
+
+/**
+ * ONE git grep (a POSIX ERE; the helper's per-pattern cache then serves every test of this file from that single
+ * search) finds the candidate files; the exact count per pattern is taken on their CODE only (comments dropped).
+ */
+const CANDIDATES_ERE = 'salesnav_allowance_(limits|reserve|status)|reserveSalesNavQuota|allowanceStatusToday';
 const PATTERNS: ReadonlyArray<[string, RegExp]> = [
   ['rpc:salesnav_allowance_limits', /['"`]salesnav_allowance_limits['"`]/g],
   ['rpc:salesnav_allowance_reserve', /['"`]salesnav_allowance_reserve['"`]/g],
@@ -29,30 +36,21 @@ const PATTERNS: ReadonlyArray<[string, RegExp]> = [
   ['call:allowanceStatusToday', /(?<!function\s)\ballowanceStatusToday\s*\(/g],
 ];
 
-/** Code only: line comments and block-comment lines are dropped (comments name the functions all over). */
+/** Code only: block comments and line comments are dropped (comments name the functions all over). */
 function codeOf(text: string): string {
   return text.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').map((l) => l.replace(/(^|[^:'"`])\/\/.*$/, '$1')).join('\n');
 }
 
-export function scanCallers(root: string, dirs: readonly string[]): Record<string, number> {
+/** `<repo-relative file> <pattern name>` -> number of code-only matches, over git grep's candidates (+ extraFiles). */
+function callers(extraFiles: readonly string[] = []): Record<string, number> {
   const out: Record<string, number> = {};
-  const walk = (dir: string) => {
-    if (!fs.existsSync(dir)) return;
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, e.name);
-      const rel = path.relative(root, p).split(path.sep).join('/');
-      if (EXCLUDE.test(rel)) continue;
-      if (e.isDirectory()) walk(p);
-      else if (/\.(ts|tsx|js|cjs|mjs)$/.test(e.name)) {
-        const code = codeOf(fs.readFileSync(p, 'utf8'));
-        for (const [name, re] of PATTERNS) {
-          const n = (code.match(re) ?? []).length;
-          if (n > 0) out[`${rel} ${name}`] = (out[`${rel} ${name}`] ?? 0) + n;
-        }
-      }
+  for (const rel of filesMatching(CANDIDATES_ERE, { extraFiles })) {
+    const code = codeOf(fs.readFileSync(path.isAbsolute(rel) ? rel : path.join(ROOT, rel), 'utf8'));
+    for (const [name, re] of PATTERNS) {
+      const n = (code.match(re) ?? []).length;
+      if (n > 0) out[`${rel} ${name}`] = (out[`${rel} ${name}`] ?? 0) + n;
     }
-  };
-  for (const d of dirs) walk(path.join(root, d));
+  }
   return out;
 }
 
@@ -60,6 +58,7 @@ export function scanCallers(root: string, dirs: readonly string[]): Record<strin
  * THE allow-list. 'authorising' = uses the database allowance to reserve or import, and is pinned to run behind the
  * execution governance (TPIG + the account gate with the seat-evidence adapter). 'display' = shows figures only; it
  * never authorises an acquisition or an import. 'wrapper' / 'type' = the store's RPC names / the contract's interface.
+ * 'tooling' = a string in test tooling, no call.
  */
 const ALLOWED: Record<string, { count: number; kind: 'authorising' | 'display' | 'wrapper' | 'type' | 'tooling'; why: string }> = {
   'backend/services/salesNav/store.ts rpc:salesnav_allowance_reserve': { count: 1, kind: 'wrapper', why: 'RESERVE const used only by reserveSalesNavQuota' },
@@ -73,19 +72,19 @@ const ALLOWED: Record<string, { count: number; kind: 'authorising' | 'display' |
   'scripts/salesnav/render-synthetic-acceptance-report.js rpc:salesnav_allowance_status': { count: 1, kind: 'tooling', why: 'report sentence (a string), no call' },
   'scripts/salesnav/synthetic-acceptance-mutants.js call:reserveSalesNavQuota': { count: 1, kind: 'tooling', why: 'mutant `from` source text for loop.ts (a string), no call' },
 };
-
-let cached: Record<string, number> | null = null;
-const repoCallers = () => (cached ??= scanCallers(ROOT, SCAN_DIRS));   // one walk of the repository per run
+const allowedCounts = () => Object.fromEntries(Object.entries(ALLOWED).map(([k, v]) => [k, v.count]));
 
 describe('salesnav allowance: caller population (option (a) gate)', () => {
+  it('coverage floor: the search really covers the repository source (git ls-files, non-test)', () => {
+    expect(scannedSourceCount()).toBeGreaterThan(2000);
+  });
+
   it('every caller is classified; nothing new, nothing missing', () => {
-    const found = repoCallers();
-    expect(found).toEqual(Object.fromEntries(Object.entries(ALLOWED).map(([k, v]) => [k, v.count])));
-  }, 600_000);   // walks the whole source tree once
+    expect(callers()).toEqual(allowedCounts());
+  }, 300_000);   // git grep is seconds on a normal disk; minutes on a RAM-starved laptop
 
   it('nothing calls salesnav_allowance_limits directly from the app (only the two SQL functions do)', () => {
-    const found = repoCallers();
-    expect(Object.keys(found).filter((k) => k.endsWith('rpc:salesnav_allowance_limits'))).toEqual([]);
+    expect(Object.keys(callers()).filter((k) => k.endsWith('rpc:salesnav_allowance_limits'))).toEqual([]);
   });
 
   it('loop.ts: the execution governance runs BEFORE the reservation and BEFORE the import allowance read', () => {
@@ -115,26 +114,30 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
 
   it('SQL population: only salesnav_allowance_reserve and salesnav_allowance_status call salesnav_allowance_limits', () => {
     const dir = path.join(ROOT, 'supabase', 'migrations');
-    const callers: string[] = [];
+    const found: string[] = [];
     for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.sql')).sort()) {
       const sql = fs.readFileSync(path.join(dir, f), 'utf8');
+      if (!sql.includes('salesnav_allowance_limits')) continue;
       const re = /CREATE (?:OR REPLACE )?(?:FUNCTION|VIEW|MATERIALIZED VIEW) ([a-z_.]+)[\s\S]*?(?=\nCREATE (?:OR REPLACE )?(?:FUNCTION|VIEW|MATERIALIZED VIEW) |$)/g;
       for (const m of sql.matchAll(re)) {
-        if (m[1] !== 'public.salesnav_allowance_limits' && /FROM public\.salesnav_allowance_limits\(/.test(m[0])) callers.push(`${f.slice(0, 14)} ${m[1]}`);
+        if (m[1] !== 'public.salesnav_allowance_limits' && /FROM public\.salesnav_allowance_limits\(/.test(m[0])) found.push(`${f.slice(0, 14)} ${m[1]}`);
       }
     }
-    expect(callers).toEqual(['20270316000050 public.salesnav_allowance_reserve', '20270316000050 public.salesnav_allowance_status']);
+    expect(found).toEqual(['20270316000050 public.salesnav_allowance_reserve', '20270316000050 public.salesnav_allowance_status']);
   });
 
-  it('FAILING CONTROL: a new caller outside the allow-list is reported (temporary fixture caller)', () => {
+  it('FAILING CONTROL: a new caller outside the allow-list is reported (fixture file via extraFiles)', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sn-pop-'));
+    const fixture = path.join(tmp, 'sneaky.ts');
     try {
-      fs.mkdirSync(path.join(tmp, 'backend', 'services'), { recursive: true });
-      fs.writeFileSync(path.join(tmp, 'backend', 'services', 'sneaky.ts'),
+      fs.writeFileSync(fixture,
         "import { rpc } from 'x';\nexport const f = () => rpc('salesnav_allowance_limits', {});\n// rpc('salesnav_allowance_reserve') in a comment is ignored\n");
-      const found = scanCallers(tmp, SCAN_DIRS);
-      expect(found).toEqual({ 'backend/services/sneaky.ts rpc:salesnav_allowance_limits': 1 });
-      expect(Object.keys(found).every((k) => k in ALLOWED)).toBe(false);
+      const found = callers([fixture]);
+      const extra = Object.keys(found).filter((k) => !(k in ALLOWED));
+      expect(extra).toHaveLength(1);
+      expect(extra[0]).toMatch(/sneaky\.ts rpc:salesnav_allowance_limits$/);
+      expect(found).not.toEqual(allowedCounts());
+      expect(Object.keys(found).some((k) => /sneaky\.ts rpc:salesnav_allowance_reserve$/.test(k))).toBe(false);   // comment-only
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
