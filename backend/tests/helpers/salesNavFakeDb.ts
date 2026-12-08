@@ -145,6 +145,22 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     };
     return b;
   };
-  return { t, table };
+  /**
+   * 20270316000090 salesnav_release_member_owner(p_member, p_org): the SQL locks the owner row FOR UPDATE, then checks for
+   * a binding of the member in the company, and deletes the owner only when none remains (proven on PG17 in the 090
+   * replay, incl. the two-session race). Single-threaded here, so lock + check + delete is one step by construction.
+   */
+  const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+  const rpc = async (fn: string, args: Record<string, unknown>) => {
+    rpcCalls.push({ fn, args });
+    if (fn !== 'salesnav_release_member_owner') return { data: null, error: { code: 'PGRST202', message: 'not faked' }, status: 404 };
+    const owner = t.salesnav_member_owner.find((o) => o.member_id === args.p_member);
+    if (!owner) return { data: 'absent', error: null, status: 200 };
+    if (owner.organization_id !== args.p_org) return { data: 'other_company', error: null, status: 200 };
+    if (t.salesnav_member_bindings.some((b) => b.member_id === args.p_member && b.organization_id === args.p_org)) return { data: 'in_use', error: null, status: 200 };
+    t.salesnav_member_owner = t.salesnav_member_owner.filter((o) => o !== owner);
+    return { data: 'released', error: null, status: 200 };
+  };
+  return { t, table, rpc, rpcCalls };
 }
 

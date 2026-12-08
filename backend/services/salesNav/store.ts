@@ -132,11 +132,32 @@ export async function bindSalesNavMember(
   });
   if (ins.error) {
     // a concurrent bind for the same (company, user, transport) won: report it as the conflict it is, and give back
-    // an ownership this call created (the member is then bound nowhere by it)
-    if (claimedNow) await table(OWNER).delete().eq('member_id', member).eq('organization_id', ctx.organizationId);
+    // an ownership this call created - ONLY through the 090 release (lock, check, delete in the database). Never a raw
+    // DELETE: bindings FK to the owner ON DELETE CASCADE, so a delete here could take another user's binding of the
+    // member written meanwhile. Unavailable -> the claim is kept (fail closed; the member stays this company's).
+    if (claimedNow) await releaseMemberOwner(ctx.organizationId, member, deps);
     return { bound: false, reason: errCode(ins) === '23505' ? 'account_binding_conflict' : 'store_unreadable' };
   }
   return { bound: true };
+}
+
+/**
+ * 20270316000090: release the company's ownership of a member ONLY when no binding of it remains in the company. The
+ * database function locks the owner row (FOR UPDATE: it waits for an in-flight binding insert), checks, and deletes in one
+ * transaction; it never touches another company's row ('other_company'). Any error, a missing function (not applied yet)
+ * or an unknown answer is 'unavailable', and the owner row is kept.
+ */
+export type OwnerReleaseOutcome = 'released' | 'in_use' | 'absent' | 'other_company' | 'unavailable';
+const OWNER_RELEASE_ANSWERS: readonly OwnerReleaseOutcome[] = ['released', 'in_use', 'absent', 'other_company'];
+export async function releaseMemberOwner(organizationId: string, member: string, deps: SalesNavStoreDeps = {}): Promise<OwnerReleaseOutcome> {
+  try {
+    const r = await (deps.rpc ?? ownedDbRpc)('salesnav_release_member_owner', { p_member: member, p_org: organizationId });
+    if (!r || r.error) return 'unavailable';
+    const v = r.data as unknown;
+    return typeof v === 'string' && (OWNER_RELEASE_ANSWERS as readonly string[]).includes(v) ? (v as OwnerReleaseOutcome) : 'unavailable';
+  } catch {
+    return 'unavailable';
+  }
 }
 
 /** The member a USER of the company has bound for a transport: the id, null when none, or 'unreadable'. */

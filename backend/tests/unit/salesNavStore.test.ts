@@ -19,7 +19,7 @@ const LIST = 'https://www.linkedin.com/sales/lists/people/123';
 
 const NOW = new Date('2026-11-21T12:00:00Z');
 const deps = (db: ReturnType<typeof fakeDb>, extra: Partial<SalesNavStoreDeps> = {}): SalesNavStoreDeps =>
-  ({ table: db.table, now: () => NOW, ...extra });
+  ({ table: db.table, rpc: db.rpc, now: () => NOW, ...extra });
 
 describe('bindSalesNavMember: one company per member, one member per (company, user, transport)', () => {
   const A2 = { organizationId: 'org-a', initiatedBy: 'user-a2' };
@@ -69,6 +69,60 @@ describe('bindSalesNavMember: one company per member, one member per (company, u
     } };
     expect(await bindSalesNavMember(A, 'extension', M2, racing)).toEqual({ bound: false, reason: 'account_binding_conflict' });
     expect(db.t.salesnav_member_owner.map((r) => r.member_id)).toEqual([M1]);   // M2's claim released
+  });
+
+  // CT 12-08 (b): the compensation must never delete the owner row while ANY binding of the member exists in the company -
+  // bindings FK to it ON DELETE CASCADE. It is the 090 RPC (lock, check, delete in one statement), never a raw DELETE.
+  const losingBind = (db: ReturnType<typeof fakeDb>, meanwhile: () => void, extra: Partial<SalesNavStoreDeps> = {}) => ({ ...deps(db, extra), table: (n: string) => {
+    const b = db.table(n);
+    if (n === 'salesnav_member_owner') {
+      const realDelete = b.delete;
+      b.delete = (...a: unknown[]) => { ownerDeletes.push(n); return realDelete(...a); };
+    }
+    if (n === 'salesnav_member_bindings') {
+      const realInsert = b.insert;
+      b.insert = (row: Record<string, unknown>) => { meanwhile(); return realInsert(row); };
+    }
+    return b;
+  } });
+  let ownerDeletes: string[] = [];
+  beforeEach(() => { ownerDeletes = []; });
+  const userAHoldsM1 = (db: ReturnType<typeof fakeDb>) => () => {
+    if (!db.t.salesnav_member_owner.some((r) => r.member_id === M1)) db.t.salesnav_member_owner.push({ member_id: M1, organization_id: 'org-a' });
+    if (!db.t.salesnav_member_bindings.some((r) => r.user_id === 'user-a')) db.t.salesnav_member_bindings.push({ organization_id: 'org-a', user_id: 'user-a', transport: 'extension', member_id: M1 });
+  };
+
+  it('CT (b): the compensation never issues a DELETE on salesnav_member_owner; it calls the release RPC for (member, company)', async () => {
+    const db = fakeDb();
+    expect(await bindSalesNavMember(A, 'extension', M2, losingBind(db, userAHoldsM1(db)))).toEqual({ bound: false, reason: 'account_binding_conflict' });
+    expect(ownerDeletes).toEqual([]);
+    expect(db.rpcCalls).toEqual([{ fn: 'salesnav_release_member_owner', args: { p_member: M2, p_org: 'org-a' } }]);
+    expect(db.t.salesnav_member_owner.map((r) => r.member_id)).toEqual([M1]);   // CONTROL: no binding of M2 -> released
+  });
+
+  it('CT (b): another user of the company bound the SAME member meanwhile -> the owner row and that binding survive', async () => {
+    const db = fakeDb();
+    const meanwhile = () => {
+      userAHoldsM1(db)();
+      db.t.salesnav_member_bindings.push({ organization_id: 'org-a', user_id: 'user-a2', transport: 'extension', member_id: M2 });
+    };
+    expect(await bindSalesNavMember(A, 'extension', M2, losingBind(db, meanwhile))).toEqual({ bound: false, reason: 'account_binding_conflict' });
+    expect(db.t.salesnav_member_owner.map((r) => r.member_id).sort()).toEqual([M1, M2].sort());
+    expect(db.t.salesnav_member_bindings).toContainEqual(expect.objectContaining({ user_id: 'user-a2', member_id: M2 }));
+  });
+
+  it('CT (b): the release RPC missing or failing -> the owner row is KEPT (fail closed), the answer is unchanged', async () => {
+    for (const rpc of [
+      async () => ({ data: null, error: { code: 'PGRST202' }, status: 404 }),
+      async () => { throw new Error('network'); },
+      async () => ({ data: 'something_else', error: null, status: 200 }),
+    ]) {
+      const db = fakeDb();
+      ownerDeletes = [];
+      expect(await bindSalesNavMember(A, 'extension', M2, losingBind(db, userAHoldsM1(db), { rpc: rpc as never }))).toEqual({ bound: false, reason: 'account_binding_conflict' });
+      expect(ownerDeletes).toEqual([]);
+      expect(db.t.salesnav_member_owner.map((r) => r.member_id).sort()).toEqual([M1, M2].sort());
+    }
   });
 
   it('no user (a system continuation) cannot bind', async () => {
