@@ -191,7 +191,7 @@ describe('owner 2026-12-08: the AI vote adds points only in proportion to its ow
 describe('G-2 F-7: any failed sample disqualifies GREEN (defence in depth)', () => {
   const failing = { samplesConsidered: 8, samplesFailed: 1, failureKind: 'email_shape' };
 
-  it('RED-FIRST: 85 from evidence (one of 8 samples failed) + a full AI vote is NOT lifted to GREEN', () => {
+  it('RED-FIRST: 85 from evidence (one of 8 samples failed) + a full AI vote (10 x 1 = 10 -> 95) is NOT lifted to GREEN', () => {
     const c = columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 1, validation: failing }));
     expect(c.band).toBe('amber');
     expect(c.percent).toBe(89);
@@ -206,7 +206,9 @@ describe('G-2 F-7: any failed sample disqualifies GREEN (defence in depth)', () 
     expect(c.band).toBe('amber');
   });
 
-  it('CONTROL: the same 90 with NO failed sample is GREEN; the failed sample alone (85, no AI) stays AMBER', () => {
+  it('CONTROL: the same evidence and half-confidence vote with NO failed sample is 95 (55 + 35 + 10 x 0.5), GREEN; name + values alone is 90, GREEN; the failed sample alone (85, no AI) stays AMBER', () => {
+    // 55 exact name + 35 conforming values = 90; + the vote 10 x 0.5 = 5 -> 95. With one of 8 samples failed,
+    // -40 x 1/8 = -5 -> 85 from evidence (the two RED-FIRST tests above).
     expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 0.5 }))).toMatchObject({ percent: 95, band: 'green' });
     expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform'], validation: { samplesConsidered: 8, samplesFailed: 0, failureKind: 'email_shape' } }))).toMatchObject({ percent: 90, band: 'green' });
     expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform'], validation: failing }))).toMatchObject({ percent: 85, band: 'amber' });
