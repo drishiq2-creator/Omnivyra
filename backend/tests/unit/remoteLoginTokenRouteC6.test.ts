@@ -5,7 +5,7 @@
  * Every refusal is paired with the control that differs in that one input.
  */
 import http from 'http';
-import { remoteLoginTokenHandler } from '../../apiHandlers/salesNav/remoteLoginToken';
+import { remoteLoginTokenHandler, sessionStoreReady } from '../../apiHandlers/salesNav/remoteLoginToken';
 import { verifyRemoteLoginToken } from '../../services/rpaWorker/rpaAuthTokens';
 import { mountRemoteLoginGateway } from '../../workers/remoteLoginWiring';
 
@@ -15,7 +15,7 @@ const ENV = { SALESNAV_REMOTE_LOGIN_ENABLED: 'true', SALESNAV_REMOTE_LOGIN_WS_UR
 const TENANT = { userId: 'user-1', supabaseUid: 'u', organizationId: 'org-1', role: 'COMPANY_ADMIN', bypass: false, isPlatformSuperAdmin: false };
 const OPEN = jest.fn(async () => ({ allowed: true, reason: 'cleared' }));
 
-function call(over: { env?: Record<string, string | undefined>; method?: string; role?: string | null; gate?: unknown; tenant?: unknown; storeReady?: boolean } = {}) {
+function call(over: { env?: Record<string, string | undefined>; method?: string; role?: string | null; gate?: unknown; tenant?: unknown; storeReady?: 'ready' | 'not_ready' | 'unreadable' } = {}) {
   const res: any = { statusCode: 0, body: undefined, headers: {} as Record<string, string> };
   res.setHeader = (k: string, v: string) => { res.headers[k] = v; return res; };
   res.status = (c: number) => { res.statusCode = c; return res; };
@@ -28,7 +28,7 @@ function call(over: { env?: Record<string, string | undefined>; method?: string;
   const gate = jest.fn(async () => (over.gate ?? { allowed: true, reason: 'cleared' }));
   const req: any = { method: over.method ?? 'POST', query: { companyId: 'org-1' }, headers: {} };
   return remoteLoginTokenHandler(req, res, { env: over.env ?? ENV, requireTenant: requireTenant as never, gate: gate as never, newId: () => 'ls-fixed',
-    storeReady: async () => over.storeReady !== false })
+    storeReady: async () => over.storeReady ?? 'ready' })
     .then(() => ({ res, gate, requireTenant }));
 }
 
@@ -76,9 +76,39 @@ describe('C6 token route', () => {
 
 describe('G-FLOW N-7: store-readiness preflight', () => {
   it('the session store is not ready (e.g. 20270315000010 not applied) -> 503 STORE_NOT_READY, no token; CONTROL: ready -> 200 (first test)', async () => {
-    const { res } = await call({ storeReady: false });
+    const { res } = await call({ storeReady: 'not_ready' });
     expect(res.statusCode).toBe(503);
     expect(res.body).toEqual({ error: 'STORE_NOT_READY' });
+  });
+
+  it('CI static gate (dropped-supabase-error, shape B): a store read that FAILS is "unreadable", never "not ready" -> 503 STORE_UNREADABLE, no token', async () => {
+    const { res } = await call({ storeReady: 'unreadable' });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toEqual({ error: 'STORE_UNREADABLE' });
+  });
+
+  it('sessionStoreReady: answered -> ready; a missing table/column (the migration not applied) -> not_ready; any other error, or a throw -> unreadable', async () => {
+    jest.resetModules();
+    const answer: { v: unknown } = { v: { data: [], error: null, status: 200 } };
+    jest.doMock('../../db/writeOwner', () => ({
+      ownedDbTable: () => {
+        const q: any = { select: () => q, eq: () => q, limit: async () => { if (answer.v instanceof Error) throw answer.v; return answer.v; } };
+        return q;
+      },
+    }));
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { sessionStoreReady: ready } = require('../../apiHandlers/salesNav/remoteLoginToken');
+    expect(await ready('org-1')).toBe('ready');
+    for (const code of ['42703', '42P01', 'PGRST204', 'PGRST205']) {
+      answer.v = { data: null, error: { code }, status: 400 };
+      expect([code, await ready('org-1')]).toEqual([code, 'not_ready']);
+    }
+    for (const v of [{ data: null, error: { code: '57014' }, status: 500 }, { data: null, error: { message: 'fetch failed', code: '' }, status: 0 }, new Error('socket hang up')]) {
+      answer.v = v;
+      expect(await ready('org-1')).toBe('unreadable');
+    }
+    jest.dontMock('../../db/writeOwner');
+    expect(typeof sessionStoreReady).toBe('function');
   });
 });
 
