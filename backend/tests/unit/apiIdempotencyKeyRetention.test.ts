@@ -47,6 +47,8 @@ let tablesTouched: string[];
 let beforeDelete: (() => void) | null;
 let deleteCalls: number;
 let deleteError: { message: string } | null;
+/** G N-2: the SCAN double ignores `.neq` (as if the scan predicate were absent), so only the DELETE's can save a row. */
+let scanIgnoresNeq: boolean;
 
 function builder(table: string) {
   tablesTouched.push(table);
@@ -61,7 +63,10 @@ function builder(table: string) {
     lt: (col: keyof Row, v: string) => { filters.push((r) => String(r[col]) < v); return chain; },
     lte: (col: keyof Row, v: string) => { filters.push((r) => String(r[col]) <= v); return chain; },
     eq: (col: keyof Row, v: unknown) => { filters.push((r) => r[col] === v); return chain; },
-    neq: (col: keyof Row, v: unknown) => { filters.push((r) => r[col] !== v); return chain; },
+    neq: (col: keyof Row, v: unknown) => {
+      if (mode === 'select' && scanIgnoresNeq) return chain;
+      filters.push((r) => r[col] !== v); return chain;
+    },
     order: (col: keyof Row, o?: { ascending?: boolean }) => { orders.push({ col, asc: o?.ascending !== false }); return chain; },
     limit: (n: number) => { lim = n; return chain; },
     select: () => chain,
@@ -116,6 +121,7 @@ describe('purgeExpiredApiIdempotencyKeys (proposal, not wired)', () => {
     beforeDelete = null;
     deleteCalls = 0;
     deleteError = null;
+    scanIgnoresNeq = false;
     (supabase.from as jest.Mock).mockImplementation(builder);
     (ownedDbTable as jest.Mock).mockImplementation(builder);
   });
@@ -148,6 +154,39 @@ describe('purgeExpiredApiIdempotencyKeys (proposal, not wired)', () => {
     expect(r.enabled).toBe(true);
     expect(ids()).toEqual(['csv-10d']);                              // the CSV answer survives; the other scope's row is gone
     expect(r.deleted).toBe(1);
+  });
+
+  it('G N-2 (a) the SCAN predicate on its own: the CSV row is never even selected (scanned 1, skipped 0)', async () => {
+    store = [
+      row('csv-10d', 'completed', 10 * DAY, { scope: 'csv_mapping_first_answer', caller_id: 'company:c1' }),
+      row('other-10d', 'completed', 10 * DAY),
+    ];
+    const r = await run();
+    // Without the scan's .neq the DELETE's own .neq still saves the row, but the scan would have returned it:
+    // scanned 2 / skipped 1. Only the scan predicate keeps these at 1 / 0.
+    expect(r.scanned).toBe(1);
+    expect(r.skipped).toBe(0);
+    expect(r.deleted).toBe(1);
+  });
+
+  it('G N-2 (b) the DELETE predicate on its own: a scan that DOES return the CSV row still cannot delete it', async () => {
+    scanIgnoresNeq = true;
+    store = [
+      row('csv-10d', 'completed', 10 * DAY, { scope: 'csv_mapping_first_answer', caller_id: 'company:c1' }),
+      row('other-10d', 'completed', 10 * DAY),
+    ];
+    const r = await run();
+    expect(r.scanned).toBe(2);                                       // the scenario: the CSV row reached the DELETE's id list
+    expect(ids()).toEqual(['csv-10d']);                              // only the DELETE's .neq saved it
+    expect(r.deleted).toBe(1);
+    expect(r.skipped).toBe(1);
+  });
+
+  it('G N-2 CONTROL: the scan double really ignores .neq when told to (otherwise test (b) would prove nothing)', async () => {
+    scanIgnoresNeq = true;
+    store = [row('csv-10d', 'completed', 10 * DAY, { scope: 'csv_mapping_first_answer', caller_id: 'company:c1' })];
+    const r = await run({ dryRun: true });
+    expect(r.scanned).toBe(1);
   });
 
   it('deletes expired terminal rows (completed + failed) and keeps unexpired ones', async () => {
