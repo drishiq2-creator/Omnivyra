@@ -21,9 +21,11 @@
 --                                  (now()): no caller can supply it (G NB-2 closed in the database, not only by the
 --                                  caller pin). code: created (with the id) | invalid_arguments (NULL argument or a
 --                                  transport outside {extension, rpa}) | expiry_out_of_range (p_expires_at not in
---                                  (now(), now() + 168 hours]) | company_not_found | invitation_exists (an OPEN
+--                                  (now(), now() + 168 hours]) | inviter_not_company_admin (p_invited_by is not an
+--                                  ACTIVE Company Admin of p_organization_id) | invitee_not_member (p_invitee_user_id
+--                                  is not an ACTIVE member of it) | company_not_found | invitation_exists (an OPEN
 --                                  invitation for (company, invitee, transport) already holds the slot: revoke it
---                                  first). invitation_id is NULL for every refusal.
+--                                  first), checked in that order. invitation_id is NULL for every refusal.
 --                                  WHY RPC-ONLY (not service_role INSERT): it matches the grants (create went RPC-only),
 --                                  makes created_at unforgeable, and leaves service_role no write path at all.
 --     revoke_salesnav_account_invitation(p_organization_id, p_invitation_id, p_actor, p_reason) RETURNS integer
@@ -46,15 +48,18 @@
 --                                  (un-revoke is impossible: nothing can clear revoked_at):
 --     create_salesnav_usage_grant(p_organization_id, p_member_id, p_grantee_user_id, p_granted_by)
 --                                  locks the 073 owner row FOR KEY SHARE and refuses unless THIS company owns the
---                                  member; returns created | invalid_arguments | member_not_owned (no owner row, or
+--                                  member; returns created | invalid_arguments | granter_not_company_admin
+--                                  (p_granted_by is not an ACTIVE Company Admin of the company) | grantee_not_member
+--                                  (p_grantee_user_id is not an ACTIVE member) | member_not_owned (no owner row, or
 --                                  another company's: never says which) | grant_exists (an unrevoked grant for that
---                                  (company, account, grantee) already exists).
+--                                  (company, account, grantee) already exists), checked in that order.
 --     consent_salesnav_usage_grant(p_grant_id, p_organization_id, p_owner_user_id)
 --                                  sets owner_user_id + owner_consented_at only when the grant is in that company,
 --                                  unrevoked, not yet consented, AND p_owner_user_id currently holds a 073 binding of
 --                                  that member in that company (owner row and binding row locked FOR KEY SHARE first);
 --                                  returns consented | invalid_arguments | grant_not_found | grant_revoked |
---                                  already_consented | not_the_account_owner.
+--                                  already_consented | owner_not_member (p_owner_user_id is not an ACTIVE member of
+--                                  the company) | not_the_account_owner (no current binding), checked in that order.
 --                                  CONSENT = granted by a user who is CURRENTLY bound to the member (checked here, and
 --                                  re-checked live by usable()); IDENTITY is carried by the caller pin: p_owner_user_id
 --                                  must be the server-derived actor (the signed-in user), never request input
@@ -87,14 +92,17 @@
 --                                  cannot, although the hosted default ACL grants EXECUTE on new postgres-owned
 --                                  functions to authenticated and service_role: every function is REVOKEd from all of
 --                                  them first), every argument is validated. LEAST PRIVILEGE (what each one touches):
---                                    create_   reads salesnav_member_owner (FOR KEY SHARE); inserts usage grants.
---                                    consent_  reads usage grants (FOR UPDATE), salesnav_member_owner and
---                                              salesnav_member_bindings (FOR KEY SHARE); updates usage grants.
+--                                    create_   reads user_company_roles and salesnav_member_owner (FOR KEY SHARE);
+--                                              inserts usage grants.
+--                                    consent_  reads usage grants (FOR UPDATE), user_company_roles,
+--                                              salesnav_member_owner and salesnav_member_bindings (FOR KEY SHARE);
+--                                              updates usage grants.
 --                                    revoke_   updates usage grants only (no other table).
---                                    create_salesnav_account_invitation   inserts invitations only.
+--                                    create_salesnav_account_invitation   reads user_company_roles; inserts invitations.
 --                                    revoke_salesnav_account_invitation   updates invitations only.
---                                    redeem_   updates invitations (the CAS), inserts / reads salesnav_member_owner
---                                              (FOR KEY SHARE), reads / inserts salesnav_member_bindings.
+--                                    redeem_   reads user_company_roles; updates invitations (the CAS); inserts /
+--                                              reads salesnav_member_owner (FOR KEY SHARE); reads / inserts
+--                                              salesnav_member_bindings.
 --                                  Proven by the postconditions (prosecdef, proconfig, proowner, proacl) and the replay.
 --   salesnav_usage_grant_usable(p_organization_id, p_member_id, p_grantee_user_id) RETURNS boolean
 --                                  THE USABILITY RULE (it lives here and nowhere else): TRUE only when a grant row for
@@ -115,7 +123,10 @@
 --                                  refused (account_binding_conflict), the SAME member is a no-op. Any refusal after
 --                                  the CAS rolls the whole attempt back (sub-transaction), so nothing is written. It
 --                                  returns a stable text code, never an exception, for every refusal:
---                                    redeemed | invalid_arguments | invitation_not_found (no such invitation for this
+--                                    redeemed | invalid_arguments | invitee_not_member (p_user_id is no longer an
+--                                    ACTIVE member of p_organization_id: checked BEFORE the CAS, nothing written - a
+--                                    user of another company cannot redeem this company's invitation) |
+--                                    invitation_not_found (no such invitation for this
 --                                    company AND invitee: a wrong user learns nothing) | invitation_redeemed |
 --                                    invitation_revoked | invitation_expired | transport_not_invited (the invitation
 --                                    exists for this invitee but for the other transport) | invitation_not_open
@@ -128,10 +139,19 @@
 --                                  p_member_id must be derived from the verified sign-in, never request input (the
 --                                  caller pin).
 --
--- Checked by the WRITERS (service_role code), not here: the inviter / granter is an active Company Admin of the
--- company; the invitee is an active member at create AND at redeem; the grantee is an active member; audit entries go
--- to the existing audit path (as 060). No triggers. Every caller of every RPC, and every direct read of the grants /
--- direct write of either table, is pinned by backend/tests/unit/salesnavRedeemCallerPopulation.test.ts (allow-lists).
+-- MEMBERSHIP (G-080D N-1, defence in depth at the definer boundary; the writers check it too, the database does not
+-- rely on them): the definers read public.user_company_roles (the canonical membership table: user_id, company_id,
+-- role, status = 'active'). A Company Admin is an active row whose role, normalised EXACTLY as 002's
+-- tpig_record_acceptance (trim ALL leading / trailing whitespace, upper-case, whitespace runs -> '_'), is ADMIN,
+-- COMPANYADMIN or COMPANY_ADMIN; a member is any active row. Inviter and granter: active Company Admin; invitee (at
+-- create AND at redeem), grantee and consenting owner: active member. The preflight checks the table, its columns
+-- and that the applying role (the definers' owner) can read it unfiltered by RLS.
+-- Still checked by the WRITERS only: audit entries go to the existing audit path (as 060). No triggers. Every caller
+-- of every RPC, and every direct read of the grants / direct write of either table, is pinned by
+-- backend/tests/unit/salesnavRedeemCallerPopulation.test.ts (allow-lists).
+-- RAW SQL CALLERS (G-080D N-5): call a set-returning / composite RPC as `SELECT * FROM f(...)`, NEVER as
+-- `SELECT (f(...)).*`, which evaluates the function once per output column (create_salesnav_account_invitation
+-- would then INSERT twice). No migration calls these functions (pinned by the .sql scan in the population test).
 --
 -- Grants (REVOKE ALL first from PUBLIC, anon, authenticated, authenticator AND service_role - the hosted default ACL
 -- grants ALL on new tables and EXECUTE on new functions - then exactly):
@@ -210,6 +230,30 @@ BEGIN
       RAISE EXCEPTION 'SNIG preflight: role % is missing', r;
     END IF;
   END LOOP;
+  -- membership (G-080D N-1): the definers read public.user_company_roles (user_id uuid, company_id uuid, role and status
+  -- of a character type). The applying role (their owner) must be able to SELECT it, and RLS must not filter it for
+  -- that role (it owns the table, or bypasses RLS, or RLS is off on it); otherwise every membership check would fail.
+  IF to_regclass('public.user_company_roles') IS NULL THEN
+    RAISE EXCEPTION 'SNIG preflight: public.user_company_roles (the membership table the definers read) is missing';
+  END IF;
+  IF (SELECT string_agg(a.attname || ':' || CASE WHEN a.attname IN ('role', 'status') THEN t.typcategory::text
+                                                 ELSE format_type(a.atttypid, a.atttypmod) END, ',' ORDER BY a.attname)
+        FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+       WHERE a.attrelid = 'public.user_company_roles'::regclass AND a.attnum > 0 AND NOT a.attisdropped
+         AND a.attname IN ('user_id', 'company_id', 'role', 'status'))
+     IS DISTINCT FROM 'company_id:uuid,role:S,status:S,user_id:uuid' THEN
+    RAISE EXCEPTION 'SNIG preflight: public.user_company_roles columns are not user_id uuid, company_id uuid, role / status text';
+  END IF;
+  IF NOT has_table_privilege(current_user, 'public.user_company_roles', 'SELECT') THEN
+    RAISE EXCEPTION 'SNIG preflight: the applying role % cannot SELECT public.user_company_roles', current_user;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles ro WHERE ro.rolname = current_user AND (ro.rolsuper OR ro.rolbypassrls))
+     AND (SELECT c.relrowsecurity
+                 AND (c.relforcerowsecurity
+                      OR c.relowner IS DISTINCT FROM (SELECT ro.oid FROM pg_roles ro WHERE ro.rolname = current_user))
+            FROM pg_class c WHERE c.oid = 'public.user_company_roles'::regclass) THEN
+    RAISE EXCEPTION 'SNIG preflight: RLS on public.user_company_roles would filter the applying role % (not the owner or FORCE RLS, no BYPASSRLS)', current_user;
+  END IF;
   -- the one INVOKER function (salesnav_usage_grant_usable) runs as service_role and reads the 073 bindings
   IF NOT has_table_privilege('service_role', 'public.salesnav_member_bindings', 'SELECT') THEN
     RAISE EXCEPTION 'SNIG preflight: service_role lacks SELECT on salesnav_member_bindings (073 grants; usable() reads it)';
@@ -293,8 +337,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS snag_one_active_per_grantee
   WHERE revoked_at IS NULL;
 
 -- 3. the redeem RPC (DEFINER: service_role has no UPDATE on invitations) -------------------------------------------
---    touches: invitations (the CAS UPDATE, then a read to explain a refusal), salesnav_member_owner (INSERT ... ON
---    CONFLICT DO NOTHING, read FOR KEY SHARE), salesnav_member_bindings (read, INSERT). Nothing else.
+--    touches: user_company_roles (read: the invitee must STILL be an active member of p_organization_id), invitations
+--    (the CAS UPDATE, then a read to explain a refusal), salesnav_member_owner (INSERT ... ON CONFLICT DO NOTHING, read
+--    FOR KEY SHARE), salesnav_member_bindings (read, INSERT). Nothing else.
 CREATE FUNCTION public.redeem_salesnav_account_invitation(
   p_invitation_id uuid, p_user_id uuid, p_organization_id uuid, p_member_id text, p_transport text)
 RETURNS text
@@ -310,6 +355,12 @@ BEGIN
      OR p_member_id IS NULL OR p_member_id !~ '^ACoAA[A-Za-z0-9_-]{10,80}$'
      OR p_transport IS NULL OR p_transport NOT IN ('extension', 'rpa') THEN
     RETURN 'invalid_arguments';
+  END IF;
+  -- defence in depth (G-080D N-1): the invitee must STILL be an ACTIVE member of the company at redeem time. A user of
+  -- another company holding (or guessing) this company's invitation id gets invitee_not_member and nothing is written.
+  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
+                  WHERE r.user_id = p_user_id AND r.company_id = p_organization_id AND r.status = 'active') THEN
+    RETURN 'invitee_not_member';
   END IF;
 
   BEGIN   -- sub-transaction: any refusal below undoes the CAS and the owner claim
@@ -404,6 +455,8 @@ AS $fn$
 $fn$;
 
 -- 5. create a grant (DEFINER: the only INSERT path) -----------------------------------------------------------------
+--    touches: user_company_roles (read: granter = active Company Admin, grantee = active member), salesnav_member_owner
+--    (read FOR KEY SHARE), usage grants (INSERT). Nothing else.
 CREATE FUNCTION public.create_salesnav_usage_grant(
   p_organization_id uuid, p_member_id text, p_grantee_user_id uuid, p_granted_by uuid)
 RETURNS text
@@ -418,6 +471,19 @@ BEGIN
   IF p_organization_id IS NULL OR p_grantee_user_id IS NULL OR p_granted_by IS NULL
      OR p_member_id IS NULL OR p_member_id OPERATOR(pg_catalog.!~) '^ACoAA[A-Za-z0-9_-]{10,80}$' THEN
     RETURN 'invalid_arguments';
+  END IF;
+  -- defence in depth (G-080D N-1): the granter is an ACTIVE Company Admin of the company (the SAME role normalisation
+  -- as 002's tpig_record_acceptance: trim ALL leading/trailing whitespace, upper-case, whitespace runs -> '_';
+  -- ADMIN / COMPANYADMIN / COMPANY_ADMIN), and the grantee an ACTIVE member (any role)
+  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
+                  WHERE r.user_id = p_granted_by AND r.company_id = p_organization_id AND r.status = 'active'
+                    AND pg_catalog.regexp_replace(pg_catalog.upper(pg_catalog.regexp_replace(r.role, '^[[:space:]]+|[[:space:]]+$', '', 'g')),
+                                                  '[[:space:]]+', '_', 'g') IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')) THEN
+    RETURN 'granter_not_company_admin';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
+                  WHERE r.user_id = p_grantee_user_id AND r.company_id = p_organization_id AND r.status = 'active') THEN
+    RETURN 'grantee_not_member';
   END IF;
   -- THIS company must own the account; the lock delays a concurrent give-back of the owner row until we commit
   SELECT o.organization_id INTO v_owner
@@ -441,6 +507,8 @@ END
 $fn$;
 
 -- 6. the account owner's consent (DEFINER: the only path that sets owner_user_id / owner_consented_at) --------------
+--    touches: usage grants (read FOR UPDATE, UPDATE), user_company_roles (read: the owner is an active member),
+--    salesnav_member_owner and salesnav_member_bindings (read FOR KEY SHARE). Nothing else.
 CREATE FUNCTION public.consent_salesnav_usage_grant(p_grant_id uuid, p_organization_id uuid, p_owner_user_id uuid)
 RETURNS text
 LANGUAGE plpgsql
@@ -462,6 +530,11 @@ BEGIN
   IF NOT FOUND THEN RETURN 'grant_not_found'; END IF;
   IF v_g.revoked_at IS NOT NULL THEN RETURN 'grant_revoked'; END IF;
   IF v_g.owner_user_id IS NOT NULL THEN RETURN 'already_consented'; END IF;
+  -- defence in depth (G-080D N-1): the consenting owner is an ACTIVE member of the company (as well as bound below)
+  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
+                  WHERE r.user_id = p_owner_user_id AND r.company_id = p_organization_id AND r.status = 'active') THEN
+    RETURN 'owner_not_member';
+  END IF;
   SELECT o.organization_id INTO v_owner
     FROM public.salesnav_member_owner o WHERE o.member_id = v_g.member_id
      FOR KEY SHARE;
@@ -516,7 +589,8 @@ END
 $fn$;
 
 -- 8. create an invitation (DEFINER: the only INSERT path; created_at is always the default) -------------------------
---    touches public.salesnav_account_invitations only (one INSERT)
+--    touches: user_company_roles (read: inviter = active Company Admin, invitee = active member), invitations (one
+--    INSERT). Nothing else.
 CREATE FUNCTION public.create_salesnav_account_invitation(
   p_organization_id uuid, p_invitee_user_id uuid, p_invited_by uuid, p_transport text, p_expires_at timestamptz,
   OUT code text, OUT invitation_id uuid)
@@ -536,6 +610,18 @@ BEGIN
   -- the same bound the CHECK enforces against created_at = now(), refused with a closed code instead of 23514
   IF p_expires_at <= pg_catalog.now() OR p_expires_at > pg_catalog.now() + interval '168 hours' THEN
     code := 'expiry_out_of_range'; RETURN;
+  END IF;
+  -- defence in depth (G-080D N-1): the inviter is an ACTIVE Company Admin of the company (002's normalisation), the
+  -- invitee an ACTIVE member (any role)
+  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
+                  WHERE r.user_id = p_invited_by AND r.company_id = p_organization_id AND r.status = 'active'
+                    AND pg_catalog.regexp_replace(pg_catalog.upper(pg_catalog.regexp_replace(r.role, '^[[:space:]]+|[[:space:]]+$', '', 'g')),
+                                                  '[[:space:]]+', '_', 'g') IN ('COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN')) THEN
+    code := 'inviter_not_company_admin'; RETURN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.user_company_roles r
+                  WHERE r.user_id = p_invitee_user_id AND r.company_id = p_organization_id AND r.status = 'active') THEN
+    code := 'invitee_not_member'; RETURN;
   END IF;
   BEGIN
     INSERT INTO public.salesnav_account_invitations (organization_id, invitee_user_id, invited_by, transport, expires_at)
