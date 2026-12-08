@@ -20,7 +20,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, repoRoot, scannedSourceCount } from '../helpers/sourcePopulation';
+import { filesMatching, repoRoot, scannedSourceCount, sqlFilesMatching } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();
 
@@ -113,13 +113,9 @@ export function sqlCallsOfLimits(files: ReadonlyArray<readonly [string, string]>
   }
   return out.sort();
 }
-const migrationFiles = (): Array<[string, string]> => {
-  const out: Array<[string, string]> = [];
-  for (const dir of [path.join(ROOT, 'supabase', 'migrations'), path.join(ROOT, 'supabase', 'migrations', 'rollbacks')]) {
-    for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.sql')).sort()) out.push([f, fs.readFileSync(path.join(dir, f), 'utf8')]);
-  }
-  return out;
-};
+/** Every migration / rollback SQL file naming the function (the shared helper's git grep over supabase/migrations/**). */
+const migrationFiles = (): Array<[string, string]> =>
+  sqlFilesMatching('salesnav_allowance_limits').map((rel) => [path.basename(rel), fs.readFileSync(path.join(ROOT, rel), 'utf8')]);
 const SQL_CALLERS_ALLOWED = [
   '20270316000050_salesnav_daily_allowance.sql public.salesnav_allowance_reserve #1',
   '20270316000050_salesnav_daily_allowance.sql public.salesnav_allowance_reserve #2',
@@ -138,6 +134,7 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
   }, 300_000);   // git grep is seconds on a normal disk; minutes on a RAM-starved laptop
 
   it('nothing calls salesnav_allowance_limits directly from the app (only the two SQL functions do)', () => {
+    expect(callers()).toEqual(allowedCounts());   // N-2: the full population first, so a red pin names the file
     expect(Object.keys(callers()).filter((k) => k.endsWith('rpc:salesnav_allowance_limits'))).toEqual([]);
   });
 
@@ -169,16 +166,17 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
   it('owner §7: every display path applies the currency check BEFORE using the allowance value', () => {
     const src = (rel: string) => codeOf(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
     // the shared helper: the adapter read precedes the database read, and the value returned is the checked one
+    // N-2: the full set of files that call the checked helper FIRST
+    expect(filesMatching('allowanceForDisplay ?\\(')).toEqual([
+      'backend/apiHandlers/salesNav/allocationRoutes.ts', 'backend/apiHandlers/salesNav/extensionRoutes.ts',
+      'backend/services/salesNav/allowanceDisplay.ts',
+    ]);
     const d = src('backend/services/salesNav/allowanceDisplay.ts');
     const fn = d.slice(d.indexOf('export async function allowanceForDisplay('));
     expect(fn.indexOf('.readMemberSubscriptionEligibility(')).toBeGreaterThan(-1);
     expect(fn.indexOf('.readMemberSubscriptionEligibility(')).toBeLessThan(fn.indexOf('allowanceStatusToday('));
     expect(fn).toMatch(/return allowanceAfterCurrency\(status, evidence\);/);
-    // /status and the allocation view use ONLY the checked helper (no direct allowanceStatusToday - the population above)
-    expect(filesMatching('allowanceForDisplay ?\\(')).toEqual([
-      'backend/apiHandlers/salesNav/allocationRoutes.ts', 'backend/apiHandlers/salesNav/extensionRoutes.ts',
-      'backend/services/salesNav/allowanceDisplay.ts',
-    ]);
+    // /status and the allocation view use ONLY the checked helper (pinned first above; no direct allowanceStatusToday)
     expect(src('backend/apiHandlers/salesNav/extensionRoutes.ts')).toMatch(/const allowance = await allowanceForDisplay\(/);
     expect(src('backend/apiHandlers/salesNav/allocationRoutes.ts')).toMatch(/const s = await allowanceForDisplay\(/);
     // the readiness read: the checked value (allowanceAfterCurrency over the adapter answer s) builds the view
@@ -207,6 +205,11 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
       "DO $x$ BEGIN PERFORM other_schema.salesnav_allowance_limits(NULL, NULL); END $x$;",
     ].join('\n');
     const found = sqlCallsOfLimits([...migrationFiles(), ['20991231000000_g_probe_sql_caller.sql', probe]]);
+    expect(found).toEqual([...SQL_CALLERS_ALLOWED,   // N-2: the full expected population first
+      '20991231000000_g_probe_sql_caller.sql (top level) #1',
+      '20991231000000_g_probe_sql_caller.sql public.g_probe_sql_caller #1',
+      '20991231000000_g_probe_sql_caller.sql public.g_probe_sql_caller #2',
+    ].sort());
     expect(found).not.toEqual(SQL_CALLERS_ALLOWED);
     expect(found.filter((x) => !SQL_CALLERS_ALLOWED.includes(x))).toEqual([
       '20991231000000_g_probe_sql_caller.sql (top level) #1',
@@ -224,6 +227,8 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
       fs.writeFileSync(fixture,
         "import { rpc } from 'x';\nexport const f = () => rpc('salesnav_allowance_limits', {});\n// rpc('salesnav_allowance_reserve') in a comment is ignored\n");
       const found = callers([fixture]);
+      const key = `${path.relative(ROOT, fixture).split(path.sep).join('/')} rpc:salesnav_allowance_limits`;
+      expect(found).toEqual({ ...allowedCounts(), [key]: 1 });   // N-2: the full population first, naming the planted file
       const extra = Object.keys(found).filter((k) => !(k in ALLOWED));
       expect(extra).toHaveLength(1);
       expect(extra[0]).toMatch(/sneaky\.ts rpc:salesnav_allowance_limits$/);
