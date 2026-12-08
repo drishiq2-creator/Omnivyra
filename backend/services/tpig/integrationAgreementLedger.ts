@@ -5,7 +5,9 @@
  *
  * - Write = public.tpig_record_acceptance(jsonb): ONE transaction for the consent row + the document row, the
  *   Company Admin check repeated in the database, idempotent by (organization_id, idempotency_key).
- * - Read  = the newest rows INCLUDING withdrawn ones (a withdrawn newest row is 'withdrawn', not 'required').
+ * - Read  = the newest rows INCLUDING withdrawn ones. Which row is "current" is decided ONLY by
+ *   governanceService.findCurrentAcceptance (option (i): any live row at the current version + text); with no such row
+ *   a withdrawn newest row is 'withdrawn', not 'required'. Nothing in this file decides currency.
  *   A read that did not ANSWER (error, non-2xx such as a blank 204, non-array, throw) is LEDGER_UNREADABLE -
  *   never [] (a null error is not an answer).
  * - Withdraw = the ledger's own one-way transition (revoked_at/revoked_by), scoped to the TPIG capabilities.

@@ -26,7 +26,7 @@ import {
   LEDGER_UNREADABLE, readTpigRows, type RecordAcceptanceResult, recordTpigAcceptance, TPIG_GENERAL_CAPABILITY,
   TPIG_PROVIDER_CAPABILITY, TpigLedgerWriteFailed, withdrawTpigAcceptance,
 } from './integrationAgreementLedger';
-import { decideFromRows } from './governanceService';
+import { findCurrentAcceptance } from './governanceService';
 import { ACK_UNREADABLE, isTenantCompanyAdmin } from '../compliance/tenantDataAck';
 import { ownedDbTable } from '../../db/writeOwner';
 
@@ -162,8 +162,9 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   const platform = input.kind === 'general' ? TPIG_GENERAL_PLATFORM : tpigProviderPlatform(providerKey as string);
 
   // SN B1 (once per version): a company that already holds a CURRENT, non-withdrawn acceptance of THIS exact version
-  // is not asked to accept it again - a new key is refused. "Current" is the governance rule itself (decideFromRows:
-  // newest row, not withdrawn, an approved acceptance of this agreement at this version and text). The SAME key is
+  // is not asked to accept it again - a new key is refused. "Current" is THE shared rule (governanceService
+  // findCurrentAcceptance, option (i): ANY live approved acceptance of this agreement at the current version and text,
+  // the same key as the DB index of 20270316000100; a withdrawn row never counts). The SAME key is
   // left to the database, which replays the stored acceptance exactly as before. Unreadable -> refused (fail closed).
   const rows = await (deps.readRows ?? readTpigRows)(
     input.organizationId, input.kind === 'general' ? TPIG_GENERAL_CAPABILITY : TPIG_PROVIDER_CAPABILITY, platform,
@@ -173,7 +174,7 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
     const m = r?.metadata;
     return !!m && typeof m === 'object' && (m as Record<string, unknown>).idempotency_key === idem;
   });
-  if (!sameKey && decideFromRows({ agreement: a, providerKey, rows, now }).state === 'current') {
+  if (!sameKey && findCurrentAcceptance(a, rows) !== null) {
     throw new TpigAcceptRefused('already_accepted_current_version');
   }
   let result: RecordAcceptanceResult;

@@ -59,6 +59,25 @@ function decision(state: TpigState, base: Partial<TpigDecision> = {}): TpigDecis
 }
 
 /**
+ * THE "current acceptance" rule (owner option (i), 2026-12-08) - the ONE place it is written; decideFromRows, the
+ * acceptance pre-check (acceptanceService) and the history view all use it. An acceptance is current when ANY LIVE row
+ * (revoked_at null) is an approved acceptance of THIS agreement whose (consent_version, metadata.text_sha256) equals the
+ * catalogue's CURRENT (version, textSha256) - the same key as the database index uq_consent_tpig_live_version
+ * (20270316000100), not only the newest row. A withdrawn row never matches. Rows newest first: the newest match wins.
+ */
+export function findCurrentAcceptance(
+  agreement: Pick<AgreementVersion, 'agreementId' | 'version' | 'textSha256'>, rows: readonly TpigLedgerRow[],
+): TpigLedgerRow | null {
+  for (const r of rows) {
+    if (!r || r.revoked_at) continue;
+    const m = meta(r);
+    if (r.consent_version === agreement.version && m.text_sha256 === agreement.textSha256
+        && m.agreement_status === 'approved' && m.agreement_id === agreement.agreementId) return r;
+  }
+  return null;
+}
+
+/**
  * PURE: the decision for one agreement given the ledger rows (newest first, withdrawn included).
  * `requestedScopes` = the scopes/functionality the entry point is about to establish (empty = the agreement's own).
  */
@@ -82,6 +101,19 @@ export function decideFromRows(input: {
     return g ? decision('transition_grace', { ...base, graceEndsAt: g.endsAt }) : null;
   };
 
+  // Option (i): a live acceptance of the CURRENT (version, text) is current, whichever row is newest.
+  const live = findCurrentAcceptance(a, input.rows);
+  if (live) {
+    const liveAccepted = { ...base, acceptedVersion: live.consent_version, consentRecordId: live.id, acceptedAt: live.granted_at };
+    const haveLive = new Set(scopesOf(live));
+    const missingLive = (input.requestedScopes ?? []).filter((s) => !haveLive.has(s));
+    if (missingLive.length > 0) return decision('scope_not_accepted', { ...liveAccepted, missingScopes: missingLive });
+    return decision('current', liveAccepted);
+  }
+
+  // No live row matches the current pair: every other state (withdrawn / required / superseded /
+  // current_immaterial_update / text_changed / transition grace / scope) is decided from the NEWEST row exactly as
+  // before option (i).
   const newest = input.rows[0];
   if (!newest) return grace() ?? decision('required', base);
   const accepted = { ...base, acceptedVersion: newest.consent_version, consentRecordId: newest.id, acceptedAt: newest.granted_at };
@@ -93,7 +125,8 @@ export function decideFromRows(input: {
 
   let state: TpigState;
   if (newest.consent_version === a.version) {
-    state = m.text_sha256 === a.textSha256 ? 'current' : 'text_changed';
+    // Same version, live, approved, this agreement: had the text matched, findCurrentAcceptance would have returned it.
+    state = 'text_changed';
   } else {
     // A NEWER version than the one accepted: material -> renewed acceptance (grace only if the owner configured
     // one and the provider allows it); immaterial -> the earlier acceptance stays current.
