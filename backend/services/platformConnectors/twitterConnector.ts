@@ -1,6 +1,6 @@
 import type { CommunityAiAction } from '../communityAiActionExecutor';
 import { connectorFailure, ProviderCallError, providerRequest, type PlatformConnector } from './baseConnector';
-import { xDmConversationIsOpen } from '../engagement/xEngagementIngestion';
+import { xDmConversationIsOpen, xOrgHasDmWriteScope } from '../engagement/xEngagementIngestion';
 
 const TWITTER_API = 'https://api.twitter.com/2';
 
@@ -128,6 +128,11 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
       if (!conversationId) return { success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' };
       let open: boolean;
       try {
+        // The connection must have GRANTED dm.write (accounts connected before 2026-12-08
+        // have not: they reconnect X to enable DMs). Never assumed.
+        if (!(await xOrgHasDmWriteScope(String(action.organization_id)))) {
+          return { success: false, error: 'X_DM_SCOPE_NOT_GRANTED: reconnect X to enable direct messages' };
+        }
         open = await xDmConversationIsOpen(String(action.organization_id), conversationId);
       } catch {
         // Pre-send: nothing was attempted. Not "closed", not "open".

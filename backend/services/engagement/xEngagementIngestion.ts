@@ -31,6 +31,8 @@ import { getToken } from '../../auth/tokenStore';
 import { refreshTwitterTokenIfNeeded } from '../../auth/tokenRefreshCore';
 import { resolveSource, resolveAuthor, resolveThread, insertMessage } from '../engagementNormalizationService';
 import { providerErrorFromResponse, ProviderRequestError } from './providerRequestError';
+import { normaliseStoredScopes } from '../../auth/oauthScopePersistence';
+import { runJob } from '../jobRunner';
 
 export const X_API = 'https://api.x.com/2';
 export const X_PLATFORM = 'x';
@@ -46,7 +48,19 @@ export const xDmIngestEnabled = (env: Record<string, string | undefined> = proce
 /** Engagement thread id for a DM conversation (prefixed: a group DM id is numeric like a post id). */
 export const xDmThreadKey = (dmConversationId: string) => `dm:${dmConversationId}`;
 
-export type XAccount = { id: string; company_id: string; platform_user_id: string };
+export type XAccount = { id: string; company_id: string; platform_user_id: string; granted_scopes?: unknown };
+
+/**
+ * Scopes each part needs. A scope the account never granted is never assumed: accounts
+ * connected before 2026-12-08 have no dm.read until they reconnect (the UI says so).
+ */
+export const X_MENTION_SCOPES = ['tweet.read', 'users.read'] as const;
+export const X_DM_READ_SCOPES = ['dm.read', 'users.read'] as const;
+export const X_DM_WRITE_SCOPES = ['dm.write'] as const;
+export function xMissingScopes(grantedRaw: unknown, required: ReadonlyArray<string>): string[] {
+  const granted = new Set(normaliseStoredScopes(grantedRaw));
+  return required.filter((s) => !granted.has(s));
+}
 
 export type XIngestSummary = {
   accounts: number;
@@ -73,7 +87,7 @@ async function xGet(url: string, accessToken: string, category: string, fetchImp
 export async function listXAccountsForIngestion(): Promise<XAccount[]> {
   const { data, error } = await supabase
     .from('social_accounts')
-    .select('id, company_id, platform_user_id')
+    .select('id, company_id, platform_user_id, granted_scopes')
     .in('platform', ['x', 'twitter'])
     .eq('is_active', true)
     .not('company_id', 'is', null);
@@ -240,7 +254,7 @@ export async function ingestXForTriggeredAccount(
   const out: XTriggeredIngestResult = { mentions: 0, dms: 0, skipped: null, stopped: null };
   const { data, error } = await supabase
     .from('social_accounts')
-    .select('id, company_id, platform_user_id, platform, is_active')
+    .select('id, company_id, platform_user_id, platform, is_active, granted_scopes')
     .eq('id', socialAccountId)
     .maybeSingle();
   if (error) throw new Error('social_accounts read failed');
@@ -250,17 +264,54 @@ export async function ingestXForTriggeredAccount(
     out.skipped = 'account_not_eligible';
     return out;
   }
-  const account: XAccount = { id: row.id as string, company_id: row.company_id, platform_user_id: row.platform_user_id };
-  const t = await accessTokenFor(account);
-  if ('skip' in t) { out.skipped = t.skip; return out; }
+  const account: XAccount = { id: row.id as string, company_id: row.company_id, platform_user_id: row.platform_user_id, granted_scopes: row.granted_scopes };
+  const wantMentions = kinds.includes('mention') && xMissingScopes(account.granted_scopes, X_MENTION_SCOPES).length === 0;
+  const wantDms = kinds.includes('dm') && xMissingScopes(account.granted_scopes, X_DM_READ_SCOPES).length === 0;
+  if (!wantMentions && !wantDms) { out.skipped = 'scope_not_granted'; return out; }
   try {
-    if (kinds.includes('mention')) out.mentions = await ingestXMentions(account, t.token, fetchImpl);
-    if (kinds.includes('dm')) out.dms = await ingestXDirectMessages(account, t.token, fetchImpl, X_DM_TRIGGER_PAGE_SIZE);
+    const guarded = await underTenantGuard(account, `trigger:${Math.floor(Date.now() / 60_000)}`, async () => {
+      const t = await accessTokenFor(account);
+      if ('skip' in t) return { skip: t.skip, mentions: 0, dms: 0 };
+      const mentions = wantMentions ? await ingestXMentions(account, t.token, fetchImpl) : 0;
+      const dms = wantDms ? await ingestXDirectMessages(account, t.token, fetchImpl, X_DM_TRIGGER_PAGE_SIZE) : 0;
+      return { skip: null as string | null, mentions, dms };
+    });
+    if (!guarded.ok && guarded.reason === 'pressure_rejected') {
+      // The company's ingestion slot is busy: retry via BullMQ (a webhook trigger must not be lost).
+      throw new Error('[xEngagementIngest] tenant ingestion busy; retry');
+    }
+    if (!guarded.ok) { out.skipped = `tenant_${guarded.reason}`; return out; }
+    out.skipped = guarded.value.skip;
+    out.mentions = guarded.value.mentions;
+    out.dms = guarded.value.dms;
   } catch (err) {
     if (err instanceof XCreditsExhaustedError) { out.stopped = 'credits_exhausted'; return out; }
     throw err;
   }
   return out;
+}
+
+/**
+ * Run one account's ingestion inside runJob's tenant guard (the batch poll's rule): a
+ * soft-deleted / suspended company is never written to. Shares the batch poll's
+ * per-tenant concurrency key.
+ */
+async function underTenantGuard<T>(account: XAccount, label: string, fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; reason: string }> {
+  const outcome = await runJob(
+    {
+      jobName: 'queue:x-engagement-ingest',
+      triggerSource: 'queue',
+      tenantId: account.company_id,
+      principalKind: 'queue:engagement-polling',
+      idempotencyKey: `queue:x-engagement-ingest:${account.company_id}:${account.id}:${label}`,
+      retryOwner: 'external',
+      concurrency: { key: `tenant:${account.company_id}:queue:engagement-polling`, max: 1, maxPerSecond: 10, maxRetriesPerMinute: 12 },
+    } as any,
+    fn,
+  );
+  if (outcome.status === 'completed') return { ok: true, value: outcome.result as T };
+  if (outcome.status === 'failed') throw (outcome as { error: unknown }).error;
+  return { ok: false, reason: outcome.status };
 }
 
 let lastDmPollAt = 0;
@@ -281,10 +332,20 @@ export async function ingestXEngagement(opts: { fetchImpl?: FetchLike; now?: () 
   for (const account of await listXAccountsForIngestion()) {
     summary.accounts += 1;
     try {
-      const t = await accessTokenFor(account);
-      if ('skip' in t) { skip(t.skip); continue; }
-      if (doMentions) summary.mentions += await ingestXMentions(account, t.token, fetchImpl);
-      if (doDms) summary.dms += await ingestXDirectMessages(account, t.token, fetchImpl);
+      const wantMentions = doMentions && (xMissingScopes(account.granted_scopes, X_MENTION_SCOPES).length === 0 || (skip('scope_not_granted:mentions'), false));
+      const wantDms = doDms && (xMissingScopes(account.granted_scopes, X_DM_READ_SCOPES).length === 0 || (skip('scope_not_granted:dm.read'), false));
+      if (!wantMentions && !wantDms) continue;
+      const guarded = await underTenantGuard(account, `batch:${Math.floor(now() / 600_000)}`, async () => {
+        const t = await accessTokenFor(account);
+        if ('skip' in t) return { skip: t.skip, mentions: 0, dms: 0 };
+        const mentions = wantMentions ? await ingestXMentions(account, t.token, fetchImpl) : 0;
+        const dms = wantDms ? await ingestXDirectMessages(account, t.token, fetchImpl) : 0;
+        return { skip: null as string | null, mentions, dms };
+      });
+      if (!guarded.ok) { skip(`tenant_${guarded.reason}`); continue; }
+      if (guarded.value.skip) skip(guarded.value.skip);
+      summary.mentions += guarded.value.mentions;
+      summary.dms += guarded.value.dms;
     } catch (err) {
       if (err instanceof XCreditsExhaustedError) { summary.stopped = 'credits_exhausted'; break; }
       skip(err instanceof ProviderRequestError ? `provider_${err.kind}` : 'error');
@@ -292,6 +353,22 @@ export async function ingestXEngagement(opts: { fetchImpl?: FetchLike; now?: () 
   }
   console.log('[xEngagementIngest] run', summary);
   return summary;
+}
+
+/**
+ * True when the company's connected X account granted dm.write. Throws on a read failure.
+ * (The executor's X token comes from the connector store; the grant is recorded on the
+ * social account.) Never assumes an ungranted scope.
+ */
+export async function xOrgHasDmWriteScope(organizationId: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('social_accounts')
+    .select('granted_scopes')
+    .in('platform', ['x', 'twitter'])
+    .eq('company_id', organizationId)
+    .eq('is_active', true);
+  if (error) throw new Error('social_accounts read failed');
+  return ((data ?? []) as Array<{ granted_scopes?: unknown }>).some((r) => xMissingScopes(r.granted_scopes, X_DM_WRITE_SCOPES).length === 0);
 }
 
 /**

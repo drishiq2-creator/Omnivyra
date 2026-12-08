@@ -11,6 +11,7 @@ const mockUpdates: Array<{ table: string; patch: Row; id?: unknown }> = [];
 let mockThreadRow: Row | null = null;
 let mockIncomingDm = false;
 let mockThreadReadFails = false;
+let mockAccountRow: Row | null = null;
 
 function chain(table: string) {
   const q: Row = { table, filters: {} as Row, patch: null as Row | null, mode: 'select' };
@@ -20,6 +21,7 @@ function chain(table: string) {
     update: (p: Row) => { q.patch = p; q.mode = 'update'; return b; },
     maybeSingle: async () => {
       if (table === 'engagement_threads') return mockThreadReadFails ? { data: null, error: { message: 'x' } } : { data: mockThreadRow, error: null };
+      if (table === 'social_accounts') return { data: mockAccountRow, error: null };
       return { data: null, error: null };
     },
     then: (ok: any, ko: any) => {
@@ -45,6 +47,9 @@ jest.mock('@/config', () => ({ config: {} }), { virtual: true });
 const mockGetToken = jest.fn(async (..._a: unknown[]): Promise<any> => ({ access_token: 'ACCESS-SECRET', refresh_token: 'r', expires_at: null, is_active: true }));
 jest.mock('../../auth/tokenStore', () => ({ getToken: (...a: unknown[]) => mockGetToken(...a) }));
 jest.mock('../../auth/tokenRefreshCore', () => ({ refreshTwitterTokenIfNeeded: jest.fn(async (a: any) => ({ status: 'still_valid', access_token: a.access_token })) }));
+let mockTenantStatus: 'completed' | 'tenant_invalid' | 'pressure_rejected' = 'completed';
+const mockRunJob = jest.fn(async (_spec: any, fn: () => Promise<unknown>) => (mockTenantStatus === 'completed' ? { status: 'completed', result: await fn() } : { status: mockTenantStatus, reason: 'x' }));
+jest.mock('../../services/jobRunner', () => ({ runJob: (spec: any, fn: any) => mockRunJob(spec, fn) }));
 const mockThreads: Row[] = [];
 const mockMessages: Row[] = [];
 jest.mock('../../services/engagementNormalizationService', () => ({
@@ -55,6 +60,7 @@ jest.mock('../../services/engagementNormalizationService', () => ({
 }));
 
 import {
+  ingestXForTriggeredAccount,
   ingestXEngagement,
   __resetXIngestThrottle,
   xDmThreadKey,
@@ -62,8 +68,9 @@ import {
 import { executeAction, xDmConversationIdOf } from '../../services/platformConnectors/twitterConnector';
 import { adapterCanPublishMedia } from '../../services/publishReadinessValidator';
 
-const ACC_A = { id: 'sa-a', company_id: 'co-a', platform_user_id: '1001' };
-const ACC_B = { id: 'sa-b', company_id: 'co-b', platform_user_id: '2002' };
+const ALL = ['tweet.read', 'tweet.write', 'users.read', 'like.read', 'dm.read', 'dm.write', 'offline.access'];
+const ACC_A = { id: 'sa-a', company_id: 'co-a', platform_user_id: '1001', granted_scopes: ALL };
+const ACC_B = { id: 'sa-b', company_id: 'co-b', platform_user_id: '2002', granted_scopes: ALL };
 const saved = { ...process.env };
 let calls: string[] = [];
 
@@ -82,6 +89,7 @@ beforeEach(() => {
   mockAccounts.splice(0, mockAccounts.length, ACC_A, ACC_B);
   mockCursor = {}; mockCursorReadFails = false; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
   mockThreadRow = null; mockIncomingDm = false; mockThreadReadFails = false;
+  mockTenantStatus = 'completed'; mockRunJob.mockClear();
   calls = [];
   __resetXIngestThrottle();
   jest.spyOn(console, 'log').mockImplementation(() => {});
@@ -148,6 +156,24 @@ describe('mentions', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('CRITICAL: a soft-deleted / suspended company (tenant guard) is never read for or written to', async () => {
+    mockTenantStatus = 'tenant_invalid';
+    const f = xFetch({ '/mentions': { body: mentionsBody('777', ['11']) } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(f).not.toHaveBeenCalled();
+    expect(mockMessages).toHaveLength(0);
+    expect(s.skipped.tenant_tenant_invalid).toBe(2);
+    expect(mockRunJob.mock.calls[0][0]).toMatchObject({ tenantId: 'co-a', concurrency: { key: 'tenant:co-a:queue:engagement-polling' } });
+  });
+
+  it('a scope the account never granted is never assumed (no call, honest skip)', async () => {
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, granted_scopes: ['tweet.write', 'offline.access'] });
+    const f = xFetch({ '/mentions': { body: mentionsBody('777', ['11']) } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(f).not.toHaveBeenCalled();
+    expect(s.skipped['scope_not_granted:mentions']).toBe(1);
+  });
+
   it('no token value is logged', async () => {
     const spy = jest.spyOn(console, 'log');
     await ingestXEngagement({ fetchImpl: xFetch({ '/mentions': { body: { data: [] } } }) as any });
@@ -178,6 +204,14 @@ describe('direct messages', () => {
     const s = await ingestXEngagement({ fetchImpl: xFetch({ '/dm_events': { body: dmBody } }) as any });
     expect(s.dms).toBe(1);
     expect(mockMessages.map((m) => m.platform_message_id)).toEqual(['903']);
+  });
+
+  it('an account connected before the DM scope (no dm.read) is skipped, honestly', async () => {
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, granted_scopes: ['tweet.read', 'users.read', 'offline.access'] });
+    const f = xFetch({ '/dm_events': { body: dmBody } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(f).not.toHaveBeenCalled();
+    expect(s.skipped['scope_not_granted:dm.read']).toBe(1);
   });
 
   it('DM polling is throttled (at most once per interval per process)', async () => {
@@ -216,6 +250,15 @@ describe('DM reply: only into an existing conversation the other person started'
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it('CRITICAL: a connection without dm.write is refused with "reconnect X", nothing sent', async () => {
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, granted_scopes: ['tweet.read', 'tweet.write', 'users.read'] });
+    mockThreadRow = { id: 'th1' }; mockIncomingDm = true;
+    const r = await executeAction(action(), 'tok');
+    expect(r.success).toBe(false);
+    expect(String(r.error)).toMatch(/^X_DM_SCOPE_NOT_GRANTED/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('a failed conversation check is a pre-send refusal (never "open")', async () => {
     mockThreadReadFails = true;
     expect(await executeAction(action(), 'tok')).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
@@ -237,5 +280,46 @@ describe('X media switch', () => {
     process.env.X_MEDIA_UPLOAD_ENABLED = 'true';
     expect(adapterCanPublishMedia('x')).toBe(true);
     expect(adapterCanPublishMedia('twitter')).toBe(true);
+  });
+});
+
+describe('webhook-triggered ingest (x-webhook-ingest)', () => {
+  const dm = { data: [{ id: '902', text: 'hi', sender_id: '777', dm_conversation_id: '777-1001', created_at: '2026-12-08T10:02:00Z' }], includes: { users: [] } };
+  beforeEach(() => { mockAccountRow = { ...ACC_A, platform: 'x', is_active: true }; });
+
+  it('CONTROL: reads a small DM page for that account and writes to its company', async () => {
+    const f = xFetch({ '/dm_events': { body: dm } });
+    const r = await ingestXForTriggeredAccount('sa-a', ['dm'], f as any);
+    expect(r.dms).toBe(1);
+    expect(calls[0]).toContain('max_results=5');
+  });
+
+  it('CRITICAL: a soft-deleted / suspended company → no read, no write', async () => {
+    mockTenantStatus = 'tenant_invalid';
+    const f = xFetch({ '/dm_events': { body: dm } });
+    const r = await ingestXForTriggeredAccount('sa-a', ['dm'], f as any);
+    expect(r.skipped).toBe('tenant_tenant_invalid');
+    expect(f).not.toHaveBeenCalled();
+    expect(mockMessages).toHaveLength(0);
+  });
+
+  it('a busy tenant slot throws so BullMQ retries (a webhook trigger is never lost)', async () => {
+    mockTenantStatus = 'pressure_rejected';
+    await expect(ingestXForTriggeredAccount('sa-a', ['dm'], xFetch({}) as any)).rejects.toThrow(/busy/);
+  });
+
+  it('an account without dm.read is skipped (never assumed)', async () => {
+    mockAccountRow = { ...ACC_A, platform: 'x', is_active: true, granted_scopes: ['tweet.read', 'users.read'] };
+    const f = xFetch({ '/dm_events': { body: dm } });
+    const r = await ingestXForTriggeredAccount('sa-a', ['dm'], f as any);
+    expect(r.skipped).toBe('scope_not_granted');
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it('an inactive or non-X account is not read', async () => {
+    mockAccountRow = { ...ACC_A, platform: 'linkedin', is_active: true };
+    const f = xFetch({});
+    expect((await ingestXForTriggeredAccount('sa-a', ['dm'], f as any)).skipped).toBe('account_not_eligible');
+    expect(f).not.toHaveBeenCalled();
   });
 });
