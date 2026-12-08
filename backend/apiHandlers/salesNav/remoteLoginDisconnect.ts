@@ -3,7 +3,7 @@ import { assertTenantAccess, requireTenantAccess } from '../../security/TenantGu
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import { normalizePermissionRole, Role } from '../../services/rbacService';
 import { recordAuditEvent } from '../../services/auditEventService';
-import { answerKind, boundMember, releaseMemberOwner } from '../../services/salesNav/store';
+import { answerKind, boundMember, releaseMemberOwner, rpcFunctionMissing } from '../../services/salesNav/store';
 import { resolveAuditCompany } from '../../services/salesNav/memberCooldown';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 import { RPA_LINKEDIN_PLATFORM } from '../../services/rpaWorker/rpaProviderAccountResolver';
@@ -189,6 +189,48 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
     resourceType: 'salesnav_member', resourceId: requested, severity: 'warning',
     metadata: { member_id: member, organization_id: org, target_user_id: requested, source: 'salesnav_disconnect', ...metadata },
   });
+  // 080 G NB-3 (revoke FIRST, fail closed): the target's consents (usage grants it gave as the account owner) are revoked
+  // BEFORE its binding is removed - a refused or lost revoke followed by a re-bind would otherwise revive them.
+  //   * the target keeps ANOTHER binding of this member (e.g. the extension) -> its consents still rest on a live
+  //     binding: nothing is revoked ('kept_other_binding');
+  //   * the revoke RPC is missing (080 not applied -> no grant can exist) -> proceed ('not_applied', logged);
+  //   * refused otherwise, or the answer is lost -> the binding is NOT removed: 503 UNLINK_NOT_DONE (lost: audited
+  //     revoke_unknown - the lost-response rule: it may have revoked; retrying is safe, the revoke only touches
+  //     unrevoked rows).
+  let other: unknown;
+  try {
+    other = await table('salesnav_member_bindings').select('transport')
+      .eq('organization_id', org).eq('user_id', requested).eq('member_id', member).neq('transport', 'rpa').limit(1);
+  } catch { other = undefined; }
+  const otherRows = answerKind(other) === 'answered' ? (other as { data?: unknown }).data : undefined;
+  if (!Array.isArray(otherRows)) return res.status(503).json({ ...done, error: 'STORE_UNREADABLE' });
+  let grantsRevoked: number | 'kept_other_binding' | 'not_applied';
+  if (otherRows.length > 0) {
+    grantsRevoked = 'kept_other_binding';
+  } else {
+    let g: unknown;
+    try {
+      g = await (deps.rpc ?? ownedDbRpc)('revoke_salesnav_usage_grants', {
+        p_organization_id: org, p_member_id: member, p_owner_user_id: requested, p_grant_id: null, p_actor: caller, p_reason: 'owner_unlinked',
+      });
+    } catch { g = undefined; }
+    const gKind = answerKind(g);
+    const gData = (g as { data?: unknown } | undefined)?.data;
+    const counted = gKind === 'answered' && typeof gData === 'number' && Number.isInteger(gData) && gData >= 0 ? gData : null;
+    if (gKind === 'refused' && rpcFunctionMissing(g)) {
+      grantsRevoked = 'not_applied';
+      console.warn('[salesnav] unlink: usage-grant revoke function absent (080 not applied) - no grant can exist', { organization_id: org, member_id: member });
+    } else if (gKind === 'refused') {
+      console.warn('[salesnav] unlink: usage-grant revoke refused - binding kept', { organization_id: org, member_id: member, target_user_id: requested });
+      return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE', grants_revoked: 'refused' });
+    } else if (counted === null) {
+      await auditUnlink('salesnav_usage_grant.revoke_unknown', { owner_user_id: requested, reason: 'owner_unlinked' });
+      return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE', grants_revoked: 'unknown' });
+    } else {
+      grantsRevoked = counted;
+      if (counted > 0) await auditUnlink('salesnav_usage_grant.revoked', { owner_user_id: requested, count: counted, reason: 'owner_unlinked' });
+    }
+  }
   // G N-2: ONE conditional DELETE that RETURNS what it removed. Refused (the database answered) -> 503, nothing removed;
   // no answer -> the outcome is UNKNOWN (audited; never "not done", never "try again"); 0 rows -> nothing was linked
   // (unlinked:false, no audit); >= 1 -> unlinked.
@@ -199,42 +241,14 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
       .select('member_id');
   } catch { del = undefined; }
   const delKind = answerKind(del);
-  if (delKind === 'refused') return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE' });
-  if (delKind === 'lost') {
-    await auditUnlink('salesnav_member.unlink_unknown', { transport: 'rpa' });
-    return res.status(200).json({ ...done, unlinked: 'unknown' });
-  }
-  const removedRows = Array.isArray((del as { data?: unknown }).data) ? ((del as { data: unknown[] }).data).length : null;
+  if (delKind === 'refused') return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE', grants_revoked: grantsRevoked });
+  const removedRows = delKind === 'answered' && Array.isArray((del as { data?: unknown }).data) ? ((del as { data: unknown[] }).data).length : null;
   if (removedRows === null) {
     await auditUnlink('salesnav_member.unlink_unknown', { transport: 'rpa' });
-    return res.status(200).json({ ...done, unlinked: 'unknown' });
+    return res.status(200).json({ ...done, unlinked: 'unknown', grants_revoked: grantsRevoked });
   }
-  if (removedRows === 0) return res.status(200).json({ ...done, unlinked: false });
+  if (removedRows === 0) return res.status(200).json({ ...done, unlinked: false, grants_revoked: grantsRevoked });
   await auditUnlink('salesnav_member.unlinked', { transport: 'rpa' });
-  // 080 NB-1 (ii): the unlinked owner's unrevoked usage grants of this member are revoked (history kept, audited) -
-  // ONLY through the 080 RPC revoke_salesnav_usage_grants (org-bound, sets revoked_* only WHERE revoked_at IS NULL;
-  // service_role has SELECT only on the table, so un-revoking is impossible). Usability never depends on this write -
-  // salesnav_usage_grant_usable() already requires the owner's live binding - so a failure never undoes the unlink.
-  // G Q1 / N-1: refused -> 'unavailable' (logged); no answer -> 'unknown' (audited).
-  let grantsRevoked: number | 'unavailable' | 'unknown';
-  let g: unknown;
-  try {
-    g = await (deps.rpc ?? ownedDbRpc)('revoke_salesnav_usage_grants', {
-      p_organization_id: org, p_member_id: member, p_owner_user_id: requested, p_grant_id: null, p_actor: caller, p_reason: 'owner_unlinked',
-    });
-  } catch { g = undefined; }
-  const gKind = answerKind(g);
-  const gData = (g as { data?: unknown } | undefined)?.data;
-  grantsRevoked = gKind === 'refused' ? 'unavailable'
-    : gKind === 'lost' ? 'unknown'
-    : typeof gData === 'number' && Number.isInteger(gData) && gData >= 0 ? gData : 'unknown';
-  if (grantsRevoked === 'unavailable') {
-    console.warn('[salesnav] unlink: usage-grant revoke refused', { organization_id: org, member_id: member, target_user_id: requested });
-  } else if (grantsRevoked === 'unknown') {
-    await auditUnlink('salesnav_usage_grant.revoke_unknown', { owner_user_id: requested, reason: 'owner_unlinked' });
-  } else if (grantsRevoked > 0) {
-    await auditUnlink('salesnav_usage_grant.revoked', { owner_user_id: requested, count: grantsRevoked, reason: 'owner_unlinked' });
-  }
   const owner = await releaseMemberOwner(org, member, { table, ...(deps.rpc ? { rpc: deps.rpc } : {}) });
   if (owner === 'released') {
     await auditUnlink('salesnav_member.owner_released', { reason: 'unlink' });

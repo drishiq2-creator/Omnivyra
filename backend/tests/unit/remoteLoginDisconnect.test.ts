@@ -54,6 +54,7 @@ function mockFrom(table: string) {
   const q: any = {
     select() { return q; },
     eq(k: string, v: unknown) { filters.push((r) => r[k] === v); return q; },
+    neq(k: string, v: unknown) { filters.push((r) => r[k] !== v); return q; },
     gte(k: string, v: string) { filters.push((r) => r[k] != null && String(r[k]) >= v); return q; },
     limit(n: number) { limitN = n; return q; },
     is(k: string, v: unknown) { filters.push((r) => (r[k] ?? null) === v); return q; },
@@ -497,7 +498,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(res.statusCode).toBe(503);
     expect(res.body).toMatchObject({ error: 'UNLINK_NOT_DONE', live_revoke_requested: true, stored: 'revoked' });
     expect(rpaBinding()).toBeDefined();
-    expect(rpcCalls).toEqual([]);
+    expect(rpcCalls.filter((c) => c.fn === 'salesnav_release_member_owner')).toEqual([]);
     expect(audits('salesnav_member.unlinked')).toEqual([]);
   });
 
@@ -552,7 +553,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
       (fn === 'revoke_salesnav_usage_grants' ? { data: null, error: { code: 'PGRST202' }, status: 404 } : fakeRelease(fn, args));
     const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: revokeFails });
     expect(res.statusCode).toBe(200);
-    expect(res.body).toMatchObject({ unlinked: true, owner: 'released', grants_revoked: 'unavailable' });
+    expect(res.body).toMatchObject({ unlinked: true, owner: 'released', grants_revoked: 'not_applied' });
     expect(rpaBinding()).toBeUndefined();
     expect(audits('salesnav_usage_grant.revoked')).toEqual([]);
   });
@@ -563,7 +564,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     return q;
   };
 
-  it('G N-2: the unlink DELETE response is LOST -> 200 unlinked:"unknown", audited unlink_unknown; NO revoke, NO release, NOT "not done"', async () => {
+  it('G N-2: the unlink DELETE response is LOST -> 200 unlinked:"unknown", audited unlink_unknown; NO release, NOT "not done" (the revoke ran first - 080 NB-3)', async () => {
     seed();
     const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG,
       { rpc: fakeRelease, table: deleteAnswering(async () => { throw new Error('socket hang up'); }) });
@@ -572,7 +573,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(res.body.error).toBeUndefined();
     expect(audits('salesnav_member.unlink_unknown')).toHaveLength(1);
     expect(audits('salesnav_member.unlinked')).toEqual([]);
-    expect(rpcCalls).toEqual([]);
+    expect(rpcCalls.filter((c) => c.fn === 'salesnav_release_member_owner')).toEqual([]);
   });
 
   it('G N-2: the DELETE removes 0 rows (the binding went meanwhile) -> unlinked:false, NO unlinked audit, no revoke/release', async () => {
@@ -583,7 +584,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(res.body).toMatchObject({ unlinked: false });
     expect(audits('salesnav_member.unlinked')).toEqual([]);
     expect(audits('salesnav_member.unlink_unknown')).toEqual([]);
-    expect(rpcCalls).toEqual([]);
+    expect(rpcCalls.filter((c) => c.fn === 'salesnav_release_member_owner')).toEqual([]);
   });
 
   it('G N-1 (M3 pin): the owner release THROWS -> owner:"unknown" + audit owner_release_unknown (a throw is never "released" nor "kept")', async () => {
@@ -600,26 +601,84 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(audits('salesnav_member.owner_released')).toEqual([]);
   });
 
-  it('G N-1 / Q1: the grants revoke is LOST -> grants_revoked:"unknown" + audit revoke_unknown; REFUSED -> "unavailable" + logged', async () => {
+  it('080 NB-3 RED-FIRST: the consents are revoked BEFORE the binding is removed (revoke, then delete, then release)', async () => {
     seed();
-    const revokeThrows = async (fn: string, args: Record<string, unknown>) => {
-      if (fn === 'revoke_salesnav_usage_grants') throw new Error('lost');
+    const order: string[] = [];
+    const tracking = (n: string) => {
+      const q = mockFrom(n);
+      if (n === 'salesnav_member_bindings') { const d = q.delete; q.delete = (...a: unknown[]) => { order.push('delete_binding'); return d(...a); }; }
+      return q;
+    };
+    const rpc = async (fn: string, args: Record<string, unknown>) => { order.push(fn); return fakeRelease(fn, args); };
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc, table: tracking });
+    expect(res.statusCode).toBe(200);
+    expect(order).toEqual(['revoke_salesnav_usage_grants', 'delete_binding', 'salesnav_release_member_owner']);
+  });
+
+  it('080 NB-3 RED-FIRST: the revoke answer is LOST -> 503 UNLINK_NOT_DONE, the binding KEPT, audited revoke_unknown, no release', async () => {
+    seed();
+    const revokeLost = async (fn: string, args: Record<string, unknown>) => {
+      if (fn === 'revoke_salesnav_usage_grants') { rpcCalls.push({ fn, ...args }); throw new Error('lost'); }
       return fakeRelease(fn, args);
     };
-    const lost = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: revokeThrows });
-    expect(lost.body).toMatchObject({ unlinked: true, grants_revoked: 'unknown' });
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: revokeLost });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'UNLINK_NOT_DONE', grants_revoked: 'unknown', live_revoke_requested: true });
+    expect(rpaBinding()).toBeDefined();
     expect(audits('salesnav_usage_grant.revoke_unknown')).toHaveLength(1);
-    // refused: a coded error with an HTTP status
-    mockTables.rpa_sessions = []; mockTables.salesnav_member_bindings = []; mockTables.audit_events = [];
-    mockTables.salesnav_member_owner = [ORG_OWNER()];
+    expect(audits('salesnav_member.unlinked')).toEqual([]);
+    expect(rpcCalls.filter((c) => c.fn === 'salesnav_release_member_owner')).toEqual([]);
+  });
+
+  it('080 NB-3 RED-FIRST: the revoke REFUSED (080 applied, e.g. 42501) -> 503 UNLINK_NOT_DONE, the binding KEPT, logged; CONTROL: function MISSING (080 absent) -> proceeds, not_applied', async () => {
     seed();
     const warn = jest.spyOn(console, 'warn');
-    const revokeRefused = async (fn: string, args: Record<string, unknown>) =>
+    const refused = async (fn: string, args: Record<string, unknown>) =>
+      (fn === 'revoke_salesnav_usage_grants' ? { data: null, error: { code: '42501' }, status: 403 } : fakeRelease(fn, args));
+    const r1 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: refused });
+    expect(r1.statusCode).toBe(503);
+    expect(r1.body).toMatchObject({ error: 'UNLINK_NOT_DONE', grants_revoked: 'refused' });
+    expect(rpaBinding()).toBeDefined();
+    expect(warn).toHaveBeenCalledWith('[salesnav] unlink: usage-grant revoke refused - binding kept', expect.objectContaining({ member_id: M }));
+    const missing = async (fn: string, args: Record<string, unknown>) =>
       (fn === 'revoke_salesnav_usage_grants' ? { data: null, error: { code: 'PGRST202' }, status: 404 } : fakeRelease(fn, args));
-    const refused = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: revokeRefused });
-    expect(refused.body).toMatchObject({ unlinked: true, grants_revoked: 'unavailable' });
-    expect(warn).toHaveBeenCalledWith('[salesnav] unlink: usage-grant revoke refused', expect.objectContaining({ member_id: M }));
-    expect(audits('salesnav_usage_grant.revoke_unknown')).toEqual([]);
+    const r2 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: missing });
+    expect(r2.statusCode).toBe(200);
+    expect(r2.body).toMatchObject({ unlinked: true, grants_revoked: 'not_applied' });
+    expect(rpaBinding()).toBeUndefined();
+  });
+
+  it('080 NB-3: the target keeps its EXTENSION binding of the member -> its consents are NOT revoked (kept_other_binding); the rpa binding is removed; the owner stays (in_use)', async () => {
+    seed();
+    mockTables.salesnav_member_bindings.push({ organization_id: ORG, user_id: OWNER, transport: 'extension', member_id: M });
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: true, grants_revoked: 'kept_other_binding', owner: 'in_use' });
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toEqual([]);
+    expect(rpaBinding()).toBeUndefined();
+    expect(mockTables.salesnav_member_bindings).toEqual([{ organization_id: ORG, user_id: OWNER, transport: 'extension', member_id: M }]);
+  });
+
+  it('080 NB-3: ANOTHER user\'s extension binding of the member does not stop the target\'s consents being revoked (only the TARGET\'s other bindings count)', async () => {
+    seed();
+    mockTables.salesnav_member_bindings.push({ organization_id: ORG, user_id: OTHER, transport: 'extension', member_id: M });
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(res.statusCode).toBe(200);
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(1);
+  });
+
+  it('080 NB-3: the other-binding read FAILS -> 503 STORE_UNREADABLE, nothing revoked, nothing removed', async () => {
+    seed();
+    const failingRead = (n: string) => {
+      const q = mockFrom(n);
+      if (n === 'salesnav_member_bindings') q.neq = () => { const c: any = { limit: async () => ({ data: null, error: { code: '57014' }, status: 500 }) }; return c; };
+      return q;
+    };
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease, table: failingRead });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'STORE_UNREADABLE' });
+    expect(rpaBinding()).toBeDefined();
+    expect(rpcCalls).toEqual([]);
   });
 
   it('G N-6 (M4 pin): a NON-admin naming another user who holds a binding but NO session rows -> 403 at the role guard; nothing signalled, nothing removed', async () => {

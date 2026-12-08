@@ -173,6 +173,11 @@ export function answerKind(r: unknown): 'answered' | 'refused' | 'lost' {
   return code && status > 0 ? 'refused' : 'lost';
 }
 
+/** 080 NB-3: the database answered "no such function" (PGRST202 / 42883) - e.g. 080 not applied yet. */
+export function rpcFunctionMissing(r: unknown): boolean {
+  return functionMissing(r as DbResult);
+}
+
 export async function releaseMemberOwner(organizationId: string, member: string, deps: SalesNavStoreDeps = {}): Promise<OwnerReleaseOutcome> {
   let r: unknown;
   try {
