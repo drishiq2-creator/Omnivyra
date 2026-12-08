@@ -23,6 +23,7 @@ import type {
   PlatformAggregate,
 } from './capabilityAggregationService';
 import { LISTENING_SCOPE_REQUIREMENTS } from './capabilityAggregationService';
+import { normaliseStoredScopes } from '../auth/oauthScopePersistence';
 
 export const HEALTH_FINDING_CODES = [
   'consent_stale',
@@ -102,7 +103,9 @@ function findingsForPlatform(p: PlatformAggregate): HealthFinding[] {
   const listenRow = p.capabilities.find((c) => c.capability === 'listen');
   if (listenRow?.enabled && p.is_connected) {
     const required = LISTENING_SCOPE_REQUIREMENTS[p.platform] ?? [];
-    const missing = required.filter((s) => !p.granted_scopes.includes(s));
+    // G N-2: normalised on read (the aggregate may be a cached one built before the fix).
+    const granted = normaliseStoredScopes(p.granted_scopes);
+    const missing = required.filter((s) => !granted.includes(s));
     if (missing.length > 0) {
       out.push({
         code: 'revoked_scope_warning',

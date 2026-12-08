@@ -10,8 +10,8 @@
  * same reads the setup checklist uses (the extension's own status, the page's GET /api/salesnav/setup answer, the
  * TPIG governance read). Read-only: nothing here accepts, pairs, revokes or enables anything.
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { probeProductWithRetry, requestProductExtensionStatus, type ProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import { type GovernanceLoad, loadGovernance } from '../onboarding/onboardingClient';
 import { buildOnboardingSteps, type SetupState, submissionEnabled } from '../onboarding/onboardingSteps';
 import type { SalesNavAccountReadinessSignal } from '../onboarding/readinessTypes';
@@ -31,24 +31,36 @@ export interface SalesNavReadinessSummaryProps {
   onRefreshSetup?: () => Promise<void> | void;
   /** Tests only. */
   probe?: (product: 'salesnav') => Promise<ProductExtensionStatus>;
+  /** Tests only: the bounded re-read schedule (defaults to the bridge's). */
+  retryDelaysMs?: readonly number[];
 }
 
 export default function SalesNavReadinessSummary({
   companyId, setupState, accountSignal, isCompanyAdmin = false, currentUserId = null, onSubmissionChange, onRefreshSetup,
-  probe = requestProductExtensionStatus,
+  probe = requestProductExtensionStatus, retryDelaysMs,
 }: SalesNavReadinessSummaryProps) {
   const [ext, setExt] = useState<ProductExtensionStatus | null>(null);
   const [gov, setGov] = useState<GovernanceLoad>({ state: { surface: 'loading' }, authorityDeclaration: null });
   const [checking, setChecking] = useState(false);
 
+  // G review of ffed85885 (6): the extension is read on the bridge's bounded re-read schedule (probeProductWithRetry),
+  // so a pending / not-yet-listening answer is re-read instead of staying "Still being checked" until Check again.
+  // Only the newest read may update.
+  const extSeq = useRef(0);
   const refresh = useCallback(async (refreshPage: boolean) => {
+    const seq = ++extSeq.current;
+    const show = (s: ProductExtensionStatus) => { if (seq === extSeq.current) setExt(s); };
     setExt(null);
     await Promise.all([
-      (async () => { try { setExt(await probe('salesnav')); } catch { setExt({ detected: false }); } })(),
+      (async () => {
+        // the final answer is shown from the return value too (probeProductWithRetry already shows it; a page-level test
+        // double of the bridge returns it without calling onUpdate)
+        try { show(await probeProductWithRetry(probe, 'salesnav', null, show, retryDelaysMs)); } catch { show({ detected: false }); }
+      })(),
       (async () => { setGov(await loadGovernance(companyId)); })(),
       refreshPage && onRefreshSetup ? Promise.resolve(onRefreshSetup()) : Promise.resolve(),
     ]);
-  }, [companyId, probe, onRefreshSetup]);
+  }, [companyId, probe, onRefreshSetup, retryDelaysMs]);
   // mount (and company change) only: the page already read /setup
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { void refresh(false); }, [companyId]);

@@ -68,6 +68,16 @@ type ExtensionTokenPayload = {
 // extension is installed at all.
 const RESPONSE_TIMEOUT_MS = 5000;
 const AUTH_RESPONSE_TIMEOUT_MS = 15000;
+/**
+ * 2026-12-07 (1C): how long a PRODUCT pairing (the Sales Navigator page) waits for the claim-code result. The worker's
+ * worst case is longer than the legacy 15 s: its POST /api/extension/redeem fetch has no client timeout (bounded only
+ * by the server function, ~10-15 s on a cold start), then acceptServerIssuedSession validates the new session (up to
+ * 15 s), plus the run-tab sweep and storage writes. 15 + 15 + margin => 45 s. A wait that still runs out is NOT an
+ * error: it resolves as PAIR_UNCONFIRMED and the page reads the extension to learn what happened.
+ */
+export const PRODUCT_PAIR_RESPONSE_TIMEOUT_MS = 45000;
+/** The claim-code result that never arrived within the wait: the pairing may still complete in the extension. */
+export const PAIR_UNCONFIRMED = 'PAIR_UNCONFIRMED';
 const PLATFORM_SYNC_TIMEOUT_MS = 15000;
 const PLATFORM_ACTION_TIMEOUT_MS = 45000;
 
@@ -161,10 +171,10 @@ async function authenticateExtensionToken(_payload: ExtensionTokenPayload) {
   };
 }
 
-async function redeemWithClaimCode(claimCode: string, product?: ExtensionProduct) {
+async function redeemWithClaimCode(claimCode: string, product?: ExtensionProduct, timeoutMs: number = AUTH_RESPONSE_TIMEOUT_MS) {
   const responsePromise = waitForWindowMessage<ClaimCodeResult>(
     'OMNIVYRA_CLAIM_CODE_RESULT',
-    AUTH_RESPONSE_TIMEOUT_MS,
+    timeoutMs,
     product,
   );
   window.postMessage(buildClaimCodeMessage(claimCode, product), window.location.origin);
@@ -175,7 +185,11 @@ async function redeemWithClaimCode(claimCode: string, product?: ExtensionProduct
 export type ProductExtensionStatus =
   | { detected: false }
   /** I-2: the extension answered but could not report its state (e.g. its background worker failed): never "not signed in". */
-  | { detected: true; readable: false }
+  /**
+   * 2026-12-07 (1A): pending = the worker is still restoring its stored session (RC7 auth.pending). Not a sign-in state:
+   * never "not signed in", never a session; it is re-read (isSettledProductStatus) and shown as "Checking".
+   */
+  | { detected: true; readable: false; pending?: true }
   | {
     detected: true;
     readable: true;
@@ -201,6 +215,22 @@ export async function requestProductExtensionStatus(product: ExtensionProduct, t
   try { s = await responsePromise; } catch { return { detected: false }; }
   // I-2: the bridge answers { success: false, message } when the worker could not answer - that is not a state
   if (!s || (s as { success?: unknown }).success !== true) return { detected: true, readable: false };
+  const signedOut = s?.signedOut && typeof s.signedOut === 'object' ? s.signedOut : null;
+  // 1A (the engagement path's classifyBridgeRead rule): a pending answer is not a sign-in state - unless the extension
+  // recorded WHY it stopped (a definite sign-out reason is believed). Fail-closed: a pending answer is never a session,
+  // whatever isAuthenticated it carries.
+  // RC8.4 also puts `pending` at the reply's top level (GET_EXTENSION_STATUS); either one means "not a state yet"
+  if (s?.auth?.pending === true || (s as { pending?: unknown }).pending === true) {
+    if (!signedOut?.code) return { detected: true, readable: false, pending: true };
+    return {
+      detected: true,
+      readable: true,
+      version: typeof s?.version === 'string' ? s.version : null,
+      runtimeId: typeof s?.runtimeId === 'string' ? s.runtimeId : null,
+      auth: { isAuthenticated: false, orgId: null, userId: null },
+      signedOut,
+    };
+  }
   return {
     detected: true,
     readable: true,
@@ -211,7 +241,7 @@ export async function requestProductExtensionStatus(product: ExtensionProduct, t
       orgId: typeof s?.auth?.orgId === 'string' ? s.auth.orgId : null,
       userId: typeof s?.auth?.userId === 'string' ? s.auth.userId : null,
     },
-    signedOut: s?.signedOut && typeof s.signedOut === 'object' ? s.signedOut : null,
+    signedOut,
   };
 }
 
@@ -223,6 +253,26 @@ export async function requestProductExtensionStatus(product: ExtensionProduct, t
 export async function pairExtensionWithClaimCode(organizationId: string, product?: ExtensionProduct) {
   const claimCode = await fetchClaimCode(organizationId);
   return redeemWithClaimCode(claimCode, product);
+}
+
+/**
+ * 2026-12-07 (1C): pair ONE product's extension (the Sales Navigator page). Unlike pairExtensionWithClaimCode (the
+ * engagement path, unchanged: 15 s, throws on timeout) it waits PRODUCT_PAIR_RESPONSE_TIMEOUT_MS and a wait that runs
+ * out RESOLVES { success:false, code: PAIR_UNCONFIRMED } - the worker may still finish the redeem, so the caller reads
+ * the extension's status to learn the outcome (nothing here treats an unconfirmed pairing as signed in). A claim-code
+ * (bootstrap) failure still throws: nothing was sent to the extension.
+ */
+export async function pairProductExtension(
+  organizationId: string,
+  product?: ExtensionProduct,
+  timeoutMs: number = PRODUCT_PAIR_RESPONSE_TIMEOUT_MS,
+): Promise<ClaimCodeResult> {
+  const claimCode = await fetchClaimCode(organizationId);
+  try {
+    return await redeemWithClaimCode(claimCode, product, timeoutMs);
+  } catch {
+    return { success: false, code: PAIR_UNCONFIRMED, message: 'The extension did not confirm the sign-in in time.' };
+  }
 }
 
 async function fetchClaimCode(organizationId: string) {
@@ -583,12 +633,13 @@ export function useExtensionBridge(configuredPlatforms: string[], testOptions?: 
 /**
  * UAT-01 / UAT-09 for ONE product's status (the Sales Navigator readiness page): is this answer settled?
  *   - not detected, or detected but unreadable: no (the bridge may not be listening yet / the worker is waking);
+ *   - pending (the worker is restoring its stored session - 2026-12-07 1A): no;
  *   - signed out with no reason right after it was signed in here (same runtime): no (a woken worker answers
  *     "signed out" until its stored session is restored);
  *   - anything else: yes.
  */
 export function isSettledProductStatus(s: ProductExtensionStatus, previous: ProductExtensionStatus | null): boolean {
-  if (!s.detected || !s.readable) return false;
+  if (!s.detected || !s.readable) return false;   // includes pending (readable: false)
   if (s.auth.isAuthenticated) return true;
   if (s.signedOut?.code) return true;
   const was = previous && previous.detected && previous.readable ? previous : null;
@@ -596,9 +647,28 @@ export function isSettledProductStatus(s: ProductExtensionStatus, previous: Prod
 }
 
 /**
+ * G review of ffed85885 (BLOCKING 1): a readable "signed out" whose recorded reason is dated AFTER `sinceMs`. The
+ * extension keeps its last sign-out reason ({ code, at: Date.now() }, same machine clock) until a session is VERIFIED,
+ * so during a pairing an older reason is stale. A missing or unparseable `at` is NOT after anything.
+ *
+ * Known cost (G review of 3204fcaed, d): a GENUINE revocation whose reply carries no `at` is not recognised during a
+ * watched sign-in, so the page shows "Checking" for up to PAIR_WATCH_MS (180 s, useSalesNavExtensionAuth) before
+ * today's rule shows it as signed out. That fails closed (a pending / checking answer is never a session), and RC8.4
+ * writes `at` on every sign-out (core/authBridge.js:916), so only an extension that omits it is affected.
+ */
+export function isSignOutSince(s: ProductExtensionStatus | null, sinceMs: number): boolean {
+  if (!s || !s.detected || !s.readable || s.auth.isAuthenticated || !s.signedOut?.code) return false;
+  const at = s.signedOut.at;
+  return typeof at === 'number' && Number.isFinite(at) && at > sinceMs;
+}
+
+/**
  * Probe one product with the bounded re-read schedule. `onUpdate` receives every answer that may be shown (the first
  * one always; later ones only when nothing settled was shown before), so the page never waits ~30 s on a spinner.
  * Returns the final answer.
+ *
+ * `settled` (2026-12-07 1B/1C) replaces the default rule: after a pairing the caller passes "this company's session is
+ * reported" with PAIR_CONFIRM_DELAYS_MS, so a "not signed in, no reason" read inside that window is not final.
  */
 export async function probeProductWithRetry(
   probe: (product: ExtensionProduct) => Promise<ProductExtensionStatus>,
@@ -607,12 +677,13 @@ export async function probeProductWithRetry(
   onUpdate: (s: ProductExtensionStatus) => void,
   delays: readonly number[] = BRIDGE_RETRY_DELAYS_MS,
   sleep: (ms: number) => Promise<void> = realSleep,
+  settled: (s: ProductExtensionStatus, previous: ProductExtensionStatus | null) => boolean = isSettledProductStatus,
 ): Promise<ProductExtensionStatus> {
   let last: ProductExtensionStatus = { detected: false };
   for (let attempt = 0; attempt <= delays.length; attempt += 1) {
     if (attempt > 0) await sleep(delays[attempt - 1]);
     try { last = await probe(product); } catch { last = { detected: false }; }
-    if (isSettledProductStatus(last, previous)) { onUpdate(last); return last; }
+    if (settled(last, previous)) { onUpdate(last); return last; }
     // nothing was found before: show this answer now and keep looking. A state found before (e.g. signed in) is
     // not replaced by an unsettled answer until it is confirmed or the re-reads end.
     if (!previous || !previous.detected) onUpdate(last);

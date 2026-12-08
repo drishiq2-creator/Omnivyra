@@ -11,15 +11,13 @@
  * behaviour kept).
  */
 import React from 'react';
-import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
 jest.mock('@/lib/apiFetch', () => ({ apiFetch: jest.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })) }));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const assist = require('../../../hooks/useBrowserAssist');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { LinkedInOperationsPanel } = require('../../../components/engagement/LinkedInOperationsPanel');
 
 const COMPANY = '11111111-2222-4333-8444-555555555555';
 const OTHER = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -128,23 +126,5 @@ describe('user actions refuse to start on another company\'s session (and say wh
   });
 });
 
-describe('LinkedInOperationsPanel: Run browser assist is disabled for another company\'s session', () => {
-  const base = {
-    loading: false, syncing: false, surfaceActionBusy: null, error: null, surfaceActionStatus: null, overview: null,
-    lastSyncResult: null, extensionAuthenticated: false, browserAssistAvailable: true, browserTabOpen: true,
-    browserMessagingTabOpen: true, browserFeedTabOpen: false, browserSalesNavigatorTabOpen: true, browserRecruiterTabOpen: false,
-    onRefresh: jest.fn(), onSyncNow: jest.fn(async () => undefined), onRunBrowserAssist: jest.fn(async () => undefined),
-    onCaptureSalesNavigator: jest.fn(async () => undefined), onCaptureRecruiter: null,
-  };
-  it('other company -> Run and Capture disabled, and the pill says so', () => {
-    render(<LinkedInOperationsPanel {...base} extensionSignedInForOtherCompany />);
-    expect(screen.getByRole('button', { name: 'Run browser assist' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Capture Sales Navigator' })).toBeDisabled();
-    expect(screen.getByText('Extension signed in for another company')).toBeInTheDocument();
-  });
-  it('CONTROL: this company -> Run enabled', () => {
-    render(<LinkedInOperationsPanel {...base} extensionAuthenticated />);
-    expect(screen.getByRole('button', { name: 'Run browser assist' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Capture Sales Navigator' })).toBeEnabled();
-  });
-});
+// C10 (Engagement redesign): LinkedInOperationsPanel was deleted (no importer after C8). Its "Run / Capture disabled
+// for another company's session" pin moved, with its control, to engagementPlatformSettingsC4C7 (the settings page).

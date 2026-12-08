@@ -117,7 +117,7 @@ export const CRON_JOBS: { key: string; label: string; defaultIntervalMin: number
   { key: 'campaignHealthEvaluation',   label: 'Campaign Health Evaluation',   defaultIntervalMin: 1440  },
   { key: 'dailyIntelligence',          label: 'Daily Intelligence',           defaultIntervalMin: 1440  },
   { key: 'intelligenceEventCleanup',   label: 'Intelligence Event Cleanup',   defaultIntervalMin: 1440  },
-  { key: 'connectorTokenRefresh',      label: 'Connector Token Refresh',      defaultIntervalMin: 360   },
+  { key: 'socialAccountTokenRefresh',  label: 'Social Account Token Refresh', defaultIntervalMin: 10    },
   { key: 'leadThreadQueueCleanup',     label: 'Lead Thread Queue Cleanup',    defaultIntervalMin: 10    },
   { key: 'engagementSignalArchive',    label: 'Engagement Signal Archive',    defaultIntervalMin: 1440  },
   { key: 'opportunitySlots',           label: 'Opportunity Slots',            defaultIntervalMin: 1440  },

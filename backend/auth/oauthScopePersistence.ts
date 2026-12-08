@@ -23,7 +23,8 @@ function parseScopes(raw: string | string[] | null | undefined, delimiter: RegEx
  * Normalise the granted-scopes value returned by an OAuth provider into a
  * canonical string[] suitable for storage and snapshotting in consent_records.
  *
- * - LinkedIn / X / Reddit: space-separated string.
+ * - X / Reddit: space-separated string.
+ * - LinkedIn: comma-separated on the token response (E-9) - use 'comma_or_space'.
  * - Meta (Facebook / Instagram / Threads): comma-separated `scope` string.
  *
  * The OAuth callback is responsible for picking the right shape and passing
@@ -31,8 +32,13 @@ function parseScopes(raw: string | string[] | null | undefined, delimiter: RegEx
  */
 export function normaliseScopes(
   raw: string | string[] | null | undefined,
-  shape: 'space' | 'comma' | 'array',
+  shape: 'space' | 'comma' | 'array' | 'comma_or_space',
 ): string[] {
+  if (shape === 'comma_or_space') {
+    // E-9: LinkedIn's token response returns the granted set COMMA-separated ("r_liteprofile,w_member_social"),
+    // while its docs and the requested set are space-separated. Accept both; trim, drop empties, dedupe (first wins).
+    return [...new Set(parseScopes(raw, /[\s,]+/))];
+  }
   if (shape === 'array') {
     return Array.isArray(raw) ? parseScopes(raw, /\s+/) : parseScopes(raw, /\s+/);
   }
@@ -40,6 +46,21 @@ export function normaliseScopes(
     return parseScopes(raw, /\s+/);
   }
   return parseScopes(raw, /,\s*/);
+}
+
+/**
+ * G N-2 (E-9 follow-up): the ONE reader-side normaliser for a STORED granted-scopes value
+ * (social_accounts.granted_scopes, or an aggregate built from it). Rows written before E-9 hold several scopes in one
+ * element (['r_liteprofile w_member_social'] / ['r_liteprofile,w_member_social']) and a value may arrive as a plain
+ * string ('a,b c'): every element is split on commas and/or whitespace (the E-9 'comma_or_space' shape), trimmed,
+ * empties dropped. Anything that is neither an array nor a string reads as no scopes. Every granted_scopes reader uses it.
+ */
+export function normaliseStoredScopes(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return normaliseScopes(raw.filter((s): s is string => typeof s === 'string').join(' '), 'comma_or_space');
+  }
+  if (typeof raw === 'string') return normaliseScopes(raw, 'comma_or_space');
+  return [];
 }
 
 export function computeScopeVersionHash(scopes: string[]): string {
