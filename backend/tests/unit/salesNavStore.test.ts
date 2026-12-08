@@ -118,6 +118,25 @@ describe('bindSalesNavMember: one company per member, one member per (company, u
     }
   });
 
+  // G NB-1 (MAK1/MAK2 pins): 'refused' needs BOTH a code AND an HTTP status. A code without a status (a client abort:
+  // ECONNRESET, status 0) and a status without a code (a proxy's 502 page) are LOST answers - the write may have happened.
+  it('G NB-1: answerKind - a coded error with status 0 is LOST; an uncoded error with a 5xx status is LOST; CONTROLS: coded + status -> refused, no error -> answered', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { answerKind } = require('../../services/salesNav/store');
+    const cases: Array<[string, unknown, string]> = [
+      ['coded, status 0 (client abort)', { data: null, error: { code: 'ECONNRESET', message: 'aborted' }, status: 0 }, 'lost'],
+      ['coded, no status at all', { data: null, error: { code: '42501' } }, 'lost'],
+      ['uncoded, 502 (proxy page)', { data: null, error: { message: '<html>bad gateway</html>' }, status: 502 }, 'lost'],
+      ['empty code, 503', { data: null, error: { code: '', message: 'unavailable' }, status: 503 }, 'lost'],
+      ['nothing', undefined, 'lost'],
+      ['CONTROL coded + 403', { data: null, error: { code: '42501' }, status: 403 }, 'refused'],
+      ['CONTROL coded + 404 (missing function)', { data: null, error: { code: 'PGRST202' }, status: 404 }, 'refused'],
+      ['CONTROL coded + 500', { data: null, error: { code: '57014' }, status: 500 }, 'refused'],
+      ['CONTROL no error', { data: 1, error: null, status: 200 }, 'answered'],
+    ];
+    for (const [name, r, want] of cases) expect([name, answerKind(r)]).toEqual([name, want]);
+  });
+
   it('G N-1: an unconfirmed give-back is LOGGED (never silent); CONTROL: a released give-back logs nothing', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
