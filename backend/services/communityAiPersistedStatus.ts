@@ -156,6 +156,13 @@ export function classifyResultCertainty(result: ResultLike | null | undefined): 
   const platformId = (result as { platform_id?: unknown }).platform_id;
   if (response && typeof response === 'object' && (response as { persist_error?: unknown }).persist_error
       && typeof platformId === 'string' && platformId.length > 0) return 'outcome_unknown';
+  if (status === 'failed' && hasProviderMessageId(result as Record<string, unknown>)) {
+    // G N-3 (PL-202 mirror, in memory): a provider message id is the provider's own receipt of a send. A 'failed'
+    // result carrying one (result.platform_id or result.response.platform_id - runApiExecution keeps the connector
+    // reply under response) may have reached the recipient: never confirmed_not_sent, so the executor's API->browser
+    // fallback (mayAutoResend) can never re-send it.
+    return 'outcome_unknown';
+  }
   if (status === 'failed' || status === 'blocked' || status === 'skipped') return 'confirmed_not_sent';
   return 'outcome_unknown';
 }

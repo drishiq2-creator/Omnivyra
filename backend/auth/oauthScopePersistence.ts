@@ -48,6 +48,21 @@ export function normaliseScopes(
   return parseScopes(raw, /,\s*/);
 }
 
+/**
+ * G N-2 (E-9 follow-up): the ONE reader-side normaliser for a STORED granted-scopes value
+ * (social_accounts.granted_scopes, or an aggregate built from it). Rows written before E-9 hold several scopes in one
+ * element (['r_liteprofile w_member_social'] / ['r_liteprofile,w_member_social']) and a value may arrive as a plain
+ * string ('a,b c'): every element is split on commas and/or whitespace (the E-9 'comma_or_space' shape), trimmed,
+ * empties dropped. Anything that is neither an array nor a string reads as no scopes. Every granted_scopes reader uses it.
+ */
+export function normaliseStoredScopes(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return normaliseScopes(raw.filter((s): s is string => typeof s === 'string').join(' '), 'comma_or_space');
+  }
+  if (typeof raw === 'string') return normaliseScopes(raw, 'comma_or_space');
+  return [];
+}
+
 export function computeScopeVersionHash(scopes: string[]): string {
   const sorted = [...new Set(scopes.map((s) => s.trim()).filter(Boolean))].sort();
   return createHash('sha256').update(sorted.join('\n')).digest('hex').slice(0, 24);

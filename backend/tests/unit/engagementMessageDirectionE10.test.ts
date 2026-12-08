@@ -15,7 +15,12 @@
  * The table is an in-memory fake that emulates the column default and upsert's merge-on-conflict.
  */
 type Row = Record<string, any>;
-const db: { engagement_messages: Row[]; writes: Array<{ op: string; table: string; payload: unknown }> } = { engagement_messages: [], writes: [] };
+const db: {
+  engagement_messages: Row[];
+  writes: Array<{ op: string; table: string; payload: unknown }>;
+  /** G N-1: runs right after an upsert has answered (a concurrent writer acting inside the race window). */
+  afterUpsert: (() => void) | null;
+} = { engagement_messages: [], writes: [], afterUpsert: null };
 let nextId = 1;
 
 function table(name: string) {
@@ -29,10 +34,14 @@ function table(name: string) {
     if (op === 'upsert' && payload) {
       db.writes.push({ op, table: name, payload: { ...payload } });
       const existing = db.engagement_messages.find((r) => conflictKeys.every((k) => r[k] === payload![k]));
-      if (existing) { Object.assign(existing, payload); return { data: { ...existing }, error: null }; }
-      const row: Row = { id: `m-${nextId++}`, direction: 'inbound', status: 'sent', ...payload }; // column defaults
-      db.engagement_messages.push(row);
-      return { data: { ...row }, error: null };
+      let answer: Row;
+      if (existing) { Object.assign(existing, payload); answer = { ...existing }; } else {
+        const row: Row = { id: `m-${nextId++}`, direction: 'inbound', status: 'sent', ...payload }; // column defaults
+        db.engagement_messages.push(row);
+        answer = { ...row };
+      }
+      if (db.afterUpsert) db.afterUpsert();
+      return { data: answer, error: null };
     }
     if (op === 'update' && payload) {
       db.writes.push({ op, table: name, payload: { ...payload } });
@@ -68,7 +77,7 @@ const base = {
   message_type: 'comment' as const, content: 'Great post',
 };
 
-beforeEach(() => { db.engagement_messages = []; db.writes = []; nextId = 1; });
+beforeEach(() => { db.engagement_messages = []; db.writes = []; db.afterUpsert = null; nextId = 1; });
 
 describe('E-10: insertMessage never leaves a social row at the non-canonical default direction', () => {
   it('a NEW LinkedIn message is stored as incoming (not the column default inbound)', async () => {
@@ -102,5 +111,34 @@ describe('E-10: insertMessage never leaves a social row at the non-canonical def
   it('CONTROL: WhatsApp keeps its own inbound/outbound vocabulary', async () => {
     await insertMessage({ ...base, platform: 'whatsapp', platform_message_id: 'wamid.1' });
     expect(db.engagement_messages[0].direction).toBe('inbound');
+  });
+
+  describe('G N-1: race - mark-self sets the row outgoing between the upsert and the normalising update', () => {
+    const markSelfInsideWindow = () => {
+      db.afterUpsert = () => {
+        const r = db.engagement_messages.find((x) => x.id === 'm-1');
+        if (r) r.direction = 'outgoing'; // mark-self / backfill-self-signals, committed after the upsert answered
+      };
+    };
+
+    it('scenario exists: the upsert answered inbound and the normalising update WAS issued after mark-self', async () => {
+      markSelfInsideWindow();
+      await insertMessage(base);
+      const ops = db.writes.map((w) => w.op);
+      expect(ops).toEqual(['upsert', 'update']);             // the update ran inside the window
+      expect(db.writes[1].payload).toEqual({ direction: 'incoming' });
+    });
+
+    it('the row STAYS outgoing (the update is conditional on direction = inbound)', async () => {
+      markSelfInsideWindow();
+      const id = await insertMessage(base);
+      expect(id).toBe('m-1');
+      expect(db.engagement_messages[0].direction).toBe('outgoing');
+    });
+
+    it('CONTROL: without the concurrent mark-self the same row is normalised to incoming', async () => {
+      await insertMessage(base);
+      expect(db.engagement_messages[0].direction).toBe('incoming');
+    });
   });
 });

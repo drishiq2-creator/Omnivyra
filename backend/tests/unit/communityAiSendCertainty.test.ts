@@ -79,6 +79,38 @@ describe('PL-202: a failed row carrying a provider message id is outcome_unknown
   });
 });
 
+describe('G N-3 (PL-202 mirror): an in-memory failed result carrying a provider message id is outcome_unknown', () => {
+  it('failed + platform_id -> outcome_unknown, mayAutoResend false', () => {
+    const r = { ok: false, status: 'failed', error: 'EXECUTION_FAILED', platform_id: 'urn:li:message:123' };
+    expect(classifyResultCertainty(r as any)).toBe('outcome_unknown');
+    expect(mayAutoResend(classifyResultCertainty(r as any))).toBe(false);
+  });
+
+  it('failed + response.platform_id (runApiExecution keeps the connector reply under response) -> outcome_unknown', () => {
+    const r = { ok: false, status: 'failed', error: 'X', response: { success: false, error: 'X', platform_id: 'msg-9' } };
+    expect(classifyResultCertainty(r as any)).toBe('outcome_unknown');
+  });
+
+  it('CONTROL: failed with no platform_id -> still confirmed_not_sent', () => {
+    expect(classifyResultCertainty({ ok: false, status: 'failed', error: 'LINKEDIN_RATE_LIMIT', response: { status: 429 } } as any)).toBe('confirmed_not_sent');
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['whitespace only', '   '],
+    ['null', null],
+    ['non-string', 123],
+  ])('CONTROL: failed + platform_id %s -> confirmed_not_sent', (_label, pid) => {
+    expect(classifyResultCertainty({ ok: false, status: 'failed', platform_id: pid } as any)).toBe('confirmed_not_sent');
+    expect(classifyResultCertainty({ ok: false, status: 'failed', response: { platform_id: pid } } as any)).toBe('confirmed_not_sent');
+  });
+
+  it('CONTROL: a blocked / skipped result is not affected by a platform_id (only failed is)', () => {
+    expect(classifyResultCertainty({ ok: false, status: 'blocked', platform_id: 'x' } as any)).toBe('confirmed_not_sent');
+    expect(classifyResultCertainty({ ok: false, status: 'skipped', reason: 'HUMAN_APPROVAL_REQUIRED', platform_id: 'x' } as any)).toBe('confirmed_not_sent');
+  });
+});
+
 describe('mayAutoResend: the single re-send rule', () => {
   it('only confirmed_not_sent may be re-attempted', () => {
     expect(mayAutoResend('confirmed_not_sent')).toBe(true);
