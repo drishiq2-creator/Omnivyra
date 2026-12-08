@@ -615,6 +615,33 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(order).toEqual(['revoke_salesnav_usage_grants', 'delete_binding', 'salesnav_release_member_owner']);
   });
 
+  it('G NB-2 (M5/M6 pin): the unlink\'s ONE binding DELETE carries EXACTLY (organization_id, user_id, transport rpa, member_id)', async () => {
+    seed();
+    const deletes: Array<{ table: string; filters: Array<[string, unknown]> }> = [];
+    const spy = (n: string) => {
+      const q = mockFrom(n);
+      const d = q.delete;
+      q.delete = (...a: unknown[]) => {
+        const rec = { table: n, filters: [] as Array<[string, unknown]> };
+        deletes.push(rec);
+        const inner = d(...a);
+        const e = inner.eq;
+        inner.eq = (c: string, v: unknown) => { rec.filters.push([c, v]); return e(c, v); };
+        for (const k of ['neq', 'in', 'is', 'gte', 'lt', 'gt', 'like', 'match', 'or']) {
+          if (typeof inner[k] === 'function') { const f = inner[k]; inner[k] = (...x: unknown[]) => { rec.filters.push([`${k}:${String(x[0])}`, x[1]]); return f(...x); }; }
+        }
+        return inner;
+      };
+      return q;
+    };
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease, table: spy });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: true });                          // the scenario: the DELETE ran and removed the row
+    expect(deletes.map((d) => d.table)).toEqual(['salesnav_member_bindings']);
+    expect(deletes[0].filters).toHaveLength(4);
+    expect(Object.fromEntries(deletes[0].filters)).toEqual({ organization_id: ORG, user_id: OWNER, transport: 'rpa', member_id: M });
+  });
+
   it('080 NB-3 RED-FIRST: the revoke answer is LOST -> 503 UNLINK_NOT_DONE, the binding KEPT, audited revoke_unknown, no release', async () => {
     seed();
     const revokeLost = async (fn: string, args: Record<string, unknown>) => {
