@@ -35,7 +35,8 @@ const mockSetToken = jest.fn(async (..._a: unknown[]) => {
   if (setTokenFailures > 0) { setTokenFailures -= 1; throw new Error('Failed to store token: row contains (ROTATED-REFRESH-SECRET)'); }
 });
 jest.mock('../../auth/tokenStore', () => ({
-  getToken: async () => null,
+  // NB-2: the refresh re-reads the token inside the lock; the DB holds the same expired token.
+  getToken: async () => ({ access_token: 'OLD-ACCESS', refresh_token: 'OLD-REFRESH', expires_at: '2000-01-01T00:00:00Z' }),
   setToken: (...a: unknown[]) => mockSetToken(...a),
   markSocialAccountNeedsReauth: jest.fn(),
 }));

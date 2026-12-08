@@ -43,6 +43,22 @@ export async function getPlatformOAuthConfig(
 
   if (error || !data) return null;
 
+  // B-3 (CT G review, 2026-12-08): `enabled` is read FIRST. A disabled row used to return null
+  // when its secret was missing or failed to decrypt, and null means "not configured here", so
+  // the resolver fell through to the env credentials: a platform a Super Admin switched off kept
+  // connecting and refreshing. A disabled platform is now reported as disabled, with no credentials.
+  if ((data as { enabled?: boolean }).enabled === false) {
+    return {
+      platform: (data as { platform: string }).platform,
+      client_id: '',
+      client_secret: '',
+      auth_url: null,
+      token_url: null,
+      scopes: [],
+      enabled: false,
+    };
+  }
+
   const encId = (data as { oauth_client_id_encrypted?: string }).oauth_client_id_encrypted;
   const encSecret = (data as { oauth_client_secret_encrypted?: string }).oauth_client_secret_encrypted;
 

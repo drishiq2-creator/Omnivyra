@@ -22,7 +22,6 @@ import {
 } from './oauthRefreshTimeout';
 import { getToken, setToken, TokenObject } from './tokenStore';
 import { supabase } from '../db/supabaseClient';
-import { config } from '@/config';
 import { getOAuthCredentialsForPlatform } from './oauthCredentialResolver';
 import { withRefreshLock } from './refreshLock';
 import { buildXRefreshLockKey } from './refreshAccountResolver';
@@ -66,8 +65,8 @@ export async function refreshLinkedInToken(
   }
 
   const credentials = await getOAuthCredentialsForPlatform('linkedin');
-  const clientId = credentials?.client_id || config.LINKEDIN_CLIENT_ID;
-  const clientSecret = credentials?.client_secret || config.LINKEDIN_CLIENT_SECRET;
+  const clientId = credentials?.client_id; // B-3: no env fallback here (the resolver owns it; a disabled platform has none)
+  const clientSecret = credentials?.client_secret;
 
   if (!clientId || !clientSecret) {
     console.error('âŒ LinkedIn credentials not configured');
@@ -176,7 +175,7 @@ export async function refreshTwitterTokenIfNeeded(
   const lockKey = buildXRefreshLockKey(account.account_id);
   return withRefreshLock<TwitterTokenRefreshResult>(
     lockKey,
-    () => doRefreshTwitterTokenInner(account),
+    () => doRefreshTwitterTokenLocked(account),
     {
       access_token: account.access_token,
       refresh_token: account.refresh_token ?? null,
@@ -474,6 +473,43 @@ async function recordRefreshOutcomeInner(
   }
 }
 
+/**
+ * NB-2 (CT G review, 2026-12-08): the caller's `account` was read BEFORE the lock. X refresh tokens
+ * are single-use, so if another worker refreshed while this one waited for the lock, the token in
+ * hand is already spent: using it gets invalid_grant, which parks a healthy account. Inside the lock
+ * the token is re-read; if the other worker already refreshed it, that result is returned as is.
+ * A failed re-read is NOT "no token": it is a transient failure, never a reauth.
+ */
+async function doRefreshTwitterTokenLocked(
+  account: TwitterTokenRefreshInput
+): Promise<TwitterTokenRefreshResult> {
+  let current: TokenObject | null = null;
+  try {
+    current = await getToken(account.account_id);
+  } catch {
+    current = null;
+  }
+  if (!current) {
+    console.warn('[tokenRefresh] X token re-read inside the refresh lock failed; not refreshing with a possibly spent token',
+      JSON.stringify({ account_id: account.account_id }));
+    return { status: 'refresh_failed' };
+  }
+  if (!isExpiredOrNearExpiry(current.expires_at ?? null)) {
+    return {
+      access_token: current.access_token,
+      refresh_token: current.refresh_token ?? null,
+      token_expires_at: current.expires_at ?? null,
+      status: 'still_valid',
+    };
+  }
+  return doRefreshTwitterTokenInner({
+    ...account,
+    access_token: current.access_token,
+    refresh_token: current.refresh_token ?? null,
+    token_expires_at: current.expires_at ?? null,
+  });
+}
+
 async function doRefreshTwitterTokenInner(
   account: TwitterTokenRefreshInput
 ): Promise<TwitterTokenRefreshResult> {
@@ -490,8 +526,8 @@ async function doRefreshTwitterTokenInner(
   }
 
   const credentials = await getOAuthCredentialsForPlatform('x');
-  const clientId = credentials?.client_id || config.X_CLIENT_ID;
-  const clientSecret = credentials?.client_secret || config.X_CLIENT_SECRET;
+  const clientId = credentials?.client_id; // B-3: no env fallback here (the resolver owns it; a disabled platform has none)
+  const clientSecret = credentials?.client_secret;
 
   if (!clientId || !clientSecret) {
     console.error('Twitter credentials not configured');
@@ -621,8 +657,8 @@ export async function refreshFacebookToken(
   currentToken: TokenObject
 ): Promise<TokenObject | null> {
   const credentials = await getOAuthCredentialsForPlatform('facebook');
-  const appId = credentials?.client_id || config.FACEBOOK_APP_ID || config.FACEBOOK_CLIENT_ID;
-  const appSecret = credentials?.client_secret || config.FACEBOOK_APP_SECRET || config.FACEBOOK_CLIENT_SECRET;
+  const appId = credentials?.client_id; // B-3: no env fallback here (the resolver owns it; a disabled platform has none)
+  const appSecret = credentials?.client_secret;
 
   if (!appId || !appSecret) {
     console.error('âŒ Facebook credentials not configured');
@@ -753,8 +789,8 @@ export async function refreshYouTubeToken(
   }
 
   const credentials = await getOAuthCredentialsForPlatform('youtube');
-  const clientId = credentials?.client_id || process.env.YOUTUBE_CLIENT_ID;
-  const clientSecret = credentials?.client_secret || process.env.YOUTUBE_CLIENT_SECRET;
+  const clientId = credentials?.client_id; // B-3: no env fallback here (the resolver owns it; a disabled platform has none)
+  const clientSecret = credentials?.client_secret;
 
   if (!clientId || !clientSecret) {
     console.error('âŒ YouTube credentials not configured');

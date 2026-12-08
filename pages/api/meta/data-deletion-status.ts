@@ -31,7 +31,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   res.setHeader('Cache-Control', 'no-store');
   if (verifyDeletionConfirmationCode(code, secret)) {
     return res.status(200).send(page('Data deletion completed',
-      'Your Facebook data deletion request has been processed. Omnivyra has removed the access tokens and the profile details it held from your Facebook login, and disconnected the accounts connected through it.'));
+      'Your Facebook data deletion request has been processed. Omnivyra has deleted every access token it held from your Facebook login, removed your Facebook user id and the names, usernames, profile pictures and Page links of the Facebook, Instagram and Threads accounts connected through it, and disconnected those accounts. Posts a business published through those accounts remain in that business\'s own records.'));
   }
   return res.status(404).send(page('Request not recognised',
     'This confirmation code was not recognised. If you made a request through Facebook, please contact support with the code you received.'));

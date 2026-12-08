@@ -37,7 +37,8 @@ jest.mock('../../db/supabaseClient', () => ({ supabase: { from: () => ({}) } }))
 jest.mock('../../auth/oauthCredentialResolver', () => ({
   getOAuthCredentialsForPlatform: async () => ({ client_id: 'id', client_secret: 'sec' }),
 }));
-jest.mock('../../auth/tokenStore', () => ({ getToken: jest.fn(), setToken: jest.fn() }));
+// NB-2: the X refresh re-reads the token inside the lock; the DB holds the same expired token as the input.
+jest.mock('../../auth/tokenStore', () => ({ getToken: jest.fn(async () => ({ access_token: 'a', refresh_token: 'r', expires_at: '2000-01-01T00:00:00Z' })), setToken: jest.fn() }));
 jest.mock('../../auth/refreshLock', () => ({ withRefreshLock: async (_k: string, fn: any) => fn() }));
 jest.mock('../../auth/refreshAccountResolver', () => ({ buildXRefreshLockKey: () => 'k' }));
 
