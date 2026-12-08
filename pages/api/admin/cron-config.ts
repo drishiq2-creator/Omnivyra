@@ -23,7 +23,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  *   performanceIngestion, performanceAggregation, campaignHealthEvaluation,
  *   dailyIntelligence, intelligenceEventCleanup, engagementDigest,
  *   engagementSignalScheduler, engagementSignalArchive, engagementOpportunityScanner,
- *   connectorTokenRefresh, leadThreadQueueCleanup, confidenceCalibration
+ *   socialAccountTokenRefresh, leadThreadQueueCleanup, confidenceCalibration
  *
  * Safe ranges:
  *   enabled:            boolean

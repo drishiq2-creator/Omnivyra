@@ -70,10 +70,10 @@ describe('readinessSnapshot is exempt from the inactive-company gate', () => {
     expect(blocked).toHaveLength(7);
   });
 
-  test('the always-run set is exactly the previous ten jobs plus readinessSnapshot (and the switched-off communityAiScheduler, and the settle-only entitlementSettlementSweep)', () => {
+  test('the always-run set is exactly the previous ten jobs plus readinessSnapshot (and the switched-off communityAiScheduler, and the settle-only entitlementSettlementSweep; PL-203: socialAccountTokenRefresh replaces the stale connectorTokenRefresh)', () => {
     expect([...ALWAYS_RUN_JOBS].sort()).toEqual([
       'communityAiScheduler', 'entitlementSettlementSweep',
-      'confidenceCalibration', 'connectorTokenRefresh', 'conversationTriageWorker', 'engagementSignalArchive',
+      'confidenceCalibration', 'socialAccountTokenRefresh', 'conversationTriageWorker', 'engagementSignalArchive',
       'findDuePostsAndEnqueue', 'governanceAudit', 'intelligenceEventCleanup', 'leadThreadQueueCleanup',
       'performanceAggregation', 'readinessSnapshot', 'staleExecutionSweep',
     ].sort());
