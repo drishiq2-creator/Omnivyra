@@ -49,6 +49,10 @@ export async function getOAuthCredentialsForPlatform(
 
   // 1. Try platform_oauth_configs (global config)
   const config = await getPlatformOAuthConfig(normalized);
+  // SA-1 / G-15 (2026-12-08): a platform a Super Admin DISABLED is off: no credentials, and
+  // no silent fall-through to the env fallback below. Before, `enabled` was read and ignored,
+  // so a disabled platform kept accepting new connections and refreshing tokens.
+  if (config && config.enabled === false) return null;
   if (config?.client_id && config?.client_secret) {
     return {
       client_id: config.client_id,
