@@ -302,7 +302,9 @@ export async function startRemoteLogin(
         if (decided) return;                                     // late grant: hand the slot straight back
         decided = true; clearTimeout(timer); resolve(true);
         await lifetime;
-      }).catch(() => { if (!decided) { decided = true; clearTimeout(timer); resolve(true); } });
+        // G N-7: a slot acquisition that REJECTS (queue store down) fails CLOSED - no slot, no launch (BUSY), never a
+        // launch without the slot. A rejection after the grant (the lifetime ended) changes nothing: decided is set.
+      }).catch(() => { if (!decided) { decided = true; clearTimeout(timer); resolve(false); } });
     });
     if (!got) { release(); return { ok: false, code: 'REMOTE_LOGIN_BUSY' }; }
   }

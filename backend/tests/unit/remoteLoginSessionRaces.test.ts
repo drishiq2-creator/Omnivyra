@@ -317,6 +317,17 @@ describe('G-4 (SN Agent C): the heavy-slot wait is bounded; BUSY frees the regis
     expect(w.launch).not.toHaveBeenCalled();
   });
 
+  it('G N-7 RED-FIRST: a heavy-slot acquisition that REJECTS (queue/Redis down) fails CLOSED - no slot, no launch, BUSY, the registry free', async () => {
+    const w = world();
+    const reg = createRemoteLoginRegistry(1);
+    const rejecting = jest.fn(async () => { throw new Error('slot store unavailable'); }) as unknown as <T>(fn: () => Promise<T>) => Promise<T>;
+    const r = await settleIn(startRemoteLogin(w.input({ heavySlot: rejecting, slotWaitMs: WAIT }), reg), WAIT + 1_500);
+    expect(rejecting).toHaveBeenCalledTimes(1);                // the scenario exists: the slot was asked for and refused
+    expect(r.settled && r.v).toEqual({ ok: false, code: 'REMOTE_LOGIN_BUSY' });
+    expect(w.launch).not.toHaveBeenCalled();
+    expect(reg.open.size).toBe(0);
+  });
+
   it('CONTROL G-4: a slot that is free -> the sign-in starts normally and holds the slot for its lifetime', async () => {
     const sem = semaphore(1);
     const w = world();
