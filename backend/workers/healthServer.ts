@@ -12,8 +12,9 @@ import { getRpaEnvReadiness } from '../services/rpaWorker/rpaEnv';
 
 let _startedAt = Date.now();
 
-/** C10: the browser-runtime process health as one word for /health; never throws. G-FLOW N-6: cached 5 s (a /health
- *  probe never re-scans /proc more often). */
+/** C10: the browser-runtime process health as one word; never throws. Served ONLY as the token-gated /metrics posture
+ *  gauge omnivyra_browser_runtime_ok (CT 12-08: not on the public /health). G-FLOW N-6: cached 5 s (a scrape never
+ *  re-scans /proc more often). */
 export const BROWSER_RUNTIME_STATUS_CACHE_MS = 5_000;
 let _browserRuntimeCache: { at: number; value: 'ok' | 'pressure' | 'unknown' } | null = null;
 export function browserRuntimeStatus(nowMs: number = Date.now(), read: () => ReturnType<typeof readProcessHealth> = readProcessHealth): 'ok' | 'pressure' | 'unknown' {
@@ -92,6 +93,16 @@ export const WORKER_POSTURE_GAUGES: readonly WorkerPostureGauge[] = Object.freez
     read: () => {
       const r = getRpaEnvReadiness();
       return [{ labels: { reason: r.reason_code ?? 'none', status: r.status }, value: r.status === 'ready' ? 1 : 0 }];
+    },
+  },
+  {
+    // C10 (CT 12-08: moved off the public /health): 1 = the process-health guard sees no pressure; 0 = pressure or
+    // unreadable (status says which). Closed union; no counts, pids or paths.
+    name: 'omnivyra_browser_runtime_ok',
+    help: 'Browser runtime process health (1 ok, 0 pressure or unknown)',
+    read: () => {
+      const status = browserRuntimeStatus();
+      return [{ labels: { status }, value: status === 'ok' ? 1 : 0 }];
     },
   },
 ]);
@@ -217,8 +228,6 @@ export function startHealthServer(port = 8080): http.Server {
         status: 'ok',
         uptime: Math.floor((Date.now() - _startedAt) / 1000),
         cron_status: _cronStatus,
-        // C10: one coarse word (ok | pressure | unknown) - never counts, pids or paths on this PUBLIC port
-        browser_runtime: browserRuntimeStatus(),
         ts:     Date.now(),
       }));
     } else {

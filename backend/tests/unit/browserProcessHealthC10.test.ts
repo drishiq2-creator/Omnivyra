@@ -108,21 +108,68 @@ describe('C10: launchBrowser refuses under pressure (not attempted); CONTROL: la
   });
 });
 
-describe('C10: /health carries the process health as ONE word (public port: no numbers, no paths)', () => {
-  it('browser_runtime is ok | pressure | unknown', async () => {
+describe('C10 (CT 12-08): browser-runtime health is a token-gated /metrics posture gauge, NOT on the public /health', () => {
+  const TOKEN = 'c10-metrics-test-token';
+  const fetchText = (port: number, p: string, headers: Record<string, string> = {}) => new Promise<{ status: number; text: string }>((resolve, reject) => {
+    require('http').get({ host: '127.0.0.1', port, path: p, headers }, (res: any) => {
+      let s = ''; res.on('data', (c: string) => { s += c; }); res.on('end', () => resolve({ status: res.statusCode, text: s }));
+    }).on('error', reject);
+  });
+  async function withServer(fn: (port: number) => Promise<void>) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { startHealthServer } = require('../../workers/healthServer');
-    const server = startHealthServer(0);
-    await new Promise<void>((r) => server.once('listening', () => r()));
-    const port = (server.address() as { port: number }).port;
-    const body = await new Promise<any>((resolve, reject) => {
-      require('http').get(`http://127.0.0.1:${port}/health`, (res: any) => {
-        let s = ''; res.on('data', (c: string) => { s += c; }); res.on('end', () => resolve(JSON.parse(s)));
-      }).on('error', reject);
+    const H = require('../../workers/healthServer');
+    const saved = process.env.OBSERVABILITY_EXPORT_TOKEN;
+    process.env.OBSERVABILITY_EXPORT_TOKEN = TOKEN;
+    const server = H.startHealthServer(0);
+    await new Promise<void>((r) => (server.listening ? r() : server.once('listening', () => r())));
+    try { await fn((server.address() as { port: number }).port); } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+      if (saved === undefined) delete process.env.OBSERVABILITY_EXPORT_TOKEN; else process.env.OBSERVABILITY_EXPORT_TOKEN = saved;
+    }
+  }
+
+  it('/health has NO browser_runtime field (public port answers liveness only)', async () => {
+    await withServer(async (port) => {
+      const { status, text } = await fetchText(port, '/health');
+      expect(status).toBe(200);
+      expect(Object.keys(JSON.parse(text)).sort()).toEqual(['cron_status', 'status', 'ts', 'uptime']);
+      expect(text).not.toMatch(/browser_runtime/);
     });
-    await new Promise<void>((r) => server.close(() => r()));
-    expect(['ok', 'pressure', 'unknown']).toContain(body.browser_runtime);
-    expect(Object.keys(body).sort()).toEqual(['browser_runtime', 'cron_status', 'status', 'ts', 'uptime']);
+  });
+
+  it('/metrics WITH the token carries omnivyra_browser_runtime_ok{status} as one closed word', async () => {
+    await withServer(async (port) => {
+      const { status, text } = await fetchText(port, '/metrics', { authorization: `Bearer ${TOKEN}` });
+      expect(status).toBe(200);
+      expect(text).toContain('# TYPE omnivyra_browser_runtime_ok gauge');
+      const lines = text.split('\n').filter((l) => l.startsWith('omnivyra_browser_runtime_ok{'));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^omnivyra_browser_runtime_ok\{status="(ok|pressure|unknown)"\} [01]$/);
+    });
+  });
+
+  it('CONTROL: /metrics WITHOUT the token -> 401 and no browser-runtime gauge', async () => {
+    await withServer(async (port) => {
+      const { status, text } = await fetchText(port, '/metrics');
+      expect(status).toBe(401);
+      expect(text).not.toContain('omnivyra_browser_runtime');
+    });
+  });
+
+  it('the gauge value is 1 only for ok (pressure and unknown are 0) and it is in THE ONE posture list', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const H = require('../../workers/healthServer');
+    const g = H.WORKER_POSTURE_GAUGES.find((x: { name: string }) => x.name === 'omnivyra_browser_runtime_ok');
+    expect(g).toBeDefined();
+    for (const [word, value] of [['ok', 1], ['pressure', 0], ['unknown', 0]] as const) {
+      H.__resetBrowserRuntimeStatusCacheForTests();
+      const read = word === 'ok' ? () => ({ zombies: 0, pidsCurrent: 1, pidsMax: 100 })
+        : word === 'pressure' ? () => ({ zombies: 0, pidsCurrent: 99, pidsMax: 100 })
+        : () => { throw new Error('unreadable'); };
+      H.browserRuntimeStatus(Date.now(), read);           // primes the 5 s cache the gauge reads
+      expect(g.read()).toEqual([{ labels: { status: word }, value }]);
+    }
+    H.__resetBrowserRuntimeStatusCacheForTests();
   });
 });
 

@@ -54,9 +54,9 @@ describe('worker public port surface', () => {
       expect(r.status).toBe(200);
       const text = await r.text();
       const body = JSON.parse(text) as Record<string, unknown>;
-      // C10: + browser_runtime, ONE word (ok | pressure | unknown) - still status only
-      expect(Object.keys(body).sort()).toEqual(['browser_runtime', 'cron_status', 'status', 'ts', 'uptime']);
-      expect(['ok', 'pressure', 'unknown']).toContain(body.browser_runtime);
+      // CT 12-08: C10 browser_runtime is NOT on this public port (it is a /metrics posture gauge)
+      expect(Object.keys(body).sort()).toEqual(['cron_status', 'status', 'ts', 'uptime']);
+      expect(text).not.toMatch(/browser_runtime/);
       expect(body).toMatchObject({ status: 'ok', cron_status: 'degraded' });
       for (const leak of ['ECONNREFUSED', 'redis', 's3cret', '10.0.0.5', 'CRON_SERVICE_MODE']) expect(text).not.toContain(leak);
     } finally {
@@ -92,7 +92,7 @@ describe('worker public port surface', () => {
   it('/health with a query string is still /health (path, not raw url)', async () => {
     const r = await call('/health?cb=1');
     expect(r.status).toBe(200);
-    expect(Object.keys((await r.json()) as object).sort()).toEqual(['browser_runtime', 'cron_status', 'status', 'ts', 'uptime']);
+    expect(Object.keys((await r.json()) as object).sort()).toEqual(['cron_status', 'status', 'ts', 'uptime']);
   });
 
   it('POST /health -> 404 (only GET is served)', async () => {
