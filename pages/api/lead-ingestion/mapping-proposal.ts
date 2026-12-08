@@ -10,6 +10,7 @@ import { fingerprintSchema, proposeFieldMappings } from '../../../backend/servic
 import { allowedTargets } from '../../../backend/services/leadMapping/canonicalFieldRegistry';
 import { createObservedMappingProposer, deriveAiMappingStatus } from '../../../backend/services/leadMapping/aiMappingAvailability';
 import { loadProfileContext, type MappingProfileContext } from '../../../backend/services/leadMapping/mappingProfileStore';
+import { createFirstAnswerCachingProposer } from '../../../backend/services/leadMapping/mappingFirstAnswerCache';
 import { checkRateLimit } from '../../../lib/auth/rateLimit';
 import {
   isSubmittableTarget,
@@ -28,8 +29,10 @@ import {
  * the browser owns the file. The response carries `allowedTargets` so the
  * review UI never holds its own copy of the vocabulary and structurally cannot
  * offer a destination this server would refuse. A field destination is never
- * accepted FROM the browser here — this endpoint is read-only and writes
- * nothing at all.
+ * accepted FROM the browser here — this endpoint writes no mapping, profile or
+ * prospect data. Its ONLY write (D-1, 2026-12-08) is the company's cached first
+ * AI answer for the file shape (mappingFirstAnswerCache.ts: model answer fields
+ * only, never a sample).
  *
  * ─── NO FILE AND NO ROWS REACH THIS ROUTE ─────────────────────────────────
  * Only headings and a handful of representative values per column. The rows
@@ -246,12 +249,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   // CSV GA §4: the SAME approved gateway proposer, observed, so the response can say WHY AI did not assist
   // (aiMappingAvailability.ts). Same context, same billed call, same degrade-to-deterministic behaviour.
-  const { proposer, observed } = createObservedMappingProposer({
+  const { proposer: observedProposer, observed } = createObservedMappingProposer({
     tenantId: companyId,
     actorUserId: guard.principal.userId,
     sourceType: source,
     schemaFingerprint,
   });
+  // D-1 (owner option (a), 2026-12-08): the company's FIRST AI answer for this file shape is reused for free
+  // (mappingFirstAnswerCache.ts). A hit never reaches the observed proposer, so no model call, credit hold, charge
+  // or usage row; the engine still scores the vote against THIS file, so provenance (model echo, 'model_vote'
+  // evidence, aiStatus 'assisted') is exactly as on the first answer. A miss is today's call plus a stored copy.
+  const { proposer } = createFirstAnswerCachingProposer({ companyId }, observedProposer);
 
   try {
     const result = await proposeFieldMappings(
@@ -307,7 +315,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // `proposeFieldMappings` degrades rather than throwing for a model
     // failure, so reaching here means the ENGINE itself could not run — a
     // malformed schema or a registry problem. Reported as a client error with
-    // nothing altered, because this endpoint writes nothing.
+    // nothing altered, because this endpoint writes no mapping data.
     return res.status(400).json({
       error: error instanceof Error ? error.message : 'mapping proposal failed',
       code: 'MAPPING_PROPOSAL_FAILED',

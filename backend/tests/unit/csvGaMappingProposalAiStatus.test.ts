@@ -7,7 +7,12 @@
  * observer run, and only `runBilledAiCompletion` (the billing + gateway boundary) is doubled. The engine double calls
  * the proposer it is given and degrades exactly as mappingEngine does (one '*' entry, error NAME only).
  */
-export {};
+import { CsvGaFakeDb } from '../helpers/csvGaFakeDb';
+
+// D-1: the route now reads/writes the company's cached first AI answer (api_idempotency_keys) through the write
+// seam. A fresh in-memory store per test keeps this suite hermetic (no real client) and every call a cache MISS.
+let db = new CsvGaFakeDb();
+jest.mock('../../db/writeOwner', () => ({ ownedDbTable: (t: string) => db.table(t) }));
 
 const enforceCompanyAccess = jest.fn();
 const requireCapability = jest.fn();
@@ -78,6 +83,7 @@ const call = async () => {
 
 let warn: jest.SpyInstance;
 beforeEach(() => {
+  db = new CsvGaFakeDb();
   enforceCompanyAccess.mockResolvedValue({ userId: USER });
   requireCapability.mockResolvedValue({ ok: true, principal: { userId: USER } });
   checkRateLimit.mockResolvedValue({ allowed: true, remaining: 29, resetAt: 0, bypassed: false });

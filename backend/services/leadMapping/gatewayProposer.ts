@@ -71,6 +71,7 @@
 // its proposer stay loadable — and unit-testable — in a process that has no
 // credentials at all, which is what makes the deterministic path testable
 // without doubling it.
+import { createHash } from 'node:crypto';
 import type { runBilledAiCompletion } from '../billing/runBilledAiCompletion';
 import type { CreditAction } from '../creditDeductionService';
 import { assertRedacted } from './sampleRedaction';
@@ -227,6 +228,45 @@ const SYSTEM_PROMPT = [
   ' "confidence": <0..1>, "uncertain": <boolean>}.',
 ].join('\n');
 
+/** The sampling temperature of the mapping call (see the call site for why it is 0). */
+const LEAD_ATTRIBUTE_MAPPING_TEMPERATURE = 0;
+
+/**
+ * D-1 (2026-12-08): the identity of the QUESTION this proposer asks, minus the file. It is part of the key of the
+ * company's cached first answer (mappingFirstAnswerCache.ts), so anything here that changes the model's answer makes
+ * a new key and the old answer is never reused for the new question.
+ *   - provider / model / temperature: what answers;
+ *   - systemPromptSha256: derived from SYSTEM_PROMPT itself, so an edit to the instructions re-keys automatically;
+ *   - userPromptFormat: buildUserPrompt's SHAPE. Bump it whenever buildUserPrompt changes what it sends (fields of
+ *     the target catalogue or of a column). The catalogue's VALUES and the headings are keyed separately from the
+ *     request, so they need no bump.
+ */
+export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FORMAT = 'pi-ldb-5.D.2026-11-20';
+export interface MappingPromptIdentity {
+  readonly provider: string;
+  readonly model: string;
+  readonly temperature: number;
+  readonly systemPromptSha256: string;
+  readonly userPromptFormat: string;
+}
+export const LEAD_ATTRIBUTE_MAPPING_PROMPT_IDENTITY: MappingPromptIdentity = Object.freeze({
+  provider: LEAD_ATTRIBUTE_MAPPING_PROVIDER,
+  model: LEAD_ATTRIBUTE_MAPPING_MODEL,
+  temperature: LEAD_ATTRIBUTE_MAPPING_TEMPERATURE,
+  systemPromptSha256: createHash('sha256').update(SYSTEM_PROMPT).digest('hex'),
+  userPromptFormat: LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FORMAT,
+});
+
+/**
+ * The target catalogue AS THE MODEL SEES IT (buildUserPrompt sends exactly these four fields; `description` is
+ * deliberately not sent). Shared with the first-answer cache key so the key cannot drift from the prompt.
+ */
+export function modelFacingTargets(
+  targets: readonly AllowedTarget[],
+): Array<Pick<AllowedTarget, 'key' | 'entity' | 'label' | 'dataType'>> {
+  return targets.map((t) => ({ key: t.key, entity: t.entity, label: t.label, dataType: t.dataType }));
+}
+
 /**
  * Builds the proposer. The returned function is what `proposeFieldMappings`
  * calls; everything it needs is captured here so the engine stays free of
@@ -291,7 +331,7 @@ export function createGatewayMappingProposer(
           // temperature the gateway accepts keeps the same file mapping the
           // same way twice, which is what makes a tenant's approved profile
           // worth storing.
-          temperature: 0,
+          temperature: LEAD_ATTRIBUTE_MAPPING_TEMPERATURE,
           messages: [
             { role: 'system', content: SYSTEM_PROMPT },
             { role: 'user', content: userPrompt },
@@ -452,12 +492,7 @@ function buildUserPrompt(request: ProposerRequest): string {
     // is dropped: `entity` states the person/employer split (Rule 3) and `label` + `dataType` carry the type a sample
     // is checked against (Rule 5). The deterministic scorer still uses the full registry; only the model's hint
     // payload shrinks.
-    allowedTargets: request.allowedTargets.map((t) => ({
-      key: t.key,
-      entity: t.entity,
-      label: t.label,
-      dataType: t.dataType,
-    })),
+    allowedTargets: modelFacingTargets(request.allowedTargets),
     columns: request.headers.map((header) => ({
       sourceField: header,
       description: request.fieldDescriptions?.[header] ?? null,

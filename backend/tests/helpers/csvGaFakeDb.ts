@@ -5,10 +5,15 @@
  * Every answer is { data, error, status } so "a null error is not an answer" guards are exercised:
  *   - `failTable`  -> that table answers { error, status: 500 };
  *   - `blankTable` -> that table answers { data: null, error: null, status: 204 } (postgrest-js's blank 404).
+ *   - `failOp`     -> ONE operation on ONE table answers { error, status: 500 } (D-1: a read error vs a write error).
+ * D-1 (2026-12-08) adds `upsert(row, { onConflict })` (replace-by-unique-key, as ON CONFLICT DO UPDATE) and
+ * `delete()` (filters applied, `.select()` returns the removed rows) for the CSV mapping first-answer cache.
  */
 import { randomUUID } from 'crypto';
 
 export type Row = Record<string, unknown>;
+
+type Op = 'select' | 'insert' | 'update' | 'upsert' | 'delete';
 
 const UNIQUE: Record<string, string[]> = {
   api_idempotency_keys: ['scope', 'caller_id', 'idempotency_key'],
@@ -20,8 +25,9 @@ export class CsvGaFakeDb {
   tables: Record<string, Row[]> = {};
   failTable: string | null = null;
   blankTable: string | null = null;
+  failOp: { table: string; op: Op; error?: Record<string, unknown> } | null = null;
   reads: Array<{ table: string; filters: Array<[string, string, unknown]> }> = [];
-  writes: Array<{ table: string; op: 'insert' | 'update'; payload: Row | null }> = [];
+  writes: Array<{ table: string; op: Exclude<Op, 'select'>; payload: Row | null; onConflict?: string }> = [];
 
   rows(name: string): Row[] {
     return (this.tables[name] ??= []);
@@ -31,8 +37,9 @@ export class CsvGaFakeDb {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const db = this;
     const filters: Array<[string, string, unknown]> = [];
-    let op: 'select' | 'insert' | 'update' = 'select';
+    let op: Op = 'select';
     let payload: Row | null = null;
+    let onConflict: string | undefined;
     let returning = false;
     let limit = Infinity;
     const match = (r: Row) => filters.every(([kind, col, v]) => {
@@ -43,10 +50,32 @@ export class CsvGaFakeDb {
     });
     const run = (): { data: unknown; error: unknown; status: number } => {
       if (op === 'select') db.reads.push({ table: name, filters: [...filters] });
-      else db.writes.push({ table: name, op, payload });
+      else db.writes.push({ table: name, op, payload, ...(onConflict ? { onConflict } : {}) });
       if (db.failTable === name) return { data: null, error: { message: 'boom' }, status: 500 };
+      if (db.failOp && db.failOp.table === name && db.failOp.op === op) {
+        return { data: null, error: db.failOp.error ?? { message: 'boom' }, status: 500 };
+      }
       if (db.blankTable === name) return { data: null, error: null, status: 204 };
       const t = db.rows(name);
+      if (op === 'upsert') {
+        const keys = (onConflict ?? '').split(',').map((k) => k.trim()).filter(Boolean);
+        if (keys.length === 0) return { data: null, error: { message: 'upsert without onConflict' }, status: 400 };
+        const existing = t.find((x) => keys.every((k) => x[k] === (payload as Row)[k]));
+        if (existing) {
+          Object.assign(existing, payload);
+          return { data: returning ? [{ ...existing }] : null, error: null, status: 200 };
+        }
+        const row: Row = { id: randomUUID(), ...payload };
+        t.push(row);
+        return { data: returning ? [{ ...row }] : null, error: null, status: 201 };
+      }
+      if (op === 'delete') {
+        const hit = t.filter(match);
+        const keep = t.filter((r) => !hit.includes(r));
+        t.length = 0;
+        t.push(...keep);
+        return { data: returning ? hit.map((r) => ({ ...r })) : null, error: null, status: 200 };
+      }
       if (op === 'insert') {
         const row: Row = { id: randomUUID(), ...payload };
         const keys = UNIQUE[name];
@@ -76,6 +105,8 @@ export class CsvGaFakeDb {
       select: () => { returning = true; return b; },
       insert: (p: Row) => { op = 'insert'; payload = p; return b; },
       update: (p: Row) => { op = 'update'; payload = p; return b; },
+      upsert: (p: Row, o?: { onConflict?: string }) => { op = 'upsert'; payload = p; onConflict = o?.onConflict; return b; },
+      delete: () => { op = 'delete'; return b; },
       eq: (c: string, v: unknown) => { filters.push(['eq', c, v]); return b; },
       is: (c: string, v: unknown) => { filters.push(['is', c, v]); return b; },
       lt: (c: string, v: unknown) => { filters.push(['lt', c, v]); return b; },
