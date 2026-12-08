@@ -335,6 +335,31 @@ describe('G N-1: a stored body that carries reasoning is never read back', () =>
   });
 });
 
+describe('G NB-2: the stored body format is checked on its own', () => {
+  it('a reasoning-free v1-format body under the CURRENT key is a MISS: the model is billed exactly once; CONTROL: the same body as the current format is a hit', async () => {
+    const plant = (format: string) => db.rows(TABLE).push({
+      id: 'f', scope: CSV_MAPPING_FIRST_ANSWER_SCOPE, caller_id: firstAnswerCallerId(COMPANY_A),
+      idempotency_key: deriveFirstAnswerKey(request()), status: 'completed', created_at: new Date(T0).toISOString(),
+      response_body: { format, answers: [{ sourceField: 'Email', target: 'email', selfReportedConfidence: 0.9, uncertain: false }] },
+    });
+    // The scenario: v1 is not the current format, and the planted body is otherwise valid (no reasoning, known target).
+    expect(CSV_MAPPING_FIRST_ANSWER_FORMAT).not.toBe('csv-mapping-first-answer.v1');
+    plant('csv-mapping-first-answer.v1');
+    const inner = jest.fn(async () => ANSWER);
+    const p = make(COMPANY_A, inner);
+    expect(await p.proposer(request())).toEqual(ANSWER);
+    expect(inner).toHaveBeenCalledTimes(1);
+    expect(p.outcome()).toBe('miss');
+
+    db = new CsvGaFakeDb();
+    plant(CSV_MAPPING_FIRST_ANSWER_FORMAT);
+    const inner2 = jest.fn(async () => ANSWER);
+    const p2 = make(COMPANY_A, inner2);
+    expect(await p2.proposer(request())).toEqual([{ sourceField: 'Email', target: 'email', selfReportedConfidence: 0.9, uncertain: false }]);
+    expect(inner2).not.toHaveBeenCalled();
+  });
+});
+
 describe('purge: only expired rows of this scope', () => {
   it('deletes csv_mapping_first_answer rows older than the TTL and nothing else', async () => {
     const old = new Date(T0 - 31 * DAY).toISOString();
