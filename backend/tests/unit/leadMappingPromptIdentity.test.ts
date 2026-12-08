@@ -24,6 +24,9 @@ import type { AllowedTarget } from '../../services/leadMapping/mappingTypes';
  */
 const PROMPT_FORMAT_HISTORY: Readonly<Record<string, string>> = {
   'pi-ldb-5.D.2026-11-20': 'dce190ffdd63aba3c782cc5e2394ef5755f70cc15f3e95d8753ae6e6f9efea63',
+  // G NB-1: the same prompt, a fixture with a bare column (no description, no samples) so the digest covers the
+  // fallback branches production takes.
+  'pi-ldb-5.D.2026-11-20.fx2': '3f2b2a08a6aeb80ef4b62bf7c72914320d0e5e98063774ae91a5f418993bc40c',
 };
 
 const TARGETS: AllowedTarget[] = [
@@ -82,4 +85,5 @@ describe('samples per column and the output budget are part of the identity', ()
 });
 
 /** The key REQUEST derives today. Update only together with a reviewed change to the question. */
-const PINNED_KEY = 'v1:138df1b7fda9571dc34198e98792eb1b6cc333cec76aefbf7645ddd29211e7eb';
+// Re-pinned with format pi-ldb-5.D.2026-11-20.fx2 (G NB-1); was v1:138df1b7... under pi-ldb-5.D.2026-11-20.
+const PINNED_KEY = 'v1:0d1304eacbb7b5fd8a1703002f3ddda906bf7089cd1fabaa2c505a81f6fc199d';

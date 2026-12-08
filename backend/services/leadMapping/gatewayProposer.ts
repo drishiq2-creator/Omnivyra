@@ -246,13 +246,20 @@ const LEAD_ATTRIBUTE_MAPPING_TEMPERATURE = 0;
  *     which can change the answer.
  * The catalogue's VALUES, the headings and the field descriptions are keyed separately from the request.
  */
-export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FORMAT = 'pi-ldb-5.D.2026-11-20';
+// pi-ldb-5.D.2026-11-20.fx2 (G NB-1, 2026-12-08): the same prompt as pi-ldb-5.D.2026-11-20; the FIXTURE gained a
+// bare column, so the digest that stands for it changed and, per the append-only history, so does the format.
+export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FORMAT = 'pi-ldb-5.D.2026-11-20.fx2';
 /** sha256 of buildUserPrompt(USER_PROMPT_FIXTURE) for the format above. Change ONLY together with the format. */
-export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FIXTURE_SHA256 = 'dce190ffdd63aba3c782cc5e2394ef5755f70cc15f3e95d8753ae6e6f9efea63';
+export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FIXTURE_SHA256 = '3f2b2a08a6aeb80ef4b62bf7c72914320d0e5e98063774ae91a5f418993bc40c';
 
-/** A fixed request whose prompt digest stands for buildUserPrompt's behaviour. More samples than are sent, on purpose. */
+/**
+ * A fixed request whose prompt digest stands for buildUserPrompt's behaviour. Column 1 has a description and more
+ * samples than are sent (the slice). Column 2 (G NB-1) has NO description and NO samples entry, so the digest also
+ * covers the fallback branches - the `?? null` description is the one production always takes (the CSV wizard never
+ * sends field descriptions).
+ */
 const USER_PROMPT_FIXTURE: ProposerRequest = {
-  headers: ['Fixture Heading'],
+  headers: ['Fixture Heading', 'Fixture Bare Heading'],
   samples: { 'Fixture Heading': ['s-one', 's-two', 's-three', 's-four'] },
   fieldDescriptions: { 'Fixture Heading': 'fixture description' },
   allowedTargets: [{ key: 'email', entity: 'contact', label: 'Fixture label', description: 'not sent', dataType: 'email' }],
