@@ -118,6 +118,42 @@ describe('bindSalesNavMember: one company per member, one member per (company, u
     }
   });
 
+  it('G NB-3: releaseMemberOwner re-checks a "function not found" ONCE after QUOTA_FUNCTION_RECHECK_MS: a stale cache that answers on the retry -> that answer; missing twice -> unavailable (never released)', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { releaseMemberOwner, QUOTA_FUNCTION_RECHECK_MS } = require('../../services/salesNav/store');
+    const missing = { data: null, error: { code: 'PGRST202' }, status: 404 };
+    const seq = (answers: Array<() => Promise<unknown>>) => { const calls: number[] = []; let i = 0;
+      return { calls, rpc: async () => { calls.push(i); const a = answers[Math.min(i, answers.length - 1)]; i += 1; return a(); } }; };
+    const cases: Array<[string, Array<() => Promise<unknown>>, string, number, number[]]> = [
+      ['stale cache, then released', [async () => missing, async () => ({ data: 'released', error: null, status: 200 })], 'released', 2, [QUOTA_FUNCTION_RECHECK_MS]],
+      ['stale cache, then in_use', [async () => missing, async () => ({ data: 'in_use', error: null, status: 200 })], 'in_use', 2, [QUOTA_FUNCTION_RECHECK_MS]],
+      ['42883 then missing again', [async () => ({ data: null, error: { code: '42883' }, status: 404 }), async () => missing], 'unavailable', 2, [QUOTA_FUNCTION_RECHECK_MS]],
+      ['missing, then the retry lost', [async () => missing, async () => { throw new Error('lost'); }], 'unknown', 2, [QUOTA_FUNCTION_RECHECK_MS]],
+      ['CONTROL refused otherwise: no retry', [async () => ({ data: null, error: { code: '42501' }, status: 403 })], 'unavailable', 1, []],
+      ['CONTROL released at once: no retry', [async () => ({ data: 'released', error: null, status: 200 })], 'released', 1, []],
+    ];
+    for (const [name, answers, want, nCalls, wantSleeps] of cases) {
+      const s = seq(answers); const sleeps: number[] = [];
+      const got = await releaseMemberOwner('org-a', M2, { rpc: s.rpc as never, sleep: async (ms: number) => { sleeps.push(ms); } });
+      expect([name, got, s.calls.length, sleeps]).toEqual([name, want, nCalls, wantSleeps]);
+    }
+  });
+
+  it('G NB-3: the bind GIVE-BACK re-checks a missing release function once: a stale cache -> the claim IS given back; missing twice -> the claim is KEPT', async () => {
+    const db = fakeDb();
+    let n = 0; const sleeps: number[] = [];
+    const stale = async (fn: string, args: Record<string, unknown>) => { n += 1; return n === 1 ? { data: null, error: { code: 'PGRST202' }, status: 404 } : db.rpc(fn, args); };
+    expect(await bindSalesNavMember(A, 'extension', M2, losingBind(db, userAHoldsM1(db), { rpc: stale as never, sleep: async (ms: number) => { sleeps.push(ms); } })))
+      .toEqual({ bound: false, reason: 'account_binding_conflict' });
+    expect([n, sleeps]).toEqual([2, [750]]);
+    expect(db.t.salesnav_member_owner.map((r) => r.member_id)).toEqual([M1]);   // M2's claim given back on the retry
+    const db2 = fakeDb();
+    const gone = async () => ({ data: null, error: { code: 'PGRST202' }, status: 404 });
+    expect(await bindSalesNavMember(A, 'extension', M2, losingBind(db2, userAHoldsM1(db2), { rpc: gone as never, sleep: async () => undefined })))
+      .toEqual({ bound: false, reason: 'account_binding_conflict' });
+    expect(db2.t.salesnav_member_owner.map((r) => r.member_id).sort()).toEqual([M1, M2].sort());   // CONTROL: kept (fail closed)
+  });
+
   // G NB-1 (MAK1/MAK2 pins): 'refused' needs BOTH a code AND an HTTP status. A code without a status (a client abort:
   // ECONNRESET, status 0) and a status without a code (a proxy's 502 page) are LOST answers - the write may have happened.
   it('G NB-1: answerKind - a coded error with status 0 is LOST; an uncoded error with a 5xx status is LOST; CONTROLS: coded + status -> refused, no error -> answered', () => {

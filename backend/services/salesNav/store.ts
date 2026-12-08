@@ -178,13 +178,23 @@ export function rpcFunctionMissing(r: unknown): boolean {
   return functionMissing(r as DbResult);
 }
 
+/** The default delay before re-checking a "function not found" (G delta1 N-3 / G NB-3). */
+export const realSleep = (ms: number): Promise<void> => new Promise<void>((res) => setTimeout(res, ms));
+
 export async function releaseMemberOwner(organizationId: string, member: string, deps: SalesNavStoreDeps = {}): Promise<OwnerReleaseOutcome> {
-  let r: unknown;
-  try {
-    r = await (deps.rpc ?? ownedDbRpc)('salesnav_release_member_owner', { p_member: member, p_org: organizationId });
-  } catch {
-    return 'unknown';
+  const call = async (): Promise<{ r: unknown } | null> => {
+    try { return { r: await (deps.rpc ?? ownedDbRpc)('salesnav_release_member_owner', { p_member: member, p_org: organizationId }) }; } catch { return null; }
+  };
+  let got = await call();
+  // G NB-3 (round 2): a "function not found" may be a STALE schema cache while 090 IS applied - re-checked once after
+  // QUOTA_FUNCTION_RECHECK_MS (the same rule as the quota reserve). Still missing -> 'unavailable' (the owner row is kept;
+  // never 'released'); the retry's own answer decides otherwise.
+  if (got && answerKind(got.r) === 'refused' && functionMissing(got.r as DbResult)) {
+    await (deps.sleep ?? realSleep)(QUOTA_FUNCTION_RECHECK_MS);
+    got = await call();
   }
+  if (!got) return 'unknown';
+  const r = got.r;
   const kind = answerKind(r);
   if (kind === 'lost') return 'unknown';
   if (kind === 'refused') return 'unavailable';
@@ -778,7 +788,7 @@ export async function reserveSalesNavQuota(
     if (functionMissing(answer)) {
       // G delta1 N-3 (kept): a single miss may be a STALE schema cache right after the apply. Confirm it once, after a
       // short delay; only a CONFIRMED absence is "unavailable". The key makes this second call safe in any case.
-      const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
+      const sleep = deps.sleep ?? realSleep;
       await sleep(QUOTA_FUNCTION_RECHECK_MS);
       answer = await rpc(RESERVE, args) as DbResult;
       if (functionMissing(answer)) { unavailable = true; return null; }

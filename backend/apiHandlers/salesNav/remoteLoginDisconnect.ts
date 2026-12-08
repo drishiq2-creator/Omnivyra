@@ -3,7 +3,9 @@ import { assertTenantAccess, requireTenantAccess } from '../../security/TenantGu
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import { normalizePermissionRole, Role } from '../../services/rbacService';
 import { recordAuditEvent } from '../../services/auditEventService';
-import { answerKind, boundMember, releaseMemberOwner, rpcFunctionMissing } from '../../services/salesNav/store';
+import {
+  answerKind, boundMember, QUOTA_FUNCTION_RECHECK_MS, realSleep, releaseMemberOwner, rpcFunctionMissing,
+} from '../../services/salesNav/store';
 import { resolveAuditCompany } from '../../services/salesNav/memberCooldown';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 import { RPA_LINKEDIN_PLATFORM } from '../../services/rpaWorker/rpaProviderAccountResolver';
@@ -59,6 +61,8 @@ export interface RemoteLoginDisconnectDeps {
   readonly rateLimit?: (identifier: string) => Promise<boolean>;
   /** The database-function caller (default: ownedDbRpc) - the 090 owner release. Tests only. */
   readonly rpc?: (fn: string, args: Record<string, unknown>) => PromiseLike<any>;
+  /** The delay before re-checking a "function not found" (G NB-3; default a real timer). Tests only. */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
 
 const defaultIsMember = async (organizationId: string, userId: string): Promise<boolean | 'unreadable'> => {
@@ -72,7 +76,23 @@ const defaultRateLimit = async (identifier: string) => {
   try { return (await checkRateLimit(identifier, DISCONNECT_RATE_LIMIT)).allowed === true; } catch { return false; }
 };
 
-type SessionRow = { provider_account_id?: unknown; session_state?: unknown; storage_state?: unknown; updated_at?: unknown; bound_by_user_id?: unknown };
+/**
+ * G NB-3 (round 2): is the 080 grants TABLE missing? 'missing' ONLY on a refused answer coded PGRST205 (PostgREST: no
+ * such table in its cache) or 42P01 (undefined_table); 'present' when a read answers with rows; anything else
+ * (another refusal, a lost answer, a throw, a non-array) -> 'unreadable'. Only 'missing' lets an unlink proceed unrevoked.
+ */
+async function grantsTableState(table: (name: string) => any): Promise<'missing' | 'present' | 'unreadable'> {
+  let r: unknown;
+  try { r = await table('salesnav_account_usage_grants').select('id').limit(1); } catch { return 'unreadable'; }
+  const kind = answerKind(r);
+  if (kind === 'refused') {
+    const code = (r as { error?: { code?: unknown } }).error?.code;
+    return code === 'PGRST205' || code === '42P01' ? 'missing' : 'unreadable';
+  }
+  return kind === 'answered' && Array.isArray((r as { data?: unknown }).data) ? 'present' : 'unreadable';
+}
+
+type SessionRow ={ provider_account_id?: unknown; session_state?: unknown; storage_state?: unknown; updated_at?: unknown; bound_by_user_id?: unknown };
 
 export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: NextApiResponse, deps: RemoteLoginDisconnectDeps = {}) {
   if ((req.method ?? 'GET').toUpperCase() !== 'POST') { res.setHeader('Allow', 'POST'); return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' }); }
@@ -193,10 +213,18 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   // BEFORE its binding is removed - a refused or lost revoke followed by a re-bind would otherwise revive them.
   //   * the target keeps ANOTHER binding of this member (e.g. the extension) -> its consents still rest on a live
   //     binding: nothing is revoked ('kept_other_binding');
-  //   * the revoke RPC is missing (080 not applied -> no grant can exist) -> proceed ('not_applied', logged);
+  //   * the revoke RPC is missing -> re-checked once (a stale schema cache); still missing AND the grants table missing
+  //     (080 not applied -> no grant can exist) -> proceed ('not_applied', logged); the table there or unreadable -> 503;
   //   * refused otherwise, or the answer is lost -> the binding is NOT removed: 503 UNLINK_NOT_DONE (lost: audited
   //     revoke_unknown - the lost-response rule: it may have revoked; retrying is safe, the revoke only touches
   //     unrevoked rows).
+  const revokeGrants = async (): Promise<unknown> => {
+    try {
+      return await (deps.rpc ?? ownedDbRpc)('revoke_salesnav_usage_grants', {
+        p_organization_id: org, p_member_id: member, p_owner_user_id: requested, p_grant_id: null, p_actor: caller, p_reason: 'owner_unlinked',
+      });
+    } catch { return undefined; }
+  };
   let other: unknown;
   try {
     other = await table('salesnav_member_bindings').select('transport')
@@ -205,21 +233,35 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   const otherRows = answerKind(other) === 'answered' ? (other as { data?: unknown }).data : undefined;
   if (!Array.isArray(otherRows)) return res.status(503).json({ ...done, error: 'STORE_UNREADABLE' });
   let grantsRevoked: number | 'kept_other_binding' | 'not_applied';
+  const sleep = deps.sleep ?? realSleep;
   if (otherRows.length > 0) {
     grantsRevoked = 'kept_other_binding';
   } else {
-    let g: unknown;
-    try {
-      g = await (deps.rpc ?? ownedDbRpc)('revoke_salesnav_usage_grants', {
-        p_organization_id: org, p_member_id: member, p_owner_user_id: requested, p_grant_id: null, p_actor: caller, p_reason: 'owner_unlinked',
-      });
-    } catch { g = undefined; }
-    const gKind = answerKind(g);
+    let g = await revokeGrants();
+    let gKind = answerKind(g);
+    let notApplied = false;
+    if (gKind === 'refused' && rpcFunctionMissing(g)) {
+      // G NB-3 (round 2): "function not found" may be a STALE PostgREST schema cache while 080 IS applied - believing it
+      // would delete the binding with the consents unrevoked. Re-check once after QUOTA_FUNCTION_RECHECK_MS (the quota
+      // reserve's rule). "Not applied" only when the retry is STILL missing AND the grants TABLE is missing too
+      // (PGRST205 / 42P01: no grant can exist). The table present, or its read failing in any other way -> 503, kept.
+      await sleep(QUOTA_FUNCTION_RECHECK_MS);
+      g = await revokeGrants();
+      gKind = answerKind(g);
+      if (gKind === 'refused' && rpcFunctionMissing(g)) {
+        const t = await grantsTableState(table);
+        if (t !== 'missing') {
+          console.warn('[salesnav] unlink: usage-grant revoke function missing but its table is not - binding kept', { organization_id: org, member_id: member, table: t });
+          return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE', grants_revoked: 'unavailable' });
+        }
+        notApplied = true;
+      }
+    }
     const gData = (g as { data?: unknown } | undefined)?.data;
     const counted = gKind === 'answered' && typeof gData === 'number' && Number.isInteger(gData) && gData >= 0 ? gData : null;
-    if (gKind === 'refused' && rpcFunctionMissing(g)) {
+    if (notApplied) {
       grantsRevoked = 'not_applied';
-      console.warn('[salesnav] unlink: usage-grant revoke function absent (080 not applied) - no grant can exist', { organization_id: org, member_id: member });
+      console.warn('[salesnav] unlink: usage-grant revoke function and table absent (080 not applied) - no grant can exist', { organization_id: org, member_id: member });
     } else if (gKind === 'refused') {
       console.warn('[salesnav] unlink: usage-grant revoke refused - binding kept', { organization_id: org, member_id: member, target_user_id: requested });
       return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE', grants_revoked: 'refused' });
@@ -249,7 +291,7 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   }
   if (removedRows === 0) return res.status(200).json({ ...done, unlinked: false, grants_revoked: grantsRevoked });
   await auditUnlink('salesnav_member.unlinked', { transport: 'rpa' });
-  const owner = await releaseMemberOwner(org, member, { table, ...(deps.rpc ? { rpc: deps.rpc } : {}) });
+  const owner = await releaseMemberOwner(org, member, { table, sleep, ...(deps.rpc ? { rpc: deps.rpc } : {}) });
   if (owner === 'released') {
     await auditUnlink('salesnav_member.owner_released', { reason: 'unlink' });
   } else if (owner === 'unknown') {

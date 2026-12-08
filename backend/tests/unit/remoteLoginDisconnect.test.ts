@@ -388,6 +388,13 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     return { data: 'released', error: null, status: 200 };
   };
   beforeEach(() => { rpcCalls.length = 0; mockTables.salesnav_member_owner = [ORG_OWNER()]; });
+  /** 080 not applied: the grants table is missing too (PostgREST PGRST205) - G NB-3's only "not_applied" condition. */
+  const noGrantsTable = (n: string) => {
+    if (n !== 'salesnav_account_usage_grants') return mockFrom(n);
+    const c: any = { select: () => c, eq: () => c, limit: () => c,
+      then: (r: any, j: any) => Promise.resolve({ data: null, error: { code: 'PGRST205', message: 'Could not find the table' }, status: 404 }).then(r, j) };
+    return c;
+  };
   const rpaBinding = (user = OWNER, org = ORG) => mockTables.salesnav_member_bindings.find((b) => b.user_id === user && b.organization_id === org && b.transport === 'rpa');
 
   it('the owner unlinks: session revoked, rpa binding removed, owner released, both audits; answer says so', async () => {
@@ -469,7 +476,11 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
 
   it('the release unavailable (090 not applied / error) -> 200 unlinked, owner:"unavailable", the owner row KEPT, no owner_released audit', async () => {
     seed();
-    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: async () => ({ data: null, error: { code: 'PGRST202' }, status: 404 }) });
+    // G NB-3: every function missing (re-checked once each) and the grants table missing too (080 + 090 not applied)
+    const sleeps: number[] = [];
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: async () => ({ data: null, error: { code: 'PGRST202' }, status: 404 }),
+      table: noGrantsTable, sleep: async (ms: number) => { sleeps.push(ms); } });
+    expect(sleeps).toEqual([750, 750]);                                          // the revoke and the release each re-checked once
     expect(res.statusCode).toBe(200);
     expect(res.body).toMatchObject({ unlinked: true, owner: 'unavailable' });
     expect(rpaBinding()).toBeUndefined();
@@ -551,7 +562,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     seed();
     const revokeFails = async (fn: string, args: Record<string, unknown>) =>
       (fn === 'revoke_salesnav_usage_grants' ? { data: null, error: { code: 'PGRST202' }, status: 404 } : fakeRelease(fn, args));
-    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: revokeFails });
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: revokeFails, table: noGrantsTable, sleep: async () => undefined });
     expect(res.statusCode).toBe(200);
     expect(res.body).toMatchObject({ unlinked: true, owner: 'released', grants_revoked: 'not_applied' });
     expect(rpaBinding()).toBeUndefined();
@@ -669,10 +680,113 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(warn).toHaveBeenCalledWith('[salesnav] unlink: usage-grant revoke refused - binding kept', expect.objectContaining({ member_id: M }));
     const missing = async (fn: string, args: Record<string, unknown>) =>
       (fn === 'revoke_salesnav_usage_grants' ? { data: null, error: { code: 'PGRST202' }, status: 404 } : fakeRelease(fn, args));
-    const r2 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: missing });
+    const r2 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: missing, table: noGrantsTable, sleep: async () => undefined });
     expect(r2.statusCode).toBe(200);
     expect(r2.body).toMatchObject({ unlinked: true, grants_revoked: 'not_applied' });
     expect(rpaBinding()).toBeUndefined();
+  });
+
+  // G NB-3 (round 2): a "function not found" may be a STALE PostgREST schema cache while 080 IS applied. It is re-checked
+  // once after QUOTA_FUNCTION_RECHECK_MS; "not applied" is believed only when the retry is STILL missing AND the grants
+  // TABLE is missing too (PGRST205 / 42P01). Anything else keeps the binding (503 UNLINK_NOT_DONE).
+  const missingAnswer = { data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 };
+  const grantsTable = (answer: (() => Promise<unknown>) | null, reads: string[] = []) => (n: string) => {
+    if (n !== 'salesnav_account_usage_grants') return mockFrom(n);
+    reads.push(n);
+    if (!answer) return mockFrom(n);
+    const c: any = { select: () => c, eq: () => c, limit: () => c, then: (r: any, j: any) => answer().then(r, j) };
+    return c;
+  };
+  const tableMissing = (code: 'PGRST205' | '42P01') => async () => ({ data: null, error: { code, message: 'relation does not exist' }, status: 404 });
+  const revokeAnswers = (answers: Array<() => Promise<unknown>>) => {
+    let i = 0;
+    return async (fn: string, args: Record<string, unknown>) => {
+      if (fn !== 'revoke_salesnav_usage_grants') return fakeRelease(fn, args);
+      rpcCalls.push({ fn, ...args });
+      const a = answers[Math.min(i, answers.length - 1)]; i += 1;
+      return a();
+    };
+  };
+  const G1 = () => ({ id: 'g1', organization_id: ORG, member_id: M, grantee_user_id: OTHER, owner_user_id: OWNER,
+    owner_consented_at: '2026-12-01T00:00:00Z', revoked_at: null, revoked_by: null, revoke_reason: null });
+
+  it('G NB-3 RED-FIRST: a STALE schema cache (missing, then found on the retry) -> the grant IS revoked, then the binding deleted', async () => {
+    seed();
+    mockTables.salesnav_account_usage_grants = [G1()];
+    const sleeps: number[] = [];
+    const rpc = revokeAnswers([async () => missingAnswer, async () => fakeRelease('revoke_salesnav_usage_grants', {
+      p_organization_id: ORG, p_member_id: M, p_owner_user_id: OWNER, p_grant_id: null, p_actor: OWNER, p_reason: 'owner_unlinked' })]);
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc, sleep: async (ms: number) => { sleeps.push(ms); } });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: true, grants_revoked: 1 });
+    expect(sleeps).toEqual([750]);                                              // QUOTA_FUNCTION_RECHECK_MS, once
+    expect(mockTables.salesnav_account_usage_grants[0]).toMatchObject({ revoke_reason: 'owner_unlinked' });
+    expect(mockTables.salesnav_account_usage_grants[0].revoked_at).toEqual(expect.any(String));
+    expect(rpaBinding()).toBeUndefined();
+  });
+
+  it('G NB-3 RED-FIRST: missing TWICE but the grants TABLE exists (a read answers) -> 503 UNLINK_NOT_DONE, the binding KEPT, no release', async () => {
+    seed();
+    const reads: string[] = [];
+    const sleeps: number[] = [];
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {
+      rpc: revokeAnswers([async () => missingAnswer]), table: grantsTable(null, reads), sleep: async (ms: number) => { sleeps.push(ms); } });
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(2);   // the scenario: missing, retried, missing
+    expect(reads).toEqual(['salesnav_account_usage_grants']);                                 // and the table read ANSWERED (exists)
+    expect(sleeps).toEqual([750]);
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'UNLINK_NOT_DONE', grants_revoked: 'unavailable', live_revoke_requested: true });
+    expect(rpaBinding()).toBeDefined();
+    expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER()]);
+    expect(rpcCalls.filter((c) => c.fn === 'salesnav_release_member_owner')).toEqual([]);
+    expect(audits('salesnav_member.unlinked')).toEqual([]);
+  });
+
+  it('G NB-3 CONTROL: missing twice AND the grants table missing (PGRST205 / 42P01) -> not_applied, the unlink proceeds', async () => {
+    for (const code of ['PGRST205', '42P01'] as const) {
+      mockTables.rpa_sessions = []; mockTables.salesnav_member_bindings = []; mockTables.audit_events = []; rpcCalls.length = 0;
+      mockTables.salesnav_member_owner = [ORG_OWNER()];
+      seed();
+      const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {
+        rpc: revokeAnswers([async () => missingAnswer]), table: grantsTable(tableMissing(code)), sleep: async () => undefined });
+      expect([code, res.statusCode]).toEqual([code, 200]);
+      expect(res.body).toMatchObject({ unlinked: true, grants_revoked: 'not_applied', owner: 'released' });
+      expect(rpaBinding()).toBeUndefined();
+      expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(2);
+    }
+  });
+
+  it('G NB-3 RED-FIRST: missing twice and the grants-table read ERRORS otherwise (refused / lost / throw) -> 503, the binding KEPT', async () => {
+    const answers: Array<[string, () => Promise<unknown>]> = [
+      ['timeout 57014', async () => ({ data: null, error: { code: '57014' }, status: 500 })],
+      ['permission 42501', async () => ({ data: null, error: { code: '42501' }, status: 403 })],
+      ['missing code but status 0', async () => ({ data: null, error: { code: 'PGRST205' }, status: 0 })],
+      ['thrown', async () => { throw new Error('socket hang up'); }],
+      ['non-array answer', async () => ({ data: null, error: null, status: 200 })],
+    ];
+    for (const [name, a] of answers) {
+      mockTables.rpa_sessions = []; mockTables.salesnav_member_bindings = []; mockTables.audit_events = []; rpcCalls.length = 0;
+      seed();
+      const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {
+        rpc: revokeAnswers([async () => missingAnswer]), table: grantsTable(a), sleep: async () => undefined });
+      expect([name, res.statusCode, res.body.error]).toEqual([name, 503, 'UNLINK_NOT_DONE']);
+      expect([name, !!rpaBinding()]).toEqual([name, true]);
+    }
+  });
+
+  it('G NB-3: missing, then the retry REFUSED (42501) -> 503 refused, kept; missing, then the retry LOST -> 503 unknown + audited revoke_unknown, kept', async () => {
+    seed();
+    const r1 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {
+      rpc: revokeAnswers([async () => missingAnswer, async () => ({ data: null, error: { code: '42501' }, status: 403 })]), sleep: async () => undefined });
+    expect(r1.statusCode).toBe(503);
+    expect(r1.body).toMatchObject({ error: 'UNLINK_NOT_DONE', grants_revoked: 'refused' });
+    expect(rpaBinding()).toBeDefined();
+    const r2 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {
+      rpc: revokeAnswers([async () => missingAnswer, async () => { throw new Error('lost'); }]), sleep: async () => undefined });
+    expect(r2.statusCode).toBe(503);
+    expect(r2.body).toMatchObject({ error: 'UNLINK_NOT_DONE', grants_revoked: 'unknown' });
+    expect(audits('salesnav_usage_grant.revoke_unknown')).toHaveLength(1);
+    expect(rpaBinding()).toBeDefined();
   });
 
   it('080 NB-3: the target keeps its EXTENSION binding of the member -> its consents are NOT revoked (kept_other_binding); the rpa binding is removed; the owner stays (in_use)', async () => {

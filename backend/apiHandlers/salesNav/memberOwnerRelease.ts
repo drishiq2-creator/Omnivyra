@@ -33,6 +33,8 @@ export interface MemberOwnerReleaseDeps {
   readonly rpc?: (fn: string, args: Record<string, unknown>) => PromiseLike<any>;
   readonly audit?: typeof recordAuditEvent;
   readonly rateLimit?: (identifier: string) => Promise<boolean>;
+  /** The delay before re-checking a "function not found" (G NB-3; default a real timer). Tests only. */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
 
 const defaultRateLimit = async (identifier: string) => {
@@ -69,7 +71,7 @@ export async function memberOwnerReleaseHandler(req: NextApiRequest, res: NextAp
     metadata: { member_id: member, organization_id: org, reason: 'admin_release', source: 'salesnav_member_release' },
   });
 
-  const owner = await releaseMemberOwner(org, member, { table, ...(deps.rpc ? { rpc: deps.rpc } : {}) });
+  const owner = await releaseMemberOwner(org, member, { table, ...(deps.rpc ? { rpc: deps.rpc } : {}), ...(deps.sleep ? { sleep: deps.sleep } : {}) });
   if (owner === 'released') { await auditRelease('salesnav_member.owner_released'); return res.status(200).json({ owner }); }
   if (owner === 'in_use') return res.status(409).json({ error: 'MEMBER_STILL_BOUND', owner });
   if (owner === 'absent' || owner === 'other_company') return res.status(404).json({ error: 'MEMBER_NOT_OWNED' });
