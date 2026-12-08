@@ -364,6 +364,18 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
   const rpcCalls: Array<Record<string, unknown>> = [];
   const fakeRelease = async (fn: string, args: Record<string, unknown>) => {
     rpcCalls.push({ fn, ...args });
+    if (fn === 'revoke_salesnav_usage_grants') {
+      if (!['owner_unlinked', 'admin_revoked', 'grantee_removed', 'owner_revoked'].includes(String(args.p_reason))) return { data: null, error: { code: '22023' }, status: 400 };
+      let n = 0;
+      for (const g of (mockTables.salesnav_account_usage_grants ?? [])) {
+        if (g.revoked_at !== null || g.organization_id !== args.p_organization_id) continue;
+        if (g.member_id !== args.p_member_id) continue;
+        if (args.p_owner_user_id != null && g.owner_user_id !== args.p_owner_user_id) continue;
+        if (args.p_grant_id != null && g.id !== args.p_grant_id) continue;
+        Object.assign(g, { revoked_at: new Date().toISOString(), revoked_by: args.p_actor, revoke_reason: args.p_reason }); n += 1;
+      }
+      return { data: n, error: null, status: 200 };
+    }
     if (fn !== 'salesnav_release_member_owner') return { data: null, error: { code: 'PGRST202' }, status: 404 };
     const owners = mockTables.salesnav_member_owner;
     const o = owners.find((r) => r.member_id === args.p_member);
@@ -383,7 +395,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(res.body).toMatchObject({ live_revoke_requested: true, stored: 'revoked', unlinked: true, owner: 'released' });
     expect(rpaBinding()).toBeUndefined();
     expect(mockTables.salesnav_member_owner).toEqual([]);
-    expect(rpcCalls).toEqual([{ fn: 'salesnav_release_member_owner', p_member: M, p_org: ORG }]);
+    expect(rpcCalls.filter((c) => c.fn === 'salesnav_release_member_owner')).toEqual([{ fn: 'salesnav_release_member_owner', p_member: M, p_org: ORG }]);
     expect(audits('salesnav_member.unlinked')).toEqual([expect.objectContaining({ actor_user_id: OWNER, resource_id: OWNER,
       metadata: expect.objectContaining({ member_id: M, organization_id: ORG, target_user_id: OWNER }) })]);
     expect(audits('salesnav_member.owner_released')).toEqual([expect.objectContaining({ actor_user_id: OWNER,
@@ -447,7 +459,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(res.statusCode).toBe(200);
     expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER(ORG_B, MB)]);
     expect(mockTables.salesnav_member_bindings).toEqual([{ organization_id: ORG_B, user_id: OWNER, transport: 'rpa', member_id: MB }]);
-    expect(rpcCalls).toEqual([{ fn: 'salesnav_release_member_owner', p_member: M, p_org: ORG }]);
+    expect(rpcCalls.filter((c) => c.fn === 'salesnav_release_member_owner')).toEqual([{ fn: 'salesnav_release_member_owner', p_member: M, p_org: ORG }]);
     // and the function itself refuses another company's row (the SQL check is pinned in the 090 replay)
     expect((await fakeRelease('salesnav_release_member_owner', { p_member: MB, p_org: ORG })).data).toBe('other_company');
     expect(mockTables.salesnav_member_owner).toEqual([ORG_OWNER(ORG_B, MB)]);
@@ -511,14 +523,33 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
       metadata: expect.objectContaining({ member_id: M, owner_user_id: OWNER, count: 1, reason: 'owner_unlinked' }) })]);
   });
 
-  it('080 NB-1 (ii): the grants write failing never undoes the unlink (usability already needs the live binding): grants_revoked "unavailable"', async () => {
+  it('080 delta (un-revoke impossible): unlink revokes grants ONLY via revoke_salesnav_usage_grants (org + member + owner, reason owner_unlinked) - never a direct UPDATE', async () => {
     seed();
-    const failingGrants = (n: string) => {
+    mockTables.salesnav_account_usage_grants = [{ id: 'g1', organization_id: ORG, member_id: M, grantee_user_id: OTHER, owner_user_id: OWNER,
+      owner_consented_at: '2026-12-01T00:00:00Z', revoked_at: null, revoked_by: null, revoke_reason: null }];
+    const grantWrites: string[] = [];
+    const spyTable = (n: string) => {
       const q = mockFrom(n);
-      if (n === 'salesnav_account_usage_grants') q.update = () => { const c: any = { eq: () => c, is: () => c, select: () => c, then: (r: any) => Promise.resolve({ data: null, error: { code: '42P01' } }).then(r) }; return c; };
+      if (n === 'salesnav_account_usage_grants') {
+        const u = q.update; q.update = (...a: unknown[]) => { grantWrites.push('update'); return u(...a); };
+        const i = q.insert; q.insert = (...a: unknown[]) => { grantWrites.push('insert'); return i(...a); };
+      }
       return q;
     };
-    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease, table: failingGrants });
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease, table: spyTable });
+    expect(res.statusCode).toBe(200);
+    expect(grantWrites).toEqual([]);
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toEqual([{ fn: 'revoke_salesnav_usage_grants',
+      p_organization_id: ORG, p_member_id: M, p_owner_user_id: OWNER, p_grant_id: null, p_actor: OWNER, p_reason: 'owner_unlinked' }]);
+    expect(res.body).toMatchObject({ grants_revoked: 1 });
+    expect(mockTables.salesnav_account_usage_grants[0]).toMatchObject({ revoked_by: OWNER, revoke_reason: 'owner_unlinked' });
+  });
+
+  it('080 NB-1 (ii): the grants write failing never undoes the unlink (usability already needs the live binding): grants_revoked "unavailable"', async () => {
+    seed();
+    const revokeFails = async (fn: string, args: Record<string, unknown>) =>
+      (fn === 'revoke_salesnav_usage_grants' ? { data: null, error: { code: 'PGRST202' }, status: 404 } : fakeRelease(fn, args));
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: revokeFails });
     expect(res.statusCode).toBe(200);
     expect(res.body).toMatchObject({ unlinked: true, owner: 'released', grants_revoked: 'unavailable' });
     expect(rpaBinding()).toBeUndefined();

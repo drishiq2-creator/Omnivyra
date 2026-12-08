@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { assertTenantAccess, requireTenantAccess } from '../../security/TenantGuard';
-import { ownedDbTable } from '../../db/writeOwner';
+import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import { normalizePermissionRole, Role } from '../../services/rbacService';
 import { recordAuditEvent } from '../../services/auditEventService';
 import { boundMember, releaseMemberOwner } from '../../services/salesNav/store';
@@ -196,16 +196,17 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
     resourceType: 'salesnav_member', resourceId: requested, severity: 'warning',
     metadata: { member_id: member, organization_id: org, target_user_id: requested, transport: 'rpa', source: 'salesnav_disconnect' },
   });
-  // 080 NB-1 (ii): the unlinked owner's unrevoked usage grants of this member are revoked (history kept, audited).
-  // Usability never depends on this write - salesnav_usage_grant_usable() already requires the owner's live binding -
-  // so a failure or a missing table (080 not applied) is reported, never a reason to undo the unlink.
-  let grantsRevoked: number | 'unavailable' = 0;
+  // 080 NB-1 (ii): the unlinked owner's unrevoked usage grants of this member are revoked (history kept, audited) -
+  // ONLY through the 080 RPC revoke_salesnav_usage_grants (org-bound, sets revoked_* only WHERE revoked_at IS NULL;
+  // service_role has SELECT only on the table, so un-revoking is impossible). Usability never depends on this write -
+  // salesnav_usage_grant_usable() already requires the owner's live binding - so a failure or a missing function
+  // (080 not applied) is reported, never a reason to undo the unlink.
+  let grantsRevoked: number | 'unavailable' = 'unavailable';
   try {
-    const g = await table('salesnav_account_usage_grants')
-      .update({ revoked_at: new Date().toISOString(), revoked_by: caller, revoke_reason: 'owner_unlinked' })
-      .eq('organization_id', org).eq('member_id', member).eq('owner_user_id', requested).is('revoked_at', null)
-      .select('id');
-    grantsRevoked = g?.error ? 'unavailable' : Array.isArray(g?.data) ? g.data.length : 'unavailable';
+    const g = await (deps.rpc ?? ownedDbRpc)('revoke_salesnav_usage_grants', {
+      p_organization_id: org, p_member_id: member, p_owner_user_id: requested, p_grant_id: null, p_actor: caller, p_reason: 'owner_unlinked',
+    });
+    grantsRevoked = !g?.error && typeof g?.data === 'number' && Number.isInteger(g.data) && g.data >= 0 ? g.data : 'unavailable';
   } catch { grantsRevoked = 'unavailable'; }
   if (typeof grantsRevoked === 'number' && grantsRevoked > 0) {
     await audit({
