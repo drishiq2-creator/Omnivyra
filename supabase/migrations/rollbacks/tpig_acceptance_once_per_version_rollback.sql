@@ -228,11 +228,20 @@ BEGIN
   IF v_drift IS NOT NULL THEN
     RAISE EXCEPTION 'TPIG100 rollback postcondition: trigger(s) changed: %', v_drift;
   END IF;
-  -- 100 never touches the APPLIED allowance gate (20270316000060): still byte-for-byte the production pre-image
-  IF (SELECT md5(p.prosrc) FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)'))
-     IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1' THEN
-    RAISE EXCEPTION 'TPIG100 rollback postcondition: public.salesnav_allowance_limits(uuid, text) is missing or not the applied 060 body (md5 %), expected 5fcc843c4802147d8d39d30417c020f1',
-      coalesce((SELECT md5(p.prosrc) FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)')), 'absent');
+  -- 100 never touches the APPLIED allowance gate (20270316000060): EVERY facet is still the production pre-image
+  -- (G NB-B1) - body md5 + length, pg_get_functiondef md5, proacl, proconfig, prosecdef, provolatile, owner
+  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = 'salesnav_allowance_limits') <> 1
+     OR (SELECT md5(p.prosrc) || ' ' || length(p.prosrc)::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' '
+                || coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text
+                || ' ' || p.provolatile::text || ' ' || p.proowner::regrole::text
+           FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)'))
+        IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1 7475 4b5d96fcd9e228f4ce488c8f10fbd788 {postgres=X/postgres,service_role=X/postgres} {"search_path=pg_catalog, public, pg_temp"} false s postgres' THEN
+    RAISE EXCEPTION 'TPIG100 rollback postcondition: public.salesnav_allowance_limits(uuid, text) is missing or not the applied 060 function (facets: %)',
+      coalesce((SELECT md5(p.prosrc) || ' ' || length(p.prosrc)::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' '
+                       || coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text
+                       || ' ' || p.provolatile::text || ' ' || p.proowner::regrole::text
+                  FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)')), 'absent');
   END IF;
   RAISE NOTICE 'TPIG100 rollback: index and CHECK dropped; tpig_record_acceptance restored byte-exact to 20270312000002 (md5 621a2a954ae229f0314e6e79c776adde); proacl / proconfig / prosecdef unchanged.';
 END

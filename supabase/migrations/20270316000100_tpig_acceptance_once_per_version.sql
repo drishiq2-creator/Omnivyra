@@ -29,8 +29,11 @@
 --
 --   NOT changed (coordinator decision 2026-12-08): public.salesnav_allowance_limits (20270316000060, applied) stays
 --   byte-for-byte as applied - an allowance gate never loosens; its "the attestation's acceptance is the NEWEST row" rule
---   can be STRICTER than the app's option (i) (fail closed), and the app's displays name that case. The postcondition
---   asserts its body is still md5 5fcc843c4802147d8d39d30417c020f1 (and so does the rollback's).
+--   can be STRICTER than the app's option (i) (fail closed), and the app's displays name that case. The PREFLIGHT
+--   refuses on any drift, and the postcondition (and the rollback's) asserts, that EVERY facet is the production
+--   pre-image (G NB-B1): body md5 5fcc843c4802147d8d39d30417c020f1 + length 7475, pg_get_functiondef md5
+--   4b5d96fcd9e228f4ce488c8f10fbd788, proacl {postgres=X/postgres,service_role=X/postgres}, proconfig
+--   {"search_path=pg_catalog, public, pg_temp"}, INVOKER, STABLE, owner postgres.
 --
 -- PRODUCTION PRE-IMAGE (prod capture Q63 after the 0312-2 apply, 2026-12-05, record prod-apply/000003-20261205-231009):
 --   tpig_record_acceptance(jsonb)  body_md5 621a2a954ae229f0314e6e79c776adde (md5 of prosrc without CR = the 002 file)
@@ -177,6 +180,27 @@ BEGIN
   END IF;
 END
 $capture$;
+
+-- PREFLIGHT (G NB-B1): the APPLIED allowance gate (20270316000060) is at its production pre-image on EVERY facet; on any
+-- drift the apply is refused (100 never changes it, and must not run over an unreviewed one)
+DO $limits_pre$
+DECLARE v_got text;
+BEGIN
+  PERFORM set_config('search_path', 'pg_catalog', true);
+  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = 'salesnav_allowance_limits') <> 1 THEN
+    RAISE EXCEPTION 'TPIG100 preflight: expected exactly one public.salesnav_allowance_limits (20270316000060)';
+  END IF;
+  SELECT md5(p.prosrc) || ' ' || length(p.prosrc)::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' '
+         || coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text
+         || ' ' || p.provolatile::text || ' ' || p.proowner::regrole::text
+    INTO v_got FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)');
+  IF v_got IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1 7475 4b5d96fcd9e228f4ce488c8f10fbd788 {postgres=X/postgres,service_role=X/postgres} {"search_path=pg_catalog, public, pg_temp"} false s postgres' THEN
+    RAISE EXCEPTION 'TPIG100 preflight: public.salesnav_allowance_limits(uuid, text) is not the applied 060 function (facets: %; expected body md5 5fcc843c / 7475, functiondef md5 4b5d96fc, proacl {postgres=X/postgres,service_role=X/postgres}, proconfig {"search_path=pg_catalog, public, pg_temp"}, INVOKER, STABLE, owner postgres) - drift: stop and reconcile',
+      coalesce(v_got, 'absent');
+  END IF;
+END
+$limits_pre$;
 
 -- 1. the CHECK first (ACCESS EXCLUSIVE is already held), NOT VALID then VALIDATE (the 001 pattern) ----------------
 ALTER TABLE public.consent_records ADD CONSTRAINT consent_records_tpig_text_hash_chk
@@ -414,12 +438,21 @@ BEGIN
     RAISE EXCEPTION 'TPIG100 postcondition: trigger(s) added, removed or changed during this migration: %', v_drift;
   END IF;
 
-  -- 5. coordinator decision 2026-12-08: 100 never touches the APPLIED allowance gate (20270316000060): the function is
-  --    byte-for-byte the production pre-image after this migration
-  IF (SELECT md5(p.prosrc) FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)'))
-     IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1' THEN
-    RAISE EXCEPTION 'TPIG100 postcondition: public.salesnav_allowance_limits(uuid, text) is missing or not the applied 060 body (md5 %), expected 5fcc843c4802147d8d39d30417c020f1 - 100 must not change it',
-      coalesce((SELECT md5(p.prosrc) FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)')), 'absent');
+  -- 5. coordinator decision 2026-12-08 (G NB-B1): 100 never touches the APPLIED allowance gate (20270316000060): EVERY
+  --    facet is still the production pre-image - body md5 + length, pg_get_functiondef md5, proacl, proconfig,
+  --    prosecdef, provolatile, owner - and there is exactly one function of that name
+  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = 'salesnav_allowance_limits') <> 1
+     OR (SELECT md5(p.prosrc) || ' ' || length(p.prosrc)::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' '
+                || coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text
+                || ' ' || p.provolatile::text || ' ' || p.proowner::regrole::text
+           FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)'))
+        IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1 7475 4b5d96fcd9e228f4ce488c8f10fbd788 {postgres=X/postgres,service_role=X/postgres} {"search_path=pg_catalog, public, pg_temp"} false s postgres' THEN
+    RAISE EXCEPTION 'TPIG100 postcondition: public.salesnav_allowance_limits(uuid, text) is missing or not the applied 060 function (facets: %) - 100 must not change it',
+      coalesce((SELECT md5(p.prosrc) || ' ' || length(p.prosrc)::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' '
+                       || coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text
+                       || ' ' || p.provolatile::text || ' ' || p.proowner::regrole::text
+                  FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)')), 'absent');
   END IF;
 
   RAISE NOTICE 'TPIG100: uq_consent_tpig_live_version + consent_records_tpig_text_hash_chk (validated) in place; tpig_record_acceptance raises TP410 on that index; proacl / proconfig / prosecdef / signature unchanged; triggers unchanged; salesnav_allowance_limits unchanged (060).';
