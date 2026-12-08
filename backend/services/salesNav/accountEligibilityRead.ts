@@ -36,6 +36,7 @@ import { normaliseSeatEvidence, seatEvidenceSubscriptionPort } from './seatEvide
 import { salesNavLegalCleared, salesNavLegalSwitch, salesNavRouteGate } from './gate';
 import { activeExtensionBinding, type ExtensionMemberBindingPort } from './memberBinding';
 import { allowanceStatusToday, type SalesNavStoreDeps } from './store';
+import { allowanceAfterCurrency } from './allowanceDisplay';
 
 export interface SalesNavEligibilityView {
   readonly signals: SalesNavEligibilitySignals;
@@ -186,7 +187,7 @@ export async function readSalesNavEligibility(
   let allowance: AllowanceView | null = null;
   if (user && member) {
     const i = { organizationId: org, userId: user, memberId: member };
-    const [s, c, p, used] = await Promise.all([
+    const [s, c, p, used0] = await Promise.all([
       safe(() => (deps.subscription ?? seatEvidenceSubscriptionPort(store)).readMemberSubscriptionEligibility(org, member as string), { state: 'unreadable' as const }),
       safe(() => (deps.chrome ? deps.chrome(i) : chromeSignal(i, deps, table)), 'unreadable' as ChromeSessionSignal),
       safe(() => (deps.managed ? deps.managed(i) : managedSignal(i, deps, table)), 'unreadable' as ManagedSessionSignal),
@@ -194,7 +195,11 @@ export async function readSalesNavEligibility(
     ]);
     subscription = normaliseSeatEvidence(s, now, deps.authorisedMechanisms);
     chrome = c; managed = p;
-    if (used && used !== 'unreadable') {
+    // Owner brief §7: the allowance after the SAME seat / agreement currency check the run gate applies, using the
+    // adapter answer read above (s): a lapsed attestation shows 0 + 'attestation_agreement_lapsed', an unanswerable one
+    // shows no allowance at all.
+    const used = allowanceAfterCurrency(used0, s);
+    if (used !== 'unreadable') {
       // C's numbers, exactly as /status reports them: the strictest of the account's and the company's remaining
       const memberRemaining = Math.max(0, used.memberAllowance - used.memberConsumed);
       const companyRemaining = Math.max(0, used.companyAllowance - used.companyConsumed);

@@ -61,15 +61,17 @@ function callers(extraFiles: readonly string[] = []): Record<string, number> {
  * never authorises an acquisition or an import. 'wrapper' / 'type' = the store's RPC names / the contract's interface.
  * 'tooling' = a string in test tooling, no call.
  */
-const ALLOWED: Record<string, { count: number; kind: 'authorising' | 'display' | 'wrapper' | 'type' | 'tooling'; why: string }> = {
+const ALLOWED: Record<string, { count: number; kind: 'authorising' | 'display-checked' | 'wrapper' | 'type' | 'tooling'; why: string }> = {
   'backend/services/salesNav/store.ts rpc:salesnav_allowance_reserve': { count: 1, kind: 'wrapper', why: 'RESERVE const used only by reserveSalesNavQuota' },
   'backend/services/salesNav/store.ts rpc:salesnav_allowance_status': { count: 1, kind: 'wrapper', why: 'STATUS const used only by allowanceStatusToday' },
   'backend/services/salesNav/contract.ts call:reserveSalesNavQuota': { count: 1, kind: 'type', why: 'interface member, no call' },
   'backend/services/salesNav/loop.ts call:reserveSalesNavQuota': { count: 1, kind: 'authorising', why: 'decideNextPage, after evaluateExecutionGovernance (order pinned below)' },
   'backend/services/salesNav/loop.ts call:allowanceStatusToday': { count: 1, kind: 'authorising', why: 'submitPage import check, after evaluateExecutionGovernance (order pinned below)' },
-  'backend/apiHandlers/salesNav/extensionRoutes.ts call:allowanceStatusToday': { count: 1, kind: 'display', why: '/api/salesnav/status popup figures only' },
-  'backend/apiHandlers/salesNav/allocationRoutes.ts call:allowanceStatusToday': { count: 1, kind: 'display', why: 'Company Admin allocation view figures only' },
-  'backend/services/salesNav/accountEligibilityRead.ts call:allowanceStatusToday': { count: 1, kind: 'display', why: 'readiness read, beside the seat-evidence adapter read' },
+  // Owner brief §7: every DISPLAY of the allowance applies the run gate's seat / agreement currency check first
+  // (pinned below): /status and the allocation view through allowanceDisplay.allowanceForDisplay, the readiness read
+  // through allowanceAfterCurrency over the adapter answer it already reads.
+  'backend/services/salesNav/allowanceDisplay.ts call:allowanceStatusToday': { count: 1, kind: 'display-checked', why: 'allowanceForDisplay: the adapter read first, then allowanceAfterCurrency' },
+  'backend/services/salesNav/accountEligibilityRead.ts call:allowanceStatusToday': { count: 1, kind: 'display-checked', why: 'readiness read: allowanceAfterCurrency(used0, s) before the view is built' },
   'scripts/salesnav/render-synthetic-acceptance-report.js rpc:salesnav_allowance_status': { count: 1, kind: 'tooling', why: 'report sentence (a string), no call' },
   'scripts/salesnav/synthetic-acceptance-mutants.js call:reserveSalesNavQuota': { count: 1, kind: 'tooling', why: 'mutant `from` source text for loop.ts (a string), no call' },
 };
@@ -162,6 +164,28 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
     expect(g).toMatch(/deps\.governance \?\? salesNavProductionGovernance\(/);
     const a = codeOf(fs.readFileSync(path.join(ROOT, 'backend/services/salesNav/accountEligibilityGate.ts'), 'utf8'));
     expect(a).toMatch(/deps\.subscription \?\? seatEvidenceSubscriptionPort\(/);
+  });
+
+  it('owner §7: every display path applies the currency check BEFORE using the allowance value', () => {
+    const src = (rel: string) => codeOf(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
+    // the shared helper: the adapter read precedes the database read, and the value returned is the checked one
+    const d = src('backend/services/salesNav/allowanceDisplay.ts');
+    const fn = d.slice(d.indexOf('export async function allowanceForDisplay('));
+    expect(fn.indexOf('.readMemberSubscriptionEligibility(')).toBeGreaterThan(-1);
+    expect(fn.indexOf('.readMemberSubscriptionEligibility(')).toBeLessThan(fn.indexOf('allowanceStatusToday('));
+    expect(fn).toMatch(/return allowanceAfterCurrency\(status, evidence\);/);
+    // /status and the allocation view use ONLY the checked helper (no direct allowanceStatusToday - the population above)
+    expect(filesMatching('allowanceForDisplay ?\\(')).toEqual([
+      'backend/apiHandlers/salesNav/allocationRoutes.ts', 'backend/apiHandlers/salesNav/extensionRoutes.ts',
+      'backend/services/salesNav/allowanceDisplay.ts',
+    ]);
+    expect(src('backend/apiHandlers/salesNav/extensionRoutes.ts')).toMatch(/const allowance = await allowanceForDisplay\(/);
+    expect(src('backend/apiHandlers/salesNav/allocationRoutes.ts')).toMatch(/const s = await allowanceForDisplay\(/);
+    // the readiness read: the checked value (allowanceAfterCurrency over the adapter answer s) builds the view
+    const rr = src('backend/services/salesNav/accountEligibilityRead.ts');
+    expect(rr.indexOf('const used = allowanceAfterCurrency(used0, s);')).toBeGreaterThan(-1);
+    expect(rr.indexOf('const used = allowanceAfterCurrency(used0, s);')).toBeLessThan(rr.indexOf('dailyLimit: used.memberAllowance'));
+    expect(rr).not.toMatch(/dailyLimit: used0\./);
   });
 
   it('SQL population (G NB-1): EVERY call of salesnav_allowance_limits in any migration / rollback is in reserve or status', () => {

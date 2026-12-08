@@ -4,6 +4,7 @@
  * reservation (consume-on-reserve, idempotent per page, cb's double-spend case), /pages ingesting at most the grant
  * and never without a reservation, the closed outcome mapping (a9 v0.2) and the member / reader-version refusals.
  */
+import { fixturePort } from '../helpers/tpigCurrencyFixturePort';
 import {
   bindHandler, cancelRunExtensionHandler, closeHandler, nextHandler, openRunHandler, pagesHandler, pauseHandler,
   statusHandler, type SalesNavExtensionDeps,
@@ -646,5 +647,30 @@ describe('findRecentlyClosedRun: a failed read is "unreadable", never null', () 
     const failing = { table: (n: string) => fakeDb({ failTable: n }).table(n), now: () => NOW };
     expect(await findRecentlyClosedRun(ORG, M1, failing)).toBe('unreadable');
     expect(await findRecentlyClosedRun(ORG, M1, { table: fakeDb().table, now: () => NOW })).toBeNull();
+  });
+});
+
+// Owner brief §7 (2026-12-08): a prerequisite is green only when actually satisfied - /status shows an allowance only
+// after the SAME seat / agreement currency check the run gate applies (allowanceDisplay.allowanceForDisplay).
+describe('owner §7: /status applies the seat / agreement currency check before showing an allowance', () => {
+  const FF = 'forward_flow_A_stamped_then_B_accepted_A_live';
+  async function statusWith(subscription: unknown) {
+    const e = env();
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: e.db.table, now: () => NOW });
+    const { req, res } = call({});
+    await statusHandler(req, res, { ...e.deps, subscription } as never);
+    return res._json;
+  }
+  it('forward flow (A stamped, B accepted): cap 0, remaining 0, allowance_refusal attestation_agreement_lapsed - never the database 150', async () => {
+    expect(await statusWith(fixturePort(FF))).toMatchObject({ bound: true, cap: 0, remaining_today: 0, member_remaining_today: 0, allowance_refusal: 'attestation_agreement_lapsed' });
+  });
+  it('CONTROL: the stamped acceptance is the current one -> the real allowance (150), no refusal', async () => {
+    const j = await statusWith(fixturePort(FF, { catalogue: 'A' }));
+    expect(j).toMatchObject({ cap: 150, remaining_today: 150 });
+    expect(j.allowance_refusal).toBeUndefined();
+  });
+  it('the currency check cannot answer -> every allowance figure null (never a figure the gate might refuse)', async () => {
+    expect(await statusWith({ readMemberSubscriptionEligibility: async () => { throw new Error('down'); } }))
+      .toMatchObject({ cap: null, remaining_today: null, company_cap: null });
   });
 });

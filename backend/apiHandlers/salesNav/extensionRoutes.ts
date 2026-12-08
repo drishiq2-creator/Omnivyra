@@ -55,7 +55,9 @@ import {
 } from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { evaluateExecutionGovernance, type SalesNavGovernance } from '../../services/automationControlPlane/executionGovernance';
-import { allowanceStatusToday, findOpenRun, findRecentlyClosedRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { findOpenRun, findRecentlyClosedRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { allowanceForDisplay } from '../../services/salesNav/allowanceDisplay';
+import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
 import { cancelRunCore } from './uiRoutes';
 import {
   evaluateExtensionProviderEvidence, extensionAttestationRequired,
@@ -73,6 +75,8 @@ export interface SalesNavExtensionDeps {
   readonly legalCleared?: typeof salesNavLegalCleared;
   readonly binding?: ExtensionMemberBindingPort;
   readonly store?: SalesNavStoreDeps;
+  /** Owner brief §7: the seat / agreement currency check /status applies before showing an allowance (default: the seat-evidence adapter). Tests only. */
+  readonly subscription?: MemberSubscriptionEligibilityPort;
   readonly screen?: ScreenFn;
   readonly ingest?: typeof ingestLeadBatch;
   readonly secretFor?: (s: ExtSession) => string | null;
@@ -376,7 +380,9 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
   // the key is OMITTED on success, so a successful payload is exactly today's (old extensions ignore the key).
   let runUnreadable = false;
   if (typeof member === 'string') {
-    const allowance = await allowanceStatusToday(a.ctx.organizationId, member, a.store);
+    // Owner brief §7: the SAME seat / agreement currency check the run gate applies, BEFORE any figure is shown - a
+    // lapsed Company Admin attestation shows 0 + 'attestation_agreement_lapsed', an unanswerable check shows null.
+    const allowance = await allowanceForDisplay(a.ctx.organizationId, member, a.store, { subscription: deps.subscription });
     if (allowance !== 'unreadable') {
       cap = allowance.memberAllowance;
       memberRemaining = Math.max(0, allowance.memberAllowance - allowance.memberConsumed);

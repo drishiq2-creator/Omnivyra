@@ -11,6 +11,7 @@
  * (bounds: 0..the policy max; the route adds: never above the company entitlement). The database audits every change
  * (050's DEFINER trigger; proven on PostgreSQL by the synthetic acceptance harness, step 3).
  */
+import { fixturePort } from '../helpers/tpigCurrencyFixturePort';
 import { accountKeyFor, allocationHandler, type AllocationDeps } from '../../apiHandlers/salesNav/allocationRoutes';
 import { resolveAllowanceActor } from '../../services/salesNav/allowanceActor';
 import { recordSeatEvidence, setCentralPolicy, setCompanyAllowance } from '../../services/salesNav/allowancePolicy';
@@ -303,5 +304,22 @@ describe('UAT-19/21/22 (accounts panel): the read fields the accounts section ne
     expect(g._status).toBe(200);
     expect(g._json.accounts[0].ownerUserIds).toBeNull();
     expect(g._json.accounts[0].allowance).toBe(150);
+  });
+});
+
+// Owner brief §7 (2026-12-08): the Company Admin allocation view shows an account's allowance only after the SAME
+// seat / agreement currency check the run gate applies (allowanceDisplay.allowanceForDisplay).
+describe('owner §7: the allocation view applies the seat / agreement currency check', () => {
+  const FF = 'forward_flow_A_stamped_then_B_accepted_A_live';
+  it('forward flow (A stamped, B accepted): the account shows 0 + attestation_agreement_lapsed and is not counted', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const g = await get({ ...e.deps, subscription: fixturePort(FF) } as never);
+    expect(g._status).toBe(200);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 0, refusal: 'attestation_agreement_lapsed' });
+  });
+  it('CONTROL: current -> the real allowance (150), no refusal', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const g = await get({ ...e.deps, subscription: fixturePort(FF, { catalogue: 'A' }) } as never);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 150, refusal: null });
   });
 });
