@@ -45,6 +45,8 @@ import {
  *      remains in this company (another user's extension binding keeps it: 'in_use'), never another company's row.
  *      Released -> audited salesnav_member.owner_released. The RPC unavailable -> the owner row is kept ('unavailable').
  *      Who may unlink whom is exactly who may disconnect whom (2): the user themselves, or a Company Admin.
+ *      The target's usage-grant consents are revoked BEFORE the DELETE (fail closed) and once more AFTER a successful
+ *      DELETE (G NB-4: a grant consented in between), see the comments at each step.
  */
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -291,6 +293,29 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   }
   if (removedRows === 0) return res.status(200).json({ ...done, unlinked: false, grants_revoked: grantsRevoked });
   await auditUnlink('salesnav_member.unlinked', { transport: 'rpa' });
+  // G NB-4: a grant the target consented in the window between the first revoke and the DELETE would survive it. Now that
+  // the binding is GONE, revoke once more (idempotent: only unrevoked rows). Counted -> added to grants_revoked; refused ->
+  // logged; lost -> audited revoke_unknown. Never undone either way: the binding is already deleted, so usable() cannot
+  // pass on such a grant. Only when the first revoke ran and counted (not 'not_applied' / 'kept_other_binding').
+  // ORPHAN CASE: a DELETE whose response is LOST (unlinked:'unknown' above) gets no second revoke - its outcome is unknown.
+  // If it did delete, a window grant may remain unrevoked (still unusable without the binding). The recovery is the N-3
+  // Company Admin member release (POST /api/salesnav/members/release) once nothing binds the member, plus a repeated unlink.
+  let grantsRecheck: 'refused' | 'unknown' | undefined;
+  if (typeof grantsRevoked === 'number') {
+    const g2 = await revokeGrants();
+    const k2 = answerKind(g2);
+    const d2 = (g2 as { data?: unknown } | undefined)?.data;
+    if (k2 === 'answered' && typeof d2 === 'number' && Number.isInteger(d2) && d2 >= 0) {
+      grantsRevoked += d2;
+      if (d2 > 0) await auditUnlink('salesnav_usage_grant.revoked', { owner_user_id: requested, count: d2, reason: 'owner_unlinked', phase: 'after_unlink' });
+    } else if (k2 === 'refused') {
+      grantsRecheck = 'refused';
+      console.warn('[salesnav] unlink: post-delete usage-grant revoke refused', { organization_id: org, member_id: member, target_user_id: requested });
+    } else {
+      grantsRecheck = 'unknown';
+      await auditUnlink('salesnav_usage_grant.revoke_unknown', { owner_user_id: requested, reason: 'owner_unlinked', phase: 'after_unlink' });
+    }
+  }
   const owner = await releaseMemberOwner(org, member, { table, sleep, ...(deps.rpc ? { rpc: deps.rpc } : {}) });
   if (owner === 'released') {
     await auditUnlink('salesnav_member.owner_released', { reason: 'unlink' });
@@ -300,5 +325,5 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
   } else if (owner === 'unavailable') {
     console.warn('[salesnav] unlink: owner release refused', { organization_id: org, member_id: member });
   }
-  return res.status(200).json({ ...done, unlinked: true, owner, grants_revoked: grantsRevoked });
+  return res.status(200).json({ ...done, unlinked: true, owner, grants_revoked: grantsRevoked, ...(grantsRecheck ? { grants_recheck: grantsRecheck } : {}) });
 }

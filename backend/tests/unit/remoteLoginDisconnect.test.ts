@@ -552,8 +552,10 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease, table: spyTable });
     expect(res.statusCode).toBe(200);
     expect(grantWrites).toEqual([]);
-    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toEqual([{ fn: 'revoke_salesnav_usage_grants',
-      p_organization_id: ORG, p_member_id: M, p_owner_user_id: OWNER, p_grant_id: null, p_actor: OWNER, p_reason: 'owner_unlinked' }]);
+    // G NB-4: the same call twice - before the binding DELETE and once more after it (idempotent)
+    const revokeArgs = { fn: 'revoke_salesnav_usage_grants',
+      p_organization_id: ORG, p_member_id: M, p_owner_user_id: OWNER, p_grant_id: null, p_actor: OWNER, p_reason: 'owner_unlinked' };
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toEqual([revokeArgs, revokeArgs]);
     expect(res.body).toMatchObject({ grants_revoked: 1 });
     expect(mockTables.salesnav_account_usage_grants[0]).toMatchObject({ revoked_by: OWNER, revoke_reason: 'owner_unlinked' });
   });
@@ -623,7 +625,8 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     const rpc = async (fn: string, args: Record<string, unknown>) => { order.push(fn); return fakeRelease(fn, args); };
     const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc, table: tracking });
     expect(res.statusCode).toBe(200);
-    expect(order).toEqual(['revoke_salesnav_usage_grants', 'delete_binding', 'salesnav_release_member_owner']);
+    // G NB-4: and once more after the delete (a grant consented in between), before the release
+    expect(order).toEqual(['revoke_salesnav_usage_grants', 'delete_binding', 'revoke_salesnav_usage_grants', 'salesnav_release_member_owner']);
   });
 
   it('G NB-2 (M5/M6 pin): the unlink\'s ONE binding DELETE carries EXACTLY (organization_id, user_id, transport rpa, member_id)', async () => {
@@ -789,6 +792,77 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     expect(rpaBinding()).toBeDefined();
   });
 
+  // G NB-4: a grant consented in the window between the first revoke and the binding DELETE is revoked by a second,
+  // idempotent revoke after a SUCCESSFUL delete. Its failure never undoes the unlink (the binding is already gone).
+  const deleteHook = (before: () => void) => (n: string) => {
+    const q = mockFrom(n);
+    if (n === 'salesnav_member_bindings') { const d = q.delete; q.delete = (...a: unknown[]) => { before(); return d(...a); }; }
+    return q;
+  };
+  it('G NB-4 RED-FIRST: a grant consented between the first revoke and the DELETE is ALSO revoked (second revoke after the delete); CONTROL: without it, 0', async () => {
+    seed();
+    mockTables.salesnav_account_usage_grants = [];
+    let injected = false;
+    const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease, table: deleteHook(() => {
+      mockTables.salesnav_account_usage_grants.push(G1()); injected = true; }) });
+    expect(injected).toBe(true);                                                 // the scenario: the window grant exists before the delete
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ unlinked: true, grants_revoked: 1 });
+    expect(mockTables.salesnav_account_usage_grants[0]).toMatchObject({ revoked_by: OWNER, revoke_reason: 'owner_unlinked' });
+    expect(mockTables.salesnav_account_usage_grants[0].revoked_at).toEqual(expect.any(String));
+    expect(audits('salesnav_usage_grant.revoked')).toEqual([expect.objectContaining({ metadata: expect.objectContaining({ count: 1, owner_user_id: OWNER }) })]);
+    // CONTROL: no window grant -> both revokes count 0, nothing audited as revoked
+    mockTables.rpa_sessions = []; mockTables.salesnav_member_bindings = []; mockTables.audit_events = []; rpcCalls.length = 0;
+    mockTables.salesnav_member_owner = [ORG_OWNER()]; mockTables.salesnav_account_usage_grants = [];
+    seed();
+    const ctl = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(ctl.body).toMatchObject({ unlinked: true, grants_revoked: 0 });
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(2);
+    expect(audits('salesnav_usage_grant.revoked')).toEqual([]);
+  });
+
+  it('G NB-4: the second revoke REFUSED -> logged, the unlink stands (200, binding gone, released); LOST -> audited revoke_unknown, the unlink stands', async () => {
+    const second = (answer: () => Promise<unknown>) => { let n = 0;
+      return async (fn: string, args: Record<string, unknown>) => {
+        if (fn === 'revoke_salesnav_usage_grants') { n += 1; if (n === 2) { rpcCalls.push({ fn, second: true }); return answer(); } }
+        return fakeRelease(fn, args);
+      }; };
+    const warn = jest.spyOn(console, 'warn');
+    seed();
+    const r1 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: second(async () => ({ data: null, error: { code: '42501' }, status: 403 })) });
+    expect(rpcCalls.filter((c) => c.second)).toHaveLength(1);                   // the scenario: the second revoke ran
+    expect(r1.statusCode).toBe(200);
+    expect(r1.body).toMatchObject({ unlinked: true, owner: 'released', grants_revoked: 0, grants_recheck: 'refused' });
+    expect(rpaBinding()).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith('[salesnav] unlink: post-delete usage-grant revoke refused', expect.objectContaining({ member_id: M }));
+    expect(audits('salesnav_usage_grant.revoke_unknown')).toEqual([]);
+    mockTables.rpa_sessions = []; mockTables.salesnav_member_bindings = []; mockTables.audit_events = []; rpcCalls.length = 0;
+    mockTables.salesnav_member_owner = [ORG_OWNER()];
+    seed();
+    const r2 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: second(async () => { throw new Error('lost'); }) });
+    expect(rpcCalls.filter((c) => c.second)).toHaveLength(1);
+    expect(r2.statusCode).toBe(200);
+    expect(r2.body).toMatchObject({ unlinked: true, owner: 'released', grants_revoked: 0, grants_recheck: 'unknown' });
+    expect(rpaBinding()).toBeUndefined();
+    expect(audits('salesnav_usage_grant.revoke_unknown')).toEqual([expect.objectContaining({ metadata: expect.objectContaining({ member_id: M, owner_user_id: OWNER, phase: 'after_unlink' }) })]);
+  });
+
+  it('G NB-4: no second revoke when nothing was removed, when the DELETE answer is lost, or when the consents rest on another binding', async () => {
+    seed();
+    await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG,
+      { rpc: fakeRelease, table: deleteAnswering(async () => ({ data: [], error: null, status: 200 })) });
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(1);
+    rpcCalls.length = 0;
+    await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG,
+      { rpc: fakeRelease, table: deleteAnswering(async () => { throw new Error('socket hang up'); }) });
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(1);
+    rpcCalls.length = 0;
+    mockTables.salesnav_member_bindings.push({ organization_id: ORG, user_id: OWNER, transport: 'extension', member_id: M });
+    const kept = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
+    expect(kept.body).toMatchObject({ unlinked: true, grants_revoked: 'kept_other_binding' });
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toEqual([]);
+  });
+
   it('080 NB-3: the target keeps its EXTENSION binding of the member -> its consents are NOT revoked (kept_other_binding); the rpa binding is removed; the owner stays (in_use)', async () => {
     seed();
     mockTables.salesnav_member_bindings.push({ organization_id: ORG, user_id: OWNER, transport: 'extension', member_id: M });
@@ -805,7 +879,7 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     mockTables.salesnav_member_bindings.push({ organization_id: ORG, user_id: OTHER, transport: 'extension', member_id: M });
     const res = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, { rpc: fakeRelease });
     expect(res.statusCode).toBe(200);
-    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(1);
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(2);   // before + after the delete (G NB-4)
   });
 
   it('080 NB-3: the other-binding read FAILS -> 503 STORE_UNREADABLE, nothing revoked, nothing removed', async () => {
