@@ -47,7 +47,7 @@ export default function ApolloFieldGroupsPanel() {
     <section className="mb-8 rounded-xl border border-gray-200 bg-white p-4" aria-labelledby="apollo-groups-heading" data-testid="apollo-field-groups">
       <h2 id="apollo-groups-heading" className="text-base font-semibold text-gray-900">What Apollo fills</h2>
       <p className="mt-1 text-sm text-gray-500">
-        Choose which information Apollo adds to your prospects. Only the chosen groups are requested.
+        Choose which information Apollo adds to your targets. Only the chosen groups are requested.
       </p>
       <ul className="mt-3 space-y-2">
         {data.groups.map((g) => (

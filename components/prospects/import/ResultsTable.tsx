@@ -201,11 +201,11 @@ export default function ResultsTable({
 
         <dl className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="prospect-tally">
           <div className="rounded-xl bg-gray-50 p-4">
-            <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">New prospects</dt>
+            <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">New targets</dt>
             <dd className="mt-1 text-2xl font-bold text-gray-900" data-testid="tally-new">{tally.newProspects.toLocaleString()}</dd>
           </div>
           <div className="rounded-xl bg-gray-50 p-4">
-            <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">Existing prospects updated</dt>
+            <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">Existing targets updated</dt>
             <dd className="mt-1 text-2xl font-bold text-gray-900" data-testid="tally-updated">{tally.updated.toLocaleString()}</dd>
           </div>
           <div className="rounded-xl bg-gray-50 p-4">
@@ -218,7 +218,7 @@ export default function ResultsTable({
           <p className="mt-4 rounded-lg bg-gray-50 px-4 py-3 text-xs text-gray-700" data-testid="tally-other">
             {(tally.withoutProspect + tally.unclassified).toLocaleString()} imported record
             {tally.withoutProspect + tally.unclassified === 1 ? ' was' : 's were'} stored without being counted as a
-            new or existing prospect.
+            new or existing target.
           </p>
         ) : null}
 
@@ -301,7 +301,7 @@ export default function ResultsTable({
               {notProjected.length === 1 ? '' : 's'} will be missing details in your Lead Database
             </p>
             <p className="mt-1 text-xs text-amber-800">
-              The prospect, person and employer were all saved, so nothing was lost. The step that
+              The target, person and employer were all saved, so nothing was lost. The step that
               records their name and job title for the Lead Database did not complete, so those rows
               will list without a name and cannot be found by searching for one.
             </p>
@@ -365,7 +365,7 @@ export default function ResultsTable({
             href="/prospects"
             className="text-sm font-medium text-purple-600 hover:underline"
           >
-            All prospects
+            All targets
           </Link>
 
           <button
@@ -479,11 +479,11 @@ export default function ResultsTable({
                             href={`/prospects/${encodeURIComponent(outcome.prospectId)}`}
                             className="font-medium text-purple-600 hover:underline"
                           >
-                            Open prospect
+                            Open target
                           </Link>
                         ) : (
                           <span className="text-gray-400">
-                            Imported without a prospect record — the row had no reference to
+                            Imported without a target record — the row had no reference to
                             identify it by.
                           </span>
                         )}

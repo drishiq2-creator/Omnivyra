@@ -176,7 +176,7 @@ function TitleUnionEditor({
     <div data-testid="title-union-editor">
       <h4>Target job titles</h4>
       <p>
-        These are matched as a single membership test — a prospect qualifies if their
+        These are matched as a single membership test — a target qualifies if their
         job title is any one of these. Matching is exact and case-sensitive.
       </p>
       <ul>

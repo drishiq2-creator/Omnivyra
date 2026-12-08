@@ -43,7 +43,7 @@ export const InboxHeader = React.memo(function InboxHeader({
   return (
     <header className="shrink-0 border-b border-slate-200 bg-white px-4 py-3">
       <div className="flex items-center justify-between gap-3">
-        <h1 className="text-lg font-semibold text-slate-900">Engagement</h1>
+        <h1 className="text-lg font-semibold text-slate-900">Engage</h1>
         <div className="flex items-center gap-2">
           <a
             href={settingsHref}

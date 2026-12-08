@@ -61,10 +61,10 @@ export const INTEGRATION_HUB_AREAS: readonly IntegrationHubArea[] = Object.freez
   },
   {
     key: 'prospect_sources',
-    label: 'Prospect Sources',
+    label: 'Target Sources',
     href: '/integrations/prospect-sources',
     ready: true,
-    description: 'Where prospect records come from — import and discovery',
+    description: 'Where target records come from — import and discovery',
   },
   {
     key: 'enrichment',

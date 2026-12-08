@@ -119,7 +119,7 @@ describe('Phase 1 — the navigation spine', () => {
     const labels = INTEGRATION_HUB_AREAS.map((a) => a.label).join(' | ');
     expect(labels).not.toMatch(/Data Sources/);
     expect(labels).not.toMatch(/Lead Sources/);
-    expect(labels).toMatch(/Prospect Sources/);
+    expect(labels).toMatch(/Target Sources/);
   });
 
   it('points Prospect Sources and Enrichment at their own routes, not at the legacy one', () => {
@@ -136,7 +136,7 @@ describe('Phase 1 — the navigation spine', () => {
   it('marks the active section and renders the rest as links', () => {
     render(<IntegrationHubNav active="enrichment" />);
     expect(screen.getByText('Enrichment Providers')).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByText('Prospect Sources')).not.toHaveAttribute('aria-current');
+    expect(screen.getByText('Target Sources')).not.toHaveAttribute('aria-current');
   });
 });
 
@@ -391,7 +391,7 @@ describe('Phase 1 — Outreach and Intelligence state the truth and enable nothi
     render(<IntelligenceProvidersPage />);
     expect(screen.getByText('MarketPulse')).toBeInTheDocument();
     expect(screen.getByText(/Tenant-market intelligence/)).toBeInTheDocument();
-    expect(screen.getByText(/not a prospect source and not an enrichment provider/i)).toBeInTheDocument();
+    expect(screen.getByText(/not a target source and not an enrichment provider/i)).toBeInTheDocument();
   });
 });
 

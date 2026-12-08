@@ -38,14 +38,14 @@ export default function ProspectImportPage() {
 
   return (
     <>
-      <Head><title>Import Prospects | Omnivyra</title></Head>
+      <Head><title>Import Targets | Omnivyra</title></Head>
       <main className="min-h-screen bg-gray-50 px-4 py-8 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-5xl space-y-6">
           <header className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">
-              Prospects
+              Targets
             </p>
-            <h1 className="mt-2 text-2xl font-bold text-gray-900">Import prospects from a file</h1>
+            <h1 className="mt-2 text-2xl font-bold text-gray-900">Import targets from a file</h1>
             <p className="mt-2 max-w-3xl text-sm text-gray-600">
               Upload a CSV export from your CRM or a spreadsheet. We read it in your browser, work
               out what each column means, and ask you about anything genuinely ambiguous before a
@@ -56,13 +56,13 @@ export default function ProspectImportPage() {
               href="/prospects"
               className="mt-3 inline-block text-xs font-medium text-purple-600 hover:underline"
             >
-              ← Prospects
+              ← Targets
             </Link>
           </header>
 
           {!selectedCompanyId ? (
             <div className="rounded-2xl border border-gray-200 bg-white p-10 text-center text-sm text-gray-500">
-              Select a company to import prospects into.
+              Select a company to import targets into.
             </div>
           ) : (
             // Keyed on the tenant so switching companies mid-flow resets the

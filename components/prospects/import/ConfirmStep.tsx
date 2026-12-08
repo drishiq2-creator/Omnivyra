@@ -142,7 +142,7 @@ export default function ConfirmStep({
           <p className="text-xs text-gray-600">
             Duplicates are not checked before importing. Each record is matched as it is imported,
             and any duplicates found are reported in the results and parked for review — never
-            merged automatically. Importing the same file twice does not create duplicate prospects:
+            merged automatically. Importing the same file twice does not create duplicate targets:
             each row keeps the same identity, so a repeat import updates rather than duplicates.
           </p>
         </div>
@@ -175,7 +175,7 @@ export default function ConfirmStep({
             progressPercentage={percentage}
             status={error ? 'failed' : running ? 'running' : 'completed'}
             errorMessage={error ?? undefined}
-            title="Importing prospects"
+            title="Importing targets"
             subLabel={
               progress
                 ? `${progress.recordsSent.toLocaleString()} of ${progress.recordsTotal.toLocaleString()} sent · ${progress.succeeded.toLocaleString()} imported${

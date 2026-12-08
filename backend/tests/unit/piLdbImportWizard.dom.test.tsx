@@ -560,7 +560,7 @@ describe('importing', () => {
       'href',
       '/lead-intelligence?tab=leads',
     );
-    expect(screen.getAllByRole('link', { name: /Open prospect/i })[0]).toHaveAttribute(
+    expect(screen.getAllByRole('link', { name: /Open target/i })[0]).toHaveAttribute(
       'href',
       '/prospects/p-1',
     );
