@@ -1,7 +1,7 @@
 -- ROLLBACK for 20270316000080_salesnav_account_invitations_and_usage_grants.sql (local; never applied).
 --
--- Drops the four functions (redeem_salesnav_account_invitation, salesnav_usage_grant_usable,
--- create_salesnav_usage_grant, consent_salesnav_usage_grant) and both tables. Fail-closed for the product: with no
+-- Drops the five functions (redeem_salesnav_account_invitation, salesnav_usage_grant_usable,
+-- create_salesnav_usage_grant, consent_salesnav_usage_grant, revoke_salesnav_usage_grants) and both tables. Fail-closed for the product: with no
 -- invitation table the /bind invitation seam refuses (no invitation = no bind), and with no grant table / usable()
 -- no user other than the account owner may run on an account.
 -- WHAT IT DOES NOT UNDO: the 073 salesnav_member_owner / salesnav_member_bindings rows that successful redeems wrote stay
@@ -29,7 +29,8 @@ BEGIN
      OR to_regprocedure('public.redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text)') IS NULL
      OR to_regprocedure('public.salesnav_usage_grant_usable(uuid, text, uuid)') IS NULL
      OR to_regprocedure('public.create_salesnav_usage_grant(uuid, text, uuid, uuid)') IS NULL
-     OR to_regprocedure('public.consent_salesnav_usage_grant(uuid, uuid, uuid)') IS NULL THEN
+     OR to_regprocedure('public.consent_salesnav_usage_grant(uuid, uuid, uuid)') IS NULL
+     OR to_regprocedure('public.revoke_salesnav_usage_grants(uuid, text, uuid, uuid, uuid, text)') IS NULL THEN
     RAISE EXCEPTION 'SNIG rollback: 080 is not (fully) applied - nothing to roll back';
   END IF;
   -- lock first (held to COMMIT), so nothing can be invited / granted between the count and the DROPs
@@ -45,6 +46,7 @@ BEGIN
   END IF;
 END
 $guard$;
+DROP FUNCTION public.revoke_salesnav_usage_grants(uuid, text, uuid, uuid, uuid, text);
 DROP FUNCTION public.consent_salesnav_usage_grant(uuid, uuid, uuid);
 DROP FUNCTION public.create_salesnav_usage_grant(uuid, text, uuid, uuid);
 DROP FUNCTION public.salesnav_usage_grant_usable(uuid, text, uuid);
@@ -60,7 +62,8 @@ BEGIN
      OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                  WHERE n.nspname = 'public'
                    AND p.proname IN ('redeem_salesnav_account_invitation', 'salesnav_usage_grant_usable',
-                                     'create_salesnav_usage_grant', 'consent_salesnav_usage_grant')) THEN
+                                     'create_salesnav_usage_grant', 'consent_salesnav_usage_grant',
+                                     'revoke_salesnav_usage_grants')) THEN
     RAISE EXCEPTION 'SNIG rollback postcondition failed: an 080 object still exists';
   END IF;
 END $$;

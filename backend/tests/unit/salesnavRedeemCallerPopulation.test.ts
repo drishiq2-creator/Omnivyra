@@ -13,9 +13,12 @@
  *   p_owner_user_id must be the signed-in account owner, never request input.
  * - salesnav_usage_grant_usable: THE usability rule. Every B3 / D reader (run account selection, the operational
  *   account picker) MUST call it and must not re-derive usability from the grant columns.
+ * - revoke_salesnav_usage_grants: the ONLY way to revoke (SECURITY DEFINER; service_role holds SELECT only on the
+ *   grants table, so nothing can clear revoked_at). Its one allowed caller is the SN C unlink handler
+ *   backend/apiHandlers/salesNav/remoteLoginDisconnect.ts, which lives on ANOTHER branch (not in this worktree), so
+ *   this pin asserts the found set is a SUBSET of ALLOWED_REVOKE_CALLERS (empty here, exactly that file once merged).
  * - Direct writes to salesnav_account_usage_grants (.insert / .update / .upsert, or raw INSERT / UPDATE SQL) outside
- *   tests: none allowed in this worktree. The revoke-only update (revoked_at, revoked_by, revoke_reason) lives on
- *   another branch and will be added to ALLOWED_DIRECT_GRANT_WRITERS when it lands.
+ *   tests: NONE, anywhere (the revoke goes through the RPC above). ALLOWED_DIRECT_GRANT_WRITERS stays empty.
  * - NB-2: no writer sets created_at on salesnav_account_invitations (the expiry CHECK is anchored to created_at; the
  *   redeem CAS also requires created_at <= now()). Heuristic: a non-test file mentioning both
  *   'salesnav_account_invitations' and 'created_at' must be on ALLOWED_INVITATION_CREATED_AT_FILES (empty).
@@ -29,7 +32,8 @@ import * as path from 'path';
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const SCOPE = ['backend', 'pages', 'lib'];
 
-// Allow-lists (repo-relative, forward slashes). EMPTY today.
+// Allow-lists (repo-relative, forward slashes). EMPTY today, except the revoke list (a SUBSET pin, see above).
+const ALLOWED_REVOKE_CALLERS: string[] = ['backend/apiHandlers/salesNav/remoteLoginDisconnect.ts'];
 const ALLOWED_REDEEM_CALLERS: string[] = [];
 const ALLOWED_CREATE_GRANT_CALLERS: string[] = [];
 const ALLOWED_CONSENT_GRANT_CALLERS: string[] = [];
@@ -88,13 +92,23 @@ function scan(root: string, matcher: Matcher, scope: string[] = SCOPE): string[]
   return corpus(root, scope).filter(([, text]) => matcher(text)).map(([rel]) => rel);
 }
 
+function satisfies(found: string[], allowed: string[], mode: Mode = 'equal'): boolean {
+  if (mode === 'subset') return found.every((f) => allowed.includes(f));
+  const a = [...allowed].sort();
+  return found.length === a.length && found.every((f, i) => f === a[i]);
+}
+
 const mentions = (needle: string): Matcher => (t) => t.includes(needle);
 const directGrantWrite: Matcher = (t) =>
   /from\(\s*['"`]salesnav_account_usage_grants['"`]\s*\)[\s\S]{0,400}?\.(insert|update|upsert)\s*\(/.test(t) ||
   /\b(INSERT\s+INTO|UPDATE)\s+(public\.)?salesnav_account_usage_grants\b/i.test(t);
 const invitationCreatedAt: Matcher = (t) => t.includes('salesnav_account_invitations') && t.includes('created_at');
 
-const PINS: Array<{ name: string; matcher: Matcher; allowed: string[]; fixture: string }> = [
+type Mode = 'equal' | 'subset';
+const PINS: Array<{ name: string; matcher: Matcher; allowed: string[]; fixture: string; mode?: Mode }> = [
+  { name: 'revoke_salesnav_usage_grants callers (SUBSET of the allow-list: the caller is on another branch)',
+    matcher: mentions('revoke_salesnav_usage_grants'), allowed: ALLOWED_REVOKE_CALLERS, mode: 'subset',
+    fixture: "await db.rpc('revoke_salesnav_usage_grants', { p_reason: 'admin_revoked' });\n" },
   { name: 'redeem_salesnav_account_invitation callers', matcher: mentions('redeem_salesnav_account_invitation'),
     allowed: ALLOWED_REDEEM_CALLERS,
     fixture: "await db.rpc('redeem_salesnav_account_invitation', { p_member_id: req.body.memberId });\n" },
@@ -121,8 +135,9 @@ describe('SN B2 caller population (080)', () => {
   });
 
   for (const pin of PINS) {
-    test(`${pin.name} == the explicit allow-list`, () => {
-      expect(scan(REPO_ROOT, pin.matcher)).toEqual([...pin.allowed].sort());
+    test(`${pin.name} ${pin.mode === 'subset' ? 'is a subset of' : '=='} the explicit allow-list`, () => {
+      expect(satisfies(scan(REPO_ROOT, pin.matcher), pin.allowed, pin.mode)).toBe(true);
+      if (pin.mode !== 'subset') expect(scan(REPO_ROOT, pin.matcher)).toEqual([...pin.allowed].sort());
     });
   }
 
@@ -145,9 +160,24 @@ describe('SN B2 caller population (080)', () => {
         fs.writeFileSync(path.join(root, 'backend', 'tests', 'unit', 'fixture.test.ts'), pin.fixture);
         const found = scan(root, pin.matcher);
         expect(found).toEqual(['backend/services/fixture.ts']);
-        // ...and the pin itself would fail against it (the allow-list is empty)
-        expect(found).not.toEqual([...pin.allowed].sort());
+        // ...and the pin itself would fail against it (the file is not on the allow-list)
+        expect(satisfies(found, pin.allowed, pin.mode)).toBe(false);
       });
+    });
+
+    test('control (subset pin): the allow-listed revoke caller path IS accepted, an extra one is not', () => {
+      const root = path.join(tmp, 'subset');
+      fs.mkdirSync(path.join(root, 'backend', 'apiHandlers', 'salesNav'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'backend', 'apiHandlers', 'salesNav', 'remoteLoginDisconnect.ts'),
+        "await db.rpc('revoke_salesnav_usage_grants', {});\n");
+      const pin = PINS.find((x) => x.mode === 'subset')!;
+      expect(scan(root, pin.matcher)).toEqual(['backend/apiHandlers/salesNav/remoteLoginDisconnect.ts']);
+      expect(satisfies(scan(root, pin.matcher), pin.allowed, pin.mode)).toBe(true);
+      fs.writeFileSync(path.join(root, 'backend', 'apiHandlers', 'salesNav', 'other.ts'), "db.rpc('revoke_salesnav_usage_grants')\n");
+      // a fresh scope key so the corpus cache re-reads the directory
+      const withExtra = scan(root, pin.matcher, ['backend']);
+      expect(withExtra).toEqual(['backend/apiHandlers/salesNav/other.ts', 'backend/apiHandlers/salesNav/remoteLoginDisconnect.ts']);
+      expect(satisfies(withExtra, pin.allowed, pin.mode)).toBe(false);
     });
 
     test('control: a file without the patterns is not detected by any scanner', () => {

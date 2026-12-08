@@ -3,7 +3,7 @@
 --                 Tower (scripts/migrations/version-reservations.json); pushing and applying need SEPARATE owner approval)
 --
 -- Design: C:/tmp/release-prep/SN-B2-STORAGE-DESIGN-NOTE-20261208.md (APPROVED by the CT; reworked for G findings
--- NB-1/2/4/5/6/7 + CT additions 2026-12-08). EXPAND ONLY: two new tables and four new functions. No existing table,
+-- NB-1/2/4/5/6/7 + CT additions 2026-12-08). EXPAND ONLY: two new tables and five new functions. No existing table,
 -- column, constraint, policy, grant or function is changed.
 --
 --   salesnav_account_invitations   a Company Admin invites the OWNER of a Sales Navigator account (an active member of
@@ -17,9 +17,9 @@
 --                                  off the 073 owner row (FK to companies only, snag_org_fkey), so a give-back / unlink
 --                                  of the owner row never deletes grant rows. One unrevoked grant per (company,
 --                                  account, grantee).
---                                  WRITES go ONLY through two RPCs (service_role has no INSERT and no table-level
---                                  UPDATE on this table; only UPDATE (revoked_at, revoked_by, revoke_reason) for the
---                                  revoke path):
+--                                  WRITES go ONLY through three RPCs: service_role holds SELECT ONLY on this table (no
+--                                  INSERT, no UPDATE of any column, no DELETE), so a revoke can never be undone
+--                                  (un-revoke is impossible: nothing can clear revoked_at):
 --     create_salesnav_usage_grant(p_organization_id, p_member_id, p_grantee_user_id, p_granted_by)
 --                                  locks the 073 owner row FOR KEY SHARE and refuses unless THIS company owns the
 --                                  member; returns created | invalid_arguments | member_not_owned (no owner row, or
@@ -31,16 +31,36 @@
 --                                  that member in that company (owner row and binding row locked FOR KEY SHARE first);
 --                                  returns consented | invalid_arguments | grant_not_found | grant_revoked |
 --                                  already_consented | not_the_account_owner.
---                                  Both are SECURITY DEFINER, owned by the applying role (postgres, which owns the 073
---                                  tables and these tables), with search_path = '' and every name schema-qualified.
+--     revoke_salesnav_usage_grants(p_organization_id, p_member_id, p_owner_user_id, p_grant_id, p_actor, p_reason)
+--                                  RETURNS integer = the number of grants revoked by THIS call. One UPDATE (no read-
+--                                  then-write) sets revoked_at = now(), revoked_by = p_actor, revoke_reason = p_reason
+--                                  ONLY on rows WHERE revoked_at IS NULL AND organization_id = p_organization_id AND
+--                                  member_id = p_member_id, narrowed by the optional filters:
+--                                    p_grant_id given       -> also id = p_grant_id (a grant id of ANOTHER company,
+--                                                              or of another member, revokes 0 rows);
+--                                    p_owner_user_id given  -> also owner_user_id = p_owner_user_id;
+--                                    BOTH NULL              -> ALL unrevoked grants of that member in p_organization_id.
+--                                  An already-revoked grant is never touched again (0, its revoke record unchanged).
+--                                  REFUSALS RAISE (SQLSTATE 22023, nothing written): NULL p_organization_id /
+--                                  p_member_id / p_actor -> 'invalid_arguments'; p_reason not in the closed set
+--                                  {owner_unlinked, admin_revoked, grantee_removed, owner_revoked} (NULL included) ->
+--                                  'revoke_reason_not_allowed'. A raise, not -1, so a caller can never mistake a
+--                                  refusal for a count.
+--                                  All three are SECURITY DEFINER, owned by the applying role (postgres, which owns the
+--                                  073 tables and these tables), with search_path = '' and every name schema-qualified.
 --                                  WHY DEFINER: an INVOKER function writes with the caller's privileges, so it would
 --                                  need table INSERT / UPDATE for service_role, and then any service_role code path
---                                  could write a grant for an account the company does not own, or a consent by a user
---                                  who holds no binding. DEFINER keeps the rule in the database: service_role can only
---                                  EXECUTE these two functions (anon / authenticated / authenticator cannot), every
---                                  argument is validated, and the functions read / write only the 073 owner + bindings
---                                  rows and this table. Proven by the postconditions (prosecdef, proconfig, proowner,
---                                  proacl) and the replay.
+--                                  could write a grant for an account the company does not own, a consent by a user
+--                                  who holds no binding, or clear a revoke. DEFINER keeps the rule in the database:
+--                                  service_role can only EXECUTE these functions (anon / authenticated / authenticator
+--                                  cannot, although the hosted default ACL grants EXECUTE on new postgres-owned
+--                                  functions to authenticated and service_role: every function is REVOKEd from all of
+--                                  them first), every argument is validated. LEAST PRIVILEGE (what each one touches):
+--                                    create_   reads salesnav_member_owner (FOR KEY SHARE); inserts usage grants.
+--                                    consent_  reads usage grants (FOR UPDATE), salesnav_member_owner and
+--                                              salesnav_member_bindings (FOR KEY SHARE); updates usage grants.
+--                                    revoke_   updates usage grants only (no other table).
+--                                  Proven by the postconditions (prosecdef, proconfig, proowner, proacl) and the replay.
 --   salesnav_usage_grant_usable(p_organization_id, p_member_id, p_grantee_user_id) RETURNS boolean
 --                                  THE USABILITY RULE (it lives here and nowhere else): TRUE only when a grant row for
 --                                  (company, member, grantee) is unrevoked AND consented (owner_user_id +
@@ -81,9 +101,9 @@
 -- Grants (REVOKE ALL first from PUBLIC, anon, authenticated, authenticator AND service_role - the hosted default ACL
 -- grants ALL on new tables and EXECUTE on new functions - then exactly):
 --   salesnav_account_invitations   service_role SELECT, INSERT, UPDATE  (create; redeem CAS + revoke; no DELETE: history)
---   salesnav_account_usage_grants  service_role SELECT + UPDATE (revoked_at, revoked_by, revoke_reason) only (column
---                                  grant: the revoke path). No INSERT, no other UPDATE, no DELETE (history).
---   the four functions             EXECUTE service_role only
+--   salesnav_account_usage_grants  service_role SELECT ONLY. No INSERT, no UPDATE (table or column), no DELETE: create,
+--                                  consent and revoke go through the three DEFINER RPCs.
+--   the five functions             EXECUTE service_role only
 -- RLS on (not forced), no policies (service_role bypasses RLS; the DEFINER functions run as the table owner; anon /
 -- authenticated have nothing).
 -- Postconditions below RAISE on any mismatch, both directions. Rollback: rollbacks/
@@ -106,7 +126,8 @@ BEGIN
     END IF;
   END LOOP;
   FOREACH v_rel IN ARRAY ARRAY['redeem_salesnav_account_invitation', 'salesnav_usage_grant_usable',
-                               'create_salesnav_usage_grant', 'consent_salesnav_usage_grant'] LOOP
+                               'create_salesnav_usage_grant', 'consent_salesnav_usage_grant',
+                               'revoke_salesnav_usage_grants'] LOOP
     IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                 WHERE n.nspname = 'public' AND p.proname = v_rel) THEN
       RAISE EXCEPTION 'SNIG preflight: a function public.% already exists - refusing to re-apply 20270316000080', v_rel;
@@ -422,6 +443,38 @@ BEGIN
 END
 $fn$;
 
+-- 7. revoke grants (DEFINER: the only path that sets revoked_*; nothing can clear them) ------------------------------
+--    touches public.salesnav_account_usage_grants only (one UPDATE; no other table, no read-then-write)
+CREATE FUNCTION public.revoke_salesnav_usage_grants(
+  p_organization_id uuid, p_member_id text, p_owner_user_id uuid, p_grant_id uuid, p_actor uuid, p_reason text)
+RETURNS integer
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_n integer;
+BEGIN
+  IF p_organization_id IS NULL OR p_member_id IS NULL OR p_actor IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid_arguments';
+  END IF;
+  IF p_reason IS NULL
+     OR p_reason NOT IN ('owner_unlinked', 'admin_revoked', 'grantee_removed', 'owner_revoked') THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'revoke_reason_not_allowed';
+  END IF;
+  -- p_grant_id NULL and p_owner_user_id NULL: EVERY unrevoked grant of that member in that company
+  UPDATE public.salesnav_account_usage_grants g
+     SET revoked_at = pg_catalog.now(), revoked_by = p_actor, revoke_reason = p_reason
+   WHERE g.revoked_at IS NULL
+     AND g.organization_id = p_organization_id AND g.member_id = p_member_id
+     AND (p_grant_id IS NULL OR g.id = p_grant_id)
+     AND (p_owner_user_id IS NULL OR g.owner_user_id = p_owner_user_id);
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  RETURN v_n;
+END
+$fn$;
+
 -- RLS + grants ------------------------------------------------------------------------------------------------------
 ALTER TABLE public.salesnav_account_invitations  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.salesnav_account_usage_grants ENABLE ROW LEVEL SECURITY;
@@ -430,7 +483,6 @@ REVOKE ALL ON TABLE public.salesnav_account_invitations  FROM PUBLIC, anon, auth
 REVOKE ALL ON TABLE public.salesnav_account_usage_grants FROM PUBLIC, anon, authenticated, authenticator, service_role;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.salesnav_account_invitations  TO service_role;
 GRANT SELECT ON TABLE public.salesnav_account_usage_grants TO service_role;
-GRANT UPDATE (revoked_at, revoked_by, revoke_reason) ON TABLE public.salesnav_account_usage_grants TO service_role;
 
 REVOKE ALL ON FUNCTION public.redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text)
   FROM PUBLIC, anon, authenticated, authenticator, service_role;
@@ -444,6 +496,9 @@ GRANT EXECUTE ON FUNCTION public.create_salesnav_usage_grant(uuid, text, uuid, u
 REVOKE ALL ON FUNCTION public.consent_salesnav_usage_grant(uuid, uuid, uuid)
   FROM PUBLIC, anon, authenticated, authenticator, service_role;
 GRANT EXECUTE ON FUNCTION public.consent_salesnav_usage_grant(uuid, uuid, uuid) TO service_role;
+REVOKE ALL ON FUNCTION public.revoke_salesnav_usage_grants(uuid, text, uuid, uuid, uuid, text)
+  FROM PUBLIC, anon, authenticated, authenticator, service_role;
+GRANT EXECUTE ON FUNCTION public.revoke_salesnav_usage_grants(uuid, text, uuid, uuid, uuid, text) TO service_role;
 
 -- POSTCONDITIONS (each RAISEs; both directions) ---------------------------------------------------------------------
 DO $verify$
@@ -592,27 +647,17 @@ BEGIN
       END IF;
     END LOOP;
 
-    -- column ACLs, as text both ways: none on invitations; on usage grants exactly service_role UPDATE on the three
-    -- revoke columns
+    -- column ACLs, both ways: NONE on either table (attacl all NULL), and service_role can neither INSERT nor UPDATE
+    -- any column of the usage grants (so nothing can set or clear revoked_at outside revoke_salesnav_usage_grants)
     SELECT string_agg(a.attname || '=' || a.attacl::text, ', ' ORDER BY a.attnum) INTO v_got
       FROM pg_attribute a WHERE a.attrelid = t::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL;
-    IF t = 'public.salesnav_account_invitations' THEN
-      v_want := NULL;
-    ELSE
-      v_want := 'revoked_at={service_role=w/' || v_owner || '}, revoked_by={service_role=w/' || v_owner || '}, '
-             || 'revoke_reason={service_role=w/' || v_owner || '}';
+    IF v_got IS NOT NULL THEN
+      RAISE EXCEPTION 'SNIG postcondition: column ACLs of % are %', t, v_got;
     END IF;
-    IF v_got IS DISTINCT FROM v_want THEN
-      RAISE EXCEPTION 'SNIG postcondition: column ACLs of % are %', t, coalesce(v_got, 'none');
-    END IF;
-    IF t = 'public.salesnav_account_usage_grants' THEN
-      IF (SELECT string_agg(a.attname, ',' ORDER BY a.attnum) FROM pg_attribute a
-           WHERE a.attrelid = t::regclass AND a.attnum > 0 AND NOT a.attisdropped
-             AND has_column_privilege('service_role', t, a.attname, 'UPDATE'))
-         IS DISTINCT FROM 'revoked_at,revoked_by,revoke_reason'
-         OR has_any_column_privilege('service_role', t, 'INSERT') THEN
-        RAISE EXCEPTION 'SNIG postcondition: service_role may UPDATE more than (revoked_at, revoked_by, revoke_reason) or INSERT on %', t;
-      END IF;
+    IF t = 'public.salesnav_account_usage_grants'
+       AND (has_any_column_privilege('service_role', t, 'INSERT') OR has_any_column_privilege('service_role', t, 'UPDATE')
+            OR NOT has_any_column_privilege('service_role', t, 'SELECT')) THEN
+      RAISE EXCEPTION 'SNIG postcondition: service_role must hold SELECT only (no column INSERT / UPDATE) on %', t;
     END IF;
 
     IF EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = t::regclass AND NOT g.tgisinternal) THEN
@@ -620,13 +665,14 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- 9. the four functions: exactly one of each name; security mode; volatility; return type; pinned search_path;
-  --    owner (the DEFINER ones: the owner of the usage grants table); EXECUTE service_role only
+  -- 9. the five functions: exactly one of each name; security mode; volatility; return type; pinned search_path;
+  --    owner (the DEFINER ones: the owner of the usage grants table); proacl both ways = EXECUTE service_role only
   FOR f IN SELECT * FROM (VALUES
       ('redeem_salesnav_account_invitation', 'public.redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text)', false, 'v', 'text'::regtype, 'search_path=pg_catalog, public, pg_temp'),
       ('salesnav_usage_grant_usable',        'public.salesnav_usage_grant_usable(uuid, text, uuid)',                   false, 's', 'boolean'::regtype, 'search_path=pg_catalog, public, pg_temp'),
       ('create_salesnav_usage_grant',        'public.create_salesnav_usage_grant(uuid, text, uuid, uuid)',            true,  'v', 'text'::regtype, 'search_path=""'),
-      ('consent_salesnav_usage_grant',       'public.consent_salesnav_usage_grant(uuid, uuid, uuid)',                 true,  'v', 'text'::regtype, 'search_path=""')
+      ('consent_salesnav_usage_grant',       'public.consent_salesnav_usage_grant(uuid, uuid, uuid)',                 true,  'v', 'text'::regtype, 'search_path=""'),
+      ('revoke_salesnav_usage_grants',       'public.revoke_salesnav_usage_grants(uuid, text, uuid, uuid, uuid, text)', true, 'v', 'integer'::regtype, 'search_path=""')
     ) AS v(fname, fsig, fdefiner, fvol, fret, fconfig) LOOP
     IF (SELECT count(*) FROM pg_proc p2 JOIN pg_namespace n ON n.oid = p2.pronamespace
          WHERE n.nspname = 'public' AND p2.proname = f.fname) <> 1 THEN
