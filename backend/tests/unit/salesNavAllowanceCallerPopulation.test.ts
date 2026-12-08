@@ -12,7 +12,8 @@
  *   2. a coverage floor (scannedSourceCount), so an empty search is never vacuous;
  *   3. the order: in loop.ts the execution governance runs BEFORE reserveSalesNavQuota (decideNextPage) and BEFORE
  *      allowanceStatusToday (submitPage); the production governance includes the account gate by default;
- *   4. the SQL population: only salesnav_allowance_reserve / salesnav_allowance_status call salesnav_allowance_limits
+ *   4. the SQL population (G NB-1): EVERY call of salesnav_allowance_limits in any migration or rollback (FROM, PERFORM,
+ *      unqualified, any schema) is inside salesnav_allowance_reserve / salesnav_allowance_status, with a failing control;
  *      (migration files; the package replay confirms it in pg_proc / pg_views);
  *   5. a FAILING CONTROL: a caller in a fixture file outside the repository (extraFiles) is reported as unclassified.
  */
@@ -72,6 +73,57 @@ const ALLOWED: Record<string, { count: number; kind: 'authorising' | 'display' |
   'scripts/salesnav/render-synthetic-acceptance-report.js rpc:salesnav_allowance_status': { count: 1, kind: 'tooling', why: 'report sentence (a string), no call' },
   'scripts/salesnav/synthetic-acceptance-mutants.js call:reserveSalesNavQuota': { count: 1, kind: 'tooling', why: 'mutant `from` source text for loop.ts (a string), no call' },
 };
+/**
+ * G NB-1: EVERY call of salesnav_allowance_limits in SQL (a migration or a rollback): `\bsalesnav_allowance_limits\s*\(`
+ * anywhere - SELECT ... FROM, PERFORM, an expression, unqualified or with ANY schema qualifier, inside a function body,
+ * a DO block or top level. NOT calls (and so not counted): the function's own CREATE [OR REPLACE] FUNCTION
+ * definition; DDL that names it (ALTER / DROP / COMMENT ON / GRANT ... ON / REVOKE ... ON FUNCTION); a signature
+ * reference `salesnav_allowance_limits(uuid, text)` (to_regprocedure / ::regprocedure / messages); SQL line comments.
+ * Each call is attributed to the function whose dollar-quoted body contains it, else '(top level)'.
+ */
+export function sqlCallsOfLimits(files: ReadonlyArray<readonly [string, string]>): string[] {
+  const out: string[] = [];
+  for (const [name, raw] of files) {
+    const sql = raw.split('\n').map((l) => l.replace(/--.*$/, '')).join('\n');   // line comments out (same offsets per line)
+    const bodies: Array<{ fn: string; start: number; end: number }> = [];
+    for (const m of sql.matchAll(/CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([\w."]+)\s*\(/gi)) {
+      const as = /\bAS\s+(\$[A-Za-z_]*\$)/g;
+      as.lastIndex = m.index!;
+      const a = as.exec(sql);
+      if (!a) continue;
+      const start = a.index + a[0].length;
+      const end = sql.indexOf(a[1], start);
+      if (end > start) bodies.push({ fn: m[1].toLowerCase(), start, end });
+    }
+    const perFn = new Map<string, number>();
+    for (const m of sql.matchAll(/\bsalesnav_allowance_limits\s*\(/gi)) {
+      const i = m.index!;
+      const before = sql.slice(Math.max(0, i - 160), i).replace(/\s+/g, ' ');
+      const after = sql.slice(i + m[0].length, i + m[0].length + 40);
+      if (/(?:CREATE (?:OR REPLACE )?FUNCTION|ALTER FUNCTION|DROP FUNCTION(?: IF EXISTS)?|COMMENT ON FUNCTION|ON FUNCTION) (?:[\w"]+\.)?$/i.test(before)) continue;
+      if (/^\s*uuid\s*,\s*text\s*\)/i.test(after)) continue;   // a signature, not a call
+      const body = bodies.find((b) => i >= b.start && i < b.end);
+      const owner = body ? body.fn : '(top level)';
+      const n = (perFn.get(owner) ?? 0) + 1;
+      perFn.set(owner, n);
+      out.push(`${name} ${owner} #${n}`);
+    }
+  }
+  return out.sort();
+}
+const migrationFiles = (): Array<[string, string]> => {
+  const out: Array<[string, string]> = [];
+  for (const dir of [path.join(ROOT, 'supabase', 'migrations'), path.join(ROOT, 'supabase', 'migrations', 'rollbacks')]) {
+    for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.sql')).sort()) out.push([f, fs.readFileSync(path.join(dir, f), 'utf8')]);
+  }
+  return out;
+};
+const SQL_CALLERS_ALLOWED = [
+  '20270316000050_salesnav_daily_allowance.sql public.salesnav_allowance_reserve #1',
+  '20270316000050_salesnav_daily_allowance.sql public.salesnav_allowance_reserve #2',
+  '20270316000050_salesnav_daily_allowance.sql public.salesnav_allowance_status #1',
+];
+
 const allowedCounts = () => Object.fromEntries(Object.entries(ALLOWED).map(([k, v]) => [k, v.count]));
 
 describe('salesnav allowance: caller population (option (a) gate)', () => {
@@ -112,18 +164,33 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
     expect(a).toMatch(/deps\.subscription \?\? seatEvidenceSubscriptionPort\(/);
   });
 
-  it('SQL population: only salesnav_allowance_reserve and salesnav_allowance_status call salesnav_allowance_limits', () => {
-    const dir = path.join(ROOT, 'supabase', 'migrations');
-    const found: string[] = [];
-    for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.sql')).sort()) {
-      const sql = fs.readFileSync(path.join(dir, f), 'utf8');
-      if (!sql.includes('salesnav_allowance_limits')) continue;
-      const re = /CREATE (?:OR REPLACE )?(?:FUNCTION|VIEW|MATERIALIZED VIEW) ([a-z_.]+)[\s\S]*?(?=\nCREATE (?:OR REPLACE )?(?:FUNCTION|VIEW|MATERIALIZED VIEW) |$)/g;
-      for (const m of sql.matchAll(re)) {
-        if (m[1] !== 'public.salesnav_allowance_limits' && /FROM public\.salesnav_allowance_limits\(/.test(m[0])) found.push(`${f.slice(0, 14)} ${m[1]}`);
-      }
-    }
-    expect(found).toEqual(['20270316000050 public.salesnav_allowance_reserve', '20270316000050 public.salesnav_allowance_status']);
+  it('SQL population (G NB-1): EVERY call of salesnav_allowance_limits in any migration / rollback is in reserve or status', () => {
+    expect(sqlCallsOfLimits(migrationFiles())).toEqual(SQL_CALLERS_ALLOWED);
+  });
+
+  it('SQL population FAILING CONTROL: G\'s planted unqualified + PERFORM caller is reported (the old FROM-public pin missed it)', () => {
+    const probe = [
+      'CREATE OR REPLACE FUNCTION public.g_probe_sql_caller(p_org uuid, p_member text)',
+      'RETURNS integer LANGUAGE plpgsql STABLE SET search_path = pg_catalog, public AS $fn$',
+      'DECLARE v integer;',
+      'BEGIN',
+      '  SELECT member_allowance INTO v FROM salesnav_allowance_limits(p_org, p_member);',
+      '  PERFORM public.salesnav_allowance_limits(p_org, p_member);',
+      '  RETURN v;',
+      'END',
+      '$fn$;',
+      "-- a comment naming salesnav_allowance_limits(p_org, p_member) is not a call",
+      "DO $x$ BEGIN PERFORM other_schema.salesnav_allowance_limits(NULL, NULL); END $x$;",
+    ].join('\n');
+    const found = sqlCallsOfLimits([...migrationFiles(), ['20991231000000_g_probe_sql_caller.sql', probe]]);
+    expect(found).not.toEqual(SQL_CALLERS_ALLOWED);
+    expect(found.filter((x) => !SQL_CALLERS_ALLOWED.includes(x))).toEqual([
+      '20991231000000_g_probe_sql_caller.sql (top level) #1',
+      '20991231000000_g_probe_sql_caller.sql public.g_probe_sql_caller #1',
+      '20991231000000_g_probe_sql_caller.sql public.g_probe_sql_caller #2',
+    ]);
+    // the pre-fix pin's matcher would have found nothing in the probe
+    expect(/FROM public\.salesnav_allowance_limits\(/.test(probe)).toBe(false);
   });
 
   it('FAILING CONTROL: a new caller outside the allow-list is reported (fixture file via extraFiles)', () => {
