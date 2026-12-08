@@ -23,10 +23,10 @@ import {
   tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
-  LEDGER_UNREADABLE, readTpigRows, type RecordAcceptanceResult, recordTpigAcceptance, TPIG_GENERAL_CAPABILITY,
+  LEDGER_UNREADABLE, readCurrentPairRows, readTpigRows, type RecordAcceptanceResult, recordTpigAcceptance, TPIG_GENERAL_CAPABILITY,
   TPIG_PROVIDER_CAPABILITY, TpigLedgerWriteFailed, withdrawTpigAcceptance,
 } from './integrationAgreementLedger';
-import { findCurrentAcceptance } from './governanceService';
+import { findCurrentAcceptance, readRowsForDecision } from './governanceService';
 import { ACK_UNREADABLE, isTenantCompanyAdmin } from '../compliance/tenantDataAck';
 import { ownedDbTable } from '../../db/writeOwner';
 
@@ -89,6 +89,8 @@ export interface AcceptDeps {
   record?: typeof recordTpigAcceptance;
   /** SN B1: the company's acceptance rows for the agreement's ledger platform (default: readTpigRows). Tests only. */
   readRows?: typeof readTpigRows;
+  /** The bounded current-pair read (default readCurrentPairRows), consulted when the window is full. Tests only. */
+  readPair?: typeof readCurrentPairRows;
   now?: () => Date;
   /** Post-commit hooks (documents, notifications, request resolution). Each failure is reported, never thrown. */
   afterCommit?: ReadonlyArray<{ name: string; run: (ctx: PostCommitContext) => Promise<unknown> }>;
@@ -166,8 +168,10 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   // findCurrentAcceptance, option (i): ANY live approved acceptance of this agreement at the current version and text,
   // the same key as the DB index of 20270316000100; a withdrawn row never counts). The SAME key is
   // left to the database, which replays the stored acceptance exactly as before. Unreadable -> refused (fail closed).
-  const rows = await (deps.readRows ?? readTpigRows)(
-    input.organizationId, input.kind === 'general' ? TPIG_GENERAL_CAPABILITY : TPIG_PROVIDER_CAPABILITY, platform,
+  // The window + (when full) the bounded current-pair read, so an acceptance older than the window is still seen.
+  const rows = await readRowsForDecision(
+    input.organizationId, input.kind === 'general' ? TPIG_GENERAL_CAPABILITY : TPIG_PROVIDER_CAPABILITY, platform, a,
+    { read: deps.readRows, readPair: deps.readPair },
   );
   if (rows === LEDGER_UNREADABLE || !Array.isArray(rows)) throw new TpigAcceptRefused('acceptance_state_unreadable');
   const sameKey = rows.some((r) => {

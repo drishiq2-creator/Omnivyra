@@ -39,18 +39,51 @@ function answered(res: unknown): unknown[] | LedgerUnreadable {
   return data;
 }
 
+/** How many newest rows readTpigRows returns. A full window may not hold every row (see readCurrentPairRows). */
+export const TPIG_ROW_WINDOW = 20;
+/** Cap of the pair read: the 20270316000100 index allows at most ONE live row per pair; a few more absorb drift. */
+export const TPIG_PAIR_CAP = 5;
+const ROW_COLUMNS = 'id, consent_version, granted_by, granted_at, revoked_at, scope_snapshot, metadata';
+
+/**
+ * BOUNDED read of exactly one (version, text) pair: the LIVE rows (revoked_at IS NULL) of this company + capability +
+ * ledger platform at `version` whose metadata->>text_sha256 = `textSha256`, newest first, at most TPIG_PAIR_CAP.
+ * The same key as the DB index uq_consent_tpig_live_version, so a current acceptance older than the newest-20 window
+ * is never missed. Unreadable is LEDGER_UNREADABLE, never [] (a null error is not an answer).
+ */
+export async function readCurrentPairRows(
+  organizationId: string, capability: TpigCapability, platform: string, version: string, textSha256: string,
+): Promise<TpigLedgerRow[] | LedgerUnreadable> {
+  try {
+    const res = await ownedDbTable('consent_records')
+      .select(ROW_COLUMNS)
+      .eq('organization_id', organizationId)
+      .eq('capability', capability)
+      .eq('platform', platform)
+      .eq('consent_version', version)
+      .eq('metadata->>text_sha256', textSha256)
+      .is('revoked_at', null)
+      .order('granted_at', { ascending: false })
+      .limit(TPIG_PAIR_CAP);
+    const rows = answered(res);
+    return rows === LEDGER_UNREADABLE ? rows : (rows as TpigLedgerRow[]);
+  } catch {
+    return LEDGER_UNREADABLE;
+  }
+}
+
 /** The newest TPIG rows for (company, ledger platform), newest first, withdrawn rows included. */
 export async function readTpigRows(
   organizationId: string, capability: TpigCapability, platform: string,
 ): Promise<TpigLedgerRow[] | LedgerUnreadable> {
   try {
     const res = await ownedDbTable('consent_records')
-      .select('id, consent_version, granted_by, granted_at, revoked_at, scope_snapshot, metadata')
+      .select(ROW_COLUMNS)
       .eq('organization_id', organizationId)
       .eq('capability', capability)
       .eq('platform', platform)
       .order('granted_at', { ascending: false })
-      .limit(20);
+      .limit(TPIG_ROW_WINDOW);
     const rows = answered(res);
     return rows === LEDGER_UNREADABLE ? rows : (rows as TpigLedgerRow[]);
   } catch {
