@@ -86,11 +86,16 @@ export async function memberOwnerReleaseHandler(req: NextApiRequest, res: NextAp
  * The LinkedIn members THIS company owns (salesnav_member_owner) that have NO salesnav_member_bindings row in this company
  * - the ones the Company Admin may release with the POST above. Company Admin only (requireTenantAccess, NO platform-admin
  * bypass, invoked directly; then the role); both reads are scoped to organization_id = this company. Answers member ids
- * ONLY ({ members: string[] }, sorted; truncated:true past UNBOUND_OWNER_LIMIT owner rows). Any read that is not an answer
- * (refused, lost, thrown, non-array) -> 503 STORE_UNREADABLE, never an empty list. A binding read that fills its limit
- * cannot prove "no binding" -> 503 too. The POST re-checks everything in the database (090), so a stale list is harmless.
+ * ONLY ({ members: string[] }, sorted; at most UNBOUND_OWNER_LIMIT; truncated:true when more may exist - keyset paging,
+ * see the handler). Any read that is not an answer (refused, lost, thrown, non-array) -> 503 STORE_UNREADABLE, never an
+ * empty list. A binding read that fills its limit cannot prove "no binding" -> 503 too. The POST re-checks everything in
+ * the database (090), so a stale list is harmless.
  */
+/** At most this many unbound members are answered. */
 export const UNBOUND_OWNER_LIMIT = 200;
+/** Owner rows read per keyset page, and the most pages one request reads (25 x 200 = 5,000 owner rows checked). */
+export const UNBOUND_PAGE_SIZE = 200;
+export const UNBOUND_PAGE_CAP = 25;
 const UNBOUND_BINDING_LIMIT = 1000;
 
 export interface MemberOwnerUnboundDeps {
@@ -120,17 +125,52 @@ export async function memberOwnerUnboundHandler(req: NextApiRequest, res: NextAp
   const table = deps.table ?? ownedDbTable;
   res.setHeader('Cache-Control', 'no-store');
 
-  const owners = await readRows(() => table('salesnav_member_owner').select('member_id')
-    .eq('organization_id', org).limit(UNBOUND_OWNER_LIMIT + 1));
-  if (!owners) return res.status(503).json({ error: 'STORE_UNREADABLE' });
-  const truncated = owners.length > UNBOUND_OWNER_LIMIT;
-  const owned = [...new Set(owners.slice(0, UNBOUND_OWNER_LIMIT).map((r) => canonicalMemberId(r.member_id)).filter((m): m is string => !!m))];
-  if (owned.length === 0) return res.status(200).json({ members: [], ...(truncated ? { truncated: true } : {}) });
-
-  const bound = await readRows(() => table('salesnav_member_bindings').select('member_id')
-    .eq('organization_id', org).in('member_id', owned).limit(UNBOUND_BINDING_LIMIT));
-  if (!bound || bound.length >= UNBOUND_BINDING_LIMIT) return res.status(503).json({ error: 'STORE_UNREADABLE' });
-  const boundSet = new Set(bound.map((r) => r.member_id));
-  const members = owned.filter((m) => !boundSet.has(m)).sort();
-  return res.status(200).json({ members, ...(truncated ? { truncated: true } : {}) });
+  const unreadable = () => res.status(503).json({ error: 'STORE_UNREADABLE' });
+  // G round-2 N-1: KEYSET paging over this company's owner rows (member_id ASC, member_id > the previous page's last id),
+  // so an unbound member can never hide behind a window of bound ones. Per page: ONE bindings read for that page's ids.
+  // Stops when UNBOUND_OWNER_LIMIT unbound are collected (truncated if owner rows remain), when the rows are exhausted,
+  // or at UNBOUND_PAGE_CAP pages (truncated). A page out of keyset order, a non-string id, or any non-answer -> 503.
+  const ownerPage = (after: string | null, n: number) => readRows(() => {
+    let q = table('salesnav_member_owner').select('member_id').eq('organization_id', org);
+    if (after !== null) q = q.gt('member_id', after);
+    return q.order('member_id', { ascending: true }).limit(n);
+  });
+  const found: string[] = [];
+  let truncated = false;
+  let after: string | null = null;
+  for (let page = 0; ; page += 1) {
+    if (page >= UNBOUND_PAGE_CAP) { truncated = true; break; }
+    const rows = await ownerPage(after, UNBOUND_PAGE_SIZE);
+    if (!rows || rows.length > UNBOUND_PAGE_SIZE) return unreadable();
+    if (rows.length === 0) break;
+    const raws: string[] = [];
+    for (const r of rows) {
+      const id = r.member_id;
+      if (typeof id !== 'string' || (raws.length > 0 ? id <= raws[raws.length - 1] : after !== null && id <= after)) return unreadable();
+      raws.push(id);
+    }
+    const bound = await readRows(() => table('salesnav_member_bindings').select('member_id')
+      .eq('organization_id', org).in('member_id', raws).limit(UNBOUND_BINDING_LIMIT));
+    if (!bound || bound.length >= UNBOUND_BINDING_LIMIT) return unreadable();     // a full read cannot prove "no binding"
+    const boundSet = new Set(bound.map((r) => r.member_id));
+    let full = false;
+    for (const id of raws) {
+      if (boundSet.has(id)) continue;
+      const m = canonicalMemberId(id);
+      if (!m) continue;
+      if (found.length >= UNBOUND_OWNER_LIMIT) { truncated = true; full = true; break; }
+      found.push(m);
+    }
+    if (full) break;
+    after = raws[raws.length - 1];
+    if (rows.length < UNBOUND_PAGE_SIZE) break;                                  // exhausted
+    if (found.length >= UNBOUND_OWNER_LIMIT) {
+      // collected enough at a page boundary: truncated only if an owner row remains
+      const next = await ownerPage(after, 1);
+      if (!next) return unreadable();
+      truncated = next.length > 0;
+      break;
+    }
+  }
+  return res.status(200).json({ members: [...new Set(found)].sort(), ...(truncated ? { truncated: true } : {}) });
 }

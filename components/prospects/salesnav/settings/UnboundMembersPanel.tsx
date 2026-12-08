@@ -23,6 +23,16 @@ export const RELEASE_OUTCOME_TEXT: Record<Exclude<ReleaseOutcome, 'working' | 'r
   unknown: "The outcome couldn't be confirmed: the account may or may not have been released. Reload this page to check.",
 };
 
+/**
+ * G round-2 N-1: the server answers truncated:true when it stopped before checking every account the company holds (200
+ * found with rows left, or its page cap). Said as it is - never "none".
+ */
+export const TRUNCATED_TEXT = {
+  some: (n: number) => `Showing the first ${n} of these accounts; there may be more. Release some, then reload this page to see the rest.`,
+  none: 'Your company holds more LinkedIn accounts than this page can check at once. The ones checked are all linked to a user, '
+    + 'but accounts beyond them were not checked and may need releasing. Contact Omnivyra support to check the rest.',
+};
+
 /** Map the POST's answer to an outcome. Only answers the route can give count; anything else is 'unknown'. */
 export function releaseOutcomeOf(status: number, body: { owner?: unknown; error?: unknown } | null): { outcome: ReleaseOutcome; code?: string } {
   const owner = body?.owner;
@@ -86,7 +96,7 @@ export default function UnboundMembersPanel({ companyId, isCompanyAdmin }: { com
           We couldn&apos;t load these accounts right now. Reload the page to try again.
         </p>
       )}
-      {list.state === 'ok' && list.members.length === 0 && (
+      {list.state === 'ok' && list.members.length === 0 && !list.truncated && (
         <p className="text-xs text-gray-600" data-testid="sn-unbound-none">There are no such accounts.</p>
       )}
       {list.state === 'ok' && list.members.length > 0 && (
@@ -118,8 +128,11 @@ export default function UnboundMembersPanel({ companyId, isCompanyAdmin }: { com
           })}
         </ul>
       )}
+      {/* G round-2 N-1: a truncated answer is NEVER "none" - the server stopped before it could check every account */}
       {list.state === 'ok' && list.truncated && (
-        <p className="text-xs text-gray-500" data-testid="sn-unbound-truncated">Only the first accounts are shown. Release some, then reload to see more.</p>
+        <p className="text-xs text-amber-700" role="status" data-testid="sn-unbound-truncated">
+          {list.members.length > 0 ? TRUNCATED_TEXT.some(list.members.length) : TRUNCATED_TEXT.none}
+        </p>
       )}
     </div>
   );

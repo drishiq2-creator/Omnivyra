@@ -155,12 +155,20 @@ describe('GET /api/salesnav/members/unbound (owned members with no binding)', ()
     const rec = { table: name, filters: [] as Array<[string, unknown]> };
     reads.push(rec);
     const preds: Array<(r: Row) => boolean> = [];
+    let orderBy: string | null = null; let lim = Infinity;
     const q: any = {
       select: () => q,
       eq: (c: string, v: unknown) => { rec.filters.push([c, v]); preds.push((r) => r[c] === v); return q; },
+      gt: (c: string, v: string) => { rec.filters.push([`gt:${c}`, v]); preds.push((r) => String(r[c]) > v); return q; },
       in: (c: string, v: unknown[]) => { rec.filters.push([`in:${c}`, v]); preds.push((r) => v.includes(r[c])); return q; },
-      limit: () => q,
-      then: (res: any, rej: any) => (fail[name] ? fail[name]() : Promise.resolve({ data: (tables[name] ?? []).filter((r) => preds.every((p) => p(r))).map((r) => ({ ...r })), error: null, status: 200 })).then(res, rej),
+      order: (c: string, o?: { ascending?: boolean }) => { rec.filters.push([`order:${c}`, o?.ascending]); orderBy = c; return q; },
+      limit: (n: number) => { rec.filters.push(['limit', n]); lim = n; return q; },
+      then: (res: any, rej: any) => {
+        if (fail[name]) return fail[name]().then(res, rej);
+        let rows = (tables[name] ?? []).filter((r) => preds.every((p) => p(r)));
+        if (orderBy) { const k = orderBy; rows = [...rows].sort((a, b) => (String(a[k]) < String(b[k]) ? -1 : String(a[k]) > String(b[k]) ? 1 : 0)); }
+        return Promise.resolve({ data: rows.slice(0, lim).map((r) => ({ ...r })), error: null, status: 200 }).then(res, rej);
+      },
     };
     return q;
   };
@@ -231,6 +239,103 @@ describe('GET /api/salesnav/members/unbound (owned members with no binding)', ()
         expect([t, name, res.statusCode, res.body]).toEqual([t, name, 503, { error: 'STORE_UNREADABLE' }]);
       }
     }
+  });
+
+  // G round-2 N-1: keyset paging (member_id ASC, member_id > last), the bindings read per page, honest truncation
+  const many = (n: number, from = 0) => Array.from({ length: n }, (_, i) => `ACoAAApageMember${String(from + i).padStart(4, '0')}`);
+  const own = (ids: string[], org = ORG) => { tables.salesnav_member_owner = ids.map((m) => ({ member_id: m, organization_id: org })); };
+  const bind = (ids: string[], org = ORG) => { tables.salesnav_member_bindings = ids.map((m) => ({ organization_id: org, user_id: MEMBER_USER, transport: 'extension', member_id: m })); };
+  const ownerReads = () => reads.filter((r) => r.table === 'salesnav_member_owner');
+
+  it('G N-1 RED-FIRST (G probe): 250 owned, the first 201 by member_id all bound, 49 unbound beyond -> those 49 are FOUND (never members:[])', async () => {
+    const ids = many(250);
+    own(ids); bind(ids.slice(0, 201));
+    expect(ids.length - 201).toBe(49);                                                 // the scenario
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ members: ids.slice(201) });
+  });
+
+  it('G N-1: keyset paging - member_id ASC, each page after the previous page\'s last id, no duplicate and no skip across pages; the bindings read is per page', async () => {
+    const ids = many(450);
+    const unbound = ids.filter((_, i) => i % 3 === 0);
+    own([...ids].reverse()); bind(ids.filter((_, i) => i % 3 !== 0));          // stored out of order: the ORDER BY decides
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ members: unbound });                              // 150, sorted, each once
+    expect(new Set(res.body.members).size).toBe(res.body.members.length);
+    const pages = ownerReads();
+    expect(pages).toHaveLength(3);                                               // 200 + 200 + 50
+    expect(pages.map((p) => Object.fromEntries(p.filters)['gt:member_id'])).toEqual([undefined, ids[199], ids[399]]);
+    for (const p of pages) expect(Object.fromEntries(p.filters)).toMatchObject({ organization_id: ORG, 'order:member_id': true, limit: 200 });
+    const bindingReads = reads.filter((r) => r.table === 'salesnav_member_bindings');
+    expect(bindingReads.map((b) => (Object.fromEntries(b.filters)['in:member_id'] as string[]).length)).toEqual([200, 200, 50]);
+    for (const b of bindingReads) expect(Object.fromEntries(b.filters).organization_id).toBe(ORG);
+  });
+
+  it('G N-1: 200 unbound collected with owner rows left -> truncated:true; CONTROL: exactly the rows there are -> truncated absent', async () => {
+    const ids = many(300);
+    own(ids); bind([]);
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' });
+    expect(res.body).toEqual({ members: ids.slice(0, 200), truncated: true });
+    own(ids.slice(0, 150)); reads.length = 0;
+    const ctl = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' });
+    expect(ctl.body).toEqual({ members: ids.slice(0, 150) });
+    // exactly 200 owners, all unbound: the page is full, the peek finds no further row -> not truncated
+    own(ids.slice(0, 200)); reads.length = 0;
+    expect((await list({ userId: ADMIN, role: 'COMPANY_ADMIN' })).body).toEqual({ members: ids.slice(0, 200) });
+    // 200 unbound in the middle of a page with more unbound after them -> truncated
+    own(ids.slice(0, 250)); bind(ids.slice(0, 10)); reads.length = 0;
+    expect((await list({ userId: ADMIN, role: 'COMPANY_ADMIN' })).body).toEqual({ members: ids.slice(10, 210), truncated: true });
+  });
+
+  it('G N-1: the page cap (25 pages) reached with nothing unbound -> members:[] WITH truncated:true (never a bare "none"); CONTROL: all owners checked and bound -> members:[] without it', async () => {
+    const ids = many(25 * 200 + 1);
+    own(ids); bind(ids);
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' });
+    expect(ownerReads()).toHaveLength(25);
+    expect(res.body).toEqual({ members: [], truncated: true });
+    own(ids.slice(0, 400)); bind(ids.slice(0, 400)); reads.length = 0;
+    const ctl = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' });
+    expect(ctl.body).toEqual({ members: [] });
+  });
+
+  it('G N-1 (U4 re-pin): a page\'s bindings read that comes back FULL (1000 rows) or unreadable -> 503, never a guessed set; on a LATER page too', async () => {
+    const ids = many(300);
+    own(ids); bind(ids.slice(0, 150));                                          // page 1: 50 unbound, so page 2 is read
+    // the second page's bindings read is full: 1000 rows
+    let bindingCall = 0;
+    const full = filtering();
+    const second = (n: string) => {
+      if (n !== 'salesnav_member_bindings') return full(n);
+      bindingCall += 1;
+      if (bindingCall < 2) return full(n);
+      return filtering({ salesnav_member_bindings: async () => ({ data: Array.from({ length: 1000 }, () => ({ member_id: ids[250] })), error: null, status: 200 }) })(n);
+    };
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: second });
+    expect(bindingCall).toBe(2);                                                // the scenario: the first page answered, the second was full
+    expect([res.statusCode, res.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+    bindingCall = 0;
+    const lost = (n: string) => {
+      if (n !== 'salesnav_member_bindings') return full(n);
+      bindingCall += 1;
+      return bindingCall < 2 ? full(n) : filtering({ salesnav_member_bindings: async () => ({ data: null, error: { message: 'x' }, status: 0 }) })(n);
+    };
+    const res2 = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: lost });
+    expect([res2.statusCode, res2.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+    // CONTROL: 999 binding rows on a page is an answer
+    const ok = (n: string) => (n !== 'salesnav_member_bindings' ? full(n)
+      : filtering({ salesnav_member_bindings: async () => ({ data: Array.from({ length: 999 }, () => ({ member_id: ids[0] })), error: null, status: 200 }) })(n));
+    expect((await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: ok })).statusCode).toBe(200);
+  });
+
+  it('G N-1: an owner page that is NOT in ascending keyset order (the ORDER BY not honoured) -> 503, never a list that may skip or repeat', async () => {
+    const ids = many(5);
+    own(ids); bind([]);
+    const unordered = (n: string) => (n !== 'salesnav_member_owner' ? filtering()(n)
+      : filtering({ salesnav_member_owner: async () => ({ data: [ids[2], ids[0], ids[1]].map((m) => ({ member_id: m })), error: null, status: 200 }) })(n));
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: unordered });
+    expect([res.statusCode, res.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
   });
 
   it('GET only (405 otherwise)', async () => {
