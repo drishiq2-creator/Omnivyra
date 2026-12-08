@@ -21,6 +21,14 @@
  * seed files or any other .sql outside supabase/migrations, nor SQL embedded in TS / JS strings (those are source
  * files: pin them with filesMatching on the function / table name).
  *
+ * SQL TEXT vs SQL CODE: sqlCode(sql) returns the SQL with '--' line comments, '/* *\/' block comments (nested too) and
+ * SINGLE-QUOTED string literals ('...' with '' escapes; E'...' with backslash escapes) blanked out by spaces of the same
+ * length (newlines kept, so offsets and line numbers survive). Dollar-quoted bodies ($$...$$ / $tag$...$tag$) are NOT
+ * stripped - function and DO bodies live there and real calls are inside them; comments and literals INSIDE a body are
+ * blanked like any other. Scan sqlCode(text), never the raw text: a RAISE / NOTICE message, a comment or a
+ * to_regprocedure('...') string that NAMES a function is not a call of it (G NB-B1). Known limit: a dollar-quoted
+ * string used as plain TEXT (e.g. $q$it's$q$) is scanned as code.
+ *
  * LIMITS - what a text scan cannot pin, and must therefore NOT be done for pinned functions / tables:
  *  - DYNAMICALLY BUILT NAMES. rpc(`salesnav_${x}`), rpc(prefix + name), a name assembled from config or an import, or a
  *    table name held in another module's constant: the literal never appears in the caller, so the pin cannot see it.
@@ -126,4 +134,51 @@ export function scannedSourceCount(): number {
   });
   c.count = out.split('\0').filter((rel) => rel && !excludedDir(rel) && !isTestPath(rel)).length;
   return c.count;
+}
+
+/**
+ * SQL CODE only: '--' line comments, '/* *\/' block comments (nested) and single-quoted literals ('...' with '' escapes;
+ * E'...' with backslash escapes) are replaced by spaces of the same length (newlines kept: offsets and line numbers
+ * survive). Dollar-quoted bodies are NOT stripped (calls live there); comments and literals inside them are blanked.
+ */
+export function sqlCode(sql: string): string {
+  const out = sql.split('');
+  const n = sql.length;
+  const blank = (k: number) => { if (k < n && out[k] !== '\n' && out[k] !== '\r') out[k] = ' '; };
+  const ident = /[A-Za-z0-9_$]/;
+  let i = 0;
+  while (i < n) {
+    const c = sql[i];
+    const d = sql[i + 1];
+    if (c === '-' && d === '-') {
+      while (i < n && sql[i] !== '\n') { blank(i); i++; }
+      continue;
+    }
+    if (c === '/' && d === '*') {
+      let depth = 0;
+      while (i < n) {
+        if (sql[i] === '/' && sql[i + 1] === '*') { depth++; blank(i); blank(i + 1); i += 2; continue; }
+        if (sql[i] === '*' && sql[i + 1] === '/') { depth--; blank(i); blank(i + 1); i += 2; if (depth === 0) break; continue; }
+        blank(i); i++;
+      }
+      continue;
+    }
+    if (c === "'") {
+      // E'...' (escape string): the E is its own token start, not the end of an identifier such as name'...'
+      const escapes = i > 0 && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !(i > 1 && ident.test(sql[i - 2]));
+      blank(i); i++;
+      while (i < n) {
+        if (escapes && sql[i] === '\\') { blank(i); blank(i + 1); i += 2; continue; }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") { blank(i); blank(i + 1); i += 2; continue; }
+          blank(i); i++;
+          break;
+        }
+        blank(i); i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return out.join('');
 }

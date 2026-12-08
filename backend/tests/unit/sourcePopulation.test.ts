@@ -6,9 +6,46 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, isTestPath, repoRoot, sqlFilesMatching } from '../helpers/sourcePopulation';
+import { filesMatching, isTestPath, repoRoot, sqlCode, sqlFilesMatching } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();
+
+describe('sourcePopulation.sqlCode: comments and single-quoted literals blanked, dollar-quoted bodies kept', () => {
+  const CALL = /\bsalesnav_allowance_limits\s*\(/g;
+  const calls = (sql: string) => (sqlCode(sql).match(CALL) ?? []).length;
+
+  it('a RAISE text naming the function (G NB-B1 regression) is not code', () => {
+    const sql = "DO $p$ BEGIN RAISE EXCEPTION 'TPIG100 preflight: expected exactly one public.salesnav_allowance_limits (20270316000060)'; END $p$;";
+    expect(calls(sql)).toBe(0);
+    // control: the same text OUTSIDE a literal is code
+    expect(calls(sql.replace(/'/g, ' '))).toBe(1);
+  });
+  it('line and block comments naming it are not code (nested block comments too)', () => {
+    expect(calls('-- calls salesnav_allowance_limits(a, b)\nSELECT 1;')).toBe(0);
+    expect(calls('/* salesnav_allowance_limits(a, b) /* nested salesnav_allowance_limits(x) */ still salesnav_allowance_limits(y) */ SELECT 1;')).toBe(0);
+  });
+  it('a REAL call inside a $$ / $tag$ function body is kept (bodies are never stripped)', () => {
+    expect(calls('CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN PERFORM salesnav_allowance_limits(a, b); RETURN 1; END $$;')).toBe(1);
+    expect(calls("CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $fn$ BEGIN SELECT x INTO y FROM public.salesnav_allowance_limits(a, b); RAISE NOTICE 'not salesnav_allowance_limits(a)'; RETURN 1; END $fn$;")).toBe(1);
+  });
+  it("'' and E'' escapes: the literal ends where SQL says it ends", () => {
+    expect(calls("SELECT 'it''s salesnav_allowance_limits(x)' , salesnav_allowance_limits(a, b);")).toBe(1);
+    expect(calls("SELECT E'a \\' salesnav_allowance_limits(x)', salesnav_allowance_limits(a, b);")).toBe(1);
+    expect(calls("SELECT E'a \\\\', salesnav_allowance_limits(a, b);")).toBe(1);             // E'a \\' ends after the escaped backslash
+    expect(calls("SELECT 'a \\', salesnav_allowance_limits(a, b);")).toBe(1);               // a plain '' literal: a backslash is just a char
+    expect(calls("SELECT name'x salesnav_allowance_limits(a)'")).toBe(0);                    // e.g. a typed literal: still a literal
+  });
+  it('positions are preserved: same length, newlines kept, code characters unchanged', () => {
+    const sql = "SELECT 1; -- note\n/* c\n c */ SELECT 'a''b\nc', E'x\\'y';\nPERFORM f($$ 'q' $$);";
+    const out = sqlCode(sql);
+    expect(out).toHaveLength(sql.length);
+    expect(out.split('\n').map((l) => l.length)).toEqual(sql.split('\n').map((l) => l.length));
+    expect(out.indexOf('PERFORM f($$')).toBe(sql.indexOf('PERFORM f($$'));
+    expect(out.startsWith('SELECT 1;')).toBe(true);
+    expect(out).not.toContain('note');
+    expect(out).not.toContain("'a''b");
+  });
+});
 
 describe('sourcePopulation.isTestPath', () => {
   test.each([

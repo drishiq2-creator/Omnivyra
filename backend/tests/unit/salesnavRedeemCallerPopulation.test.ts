@@ -50,7 +50,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, isTestPath, repoRoot, scannedSourceCount, SOURCE_GLOBS, sqlFilesMatching } from '../helpers/sourcePopulation';
+import { filesMatching, isTestPath, repoRoot, scannedSourceCount, SOURCE_GLOBS, sqlCode, sqlFilesMatching } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();   // one git rev-parse for this file (the helper itself resolves the root per call)
 
@@ -117,6 +117,15 @@ const RPCS = NAMES.filter((n) => !/^salesnav_account_/.test(n));
 const RPC_ALT = RPCS.join('|');
 const KW = ['SELECT', 'PERFORM', 'FROM', 'CALL'].map(ci).join('|');
 const SQL_CALL = `((${KW})[ \t]+|\\([ \t]*)(public\\.)?(${RPC_ALT})[ \t]*\\(`;
+/**
+ * Migration SQL files that CALL one of the RPCs: candidates are the .sql files naming any RPC (one migrations-only git
+ * grep), decided on sqlCode(text) - comments and single-quoted literals (RAISE / NOTICE message texts) blanked,
+ * dollar-quoted bodies kept as code - so a message or comment that merely NAMES an RPC is not a call (G, TPIG 100).
+ * `fresh`: a semantically identical candidate pattern with a different cache key (a planted untracked file is seen).
+ */
+const sqlCallers = (o: { extraFiles?: readonly string[]; fresh?: boolean } = {}) =>
+  sqlFilesMatching(o.fresh ? `(${RPC_ALT})` : RPC_ALT, { extraFiles: o.extraFiles })
+    .filter((rel) => new RegExp(SQL_CALL).test(sqlCode(fs.readFileSync(path.resolve(ROOT, rel), 'utf8'))));
 const MIGRATION_080 = 'supabase/migrations/20270316000080_salesnav_account_invitations_and_usage_grants.sql';
 const ROLLBACK_080 = 'supabase/migrations/rollbacks/salesnav_account_invitations_and_usage_grants_rollback.sql';
 
@@ -191,11 +200,11 @@ describe('SN B2 caller population (080)', () => {
   });
 
   test('migration SQL: NO migration calls them (SELECT / PERFORM / FROM / CALL f(...), or (f(...)).*)', () => {
-    expect(sqlFilesMatching(SQL_CALL)).toEqual([]);
+    expect(sqlCallers()).toEqual([]);
     // 080 itself defines, grants and drops them by name: the call-form pattern does not mistake those for calls
     const own = fs.readFileSync(path.join(ROOT, MIGRATION_080), 'utf8');
     expect(own).toMatch(/CREATE FUNCTION public\.redeem_salesnav_account_invitation\(/);
-    expect(new RegExp(SQL_CALL).test(own)).toBe(false);
+    expect(new RegExp(SQL_CALL).test(sqlCode(own))).toBe(false);
   });
 
   describe('failing controls', () => {
@@ -259,7 +268,7 @@ describe('SN B2 caller population (080)', () => {
       const relA = path.relative(ROOT, a).replace(/\\/g, '/');
       const relB = path.relative(ROOT, b).replace(/\\/g, '/');
       expect(sqlFilesMatching(RPC_ALT, { extraFiles: [a, b] })).toEqual([MIGRATION_080, ROLLBACK_080, relA, relB].sort());
-      expect(sqlFilesMatching(SQL_CALL, { extraFiles: [a, b] })).toEqual([relA, relB].sort());
+      expect(sqlCallers({ extraFiles: [a, b] })).toEqual([relA, relB].sort());
       // the real git grep path over supabase/migrations sees an UNTRACKED caller (a different ERE string = a fresh,
       // cheap, migrations-only grep; the pins' cached results are not touched)
       const plantDir = path.join(ROOT, 'supabase', 'migrations', '__sn_pop_control__');
@@ -267,11 +276,46 @@ describe('SN B2 caller population (080)', () => {
       try {
         fs.mkdirSync(plantDir, { recursive: true });
         fs.writeFileSync(path.join(ROOT, plantRel), "PERFORM public.consent_salesnav_usage_grant(NULL, NULL, NULL);\n");
-        expect(sqlFilesMatching(`(${SQL_CALL})`)).toEqual([plantRel]);
+        expect(sqlCallers({ fresh: true })).toEqual([plantRel]);
       } finally {
         fs.rmSync(plantDir, { recursive: true, force: true });
       }
       expect(fs.existsSync(plantDir)).toBe(false);
+    });
+
+    test('control (SQL, G TPIG-100 regression): a message text or comment NAMING an RPC is not a call; a call in a $$ body or (f(...)).* still is', () => {
+      const write = (name: string, text: string) => {
+        const abs = path.join(tmp, name);
+        fs.writeFileSync(abs, text);
+        return [abs, path.relative(ROOT, abs).replace(/\\/g, '/')] as const;
+      };
+      const [nAbs, nRel] = write('names_only.sql', [
+        "DO $$ BEGIN",
+        "  RAISE EXCEPTION 'redeem_salesnav_account_invitation(...) failed: SELECT public.consent_salesnav_usage_grant(x)';",
+        "  RAISE NOTICE E'call PERFORM revoke_salesnav_usage_grants(\\'a\\') later';",
+        "END $$;",
+        "-- SELECT public.create_salesnav_usage_grant(NULL, NULL, NULL, NULL);",
+        "/* PERFORM public.revoke_salesnav_account_invitation(NULL, NULL, NULL, NULL); /* nested */ */",
+        "COMMENT ON TABLE public.companies IS 'see FROM salesnav_usage_grant_usable(a, b, c)';",
+        '',
+      ].join('\n'));
+      const [cAbs, cRel] = write('real_calls.sql', [
+        "DO $body$ BEGIN",
+        "  -- the next line is a real call inside a dollar-quoted body",
+        "  PERFORM public.redeem_salesnav_account_invitation(NULL, NULL, NULL, NULL, NULL);",
+        "END $body$;",
+        '',
+      ].join('\n'));
+      const [sAbs, sRel] = write('star_call.sql', "SELECT (public.create_salesnav_account_invitation(NULL, NULL, NULL, 'rpa', now())).*;\n");
+      // RED: on the RAW text the call-form pattern DOES fire on the names-only file (the bug G found)
+      expect(new RegExp(SQL_CALL).test(fs.readFileSync(nAbs, 'utf8'))).toBe(true);
+      // GREEN: decided on sqlCode, it is not a call; the $$ body call and the (f(...)).* form still are
+      expect(new RegExp(SQL_CALL).test(sqlCode(fs.readFileSync(nAbs, 'utf8')))).toBe(false);
+      const found = sqlCallers({ extraFiles: [nAbs, cAbs, sAbs] });
+      expect(found).toEqual([cRel, sRel].sort());
+      expect(found).not.toContain(nRel);
+      // the names-only file still NAMES the RPCs (the name pin sees it): only the call decision changed
+      expect(sqlFilesMatching(RPC_ALT, { extraFiles: [nAbs] })).toContain(nRel);
     });
 
     test('control (subset pin): the allow-listed revoke caller path IS accepted, an extra one is not', () => {
