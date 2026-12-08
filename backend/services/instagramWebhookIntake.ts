@@ -161,15 +161,33 @@ export async function resolveOwnedInstagramPosts(
 }
 
 /**
- * Deterministic BullMQ job id: a Meta redelivery of the same comments for the
- * same post maps to the same id, so a duplicate add is ignored while the first
- * job is queued. (BullMQ custom ids must not contain ':'.)
+ * NB-1 (G, 2026-12-08): coalesce per POST per window. One job id per
+ * (scheduled post, window), and the job is DELAYED to the window's end, so every
+ * delivery for that post inside the window maps to the same pending job (BullMQ
+ * ignores a duplicate id while it is delayed/waiting), and the one run that follows
+ * ingests every comment of the window. A viral post is at most one pending job per
+ * window instead of one job per comment, which flooded the queue the batch poll
+ * shares. (BullMQ custom ids must not contain ':'.)
  */
-export function instagramWebhookJobId(trigger: OwnedPostTrigger): string {
+export const WEBHOOK_COALESCE_WINDOW_MS = 60_000;
+/** Slack after the window closes, so late deliveries of that window are covered. */
+export const WEBHOOK_COALESCE_SLACK_MS = 2_000;
+
+export function instagramWebhookWindow(now: number): number {
+  return Math.floor(now / WEBHOOK_COALESCE_WINDOW_MS);
+}
+
+export function instagramWebhookJobId(scheduledPostId: string, now: number): string {
   const digest = createHash('sha256')
-    .update(`${trigger.scheduledPostId}|${trigger.commentIds.join(',')}`)
+    .update(`${scheduledPostId}|${instagramWebhookWindow(now)}`)
     .digest('hex');
   return `igwh-${digest.slice(0, 40)}`;
+}
+
+/** Delay until the end of the current window (+ slack). */
+export function instagramWebhookJobDelayMs(now: number): number {
+  const windowEnd = (instagramWebhookWindow(now) + 1) * WEBHOOK_COALESCE_WINDOW_MS;
+  return windowEnd - now + WEBHOOK_COALESCE_SLACK_MS;
 }
 
 /** Job name and payload shared by the route (producer) and the worker (consumer). */

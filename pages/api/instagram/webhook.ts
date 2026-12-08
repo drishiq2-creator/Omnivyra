@@ -6,19 +6,23 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  * Public callback URL to register with Meta: https://www.omnivyra.com/api/instagram/webhook
  * (the www host: the apex 301-redirects, and Meta does not follow redirects).
  *
- * Configuration (Vercel, names only):
- *   INSTAGRAM_WEBHOOK_VERIFY_TOKEN — the value typed into Meta's "Verify token" field.
- *   INSTAGRAM_APP_SECRET / META_APP_SECRET — the app secret(s) Meta signs deliveries with
- *     (Instagram Login apps sign with the Instagram app secret; Facebook Login with the
- *     Meta app secret). A signature valid under either is accepted. None set → every
- *     POST is 401.
+ * Configuration:
+ *   INSTAGRAM_WEBHOOK_VERIFY_TOKEN (Vercel env) — the value typed into Meta's "Verify token" field.
+ *   Signing secret — Instagram connects through the Facebook app, so Meta signs with THAT
+ *     app's secret. It is resolved through the one OAuth credential resolver
+ *     (getOAuthCredentialsForPlatform('instagram') → the Super Admin facebook row, else the
+ *     FACEBOOK_* env fallback). Exactly one key; none configured → every POST is 401; a
+ *     failed lookup → 503 (Meta redelivers).
  *
  * POST flow (acks fast; the work runs on the worker):
+ *   0. A missing or malformed X-Hub-Signature-256 header → 401 before the body is read.
  *   1. Read the raw body (max 1 MiB → 413) and verify X-Hub-Signature-256 over those bytes.
  *   2. Keep only `comments` changes; map each to the Omnivyra post that owns the media
  *      (instagramWebhookIntake). Unowned media / other fields → acknowledged, dropped.
- *   3. Enqueue one targeted ingest job per owned post on `engagement-polling`, with a
- *      deterministic job id (Meta redeliveries de-duplicate), then 200.
+ *   3. Enqueue one targeted ingest job per owned post on `engagement-polling`, COALESCED per
+ *      post per window (one job id per post per WEBHOOK_COALESCE_WINDOW_MS, delayed to the
+ *      window's end): a burst of deliveries for one viral post is one pending job, which
+ *      ingests every comment of the window. Then 200.
  *   A failed ownership read or enqueue answers 503 so Meta redelivers: nothing has been
  *   ingested at that point, and ingestion is idempotent per platform comment id.
  */
@@ -26,6 +30,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import {
   verifyHubHandshake,
   verifyHubSignature256,
+  isWellFormedHubSignature,
   readRawBodyLimited,
   WebhookBodyTooLargeError,
 } from '../../../backend/services/metaWebhookVerification';
@@ -33,9 +38,11 @@ import {
   extractInstagramCommentEvents,
   resolveOwnedInstagramPosts,
   instagramWebhookJobId,
+  instagramWebhookJobDelayMs,
   ENGAGEMENT_WEBHOOK_INGEST_JOB,
   type EngagementWebhookIngestJobData,
 } from '../../../backend/services/instagramWebhookIntake';
+import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
 import { getEngagementPollingQueue } from '../../../backend/queue/bullmqClient';
 import { safeEnqueue } from '../../../backend/middleware/queueBackpressure';
 
@@ -56,6 +63,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
 
   if (req.method === 'POST') {
+    const signature = req.headers['x-hub-signature-256'];
+    // NB-3: nothing unsigned is read. A missing/malformed header is refused first.
+    if (!isWellFormedHubSignature(signature)) {
+      return res.status(401).json({ error: 'Invalid signature' });
+    }
+
     let rawBody: Buffer;
     try {
       rawBody = await readRawBodyLimited(req, MAX_WEBHOOK_BODY_BYTES);
@@ -64,8 +77,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(400).json({ error: 'Unreadable body' });
     }
 
-    const signature = req.headers['x-hub-signature-256'];
-    if (!verifyHubSignature256(rawBody, signature, [process.env.INSTAGRAM_APP_SECRET, process.env.META_APP_SECRET])) {
+    // OQ-1: exactly ONE signing key, the Facebook app's secret via the credential resolver.
+    let signingSecret: string | undefined;
+    try {
+      signingSecret = (await getOAuthCredentialsForPlatform('instagram'))?.client_secret || undefined;
+    } catch {
+      // A failed lookup is not "no secret": ask Meta to redeliver.
+      console.error('[instagram-webhook] signing secret lookup failed');
+      return res.status(503).json({ error: 'Temporarily unavailable' });
+    }
+    if (!verifyHubSignature256(rawBody, signature, [signingSecret])) {
       return res.status(401).json({ error: 'Invalid signature' });
     }
 
@@ -96,8 +117,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           scheduledPostIds: [trigger.scheduledPostId],
         };
         try {
+          const now = Date.now();
           const accepted = await safeEnqueue(queue, 'engagement-polling', ENGAGEMENT_WEBHOOK_INGEST_JOB, data, {
-            jobId: instagramWebhookJobId(trigger),
+            jobId: instagramWebhookJobId(trigger.scheduledPostId, now),
+            delay: instagramWebhookJobDelayMs(now),
           });
           if (!accepted) throw new Error('enqueue not accepted');
           enqueued += 1;

@@ -29,6 +29,16 @@ jest.mock('../../db/supabaseClient', () => ({
 }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 const mockQueue = { name: 'engagement-polling' };
+// OQ-1: the ONE signing key comes from the credential resolver (instagram → the Facebook app).
+let mockSigningSecret: string | null = 'fake-facebook-app-secret';
+let mockResolverThrows = false;
+jest.mock('../../auth/oauthCredentialResolver', () => ({
+  getOAuthCredentialsForPlatform: jest.fn(async (platform: string) => {
+    if (mockResolverThrows) throw new Error('platform_oauth_configs read failed');
+    if (platform !== 'instagram' || !mockSigningSecret) return null;
+    return { client_id: 'cid', client_secret: mockSigningSecret, source: 'test' };
+  }),
+}));
 jest.mock('../../queue/bullmqClient', () => ({ getEngagementPollingQueue: jest.fn(() => mockQueue) }));
 const mockEnqueue = jest.fn(async (..._a: unknown[]): Promise<unknown> => ({ id: 'j' }));
 jest.mock('../../middleware/queueBackpressure', () => ({ safeEnqueue: (...a: unknown[]) => mockEnqueue(...a) }));
@@ -54,6 +64,8 @@ import {
   extractInstagramCommentEvents,
   resolveOwnedInstagramPosts,
   instagramWebhookJobId,
+  instagramWebhookJobDelayMs,
+  WEBHOOK_COALESCE_WINDOW_MS,
   MAX_EVENTS_PER_DELIVERY,
 } from '../../services/instagramWebhookIntake';
 import {
@@ -61,7 +73,7 @@ import {
   readWebhookIngestPostIds,
 } from '../../queue/jobProcessors/engagementWebhookIngestProcessor';
 
-const SECRET_IG = 'fake-instagram-app-secret';
+const SECRET_IG = 'fake-facebook-app-secret';
 const SECRET_META = 'fake-meta-app-secret';
 const VERIFY = 'fake-verify-token-123';
 const sign = (body: string, secret: string) => 'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
@@ -205,12 +217,16 @@ describe('resolveOwnedInstagramPosts — tenant binding from Omnivyra rows only'
     mockTables.scheduled_posts = { data: null, error: { message: 'boom' } };
     await expect(resolveOwnedInstagramPosts([{ accountId: ACC_A, mediaId: MEDIA_A, commentId: '7' }])).rejects.toThrow(/lookup failed/);
   });
-  it('job id is deterministic per post + comment set (Meta redelivery de-duplicates)', () => {
-    const a = instagramWebhookJobId({ scheduledPostId: POST_A, commentIds: ['1', '2'] });
-    expect(a).toBe(instagramWebhookJobId({ scheduledPostId: POST_A, commentIds: ['1', '2'] }));
-    expect(a).not.toBe(instagramWebhookJobId({ scheduledPostId: POST_A, commentIds: ['1', '3'] }));
-    expect(a).not.toBe(instagramWebhookJobId({ scheduledPostId: POST_B, commentIds: ['1', '2'] }));
+  it('NB-1: one job id per post per window; delayed to the window end', () => {
+    const t0 = 10 * WEBHOOK_COALESCE_WINDOW_MS + 5_000;
+    const a = instagramWebhookJobId(POST_A, t0);
+    expect(a).toBe(instagramWebhookJobId(POST_A, t0 + 50_000)); // same window, any comments
+    expect(a).not.toBe(instagramWebhookJobId(POST_A, t0 + WEBHOOK_COALESCE_WINDOW_MS)); // next window
+    expect(a).not.toBe(instagramWebhookJobId(POST_B, t0)); // other post
     expect(a).toMatch(/^igwh-[0-9a-f]{40}$/);
+    const d = instagramWebhookJobDelayMs(t0);
+    expect(d).toBeGreaterThan(WEBHOOK_COALESCE_WINDOW_MS - 5_000);
+    expect(d).toBeLessThanOrEqual(WEBHOOK_COALESCE_WINDOW_MS + 2_000);
   });
 });
 
@@ -220,8 +236,8 @@ describe('pages/api/instagram/webhook', () => {
   afterAll(() => { process.env = saved; });
   beforeEach(() => {
     process.env.INSTAGRAM_WEBHOOK_VERIFY_TOKEN = VERIFY;
-    process.env.INSTAGRAM_APP_SECRET = SECRET_IG;
-    delete process.env.META_APP_SECRET;
+    mockSigningSecret = SECRET_IG;
+    mockResolverThrows = false;
   });
   const load = () => {
     let h: any;
@@ -261,31 +277,81 @@ describe('pages/api/instagram/webhook', () => {
     setOwnership();
     const h = load();
     const payload = delivery([{ id: ACC_A, changes: [commentChange(MEDIA_A, '7')] }]);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(30 * WEBHOOK_COALESCE_WINDOW_MS + 1_000);
     const r1 = await post(h, payload);
     const r2 = await post(h, payload);
+    clock.mockRestore();
     expect([r1.status, r2.status]).toEqual([200, 200]);
     expect(mockEnqueue).toHaveBeenCalledTimes(2);
     const [queue, queueName, jobName, data, opts] = mockEnqueue.mock.calls[0] as any[];
     expect([queue, queueName, jobName]).toEqual([mockQueue, 'engagement-polling', 'webhook-ingest']);
     expect(data).toEqual({ source: 'instagram-webhook', scheduledPostIds: [POST_A] });
-    expect(opts.jobId).toBe(instagramWebhookJobId({ scheduledPostId: POST_A, commentIds: ['7'] }));
+    expect(opts.jobId).toMatch(/^igwh-[0-9a-f]{40}$/);
     expect((mockEnqueue.mock.calls[1] as any[])[4].jobId).toBe(opts.jobId);
+    expect(opts.delay).toBeGreaterThan(0);
   });
 
-  it('POST: unsigned, wrongly signed, or no secret configured → 401 and nothing read or enqueued', async () => {
+  it('NB-1: 1,000 deliveries for one viral post leave at most ONE pending job', async () => {
+    setOwnership();
+    const pending = new Set<string>();
+    mockEnqueue.mockImplementation(async (..._a: unknown[]) => {
+      const opts = _a[4] as { jobId: string };
+      pending.add(opts.jobId); // BullMQ ignores a duplicate id while it is delayed/waiting
+      return { id: opts.jobId };
+    });
+    const h = load();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(20 * WEBHOOK_COALESCE_WINDOW_MS + 1_000);
+    for (let i = 0; i < 1000; i++) {
+      const r = await post(h, delivery([{ id: ACC_A, changes: [commentChange(MEDIA_A, String(1000 + i))] }]));
+      expect(r.status).toBe(200);
+    }
+    now.mockRestore();
+    expect(mockEnqueue).toHaveBeenCalledTimes(1000);
+    expect(pending.size).toBe(1);
+  });
+
+  it('POST: unsigned, wrongly signed, signed with another key, or no secret configured → 401; nothing read or enqueued', async () => {
     setOwnership();
     const h = load();
     const payload = delivery([{ id: ACC_A, changes: [commentChange(MEDIA_A, '7')] }]);
     expect((await post(h, payload, null)).status).toBe(401);
     expect((await post(h, payload, 'wrong-secret')).status).toBe(401);
+    // OQ-1: no second key. Env names that used to be accepted are ignored.
+    process.env.INSTAGRAM_APP_SECRET = SECRET_META;
+    process.env.META_APP_SECRET = SECRET_META;
+    expect((await post(h, payload, SECRET_META)).status).toBe(401);
     delete process.env.INSTAGRAM_APP_SECRET;
+    delete process.env.META_APP_SECRET;
+    mockSigningSecret = null;
     expect((await post(h, payload, SECRET_IG)).status).toBe(401);
     expect(mockCalls).toHaveLength(0);
     expect(mockEnqueue).not.toHaveBeenCalled();
-    // Control: the same payload, signed with the Meta app secret once that is configured, is accepted.
-    process.env.META_APP_SECRET = SECRET_META;
-    expect((await post(h, payload, SECRET_META)).status).toBe(200);
+    // Control: the Facebook app secret from the resolver verifies.
+    mockSigningSecret = SECRET_IG;
+    expect((await post(h, payload, SECRET_IG)).status).toBe(200);
     expect(mockEnqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('NB-3: a missing or malformed signature header is refused BEFORE the body is read', async () => {
+    const h = load();
+    for (const headers of [{}, { 'x-hub-signature-256': 'sha256=zz' }, { 'x-hub-signature-256': 'sha1=' + 'a'.repeat(40) }]) {
+      const req: any = new EventEmitter();
+      Object.assign(req, { method: 'POST', query: {}, headers, url: '/api/instagram/webhook' });
+      const out = { status: 0 };
+      const res: any = { status(c: number) { out.status = c; return this; }, json() { return this; }, send() { return this; }, setHeader() { return this; } };
+      await h(req, res);
+      expect(out.status).toBe(401);
+      expect(req.listenerCount('data')).toBe(0); // the body was never read
+    }
+  });
+
+  it('OQ-1: a failed signing-secret lookup is 503 (Meta redelivers), not 401 and not accepted', async () => {
+    setOwnership();
+    const h = load();
+    mockResolverThrows = true;
+    const r = await post(h, delivery([{ id: ACC_A, changes: [commentChange(MEDIA_A, '7')] }]), SECRET_IG);
+    expect(r.status).toBe(503);
+    expect(mockEnqueue).not.toHaveBeenCalled();
   });
 
   it('POST: unowned media, other fields and non-instagram objects → 200 without a job', async () => {

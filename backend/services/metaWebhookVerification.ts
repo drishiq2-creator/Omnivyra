@@ -26,6 +26,11 @@ export const HUB_CHALLENGE_RE = /^[A-Za-z0-9._-]{1,256}$/;
 /** Shape of an `X-Hub-Signature-256` header value. */
 const SIGNATURE_RE = /^sha256=[0-9a-f]{64}$/;
 
+/** True iff the header value has the `sha256=<64 hex>` shape (checked before the body is read). */
+export function isWellFormedHubSignature(signatureHeader: unknown): signatureHeader is string {
+  return typeof signatureHeader === 'string' && SIGNATURE_RE.test(signatureHeader.trim().toLowerCase());
+}
+
 export type HubHandshake =
   | { ok: true; challenge: string }
   | { ok: false };

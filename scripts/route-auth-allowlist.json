@@ -578,7 +578,7 @@
     },
     "pages/api/instagram/webhook.ts": {
       "kind": "webhook-signature",
-      "reason": "Instagram webhook (Meta): GET handshake compares hub.verify_token (INSTAGRAM_WEBHOOK_VERIFY_TOKEN) in constant time, fail-closed when unset; POST requires an HMAC-SHA256 X-Hub-Signature-256 over the raw body (INSTAGRAM_APP_SECRET / META_APP_SECRET), 401 when unset or wrong. Tenant comes only from Omnivyra's own social_accounts + scheduled_posts binding; it only enqueues targeted ingestion of the owner's own published posts."
+      "reason": "Instagram webhook (Meta): GET handshake compares hub.verify_token (INSTAGRAM_WEBHOOK_VERIFY_TOKEN) in constant time, fail-closed when unset; POST refuses a missing/malformed X-Hub-Signature-256 before reading the body, then requires an HMAC-SHA256 over the raw body with the ONE Facebook app secret from the OAuth credential resolver (401 when unset or wrong, 503 when the lookup fails). Tenant comes only from Omnivyra's own social_accounts + scheduled_posts binding; it only enqueues targeted ingestion of the owner's own published posts."
     },
     "pages/api/internal/metrics.ts": {
       "kind": "machine-secret",
