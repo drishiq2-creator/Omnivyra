@@ -9,8 +9,17 @@
  *
  * SCOPE: every source file of the repo (.ts .tsx .js .mjs .cjs), searched with `git grep --untracked` through the
  * shared helper backend/tests/helpers/sourcePopulation.ts (honours .gitignore, so node_modules / .next / dist / coverage
- * are never read; sees uncommitted callers too). Test code is excluded (tests/ test/ __tests__/ __mocks__/,
- * *.test.* / *.spec.*). Patterns are POSIX ERE strings (the same string is a JS RegExp for extraFiles fixtures).
+ * are never read; sees uncommitted callers too). Test code is excluded: ONLY backend/tests/**, __tests__/**,
+ * __mocks__/** and *.test.* / *.spec.* (a directory merely named tests elsewhere IS scanned; G-080D N-3). Patterns
+ * are POSIX ERE strings (the same string is a JS RegExp for extraFiles fixtures). Every pin first asserts
+ * expect(found).toEqual(expected), so a red pin names the offending file (G-080D N-2).
+ *
+ * NOT PINNABLE (so NOT ALLOWED for these functions / tables): a dynamically built name (rpc(`salesnav_${x}`), a name
+ * from config or another module's constant). Call sites must use the full literal name.
+ * RAW SQL CALLERS (G-080D N-5): `SELECT * FROM f(...)`, never `SELECT (f(...)).*` (evaluates f once per output
+ * column: create_salesnav_account_invitation would INSERT twice).
+ * MIGRATION SQL (G-080D N-3): the seven RPC names appear in supabase/migrations/**\/*.sql ONLY in 080 and its rollback
+ * (their CREATE / REVOKE / GRANT / DROP and the postcondition catalog strings), and NO migration calls them.
  *
  * - redeem_salesnav_account_invitation: each future caller MUST pass a member id derived from the VERIFIED sign-in
  *   (the server-login bytes, or the extension's attested member), NEVER from request input (body, query, header).
@@ -41,7 +50,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, isTestPath, repoRoot, scannedSourceCount, SOURCE_GLOBS } from '../helpers/sourcePopulation';
+import { filesMatching, isTestPath, repoRoot, scannedSourceCount, SOURCE_GLOBS, sqlFilesMatching } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();   // one git rev-parse for this file (the helper itself resolves the root per call)
 
@@ -103,7 +112,18 @@ const directInvitationWrite: Finder = where((t) =>
   (re(INVITATIONS).test(t) && re(JS_WRITE).test(t)) || re(sqlWrite('salesnav_account_invitations')).test(t));
 const invitationCreatedAt: Finder = where((t) => re(INVITATIONS).test(t) && t.includes('created_at'));
 
+// MIGRATION SQL pins: the RPC names, and their CALL form (SELECT / PERFORM / FROM / CALL f(, or (f( as in (f(...)).*)
+const RPCS = NAMES.filter((n) => !/^salesnav_account_/.test(n));
+const RPC_ALT = RPCS.join('|');
+const KW = ['SELECT', 'PERFORM', 'FROM', 'CALL'].map(ci).join('|');
+const SQL_CALL = `((${KW})[ \t]+|\\([ \t]*)(public\\.)?(${RPC_ALT})[ \t]*\\(`;
+const MIGRATION_080 = 'supabase/migrations/20270316000080_salesnav_account_invitations_and_usage_grants.sql';
+const ROLLBACK_080 = 'supabase/migrations/rollbacks/salesnav_account_invitations_and_usage_grants_rollback.sql';
+
 type Mode = 'equal' | 'subset';
+/** What a GREEN pin finds: the allow-list (equal), or the found files that ARE allowed (subset). */
+const expectedFor = (found: string[], allowed: string[], mode: Mode = 'equal') =>
+  mode === 'subset' ? found.filter((f) => allowed.includes(f)) : [...allowed].sort();
 function satisfies(found: string[], allowed: string[], mode: Mode = 'equal'): boolean {
   if (mode === 'subset') return found.every((f) => allowed.includes(f));
   const a = [...allowed].sort();
@@ -159,10 +179,24 @@ describe('SN B2 caller population (080)', () => {
   for (const pin of PINS) {
     test(`${pin.name} ${pin.mode === 'subset' ? 'is a subset of' : '=='} the explicit allow-list`, () => {
       const found = pin.find();
+      // N-2: toEqual FIRST, so a red pin names the offending file(s)
+      expect(found).toEqual(expectedFor(found, pin.allowed, pin.mode));
       expect(satisfies(found, pin.allowed, pin.mode)).toBe(true);
-      if (pin.mode !== 'subset') expect(found).toEqual([...pin.allowed].sort());
     });
   }
+
+  test('migration SQL: the seven RPC names appear only in 080 and its rollback', () => {
+    expect(RPCS).toHaveLength(7);
+    expect(sqlFilesMatching(RPC_ALT)).toEqual([MIGRATION_080, ROLLBACK_080].sort());
+  });
+
+  test('migration SQL: NO migration calls them (SELECT / PERFORM / FROM / CALL f(...), or (f(...)).*)', () => {
+    expect(sqlFilesMatching(SQL_CALL)).toEqual([]);
+    // 080 itself defines, grants and drops them by name: the call-form pattern does not mistake those for calls
+    const own = fs.readFileSync(path.join(ROOT, MIGRATION_080), 'utf8');
+    expect(own).toMatch(/CREATE FUNCTION public\.redeem_salesnav_account_invitation\(/);
+    expect(new RegExp(SQL_CALL).test(own)).toBe(false);
+  });
 
   describe('failing controls', () => {
     let tmp: string;
@@ -179,7 +213,7 @@ describe('SN B2 caller population (080)', () => {
         fs.writeFileSync(abs, pin.fixture);
         const found = pin.find({ extraFiles: [abs] });
         const rel = path.relative(ROOT, abs).replace(/\\/g, '/');
-        expect(found).toContain(rel);
+        expect(found).toEqual([...expectedFor(found, pin.allowed, pin.mode), rel].sort());
         // ...and the pin itself would fail against it (the file is not on the allow-list)
         expect(satisfies(found, pin.allowed, pin.mode)).toBe(false);
       });
@@ -215,6 +249,29 @@ describe('SN B2 caller population (080)', () => {
         for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
       }
       for (const d of dirs) expect(fs.existsSync(d)).toBe(false);
+    });
+
+    test('control (SQL): a migration .sql calling an RPC is caught by both SQL pins (extraFiles + a planted untracked file)', () => {
+      const a = path.join(tmp, 'caller.sql');
+      const b = path.join(tmp, 'caller2.sql');
+      fs.writeFileSync(a, "SELECT public.redeem_salesnav_account_invitation('00000000-0000-0000-0000-000000000000', NULL, NULL, NULL, NULL);\n");
+      fs.writeFileSync(b, "select (create_salesnav_account_invitation(NULL, NULL, NULL, 'rpa', now())).*;\n");
+      const relA = path.relative(ROOT, a).replace(/\\/g, '/');
+      const relB = path.relative(ROOT, b).replace(/\\/g, '/');
+      expect(sqlFilesMatching(RPC_ALT, { extraFiles: [a, b] })).toEqual([MIGRATION_080, ROLLBACK_080, relA, relB].sort());
+      expect(sqlFilesMatching(SQL_CALL, { extraFiles: [a, b] })).toEqual([relA, relB].sort());
+      // the real git grep path over supabase/migrations sees an UNTRACKED caller (a different ERE string = a fresh,
+      // cheap, migrations-only grep; the pins' cached results are not touched)
+      const plantDir = path.join(ROOT, 'supabase', 'migrations', '__sn_pop_control__');
+      const plantRel = 'supabase/migrations/__sn_pop_control__/9999_caller.sql';
+      try {
+        fs.mkdirSync(plantDir, { recursive: true });
+        fs.writeFileSync(path.join(ROOT, plantRel), "PERFORM public.consent_salesnav_usage_grant(NULL, NULL, NULL);\n");
+        expect(sqlFilesMatching(`(${SQL_CALL})`)).toEqual([plantRel]);
+      } finally {
+        fs.rmSync(plantDir, { recursive: true, force: true });
+      }
+      expect(fs.existsSync(plantDir)).toBe(false);
     });
 
     test('control (subset pin): the allow-listed revoke caller path IS accepted, an extra one is not', () => {
