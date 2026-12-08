@@ -112,7 +112,7 @@ const CASES: Case[] = [
   { name: 'callback spotify', mod: 'auth/spotify/callback', kind: 'callback', providers: ['social:spotify'] },
   // ── 2. community-ai connectors: starts ──
   { name: 'connector start linkedin', mod: 'community-ai/connectors/linkedin/auth', kind: 'start', providers: ['community:linkedin', 'social:linkedin'], query: TQ, url: 'https://www.linkedin.com/oauth/v2/authorization?', scope: 'openid profile email w_member_social' },
-  { name: 'connector start x', mod: 'community-ai/connectors/x/auth', kind: 'start', providers: ['community:x', 'social:x'], query: TQ, url: 'https://twitter.com/i/oauth2/authorize?', scope: 'tweet.read tweet.write users.read like.write follows.write offline.access' },
+  { name: 'connector start x', mod: 'community-ai/connectors/x/auth', kind: 'start', providers: ['community:x', 'social:x'], query: TQ, url: 'https://twitter.com/i/oauth2/authorize?', scope: 'tweet.read tweet.write media.write users.read like.write follows.write offline.access' }, // X-2 (2026-12-08): + media.write
   { name: 'connector start youtube', mod: 'community-ai/connectors/youtube/auth', kind: 'start', providers: ['community:youtube', 'social:youtube'], query: TQ, url: 'https://accounts.google.com/o/oauth2/v2/auth?', scope: YT },
   { name: 'connector start reddit', mod: 'community-ai/connectors/reddit/auth', kind: 'start', providers: ['community:reddit', 'social:reddit'], query: TQ, url: 'https://www.reddit.com/api/v1/authorize?', scope: 'identity read submit vote subscribe' },
   { name: 'connector start meta', mod: 'community-ai/connectors/meta/auth', kind: 'start', providers: ['community:meta', 'social:facebook'], query: TQ, url: 'https://www.facebook.com/v22.0/dialog/oauth?', scope: FB },

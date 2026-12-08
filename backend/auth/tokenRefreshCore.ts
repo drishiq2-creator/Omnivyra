@@ -132,6 +132,29 @@ export async function refreshLinkedInToken(
  * resort fallback (X spec says rotation is mandatory; absence of a new
  * refresh_token in the response is anomalous and worth a loud warning).
  */
+/** X-1: waits between attempts to store a rotated X token (3 attempts in total). */
+export const ROTATION_PERSIST_BACKOFF_MS: number[] = [250, 1000];
+
+/** Store a rotated token, retrying; true once stored. Never logs a token value. */
+async function persistRotatedTokenWithRetry(accountId: string, token: TokenObject): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await setToken(accountId, token);
+      return true;
+    } catch (err: unknown) {
+      console.warn('[tokenRefresh] storing rotated X token failed', JSON.stringify({
+        account_id: accountId,
+        attempt: attempt + 1,
+        // The DB error text can quote the failing row (encrypted token columns): name only.
+        error: err instanceof Error ? err.name : 'unknown',
+      }));
+      const wait = ROTATION_PERSIST_BACKOFF_MS[attempt];
+      if (wait === undefined) return false;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
+
 export async function refreshTwitterTokenIfNeeded(
   account: TwitterTokenRefreshInput
 ): Promise<TwitterTokenRefreshResult> {
@@ -524,7 +547,21 @@ async function doRefreshTwitterTokenInner(
     // setToken persists to social_accounts AND mirrors to
     // community_ai_platform_tokens (see mirrorTokenToCommunityAi). Both tables
     // receive the freshly-rotated refresh_token in the same call.
-    await setToken(account.account_id, refreshed);
+    //
+    // X-1 / PL-207: X has ALREADY invalidated the old refresh_token at this point,
+    // so the rotated one exists only in this response. A failed write used to fall
+    // into the generic catch below ("failed"), leaving the dead token in the DB to be
+    // retried into invalid_grant. The write is retried; if it still fails the
+    // account is recorded honestly as needing a reconnect (the refresh chain is
+    // broken), never left looking refreshable with the old token.
+    if (!(await persistRotatedTokenWithRetry(account.account_id, refreshed))) {
+      console.error(
+        '[tokenRefresh][CRITICAL] X rotated refresh_token could not be stored; reconnect required',
+        JSON.stringify({ account_id: account.account_id }),
+      );
+      await recordRefreshOutcome(account.account_id, 'requires_reconnect', 'rotation_persist_failed');
+      return { status: 'requires_reconnect' };
+    }
     await recordRefreshOutcome(account.account_id, 'success', null);
 
     return {
