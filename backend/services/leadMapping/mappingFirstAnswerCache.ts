@@ -26,8 +26,10 @@
  * ─── THE KEY: the file SHAPE and the question, never a cell ───────────────
  * sha256 over a JSON array of:
  *   1. the key format version (CSV_MAPPING_FIRST_ANSWER_FORMAT);
- *   2. the prompt identity (gatewayProposer: provider, model, temperature, sha256 of the system prompt, and the user
- *      prompt format version) — a new model or prompt makes a new key;
+ *   2. the prompt identity (gatewayProposer LEAD_ATTRIBUTE_MAPPING_PROMPT_IDENTITY: provider, model, temperature,
+ *      sha256 of the system prompt, sha256 of buildUserPrompt's output for a fixed request (computed at load, so a
+ *      prompt change re-keys with no manual bump - G N-3), the user prompt format version, the samples sent per
+ *      column and the output token budget) — a new model, prompt, sample count or budget makes a new key;
  *   3. the target catalogue exactly as the model sees it (key, entity, label, dataType, in the order sent) — a new,
  *      removed or relabelled target makes a new key; `description` is not sent to the model, so it is not keyed;
  *   4. the headings, EXACT strings, sorted. Order-insensitive because the answer is per heading. NOT run through
@@ -87,7 +89,11 @@ export function deriveFirstAnswerKey(
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const material = JSON.stringify([
     CSV_MAPPING_FIRST_ANSWER_FORMAT,
-    [identity.provider, identity.model, identity.temperature, identity.systemPromptSha256, identity.userPromptFormat],
+    [
+      identity.provider, identity.model, identity.temperature, identity.systemPromptSha256, identity.userPromptSha256,
+      identity.userPromptFormat, identity.samplesPerColumn,
+      identity.outputTokensPerHeader, identity.outputTokensFloor, identity.outputTokensCeiling,
+    ],
     modelFacingTargets(request.allowedTargets).map((t) => [t.key, t.entity, t.label, t.dataType]),
     headers,
     descriptions,

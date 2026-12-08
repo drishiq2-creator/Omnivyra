@@ -237,24 +237,55 @@ const LEAD_ATTRIBUTE_MAPPING_TEMPERATURE = 0;
  * a new key and the old answer is never reused for the new question.
  *   - provider / model / temperature: what answers;
  *   - systemPromptSha256: derived from SYSTEM_PROMPT itself, so an edit to the instructions re-keys automatically;
- *   - userPromptFormat: buildUserPrompt's SHAPE. Bump it whenever buildUserPrompt changes what it sends (fields of
- *     the target catalogue or of a column). The catalogue's VALUES and the headings are keyed separately from the
- *     request, so they need no bump.
+ *   - userPromptSha256 (G N-3): sha256 of buildUserPrompt's output for a FIXED request, computed at load, so ANY change
+ *     to what buildUserPrompt sends re-keys automatically - no manual bump is needed for the key to change;
+ *   - userPromptFormat: the human-readable version of that shape. The fixture digest is ALSO pinned below, next to it
+ *     (LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FIXTURE_SHA256), and leadMappingPromptIdentity.test.ts fails on a prompt
+ *     change until both the pinned digest and this format are updated (one format per digest);
+ *   - samplesPerColumn / outputTokens*: how many samples the model reads per column and its output budget, both of
+ *     which can change the answer.
+ * The catalogue's VALUES, the headings and the field descriptions are keyed separately from the request.
  */
 export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FORMAT = 'pi-ldb-5.D.2026-11-20';
+/** sha256 of buildUserPrompt(USER_PROMPT_FIXTURE) for the format above. Change ONLY together with the format. */
+export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FIXTURE_SHA256 = 'dce190ffdd63aba3c782cc5e2394ef5755f70cc15f3e95d8753ae6e6f9efea63';
+
+/** A fixed request whose prompt digest stands for buildUserPrompt's behaviour. More samples than are sent, on purpose. */
+const USER_PROMPT_FIXTURE: ProposerRequest = {
+  headers: ['Fixture Heading'],
+  samples: { 'Fixture Heading': ['s-one', 's-two', 's-three', 's-four'] },
+  fieldDescriptions: { 'Fixture Heading': 'fixture description' },
+  allowedTargets: [{ key: 'email', entity: 'contact', label: 'Fixture label', description: 'not sent', dataType: 'email' }],
+};
+
+/** The LIVE digest of buildUserPrompt for the fixed request. */
+export function computeUserPromptFixtureSha256(): string {
+  return createHash('sha256').update(buildUserPrompt(USER_PROMPT_FIXTURE)).digest('hex');
+}
+
 export interface MappingPromptIdentity {
   readonly provider: string;
   readonly model: string;
   readonly temperature: number;
   readonly systemPromptSha256: string;
+  readonly userPromptSha256: string;
   readonly userPromptFormat: string;
+  readonly samplesPerColumn: number;
+  readonly outputTokensPerHeader: number;
+  readonly outputTokensFloor: number;
+  readonly outputTokensCeiling: number;
 }
 export const LEAD_ATTRIBUTE_MAPPING_PROMPT_IDENTITY: MappingPromptIdentity = Object.freeze({
   provider: LEAD_ATTRIBUTE_MAPPING_PROVIDER,
   model: LEAD_ATTRIBUTE_MAPPING_MODEL,
   temperature: LEAD_ATTRIBUTE_MAPPING_TEMPERATURE,
   systemPromptSha256: createHash('sha256').update(SYSTEM_PROMPT).digest('hex'),
+  userPromptSha256: computeUserPromptFixtureSha256(),
   userPromptFormat: LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FORMAT,
+  samplesPerColumn: AI_MAPPING_SAMPLES_PER_COLUMN,
+  outputTokensPerHeader: OUTPUT_TOKENS_PER_HEADER,
+  outputTokensFloor: OUTPUT_TOKENS_FLOOR,
+  outputTokensCeiling: OUTPUT_TOKENS_CEILING,
 });
 
 /**
