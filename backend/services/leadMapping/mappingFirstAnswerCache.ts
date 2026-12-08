@@ -56,7 +56,8 @@ import { createHash } from 'node:crypto';
 import { LEAD_ATTRIBUTE_MAPPING_PROMPT_IDENTITY, modelFacingTargets, type MappingPromptIdentity } from './gatewayProposer';
 import type { MappingProposer, ProposalFromModel, ProposerRequest } from './mappingTypes';
 
-export const CSV_MAPPING_FIRST_ANSWER_SCOPE = 'csv_mapping_first_answer';
+export { CSV_MAPPING_FIRST_ANSWER_SCOPE } from './mappingFirstAnswerScope';
+import { CSV_MAPPING_FIRST_ANSWER_SCOPE } from './mappingFirstAnswerScope';
 /** Read-time expiry AND purge age. The owner's retention confirmation is pending: keep it to this one constant. */
 export const CSV_MAPPING_FIRST_ANSWER_TTL_DAYS = 30;
 const TTL_MS = CSV_MAPPING_FIRST_ANSWER_TTL_DAYS * 24 * 60 * 60 * 1000;

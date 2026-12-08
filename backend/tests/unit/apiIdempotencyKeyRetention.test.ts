@@ -61,6 +61,7 @@ function builder(table: string) {
     lt: (col: keyof Row, v: string) => { filters.push((r) => String(r[col]) < v); return chain; },
     lte: (col: keyof Row, v: string) => { filters.push((r) => String(r[col]) <= v); return chain; },
     eq: (col: keyof Row, v: unknown) => { filters.push((r) => r[col] === v); return chain; },
+    neq: (col: keyof Row, v: unknown) => { filters.push((r) => r[col] !== v); return chain; },
     order: (col: keyof Row, o?: { ascending?: boolean }) => { orders.push({ col, asc: o?.ascending !== false }); return chain; },
     limit: (n: number) => { lim = n; return chain; },
     select: () => chain,
@@ -135,6 +136,18 @@ describe('purgeExpiredApiIdempotencyKeys (proposal, not wired)', () => {
     expect(r.reason).toBe('retention_below_minimum');
     expect(tablesTouched).toEqual([]);
     expect(ids()).toEqual(['old-c']);
+  });
+
+  it('CT D-1 (c) RED-FIRST: the all-scope purge NEVER deletes csv_mapping_first_answer rows (their own 30-day purge owns them), even when its retention is shorter; CONTROL: another scope of the same age is purged', async () => {
+    store = [
+      row('csv-10d', 'completed', 10 * DAY, { scope: 'csv_mapping_first_answer', caller_id: 'company:c1' }),
+      row('other-10d', 'completed', 10 * DAY),
+    ];
+    expect(RETENTION).toBeLessThan(30 * DAY);                       // the scenario: an all-scope retention under the 30-day window
+    const r = await run();
+    expect(r.enabled).toBe(true);
+    expect(ids()).toEqual(['csv-10d']);                              // the CSV answer survives; the other scope's row is gone
+    expect(r.deleted).toBe(1);
   });
 
   it('deletes expired terminal rows (completed + failed) and keeps unexpired ones', async () => {
@@ -294,7 +307,7 @@ describe('purgeExpiredApiIdempotencyKeys (proposal, not wired)', () => {
     (supabase.from as jest.Mock).mockImplementation(() => ({
       select: () => {
         const c: any = {
-          in: () => c, lt: () => c, order: () => c,
+          in: () => c, neq: () => c, lt: () => c, order: () => c,
           limit: () => Promise.resolve({ data: null, error: { message: 'db down' } }),
         };
         return c;
