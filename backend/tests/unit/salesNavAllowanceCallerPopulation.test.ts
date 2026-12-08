@@ -20,7 +20,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, repoRoot, scannedSourceCount, sqlFilesMatching } from '../helpers/sourcePopulation';
+import { filesMatching, repoRoot, scannedSourceCount, sqlCode, sqlFilesMatching } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();
 
@@ -80,13 +80,15 @@ const ALLOWED: Record<string, { count: number; kind: 'authorising' | 'display-ch
  * anywhere - SELECT ... FROM, PERFORM, an expression, unqualified or with ANY schema qualifier, inside a function body,
  * a DO block or top level. NOT calls (and so not counted): the function's own CREATE [OR REPLACE] FUNCTION
  * definition; DDL that names it (ALTER / DROP / COMMENT ON / GRANT ... ON / REVOKE ... ON FUNCTION); a signature
- * reference `salesnav_allowance_limits(uuid, text)` (to_regprocedure / ::regprocedure / messages); SQL line comments.
+ * reference `salesnav_allowance_limits(uuid, text)` (to_regprocedure / ::regprocedure / messages); anything inside SQL comments or single-quoted literals (sqlCode).
  * Each call is attributed to the function whose dollar-quoted body contains it, else '(top level)'.
  */
 export function sqlCallsOfLimits(files: ReadonlyArray<readonly [string, string]>): string[] {
   const out: string[] = [];
   for (const [name, raw] of files) {
-    const sql = raw.split('\n').map((l) => l.replace(/--.*$/, '')).join('\n');   // line comments out (same offsets per line)
+    // G NB-B1: CODE only - comments and single-quoted literals (RAISE / NOTICE texts, to_regprocedure('...')) blanked by
+    // the shared sqlCode (same offsets); dollar-quoted bodies are kept, so calls inside function / DO bodies still count
+    const sql = sqlCode(raw);
     const bodies: Array<{ fn: string; start: number; end: number }> = [];
     for (const m of sql.matchAll(/CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([\w."]+)\s*\(/gi)) {
       const as = /\bAS\s+(\$[A-Za-z_]*\$)/g;
@@ -184,6 +186,18 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
     expect(rr.indexOf('const used = allowanceAfterCurrency(used0, s);')).toBeGreaterThan(-1);
     expect(rr.indexOf('const used = allowanceAfterCurrency(used0, s);')).toBeLessThan(rr.indexOf('dailyLimit: used.memberAllowance'));
     expect(rr).not.toMatch(/dailyLimit: used0\./);
+  });
+
+  it('G NB-B1 regression: a RAISE / NOTICE TEXT naming the function is not a call; a real call next to it still is', () => {
+    const sql = [
+      "DO $limits_pre$ BEGIN",
+      "  RAISE EXCEPTION 'TPIG100 preflight: expected exactly one public.salesnav_allowance_limits (20270316000060)';",
+      "  RAISE NOTICE 'x: public.salesnav_allowance_limits(uuid, text) unchanged';",
+      "END $limits_pre$;",
+      "CREATE FUNCTION public.f_real(p uuid, m text) RETURNS int LANGUAGE plpgsql AS $fn$",
+      "BEGIN RAISE NOTICE 'calls salesnav_allowance_limits(p, m)'; PERFORM salesnav_allowance_limits(p, m); RETURN 1; END $fn$;",
+    ].join('\n');
+    expect(sqlCallsOfLimits([['20991231000001_probe.sql', sql]])).toEqual(['20991231000001_probe.sql public.f_real #1']);
   });
 
   it('SQL population (G NB-1): EVERY call of salesnav_allowance_limits in any migration / rollback is in reserve or status', () => {
