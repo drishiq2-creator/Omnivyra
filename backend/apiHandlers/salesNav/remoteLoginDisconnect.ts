@@ -82,6 +82,13 @@ const defaultRateLimit = async (identifier: string) => {
  * G NB-3 (round 2): is the 080 grants TABLE missing? 'missing' ONLY on a refused answer coded PGRST205 (PostgREST: no
  * such table in its cache) or 42P01 (undefined_table); 'present' when a read answers with rows; anything else
  * (another refusal, a lost answer, a throw, a non-array) -> 'unreadable'. Only 'missing' lets an unlink proceed unrevoked.
+ *
+ * G round-2 N-2 (why reading through the SAME PostgREST schema cache is acceptable): this table check goes through the
+ * same schema cache as the revoke RPC it confirms, so a stale cache could in principle hide both. That is safe here:
+ * every writer of salesnav_account_usage_grants is an 080 RPC called through that same PostgREST cache - so if the cache
+ * cannot see the table, it cannot see (and therefore no request could have called) the RPCs that write grants either; and
+ * a schema cache does not go backwards (once it has loaded 080 it does not "forget" it). So "table missing" here implies
+ * no grant could have been written through it - there is nothing an unrevoked unlink could leave usable.
  */
 async function grantsTableState(table: (name: string) => any): Promise<'missing' | 'present' | 'unreadable'> {
   let r: unknown;
