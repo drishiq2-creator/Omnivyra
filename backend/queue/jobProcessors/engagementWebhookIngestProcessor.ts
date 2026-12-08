@@ -58,7 +58,16 @@ export async function processEngagementPollingQueueJob(job: QueueJobLike | undef
     }
     return processWebhookIngestJob(ids, job.id ?? null);
   }
-  return processEngagementPollingJob();
+  const result = await processEngagementPollingJob();
+  // X closure (2026-12-08): mentions / DMs for connected X accounts. Each part is behind
+  // its own switch (default off: every X read is billed) and NEVER fails the batch poll.
+  try {
+    const { ingestXEngagement } = await import('../../services/engagement/xEngagementIngestion');
+    await ingestXEngagement();
+  } catch (err) {
+    console.warn('[engagementPolling] X engagement ingestion failed (non-fatal)', err instanceof Error ? err.name : 'unknown');
+  }
+  return result;
 }
 
 type PostRow = {

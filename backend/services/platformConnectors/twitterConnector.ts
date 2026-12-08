@@ -1,5 +1,6 @@
 import type { CommunityAiAction } from '../communityAiActionExecutor';
 import { connectorFailure, ProviderCallError, providerRequest, type PlatformConnector } from './baseConnector';
+import { xDmConversationIsOpen } from '../engagement/xEngagementIngestion';
 
 const TWITTER_API = 'https://api.twitter.com/2';
 
@@ -38,6 +39,20 @@ const getUserId = async (authToken: string) => {
   }
   return userId as string;
 };
+
+/**
+ * The DM conversation an action targets: metadata.dm_thread_id, or target_id when it
+ * is a one-to-one conversation id ("<userId>-<userId>"). A bare numeric target_id is
+ * ambiguous (a user id would mean a NEW conversation) and is not accepted.
+ */
+export function xDmConversationIdOf(action: CommunityAiAction): string | null {
+  const meta = (action as { metadata?: Record<string, unknown> | null }).metadata;
+  const fromMeta = typeof meta?.dm_thread_id === 'string' ? meta.dm_thread_id.trim().replace(/^dm:/, '') : '';
+  if (/^[0-9]{1,32}(-[0-9]{1,32})?$/.test(fromMeta)) return fromMeta;
+  const target = String(action.target_id ?? '').trim().replace(/^dm:/, '');
+  if (/^[0-9]{1,32}-[0-9]{1,32}$/.test(target)) return target;
+  return null;
+}
 
 export const executeAction: PlatformConnector['executeAction'] = async (action, authToken) => {
   if (action.execution_mode && action.execution_mode !== 'api') {
@@ -99,6 +114,44 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
         'Twitter retweet failed'
       );
       return { success: true, platform_id: extractTwitterId(result), platform_response: result };
+    }
+
+    if (action.action_type === 'dm') {
+      // X closure (2026-12-08): a DM is sent ONLY into an existing conversation in which
+      // the other person has written to this company (an incoming DM is stored). A
+      // follow, like, mention or public profile is not consent to an unsolicited DM, so
+      // this never opens a new conversation (no POST /dm_conversations/with/:user).
+      if (!action.suggested_text) {
+        return { success: false, error: 'SUGGESTED_TEXT_REQUIRED' };
+      }
+      const conversationId = xDmConversationIdOf(action);
+      if (!conversationId) return { success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' };
+      let open: boolean;
+      try {
+        open = await xDmConversationIsOpen(String(action.organization_id), conversationId);
+      } catch {
+        // Pre-send: nothing was attempted. Not "closed", not "open".
+        return { success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' };
+      }
+      if (!open) return { success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' };
+      const result = await requestJson(
+        `${TWITTER_API}/dm_conversations/${encodeURIComponent(conversationId)}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ text: action.suggested_text }),
+        },
+        'X direct message failed'
+      );
+      const eventId = (result?.data as any)?.data?.dm_event_id;
+      return {
+        success: true,
+        platform_id: typeof eventId === 'string' && eventId ? eventId : null,
+        platform_response: result,
+      };
     }
 
     if (action.action_type === 'follow') {

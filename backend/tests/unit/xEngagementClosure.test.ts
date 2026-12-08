@@ -1,0 +1,241 @@
+/**
+ * X closure (2026-12-08): mentions + DM ingestion into the unified engagement model,
+ * DM replies only into an existing conversation, the X media switch, and the scopes.
+ * Mocked provider and DB: this proves the code paths, NOT live X behaviour.
+ */
+type Row = Record<string, any>;
+const mockAccounts: Row[] = [];
+let mockCursor: Record<string, string | null> = {};
+let mockCursorReadFails = false;
+const mockUpdates: Array<{ table: string; patch: Row; id?: unknown }> = [];
+let mockThreadRow: Row | null = null;
+let mockIncomingDm = false;
+let mockThreadReadFails = false;
+
+function chain(table: string) {
+  const q: Row = { table, filters: {} as Row, patch: null as Row | null, mode: 'select' };
+  const b: any = {
+    select: () => b, in: () => b, not: () => b, order: () => b, limit: () => b,
+    eq: (k: string, v: unknown) => { q.filters[k] = v; return b; },
+    update: (p: Row) => { q.patch = p; q.mode = 'update'; return b; },
+    maybeSingle: async () => {
+      if (table === 'engagement_threads') return mockThreadReadFails ? { data: null, error: { message: 'x' } } : { data: mockThreadRow, error: null };
+      return { data: null, error: null };
+    },
+    then: (ok: any, ko: any) => {
+      let r: any = { data: [], error: null };
+      if (table === 'social_accounts') r = { data: mockAccounts, error: null };
+      else if (table === 'engagement_messages' && q.mode === 'update') { mockUpdates.push({ table, patch: q.patch!, id: q.filters.id }); r = { data: null, error: null }; }
+      else if (table === 'engagement_messages' && q.filters.thread_id) r = { data: mockIncomingDm ? [{ id: 'm1' }] : [], error: null };
+      else if (table === 'engagement_messages') {
+        if (mockCursorReadFails) r = { data: null, error: { message: 'read failed' } };
+        else {
+          const key = `${q.filters.message_type}|${q.filters['raw_payload->>x_account_id']}|${q.filters['raw_payload->>x_org_id']}`;
+          r = { data: mockCursor[key] ? [{ platform_message_id: mockCursor[key] }] : [], error: null };
+        }
+      }
+      return Promise.resolve(r).then(ok, ko);
+    },
+  };
+  return b;
+}
+jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => chain(t) } }));
+jest.mock('../../db/writeOwner', () => ({ ownedDbTable: (t: string) => chain(t) }));
+jest.mock('@/config', () => ({ config: {} }), { virtual: true });
+const mockGetToken = jest.fn(async (..._a: unknown[]): Promise<any> => ({ access_token: 'ACCESS-SECRET', refresh_token: 'r', expires_at: null, is_active: true }));
+jest.mock('../../auth/tokenStore', () => ({ getToken: (...a: unknown[]) => mockGetToken(...a) }));
+jest.mock('../../auth/tokenRefreshCore', () => ({ refreshTwitterTokenIfNeeded: jest.fn(async (a: any) => ({ status: 'still_valid', access_token: a.access_token })) }));
+const mockThreads: Row[] = [];
+const mockMessages: Row[] = [];
+jest.mock('../../services/engagementNormalizationService', () => ({
+  resolveSource: jest.fn(async () => 'src-x'),
+  resolveAuthor: jest.fn(async (a: Row) => `author-${a.platform_user_id}`),
+  resolveThread: jest.fn(async (t: Row) => { mockThreads.push(t); return `thread-${t.organization_id}-${t.platform_thread_id}`; }),
+  insertMessage: jest.fn(async (m: Row) => { mockMessages.push(m); return `msg-${m.platform_message_id}`; }),
+}));
+
+import {
+  ingestXEngagement,
+  __resetXIngestThrottle,
+  xDmThreadKey,
+} from '../../services/engagement/xEngagementIngestion';
+import { executeAction, xDmConversationIdOf } from '../../services/platformConnectors/twitterConnector';
+import { adapterCanPublishMedia } from '../../services/publishReadinessValidator';
+
+const ACC_A = { id: 'sa-a', company_id: 'co-a', platform_user_id: '1001' };
+const ACC_B = { id: 'sa-b', company_id: 'co-b', platform_user_id: '2002' };
+const saved = { ...process.env };
+let calls: string[] = [];
+
+function xFetch(routes: Record<string, { status?: number; body?: unknown }>) {
+  return jest.fn(async (url: string) => {
+    calls.push(url);
+    const key = Object.keys(routes).find((k) => url.includes(k));
+    const r = key ? routes[key] : { status: 404, body: {} };
+    const status = r.status ?? 200;
+    return { ok: status < 300, status, json: async () => r.body, text: async () => JSON.stringify(r.body) } as any;
+  });
+}
+
+beforeEach(() => {
+  process.env = { ...saved };
+  mockAccounts.splice(0, mockAccounts.length, ACC_A, ACC_B);
+  mockCursor = {}; mockCursorReadFails = false; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
+  mockThreadRow = null; mockIncomingDm = false; mockThreadReadFails = false;
+  calls = [];
+  __resetXIngestThrottle();
+  jest.spyOn(console, 'log').mockImplementation(() => {});
+});
+afterAll(() => { process.env = saved; });
+
+const mentionsBody = (authorId: string, ids: string[]) => ({
+  data: ids.map((id) => ({ id, text: `hello @brand ${id}`, author_id: authorId, conversation_id: `c${id}`, created_at: '2026-12-08T10:00:00Z', public_metrics: { like_count: 2, reply_count: 1 } })),
+  includes: { users: [{ id: authorId, username: 'fan', name: 'Fan' }] },
+});
+
+describe('switches (every X read is billed)', () => {
+  it('both off (default): no account read, no X call', async () => {
+    const f = xFetch({});
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(f).not.toHaveBeenCalled();
+    expect(s.accounts).toBe(0);
+  });
+});
+
+describe('mentions', () => {
+  beforeEach(() => { process.env.X_MENTIONS_INGEST_ENABLED = 'true'; });
+
+  it('first run reads a bounded page; each account writes to ITS OWN company threads as message_type mention', async () => {
+    const f = xFetch({ '/users/1001/mentions': { body: mentionsBody('777', ['11', '12']) }, '/users/2002/mentions': { body: mentionsBody('888', ['21']) } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(s.mentions).toBe(3);
+    expect(calls.find((u) => u.includes('/users/1001/mentions'))).toContain('max_results=20');
+    expect(calls.find((u) => u.includes('/users/1001/mentions'))).not.toContain('since_id');
+    expect(mockMessages.every((m) => m.message_type === 'mention' && m.platform === 'x')).toBe(true);
+    const a = mockMessages.filter((m) => m.raw_payload.x_account_id === '1001');
+    expect(a.every((m) => m.thread_id.startsWith('thread-co-a-'))).toBe(true);
+    const b = mockMessages.filter((m) => m.raw_payload.x_account_id === '2002');
+    expect(b.every((m) => m.thread_id.startsWith('thread-co-b-'))).toBe(true);
+  });
+
+  it('later runs use since_id (only NEW mentions are read and billed)', async () => {
+    mockCursor['mention|1001|co-a'] = '12';
+    const f = xFetch({ '/mentions': { body: { data: [] } } });
+    await ingestXEngagement({ fetchImpl: f as any });
+    expect(calls.find((u) => u.includes('/users/1001/mentions'))).toContain('since_id=12');
+  });
+
+  it('a cursor read failure skips the account (never a full, billed re-read)', async () => {
+    mockCursorReadFails = true;
+    const f = xFetch({ '/mentions': { body: mentionsBody('777', ['11']) } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(f).not.toHaveBeenCalled();
+    expect(s.skipped.error).toBe(2);
+  });
+
+  it('HTTP 402 (credits / spend cap) stops the whole run', async () => {
+    const f = xFetch({ '/mentions': { status: 402, body: { title: 'CreditsDepleted' } } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(s.stopped).toBe('credits_exhausted');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('accounts needing reconnect are skipped, not called', async () => {
+    mockGetToken.mockResolvedValueOnce({ access_token: 'x', is_active: false });
+    const f = xFetch({ '/mentions': { body: { data: [] } } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(s.skipped.needs_reauth).toBe(1);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('no token value is logged', async () => {
+    const spy = jest.spyOn(console, 'log');
+    await ingestXEngagement({ fetchImpl: xFetch({ '/mentions': { body: { data: [] } } }) as any });
+    expect(JSON.stringify(spy.mock.calls)).not.toContain('ACCESS-SECRET');
+  });
+});
+
+describe('direct messages', () => {
+  beforeEach(() => { process.env.X_DM_INGEST_ENABLED = 'true'; mockAccounts.splice(0, mockAccounts.length, ACC_A); });
+  const dmBody = {
+    data: [
+      { id: '903', text: 'thanks!', sender_id: '1001', dm_conversation_id: '777-1001', created_at: '2026-12-08T10:03:00Z' },
+      { id: '902', text: 'can you help?', sender_id: '777', dm_conversation_id: '777-1001', created_at: '2026-12-08T10:02:00Z' },
+      { id: '901', text: 'older', sender_id: '777', dm_conversation_id: '777-1001', created_at: '2026-12-08T10:01:00Z' },
+    ],
+    includes: { users: [{ id: '777', username: 'fan' }, { id: '1001', username: 'brand' }] },
+  };
+
+  it('stores DMs as message_type dm in a dm: thread; our own messages are outgoing', async () => {
+    const s = await ingestXEngagement({ fetchImpl: xFetch({ '/dm_events': { body: dmBody } }) as any });
+    expect(s.dms).toBe(3);
+    expect(mockThreads.every((t) => t.platform_thread_id === xDmThreadKey('777-1001') && t.organization_id === 'co-a')).toBe(true);
+    expect(mockUpdates).toEqual([{ table: 'engagement_messages', patch: { direction: 'outgoing' }, id: 'msg-903' }]);
+  });
+
+  it('stops at the newest stored DM (no re-insert of known events)', async () => {
+    mockCursor['dm|1001|co-a'] = '902';
+    const s = await ingestXEngagement({ fetchImpl: xFetch({ '/dm_events': { body: dmBody } }) as any });
+    expect(s.dms).toBe(1);
+    expect(mockMessages.map((m) => m.platform_message_id)).toEqual(['903']);
+  });
+
+  it('DM polling is throttled (at most once per interval per process)', async () => {
+    const f = xFetch({ '/dm_events': { body: { data: [] } } });
+    await ingestXEngagement({ fetchImpl: f as any, now: () => 10_000_000 });
+    await ingestXEngagement({ fetchImpl: f as any, now: () => 10_000_000 + 60_000 });
+    expect(calls.filter((u) => u.includes('/dm_events'))).toHaveLength(1);
+  });
+});
+
+describe('DM reply: only into an existing conversation the other person started', () => {
+  const action = (over: Record<string, unknown> = {}) => ({ id: 'a1', tenant_id: 't', organization_id: 'co-a', platform: 'x', action_type: 'dm', target_id: '777-1001', suggested_text: 'Happy to help', ...over }) as any;
+  let fetchSpy: jest.SpyInstance;
+  beforeEach(() => {
+    fetchSpy = jest.spyOn(global as any, 'fetch').mockImplementation(async () => ({ ok: true, status: 201, headers: new Map([['content-type', 'application/json']]), json: async () => ({ data: { dm_conversation_id: '777-1001', dm_event_id: '9001' } }), text: async () => JSON.stringify({ data: { dm_conversation_id: '777-1001', dm_event_id: '9001' } }) }) as any);
+  });
+  afterEach(() => fetchSpy.mockRestore());
+
+  it('conversation id resolution: a bare user id (would open a NEW conversation) is not accepted', () => {
+    expect(xDmConversationIdOf(action())).toBe('777-1001');
+    expect(xDmConversationIdOf(action({ target_id: '777' }))).toBeNull();
+    expect(xDmConversationIdOf(action({ target_id: '777', metadata: { dm_thread_id: 'dm:777-1001' } }))).toBe('777-1001');
+  });
+
+  it('CRITICAL: no incoming DM from them → refused, nothing sent', async () => {
+    mockThreadRow = { id: 'th1' }; mockIncomingDm = false;
+    const r = await executeAction(action(), 'tok');
+    expect(r).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('CRITICAL: an unknown conversation, or a bare user id, is refused; nothing sent', async () => {
+    mockThreadRow = null;
+    expect(await executeAction(action(), 'tok')).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(await executeAction(action({ target_id: '777' }), 'tok')).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('a failed conversation check is a pre-send refusal (never "open")', async () => {
+    mockThreadReadFails = true;
+    expect(await executeAction(action(), 'tok')).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL: an open conversation sends into THAT conversation and returns the DM event id', async () => {
+    mockThreadRow = { id: 'th1' }; mockIncomingDm = true;
+    const r = await executeAction(action(), 'tok');
+    expect(r).toMatchObject({ success: true, platform_id: '9001' });
+    expect(String(fetchSpy.mock.calls[0][0])).toBe('https://api.twitter.com/2/dm_conversations/777-1001/messages');
+  });
+});
+
+describe('X media switch', () => {
+  it('off by default (unchanged), on only when X_MEDIA_UPLOAD_ENABLED=true', () => {
+    delete process.env.X_MEDIA_UPLOAD_ENABLED;
+    expect(adapterCanPublishMedia('x')).toBe(false);
+    process.env.X_MEDIA_UPLOAD_ENABLED = 'true';
+    expect(adapterCanPublishMedia('x')).toBe(true);
+    expect(adapterCanPublishMedia('twitter')).toBe(true);
+  });
+});

@@ -17,7 +17,7 @@ const base64Url = (input: Buffer) =>
 /** The scopes this connector requests (also the scopes the TPIG gate checks). */
 // X-2 (2026-12-08): media.write as well. Both flows finish on the SAME callback and write the SAME
 // social account, so a reconnect here used to drop media publishing from an account that had it.
-const X_CONNECTOR_SCOPES: readonly string[] = ['tweet.read', 'tweet.write', 'media.write', 'users.read', 'like.write', 'follows.write', 'offline.access'];
+const X_CONNECTOR_SCOPES: readonly string[] = ['tweet.read', 'tweet.write', 'media.write', 'users.read', 'like.read', 'like.write', 'follows.write', 'dm.read', 'dm.write', 'offline.access'];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
