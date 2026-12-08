@@ -17,7 +17,9 @@
  *
  * SQL: sqlFilesMatching(ere) scans supabase/migrations/**\/*.sql (rollbacks included) the same way, so a pin can assert
  * that an RPC name appears only in its own migration (CREATE / GRANT / REVOKE / COMMENT / DROP) and is never called by
- * another migration.
+ * another migration. Its scope is supabase/migrations/** ONLY: it does NOT see supabase/functions (edge functions),
+ * seed files or any other .sql outside supabase/migrations, nor SQL embedded in TS / JS strings (those are source
+ * files: pin them with filesMatching on the function / table name).
  *
  * LIMITS - what a text scan cannot pin, and must therefore NOT be done for pinned functions / tables:
  *  - DYNAMICALLY BUILT NAMES. rpc(`salesnav_${x}`), rpc(prefix + name), a name assembled from config or an import, or a
