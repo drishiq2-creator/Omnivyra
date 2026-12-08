@@ -154,6 +154,46 @@ describe('bindSalesNavMember: one company per member, one member per (company, u
     expect(db2.t.salesnav_member_owner.map((r) => r.member_id).sort()).toEqual([M1, M2].sort());   // CONTROL: kept (fail closed)
   });
 
+  it('G NB-5 RED-FIRST: an UNKNOWN give-back is AUDITED (owner_release_unknown, ids only, source bind_give_back); CONTROLS: released / unavailable write no such audit', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const db = fakeDb();
+      db.t.companies.push({ id: 'org-a' });
+      expect(await bindSalesNavMember(A, 'extension', M2, losingBind(db, userAHoldsM1(db), { rpc: (async () => { throw new Error('lost'); }) as never })))
+        .toEqual({ bound: false, reason: 'account_binding_conflict' });
+      const ev = db.t.audit_events.filter((a) => a.action === 'salesnav_member.owner_release_unknown');
+      expect(ev).toHaveLength(1);
+      expect(ev[0]).toMatchObject({ company_id: 'org-a', action: 'salesnav_member.owner_release_unknown', resource_type: 'salesnav_member', resource_id: M2 });
+      expect(ev[0].metadata).toEqual({ organization_id: 'org-a', member_id: M2, source: 'bind_give_back' });
+      for (const rpc of [undefined, async () => ({ data: null, error: { code: '42501' }, status: 403 })]) {
+        const db2 = fakeDb();
+        db2.t.companies.push({ id: 'org-a' });
+        await bindSalesNavMember(A, 'extension', M2, losingBind(db2, userAHoldsM1(db2), rpc ? { rpc: rpc as never } : {}));
+        expect(db2.t.audit_events.filter((a) => a.action === 'salesnav_member.owner_release_unknown')).toEqual([]);
+      }
+    } finally { warn.mockRestore(); }
+  });
+
+  it('G NB-5: the give-back audit FAILING (refused or thrown) never changes the bind\'s answer', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      for (const failure of ['refused', 'thrown'] as const) {
+        const db = fakeDb();
+        db.t.companies.push({ id: 'org-a' });
+        const attempts: string[] = [];
+        const base = losingBind(db, userAHoldsM1(db), { rpc: (async () => { throw new Error('lost'); }) as never });
+        const table = (n: string) => {
+          if (n !== 'audit_events') return base.table(n);
+          return { insert: (row: Record<string, unknown>) => { attempts.push(String(row.action));
+            if (failure === 'thrown') throw new Error('audit down');
+            return Promise.resolve({ data: null, error: { code: '42501', message: 'denied' }, status: 403 }); } };
+        };
+        expect([failure, await bindSalesNavMember(A, 'extension', M2, { ...base, table })]).toEqual([failure, { bound: false, reason: 'account_binding_conflict' }]);
+        expect([failure, attempts]).toEqual([failure, ['salesnav_member.owner_release_unknown']]);   // the scenario: the audit was attempted
+      }
+    } finally { warn.mockRestore(); }
+  });
+
   // G NB-1 (MAK1/MAK2 pins): 'refused' needs BOTH a code AND an HTTP status. A code without a status (a client abort:
   // ECONNRESET, status 0) and a status without a code (a proxy's 502 page) are LOST answers - the write may have happened.
   it('G NB-1: answerKind - a coded error with status 0 is LOST; an uncoded error with a 5xx status is LOST; CONTROLS: coded + status -> refused, no error -> answered', () => {

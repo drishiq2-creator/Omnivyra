@@ -18,7 +18,9 @@
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 // Round 4 (Agent B): the internal run-transition event (emit lines only; a no-op while the workflow runtime is off)
 import { emitRunTransition } from '../orchestration/distributed/domain/browserExtractionRunEvents';
-import { cooldownEndOf, MEMBER_COOLDOWN_READ_TIMEOUT_MS, readCooldownSignals, recordMemberCooldownSignal, signalEndOf } from './memberCooldown';
+import {
+  cooldownEndOf, MEMBER_COOLDOWN_READ_TIMEOUT_MS, readCooldownSignals, recordMemberCooldownSignal, resolveAuditCompany, signalEndOf,
+} from './memberCooldown';
 import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
   parseSalesNavUrl, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ALLOWANCE_UNIT, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
@@ -141,10 +143,32 @@ export async function bindSalesNavMember(
       if (given === 'unknown' || given === 'unavailable') {
         console.warn('[salesnav] bind give-back release not confirmed', { outcome: given, organization_id: ctx.organizationId, member_id: member });
       }
+      // G NB-5: an UNKNOWN give-back (it may have committed) is AUDITED, not only logged - ids only. Fail-safe: an audit
+      // failure is logged and never changes the bind's answer.
+      if (given === 'unknown') await auditGiveBackUnknown(ctx.organizationId, member, table);
     }
     return { bound: false, reason: errCode(ins) === '23505' ? 'account_binding_conflict' : 'store_unreadable' };
   }
   return { bound: true };
+}
+
+/**
+ * G NB-5: audit salesnav_member.owner_release_unknown for the bind give-back, through the store's own table (the same
+ * audit_events row shape as auditEventService.recordAuditEvent). company_id is resolved like the routes do
+ * (resolveAuditCompany; unreadable / not a company -> null, the ids stay in the metadata). Never throws.
+ */
+async function auditGiveBackUnknown(organizationId: string, member: string, table: (name: string) => any): Promise<void> {
+  try {
+    const company = await resolveAuditCompany(organizationId, table);
+    const r = await table('audit_events').insert({
+      company_id: company === 'unreadable' ? null : company, actor_user_id: null, actor_type: 'system',
+      action: 'salesnav_member.owner_release_unknown', resource_type: 'salesnav_member', resource_id: member, severity: 'warning',
+      metadata: { organization_id: organizationId, member_id: member, source: 'bind_give_back' },
+    });
+    if (!r || r.error) console.warn('[salesnav] give-back audit not recorded', { organization_id: organizationId, member_id: member });
+  } catch {
+    console.warn('[salesnav] give-back audit not recorded', { organization_id: organizationId, member_id: member });
+  }
 }
 
 /**
