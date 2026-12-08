@@ -52,7 +52,7 @@ export function hooksForToken(p: RemoteLoginTokenPayload, store: SignInHookDeps 
   const admin = withAdminTimeout(store.admin ?? isActiveCompanyAdmin, store.adminTimeoutMs);
   const key = (member: string) => ({ organizationId: p.organization_id, platform: 'linkedin', providerAccountId: member, purpose: 'salesnav_read' as const });
   /** B-2b: what THIS sign-in's bind wrote (per token = per session); null until a bind succeeded. */
-  let written: { member: string; binding: boolean; owner: boolean; certain: boolean } | null = null;
+  let written: { member: string; binding: boolean; certain: boolean } | null = null;
   return {
     audit: loginAuditHook(p),
     beforeSave: async (member) => {
@@ -81,8 +81,8 @@ export function hooksForToken(p: RemoteLoginTokenPayload, store: SignInHookDeps 
       const r = await bindServerLoginMember({ organizationId: p.organization_id, initiatedBy: p.user_id }, member, store);
       if (r.bound === true) {
         written = {
-          member, binding: pre.binding === null, owner: pre.owner === 'none',
-          certain: pre.binding !== 'unreadable' && pre.owner !== 'unreadable',
+          member, binding: pre.binding === null,
+          certain: pre.binding !== 'unreadable',
         };
       }
       if (r.bound !== true) {

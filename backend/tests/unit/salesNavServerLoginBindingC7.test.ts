@@ -140,14 +140,16 @@ describe('B-2b (SN Agent C): undoAfterSave removes ONLY what this sign-in wrote 
   };
   const rpaRows = (db: ReturnType<typeof fakeDb>) => db.t.salesnav_member_bindings.filter((r) => r.transport === 'rpa');
 
-  it('a FRESH bind (this sign-in wrote the binding and claimed the owner) -> both removed, the sealed row revoked, ok', async () => {
+  it('a FRESH bind (this sign-in wrote the binding and claimed the owner) -> its binding removed, the OWNER ROW KEPT (CT 12-08), the sealed row revoked, ok', async () => {
     const { db, hooks, revoke } = setup();
     expect(await hooks.afterSave!(M1)).toEqual({ ok: true });
     expect(rpaRows(db)).toHaveLength(1);                                         // CONTROL: the bind was written
     expect(db.t.salesnav_member_owner).toEqual([expect.objectContaining({ member_id: M1, organization_id: ORG })]);
     expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });
     expect(rpaRows(db)).toEqual([]);
-    expect(db.t.salesnav_member_owner).toEqual([]);
+    // CT 12-08: undo never deletes the owner row (its FK cascade could take a binding another user wrote meanwhile);
+    // the owner row is left to the explicit disconnect / unlink flow
+    expect(db.t.salesnav_member_owner).toEqual([expect.objectContaining({ member_id: M1, organization_id: ORG })]);
     expect(revoke).toHaveBeenCalledWith(
       { organizationId: ORG, platform: 'linkedin', providerAccountId: M1, purpose: 'salesnav_read' },
       { actorUserId: U, source: 'salesnav_server_login:ended_during_bind' },
@@ -169,6 +171,46 @@ describe('B-2b (SN Agent C): undoAfterSave removes ONLY what this sign-in wrote 
     await bindSalesNavMember(ctx(ORG, U2), 'extension', M1, { table: db.table }); // U2 claimed the owner
     expect(await hooks.afterSave!(M1)).toEqual({ ok: true });
     expect(rpaRows(db)).toHaveLength(1);
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });
+    expect(rpaRows(db)).toEqual([]);
+    expect(db.t.salesnav_member_bindings).toEqual([expect.objectContaining({ user_id: U2, transport: 'extension', member_id: M1 })]);
+    expect(db.t.salesnav_member_owner).toEqual([expect.objectContaining({ member_id: M1, organization_id: ORG })]);
+  });
+
+  it('CT 12-08 (owner-row cascade TOCTOU): undo NEVER issues a DELETE on salesnav_member_owner; its one DELETE is the conditional binding delete', async () => {
+    const db = fakeDb();
+    const deletes: Array<{ table: string; filters: Array<[string, unknown]> }> = [];
+    const spy = (name: string) => {
+      const inner = db.table(name);
+      return new Proxy(inner, { get(t, k) {
+        if (k !== 'delete') return (t as any)[k];
+        return (...a: unknown[]) => {
+          const rec = { table: name, filters: [] as Array<[string, unknown]> };
+          deletes.push(rec);
+          const q: any = (t as any).delete(...a);
+          const wrap = (x: any): any => new Proxy(x, { get(tt, kk) {
+            if (kk === 'eq') return (c: string, v: unknown) => { rec.filters.push([c, v]); return wrap(tt.eq(c, v)); };
+            return typeof tt[kk] === 'function' ? tt[kk].bind(tt) : tt[kk];
+          } });
+          return wrap(q);
+        };
+      } });
+    };
+    const table = (n: string) => (n === 'audit_events' ? noRevokes() : spy(n));
+    const revoke = jest.fn(async () => ({ credentials_deleted: true }));
+    const hooks = hooksForToken({ organization_id: ORG, user_id: U, issued_at: Date.now() } as never, { table, admin: async () => true, revoke: revoke as never });
+    expect(await hooks.afterSave!(M1)).toEqual({ ok: true });
+    expect(db.t.salesnav_member_owner).toHaveLength(1);                         // CONTROL: this sign-in claimed the owner
+    deletes.length = 0;
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });
+    expect(deletes.map((d) => d.table)).toEqual(['salesnav_member_bindings']);
+    expect(Object.fromEntries(deletes[0].filters)).toEqual({ organization_id: ORG, user_id: U, transport: 'rpa', member_id: M1 });
+  });
+
+  it('a binding another user of the company writes AFTER this bind (the race window) survives the undo', async () => {
+    const { db, hooks } = setup();
+    expect(await hooks.afterSave!(M1)).toEqual({ ok: true });                    // this sign-in claims the owner
+    await bindSalesNavMember(ctx(ORG, U2), 'extension', M1, { table: db.table }); // U2 binds under that owner meanwhile
     expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });
     expect(rpaRows(db)).toEqual([]);
     expect(db.t.salesnav_member_bindings).toEqual([expect.objectContaining({ user_id: U2, transport: 'extension', member_id: M1 })]);

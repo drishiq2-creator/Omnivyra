@@ -75,31 +75,27 @@ export function bindServerLoginMember(ctx: SalesNavCallerContext, member: string
 
 /**
  * B-2b: what exists BEFORE a server-login bind, so a later undo can remove ONLY what that bind wrote. 'unreadable'
- * means "cannot prove" - the undo then removes nothing of that kind.
+ * means "cannot prove" - the undo then removes nothing.
  */
 export interface ServerLoginBindPreState {
   readonly binding: string | null | 'unreadable';
-  readonly owner: 'none' | 'present' | 'unreadable';
 }
 export async function serverLoginBindPreState(
-  organizationId: string, userId: string, member: string, deps: SalesNavStoreDeps = {},
+  organizationId: string, userId: string, _member: string, deps: SalesNavStoreDeps = {},
 ): Promise<ServerLoginBindPreState> {
   const binding = await boundMember(organizationId, userId, 'rpa', deps).catch(() => 'unreadable' as const);
-  let owner: ServerLoginBindPreState['owner'] = 'unreadable';
-  try {
-    const r = await (deps.table ?? ownedDbTable)('salesnav_member_owner').select('organization_id').eq('member_id', member).limit(1);
-    if (!r.error && Array.isArray(r.data)) owner = r.data.length === 0 ? 'none' : 'present';
-  } catch { owner = 'unreadable'; }
-  return { binding, owner };
+  return { binding };
 }
 
 /**
  * B-2b: undo exactly what ONE server-login bind wrote - its (company, user, 'rpa', member) binding row when it created it,
- * and the owner row when it claimed it AND no binding of that member remains in the company (another user's binding may
- * rest on it). Never touches a binding that existed before the bind. true = every removal it attempted succeeded.
+ * as ONE conditional DELETE (no read-then-delete). Never touches a binding that existed before the bind.
+ * CT 12-08: the owner row (salesnav_member_owner) is NEVER deleted here, even when this bind claimed it: bindings carry an
+ * FK to it with ON DELETE CASCADE, so a check-then-delete could cascade away a binding another user of the company wrote
+ * in between. The owner row is left to the explicit disconnect / unlink flow. true = the removal attempted succeeded.
  */
 export async function unbindServerLoginMemberWritten(
-  ctx: SalesNavCallerContext, member: string, wrote: { readonly binding: boolean; readonly owner: boolean }, deps: SalesNavStoreDeps = {},
+  ctx: SalesNavCallerContext, member: string, wrote: { readonly binding: boolean }, deps: SalesNavStoreDeps = {},
 ): Promise<boolean> {
   const table = deps.table ?? ownedDbTable;
   if (!ctx.initiatedBy) return false;
@@ -108,14 +104,6 @@ export async function unbindServerLoginMemberWritten(
       const del = await table('salesnav_member_bindings').delete()
         .eq('organization_id', ctx.organizationId).eq('user_id', ctx.initiatedBy).eq('transport', 'rpa').eq('member_id', member);
       if (del?.error) return false;
-    }
-    if (wrote.owner) {
-      const rest = await table('salesnav_member_bindings').select('user_id').eq('organization_id', ctx.organizationId).eq('member_id', member).limit(1);
-      if (rest?.error || !Array.isArray(rest?.data)) return false;
-      if (rest.data.length === 0) {
-        const del = await table('salesnav_member_owner').delete().eq('member_id', member).eq('organization_id', ctx.organizationId);
-        if (del?.error) return false;
-      }
     }
     return true;
   } catch {
