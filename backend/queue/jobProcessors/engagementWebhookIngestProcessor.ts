@@ -47,8 +47,28 @@ export function readWebhookIngestPostIds(data: unknown): string[] | null {
   return [...new Set(ids as string[])];
 }
 
+/** Valid data of an x-webhook-ingest job, or null. */
+export function readXWebhookJob(data: unknown): { socialAccountId: string; kinds: Array<'dm' | 'mention'> } | null {
+  const d = data as { socialAccountId?: unknown; kinds?: unknown } | null;
+  if (!d || typeof d.socialAccountId !== 'string' || !UUID_RE.test(d.socialAccountId)) return null;
+  const kinds = Array.isArray(d.kinds) ? d.kinds.filter((k): k is 'dm' | 'mention' => k === 'dm' || k === 'mention') : [];
+  if (kinds.length === 0) return null;
+  return { socialAccountId: d.socialAccountId, kinds: [...new Set(kinds)] };
+}
+
 /** The one dispatcher for `engagement-polling` jobs. */
 export async function processEngagementPollingQueueJob(job: QueueJobLike | undefined): Promise<unknown> {
+  if (job?.name === 'x-webhook-ingest') {
+    const x = readXWebhookJob(job.data);
+    if (!x) {
+      console.warn('[engagementWebhookIngest] malformed x-webhook-ingest job ignored', { jobId: job.id ?? null });
+      return null;
+    }
+    const { ingestXForTriggeredAccount } = await import('../../services/engagement/xEngagementIngestion');
+    const result = await ingestXForTriggeredAccount(x.socialAccountId, x.kinds);
+    console.log('[engagementWebhookIngest] x', { jobId: job.id ?? null, ...result });
+    return result;
+  }
   if (job?.name === ENGAGEMENT_WEBHOOK_INGEST_JOB) {
     const ids = readWebhookIngestPostIds(job.data);
     if (!ids) {

@@ -843,6 +843,11 @@
       "reason": "Public website event ingestion for customer sites; domain-enforced and rate-limited.",
       "writes": true
     },
+    "pages/api/x/webhook.ts": {
+      "kind": "webhook-signature",
+      "verifier": "verifyXWebhookSignature",
+      "reason": "X webhook (X closure): GET CRC answers HMAC-SHA256(crc_token) keyed with the app OAuth 2.0 client secret from the one OAuth credential resolver (401 unset, 503 lookup failure); POST refuses a missing/malformed X-Twitter-Webhooks-Signature-OAuth2 before reading the body, then verifies HMAC-SHA256 over the raw body in constant time. Tenant comes only from Omnivyra social_accounts (connected, company-bound X accounts); it only enqueues targeted reads for those accounts."
+    },
     "pages/api/website/lead-capture.ts": {
       "kind": "public",
       "reason": "Public lead-capture submission from customer websites; tenant resolved from the registered integration, protected by leadCaptureProtection."

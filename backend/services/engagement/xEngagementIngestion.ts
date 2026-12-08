@@ -175,11 +175,11 @@ export async function ingestXMentions(account: XAccount, token: string, fetchImp
   return written;
 }
 
-export async function ingestXDirectMessages(account: XAccount, token: string, fetchImpl: FetchLike = fetch): Promise<number> {
+export async function ingestXDirectMessages(account: XAccount, token: string, fetchImpl: FetchLike = fetch, pageSize: number = X_DM_PAGE_SIZE): Promise<number> {
   const newest = await newestIngestedId(account, 'dm');
   const params = new URLSearchParams({
     event_types: 'MessageCreate',
-    max_results: String(X_DM_PAGE_SIZE),
+    max_results: String(pageSize),
     'dm_event.fields': 'id,text,created_at,sender_id,dm_conversation_id',
     expansions: 'sender_id',
     'user.fields': 'username,name,profile_image_url',
@@ -220,6 +220,47 @@ export async function ingestXDirectMessages(account: XAccount, token: string, fe
     }
   }
   return written;
+}
+
+/** A webhook-triggered DM read is small: each returned DM event is billed (~$0.010). */
+export const X_DM_TRIGGER_PAGE_SIZE = 5;
+
+export type XTriggeredIngestResult = { mentions: number; dms: number; skipped: string | null; stopped: 'credits_exhausted' | null };
+
+/**
+ * Webhook-triggered ingest for ONE account (x-webhook-ingest job). Re-reads the account
+ * row: only an active, company-bound X account is read. Independent of the polling
+ * switches (registering the webhook is the opt-in).
+ */
+export async function ingestXForTriggeredAccount(
+  socialAccountId: string,
+  kinds: ReadonlyArray<'dm' | 'mention'>,
+  fetchImpl: FetchLike = fetch,
+): Promise<XTriggeredIngestResult> {
+  const out: XTriggeredIngestResult = { mentions: 0, dms: 0, skipped: null, stopped: null };
+  const { data, error } = await supabase
+    .from('social_accounts')
+    .select('id, company_id, platform_user_id, platform, is_active')
+    .eq('id', socialAccountId)
+    .maybeSingle();
+  if (error) throw new Error('social_accounts read failed');
+  const row = data as (Partial<XAccount> & { platform?: string; is_active?: boolean }) | null;
+  if (!row || !['x', 'twitter'].includes(String(row.platform)) || row.is_active === false
+    || typeof row.company_id !== 'string' || typeof row.platform_user_id !== 'string' || !/^[0-9]{1,32}$/.test(row.platform_user_id)) {
+    out.skipped = 'account_not_eligible';
+    return out;
+  }
+  const account: XAccount = { id: row.id as string, company_id: row.company_id, platform_user_id: row.platform_user_id };
+  const t = await accessTokenFor(account);
+  if ('skip' in t) { out.skipped = t.skip; return out; }
+  try {
+    if (kinds.includes('mention')) out.mentions = await ingestXMentions(account, t.token, fetchImpl);
+    if (kinds.includes('dm')) out.dms = await ingestXDirectMessages(account, t.token, fetchImpl, X_DM_TRIGGER_PAGE_SIZE);
+  } catch (err) {
+    if (err instanceof XCreditsExhaustedError) { out.stopped = 'credits_exhausted'; return out; }
+    throw err;
+  }
+  return out;
 }
 
 let lastDmPollAt = 0;
