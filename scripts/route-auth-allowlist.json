@@ -633,6 +633,20 @@
       "reason": "List owner is forced to the caller's own user_id for non-admins; campaign_id only narrows further.",
       "evidence": "resolveListOwnerId\\(caller, user_id\\)"
     },
+    "pages/api/meta/data-deletion-status.ts": {
+      "kind": "public",
+      "reason": "Meta data-deletion status page (G-05): shows only whether a confirmation code verifies (HMAC under the Facebook app secret); no lookup, no personal data, no writes."
+    },
+    "pages/api/meta/data-deletion.ts": {
+      "kind": "webhook-signature",
+      "verifier": "parseMetaSignedRequest",
+      "reason": "Meta Data Deletion callback (G-05): Meta signed_request verified with HMAC-SHA256 under the ONE Facebook app secret from the OAuth credential resolver, constant time, fail closed (401 unset/invalid, 503 lookup failure) before any read or write; the subject is the verified Facebook user id only."
+    },
+    "pages/api/meta/deauthorize.ts": {
+      "kind": "webhook-signature",
+      "verifier": "parseMetaSignedRequest",
+      "reason": "Meta Deauthorize callback (G-05): Meta signed_request verified with HMAC-SHA256 under the ONE Facebook app secret from the OAuth credential resolver, constant time, fail closed (401 unset/invalid, 503 lookup failure) before any read or write; parks only the verified Facebook user's connections."
+    },
     "pages/api/notifications.ts": {
       "kind": "identity-scoped",
       "reason": "Updates by id also filter user_id = the authenticated user.",

@@ -1,0 +1,40 @@
+import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
+/**
+ * GET /api/meta/data-deletion-status?code=... — the status URL returned to Meta by
+ * /api/meta/data-deletion (G-05). The deletion runs before a code is issued, so a code
+ * that verifies (HMAC under the Facebook app secret; nothing stored) is COMPLETED.
+ * Anything else is reported as not recognised. Shows no personal data.
+ */
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
+import { verifyDeletionConfirmationCode } from '../../../backend/services/metaUserDataService';
+
+function page(title: string, body: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title></head>`
+    + `<body style="font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.5">`
+    + `<h1 style="font-size:1.4rem">${title}</h1><p>${body}</p><p><a href="/data-deletion">How Omnivyra handles data deletion</a></p></body></html>`;
+}
+
+async function handler(req: NextApiRequest, res: NextApiResponse) {
+  if (req.method !== 'GET') {
+    res.setHeader('Allow', ['GET']);
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+  let secret: string | undefined;
+  try {
+    secret = (await getOAuthCredentialsForPlatform('facebook'))?.client_secret || undefined;
+  } catch {
+    secret = undefined;
+  }
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (verifyDeletionConfirmationCode(code, secret)) {
+    return res.status(200).send(page('Data deletion completed',
+      'Your Facebook data deletion request has been processed. Omnivyra has removed the access tokens and the profile details it held from your Facebook login, and disconnected the accounts connected through it.'));
+  }
+  return res.status(404).send(page('Request not recognised',
+    'This confirmation code was not recognised. If you made a request through Facebook, please contact support with the code you received.'));
+}
+
+export default __createApiRoute(handler, { route: '/api/meta/data-deletion-status' });
