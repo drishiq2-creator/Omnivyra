@@ -2,7 +2,8 @@
  * 20270316000100 / owner option (a): the SQL side of the TPIG currency parity. Reads the SAME fixture as the Node side
  * (backend/tests/fixtures/tpigCurrencyParity.json; Node: backend/tests/unit/tpigCurrencyParity.test.ts) and asks the
  * real public.salesnav_allowance_limits whether the Company Admin attestation stamped with the case's acceptance counts
- * (eligibility 'verified'). Expected = fixture.sql. Every case runs in a rolled-back transaction.
+ * (eligibility 'verified'). Expected = fixture.sql060: the function AS APPLIED (20270316000060; 20270316000100 does not
+ * change it - coordinator decision 2026-12-08). Every case runs in a rolled-back transaction.
  */
 import fixture from '../fixtures/tpigCurrencyParity.json';
 import { db, inRollback } from './setup';
@@ -37,15 +38,15 @@ async function sqlCounts(c: Case): Promise<{ counts: boolean; eligibility: strin
   return { counts: rows[0].eligibility === 'verified', eligibility: rows[0].eligibility };
 }
 
-describe('TPIG currency parity: the SQL side (salesnav_allowance_limits after 20270316000100)', () => {
-  it('the function is the 100 body (option (a))', async () => {
+describe('TPIG currency parity: the SQL side (salesnav_allowance_limits as applied, 060)', () => {
+  it('the function is the APPLIED 060 body (100 does not change it)', async () => {
     const { rows } = await db.query(`SELECT md5(prosrc) AS m FROM pg_proc WHERE oid = 'public.salesnav_allowance_limits(uuid, text)'::regprocedure`);
-    expect(rows[0].m).toBe('cd88bb2cd8ef6a952f2438b4141800a5');
+    expect(rows[0].m).toBe('5fcc843c4802147d8d39d30417c020f1');
   });
 
-  it.each(CASES.map((c) => [c.name, c] as const))('%s: SQL answer = fixture.sql', (_n, c) => inRollback(async () => {
+  it.each(CASES.map((c) => [c.name, c] as const))('%s: SQL answer = fixture.sql060 (as applied)', (_n, c) => inRollback(async () => {
     const r = await sqlCounts(c);
-    expect([c.name, r.counts]).toEqual([c.name, c.sql]);
+    expect([c.name, r.counts]).toEqual([c.name, c.sql060]);
     // a stamped attestation that does not count is 'lapsed' (never silently 'unverified'); no stamp -> 'unverified'
     if (!r.counts) expect(r.eligibility).toBe(c.stamped ? 'lapsed' : 'unverified');
   }));

@@ -4,8 +4,7 @@
 --
 -- The app refuses a second acceptance of the SAME agreement version and text under a NEW idempotency key
 -- (acceptanceService: already_accepted_current_version). Two concurrent requests both pass that read and both
--- insert. This migration makes the database the backstop, and aligns the one database copy of the
--- "current acceptance" rule (salesnav_allowance_limits) with the app. Four changes, nothing else:
+-- insert. This migration makes the database the backstop. Three changes, nothing else:
 --
 --   1. uq_consent_tpig_live_version: a partial UNIQUE index on public.consent_records
 --        (organization_id, platform, capability, consent_version, (metadata->>'text_sha256'))
@@ -27,18 +26,11 @@
 --      the SET search_path clause is the same, so proconfig is unchanged; no REVOKE / GRANT is re-issued. The
 --      postconditions prove proacl, proconfig, prosecdef and the signature unchanged, and that the new prosrc equals
 --      the captured pre-image with exactly that one snippet replaced (md5 pinned).
---   4. public.salesnav_allowance_limits(uuid, text) (20270316000060, APPLIED): CREATE OR REPLACE with the SAME signature,
---      OUT params, SET search_path, STABLE, INVOKER - the 060 body byte-identical except ONE rule, in its two places:
---      a Company Admin attestation no longer lapses because its stamped TPIG acceptance is not the NEWEST row; it counts
---      while that record (c.id = e.tpig_consent_record_id) is LIVE, APPROVED and at e.agreement_version (owner option
---      (a), 2026-12-08; matches the app's option (i): any live row at the current version + text is current). The
---      database cannot see the catalogue's current text: that is checked by the Node seat-evidence adapter
---      (seatEvidence.ts, via governanceService.findCurrentAcceptance) inside the account gate, which runs before every
---      reservation (salesnav_allowance_reserve) and every import (loop.ts; population pinned by
---      salesNavAllowanceCallerPopulation.test.ts). Pre-image guard: prosrc md5 5fcc843c4802147d8d39d30417c020f1 / length
---      7475, pg_get_functiondef md5 4b5d96fc..., proacl / proconfig / prosecdef / provolatile / owner as in production.
---      Postconditions: new prosrc = the pre-image with exactly the two replacements (md5 cd88bb2c...), everything else
---      unchanged. The rollback restores 060's text byte-exact (md5 5fcc843c...).
+--
+--   NOT changed (coordinator decision 2026-12-08): public.salesnav_allowance_limits (20270316000060, applied) stays
+--   byte-for-byte as applied - an allowance gate never loosens; its "the attestation's acceptance is the NEWEST row" rule
+--   can be STRICTER than the app's option (i) (fail closed), and the app's displays name that case. The postcondition
+--   asserts its body is still md5 5fcc843c4802147d8d39d30417c020f1 (and so does the rollback's).
 --
 -- PRODUCTION PRE-IMAGE (prod capture Q63 after the 0312-2 apply, 2026-12-05, record prod-apply/000003-20261205-231009):
 --   tpig_record_acceptance(jsonb)  body_md5 621a2a954ae229f0314e6e79c776adde (md5 of prosrc without CR = the 002 file)
@@ -186,48 +178,6 @@ BEGIN
 END
 $capture$;
 
--- PREFLIGHT: public.salesnav_allowance_limits(uuid, text) at its PRODUCTION pre-image (060, catalog read 2026-12-08) --
-DO $limits_pre$
-DECLARE
-  v_fn oid := to_regprocedure('public.salesnav_allowance_limits(uuid, text)');
-  v_src text;
-BEGIN
-  PERFORM set_config('search_path', 'pg_catalog', true);
-  IF v_fn IS NULL THEN
-    RAISE EXCEPTION 'TPIG100 preflight: public.salesnav_allowance_limits(uuid, text) (20270316000050/060) is missing';
-  END IF;
-  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-       WHERE n.nspname = 'public' AND p.proname = 'salesnav_allowance_limits') <> 1 THEN
-    RAISE EXCEPTION 'TPIG100 preflight: expected exactly one public.salesnav_allowance_limits';
-  END IF;
-  SELECT p.prosrc INTO v_src FROM pg_proc p WHERE p.oid = v_fn;
-  IF md5(v_src) = 'cd88bb2cd8ef6a952f2438b4141800a5' THEN
-    RAISE EXCEPTION 'TPIG100 preflight: public.salesnav_allowance_limits already carries the 20270316000100 body - 100 looks (partly) applied - refusing to re-apply';
-  END IF;
-  -- CONTRACT pre-image guard: exactly the applied 060 body
-  IF md5(v_src) IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1' OR length(v_src) <> 7475 THEN
-    RAISE EXCEPTION 'TPIG100 preflight: public.salesnav_allowance_limits body is md5 % / length %, expected the 060 production pre-image 5fcc843c4802147d8d39d30417c020f1 / 7475 (drift: stop and reconcile)', md5(v_src), length(v_src);
-  END IF;
-  IF (SELECT md5(pg_get_functiondef(p.oid)) FROM pg_proc p WHERE p.oid = v_fn) IS DISTINCT FROM '4b5d96fcd9e228f4ce488c8f10fbd788' THEN
-    RAISE EXCEPTION 'TPIG100 preflight: pg_get_functiondef(salesnav_allowance_limits) md5 is %, expected 4b5d96fcd9e228f4ce488c8f10fbd788',
-      (SELECT md5(pg_get_functiondef(p.oid)) FROM pg_proc p WHERE p.oid = v_fn);
-  END IF;
-  IF (SELECT coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text || ' '
-             || p.provolatile::text || ' ' || p.proowner::regrole::text FROM pg_proc p WHERE p.oid = v_fn)
-     IS DISTINCT FROM '{postgres=X/postgres,service_role=X/postgres} {"search_path=pg_catalog, public, pg_temp"} false s postgres' THEN
-    RAISE EXCEPTION 'TPIG100 preflight: salesnav_allowance_limits proacl / proconfig / prosecdef / provolatile / owner are %, expected the production pre-image',
-      (SELECT coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text || ' '
-              || p.provolatile::text || ' ' || p.proowner::regrole::text FROM pg_proc p WHERE p.oid = v_fn);
-  END IF;
-  PERFORM set_config('tpig100.limits_src', v_src, true);
-  PERFORM set_config('tpig100.limits_sig', (SELECT pg_get_function_identity_arguments(p.oid) || ' -> ' || pg_get_function_result(p.oid)
-                                              FROM pg_proc p WHERE p.oid = v_fn), true);
-  PERFORM set_config('tpig100.limits_meta', (SELECT coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' '
-                                                    || p.prosecdef::text || ' ' || p.provolatile::text || ' ' || p.proowner::regrole::text
-                                               FROM pg_proc p WHERE p.oid = v_fn), true);
-END
-$limits_pre$;
-
 -- 1. the CHECK first (ACCESS EXCLUSIVE is already held), NOT VALID then VALIDATE (the 001 pattern) ----------------
 ALTER TABLE public.consent_records ADD CONSTRAINT consent_records_tpig_text_hash_chk
   CHECK (capability NOT IN ('tpig_general_agreement', 'tpig_provider_agreement')
@@ -342,115 +292,6 @@ EXCEPTION
       END IF;
     END;
     RAISE;
-END
-$fn$;
-
--- 4. salesnav_allowance_limits: the 060 body with ONLY the "newest row" condition dropped (owner option (a)) ---
-CREATE OR REPLACE FUNCTION public.salesnav_allowance_limits(p_organization_id uuid, p_member_id text)
-RETURNS TABLE (
-  eligibility          text,     -- 'verified' | 'expired' | 'unverified' (no record, or revoked) | 'lapsed' [060]
-  member_allowance     integer,  -- 0..200
-  company_allowance    integer,  -- the aggregate, capped by the entitlement
-  entitlement_daily    integer,  -- NULL = not entitled (no row, or revoked)
-  refusal              text      -- NULL, or why member_allowance is 0: not_owner | company_not_entitled | company_suspended | account_suspended | not_eligible | eligibility_expired | attestation_agreement_lapsed [060]
-)
-LANGUAGE plpgsql
-STABLE
-SECURITY INVOKER
-SET search_path = pg_catalog, public, pg_temp
-AS $fn$
-DECLARE
-  v_sn_default integer; v_sn_max integer;
-  v_company record; v_acct record; v_elig record; v_owned boolean; v_entitled boolean;
-  v_attest_ok boolean;                                                                                    -- [060]
-  v_sum bigint; v_member integer; v_company_allow integer; v_refusal text := NULL; v_cat text;
-BEGIN
-  IF p_organization_id IS NULL OR p_member_id IS NULL OR p_member_id !~ '^ACoAA[A-Za-z0-9_-]{10,80}$' THEN
-    RAISE EXCEPTION 'salesnav_allowance_limits: invalid arguments' USING ERRCODE = '22023';
-  END IF;
-  -- G-SNDA-D1 D-2: LOCK ORDER - the company USAGE table first, exactly as the rollback locks (usage, reservations,
-  -- eligibility, account, company, policy, audit). A reader that took the policy / company / eligibility tables first
-  -- and then waited on one the rollback already held deadlocked against an acknowledged rollback (G's probe).
-  PERFORM 1 FROM public.salesnav_company_allowance_usage q WHERE q.organization_id = p_organization_id LIMIT 1;
-  -- the policy in force for eligible Sales Navigator accounts. Owner 2026-12-04: NO row -> 200 contacts per account per
-  -- day (default 200, max 200); an explicit row keeps its own values (bounded 0 <= default <= max <= 200 by CHECK).
-  SELECT p.default_daily, p.max_daily INTO v_sn_default, v_sn_max
-    FROM public.salesnav_allowance_policy p
-   WHERE p.provider = 'linkedin' AND p.product = 'sales_navigator' AND p.eligibility_category = 'sales_navigator'
-     AND p.effective_from <= now()
-   ORDER BY p.effective_from DESC LIMIT 1;
-  v_sn_default := coalesce(v_sn_default, 200);
-  v_sn_max := least(coalesce(v_sn_max, 200), 200);
-
-  SELECT c.entitlement_daily, c.suspended, c.revoked_at INTO v_company
-    FROM public.salesnav_company_allowance c
-   WHERE c.organization_id = p_organization_id AND c.provider = 'linkedin' AND c.product = 'sales_navigator';
-
-  -- the aggregate: every account the company OWNS (073) with VALID seat evidence (unrevoked, unexpired), not
-  -- suspended, at its effective allocation (no allocation row = the policy default)
-  SELECT coalesce(sum(least(coalesce(a.daily_allocation, v_sn_default), v_sn_max, 200)), 0) INTO v_sum
-    FROM public.salesnav_account_eligibility e
-    JOIN public.salesnav_member_owner o ON o.member_id = e.member_id AND o.organization_id = e.organization_id
-    LEFT JOIN public.salesnav_account_allowance a
-      ON a.organization_id = e.organization_id AND a.member_id = e.member_id AND a.provider = e.provider AND a.product = e.product
-   WHERE e.organization_id = p_organization_id AND e.provider = 'linkedin' AND e.product = 'sales_navigator'
-     AND (e.mechanism = 'super_admin_seat_evidence'
-          -- [060; rule changed by 20270316000100, owner option (a)] a Company Admin attestation counts while its TPIG
-          -- acceptance is LIVE (not withdrawn), APPROVED and at the attested version - newest row or not. Whether that
-          -- text is still the CURRENT one is checked by the Node seat-evidence adapter before any reservation
-          OR (e.mechanism = 'company_admin_seat_attestation' AND EXISTS (SELECT 1 FROM public.consent_records c
-              WHERE c.id = e.tpig_consent_record_id AND c.organization_id = e.organization_id
-                AND c.capability = 'tpig_provider_agreement' AND c.platform = 'tpig:salesnav:linkedin_sales_navigator'
-                AND c.revoked_at IS NULL AND c.consent_version = e.agreement_version
-                AND c.metadata ->> 'agreement_status' = 'approved')))
-     AND e.revoked_at IS NULL AND e.expires_at > now()
-     AND NOT coalesce(a.suspended, false);
-  -- owner 2026-12-04: no entitlement row, or a revoked one -> NOT entitled -> 0 (fail closed; was: uncapped aggregate)
-  v_entitled := v_company.entitlement_daily IS NOT NULL AND v_company.revoked_at IS NULL;
-  v_company_allow := CASE WHEN NOT v_entitled THEN 0
-                          WHEN coalesce(v_company.suspended, false) THEN 0
-                          ELSE least(v_sum, v_company.entitlement_daily)::integer END;
-
-  SELECT EXISTS (SELECT 1 FROM public.salesnav_member_owner o
-                  WHERE o.member_id = p_member_id AND o.organization_id = p_organization_id) INTO v_owned;
-  SELECT a.daily_allocation, a.suspended INTO v_acct
-    FROM public.salesnav_account_allowance a
-   WHERE a.organization_id = p_organization_id AND a.member_id = p_member_id
-     AND a.provider = 'linkedin' AND a.product = 'sales_navigator';
-  -- G-3: eligible ONLY with a seat-evidence record that is unrevoked and unexpired NOW. A missing record, a NULL or
-  -- other mechanism, a revoke or expires_at <= now() is INELIGIBLE (0).
-  SELECT e.mechanism, e.expires_at, e.revoked_at INTO v_elig
-    FROM public.salesnav_account_eligibility e
-   WHERE e.organization_id = p_organization_id AND e.member_id = p_member_id
-     AND e.provider = 'linkedin' AND e.product = 'sales_navigator';
-  -- [060] the attestation's TPIG acceptance, for a company_admin_seat_attestation record only
-  SELECT EXISTS (SELECT 1 FROM public.consent_records c
-              WHERE c.id = e.tpig_consent_record_id AND c.organization_id = e.organization_id
-                AND c.capability = 'tpig_provider_agreement' AND c.platform = 'tpig:salesnav:linkedin_sales_navigator'
-                AND c.revoked_at IS NULL AND c.consent_version = e.agreement_version
-                AND c.metadata ->> 'agreement_status' = 'approved') INTO v_attest_ok
-    FROM public.salesnav_account_eligibility e
-   WHERE e.organization_id = p_organization_id AND e.member_id = p_member_id
-     AND e.provider = 'linkedin' AND e.product = 'sales_navigator' AND e.mechanism = 'company_admin_seat_attestation';
-  v_cat := CASE WHEN v_elig.mechanism IS DISTINCT FROM 'super_admin_seat_evidence'
-                     AND v_elig.mechanism IS DISTINCT FROM 'company_admin_seat_attestation' THEN 'unverified'      -- [060] two mechanisms
-                WHEN v_elig.revoked_at IS NOT NULL THEN 'unverified'
-                WHEN v_elig.expires_at IS NULL OR v_elig.expires_at <= now() THEN 'expired'
-                WHEN v_elig.mechanism = 'company_admin_seat_attestation' AND v_attest_ok IS NOT TRUE THEN 'lapsed'   -- [060]
-                ELSE 'verified' END;
-
-  IF NOT v_owned THEN v_refusal := 'not_owner';
-  ELSIF NOT v_entitled THEN v_refusal := 'company_not_entitled';
-  ELSIF coalesce(v_company.suspended, false) THEN v_refusal := 'company_suspended';
-  ELSIF coalesce(v_acct.suspended, false) THEN v_refusal := 'account_suspended';
-  ELSIF v_cat = 'expired' THEN v_refusal := 'eligibility_expired';
-  ELSIF v_cat = 'lapsed' THEN v_refusal := 'attestation_agreement_lapsed';                               -- [060]
-  ELSIF v_cat <> 'verified' THEN v_refusal := 'not_eligible';
-  END IF;
-  v_member := CASE WHEN v_refusal IS NOT NULL THEN 0
-                   ELSE least(coalesce(v_acct.daily_allocation, v_sn_default), v_sn_max, 200) END;
-
-  RETURN QUERY SELECT v_cat, v_member, v_company_allow, CASE WHEN v_entitled THEN v_company.entitlement_daily END, v_refusal;
 END
 $fn$;
 
@@ -573,73 +414,16 @@ BEGIN
     RAISE EXCEPTION 'TPIG100 postcondition: trigger(s) added, removed or changed during this migration: %', v_drift;
   END IF;
 
-  RAISE NOTICE 'TPIG100: uq_consent_tpig_live_version + consent_records_tpig_text_hash_chk (validated) in place; tpig_record_acceptance raises TP410 on that index; proacl / proconfig / prosecdef / signature unchanged; triggers unchanged.';
+  -- 5. coordinator decision 2026-12-08: 100 never touches the APPLIED allowance gate (20270316000060): the function is
+  --    byte-for-byte the production pre-image after this migration
+  IF (SELECT md5(p.prosrc) FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)'))
+     IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1' THEN
+    RAISE EXCEPTION 'TPIG100 postcondition: public.salesnav_allowance_limits(uuid, text) is missing or not the applied 060 body (md5 %), expected 5fcc843c4802147d8d39d30417c020f1 - 100 must not change it',
+      coalesce((SELECT md5(p.prosrc) FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)')), 'absent');
+  END IF;
+
+  RAISE NOTICE 'TPIG100: uq_consent_tpig_live_version + consent_records_tpig_text_hash_chk (validated) in place; tpig_record_acceptance raises TP410 on that index; proacl / proconfig / prosecdef / signature unchanged; triggers unchanged; salesnav_allowance_limits unchanged (060).';
 END
 $post$;
-
--- POSTCONDITIONS: salesnav_allowance_limits = the pre-image with exactly the two option-(a) replacements ------------
-DO $limits_post$
-DECLARE
-  v_fn oid := to_regprocedure('public.salesnav_allowance_limits(uuid, text)');
-  v_old text; v_new text; v_want text; v_na integer; v_nb integer;
-  c_old_a constant text := $old_a$          -- [060] a Company Admin attestation counts only while its TPIG acceptance is the company's ACTIVE, NEWEST
-          -- acceptance of an APPROVED Sales Navigator agreement at the attested version (withdrawn / superseded -> lapsed)
-          OR (e.mechanism = 'company_admin_seat_attestation' AND EXISTS (SELECT 1 FROM public.consent_records c
-              WHERE c.id = e.tpig_consent_record_id AND c.organization_id = e.organization_id
-                AND c.capability = 'tpig_provider_agreement' AND c.platform = 'tpig:salesnav:linkedin_sales_navigator'
-                AND c.revoked_at IS NULL AND c.consent_version = e.agreement_version
-                AND c.metadata ->> 'agreement_status' = 'approved'
-                AND NOT EXISTS (SELECT 1 FROM public.consent_records n
-                                 WHERE n.organization_id = c.organization_id AND n.capability = c.capability
-                                   AND n.platform = c.platform AND n.granted_at > c.granted_at))))$old_a$;
-  c_new_a constant text := $new_a$          -- [060; rule changed by 20270316000100, owner option (a)] a Company Admin attestation counts while its TPIG
-          -- acceptance is LIVE (not withdrawn), APPROVED and at the attested version - newest row or not. Whether that
-          -- text is still the CURRENT one is checked by the Node seat-evidence adapter before any reservation
-          OR (e.mechanism = 'company_admin_seat_attestation' AND EXISTS (SELECT 1 FROM public.consent_records c
-              WHERE c.id = e.tpig_consent_record_id AND c.organization_id = e.organization_id
-                AND c.capability = 'tpig_provider_agreement' AND c.platform = 'tpig:salesnav:linkedin_sales_navigator'
-                AND c.revoked_at IS NULL AND c.consent_version = e.agreement_version
-                AND c.metadata ->> 'agreement_status' = 'approved')))$new_a$;
-  c_old_b constant text := $old_b$                AND c.metadata ->> 'agreement_status' = 'approved'
-                AND NOT EXISTS (SELECT 1 FROM public.consent_records n
-                                 WHERE n.organization_id = c.organization_id AND n.capability = c.capability
-                                   AND n.platform = c.platform AND n.granted_at > c.granted_at)) INTO v_attest_ok$old_b$;
-  c_new_b constant text := $new_b$                AND c.metadata ->> 'agreement_status' = 'approved') INTO v_attest_ok$new_b$;
-BEGIN
-  PERFORM set_config('search_path', 'pg_catalog', true);
-  IF v_fn IS NULL OR (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-                       WHERE n.nspname = 'public' AND p.proname = 'salesnav_allowance_limits') <> 1 THEN
-    RAISE EXCEPTION 'TPIG100 postcondition: expected exactly one public.salesnav_allowance_limits(uuid, text)';
-  END IF;
-  v_old := current_setting('tpig100.limits_src', true);
-  SELECT p.prosrc INTO v_new FROM pg_proc p WHERE p.oid = v_fn;
-  v_na := (length(v_old) - length(replace(v_old, c_old_a, ''))) / length(c_old_a);
-  v_nb := (length(v_old) - length(replace(v_old, c_old_b, ''))) / length(c_old_b);
-  IF v_na <> 1 OR v_nb <> 1 THEN
-    RAISE EXCEPTION 'TPIG100 postcondition: the two salesnav_allowance_limits snippets occur %/% times in the 060 body, expected 1/1', v_na, v_nb;
-  END IF;
-  v_want := replace(replace(v_old, c_old_a, c_new_a), c_old_b, c_new_b);
-  IF v_new IS DISTINCT FROM v_want THEN
-    RAISE EXCEPTION 'TPIG100 postcondition: salesnav_allowance_limits body is not the 060 pre-image with only the two option-(a) replacements (md5 % vs expected %)', md5(v_new), md5(v_want);
-  END IF;
-  IF md5(v_new) IS DISTINCT FROM 'cd88bb2cd8ef6a952f2438b4141800a5' THEN
-    RAISE EXCEPTION 'TPIG100 postcondition: salesnav_allowance_limits md5(prosrc) is %, expected the reviewed cd88bb2cd8ef6a952f2438b4141800a5', md5(v_new);
-  END IF;
-  IF position('n.granted_at > c.granted_at' IN v_new) > 0 THEN
-    RAISE EXCEPTION 'TPIG100 postcondition: salesnav_allowance_limits still carries the "newest row" condition';
-  END IF;
-  IF (SELECT pg_get_function_identity_arguments(p.oid) || ' -> ' || pg_get_function_result(p.oid) FROM pg_proc p WHERE p.oid = v_fn)
-     IS DISTINCT FROM current_setting('tpig100.limits_sig', true) THEN
-    RAISE EXCEPTION 'TPIG100 postcondition: salesnav_allowance_limits signature / OUT params changed (pre-image %)', current_setting('tpig100.limits_sig', true);
-  END IF;
-  IF (SELECT coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text || ' '
-             || p.provolatile::text || ' ' || p.proowner::regrole::text FROM pg_proc p WHERE p.oid = v_fn)
-     IS DISTINCT FROM current_setting('tpig100.limits_meta', true) THEN
-    RAISE EXCEPTION 'TPIG100 postcondition: salesnav_allowance_limits proacl / proconfig / prosecdef / provolatile / owner changed (pre-image %)',
-      current_setting('tpig100.limits_meta', true);
-  END IF;
-  RAISE NOTICE 'TPIG100: salesnav_allowance_limits = the 060 body with only the "newest row" condition dropped (option (a)); signature, proacl, proconfig, prosecdef, provolatile, owner unchanged.';
-END
-$limits_post$;
 
 COMMIT;
