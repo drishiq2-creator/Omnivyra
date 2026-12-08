@@ -18,6 +18,7 @@
  * for that route is true; an engine with no known blocker is "checked when you submit", never "Ready".
  */
 import ServerSignInPanel, { isServerSignInUiEnabled } from './ServerSignInPanel';
+import UnboundMembersPanel from './UnboundMembersPanel';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { pairExtensionWithClaimCode, requestProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import SalesNavAccountsPanel from '@/components/prospects/salesnav/accounts/SalesNavAccountsPanel';
@@ -107,6 +108,8 @@ export default function SalesNavIntegrationSettings({
 
       <Section id="accounts" title="Accounts, seats & allowance" testId="sn-settings-accounts">
         <SalesNavAccountsPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId} />
+        {/* G N-3 / brief §3: a Company Admin releases a LinkedIn account no user here is linked to (the server re-checks) */}
+        <UnboundMembersPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
       </Section>
 
       <Section id="provider" title="Provider authorisation & execution readiness" testId="sn-settings-provider">
