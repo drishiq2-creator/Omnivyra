@@ -43,7 +43,7 @@ import { instrumentWorker }          from '../queue/queueInstrumentation';
 import { deadLetterOnExhaustion }    from '../queue/deadLetterOnExhaustion';
 import { attachLeadJobFailureHandler } from '../queue/leadQueueHardening';
 import { processPublishJob }         from '../queue/jobProcessors/publishProcessor';
-import { processEngagementPollingJob } from '../queue/jobProcessors/engagementPollingProcessor';
+import { processEngagementPollingQueueJob } from '../queue/jobProcessors/engagementWebhookIngestProcessor';
 import { processBoltJob }            from '../queue/jobProcessors/boltProcessor';
 import {
   BOLT_STALLED_INTERVAL_MS,
@@ -290,8 +290,8 @@ const boltWorker        = getWorker('bolt-execution', processBoltJob, {
 });
 // BullMQ recovers the JOB; only this recovers the bolt_execution_runs ROW.
 attachBoltRunReconciliation(boltWorker);
-const engagementWorker  = getWorker('engagement-polling', async () => {
-  await processEngagementPollingJob();
+const engagementWorker  = getWorker('engagement-polling', async (job) => {
+  await processEngagementPollingQueueJob(job);
 }, { concurrency: 1 });
 const intelligenceWorker = getIntelligencePollingWorker();
 const creatorRenderWorker = createCreatorRenderWorker((job) =>

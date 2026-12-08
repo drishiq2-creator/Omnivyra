@@ -576,6 +576,10 @@
       "kind": "public",
       "reason": "IndexNow ownership file for search engines (Search Engine Content contract): returns the public IndexNow key only for its exact name and only when INDEXNOW_PUBLISH_KEY_FILE=true; otherwise 404. No tenant data."
     },
+    "pages/api/instagram/webhook.ts": {
+      "kind": "webhook-signature",
+      "reason": "Instagram webhook (Meta): GET handshake compares hub.verify_token (INSTAGRAM_WEBHOOK_VERIFY_TOKEN) in constant time, fail-closed when unset; POST requires an HMAC-SHA256 X-Hub-Signature-256 over the raw body (INSTAGRAM_APP_SECRET / META_APP_SECRET), 401 when unset or wrong. Tenant comes only from Omnivyra's own social_accounts + scheduled_posts binding; it only enqueues targeted ingestion of the owner's own published posts."
+    },
     "pages/api/internal/metrics.ts": {
       "kind": "machine-secret",
       "reason": "Scheduler/worker endpoint authenticated by the INTERNAL_METRICS_SECRET shared secret; fails closed (401/403/503) when the secret is unset or wrong. Not a user-facing route.",
