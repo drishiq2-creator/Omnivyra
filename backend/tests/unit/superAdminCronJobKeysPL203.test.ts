@@ -40,6 +40,24 @@ describe('super-admin cron panel keys', () => {
     expect(PANEL_KEYS).toContain('socialAccountTokenRefresh');
   });
 
+  it('D-1: the CSV mapping first-answer purge has a panel row keyed by its job constant, at its real daily interval', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const job = require('../../scheduler/csvMappingFirstAnswerPurgeCronJob') as {
+      CSV_MAPPING_FIRST_ANSWER_PURGE_JOB_KEY: string; CSV_MAPPING_FIRST_ANSWER_PURGE_INTERVAL_MS: number;
+    };
+    // The scenario: the job's key is a real gate key (the step passes it to shouldRunCronJob), so a row on it takes effect.
+    expect(GATE_KEYS.has(job.CSV_MAPPING_FIRST_ANSWER_PURGE_JOB_KEY)).toBe(true);
+    const row = new RegExp(`\\{\\s*key:\\s*'${job.CSV_MAPPING_FIRST_ANSWER_PURGE_JOB_KEY}',\\s*label:\\s*'([^']+)',\\s*defaultIntervalMin:\\s*(\\d+)\\s*\\}`).exec(block);
+    expect(row).not.toBeNull();
+    expect(Number(row![2])).toBe(job.CSV_MAPPING_FIRST_ANSWER_PURGE_INTERVAL_MS / 60_000);
+    expect(row![1]).toBe('CSV Mapping First-Answer Purge');
+  });
+
+  it('D-1: the cron-config API doc lists csvMappingFirstAnswerPurge', () => {
+    const doc = readFileSync(join(ROOT, 'pages', 'api', 'admin', 'cron-config.ts'), 'utf8');
+    expect(doc).toMatch(/csvMappingFirstAnswerPurge/);
+  });
+
   it('the cron-config API doc lists socialAccountTokenRefresh, not the removed connectorTokenRefresh', () => {
     const doc = readFileSync(join(ROOT, 'pages', 'api', 'admin', 'cron-config.ts'), 'utf8');
     expect(doc).toMatch(/socialAccountTokenRefresh/);
