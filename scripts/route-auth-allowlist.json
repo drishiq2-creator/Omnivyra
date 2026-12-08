@@ -1002,8 +1002,7 @@
           "db-write .update() backend/auth/tokenStore.ts",
           "db-write .upsert() backend/services/engagementIngestionService.ts",
           "db-write .insert() backend/services/engagementEvaluationService.ts",
-          "db-write .insert() backend/services/communityAiOmnivyraService.ts",
-          "external-call fetch() pages/api/social/comments.ts"
+          "db-write .insert() backend/services/communityAiOmnivyraService.ts"
         ],
         "effectsBeyondDepth": [
           { "effect": "db-write .insert() backend/services/communityAiAutoRuleService.ts", "depth": 4, "reason": "ingestComments -> evaluatePostEngagement -> evaluateEngagement -> evaluateAutoRules: the auto-rule insert, same ingestion path behind authorizeSocialAccount (7c F2, 2026-11-20)." },

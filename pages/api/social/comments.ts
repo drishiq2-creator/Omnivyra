@@ -5,10 +5,8 @@ import {
   ingestComments,
   getCommentsForScheduledPost,
 } from '../../../backend/services/engagementIngestionService';
-import { bearerAuthorization } from '../../../lib/httpAuthHeaders';
 import { getSupabaseUserFromRequest } from '../../../backend/services/supabaseAuthService';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
-import { checkCommunityActionContactGovernance, linkedInCommentIdCandidates } from '../../../backend/services/communityAiContactGovernanceGate';
 
 /**
  * ROUTE-AUTH-001: comment ingestion spends the social account's platform token,
@@ -50,39 +48,6 @@ async function authorizeSocialAccount(
   return null;
 }
 
-// Reply helpers left unchanged for now (deprecated later per canonical design).
-const replyToLinkedInComment = async (accessToken: string, commentId: string, replyText: string) => {
-  const response = await fetch('https://api.linkedin.com/v2/comments', {
-    method: 'POST',
-    headers: {
-      Authorization: bearerAuthorization(accessToken),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      message: replyText,
-      parentComment: `urn:li:comment:${commentId}`,
-    }),
-  });
-  if (!response.ok) throw new Error(`LinkedIn reply failed: ${response.statusText}`);
-  return response.json();
-};
-
-const replyToTwitterComment = async (accessToken: string, postId: string, replyText: string) => {
-  const response = await fetch('https://api.twitter.com/2/tweets', {
-    method: 'POST',
-    headers: {
-      Authorization: bearerAuthorization(accessToken),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      text: replyText,
-      reply: { in_reply_to_tweet_id: postId },
-    }),
-  });
-  if (!response.ok) throw new Error(`Twitter reply failed: ${response.statusText}`);
-  return response.json();
-};
-
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -95,7 +60,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(401).json({ error: 'Authentication required' });
     }
 
-    const { platform, postId, accountId, action, commentId, replyText, scheduled_post_id } = req.body;
+    const { platform, postId, accountId, action, scheduled_post_id } = req.body;
 
     if (!action) {
       return res.status(400).json({ error: 'Missing required field: action' });
@@ -143,55 +108,22 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
     }
 
-    if (action === 'reply') {
-      if (!platform || !postId || !accountId || !replyText) {
-        return res.status(400).json({ error: 'Reply requires platform, postId, accountId, replyText' });
-      }
+    // G-02 (2026-12-08): RETIRED. `reply` answered "Reply posted successfully" for
+    // Facebook/Instagram without contacting the provider, and called LinkedIn/X with a
+    // placeholder token (`mock_token_<accountId>`); `delete` reported success without any
+    // call. No UI calls them. Replies go through the Engagement Command Center
+    // (community-AI executeAction: real token, contact governance, idempotency). The
+    // account check still runs first, so this answer reveals nothing about another
+    // tenant's account. Nothing is sent on either action.
+    if (action === 'reply' || action === 'delete') {
+      if (!accountId) return res.status(400).json({ error: `${action} requires accountId` });
       const account = await authorizeSocialAccount(req, res, user.id, accountId);
       if (!account) return;
-      if (platform === 'linkedin' && !commentId) return res.status(400).json({ error: 'Comment ID is required for LinkedIn replies' });
-      // Round 26 (review S-4 / GD-3): a direct reply reaches the AUTHOR of the comment (or post) replied to, so the
-      // one contact-governance gate is asked BEFORE any platform call. Tenant = the social account's company (never
-      // the body). The gate resolves the author from the engagement store; suppressed or unidentifiable → 403 with a
-      // reason code; governance unreadable or no tenant → 503. Nothing is sent on any refusal.
-      // A user-owned account with no company has no tenant to ask governance for: refuse as unavailable (503).
-      if (!account.company_id) {
-        return res.status(503).json({ error: 'CONTACT_GOVERNANCE_UNAVAILABLE', code: 'CONTACT_GOVERNANCE_UNAVAILABLE', reason: 'no_tenant_failclosed' });
-      }
-      // Integration review M-5: a LinkedIn comment id is stored as `123`, `(urn:li:activity:1,123)` or
-      // `urn:li:comment:(urn:li:activity:1,123)` depending on the ingester; every form is tried.
-      const commentCandidates = platform === 'linkedin'
-        ? linkedInCommentIdCandidates(commentId, postId)
-        : [String(commentId || postId)];
-      const contactGate = await checkCommunityActionContactGovernance({
-        organization_id: account.company_id,
-        platform,
-        action_type: 'reply',
-        target_id: commentCandidates[0],
-        platform_message_ids: commentCandidates,
-        parent_comment_urn: null,
+      return res.status(410).json({
+        error: 'This endpoint no longer posts replies or deletes comments. Use the Engagement Command Center.',
+        code: 'COMMENT_ACTION_RETIRED',
+        success: false,
       });
-      if (contactGate.allowed === false) {
-        const status = contactGate.code === 'CONTACT_GOVERNANCE_UNAVAILABLE' ? 503 : 403;
-        return res.status(status).json({ error: contactGate.code, code: contactGate.code, reason: contactGate.reason });
-      }
-      const mockAccessToken = `mock_token_${accountId}`;
-      let result: any;
-      if (platform === 'linkedin') {
-        if (!commentId) return res.status(400).json({ error: 'Comment ID is required for LinkedIn replies' });
-        result = await replyToLinkedInComment(mockAccessToken, commentId, replyText);
-      } else if (platform === 'twitter') {
-        result = await replyToTwitterComment(mockAccessToken, postId, replyText);
-      } else if (platform === 'facebook' || platform === 'instagram') {
-        result = { id: `reply_${Date.now()}`, message: 'Reply posted successfully' };
-      } else {
-        throw new Error(`Unsupported platform: ${platform}`);
-      }
-      return res.status(200).json({ success: true, platform, action: 'reply', data: result });
-    }
-
-    if (action === 'delete') {
-      return res.status(200).json({ success: true, platform, action: 'delete', data: { message: 'Comment deleted successfully' } });
     }
 
     return res.status(400).json({ error: `Unsupported action: ${action}` });
