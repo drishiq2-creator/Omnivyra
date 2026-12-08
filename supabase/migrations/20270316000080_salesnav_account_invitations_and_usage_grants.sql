@@ -2,34 +2,72 @@
 -- 20270316000080  salesnav_account_invitations_and_usage_grants  (SN B2; LOCAL ONLY. Version assigned by the Control
 --                 Tower (scripts/migrations/version-reservations.json); pushing and applying need SEPARATE owner approval)
 --
--- Design: C:/tmp/release-prep/SN-B2-STORAGE-DESIGN-NOTE-20261208.md (APPROVED by the CT). EXPAND ONLY: two new tables
--- and one new function. No existing table, column, constraint, policy, grant or function is changed.
+-- Design: C:/tmp/release-prep/SN-B2-STORAGE-DESIGN-NOTE-20261208.md (APPROVED by the CT; reworked for G findings
+-- NB-1/2/4/5/6/7 + CT additions 2026-12-08). EXPAND ONLY: two new tables and four new functions. No existing table,
+-- column, constraint, policy, grant or function is changed.
 --
 --   salesnav_account_invitations   a Company Admin invites the OWNER of a Sales Navigator account (an active member of
---                                  the company) to connect it, for one or both transports. The member id is unknown
---                                  until the owner signs in, so the invitation cannot be a 073 binding row. One OPEN
---                                  invitation per (company, invitee) (partial unique). An open invitation that has
---                                  expired still holds that slot: the writer REVOKES it before inviting again.
+--                                  the company) to connect it, for ONE transport per row (extension | rpa); an
+--                                  extension + rpa invitation is two rows. The member id is unknown until the owner
+--                                  signs in, so the invitation cannot be a 073 binding row. One OPEN invitation per
+--                                  (company, invitee, transport) (partial unique). An open invitation that has expired
+--                                  still holds that slot: the writer REVOKES it before inviting again.
 --   salesnav_account_usage_grants  a Company Admin lets an ordinary user run extractions on an account the company
---                                  owns (composite FK to 073 salesnav_member_owner, ON DELETE CASCADE). USABLE only when
---                                  the account owner has consented (owner_user_id + owner_consented_at, both or
---                                  neither) and it is not revoked. One unrevoked grant per (company, account, grantee).
+--                                  owns. HISTORY: a grant row is never deleted (no DELETE privilege) and does NOT hang
+--                                  off the 073 owner row (FK to companies only, snag_org_fkey), so a give-back / unlink
+--                                  of the owner row never deletes grant rows. One unrevoked grant per (company,
+--                                  account, grantee).
+--                                  WRITES go ONLY through two RPCs (service_role has no INSERT and no table-level
+--                                  UPDATE on this table; only UPDATE (revoked_at, revoked_by, revoke_reason) for the
+--                                  revoke path):
+--     create_salesnav_usage_grant(p_organization_id, p_member_id, p_grantee_user_id, p_granted_by)
+--                                  locks the 073 owner row FOR KEY SHARE and refuses unless THIS company owns the
+--                                  member; returns created | invalid_arguments | member_not_owned (no owner row, or
+--                                  another company's: never says which) | grant_exists (an unrevoked grant for that
+--                                  (company, account, grantee) already exists).
+--     consent_salesnav_usage_grant(p_grant_id, p_organization_id, p_owner_user_id)
+--                                  sets owner_user_id + owner_consented_at only when the grant is in that company,
+--                                  unrevoked, not yet consented, AND p_owner_user_id currently holds a 073 binding of
+--                                  that member in that company (owner row and binding row locked FOR KEY SHARE first);
+--                                  returns consented | invalid_arguments | grant_not_found | grant_revoked |
+--                                  already_consented | not_the_account_owner.
+--                                  Both are SECURITY DEFINER, owned by the applying role (postgres, which owns the 073
+--                                  tables and these tables), with search_path = '' and every name schema-qualified.
+--                                  WHY DEFINER: an INVOKER function writes with the caller's privileges, so it would
+--                                  need table INSERT / UPDATE for service_role, and then any service_role code path
+--                                  could write a grant for an account the company does not own, or a consent by a user
+--                                  who holds no binding. DEFINER keeps the rule in the database: service_role can only
+--                                  EXECUTE these two functions (anon / authenticated / authenticator cannot), every
+--                                  argument is validated, and the functions read / write only the 073 owner + bindings
+--                                  rows and this table. Proven by the postconditions (prosecdef, proconfig, proowner,
+--                                  proacl) and the replay.
+--   salesnav_usage_grant_usable(p_organization_id, p_member_id, p_grantee_user_id) RETURNS boolean
+--                                  THE USABILITY RULE (it lives here and nowhere else): TRUE only when a grant row for
+--                                  (company, member, grantee) is unrevoked AND consented (owner_user_id +
+--                                  owner_consented_at) AND the CONSENTING user (grant.owner_user_id) still holds a 073
+--                                  binding of that member in that company (any transport). 073 lets two users of one
+--                                  company bind the same member: only the consenting user's binding counts. NULL
+--                                  arguments -> false. STABLE, SECURITY INVOKER (service_role reads grants + bindings).
+--                                  EVERY B3 / D reader (run account selection, the operational account picker) MUST
+--                                  call this function and must not re-derive the rule from the columns.
 --   redeem_salesnav_account_invitation(p_invitation_id, p_user_id, p_organization_id, p_member_id, p_transport)
 --                                  the ONLY way an invitation becomes a binding. In ONE transaction: a CAS on the open,
---                                  unexpired invitation of THAT invitee in THAT company for an invited transport; then
---                                  the 073 owner claim (or a check that the same company owns the member) and the 073
---                                  binding for (company, invitee, transport). It mirrors store.ts bindSalesNavMember:
---                                  a member owned by another company is refused; one member per (company, user,
---                                  transport): a DIFFERENT member already bound is refused (account_binding_conflict),
---                                  the SAME member is a no-op. Any refusal after the CAS rolls the whole attempt back
---                                  (sub-transaction), so nothing is written. It returns a stable text code, never an
---                                  exception, for every refusal:
+--                                  unexpired, already-created (created_at <= now()) invitation of THAT invitee in THAT
+--                                  company for THAT transport; then the 073 owner claim (or a check that the same
+--                                  company owns the member) and the 073 binding for (company, invitee, transport). It
+--                                  mirrors store.ts bindSalesNavMember: a member owned by another company is refused;
+--                                  one member per (company, user, transport): a DIFFERENT member already bound is
+--                                  refused (account_binding_conflict), the SAME member is a no-op. Any refusal after
+--                                  the CAS rolls the whole attempt back (sub-transaction), so nothing is written. It
+--                                  returns a stable text code, never an exception, for every refusal:
 --                                    redeemed | invalid_arguments | invitation_not_found (no such invitation for this
 --                                    company AND invitee: a wrong user learns nothing) | invitation_redeemed |
---                                    invitation_revoked | invitation_expired | transport_not_invited |
---                                    invitation_not_open (changed concurrently) | member_owned_by_another_company |
---                                    account_binding_conflict | store_conflict (the owner row vanished concurrently;
---                                    nothing written, safe to retry).
+--                                    invitation_revoked | invitation_expired | transport_not_invited (the invitation
+--                                    exists for this invitee but for the other transport) | invitation_not_open
+--                                    (changed concurrently, OR created_at is in the future: a writer-supplied future
+--                                    created_at must not extend the 168-hour window the expiry CHECK anchors to it) |
+--                                    member_owned_by_another_company | account_binding_conflict | store_conflict (the
+--                                    owner row vanished concurrently; nothing written, safe to retry).
 --                                  SECURITY INVOKER (called by service_role, which holds every privilege it needs:
 --                                  invitations SELECT/UPDATE here; 073 owner SELECT/INSERT/UPDATE - UPDATE because the
 --                                  owner row is locked FOR KEY SHARE - and bindings SELECT/INSERT, checked by the
@@ -37,16 +75,20 @@
 --
 -- Checked by the WRITERS (service_role code), not here: the inviter / granter is an active Company Admin of the
 -- company; the invitee is an active member at create AND at redeem; the grantee is an active member; audit entries go
--- to the existing audit path (as 060). No triggers.
+-- to the existing audit path (as 060). No triggers. No writer sets created_at on an invitation (pinned by
+-- backend/tests/unit/salesnavRedeemCallerPopulation.test.ts, with the allow-lists of every RPC caller).
 --
 -- Grants (REVOKE ALL first from PUBLIC, anon, authenticated, authenticator AND service_role - the hosted default ACL
 -- grants ALL on new tables and EXECUTE on new functions - then exactly):
 --   salesnav_account_invitations   service_role SELECT, INSERT, UPDATE  (create; redeem CAS + revoke; no DELETE: history)
---   salesnav_account_usage_grants  service_role SELECT, INSERT, UPDATE  (grant; consent + revoke; no DELETE: history)
---   redeem_salesnav_account_invitation  EXECUTE service_role only
--- RLS on (not forced), no policies (service_role bypasses RLS; anon / authenticated have nothing).
+--   salesnav_account_usage_grants  service_role SELECT + UPDATE (revoked_at, revoked_by, revoke_reason) only (column
+--                                  grant: the revoke path). No INSERT, no other UPDATE, no DELETE (history).
+--   the four functions             EXECUTE service_role only
+-- RLS on (not forced), no policies (service_role bypasses RLS; the DEFINER functions run as the table owner; anon /
+-- authenticated have nothing).
 -- Postconditions below RAISE on any mismatch, both directions. Rollback: rollbacks/
--- salesnav_account_invitations_and_usage_grants_rollback.sql.
+-- salesnav_account_invitations_and_usage_grants_rollback.sql (REFUSES while either table has rows, unless the session
+-- acknowledgement omnivyra.snig_rollback_ack = 'discard-sn-invitations-grants' is set).
 -- ============================================================================
 BEGIN;
 SET LOCAL lock_timeout = '5s';
@@ -56,19 +98,22 @@ SET LOCAL statement_timeout = '60s';
 DO $preflight$
 DECLARE r text; v_rel text;
 BEGIN
-  -- nothing of 080 may exist (a same-named relation of any kind, or any function of that name)
+  -- nothing of 080 may exist (a same-named relation of any kind, or any function of those names)
   FOREACH v_rel IN ARRAY ARRAY['public.salesnav_account_invitations', 'public.salesnav_account_usage_grants',
                                'public.snai_one_open_per_invitee', 'public.snag_one_active_per_grantee'] LOOP
     IF to_regclass(v_rel) IS NOT NULL THEN
       RAISE EXCEPTION 'SNIG preflight: % already exists - refusing to re-apply 20270316000080', v_rel;
     END IF;
   END LOOP;
-  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-              WHERE n.nspname = 'public' AND p.proname = 'redeem_salesnav_account_invitation') THEN
-    RAISE EXCEPTION 'SNIG preflight: a function public.redeem_salesnav_account_invitation already exists - refusing to re-apply 20270316000080';
-  END IF;
+  FOREACH v_rel IN ARRAY ARRAY['redeem_salesnav_account_invitation', 'salesnav_usage_grant_usable',
+                               'create_salesnav_usage_grant', 'consent_salesnav_usage_grant'] LOOP
+    IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = 'public' AND p.proname = v_rel) THEN
+      RAISE EXCEPTION 'SNIG preflight: a function public.% already exists - refusing to re-apply 20270316000080', v_rel;
+    END IF;
+  END LOOP;
 
-  -- prerequisites: companies, and 073's owner + bindings tables with the keys the FK and the RPC rely on
+  -- prerequisites: companies, and 073's owner + bindings tables with the keys the RPCs rely on
   IF to_regclass('public.companies') IS NULL THEN
     RAISE EXCEPTION 'SNIG preflight: public.companies missing';
   END IF;
@@ -107,13 +152,22 @@ BEGIN
       RAISE EXCEPTION 'SNIG preflight: role % is missing', r;
     END IF;
   END LOOP;
-  -- the INVOKER RPC runs as service_role: it must already hold what it uses on the 073 tables
+  -- the INVOKER functions run as service_role: it must already hold what they use on the 073 tables
   IF NOT (has_table_privilege('service_role', 'public.salesnav_member_owner', 'SELECT')
           AND has_table_privilege('service_role', 'public.salesnav_member_owner', 'INSERT')
           AND has_table_privilege('service_role', 'public.salesnav_member_owner', 'UPDATE')
           AND has_table_privilege('service_role', 'public.salesnav_member_bindings', 'SELECT')
           AND has_table_privilege('service_role', 'public.salesnav_member_bindings', 'INSERT')) THEN
     RAISE EXCEPTION 'SNIG preflight: service_role lacks SELECT/INSERT/UPDATE on salesnav_member_owner or SELECT/INSERT on salesnav_member_bindings (073 grants)';
+  END IF;
+  -- the DEFINER functions run as the applying role (their owner): it must OWN both 073 tables (so 073's RLS, whose
+  -- only policy is TO service_role, does not hide rows from it) or be a superuser / BYPASSRLS role
+  IF NOT EXISTS (SELECT 1 FROM pg_roles ro WHERE ro.rolname = current_user AND (ro.rolsuper OR ro.rolbypassrls))
+     AND ((SELECT c.relowner FROM pg_class c WHERE c.oid = 'public.salesnav_member_owner'::regclass)
+            IS DISTINCT FROM (SELECT ro.oid FROM pg_roles ro WHERE ro.rolname = current_user)
+          OR (SELECT c.relowner FROM pg_class c WHERE c.oid = 'public.salesnav_member_bindings'::regclass)
+            IS DISTINCT FROM (SELECT ro.oid FROM pg_roles ro WHERE ro.rolname = current_user)) THEN
+    RAISE EXCEPTION 'SNIG preflight: the applying role % neither owns both 073 tables nor bypasses RLS - the SECURITY DEFINER grant functions could not see 073 rows', current_user;
   END IF;
 END
 $preflight$;
@@ -128,51 +182,47 @@ CREATE TABLE IF NOT EXISTS public.salesnav_account_invitations (
   invitee_user_id     uuid        NOT NULL,
   -- a Company Admin (checked by the writer); may be the invitee
   invited_by          uuid        NOT NULL,
-  -- a non-empty set of distinct transports from {extension, rpa}
-  transports          text[]      NOT NULL,
+  -- ONE transport per invitation; extension + rpa = two rows
+  transport           text        NOT NULL
+    CONSTRAINT snai_transport_chk CHECK (transport IN ('extension', 'rpa')),
+  -- never set by a writer (the default only); the redeem CAS also requires created_at <= now()
   created_at          timestamptz NOT NULL DEFAULT now(),
   expires_at          timestamptz NOT NULL,
   redeemed_at         timestamptz,
   redeemed_member_id  text,
-  redeemed_transport  text,
   revoked_at          timestamptz,
   revoked_by          uuid,
-  CONSTRAINT snai_transports_chk CHECK (transports = ARRAY['extension']::text[] OR transports = ARRAY['rpa']::text[]
-                                        OR transports = ARRAY['extension', 'rpa']::text[]
-                                        OR transports = ARRAY['rpa', 'extension']::text[]),
   -- at most 7 days; '168 hours' (not '7 days') so the bound never depends on the session TimeZone / DST
   CONSTRAINT snai_expiry_chk CHECK (expires_at > created_at AND expires_at <= created_at + interval '168 hours'),
-  CONSTRAINT snai_redeemed_together_chk CHECK ((redeemed_at IS NULL) = (redeemed_member_id IS NULL)
-                                               AND (redeemed_at IS NULL) = (redeemed_transport IS NULL)),
+  CONSTRAINT snai_redeemed_together_chk CHECK ((redeemed_at IS NULL) = (redeemed_member_id IS NULL)),
   CONSTRAINT snai_redeemed_member_chk CHECK (redeemed_member_id IS NULL OR redeemed_member_id ~ '^ACoAA[A-Za-z0-9_-]{10,80}$'),
-  CONSTRAINT snai_redeemed_transport_chk CHECK (redeemed_transport IS NULL OR redeemed_transport = ANY (transports)),
   CONSTRAINT snai_revoked_together_chk CHECK ((revoked_at IS NULL) = (revoked_by IS NULL)),
   CONSTRAINT snai_redeemed_or_revoked_chk CHECK (redeemed_at IS NULL OR revoked_at IS NULL)
 );
--- one OPEN invitation per (company, invitee)
+-- one OPEN invitation per (company, invitee, transport)
 CREATE UNIQUE INDEX IF NOT EXISTS snai_one_open_per_invitee
-  ON public.salesnav_account_invitations (organization_id, invitee_user_id)
+  ON public.salesnav_account_invitations (organization_id, invitee_user_id, transport)
   WHERE redeemed_at IS NULL AND revoked_at IS NULL;
 
--- 2. usage grants ---------------------------------------------------------------------------------------------------
+-- 2. usage grants (history; independent of the 073 owner row) -------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.salesnav_account_usage_grants (
   id                  uuid        NOT NULL DEFAULT gen_random_uuid()
     CONSTRAINT salesnav_account_usage_grants_pkey PRIMARY KEY,
-  organization_id     uuid        NOT NULL,
+  organization_id     uuid        NOT NULL
+    CONSTRAINT snag_org_fkey REFERENCES public.companies (id) ON DELETE CASCADE,
+  -- canonical member id; that THIS company owns it is checked by create_salesnav_usage_grant (the only writer)
   member_id           text        NOT NULL,
   -- an ordinary user of the company allowed to run extractions on the account (checked by the writer)
   grantee_user_id     uuid        NOT NULL,
   -- a Company Admin (checked by the writer)
   granted_by          uuid        NOT NULL,
   granted_at          timestamptz NOT NULL DEFAULT now(),
-  -- the account owner's consent; a grant is USABLE only when both are set and it is not revoked
+  -- the account owner's consent (consent_salesnav_usage_grant); USABLE only per salesnav_usage_grant_usable()
   owner_user_id       uuid,
   owner_consented_at  timestamptz,
   revoked_at          timestamptz,
   revoked_by          uuid,
   revoke_reason       text,
-  CONSTRAINT snag_member_owner_fkey FOREIGN KEY (member_id, organization_id)
-    REFERENCES public.salesnav_member_owner (member_id, organization_id) ON DELETE CASCADE,
   CONSTRAINT snag_consent_together_chk CHECK ((owner_user_id IS NULL) = (owner_consented_at IS NULL)),
   CONSTRAINT snag_revoked_together_chk CHECK ((revoked_at IS NULL) = (revoked_by IS NULL)),
   CONSTRAINT snag_revoke_reason_chk CHECK (revoke_reason IS NULL
@@ -202,27 +252,31 @@ BEGIN
   END IF;
 
   BEGIN   -- sub-transaction: any refusal below undoes the CAS and the owner claim
-    -- CAS: only the open, unexpired invitation of THIS invitee in THIS company, for an invited transport
+    -- CAS: only the open, unexpired, already-created invitation of THIS invitee in THIS company, for THIS transport
     UPDATE public.salesnav_account_invitations i
-       SET redeemed_at = now(), redeemed_member_id = p_member_id, redeemed_transport = p_transport
+       SET redeemed_at = now(), redeemed_member_id = p_member_id
      WHERE i.id = p_invitation_id AND i.organization_id = p_organization_id AND i.invitee_user_id = p_user_id
        AND i.redeemed_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()
-       AND p_transport = ANY (i.transports);
+       AND i.created_at <= now() AND i.transport = p_transport;
     IF NOT FOUND THEN
       -- nothing was written; say why (only to the invitee of that company: anyone else gets invitation_not_found)
-      SELECT i.redeemed_at, i.revoked_at, i.expires_at, i.transports INTO v_inv
+      SELECT i.redeemed_at, i.revoked_at, i.expires_at, i.created_at, i.transport INTO v_inv
         FROM public.salesnav_account_invitations i
        WHERE i.id = p_invitation_id AND i.organization_id = p_organization_id AND i.invitee_user_id = p_user_id;
       IF NOT FOUND THEN RETURN 'invitation_not_found'; END IF;
       RETURN CASE WHEN v_inv.redeemed_at IS NOT NULL THEN 'invitation_redeemed'
                   WHEN v_inv.revoked_at IS NOT NULL THEN 'invitation_revoked'
                   WHEN v_inv.expires_at <= now() THEN 'invitation_expired'
-                  WHEN NOT (p_transport = ANY (v_inv.transports)) THEN 'transport_not_invited'
+                  WHEN v_inv.transport <> p_transport THEN 'transport_not_invited'
+                  -- created_at in the future (a writer-supplied created_at), or changed concurrently
                   ELSE 'invitation_not_open' END;
     END IF;
 
     -- the owner claim (073: ONE company per member), or the proof that THIS company already owns it. The row is
-    -- locked FOR KEY SHARE so a concurrent give-back (store.ts deletes a claim it lost) cannot remove it under us.
+    -- locked FOR KEY SHARE: that only DELAYS a concurrent give-back DELETE of the owner row until this transaction
+    -- ends; it does not prevent it. The give-back race itself is closed by migration 20270316000090
+    -- (salesnav_release_member_owner: locks the owner row FOR UPDATE, checks for bindings, deletes only when none),
+    -- which store.ts's compensation now uses instead of a raw DELETE.
     INSERT INTO public.salesnav_member_owner (member_id, organization_id)
     VALUES (p_member_id, p_organization_id)
     ON CONFLICT (member_id) DO NOTHING;
@@ -267,6 +321,107 @@ BEGIN
 END
 $fn$;
 
+-- 4. the usability rule (every B3 / D reader calls this) -----------------------------------------------------------
+CREATE FUNCTION public.salesnav_usage_grant_usable(p_organization_id uuid, p_member_id text, p_grantee_user_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $fn$
+  SELECT p_organization_id IS NOT NULL AND p_member_id IS NOT NULL AND p_grantee_user_id IS NOT NULL
+     AND EXISTS (
+       SELECT 1 FROM public.salesnav_account_usage_grants g
+        WHERE g.organization_id = p_organization_id AND g.member_id = p_member_id
+          AND g.grantee_user_id = p_grantee_user_id
+          AND g.revoked_at IS NULL
+          AND g.owner_user_id IS NOT NULL AND g.owner_consented_at IS NOT NULL
+          -- the CONSENTING user still holds a binding of that member in that company (any transport)
+          AND EXISTS (SELECT 1 FROM public.salesnav_member_bindings b
+                       WHERE b.organization_id = p_organization_id AND b.user_id = g.owner_user_id
+                         AND b.member_id = p_member_id))
+$fn$;
+
+-- 5. create a grant (DEFINER: the only INSERT path) -----------------------------------------------------------------
+CREATE FUNCTION public.create_salesnav_usage_grant(
+  p_organization_id uuid, p_member_id text, p_grantee_user_id uuid, p_granted_by uuid)
+RETURNS text
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_owner uuid; v_con text;
+BEGIN
+  IF p_organization_id IS NULL OR p_grantee_user_id IS NULL OR p_granted_by IS NULL
+     OR p_member_id IS NULL OR p_member_id OPERATOR(pg_catalog.!~) '^ACoAA[A-Za-z0-9_-]{10,80}$' THEN
+    RETURN 'invalid_arguments';
+  END IF;
+  -- THIS company must own the account; the lock delays a concurrent give-back of the owner row until we commit
+  SELECT o.organization_id INTO v_owner
+    FROM public.salesnav_member_owner o WHERE o.member_id = p_member_id
+     FOR KEY SHARE;
+  IF NOT FOUND OR v_owner IS DISTINCT FROM p_organization_id THEN
+    RETURN 'member_not_owned';   -- missing or another company's: never says which
+  END IF;
+  BEGIN
+    INSERT INTO public.salesnav_account_usage_grants (organization_id, member_id, grantee_user_id, granted_by)
+    VALUES (p_organization_id, p_member_id, p_grantee_user_id, p_granted_by);
+  EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS v_con = CONSTRAINT_NAME;
+    IF v_con = 'snag_one_active_per_grantee' THEN
+      RETURN 'grant_exists';
+    END IF;
+    RAISE;
+  END;
+  RETURN 'created';
+END
+$fn$;
+
+-- 6. the account owner's consent (DEFINER: the only path that sets owner_user_id / owner_consented_at) --------------
+CREATE FUNCTION public.consent_salesnav_usage_grant(p_grant_id uuid, p_organization_id uuid, p_owner_user_id uuid)
+RETURNS text
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_g record; v_owner uuid;
+BEGIN
+  IF p_grant_id IS NULL OR p_organization_id IS NULL OR p_owner_user_id IS NULL THEN
+    RETURN 'invalid_arguments';
+  END IF;
+  -- lock order: the grant row, then the 073 owner row, then the binding row
+  SELECT g.member_id, g.revoked_at, g.owner_user_id INTO v_g
+    FROM public.salesnav_account_usage_grants g
+   WHERE g.id = p_grant_id AND g.organization_id = p_organization_id
+     FOR UPDATE;
+  IF NOT FOUND THEN RETURN 'grant_not_found'; END IF;
+  IF v_g.revoked_at IS NOT NULL THEN RETURN 'grant_revoked'; END IF;
+  IF v_g.owner_user_id IS NOT NULL THEN RETURN 'already_consented'; END IF;
+  SELECT o.organization_id INTO v_owner
+    FROM public.salesnav_member_owner o WHERE o.member_id = v_g.member_id
+     FOR KEY SHARE;
+  IF NOT FOUND OR v_owner IS DISTINCT FROM p_organization_id THEN
+    RETURN 'not_the_account_owner';
+  END IF;
+  -- p_owner_user_id must CURRENTLY hold a binding of that member in that company (any transport); locked so a
+  -- concurrent unlink waits until this consent commits (usable() re-checks the binding on every read anyway)
+  PERFORM 1 FROM public.salesnav_member_bindings b
+    WHERE b.organization_id = p_organization_id AND b.user_id = p_owner_user_id AND b.member_id = v_g.member_id
+      FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RETURN 'not_the_account_owner';
+  END IF;
+  UPDATE public.salesnav_account_usage_grants g
+     SET owner_user_id = p_owner_user_id, owner_consented_at = pg_catalog.now()
+   WHERE g.id = p_grant_id;
+  RETURN 'consented';
+END
+$fn$;
+
 -- RLS + grants ------------------------------------------------------------------------------------------------------
 ALTER TABLE public.salesnav_account_invitations  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.salesnav_account_usage_grants ENABLE ROW LEVEL SECURITY;
@@ -274,17 +429,27 @@ ALTER TABLE public.salesnav_account_usage_grants ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.salesnav_account_invitations  FROM PUBLIC, anon, authenticated, authenticator, service_role;
 REVOKE ALL ON TABLE public.salesnav_account_usage_grants FROM PUBLIC, anon, authenticated, authenticator, service_role;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.salesnav_account_invitations  TO service_role;
-GRANT SELECT, INSERT, UPDATE ON TABLE public.salesnav_account_usage_grants TO service_role;
+GRANT SELECT ON TABLE public.salesnav_account_usage_grants TO service_role;
+GRANT UPDATE (revoked_at, revoked_by, revoke_reason) ON TABLE public.salesnav_account_usage_grants TO service_role;
 
 REVOKE ALL ON FUNCTION public.redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text)
   FROM PUBLIC, anon, authenticated, authenticator, service_role;
 GRANT EXECUTE ON FUNCTION public.redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text) TO service_role;
+REVOKE ALL ON FUNCTION public.salesnav_usage_grant_usable(uuid, text, uuid)
+  FROM PUBLIC, anon, authenticated, authenticator, service_role;
+GRANT EXECUTE ON FUNCTION public.salesnav_usage_grant_usable(uuid, text, uuid) TO service_role;
+REVOKE ALL ON FUNCTION public.create_salesnav_usage_grant(uuid, text, uuid, uuid)
+  FROM PUBLIC, anon, authenticated, authenticator, service_role;
+GRANT EXECUTE ON FUNCTION public.create_salesnav_usage_grant(uuid, text, uuid, uuid) TO service_role;
+REVOKE ALL ON FUNCTION public.consent_salesnav_usage_grant(uuid, uuid, uuid)
+  FROM PUBLIC, anon, authenticated, authenticator, service_role;
+GRANT EXECUTE ON FUNCTION public.consent_salesnav_usage_grant(uuid, uuid, uuid) TO service_role;
 
 -- POSTCONDITIONS (each RAISEs; both directions) ---------------------------------------------------------------------
 DO $verify$
 DECLARE
   t text; r text; p text; v_owner text; v_got text; v_want text; v_extra text; v_missing text;
-  v_privs text[]; v_fn oid; v_n integer;
+  v_privs text[]; v_fn oid; v_n integer; f record; v_letters text; v_want_privs text[];
 BEGIN
   PERFORM set_config('search_path', 'pg_catalog', true);   -- deparsed text is schema-qualified where it must be
 
@@ -293,8 +458,8 @@ BEGIN
     INTO v_got FROM pg_attribute a
    WHERE a.attrelid = 'public.salesnav_account_invitations'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
   v_want := 'id:uuid:true:true, organization_id:uuid:true:false, invitee_user_id:uuid:true:false, invited_by:uuid:true:false, '
-         || 'transports:text[]:true:false, created_at:timestamp with time zone:true:true, expires_at:timestamp with time zone:true:false, '
-         || 'redeemed_at:timestamp with time zone:false:false, redeemed_member_id:text:false:false, redeemed_transport:text:false:false, '
+         || 'transport:text:true:false, created_at:timestamp with time zone:true:true, expires_at:timestamp with time zone:true:false, '
+         || 'redeemed_at:timestamp with time zone:false:false, redeemed_member_id:text:false:false, '
          || 'revoked_at:timestamp with time zone:false:false, revoked_by:uuid:false:false';
   IF v_got IS DISTINCT FROM v_want THEN
     RAISE EXCEPTION 'SNIG postcondition: salesnav_account_invitations columns are %', v_got;
@@ -319,10 +484,10 @@ BEGIN
   END IF;
   SELECT string_agg(c.conname, ',' ORDER BY c.conname), count(*) INTO v_got, v_n FROM pg_constraint c
    WHERE c.conrelid = 'public.salesnav_account_invitations'::regclass AND c.contype = 'c' AND c.convalidated;
-  IF v_n <> 7 OR v_got IS DISTINCT FROM 'snai_expiry_chk,snai_redeemed_member_chk,snai_redeemed_or_revoked_chk,snai_redeemed_together_chk,'
-                                     || 'snai_redeemed_transport_chk,snai_revoked_together_chk,snai_transports_chk'
-     OR (SELECT count(*) FROM pg_constraint c WHERE c.conrelid = 'public.salesnav_account_invitations'::regclass AND c.contype = 'c') <> 7 THEN
-    RAISE EXCEPTION 'SNIG postcondition: salesnav_account_invitations CHECKs are % (% validated), expected the 7 snai_*_chk', v_got, v_n;
+  IF v_n <> 6 OR v_got IS DISTINCT FROM 'snai_expiry_chk,snai_redeemed_member_chk,snai_redeemed_or_revoked_chk,snai_redeemed_together_chk,'
+                                     || 'snai_revoked_together_chk,snai_transport_chk'
+     OR (SELECT count(*) FROM pg_constraint c WHERE c.conrelid = 'public.salesnav_account_invitations'::regclass AND c.contype = 'c') <> 6 THEN
+    RAISE EXCEPTION 'SNIG postcondition: salesnav_account_invitations CHECKs are % (% validated), expected the 6 snai_*_chk', v_got, v_n;
   END IF;
   SELECT string_agg(c.conname, ',' ORDER BY c.conname), count(*) INTO v_got, v_n FROM pg_constraint c
    WHERE c.conrelid = 'public.salesnav_account_usage_grants'::regclass AND c.contype = 'c' AND c.convalidated;
@@ -338,14 +503,14 @@ BEGIN
   END IF;
 
   -- 3. indexes: exactly the primary key + the one partial unique index per table, by md5(pg_get_indexdef):
-  --   CREATE UNIQUE INDEX snai_one_open_per_invitee ON public.salesnav_account_invitations USING btree (organization_id, invitee_user_id) WHERE ((redeemed_at IS NULL) AND (revoked_at IS NULL))
-  --     md5 1612a5b2194694d854cb09f03ac09119
+  --   CREATE UNIQUE INDEX snai_one_open_per_invitee ON public.salesnav_account_invitations USING btree (organization_id, invitee_user_id, transport) WHERE ((redeemed_at IS NULL) AND (revoked_at IS NULL))
+  --     md5 af51a819968bef3f930f27c257664df2
   --   CREATE UNIQUE INDEX snag_one_active_per_grantee ON public.salesnav_account_usage_grants USING btree (organization_id, member_id, grantee_user_id) WHERE (revoked_at IS NULL)
   --     md5 4bee3ea0215bfe8c24582e28dc8b99b9
   SELECT string_agg(r2.relname || ':' || x.indisunique::text || ':' || x.indisvalid::text || ':' || md5(pg_get_indexdef(x.indexrelid)), ' ; ' ORDER BY r2.relname)
     INTO v_got FROM pg_index x JOIN pg_class r2 ON r2.oid = x.indexrelid
    WHERE x.indrelid = 'public.salesnav_account_invitations'::regclass AND NOT x.indisprimary;
-  IF v_got IS DISTINCT FROM 'snai_one_open_per_invitee:true:true:1612a5b2194694d854cb09f03ac09119' THEN
+  IF v_got IS DISTINCT FROM 'snai_one_open_per_invitee:true:true:af51a819968bef3f930f27c257664df2' THEN
     RAISE EXCEPTION 'SNIG postcondition: salesnav_account_invitations indexes are %', v_got;
   END IF;
   SELECT string_agg(r2.relname || ':' || x.indisunique::text || ':' || x.indisvalid::text || ':' || md5(pg_get_indexdef(x.indexrelid)), ' ; ' ORDER BY r2.relname)
@@ -355,7 +520,8 @@ BEGIN
     RAISE EXCEPTION 'SNIG postcondition: salesnav_account_usage_grants indexes are %', v_got;
   END IF;
 
-  -- 4. foreign keys: exactly one per table, validated, ON DELETE CASCADE (confdeltype c), exact target and text
+  -- 4. foreign keys: exactly one per table, to public.companies, validated, ON DELETE CASCADE (confdeltype c). The
+  --    usage grants table has NO FK to salesnav_member_owner (an owner-row delete must never delete grant rows).
   IF (SELECT string_agg(c.conname || ':' || c.convalidated::text || ':' || c.confdeltype::text || ':' || pg_get_constraintdef(c.oid), ' ; ' ORDER BY c.conname)
         FROM pg_constraint c WHERE c.conrelid = 'public.salesnav_account_invitations'::regclass AND c.contype = 'f'
          AND c.confrelid = 'public.companies'::regclass)
@@ -365,18 +531,23 @@ BEGIN
   END IF;
   IF (SELECT string_agg(c.conname || ':' || c.convalidated::text || ':' || c.confdeltype::text || ':' || pg_get_constraintdef(c.oid), ' ; ' ORDER BY c.conname)
         FROM pg_constraint c WHERE c.conrelid = 'public.salesnav_account_usage_grants'::regclass AND c.contype = 'f'
-         AND c.confrelid = 'public.salesnav_member_owner'::regclass)
-     IS DISTINCT FROM 'snag_member_owner_fkey:true:c:FOREIGN KEY (member_id, organization_id) REFERENCES public.salesnav_member_owner(member_id, organization_id) ON DELETE CASCADE'
+         AND c.confrelid = 'public.companies'::regclass)
+     IS DISTINCT FROM 'snag_org_fkey:true:c:FOREIGN KEY (organization_id) REFERENCES public.companies(id) ON DELETE CASCADE'
      OR (SELECT count(*) FROM pg_constraint c WHERE c.conrelid = 'public.salesnav_account_usage_grants'::regclass AND c.contype = 'f') <> 1 THEN
-    RAISE EXCEPTION 'SNIG postcondition: salesnav_account_usage_grants FK must be exactly snag_member_owner_fkey -> public.salesnav_member_owner(member_id, organization_id) ON DELETE CASCADE';
+    RAISE EXCEPTION 'SNIG postcondition: salesnav_account_usage_grants FK must be exactly snag_org_fkey -> public.companies(id) ON DELETE CASCADE';
   END IF;
 
-  -- 5..8 per table: RLS, policies, table ACL (both ways), column ACLs, triggers
+  -- 5..8 per table: RLS, policies, table ACL (both ways), column ACLs (both ways), triggers
   v_privs := ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'];
   IF current_setting('server_version_num')::int >= 170000 THEN
     v_privs := array_append(v_privs, 'MAINTAIN');
   END IF;
   FOREACH t IN ARRAY ARRAY['public.salesnav_account_invitations', 'public.salesnav_account_usage_grants'] LOOP
+    IF t = 'public.salesnav_account_invitations' THEN
+      v_letters := 'arw'; v_want_privs := ARRAY['SELECT', 'INSERT', 'UPDATE'];
+    ELSE
+      v_letters := 'r';   v_want_privs := ARRAY['SELECT'];
+    END IF;
     IF NOT (SELECT c.relrowsecurity AND NOT c.relforcerowsecurity FROM pg_class c WHERE c.oid = t::regclass) THEN
       RAISE EXCEPTION 'SNIG postcondition: % row level security must be enabled and not forced', t;
     END IF;
@@ -384,22 +555,22 @@ BEGIN
       RAISE EXCEPTION 'SNIG postcondition: % must have no RLS policy', t;
     END IF;
 
-    -- relacl, as a set: apart from the owner exactly service_role SELECT, INSERT, UPDATE (no grant option)
+    -- relacl, as a set: apart from the owner exactly service_role with v_want_privs (no grant option)
     WITH acl AS (
       SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee, a.privilege_type, a.is_grantable
         FROM pg_class c, aclexplode(c.relacl) a
        WHERE c.oid = t::regclass AND a.grantee <> c.relowner
-    ), want(grantee, privilege_type, is_grantable) AS (
-      VALUES ('service_role', 'SELECT', false), ('service_role', 'INSERT', false), ('service_role', 'UPDATE', false)
+    ), want AS (
+      SELECT 'service_role'::text AS grantee, w AS privilege_type, false AS is_grantable FROM unnest(v_want_privs) w
     )
     SELECT (SELECT string_agg(grantee || ':' || privilege_type || ':' || is_grantable::text, ', ') FROM (SELECT * FROM acl EXCEPT SELECT * FROM want) x),
            (SELECT string_agg(grantee || ':' || privilege_type || ':' || is_grantable::text, ', ') FROM (SELECT * FROM want EXCEPT SELECT * FROM acl) y)
       INTO v_extra, v_missing;
     IF v_extra IS NOT NULL THEN RAISE EXCEPTION 'SNIG postcondition: unexpected grants on %: %', t, v_extra; END IF;
     IF v_missing IS NOT NULL THEN RAISE EXCEPTION 'SNIG postcondition: missing grants on %: %', t, v_missing; END IF;
-    -- relacl, as text: {[owner=.../owner,]service_role=arw/owner[,owner=.../owner]} and nothing else
+    -- relacl, as text: {[owner=.../owner,]service_role=<letters>/owner[,owner=.../owner]} and nothing else
     SELECT o.rolname INTO v_owner FROM pg_class c JOIN pg_roles o ON o.oid = c.relowner WHERE c.oid = t::regclass;
-    IF NOT coalesce((SELECT c.relacl::text ~ ('^[{](' || v_owner || '=[a-zA-Z*]*/' || v_owner || ',)?service_role=arw/' || v_owner
+    IF NOT coalesce((SELECT c.relacl::text ~ ('^[{](' || v_owner || '=[a-zA-Z*]*/' || v_owner || ',)?service_role=' || v_letters || '/' || v_owner
                                               || '(,' || v_owner || '=[a-zA-Z*]*/' || v_owner || ')?[}]$')
                        FROM pg_class c WHERE c.oid = t::regclass), false) THEN
       RAISE EXCEPTION 'SNIG postcondition: relacl of % is %', t, (SELECT c.relacl::text FROM pg_class c WHERE c.oid = t::regclass);
@@ -410,70 +581,108 @@ BEGIN
           RAISE EXCEPTION 'SNIG postcondition: % has % on %', r, p, t;
         END IF;
       END LOOP;
-    END LOOP;
-    FOREACH p IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE'] LOOP
-      IF NOT has_table_privilege('service_role', t, p) THEN
-        RAISE EXCEPTION 'SNIG postcondition: service_role lacks % on %', p, t;
+      IF has_any_column_privilege(r, t, 'SELECT, INSERT, UPDATE, REFERENCES') THEN
+        RAISE EXCEPTION 'SNIG postcondition: % has a column privilege on %', r, t;
       END IF;
     END LOOP;
-    FOREACH p IN ARRAY ARRAY['DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'] LOOP
-      IF has_table_privilege('service_role', t, p) THEN
-        RAISE EXCEPTION 'SNIG postcondition: service_role has % on % (only SELECT, INSERT, UPDATE)', p, t;
+    FOREACH p IN ARRAY v_privs LOOP
+      IF has_table_privilege('service_role', t, p) <> (p = ANY (v_want_privs)) THEN
+        RAISE EXCEPTION 'SNIG postcondition: service_role table privilege % on % is %, expected exactly %', p, t,
+          has_table_privilege('service_role', t, p), v_want_privs;
       END IF;
     END LOOP;
 
-    IF EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = t::regclass AND a.attnum > 0 AND NOT a.attisdropped
-                AND a.attacl IS NOT NULL) THEN
-      RAISE EXCEPTION 'SNIG postcondition: % has a column-level grant', t;
+    -- column ACLs, as text both ways: none on invitations; on usage grants exactly service_role UPDATE on the three
+    -- revoke columns
+    SELECT string_agg(a.attname || '=' || a.attacl::text, ', ' ORDER BY a.attnum) INTO v_got
+      FROM pg_attribute a WHERE a.attrelid = t::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL;
+    IF t = 'public.salesnav_account_invitations' THEN
+      v_want := NULL;
+    ELSE
+      v_want := 'revoked_at={service_role=w/' || v_owner || '}, revoked_by={service_role=w/' || v_owner || '}, '
+             || 'revoke_reason={service_role=w/' || v_owner || '}';
     END IF;
+    IF v_got IS DISTINCT FROM v_want THEN
+      RAISE EXCEPTION 'SNIG postcondition: column ACLs of % are %', t, coalesce(v_got, 'none');
+    END IF;
+    IF t = 'public.salesnav_account_usage_grants' THEN
+      IF (SELECT string_agg(a.attname, ',' ORDER BY a.attnum) FROM pg_attribute a
+           WHERE a.attrelid = t::regclass AND a.attnum > 0 AND NOT a.attisdropped
+             AND has_column_privilege('service_role', t, a.attname, 'UPDATE'))
+         IS DISTINCT FROM 'revoked_at,revoked_by,revoke_reason'
+         OR has_any_column_privilege('service_role', t, 'INSERT') THEN
+        RAISE EXCEPTION 'SNIG postcondition: service_role may UPDATE more than (revoked_at, revoked_by, revoke_reason) or INSERT on %', t;
+      END IF;
+    END IF;
+
     IF EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = t::regclass AND NOT g.tgisinternal) THEN
       RAISE EXCEPTION 'SNIG postcondition: % has a user trigger', t;
     END IF;
   END LOOP;
 
-  -- 9. the function: exactly one of that name; INVOKER; pinned search_path; EXECUTE service_role only
-  IF (SELECT count(*) FROM pg_proc p2 JOIN pg_namespace n ON n.oid = p2.pronamespace
-       WHERE n.nspname = 'public' AND p2.proname = 'redeem_salesnav_account_invitation') <> 1 THEN
-    RAISE EXCEPTION 'SNIG postcondition: expected exactly one public.redeem_salesnav_account_invitation';
-  END IF;
-  v_fn := to_regprocedure('public.redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text)');
-  IF v_fn IS NULL THEN
-    RAISE EXCEPTION 'SNIG postcondition: redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text) is missing';
-  END IF;
-  IF (SELECT p2.prosecdef FROM pg_proc p2 WHERE p2.oid = v_fn) THEN
-    RAISE EXCEPTION 'SNIG postcondition: redeem_salesnav_account_invitation must be SECURITY INVOKER';
-  END IF;
-  IF (SELECT p2.proconfig FROM pg_proc p2 WHERE p2.oid = v_fn) IS DISTINCT FROM ARRAY['search_path=pg_catalog, public, pg_temp'] THEN
-    RAISE EXCEPTION 'SNIG postcondition: redeem_salesnav_account_invitation proconfig is %', (SELECT p2.proconfig::text FROM pg_proc p2 WHERE p2.oid = v_fn);
-  END IF;
-  IF (SELECT p2.prorettype <> 'text'::regtype OR p2.provolatile <> 'v' OR p2.proretset FROM pg_proc p2 WHERE p2.oid = v_fn) THEN
-    RAISE EXCEPTION 'SNIG postcondition: redeem_salesnav_account_invitation must return one text and be VOLATILE';
-  END IF;
-  WITH acl AS (
-    SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee, a.privilege_type, a.is_grantable
-      FROM pg_proc p2, aclexplode(coalesce(p2.proacl, acldefault('f', p2.proowner))) a
-     WHERE p2.oid = v_fn AND a.grantee <> p2.proowner
-  ), want(grantee, privilege_type, is_grantable) AS (
-    VALUES ('service_role', 'EXECUTE', false)
-  )
-  SELECT (SELECT string_agg(grantee || ':' || privilege_type || ':' || is_grantable::text, ', ') FROM (SELECT * FROM acl EXCEPT SELECT * FROM want) x),
-         (SELECT string_agg(grantee || ':' || privilege_type || ':' || is_grantable::text, ', ') FROM (SELECT * FROM want EXCEPT SELECT * FROM acl) y)
-    INTO v_extra, v_missing;
-  IF v_extra IS NOT NULL THEN RAISE EXCEPTION 'SNIG postcondition: unexpected EXECUTE grants: %', v_extra; END IF;
-  IF v_missing IS NOT NULL THEN RAISE EXCEPTION 'SNIG postcondition: missing EXECUTE grants: %', v_missing; END IF;
-  SELECT o.rolname INTO v_owner FROM pg_proc p2 JOIN pg_roles o ON o.oid = p2.proowner WHERE p2.oid = v_fn;
-  IF NOT coalesce((SELECT p2.proacl::text ~ ('^[{](' || v_owner || '=X/' || v_owner || ',)?service_role=X/' || v_owner
-                                             || '(,' || v_owner || '=X/' || v_owner || ')?[}]$')
-                     FROM pg_proc p2 WHERE p2.oid = v_fn), false) THEN
-    RAISE EXCEPTION 'SNIG postcondition: proacl is %', (SELECT coalesce(p2.proacl::text, 'NULL (default: PUBLIC EXECUTE)') FROM pg_proc p2 WHERE p2.oid = v_fn);
-  END IF;
-  FOREACH r IN ARRAY ARRAY['public', 'anon', 'authenticated', 'authenticator'] LOOP
-    IF has_function_privilege(r, v_fn, 'EXECUTE') THEN
-      RAISE EXCEPTION 'SNIG postcondition: % can EXECUTE redeem_salesnav_account_invitation', r;
+  -- 9. the four functions: exactly one of each name; security mode; volatility; return type; pinned search_path;
+  --    owner (the DEFINER ones: the owner of the usage grants table); EXECUTE service_role only
+  FOR f IN SELECT * FROM (VALUES
+      ('redeem_salesnav_account_invitation', 'public.redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text)', false, 'v', 'text'::regtype, 'search_path=pg_catalog, public, pg_temp'),
+      ('salesnav_usage_grant_usable',        'public.salesnav_usage_grant_usable(uuid, text, uuid)',                   false, 's', 'boolean'::regtype, 'search_path=pg_catalog, public, pg_temp'),
+      ('create_salesnav_usage_grant',        'public.create_salesnav_usage_grant(uuid, text, uuid, uuid)',            true,  'v', 'text'::regtype, 'search_path=""'),
+      ('consent_salesnav_usage_grant',       'public.consent_salesnav_usage_grant(uuid, uuid, uuid)',                 true,  'v', 'text'::regtype, 'search_path=""')
+    ) AS v(fname, fsig, fdefiner, fvol, fret, fconfig) LOOP
+    IF (SELECT count(*) FROM pg_proc p2 JOIN pg_namespace n ON n.oid = p2.pronamespace
+         WHERE n.nspname = 'public' AND p2.proname = f.fname) <> 1 THEN
+      RAISE EXCEPTION 'SNIG postcondition: expected exactly one public.%', f.fname;
+    END IF;
+    v_fn := to_regprocedure(f.fsig);
+    IF v_fn IS NULL THEN
+      RAISE EXCEPTION 'SNIG postcondition: % is missing', f.fsig;
+    END IF;
+    IF (SELECT p2.prosecdef FROM pg_proc p2 WHERE p2.oid = v_fn) <> f.fdefiner THEN
+      RAISE EXCEPTION 'SNIG postcondition: % must be SECURITY %', f.fname, CASE WHEN f.fdefiner THEN 'DEFINER' ELSE 'INVOKER' END;
+    END IF;
+    IF (SELECT p2.proconfig FROM pg_proc p2 WHERE p2.oid = v_fn) IS DISTINCT FROM ARRAY[f.fconfig] THEN
+      RAISE EXCEPTION 'SNIG postcondition: % proconfig is %', f.fname, (SELECT p2.proconfig::text FROM pg_proc p2 WHERE p2.oid = v_fn);
+    END IF;
+    IF (SELECT p2.prorettype <> f.fret OR p2.provolatile <> f.fvol OR p2.proretset FROM pg_proc p2 WHERE p2.oid = v_fn) THEN
+      RAISE EXCEPTION 'SNIG postcondition: % must return one % with volatility %', f.fname, f.fret, f.fvol;
+    END IF;
+    IF f.fdefiner AND (SELECT p2.proowner FROM pg_proc p2 WHERE p2.oid = v_fn)
+                      IS DISTINCT FROM (SELECT c.relowner FROM pg_class c WHERE c.oid = 'public.salesnav_account_usage_grants'::regclass) THEN
+      RAISE EXCEPTION 'SNIG postcondition: DEFINER % must be owned by the owner of salesnav_account_usage_grants', f.fname;
+    END IF;
+    WITH acl AS (
+      SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee, a.privilege_type, a.is_grantable
+        FROM pg_proc p2, aclexplode(coalesce(p2.proacl, acldefault('f', p2.proowner))) a
+       WHERE p2.oid = v_fn AND a.grantee <> p2.proowner
+    ), want(grantee, privilege_type, is_grantable) AS (
+      VALUES ('service_role', 'EXECUTE', false)
+    )
+    SELECT (SELECT string_agg(grantee || ':' || privilege_type || ':' || is_grantable::text, ', ') FROM (SELECT * FROM acl EXCEPT SELECT * FROM want) x),
+           (SELECT string_agg(grantee || ':' || privilege_type || ':' || is_grantable::text, ', ') FROM (SELECT * FROM want EXCEPT SELECT * FROM acl) y)
+      INTO v_extra, v_missing;
+    IF v_extra IS NOT NULL THEN RAISE EXCEPTION 'SNIG postcondition: unexpected EXECUTE grants on %: %', f.fname, v_extra; END IF;
+    IF v_missing IS NOT NULL THEN RAISE EXCEPTION 'SNIG postcondition: missing EXECUTE grants on %: %', f.fname, v_missing; END IF;
+    SELECT o.rolname INTO v_owner FROM pg_proc p2 JOIN pg_roles o ON o.oid = p2.proowner WHERE p2.oid = v_fn;
+    IF NOT coalesce((SELECT p2.proacl::text ~ ('^[{](' || v_owner || '=X/' || v_owner || ',)?service_role=X/' || v_owner
+                                               || '(,' || v_owner || '=X/' || v_owner || ')?[}]$')
+                       FROM pg_proc p2 WHERE p2.oid = v_fn), false) THEN
+      RAISE EXCEPTION 'SNIG postcondition: proacl of % is %', f.fname, (SELECT coalesce(p2.proacl::text, 'NULL (default: PUBLIC EXECUTE)') FROM pg_proc p2 WHERE p2.oid = v_fn);
+    END IF;
+    FOREACH r IN ARRAY ARRAY['public', 'anon', 'authenticated', 'authenticator'] LOOP
+      IF has_function_privilege(r, v_fn, 'EXECUTE') THEN
+        RAISE EXCEPTION 'SNIG postcondition: % can EXECUTE %', r, f.fname;
+      END IF;
+    END LOOP;
+    IF NOT has_function_privilege('service_role', v_fn, 'EXECUTE') THEN
+      RAISE EXCEPTION 'SNIG postcondition: service_role cannot EXECUTE %', f.fname;
     END IF;
   END LOOP;
-  IF NOT has_function_privilege('service_role', v_fn, 'EXECUTE') THEN
-    RAISE EXCEPTION 'SNIG postcondition: service_role cannot EXECUTE redeem_salesnav_account_invitation';
+  -- the DEFINER owner must still own both 073 tables (or bypass RLS), as the preflight required
+  IF NOT EXISTS (SELECT 1 FROM pg_roles ro, pg_class c
+                  WHERE c.oid = 'public.salesnav_account_usage_grants'::regclass AND ro.oid = c.relowner
+                    AND (ro.rolsuper OR ro.rolbypassrls
+                         OR (ro.oid = (SELECT c2.relowner FROM pg_class c2 WHERE c2.oid = 'public.salesnav_member_owner'::regclass)
+                             AND ro.oid = (SELECT c3.relowner FROM pg_class c3 WHERE c3.oid = 'public.salesnav_member_bindings'::regclass)))) THEN
+    RAISE EXCEPTION 'SNIG postcondition: the DEFINER owner can neither own the 073 tables nor bypass RLS';
   END IF;
 END
 $verify$;
