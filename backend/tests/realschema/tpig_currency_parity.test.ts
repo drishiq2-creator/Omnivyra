@@ -7,7 +7,10 @@
 import fixture from '../fixtures/tpigCurrencyParity.json';
 import { db, inRollback } from './setup';
 
-type Case = (typeof fixture.cases)[number];
+type Row = { id: string; text: string; grantedAt: string; revoked: boolean; version?: string };
+type Case = { name: string; catalogue: string; catalogueVersion?: string; stamped: string | null; rows: Row[]; node: boolean; sql: boolean; sql060: boolean; parity: boolean };
+const CASES = fixture.cases as Case[];
+const versionOfRow = (c: Case, id: string | null) => c.rows.find((r) => r.id === id)?.version ?? fixture.version;
 const USER = 'a0000000-0000-4000-8000-0000000000c1';
 const textOf = (k: string) => (fixture.texts as Record<string, string>)[k];
 const idOf = (k: string) => (fixture.rowIds as Record<string, string>)[k];
@@ -19,7 +22,7 @@ async function sqlCounts(c: Case): Promise<{ counts: boolean; eligibility: strin
     await db.query(
       `INSERT INTO public.consent_records (id, organization_id, platform, capability, consent_version, granted_at, revoked_at, metadata)
        VALUES ($1, $2, $3, 'tpig_provider_agreement', $4, $5::timestamptz, CASE WHEN $6 THEN '2027-03-12T00:00:00Z'::timestamptz END, $7::jsonb)`,
-      [idOf(r.id), fixture.organizationId, fixture.platform, fixture.version, r.grantedAt, r.revoked,
+      [idOf(r.id), fixture.organizationId, fixture.platform, r.version ?? fixture.version, r.grantedAt, r.revoked,
         JSON.stringify({ text_sha256: textOf(r.text), agreement_status: 'approved', agreement_id: fixture.agreementId })]);
   }
   if (c.stamped) {
@@ -28,7 +31,7 @@ async function sqlCounts(c: Case): Promise<{ counts: boolean; eligibility: strin
          expires_at, updated_by, actor_role, tpig_consent_record_id, agreement_version, consent_text_version, consent_text_hash)
        VALUES ($1, $2, 'linkedin', 'sales_navigator', 'company_admin_seat_attestation', $3, 'ATT-PARITY-1', now() + interval '30 days', $3,
                'company_admin', $4, $5, 'v1', $6)`,
-      [fixture.organizationId, fixture.memberId, USER, idOf(c.stamped), fixture.version, 'c'.repeat(64)]);
+      [fixture.organizationId, fixture.memberId, USER, idOf(c.stamped), versionOfRow(c, c.stamped), 'c'.repeat(64)]);
   }
   const { rows } = await db.query(`SELECT eligibility FROM public.salesnav_allowance_limits($1, $2)`, [fixture.organizationId, fixture.memberId]);
   return { counts: rows[0].eligibility === 'verified', eligibility: rows[0].eligibility };
@@ -40,7 +43,7 @@ describe('TPIG currency parity: the SQL side (salesnav_allowance_limits after 20
     expect(rows[0].m).toBe('cd88bb2cd8ef6a952f2438b4141800a5');
   });
 
-  it.each(fixture.cases.map((c) => [c.name, c] as const))('%s: SQL answer = fixture.sql', (_n, c) => inRollback(async () => {
+  it.each(CASES.map((c) => [c.name, c] as const))('%s: SQL answer = fixture.sql', (_n, c) => inRollback(async () => {
     const r = await sqlCounts(c);
     expect([c.name, r.counts]).toEqual([c.name, c.sql]);
     // a stamped attestation that does not count is 'lapsed' (never silently 'unverified'); no stamp -> 'unverified'
