@@ -18,8 +18,9 @@
  *   enum        sample values in the allowed set r ....................... 5 x r
  *   description the source's own field description agrees r ............. 5 x r
  *   validation  engine's deterministic sample validation failed f/n .... -40 x f/n
- *   AI          the model proposed this target ......................... 5
- *               + the model's self-reported confidence c (0..1) ........ 5 x c   (only with the vote; AI total <= 10)
+ *   AI          the model proposed this target, scaled by its own
+ *               self-reported confidence c (0..1, clamped; not a number = 0) .. 10 x c   (owner 2026-12-08:
+ *               a zero-confidence vote adds nothing; a self-confidence without a vote adds nothing)
  *
  * BANDS: GREEN >= 90, AMBER 50..89, RED < 50. GREEN additionally needs ALL of:
  *   - deterministic header evidence (exact synonym / canonical key) or this tenant's approved template,
@@ -56,9 +57,14 @@ export const WEIGHTS = {
   enumMatch: 5,
   description: 5,
   validationFailure: -40,
-  aiVote: 5,
-  aiSelfReported: 5,
+  /** The most the AI vote can add, reached only at self-reported confidence 1 (owner 2026-12-08). */
+  aiMax: 10,
 } as const;
+
+/** The vote's own confidence as a 0..1 share: clamped, and a non-number (absent, NaN, Infinity) counts as 0. */
+export function aiSelfShare(self: unknown): number {
+  return typeof self === 'number' && Number.isFinite(self) ? Math.max(0, Math.min(1, self)) : 0;
+}
 
 export interface ColumnConfidence {
   /** Null when it cannot be established from evidence ("Review required", no number). */
@@ -164,10 +170,10 @@ export function columnConfidence(
   }
 
   // AI: one capped input, never on its own.
+  // Owner 2026-12-08: the vote adds points ONLY in proportion to its own self-reported confidence. A vote the model
+  // itself gives 0 adds nothing (before, a flat +5 lifted template + conforming values from 85 AMBER to 90 GREEN).
   if (evidence.includes('model_vote')) {
-    const self = proposal.model?.selfReportedConfidence;
-    const selfShare = typeof self === 'number' && Number.isFinite(self) ? Math.max(0, Math.min(1, self)) : 0;
-    points += WEIGHTS.aiVote + WEIGHTS.aiSelfReported * selfShare;
+    points += WEIGHTS.aiMax * aiSelfShare(proposal.model?.selfReportedConfidence);
     reasons.push('AI suggested it');
   }
 

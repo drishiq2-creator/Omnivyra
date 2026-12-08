@@ -29,7 +29,7 @@ The engine's own `candidate.score` is not shown. No server, engine, parser or sc
 | enum hit rate r | 5 x r |
 | source description agreement r | 5 x r |
 | engine sample validation failed f of n | -40 x f/n |
-| AI proposed it | 5, plus 5 x self-reported confidence (AI total <= 10) |
+| AI proposed it | 10 x the vote's own self-reported confidence c (0..1, clamped; not a number = 0). A zero-confidence vote adds nothing (owner 2026-12-08) |
 
 ## Bands
 

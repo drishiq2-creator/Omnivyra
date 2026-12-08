@@ -10,6 +10,7 @@
 import {
   AMBER_FLOOR,
   GREEN_FLOOR,
+  WEIGHTS,
   bandForPercent,
   columnConfidence,
 } from '../../../lib/prospects/import/mappingConfidence';
@@ -148,6 +149,45 @@ describe('(c) templates', () => {
   });
 });
 
+describe('owner 2026-12-08: the AI vote adds points only in proportion to its own self-reported confidence', () => {
+  // The owner's case: an approved template (50) + conforming values (35) = 85, auto-applied by the engine.
+  const templateConform = (self: number | null) => columnConfidence(proposal({
+    status: 'approved_profile_match', evidence: ['approved_profile', 'samples_conform', 'model_vote'], self,
+  }));
+
+  it('the scenario exists: without any AI vote the evidence is exactly 85, AMBER', () => {
+    const c = columnConfidence(proposal({ status: 'approved_profile_match', evidence: ['approved_profile', 'samples_conform'] }));
+    expect(c).toMatchObject({ percent: 85, band: 'amber' });
+  });
+
+  it('RED-FIRST: a zero-confidence vote adds nothing - stays 85 AMBER (was lifted to 90 GREEN)', () => {
+    expect(templateConform(0)).toMatchObject({ percent: 85, band: 'amber', requiresDecision: true });
+    expect(templateConform(0).reasons).toContain('AI suggested it');
+  });
+
+  it('CONTROL: a full-confidence vote keeps today\'s score (+10 -> 95, GREEN)', () => {
+    expect(templateConform(1)).toMatchObject({ percent: 95, band: 'green' });
+  });
+
+  it('RED-FIRST: a half-confidence vote scales (+5 -> 90, GREEN; was 93)', () => {
+    expect(templateConform(0.5)).toMatchObject({ percent: 90, band: 'green' });
+  });
+
+  it('a non-number confidence counts as 0; out-of-range values are clamped to 0..1', () => {
+    expect(templateConform(null)).toMatchObject({ percent: 85, band: 'amber' }); // model echo absent
+    expect(columnConfidence(proposal({
+      status: 'approved_profile_match', evidence: ['approved_profile', 'samples_conform', 'model_vote'],
+      model: { selfReportedConfidence: Number.NaN, reasoning: null },
+    }))).toMatchObject({ percent: 85 });
+    expect(templateConform(-0.5)).toMatchObject({ percent: 85 });
+    expect(templateConform(7)).toMatchObject({ percent: 95 });
+  });
+
+  it('the AI maximum stays +10', () => {
+    expect(WEIGHTS.aiMax).toBe(10);
+  });
+});
+
 describe('G-2 F-7: any failed sample disqualifies GREEN (defence in depth)', () => {
   const failing = { samplesConsidered: 8, samplesFailed: 1, failureKind: 'email_shape' };
 
@@ -160,13 +200,14 @@ describe('G-2 F-7: any failed sample disqualifies GREEN (defence in depth)', () 
   });
 
   it('RED-FIRST: the 89/90 boundary - exactly 90 points with a failed sample shows 89, AMBER', () => {
-    const c = columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 0, validation: failing }));
+    // 85 from evidence + a half-confidence vote (10 x 0.5 = 5) = exactly 90 (owner 2026-12-08 scaling).
+    const c = columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 0.5, validation: failing }));
     expect(c.percent).toBe(GREEN_FLOOR - 1);
     expect(c.band).toBe('amber');
   });
 
   it('CONTROL: the same 90 with NO failed sample is GREEN; the failed sample alone (85, no AI) stays AMBER', () => {
-    expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 0 }))).toMatchObject({ percent: 95, band: 'green' });
+    expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform', 'model_vote'], self: 0.5 }))).toMatchObject({ percent: 95, band: 'green' });
     expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform'], validation: { samplesConsidered: 8, samplesFailed: 0, failureKind: 'email_shape' } }))).toMatchObject({ percent: 90, band: 'green' });
     expect(columnConfidence(proposal({ evidence: ['exact_synonym', 'samples_conform'], validation: failing }))).toMatchObject({ percent: 85, band: 'amber' });
   });
