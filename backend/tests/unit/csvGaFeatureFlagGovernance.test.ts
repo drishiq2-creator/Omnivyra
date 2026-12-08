@@ -24,7 +24,8 @@ jest.mock('../../db/supabaseClient', () => ({
 }));
 let caller = 'u-company-admin';
 jest.mock('../../services/userContextService', () => ({ enforceCompanyAccess: async () => ({ userId: caller }) }));
-jest.mock('../../services/realtimePublisherService', () => ({ publishRealtime: async () => undefined }));
+const mockPublish = jest.fn(async (..._a: unknown[]) => undefined);
+jest.mock('../../services/realtimePublisherService', () => ({ publishRealtime: (...a: unknown[]) => mockPublish(...a) }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 
 import route from '../../../pages/api/active-leads/feature-flags';
@@ -234,5 +235,73 @@ describe('G1 item (5) - a DB error never reaches the feature-flag route body', (
       expect(JSON.stringify(res._json)).not.toContain('ZZQ7');
       expect(res._json.error).toBe('Feature flag action failed');
     } finally { spy.mockRestore(); logged.mockRestore(); }
+  });
+});
+
+
+/* ── G review (CSV GA 10f54865d) N-1 / N-2: G's probes PA / PB / PC, adopted verbatim ── */
+describe('G N-1 - apollo_field_groups is REVERT-only for a Company Admin (the ACTION half of the allow-list)', () => {
+  it('PA Company Admin UPSERT of apollo_field_groups (would skip the vendor_data acknowledgement) -> 403, nothing written', async () => {
+    await assertCallerIsCompanyAdminNotSuperAdmin();
+    const res = await post({ action: 'upsert', flagKey: 'apollo_field_groups', enabled: true, metadata: { groups: ['contact_email'] } }, CA);
+    expect(res._status).toBe(403);
+    expect(res._json.code).toBe('SUPER_ADMIN_ONLY_FLAG');
+    expect(flagWrites()).toHaveLength(0);
+  });
+  it('PB Company Admin ACTIVATE of apollo_field_groups -> 403, row unchanged', async () => {
+    db.rows('feature_flags').push(flagRow('f-a', 'apollo_field_groups', false));
+    await assertCallerIsCompanyAdminNotSuperAdmin();
+    const res = await post({ action: 'activate', flagId: 'f-a' }, CA);
+    expect(res._status).toBe(403);
+    expect(row('f-a')?.enabled).toBe(false);
+  });
+});
+
+describe('G N-2 - expectedFlagKey: a key authorised on the read is the only key the write can touch', () => {
+  it('PC the row behind the id becomes prospect_import between the key read and the revert -> the governance row is NOT reverted', async () => {
+    db.rows('feature_flags').push(flagRow('f-a', 'apollo_field_groups', true));
+    await assertCallerIsCompanyAdminNotSuperAdmin();
+    let flagCalls = 0;
+    const original = db.table.bind(db);
+    const spy = jest.spyOn(db, 'table').mockImplementation((name: string) => {
+      if (name === 'feature_flags' && ++flagCalls === 2) {
+        // call 1 = readFeatureFlagKeyById (saw apollo_field_groups); before call 2 (the update) the row is swapped.
+        const r = db.rows('feature_flags').find((x) => x.id === 'f-a')!;
+        r.flag_key = 'prospect_import';
+      }
+      return original(name);
+    });
+    let res: Res;
+    try {
+      res = await post({ action: 'revert', flagId: 'f-a' }, CA);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(flagCalls).toBeGreaterThanOrEqual(2); // the scenario exists: the swap happened before the write
+    expect(row('f-a')?.flag_key).toBe('prospect_import');
+    expect(row('f-a')?.enabled).toBe(true); // a Super-Admin grant a Company Admin could not revert directly
+    expect(res!._status).toBe(409);          // N-3: and the zero-row answer is not a 200
+  });
+});
+
+/* ── G N-3: a zero-row activate / revert is never "ok" and never published ── */
+describe('G N-3 - activate / revert that changed NO row -> 409 FLAG_NOT_CHANGED, no realtime event', () => {
+  beforeEach(() => mockPublish.mockClear());
+  it.each(['activate', 'revert'] as const)('%s (Super Admin) of an id that matches NO row of this company -> 409, nothing published', async (action) => {
+    db.rows('feature_flags').push({ ...flagRow('f-other', 'some_feature', true), organization_id: OTHER_ORG });
+    expect(await isSuperAdmin(SA)).toBe(true);                                   // the scenario: the write path, not a refusal
+    const res = await post({ action, flagId: 'f-other' }, SA);
+    expect(res._status).toBe(409);
+    expect(res._json).toEqual({ error: 'FLAG_NOT_CHANGED', code: 'FLAG_NOT_CHANGED' });
+    expect(mockPublish).not.toHaveBeenCalled();
+    expect(db.rows('feature_flags').find((r) => r.id === 'f-other')?.enabled).toBe(true);
+  });
+  it.each(['activate', 'revert'] as const)('CONTROL %s that changes the row -> 200 with the flag, one event naming the key', async (action) => {
+    db.rows('feature_flags').push(flagRow('f-s', 'some_feature', action === 'revert'));
+    const res = await post({ action, flagId: 'f-s' }, SA);
+    expect(res._status).toBe(200);
+    expect((res._json.flag as { flag_key?: string })?.flag_key).toBe('some_feature');
+    expect(mockPublish).toHaveBeenCalledTimes(1);
+    expect((mockPublish.mock.calls[0][0] as { payload: { flag_key: string } }).payload.flag_key).toBe('some_feature');
   });
 });

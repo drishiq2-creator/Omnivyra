@@ -127,6 +127,9 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
         organizationId: companyId, flagId: String(body.flagId ?? ''), actorUserId: ctx.userId,
         ...(authorisedFlagKey !== undefined ? { expectedFlagKey: authorisedFlagKey } : {}),
       });
+      // G N-3: zero rows changed (the id is gone, belongs to another company, or its key changed since it was
+      // authorised) is never 'ok' and never published.
+      if (!result) return res.status(409).json({ error: 'FLAG_NOT_CHANGED', code: 'FLAG_NOT_CHANGED' });
       void publishRealtime({
         organizationId: companyId,
         topic: 'rollout',
@@ -140,6 +143,9 @@ async function handlePost(req: NextApiRequest, res: NextApiResponse) {
         organizationId: companyId, flagId: String(body.flagId ?? ''), actorUserId: ctx.userId,
         ...(authorisedFlagKey !== undefined ? { expectedFlagKey: authorisedFlagKey } : {}),
       });
+      // G N-3: zero rows changed (the id is gone, belongs to another company, or its key changed since it was
+      // authorised) is never 'ok' and never published.
+      if (!result) return res.status(409).json({ error: 'FLAG_NOT_CHANGED', code: 'FLAG_NOT_CHANGED' });
       void publishRealtime({
         organizationId: companyId,
         topic: 'rollout',

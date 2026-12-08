@@ -55,6 +55,12 @@ describe('Enterprise scale panel: a refused flag change is shown, never silent',
     expect(screen.getByTestId('flag-notice-flag-1')).toHaveTextContent('could not be confirmed');
   });
 
+  it('RED-FIRST (G N-3): 409 FLAG_NOT_CHANGED says the flag changed or was removed and nothing was changed', async () => {
+    setup(async () => json(409, { error: 'FLAG_NOT_CHANGED', code: 'FLAG_NOT_CHANGED' }));
+    await openFlagsAndActivate();
+    expect(screen.getByTestId('flag-notice-flag-1')).toHaveTextContent('This flag was changed or removed before your change was saved. Nothing was changed.');
+  });
+
   it('CONTROL: a successful change shows no notice', async () => {
     setup(async () => json(200, { ok: true }));
     await openFlagsAndActivate();

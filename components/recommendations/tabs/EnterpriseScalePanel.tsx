@@ -213,7 +213,9 @@ export default function EnterpriseScalePanel({ companyId, fetchWithAuth }: Props
             ? 'Only a platform admin can change this. Nothing was changed.'
             : r.status === 403
               ? 'You do not have permission to change this. Nothing was changed.'
-              : `The change was not saved (error ${r.status}).`;
+              : r.status === 409 && code === 'FLAG_NOT_CHANGED'
+                ? 'This flag was changed or removed before your change was saved. Nothing was changed.'
+                : `The change was not saved (error ${r.status}).`;
         }
       } catch {
         // No answer: the outcome is unknown, so say so - the reload below shows the current state.
