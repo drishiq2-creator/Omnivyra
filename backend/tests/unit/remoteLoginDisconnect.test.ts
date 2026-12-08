@@ -777,6 +777,23 @@ describe('CT (a): disconnect { unlink: true } removes the binding and releases t
     }
   });
 
+  it('G round-2 N-3 (NB3a pin): a REFUSED revoke (42501, not "missing") makes EXACTLY ONE call and no sleep; CONTROL: PGRST202 makes exactly two, one sleep', async () => {
+    seed();
+    const sleeps: number[] = [];
+    const r1 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {
+      rpc: revokeAnswers([async () => ({ data: null, error: { code: '42501' }, status: 403 })]), sleep: async (ms: number) => { sleeps.push(ms); } });
+    expect(r1.statusCode).toBe(503);                                             // the scenario: refused, binding kept
+    expect(rpaBinding()).toBeDefined();
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(1);
+    expect(sleeps).toEqual([]);
+    rpcCalls.length = 0;
+    const r2 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {
+      rpc: revokeAnswers([async () => missingAnswer]), sleep: async (ms: number) => { sleeps.push(ms); } });
+    expect(r2.statusCode).toBe(503);
+    expect(rpcCalls.filter((c) => c.fn === 'revoke_salesnav_usage_grants')).toHaveLength(2);
+    expect(sleeps).toEqual([750]);
+  });
+
   it('G NB-3: missing, then the retry REFUSED (42501) -> 503 refused, kept; missing, then the retry LOST -> 503 unknown + audited revoke_unknown, kept', async () => {
     seed();
     const r1 = await call({ userId: OWNER, role: 'USER' }, { unlink: true }, ORG, {

@@ -16,7 +16,7 @@ jest.mock('@/components/prospects/salesnav/accounts/SalesNavAccountsPanel', () =
   __esModule: true, default: () => <section data-testid="salesnav-accounts-panel" />,
 }));
 /* eslint-disable @typescript-eslint/no-var-requires */
-const { default: UnboundMembersPanel, RELEASE_OUTCOME_TEXT } = require('../../../components/prospects/salesnav/settings/UnboundMembersPanel');
+const { default: UnboundMembersPanel, RELEASE_OUTCOME_TEXT, TRUNCATED_TEXT } = require('../../../components/prospects/salesnav/settings/UnboundMembersPanel');
 const { default: SalesNavIntegrationSettings } = require('../../../components/prospects/salesnav/settings/SalesNavIntegrationSettings');
 /* eslint-enable @typescript-eslint/no-var-requires */
 
@@ -69,6 +69,43 @@ describe('the unbound-member release control', () => {
     serve(async () => json(200, { members: [] }));
     render(<UnboundMembersPanel companyId={COMPANY} isCompanyAdmin />);
     expect(await screen.findByTestId('sn-unbound-none')).toBeInTheDocument();
+  });
+
+  it('G N-1: truncated with members -> they are listed AND the "there may be more" note is shown; never "none"', async () => {
+    serve(async () => json(200, { members: [M], truncated: true }));
+    render(<UnboundMembersPanel companyId={COMPANY} isCompanyAdmin />);
+    expect(await screen.findByTestId('sn-unbound-member')).toHaveAttribute('data-member-id', M);
+    expect(screen.getByTestId('sn-unbound-truncated')).toHaveTextContent(TRUNCATED_TEXT.some(1));
+    expect(screen.queryByTestId('sn-unbound-none')).toBeNull();
+  });
+
+  it('G N-1 RED-FIRST: truncated with ZERO members -> NEVER "There are no such accounts": it says more exist than the page could check; CONTROL: not truncated -> "none"', async () => {
+    serve(async () => json(200, { members: [], truncated: true }));
+    const { unmount } = render(<UnboundMembersPanel companyId={COMPANY} isCompanyAdmin />);
+    expect(await screen.findByTestId('sn-unbound-truncated')).toHaveTextContent(TRUNCATED_TEXT.none);
+    expect(screen.queryByTestId('sn-unbound-none')).toBeNull();
+    expect(screen.queryByText(/There are no such accounts/)).toBeNull();
+    unmount();
+    serve(async () => json(200, { members: [] }));
+    render(<UnboundMembersPanel companyId={COMPANY} isCompanyAdmin />);
+    expect(await screen.findByTestId('sn-unbound-none')).toHaveTextContent('There are no such accounts.');
+    expect(screen.queryByTestId('sn-unbound-truncated')).toBeNull();
+  });
+
+  it('G N-3 (P5 pin): the in-flight guard holds even when the button is NOT disabled - a second click handler call while pending sends nothing', async () => {
+    let answer!: (v: unknown) => void;
+    serve(async () => json(200, { members: [M] }), () => new Promise((r) => { answer = r; }));
+    render(<UnboundMembersPanel companyId={COMPANY} isCompanyAdmin />);
+    const button = await screen.findByTestId('sn-unbound-release');
+    // the button's React onClick, called directly: bypasses the disabled attribute (as a stale or forced event would)
+    const propsKey = Object.keys(button).find((k) => k.startsWith('__reactProps'))!;
+    const onClick = (button as any)[propsKey].onClick as () => void;
+    await act(async () => { onClick(); onClick(); });
+    await act(async () => { onClick(); });
+    expect(posts()).toHaveLength(1);                                             // the scenario: one request is pending
+    await act(async () => { answer(json(200, { owner: 'released' })); });
+    expect(await screen.findByTestId('sn-unbound-outcome')).toHaveAttribute('data-outcome', 'released');
+    expect(posts()).toHaveLength(1);
   });
 
   const outcomes: Array<[string, () => Promise<unknown>, string, string]> = [
