@@ -134,3 +134,23 @@ describe('the successful paths are unchanged by the migration', () => {
     expect(result.error.retryable).toBe(false);
   });
 });
+
+describe('X closure (2026-12-08): billing and permission refusals are not "retry later"', () => {
+  const TEXT_POST = { ...POST, media_urls: [] };
+  it('HTTP 402 (credits depleted / spend cap) → X_CREDITS_EXHAUSTED, not retryable', async () => {
+    mockPost.mockRejectedValueOnce({ response: { status: 402, data: { type: 'https://api.x.com/2/problems/credits-depleted' } } });
+    const r = await load().publishToX(TEXT_POST, ACCOUNT, TOKEN);
+    expect(r.success).toBe(false);
+    expect(r.error).toMatchObject({ code: 'X_CREDITS_EXHAUSTED', retryable: false });
+  });
+  it('HTTP 403 (scope / duplicate / policy) → TWITTER_FORBIDDEN, not retryable', async () => {
+    mockPost.mockRejectedValueOnce({ response: { status: 403, data: { detail: 'You are not permitted to perform this action.' } } });
+    const r = await load().publishToX(TEXT_POST, ACCOUNT, TOKEN);
+    expect(r.error).toMatchObject({ code: 'TWITTER_FORBIDDEN', retryable: false });
+  });
+  it('CONTROL: a 500 stays a retryable API error', async () => {
+    mockPost.mockRejectedValueOnce({ response: { status: 500, data: {} } });
+    const r = await load().publishToX(TEXT_POST, ACCOUNT, TOKEN);
+    expect(r.error).toMatchObject({ code: 'TWITTER_API_ERROR', retryable: true });
+  });
+});

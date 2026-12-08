@@ -229,6 +229,33 @@ export async function publishToX(
       };
     }
 
+    // X closure (2026-12-08): Pay-Per-Use refuses with HTTP 402 (type .../credits-depleted)
+    // when the account's API credits are exhausted or the spend cap is reached. That is a
+    // billing state, not a bad post and not a disconnected account; retrying cannot help.
+    if (error.response?.status === 402) {
+      return {
+        success: false,
+        error: {
+          code: 'X_CREDITS_EXHAUSTED',
+          message: 'X refused the request: the X API credits are exhausted or the spending cap is reached. Top up credits in the X Developer Console.',
+          retryable: false,
+        },
+      };
+    }
+
+    // 403: the token lacks a scope, the post is a duplicate, or X's policy forbids it
+    // (e.g. a reply to an author who did not mention this account). Not transient.
+    if (error.response?.status === 403) {
+      return {
+        success: false,
+        error: {
+          code: 'TWITTER_FORBIDDEN',
+          message: error.response?.data?.detail || 'X refused this request (permission or policy).',
+          retryable: false,
+        },
+      };
+    }
+
     if (error.response?.status === 429) {
       return {
         success: false,
