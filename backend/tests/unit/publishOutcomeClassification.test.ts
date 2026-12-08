@@ -147,6 +147,16 @@ describe("publishToPlatform — 'not_sent' evidence", () => {
     expect(r.error).toMatchObject({ code: 'MEDIA_REQUIRED', delivery: 'not_sent' });
   });
 
+  it('G-08: a platform with no publish adapter (reddit, threads) is a definite not_sent refusal, never ambiguous', async () => {
+    for (const platform of ['reddit', 'threads']) {
+      mockGetScheduledPost.mockResolvedValue({ ...post, platform });
+      mockGetSocialAccount.mockResolvedValue({ id: 'acct-1', platform, user_id: 'u-1' });
+      const r = await publishToPlatform('sp-1', 'acct-1');
+      expect(r.error).toMatchObject({ code: 'PLATFORM_PUBLISH_UNSUPPORTED', retryable: false, delivery: 'not_sent' });
+      expect(classifyPublishAttempt(r)).toBe('not_created');
+    }
+  });
+
   it('a throw that escapes the platform adapter (after dispatch) carries no not_sent — ambiguous', async () => {
     mockPublishToLinkedIn.mockRejectedValue(new Error('socket hang up'));
     const r = await publishToPlatform('sp-1', 'acct-1');

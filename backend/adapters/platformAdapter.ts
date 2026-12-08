@@ -275,7 +275,20 @@ export async function publishToPlatform(
         result = await publishToPinterest(scheduledPost, socialAccount, token);
         break;
       default:
-        throw new Error(`Unsupported platform: ${platform}`);
+        // G-08 (2026-12-08): no adapter exists for this platform (e.g. reddit, threads), so
+        // NOTHING was sent. Throwing here after `dispatched = true` reported it as an
+        // ambiguous outcome and parked the post as "outcome uncertain". It is a definite,
+        // non-retryable refusal with not_sent evidence.
+        dispatched = false;
+        return {
+          success: false,
+          error: {
+            code: 'PLATFORM_PUBLISH_UNSUPPORTED',
+            message: `Publishing to ${platform} is not supported.`,
+            retryable: false,
+            delivery: 'not_sent',
+          },
+        };
     }
 
     return result;
