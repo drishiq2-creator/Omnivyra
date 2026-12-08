@@ -100,7 +100,41 @@ describe('bindSalesNavMember: one company per member, one member per (company, u
     expect(db.t.salesnav_member_owner.map((r) => r.member_id)).toEqual([M1]);   // CONTROL: no binding of M2 -> released
   });
 
-  it('CT (b): another user of the company bound the SAME member meanwhile -> the owner row and that binding survive', async () => {
+  it('G N-1: releaseMemberOwner - refused (coded + HTTP status) -> unavailable; thrown / no response / uncoded / odd answer -> UNKNOWN (never "kept")', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { releaseMemberOwner } = require('../../services/salesNav/store');
+    const cases: Array<[string, () => Promise<unknown>, string]> = [
+      ['missing function', async () => ({ data: null, error: { code: 'PGRST202' }, status: 404 }), 'unavailable'],
+      ['not permitted', async () => ({ data: null, error: { code: '42501' }, status: 403 }), 'unavailable'],
+      ['thrown (M3: a throw must never read as released)', async () => { throw new Error('socket hang up'); }, 'unknown'],
+      ['no response', async () => undefined, 'unknown'],
+      ['uncoded / status 0 (fetch failed)', async () => ({ data: null, error: { message: 'TypeError: fetch failed', code: '' }, status: 0 }), 'unknown'],
+      ['an answer outside the closed set', async () => ({ data: 'something_else', error: null, status: 200 }), 'unknown'],
+      ['CONTROL released', async () => ({ data: 'released', error: null, status: 200 }), 'released'],
+      ['CONTROL in_use', async () => ({ data: 'in_use', error: null, status: 200 }), 'in_use'],
+    ];
+    for (const [name, rpc, want] of cases) {
+      expect([name, await releaseMemberOwner('org-a', M2, { rpc: rpc as never })]).toEqual([name, want]);
+    }
+  });
+
+  it('G N-1: an unconfirmed give-back is LOGGED (never silent); CONTROL: a released give-back logs nothing', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const db = fakeDb();
+      await bindSalesNavMember(A, 'extension', M2, losingBind(db, userAHoldsM1(db), { rpc: (async () => { throw new Error('lost'); }) as never }));
+      expect(warn).toHaveBeenCalledWith('[salesnav] bind give-back release not confirmed', expect.objectContaining({ outcome: 'unknown', member_id: M2 }));
+      warn.mockClear();
+      const db2 = fakeDb();
+      await bindSalesNavMember(A, 'extension', M2, losingBind(db2, userAHoldsM1(db2)));
+      expect(warn).not.toHaveBeenCalledWith('[salesnav] bind give-back release not confirmed', expect.anything());
+    } finally { warn.mockRestore(); }
+  });
+
+  // G N-5: renamed - the fake DB runs the calls one after another and has no cascade, so this pins the SEQUENTIAL answer
+  // (the RPC says in_use and nothing is deleted). The RACE itself is proven on PostgreSQL: the 090 replay's concurrency
+  // case C4 (C:/tmp/release-prep/relOWN/replay) and G's probe g-snc-3702dbc4e-*.
+  it('CT (b) sequential pin: a same-member binding of another user exists at give-back time -> in_use, the owner row and that binding kept (race: 090 replay C4)', async () => {
     const db = fakeDb();
     const meanwhile = () => {
       userAHoldsM1(db)();

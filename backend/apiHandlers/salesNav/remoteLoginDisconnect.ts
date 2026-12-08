@@ -3,7 +3,7 @@ import { assertTenantAccess, requireTenantAccess } from '../../security/TenantGu
 import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import { normalizePermissionRole, Role } from '../../services/rbacService';
 import { recordAuditEvent } from '../../services/auditEventService';
-import { boundMember, releaseMemberOwner } from '../../services/salesNav/store';
+import { answerKind, boundMember, releaseMemberOwner } from '../../services/salesNav/store';
 import { resolveAuditCompany } from '../../services/salesNav/memberCooldown';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 import { RPA_LINKEDIN_PLATFORM } from '../../services/rpaWorker/rpaProviderAccountResolver';
@@ -183,45 +183,66 @@ export async function remoteLoginDisconnectHandler(req: NextApiRequest, res: Nex
 
   // 6. UNLINK (opt-in): the target's server-login binding, then the ownership if nothing else rests on it
   if (!member) return res.status(200).json({ ...done, unlinked: false });
-  let removed = false;
-  try {
-    const del = await table('salesnav_member_bindings').delete()
-      .eq('organization_id', org).eq('user_id', requested).eq('transport', 'rpa').eq('member_id', member);
-    removed = !del?.error;
-  } catch { removed = false; }
-  if (!removed) return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE' });
   const audit = deps.audit ?? recordAuditEvent;
-  await audit({
-    companyId: companyForAudit, actorUserId: caller, actorType: 'user', action: 'salesnav_member.unlinked',
+  const auditUnlink = (action: string, metadata: Record<string, unknown>) => audit({
+    companyId: companyForAudit, actorUserId: caller, actorType: 'user', action,
     resourceType: 'salesnav_member', resourceId: requested, severity: 'warning',
-    metadata: { member_id: member, organization_id: org, target_user_id: requested, transport: 'rpa', source: 'salesnav_disconnect' },
+    metadata: { member_id: member, organization_id: org, target_user_id: requested, source: 'salesnav_disconnect', ...metadata },
   });
+  // G N-2: ONE conditional DELETE that RETURNS what it removed. Refused (the database answered) -> 503, nothing removed;
+  // no answer -> the outcome is UNKNOWN (audited; never "not done", never "try again"); 0 rows -> nothing was linked
+  // (unlinked:false, no audit); >= 1 -> unlinked.
+  let del: unknown;
+  try {
+    del = await table('salesnav_member_bindings').delete()
+      .eq('organization_id', org).eq('user_id', requested).eq('transport', 'rpa').eq('member_id', member)
+      .select('member_id');
+  } catch { del = undefined; }
+  const delKind = answerKind(del);
+  if (delKind === 'refused') return res.status(503).json({ ...done, error: 'UNLINK_NOT_DONE' });
+  if (delKind === 'lost') {
+    await auditUnlink('salesnav_member.unlink_unknown', { transport: 'rpa' });
+    return res.status(200).json({ ...done, unlinked: 'unknown' });
+  }
+  const removedRows = Array.isArray((del as { data?: unknown }).data) ? ((del as { data: unknown[] }).data).length : null;
+  if (removedRows === null) {
+    await auditUnlink('salesnav_member.unlink_unknown', { transport: 'rpa' });
+    return res.status(200).json({ ...done, unlinked: 'unknown' });
+  }
+  if (removedRows === 0) return res.status(200).json({ ...done, unlinked: false });
+  await auditUnlink('salesnav_member.unlinked', { transport: 'rpa' });
   // 080 NB-1 (ii): the unlinked owner's unrevoked usage grants of this member are revoked (history kept, audited) -
   // ONLY through the 080 RPC revoke_salesnav_usage_grants (org-bound, sets revoked_* only WHERE revoked_at IS NULL;
   // service_role has SELECT only on the table, so un-revoking is impossible). Usability never depends on this write -
-  // salesnav_usage_grant_usable() already requires the owner's live binding - so a failure or a missing function
-  // (080 not applied) is reported, never a reason to undo the unlink.
-  let grantsRevoked: number | 'unavailable' = 'unavailable';
+  // salesnav_usage_grant_usable() already requires the owner's live binding - so a failure never undoes the unlink.
+  // G Q1 / N-1: refused -> 'unavailable' (logged); no answer -> 'unknown' (audited).
+  let grantsRevoked: number | 'unavailable' | 'unknown';
+  let g: unknown;
   try {
-    const g = await (deps.rpc ?? ownedDbRpc)('revoke_salesnav_usage_grants', {
+    g = await (deps.rpc ?? ownedDbRpc)('revoke_salesnav_usage_grants', {
       p_organization_id: org, p_member_id: member, p_owner_user_id: requested, p_grant_id: null, p_actor: caller, p_reason: 'owner_unlinked',
     });
-    grantsRevoked = !g?.error && typeof g?.data === 'number' && Number.isInteger(g.data) && g.data >= 0 ? g.data : 'unavailable';
-  } catch { grantsRevoked = 'unavailable'; }
-  if (typeof grantsRevoked === 'number' && grantsRevoked > 0) {
-    await audit({
-      companyId: companyForAudit, actorUserId: caller, actorType: 'user', action: 'salesnav_usage_grant.revoked',
-      resourceType: 'salesnav_member', resourceId: requested, severity: 'warning',
-      metadata: { member_id: member, organization_id: org, owner_user_id: requested, count: grantsRevoked, reason: 'owner_unlinked', source: 'salesnav_disconnect' },
-    });
+  } catch { g = undefined; }
+  const gKind = answerKind(g);
+  const gData = (g as { data?: unknown } | undefined)?.data;
+  grantsRevoked = gKind === 'refused' ? 'unavailable'
+    : gKind === 'lost' ? 'unknown'
+    : typeof gData === 'number' && Number.isInteger(gData) && gData >= 0 ? gData : 'unknown';
+  if (grantsRevoked === 'unavailable') {
+    console.warn('[salesnav] unlink: usage-grant revoke refused', { organization_id: org, member_id: member, target_user_id: requested });
+  } else if (grantsRevoked === 'unknown') {
+    await auditUnlink('salesnav_usage_grant.revoke_unknown', { owner_user_id: requested, reason: 'owner_unlinked' });
+  } else if (grantsRevoked > 0) {
+    await auditUnlink('salesnav_usage_grant.revoked', { owner_user_id: requested, count: grantsRevoked, reason: 'owner_unlinked' });
   }
   const owner = await releaseMemberOwner(org, member, { table, ...(deps.rpc ? { rpc: deps.rpc } : {}) });
   if (owner === 'released') {
-    await audit({
-      companyId: companyForAudit, actorUserId: caller, actorType: 'user', action: 'salesnav_member.owner_released',
-      resourceType: 'salesnav_member', resourceId: requested, severity: 'warning',
-      metadata: { member_id: member, organization_id: org, target_user_id: requested, reason: 'unlink', source: 'salesnav_disconnect' },
-    });
+    await auditUnlink('salesnav_member.owner_released', { reason: 'unlink' });
+  } else if (owner === 'unknown') {
+    // G N-1 (lost-response rule): the release may have committed - say so and audit it, never claim the claim is kept
+    await auditUnlink('salesnav_member.owner_release_unknown', { reason: 'unlink' });
+  } else if (owner === 'unavailable') {
+    console.warn('[salesnav] unlink: owner release refused', { organization_id: org, member_id: member });
   }
   return res.status(200).json({ ...done, unlinked: true, owner, grants_revoked: grantsRevoked });
 }

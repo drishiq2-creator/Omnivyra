@@ -135,7 +135,13 @@ export async function bindSalesNavMember(
     // an ownership this call created - ONLY through the 090 release (lock, check, delete in the database). Never a raw
     // DELETE: bindings FK to the owner ON DELETE CASCADE, so a delete here could take another user's binding of the
     // member written meanwhile. Unavailable -> the claim is kept (fail closed; the member stays this company's).
-    if (claimedNow) await releaseMemberOwner(ctx.organizationId, member, deps);
+    if (claimedNow) {
+      const given = await releaseMemberOwner(ctx.organizationId, member, deps);
+      // G N-1: never silent - an unanswered release may have committed; a refused one kept the claim (both logged, ids only)
+      if (given === 'unknown' || given === 'unavailable') {
+        console.warn('[salesnav] bind give-back release not confirmed', { outcome: given, organization_id: ctx.organizationId, member_id: member });
+      }
+    }
     return { bound: false, reason: errCode(ins) === '23505' ? 'account_binding_conflict' : 'store_unreadable' };
   }
   return { bound: true };
@@ -144,20 +150,41 @@ export async function bindSalesNavMember(
 /**
  * 20270316000090: release the company's ownership of a member ONLY when no binding of it remains in the company. The
  * database function locks the owner row (FOR UPDATE: it waits for an in-flight binding insert), checks, and deletes in one
- * transaction; it never touches another company's row ('other_company'). Any error, a missing function (not applied yet)
- * or an unknown answer is 'unavailable', and the owner row is kept.
+ * transaction; it never touches another company's row ('other_company').
+ * G N-1 (lost-response rule): 'unavailable' = the database ANSWERED with an error (a coded error with an HTTP status:
+ * the function is missing, not permitted, or failed) - nothing was committed, the owner row is kept. 'unknown' = no answer
+ * (a throw, no response, an uncoded / status-0 error, or an answer outside the closed set): the release MAY have committed.
+ * The caller must say so and audit it, never report it as "kept" or "released".
  */
-export type OwnerReleaseOutcome = 'released' | 'in_use' | 'absent' | 'other_company' | 'unavailable';
+export type OwnerReleaseOutcome = 'released' | 'in_use' | 'absent' | 'other_company' | 'unavailable' | 'unknown';
 const OWNER_RELEASE_ANSWERS: readonly OwnerReleaseOutcome[] = ['released', 'in_use', 'absent', 'other_company'];
+
+/**
+ * G N-1: did a PostgREST call get an ANSWER? 'refused' = a coded error that came back with an HTTP status (the database or
+ * PostgREST answered: nothing committed); 'lost' = no usable answer (thrown, missing, uncoded or status 0) - the write may
+ * or may not have happened; 'answered' = no error.
+ */
+export function answerKind(r: unknown): 'answered' | 'refused' | 'lost' {
+  if (!r || typeof r !== 'object') return 'lost';
+  const res = r as { error?: unknown; status?: unknown };
+  if (!res.error) return 'answered';
+  const code = typeof (res.error as { code?: unknown })?.code === 'string' ? String((res.error as { code: string }).code) : '';
+  const status = typeof res.status === 'number' ? res.status : 0;
+  return code && status > 0 ? 'refused' : 'lost';
+}
+
 export async function releaseMemberOwner(organizationId: string, member: string, deps: SalesNavStoreDeps = {}): Promise<OwnerReleaseOutcome> {
+  let r: unknown;
   try {
-    const r = await (deps.rpc ?? ownedDbRpc)('salesnav_release_member_owner', { p_member: member, p_org: organizationId });
-    if (!r || r.error) return 'unavailable';
-    const v = r.data as unknown;
-    return typeof v === 'string' && (OWNER_RELEASE_ANSWERS as readonly string[]).includes(v) ? (v as OwnerReleaseOutcome) : 'unavailable';
+    r = await (deps.rpc ?? ownedDbRpc)('salesnav_release_member_owner', { p_member: member, p_org: organizationId });
   } catch {
-    return 'unavailable';
+    return 'unknown';
   }
+  const kind = answerKind(r);
+  if (kind === 'lost') return 'unknown';
+  if (kind === 'refused') return 'unavailable';
+  const v = (r as { data?: unknown }).data;
+  return typeof v === 'string' && (OWNER_RELEASE_ANSWERS as readonly string[]).includes(v) ? (v as OwnerReleaseOutcome) : 'unknown';
 }
 
 /** The member a USER of the company has bound for a transport: the id, null when none, or 'unreadable'. */

@@ -207,7 +207,10 @@ describe('B-2b (SN Agent C): undoAfterSave removes ONLY what this sign-in wrote 
     expect(Object.fromEntries(deletes[0].filters)).toEqual({ organization_id: ORG, user_id: U, transport: 'rpa', member_id: M1 });
   });
 
-  it('a binding another user of the company writes AFTER this bind (the race window) survives the undo', async () => {
+  // G N-5: renamed - this fake runs the writes one after another and has no FK cascade, so it pins the SEQUENTIAL case
+  // only (it passed on the pre-fix code too). The race itself is proven on PostgreSQL: 090 replay concurrency case C4
+  // (C:/tmp/release-prep/relOWN/replay) and G's probe g-snc-3702dbc4e-*.
+  it('sequential pin (race: 090 replay C4): a binding another user wrote after this bind is untouched by the undo, and the owner row stays', async () => {
     const { db, hooks } = setup();
     expect(await hooks.afterSave!(M1)).toEqual({ ok: true });                    // this sign-in claims the owner
     await bindSalesNavMember(ctx(ORG, U2), 'extension', M1, { table: db.table }); // U2 binds under that owner meanwhile
@@ -215,6 +218,32 @@ describe('B-2b (SN Agent C): undoAfterSave removes ONLY what this sign-in wrote 
     expect(rpaRows(db)).toEqual([]);
     expect(db.t.salesnav_member_bindings).toEqual([expect.objectContaining({ user_id: U2, transport: 'extension', member_id: M1 })]);
     expect(db.t.salesnav_member_owner).toEqual([expect.objectContaining({ member_id: M1, organization_id: ORG })]);
+  });
+
+  it('G N-6 (M11 pin): the binding removal FAILS -> undo is NOT ok (revoke_not_proven) even though the sealed row was revoked; CONTROL: it succeeds -> ok', async () => {
+    const db = fakeDb();
+    let failDelete = true;
+    const table = (n: string) => {
+      if (n === 'audit_events') return noRevokes();
+      const b = db.table(n);
+      if (n === 'salesnav_member_bindings') {
+        const realDelete = b.delete;
+        b.delete = (...a: unknown[]) => (failDelete
+          ? (() => { const c: any = { eq: () => c, then: (r: any) => Promise.resolve({ data: null, error: { code: '42501' }, status: 403 }).then(r) }; return c; })()
+          : realDelete(...a));
+      }
+      return b;
+    };
+    const revoke = jest.fn(async (..._a: unknown[]) => ({ credentials_deleted: true }));
+    const hooks = hooksForToken({ organization_id: ORG, user_id: U, issued_at: Date.now() } as never, { table, admin: async () => true, revoke: revoke as never });
+    expect(await hooks.afterSave!(M1)).toEqual({ ok: true });
+    expect(rpaRows(db)).toHaveLength(1);                                         // the scenario exists: this sign-in wrote it
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: false, code: 'revoke_not_proven' });
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(rpaRows(db)).toHaveLength(1);                                         // still there - and reported, not hidden
+    failDelete = false;
+    expect(await (hooks as any).undoAfterSave(M1)).toEqual({ ok: true });         // CONTROL: the retry removes it
+    expect(rpaRows(db)).toEqual([]);
   });
 
   it('the sealed row revoke is not proven -> { ok: false, revoke_not_proven } (the binding written is still removed)', async () => {
