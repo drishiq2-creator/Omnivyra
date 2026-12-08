@@ -1,7 +1,8 @@
 -- ROLLBACK for 20270316000080_salesnav_account_invitations_and_usage_grants.sql (local; never applied).
 --
--- Drops the five functions (redeem_salesnav_account_invitation, salesnav_usage_grant_usable,
--- create_salesnav_usage_grant, consent_salesnav_usage_grant, revoke_salesnav_usage_grants) and both tables. Fail-closed for the product: with no
+-- Drops the seven functions (redeem_salesnav_account_invitation, create_salesnav_account_invitation,
+-- revoke_salesnav_account_invitation, salesnav_usage_grant_usable, create_salesnav_usage_grant,
+-- consent_salesnav_usage_grant, revoke_salesnav_usage_grants) and both tables. Fail-closed for the product: with no
 -- invitation table the /bind invitation seam refuses (no invitation = no bind), and with no grant table / usable()
 -- no user other than the account owner may run on an account.
 -- WHAT IT DOES NOT UNDO: the 073 salesnav_member_owner / salesnav_member_bindings rows that successful redeems wrote stay
@@ -12,12 +13,21 @@
 -- anything is counted and before the acknowledgement short-circuit, so an invitation or grant that commits while the
 -- guard runs is waited for and counted, never dropped with the tables. It then REFUSES while either table holds ANY
 -- row (invitation history, grant history: every row is history, nothing is derived). Export the rows first if the
--- history is needed. To discard them knowingly, set the acknowledgement for the SESSION before running this file AS
--- WRITTEN (the file runs its own BEGIN, so a SET LOCAL issued before it does not reach the guard). Either:
---   in psql:   SET omnivyra.snig_rollback_ack = 'discard-sn-invitations-grants';   then   \i <this file>
---   or:        PGOPTIONS='-c omnivyra.snig_rollback_ack=discard-sn-invitations-grants' psql ... -f <this file>
--- The value must match EXACTLY (case- and space-sensitive). It is a session setting only; nothing is read from any
--- file or environment by the database. Never edit this file to bypass the guard.
+-- history is needed.
+--
+-- HOW TO SET THE ACKNOWLEDGEMENT. Run this file AS WRITTEN, from a session that is NOT inside a transaction, after
+-- setting the acknowledgement at SESSION level by exactly one of:
+--   (a) in psql, a plain SET (not SET LOCAL), then the file in the SAME session:
+--         SET omnivyra.snig_rollback_ack = 'discard-sn-invitations-grants';
+--         \i <this file>
+--   (b) PGOPTIONS, which sets it for the whole session at connect time:
+--         PGOPTIONS='-c omnivyra.snig_rollback_ack=discard-sn-invitations-grants' psql ... -f <this file>
+-- Do NOT use SET LOCAL. Outside a transaction, SET LOCAL has no effect (PostgreSQL only warns "can only be used in
+-- transaction blocks"), so the guard does not see it and REFUSES. Inside a transaction you opened yourself, the file's
+-- BEGIN only warns ("there is already a transaction in progress"), so the guard WOULD see it, but the file's COMMIT
+-- would then end your transaction: that is not a supported way to run this file.
+-- The value must match EXACTLY (case- and space-sensitive). Nothing is read from any file or environment by the
+-- database. Never edit this file to bypass the guard.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
@@ -27,6 +37,8 @@ BEGIN
   IF to_regclass('public.salesnav_account_invitations') IS NULL
      OR to_regclass('public.salesnav_account_usage_grants') IS NULL
      OR to_regprocedure('public.redeem_salesnav_account_invitation(uuid, uuid, uuid, text, text)') IS NULL
+     OR to_regprocedure('public.create_salesnav_account_invitation(uuid, uuid, uuid, text, timestamptz)') IS NULL
+     OR to_regprocedure('public.revoke_salesnav_account_invitation(uuid, uuid, uuid, text)') IS NULL
      OR to_regprocedure('public.salesnav_usage_grant_usable(uuid, text, uuid)') IS NULL
      OR to_regprocedure('public.create_salesnav_usage_grant(uuid, text, uuid, uuid)') IS NULL
      OR to_regprocedure('public.consent_salesnav_usage_grant(uuid, uuid, uuid)') IS NULL
@@ -42,10 +54,12 @@ BEGIN
   SELECT count(*) INTO v_inv FROM public.salesnav_account_invitations;
   SELECT count(*) INTO v_grants FROM public.salesnav_account_usage_grants;
   IF v_inv > 0 OR v_grants > 0 THEN
-    RAISE EXCEPTION 'SNIG rollback REFUSED: % invitation row(s) and % usage grant row(s) would be discarded. To proceed knowingly, set the session acknowledgement before running this file: SET omnivyra.snig_rollback_ack = ''discard-sn-invitations-grants'' (or PGOPTIONS=''-c omnivyra.snig_rollback_ack=discard-sn-invitations-grants'').', v_inv, v_grants;
+    RAISE EXCEPTION 'SNIG rollback REFUSED: % invitation row(s) and % usage grant row(s) would be discarded. To proceed knowingly, set the session acknowledgement (plain SET, not SET LOCAL) before running this file: SET omnivyra.snig_rollback_ack = ''discard-sn-invitations-grants'' (or PGOPTIONS=''-c omnivyra.snig_rollback_ack=discard-sn-invitations-grants'').', v_inv, v_grants;
   END IF;
 END
 $guard$;
+DROP FUNCTION public.revoke_salesnav_account_invitation(uuid, uuid, uuid, text);
+DROP FUNCTION public.create_salesnav_account_invitation(uuid, uuid, uuid, text, timestamptz);
 DROP FUNCTION public.revoke_salesnav_usage_grants(uuid, text, uuid, uuid, uuid, text);
 DROP FUNCTION public.consent_salesnav_usage_grant(uuid, uuid, uuid);
 DROP FUNCTION public.create_salesnav_usage_grant(uuid, text, uuid, uuid);
@@ -61,7 +75,8 @@ BEGIN
      OR to_regclass('public.snag_one_active_per_grantee') IS NOT NULL
      OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                  WHERE n.nspname = 'public'
-                   AND p.proname IN ('redeem_salesnav_account_invitation', 'salesnav_usage_grant_usable',
+                   AND p.proname IN ('redeem_salesnav_account_invitation', 'create_salesnav_account_invitation',
+                                     'revoke_salesnav_account_invitation', 'salesnav_usage_grant_usable',
                                      'create_salesnav_usage_grant', 'consent_salesnav_usage_grant',
                                      'revoke_salesnav_usage_grants')) THEN
     RAISE EXCEPTION 'SNIG rollback postcondition failed: an 080 object still exists';
