@@ -21,9 +21,10 @@
 --                                  (now()): no caller can supply it (G NB-2 closed in the database, not only by the
 --                                  caller pin). code: created (with the id) | invalid_arguments (NULL argument or a
 --                                  transport outside {extension, rpa}) | expiry_out_of_range (p_expires_at not in
---                                  (now(), now() + 168 hours]) | inviter_not_company_admin (p_invited_by is not an
+--                                  (now(), now() + 168 hours]) | company_not_found (no companies row; checked when the
+--                                  companies row is locked) | inviter_not_company_admin (p_invited_by is not an
 --                                  ACTIVE Company Admin of p_organization_id) | invitee_not_member (p_invitee_user_id
---                                  is not an ACTIVE member of it) | company_not_found | invitation_exists (an OPEN
+--                                  is not an ACTIVE member of it) | invitation_exists (an OPEN
 --                                  invitation for (company, invitee, transport) already holds the slot: revoke it
 --                                  first), checked in that order. invitation_id is NULL for every refusal.
 --                                  WHY RPC-ONLY (not service_role INSERT): it matches the grants (create went RPC-only),
@@ -154,13 +155,31 @@
 -- with an UPDATE of status / role on the existing row (backend/apiHandlers/company/usersShared.ts and
 -- superAdmin/usersShared.ts, conditional .update()). The DELETE takes FOR UPDATE, which every row lock blocks; the
 -- UPDATE of non-key columns takes FOR NO KEY UPDATE, which does NOT conflict with FOR KEY SHARE (so FOR KEY SHARE
--- would block only the DELETE) but DOES conflict with FOR SHARE. FOR NO KEY UPDATE / FOR UPDATE would also serialise concurrent definer calls on the same member; FOR SHARE
--- does not (shared locks are compatible). A removal that waits on the lock proceeds when the definer commits; a
--- definer that waits on a removal re-reads the committed row (READ COMMITTED re-check) and refuses.
--- LOCK ORDER: the membership row(s) are always taken FIRST in every definer (consent moved its check before the
--- grant row lock for this), then the invitation CAS / grant row, then the 073 owner row (FOR KEY SHARE), then the
--- binding. A writer that removes a member and then revokes grants / invitations takes the membership row first too,
--- so the orders agree and no cycle is introduced; the K1 / K2 concurrency replays still pass.
+-- would block only the DELETE) but DOES conflict with FOR SHARE. FOR NO KEY UPDATE / FOR UPDATE would also
+-- serialise concurrent definer calls on the same member; FOR SHARE does not (shared locks are compatible). A removal
+-- that waits on the lock proceeds when the definer commits; a definer that waits on a removal re-reads the committed
+-- row (READ COMMITTED re-check) and refuses.
+-- KNOWN WRITER SET of public.user_company_roles (production catalog read by the coordinator, 2026-12-09, + repo grep):
+--   TS : backend/services/userManagementService.ts (DELETE); backend/apiHandlers/company/usersShared.ts and
+--        backend/apiHandlers/superAdmin/usersShared.ts (UPDATE).
+--   SQL: activate_invitation_membership(uuid, uuid, timestamptz) (UPDATE, activation); assign_super_admin(uuid, uuid)
+--        (UPDATE); disable_company_cascade(uuid, uuid, text) (UPDATE, company-wide deactivation);
+--        hard_delete_company(uuid, uuid, text) (DELETE); and the trigger trg_guard_super_admin_membership_company
+--        (BEFORE INSERT OR UPDATE OF role, status, company_id).
+--   Every one is a row-level UPDATE or DELETE of user_company_roles rows, which FOR SHARE blocks.
+-- COMPANY LOCK (G-080E follow-up): disable_company_cascade and hard_delete_company lock the companies row FOR UPDATE
+-- FIRST and only then update / delete the company's membership rows. A definer that took a membership row and only
+-- later touched the companies row (the FK checks of the owner / binding / invitation / grant INSERTs take FOR KEY
+-- SHARE on it) would form a cycle with them (definer: membership -> companies; cascade: companies -> membership:
+-- a deadlock). So every membership-checking definer first takes FOR KEY SHARE on the companies row of
+-- p_organization_id, the same order as the cascade. FOR KEY SHARE conflicts only with FOR UPDATE / a DELETE of the
+-- company (the cascade, hard delete), never with another definer.
+-- LOCK ORDER (every definer): companies row (FOR KEY SHARE) -> membership row(s) (FOR SHARE; consent takes them
+-- before the grant row) -> the invitation CAS / grant row -> the 073 owner row (FOR KEY SHARE) -> the binding. The
+-- cascade and hard delete take companies -> membership, and a writer that removes a member and then revokes grants /
+-- invitations takes membership -> grants / invitations, so all orders agree. Replayed: the K1 / K2 concurrency, a
+-- removal / demotion against each definer, and disable_company_cascade's exact lock / UPDATE sequence interleaved
+-- with a redeem (a mutant without the company lock deadlocks there).
 -- Still checked by the WRITERS only: audit entries go to the existing audit path (as 060). No triggers. Every caller
 -- of every RPC, and every direct read of the grants / direct write of either table, is pinned by
 -- backend/tests/unit/salesnavRedeemCallerPopulation.test.ts (allow-lists).
@@ -262,6 +281,17 @@ BEGIN
   IF NOT has_table_privilege(current_user, 'public.user_company_roles', 'SELECT') THEN
     RAISE EXCEPTION 'SNIG preflight: the applying role % cannot SELECT public.user_company_roles', current_user;
   END IF;
+  -- the definers lock the companies row FOR KEY SHARE first (COMPANY LOCK in the header): same requirements as above
+  IF NOT has_any_column_privilege(current_user, 'public.companies', 'UPDATE') THEN
+    RAISE EXCEPTION 'SNIG preflight: the applying role % cannot lock rows of public.companies (no UPDATE privilege)', current_user;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles ro WHERE ro.rolname = current_user AND (ro.rolsuper OR ro.rolbypassrls))
+     AND (SELECT c.relrowsecurity
+                 AND (c.relforcerowsecurity
+                      OR c.relowner IS DISTINCT FROM (SELECT ro.oid FROM pg_roles ro WHERE ro.rolname = current_user))
+            FROM pg_class c WHERE c.oid = 'public.companies'::regclass) THEN
+    RAISE EXCEPTION 'SNIG preflight: RLS on public.companies would filter the applying role % (not the owner or FORCE RLS, no BYPASSRLS)', current_user;
+  END IF;
   -- the definers lock the matched rows FOR SHARE, which needs UPDATE privilege on at least one column (G-080E NB-A1)
   IF NOT has_any_column_privilege(current_user, 'public.user_company_roles', 'UPDATE') THEN
     RAISE EXCEPTION 'SNIG preflight: the applying role % cannot lock rows of public.user_company_roles (no UPDATE privilege)', current_user;
@@ -356,7 +386,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS snag_one_active_per_grantee
   WHERE revoked_at IS NULL;
 
 -- 3. the redeem RPC (DEFINER: service_role has no UPDATE on invitations) -------------------------------------------
---    touches: user_company_roles (read: the invitee must STILL be an active member of p_organization_id), invitations
+--    touches: companies (read FOR KEY SHARE), user_company_roles (read FOR SHARE: the invitee must STILL be an active
+--    member of p_organization_id), invitations
 --    (the CAS UPDATE, then a read to explain a refusal), salesnav_member_owner (INSERT ... ON CONFLICT DO NOTHING, read
 --    FOR KEY SHARE), salesnav_member_bindings (read, INSERT). Nothing else.
 CREATE FUNCTION public.redeem_salesnav_account_invitation(
@@ -377,6 +408,8 @@ BEGIN
   END IF;
   -- defence in depth (G-080D N-1): the invitee must STILL be an ACTIVE member of the company at redeem time. A user of
   -- another company holding (or guessing) this company's invitation id gets invitee_not_member and nothing is written.
+  -- COMPANY LOCK (header): the companies row first, the same order as disable_company_cascade / hard_delete_company
+  PERFORM 1 FROM public.companies c WHERE c.id = p_organization_id FOR KEY SHARE;
   -- G-080E NB-A1: the matched membership row is locked FOR SHARE until this transaction ends (see MEMBERSHIP LOCK in
   -- the header): a concurrent removal / demotion (an UPDATE of status or role, or a DELETE) waits for this redeem,
   -- and if it committed first this check re-reads the new row version and refuses.
@@ -479,7 +512,8 @@ AS $fn$
 $fn$;
 
 -- 5. create a grant (DEFINER: the only INSERT path) -----------------------------------------------------------------
---    touches: user_company_roles (read: granter = active Company Admin, grantee = active member), salesnav_member_owner
+--    touches: companies (read FOR KEY SHARE), user_company_roles (read FOR SHARE: granter = active Company Admin,
+--    grantee = active member), salesnav_member_owner
 --    (read FOR KEY SHARE), usage grants (INSERT). Nothing else.
 CREATE FUNCTION public.create_salesnav_usage_grant(
   p_organization_id uuid, p_member_id text, p_grantee_user_id uuid, p_granted_by uuid)
@@ -499,6 +533,8 @@ BEGIN
   -- defence in depth (G-080D N-1): the granter is an ACTIVE Company Admin of the company (the SAME role normalisation
   -- as 002's tpig_record_acceptance: trim ALL leading/trailing whitespace, upper-case, whitespace runs -> '_';
   -- ADMIN / COMPANYADMIN / COMPANY_ADMIN), and the grantee an ACTIVE member (any role)
+  -- COMPANY LOCK (header): the companies row first, the same order as disable_company_cascade / hard_delete_company
+  PERFORM 1 FROM public.companies c WHERE c.id = p_organization_id FOR KEY SHARE;
   -- G-080E NB-A1: both matched membership rows are locked FOR SHARE (MEMBERSHIP LOCK in the header)
   PERFORM 1 FROM public.user_company_roles r
    WHERE r.user_id = p_granted_by AND r.company_id = p_organization_id AND r.status = 'active'
@@ -536,7 +572,8 @@ END
 $fn$;
 
 -- 6. the account owner's consent (DEFINER: the only path that sets owner_user_id / owner_consented_at) --------------
---    touches: usage grants (read FOR UPDATE, UPDATE), user_company_roles (read: the owner is an active member),
+--    touches: companies (read FOR KEY SHARE), user_company_roles (read FOR SHARE: the owner is an active member),
+--    usage grants (read FOR UPDATE, UPDATE),
 --    salesnav_member_owner and salesnav_member_bindings (read FOR KEY SHARE). Nothing else.
 CREATE FUNCTION public.consent_salesnav_usage_grant(p_grant_id uuid, p_organization_id uuid, p_owner_user_id uuid)
 RETURNS text
@@ -551,8 +588,9 @@ BEGIN
   IF p_grant_id IS NULL OR p_organization_id IS NULL OR p_owner_user_id IS NULL THEN
     RETURN 'invalid_arguments';
   END IF;
-  -- lock order (MEMBERSHIP LOCK in the header): the consenting owner's membership row FIRST (FOR SHARE; G-080E NB-A1),
-  -- then the grant row, then the 073 owner row, then the binding row
+  -- lock order (LOCK ORDER in the header): the companies row (FOR KEY SHARE), the consenting owner's membership row
+  -- (FOR SHARE; G-080E NB-A1), then the grant row, then the 073 owner row, then the binding row
+  PERFORM 1 FROM public.companies c WHERE c.id = p_organization_id FOR KEY SHARE;
   PERFORM 1 FROM public.user_company_roles r
    WHERE r.user_id = p_owner_user_id AND r.company_id = p_organization_id AND r.status = 'active'
      FOR SHARE;
@@ -620,7 +658,8 @@ END
 $fn$;
 
 -- 8. create an invitation (DEFINER: the only INSERT path; created_at is always the default) -------------------------
---    touches: user_company_roles (read: inviter = active Company Admin, invitee = active member), invitations (one
+--    touches: companies (read FOR KEY SHARE), user_company_roles (read FOR SHARE: inviter = active Company Admin,
+--    invitee = active member), invitations (one
 --    INSERT). Nothing else.
 CREATE FUNCTION public.create_salesnav_account_invitation(
   p_organization_id uuid, p_invitee_user_id uuid, p_invited_by uuid, p_transport text, p_expires_at timestamptz,
@@ -644,6 +683,11 @@ BEGIN
   END IF;
   -- defence in depth (G-080D N-1): the inviter is an ACTIVE Company Admin of the company (002's normalisation), the
   -- invitee an ACTIVE member (any role)
+  -- COMPANY LOCK (header): the companies row first, the same order as disable_company_cascade / hard_delete_company
+  PERFORM 1 FROM public.companies c WHERE c.id = p_organization_id FOR KEY SHARE;
+  IF NOT FOUND THEN
+    code := 'company_not_found'; RETURN;
+  END IF;
   -- G-080E NB-A1: both matched membership rows are locked FOR SHARE (MEMBERSHIP LOCK in the header)
   PERFORM 1 FROM public.user_company_roles r
    WHERE r.user_id = p_invited_by AND r.company_id = p_organization_id AND r.status = 'active'
