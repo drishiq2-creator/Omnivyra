@@ -136,7 +136,7 @@ export async function publishToSpotify(
 
   try {
     // Format content for Spotify
-    const formattedContent = formatContentForPlatform('spotify', post.content, {
+    const formattedContent = formatContentForPlatform(post.content, 'spotify', {
       hashtags: post.hashtags || [],
     });
 
