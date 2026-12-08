@@ -49,7 +49,8 @@
 --   RLS on, not forced; anon / authenticated / PUBLIC hold nothing on either table; FKs as in 073.
 -- Re-apply: REFUSED by the preflight (as 080): the function already existing, or service_role already holding DELETE
 -- on bindings, means 090 is (partly) applied.
--- Postconditions RAISE on any mismatch, both directions. Rollback: rollbacks/salesnav_member_owner_release_rollback.sql
+-- Postconditions RAISE on any mismatch, both directions, incl. (G N-4) the body's FOR UPDATE row lock and the md5 of
+-- the whole body. Rollback: rollbacks/salesnav_member_owner_release_rollback.sql
 -- ============================================================================
 BEGIN;
 SET LOCAL lock_timeout = '5s';
@@ -312,6 +313,15 @@ BEGIN
   IF (SELECT p2.proconfig FROM pg_proc p2 WHERE p2.oid = v_fn) IS DISTINCT FROM ARRAY['search_path=""'] THEN
     RAISE EXCEPTION 'SNOWN postcondition: salesnav_release_member_owner proconfig is % (expected search_path="")',
       coalesce((SELECT p2.proconfig::text FROM pg_proc p2 WHERE p2.oid = v_fn), 'NULL');
+  END IF;
+  -- the row lock IS the race fix (N-4): the body must take FOR UPDATE, and the body must be exactly the reviewed one
+  -- (md5 of prosrc = the text between the $fn$ markers of this LF file; a CRLF or edited copy fails closed here)
+  IF NOT coalesce((SELECT p2.prosrc ~* 'for\s+update' FROM pg_proc p2 WHERE p2.oid = v_fn), false) THEN
+    RAISE EXCEPTION 'SNOWN postcondition: salesnav_release_member_owner body has no FOR UPDATE row lock (prosrc !~* for\s+update)';
+  END IF;
+  IF (SELECT md5(p2.prosrc) FROM pg_proc p2 WHERE p2.oid = v_fn) IS DISTINCT FROM 'f647cfe9d9f91884cdf9e7b28dd5259f' THEN
+    RAISE EXCEPTION 'SNOWN postcondition: salesnav_release_member_owner md5(prosrc) is %, expected f647cfe9d9f91884cdf9e7b28dd5259f (the reviewed LF body)',
+      (SELECT md5(p2.prosrc) FROM pg_proc p2 WHERE p2.oid = v_fn);
   END IF;
   IF (SELECT p2.prorettype <> 'text'::regtype OR p2.provolatile <> 'v' OR p2.proretset
              OR p2.prolang <> (SELECT l.oid FROM pg_language l WHERE l.lanname = 'plpgsql') FROM pg_proc p2 WHERE p2.oid = v_fn) THEN
