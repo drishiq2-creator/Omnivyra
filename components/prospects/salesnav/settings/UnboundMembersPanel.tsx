@@ -29,8 +29,10 @@ export const RELEASE_OUTCOME_TEXT: Record<Exclude<ReleaseOutcome, 'working' | 'r
  */
 export const TRUNCATED_TEXT = {
   some: (n: number) => `Showing the first ${n} of these accounts; there may be more. Release some, then reload this page to see the rest.`,
-  none: 'Your company holds more LinkedIn accounts than this page can check at once. The ones checked are all linked to a user, '
-    + 'but accounts beyond them were not checked and may need releasing. Contact Omnivyra support to check the rest.',
+  // CT copy decision 12-08: a reload restarts from the first account, so it cannot reach past the server's 25-page
+  // (5,000-row) cap - say exactly that; never promise a support process that does not exist
+  none: 'Only the first 5,000 accounts were checked, and all of them are linked to a user. '
+    + 'Accounts beyond the first 5,000 cannot be checked from this page yet.',
 };
 
 /** Map the POST's answer to an outcome. Only answers the route can give count; anything else is 'unknown'. */

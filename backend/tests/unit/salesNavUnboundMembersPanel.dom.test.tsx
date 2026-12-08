@@ -83,6 +83,11 @@ describe('the unbound-member release control', () => {
     serve(async () => json(200, { members: [], truncated: true }));
     const { unmount } = render(<UnboundMembersPanel companyId={COMPANY} isCompanyAdmin />);
     expect(await screen.findByTestId('sn-unbound-truncated')).toHaveTextContent(TRUNCATED_TEXT.none);
+    // CT copy decision 12-08: matches the code - a reload restarts the scan from the first account, so it cannot reach
+    // past the 25-page (5,000-row) cap; never promise a support process that does not exist
+    expect(screen.getByTestId('sn-unbound-truncated')).toHaveTextContent('Only the first 5,000 accounts were checked');
+    expect(screen.getByTestId('sn-unbound-truncated')).toHaveTextContent('Accounts beyond the first 5,000 cannot be checked from this page yet.');
+    expect(screen.getByTestId('sn-unbound-truncated')).not.toHaveTextContent(/support/i);
     expect(screen.queryByTestId('sn-unbound-none')).toBeNull();
     expect(screen.queryByText(/There are no such accounts/)).toBeNull();
     unmount();
