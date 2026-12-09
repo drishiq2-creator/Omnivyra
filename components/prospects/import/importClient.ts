@@ -46,8 +46,9 @@ async function readError(res: Response): Promise<ImportApiError> {
  * Whether THIS company may import, asked before a file is chosen.
  *
  * Three answers, never two: `allowed`, `blocked` (the server said no, with its
- * own message), or `unavailable` (the check itself could not be completed: a
- * 503 IMPORT_STATUS_UNAVAILABLE, any other non-200, a network failure, or a
+ * own message; or a 403, which refuses THIS user and is reported as a permission
+ * answer), or `unavailable` (the check itself could not be completed: a 503
+ * IMPORT_STATUS_UNAVAILABLE, a 401, any other non-200, a network failure, or a
  * malformed body). `unavailable` is NEVER presented as "not enabled" - the
  * import may well be enabled - and it is never read as `allowed` either.
  */
@@ -55,6 +56,10 @@ export type ImportAvailability =
   | { state: 'allowed' }
   | { state: 'blocked'; reason: string; message: string }
   | { state: 'unavailable' };
+
+/** Shown when the server refuses THIS user (403): a permission answer, never a retry prompt. */
+export const IMPORT_NOT_PERMITTED_MESSAGE =
+  "You don't have permission to import into this company. A Company Admin can give you import access.";
 
 export async function getImportAvailability(companyId: string, signal?: AbortSignal): Promise<ImportAvailability> {
   let res: Response;
@@ -66,6 +71,10 @@ export async function getImportAvailability(companyId: string, signal?: AbortSig
   } catch {
     return { state: 'unavailable' };
   }
+  // GAP-CSV-05 (2026-12-09): a 403 is the server's definite NO for THIS user (not a member of the company, or no import
+  // permission). It is not a transient fault, so it is a blocked state (no retry button) that names the permission,
+  // never "temporarily unavailable... try again". A 401 (signed out) and every other non-200 stay `unavailable`.
+  if (res.status === 403) return { state: 'blocked', reason: 'not_permitted', message: IMPORT_NOT_PERMITTED_MESSAGE };
   if (res.status !== 200) return { state: 'unavailable' };
   const body = (await res.json().catch(() => null)) as
     | { allowed?: unknown; reason?: unknown; message?: unknown }

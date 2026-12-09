@@ -27,7 +27,7 @@ jest.mock('@/lib/apiFetch', () => ({ apiFetch: jest.fn() }));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { apiFetch } = require('@/lib/apiFetch') as { apiFetch: jest.Mock };
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { getImportAvailability } = require('../../../components/prospects/import/importClient');
+const { getImportAvailability, IMPORT_NOT_PERMITTED_MESSAGE } = require('../../../components/prospects/import/importClient');
 
 const col = (sourceField: string, target: string | null, transformation = 'trim', dataType: string | null = 'text'): ResolvedColumn =>
   ({ sourceField, target, transformation, dataType } as ResolvedColumn);
@@ -349,12 +349,31 @@ describe('5 - getImportAvailability', () => {
 
   it.each([
     ['503', () => respond(503, { code: 'IMPORT_STATUS_UNAVAILABLE' })],
-    ['403', () => respond(403, { error: 'forbidden' })],
+    ['500', () => respond(500, { error: 'boom' })],
+    ['401 (signed out: retrying after sign-in is right)', () => respond(401, { error: 'unauthorized' })],
     ['malformed 200', () => respond(200, { allowed: 'yes' })],
     ['network failure', () => apiFetch.mockRejectedValueOnce(new Error('offline'))],
   ])('%s is unavailable, never allowed', async (_l, arrange) => {
     arrange();
     await expect(getImportAvailability('c')).resolves.toEqual({ state: 'unavailable' });
+  });
+
+  // GAP-CSV-05 (2026-12-09): a 403 is the server's definite NO for this user (not a member, or no import
+  // permission). It was read as "unavailable", so a Member saw "temporarily unavailable... try again" with a retry
+  // button. It is now a blocked state (no retry) that says it is about permission; never allowed.
+  it.each([
+    ['capability refusal', { error: 'forbidden' }],
+    ['membership refusal', { error: 'Access denied' }],
+    ['no body', null],
+  ])('403 (%s) is blocked as not permitted, never unavailable and never allowed', async (_l, body) => {
+    respond(403, body);
+    await expect(getImportAvailability('c')).resolves.toEqual({
+      state: 'blocked',
+      reason: 'not_permitted',
+      message: IMPORT_NOT_PERMITTED_MESSAGE,
+    });
+    expect(IMPORT_NOT_PERMITTED_MESSAGE).toMatch(/permission/i);
+    expect(IMPORT_NOT_PERMITTED_MESSAGE).not.toMatch(/try again|temporarily/i);
   });
 });
 
