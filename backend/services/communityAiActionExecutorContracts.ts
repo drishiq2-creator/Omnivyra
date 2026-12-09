@@ -528,7 +528,7 @@ export const runApiExecution = async (action: CommunityAiAction): Promise<Execut
   if (!connector?.executeAction) {
     return { ok: false, status: 'failed', error: 'PLATFORM_NOT_SUPPORTED', execution_mode: 'api' };
   }
-  let tokenRow: { access_token?: string | null } | null = null;
+  let tokenRow: { access_token?: string | null; social_account_id?: string | null } | null = null;
   try {
     tokenRow = await getToken(
       action.tenant_id,
@@ -543,7 +543,7 @@ export const runApiExecution = async (action: CommunityAiAction): Promise<Execut
   }
   try {
     const response = await withTimeout(
-      connector.executeAction(action, tokenRow.access_token),
+      connector.executeAction(action, tokenRow.access_token, { socialAccountId: tokenRow.social_account_id ?? null }),
       EXECUTION_TIMEOUTS_MS.api,
       'API_EXECUTION',
     );

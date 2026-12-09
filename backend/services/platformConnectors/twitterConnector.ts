@@ -1,6 +1,6 @@
 import type { CommunityAiAction } from '../communityAiActionExecutor';
 import { connectorFailure, ProviderCallError, providerRequest, type PlatformConnector } from './baseConnector';
-import { xDmConversationIsOpen, xOrgHasDmWriteScope } from '../engagement/xEngagementIngestion';
+import { xDmSendGate, type XDmSendGate } from '../engagement/xEngagementIngestion';
 
 const TWITTER_API = 'https://api.twitter.com/2';
 
@@ -54,7 +54,7 @@ export function xDmConversationIdOf(action: CommunityAiAction): string | null {
   return null;
 }
 
-export const executeAction: PlatformConnector['executeAction'] = async (action, authToken) => {
+export const executeAction: PlatformConnector['executeAction'] = async (action, authToken, ctx) => {
   if (action.execution_mode && action.execution_mode !== 'api') {
     return { success: false, error: 'EXECUTION_MODE_NOT_ALLOWED' };
   }
@@ -126,19 +126,21 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
       }
       const conversationId = xDmConversationIdOf(action);
       if (!conversationId) return { success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' };
-      let open: boolean;
+      // G (c) N-4: scope and consent are checked for the account that OWNS this token. Unknown owner: refused.
+      const socialAccountId = typeof ctx?.socialAccountId === 'string' && ctx.socialAccountId ? ctx.socialAccountId : null;
+      if (!socialAccountId) return { success: false, error: 'DM_TOKEN_ACCOUNT_UNKNOWN' };
+      let gate: XDmSendGate;
       try {
-        // The connection must have GRANTED dm.write (accounts connected before 2026-12-08
-        // have not: they reconnect X to enable DMs). Never assumed.
-        if (!(await xOrgHasDmWriteScope(String(action.organization_id)))) {
-          return { success: false, error: 'X_DM_SCOPE_NOT_GRANTED: reconnect X to enable direct messages' };
-        }
-        open = await xDmConversationIsOpen(String(action.organization_id), conversationId);
+        // The account must have GRANTED dm.write (accounts connected before 2026-12-08 have not: they reconnect X to
+        // enable DMs), and the other person must have written to THIS account in this conversation. Never assumed.
+        gate = await xDmSendGate(socialAccountId, String(action.organization_id), conversationId);
       } catch {
         // Pre-send: nothing was attempted. Not "closed", not "open".
         return { success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' };
       }
-      if (!open) return { success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' };
+      if (gate === 'scope_not_granted') return { success: false, error: 'X_DM_SCOPE_NOT_GRANTED: reconnect X to enable direct messages' };
+      if (gate === 'account_not_eligible') return { success: false, error: 'DM_TOKEN_ACCOUNT_NOT_ELIGIBLE' };
+      if (gate !== 'open') return { success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' };
       const result = await requestJson(
         `${TWITTER_API}/dm_conversations/${encodeURIComponent(conversationId)}/messages`,
         {

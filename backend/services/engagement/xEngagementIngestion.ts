@@ -219,6 +219,8 @@ export async function ingestXDirectMessages(account: XAccount, token: string, fe
       organization_id: account.company_id,
     } as any);
     if (!threadId) continue;
+    // G (c) B-1: direction is decided from evidence ON the row (x_sender_id) and written IN the insert. No second
+    // write: a failed flip used to leave our own DM as 'incoming', which the consent check read as "they wrote to us".
     const outgoing = e.sender_id === account.platform_user_id;
     const id = await insertMessage({
       thread_id: threadId,
@@ -228,16 +230,11 @@ export async function ingestXDirectMessages(account: XAccount, token: string, fe
       platform_message_id: e.id,
       message_type: 'dm',
       content: typeof e.text === 'string' ? e.text : '',
-      raw_payload: { kind: 'dm', x_account_id: account.platform_user_id, x_org_id: account.company_id, dm_conversation_id: e.dm_conversation_id },
+      raw_payload: { kind: 'dm', x_account_id: account.platform_user_id, x_org_id: account.company_id, dm_conversation_id: e.dm_conversation_id, x_sender_id: e.sender_id },
       platform_created_at: typeof e.created_at === 'string' ? e.created_at : null,
+      direction: outgoing ? 'outgoing' : 'incoming',
     });
-    if (id) {
-      written += 1;
-      if (outgoing) {
-        // Our own sent DM (synchronised from X): canonical 'outgoing' direction.
-        await ownedDbTable('engagement_messages').update({ direction: 'outgoing' }).eq('id', id);
-      }
-    }
+    if (id) written += 1;
   }
   return written;
 }
@@ -361,42 +358,54 @@ export async function ingestXEngagement(opts: { fetchImpl?: FetchLike; now?: () 
   return summary;
 }
 
-/**
- * True when the company's connected X account granted dm.write. Throws on a read failure.
- * (The executor's X token comes from the connector store; the grant is recorded on the
- * social account.) Never assumes an ungranted scope.
- */
-export async function xOrgHasDmWriteScope(organizationId: string): Promise<boolean> {
-  const { data, error } = await supabase
-    .from('social_accounts')
-    .select('granted_scopes')
-    .in('platform', ['x', 'twitter'])
-    .eq('company_id', organizationId)
-    .eq('is_active', true);
-  if (error) throw new Error('social_accounts read failed');
-  return ((data ?? []) as Array<{ granted_scopes?: unknown }>).some((r) => xMissingScopes(r.granted_scopes, X_DM_WRITE_SCOPES).length === 0);
-}
+export type XDmSendGate = 'open' | 'closed' | 'scope_not_granted' | 'account_not_eligible';
 
 /**
- * True when this company has an X DM conversation in which the OTHER person wrote to
- * us (an incoming DM). Outgoing DMs are only ever sent into such a conversation.
- * Throws on a read failure (never "no conversation" by accident, never "open").
+ * May the X account that owns the executor's token send a DM into this conversation? (G (c) B-1 + N-4.)
+ *   - the account must be an active X account of THIS company and must have GRANTED dm.write (never assumed);
+ *   - the conversation is open only when a stored DM in it, ingested FOR THIS ACCOUNT, was SENT BY SOMEONE ELSE:
+ *     x_sender_id present and not any of the company's own X account ids. The row's direction column is NOT
+ *     consulted (a lost or failed direction write must never turn our own cold DM into consent). Rows stored before
+ *     x_sender_id existed do not count (fail closed until re-read).
+ * Throws on any read failure (never "closed" by accident, never "open").
  */
-export async function xDmConversationIsOpen(organizationId: string, dmConversationId: string): Promise<boolean> {
-  const { data: thread, error } = await ownedDbTable('engagement_threads')
+export async function xDmSendGate(socialAccountId: string, organizationId: string, dmConversationId: string): Promise<XDmSendGate> {
+  const { data: rows, error } = await supabase
+    .from('social_accounts')
+    .select('id, company_id, platform_user_id, is_active, granted_scopes')
+    .in('platform', ['x', 'twitter'])
+    .eq('company_id', organizationId);
+  if (error) throw new Error('social_accounts read failed');
+  const own = (rows ?? []) as Array<{ id?: unknown; company_id?: unknown; platform_user_id?: unknown; is_active?: unknown; granted_scopes?: unknown }>;
+  const sender = own.find((r) => r.id === socialAccountId);
+  if (!sender || sender.is_active === false || sender.company_id !== organizationId
+    || typeof sender.platform_user_id !== 'string' || !/^[0-9]{1,32}$/.test(sender.platform_user_id)) return 'account_not_eligible';
+  if (xMissingScopes(sender.granted_scopes, X_DM_WRITE_SCOPES).length > 0) return 'scope_not_granted';
+  // Every X id this company has ever connected (active or not) is "us".
+  const ownIds = [...new Set(own.map((r) => r.platform_user_id).filter((v): v is string => typeof v === 'string' && /^[0-9]{1,32}$/.test(v)))];
+
+  const { data: thread, error: tErr } = await ownedDbTable('engagement_threads')
     .select('id')
     .eq('platform', X_PLATFORM)
     .eq('platform_thread_id', xDmThreadKey(dmConversationId))
     .eq('organization_id', organizationId)
     .maybeSingle();
-  if (error) throw new Error('engagement_threads read failed');
-  if (!thread?.id) return false;
+  if (tErr) throw new Error('engagement_threads read failed');
+  if (!thread?.id) return 'closed';
   const { data: msgs, error: mErr } = await ownedDbTable('engagement_messages')
-    .select('id')
+    .select('id, raw_payload')
     .eq('thread_id', thread.id)
     .eq('message_type', 'dm')
-    .eq('direction', 'incoming')
+    .eq('raw_payload->>x_account_id', sender.platform_user_id)
+    .not('raw_payload->>x_sender_id', 'is', null)
+    .not('raw_payload->>x_sender_id', 'in', `(${ownIds.join(',')})`)
     .limit(1);
   if (mErr) throw new Error('engagement_messages read failed');
-  return Array.isArray(msgs) && msgs.length > 0;
+  if (!Array.isArray(msgs)) throw new Error('engagement_messages read: not a list');
+  // Re-check the evidence in code too (the filter is the first line, this is the second).
+  const counterpart = (msgs as Array<{ raw_payload?: { x_sender_id?: unknown } | null }>).some((m) => {
+    const sid = m.raw_payload?.x_sender_id;
+    return typeof sid === 'string' && /^[0-9]{1,32}$/.test(sid) && !ownIds.includes(sid);
+  });
+  return counterpart ? 'open' : 'closed';
 }

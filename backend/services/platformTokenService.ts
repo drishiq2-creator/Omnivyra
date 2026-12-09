@@ -176,6 +176,8 @@ export const getToken = async (
     tenant_id,
     organization_id,
     platform: normalized,
+    /** The social account that owns this token (G (c) N-4). */
+    social_account_id: accountId,
   };
 };
 

@@ -9,14 +9,16 @@ let mockCursor: Record<string, string | null> = {};
 let mockCursorReadFails = false;
 const mockUpdates: Array<{ table: string; patch: Row; id?: unknown }> = [];
 let mockThreadRow: Row | null = null;
-let mockIncomingDm = false;
+/** Stored DM rows the send gate reads (thread th1). Filters are EVALUATED (eq + not is null + not in). */
+let mockDmRows: Row[] = [];
 let mockThreadReadFails = false;
 let mockAccountRow: Row | null = null;
 
 function chain(table: string) {
-  const q: Row = { table, filters: {} as Row, patch: null as Row | null, mode: 'select' };
+  const q: Row = { table, filters: {} as Row, nots: [] as Array<[string, string, unknown]>, patch: null as Row | null, mode: 'select' };
   const b: any = {
-    select: () => b, in: () => b, not: () => b, order: () => b, limit: () => b,
+    select: () => b, in: () => b, order: () => b, limit: () => b,
+    not: (k: string, op: string, v: unknown) => { q.nots.push([k, op, v]); return b; },
     eq: (k: string, v: unknown) => { q.filters[k] = v; return b; },
     update: (p: Row) => { q.patch = p; q.mode = 'update'; return b; },
     maybeSingle: async () => {
@@ -26,9 +28,19 @@ function chain(table: string) {
     },
     then: (ok: any, ko: any) => {
       let r: any = { data: [], error: null };
-      if (table === 'social_accounts') r = { data: mockAccounts, error: null };
+      if (table === 'social_accounts') r = { data: q.filters.company_id ? mockAccounts.filter((a) => a.company_id === q.filters.company_id) : mockAccounts, error: null };
       else if (table === 'engagement_messages' && q.mode === 'update') { mockUpdates.push({ table, patch: q.patch!, id: q.filters.id }); r = { data: null, error: null }; }
-      else if (table === 'engagement_messages' && q.filters.thread_id) r = { data: mockIncomingDm ? [{ id: 'm1' }] : [], error: null };
+      else if (table === 'engagement_messages' && q.filters.thread_id) {
+        const field = (row: Row, k: string) => (k.startsWith('raw_payload->>') ? row.raw_payload?.[k.slice('raw_payload->>'.length)] : row[k]);
+        const rows = mockDmRows.filter((row) => Object.entries(q.filters).every(([k, v]) => field(row, k) === v)
+          && q.nots.every(([k, op, v]) => {
+            const val = field(row, k);
+            if (op === 'is' && v === null) return val !== null && val !== undefined;
+            if (op === 'in') return !String(v).replace(/^\(|\)$/g, '').split(',').includes(String(val));
+            throw new Error(`unmodelled filter ${op}`);
+          }));
+        r = { data: rows, error: null };
+      }
       else if (table === 'engagement_messages') {
         if (mockCursorReadFails) r = { data: null, error: { message: 'read failed' } };
         else {
@@ -88,7 +100,7 @@ beforeEach(() => {
   process.env = { ...saved };
   mockAccounts.splice(0, mockAccounts.length, ACC_A, ACC_B);
   mockCursor = {}; mockCursorReadFails = false; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
-  mockThreadRow = null; mockIncomingDm = false; mockThreadReadFails = false;
+  mockThreadRow = null; mockDmRows = []; mockThreadReadFails = false;
   mockTenantStatus = 'completed'; mockRunJob.mockClear();
   calls = [];
   __resetXIngestThrottle();
@@ -196,7 +208,14 @@ describe('direct messages', () => {
     const s = await ingestXEngagement({ fetchImpl: xFetch({ '/dm_events': { body: dmBody } }) as any });
     expect(s.dms).toBe(3);
     expect(mockThreads.every((t) => t.platform_thread_id === xDmThreadKey('777-1001') && t.organization_id === 'co-a')).toBe(true);
-    expect(mockUpdates).toEqual([{ table: 'engagement_messages', patch: { direction: 'outgoing' }, id: 'msg-903' }]);
+  });
+
+  it('CRITICAL (G c B-1): direction and x_sender_id are written IN the insert; no second (fallible) direction write', async () => {
+    await ingestXEngagement({ fetchImpl: xFetch({ '/dm_events': { body: dmBody } }) as any });
+    expect(mockMessages.map((m) => [m.platform_message_id, m.direction, m.raw_payload.x_sender_id])).toEqual([
+      ['903', 'outgoing', '1001'], ['902', 'incoming', '777'], ['901', 'incoming', '777'],
+    ]);
+    expect(mockUpdates).toEqual([]);
   });
 
   it('stops at the newest stored DM (no re-insert of known events)', async () => {
@@ -224,6 +243,9 @@ describe('direct messages', () => {
 
 describe('DM reply: only into an existing conversation the other person started', () => {
   const action = (over: Record<string, unknown> = {}) => ({ id: 'a1', tenant_id: 't', organization_id: 'co-a', platform: 'x', action_type: 'dm', target_id: '777-1001', suggested_text: 'Happy to help', ...over }) as any;
+  const OWNER = { socialAccountId: 'sa-a' };
+  const dmRow = (sender: string | undefined, direction: string, xAccount = '1001') => ({ id: `m-${sender}-${direction}`, thread_id: 'th1', message_type: 'dm', direction, raw_payload: { kind: 'dm', x_account_id: xAccount, ...(sender === undefined ? {} : { x_sender_id: sender }) } });
+  const COUNTERPART = dmRow('777', 'incoming');
   let fetchSpy: jest.SpyInstance;
   beforeEach(() => {
     fetchSpy = jest.spyOn(global as any, 'fetch').mockImplementation(async () => ({ ok: true, status: 201, headers: new Map([['content-type', 'application/json']]), json: async () => ({ data: { dm_conversation_id: '777-1001', dm_event_id: '9001' } }), text: async () => JSON.stringify({ data: { dm_conversation_id: '777-1001', dm_event_id: '9001' } }) }) as any);
@@ -237,23 +259,23 @@ describe('DM reply: only into an existing conversation the other person started'
   });
 
   it('CRITICAL: no incoming DM from them → refused, nothing sent', async () => {
-    mockThreadRow = { id: 'th1' }; mockIncomingDm = false;
-    const r = await executeAction(action(), 'tok');
+    mockThreadRow = { id: 'th1' }; mockDmRows = [];
+    const r = await executeAction(action(), 'tok', OWNER);
     expect(r).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it('CRITICAL: an unknown conversation, or a bare user id, is refused; nothing sent', async () => {
     mockThreadRow = null;
-    expect(await executeAction(action(), 'tok')).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
-    expect(await executeAction(action({ target_id: '777' }), 'tok')).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(await executeAction(action(), 'tok', OWNER)).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(await executeAction(action({ target_id: '777' }), 'tok', OWNER)).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it('CRITICAL: a connection without dm.write is refused with "reconnect X", nothing sent', async () => {
     mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, granted_scopes: ['tweet.read', 'tweet.write', 'users.read'] });
-    mockThreadRow = { id: 'th1' }; mockIncomingDm = true;
-    const r = await executeAction(action(), 'tok');
+    mockThreadRow = { id: 'th1' }; mockDmRows = [COUNTERPART];
+    const r = await executeAction(action(), 'tok', OWNER);
     expect(r.success).toBe(false);
     expect(String(r.error)).toMatch(/^X_DM_SCOPE_NOT_GRANTED/);
     expect(fetchSpy).not.toHaveBeenCalled();
@@ -261,15 +283,59 @@ describe('DM reply: only into an existing conversation the other person started'
 
   it('a failed conversation check is a pre-send refusal (never "open")', async () => {
     mockThreadReadFails = true;
-    expect(await executeAction(action(), 'tok')).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
+    expect(await executeAction(action(), 'tok', OWNER)).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('CONTROL: an open conversation sends into THAT conversation and returns the DM event id', async () => {
-    mockThreadRow = { id: 'th1' }; mockIncomingDm = true;
-    const r = await executeAction(action(), 'tok');
+  it('CONTROL: an open conversation (a counterpart DM) sends into THAT conversation and returns the DM event id', async () => {
+    mockThreadRow = { id: 'th1' }; mockDmRows = [COUNTERPART];
+    const r = await executeAction(action(), 'tok', OWNER);
     expect(r).toMatchObject({ success: true, platform_id: '9001' });
     expect(String(fetchSpy.mock.calls[0][0])).toBe('https://api.twitter.com/2/dm_conversations/777-1001/messages');
+  });
+
+  // ── G (c) B-1: consent is decided from the SENDER on the row, never from the direction column ──
+  it('CRITICAL: our own DM left as direction incoming (a failed/lost flip) does NOT open the conversation; nothing sent', async () => {
+    mockThreadRow = { id: 'th1' }; mockDmRows = [dmRow('1001', 'incoming')];
+    expect(await executeAction(action(), 'tok', OWNER)).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('CRITICAL: a DM from ANOTHER of the company\'s own X accounts is not consent; nothing sent', async () => {
+    mockAccounts.splice(0, mockAccounts.length, ACC_A, { ...ACC_A, id: 'sa-a2', platform_user_id: '1003', is_active: false });
+    mockThreadRow = { id: 'th1' }; mockDmRows = [dmRow('1003', 'incoming')];
+    expect(await executeAction(action(), 'tok', OWNER)).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('CRITICAL: an own-sent-only thread stays closed; nothing sent', async () => {
+    mockThreadRow = { id: 'th1' }; mockDmRows = [dmRow('1001', 'outgoing'), dmRow('1001', 'outgoing')];
+    expect(await executeAction(action(), 'tok', OWNER)).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('CRITICAL: a row stored before x_sender_id existed (no sender evidence) never opens; nothing sent', async () => {
+    mockThreadRow = { id: 'th1' }; mockDmRows = [dmRow(undefined, 'incoming')];
+    expect(await executeAction(action(), 'tok', OWNER)).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  // ── G (c) N-4: scope and consent belong to the account that OWNS the token ──
+  it('CRITICAL: the token-owning account lacks dm.write while ANOTHER company account has it → refused; nothing sent', async () => {
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, granted_scopes: ['tweet.read', 'users.read'] }, { ...ACC_A, id: 'sa-a2', platform_user_id: '1003' });
+    mockThreadRow = { id: 'th1' }; mockDmRows = [COUNTERPART];
+    const r = await executeAction(action(), 'tok', OWNER);
+    expect(String(r.error)).toMatch(/^X_DM_SCOPE_NOT_GRANTED/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('CRITICAL: a counterpart DM ingested for ANOTHER company account does not open it for this token; nothing sent', async () => {
+    mockAccounts.splice(0, mockAccounts.length, ACC_A, { ...ACC_A, id: 'sa-a2', platform_user_id: '1003' });
+    mockThreadRow = { id: 'th1' }; mockDmRows = [dmRow('777', 'incoming', '1003')];
+    expect(await executeAction(action(), 'tok', OWNER)).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('an unknown token owner, or an account of another company, is refused pre-send', async () => {
+    mockThreadRow = { id: 'th1' }; mockDmRows = [COUNTERPART];
+    expect(await executeAction(action(), 'tok')).toMatchObject({ success: false, error: 'DM_TOKEN_ACCOUNT_UNKNOWN' });
+    expect(await executeAction(action(), 'tok', { socialAccountId: 'sa-b' })).toMatchObject({ success: false, error: 'DM_TOKEN_ACCOUNT_NOT_ELIGIBLE' });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 
