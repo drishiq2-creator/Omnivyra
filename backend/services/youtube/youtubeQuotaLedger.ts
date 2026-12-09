@@ -121,6 +121,26 @@ export interface YouTubeQuotaDeps {
   redis: () => Pick<IORedis, 'eval' | 'set'>;
   now: () => Date;
   env: Record<string, string | undefined>;
+  /** Max wait for one ledger command (G N1). Default LEDGER_COMMAND_TIMEOUT_MS. */
+  timeoutMs?: number;
+}
+
+/**
+ * G on 302ba0790 N1: the shared BullMQ client has maxRetriesPerRequest null, no command timeout and an offline queue,
+ * so with Redis down a ledger command QUEUES FOREVER and 'quota_unknown' (fail closed) was unreachable: the caller hung.
+ * Every ledger command is raced against this timeout; a timeout is 'quota_unknown' (the request is NOT made). A command
+ * that later runs anyway can only over-count (conservative: it never admits a request).
+ */
+export const LEDGER_COMMAND_TIMEOUT_MS = 2000;
+
+class LedgerTimeoutError extends Error {
+  constructor() { super('youtube quota ledger command timed out'); this.name = 'LedgerTimeoutError'; }
+}
+
+function withLedgerTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new LedgerTimeoutError()), ms); });
+  return Promise.race([p, timeout]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
 function defaultDeps(): YouTubeQuotaDeps {
@@ -143,10 +163,10 @@ export async function debitYouTubeIntelligence(units: number, deps: YouTubeQuota
   const limits = youtubeQuotaLimits(deps.env);
   let result: unknown;
   try {
-    result = await deps.redis().eval(
+    result = await withLedgerTimeout(Promise.resolve(deps.redis().eval(
       DEBIT_INTELLIGENCE_SCRIPT, 4, keys.total, keys.read, keys.intelligence, keys.exhausted,
       String(units), String(limits.daily), String(limits.readPool), String(limits.intelligenceCap), String(KEY_TTL_SECONDS),
-    );
+    )), deps.timeoutMs ?? LEDGER_COMMAND_TIMEOUT_MS);
   } catch {
     throw new YouTubeQuotaRefusedError('quota_unknown', 'intelligence', units);
   }
@@ -158,7 +178,9 @@ export async function debitYouTubeIntelligence(units: number, deps: YouTubeQuota
 /** Google answered quotaExceeded: stop further reads for the rest of the Pacific day. Best-effort. */
 export async function markYouTubeQuotaExhausted(deps: YouTubeQuotaDeps = defaultDeps()): Promise<void> {
   const keys = youtubeQuotaKeys(pacificQuotaDate(deps.now()));
-  try { await deps.redis().set(keys.exhausted, '1', 'EX', KEY_TTL_SECONDS); } catch { /* reads still fail closed on the next debit if Redis is down */ }
+  try {
+    await withLedgerTimeout(Promise.resolve(deps.redis().set(keys.exhausted, '1', 'EX', KEY_TTL_SECONDS)), deps.timeoutMs ?? LEDGER_COMMAND_TIMEOUT_MS);
+  } catch { /* reads still fail closed on the next debit if Redis is down (and that debit now times out to quota_unknown) */ }
 }
 
 /** True when a YouTube error response body is a daily-quota refusal (reason quotaExceeded / dailyLimitExceeded). */

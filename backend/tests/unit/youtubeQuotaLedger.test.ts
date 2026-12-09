@@ -109,3 +109,20 @@ describe('owner 2026-12-09: YouTube trend sources are called less often (result 
     expect(src).not.toMatch(/setCachedResponse\(cacheKey, loopResult\.payload, DEFAULT_CACHE_TTL_MS\)/);
   });
 });
+
+describe('G N1: a ledger command that never answers fails CLOSED (quota_unknown), it does not hang', () => {
+  const { debitYouTubeIntelligence, markYouTubeQuotaExhausted, YouTubeQuotaRefusedError } = require('../../services/youtube/youtubeQuotaLedger');
+  const hangingRedis = { eval: () => new Promise(() => undefined), set: () => new Promise(() => undefined) };
+  const deps = { redis: () => hangingRedis, now: () => new Date('2026-12-10T12:00:00Z'), env: {}, timeoutMs: 50 };
+  it('CRITICAL: an eval that never resolves -> YouTubeQuotaRefusedError quota_unknown within the timeout', async () => {
+    const started = Date.now();
+    await expect(debitYouTubeIntelligence(100, deps)).rejects.toMatchObject({ reason: 'quota_unknown' });
+    expect(Date.now() - started).toBeLessThan(1000);
+    await expect(debitYouTubeIntelligence(100, deps)).rejects.toBeInstanceOf(YouTubeQuotaRefusedError);
+  });
+  it('markYouTubeQuotaExhausted with a hanging client returns (best effort) within the timeout', async () => {
+    const started = Date.now();
+    await expect(markYouTubeQuotaExhausted(deps)).resolves.toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+});
