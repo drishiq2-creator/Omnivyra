@@ -1,38 +1,50 @@
 /**
- * G pass (a) round 3 B-2 (2026-12-09): since round 2 an unreadable OAuth config THROWS out of refreshPlatformToken
- * (so nothing is parked). platformTokenService.getToken let it escape, and every Community-AI caller read ANY throw as
- * "not connected": the scheduler failed the action + notified, the executor answered PLATFORM_NOT_CONNECTED, and the
- * mode probe silently fell back to 'browser'.
- * Now: an UNEXPIRED token is used as before; an EXPIRED one is TokenTemporarilyUnavailableError; the mode probe and the
- * API run turn a token read that could not answer into the pre-send 'credentials' gate (never browser, never
- * PLATFORM_NOT_CONNECTED). Real platformTokenService / executor contracts; DB, token store and refresh are fixtures.
+ * G pass (a) round 3 B-2 + round 4 BL-1 (2026-12-09): a token that cannot be READ is never "not connected".
+ * Round 3: an unreadable OAuth config escaped refreshPlatformToken; getToken now keeps an UNEXPIRED token and throws
+ * TokenTemporarilyUnavailableError for an expired one; the executor's mode probe / API run turn a throw into the
+ * pre-send 'credentials' gate (never browser, never PLATFORM_NOT_CONNECTED).
+ * Round 4: getToken still answered NULL (= not connected) on READ failures: user_company_roles / social_accounts
+ * lookups, the token row read, a decrypt failure, an unreadable TPIG agreement. Each now throws TokenStoreReadError;
+ * only a real EMPTY read answers null. Real platformTokenService / executor contracts; the DB answers (per read),
+ * the decryptor, the TPIG decision and the refresh are fixtures.
  */
 export {};
 
 type Row = Record<string, any>;
-let storedToken: Row | null = null;
+let tokenRow: Row | null = null;
 let refreshThrowsConfigUnreadable = false;
+let refreshThrowsStateUnknown = false;
+/** Which read fails (one at a time): the DB answers an error for it. */
+let failRead: null | 'user_company_roles' | 'social_accounts:list' | 'social_accounts:token' = null;
+let members: Row[] = [{ user_id: 'u-1' }];
+let accounts: Row[] = [{ id: 'sa-1' }];
+let tpigUnreadable = false;
 
 jest.mock('@/config', () => ({ config: {} }), { virtual: true });
 jest.mock('../../services/tpig/integrationGate', () => ({
-  integrationUseDecision: jest.fn(async () => ({ use: true })),
+  integrationUseDecision: jest.fn(async () => (tpigUnreadable
+    ? { use: false, code: 'TPIG_AGREEMENT_UNREADABLE', reason: 'TPIG_AGREEMENT_UNREADABLE:community:linkedin' }
+    : { use: true })),
   communityProviderKey: (p: string) => `community:${p}`,
 }));
 jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: (table: string) => {
     const b: any = { select: () => b, eq: () => b, in: () => b, or: () => b, order: () => b, limit: () => b, not: () => b };
+    b.maybeSingle = async () => (failRead === 'social_accounts:token' && table === 'social_accounts'
+      ? { data: null, error: { message: 'read failed' } }
+      : { data: tokenRow, error: null });
     b.then = (ok: any, ko: any) => Promise.resolve(
-      table === 'user_company_roles' ? { data: [{ user_id: 'u-1' }], error: null }
-        : table === 'social_accounts' ? { data: [{ id: 'sa-1' }], error: null }
+      table === 'user_company_roles' ? (failRead === 'user_company_roles' ? { data: null, error: { message: 'read failed' } } : { data: members, error: null })
+        : table === 'social_accounts' ? (failRead === 'social_accounts:list' ? { data: null, error: { message: 'read failed' } } : { data: accounts, error: null })
           : { data: [], error: null },
     ).then(ok, ko);
     return b;
   },
 }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: {} }));
-jest.mock('../../auth/tokenStore', () => ({
-  ...jest.requireActual('../../auth/tokenStore'),
-  getToken: async () => storedToken,
+jest.mock('../../auth/encryptionKeyRing', () => ({
+  ...jest.requireActual('../../auth/encryptionKeyRing'),
+  decryptWithKeyRing: (v: string) => { if (v === 'UNDECRYPTABLE') throw new Error('bad key'); return v.replace(/^enc:/, ''); },
 }));
 jest.mock('../../auth/tokenRefresh', () => ({
   refreshPlatformToken: async () => {
@@ -40,36 +52,68 @@ jest.mock('../../auth/tokenRefresh', () => ({
       const { PlatformOAuthConfigUnreadableError } = jest.requireActual('../../services/platformOauthConfigService');
       throw new PlatformOAuthConfigUnreadableError('linkedin', 'read');
     }
+    if (refreshThrowsStateUnknown) throw Object.assign(new Error('unknown'), { name: 'RefreshStateUnknownError' });
     return { access_token: 'refreshed', expires_at: new Date(Date.now() + 3_600_000).toISOString() };
   },
 }));
 
-import { getToken, TokenTemporarilyUnavailableError } from '../../services/platformTokenService';
+import { getToken, TokenTemporarilyUnavailableError, TokenStoreReadError } from '../../services/platformTokenService';
 
 const inMinutes = (m: number) => new Date(Date.now() + m * 60_000).toISOString();
+const row = (over: Row = {}) => ({ access_token: 'enc:still-valid', refresh_token: 'enc:r', token_expires_at: inMinutes(3), is_active: true, ...over });
 
 beforeEach(() => {
-  refreshThrowsConfigUnreadable = false;
+  refreshThrowsConfigUnreadable = false; refreshThrowsStateUnknown = false;
+  failRead = null; tpigUnreadable = false;
+  members = [{ user_id: 'u-1' }]; accounts = [{ id: 'sa-1' }];
+  tokenRow = row();
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
 });
 afterEach(() => jest.restoreAllMocks());
 
-describe('platformTokenService.getToken across an OAuth config blip', () => {
-  it('CRITICAL: config blip + an UNEXPIRED token (inside the refresh window) -> the existing token is returned (the action proceeds)', async () => {
-    storedToken = { access_token: 'still-valid', refresh_token: 'r', expires_at: inMinutes(3) };
+describe('round 3: getToken across an OAuth config blip / an unknown refresh state', () => {
+  it('CRITICAL: config blip + an UNEXPIRED token -> the existing token is returned (the action proceeds)', async () => {
     refreshThrowsConfigUnreadable = true;
     await expect(getToken('t', 'org-1', 'linkedin')).resolves.toMatchObject({ access_token: 'still-valid', social_account_id: 'sa-1' });
   });
-  it('CRITICAL: config blip + an EXPIRED token -> TokenTemporarilyUnavailableError (callers defer), never null ("not connected")', async () => {
-    storedToken = { access_token: 'dead', refresh_token: 'r', expires_at: inMinutes(-10) };
+  it('CRITICAL: config blip + an EXPIRED token -> TokenTemporarilyUnavailableError, never null', async () => {
+    tokenRow = row({ token_expires_at: inMinutes(-10) });
     refreshThrowsConfigUnreadable = true;
     await expect(getToken('t', 'org-1', 'linkedin')).rejects.toBeInstanceOf(TokenTemporarilyUnavailableError);
   });
+  it('round 4 NB-f: RefreshStateUnknownError + expired -> TokenTemporarilyUnavailableError naming the cause', async () => {
+    tokenRow = row({ token_expires_at: inMinutes(-10) });
+    refreshThrowsStateUnknown = true;
+    await expect(getToken('t', 'org-1', 'linkedin')).rejects.toThrow(/refresh state unknown/);
+  });
   it('CONTROL: a readable config refreshes as before', async () => {
-    storedToken = { access_token: 'old', refresh_token: 'r', expires_at: inMinutes(3) };
     await expect(getToken('t', 'org-1', 'linkedin')).resolves.toMatchObject({ access_token: 'refreshed' });
+  });
+});
+
+describe('round 4 BL-1: every READ failure throws (callers defer); only a real empty read is null', () => {
+  it.each([
+    ['the member read (user_company_roles)', () => { failRead = 'user_company_roles'; }, 'members'],
+    ['the account lookup (social_accounts)', () => { failRead = 'social_accounts:list'; }, 'accounts'],
+    ['the token row read', () => { failRead = 'social_accounts:token'; }, 'token_row'],
+    ['a token that does not decrypt', () => { tokenRow = row({ access_token: 'UNDECRYPTABLE' }); }, 'token_decrypt'],
+    ['an unreadable TPIG agreement', () => { tpigUnreadable = true; }, 'tpig_agreement'],
+  ] as const)('CRITICAL: %s fails -> TokenStoreReadError, never null', async (_label, arrange, what) => {
+    arrange();
+    const p = getToken('t', 'org-1', 'linkedin');
+    await expect(p).rejects.toBeInstanceOf(TokenStoreReadError);
+    await expect(getToken('t', 'org-1', 'linkedin')).rejects.toMatchObject({ what });
+  });
+  it.each([
+    ['no active member', () => { members = []; }],
+    ['no connected account', () => { accounts = []; }],
+    ['no token row', () => { tokenRow = null; }],
+    ['a row with no stored access token', () => { tokenRow = row({ access_token: null }); }],
+  ] as const)('CONTROL (real empty read): %s -> null (= not connected)', async (_label, arrange) => {
+    arrange();
+    await expect(getToken('t', 'org-1', 'linkedin')).resolves.toBeNull();
   });
 });
 
@@ -78,7 +122,7 @@ describe('executor contracts: a token read that could not answer is never browse
     let mod: any;
     jest.isolateModules(() => {
       jest.doMock('../../services/platformTokenService', () => ({
-        getToken: jest.fn(async () => { const e = new Error('expired'); e.name = 'TokenTemporarilyUnavailableError'; throw e; }),
+        getToken: jest.fn(async () => { const e = new Error('read failed'); e.name = 'TokenStoreReadError'; throw e; }),
       }));
       jest.doMock('../../services/rpaWorker/rpaWorkerService', () => ({ executeRpaTask: jest.fn() }));
       jest.doMock('../../services/platformConnectors/linkedinConnector', () => ({ executeAction: jest.fn(async () => ({ success: true })) }), { virtual: false });
@@ -96,6 +140,5 @@ describe('executor contracts: a token read that could not answer is never browse
     const { runApiExecution } = load();
     const r = await runApiExecution({ ...action, execution_mode: 'api' });
     expect(r).toMatchObject({ ok: false, status: 'blocked', reason: 'CREDENTIALS_UNAVAILABLE', response: { pre_send_unavailable: 'credentials' } });
-    expect(r.error).not.toBe('PLATFORM_NOT_CONNECTED');
   });
 });

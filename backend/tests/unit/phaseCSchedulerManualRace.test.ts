@@ -456,3 +456,37 @@ describe('round 3 B-2: the scheduler defers on an unreadable token, never fails 
     expect(db.actions[0].status).toBe('failed');
   });
 });
+
+describe('round 4 NB-c: deferral is only for KNOWN transient token-path errors, and it is bounded', () => {
+  const { getToken } = require('../../services/platformTokenService');
+  const { notifyCommunityAi } = require('../../services/communityAiNotificationService');
+  const { SCHEDULER_MAX_CREDENTIALS_DEFERRALS, SCHEDULER_MAX_PRE_SEND_FAILURES } = require('../../services/communityAiScheduler');
+  beforeEach(() => {
+    db.actions = [{ ...row(), execution_mode: 'api' }];
+    (notifyCommunityAi as jest.Mock).mockClear();
+  });
+  afterEach(() => { (getToken as jest.Mock).mockImplementation(async () => null); });
+
+  it('a known transient error records the deferral count on the row (visible), the row stays approved', async () => {
+    (getToken as jest.Mock).mockImplementation(async () => { throw Object.assign(new Error('x'), { name: 'TokenStoreReadError' }); });
+    await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: null });
+    expect(db.actions[0].execution_result).toMatchObject({ scheduler_credentials_deferrals: 2, last_credentials_cause: 'TokenStoreReadError' });
+  });
+  it('CRITICAL: past SCHEDULER_MAX_CREDENTIALS_DEFERRALS it is SURFACED (failed CREDENTIALS_UNAVAILABLE_EXHAUSTED + notify), never deferred forever', async () => {
+    (getToken as jest.Mock).mockImplementation(async () => { throw Object.assign(new Error('x'), { name: 'TokenTemporarilyUnavailableError' }); });
+    db.actions[0].execution_result = { scheduler_credentials_deferrals: SCHEDULER_MAX_CREDENTIALS_DEFERRALS - 1 };
+    await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    expect(db.actions[0].status).toBe('failed');
+    expect(JSON.stringify(db.actions[0])).toContain('CREDENTIALS_UNAVAILABLE_EXHAUSTED');
+    expect(notifyCommunityAi).toHaveBeenCalled();
+  });
+  it('CRITICAL: an UNKNOWN error (a bug, e.g. TypeError) is NOT deferred: it takes the bounded pre-send failure path', async () => {
+    (getToken as jest.Mock).mockImplementation(async () => { throw new TypeError('cannot read x of undefined'); });
+    db.actions[0].execution_result = { scheduler_pre_send_failures: SCHEDULER_MAX_PRE_SEND_FAILURES - 1 };
+    await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    expect(db.actions[0].status).toBe('failed');
+    expect(JSON.stringify(db.actions[0])).toContain('SCHEDULER_PRE_SEND_FAILURES_EXHAUSTED');
+  });
+});

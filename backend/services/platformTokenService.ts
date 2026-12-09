@@ -16,7 +16,8 @@ import { ownedDbTable } from '../db/writeOwner';
  */
 
 import { supabase } from '../db/supabaseClient';
-import { getToken as getTokenFromStore, isTokenExpiringSoon } from '../auth/tokenStore';
+import { isTokenExpiringSoon, type TokenObject } from '../auth/tokenStore';
+import { decryptWithKeyRing } from '../auth/encryptionKeyRing';
 import { refreshPlatformToken } from '../auth/tokenRefresh';
 import { PlatformOAuthConfigUnreadableError } from './platformOauthConfigService';
 
@@ -27,9 +28,49 @@ import { PlatformOAuthConfigUnreadableError } from './platformOauthConfigService
  */
 export class TokenTemporarilyUnavailableError extends Error {
   readonly code = 'TOKEN_TEMPORARILY_UNAVAILABLE';
-  constructor(platform: string) {
-    super(`${platform} token temporarily unavailable (OAuth config unreadable)`);
+  /** Round 4 NB-e: the message names the actual cause. */
+  constructor(platform: string, cause: 'oauth_config_unreadable' | 'refresh_state_unknown' = 'oauth_config_unreadable') {
+    super(`${platform} token expired and could not be refreshed (${cause === 'refresh_state_unknown' ? 'refresh state unknown' : 'OAuth config unreadable'})`);
     this.name = 'TokenTemporarilyUnavailableError';
+  }
+}
+
+/**
+ * G pass (a) round 4 BL-1: a READ in the token path failed (user_company_roles / social_accounts read error, a
+ * token that does not decrypt, an unreadable TPIG agreement). It is NOT "no token": callers DEFER. Only a real empty
+ * read (no member, no account, no stored access token) answers null = not connected.
+ */
+export class TokenStoreReadError extends Error {
+  readonly code = 'TOKEN_STORE_UNREADABLE';
+  constructor(readonly what: 'members' | 'accounts' | 'token_row' | 'token_decrypt' | 'tpig_agreement') {
+    super(`token path read failed: ${what}`);
+    this.name = 'TokenStoreReadError';
+  }
+}
+
+export { isTransientTokenPathError } from './tokenPathErrors';
+
+/**
+ * Round 4 BL-1: this module's own token read (tokenStore.getToken is shared and answers null on a read OR decrypt
+ * failure). null ONLY for no row / no stored access token; a read error or a decrypt failure THROWS.
+ */
+async function readConnectorToken(accountId: string): Promise<TokenObject | null> {
+  const { data, error } = await ownedDbTable('social_accounts')
+    .select('access_token, refresh_token, token_expires_at, is_active')
+    .eq('id', accountId)
+    .maybeSingle();
+  if (error) throw new TokenStoreReadError('token_row');
+  if (!data || !data.access_token) return null;
+  try {
+    return {
+      access_token: decryptWithKeyRing(data.access_token),
+      refresh_token: data.refresh_token ? decryptWithKeyRing(data.refresh_token) : undefined,
+      expires_at: data.token_expires_at || undefined,
+      token_type: 'Bearer',
+      is_active: data.is_active !== false,
+    };
+  } catch {
+    throw new TokenStoreReadError('token_decrypt');
   }
 }
 import { normalizePlatform } from '../constants/platforms';
@@ -63,14 +104,16 @@ async function resolveSocialAccountIdForOrg(
 ): Promise<string | null> {
   const platformsToMatch = PLATFORM_ALIASES[platform] ?? [platform];
 
-  const { data: roleRows } = await ownedDbTable('user_company_roles')
+  const { data: roleRows, error: rolesError } = await ownedDbTable('user_company_roles')
     .select('user_id')
     .eq('company_id', organizationId)
     .eq('status', 'active');
+  // Round 4 BL-1: a failed read is not "no member" / "no account".
+  if (rolesError) throw new TokenStoreReadError('members');
   const userIds = (roleRows ?? []).map((r: { user_id: string }) => r.user_id).filter(Boolean);
   if (userIds.length === 0) return null;
 
-  const { data: rows } = await ownedDbTable('social_accounts')
+  const { data: rows, error: rowsError } = await ownedDbTable('social_accounts')
     .select('id')
     .in('user_id', userIds)
     .eq('is_active', true)
@@ -78,6 +121,7 @@ async function resolveSocialAccountIdForOrg(
     .or(`company_id.eq.${organizationId},company_id.is.null`)
     .order('updated_at', { ascending: false })
     .limit(1);
+  if (rowsError) throw new TokenStoreReadError('accounts');
 
   return (rows ?? [])[0]?.id ?? null;
 }
@@ -167,13 +211,15 @@ export const getToken = async (
   const tpigUse = await integrationUseDecision({ organizationId: organization_id, providerKey: communityProviderKey(normalized) ?? '' });
   if (tpigUse.use === false) {
     console.warn('[platformTokenService] connector token withheld', { platform: normalized, reason: tpigUse.reason });
+    // Round 4 BL-1: an UNREADABLE agreement is not a refusal (callers defer); a refusal stays "no token".
+    if (tpigUse.code === 'TPIG_AGREEMENT_UNREADABLE') throw new TokenStoreReadError('tpig_agreement');
     return null;
   }
 
   const accountId = await resolveSocialAccountIdForOrg(organization_id, normalized);
   if (!accountId) return null;
 
-  let tokenObj = await getTokenFromStore(accountId);
+  let tokenObj = await readConnectorToken(accountId);
   if (!tokenObj?.access_token) return null;
 
   if (isTokenExpiringSoon(tokenObj, 5)) {
@@ -185,10 +231,13 @@ export const getToken = async (
       // that must not become "not connected": a still-unexpired token is used as before (the parent behaviour); an
       // EXPIRED one is temporarily unavailable (callers defer). Any other error propagates (callers defer on a throw).
       // Round 3 N2: an X refresh whose state is unknown (RefreshStateUnknownError) is treated the same way.
-      if (!(err instanceof PlatformOAuthConfigUnreadableError) && (err as { name?: unknown } | null)?.name !== 'RefreshStateUnknownError') throw err;
+      const stateUnknown = (err as { name?: unknown } | null)?.name === 'RefreshStateUnknownError';
+      if (!(err instanceof PlatformOAuthConfigUnreadableError) && !stateUnknown) throw err;
+      const cause = stateUnknown ? 'refresh_state_unknown' : 'oauth_config_unreadable';
       const expiresMs = tokenObj.expires_at ? Date.parse(String(tokenObj.expires_at)) : NaN;
-      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) throw new TokenTemporarilyUnavailableError(normalized);
-      console.warn('[platformTokenService] refresh skipped: OAuth config unreadable; using the unexpired token', { platform: normalized });
+      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) throw new TokenTemporarilyUnavailableError(normalized, cause);
+      // Round 4 NB-e: the log names the actual cause.
+      console.warn('[platformTokenService] refresh skipped; using the unexpired token', { platform: normalized, cause });
     }
     if (refreshed?.access_token) {
       tokenObj = refreshed;

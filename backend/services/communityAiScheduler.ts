@@ -8,6 +8,7 @@ import { persistExecutionResult } from './communityAiActionExecutor';
 import { getPlaybookById } from './playbooks/playbookService';
 import { validateActionAgainstPlaybook } from './playbooks/playbookValidator';
 import { getToken } from './platformTokenService';
+import { isTransientTokenPathError } from './tokenPathErrors';
 import { resolveCommunityAiPlatformPolicy, decideCommunityAiAutomatedTick } from './communityAiPlatformPolicyService';
 import { canExecuteAction } from './executionGuardrailService';
 import { ownedDbTable } from '../db/writeOwner';
@@ -99,6 +100,12 @@ export { SCHEDULER_LEASE_HOLDER };
  * terminal write resets it.
  */
 export const SCHEDULER_MAX_PRE_SEND_FAILURES = 5;
+/**
+ * G pass (a) round 4 NB-c: consecutive ticks a row may be DEFERRED because its platform token could not be read (a
+ * known transient error). Past this the row is surfaced (terminal, user-retryable CREDENTIALS_UNAVAILABLE_EXHAUSTED,
+ * notified; nothing was ever sent) instead of deferring forever unseen.
+ */
+export const SCHEDULER_MAX_CREDENTIALS_DEFERRALS = 36;
 
 type ExecutorResult = Awaited<ReturnType<typeof executeAction>>;
 
@@ -296,18 +303,50 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       continue;
     }
 
+    /**
+     * Round 4 NB-c: a token-path failure. A known transient error is DEFERRED (lease released, count recorded on the row)
+     * and, after SCHEDULER_MAX_CREDENTIALS_DEFERRALS consecutive ticks, surfaced (terminal user-retryable failure,
+     * notified). An unknown error (a bug) takes the existing bounded pre-send failure path.
+     */
+    const deferOnTokenPath = async (err: unknown, where: 'precheck' | 'executor') => {
+      notStarted += 1;
+      const prior = action.execution_result && typeof action.execution_result === 'object' ? action.execution_result : {};
+      const name = err instanceof Error ? err.name : 'unknown';
+      if (isTransientTokenPathError(err)) {
+        const count = (Number(prior.scheduler_credentials_deferrals) || 0) + 1;
+        console.warn('COMMUNITY_AI_SCHEDULER_CREDENTIALS_DEFERRED', action.id, { where, cause: name, consecutive: count });
+        if (count >= SCHEDULER_MAX_CREDENTIALS_DEFERRALS) {
+          await refuse(
+            { ...failure('CREDENTIALS_UNAVAILABLE_EXHAUSTED'), response: { source: 'scheduler', scheduler_credentials_deferrals: count, last_cause: name, sent: false } },
+            { event: true, notify: true },
+          );
+          return;
+        }
+        await releaseLeaseIfOurs(ownedDbTable, { ...leaseRef, extra: { execution_result: { ...prior, scheduler_credentials_deferrals: count, last_credentials_cause: name, source: 'scheduler' } } });
+        return;
+      }
+      const count = (Number(prior.scheduler_pre_send_failures) || 0) + 1;
+      console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, { consecutive: count, message: `token path: ${name}` });
+      if (count >= SCHEDULER_MAX_PRE_SEND_FAILURES) {
+        await refuse(
+          { ...failure('SCHEDULER_PRE_SEND_FAILURES_EXHAUSTED'), response: { source: 'scheduler', scheduler_pre_send_failures: count, last_error: `token path: ${name}` } },
+          { event: true, notify: true },
+        );
+        return;
+      }
+      await releaseLeaseIfOurs(ownedDbTable, { ...leaseRef, extra: { execution_result: { ...prior, scheduler_pre_send_failures: count, last_pre_send_error: `token path: ${name}`, source: 'scheduler' } } });
+    };
+
     const executionMode = (action.execution_mode || 'manual').toString().trim().toLowerCase();
     if (executionMode === 'api') {
       let tokenRow: { access_token?: string | null } | null = null;
       try {
         tokenRow = await getToken(action.tenant_id, action.organization_id, (action.platform || '').toString().trim().toLowerCase());
       } catch (tokenErr) {
-        // G pass (a) round 3 B-2: the token could not be READ (unreadable OAuth config with an expired token, or a read
-        // error). That is not "Platform not connected" (a final failure + notification): nothing was sent, so DEFER -
-        // release our lease, no terminal write, no notification, no browser fallback; the next tick retries.
-        notStarted += 1;
-        console.warn('COMMUNITY_AI_SCHEDULER_CREDENTIALS_DEFERRED', action.id, tokenErr instanceof Error ? tokenErr.name : 'unknown');
-        await releaseLeaseIfOurs(ownedDbTable, leaseRef);
+        // G pass (a) round 3 B-2 / round 4 NB-c: the token could not be READ. Not "Platform not connected": nothing
+        // was sent. A KNOWN transient error defers (bounded, then surfaced); anything else is a bug and takes the
+        // bounded pre-send failure path below.
+        await deferOnTokenPath(tokenErr, 'precheck');
         continue;
       }
       if (!tokenRow?.access_token) {
@@ -376,9 +415,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       // exhaustion below (a config outage must not turn scheduled work into failures): release and retry next tick.
       if ((execErr as { name?: unknown; code?: unknown } | null)?.name === 'PreSendUnavailableError'
           && (execErr as { code?: unknown }).code === 'CREDENTIALS_UNAVAILABLE') {
-        notStarted += 1;
-        console.warn('COMMUNITY_AI_SCHEDULER_CREDENTIALS_DEFERRED', action.id, 'executor');
-        await releaseLeaseIfOurs(ownedDbTable, leaseRef);
+        await deferOnTokenPath(Object.assign(new Error('credentials'), { name: 'TokenStoreReadError' }), 'executor');
         continue;
       }
       // Provably pre-send. Review F-7(d): recorded on the row and bounded, so a
