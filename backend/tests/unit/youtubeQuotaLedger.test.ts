@@ -87,3 +87,25 @@ const REDIS_URL = process.env.YT_LEDGER_TEST_REDIS_URL;
     expect(await client.get(youtubeQuotaKeys(pacificQuotaDate(fixedNow)).intelligence)).toBe('200');
   });
 });
+
+import { trendCacheTtlMsFor } from '../../services/youtube/youtubeQuotaLedger';
+
+describe('owner 2026-12-09: YouTube trend sources are called less often (result cache >= 6 h)', () => {
+  const DEFAULT = 12 * 60 * 1000;
+  it('CRITICAL: a YouTube Data API source keeps its trend result for at least 6 h', () => {
+    expect(trendCacheTtlMsFor(SEARCH, DEFAULT, {})).toBe(6 * 3600 * 1000);
+  });
+  it('the minimum is configurable (YOUTUBE_TREND_CACHE_TTL_MS), never below the default', () => {
+    expect(trendCacheTtlMsFor(SEARCH, DEFAULT, { YOUTUBE_TREND_CACHE_TTL_MS: String(2 * 3600 * 1000) })).toBe(2 * 3600 * 1000);
+    expect(trendCacheTtlMsFor(SEARCH, DEFAULT, { YOUTUBE_TREND_CACHE_TTL_MS: '1000' })).toBe(6 * 3600 * 1000); // out of range -> default 6 h
+  });
+  it('CONTROL: every non-YouTube source keeps its own TTL', () => {
+    expect(trendCacheTtlMsFor('https://api.example.com/trends', DEFAULT, {})).toBe(DEFAULT);
+    expect(trendCacheTtlMsFor(null, DEFAULT, {})).toBe(DEFAULT);
+  });
+  it('both trend-fetching cache writes use the YouTube-aware TTL', () => {
+    const src = require('fs').readFileSync(require('path').join(__dirname, '../../services/externalApi/trendFetching.ts'), 'utf8') as string;
+    expect(src.match(/setCachedResponse\(cacheKey, loopResult\.payload, trendCacheTtlMsFor\(source\.base_url, DEFAULT_CACHE_TTL_MS\)\)/g)).toHaveLength(2);
+    expect(src).not.toMatch(/setCachedResponse\(cacheKey, loopResult\.payload, DEFAULT_CACHE_TTL_MS\)/);
+  });
+});

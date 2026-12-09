@@ -183,3 +183,17 @@ export async function observeExternalYouTubeResponse(url: string, response: Resp
     if (isYouTubeQuotaExceededBody(body)) await markYouTubeQuotaExhausted(deps);
   } catch { /* unreadable body: nothing to mark */ }
 }
+
+/**
+ * Owner decision 2026-12-09 (via CT): keep the intelligence cap and REDUCE how often YouTube trend sources are called,
+ * so they fit ~10 searches/day until Google grants the quota increase. YouTube trend calls are user-triggered (campaign
+ * optimise-week, /api/trends/*, recommendation simulation); the 2-hour intelligencePolling cron is intent-gated and does
+ * not fire today. The lever is the result cache: a YouTube-host source keeps its trend result for at least
+ * YOUTUBE_TREND_CACHE_TTL_MS (default 6 h) instead of the 12-minute default, so repeated actions reuse it. Every other
+ * source keeps its own TTL. Raise the quota (and shorten this) once the increase is granted.
+ */
+export function trendCacheTtlMsFor(baseUrl: string | null | undefined, defaultTtlMs: number, env: Record<string, string | undefined> = process.env): number {
+  if (!baseUrl || !isYouTubeDataApiUrl(baseUrl)) return defaultTtlMs;
+  const minTtl = Math.floor(num(env.YOUTUBE_TREND_CACHE_TTL_MS, 6 * 3600 * 1000, 60 * 1000, 7 * 24 * 3600 * 1000));
+  return Math.max(defaultTtlMs, minTtl);
+}

@@ -25,6 +25,7 @@ import type {
 } from './types';
 import { buildUsageUserId, logExternalApiUsage } from './usageLogging';
 import { buildProfileRuntimeValues, DEFAULT_CACHE_TTL_MS } from './internalHelpers';
+import { trendCacheTtlMsFor } from '../youtube/youtubeQuotaLedger';
 import { getExternalApiSourcesForUser } from './userAccess';
 import { getHealthForSource } from './dbHelpers';
 import { executeWithAccountLoop, buildExternalApiRequest } from './execution';
@@ -123,7 +124,7 @@ export async function fetchTrendsFromApis(
     });
 
     if (loopResult.success && loopResult.payload !== null) {
-      await setCachedResponse(cacheKey, loopResult.payload, DEFAULT_CACHE_TTL_MS);
+      await setCachedResponse(cacheKey, loopResult.payload, trendCacheTtlMsFor(source.base_url, DEFAULT_CACHE_TTL_MS));
       results.push({
         source,
         payload: loopResult.payload,
@@ -303,7 +304,7 @@ export async function fetchExternalTrends(
       if (loopResult.missingEnv.length > 0) missingEnv.push(...loopResult.missingEnv);
 
       if (loopResult.success && loopResult.payload !== null) {
-        await setCachedResponse(cacheKey, loopResult.payload, DEFAULT_CACHE_TTL_MS);
+        await setCachedResponse(cacheKey, loopResult.payload, trendCacheTtlMsFor(source.base_url, DEFAULT_CACHE_TTL_MS));
         results.push({
           source,
           payload: loopResult.payload,
