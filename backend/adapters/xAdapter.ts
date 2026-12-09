@@ -31,7 +31,7 @@ import type { PublishResult } from './platformAdapterTypes';
 import { PipelineErrorCode } from '../../lib/shared/pipelineErrorCodes';
 import { formatContentForPlatform } from '../utils/contentFormatter';
 import { config } from '@/config';
-import { planXMediaComposition, uploadXMedia } from './xMedia';
+import { isXApiResponseError, planXMediaComposition, uploadXMedia } from './xMedia';
 
 interface ScheduledPost {
   id: string;
@@ -165,7 +165,9 @@ export async function publishToX(
         console.warn('⚠️ X media upload failed — refusing to post text-only:', detail);
         // G (c) N-9: a 402 during the upload is the Pay-Per-Use billing state (credits exhausted / spend cap),
         // not a transient upload failure: the same NOT-retryable refusal as a 402 on the post itself.
-        if (mediaError?.response?.status === 402) {
+        // Round 2 NB-4: only a 402 FROM THE X API is the billing state; a 402 from the media's own host is an
+        // ordinary (retryable) media failure.
+        if (mediaError?.response?.status === 402 && isXApiResponseError(mediaError)) {
           return {
             success: false,
             error: {

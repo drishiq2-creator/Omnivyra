@@ -202,6 +202,42 @@ export async function ingestXMentions(account: XAccount, token: string, fetchImp
   return written;
 }
 
+const X_ID_RE = /^[0-9]{1,32}$/;
+
+/**
+ * Every X user id that is "us" for a company (G pass c round 2 NB-1 / NB-2): its X accounts (active or not), plus
+ * X accounts with NO company that belong to the company's active members (legacy rows connected before company
+ * binding). Throws on any read failure (never "nobody is us").
+ */
+export async function companyOwnXIds(organizationId: string): Promise<string[]> {
+  const { data: bound, error } = await supabase
+    .from('social_accounts')
+    .select('platform_user_id')
+    .in('platform', ['x', 'twitter'])
+    .eq('company_id', organizationId);
+  if (error) throw new Error('social_accounts read failed');
+  const { data: members, error: mErr } = await supabase
+    .from('user_company_roles')
+    .select('user_id')
+    .eq('company_id', organizationId)
+    .eq('status', 'active');
+  if (mErr) throw new Error('user_company_roles read failed');
+  const userIds = ((members ?? []) as Array<{ user_id?: unknown }>).map((m) => m.user_id).filter((v): v is string => typeof v === 'string');
+  let unbound: Array<{ platform_user_id?: unknown }> = [];
+  if (userIds.length > 0) {
+    const { data, error: uErr } = await supabase
+      .from('social_accounts')
+      .select('platform_user_id')
+      .in('platform', ['x', 'twitter'])
+      .in('user_id', userIds)
+      .is('company_id', null);
+    if (uErr) throw new Error('social_accounts read failed');
+    unbound = (data ?? []) as Array<{ platform_user_id?: unknown }>;
+  }
+  return [...new Set([...((bound ?? []) as Array<{ platform_user_id?: unknown }>), ...unbound]
+    .map((r) => r.platform_user_id).filter((v): v is string => typeof v === 'string' && X_ID_RE.test(v)))];
+}
+
 export async function ingestXDirectMessages(account: XAccount, token: string, fetchImpl: FetchLike = fetch, pageSize: number = X_DM_PAGE_SIZE): Promise<number> {
   const newest = await newestIngestedId(account, 'dm');
   const params = new URLSearchParams({
@@ -215,6 +251,8 @@ export async function ingestXDirectMessages(account: XAccount, token: string, fe
   const events = (Array.isArray(body?.data) ? body.data : []) as Array<any>;
   const users = usersById(body);
   const sourceId = events.length ? await resolveSource(X_PLATFORM) : null;
+  // Round 2 NB-1: a DM between two of the company's OWN accounts is outgoing (never counted as consent).
+  const ownIds = events.length ? new Set([account.platform_user_id, ...(await companyOwnXIds(account.company_id))]) : new Set<string>();
   let written = 0;
   for (const e of events) { // newest first
     if (typeof e?.id !== 'string' || typeof e?.dm_conversation_id !== 'string' || typeof e?.sender_id !== 'string') continue;
@@ -228,7 +266,7 @@ export async function ingestXDirectMessages(account: XAccount, token: string, fe
     if (!threadId) continue;
     // G (c) B-1: direction is decided from evidence ON the row (x_sender_id) and written IN the insert. No second
     // write: a failed flip used to leave our own DM as 'incoming', which the consent check read as "they wrote to us".
-    const outgoing = e.sender_id === account.platform_user_id;
+    const outgoing = ownIds.has(e.sender_id);
     const id = await insertMessage({
       thread_id: threadId,
       source_id: sourceId,
@@ -418,8 +456,8 @@ export async function xDmSendGate(socialAccountId: string, organizationId: strin
   if (!sender || sender.is_active === false || sender.company_id !== organizationId
     || typeof sender.platform_user_id !== 'string' || !/^[0-9]{1,32}$/.test(sender.platform_user_id)) return 'account_not_eligible';
   if (xMissingScopes(sender.granted_scopes, X_DM_WRITE_SCOPES).length > 0) return 'scope_not_granted';
-  // Every X id this company has ever connected (active or not) is "us".
-  const ownIds = [...new Set(own.map((r) => r.platform_user_id).filter((v): v is string => typeof v === 'string' && /^[0-9]{1,32}$/.test(v)))];
+  // Every X id that is "us": the company's X accounts (active or not) and its members' company-less X accounts.
+  const ownIds = [...new Set([sender.platform_user_id, ...(await companyOwnXIds(organizationId))])];
 
   const { data: thread, error: tErr } = await ownedDbTable('engagement_threads')
     .select('id')

@@ -8,6 +8,8 @@ const mockAccounts: Row[] = [];
 let mockCursor: Record<string, string | null> = {};
 let mockCursorReadFails = false;
 const mockCursorNots: string[] = [];
+/** user_company_roles rows (active members) for companyOwnXIds. */
+let mockMembers: Row[] = [];
 /** In-memory stand-in for the shared Redis DM-poll slot (SET NX PX). */
 const mockRedisKeys = new Map<string, number>();
 let mockRedisDown = false;
@@ -28,9 +30,11 @@ let mockThreadReadFails = false;
 let mockAccountRow: Row | null = null;
 
 function chain(table: string) {
-  const q: Row = { table, filters: {} as Row, nots: [] as Array<[string, string, unknown]>, patch: null as Row | null, mode: 'select' };
+  const q: Row = { table, filters: {} as Row, ins: {} as Row, nots: [] as Array<[string, string, unknown]>, patch: null as Row | null, mode: 'select' };
   const b: any = {
-    select: () => b, in: () => b, order: () => b, limit: () => b,
+    select: () => b, order: () => b, limit: () => b,
+    in: (k: string, v: unknown[]) => { q.ins[k] = v; return b; },
+    is: (k: string, v: unknown) => { q.filters[k] = v; return b; },
     not: (k: string, op: string, v: unknown) => { q.nots.push([k, op, v]); return b; },
     eq: (k: string, v: unknown) => { q.filters[k] = v; return b; },
     update: (p: Row) => { q.patch = p; q.mode = 'update'; return b; },
@@ -41,7 +45,13 @@ function chain(table: string) {
     },
     then: (ok: any, ko: any) => {
       let r: any = { data: [], error: null };
-      if (table === 'social_accounts') r = { data: q.filters.company_id ? mockAccounts.filter((a) => a.company_id === q.filters.company_id) : mockAccounts, error: null };
+      if (table === 'social_accounts') {
+        // company_id (eq or is null) and user_id (in) are evaluated; other filters are not needed here.
+        let rows = 'company_id' in q.filters ? mockAccounts.filter((a) => (a.company_id ?? null) === q.filters.company_id) : mockAccounts;
+        if (q.ins.user_id) rows = rows.filter((a) => (q.ins.user_id as unknown[]).includes(a.user_id));
+        r = { data: rows, error: null };
+      }
+      else if (table === 'user_company_roles') r = { data: mockMembers.filter((m) => m.company_id === q.filters.company_id), error: null };
       else if (table === 'engagement_messages' && q.mode === 'update') { mockUpdates.push({ table, patch: q.patch!, id: q.filters.id }); r = { data: null, error: null }; }
       else if (table === 'engagement_messages' && q.filters.thread_id) {
         const field = (row: Row, k: string) => (k.startsWith('raw_payload->>') ? row.raw_payload?.[k.slice('raw_payload->>'.length)] : row[k]);
@@ -113,7 +123,7 @@ function xFetch(routes: Record<string, { status?: number; body?: unknown }>) {
 beforeEach(() => {
   process.env = { ...saved };
   mockAccounts.splice(0, mockAccounts.length, ACC_A, ACC_B);
-  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockRedisKeys.clear(); mockRedisDown = false;
+  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockMembers = []; mockRedisKeys.clear(); mockRedisDown = false;
   process.env.X_WEBHOOK_INGEST_ENABLED = 'true'; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
   mockThreadRow = null; mockDmRows = []; mockThreadReadFails = false;
   mockTenantStatus = 'completed'; mockRunJob.mockClear();
@@ -516,5 +526,30 @@ describe('G (c) N-10: one DM poll per interval across ALL processes', () => {
     const f = xFetch({ '/dm_events': { body: { data: [] } } });
     await ingestXEngagement({ fetchImpl: f as any, now: () => 70_000_000 });
     expect(calls.filter((u) => u.includes('/dm_events'))).toHaveLength(0);
+  });
+});
+
+describe('G (c) round 2 NB-1 / NB-2: "us" is every own X account, including company-less accounts of members', () => {
+  beforeEach(() => { process.env.X_DM_INGEST_ENABLED = 'true'; });
+
+  it('CRITICAL (NB-1): a DM from ANOTHER own X account of the company is stored as outgoing', async () => {
+    mockAccounts.splice(0, mockAccounts.length, ACC_A, { ...ACC_A, id: 'sa-a2', platform_user_id: '1003', is_active: false });
+    const body = { data: [{ id: '950', text: 'internal', sender_id: '1003', dm_conversation_id: '1001-1003', created_at: '2026-12-08T11:00:00Z' }], includes: { users: [] } };
+    await ingestXEngagement({ fetchImpl: xFetch({ '/dm_events': { body } }) as any, claimDmPollSlot: async () => true, now: () => 90_000_000 });
+    // (the mock's account list ignores is_active, so each own account ingests it: every write must be outgoing)
+    expect(mockMessages.length).toBeGreaterThan(0);
+    expect(mockMessages.every((m) => m.platform_message_id === '950' && m.direction === 'outgoing')).toBe(true);
+  });
+
+  it('CRITICAL (NB-2): a DM sent by a COMPANY-LESS X account of a member is not consent; nothing sent', async () => {
+    const fetchSpy = jest.spyOn(global as any, 'fetch').mockImplementation(async () => ({ ok: true, status: 201, headers: new Map(), json: async () => ({}) }) as any);
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, user_id: 'u-1' }, { id: 'sa-legacy', company_id: null, user_id: 'u-1', platform: 'x', platform_user_id: '4004', granted_scopes: ALL });
+    mockMembers = [{ user_id: 'u-1', company_id: 'co-a', status: 'active' }];
+    mockThreadRow = { id: 'th1' };
+    mockDmRows = [{ id: 'm-l', thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: '4004' } }];
+    const r = await executeAction({ id: 'a1', tenant_id: 't', organization_id: 'co-a', platform: 'x', action_type: 'dm', target_id: '1001-4004', suggested_text: 'hi' } as any, 'tok', { socialAccountId: 'sa-a' });
+    expect(r).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
   });
 });

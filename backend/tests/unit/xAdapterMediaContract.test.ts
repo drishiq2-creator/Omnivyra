@@ -41,6 +41,7 @@ jest.mock('@/config', () => ({
 // Only the upload is mocked; the composition pre-check (planXMediaComposition)
 // stays real so publishToX's refusal ordering is exercised too.
 jest.mock('../../adapters/xMedia', () => ({
+  isXApiResponseError: (...a: any[]) => jest.requireActual('../../adapters/xMedia').isXApiResponseError(...a),
   ...jest.requireActual('../../adapters/xMedia'),
   uploadXMedia: (...args: any[]) => mockUploadXMedia(...args),
 }));
@@ -149,9 +150,15 @@ describe('X closure (2026-12-08): billing and permission refusals are not "retry
     expect(r.error).toMatchObject({ code: 'TWITTER_FORBIDDEN', retryable: false });
   });
   it('G (c) N-9: HTTP 402 during the MEDIA UPLOAD → X_CREDITS_EXHAUSTED, not retryable; nothing published', async () => {
-    mockUploadXMedia.mockRejectedValueOnce({ response: { status: 402, data: { type: 'https://api.x.com/2/problems/credits-depleted' } }, message: 'Request failed with status code 402' });
+    mockUploadXMedia.mockRejectedValueOnce({ config: { url: 'https://api.x.com/2/media/upload/initialize' }, response: { status: 402, data: { type: 'https://api.x.com/2/problems/credits-depleted' } }, message: 'Request failed with status code 402' });
     const r = await load().publishToX(POST, ACCOUNT, TOKEN);
     expect(r.error).toMatchObject({ code: 'X_CREDITS_EXHAUSTED', retryable: false });
+    expect(mockPost).not.toHaveBeenCalled();
+  });
+  it('G (c) round 2 NB-4: a 402 from the media SOURCE host is NOT X_CREDITS_EXHAUSTED (ordinary retryable media failure)', async () => {
+    mockUploadXMedia.mockRejectedValueOnce({ config: { url: 'https://cdn.example.com/a.jpg' }, response: { status: 402, data: {} }, message: 'Request failed with status code 402' });
+    const r = await load().publishToX(POST, ACCOUNT, TOKEN);
+    expect(r.error).toMatchObject({ code: PipelineErrorCode.MEDIA_WOULD_BE_STRIPPED, retryable: true });
     expect(mockPost).not.toHaveBeenCalled();
   });
   it('CONTROL: a 500 stays a retryable API error', async () => {
