@@ -21,7 +21,7 @@
  * provider HTTP calls are fake.
  */
 import {
-  seed, invoke, writeCalls, rows, leaksB, CO_A, CO_B, CANARY_B, UNKNOWN_ID, USER_A, USER_B,
+  seed, invoke, writeCalls, rows, leaksB, failTable, CO_A, CO_B, CANARY_B, UNKNOWN_ID, USER_A, USER_B,
 } from '../helpers/routeAuthHarness';
 
 jest.mock('@/config', () => ({ config: { DEV_USER_ID: '', NODE_ENV: 'production', OAUTH_STATE_HMAC_KEY: 'route-auth-001-test-hmac-key' } }));
@@ -302,6 +302,22 @@ describe('/api/social/comments', () => {
     const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
     expect(r.status).toBe(200);
     expect(mockIngestComments).toHaveBeenCalledWith('sp-a');
+  });
+
+  it('G (b) item 8: a failed platform fetch is NOT success: 502, success:false, no stale comment list', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'No access token for social account' }) as any);
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(r.status).toBe(502);
+    expect(r.body).toMatchObject({ success: false, code: 'COMMENT_FETCH_FAILED' });
+    expect((r.body as any).data).toBeUndefined();
+    expect(mockGetComments).not.toHaveBeenCalled();
+  });
+
+  it('G (b) item 8: a failed (platform, postId, accountId) lookup is 503, not 400 "provide scheduled_post_id"', async () => {
+    failTable('scheduled_posts', 'select');
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', platform: 'linkedin', postId: 'pp-a', accountId: 'sa-a' } });
+    expect(r.status).toBe(503);
+    expect(mockIngestComments).not.toHaveBeenCalled();
   });
 
   it('member of the account\'s company (teammate\'s account) → 200', async () => {

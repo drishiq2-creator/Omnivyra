@@ -31,12 +31,40 @@ export type ErrorCategory =
   | 'unknown';
 
 /**
+ * Structured adapter refusals whose code AND message are already the truth (G pass b item 6). categorizeError used
+ * to re-label them from substrings ('media' / 'image' in a story refusal became LINKEDIN_MEDIA_ERROR, retryable),
+ * so the user saw the wrong reason and the job was retried. They are returned as-is, never retryable.
+ */
+const PRESERVED_ADAPTER_CODES: Readonly<Record<string, { category: ErrorCategory; suggestion: string }>> = {
+  FORMAT_NOT_PUBLISHABLE: { category: 'content_policy', suggestion: 'Change the post format to one this platform can publish' },
+  PLATFORM_PUBLISH_UNSUPPORTED: { category: 'content_policy', suggestion: 'Publish this format on the platform directly, or choose another format' },
+  PINTEREST_MULTI_IMAGE_UNSUPPORTED: { category: 'media', suggestion: 'Use a single image for Pinterest' },
+  // X closure: the Pay-Per-Use billing refusal (also from the media upload, G pass c N-9).
+  X_CREDITS_EXHAUSTED: { category: 'account_restriction', suggestion: 'Top up X API credits in the X Developer Console' },
+};
+
+/**
  * Categorize and format platform errors
  */
 export function categorizeError(
   platform: string,
   error: any
 ): PlatformError {
+  const preservedCode = typeof error?.code === 'string' ? error.code : null;
+  const preserved = preservedCode ? PRESERVED_ADAPTER_CODES[preservedCode] : undefined;
+  if (preservedCode && preserved) {
+    const text = typeof error?.message === 'string' && error.message ? error.message : preservedCode;
+    return {
+      code: preservedCode,
+      category: preserved.category,
+      message: text,
+      user_message: text,
+      retryable: false,
+      recovery_suggestions: [preserved.suggestion],
+      requires_user_action: true,
+    };
+  }
+
   const errorMessage = error?.message || error?.error?.message || String(error);
   const statusCode = error?.response?.status || error?.status || 0;
 

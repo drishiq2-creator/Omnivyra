@@ -70,12 +70,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       // Resolve scheduled_post_id: from body or by (platform_post_id, social_account_id)
       let resolvedScheduledPostId: string | null = scheduled_post_id ?? null;
       if (!resolvedScheduledPostId && platform && postId && accountId) {
-        const { data: row } = await supabase
+        const { data: row, error: rowError } = await supabase
           .from('scheduled_posts')
           .select('id')
           .eq('platform_post_id', postId)
           .eq('social_account_id', accountId)
           .maybeSingle();
+        // G pass (b) item 8: a failed lookup is not "no such post" (was a 400).
+        if (rowError) return res.status(503).json({ error: 'Scheduled post lookup failed. Please try again.', success: false });
         resolvedScheduledPostId = row?.id ?? null;
       }
       if (!resolvedScheduledPostId) {
@@ -98,6 +100,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
       if (!(await authorizeSocialAccount(req, res, user.id, post.social_account_id))) return;
       const ingestResult = await ingestComments(resolvedScheduledPostId);
+      if (!ingestResult.success) {
+        // G pass (b) item 8: a failed fetch is not success (it answered success:true with the old stored list).
+        // Nothing was fetched from the platform; the reason is returned, never a fresh-looking list.
+        return res.status(502).json({
+          success: false,
+          platform,
+          action: 'fetch',
+          code: 'COMMENT_FETCH_FAILED',
+          error: ingestResult.error ?? 'Comments could not be fetched from the platform.',
+          ingested: 0,
+        });
+      }
       const comments = await getCommentsForScheduledPost(resolvedScheduledPostId);
       return res.status(200).json({
         success: true,

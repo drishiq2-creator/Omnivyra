@@ -34,19 +34,14 @@ import { publishToSuno } from './sunoAdapter';
 import { publishToPinterest } from './pinterestAdapter';
 import { validatePlatformContentCompatibility } from '../services/platformContentValidator';
 import { getPlatformCapability } from '../../lib/shared/social/platformCapabilities';
+import { logger } from '../services/logger';
+import { CAPABILITY_LOG_EVENTS, type CapabilityLogPayload } from '../../lib/shared/social/capabilityEvents';
+import type { PublishResult } from './platformAdapterTypes';
+export type { PublishResult } from './platformAdapterTypes';
 
 const GENERIC_POST_TYPES = new Set(['post', 'feed_post']);
 const VIDEO_URL = /\.(mp4|mov|avi|webm)(\?|#|$)/i;
 
-/**
- * PUB-RDY-1 (2026-12-08): BOLT / structured plans store an Instagram image post as
- * content_type 'feed_post' (or 'post'), which maps to the 'text' capability, and
- * Instagram cannot publish text, so every such post was refused before sending.
- * ONLY when the platform does not support text-only posts, the type is a generic
- * post, and there is exactly ONE media file, the capability is taken from that file
- * (video by extension, otherwise image). Every row that passed before is unchanged;
- * only rows that were refused for this reason can now pass.
- */
 /** Formats no adapter can publish natively (G-04). */
 const UNPUBLISHABLE_FORMATS: Record<string, string> = {
   story: 'Stories cannot be published automatically yet; it would have gone out as a permanent post. Change the format to an image, video or text post.',
@@ -63,6 +58,15 @@ export function unpublishableFormatRefusal(contentType: unknown): PublishResult 
   };
 }
 
+/**
+ * PUB-RDY-1 (2026-12-08): BOLT / structured plans store an Instagram image post as
+ * content_type 'feed_post' (or 'post'), which maps to the 'text' capability, and
+ * Instagram cannot publish text, so every such post was refused before sending.
+ * ONLY when the platform does not support text-only posts, the type is a generic
+ * post, and there is exactly ONE media file, the capability is taken from that file
+ * (video by extension, otherwise image). Every row that passed before is unchanged;
+ * only rows that were refused for this reason can now pass.
+ */
 export function publishContentTypeFor(platform: unknown, contentType: unknown, mediaUrls: unknown): string | null | undefined {
   const raw = contentType as string | null | undefined;
   const t = String(contentType ?? '').trim().toLowerCase();
@@ -73,10 +77,6 @@ export function publishContentTypeFor(platform: unknown, contentType: unknown, m
   if (!cfg || cfg.supportedContent.includes('text')) return raw;
   return VIDEO_URL.test(media[0] as string) ? 'video' : 'image';
 }
-import { logger } from '../services/logger';
-import { CAPABILITY_LOG_EVENTS, type CapabilityLogPayload } from '../../lib/shared/social/capabilityEvents';
-import type { PublishResult } from './platformAdapterTypes';
-export type { PublishResult } from './platformAdapterTypes';
 
 /**
  * Publish a scheduled post to its platform
