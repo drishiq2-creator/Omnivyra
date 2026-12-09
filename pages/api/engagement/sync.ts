@@ -2,6 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess, resolveUserContext } from '../../../backend/services/userContextService';
 import { getSupabaseUserFromRequest } from '../../../backend/services/supabaseAuthService';
+import { EXTENSION_BROWSER_INGESTION_SUSPENDED, refuseSuspendedIngestion } from '../../../backend/services/extensionIngestionSuspension';
 
 function readBody(req: NextApiRequest): Record<string, unknown> {
   return req.method === 'GET'
@@ -47,6 +48,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const platform = typeof input.platform === 'string' && input.platform.trim()
     ? input.platform.trim().toLowerCase()
     : null;
+
+  // P0 (owner, 2026-12-09): this answered success:true with ingestion 'extension_driven' while browser
+  // ingestion is suspended (R-3), so it claimed a sync that does not and cannot happen. Nothing is synced
+  // here: answer the same explicit refusal as every other suspended browser-collection route. Extension
+  // 1.4.1+ no longer calls this route (removed from its allow-list); only legacy 1.4.0 installs reach it.
+  if (EXTENSION_BROWSER_INGESTION_SUSPENDED) return refuseSuspendedIngestion(res);
 
   return res.status(200).json({
     success: true,

@@ -4,6 +4,13 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
  * POST /api/engagement/message/bulk-like
  * Like multiple messages. Accepts message_ids or thread_ids (resolves to latest message per thread).
  * Body: message_ids or thread_ids, organization_id
+ *
+ * P0 (owner, 2026-12-09): this used execution_mode 'manual', which the executor answers with a
+ * SIMULATION (recordManualSimulation: ok:true, status 'sent_unverified', simulated:true) and no
+ * provider call, and it skipped the capability gate, so it reported likes that never happened, on
+ * any platform. It now follows /api/engagement/like exactly: the capability map first (unsupported
+ * -> refused, never attempted), execution_mode from the capability (never 'manual'), and a like
+ * counts only when the executor reports status 'executed'. Every message gets its own outcome.
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -15,6 +22,7 @@ import { supabase } from '../../../../backend/db/supabaseClient';
 import { executeAction } from '../../../../backend/services/communityAiActionExecutor';
 import { listPlaybooks } from '../../../../backend/services/playbooks/playbookService';
 import { incrementReplyLike } from '../../../../backend/services/responsePerformanceService';
+import { resolveEngagementCapability } from '../../../../backend/services/engagementCapabilityMap';
 
 const MAX_BATCH = 20;
 
@@ -25,10 +33,17 @@ type Body = {
 };
 
 type LikeContext = {
-  messageById: Map<string, { id: string; thread_id: string; platform_message_id: string | null }>;
+  messageById: Map<string, { id: string; thread_id: string; platform_message_id: string | null; raw_payload?: Record<string, unknown> | null }>;
   threadOrgById: Map<string, string>;
   playbookId: string | null;
+  actingUserId: string | null;
 };
+
+/** Per-message outcome. Only 'liked' means the provider confirmed the like. */
+export type BulkLikeOutcome =
+  | { message_id: string; outcome: 'liked'; platform_id: string | null }
+  | { message_id: string; outcome: 'refused'; code: string; reason: string }
+  | { message_id: string; outcome: 'failed'; status: string | null; error: string };
 
 /**
  * OPT-010 W2-7: the three lookups that previously ran PER MESSAGE (message
@@ -42,17 +57,27 @@ async function likeMessage(
   messageId: string,
   platform: string,
   ctx: LikeContext
-): Promise<boolean> {
+): Promise<BulkLikeOutcome> {
+  const refused = (code: string, reason: string): BulkLikeOutcome => ({ message_id: messageId, outcome: 'refused', code, reason });
   const message = ctx.messageById.get(messageId);
-  if (!message) return false;
+  if (!message) return refused('MESSAGE_NOT_FOUND', 'Message not found');
 
   const threadOrg = ctx.threadOrgById.get(message.thread_id);
-  if (!threadOrg || threadOrg !== organizationId) return false;
+  if (!threadOrg || threadOrg !== organizationId) return refused('ACCESS_DENIED', 'Message thread not found or access denied');
 
   const playbookId = ctx.playbookId;
-  if (!playbookId) return false;
+  if (!playbookId) return refused('NO_ACTIVE_PLAYBOOK', 'No active playbook');
 
-  const normalizedPlatform = ((platform || 'linkedin').toLowerCase() === 'x') ? 'twitter' : (platform || 'linkedin');
+  const raw = String(platform || '').trim().toLowerCase();
+  const normalizedPlatform = raw === 'x' ? 'twitter' : raw;
+  const capability = resolveEngagementCapability(normalizedPlatform, 'like');
+  if (capability.status !== 'api_verified') {
+    return refused('ACTION_NOT_SUPPORTED', capability.reason ?? `Like is not supported on ${normalizedPlatform || 'this platform'}.`);
+  }
+  if (message.raw_payload?.placeholder === true) {
+    return refused('PLACEHOLDER_TARGET', 'Demo seed row: no real platform target to like.');
+  }
+
   const result = await executeAction(
     {
       id: crypto.randomUUID(),
@@ -63,17 +88,19 @@ async function likeMessage(
       target_id: message.platform_message_id ?? messageId,
       suggested_text: null,
       playbook_id: playbookId,
-      execution_mode: 'manual',
+      execution_mode: capability.mode ?? 'api',
+      acting_user_id: ctx.actingUserId,
     },
     true,
     { source: 'bulk', persist: true, auto_insert: true }
   );
 
-  if (result.ok) {
-    void incrementReplyLike(messageId).catch(() => {});
-    return true;
+  if (!result.ok || result.status !== 'executed') {
+    const error = typeof result.error === 'string' ? result.error : (result.error as { code?: string } | undefined)?.code ?? 'Execution failed';
+    return { message_id: messageId, outcome: 'failed', status: result.status ?? null, error };
   }
-  return false;
+  void incrementReplyLike(messageId).catch(() => {});
+  return { message_id: messageId, outcome: 'liked', platform_id: typeof result.platform_id === 'string' ? result.platform_id : null };
 }
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -113,7 +140,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         .in('id', ids);
       messageIds = (msgs ?? []).map((m: { id: string; platform?: string }) => ({
         id: m.id,
-        platform: m.platform ?? 'linkedin',
+        platform: m.platform ?? '', // missing platform -> refused by the capability gate, never assumed
       }));
     } else if (Array.isArray(body.thread_ids) && body.thread_ids.length > 0) {
       const threadIds = body.thread_ids.slice(0, MAX_BATCH);
@@ -124,7 +151,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         .in('id', threadIds);
       const validThreadIds = (threads ?? []).map((t: { id: string }) => t.id);
       if (validThreadIds.length === 0) {
-        return res.status(200).json({ success: true, liked: 0 });
+        return res.status(200).json({ success: true, liked: 0, requested: 0, results: [] });
       }
       const { data: msgs } = await supabase
         .from('engagement_messages')
@@ -137,7 +164,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         const msg = m as { id: string; thread_id: string; platform?: string };
         if (!seenThreads.has(msg.thread_id)) {
           seenThreads.add(msg.thread_id);
-          messageIds.push({ id: msg.id, platform: msg.platform ?? 'linkedin' });
+          messageIds.push({ id: msg.id, platform: msg.platform ?? '' });
         }
       }
     } else {
@@ -152,7 +179,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       idList.length > 0
         ? await supabase
             .from('engagement_messages')
-            .select('id, thread_id, platform_message_id, post_comment_id, platform')
+            .select('id, thread_id, platform_message_id, post_comment_id, platform, raw_payload')
             .eq('organization_id', organizationId)
             .in('id', idList)
         : { data: [] as any[] };
@@ -179,15 +206,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       messageById,
       threadOrgById,
       playbookId: activePlaybooks[0]?.id ?? null,
+      actingUserId: roleGate.userId ?? null,
     };
 
-    let liked = 0;
+    const results: BulkLikeOutcome[] = [];
     for (const { id, platform } of messageIds) {
-      const ok = await likeMessage(organizationId, id, platform, ctx);
-      if (ok) liked += 1;
+      results.push(await likeMessage(organizationId, id, platform, ctx));
     }
+    const liked = results.filter((r) => r.outcome === 'liked').length;
 
-    return res.status(200).json({ success: true, liked });
+    // success only when every requested like was confirmed by the provider.
+    return res.status(200).json({ success: liked === results.length, liked, requested: results.length, results });
   } catch (err) {
     const msg = (err as Error)?.message ?? 'Failed';
     console.error('[engagement/message/bulk-like]', msg);
