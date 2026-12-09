@@ -52,14 +52,21 @@ const logCacheEvent = (type: 'CACHE_HIT' | 'CACHE_MISS', input: { source: string
  * DECIDED (CT, 12-10): no provider-account id in the key. The cached payload is public trend data fixed by the request,
  * so an identical merged request returns the same answer whichever account pays; splitting by account only spends quota.
  */
-export function trendCacheKey(input: {
+type TrendCacheKeyInput = {
   source: ExternalApiSource;
   companyId: string | null | undefined;
   usageUserId: string;
   geo?: string;
   category?: string;
   runtimeValues: Record<string, unknown>;
-}): string {
+};
+
+/**
+ * G on 13af313b0 NB-2: the exact string the request hash is taken over. Exported so a test can prove what goes INTO
+ * the hash (the masked request, the raw templates such as {{YT_TEST_KEY}}) and that no resolved secret ever does;
+ * the hash itself cannot show that.
+ */
+export function trendCacheKeyMaterial(input: TrendCacheKeyInput): string {
   const stable = (v: Record<string, unknown>) => JSON.stringify(Object.keys(v).sort().map((k) => [k, v[k]]));
   let effective: Record<string, unknown>;
   try {
@@ -87,9 +94,11 @@ export function trendCacheKey(input: {
     tq: stable(((src.query_params ?? {}) as Record<string, unknown>)),
     th: stable(((src.headers ?? {}) as Record<string, unknown>)),
   };
-  const requestHash = createHash('sha256')
-    .update(stable({ ...effective, ...templates, key_env: keyEnv, rv: stable(input.runtimeValues ?? {}) }))
-    .digest('hex').slice(0, 16);
+  return stable({ ...effective, ...templates, key_env: keyEnv, rv: stable(input.runtimeValues ?? {}) });
+}
+
+export function trendCacheKey(input: TrendCacheKeyInput): string {
+  const requestHash = createHash('sha256').update(trendCacheKeyMaterial(input)).digest('hex').slice(0, 16);
   const scope = input.companyId ? `co:${input.companyId}` : `user:${input.usageUserId}`;
   return `${buildCacheKey({ apiId: input.source.id, geo: input.geo, category: input.category, userId: scope })}::rq:${requestHash}`;
 }

@@ -175,7 +175,13 @@ describe('G on 991a56f19 B1: the key hashes the EFFECTIVE request (per-user over
       await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
       expect(providerCalls[0].url).toContain('SECRET-KEY-VALUE-123'); // proves the injection happened
       expect(store.size).toBe(1);
-      expect([...store.keys()].join('|')).not.toContain('SECRET-KEY-VALUE-123');
+      expect([...store.keys()].join('|')).not.toContain('SECRET-KEY-VALUE-123'); // cannot fail by construction (a hash)
+      // G on 13af313b0 NB-2: what goes INTO the hash. This CAN go red: hashing the resolved request would put the
+      // secret here (proven by a manual mutation, see the commit message).
+      const { trendCacheKeyMaterial } = require('../../services/externalApi/trendFetching');
+      const material: string = trendCacheKeyMaterial({ source: sources[0], companyId: 'co-1', usageUserId: 'co-1:u-1', geo: 'US', category: 'tech', runtimeValues: profile });
+      expect(material).toContain('{{YT_TEST_KEY}}');
+      expect(material).not.toContain('SECRET-KEY-VALUE-123');
     } finally {
       if (saved === undefined) delete process.env.YT_TEST_KEY; else process.env.YT_TEST_KEY = saved;
     }

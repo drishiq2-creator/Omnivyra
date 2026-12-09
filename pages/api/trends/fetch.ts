@@ -24,7 +24,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       userId: user?.userId,
       quotaRefusals,
     });
-    return res.status(200).json({ trends, quota_refused: quotaRefusals });
+    // Only when something was refused, so the response is unchanged for every existing caller otherwise.
+    return res.status(200).json(quotaRefusals.length > 0 ? { trends, quota_refused: quotaRefusals } : { trends });
   } catch (error: any) {
     console.error('Error fetching trends:', error);
     return res.status(500).json({ error: 'Failed to fetch trend signals' });
