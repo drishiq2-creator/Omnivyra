@@ -153,7 +153,9 @@ export async function inspectThreadsToken(input: { token: string; credentials: T
   const { raw, body } = await call(`${THREADS_GRAPH}/v1.0/debug_token?${q}`, { method: 'GET' }, 'TOKEN_INSPECTION', [input.credentials.clientSecret, input.token]);
   const data = body?.data;
   if (!data || typeof data !== 'object') throw new ThreadsOAuthError('THREADS_TOKEN_INSPECTION_FAILED', 'Threads token inspection returned no data');
-  const scopes = Array.isArray(data.scopes) ? data.scopes.filter((s: unknown): s is string => typeof s === 'string' && s.length > 0) : null;
+  const scopes: string[] | null = Array.isArray(data.scopes)
+    ? (data.scopes as unknown[]).filter((s): s is string => typeof s === 'string' && s.length > 0)
+    : null;
   return { isValid: data.is_valid === true, scopes, userId: idFromRawJson(raw, 'user_id') };
 }
 
