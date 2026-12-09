@@ -78,7 +78,7 @@ const ALLOWED = [
 const confident = (sourceField: string, key: string, transformation = 'trim') => ({
   sourceField,
   status: 'high_confidence_suggestion',
-  candidate: { target: key, entity: 'contact', score: 0.95, evidence: [], dataTypeCompatibility: 'compatible', transformation },
+  candidate: { target: key, entity: 'contact', score: 0.95, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation },
   alternatives: [],
   ambiguity: null,
   reasoning: 'r',
@@ -168,6 +168,10 @@ describe('F-1 in the wizard', () => {
     await act(async () => {
       fireEvent.change(screen.getByLabelText('Destination for Email Opt Out'), { target: { value: 'emailOptOut' } });
     });
+    // Owner brief 2026-12-07: a restriction column's meaning is confirmed explicitly, whatever the confidence.
+    await act(async () => { fireEvent.click(screen.getByRole('checkbox', { name: 'Confirm the meaning of Email Opt Out' })); });
+    // Owner brief 2026-12-07: a restriction column's meaning is confirmed explicitly, whatever the confidence.
+    await act(async () => { fireEvent.click(screen.getByRole('checkbox', { name: 'Confirm the meaning of SMS Opt Out' })); });
     await waitFor(() => expect(continueButton()).toBeEnabled());
   });
 });

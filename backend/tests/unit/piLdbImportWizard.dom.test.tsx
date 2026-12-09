@@ -138,7 +138,7 @@ const proposal = (over: Record<string, unknown> = {}) => ({
     {
       sourceField: 'Email',
       status: 'high_confidence_suggestion',
-      candidate: { target: 'email', entity: 'contact', score: 0.95, evidence: [], dataTypeCompatibility: 'compatible', transformation: 'lowercase_email' },
+      candidate: { target: 'email', entity: 'contact', score: 0.95, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation: 'lowercase_email' },
       alternatives: [],
       ambiguity: null,
       reasoning: 'The heading and the values both look like email addresses.',
@@ -150,7 +150,7 @@ const proposal = (over: Record<string, unknown> = {}) => ({
     {
       sourceField: 'Full Name',
       status: 'high_confidence_suggestion',
-      candidate: { target: 'fullName', entity: 'contact', score: 0.9, evidence: [], dataTypeCompatibility: 'compatible', transformation: 'trim' },
+      candidate: { target: 'fullName', entity: 'contact', score: 0.9, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation: 'trim' },
       alternatives: [],
       ambiguity: null,
       reasoning: 'The heading names a person.',
@@ -162,7 +162,7 @@ const proposal = (over: Record<string, unknown> = {}) => ({
     {
       sourceField: 'Company',
       status: 'high_confidence_suggestion',
-      candidate: { target: 'companyName', entity: 'company', score: 0.8, evidence: [], dataTypeCompatibility: 'compatible', transformation: 'trim' },
+      candidate: { target: 'companyName', entity: 'company', score: 0.8, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation: 'trim' },
       alternatives: [
         { target: 'companyExternalId', entity: 'company', score: 0.4, evidence: [], dataTypeCompatibility: 'compatible', transformation: 'trim' },
       ],
@@ -380,8 +380,10 @@ describe('AI assistance is never claimed falsely', () => {
 
     expect(screen.getByText(/Mapped from column names only/i)).toBeInTheDocument();
     expect(screen.queryByText(/AI-assisted mapping/i)).not.toBeInTheDocument();
-    // And it explains itself where the tenant is reading the outcome.
-    expect(screen.getByText(/AI assistance was unavailable for this file/i)).toBeInTheDocument();
+    // And it explains itself where the tenant is reading the outcome - in ONE message (G-2 F-2: the forecast
+    // panel's second, differently worded "AI assistance was unavailable" sentence is gone).
+    expect(screen.getByText(/AI assistance was not available for this file/i)).toBeInTheDocument();
+    expect((document.body.textContent ?? '').match(/AI assistance was (un|not )available/gi) ?? []).toHaveLength(1);
   });
 
   it('claims AI assistance only when the server reports it', async () => {
@@ -438,10 +440,11 @@ describe('an ambiguity must be answered before continuing', () => {
     await uploadAndMap();
 
     expect(screen.getByRole('button', { name: /^Continue$/ })).toBeDisabled();
-    expect(screen.getByText(/1 question still to answer/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 column still needs a decision/i)).toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('radio', { name: /Your reference for them/i }));
+      // Owner brief 2026-12-07: the question cards became ONE review table; the answer is the row's destination.
+      fireEvent.change(screen.getByLabelText('Destination for Company'), { target: { value: 'companyExternalId' } });
     });
 
     await waitFor(() => expect(screen.getByRole('button', { name: /^Continue$/ })).toBeEnabled());
@@ -452,7 +455,8 @@ describe('an ambiguity must be answered before continuing', () => {
     await uploadAndMap();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('radio', { name: /Ignore this column/i }));
+      // The review table's explicit "leave it out" decision for an unresolved column.
+      fireEvent.click(screen.getByRole('button', { name: 'Leave out Company' }));
     });
 
     // A tenant is never forced to invent a destination for a column they do
@@ -465,7 +469,8 @@ describe('an ambiguity must be answered before continuing', () => {
     const { reads } = await uploadAndMap();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('radio', { name: /Your reference for them/i }));
+      // Owner brief 2026-12-07: the question cards became ONE review table; the answer is the row's destination.
+      fireEvent.change(screen.getByLabelText('Destination for Company'), { target: { value: 'companyExternalId' } });
     });
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /Re-check the other columns/i }));
@@ -555,7 +560,8 @@ describe('importing', () => {
   it('reports the results and links to the Lead Database', async () => {
     await runImport();
 
-    expect(screen.getByText('2')).toBeInTheDocument();
+    // Scoped to the "Imported" tile: the file summary on the results page also shows row counts (owner UAT 2/6).
+    expect(within(screen.getByText('Imported', { selector: 'dt' }).closest('div') as HTMLElement).getByText('2')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /View your Lead Database/i })).toHaveAttribute(
       'href',
       '/lead-intelligence?tab=leads',

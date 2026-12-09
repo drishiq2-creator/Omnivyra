@@ -20,6 +20,7 @@
  */
 
 import type { ImportOutcome } from './types';
+import type { ImportFileReference } from './importFileReference';
 import { needsAttention } from '@/lib/leadIntelligence/projectionResult';
 
 /**
@@ -51,13 +52,18 @@ export interface SubmitArgs {
   ingestionRunId: string;
   /** PI-LDB D: the mapping the records were produced with (advisory; server-verified). */
   mapping?: ImportMappingDescription;
+  /**
+   * Owner UAT 3: the original file name and this file's batch reference. Sent beside the records, never inside
+   * one; the server re-sanitizes it and records it only in the tenant's own import event and provenance.
+   */
+  importFile?: ImportFileReference;
   chunkSize?: number;
   onProgress?: (progress: SubmitProgress) => void;
   signal?: AbortSignal;
   /** Injected for tests; defaults to the authenticated browser fetch. */
   post?: (
     companyId: string,
-    body: { records: ReadonlyArray<Record<string, unknown>>; ingestionRunId: string; mapping?: ImportMappingDescription },
+    body: { records: ReadonlyArray<Record<string, unknown>>; ingestionRunId: string; mapping?: ImportMappingDescription; importFile?: ImportFileReference },
     signal?: AbortSignal,
   ) => Promise<{ ok: boolean; status: number; json: unknown }>;
 }
@@ -84,6 +90,19 @@ export interface SubmitResult {
   unknownCount: number;
   /** True when the operator aborted; partial results are still returned. */
   aborted: boolean;
+  /**
+   * CSV GA (B-2): a chunk answered 401 (incl. IDEMPOTENCY_PRINCIPAL_REQUIRED). The session could not be
+   * authenticated, so NOTHING ran for that chunk: it is neither failed nor refused nor unknown. The run stops
+   * there; records from that chunk on have no outcome, and resending them with the SAME run id (same records)
+   * gives the server the same derived idempotency key.
+   */
+  authRequired: boolean;
+  /**
+   * G-1 (6): a chunk answered 409 IDEMPOTENCY_IN_PROGRESS - the server is STILL running those rows. Their outcome is
+   * unknown and a retry right now could race that run, so the wizard holds Retry for a while. Optional for callers
+   * that build a result by hand.
+   */
+  inProgress?: boolean;
 }
 
 function chunk<T>(items: readonly T[], size: number): T[][] {
@@ -125,6 +144,8 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
   let transportError: string | null = null;
   let unknownCount = 0;
   let aborted = false;
+  let authRequired = false;
+  let inProgress = false;
 
   /** Marks every record of an in-flight chunk as "outcome unknown". */
   const markUnknown = (count: number) => {
@@ -155,7 +176,14 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
     try {
       response = await post(
         args.companyId,
-        { records: batch, ingestionRunId: args.ingestionRunId, ...(args.mapping ? { mapping: args.mapping } : {}) },
+        {
+          records: batch,
+          ingestionRunId: args.ingestionRunId,
+          ...(args.mapping ? { mapping: args.mapping } : {}),
+          ...(args.importFile && (args.importFile.fileName !== null || args.importFile.batchRef !== null)
+            ? { importFile: args.importFile }
+            : {}),
+        },
         args.signal,
       );
     } catch {
@@ -175,6 +203,21 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
       succeeded?: unknown;
       failed?: unknown;
     };
+
+    // CSV GA (B-2): the same chunk is still running server-side under the idempotency key. Whether it lands
+    // is unknown - never a refusal, and never re-sent automatically.
+    if (response.status === 409 && body.code === 'IDEMPOTENCY_IN_PROGRESS') {
+      inProgress = true;
+      markUnknown(batch.length);
+      recordsSent += batch.length;
+      break;
+    }
+
+    // CSV GA (B-2): not signed in (any 401). Nothing ran; the wizard asks for sign-in and resumes.
+    if (response.status === 401) {
+      authRequired = true;
+      break;
+    }
 
     if (!response.ok && response.status >= 500) {
       // A 5xx can come from anywhere after the batch was accepted (a timeout
@@ -207,7 +250,7 @@ export async function submitChunks(args: SubmitArgs): Promise<SubmitResult> {
     report(i + 1);
   }
 
-  return { outcomes, succeeded, failed, recordsSent, transportError, unknownCount, aborted };
+  return { outcomes, succeeded, failed, recordsSent, transportError, unknownCount, aborted, authRequired, inProgress };
 }
 
 /** A client-made outcome for a record whose result was lost. Never from the server. */
@@ -221,7 +264,7 @@ export function unknownOutcome(): ImportOutcome {
  */
 async function defaultPost(
   companyId: string,
-  body: { records: ReadonlyArray<Record<string, unknown>>; ingestionRunId: string; mapping?: ImportMappingDescription },
+  body: { records: ReadonlyArray<Record<string, unknown>>; ingestionRunId: string; mapping?: ImportMappingDescription; importFile?: ImportFileReference },
   signal?: AbortSignal,
 ): Promise<{ ok: boolean; status: number; json: unknown }> {
   const { apiFetch } = await import('@/lib/apiFetch');

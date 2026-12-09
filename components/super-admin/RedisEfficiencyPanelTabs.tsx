@@ -124,6 +124,7 @@ export const CRON_JOBS: { key: string; label: string; defaultIntervalMin: number
   { key: 'governanceAudit',            label: 'Governance Audit',             defaultIntervalMin: 1440  },
   { key: 'autoOptimization',           label: 'Auto Optimization',            defaultIntervalMin: 1440  },
   { key: 'confidenceCalibration',      label: 'Confidence Calibration',       defaultIntervalMin: 10080 },
+  { key: 'csvMappingFirstAnswerPurge', label: 'CSV Mapping First-Answer Purge', defaultIntervalMin: 1440 },
 ];
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

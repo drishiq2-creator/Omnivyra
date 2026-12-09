@@ -67,6 +67,7 @@ const MUST_RUN_UNCONDITIONALLY = [
   'readinessSnapshot',
   'communityAiScheduler',
   'entitlementSettlementSweep',
+  'csvMappingFirstAnswerPurge', // D-1: the 30-day read-time window is enforced on read, but storage hygiene (scope-only delete) must not wait on the never-written activity set
 ] as const;
 
 /**
