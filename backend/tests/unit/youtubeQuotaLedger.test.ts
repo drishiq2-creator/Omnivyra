@@ -81,6 +81,49 @@ describe('URL classification and unit costs (decided on the parsed URL, never a 
       expect(Object.keys(shape)).toContain(k);
     }
   });
+  it('CRITICAL G on 991a56f19 N-e: config/env.schema.ts and the ledger read every value the SAME way (one parser)', () => {
+    const { validateEnv } = require('../../../config/env.schema');
+    const { parseYoutubeQuotaEnv } = require('../../../config/youtubeQuotaEnv');
+    const cases: Array<[string, string]> = [
+      ['YOUTUBE_DAILY_QUOTA_UNITS', '12abc'], ['YOUTUBE_DAILY_QUOTA_UNITS', '1.5'], ['YOUTUBE_DAILY_QUOTA_UNITS', '0x10'],
+      ['YOUTUBE_DAILY_QUOTA_UNITS', '20000'], ['YOUTUBE_PUBLISH_RESERVE_FRACTION', '0.1'], ['YOUTUBE_PUBLISH_RESERVE_FRACTION', '0.4'],
+      ['YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION', '2'], ['YOUTUBE_TREND_CACHE_TTL_MS', '5'], ['YOUTUBE_TREND_CACHE_TTL_MS', '7200000'],
+    ];
+    const saved = { ...process.env };
+    try {
+      for (const [k, raw] of cases) {
+        process.env[k] = raw;
+        const schemaValue = (validateEnv() as Record<string, unknown>)[k];
+        expect({ k, raw, schemaValue }).toEqual({ k, raw, schemaValue: parseYoutubeQuotaEnv(k, raw) });
+        delete process.env[k];
+      }
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+    }
+    // and the ledger uses exactly that value (or the default when it is undefined)
+    expect(youtubeQuotaLimits({ YOUTUBE_DAILY_QUOTA_UNITS: '12abc' })).toMatchObject({ daily: 10_000 });
+    expect(youtubeQuotaLimits({ YOUTUBE_DAILY_QUOTA_UNITS: '1.5' })).toMatchObject({ daily: 10_000 });
+    expect(youtubeQuotaLimits({ YOUTUBE_DAILY_QUOTA_UNITS: '20000' })).toMatchObject({ daily: 20_000 });
+  });
+  it('CRITICAL G on 991a56f19 N-e: a SET but unusable value warns (once per value); an unset or valid one does not', () => {
+    const { resetYoutubeQuotaEnvWarnings } = require('../../../config/youtubeQuotaEnv');
+    resetYoutubeQuotaEnvWarnings();
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      youtubeQuotaLimits({ YOUTUBE_PUBLISH_RESERVE_FRACTION: '0.1' });
+      youtubeQuotaLimits({ YOUTUBE_PUBLISH_RESERVE_FRACTION: '0.1' });
+      const msgs = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('YOUTUBE_PUBLISH_RESERVE_FRACTION'));
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0]).toMatch(/unusable.*0\.3\.\.1.*default 0\.5/);
+      warn.mockClear();
+      youtubeQuotaLimits({});
+      youtubeQuotaLimits({ YOUTUBE_PUBLISH_RESERVE_FRACTION: '0.4' });
+      expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('[youtube-quota]'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
   it('recognises Google\'s quota refusal bodies', () => {
     expect(isYouTubeQuotaExceededBody('{"error":{"errors":[{"reason":"quotaExceeded"}]}}')).toBe(true);
     expect(isYouTubeQuotaExceededBody('{"error":{"errors":[{"reason":"forbidden"}]}}')).toBe(false);

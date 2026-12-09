@@ -25,6 +25,7 @@
  * Keys share one hash tag per day (`yt:q:{<date>}:…`) so the Lua debit stays single-slot on a Redis cluster.
  */
 import type IORedis from 'ioredis';
+import { YOUTUBE_PUBLISH_RESERVE_FLOOR, youtubeQuotaEnvValue } from '../../../config/youtubeQuotaEnv';
 
 export type YouTubeQuotaKind = 'intelligence' | 'read' | 'write' | 'publish';
 export type YouTubeQuotaRefusal = 'quota' | 'quota_unknown' | 'quota_exhausted';
@@ -115,17 +116,10 @@ export function pacificQuotaDate(now: Date = new Date()): string {
 }
 
 /**
- * G on 302ba0790 N7: an env value is used only when it is a real number inside [min, max]; an EMPTY string, whitespace
- * or anything non-numeric is the default (Number('') is 0, which used to pass as "0").
+ * G on 302ba0790 N7 / G on 991a56f19 N-e: env values go through the ONE parser shared with config/env.schema.ts
+ * (strict number syntax, range, integer where required; an unusable SET value warns once and is the default).
  */
-const num = (raw: string | undefined, dflt: number, min: number, max: number): number => {
-  if (typeof raw !== 'string' || raw.trim() === '' || !/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())) return dflt;
-  const v = Number(raw.trim());
-  return Number.isFinite(v) && v >= min && v <= max ? v : dflt;
-};
-
-/** N7: the publishing reserve never goes below this fraction of the day (a misconfiguration cannot starve publishing). */
-export const YOUTUBE_PUBLISH_RESERVE_FLOOR = 0.3;
+export { YOUTUBE_PUBLISH_RESERVE_FLOOR };
 
 /**
  * G on 302ba0790 N8 (CT takes it to the owner): these limits are GLOBAL. The intelligence sub-cap is one budget shared
@@ -133,9 +127,9 @@ export const YOUTUBE_PUBLISH_RESERVE_FLOOR = 0.3;
  * on the Pacific day only). Per-tenant or per-project budgets are not implemented.
  */
 export function youtubeQuotaLimits(env: Record<string, string | undefined> = process.env) {
-  const daily = Math.floor(num(env.YOUTUBE_DAILY_QUOTA_UNITS, 10_000, 1, 10_000_000));
-  const publishFraction = num(env.YOUTUBE_PUBLISH_RESERVE_FRACTION, 0.5, YOUTUBE_PUBLISH_RESERVE_FLOOR, 1);
-  const intelFraction = num(env.YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION, 0.2, 0, 1);
+  const daily = youtubeQuotaEnvValue('YOUTUBE_DAILY_QUOTA_UNITS', env.YOUTUBE_DAILY_QUOTA_UNITS);
+  const publishFraction = youtubeQuotaEnvValue('YOUTUBE_PUBLISH_RESERVE_FRACTION', env.YOUTUBE_PUBLISH_RESERVE_FRACTION);
+  const intelFraction = youtubeQuotaEnvValue('YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION', env.YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION);
   const readPool = Math.floor(daily * (1 - publishFraction));
   return { daily, readPool, publishReserve: daily - readPool, intelligenceCap: Math.floor(readPool * intelFraction) };
 }
@@ -266,6 +260,6 @@ export async function observeExternalYouTubeResponse(url: string, response: Resp
  */
 export function trendCacheTtlMsFor(baseUrl: string | null | undefined, defaultTtlMs: number, env: Record<string, string | undefined> = process.env): number {
   if (!baseUrl || !isYouTubeDataApiUrl(baseUrl)) return defaultTtlMs;
-  const minTtl = Math.floor(num(env.YOUTUBE_TREND_CACHE_TTL_MS, 6 * 3600 * 1000, 60 * 1000, 7 * 24 * 3600 * 1000));
+  const minTtl = youtubeQuotaEnvValue('YOUTUBE_TREND_CACHE_TTL_MS', env.YOUTUBE_TREND_CACHE_TTL_MS);
   return Math.max(defaultTtlMs, minTtl);
 }
