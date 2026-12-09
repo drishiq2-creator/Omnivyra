@@ -13,7 +13,27 @@ import { createHmac } from 'crypto';
 import { seed, rows, writeCalls } from '../helpers/routeAuthHarness';
 
 jest.mock('@/config', () => ({ config: {}, getValidatedConfig: () => ({}) }));
-jest.mock('../../db/supabaseClient', () => require('../helpers/routeAuthHarness').supabaseModule());
+/** G pass (a) NB-d: when set, the deletion VERIFICATION read of meta_oauth_connections answers [] (rows not read back). */
+let mockHideVerifiedConnections = false;
+jest.mock('../../db/supabaseClient', () => {
+  const m = require('../helpers/routeAuthHarness').supabaseModule();
+  const from = m.supabase.from.bind(m.supabase);
+  const supabase = Object.create(m.supabase);
+  supabase.from = (t: string) => {
+    const q = from(t);
+    if (t !== 'meta_oauth_connections') return q;
+    const select = q.select.bind(q);
+    q.select = (cols: string, ...rest: unknown[]) => {
+      if (mockHideVerifiedConnections && String(cols).includes('user_access_token')) {
+        const empty: any = { in: () => empty, eq: () => empty, then: (ok: any, ko: any) => Promise.resolve({ data: [], error: null }).then(ok, ko) };
+        return empty;
+      }
+      return select(cols, ...rest);
+    };
+    return q;
+  };
+  return { ...m, supabase };
+});
 // B-2: inject ONE write failure at a chosen step (the harness can only fail a whole table/op).
 let mockFailWrite: ((table: string) => boolean | 'silent') | null = null;
 jest.mock('../../db/writeOwner', () => {
@@ -208,6 +228,15 @@ describe('POST /api/meta/data-deletion', () => {
     };
     const failNth = (table: string, n: number) => { let k = 0; mockFailWrite = (t) => t === table && ++k === n; };
     afterEach(() => { mockFailWrite = null; });
+
+    it('G (a) NB-d: connection rows NOT READ BACK by the verification (empty answer) -> 500, no code', async () => {
+      mockHideVerifiedConnections = true;
+      try {
+        const r = await call(dataDeletion, 'POST', body());
+        expect(r.status).toBe(500);
+        expect(r.body?.confirmation_code).toBeUndefined();
+      } finally { mockHideVerifiedConnections = false; }
+    });
 
     it('a write that reports success but changes nothing is caught by the verification: 500, no code', async () => {
       let k = 0;

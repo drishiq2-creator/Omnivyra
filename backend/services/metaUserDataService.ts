@@ -291,6 +291,8 @@ async function verifyMetaUserDataDeleted(fbUserId: string, fp: Footprint): Promi
     const conns = await readOrThrow<Array<Record<string, unknown>>>(
       supabase.from('meta_oauth_connections').select('id, fb_user_id, user_access_token').in('id', fp.connectionIds),
       'meta_oauth_connections(verify)');
+    // G pass (a) NB-d: every connection row in scope must be READ BACK (an empty or short answer proves nothing).
+    if (conns.length !== fp.connectionIds.length) fail();
     for (const c of conns) if ((c.user_access_token ?? '') !== '' || !String(c.fb_user_id ?? '').startsWith('deleted-')) fail();
   }
   if (fp.connectorTokenIds.length > 0) {
