@@ -33,8 +33,8 @@ describe('round 5 item 9: "Could not be checked" wins over Env-only / Manual-ver
   it('env credentials + an account whose token could not be checked -> "Could not be checked"', () => {
     expect(getPlatformStatus(platform, { ...ok, credentials_source: 'env' }, false).label).toBe('Could not be checked');
   });
-  it('no live check supported + an account whose token could not be checked -> "Could not be checked"', () => {
-    expect(getPlatformStatus(platform, { ...ok, live_check_supported: false }, false).label).toBe('Could not be checked');
+  it('round 6 NB-4: NO automated live check (live_check_supported false) + an account -> "Manual verify", not "Could not be checked"', () => {
+    expect(getPlatformStatus(platform, { ...ok, live_check_supported: false }, false).label).toBe('Manual verify');
   });
   it('CONTROL: env credentials, no account -> "Env only"', () => {
     expect(getPlatformStatus(platform, { ...ok, account_name: null, credentials_source: 'env' }, false).label).toBe('Env only');

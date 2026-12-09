@@ -94,7 +94,7 @@ const loadHistoryMetrics = async (
 
 export { SCHEDULER_LEASE_HOLDER };
 /**
- * Review F-7(d): consecutive pre-send executor throws on one row before the
+ * Review F-7(d) (round 6 NB-7: CUMULATIVE since the row's last terminal outcome, as logged): pre-send executor throws on one row before the
  * scheduler stops retrying it (terminal 'failed': provably nothing was sent).
  * The count lives in the row's execution_result (no new column/table); any
  * terminal write resets it.
@@ -328,7 +328,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
         return;
       }
       const count = (Number(prior.scheduler_pre_send_failures) || 0) + 1;
-      console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, { consecutive: count, message: `token path: ${name}` });
+      console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, { cumulative: count, message: `token path: ${name}` });
       if (count >= SCHEDULER_MAX_PRE_SEND_FAILURES) {
         await refuse(
           { ...failure('SCHEDULER_PRE_SEND_FAILURES_EXHAUSTED'), response: { source: 'scheduler', scheduler_pre_send_failures: count, last_error: `token path: ${name}` } },
@@ -429,7 +429,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       const message = (execErr instanceof Error ? execErr.message : String(execErr)).split(/\r?\n/)[0].slice(0, 300);
       const prior = action.execution_result && typeof action.execution_result === 'object' ? action.execution_result : {};
       const count = (Number(prior.scheduler_pre_send_failures) || 0) + 1;
-      console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, { consecutive: count, message });
+      console.warn('COMMUNITY_AI_SCHEDULER_EXECUTE_NOT_STARTED', action.id, { cumulative: count, message });
       if (count >= SCHEDULER_MAX_PRE_SEND_FAILURES) {
         await refuse(
           { ...failure('SCHEDULER_PRE_SEND_FAILURES_EXHAUSTED'), response: { source: 'scheduler', scheduler_pre_send_failures: count, last_error: message } },

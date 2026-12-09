@@ -274,9 +274,30 @@ describe('round 4 SAFETY: X DMs only through the API consent gate', () => {
     expect(result.error).toBe('X_DM_API_ONLY');
     expect(entitlementCalls.decide.length).toBe(before); // decideEntitlement (the reservation) was never asked
   });
+  it('round 6 NB-3: X_DM_API_ONLY is decided BEFORE the outreach safeguard (which reserves the send for the recipient)', async () => {
+    const safeguard = require('../../services/outreachSafeguard/outreachSafeguard');
+    const spy = jest.spyOn(safeguard, 'checkOutreachSafeguard');
+    scriptFetch([]);
+    const result: any = await run(xDm({ execution_mode: 'browser' }));
+    expect(result.error).toBe('X_DM_API_ONLY');
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
   it('CONTROL: a refused LinkedIn reply still falls back to the browser (unchanged)', async () => {
     scriptFetch([USERINFO_OK, { status: 422, body: JSON.stringify({ message: 'bad' }) }]);
     const result: any = await run(linkedinReply());
     expect(result.response?.fallback_from).toBe('api');
+  });
+});
+
+describe('round 6 NB-8: one DM action-type list', () => {
+  it('buildDmCommandChain and the X API-only rule share DM_ACTION_TYPES', () => {
+    const contracts = require('../../services/communityAiActionExecutorContracts');
+    expect([...contracts.DM_ACTION_TYPES]).toEqual(['dm']);
+    const fs = require('fs'); const path = require('path');
+    const runtime: string = fs.readFileSync(path.join(__dirname, '../../services/communityAiActionExecutorRuntime.ts'), 'utf8');
+    const contractsSrc: string = fs.readFileSync(path.join(__dirname, '../../services/communityAiActionExecutorContracts.ts'), 'utf8');
+    expect(runtime).toMatch(/normalizePlatform\(action\.platform\) === 'twitter' && isDmActionType\(action\.action_type\)/);
+    expect(contractsSrc).toMatch(/if \(!isDmActionType\(actionType\)\) return null;/);
   });
 });

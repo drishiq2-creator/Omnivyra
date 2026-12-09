@@ -60,6 +60,9 @@ export { isTransientTokenPathError } from './tokenPathErrors';
  * okMaybeSingle / okList pattern (the branches have not merged): a single-row read is absent ONLY for status 200 +
  * data null; a list read is a list ONLY for status 200 + an array. Anything else throws TokenStoreReadError.
  */
+// Known residual (round 6 NB-5 / NB-6): postgrest-js turns a 404 WITH a JSON-array body into {status 200, data []},
+// which cannot be told apart from a real empty list (a list read then answers "none"; a single-row read still throws
+// on the array), and a 200 with an empty body only comes from a misbehaving server. Both are accepted as-is here.
 type TokenReadAnswer = { data: unknown; error: unknown; status?: number };
 function okSingleRow(answer: TokenReadAnswer, what: TokenStoreReadError['what']): Record<string, any> | null {
   if (answer.error || answer.status !== 200 || Array.isArray(answer.data)) throw new TokenStoreReadError(what);

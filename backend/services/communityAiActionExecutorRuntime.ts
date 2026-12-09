@@ -37,7 +37,7 @@ import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RE
 import { checkCommunityActionContactGovernance, contactGateAuditPayload } from './communityAiContactGovernanceGate';
 import { checkOutreachSafeguard, outreachRefusalExecutionResult } from './outreachSafeguard/outreachSafeguard';
 
-import { type CommunityAiAction, type ExecutionMode, type ResultStatus, type ExecutionResult, type MetricEventType, deriveAutoIdempotencyKey, recordExecutionMetric, TERMINAL_ROW_STATUSES, validateAction, requiresApproval, loadHistoryMetrics, resolveExecutionMode, recordManualSimulation, runApiExecution, runRpaExecution, prepareBrowserDispatch, buildDmCommandChain, CredentialsUnavailableError } from './communityAiActionExecutorContracts';
+import { type CommunityAiAction, type ExecutionMode, type ResultStatus, type ExecutionResult, type MetricEventType, deriveAutoIdempotencyKey, recordExecutionMetric, TERMINAL_ROW_STATUSES, validateAction, requiresApproval, loadHistoryMetrics, resolveExecutionMode, recordManualSimulation, runApiExecution, runRpaExecution, prepareBrowserDispatch, buildDmCommandChain, CredentialsUnavailableError, isDmActionType } from './communityAiActionExecutorContracts';
 
 export async function advanceCommandChain(input: {
   actionId: string;
@@ -352,7 +352,8 @@ export const PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS = ENTITLEMENT_UNAVAILABLE_MAX_ATT
 /** Round 4 SAFETY: an X (Twitter) direct message: only the API connector's consent gate may send it. */
 function isXDirectMessage(action: CommunityAiAction): boolean {
   // Round 5 item 1: the canonical platform normalisation (covers every X alias, e.g. 'tw', 'x', 'twitter').
-  return normalizePlatform(action.platform) === 'twitter' && String(action.action_type ?? '').trim().toLowerCase() === 'dm';
+  // Round 6 NB-8: the shared DM_ACTION_TYPES list (the same one buildDmCommandChain uses).
+  return normalizePlatform(action.platform) === 'twitter' && isDmActionType(action.action_type);
 }
 
 /** Thrown before the send boundary for a caller with a pre-send path; carries the gate's code. */
@@ -859,6 +860,20 @@ const runExecution = async (
     return { ok: false, status: 'failed', error: 'PLAYBOOK_REQUIRED' };
   }
 
+  // G pass (a) round 4 SAFETY (round 5 item 3 / round 6 NB-3: BEFORE the outreach safeguard, which RESERVES the send for the recipient, and before the entitlement reservation: a refusal here leaves no claim and no recipient block): an X direct message goes ONLY through the API connector, whose consent gate
+  // (xDmSendGate: an existing conversation the other person started, dm.write on the token-owning account) is the only
+  // place consent is checked. A browser / RPA / manual route would bypass it, so it is refused here, before the send
+  // boundary (nothing dispatched).
+  if (isXDirectMessage(action) && executionMode !== 'api') {
+    return {
+      ok: false,
+      status: 'failed',
+      error: 'X_DM_API_ONLY',
+      response: { fallback_refused: 'X_DM_CONSENT_GATE', reason: 'X direct messages are sent only through the API consent gate' },
+      execution_mode: executionMode,
+    } as ExecutionResult;
+  }
+
   // OUTREACH SAFEGUARD (Agent D, 2026-11-29): one per-recipient duplicate / frequency decision for an outgoing DM,
   // whatever created it (reply, bulk, auto, scheduler, execute route). Before entitlement and the send boundary; a
   // refusal is terminal ('skipped' + code), an unreadable store fails closed ('failed', nothing sent).
@@ -875,20 +890,6 @@ const runExecution = async (
   const browserFallbackAllowed = playbook
     ? playbookExecutionModeDecision((playbook as any)?.execution_modes, 'browser', 'system_fallback').allowed
     : options?.source === 'manual';
-
-  // G pass (a) round 4 SAFETY (round 5 item 3: BEFORE the entitlement reservation, so it never leaves a claim open): an X direct message goes ONLY through the API connector, whose consent gate
-  // (xDmSendGate: an existing conversation the other person started, dm.write on the token-owning account) is the only
-  // place consent is checked. A browser / RPA / manual route would bypass it, so it is refused here, before the send
-  // boundary (nothing dispatched).
-  if (isXDirectMessage(action) && executionMode !== 'api') {
-    return {
-      ok: false,
-      status: 'failed',
-      error: 'X_DM_API_ONLY',
-      response: { fallback_refused: 'X_DM_CONSENT_GATE', reason: 'X direct messages are sent only through the API consent gate' },
-      execution_mode: executionMode,
-    } as ExecutionResult;
-  }
 
   // ENTITLEMENT (Agent C, 2026-11-29): one unit for this action's canonical key, reserved before the send boundary
   // (idempotent: a retry, the API->browser fallback, every chain step and the extension hand-out reuse it). FAIL-CLOSED:

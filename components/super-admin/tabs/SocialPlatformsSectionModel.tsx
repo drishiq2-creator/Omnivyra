@@ -231,7 +231,8 @@ export function getPlatformStatus(
   }
 
   // Round 4 NB-b (round 5 item 9: BEFORE the Env-only / Manual-verify labels, which would hide it): an account exists but its token could not be checked right now: not "awaiting account".
-  if (checkResult.account_name) {
+  // Round 6 NB-4: a platform with NO automated live check keeps "Manual verify" (below).
+  if (checkResult.account_name && checkResult.live_check_supported !== false) {
     return {
       tone: 'warning',
       icon: AlertCircle,
