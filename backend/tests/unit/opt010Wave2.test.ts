@@ -283,7 +283,9 @@ describe('W2-7 bulk-like — batched prefetch, serial executeAction, tenant skip
       maxInFlight = Math.max(maxInFlight, inFlight);
       await new Promise((r) => setTimeout(r, 5));
       inFlight -= 1;
-      return { ok: true };
+      // P0 2026-12-09: only a provider-confirmed result ('executed') counts as a like; a bare { ok: true } is the
+      // old manual-simulation shape and is no longer counted.
+      return { ok: true, status: 'executed', platform_id: 'like-1' };
     });
 
     const res = createMockRes();
@@ -296,7 +298,12 @@ describe('W2-7 bulk-like — batched prefetch, serial executeAction, tenant skip
     );
 
     expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual({ success: true, liked: 1 }); // m2 skipped (foreign org)
+    // m2 skipped (foreign org): refused per message, so the batch is not a full success (P0 2026-12-09 outcomes).
+    expect(res.body).toMatchObject({ success: false, liked: 1, requested: 2 });
+    expect(res.body.results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ message_id: 'm1', outcome: 'liked' }),
+      expect.objectContaining({ message_id: 'm2', outcome: 'refused', code: 'ACCESS_DENIED' }),
+    ]));
     expect(executeAction).toHaveBeenCalledTimes(1); // never fired for the skipped one
     expect(maxInFlight).toBe(1); // platform actions remained SERIAL
     expect(listPlaybooks).toHaveBeenCalledTimes(1); // loop-invariant, hoisted
