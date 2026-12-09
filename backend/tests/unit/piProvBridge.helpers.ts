@@ -86,7 +86,8 @@ export function makeWorld(): FakeWorld {
     },
     findContributionLeadByExternalRef: async (org, externalRef) => {
       w.calls.push('findContributionLeadByExternalRef');
-      return w.contributions.find((c) => c.organization_id === org && c.external_ref === externalRef)?.canonical_lead_id ?? null;
+      const lead = w.contributions.find((c) => c.organization_id === org && c.external_ref === externalRef)?.canonical_lead_id;
+      return typeof lead === 'string' ? lead : null;
     },
     findProspectsForHandle: async (org, platform, handle) => {
       w.calls.push('findProspectsForHandle');
