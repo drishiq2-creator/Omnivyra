@@ -89,8 +89,11 @@ function recordCommentFetchOutcome(videoId: string, error: unknown): void {
   if (error instanceof ProviderRequestError && error.status === 403 && error.providerCode === 'commentsDisabled') {
     setBounded(youtubeCommentsDisabledBackoff, videoId, Date.now() + limits.commentsDisabledBackoffMs, limits.commentsDisabledBackoffMaxEntries);
   }
+  // G 12-10 item 6 (CT decision): no provider answer arrived (transport failure,
+  // timeout, abort), so it says nothing about the video: the run is untouched.
+  if (error !== null && !(error instanceof ProviderRequestError)) return;
   if (!isForbiddenOrReasonless403(error)) {
-    // A success or any other failure breaks the run of consecutive 403s.
+    // A success or any other PROVIDER answer breaks the run of consecutive 403s.
     youtubeForbiddenStreak.delete(videoId);
     return;
   }
@@ -163,7 +166,11 @@ function youTubeFailure(status: number, reasons: string[]): { kind: ProviderFail
   if (rate) return { kind: 'rate_limited', reason: rate };
   if (status === 403) {
     const auth = reasons.find((r) => YOUTUBE_AUTH_403_REASONS.has(r));
-    return auth ? { kind: 'auth', reason: auth } : { kind: 'provider', reason: reasons[0] };
+    if (auth) return { kind: 'auth', reason: auth };
+    // G 12-10 item 5: commentsDisabled ANYWHERE in errors[] decides, so the
+    // video takes the commentsDisabled backoff, not the forbidden streak.
+    const disabled = reasons.find((r) => r === 'commentsDisabled');
+    return { kind: 'provider', reason: disabled ?? reasons[0] };
   }
   return { kind: undefined, reason: reasons[0] }; // classifyStatus default: 401 auth, 404 not_found, 429 rate_limited
 }

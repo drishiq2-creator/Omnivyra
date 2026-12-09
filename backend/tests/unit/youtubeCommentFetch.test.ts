@@ -237,8 +237,13 @@ describe('repeated forbidden / reasonless 403 backoff, per video (mocked, G item
       n += 1;
       return n === N ? { status: 200, body: { items: [] } } : googleError(403, 'forbidden');
     });
-    // N-1 forbidden, 1 success, N-1 forbidden: never N in a row.
-    for (let i = 0; i < 2 * N - 1; i += 1) await fetchRaw().catch(() => undefined);
+    // Calls 1..N-1 forbidden, call N succeeds, calls N+1..2N forbidden. With the
+    // reset, the run after the success reaches N only at call 2N, so every call
+    // is requested (call 2N is the one that sets the backoff). Without the reset
+    // the run would reach N at call N+1 and calls N+2.. would be skipped.
+    for (let i = 0; i < 2 * N; i += 1) await fetchRaw().catch(() => undefined);
+    expect(urls).toHaveLength(2 * N);
+    // ...and that last call did set it:
     await fetchRaw().catch(() => undefined);
     expect(urls).toHaveLength(2 * N);
   });
@@ -265,8 +270,76 @@ describe('repeated forbidden / reasonless 403 backoff, per video (mocked, G item
 
   it('a credential 403 (insufficientPermissions) never backs off: it must reach needs_reauth', async () => {
     const urls = stubFetch(() => googleError(403, 'insufficientPermissions'));
+    for (let i = 0; i < N + 1; i += 1) {
+      const err = await fetchRaw().catch((e) => e);
+      // Every answer is the real auth failure (G 12-10 item 1): a classifier
+      // that relabelled it 'provider' would also "never back off" here, but
+      // would never reach needs_reauth either.
+      expect(err).toBeInstanceOf(ProviderRequestError);
+      expect(err.status).toBe(403);
+      expect(err.kind).toBe('auth');
+    }
+    expect(urls).toHaveLength(N + 1);
+  });
+
+  it('CRITICAL (G 12-10 item 6): a transport failure / abort does NOT reset the run', async () => {
+    let n = 0;
+    const urls = stubFetch(() => {
+      n += 1;
+      if (n === 2) throw new Error('The operation was aborted');
+      return googleError(403, 'forbidden');
+    });
+    // forbidden, abort, forbidden x (N-1): N forbidden answers, only an abort between.
     for (let i = 0; i < N + 1; i += 1) await fetchRaw().catch(() => undefined);
     expect(urls).toHaveLength(N + 1);
+    const next = await fetchRaw().catch((e) => e);
+    expect(urls).toHaveLength(N + 1); // backed off
+    expect(next.providerMessage).toMatch(/not re-requested/);
+  });
+
+  it.each([
+    ['404', () => googleError(404, 'videoNotFound')],
+    ['rate limit', () => googleError(403, 'quotaExceeded')],
+    ['auth', () => googleError(401, 'authError')],
+  ])('any other PROVIDER answer (%s) does reset the run', async (_label, other) => {
+    let n = 0;
+    const urls = stubFetch(() => {
+      n += 1;
+      return n === 2 ? (other as Route)(new URL('https://x')) : googleError(403, 'forbidden');
+    });
+    // forbidden, <other>, forbidden x (N-1): never N in a row.
+    for (let i = 0; i < N + 1; i += 1) await fetchRaw().catch(() => undefined);
+    await fetchRaw().catch(() => undefined);
+    expect(urls).toHaveLength(N + 2);
+  });
+
+  it('CRITICAL (G 12-10 item 5): commentsDisabled ANYWHERE in errors[] takes the commentsDisabled backoff, not the streak', async () => {
+    const urls = stubFetch(() => googleError(403, ['forbidden', 'commentsDisabled']));
+    const first = await fetchRaw().catch((e) => e);
+    expect(first.providerCode).toBe('commentsDisabled');
+    expect(first.kind).toBe('provider');
+    expect(youtubeForbiddenStreak.has('vid')).toBe(false);
+    const second = await fetchRaw().catch((e) => e);
+    expect(urls).toHaveLength(1);
+    expect(second.providerCode).toBe('commentsDisabled');
+    expect(second.providerMessage).toMatch(/not re-requested/);
+  });
+
+  it.each([
+    ['backoff', () => youtubeForbiddenBackoff, N],
+    ['streak', () => youtubeForbiddenStreak, 1],
+  ])('CRITICAL (G 12-10 item 3): the forbidden %s map is bounded; the oldest video is evicted first', async (_label, map, calls) => {
+    const m = map() as Map<string, number>;
+    const max = YOUTUBE_COMMENT_LIMITS.commentsDisabledBackoffMaxEntries;
+    // Backoff values are far-future expiries; streak values are counts (1 = one 403 so far).
+    const value = m === youtubeForbiddenBackoff ? Date.now() + 60_000 : 1;
+    for (let i = 0; i < max; i += 1) m.set(`v${i}`, value);
+    stubFetch(() => googleError(403, 'forbidden'));
+    for (let i = 0; i < (calls as number); i += 1) await fetchRaw('newest').catch(() => undefined);
+    expect(m.size).toBe(max);
+    expect(m.has('v0')).toBe(false);
+    expect(m.has('v1')).toBe(true);
+    expect(m.has('newest')).toBe(true);
   });
 
   it('the backoff is logged with the video id and reason only, never the token', async () => {

@@ -230,6 +230,43 @@ describe('scope protection', () => {
     expect("'https://www.googleapis.com/upload/youtube/v3/videos'").not.toMatch(nonUploadV3);
   });
 
+  // G 12-10 item 4: the ENGAGEMENT adapter defines YOUTUBE_API = the v3 base,
+  // so `${YOUTUBE_API}/videos` with PUT/PATCH there would rewrite an existing
+  // video and escape the pin above. Any `videos` path in that file may only be
+  // read (GET): a write method near it fails the pin.
+  const WRITE_NEAR_VIDEOS_WINDOW = 400;
+  const writeMethod = /method\s*:\s*['"`](PUT|PATCH|POST|DELETE)['"`]|axios\s*\.\s*(put|patch|post|delete)\s*\(|\.\s*(put|patch|delete)\s*\(/i;
+  const videosPath = /\/videos\b|['"`]videos['"`]/g;
+  function videosWrites(src: string): string[] {
+    const hits: string[] = [];
+    for (const m of src.matchAll(videosPath)) {
+      const at = m.index ?? 0;
+      const near = src.slice(Math.max(0, at - WRITE_NEAR_VIDEOS_WINDOW), at + WRITE_NEAR_VIDEOS_WINDOW);
+      if (writeMethod.test(near)) hits.push(near.replace(/\s+/g, ' ').slice(0, 160));
+    }
+    return hits;
+  }
+
+  it('the engagement adapter never writes to a videos path (only GET may touch /videos)', () => {
+    const src = require('fs').readFileSync(
+      require('path').join(__dirname, '../../services/platformAdapters/youtubeAdapter.ts'),
+      'utf8',
+    );
+    expect(videosWrites(src)).toEqual([]);
+  });
+
+  it('videos-write pin controls: write forms are caught, reads and other paths are not', () => {
+    // Positive controls (must be caught).
+    expect(videosWrites("fetch(`${YOUTUBE_API}/videos?part=snippet`, { method: 'PUT', body })")).toHaveLength(1);
+    expect(videosWrites("await fetchJsonWithBearer(`${YOUTUBE_API}/videos`, token, { method: \"PATCH\" })")).toHaveLength(1);
+    expect(videosWrites("axios.put(`${YOUTUBE_API}/videos`, body)")).toHaveLength(1);
+    expect(videosWrites("youTubeGet('videos', q, token, signal, 'x'); http.delete(u)")).toHaveLength(1);
+    // Negative controls (must not be caught).
+    expect(videosWrites("fetch(`${YOUTUBE_API}/videos?part=snippet&id=x`, { headers })")).toEqual([]);
+    expect(videosWrites("youTubeGet('videos', { part: 'snippet', id }, token, signal, 'videos')")).toEqual([]);
+    expect(videosWrites("fetch(`${YOUTUBE_API}/comments?part=snippet`, { method: 'POST' })")).toEqual([]);
+  });
+
   it('a missing title is still rejected before any network call', async () => {
     const r = await (await load())(
       basePost({ title: '', content: '' }) as any,
