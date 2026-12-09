@@ -18,6 +18,7 @@ const inserts: Array<Row> = [];
 let strictResult: { data: Row | null; error: null } = { data: null, error: null };
 let relaxedResult: { data: Row | null; error: null } = { data: null, error: null };
 let lookupCall = 0;
+const orFilters: string[] = [];
 
 jest.mock('@/config', () => ({ config: { ENCRYPTION_KEY: '0'.repeat(64) } }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: {} }));
@@ -26,6 +27,7 @@ jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: () => {
     const chain: any = {
       select: () => chain, eq: () => chain, order: () => chain, limit: () => chain,
+      or: (expr: string) => { orFilters.push(expr); return chain; },
       maybeSingle: async () => { lookupCall += 1; return lookupCall === 1 ? strictResult : relaxedResult; },
       single: async () => ({ data: { id: 'acct-new' }, error: null }),
       update: (payload: Row) => { updates.push(payload); return { eq: (_c: string, v: unknown) => { updatedIds.push(v); return Promise.resolve({ error: null }); } }; },
@@ -38,7 +40,7 @@ jest.mock('../../db/writeOwner', () => ({
 let dualWriteSocialAccount: typeof import('../../auth/tokenStore').dualWriteSocialAccount;
 beforeAll(async () => { ({ dualWriteSocialAccount } = await import('../../auth/tokenStore')); });
 beforeEach(() => {
-  updates.length = 0; updatedIds.length = 0; inserts.length = 0; lookupCall = 0;
+  updates.length = 0; updatedIds.length = 0; inserts.length = 0; lookupCall = 0; orFilters.length = 0;
   strictResult = { data: null, error: null }; relaxedResult = { data: null, error: null };
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -81,6 +83,11 @@ describe('a deletion-scrubbed row is never re-used by a later connect', () => {
     await connect();
     expect(inserts).toHaveLength(0);
     expect(updatedIds).toContain('acct-null');
+  });
+
+  it('G round 2 NB-6: the relaxed lookup excludes deletion records IN SQL (so an older live row is found), keeping NULL ids eligible', async () => {
+    await connect();
+    expect(orFilters).toEqual(['platform_user_id.is.null,platform_user_id.not.like.deleted-%']);
   });
 
   it('the marker this guard keys on is the one the deletion service writes', () => {

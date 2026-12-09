@@ -178,7 +178,8 @@ async function upsertSocialAccount(input: {
       .select('id, platform_user_id')
       .eq('user_id', input.userId)
       .eq('platform', input.platform)
-      .not('platform_user_id', 'like', 'deleted-%')
+      // NULL platform_user_id rows stay eligible (SQL NOT LIKE alone would drop them; G round 2 NB-6 review).
+      .or('platform_user_id.is.null,platform_user_id.not.like.deleted-%')
       .order('updated_at', { ascending: false })
       .limit(1);
     if (input.companyId) relaxedQ.eq('company_id', input.companyId);

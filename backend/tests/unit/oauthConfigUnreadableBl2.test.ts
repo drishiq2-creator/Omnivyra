@@ -70,6 +70,10 @@ describe('BL-2: an unreadable OAuth config is never "not configured"', () => {
     decryptThrows = true;
     await expect(getOAuthCredentialsForPlatform('facebook')).rejects.toBeInstanceOf(PlatformOAuthConfigUnreadableError);
   });
+  it('CRITICAL (round 2 NB-5): stored credentials that decrypt to EMPTY are unreadable (throw), not env', async () => {
+    answer = { data: row({ oauth_client_secret_encrypted: 'enc:' }), error: null }; // decrypts to ''
+    await expect(getOAuthCredentialsForPlatform('facebook')).rejects.toBeInstanceOf(PlatformOAuthConfigUnreadableError);
+  });
   it('CRITICAL: the privacy resolver also throws on a read error (never the env secret)', async () => {
     answer = { data: null, error: { message: 'timeout' } };
     await expect(getMetaAppSecretForPrivacyCallback()).rejects.toBeInstanceOf(PlatformOAuthConfigUnreadableError);

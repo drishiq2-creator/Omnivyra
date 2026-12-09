@@ -278,6 +278,10 @@ export async function dualWriteSocialAccount(opts: {
         .eq('user_id', userId)
         .eq('company_id', companyId)
         .eq('platform', platform)
+        // G pass (a) round 2 NB-6 (consistent with metaDerivedAccountsService BL-1): a deletion record never
+        // shadows an older LIVE row; that row is re-used instead of inserting a second one.
+        // (NULL platform_user_id rows stay eligible: SQL NOT LIKE alone would drop them.)
+        .or('platform_user_id.is.null,platform_user_id.not.like.deleted-%')
         .order('updated_at', { ascending: false })
         .limit(1)
         .maybeSingle();

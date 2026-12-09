@@ -14,16 +14,26 @@ const inserted: Row[] = [];
 let lookupFails = false;
 
 function socialAccounts() {
-  const q = { eqs: [] as Array<[string, unknown]>, isNull: [] as string[], notLike: [] as Array<[string, string]>, orderDesc: null as string | null, mode: 'select' as 'select' | 'update', patch: null as Row | null };
+  const q = { eqs: [] as Array<[string, unknown]>, isNull: [] as string[], notLike: [] as Array<[string, string]>, orNullOrNotLike: [] as Array<[string, string]>, orderDesc: null as string | null, mode: 'select' as 'select' | 'update', patch: null as Row | null };
   const match = () => accounts
     .filter((r) => q.eqs.every(([k, v]) => r[k] === v) && q.isNull.every((k) => r[k] === null || r[k] === undefined)
-      && q.notLike.every(([k, pat]) => !(typeof r[k] === 'string' && r[k].startsWith(pat.replace(/%$/, '')))))
+      // SQL semantics: NULL NOT LIKE x is NULL, so a NULL row is EXCLUDED by a bare not-like.
+      && q.notLike.every(([k, pat]) => typeof r[k] === 'string' && !r[k].startsWith(pat.replace(/%$/, '')))
+      && q.orNullOrNotLike.every(([k, pat]) => r[k] === null || r[k] === undefined || !String(r[k]).startsWith(pat.replace(/%$/, ''))))
     .sort((a, b) => (q.orderDesc ? String(b[q.orderDesc]).localeCompare(String(a[q.orderDesc])) : 0));
   const b: any = {
     select: () => b, limit: () => b, in: () => b,
     eq: (k: string, v: unknown) => { q.eqs.push([k, v]); return b; },
     is: (k: string, v: unknown) => { if (v === null) q.isNull.push(k); return b; },
     not: (k: string, op: string, v: string) => { if (op !== 'like') throw new Error(`unmodelled not ${op}`); q.notLike.push([k, v]); return b; },
+    or: (expr: string) => {
+      // Only the shape the service uses: '<col>.is.null,<col>.not.like.<pattern>'.
+      const m = /^(\w+)\.is\.null,(\w+)\.not\.like\.(.+)$/.exec(expr);
+      if (m && m[1] !== m[2]) throw new Error(`unmodelled or ${expr}`);
+      if (!m) throw new Error(`unmodelled or ${expr}`);
+      q.orNullOrNotLike.push([m[1], m[3]]);
+      return b;
+    },
     order: (k: string, o: { ascending: boolean }) => { if (!o.ascending) q.orderDesc = k; return b; },
     maybeSingle: async () => (lookupFails ? { data: null, error: { message: 'read failed' } } : { data: match()[0] ?? null, error: null }),
     update: (p: Row) => { q.mode = 'update'; q.patch = p; return b; },
@@ -90,6 +100,13 @@ describe('BL-1: a deletion-scrubbed Instagram/Threads row is never re-activated 
     accounts = [{ ...OLDER_LIVE_IG }];
     lookupFails = true;
     await expect(connect()).rejects.toThrow(/social_accounts lookup failed/);
+    expect(inserted).toEqual([]);
+  });
+
+  it('CONTROL (round 2): an older row with a NULL platform_user_id is still re-used (not excluded with the deletion records)', async () => {
+    accounts = [{ ...SCRUBBED_IG }, { ...OLDER_LIVE_IG, platform_user_id: null }];
+    await connect();
+    expect(updatedIds).toEqual(['acct-older']);
     expect(inserted).toEqual([]);
   });
 
