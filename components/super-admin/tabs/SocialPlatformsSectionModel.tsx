@@ -230,6 +230,16 @@ export function getPlatformStatus(
     };
   }
 
+  // Round 4 NB-b (round 5 item 9: BEFORE the Env-only / Manual-verify labels, which would hide it): an account exists but its token could not be checked right now: not "awaiting account".
+  if (checkResult.account_name) {
+    return {
+      tone: 'warning',
+      icon: AlertCircle,
+      label: 'Could not be checked',
+      title: checkResult.token_detail || 'An account is connected, but its token could not be checked right now.',
+    };
+  }
+
   if (checkResult.credentials_source === 'env') {
     return {
       tone: 'warning',
@@ -245,16 +255,6 @@ export function getPlatformStatus(
       icon: AlertCircle,
       label: 'Manual verify',
       title: checkResult.token_detail || 'This platform does not have an automated live verification yet.',
-    };
-  }
-
-  // Round 4 NB-b: an account exists but its token could not be checked right now: not "awaiting account".
-  if (checkResult.account_name) {
-    return {
-      tone: 'warning',
-      icon: AlertCircle,
-      label: 'Could not be checked',
-      title: checkResult.token_detail || 'An account is connected, but its token could not be checked right now.',
     };
   }
 

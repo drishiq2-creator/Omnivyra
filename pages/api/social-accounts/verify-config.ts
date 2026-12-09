@@ -285,7 +285,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
 
   if (accountId) {
-    const tokenObj = await getToken(accountId).catch(() => null);
+    // Round 5 item 8 (pre-existing): a READ failure is not "No token stored". tokenStore.getToken answers null for
+    // both, so the row is checked directly: a stored token that could not be read is reported as such.
+    let tokenReadFailed = false;
+    const tokenObj = await getToken(accountId).catch(() => { tokenReadFailed = true; return null; });
+    if (!tokenObj && !tokenReadFailed) {
+      const { data: stored, error: storedError, status: storedStatus } = await supabase
+        .from('social_accounts').select('access_token').eq('id', accountId).maybeSingle();
+      if (storedError || storedStatus !== 200 || (stored && (stored as { access_token?: unknown }).access_token)) tokenReadFailed = true;
+    }
     if (tokenObj?.access_token) {
       if (platform === 'threads') {
         return res.status(200).json({
@@ -371,7 +379,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         }
       }
 
-      if (token_ok === false && (token_detail === 'Reconnect required' || token_detail === 'refresh_failed')) {
+      // Round 5 item 7 (pre-existing): the details carry ': <reason>', so an exact compare never matched and a
+      // reconnect-required account could still run the live test and show OK.
+      if (token_ok === false && typeof token_detail === 'string'
+          && (token_detail.startsWith('Reconnect required') || token_detail.startsWith('refresh_failed'))) {
         // Expired X tokens without a usable refresh token cannot be validated.
       } else if (refreshStateUnknown) {
         // Round 3 N4 / round 4 NB-a: the refresh state could not be checked: no live test with a possibly stale token.
@@ -383,7 +394,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
     } else {
       token_ok = false;
-      token_detail = 'No token stored - reconnect account';
+      token_detail = tokenReadFailed
+        ? 'The stored token could not be read right now; try again.'
+        : 'No token stored - reconnect account';
+      if (tokenReadFailed) token_ok = null;
     }
   } else {
     // Note: the previous "connector-originated org token" fallback was removed

@@ -110,6 +110,8 @@ jest.mock('../../db/supabaseClient', () => ({
       b.limit = () => b;
       const resolve = () => {
         if (table !== 'social_accounts') return { data: null, error: null };
+        // round 5 item 7: the X refresh telemetry read (by id) carries a reason, as production rows do.
+        if (f.id && !f.company_id) return { data: { last_refresh_error: 'invalid_grant: token revoked' }, error: null, status: 200 };
         if (f.company_id) {
           accountQueries.push({ companyIds: f.company_id });
           const ids = f.company_id as string[];
@@ -358,5 +360,23 @@ describe('G (a) round 4 NB-a / NB-b: an unknown refresh state never runs the liv
     const res = await verify(MEMBER_A, 'x');
     expect(String(res.body.token_detail)).toMatch(/refresh could not be completed/);
     expect(String(res.body.token_detail)).not.toMatch(/OAuth configuration/);
+  });
+});
+
+describe('G (a) round 5 items 7 + 8 (pre-existing)', () => {
+  it('item 8: a token READ failure is "could not be read", not "No token stored"', async () => {
+    const { getToken } = require('../../auth/tokenStore');
+    (getToken as jest.Mock).mockImplementationOnce(async () => { throw new Error('read failed'); });
+    const res = await verify(MEMBER_A, 'linkedin');
+    expect(res.body.token_ok).toBeNull();
+    expect(String(res.body.token_detail)).toMatch(/could not be read/);
+  });
+  it('item 7: a reconnect-required X account (detail "Reconnect required: <reason>") never runs the live test', async () => {
+    const { refreshTwitterTokenIfNeeded } = require('../../auth/tokenRefresh');
+    (refreshTwitterTokenIfNeeded as jest.Mock).mockImplementationOnce(async () => ({ status: 'requires_reconnect' }));
+    const res = await verify(MEMBER_A, 'x');
+    expect(res.body.token_ok).toBe(false);
+    expect(String(res.body.token_detail)).toMatch(/^Reconnect required/);
+    expect(providerCalls).toEqual([]);
   });
 });

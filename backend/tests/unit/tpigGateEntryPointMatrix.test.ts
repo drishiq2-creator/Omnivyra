@@ -265,7 +265,7 @@ const USE_ALLOWLIST: Record<string, string> = {
   'pages/api/social-accounts/verify-config.ts::handler': 'credential-validity diagnostic for the connect screen',
   'pages/api/super-admin/linkedin-media-smoke-test.ts::handler': 'platform-operator smoke test (Super Admin), not tenant use',
   'pages/api/super-admin/threads/[threadId]/resume.ts::handler': 'resumeThreadPublish gates the TENANT agreement itself (company from the thread account) - pinned in the matrix and tested',
-  'backend/services/communityAiActionExecutorContracts.ts::resolveExecutionMode': 'community token via platformTokenService.getToken, which is gated (scanned: its getTokenFromStore call is gated)',
+  'backend/services/communityAiActionExecutorContracts.ts::resolveExecutionMode': 'community token via platformTokenService.getToken, which is gated (scanned: its readConnectorToken call is gated)',
   'backend/services/communityAiActionExecutorContracts.ts::runApiExecution': 'community token via platformTokenService.getToken, which is gated',
   'backend/services/communityAiScheduler.ts::runCommunityAiScheduler': 'community token via platformTokenService.getToken, which is gated',
   'backend/services/connectors/redditListeningConnector.ts::readOAuthToken': 'community token via platformTokenService.getToken, which is gated (round 4 NB-g: renamed from fetchOAuthToken, same call)',

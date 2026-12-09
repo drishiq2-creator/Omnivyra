@@ -27,3 +27,16 @@ describe('round 4 NB-b: "Awaiting account" only when there is no account', () =>
     expect(getPlatformStatus(platform, { ...ok, account_name: null }, false).label).toBe('Awaiting account');
   });
 });
+
+describe('round 5 item 9: "Could not be checked" wins over Env-only / Manual-verify', () => {
+  const ok = { credentials_ok: true, token_ok: null, token_detail: 'could not be checked', checked_at: new Date().toISOString(), account_name: 'Brand' } as any;
+  it('env credentials + an account whose token could not be checked -> "Could not be checked"', () => {
+    expect(getPlatformStatus(platform, { ...ok, credentials_source: 'env' }, false).label).toBe('Could not be checked');
+  });
+  it('no live check supported + an account whose token could not be checked -> "Could not be checked"', () => {
+    expect(getPlatformStatus(platform, { ...ok, live_check_supported: false }, false).label).toBe('Could not be checked');
+  });
+  it('CONTROL: env credentials, no account -> "Env only"', () => {
+    expect(getPlatformStatus(platform, { ...ok, account_name: null, credentials_source: 'env' }, false).label).toBe('Env only');
+  });
+});
