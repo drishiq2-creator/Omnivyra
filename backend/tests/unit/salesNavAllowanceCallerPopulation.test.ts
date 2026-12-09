@@ -80,7 +80,9 @@ const ALLOWED: Record<string, { count: number; kind: 'authorising' | 'display-ch
  * anywhere - SELECT ... FROM, PERFORM, an expression, unqualified or with ANY schema qualifier, inside a function body,
  * a DO block or top level. NOT calls (and so not counted): the function's own CREATE [OR REPLACE] FUNCTION
  * definition; DDL that names it (ALTER / DROP / COMMENT ON / GRANT ... ON / REVOKE ... ON FUNCTION); a signature
- * reference `salesnav_allowance_limits(uuid, text)` (to_regprocedure / ::regprocedure / messages); anything inside SQL comments or single-quoted literals (sqlCode).
+ * reference `salesnav_allowance_limits(uuid, text)` (to_regprocedure / ::regprocedure / messages); anything inside SQL
+ * comments or NEVER-EXECUTED literals (RAISE messages, look-ups, COMMENT ON - sqlCode). A RUNNABLE literal (EXECUTE '...',
+ * a pg_cron job, LANGUAGE sql AS '...') keeps its text, so a call written inside it IS counted (G-100 A-1).
  * Each call is attributed to the function whose dollar-quoted body contains it, else '(top level)'.
  */
 export function sqlCallsOfLimits(files: ReadonlyArray<readonly [string, string]>): string[] {
@@ -232,6 +234,26 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
     ]);
     // the pre-fix pin's matcher would have found nothing in the probe
     expect(/FROM public\.salesnav_allowance_limits\(/.test(probe)).toBe(false);
+  });
+
+  it('G-100 A-1/A-2 FAILING CONTROL: calls inside runnable literals and after a dollar TEXT / quoted identifier are reported', () => {
+    const probe = [
+      "COMMENT ON TABLE t IS $c$don't$c$;",
+      'SELECT "a--b" FROM t;',
+      "DO $d$ BEGIN EXECUTE 'SELECT * FROM public.salesnav_allowance_limits($1,$2)' USING a, b; END $d$;",
+      "SELECT cron.schedule('j', '* * * * *', 'SELECT public.salesnav_allowance_limits(a, b)');",
+      "CREATE FUNCTION public.g_lit(a uuid) RETURNS int LANGUAGE sql AS 'SELECT 1 FROM salesnav_allowance_limits(a, ''x'')';",
+      "DO $r$ BEGIN RAISE NOTICE 'prose: salesnav_allowance_limits(a)'; PERFORM to_regprocedure('public.salesnav_allowance_limits(uuid, text)'); END $r$;",
+    ].join('\n');
+    const found = sqlCallsOfLimits([...migrationFiles(), ['20991231000002_g_probe_literals.sql', probe]]);
+    const extra = found.filter((x) => !SQL_CALLERS_ALLOWED.includes(x));
+    expect(found.filter((x) => SQL_CALLERS_ALLOWED.includes(x))).toEqual(SQL_CALLERS_ALLOWED);   // the real population first
+    expect(extra).toEqual([   // EXECUTE (in the DO body: top level), cron, the sql-literal body; NOT the RAISE text / look-up
+      '20991231000002_g_probe_literals.sql (top level) #1',
+      '20991231000002_g_probe_literals.sql (top level) #2',
+      '20991231000002_g_probe_literals.sql (top level) #3',
+    ]);
+    expect(() => sqlCallsOfLimits([['20991231000003_g_probe_open.sql', "SELECT 'oops;\nSELECT salesnav_allowance_limits(a);"]])).toThrow(/string literal/);
   });
 
   it('FAILING CONTROL: a new caller outside the allow-list is reported (fixture file via extraFiles)', () => {

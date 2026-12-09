@@ -6,11 +6,11 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, isTestPath, repoRoot, sqlCode, sqlFilesMatching } from '../helpers/sourcePopulation';
+import { filesMatching, isTestPath, repoRoot, sqlCode, sqlFilesMatching, SqlLexError } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();
 
-describe('sourcePopulation.sqlCode: comments and single-quoted literals blanked, dollar-quoted bodies kept', () => {
+describe('sourcePopulation.sqlCode: comments and never-executed literals blanked, runnable literals and dollar-quoted bodies kept', () => {
   const CALL = /\bsalesnav_allowance_limits\s*\(/g;
   const calls = (sql: string) => (sqlCode(sql).match(CALL) ?? []).length;
 
@@ -29,11 +29,49 @@ describe('sourcePopulation.sqlCode: comments and single-quoted literals blanked,
     expect(calls("CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $fn$ BEGIN SELECT x INTO y FROM public.salesnav_allowance_limits(a, b); RAISE NOTICE 'not salesnav_allowance_limits(a)'; RETURN 1; END $fn$;")).toBe(1);
   });
   it("'' and E'' escapes: the literal ends where SQL says it ends", () => {
-    expect(calls("SELECT 'it''s salesnav_allowance_limits(x)' , salesnav_allowance_limits(a, b);")).toBe(1);
-    expect(calls("SELECT E'a \\' salesnav_allowance_limits(x)', salesnav_allowance_limits(a, b);")).toBe(1);
+    // RAISE-message literals (blanked) so the count shows exactly where each literal ends
+    expect(calls("DO $$ BEGIN RAISE NOTICE 'it''s salesnav_allowance_limits(x)'; PERFORM salesnav_allowance_limits(a, b); END $$;")).toBe(1);
+    expect(calls("DO $$ BEGIN RAISE NOTICE E'a \\' salesnav_allowance_limits(x)'; PERFORM salesnav_allowance_limits(a, b); END $$;")).toBe(1);
     expect(calls("SELECT E'a \\\\', salesnav_allowance_limits(a, b);")).toBe(1);             // E'a \\' ends after the escaped backslash
     expect(calls("SELECT 'a \\', salesnav_allowance_limits(a, b);")).toBe(1);               // a plain '' literal: a backslash is just a char
-    expect(calls("SELECT name'x salesnav_allowance_limits(a)'")).toBe(0);                    // e.g. a typed literal: still a literal
+  });
+  it('G-100 A-1: a literal that can EXECUTE keeps its text (EXECUTE, pg_cron job, LANGUAGE sql body, any other literal)', () => {
+    expect(calls("DO $$ BEGIN EXECUTE 'SELECT * FROM public.salesnav_allowance_limits($1,$2)' USING a, b; END $$;")).toBe(1);
+    expect(calls("SELECT cron.schedule('j', '* * * * *', 'SELECT public.salesnav_allowance_limits(a, b)');")).toBe(1);
+    expect(calls("CREATE FUNCTION f(a uuid) RETURNS int LANGUAGE sql AS 'SELECT 1 FROM salesnav_allowance_limits(a, ''x'')';")).toBe(1);
+    expect(calls("SELECT 'it''s salesnav_allowance_limits(x)';")).toBe(1);                   // fail-closed: plain prose literal reads as code
+    expect(calls("DO $$ BEGIN RAISE NOTICE '%', 'salesnav_allowance_limits(a)'; END $$;")).toBe(1);   // only the message is exempt
+  });
+  it('G-100 A-1: ONLY never-executed literals are blanked (RAISE message / USING, to_regprocedure, ::regprocedure, signature, COMMENT ON)', () => {
+    expect(calls("DO $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'salesnav_allowance_limits(a)'; END $$;")).toBe(0);
+    expect(calls("SELECT to_regprocedure('public.salesnav_allowance_limits(uuid, text)');")).toBe(0);
+    expect(calls("SELECT 'public.salesnav_allowance_limits(uuid, text)'::regprocedure;")).toBe(0);
+    expect(calls("FOREACH f IN ARRAY ARRAY['public.salesnav_allowance_limits(uuid, text)'] LOOP")).toBe(0);
+    expect(calls("COMMENT ON FUNCTION g() IS 'wraps salesnav_allowance_limits(a, b)';")).toBe(0);
+    // control: a signature-shaped literal with VALUES (not type names) is runnable text, so it counts
+    expect(calls("SELECT 'salesnav_allowance_limits(a, b)';")).toBe(1);
+  });
+  it('G-100 A-2: an unterminated literal / quoted identifier / block comment / dollar quote THROWS (never blanks to EOF)', () => {
+    expect(() => sqlCode("SELECT 'oops;\nSELECT salesnav_allowance_limits(a);")).toThrow(SqlLexError);
+    expect(() => sqlCode('/* oops\nSELECT salesnav_allowance_limits(a);')).toThrow(SqlLexError);
+    expect(() => sqlCode('SELECT "oops;\nSELECT salesnav_allowance_limits(a);')).toThrow(SqlLexError);
+    expect(() => sqlCode('DO $x$ BEGIN PERFORM salesnav_allowance_limits(a);')).toThrow(/dollar quote \$x\$ opened at line 1/);
+    expect(() => sqlCode("SELECT 1;\n\nSELECT 'x")).toThrow(/string literal opened at line 3/);
+  });
+  it('G-100 A-2: "..." identifiers and dollar-quoted TEXT are lexed, so a later call is still seen', () => {
+    expect(calls('SELECT "a--b", salesnav_allowance_limits(a);')).toBe(1);
+    expect(calls('SELECT "it\'s" FROM t; SELECT salesnav_allowance_limits(a);')).toBe(1);
+    expect(calls('SELECT * FROM public."salesnav_allowance_limits"(a, b);')).toBe(1);      // a quoted name is still the call
+    expect(calls("COMMENT ON TABLE t IS $c$don't$c$;\nSELECT salesnav_allowance_limits(a);")).toBe(1);
+    expect(calls("CREATE FUNCTION f() RETURNS int AS $fn$ BEGIN EXECUTE format($q$SELECT 'x' -- it's$q$); PERFORM salesnav_allowance_limits(a); RETURN 1; END $fn$;")).toBe(1);
+    // a dollar-quoted TEXT that does not lex as code is kept raw (fail-closed): a name in it counts
+    expect(calls("SELECT $t$it's salesnav_allowance_limits(a)$t$;")).toBe(1);
+  });
+  it('every real migration / rollback lexes (no SqlLexError on the corpus)', () => {
+    const files = sqlFilesMatching('.');
+    expect(files.length).toBeGreaterThan(500);
+    const threw = files.filter((rel) => { try { sqlCode(fs.readFileSync(path.join(ROOT, rel), 'utf8')); return false; } catch { return true; } });
+    expect(threw).toEqual([]);
   });
   it('positions are preserved: same length, newlines kept, code characters unchanged', () => {
     const sql = "SELECT 1; -- note\n/* c\n c */ SELECT 'a''b\nc', E'x\\'y';\nPERFORM f($$ 'q' $$);";
@@ -43,7 +81,7 @@ describe('sourcePopulation.sqlCode: comments and single-quoted literals blanked,
     expect(out.indexOf('PERFORM f($$')).toBe(sql.indexOf('PERFORM f($$'));
     expect(out.startsWith('SELECT 1;')).toBe(true);
     expect(out).not.toContain('note');
-    expect(out).not.toContain("'a''b");
+    expect(out).not.toContain("'a''b");   // the quote characters are blanked (the text of a runnable literal is kept)
   });
 });
 

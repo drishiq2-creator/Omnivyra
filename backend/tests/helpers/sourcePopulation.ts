@@ -21,13 +21,13 @@
  * seed files or any other .sql outside supabase/migrations, nor SQL embedded in TS / JS strings (those are source
  * files: pin them with filesMatching on the function / table name).
  *
- * SQL TEXT vs SQL CODE: sqlCode(sql) returns the SQL with '--' line comments, '/* *\/' block comments (nested too) and
- * SINGLE-QUOTED string literals ('...' with '' escapes; E'...' with backslash escapes) blanked out by spaces of the same
- * length (newlines kept, so offsets and line numbers survive). Dollar-quoted bodies ($$...$$ / $tag$...$tag$) are NOT
- * stripped - function and DO bodies live there and real calls are inside them; comments and literals INSIDE a body are
- * blanked like any other. Scan sqlCode(text), never the raw text: a RAISE / NOTICE message, a comment or a
- * to_regprocedure('...') string that NAMES a function is not a call of it (G NB-B1). Known limit: a dollar-quoted
- * string used as plain TEXT (e.g. $q$it's$q$) is scanned as code.
+ * SQL TEXT vs SQL CODE: sqlCode(sql) returns what can EXECUTE, offsets kept (see its own comment for the full rules):
+ * comments blanked; a single-quoted literal's text blanked ONLY where it is never executed (a RAISE message,
+ * to_regprocedure('...'), '...'::regprocedure, COMMENT ON ... IS, a pure signature 'f(uuid, text)') and KEPT
+ * everywhere else (EXECUTE '...', a pg_cron job, LANGUAGE sql AS '...' run their text - G-100 A-1); dollar-quoted
+ * bodies lexed as code, a dollar-quoted TEXT that does not lex kept raw. It THROWS (SqlLexError) on input that ends
+ * inside a literal / identifier / comment / dollar quote, never blanking to EOF (G-100 A-2). Scan sqlCode(text), never
+ * the raw text (G NB-B1). Fail-closed: prose in another literal reads as code - pin it by exact file:line.
  *
  * LIMITS - what a text scan cannot pin, and must therefore NOT be done for pinned functions / tables:
  *  - DYNAMICALLY BUILT NAMES. rpc(`salesnav_${x}`), rpc(prefix + name), a name assembled from config or an import, or a
@@ -136,49 +136,119 @@ export function scannedSourceCount(): number {
   return c.count;
 }
 
+/** sqlCode could not lex the SQL: it ends inside a literal, a quoted identifier, a block comment or a dollar quote. */
+export class SqlLexError extends Error {}
+
+// A literal is NEVER executed in these contexts, so its text is blanked (G-100 A-1: ONLY these; any other literal's
+// content is kept as code - EXECUTE '...', cron.schedule(..., '...'), LANGUAGE sql AS '...' all run their text).
+const NON_EXEC_BEFORE: readonly RegExp[] = [
+  /\bRAISE\s+(?:EXCEPTION|NOTICE|WARNING|INFO|LOG|DEBUG)\s*$/i,                   // the RAISE message (format) text
+  /\bRAISE\b[^;]*\bUSING\b[^;]*\b(?:MESSAGE|DETAIL|HINT|ERRCODE)\s*=\s*$/i,       // RAISE ... USING MESSAGE = '...'
+  /\bto_reg(?:procedure|proc|class|type|namespace)\s*\(\s*$/i,                    // a look-up by name
+  /\bCOMMENT\s+ON\b[^;]*\bIS\s*$/i,                                               // COMMENT ON ... IS '...'
+];
+const NON_EXEC_AFTER = /^\s*::\s*reg(?:procedure|proc|class|type)\b/i;            // '...'::regprocedure
+const SIG_TYPE = '(?:uuid|text|integer|int|int2|int4|int8|bigint|smallint|boolean|bool|jsonb|json|date|timestamptz|timestamp|numeric|interval|bytea|oid)(?:\\s*\\[\\s*\\])?';
+/** A literal that is only a signature, e.g. 'public.f(uuid, text)' (a FOREACH signature array): not runnable SQL. */
+const PURE_SIGNATURE = new RegExp(`^\\s*(?:[A-Za-z_][\\w$]*\\.)?[A-Za-z_][\\w$]*\\s*\\(\\s*(?:${SIG_TYPE}(?:\\s*,\\s*${SIG_TYPE})*)?\\s*\\)\\s*$`, 'i');
+const IDENT_CHAR = /[A-Za-z0-9_$\u0080-￿]/;
+const DOLLAR_TAG = /\$(?:[A-Za-z_\u0080-￿][A-Za-z0-9_\u0080-￿]*)?\$/y;
+
 /**
- * SQL CODE only: '--' line comments, '/* *\/' block comments (nested) and single-quoted literals ('...' with '' escapes;
- * E'...' with backslash escapes) are replaced by spaces of the same length (newlines kept: offsets and line numbers
- * survive). Dollar-quoted bodies are NOT stripped (calls live there); comments and literals inside them are blanked.
+ * SQL CODE: what can EXECUTE, with offsets kept (every removed character becomes a space; newlines are kept, so line
+ * numbers survive). Removed: '--' line comments; '/* *\/' block comments (nested); the quote characters of "..."
+ * identifiers (their names are kept, so "f"( still reads as f( ); and the text of a single-quoted literal ('...' with
+ * '' escapes, E'...' with backslash escapes) ONLY in a context where it is never executed - a RAISE message
+ * (or RAISE ... USING MESSAGE/DETAIL/HINT =), a to_regprocedure(...) / to_regclass(...) argument, a '...'::regprocedure
+ * cast, a COMMENT ON ... IS text, or a literal that is only a signature ('public.f(uuid, text)'). Every OTHER literal
+ * keeps its text (only its two quote characters are blanked): EXECUTE '...', a pg_cron job, a LANGUAGE sql AS '...'
+ * body run their text (G-100 A-1). Fail-closed: a prose literal elsewhere reads as code; pin it by file:line.
+ * Dollar-quoted strings ($$...$$, $tag$...$tag$) are lexed as code (function / DO bodies), each on its own: one that
+ * does not lex as code (a dollar-quoted TEXT such as $c$don't$c$) is kept raw, never blanked (G-100 A-2).
+ * THROWS SqlLexError when the input ends inside a literal, a quoted identifier, a block comment or a dollar quote:
+ * a scanner must never silently blank the rest of a file (G-100 A-2).
  */
 export function sqlCode(sql: string): string {
   const out = sql.split('');
-  const n = sql.length;
-  const blank = (k: number) => { if (k < n && out[k] !== '\n' && out[k] !== '\r') out[k] = ' '; };
-  const ident = /[A-Za-z0-9_$]/;
-  let i = 0;
-  while (i < n) {
+  lexSqlRange(sql, out, 0, sql.length);
+  return out.join('');
+}
+
+function lexSqlRange(sql: string, out: string[], from: number, to: number): void {
+  const blank = (k: number) => { if (k < to && out[k] !== '\n' && out[k] !== '\r') out[k] = ' '; };
+  const fail = (what: string, at: number) => {
+    throw new SqlLexError(`sqlCode: input ends inside ${what} opened at line ${sql.slice(0, at).split('\n').length}`);
+  };
+  let i = from;
+  while (i < to) {
     const c = sql[i];
-    const d = sql[i + 1];
+    const d = i + 1 < to ? sql[i + 1] : '';
     if (c === '-' && d === '-') {
-      while (i < n && sql[i] !== '\n') { blank(i); i++; }
+      while (i < to && sql[i] !== '\n') { blank(i); i++; }
       continue;
     }
     if (c === '/' && d === '*') {
+      const at = i;
       let depth = 0;
-      while (i < n) {
-        if (sql[i] === '/' && sql[i + 1] === '*') { depth++; blank(i); blank(i + 1); i += 2; continue; }
-        if (sql[i] === '*' && sql[i + 1] === '/') { depth--; blank(i); blank(i + 1); i += 2; if (depth === 0) break; continue; }
+      while (i < to) {
+        if (sql[i] === '/' && i + 1 < to && sql[i + 1] === '*') { depth++; blank(i); blank(i + 1); i += 2; continue; }
+        if (sql[i] === '*' && i + 1 < to && sql[i + 1] === '/') { depth--; blank(i); blank(i + 1); i += 2; if (depth === 0) break; continue; }
         blank(i); i++;
       }
+      if (depth !== 0) fail('a block comment', at);
+      continue;
+    }
+    if (c === '"') {
+      const at = i;
+      let j = i + 1;
+      for (;;) {
+        if (j >= to) fail('a quoted identifier', at);
+        if (sql[j] === '"') { if (j + 1 < to && sql[j + 1] === '"') { j += 2; continue; } break; }
+        j++;
+      }
+      blank(at); blank(j);
+      i = j + 1;
       continue;
     }
     if (c === "'") {
       // E'...' (escape string): the E is its own token start, not the end of an identifier such as name'...'
-      const escapes = i > 0 && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !(i > 1 && ident.test(sql[i - 2]));
-      blank(i); i++;
-      while (i < n) {
-        if (escapes && sql[i] === '\\') { blank(i); blank(i + 1); i += 2; continue; }
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") { blank(i); blank(i + 1); i += 2; continue; }
-          blank(i); i++;
-          break;
-        }
-        blank(i); i++;
+      const escapes = i > from && (sql[i - 1] === 'E' || sql[i - 1] === 'e') && !(i - 1 > from && IDENT_CHAR.test(sql[i - 2]));
+      const at = i;
+      let j = i + 1;
+      for (;;) {
+        if (j >= to) fail('a string literal', at);
+        if (escapes && sql[j] === '\\') { j += 2; continue; }
+        if (sql[j] === "'") { if (j + 1 < to && sql[j + 1] === "'") { j += 2; continue; } break; }
+        j++;
       }
+      const tokenStart = escapes ? at - 1 : at;
+      const before = out.slice(Math.max(from, tokenStart - 400), tokenStart).join('');
+      const after = sql.slice(j + 1, Math.min(to, j + 40));
+      const text = sql.slice(at + 1, j);
+      const neverExecuted = NON_EXEC_BEFORE.some((re) => re.test(before)) || NON_EXEC_AFTER.test(after) || PURE_SIGNATURE.test(text);
+      if (neverExecuted) { for (let k = at; k <= j; k++) blank(k); } else { blank(at); blank(j); }
+      i = j + 1;
       continue;
+    }
+    if (c === '$' && !(i > from && IDENT_CHAR.test(sql[i - 1]))) {
+      DOLLAR_TAG.lastIndex = i;
+      const m = DOLLAR_TAG.exec(sql);
+      if (m && i + m[0].length <= to) {
+        const tag = m[0];
+        const start = i + tag.length;
+        const close = sql.indexOf(tag, start);
+        if (close < 0 || close + tag.length > to) fail(`a dollar quote ${tag}`, i);
+        const saved = out.slice(start, close);
+        try {
+          lexSqlRange(sql, out, start, close);
+        } catch (e) {
+          if (!(e instanceof SqlLexError)) throw e;
+          for (let k = start; k < close; k++) out[k] = saved[k - start];   // dollar-quoted TEXT: kept raw (fail-closed)
+        }
+        i = close + tag.length;
+        continue;
+      }
     }
     i++;
   }
-  return out.join('');
 }
