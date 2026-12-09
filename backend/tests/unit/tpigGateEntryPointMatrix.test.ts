@@ -268,7 +268,7 @@ const USE_ALLOWLIST: Record<string, string> = {
   'backend/services/communityAiActionExecutorContracts.ts::resolveExecutionMode': 'community token via platformTokenService.getToken, which is gated (scanned: its getTokenFromStore call is gated)',
   'backend/services/communityAiActionExecutorContracts.ts::runApiExecution': 'community token via platformTokenService.getToken, which is gated',
   'backend/services/communityAiScheduler.ts::runCommunityAiScheduler': 'community token via platformTokenService.getToken, which is gated',
-  'backend/services/connectors/redditListeningConnector.ts::fetchOAuthToken': 'community token via platformTokenService.getToken, which is gated',
+  'backend/services/connectors/redditListeningConnector.ts::readOAuthToken': 'community token via platformTokenService.getToken, which is gated (round 4 NB-g: renamed from fetchOAuthToken, same call)',
   'backend/services/providerReconciliation/providers/facebookReconciliation.ts::lookup': 'provider lookup reached only via reconcileRow, which is gated',
   'backend/services/providerReconciliation/providers/instagramReconciliation.ts::lookup': 'provider lookup reached only via reconcileRow, which is gated',
   'backend/services/providerReconciliation/providers/linkedinReconciliation.ts::lookup': 'provider lookup reached only via reconcileRow, which is gated',
