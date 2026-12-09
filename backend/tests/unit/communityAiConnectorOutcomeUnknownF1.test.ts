@@ -259,6 +259,21 @@ describe('round 4 SAFETY: X DMs only through the API consent gate', () => {
     expect(rpa).toMatchObject({ ok: false, status: 'failed' });
     expect(rpa.status).not.toBe('dispatched');
   });
+  it('round 5 item 1: every X alias is covered (normalizePlatform): platform "tw" / "twitter/x" declared browser -> X_DM_API_ONLY', async () => {
+    for (const platform of ['tw', 'twitter/x', 'Twitter']) {
+      scriptFetch([]);
+      const result: any = await run(xDm({ platform, execution_mode: 'browser' }));
+      expect(result).toMatchObject({ ok: false, status: 'failed', error: 'X_DM_API_ONLY' });
+    }
+  });
+  it('round 5 item 3: X_DM_API_ONLY is decided BEFORE the entitlement reservation (no claim is opened)', async () => {
+    const { entitlementCalls } = require('../helpers/entitlementDoubles');
+    const before = entitlementCalls.decide.length;
+    scriptFetch([]);
+    const result: any = await run(xDm({ execution_mode: 'browser' }));
+    expect(result.error).toBe('X_DM_API_ONLY');
+    expect(entitlementCalls.decide.length).toBe(before); // decideEntitlement (the reservation) was never asked
+  });
   it('CONTROL: a refused LinkedIn reply still falls back to the browser (unchanged)', async () => {
     scriptFetch([USERINFO_OK, { status: 422, body: JSON.stringify({ message: 'bad' }) }]);
     const result: any = await run(linkedinReply());

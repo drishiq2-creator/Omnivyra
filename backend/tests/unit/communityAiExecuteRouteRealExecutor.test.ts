@@ -378,7 +378,8 @@ describe('credentials UNAVAILABLE (the token could not be read) is not "not conn
     tokenUnreadable();
     const boundary = { reached: false };
     await expect(executeAction(apiRow() as any, true, { source: 'manual', persist: true, send_boundary: boundary }))
-      .rejects.toMatchObject({ name: 'PreSendUnavailableError', code: 'CREDENTIALS_UNAVAILABLE' });
+      // round 5 item 4: the gate carries the REAL cause (error name) as its reason
+      .rejects.toMatchObject({ name: 'PreSendUnavailableError', code: 'CREDENTIALS_UNAVAILABLE', reason: 'TokenStoreReadError' });
     expect(boundary.reached).toBe(false);
     expect(theRow()).toMatchObject({ status: 'approved', skip_reason: null });
   });

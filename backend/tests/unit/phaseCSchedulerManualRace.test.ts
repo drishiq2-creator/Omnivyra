@@ -70,7 +70,7 @@ let onSchedulerExecute: (() => Promise<void>) | null = null;
 // How the (spied) executor ends. 'executed' performs the REAL executor's
 // terminal persist (persist:true): status executed + lease cleared, only while
 // opts.lease_guard still matches the row (persistExecutionResult's CAS).
-type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error' | 'persist_error_before_send' | 'persisted_unknown' | 'refused' | 'credentials_unavailable';
+type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error' | 'persist_error_before_send' | 'persisted_unknown' | 'refused' | 'credentials_unavailable' | 'credentials_bug';
 let executorEnd: ExecutorEnd = 'executed';
 const leaseGuardsSeen: Array<{ source: string; guard: any }> = [];
 jest.mock('../../services/communityAiActionExecutor', () => ({
@@ -82,7 +82,12 @@ jest.mock('../../services/communityAiActionExecutor', () => ({
     if (executorEnd === 'credentials_unavailable') {
       // Round 3 B-2: the REAL runtime's pre-send 'credentials' throw (PreSendUnavailableError, code CREDENTIALS_UNAVAILABLE).
       const { PreSendUnavailableError } = jest.requireActual('../../services/communityAiActionExecutorRuntime');
-      throw new PreSendUnavailableError('credentials', null, 'the platform connection could not be checked');
+      throw new PreSendUnavailableError('credentials', 'TokenStoreReadError', 'the platform connection could not be checked');
+    }
+    if (executorEnd === 'credentials_bug') {
+      // Round 5 item 4: the gate carrying the REAL cause of a bug in the token path.
+      const { PreSendUnavailableError } = jest.requireActual('../../services/communityAiActionExecutorRuntime');
+      throw new PreSendUnavailableError('credentials', 'TypeError', 'the platform connection could not be checked');
     }
     // A gate refusal (nothing sent) whose terminal write then failed: the real executor's persist_error shape.
     if (executorEnd === 'persist_error_before_send') return { ok: false, status: 'failed', error: 'STATE_MISMATCH', response: { persist_error: 'STATE_MISMATCH' } };
@@ -488,5 +493,22 @@ describe('round 4 NB-c: deferral is only for KNOWN transient token-path errors, 
     await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
     expect(db.actions[0].status).toBe('failed');
     expect(JSON.stringify(db.actions[0])).toContain('SCHEDULER_PRE_SEND_FAILURES_EXHAUSTED');
+  });
+});
+
+describe('round 5 item 4: the executor gate is classified by its REAL cause', () => {
+  const { getToken } = require('../../services/platformTokenService');
+  beforeEach(() => { db.actions = [{ ...row(), execution_mode: 'api' }]; (getToken as jest.Mock).mockImplementation(async () => ({ access_token: 'tok' })); });
+  afterEach(() => { (getToken as jest.Mock).mockImplementation(async () => null); });
+  it('CRITICAL: a credentials gate whose cause is a BUG (TypeError) takes the bounded pre-send failure path, not a deferral', async () => {
+    executorEnd = 'credentials_bug';
+    await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    expect(db.actions[0].execution_result).toMatchObject({ scheduler_pre_send_failures: 1 });
+    expect(db.actions[0].execution_result?.scheduler_credentials_deferrals).toBeUndefined();
+  });
+  it('CONTROL: a credentials gate whose cause is a known transient error is a deferral, recording that cause', async () => {
+    executorEnd = 'credentials_unavailable';
+    await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    expect(db.actions[0].execution_result).toMatchObject({ scheduler_credentials_deferrals: 1, last_credentials_cause: 'TokenStoreReadError' });
   });
 });

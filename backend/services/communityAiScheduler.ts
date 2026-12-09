@@ -101,7 +101,9 @@ export { SCHEDULER_LEASE_HOLDER };
  */
 export const SCHEDULER_MAX_PRE_SEND_FAILURES = 5;
 /**
- * G pass (a) round 4 NB-c: consecutive ticks a row may be DEFERRED because its platform token could not be read (a
+ * G pass (a) round 4 NB-c (round 5 item 5: CUMULATIVE, since the row's last terminal outcome - a successful read in
+ * between does not reset it; the terminal write replaces execution_result): ticks a row may be DEFERRED because its
+ * platform token could not be read (a
  * known transient error). Past this the row is surfaced (terminal, user-retryable CREDENTIALS_UNAVAILABLE_EXHAUSTED,
  * notified; nothing was ever sent) instead of deferring forever unseen.
  */
@@ -305,7 +307,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
 
     /**
      * Round 4 NB-c: a token-path failure. A known transient error is DEFERRED (lease released, count recorded on the row)
-     * and, after SCHEDULER_MAX_CREDENTIALS_DEFERRALS consecutive ticks, surfaced (terminal user-retryable failure,
+     * and, after SCHEDULER_MAX_CREDENTIALS_DEFERRALS cumulative deferrals, surfaced (terminal user-retryable failure,
      * notified). An unknown error (a bug) takes the existing bounded pre-send failure path.
      */
     const deferOnTokenPath = async (err: unknown, where: 'precheck' | 'executor') => {
@@ -314,7 +316,7 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       const name = err instanceof Error ? err.name : 'unknown';
       if (isTransientTokenPathError(err)) {
         const count = (Number(prior.scheduler_credentials_deferrals) || 0) + 1;
-        console.warn('COMMUNITY_AI_SCHEDULER_CREDENTIALS_DEFERRED', action.id, { where, cause: name, consecutive: count });
+        console.warn('COMMUNITY_AI_SCHEDULER_CREDENTIALS_DEFERRED', action.id, { where, cause: name, cumulative: count });
         if (count >= SCHEDULER_MAX_CREDENTIALS_DEFERRALS) {
           await refuse(
             { ...failure('CREDENTIALS_UNAVAILABLE_EXHAUSTED'), response: { source: 'scheduler', scheduler_credentials_deferrals: count, last_cause: name, sent: false } },
@@ -415,7 +417,10 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       // exhaustion below (a config outage must not turn scheduled work into failures): release and retry next tick.
       if ((execErr as { name?: unknown; code?: unknown } | null)?.name === 'PreSendUnavailableError'
           && (execErr as { code?: unknown }).code === 'CREDENTIALS_UNAVAILABLE') {
-        await deferOnTokenPath(Object.assign(new Error('credentials'), { name: 'TokenStoreReadError' }), 'executor');
+        // Round 5 item 4: classify by the REAL cause the gate carries (its reason = the error name), never a synthetic
+        // transient one: a bug (TypeError, ...) takes the bounded pre-send failure path, not 36 deferrals.
+        const cause = (execErr as { reason?: unknown }).reason;
+        await deferOnTokenPath(Object.assign(new Error('credentials'), { name: typeof cause === 'string' && cause ? cause : 'unknown' }), 'executor');
         continue;
       }
       // Provably pre-send. Review F-7(d): recorded on the row and bounded, so a

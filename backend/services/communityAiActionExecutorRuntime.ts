@@ -351,8 +351,8 @@ export const PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS = ENTITLEMENT_UNAVAILABLE_MAX_ATT
 
 /** Round 4 SAFETY: an X (Twitter) direct message: only the API connector's consent gate may send it. */
 function isXDirectMessage(action: CommunityAiAction): boolean {
-  const p = String(action.platform ?? '').trim().toLowerCase();
-  return (p === 'x' || p === 'twitter') && String(action.action_type ?? '').trim().toLowerCase() === 'dm';
+  // Round 5 item 1: the canonical platform normalisation (covers every X alias, e.g. 'tw', 'x', 'twitter').
+  return normalizePlatform(action.platform) === 'twitter' && String(action.action_type ?? '').trim().toLowerCase() === 'dm';
 }
 
 /** Thrown before the send boundary for a caller with a pre-send path; carries the gate's code. */
@@ -805,7 +805,8 @@ const runExecution = async (
   } catch (err) {
     // Round 3 B-2: the mode probe could not read the token: defer (never a silent browser fallback).
     if (err instanceof CredentialsUnavailableError) {
-      return preSendUnavailable('credentials', action, options, null, err.message);
+      // Round 5 item 4: the gate's reason is the REAL cause (error name).
+      return preSendUnavailable('credentials', action, options, err.causeName, err.message);
     }
     throw err;
   }
@@ -875,6 +876,20 @@ const runExecution = async (
     ? playbookExecutionModeDecision((playbook as any)?.execution_modes, 'browser', 'system_fallback').allowed
     : options?.source === 'manual';
 
+  // G pass (a) round 4 SAFETY (round 5 item 3: BEFORE the entitlement reservation, so it never leaves a claim open): an X direct message goes ONLY through the API connector, whose consent gate
+  // (xDmSendGate: an existing conversation the other person started, dm.write on the token-owning account) is the only
+  // place consent is checked. A browser / RPA / manual route would bypass it, so it is refused here, before the send
+  // boundary (nothing dispatched).
+  if (isXDirectMessage(action) && executionMode !== 'api') {
+    return {
+      ok: false,
+      status: 'failed',
+      error: 'X_DM_API_ONLY',
+      response: { fallback_refused: 'X_DM_CONSENT_GATE', reason: 'X direct messages are sent only through the API consent gate' },
+      execution_mode: executionMode,
+    } as ExecutionResult;
+  }
+
   // ENTITLEMENT (Agent C, 2026-11-29): one unit for this action's canonical key, reserved before the send boundary
   // (idempotent: a retry, the API->browser fallback, every chain step and the extension hand-out reuse it). FAIL-CLOSED:
   // an unreadable plan / meter / claim store blocks the send (it used to answer "allowed").
@@ -909,20 +924,6 @@ const runExecution = async (
     return preSendUnavailable('entitlement', action, options, reason, message);
   }
 
-  // G pass (a) round 4 SAFETY: an X direct message goes ONLY through the API connector, whose consent gate
-  // (xDmSendGate: an existing conversation the other person started, dm.write on the token-owning account) is the only
-  // place consent is checked. A browser / RPA / manual route would bypass it, so it is refused here, before the send
-  // boundary (nothing dispatched).
-  if (isXDirectMessage(action) && executionMode !== 'api') {
-    return {
-      ok: false,
-      status: 'failed',
-      error: 'X_DM_API_ONLY',
-      response: { fallback_refused: 'X_DM_CONSENT_GATE', reason: 'X direct messages are sent only through the API consent gate' },
-      execution_mode: executionMode,
-    } as ExecutionResult;
-  }
-
   // ── Send boundary: everything above is gates and reads; the switch below
   // is where a provider call / send / dispatch can happen.
   if (options?.send_boundary) options.send_boundary.reached = true;
@@ -954,7 +955,8 @@ const runExecution = async (
         // Round 3 B-2: the token could not be read; NOTHING was called (getToken precedes the connector). Not a send:
         // the boundary is lowered again, and this is the pre-send 'credentials' gate - never a browser fallback.
         if (options?.send_boundary) options.send_boundary.reached = false;
-        return preSendUnavailable('credentials', action, options, null, String((result.error as { message?: unknown })?.message ?? 'credentials unavailable'));
+        const cause = (result.response as { pre_send_cause?: unknown } | undefined)?.pre_send_cause;
+        return preSendUnavailable('credentials', action, options, typeof cause === 'string' ? cause : null, String((result.error as { message?: unknown })?.message ?? 'credentials unavailable'));
       }
       if (!result.ok && !mayAutoResend(classifyResultCertainty(result))) {
         // R1 (owner 11-28): the API attempt's outcome is unknown (timeout or

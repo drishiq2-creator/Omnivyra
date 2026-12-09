@@ -558,7 +558,9 @@ export const runApiExecution = async (action: CommunityAiAction): Promise<Execut
       status: 'blocked',
       reason: e.code,
       error: { code: e.code, message: e.message, retryable: true },
-      response: { pre_send_unavailable: 'credentials' },
+      // Round 5 item 4: the REAL cause (error name) travels with the gate, so a caller can tell a known transient
+      // token-path error from a bug.
+      response: { pre_send_unavailable: 'credentials', pre_send_cause: e.causeName },
       execution_mode: 'api',
     } as ExecutionResult;
   }
