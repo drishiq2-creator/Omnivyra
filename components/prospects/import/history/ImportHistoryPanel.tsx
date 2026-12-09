@@ -55,7 +55,7 @@ function BatchRecords({ companyId, batchRef }: { companyId: string; batchRef: st
   return (
     <div className="text-xs text-gray-700">
       <p>
-        {prospects.length.toLocaleString()} prospect{prospects.length === 1 ? '' : 's'} attributed to this import
+        {prospects.length.toLocaleString()} target{prospects.length === 1 ? '' : 's'} attributed to this import
         ({prospects.filter((p) => p.role === 'originating').length.toLocaleString()} first found by it),
         {' '}{sourceRecords.length.toLocaleString()} source record{sourceRecords.length === 1 ? '' : 's'} first seen in it.
         {truncated ? ' Only the first 1,000 of each are listed.' : ''}

@@ -183,7 +183,7 @@ export default function ResultsTable({
         {counts ? (
           <p className="mt-1 text-xs text-gray-600" data-testid="results-overlaps">
             Of the {succeeded.toLocaleString()} imported: {(tally.updated + tally.unchanged).toLocaleString()} matched existing
-            prospects · {importedWithDuplicates.toLocaleString()} with possible duplicates parked for review ·{' '}
+            targets · {importedWithDuplicates.toLocaleString()} with possible duplicates parked for review ·{' '}
             {importedSuppressed.toLocaleString()} with a do-not-contact restriction recorded or kept (stored, never contacted).
           </p>
         ) : null}
