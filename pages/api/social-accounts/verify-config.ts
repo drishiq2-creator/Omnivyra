@@ -305,6 +305,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
 
       let tokenForValidation = tokenObj;
+      /** Round 4 NB-a: the refresh state is unknown -> no live test (it would answer OK/broken on a stale token). */
+      let refreshStateUnknown = false;
       if (platform === 'x' || platform === 'twitter') {
         // G (a) round 3 N4: a near-expiry X refresh can THROW (unreadable OAuth config): answered as "could not be
         // checked", never thrown out of the handler.
@@ -316,15 +318,23 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
             refresh_token: tokenObj.refresh_token ?? null,
             token_expires_at: tokenObj.expires_at ?? null,
           });
-        } catch {
+        } catch (refreshErr) {
+          // Round 4 NB-b: name the actual cause.
+          const configUnreadable = (refreshErr as { name?: unknown } | null)?.name === 'PlatformOAuthConfigUnreadableError';
           refreshResult = { status: 'refresh_failed', parkable: false };
+          refreshStateUnknown = true;
           token_ok = null;
-          token_detail = 'The token could not be checked right now (the OAuth configuration could not be read); try again.';
+          token_detail = configUnreadable
+            ? 'The token could not be checked right now (the OAuth configuration could not be read); try again.'
+            : 'The token could not be checked right now (the refresh could not be completed); try again.';
           live_check_supported = true;
         }
 
         if (refreshResult.status === 'refresh_failed' && refreshResult.parkable === false) {
-          if (token_ok !== null) {
+          // Round 4 NB-a: a NON-throwing unknown refresh state (in-lock re-read failed / rotation unverified) is the
+          // same unknown state: token_ok null, a reason, and no live test below.
+          if (!refreshStateUnknown) {
+            refreshStateUnknown = true;
             token_ok = null;
             token_detail = 'The token refresh state could not be confirmed right now; try again.';
             live_check_supported = true;
@@ -363,8 +373,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
       if (token_ok === false && (token_detail === 'Reconnect required' || token_detail === 'refresh_failed')) {
         // Expired X tokens without a usable refresh token cannot be validated.
-      } else if (token_ok === null && live_check_supported && token_detail) {
-        // Round 3 N4: the refresh state could not be checked: no live test with a possibly stale token.
+      } else if (refreshStateUnknown) {
+        // Round 3 N4 / round 4 NB-a: the refresh state could not be checked: no live test with a possibly stale token.
       } else {
         const result = await testToken(platform, tokenForValidation.access_token);
         token_ok = result.ok;

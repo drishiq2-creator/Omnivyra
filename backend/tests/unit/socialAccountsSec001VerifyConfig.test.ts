@@ -342,3 +342,21 @@ describe('G (a) round 3 N4: "could not be read" on every branch; an X refresh th
     expect(providerCalls).toEqual([]);
   });
 });
+
+describe('G (a) round 4 NB-a / NB-b: an unknown refresh state never runs the live test; the cause is named', () => {
+  it('CRITICAL NB-a: a NON-throwing parkable:false refresh -> token_ok null "could not be confirmed", NO live test', async () => {
+    const { refreshTwitterTokenIfNeeded } = require('../../auth/tokenRefresh');
+    (refreshTwitterTokenIfNeeded as jest.Mock).mockImplementationOnce(async () => ({ status: 'refresh_failed', parkable: false }));
+    const res = await verify(MEMBER_A, 'x');
+    expect(res.body.token_ok).toBeNull();
+    expect(String(res.body.token_detail)).toMatch(/could not be confirmed/);
+    expect(providerCalls).toEqual([]);
+  });
+  it('NB-b: a refresh throw that is NOT the config names the refresh, not "OAuth configuration"', async () => {
+    const { refreshTwitterTokenIfNeeded } = require('../../auth/tokenRefresh');
+    (refreshTwitterTokenIfNeeded as jest.Mock).mockImplementationOnce(async () => { throw new Error('lock timeout'); });
+    const res = await verify(MEMBER_A, 'x');
+    expect(String(res.body.token_detail)).toMatch(/refresh could not be completed/);
+    expect(String(res.body.token_detail)).not.toMatch(/OAuth configuration/);
+  });
+});
