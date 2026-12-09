@@ -11,6 +11,9 @@ const mockCursorNots: string[] = [];
 /** user_company_roles rows (active members) for companyOwnXIds. */
 let mockMembers: Row[] = [];
 let mockMembersFail = false;
+/** Round 5 item 2: the members read answers the postgrest-js blank-404 shape (204, data null, error null). */
+let mockMembers204 = false;
+const mockConsentQueries: Array<{ nots: string[] }> = [];
 /** In-memory stand-in for the shared Redis DM-poll slot (SET NX PX). */
 const mockRedisKeys = new Map<string, number>();
 let mockRedisDown = false;
@@ -33,7 +36,12 @@ let mockAccountRow: Row | null = null;
 function chain(table: string) {
   const q: Row = { table, filters: {} as Row, ins: {} as Row, nots: [] as Array<[string, string, unknown]>, patch: null as Row | null, mode: 'select' };
   const b: any = {
-    select: () => b, order: () => b, limit: () => b,
+    select: () => b,
+    // Round 5: keyset paging is EVALUATED (order by key, > last key, limit) and answers carry status 200.
+    order: (k: string) => { q.orderKey = k; return b; },
+    limit: (n: number) => { q.limitN = n; return b; },
+    gt: (k: string, v: unknown) => { q.gt = [k, v]; return b; },
+    neq: (k: string, v: unknown) => { q.neqs = [...(q.neqs ?? []), [k, v]]; return b; },
     in: (k: string, v: unknown[]) => { q.ins[k] = v; return b; },
     range: (from: number, to: number) => { q.range = [from, to]; return b; },
     is: (k: string, v: unknown) => { q.filters[k] = v; return b; },
@@ -41,33 +49,42 @@ function chain(table: string) {
     eq: (k: string, v: unknown) => { q.filters[k] = v; return b; },
     update: (p: Row) => { q.patch = p; q.mode = 'update'; return b; },
     maybeSingle: async () => {
-      if (table === 'engagement_threads') return mockThreadReadFails ? { data: null, error: { message: 'x' } } : { data: mockThreadRow, error: null };
-      if (table === 'social_accounts') return { data: mockAccountRow, error: null };
-      return { data: null, error: null };
+      if (table === 'engagement_threads') return mockThreadReadFails ? { data: null, error: { message: 'x' }, status: 500 } : { data: mockThreadRow, error: null, status: 200 };
+      if (table === 'social_accounts') return { data: mockAccountRow, error: null, status: 200 };
+      return { data: null, error: null, status: 200 };
     },
     then: (ok: any, ko: any) => {
       let r: any = { data: [], error: null };
+      /** keyset + limit on a list answer (string keys). */
+      const page = (rows: Row[]) => {
+        let out = rows;
+        if (q.orderKey) out = [...out].sort((a, b2) => String(a[q.orderKey]).localeCompare(String(b2[q.orderKey]), 'en', { numeric: true }));
+        if (q.gt) out = out.filter((x) => String(x[q.gt[0]]).localeCompare(String(q.gt[1]), 'en', { numeric: true }) > 0);
+        if (typeof q.limitN === 'number') out = out.slice(0, q.limitN);
+        return out;
+      };
       if (table === 'social_accounts') {
         // company_id (eq or is null) and user_id (in) are evaluated; other filters are not needed here.
         let rows = 'company_id' in q.filters ? mockAccounts.filter((a) => (a.company_id ?? null) === q.filters.company_id) : mockAccounts;
         if (q.ins.user_id) rows = rows.filter((a) => (q.ins.user_id as unknown[]).includes(a.user_id));
-        if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1);
-        r = { data: rows, error: null };
+        r = { data: q.orderKey ? page(rows) : rows, error: null, status: 200 };
       }
-      else if (table === 'user_company_roles') r = mockMembersFail ? { data: null, error: { message: 'read failed' } }
-        : { data: mockMembers.filter((m) => m.company_id === q.filters.company_id && (!q.filters.status || m.status === q.filters.status))
-          .slice(q.range ? q.range[0] : 0, q.range ? q.range[1] + 1 : undefined), error: null };
+      else if (table === 'user_company_roles') r = mockMembersFail ? { data: null, error: { message: 'read failed' }, status: 500 }
+        : mockMembers204 ? { data: null, error: null, status: 204 }
+          : { data: page(mockMembers.filter((m) => m.company_id === q.filters.company_id && (!q.filters.status || m.status === q.filters.status))), error: null, status: 200 };
       else if (table === 'engagement_messages' && q.mode === 'update') { mockUpdates.push({ table, patch: q.patch!, id: q.filters.id }); r = { data: null, error: null }; }
       else if (table === 'engagement_messages' && q.filters.thread_id) {
         const field = (row: Row, k: string) => (k.startsWith('raw_payload->>') ? row.raw_payload?.[k.slice('raw_payload->>'.length)] : row[k]);
         const rows = mockDmRows.filter((row) => Object.entries(q.filters).every(([k, v]) => field(row, k) === v)
+          && (q.neqs ?? []).every(([k, v]: [string, unknown]) => field(row, k) !== v)
           && q.nots.every(([k, op, v]) => {
             const val = field(row, k);
             if (op === 'is' && v === null) return val !== null && val !== undefined;
             if (op === 'in') return !String(v).replace(/^\(|\)$/g, '').split(',').includes(String(val));
             throw new Error(`unmodelled filter ${op}`);
           }));
-        r = { data: rows, error: null };
+        mockConsentQueries.push({ nots: q.nots.map(([k, op]: [string, string]) => `${k} ${op}`) });
+        r = { data: page(rows), error: null, status: 200 };
       }
       else if (table === 'engagement_messages') {
         if (mockCursorReadFails) r = { data: null, error: { message: 'read failed' } };
@@ -128,7 +145,7 @@ function xFetch(routes: Record<string, { status?: number; body?: unknown }>) {
 beforeEach(() => {
   process.env = { ...saved };
   mockAccounts.splice(0, mockAccounts.length, ACC_A, ACC_B);
-  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockMembers = []; mockMembersFail = false; mockRedisKeys.clear(); mockRedisDown = false;
+  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockMembers = []; mockMembersFail = false; mockMembers204 = false; mockConsentQueries.length = 0; mockRedisKeys.clear(); mockRedisDown = false;
   process.env.X_WEBHOOK_INGEST_ENABLED = 'true'; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
   mockThreadRow = null; mockDmRows = []; mockThreadReadFails = false;
   mockTenantStatus = 'completed'; mockRunJob.mockClear();
@@ -599,5 +616,47 @@ describe('G (b)(c) round 3 NB-3 / NB-5: the own-set is exact, and fails closed',
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith('[twitterConnector] DM consent check unavailable', expect.objectContaining({ reason: 'over_cap' }));
     err.mockRestore(); warn.mockRestore();
+  });
+});
+
+describe('G (c) round 5 items 2 + 6: the own-set is never short, and never filtered through a URL list', () => {
+  const dmAction = { id: 'a1', tenant_id: 't', organization_id: 'co-a', platform: 'x', action_type: 'dm', target_id: '1001-4004', suggested_text: 'hi' } as any;
+  let fetchSpy: jest.SpyInstance;
+  beforeEach(() => {
+    fetchSpy = jest.spyOn(global as any, 'fetch').mockImplementation(async () => ({ ok: true, status: 201, headers: new Map([['content-type', 'application/json']]), json: async () => ({ data: { dm_event_id: '9003' } }), text: async () => JSON.stringify({ data: { dm_event_id: '9003' } }) }) as any);
+    mockThreadRow = { id: 'th1' };
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('CRITICAL item 2: the members read answers a blank 404 (204) -> DM_CONVERSATION_CHECK_UNAVAILABLE, never a SHORT own-set that opens the conversation', async () => {
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, user_id: 'u-1' }, { id: 'sa-legacy', company_id: null, user_id: 'u-1', platform: 'x', platform_user_id: '4004', granted_scopes: ALL });
+    mockMembers = [{ user_id: 'u-1', company_id: 'co-a', status: 'active' }];
+    mockMembers204 = true;
+    mockDmRows = [{ id: 'm-l', thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: '4004' } }];
+    const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
+    expect(r).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('CRITICAL item 6: a company with 1,200 own X accounts is evaluated IN CODE (no not-in id list in the query); a DM from one of them stays closed', async () => {
+    const many = Array.from({ length: 1200 }, (_, i) => ({ id: `sa-${String(i).padStart(5, '0')}`, company_id: 'co-a', user_id: 'u-1', platform: 'x', platform_user_id: String(500000 + i), granted_scopes: ALL }));
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, user_id: 'u-1' }, ...many);
+    mockMembers = [{ user_id: 'u-1', company_id: 'co-a', status: 'active' }];
+    mockDmRows = [{ id: 'm-own', thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: String(500000 + 1199) } }];
+    const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
+    expect(r).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(mockConsentQueries.length).toBeGreaterThan(0);
+    expect(mockConsentQueries.every((qq) => qq.nots.every((n) => !n.endsWith(' in')))).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL item 6: with the same large own-set, a counterpart DM (not us) opens the conversation', async () => {
+    const many = Array.from({ length: 1200 }, (_, i) => ({ id: `sa-${String(i).padStart(5, '0')}`, company_id: 'co-a', user_id: 'u-1', platform: 'x', platform_user_id: String(500000 + i), granted_scopes: ALL }));
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, user_id: 'u-1' }, ...many);
+    mockMembers = [{ user_id: 'u-1', company_id: 'co-a', status: 'active' }];
+    mockDmRows = [{ id: 'm-them', thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: '4004' } }];
+    const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
+    expect(r).toMatchObject({ success: true });
   });
 });

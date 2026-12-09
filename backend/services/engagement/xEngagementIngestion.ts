@@ -205,10 +205,11 @@ export async function ingestXMentions(account: XAccount, token: string, fetchImp
 const X_ID_RE = /^[0-9]{1,32}$/;
 
 /**
- * G (b)(c) round 3 NB-5 / round 4 NB-d: a TRUNCATED own-set makes the DM consent gate LOOSER, so every read is PAGED to
- * completion (OWN_X_IDS_PAGE rows a page; member ids are queried in chunks). Only above a hard ceiling of
- * COMPANY_OWN_X_IDS_CAP rows (an anomaly, not a big company) does it throw, with the reason logged, and the gate answers
- * DM_CONVERSATION_CHECK_UNAVAILABLE. A company with more than 500 members is NOT blocked any more.
+ * G (b)(c) round 3 NB-5 / round 4 NB-d / round 5 items 2 + 6: a TRUNCATED or SHORT own-set makes the DM consent gate
+ * LOOSER, so the own-set is read to completion with KEYSET paging (ordered by a key, `> last key`, never an offset
+ * that shifts under concurrent writes), every page is status-checked (a blank-404 204 or a non-list answer THROWS -
+ * never read as "no more rows"), and the hard ceiling COMPANY_OWN_X_IDS_CAP applies to the TOTAL across all reads.
+ * Above it: CompanyOwnXIdsError('over_cap'), logged, and the gate answers DM_CONVERSATION_CHECK_UNAVAILABLE.
  */
 export const COMPANY_OWN_X_IDS_CAP = 20_000;
 const OWN_X_IDS_PAGE = 1000;
@@ -221,19 +222,28 @@ export class CompanyOwnXIdsError extends Error {
   }
 }
 
-/** Read every row of a query, page by page; throws on a read error or above the cap. */
-async function readAllPages<T>(what: string, page: (from: number, to: number) => PromiseLike<{ data: unknown; error: unknown }>): Promise<T[]> {
+type KeysetPage = (afterKey: string | null, limit: number) => PromiseLike<{ data: unknown; error: unknown; status?: number }>;
+
+/** Read every row by keyset on `key`; status-checked; counts toward the shared TOTAL budget. */
+async function readAllKeyset<T extends Record<string, unknown>>(
+  what: string, key: string, budget: { rows: number }, page: KeysetPage,
+): Promise<T[]> {
   const out: T[] = [];
-  for (let from = 0; ; from += OWN_X_IDS_PAGE) {
-    const { data, error } = await page(from, from + OWN_X_IDS_PAGE - 1);
-    if (error) throw new CompanyOwnXIdsError('read_failed', what);
-    const rows = (Array.isArray(data) ? data : []) as T[];
+  let after: string | null = null;
+  for (;;) {
+    const { data, error, status } = await page(after, OWN_X_IDS_PAGE);
+    if (error || status !== 200 || !Array.isArray(data)) throw new CompanyOwnXIdsError('read_failed', what);
+    const rows = data as T[];
     out.push(...rows);
-    if (out.length > COMPANY_OWN_X_IDS_CAP) {
-      console.error('[xEngagement] own X id read over the hard cap; failing closed', { what, cap: COMPANY_OWN_X_IDS_CAP });
+    budget.rows += rows.length;
+    if (budget.rows > COMPANY_OWN_X_IDS_CAP) {
+      console.error('[xEngagement] own X id reads over the hard cap; failing closed', { what, cap: COMPANY_OWN_X_IDS_CAP });
       throw new CompanyOwnXIdsError('over_cap', what);
     }
     if (rows.length < OWN_X_IDS_PAGE) return out;
+    const last = rows[rows.length - 1]?.[key];
+    if (typeof last !== 'string' || last === '' || last === after) throw new CompanyOwnXIdsError('read_failed', `${what}:keyset`);
+    after = last;
   }
 }
 
@@ -243,32 +253,28 @@ async function readAllPages<T>(what: string, page: (from: number, to: number) =>
  * binding). Throws on any read failure (never "nobody is us").
  */
 export async function companyOwnXIds(organizationId: string): Promise<string[]> {
-  const bound = await readAllPages<{ platform_user_id?: unknown }>('company_x_accounts', (from, to) => supabase
-    .from('social_accounts')
-    .select('platform_user_id')
-    .in('platform', ['x', 'twitter'])
-    .eq('company_id', organizationId)
-    .order('id', { ascending: true })
-    .range(from, to));
-  const members = await readAllPages<{ user_id?: unknown }>('company_members', (from, to) => supabase
-    .from('user_company_roles')
-    .select('user_id')
-    .eq('company_id', organizationId)
-    .eq('status', 'active')
-    .order('user_id', { ascending: true })
-    .range(from, to));
+  const budget = { rows: 0 };
+  const bound = await readAllKeyset<{ id?: unknown; platform_user_id?: unknown }>('company_x_accounts', 'id', budget, (after, limit) => {
+    let q = supabase.from('social_accounts').select('id, platform_user_id')
+      .in('platform', ['x', 'twitter']).eq('company_id', organizationId);
+    if (after) q = q.gt('id', after);
+    return q.order('id', { ascending: true }).limit(limit);
+  });
+  const members = await readAllKeyset<{ user_id?: unknown }>('company_members', 'user_id', budget, (after, limit) => {
+    let q = supabase.from('user_company_roles').select('user_id').eq('company_id', organizationId).eq('status', 'active');
+    if (after) q = q.gt('user_id', after);
+    return q.order('user_id', { ascending: true }).limit(limit);
+  });
   const userIds = [...new Set(members.map((m) => m.user_id).filter((v): v is string => typeof v === 'string'))];
   const unbound: Array<{ platform_user_id?: unknown }> = [];
   for (let i = 0; i < userIds.length; i += MEMBER_CHUNK) {
     const chunk = userIds.slice(i, i + MEMBER_CHUNK);
-    unbound.push(...await readAllPages<{ platform_user_id?: unknown }>('member_x_accounts', (from, to) => supabase
-      .from('social_accounts')
-      .select('platform_user_id')
-      .in('platform', ['x', 'twitter'])
-      .in('user_id', chunk)
-      .is('company_id', null)
-      .order('id', { ascending: true })
-      .range(from, to)));
+    unbound.push(...await readAllKeyset<{ id?: unknown; platform_user_id?: unknown }>('member_x_accounts', 'id', budget, (after, limit) => {
+      let q = supabase.from('social_accounts').select('id, platform_user_id')
+        .in('platform', ['x', 'twitter']).in('user_id', chunk).is('company_id', null);
+      if (after) q = q.gt('id', after);
+      return q.order('id', { ascending: true }).limit(limit);
+    }));
   }
   return [...new Set([...bound, ...unbound]
     .map((r) => r.platform_user_id).filter((v): v is string => typeof v === 'string' && X_ID_RE.test(v)))];
@@ -503,20 +509,37 @@ export async function xDmSendGate(socialAccountId: string, organizationId: strin
     .maybeSingle();
   if (tErr) throw new Error('engagement_threads read failed');
   if (!thread?.id) return 'closed';
-  const { data: msgs, error: mErr } = await ownedDbTable('engagement_messages')
-    .select('id, raw_payload')
-    .eq('thread_id', thread.id)
-    .eq('message_type', 'dm')
-    .eq('raw_payload->>x_account_id', sender.platform_user_id)
-    .not('raw_payload->>x_sender_id', 'is', null)
-    .not('raw_payload->>x_sender_id', 'in', `(${ownIds.join(',')})`)
-    .limit(1);
-  if (mErr) throw new Error('engagement_messages read failed');
-  if (!Array.isArray(msgs)) throw new Error('engagement_messages read: not a list');
-  // Re-check the evidence in code too (the filter is the first line, this is the second).
-  const counterpart = (msgs as Array<{ raw_payload?: { x_sender_id?: unknown } | null }>).some((m) => {
-    const sid = m.raw_payload?.x_sender_id;
-    return typeof sid === 'string' && /^[0-9]{1,32}$/.test(sid) && !ownIds.includes(sid);
-  });
-  return counterpart ? 'open' : 'closed';
+  // Round 5 item 6: the own-id exclusion is done IN CODE (a `not.in.(ids)` filter overflows the URL for a large company
+  // and would fail closed through a URL limit). Candidate DMs are read by keyset (status-checked) and the first one
+  // sent by someone who is not "us" opens the conversation. The scan is bounded (DM_CONSENT_SCAN_CAP rows).
+  const ownSet = new Set(ownIds);
+  let after: string | null = null;
+  let scanned = 0;
+  for (;;) {
+    let q = ownedDbTable('engagement_messages')
+      .select('id, raw_payload')
+      .eq('thread_id', thread.id)
+      .eq('message_type', 'dm')
+      .eq('raw_payload->>x_account_id', sender.platform_user_id)
+      .not('raw_payload->>x_sender_id', 'is', null)
+      .neq('raw_payload->>x_sender_id', sender.platform_user_id);
+    if (after) q = q.gt('id', after);
+    const { data: msgs, error: mErr, status } = await q.order('id', { ascending: true }).limit(DM_CONSENT_PAGE);
+    if (mErr || status !== 200 || !Array.isArray(msgs)) throw new Error('engagement_messages read failed');
+    const rows = msgs as Array<{ id?: unknown; raw_payload?: { x_sender_id?: unknown } | null }>;
+    const counterpart = rows.some((m) => {
+      const sid = m.raw_payload?.x_sender_id;
+      return typeof sid === 'string' && /^[0-9]{1,32}$/.test(sid) && !ownSet.has(sid);
+    });
+    if (counterpart) return 'open';
+    scanned += rows.length;
+    if (rows.length < DM_CONSENT_PAGE) return 'closed';
+    if (scanned >= DM_CONSENT_SCAN_CAP) throw new Error('engagement_messages consent scan over the cap');
+    const last = rows[rows.length - 1]?.id;
+    if (typeof last !== 'string' || last === after) throw new Error('engagement_messages keyset read failed');
+    after = last;
+  }
 }
+
+const DM_CONSENT_PAGE = 500;
+const DM_CONSENT_SCAN_CAP = 20_000;
