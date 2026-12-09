@@ -25,6 +25,8 @@ export type TestConnectionResult = {
   latency_ms: number;
   /** Set only when the test was refused before any request (see PLATFORM_SOURCE_SUPER_ADMIN_ONLY). */
   code?: string;
+  /** G on 991a56f19 N-c-1: with code YOUTUBE_QUOTA_REFUSED, the typed HTTP answer (same body as the other routes). */
+  refusal?: { status: number; body: Record<string, unknown> };
 };
 
 /**
@@ -221,10 +223,12 @@ export async function testApiConnection(input: {
     return result;
   } catch (error: any) {
     const latencyMs = Date.now() - start;
-    // G on 991a56f19 N-c: a YouTube quota-ledger refusal made no request: reported as such, and NOT persisted as a
-    // failed test (that would penalise the source's health for a request that never happened).
-    if (error?.name === 'YouTubeQuotaRefusedError') {
-      return { success: false, status: 0, message: String(error.message), latency_ms: latencyMs, code: 'YOUTUBE_QUOTA_REFUSED' };
+    // G on 991a56f19 N-c: the YouTube quota ledger refused this (single-attempt) test, so it was not sent: reported
+    // as such, and NOT persisted as a failed test (that would penalise health for a request that never happened).
+    const { youtubeQuotaRefusalResponse } = await import('./youtube/youtubeQuotaLedger');
+    const refusal = youtubeQuotaRefusalResponse(error);
+    if (refusal) {
+      return { success: false, status: 0, message: String(error.message), latency_ms: latencyMs, code: 'YOUTUBE_QUOTA_REFUSED', refusal };
     }
     const msg =
       error?.name === 'AbortError'

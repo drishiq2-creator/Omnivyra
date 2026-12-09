@@ -20,6 +20,7 @@ import { getHealthForSource } from './dbHelpers';
 import { executeWithAccountLoop, buildExternalApiRequest } from './execution';
 import { lastSignalConfidenceSummary, resetSignalConfidenceSummary } from './responseMapping';
 import { createSourceEnvResolver } from './envResolutionPolicy';
+import { isYouTubeQuotaRefusal, refusalFollowedRealFailure } from '../youtube/youtubeQuotaLedger';
 
 /** User id used for usage/health when intelligence polling worker runs (no real user). */
 export const INTELLIGENCE_POLLER_USER_ID = 'intelligence-polling';
@@ -282,9 +283,13 @@ export async function validateExternalApiSource(
       reliability_score: healthUpdate?.reliability_score ?? 1,
     };
   } catch (error: any) {
-    // G on 991a56f19 N-c: a YouTube quota-ledger refusal made no request: no health penalty; the caller gets the
-    // typed refusal (the validate route answers 429 YOUTUBE_QUOTA_REFUSED).
-    if (error?.name === 'YouTubeQuotaRefusedError') throw error;
+    // G on 991a56f19 N-c / N-c-3: a YouTube quota-ledger refusal of THIS attempt: the caller gets the typed refusal
+    // (the validate route answers 429/503 YOUTUBE_QUOTA_REFUSED). No health penalty for the refused attempt itself,
+    // but an earlier attempt that really failed (5xx / 429 / network) still counts against the source's health.
+    if (isYouTubeQuotaRefusal(error)) {
+      if (refusalFollowedRealFailure(error)) await updateApiHealth({ apiId: source.id, success: false, latencyMs: 0 });
+      throw error;
+    }
     await updateApiHealth({ apiId: source.id, success: false, latencyMs: 0 });
     return { freshness_score: 0, reliability_score: 0 };
   }

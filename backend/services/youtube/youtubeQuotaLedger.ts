@@ -30,29 +30,62 @@ import { YOUTUBE_PUBLISH_RESERVE_FLOOR, youtubeQuotaEnvValue } from '../../../co
 export type YouTubeQuotaKind = 'intelligence' | 'read' | 'write' | 'publish';
 export type YouTubeQuotaRefusal = 'quota' | 'quota_unknown' | 'quota_exhausted';
 
+/**
+ * The ledger refused THIS attempt: it was not sent. G on 991a56f19 N-c-3: metering runs before EVERY attempt, so an
+ * earlier attempt of the same request (a retry after a 5xx / network error) may already have reached YouTube; the
+ * retry loop records that here (earlierAttemptsMayHaveReachedYouTube, priorFailureStatus / priorNetworkError).
+ */
 export class YouTubeQuotaRefusedError extends Error {
   readonly code = 'YOUTUBE_QUOTA_REFUSED' as const;
+  earlierAttemptsMayHaveReachedYouTube = false;
+  /** the HTTP status of the last earlier attempt when it was a real failure (>= 500 or 429). */
+  priorFailureStatus?: number;
+  /** true when the last earlier attempt failed at the network level (timeout, reset). */
+  priorNetworkError?: boolean;
   constructor(readonly reason: YouTubeQuotaRefusal, readonly kind: YouTubeQuotaKind, readonly units: number) {
-    super(`YOUTUBE_QUOTA_REFUSED:${reason}: ${units} unit(s) of ${kind} not admitted`);
+    super(`YOUTUBE_QUOTA_REFUSED:${reason}: ${units} unit(s) of ${kind} not admitted for this attempt`);
     this.name = 'YouTubeQuotaRefusedError';
   }
 }
 
+/** True when `error` is a ledger refusal (by name + code, so a second copy of this module still matches). */
+export function isYouTubeQuotaRefusal(error: unknown): error is YouTubeQuotaRefusedError {
+  const e = error as { name?: unknown; code?: unknown } | null;
+  return !!e && e.name === 'YouTubeQuotaRefusedError' && e.code === 'YOUTUBE_QUOTA_REFUSED';
+}
+
+/** True when an earlier attempt before the refusal really failed (a 5xx / 429 answer or a network error). */
+export function refusalFollowedRealFailure(error: unknown): boolean {
+  if (!isYouTubeQuotaRefusal(error)) return false;
+  return error.priorNetworkError === true || (typeof error.priorFailureStatus === 'number' && error.priorFailureStatus >= 429);
+}
+
 /**
- * G on 991a56f19 N-c: the typed answer an admin surface gives for a ledger refusal (no request was made), or null
- * when `error` is not one. Recognised by name and code so a second copy of this module still matches. HTTP 429.
+ * G on 991a56f19 N-c / N-c-1 / N-c-3 / nit: the typed HTTP answer every admin surface gives for a ledger refusal, or
+ * null when `error` is not one. 503 when the ledger was unreadable (quota_unknown: the service is degraded), else 429.
  */
-export function youtubeQuotaRefusalBody(error: unknown):
-  | { error: string; code: 'YOUTUBE_QUOTA_REFUSED'; reason: string; kind: string; units: number }
-  | null {
-  const e = error as { name?: unknown; code?: unknown; reason?: unknown; kind?: unknown; units?: unknown } | null;
-  if (!e || e.name !== 'YouTubeQuotaRefusedError' || e.code !== 'YOUTUBE_QUOTA_REFUSED') return null;
+export function youtubeQuotaRefusalResponse(error: unknown): {
+  status: 429 | 503;
+  body: {
+    error: string; code: 'YOUTUBE_QUOTA_REFUSED'; reason: string; kind: string; units: number;
+    earlier_attempts_may_have_reached_youtube: boolean;
+  };
+} | null {
+  if (!isYouTubeQuotaRefusal(error)) return null;
+  const earlier = error.earlierAttemptsMayHaveReachedYouTube === true;
+  const reason = String(error.reason ?? 'quota');
   return {
-    error: 'YouTube quota refused: no request was made',
-    code: 'YOUTUBE_QUOTA_REFUSED',
-    reason: String(e.reason ?? 'quota'),
-    kind: String(e.kind ?? 'intelligence'),
-    units: Number(e.units ?? 0),
+    status: reason === 'quota_unknown' ? 503 : 429,
+    body: {
+      error: earlier
+        ? 'YouTube quota refused for this attempt; earlier attempts of this request may have reached YouTube'
+        : 'YouTube quota refused for this attempt',
+      code: 'YOUTUBE_QUOTA_REFUSED',
+      reason,
+      kind: String(error.kind ?? 'intelligence'),
+      units: Number(error.units ?? 0),
+      earlier_attempts_may_have_reached_youtube: earlier,
+    },
   };
 }
 

@@ -16,8 +16,24 @@ const ROW = {
   api_key_env_name: null, api_key_name: null, headers: {}, query_params: {}, is_active: true,
 };
 let refuse = true;
+/** the ledger's refusal reason for the routes' service fakes (G nit: quota_unknown is 503) */
+let refuseReason: 'quota' | 'quota_exhausted' | 'quota_unknown' = 'quota_exhausted';
+const dbWrites: Array<{ table: string; op: 'insert' | 'update'; row: Record<string, unknown> }> = [];
 
-jest.mock('../../db/writeOwner', () => ({ ownedDbTable: () => ({ select: async () => ({ data: [], error: null }) }) }));
+jest.mock('../../db/writeOwner', () => ({
+  ownedDbTable: (table: string) => {
+    const b: any = {};
+    b.select = () => b; b.eq = () => b;
+    b.single = async () => ({ data: table === 'recommendation_jobs'
+      ? { id: 'job-1', company_id: 'co-1', created_by_user_id: 'u', selected_api_ids: [], regions: ['US'], keyword: null, goal: null, use_company_profile: true, status: 'QUEUED' }
+      : null, error: null });
+    b.insert = async (row: Record<string, unknown>) => { dbWrites.push({ table, op: 'insert', row }); return { error: null }; };
+    b.update = (row: Record<string, unknown>) => { dbWrites.push({ table, op: 'update', row }); return { eq: async () => ({ error: null }) }; };
+    b.then = (r: (v: unknown) => unknown) => r({ data: [], error: null });
+    return b;
+  },
+}));
+jest.mock('../../services/recommendationConsolidator', () => ({ consolidateMultiRegionSignals: jest.fn(async () => undefined) }));
 jest.mock('../../db/supabaseClient', () => ({
   supabase: {
     from: () => {
@@ -36,7 +52,7 @@ jest.mock('../../services/externalApiService', () => {
     buildExternalApiRequest: exec.buildExternalApiRequest,
     validatePlatformConfig: jest.fn(() => ({ ok: true })),
     executeExternalApiRequest: jest.fn(async () => {
-      if (refuse) throw new E('quota_exhausted', 'intelligence', 100);
+      if (refuse) throw new E(refuseReason, 'intelligence', 100);
       return { response: new Response('{"items":[]}', { status: 200, headers: { 'content-type': 'application/json' } }), latencyMs: 1 };
     }),
     validateExternalApiSource: jest.fn(async () => {
@@ -48,6 +64,17 @@ jest.mock('../../services/externalApiService', () => {
     addSignalsGenerated: jest.fn(async () => undefined),
     INTELLIGENCE_POLLER_USER_ID: 'intelligence-polling',
     fetchSingleSourceWithQueryBuilder: jest.fn(async () => (refuse ? { results: [], quotaRefused: 'quota_unknown' } : { results: [] })),
+    // G N-c-2: the recommendation job's and /api/trends/fetch's view of a refused YouTube source
+    fetchExternalTrends: jest.fn(async () => ({
+      results: refuse
+        ? [{ source: { ...ROW }, payload: null, cache_hit: false, quota_refused: 'quota' }]
+        : [{ source: { ...ROW }, payload: { items: [] }, cache_hit: false }],
+      missing_env_placeholders: [], cache_stats: {}, rate_limited_sources: [], signal_confidence_summary: null,
+    })),
+    fetchTrendsFromApis: jest.fn(async (_c: unknown, _g: unknown, _k: unknown, opts: any) => {
+      if (refuse) opts?.quotaRefusals?.push({ source_id: ROW.id, source_name: ROW.name, reason: 'quota' });
+      return [];
+    }),
   };
 });
 jest.mock('../../services/externalApiHealthService', () => ({ updateApiHealth: jest.fn(async () => null) }));
@@ -68,7 +95,10 @@ jest.mock('../../../lib/auth/rateLimit', () => ({ checkRateLimit: jest.fn(async 
 jest.mock('../../services/apiConnectionTestService', () => ({
   PLATFORM_SOURCE_SUPER_ADMIN_ONLY: 'PLATFORM_SOURCE_SUPER_ADMIN_ONLY',
   testApiConnection: jest.fn(async () => (refuse
-    ? { success: false, status: 0, message: 'YOUTUBE_QUOTA_REFUSED:quota: 100 unit(s) of intelligence not admitted', latency_ms: 0, code: 'YOUTUBE_QUOTA_REFUSED' }
+    ? {
+      success: false, status: 0, message: 'YOUTUBE_QUOTA_REFUSED:quota: 100 unit(s) of intelligence not admitted for this attempt', latency_ms: 0, code: 'YOUTUBE_QUOTA_REFUSED',
+      refusal: { status: 429, body: { error: 'YouTube quota refused for this attempt', code: 'YOUTUBE_QUOTA_REFUSED', reason: 'quota', kind: 'intelligence', units: 100, earlier_attempts_may_have_reached_youtube: false } },
+    }
     : { success: true, status: 200, message: 'OK', latency_ms: 1 })),
 }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
@@ -82,14 +112,17 @@ function mockRes() {
 }
 
 beforeEach(() => {
-  refuse = true;
+  refuse = true; refuseReason = 'quota_exhausted'; dbWrites.length = 0;
   (require('../../services/externalApiHealthService').updateApiHealth as jest.Mock).mockClear();
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
 });
 afterEach(() => jest.restoreAllMocks());
 
-const REFUSED = (reason: string) => expect.objectContaining({ code: 'YOUTUBE_QUOTA_REFUSED', reason, kind: 'intelligence', units: 100 });
+const REFUSED = (reason: string) => expect.objectContaining({
+  code: 'YOUTUBE_QUOTA_REFUSED', reason, kind: 'intelligence', units: 100,
+  error: expect.stringMatching(/for this attempt/), earlier_attempts_may_have_reached_youtube: false,
+});
 
 describe('admin routes answer a typed refusal (429), not a 500, and record no failed test', () => {
   it('CRITICAL GET /api/external-apis/[id]/test', async () => {
@@ -115,7 +148,15 @@ describe('admin routes answer a typed refusal (429), not a 500, and record no fa
     const handler = require('../../../pages/api/external-apis/[id]/test-connection').default;
     const res = mockRes();
     await handler({ method: 'POST', query: { id: ROW.id, scope: 'platform' }, headers: {}, body: {} }, res);
-    expect({ status: res.statusCode, code: res.body?.code }).toEqual({ status: 429, code: 'YOUTUBE_QUOTA_REFUSED' });
+    // G N-c-1: the same typed body as the other three routes (reason / kind / units), not the service's result shape
+    expect({ status: res.statusCode, body: res.body }).toEqual({ status: 429, body: REFUSED('quota') });
+  });
+  it('CRITICAL (G nit): quota_unknown (the ledger is unreadable) is 503, not 429; code/reason unchanged', async () => {
+    refuseReason = 'quota_unknown';
+    const handler = require('../../../pages/api/external-apis/[id]/test').default;
+    const res = mockRes();
+    await handler({ method: 'GET', query: { id: ROW.id, scope: 'platform' }, headers: {}, body: {} }, res);
+    expect({ status: res.statusCode, body: res.body }).toEqual({ status: 503, body: REFUSED('quota_unknown') });
   });
   it('CONTROL: an admitted connection test is still 200', async () => {
     refuse = false;
@@ -147,4 +188,30 @@ describe('the poller says "quota refused", not "no data"', () => {
 
 it('the error class is the one the routes recognise (sanity)', () => {
   expect(new YouTubeQuotaRefusedError('quota', 'intelligence', 1).code).toBe('YOUTUBE_QUOTA_REFUSED');
+});
+
+describe('G N-c-2: the recommendation path and /api/trends/fetch never call a refusal FAILED / "no data"', () => {
+  it('CRITICAL executeRecommendationJob: a refused source writes NO FAILED raw signal (and is logged as a refusal)', async () => {
+    const warn = console.warn as unknown as jest.Mock;
+    const { executeRecommendationJob } = require('../../services/recommendationExecutionService');
+    await executeRecommendationJob('job-1');
+    const signals = dbWrites.filter((w) => w.table === 'recommendation_raw_signals');
+    expect(signals.filter((w) => w.row.status === 'FAILED')).toEqual([]);
+    expect(warn.mock.calls.some((c) => c[0] === 'RECOMMENDATION_SOURCE_QUOTA_REFUSED')).toBe(true);
+  });
+  it('CONTROL: an admitted source still writes its SUCCESS raw signal', async () => {
+    refuse = false;
+    const { executeRecommendationJob } = require('../../services/recommendationExecutionService');
+    await executeRecommendationJob('job-1');
+    expect(dbWrites.filter((w) => w.table === 'recommendation_raw_signals').map((w) => w.row.status)).toEqual(['SUCCESS']);
+  });
+  it('CRITICAL GET /api/trends/fetch: the response names the refused sources (quota_refused)', async () => {
+    const ctx = require('../../services/userContextService');
+    (ctx.resolveUserContext as jest.Mock).mockResolvedValueOnce({ userId: 'u', role: 'user', companyIds: ['co-1'], defaultCompanyId: 'co-1', authenticated: true });
+    const handler = require('../../../pages/api/trends/fetch').default;
+    const res = mockRes();
+    await handler({ method: 'GET', query: {}, headers: {}, body: {} }, res);
+    expect(res.statusCode).toBe(200);
+    expect(res.body.quota_refused).toEqual([{ source_id: ROW.id, source_name: ROW.name, reason: 'quota' }]);
+  });
 });

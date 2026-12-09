@@ -80,8 +80,15 @@ export function trendCacheKey(input: {
     effective = { base_url: src.base_url ?? '', method: src.method ?? null, query_params: src.query_params ?? null, headers: src.headers ?? null };
   }
   const keyEnv = (input.source as ExternalApiSource & { api_key_env_name?: unknown }).api_key_env_name ?? null;
+  // G B1-a: masking hides WHICH env placeholder a template names ({{A_KEY}} and {{B_KEY}} both mask to ****), so the
+  // raw merged query_params / headers TEMPLATES are hashed too (the configured strings, never resolved env values).
+  const src = input.source as ExternalApiSource & Record<string, unknown>;
+  const templates = {
+    tq: stable(((src.query_params ?? {}) as Record<string, unknown>)),
+    th: stable(((src.headers ?? {}) as Record<string, unknown>)),
+  };
   const requestHash = createHash('sha256')
-    .update(stable({ ...effective, key_env: keyEnv, rv: stable(input.runtimeValues ?? {}) }))
+    .update(stable({ ...effective, ...templates, key_env: keyEnv, rv: stable(input.runtimeValues ?? {}) }))
     .digest('hex').slice(0, 16);
   const scope = input.companyId ? `co:${input.companyId}` : `user:${input.usageUserId}`;
   return `${buildCacheKey({ apiId: input.source.id, geo: input.geo, category: input.category, userId: scope })}::rq:${requestHash}`;

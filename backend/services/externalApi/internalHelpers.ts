@@ -11,7 +11,7 @@ import { safeFetch } from '../../../lib/security/safeFetch';
 import type { ExternalApiSource } from './types';
 import { isEnvVarName } from '../../security/credentialSafety';
 import { isPlatformInfrastructureSecretName } from './infrastructureSecretNames';
-import { meterExternalYouTubeAttempt, observeExternalYouTubeResponse } from '../youtube/youtubeQuotaLedger';
+import { isYouTubeQuotaRefusal, meterExternalYouTubeAttempt, observeExternalYouTubeResponse } from '../youtube/youtubeQuotaLedger';
 
 // ── Core defaults ─────────────────────────────────────────────────────────────
 export const DEFAULT_TIMEOUT_MS = 5000;
@@ -112,14 +112,26 @@ export const fetchWithRetry = async (
   timeoutMs: number
 ): Promise<Response> => {
   let lastError: Error | null = null;
+  // G on 991a56f19 N-c-3: what the previous attempt did, carried onto a refusal of a LATER attempt.
+  let prior: { status?: number; networkError?: boolean } | null = null;
   for (let attempt = 0; attempt <= retryCount; attempt += 1) {
     // WP-YT-LEDGER: a YouTube Data API request is metered BEFORE every attempt (Google charges retries too). A
     // refusal (over the intelligence sub-cap, day exhausted, or ledger unreadable) throws OUTSIDE the try below,
     // so it is never retried as if it were a network error. A no-op for every other host.
-    await meterExternalYouTubeAttempt(url, init?.method ?? 'GET');
+    try {
+      await meterExternalYouTubeAttempt(url, init?.method ?? 'GET');
+    } catch (refusal: any) {
+      if (attempt > 0 && isYouTubeQuotaRefusal(refusal)) {
+        refusal.earlierAttemptsMayHaveReachedYouTube = true;
+        if (prior?.status !== undefined) refusal.priorFailureStatus = prior.status;
+        if (prior?.networkError) refusal.priorNetworkError = true;
+      }
+      throw refusal;
+    }
     try {
       const response = await fetchWithTimeoutInit(url, init, timeoutMs);
       await observeExternalYouTubeResponse(url, response);
+      prior = { status: response.status };
       if (!response.ok && shouldRetryResponse(response.status) && attempt < retryCount) {
         const backoff = 500 * Math.pow(2, attempt);
         await sleep(backoff);
@@ -128,6 +140,7 @@ export const fetchWithRetry = async (
       return response;
     } catch (error: any) {
       lastError = error;
+      prior = { networkError: true };
       if (attempt < retryCount) {
         const backoff = 500 * Math.pow(2, attempt);
         await sleep(backoff);

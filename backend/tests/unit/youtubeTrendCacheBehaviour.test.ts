@@ -166,12 +166,39 @@ describe('G on 991a56f19 B1: the key hashes the EFFECTIVE request (per-user over
     await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-2' });
     expect(providerCalls).toHaveLength(1);
   });
-  it('the key never contains a secret value (the hash is over the MASKED request)', async () => {
+  it('CRITICAL (G B1-b): a REALLY injected secret never appears in the key (the hash is over the MASKED request)', async () => {
+    const saved = process.env.YT_TEST_KEY;
     process.env.YT_TEST_KEY = 'SECRET-KEY-VALUE-123';
-    sources = [{ ...YT_SOURCE, auth_type: 'query', api_key_env_name: 'YT_TEST_KEY', query_params: { key: '{{env.YT_TEST_KEY}}' } }];
-    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
-    expect([...store.keys()].join('|')).not.toContain('SECRET-KEY-VALUE-123');
-    delete process.env.YT_TEST_KEY;
+    try {
+      // {{YT_TEST_KEY}} matches the placeholder syntax and is the source's own key name, so the value IS injected.
+      sources = [{ ...YT_SOURCE, auth_type: 'query', api_key_env_name: 'YT_TEST_KEY', query_params: { key: '{{YT_TEST_KEY}}' } }];
+      await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+      expect(providerCalls[0].url).toContain('SECRET-KEY-VALUE-123'); // proves the injection happened
+      expect(store.size).toBe(1);
+      expect([...store.keys()].join('|')).not.toContain('SECRET-KEY-VALUE-123');
+    } finally {
+      if (saved === undefined) delete process.env.YT_TEST_KEY; else process.env.YT_TEST_KEY = saved;
+    }
+  });
+  it('CRITICAL (G B1-a): overrides naming DIFFERENT env placeholders (both mask to ****) are different keys', async () => {
+    const saved = { a: process.env.SERPAPI_API_KEY, b: process.env.SERP_API_KEY };
+    process.env.SERPAPI_API_KEY = 'fake-value-a';
+    process.env.SERP_API_KEY = 'fake-value-b';
+    try {
+      sourcesByUser = {
+        'u-1': [{ ...YT_SOURCE, query_params: { key: '{{SERPAPI_API_KEY}}' } }],
+        'u-2': [{ ...YT_SOURCE, query_params: { key: '{{SERP_API_KEY}}' } }],
+      };
+      await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+      await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-2' });
+      expect(providerCalls.map((c) => c.url.includes('fake-value-a') || c.url.includes('fake-value-b'))).toEqual([true, true]);
+      expect(providerCalls).toHaveLength(2);
+      expect([...store.keys()].join('|')).not.toMatch(/fake-value/);
+    } finally {
+      for (const [k, v] of [['SERPAPI_API_KEY', saved.a], ['SERP_API_KEY', saved.b]] as const) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
+    }
   });
 });
 

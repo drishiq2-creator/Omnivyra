@@ -9,6 +9,8 @@ const sent: string[] = [];
 let responses: Array<{ status: number; body: string }> = [];
 const evals: Array<{ units: number }> = [];
 let evalResult: number | 'throw' = 1;
+/** G N-c-3: per-call debit results (first used first); evalResult when empty. */
+let evalSeq: number[] = [];
 const sets: string[] = [];
 
 jest.mock('../../../lib/security/safeFetch', () => ({
@@ -24,7 +26,7 @@ jest.mock('../../queue/bullmqClient', () => ({
       const units = Number(_rest[4]);
       if (evalResult === 'throw') throw new Error('redis down');
       evals.push({ units });
-      return evalResult;
+      return evalSeq.length > 0 ? evalSeq.shift()! : evalResult;
     },
     set: async (key: string) => { sets.push(key); return 'OK'; },
   }),
@@ -62,7 +64,7 @@ const run = (url: string, retryCount = 2) => executeExternalApiRequest({
   timeoutMs: 1000,
 });
 
-beforeEach(() => { sent.length = 0; responses = []; evals.length = 0; sets.length = 0; evalResult = 1; jest.useRealTimers(); });
+beforeEach(() => { sent.length = 0; responses = []; evals.length = 0; sets.length = 0; evalResult = 1; evalSeq = []; jest.useRealTimers(); });
 
 describe('external-API YouTube guard (name-agnostic, per attempt)', () => {
   it('CRITICAL: a source NOT named YouTube with a youtube/v3 base_url is metered; 429 then 200 debits TWICE (100 units each)', async () => {
@@ -199,5 +201,59 @@ describe('G on 991a56f19 N-c: validateExternalApiSource on a refusal', () => {
     const { validateExternalApiSource } = require('../../services/externalApi/singleSourceFetcher');
     await validateExternalApiSource('src-1');
     expect(updateApiHealth).toHaveBeenCalledWith(expect.objectContaining({ apiId: 'src-1', success: true }));
+  });
+});
+
+describe('G N-c-3: a refusal is "for this attempt"; an earlier attempt may have reached YouTube', () => {
+  it('CRITICAL: refused on the RETRY after a real 503 -> the error says earlier attempts may have reached YouTube (and the 503)', async () => {
+    evalSeq = [1, 0];
+    responses = [{ status: 503, body: '{}' }];
+    const err = await run(YT, 1).catch((e) => e);
+    expect(err).toBeInstanceOf(YouTubeQuotaRefusedError);
+    expect(sent).toHaveLength(1); // the first attempt DID reach Google
+    expect(err).toMatchObject({ earlierAttemptsMayHaveReachedYouTube: true, priorFailureStatus: 503 });
+    expect(String(err.message)).toMatch(/for this attempt/);
+  });
+  it('CONTROL: refused on the FIRST attempt -> nothing reached YouTube, no prior failure', async () => {
+    evalResult = 0;
+    const err = await run(YT, 1).catch((e) => e);
+    expect(err).toMatchObject({ earlierAttemptsMayHaveReachedYouTube: false });
+    expect(err.priorFailureStatus).toBeUndefined();
+    expect(sent).toEqual([]);
+  });
+  it('CRITICAL: the typed body says "for this attempt" and flags the earlier attempt; quota_unknown is 503, others 429', () => {
+    const { youtubeQuotaRefusalResponse } = require('../../services/youtube/youtubeQuotaLedger');
+    const e = new YouTubeQuotaRefusedError('quota', 'intelligence', 100) as any;
+    e.earlierAttemptsMayHaveReachedYouTube = true;
+    const r = youtubeQuotaRefusalResponse(e);
+    expect(r.status).toBe(429);
+    expect(r.body).toMatchObject({ code: 'YOUTUBE_QUOTA_REFUSED', reason: 'quota', kind: 'intelligence', units: 100, earlier_attempts_may_have_reached_youtube: true });
+    expect(r.body.error).toMatch(/for this attempt/);
+    expect(youtubeQuotaRefusalResponse(new YouTubeQuotaRefusedError('quota_unknown', 'intelligence', 100)).status).toBe(503);
+    expect(youtubeQuotaRefusalResponse(new YouTubeQuotaRefusedError('quota_exhausted', 'intelligence', 100)).status).toBe(429);
+    expect(youtubeQuotaRefusalResponse(new Error('other'))).toBeNull();
+  });
+});
+
+describe('G N-c-3: validate keeps the health penalty for a REAL prior 5xx before a refusal', () => {
+  const { updateApiHealth } = require('../../services/externalApiHealthService');
+  beforeEach(() => {
+    mockSourceRow = { id: 'src-1', company_id: null, name: 'Trend Feed', base_url: YT, method: 'GET', auth_type: 'none', is_active: true, retry_count: 1 };
+    (updateApiHealth as jest.Mock).mockClear();
+    const { safeFetch } = require('../../../lib/security/safeFetch');
+    (safeFetch as jest.Mock).mockImplementation(async (url: string) => {
+      sent.push(url);
+      const r = responses.shift() ?? { status: 200, body: '{"items":[]}' };
+      return new Response(r.body, { status: r.status, headers: { 'content-type': 'application/json' } });
+    });
+  });
+  afterEach(() => { mockSourceRow = null; });
+  it('CRITICAL: 503 then refused -> still the typed refusal, AND a health failure is recorded for the real 503', async () => {
+    evalSeq = [1, 0];
+    responses = [{ status: 503, body: '{}' }];
+    const { validateExternalApiSource } = require('../../services/externalApi/singleSourceFetcher');
+    await expect(validateExternalApiSource('src-1')).rejects.toBeInstanceOf(YouTubeQuotaRefusedError);
+    expect(sent).toHaveLength(1);
+    expect(updateApiHealth).toHaveBeenCalledWith(expect.objectContaining({ apiId: 'src-1', success: false }));
   });
 });
