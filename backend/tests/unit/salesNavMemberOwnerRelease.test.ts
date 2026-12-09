@@ -405,6 +405,51 @@ describe('GET /api/salesnav/members/unbound (owned members with no binding)', ()
     expect(res.body).toEqual({ members: [...ids].sort(enCmp).slice(201) });
   });
 
+  it('G sncd4 NB-a: a FIXED page boundary where en-US and byte order disagree (page 1 ends ACoAABaX..., page 2 starts ACoAABZz...) -> 200, both pages read, all found', async () => {
+    // 199 fillers that sort first under BOTH orders, then the boundary pair: under en-US 'ACoAABaX' < 'ACoAABZz' (a < Z
+    // ignoring case), under bytes 'Z' (0x5A) < 'a' (0x61). A cross-page JS check (page 2's first id must be > page 1's
+    // last, compared in JS) would call this database order "out of order" and refuse it (G mutant B1b).
+    const fillers = Array.from({ length: 199 }, (_, i) => `ACoAAA0${String(i).padStart(14, '0')}`);
+    const lastOfPage1 = 'ACoAABaXyZ0123456789';
+    const page2 = ['ACoAABZzQ12345678901', 'ACoAAC0aQ12345678901'];
+    own([...fillers, lastOfPage1, ...page2]); bind(fillers);
+    const sorted = [...fillers, lastOfPage1, ...page2].sort(enCmp);
+    expect(sorted[199]).toBe(lastOfPage1);                                   // the scenario: the boundary falls exactly there
+    expect(sorted[200]).toBe(page2[0]);
+    expect(enCmp(lastOfPage1, page2[0])).toBeLessThan(0);                    // en-US: page 1's last < page 2's first
+    expect(byteCmp(lastOfPage1, page2[0])).toBeGreaterThan(0);               // bytes: the opposite
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: collated(enCmp) });
+    expect([res.statusCode, res.body]).toEqual([200, { members: [lastOfPage1, ...page2] }]);
+    expect(ownerReads()).toHaveLength(2);
+    expect(Object.fromEntries(ownerReads()[1].filters)['gt:member_id']).toBe(lastOfPage1);
+  });
+
+  it('G sncd4 NB-b: the boundary peek answering MORE than the 1 row it asked for -> 503 (never trusted as "more remain")', async () => {
+    const ids = many(300);
+    own(ids); bind([]);
+    let call = 0;
+    const t = collated(byteCmp, {});
+    const table = (n: string) => {
+      if (n !== 'salesnav_member_owner') return t(n);
+      call += 1;
+      return call === 1 ? t(n) : collated(byteCmp, { salesnav_member_owner: async () => ({
+        data: [...ids].sort(byteCmp).slice(200, 202).map((m) => ({ member_id: m })), error: null, status: 200 }) })(n);
+    };
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table });
+    expect(call).toBe(2);                                                    // the scenario: 200 found at a full page, so the peek ran
+    expect([res.statusCode, res.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+    // CONTROL: the same peek answering exactly 1 row -> 200 truncated
+    let call2 = 0;
+    const table2 = (n: string) => {
+      if (n !== 'salesnav_member_owner') return t(n);
+      call2 += 1;
+      return call2 === 1 ? t(n) : collated(byteCmp, { salesnav_member_owner: async () => ({
+        data: [...ids].sort(byteCmp).slice(200, 201).map((m) => ({ member_id: m })), error: null, status: 200 }) })(n);
+    };
+    const ok = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: table2 });
+    expect([ok.statusCode, ok.body.truncated, ok.body.members.length]).toEqual([200, true, 200]);
+  });
+
   it('G round-3 B-1: an id REPEATED across pages (the database re-serving a row) -> 503, never a duplicate in the list', async () => {
     const ids = many(250);
     own(ids); bind([]);
