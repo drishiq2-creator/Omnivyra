@@ -13,6 +13,27 @@ import {
 } from '../../../backend/services/rbacService';
 import { createAndSendInvitation } from '../../../backend/services/invitationService';
 import { dispatchEmailJobNow } from '../cron/email-jobs';
+
+/**
+ * #513 G B-1 (2026-12-09): the invite response tells the admin what really happened to the email. Only 'sent' claims
+ * delivery; nothing promises a time; an outcome this request cannot vouch for never asks the admin to try again
+ * (the email may already be on its way, and a second send would be a duplicate).
+ */
+const INVITE_DELIVERY_MESSAGE = {
+  sent: 'Invitation sent',
+  retry_queued: 'Invitation created. The email could not be sent yet and will be retried automatically.',
+  not_sent: 'Invitation created, but the invitation email could not be sent. Use Reinvite to send a new one.',
+  unconfirmed: 'Invitation created, but we could not confirm the email was sent. Check with the recipient before sending another.',
+} as const;
+
+/** #513 G NB-6: the audit keeps a stable code: the DB error code, or the message's own prefix before any detail. */
+function inviteFailureCode(error: any): string {
+  if (error?.code === '23505') return 'DUPLICATE_ACTIVE_INVITATION';
+  if (typeof error?.code === 'string' && error.code) return `DB_ERROR:${error.code}`;
+  const msg = typeof error?.message === 'string' ? error.message : '';
+  const prefix = msg.split(':')[0].trim();
+  return /^[A-Z][A-Z0-9_]{2,80}$/.test(prefix) ? prefix : 'FAILED_TO_INVITE_USER';
+}
 import { withIdempotency } from '../../../backend/middleware/withIdempotency';
 import { logger } from '../../../backend/services/logger';
 import { isNonWorkEmailDomain } from '../../../backend/services/domainEligibilityService';
@@ -169,7 +190,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
       // 2. Find or create user row by email (auth identity is established by Supabase
       //    on first sign-in; this stub gets linked via supabase_uid then).
-      const { id: invitedUserId, error: userErr } = await findOrCreateUserByEmail(normalizedEmail, displayName);
+      const { id: invitedUserId, error: userErr } = await findOrCreateUserByEmail(normalizedEmail);
       if (userErr === 'ACCOUNT_DELETED') {
         return res.status(403).json({ error: 'ACCOUNT_DELETED', code: 'AUTH_001' } as any);
       }
@@ -231,11 +252,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         supersedeActive: true,
       });
 
-      // Send now rather than at the next email-jobs cron tick (up to 10 min).
-      // Best effort: anything not sent here stays queued for the cron.
-      const delivery = invitation.emailJobReplayed || !invitation.emailJobId
-        ? 'queued'
+      // Send now rather than at the next email-jobs cron tick (up to 10 min). #513 G B-1: the answer says what
+      // really happened. A replayed request (same idempotency key) already had its job; this request cannot vouch for
+      // that job's fate, so it is unconfirmed, never "queued".
+      const dispatched = invitation.emailJobReplayed || !invitation.emailJobId
+        ? 'unconfirmed'
         : await dispatchEmailJobNow(invitation.emailJobId);
+      const delivery: keyof typeof INVITE_DELIVERY_MESSAGE =
+        dispatched in INVITE_DELIVERY_MESSAGE ? (dispatched as keyof typeof INVITE_DELIVERY_MESSAGE) : 'unconfirmed';
 
       await insertAuditLog({
         actorUserId: access.userId,
@@ -248,16 +272,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(201).json({
         success: true,
         invitationId: invitation.id,
-        message: delivery === 'sent'
-          ? 'Invitation sent'
-          : 'Invitation queued - the email will go out within 10 minutes',
+        delivery,
+        message: INVITE_DELIVERY_MESSAGE[delivery],
       });
     } catch (error: any) {
       await insertAuditLog({
         actorUserId: access.userId,
         action: 'INVITE_FAILED',
         companyId,
-        metadata: { error: error?.message || 'FAILED_TO_INVITE_USER' },
+        // #513 G NB-6: a code, never the raw database text (constraint names, row values).
+        metadata: { error: inviteFailureCode(error) },
       });
       // 23505 here = another invitation for this email was created at the same
       // moment (a double click). Never echo the raw constraint text.

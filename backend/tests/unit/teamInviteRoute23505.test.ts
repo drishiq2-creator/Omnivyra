@@ -9,6 +9,7 @@ export {};
 const mockCreateAndSend = jest.fn();
 const mockDispatch = jest.fn();
 const mockFindOrCreate = jest.fn();
+const mockAudit = jest.fn(async (_: unknown) => undefined);
 
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 jest.mock('../../middleware/withIdempotency', () => ({ withIdempotency: (h: unknown) => h }));
@@ -29,7 +30,7 @@ jest.mock('../../apiHandlers/company/usersShared', () => ({
   ensureCompanyAccess: jest.fn(),
   ensureCompanyAdminAccess: async () => ({ userId: 'admin-1', role: 'COMPANY_ADMIN' }),
   findOrCreateUserByEmail: (...a: unknown[]) => mockFindOrCreate(...a),
-  insertAuditLog: jest.fn(async () => undefined),
+  insertAuditLog: (a: unknown) => mockAudit(a),
   mapAppRoleToRbac: jest.fn(),
   normalizeInviteRole: (r: string) => r,
   readTargetMembership: async () => ({ ok: true, privileged: false }),
@@ -51,6 +52,7 @@ beforeEach(() => {
   mockCreateAndSend.mockReset();
   mockDispatch.mockReset();
   mockFindOrCreate.mockReset().mockResolvedValue({ id: 'user-1', error: null });
+  mockAudit.mockClear();
 });
 
 it('asks for the pending invitation to be superseded, sends at once, and reports "sent"', async () => {
@@ -63,26 +65,78 @@ it('asks for the pending invitation to be superseded, sends at once, and reports
   expect(res.body).toMatchObject({ success: true, invitationId: 'inv-1', message: 'Invitation sent' });
 });
 
-it('passes the inviter-supplied name for a newly created user', async () => {
+// #513 G NB-3 (2026-12-09): a tenant must never name a GLOBAL user. users.name is shared across every company the
+// person later joins, so a new stub user is created from the email alone; the inviter's text is not passed.
+it('never passes the inviter-supplied name to the global user record', async () => {
   mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
   mockDispatch.mockResolvedValue('sent');
   await call();
-  expect(mockFindOrCreate).toHaveBeenCalledWith('raina@example.test', 'Raina Rawat');
+  expect(mockFindOrCreate).toHaveBeenCalledTimes(1);
+  expect(mockFindOrCreate.mock.calls[0]).toEqual(['raina@example.test']);
 });
 
-it('when the immediate send does not happen, says the email is queued (never claims "sent")', async () => {
-  mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
-  mockDispatch.mockResolvedValue('not_claimed');
-  const res = await call();
-  expect(res.statusCode).toBe(201);
-  expect(res.body.message).toMatch(/queued/i);
-});
+// #513 G B-1 (2026-12-09): the message says what really happened to the email. "queued ... within 10 minutes" was
+// shown for dead-lettered jobs (never sent) and for lost provider responses (the cron then sent a SECOND email).
+describe('the invite response says what really happened to the email', () => {
+  const PROMISE = /queued|within 10 minutes|will go out/i;
+  const RETRY_ASK = /try again/i;
 
-it('a replayed email job is not dispatched again', async () => {
-  mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: true, replayed: true });
-  const res = await call();
-  expect(mockDispatch).not.toHaveBeenCalled();
-  expect(res.body.message).toMatch(/queued/i);
+  it.each([
+    ['sent', /^Invitation sent$/],
+  ])('%s -> "Invitation sent"', async (outcome, msg) => {
+    mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
+    mockDispatch.mockResolvedValue(outcome);
+    const res = await call();
+    expect(res.statusCode).toBe(201);
+    expect(res.body.message).toMatch(msg);
+    expect(res.body.delivery).toBe('sent');
+  });
+
+  it('not_sent (dead-lettered, it will never go out) says the email could not be sent and offers Reinvite as a deliberate action', async () => {
+    mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
+    mockDispatch.mockResolvedValue('not_sent');
+    const res = await call();
+    expect(res.statusCode).toBe(201);
+    expect(res.body.delivery).toBe('not_sent');
+    expect(res.body.message).toMatch(/could not be sent/i);
+    expect(res.body.message).toMatch(/Reinvite/);
+    expect(res.body.message).not.toMatch(PROMISE);
+  });
+
+  it('retry_queued (failed BEFORE the provider call, the cron retries) may say it will be retried', async () => {
+    mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
+    mockDispatch.mockResolvedValue('retry_queued');
+    const res = await call();
+    expect(res.body.delivery).toBe('retry_queued');
+    expect(res.body.message).toMatch(/retried automatically/i);
+    expect(res.body.message).not.toMatch(/Invitation sent/);
+  });
+
+  it('unconfirmed (the provider call may have gone out) makes no promise and never asks to try again', async () => {
+    mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
+    mockDispatch.mockResolvedValue('unconfirmed');
+    const res = await call();
+    expect(res.statusCode).toBe(201);
+    expect(res.body.delivery).toBe('unconfirmed');
+    expect(res.body.message).toMatch(/could not confirm/i);
+    expect(res.body.message).not.toMatch(PROMISE);
+    expect(res.body.message).not.toMatch(RETRY_ASK);
+  });
+
+  it('a replayed request is not dispatched again and its delivery is unconfirmed (no promise)', async () => {
+    mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: true, replayed: true });
+    const res = await call();
+    expect(mockDispatch).not.toHaveBeenCalled();
+    expect(res.body.delivery).toBe('unconfirmed');
+    expect(res.body.message).not.toMatch(PROMISE);
+  });
+
+  it('an unknown dispatch answer is treated as unconfirmed, never as sent or queued', async () => {
+    mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
+    mockDispatch.mockResolvedValue('something-new');
+    const res = await call();
+    expect(res.body.delivery).toBe('unconfirmed');
+  });
 });
 
 it('a 23505 race answers 409 with a plain message, not the raw constraint text', async () => {
@@ -92,6 +146,11 @@ it('a 23505 race answers 409 with a plain message, not the raw constraint text',
   const res = await call();
   expect(res.statusCode).toBe(409);
   expect(JSON.stringify(res.body)).not.toContain('invitations_active_unique');
+  // #513 G NB-6: the audit row never stores the raw constraint text either
+  const failed = mockAudit.mock.calls.map((c) => c[0] as { action: string; metadata: unknown }).find((a) => a.action === 'INVITE_FAILED');
+  expect(failed).toBeTruthy();
+  expect(JSON.stringify(failed!.metadata)).not.toContain('invitations_active_unique');
+  expect(JSON.stringify(failed!.metadata)).not.toContain('duplicate key');
 });
 
 it('CONTROL: a non-23505 failure still takes the previous 400 path', async () => {

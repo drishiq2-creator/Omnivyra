@@ -51,7 +51,15 @@ function buildInvitationToken(email: string, companyId: string, idempotencyKey?:
  * replaces it (a re-invite). The superseded link stops working, and its queued
  * email, if not yet sent, is skipped by the drain (/api/cron/email-jobs).
  */
-async function normalizeInvitationState(email: string, companyId: string, supersedeActive = false): Promise<void> {
+/**
+ * Revoke the invitations a new one replaces: expired ones always, and (supersedeActive) still-pending ones.
+ * Returns the revoke stamp and the ids THIS call revoked, so a failed insert can restore exactly those (NB-1).
+ */
+async function normalizeInvitationState(
+  email: string,
+  companyId: string,
+  supersedeActive = false,
+): Promise<{ revokedAt: string; revokedIds: string[] }> {
   const now = new Date().toISOString();
 
   let revoke = ownedDbTable('invitations')
@@ -62,11 +70,33 @@ async function normalizeInvitationState(email: string, companyId: string, supers
     .is('revoked_at', null);
   if (!supersedeActive) revoke = revoke.lt('expires_at', now);
 
-  const { error } = await revoke;
+  const { data, error } = await revoke.select('id');
 
   if (error) {
     throw new Error(`INVITATION_NORMALIZE_FAILED:${error.message}`);
   }
+  const revokedIds = Array.isArray(data)
+    ? (data as Array<{ id?: unknown }>).map((r) => r?.id).filter((id): id is string => typeof id === 'string')
+    : [];
+  return { revokedAt: now, revokedIds };
+}
+
+/**
+ * #513 G NB-1: the new invitation was not created, so the pending ones this call revoked are made live again. Only
+ * those ids, only while they still carry THIS call's stamp and are still unaccepted, so nothing revoked or accepted
+ * by anyone else is revived. Best effort: a failed restore is logged and the original error still surfaces. A restore
+ * that collides with an invitation created meanwhile (invitations_active_unique) is refused by the database, which is
+ * correct: that newer invitation is the live one.
+ */
+async function restoreSupersededInvitations(companyId: string, revoked: { revokedAt: string; revokedIds: string[] }): Promise<void> {
+  if (revoked.revokedIds.length === 0) return;
+  const { error } = await ownedDbTable('invitations')
+    .update({ revoked_at: null })
+    .in('id', revoked.revokedIds)
+    .eq('company_id', companyId)
+    .eq('revoked_at', revoked.revokedAt)
+    .is('accepted_at', null);
+  if (error) console.warn('[invitationService] superseded invitation restore failed', { code: (error as any).code ?? null });
 }
 
 async function findExistingByIdempotencyKey(idempotencyKey: string): Promise<{ id: string; expires_at: string } | null> {
@@ -109,7 +139,7 @@ export async function createInvitation(input: {
     }
   }
 
-  await normalizeInvitationState(normalizedEmail, input.companyId, input.supersedeActive === true);
+  const superseded = await normalizeInvitationState(normalizedEmail, input.companyId, input.supersedeActive === true);
 
   const rawToken = buildInvitationToken(normalizedEmail, input.companyId, effectiveIdempotencyKey ?? undefined);
   const tokenHash = hashInvitationToken(rawToken);
@@ -132,6 +162,9 @@ export async function createInvitation(input: {
     .single();
 
   if (error || !data?.id) {
+    // #513 G NB-1: no new invitation was created, so the ones this call revoked go live again (also on the replay
+    // path below: a replayed re-invite must not leave its own original invitation revoked).
+    await restoreSupersededInvitations(input.companyId, superseded);
     if (error?.code === '23505' && effectiveIdempotencyKey) {
       const existing = await findExistingByIdempotencyKey(effectiveIdempotencyKey);
       if (existing) {

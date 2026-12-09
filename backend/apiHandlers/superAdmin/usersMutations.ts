@@ -178,6 +178,8 @@ export async function handleUsersPost(req: NextApiRequest, res: NextApiResponse)
         role: desiredRole,
         invitedBy: null,
         idempotencyKey: String(req.headers['idempotency-key'] ?? ''),
+        // #513 G NB-4: a new invitation replaces a still-pending one, as on Team Management (else 23505 on reinvite).
+        supersedeActive: true,
       });
 
       // Override path: record the override domain on company_domains via the

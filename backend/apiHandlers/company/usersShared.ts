@@ -97,8 +97,6 @@ export const ensureCompanyAdminAccess = async (
 
 export const findOrCreateUserByEmail = async (
   email: string,
-  /** The inviter-supplied name; used only when this call CREATES the row. */
-  displayName?: string,
 ): Promise<{ id: string; error: string | null }> => {
   // Check for a soft-deleted user BEFORE attempting to create (unique constraint on email).
   const { data: existing, error: selectErr } = await supabase
@@ -121,7 +119,9 @@ export const findOrCreateUserByEmail = async (
     .from('users')
     .insert({
       email:              email.toLowerCase(),
-      name:               displayName?.trim() || email.split('@')[0] || 'User',
+      // #513 G NB-3: users.name is GLOBAL (shared by every company the person joins), so no tenant's inviter names it.
+      // The email's local part gives a real initial instead of "U"; the person sets their own name later.
+      name:               email.split('@')[0] || 'User',
       is_email_verified:  false,
       is_phone_verified:  false,
       created_at:         new Date().toISOString(),

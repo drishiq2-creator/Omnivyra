@@ -547,4 +547,20 @@ describe('R-2 / R-3 — invites never rewrite an existing SUPER_ADMIN membership
     expect(mem(SA_IN_A)).toMatchObject({ role: 'SUPER_ADMIN', status: 'active' });
     expect(mockCreateInvitation).not.toHaveBeenCalled();
   });
+
+  // #513 G NB-4 (2026-12-09): the super-admin add/reinvite path posts a NEW invitation for an email that may still
+  // hold a pending one, exactly like Team Management's Reinvite; without supersedeActive the insert hits
+  // invitations_active_unique (23505). Same rule as /api/company/users.
+  it('R-4 super-admin POST /api/super-admin/users for a fresh invitee asks for the pending invitation to be superseded', async () => {
+    world();
+    const r = await invoke(superAdminUsersRoute as never, {
+      method: 'POST', body: { companyId: CO_A, email: 'fresh-sa@example.test', role: 'CONTENT_CREATOR' },
+      headers: { 'x-test-user': PSA, 'idempotency-key': key() },
+    });
+    expect(r.status).toBeLessThan(300);
+    expect(mockCreateInvitation).toHaveBeenCalledTimes(1);
+    expect(mockCreateInvitation).toHaveBeenCalledWith(expect.objectContaining({
+      email: 'fresh-sa@example.test', companyId: CO_A, supersedeActive: true,
+    }));
+  });
 });

@@ -25,6 +25,9 @@ const mockRpcCalls: Array<{ fn: string; args: Row }> = [];
 const mockInvocations: Array<{ fn: string; body: Row }> = [];
 let mockClaimed: Row[] = [];
 let mockFailInvitationRead = false;
+let mockFailInvitationInsert = false;
+let mockInvokeMode: 'ok' | 'error' | 'throw' = 'ok';
+let mockFinalizeFails = false;
 let mockSeq = 0;
 
 function mockMatch(r: Row, filters: Array<[string, unknown[]]>): boolean {
@@ -33,6 +36,7 @@ function mockMatch(r: Row, filters: Array<[string, unknown[]]>): boolean {
     if (m === 'eq') return v === a[1];
     if (m === 'is') return (v ?? null) === a[1];
     if (m === 'lt') return typeof v === 'string' && v < String(a[1]);
+    if (m === 'in') return (a[1] as unknown[]).includes(v);
     return true;
   });
 }
@@ -43,7 +47,7 @@ function mockBuilder(table: string) {
   let payload: Row | null = null;
   let single = false;
   const b: Record<string, unknown> = {};
-  for (const m of ['eq', 'is', 'lt']) b[m] = (...a: unknown[]) => { filters.push([m, a]); return b; };
+  for (const m of ['eq', 'is', 'lt', 'in']) b[m] = (...a: unknown[]) => { filters.push([m, a]); return b; };
   b.select = () => b;
   b.order = () => b;
   b.limit = () => b;
@@ -56,6 +60,8 @@ function mockBuilder(table: string) {
     let out: Res;
     if (table === 'invitations' && op === 'select' && mockFailInvitationRead) {
       out = { data: null, error: { message: 'synthetic read failure' }, status: 500 };
+    } else if (op === 'insert' && table === 'invitations' && mockFailInvitationInsert) {
+      out = { data: null, error: { code: '08006', message: 'synthetic connection failure' }, status: 503 };
     } else if (op === 'insert') {
       const p = { ...(payload as Row) };
       // invitations_active_unique: one pending invitation per (lower(email), company_id).
@@ -93,6 +99,7 @@ jest.mock('../../db/supabaseClient', () => ({
       mockRpcCalls.push({ fn, args });
       if (fn === 'claim_email_jobs') return { data: mockClaimed, error: null };
       if (fn === 'finalize_email_job') {
+        if (mockFinalizeFails) return { data: null, error: { message: 'synthetic finalize failure' } };
         const r = (mockTables.email_jobs ?? []).find((x) => x.id === args.p_job_id);
         if (r) Object.assign(r, { status: args.p_status, last_error: args.p_error, locked_at: null });
       }
@@ -101,6 +108,8 @@ jest.mock('../../db/supabaseClient', () => ({
     functions: {
       invoke: async (fn: string, opts: { body: Row }) => {
         mockInvocations.push({ fn, body: opts.body });
+        if (mockInvokeMode === 'throw') throw new Error('synthetic socket hang up');
+        if (mockInvokeMode === 'error') return { data: null, error: { message: 'synthetic edge function error' } };
         return { data: { ok: true, messageId: 'synthetic-msg' }, error: null };
       },
     },
@@ -123,6 +132,9 @@ function reset(): void {
   mockInvocations.length = 0;
   mockClaimed = [];
   mockFailInvitationRead = false;
+  mockFailInvitationInsert = false;
+  mockInvokeMode = 'ok';
+  mockFinalizeFails = false;
 }
 
 function seedPendingInvitation(id: string, extra: Row = {}): void {
@@ -232,18 +244,106 @@ describe('3. dispatchEmailJobNow — immediate send of one job', () => {
     expect(mockRpcCalls.some((c) => c.fn === 'claim_email_jobs')).toBe(false);
   });
 
-  it('a job the cron already holds (processing) is NOT touched', async () => {
+  // #513 G B-1 (2026-12-09): the inline outcome must say what really happened, because the route turns it into the
+  // message the admin reads. Four answers: sent / not_sent (dead-lettered before any provider call: it will never go
+  // out) / retry_queued (failed BEFORE the provider call and the cron will retry) / unconfirmed (the provider call was
+  // made or may have been, or this request cannot tell the row's fate).
+  it('a job the cron already holds (processing) is NOT touched, and its fate is unconfirmed here', async () => {
     seedPendingInvitation('inv-1');
     inviteJob('job-1', 'inv-1', { status: 'processing', locked_at: '2026-12-03T00:00:00.000Z' });
-    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('not_claimed');
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('unconfirmed');
     expect(mockInvocations).toHaveLength(0);
     expect(finalizeFor('job-1')).toHaveLength(0);
   });
 
-  it('a pending job whose invitation was superseded is skipped, not sent', async () => {
+  // NB-2: mutant M5 (dropping .eq('status','pending') from the inline claim) must go red. A FAILED row with no lock
+  // belongs to the cron's backoff schedule; the inline path must never claim (and resend) it.
+  it('a FAILED row with a null lock is NOT claimed inline (only a pending row is)', async () => {
+    seedPendingInvitation('inv-1');
+    inviteJob('job-1', 'inv-1', { status: 'failed', locked_at: null, retry_count: 1 });
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('unconfirmed');
+    expect(mockInvocations).toHaveLength(0);
+    expect((mockTables.email_jobs ?? [])[0]).toMatchObject({ status: 'failed', locked_at: null });
+  });
+
+  it('a pending job whose invitation was superseded is NOT sent and reports not_sent (it will never go out)', async () => {
     seedPendingInvitation('inv-1', { revoked_at: '2026-12-03T00:00:00.000Z' });
     inviteJob('job-1', 'inv-1');
-    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('skipped');
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('not_sent');
     expect(mockInvocations).toHaveLength(0);
+  });
+
+  it('a job that cannot be built (legacy pre-rendered row) is dead-lettered: not_sent, no provider call', async () => {
+    seedPendingInvitation('inv-1');
+    inviteJob('job-1', 'inv-1', { template_key: null, subject: 's', html: '<p>h</p>' });
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('not_sent');
+    expect(mockInvocations).toHaveLength(0);
+  });
+
+  it('a failure BEFORE the provider call that the cron will retry is retry_queued (no provider call)', async () => {
+    seedPendingInvitation('inv-1');
+    inviteJob('job-1', 'inv-1');
+    mockFailInvitationRead = true;
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('retry_queued');
+    expect(mockInvocations).toHaveLength(0);
+    expect(finalizeFor('job-1')[0]?.args).toMatchObject({ p_status: 'failed' });
+  });
+
+  it('a pre-send failure whose retry could not be RECORDED is unconfirmed, never retry_queued', async () => {
+    seedPendingInvitation('inv-1');
+    inviteJob('job-1', 'inv-1');
+    mockFailInvitationRead = true;
+    mockFinalizeFails = true;
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('unconfirmed');
+    expect(mockInvocations).toHaveLength(0);
+  });
+
+  it.each([
+    ['the provider answered an error', 'error' as const],
+    ['the provider call threw (a lost response)', 'throw' as const],
+  ])('%s AFTER the request went out: unconfirmed, never retry_queued or not_sent', async (_l, mode) => {
+    seedPendingInvitation('inv-1');
+    inviteJob('job-1', 'inv-1');
+    mockInvokeMode = mode;
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('unconfirmed');
+    expect(mockInvocations).toHaveLength(1);
+  });
+
+  it('the same provider error on the LAST attempt (dead-lettered) is still unconfirmed, never not_sent', async () => {
+    seedPendingInvitation('inv-1');
+    inviteJob('job-1', 'inv-1', { retry_count: 4, max_retries: 5 });
+    mockInvokeMode = 'error';
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('unconfirmed');
+    expect(mockInvocations).toHaveLength(1);
+  });
+});
+
+// #513 G NB-1 (2026-12-09): supersede revokes the pending invitation BEFORE inserting the new one. If the insert then
+// fails, the revoked invitation is restored, so a failed Reinvite never leaves the person with no live invitation.
+describe('4. createInvitation — a failed re-invite restores the invitation it revoked', () => {
+  it('insert fails after the supersede: the previous invitation is live again, and the error still surfaces', async () => {
+    seedPendingInvitation('inv-old');
+    mockFailInvitationInsert = true;
+    await expect(createInvitation({
+      email: EMAIL, companyId: COMPANY, role: 'CONTENT_CREATOR', invitedBy: 'admin-1', supersedeActive: true,
+    })).rejects.toBeTruthy();
+    expect(mockTables.invitations.find((r) => r.id === 'inv-old')).toMatchObject({ revoked_at: null, accepted_at: null });
+  });
+
+  it('CONTROL: a successful re-invite leaves the old invitation revoked and exactly one live invitation', async () => {
+    seedPendingInvitation('inv-old');
+    await createInvitation({ email: EMAIL, companyId: COMPANY, role: 'CONTENT_CREATOR', invitedBy: 'admin-1', supersedeActive: true });
+    expect(mockTables.invitations.find((r) => r.id === 'inv-old')?.revoked_at).toBeTruthy();
+    expect(mockTables.invitations.filter((r) => r.revoked_at == null && r.accepted_at == null)).toHaveLength(1);
+  });
+
+  it('restoring never revives an invitation that another request revoked or accepted meanwhile (only the rows this call revoked)', async () => {
+    seedPendingInvitation('inv-old');
+    (mockTables.invitations ??= []).push({ id: 'inv-other-co', email: EMAIL, company_id: 'company-2', accepted_at: null, revoked_at: '2026-01-01T00:00:00.000Z', expires_at: FUTURE });
+    mockFailInvitationInsert = true;
+    await expect(createInvitation({
+      email: EMAIL, companyId: COMPANY, role: 'CONTENT_CREATOR', invitedBy: 'admin-1', supersedeActive: true,
+    })).rejects.toBeTruthy();
+    expect(mockTables.invitations.find((r) => r.id === 'inv-other-co')?.revoked_at).toBe('2026-01-01T00:00:00.000Z');
   });
 });
