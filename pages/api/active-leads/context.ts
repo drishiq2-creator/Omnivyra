@@ -332,7 +332,10 @@ function buildIntegrationReadinessSummary(
   if (connectedCount > 0 && (communityCount > 0 || externalApiCount > 0)) {
     return {
       headline: 'Integration setup is in a strong place',
-      body: 'You already have a mix of connected sources and added signal coverage, so Active Leads can scan beyond a basic public listening pass without creating clutter here.',
+      // PL-212 N-2: only mention public listening when a public source actually exists.
+      body: publicCount > 0
+        ? 'You already have a mix of connected sources and added signal coverage, so Active Leads can scan beyond a basic public listening pass without creating clutter here.'
+        : 'You already have a mix of connected sources and added signal coverage, so Active Leads can scan these sources without creating clutter here.',
       status: 'strong',
       highlights,
     };
@@ -351,7 +354,8 @@ function buildIntegrationReadinessSummary(
   // public listening paths") was false. Say what is true.
   return {
     headline: 'No listening source is available yet',
-    body: 'Active Leads cannot scan social conversations right now: lead listening is not yet available for any connected or public platform. You can still add leads through imports, or promote a person deliberately from the engagement inbox.',
+    // (No "promote from the inbox" here: that action is not built yet — WP-PROMOTE adds the sentence when it ships.)
+    body: 'Active Leads cannot scan social conversations right now: lead listening is not yet available for any connected or public platform. You can still add leads through imports.',
     status: 'limited',
     highlights,
   };

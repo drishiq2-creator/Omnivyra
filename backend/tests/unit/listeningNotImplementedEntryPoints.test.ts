@@ -110,6 +110,8 @@ describe('NB-3: GET /api/active-leads/context never offers an unimplemented plat
     const r = await call(activeLeadsContext, { method: 'GET', query: { companyId: 'co-1' } });
     expect(r.body.integrationReadiness).toMatchObject({ headline: 'No listening source is available yet', status: 'limited' });
     expect(JSON.stringify(r.body.integrationReadiness)).not.toMatch(/public listening paths/);
+    // N-1: no inbox promotion exists yet (WP-PROMOTE not built), so the copy must not offer it.
+    expect(JSON.stringify(r.body.integrationReadiness)).not.toMatch(/promote/i);
     expect(r.body.integrationReadiness.highlights).toEqual(expect.arrayContaining(['2 connected accounts not available for lead listening']));
   });
 });
@@ -124,11 +126,5 @@ describe('static pins for non-route paths', () => {
     expect(insert).toBeGreaterThan(guard);
     expect(src).toMatch(/LISTENING_CONNECTOR_NOT_IMPLEMENTED/);
   });
-  it('NB-d: a COMPLETED lead job ends at progress_stage FINISHED (after clustering)', () => {
-    const src = read('backend/services/leadJobProcessor.ts');
-    const clustering = src.indexOf("update({ progress_stage: 'CLUSTERING' })");
-    const finished = src.indexOf("update({ progress_stage: 'FINISHED' })", clustering);
-    expect(clustering).toBeGreaterThan(-1);
-    expect(finished).toBeGreaterThan(clustering);
-  });
+  // NB-d is now covered BEHAVIOURALLY (order + failure handling) by leadJobCompletionStages.test.ts (G N-3).
 });

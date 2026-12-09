@@ -70,6 +70,20 @@ function clamp01(n: number): number {
   return Math.max(0, Math.min(1, Number(n)));
 }
 
+/**
+ * PL-212 N-4: a progress-stage write AFTER the job's final status is display-only. It is best-effort: an error is
+ * checked and logged, a throw is caught and logged, and neither can reach the outer catch (which would rewrite a
+ * COMPLETED job as FAILED).
+ */
+async function setProgressStageBestEffort(jobId: string, stage: 'CLUSTERING' | 'FINISHED'): Promise<void> {
+  try {
+    const { error } = await ownedDbTable('lead_jobs_v1').update({ progress_stage: stage }).eq('id', jobId);
+    if (error) console.warn('[leadJob] progress_stage update failed (job status unchanged)', { jobId, stage, error: error.message });
+  } catch (err) {
+    console.warn('[leadJob] progress_stage update threw (job status unchanged)', { jobId, stage, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 export async function processLeadJobV1(jobId: string): Promise<void> {
   try {
   console.info({ jobId, phase: 'STARTED' });
@@ -437,14 +451,14 @@ export async function processLeadJobV1(jobId: string): Promise<void> {
   }
 
   if (finalStatus === 'COMPLETED' || finalStatus === 'COMPLETED_WITH_WARNINGS') {
-    await ownedDbTable('lead_jobs_v1').update({ progress_stage: 'CLUSTERING' }).eq('id', jobId);
+    await setProgressStageBestEffort(jobId, 'CLUSTERING');
     try {
       await generateIntentClusters(companyId);
     } catch {
       // cluster failures must not affect job completion
     }
     // PL-212 NB-d (pre-existing): a COMPLETED job ended at 'CLUSTERING'; it now ends at the terminal stage too.
-    await ownedDbTable('lead_jobs_v1').update({ progress_stage: 'FINISHED' }).eq('id', jobId);
+    await setProgressStageBestEffort(jobId, 'FINISHED');
   }
 
   console.info({ jobId, phase: 'FINISHED' });
