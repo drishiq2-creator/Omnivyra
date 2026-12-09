@@ -162,7 +162,9 @@ const DOLLAR_TAG = /\$(?:[A-Za-z_\u0080-￿][A-Za-z0-9_\u0080-￿]*)?\$/y;
  * (or RAISE ... USING MESSAGE/DETAIL/HINT =), a to_regprocedure(...) / to_regclass(...) argument, a '...'::regprocedure
  * cast, a COMMENT ON ... IS text, or a literal that is only a signature ('public.f(uuid, text)'). Every OTHER literal
  * keeps its text (only its two quote characters are blanked): EXECUTE '...', a pg_cron job, a LANGUAGE sql AS '...'
- * body run their text (G-100 A-1). Fail-closed: a prose literal elsewhere reads as code; pin it by file:line.
+ * body run their text (G-100 A-1), and that text is itself LEXED as SQL (lexRunnableText, G-100h B-1), so a quoted name
+ * or a comment before "(" inside it still reads as a call. Fail-closed: a prose literal elsewhere reads as code; pin it
+ * by file:line. Not seen (dynamic-name limit above): a zero-argument signature literal 'f()' is blanked as a signature.
  * Dollar-quoted strings ($$...$$, $tag$...$tag$) are lexed as code (function / DO bodies), each on its own: one that
  * does not lex as code (a dollar-quoted TEXT such as $c$don't$c$) is kept raw, never blanked (G-100 A-2).
  * THROWS SqlLexError when the input ends inside a literal, a quoted identifier, a block comment or a dollar quote:
@@ -172,6 +174,27 @@ export function sqlCode(sql: string): string {
   const out = sql.split('');
   lexSqlRange(sql, out, 0, sql.length);
   return out.join('');
+}
+
+/**
+ * A RUNNABLE literal's text is SQL itself (EXECUTE '...', a pg_cron job, LANGUAGE sql AS '...'), so it is LEXED like a
+ * dollar body (G-100h B-1): a quoted name ("f"( ) or a comment before "(" ( f/x x/( ) inside it still reads as a call.
+ * Its escapes are first replaced with same-length text ('' -> " '", and in an E'' string \' -> " '", \\ -> "  "), so
+ * offsets survive. Text that does not lex as SQL (plain prose) is kept raw - fail-closed.
+ */
+function lexRunnableText(text: string, escapes: boolean, out: string[], at: number): void {
+  const inner = (escapes ? text.replace(/\\./g, (m) => (m === "\\'" ? " '" : '  ')) : text).replace(/''/g, " '");
+  const innerOut = inner.split('');
+  try {
+    lexSqlRange(inner, innerOut, 0, inner.length);
+  } catch (e) {
+    if (!(e instanceof SqlLexError)) throw e;
+    return;   // kept raw
+  }
+  for (let k = 0; k < inner.length; k++) {
+    // a blanked position becomes a space; the text's own characters (never the escape stand-ins) are kept
+    if (innerOut[k] === ' ' && out[at + k] !== '\n' && out[at + k] !== '\r') out[at + k] = ' ';
+  }
 }
 
 function lexSqlRange(sql: string, out: string[], from: number, to: number): void {
@@ -226,7 +249,7 @@ function lexSqlRange(sql: string, out: string[], from: number, to: number): void
       const after = sql.slice(j + 1, Math.min(to, j + 40));
       const text = sql.slice(at + 1, j);
       const neverExecuted = NON_EXEC_BEFORE.some((re) => re.test(before)) || NON_EXEC_AFTER.test(after) || PURE_SIGNATURE.test(text);
-      if (neverExecuted) { for (let k = at; k <= j; k++) blank(k); } else { blank(at); blank(j); }
+      if (neverExecuted) { for (let k = at; k <= j; k++) blank(k); } else { blank(at); blank(j); lexRunnableText(text, escapes, out, at + 1); }
       i = j + 1;
       continue;
     }

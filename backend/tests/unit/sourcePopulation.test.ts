@@ -42,6 +42,19 @@ describe('sourcePopulation.sqlCode: comments and never-executed literals blanked
     expect(calls("SELECT 'it''s salesnav_allowance_limits(x)';")).toBe(1);                   // fail-closed: plain prose literal reads as code
     expect(calls("DO $$ BEGIN RAISE NOTICE '%', 'salesnav_allowance_limits(a)'; END $$;")).toBe(1);   // only the message is exempt
   });
+  it('G-100h B-1: a runnable literal\'s text is LEXED - a quoted name or a comment before "(" inside it is still a call', () => {
+    expect(calls(`DO $$ BEGIN EXECUTE 'SELECT * FROM public."salesnav_allowance_limits"($1,$2)' USING a,b; END $$;`)).toBe(1);
+    expect(calls(`SELECT cron.schedule('j','* * * * *','SELECT public."salesnav_allowance_limits"(a,b)');`)).toBe(1);
+    expect(calls(`CREATE FUNCTION f(a uuid, b text) RETURNS int LANGUAGE sql AS 'SELECT 1 FROM public."salesnav_allowance_limits"(a,b)';`)).toBe(1);
+    expect(calls("DO $$ BEGIN EXECUTE 'SELECT * FROM salesnav_allowance_limits/**/($1,$2)' USING a,b; END $$;")).toBe(1);
+    // escapes inside the runnable text: '' and E'\'' are one quote, so the inner literal ends where SQL says
+    expect(calls("DO $$ BEGIN EXECUTE 'SELECT ''x'', \"salesnav_allowance_limits\"(a,b)'; END $$;")).toBe(1);
+    expect(calls("DO $$ BEGIN EXECUTE E'SELECT \\'x\\', salesnav_allowance_limits/* c */(a,b)'; END $$;")).toBe(1);
+    // an inner RAISE text in the runnable text is still a message, not a call
+    expect(calls("DO $$ BEGIN EXECUTE 'DO $i$ BEGIN RAISE NOTICE ''salesnav_allowance_limits(a)''; END $i$'; END $$;")).toBe(0);
+    // text that does not lex as SQL is kept raw (fail-closed)
+    expect(calls("SELECT 'it''s \"open salesnav_allowance_limits(a)';")).toBe(1);
+  });
   it('G-100 A-1: ONLY never-executed literals are blanked (RAISE message / USING, to_regprocedure, ::regprocedure, signature, COMMENT ON)', () => {
     expect(calls("DO $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'salesnav_allowance_limits(a)'; END $$;")).toBe(0);
     expect(calls("SELECT to_regprocedure('public.salesnav_allowance_limits(uuid, text)');")).toBe(0);

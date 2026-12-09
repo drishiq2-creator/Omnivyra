@@ -244,14 +244,19 @@ describe('salesnav allowance: caller population (option (a) gate)', () => {
       "SELECT cron.schedule('j', '* * * * *', 'SELECT public.salesnav_allowance_limits(a, b)');",
       "CREATE FUNCTION public.g_lit(a uuid) RETURNS int LANGUAGE sql AS 'SELECT 1 FROM salesnav_allowance_limits(a, ''x'')';",
       "DO $r$ BEGIN RAISE NOTICE 'prose: salesnav_allowance_limits(a)'; PERFORM to_regprocedure('public.salesnav_allowance_limits(uuid, text)'); END $r$;",
+      // G-100h B-1: a quoted name / a comment before "(" INSIDE runnable text is still a call
+      `DO $q$ BEGIN EXECUTE 'SELECT * FROM public."salesnav_allowance_limits"($1,$2)' USING a, b; END $q$;`,
+      "SELECT cron.schedule('k', '* * * * *', 'SELECT salesnav_allowance_limits/**/(a, b)');",
     ].join('\n');
     const found = sqlCallsOfLimits([...migrationFiles(), ['20991231000002_g_probe_literals.sql', probe]]);
     const extra = found.filter((x) => !SQL_CALLERS_ALLOWED.includes(x));
     expect(found.filter((x) => SQL_CALLERS_ALLOWED.includes(x))).toEqual(SQL_CALLERS_ALLOWED);   // the real population first
-    expect(extra).toEqual([   // EXECUTE (in the DO body: top level), cron, the sql-literal body; NOT the RAISE text / look-up
-      '20991231000002_g_probe_literals.sql (top level) #1',
+    expect(extra).toEqual([   // EXECUTE (in the DO body: top level), cron, the sql-literal body, the quoted-name EXECUTE,
+      '20991231000002_g_probe_literals.sql (top level) #1',   // the commented cron; NOT the RAISE text / look-up
       '20991231000002_g_probe_literals.sql (top level) #2',
       '20991231000002_g_probe_literals.sql (top level) #3',
+      '20991231000002_g_probe_literals.sql (top level) #4',
+      '20991231000002_g_probe_literals.sql (top level) #5',
     ]);
     expect(() => sqlCallsOfLimits([['20991231000003_g_probe_open.sql', "SELECT 'oops;\nSELECT salesnav_allowance_limits(a);"]])).toThrow(/string literal/);
   });
