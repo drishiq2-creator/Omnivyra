@@ -70,9 +70,30 @@ describe('sourcePopulation.sqlCode: comments and never-executed literals blanked
   it('G-100h2: runtime-real E\'\' escapes and fragment quote pairing never hide a call (union with the raw view)', () => {
     expect(G100H2_REGRESSIONS.map(calls)).toEqual(G100H2_REGRESSIONS.map(() => 1));
   });
+  // G-100h3: a runnable fragment that stops lexing part-way (dynamic SQL split by ||, a continuation) must keep what lexed
+  const G100H3_FRAGMENTS: readonly string[] = [
+    `DO $$ BEGIN EXECUTE 'SELECT * FROM "salesnav_allowance_limits"(''' || a || ''', ''' || b || ''')'; END $$;`,      // N1
+    "DO $$ BEGIN EXECUTE 'SELECT * FROM salesnav_allowance_limits/**/(''' || a || ''')'; END $$;",                     // N2
+    `DO $$ BEGIN EXECUTE 'DO $i$ BEGIN PERFORM "salesnav_allowance_limits"(a,b); ' || 'END $i$'; END $$;`,             // N3
+    `DO $$ BEGIN EXECUTE 'DO $i$ BEGIN RAISE NOTICE ''%'', '\n'"salesnav_allowance_limits"(a,b); END $i$'; END $$;`,   // N4
+  ];
+  it('G-100h3: a quoted name / comment before "(" in a fragment that stops lexing part-way is still a call (N1-N4)', () => {
+    expect(G100H3_FRAGMENTS.map(calls)).toEqual([1, 1, 1, 1]);
+    // the top level still THROWS on an unclosed dollar quote (A-2); only a runnable FRAGMENT lexes to its end
+    expect(() => sqlCode('DO $i$ BEGIN PERFORM salesnav_allowance_limits(a, b);')).toThrow(SqlLexError);
+  });
+  it('NB-1: a reused global regex (non-zero lastIndex) never drops a match', () => {
+    const re = /\bsalesnav_allowance_limits\s*\(/g;
+    const sql = 'SELECT salesnav_allowance_limits(a, b); SELECT salesnav_allowance_limits(c, d);';
+    re.exec(sql);                                    // the caller already used it: lastIndex > 0
+    expect(re.lastIndex).toBeGreaterThan(0);
+    expect(sqlCallMatches(sql, re)).toHaveLength(2);
+    expect(sqlCallMatches(sql, re)).toHaveLength(2);   // and again
+  });
   it('union rule is MONOTONE: on every probe, sqlCallMatches finds at least what the raw view finds', () => {
     const corpus = [
       ...G100H2_REGRESSIONS,
+      ...G100H3_FRAGMENTS,
       `DO $$ BEGIN EXECUTE 'SELECT * FROM public."salesnav_allowance_limits"($1,$2)' USING a,b; END $$;`,
       "DO $$ BEGIN EXECUTE 'SELECT * FROM salesnav_allowance_limits/**/($1,$2)' USING a,b; END $$;",
       "DO $$ BEGIN EXECUTE 'SELECT 1 -- salesnav_allowance_limits(a,b)'; END $$;",

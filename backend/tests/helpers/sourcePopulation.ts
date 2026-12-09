@@ -27,7 +27,7 @@
  * everywhere else (EXECUTE '...', a pg_cron job, LANGUAGE sql AS '...' run their text - G-100 A-1); dollar-quoted
  * bodies lexed as code, a dollar-quoted TEXT that does not lex kept raw. It THROWS (SqlLexError) on input that ends
  * inside a literal / identifier / comment / dollar quote, never blanking to EOF (G-100 A-2). Count calls with
- * sqlCallMatches(text, /.../g) - the union of the raw and lexed views of runnable text (monotone, G-100h) - never with
+ * sqlCallMatches(text, /.../g) - the union of the raw and lexed views of runnable text (monotone relative to the raw view; see its KNOWN LIMITS) - never with
  * a regex over the raw file (G NB-B1). Fail-closed: prose in another literal reads as code - pin it by exact file:line.
  *
  * LIMITS - what a text scan cannot pin, and must therefore NOT be done for pinned functions / tables:
@@ -182,16 +182,22 @@ export function sqlCode(sql: string): string {
  *   - the RAW view (sqlCode: runnable literal text kept exactly as written), or
  *   - the LEXED view (runnable literal text lexed as SQL after same-length escape stand-ins, so a quoted name "f"( or a
  *     comment before "(" inside it reads as a call).
- * Lexing may only ADD matches, never remove one the raw view has: the result is MONOTONE (never fewer than the raw
- * view), so an imperfect stand-in (E'' \n, \x27, \047, a concatenated fragment) can never hide a call. Over-counting
- * prose inside runnable text is the accepted, safe direction. Matches are merged by start offset; sorted.
- * `re` must be a global RegExp.
+ * The result is MONOTONE RELATIVE TO THE RAW VIEW: lexing may only ADD matches, never remove one the raw view has, so
+ * an imperfect stand-in (E'' \n, \x27, \047) cannot hide a call the raw text shows. A fragment that stops lexing
+ * part-way (dynamic SQL split by ||, an adjacent-literal continuation) keeps what lexed BEFORE the error, and a dollar
+ * quote left open inside a fragment is lexed to the fragment end (G-100h3). Over-counting prose inside runnable text
+ * is the accepted, safe direction. Matches are merged by start offset; sorted. `re` must be a global RegExp; it is
+ * copied per view, so a caller's reused regex (its lastIndex) never drops a match.
+ * KNOWN LIMITS (no text scan can see these; see "LIMITS" in the file header): a fully dynamic name (built with ||,
+ * format('%I'), a variable, config); a call whose name or "(" is produced by an escape only a runtime decode reveals
+ * (e.g. a quote via \x27 / ' that changes the pairing, a surrogate-pair-adjacent E'' escape); anything not
+ * present in the migration file's text (other files, edge functions, application code - pin those with filesMatching).
  */
 export function sqlCallMatches(sql: string, re: RegExp): Array<{ index: number; line: number; text: string }> {
   if (!re.global) throw new Error('sqlCallMatches: the pattern must be global (/g)');
   const byIndex = new Map<number, string>();
   for (const view of [sqlView(sql, false), sqlView(sql, true)]) {
-    for (const m of view.matchAll(re)) if (!byIndex.has(m.index!)) byIndex.set(m.index!, m[0]);
+    for (const m of view.matchAll(new RegExp(re.source, re.flags))) if (!byIndex.has(m.index!)) byIndex.set(m.index!, m[0]);
   }
   return [...byIndex.entries()].sort((a, b) => a[0] - b[0])
     .map(([index, text]) => ({ index, line: sql.slice(0, index).split('\n').length, text }));
@@ -207,16 +213,18 @@ function sqlView(sql: string, lexRunnable: boolean): string {
  * LEXED view only: a RUNNABLE literal's text (EXECUTE '...', a pg_cron job, LANGUAGE sql AS '...') is lexed like a
  * dollar body after same-length escape stand-ins ('' -> " '", and in an E'' string \' -> " '", other \x -> "  "), so
  * offsets survive. The stand-ins are approximate (\n, \x27 ... are real characters at runtime), which is why the
- * lexed view is only ever UNIONED with the raw view (sqlCallMatches). Text that does not lex stays raw.
+ * lexed view is only ever UNIONED with the raw view (sqlCallMatches). A fragment that stops lexing part-way keeps
+ * what lexed BEFORE the error (G-100h3 PARTIAL); the rest stays raw. A dollar quote with no closing tag inside the
+ * fragment is lexed to the fragment end (fragment mode; the split body's other half is another fragment).
  */
 function lexRunnableText(text: string, escapes: boolean, out: string[], at: number): void {
   const inner = (escapes ? text.replace(/\\./g, (m) => (m === "\\'" ? " '" : '  ')) : text).replace(/''/g, " '");
   const innerOut = inner.split('');
   try {
-    lexSqlRange(inner, innerOut, 0, inner.length, true);
+    lexSqlRange(inner, innerOut, 0, inner.length, true, true);
   } catch (e) {
     if (!(e instanceof SqlLexError)) throw e;
-    return;   // kept raw
+    // PARTIAL (G-100h3): keep everything that lexed before the error; the raw view still covers the rest
   }
   for (let k = 0; k < inner.length; k++) {
     // a blanked position becomes a space; the text's own characters (never the escape stand-ins) are kept
@@ -224,7 +232,7 @@ function lexRunnableText(text: string, escapes: boolean, out: string[], at: numb
   }
 }
 
-function lexSqlRange(sql: string, out: string[], from: number, to: number, lexRunnable: boolean): void {
+function lexSqlRange(sql: string, out: string[], from: number, to: number, lexRunnable: boolean, fragment = false): void {
   const blank = (k: number) => { if (k < to && out[k] !== '\n' && out[k] !== '\r') out[k] = ' '; };
   const fail = (what: string, at: number) => {
     throw new SqlLexError(`sqlCode: input ends inside ${what} opened at line ${sql.slice(0, at).split('\n').length}`);
@@ -287,10 +295,16 @@ function lexSqlRange(sql: string, out: string[], from: number, to: number, lexRu
         const tag = m[0];
         const start = i + tag.length;
         const close = sql.indexOf(tag, start);
-        if (close < 0 || close + tag.length > to) fail(`a dollar quote ${tag}`, i);
+        if (close < 0 || close + tag.length > to) {
+          // a FRAGMENT of runnable text (lexed view only) may hold half a dollar body: lex it to the fragment end
+          if (!fragment) fail(`a dollar quote ${tag}`, i);
+          lexSqlRange(sql, out, start, to, lexRunnable, true);
+          i = to;
+          continue;
+        }
         const saved = out.slice(start, close);
         try {
-          lexSqlRange(sql, out, start, close, lexRunnable);
+          lexSqlRange(sql, out, start, close, lexRunnable, fragment);
         } catch (e) {
           if (!(e instanceof SqlLexError)) throw e;
           for (let k = start; k < close; k++) out[k] = saved[k - start];   // dollar-quoted TEXT: kept raw (fail-closed)
