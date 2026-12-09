@@ -86,7 +86,7 @@ export async function memberOwnerReleaseHandler(req: NextApiRequest, res: NextAp
  * The LinkedIn members THIS company owns (salesnav_member_owner) that have NO salesnav_member_bindings row in this company
  * - the ones the Company Admin may release with the POST above. Company Admin only (requireTenantAccess, NO platform-admin
  * bypass, invoked directly; then the role); both reads are scoped to organization_id = this company. Answers member ids
- * ONLY ({ members: string[] }, sorted; at most UNBOUND_OWNER_LIMIT; truncated:true when more may exist - keyset paging,
+ * ONLY ({ members: string[] }, in the DATABASE's member_id order; at most UNBOUND_OWNER_LIMIT; truncated:true when more may exist - keyset paging,
  * see the handler). Any read that is not an answer (refused, lost, thrown, non-array) -> 503 STORE_UNREADABLE, never an
  * empty list. A binding read that fills its limit cannot prove "no binding" -> 503 too. The POST re-checks everything in
  * the database (090), so a stale list is harmless.
@@ -129,13 +129,18 @@ export async function memberOwnerUnboundHandler(req: NextApiRequest, res: NextAp
   // G round-2 N-1: KEYSET paging over this company's owner rows (member_id ASC, member_id > the previous page's last id),
   // so an unbound member can never hide behind a window of bound ones. Per page: ONE bindings read for that page's ids.
   // Stops when UNBOUND_OWNER_LIMIT unbound are collected (truncated if owner rows remain), when the rows are exhausted,
-  // or at UNBOUND_PAGE_CAP pages (truncated). A page out of keyset order, a non-string id, or any non-answer -> 503.
+  // or at UNBOUND_PAGE_CAP pages (truncated). A non-string id, a page over its limit, or any non-answer -> 503.
+  // G round-3 B-1: the ORDER is the DATABASE's (member_id under its collation - production en_US.UTF-8 / ICU, where
+  // 'ACoAABaX...' sorts before 'ACoAABZz...', the opposite of JS byte order). The handler NEVER compares ids itself: the
+  // keyset is only the database's own ORDER BY + gt(last), consistent within that collation, and the answer keeps the
+  // database's order. A repeat (an id served on two pages) is caught by the Set of ids seen -> 503.
   const ownerPage = (after: string | null, n: number) => readRows(() => {
     let q = table('salesnav_member_owner').select('member_id').eq('organization_id', org);
     if (after !== null) q = q.gt('member_id', after);
     return q.order('member_id', { ascending: true }).limit(n);
   });
   const found: string[] = [];
+  const seen = new Set<string>();
   let truncated = false;
   let after: string | null = null;
   for (let page = 0; ; page += 1) {
@@ -146,7 +151,8 @@ export async function memberOwnerUnboundHandler(req: NextApiRequest, res: NextAp
     const raws: string[] = [];
     for (const r of rows) {
       const id = r.member_id;
-      if (typeof id !== 'string' || (raws.length > 0 ? id <= raws[raws.length - 1] : after !== null && id <= after)) return unreadable();
+      if (typeof id !== 'string' || seen.has(id)) return unreadable();
+      seen.add(id);
       raws.push(id);
     }
     const bound = await readRows(() => table('salesnav_member_bindings').select('member_id')
@@ -167,10 +173,10 @@ export async function memberOwnerUnboundHandler(req: NextApiRequest, res: NextAp
     if (found.length >= UNBOUND_OWNER_LIMIT) {
       // collected enough at a page boundary: truncated only if an owner row remains
       const next = await ownerPage(after, 1);
-      if (!next) return unreadable();
+      if (!next || next.length > 1) return unreadable();
       truncated = next.length > 0;
       break;
     }
   }
-  return res.status(200).json({ members: [...new Set(found)].sort(), ...(truncated ? { truncated: true } : {}) });
+  return res.status(200).json({ members: [...new Set(found)], ...(truncated ? { truncated: true } : {}) });
 }

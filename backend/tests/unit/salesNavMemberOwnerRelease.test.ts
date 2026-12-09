@@ -329,13 +329,118 @@ describe('GET /api/salesnav/members/unbound (owned members with no binding)', ()
     expect((await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: ok })).statusCode).toBe(200);
   });
 
-  it('G N-1: an owner page that is NOT in ascending keyset order (the ORDER BY not honoured) -> 503, never a list that may skip or repeat', async () => {
+  // G round-3 B-1: replaces the round-2 "out of keyset order -> 503" pin, which DEFENDED the defect - the handler cannot
+  // judge the database's collation order with a JS comparison. A page in an order JS would call "unordered" is the
+  // database's order: it is answered, in that order.
+  it('G round-3 B-1: an owner page in an order JS would call "unordered" is the DATABASE\'s order -> 200, answered in that order', async () => {
     const ids = many(5);
     own(ids); bind([]);
+    const dbOrder = [ids[2], ids[0], ids[1]];
     const unordered = (n: string) => (n !== 'salesnav_member_owner' ? filtering()(n)
-      : filtering({ salesnav_member_owner: async () => ({ data: [ids[2], ids[0], ids[1]].map((m) => ({ member_id: m })), error: null, status: 200 }) })(n));
+      : filtering({ salesnav_member_owner: async () => ({ data: dbOrder.map((m) => ({ member_id: m })), error: null, status: 200 }) })(n));
     const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: unordered });
+    expect([res.statusCode, res.body]).toEqual([200, { members: dbOrder }]);
+  });
+
+  // G round-3 B-1: Postgres orders member_id by the DATABASE COLLATION (production: en_US.UTF-8, ICU), not by bytes. The
+  // keyset must use only the database's own ORDER BY + gt(last); the handler must never compare ids itself.
+  type Cmp = (a: string, b: string) => number;
+  const byteCmp: Cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const enUS = new Intl.Collator('en-US', { sensitivity: 'variant' });
+  const enCmp: Cmp = (a, b) => enUS.compare(a, b) || byteCmp(a, b);
+  const collated = (cmp: Cmp, override: Record<string, () => Promise<unknown>> = {}) => (name: string) => {
+    const rec = { table: name, filters: [] as Array<[string, unknown]> };
+    reads.push(rec);
+    const preds: Array<(r: Row) => boolean> = [];
+    let lim = Infinity; let ord: string | null = null;
+    const q: any = {
+      select: () => q,
+      eq: (c: string, v: unknown) => { rec.filters.push([c, v]); preds.push((r) => r[c] === v); return q; },
+      gt: (c: string, v: string) => { rec.filters.push([`gt:${c}`, v]); preds.push((r) => cmp(String(r[c]), v) > 0); return q; },
+      in: (c: string, v: unknown[]) => { rec.filters.push([`in:${c}`, v]); preds.push((r) => v.includes(r[c])); return q; },
+      order: (c: string) => { ord = c; return q; },
+      limit: (n: number) => { rec.filters.push(['limit', n]); lim = n; return q; },
+      then: (res: any, rej: any) => {
+        if (override[name]) return override[name]().then(res, rej);
+        let rows = (tables[name] ?? []).filter((r) => preds.every((p) => p(r)));
+        if (ord) { const k = ord; rows = [...rows].sort((a, b) => cmp(String(a[k]), String(b[k]))); }
+        return Promise.resolve({ data: rows.slice(0, lim).map((r) => ({ ...r })), error: null, status: 200 }).then(res, rej);
+      },
+    };
+    return q;
+  };
+  const REAL = ['ACoAABcDeFgHiJkLmN', 'ACoAABaXyZ0123456789', 'ACoAAB_xQ12345678901', 'ACoAAB-yQ12345678901', 'ACoAABZzQ12345678901', 'ACoAAC0aQ12345678901'];
+  const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+  const mixed = (n: number) => { let s = 7; const rnd = () => { s = (s * 1103515245 + 12345) % 2147483648; return s; };
+    const out = new Set<string>(); while (out.size < n) out.add('ACoAA' + Array.from({ length: 20 }, () => ALPHA[rnd() % ALPHA.length]).join('')); return [...out]; };
+
+  it('G round-3 B-1 RED-FIRST: mixed-case ids (incl. _ and -) under an en-US collation -> 200 with all found, in the DATABASE\'s order; CONTROL: byte order too', async () => {
+    own(REAL); bind([]);
+    expect([...REAL].sort(enCmp)).not.toEqual([...REAL].sort(byteCmp));     // the scenario: the two orders really differ
+    for (const [name, cmp] of [['en-US', enCmp], ['byte', byteCmp]] as const) {
+      reads.length = 0;
+      const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: collated(cmp) });
+      expect([name, res.statusCode, res.body]).toEqual([name, 200, { members: [...REAL].sort(cmp) }]);
+    }
+  });
+
+  it('G round-3 B-1: 450 random mixed-case ids across 3 keyset pages under en-US AND byte collations -> every unbound one exactly once (no dup, no skip)', async () => {
+    const ids = mixed(450);
+    const unbound = ids.filter((_, i) => i % 3 === 0);
+    own(ids); bind(ids.filter((_, i) => i % 3 !== 0));
+    for (const [name, cmp] of [['en-US', enCmp], ['byte', byteCmp]] as const) {
+      reads.length = 0;
+      const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: collated(cmp) });
+      expect([name, res.statusCode]).toEqual([name, 200]);
+      expect([name, res.body.members]).toEqual([name, [...unbound].sort(cmp)]);
+      expect(ownerReads()).toHaveLength(3);
+      expect(ownerReads().map((p) => Object.fromEntries(p.filters)['gt:member_id'])).toEqual([undefined, [...ids].sort(cmp)[199], [...ids].sort(cmp)[399]]);
+    }
+  });
+
+  it('G round-3 B-1 (G probe P1 kept): 250 owners, the first 201 bound, under en-US -> the 49 beyond are found', async () => {
+    const ids = many(250);
+    own(ids); bind([...ids].sort(enCmp).slice(0, 201));
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: collated(enCmp) });
+    expect(res.body).toEqual({ members: [...ids].sort(enCmp).slice(201) });
+  });
+
+  it('G round-3 B-1: an id REPEATED across pages (the database re-serving a row) -> 503, never a duplicate in the list', async () => {
+    const ids = many(250);
+    own(ids); bind([]);
+    let call = 0;
+    const repeat = collated(byteCmp, { salesnav_member_owner: async () => {
+      call += 1;
+      const sorted = [...ids].sort(byteCmp);
+      const page = call === 1 ? sorted.slice(0, 200) : sorted.slice(199, 250);   // page 2 repeats page 1's last id
+      return { data: page.map((m) => ({ member_id: m })), error: null, status: 200 };
+    } });
+    bind(ids.slice(0, 100));                                                       // so page 1 holds < 200 unbound and page 2 is read
+    const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: repeat });
+    expect(call).toBe(2);                                                          // the scenario: page 2 was read
     expect([res.statusCode, res.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+  });
+
+  it('G round-3 NB-1/2/3: a non-string member id, a page over its limit, and the boundary peek unreadable (null data / thrown) -> 503 each', async () => {
+    const ids = many(300);
+    own(ids); bind([]);
+    const ownerAnswer = (a: () => Promise<unknown>) => collated(byteCmp, { salesnav_member_owner: a });
+    const nonString = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: ownerAnswer(async () => ({ data: [{ member_id: ids[0] }, { member_id: 42 }], error: null, status: 200 })) });
+    expect(['non-string', nonString.statusCode]).toEqual(['non-string', 503]);
+    const over = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table: ownerAnswer(async () => ({ data: many(201).map((m) => ({ member_id: m })), error: null, status: 200 })) });
+    expect(['over limit', over.statusCode]).toEqual(['over limit', 503]);
+    for (const [name, peek] of [['null data', async () => ({ data: null, error: null, status: 200 })], ['thrown', async () => { throw new Error('lost'); }]] as const) {
+      let call = 0;
+      const t = collated(byteCmp, {});
+      const table = (n: string) => {
+        if (n !== 'salesnav_member_owner') return t(n);
+        call += 1;
+        return call === 1 ? t(n) : collated(byteCmp, { salesnav_member_owner: peek as () => Promise<unknown> })(n);
+      };
+      const res = await list({ userId: ADMIN, role: 'COMPANY_ADMIN' }, { table });
+      expect(call).toBe(2);                                                        // the scenario: 200 found at a full page, so the peek ran
+      expect([name, res.statusCode, res.body]).toEqual([name, 503, { error: 'STORE_UNREADABLE' }]);
+    }
   });
 
   it('GET only (405 otherwise)', async () => {
