@@ -71,6 +71,7 @@
 // its proposer stay loadable — and unit-testable — in a process that has no
 // credentials at all, which is what makes the deterministic path testable
 // without doubling it.
+import { createHash } from 'node:crypto';
 import type { runBilledAiCompletion } from '../billing/runBilledAiCompletion';
 import type { CreditAction } from '../creditDeductionService';
 import { assertRedacted } from './sampleRedaction';
@@ -227,6 +228,83 @@ const SYSTEM_PROMPT = [
   ' "confidence": <0..1>, "uncertain": <boolean>}.',
 ].join('\n');
 
+/** The sampling temperature of the mapping call (see the call site for why it is 0). */
+const LEAD_ATTRIBUTE_MAPPING_TEMPERATURE = 0;
+
+/**
+ * D-1 (2026-12-08): the identity of the QUESTION this proposer asks, minus the file. It is part of the key of the
+ * company's cached first answer (mappingFirstAnswerCache.ts), so anything here that changes the model's answer makes
+ * a new key and the old answer is never reused for the new question.
+ *   - provider / model / temperature: what answers;
+ *   - systemPromptSha256: derived from SYSTEM_PROMPT itself, so an edit to the instructions re-keys automatically;
+ *   - userPromptSha256 (G N-3): sha256 of buildUserPrompt's output for a FIXED request, computed at load, so ANY change
+ *     to what buildUserPrompt sends re-keys automatically - no manual bump is needed for the key to change;
+ *   - userPromptFormat: the human-readable version of that shape. The fixture digest is ALSO pinned below, next to it
+ *     (LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FIXTURE_SHA256), and leadMappingPromptIdentity.test.ts fails on a prompt
+ *     change until both the pinned digest and this format are updated (one format per digest);
+ *   - samplesPerColumn / outputTokens*: how many samples the model reads per column and its output budget, both of
+ *     which can change the answer.
+ * The catalogue's VALUES, the headings and the field descriptions are keyed separately from the request.
+ */
+// pi-ldb-5.D.2026-11-20.fx2 (G NB-1, 2026-12-08): the same prompt as pi-ldb-5.D.2026-11-20; the FIXTURE gained a
+// bare column, so the digest that stands for it changed and, per the append-only history, so does the format.
+export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FORMAT = 'pi-ldb-5.D.2026-11-20.fx2';
+/** sha256 of buildUserPrompt(USER_PROMPT_FIXTURE) for the format above. Change ONLY together with the format. */
+export const LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FIXTURE_SHA256 = '3f2b2a08a6aeb80ef4b62bf7c72914320d0e5e98063774ae91a5f418993bc40c';
+
+/**
+ * A fixed request whose prompt digest stands for buildUserPrompt's behaviour. Column 1 has a description and more
+ * samples than are sent (the slice). Column 2 (G NB-1) has NO description and NO samples entry, so the digest also
+ * covers the fallback branches - the `?? null` description is the one production always takes (the CSV wizard never
+ * sends field descriptions).
+ */
+const USER_PROMPT_FIXTURE: ProposerRequest = {
+  headers: ['Fixture Heading', 'Fixture Bare Heading'],
+  samples: { 'Fixture Heading': ['s-one', 's-two', 's-three', 's-four'] },
+  fieldDescriptions: { 'Fixture Heading': 'fixture description' },
+  allowedTargets: [{ key: 'email', entity: 'contact', label: 'Fixture label', description: 'not sent', dataType: 'email' }],
+};
+
+/** The LIVE digest of buildUserPrompt for the fixed request. */
+export function computeUserPromptFixtureSha256(): string {
+  return createHash('sha256').update(buildUserPrompt(USER_PROMPT_FIXTURE)).digest('hex');
+}
+
+export interface MappingPromptIdentity {
+  readonly provider: string;
+  readonly model: string;
+  readonly temperature: number;
+  readonly systemPromptSha256: string;
+  readonly userPromptSha256: string;
+  readonly userPromptFormat: string;
+  readonly samplesPerColumn: number;
+  readonly outputTokensPerHeader: number;
+  readonly outputTokensFloor: number;
+  readonly outputTokensCeiling: number;
+}
+export const LEAD_ATTRIBUTE_MAPPING_PROMPT_IDENTITY: MappingPromptIdentity = Object.freeze({
+  provider: LEAD_ATTRIBUTE_MAPPING_PROVIDER,
+  model: LEAD_ATTRIBUTE_MAPPING_MODEL,
+  temperature: LEAD_ATTRIBUTE_MAPPING_TEMPERATURE,
+  systemPromptSha256: createHash('sha256').update(SYSTEM_PROMPT).digest('hex'),
+  userPromptSha256: computeUserPromptFixtureSha256(),
+  userPromptFormat: LEAD_ATTRIBUTE_MAPPING_USER_PROMPT_FORMAT,
+  samplesPerColumn: AI_MAPPING_SAMPLES_PER_COLUMN,
+  outputTokensPerHeader: OUTPUT_TOKENS_PER_HEADER,
+  outputTokensFloor: OUTPUT_TOKENS_FLOOR,
+  outputTokensCeiling: OUTPUT_TOKENS_CEILING,
+});
+
+/**
+ * The target catalogue AS THE MODEL SEES IT (buildUserPrompt sends exactly these four fields; `description` is
+ * deliberately not sent). Shared with the first-answer cache key so the key cannot drift from the prompt.
+ */
+export function modelFacingTargets(
+  targets: readonly AllowedTarget[],
+): Array<Pick<AllowedTarget, 'key' | 'entity' | 'label' | 'dataType'>> {
+  return targets.map((t) => ({ key: t.key, entity: t.entity, label: t.label, dataType: t.dataType }));
+}
+
 /**
  * Builds the proposer. The returned function is what `proposeFieldMappings`
  * calls; everything it needs is captured here so the engine stays free of
@@ -291,7 +369,7 @@ export function createGatewayMappingProposer(
           // temperature the gateway accepts keeps the same file mapping the
           // same way twice, which is what makes a tenant's approved profile
           // worth storing.
-          temperature: 0,
+          temperature: LEAD_ATTRIBUTE_MAPPING_TEMPERATURE,
           messages: [
             { role: 'system', content: SYSTEM_PROMPT },
             { role: 'user', content: userPrompt },
@@ -452,12 +530,7 @@ function buildUserPrompt(request: ProposerRequest): string {
     // is dropped: `entity` states the person/employer split (Rule 3) and `label` + `dataType` carry the type a sample
     // is checked against (Rule 5). The deterministic scorer still uses the full registry; only the model's hint
     // payload shrinks.
-    allowedTargets: request.allowedTargets.map((t) => ({
-      key: t.key,
-      entity: t.entity,
-      label: t.label,
-      dataType: t.dataType,
-    })),
+    allowedTargets: modelFacingTargets(request.allowedTargets),
     columns: request.headers.map((header) => ({
       sourceField: header,
       description: request.fieldDescriptions?.[header] ?? null,

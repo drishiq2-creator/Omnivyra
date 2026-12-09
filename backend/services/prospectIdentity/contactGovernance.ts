@@ -70,6 +70,134 @@ export type KnownChannel = typeof KNOWN_CHANNELS[number];
 export type GovernanceChannel = string;
 
 /**
+ * D7 F-6 (owner decision 2026-12-06): a PHONE restriction also governs WHATSAPP to that number - WhatsApp reaches the
+ * same phone. Applied on the READ side (CT), so every phone restriction already stored is honoured too, with no
+ * backfill. One direction only: a whatsapp-only restriction does not stop a phone call, and nothing else changes.
+ */
+const IMPLIED_RESTRICTION_CHANNELS: ReadonlyMap<GovernanceChannel, readonly GovernanceChannel[]> = new Map([
+  ['whatsapp', Object.freeze(['phone'])],
+]);
+
+/**
+ * Every record channel that governs a request on `requested`: the channel itself, any channel whose restriction
+ * implies it (whatsapp <- phone), and `*`. The ONE list every reader uses - the evaluator below, both repository
+ * loaders and the legacy suppression read - so they cannot drift.
+ */
+export function governingChannels(requested: GovernanceChannel): GovernanceChannel[] {
+  return [...new Set([requested, ...(IMPLIED_RESTRICTION_CHANNELS.get(requested) ?? []), ALL_CHANNELS])];
+}
+
+/**
+ * CT/G (2026-12-06) - THE ONE PHONE MATCH used on every governance read. The owner's phone-country-code feature
+ * stores NEW imports as E.164 (+447700900123) while OLD rows hold what was typed (07700900123, "+1 555 010 0001"),
+ * so exact comparison would let an old-format opt-out miss a new-format contact and the reverse.
+ *
+ * phoneMatchKey: a target that is PHONE-SHAPED (only digits, '+', spaces and ( ) . - /) with at least 7 digits keys
+ * on its LAST PHONE_MATCH_TAIL (9) digits - the subscriber part, identical in national and international spellings;
+ * 7-8 digit numbers key whole. Anything else (an email, a handle, a profile URL) has no key and matches exactly, as
+ * before. Two different numbers collide only when their last 9 digits are equal (same subscriber digits under
+ * different country codes): OVER-blocking, the safe direction for an opt-out.
+ */
+export const PHONE_MATCH_TAIL = 9;
+const PHONE_MIN_DIGITS = 7;
+const PHONE_SHAPED = /^[+\d\s().\-/]+$/;
+export function phoneMatchKey(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (!s || !PHONE_SHAPED.test(s)) return null;
+  const d = s.replace(/\D/g, '');
+  if (d.length < PHONE_MIN_DIGITS) return null;
+  return d.length > PHONE_MATCH_TAIL ? d.slice(-PHONE_MATCH_TAIL) : d;
+}
+/** Do two governance targets name the same contact? Exact, or the same phone match key. */
+export function governanceTargetsMatch(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ka = phoneMatchKey(a);
+  return ka !== null && ka === phoneMatchKey(b);
+}
+/**
+ * G-S NO on b0fbc4dae (BLOCKING 1) - the phone match is for PHONE channels only. An all-digit platform id (a Discord
+ * snowflake, a Facebook id) is "phone-shaped" too, so keying it on its last 9 digits made two different accounts one
+ * contact. The phone match now applies only when the REQUESTED channel reaches a phone: 'phone', 'whatsapp' (and '*',
+ * a request on every channel, where over-blocking is the safe direction). Every other channel matches EXACTLY.
+ */
+const PHONE_MATCH_CHANNELS: ReadonlySet<string> = new Set(['phone', 'whatsapp', ALL_CHANNELS]);
+export function phoneMatchApplies(channel: GovernanceChannel | null | undefined): boolean {
+  return PHONE_MATCH_CHANNELS.has(String(channel ?? '').trim().toLowerCase());
+}
+/** governanceTargetsMatch, restricted to the channels a phone match is meaningful on (READS only - see below). */
+export function governanceTargetsMatchOnChannel(
+  channel: GovernanceChannel,
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return phoneMatchApplies(channel) && governanceTargetsMatch(a, b);
+}
+/** phoneLikePattern, or null on a channel where the phone match does not apply (the read is then exact). */
+export function phoneLikePatternOnChannel(channel: GovernanceChannel, v: unknown): string | null {
+  return phoneMatchApplies(channel) ? phoneLikePattern(v) : null;
+}
+
+/**
+ * G-S NO on b0fbc4dae (BLOCKING 1) - the WRITE-side proof. The 9-digit match key is for READS (fail-safe blocking);
+ * it never decides a REVOKE: +15550100001 and +445550100001 share it and are different people. Two spellings are the
+ * SAME number for a revoke only when BOTH carry an explicit country code ('+', after trimming) and their full digit
+ * strings are equal - "+1 555 010 0001" and "+15550100001" are; "07700 900123" (no code) and "+447700900123" are
+ * not provably so, and are left in force. Nothing here infers a country code. Not phone-shaped -> false.
+ */
+export function explicitE164Digits(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (!s.startsWith('+') || !PHONE_SHAPED.test(s)) return null;
+  const d = s.replace(/\D/g, '');
+  return d.length >= PHONE_MIN_DIGITS && d.length <= 15 ? d : null;
+}
+export function provenSamePhoneNumber(a: unknown, b: unknown): boolean {
+  const da = explicitE164Digits(a);
+  return da !== null && da === explicitE164Digits(b);
+}
+
+/**
+ * A SQL LIKE pattern that every stored spelling of this phone number satisfies (its match-key digits in order,
+ * anything between them), or null when the target is not phone-shaped. Readers that filtered by EXACT target widen
+ * to it and then keep only governanceTargetsMatch rows, so the read stays bounded by the same tenant / channel /
+ * active filters and is still one query.
+ */
+export function phoneLikePattern(v: unknown): string | null {
+  const key = phoneMatchKey(v);
+  return key ? `%${key.split('').join('%')}%` : null;
+}
+
+/**
+ * The restriction types that mean the PERSON OBJECTED (owner decision 2026-12-06, "opt-outs only"): unsubscribe,
+ * do-not-contact (dnc_permanent / dnc_channel - legacy dsar, legal_hold and manual map here via toGovernanceType),
+ * consent withdrawn and complaint. The same set as the import preservation rule (orchestrator.ts, kept as its own copy
+ * there by the LI-4D import pin: ingestion never imports this evaluator). NOT here: invalid_contact and bounce_hard (facts about the endpoint on THAT channel) and
+ * deferred (temporal backpressure) - a phone that bounced says nothing about the same number on WhatsApp.
+ */
+export const OBJECTION_GOVERNANCE_TYPES: ReadonlySet<string> = new Set<GovernanceType>([
+  'dnc_permanent', 'dnc_channel', 'unsubscribe', 'consent_withdrawn', 'complaint',
+]);
+
+/**
+ * Does a restriction stored on `recordChannel` govern a request on `requested`?
+ *   - '*' or the same channel: always, whatever its type (unchanged).
+ *   - an IMPLIED channel (whatsapp <- phone): ONLY an objection type (owner decision 2026-12-06).
+ *   - anything else: no.
+ * `governanceType` null means "the type could not be read" and counts as an objection: the safe direction.
+ */
+export function restrictionGoverns(
+  recordChannel: GovernanceChannel,
+  governanceType: string | null,
+  requested: GovernanceChannel,
+): boolean {
+  if (recordChannel === ALL_CHANNELS || recordChannel === requested) return true;
+  if (!(IMPLIED_RESTRICTION_CHANNELS.get(requested) ?? []).includes(recordChannel)) return false;
+  return governanceType === null || OBJECTION_GOVERNANCE_TYPES.has(governanceType);
+}
+
+/**
  * ADR §14 gate bands, in evaluation order. A record's band decides when it is
  * considered, not how strongly it blocks.
  */
@@ -170,8 +298,8 @@ export function isGovernanceType(v: unknown): v is GovernanceType {
  * ADR §10: a record applies to the requested channel when it names that channel
  * or is the unqualified `*`.
  */
-function channelApplies(recordChannel: GovernanceChannel, requested: GovernanceChannel): boolean {
-  return recordChannel === ALL_CHANNELS || recordChannel === requested;
+function channelApplies(record: GovernanceRecord, requested: GovernanceChannel): boolean {
+  return restrictionGoverns(record.channel, record.governanceType, requested);
 }
 
 /**
@@ -183,9 +311,12 @@ function anchorMatches(
   record: GovernanceRecord,
   personId: string | null | undefined,
   target: string | null | undefined,
+  channel: GovernanceChannel,
 ): 'person' | 'target' | null {
   if (personId && record.personId && record.personId === personId) return 'person';
-  if (target && record.targetNormalized && record.targetNormalized === target) return 'target';
+  // CT/G: the shared phone match, so an old-format record governs a new-format contact and the reverse - on a PHONE
+  // channel only (G-S BLOCKING 1: a platform id is matched exactly).
+  if (target && record.targetNormalized && governanceTargetsMatchOnChannel(channel, record.targetNormalized, target)) return 'target';
   return null;
 }
 
@@ -220,9 +351,9 @@ export function mayContact(input: MayContactInput): MayContactResult {
 
   const applicable = (input.records ?? [])
     .filter((r) => r.organizationId === input.organizationId)   // defence in depth: never cross a tenant
-    .filter((r) => channelApplies(r.channel, input.channel))
+    .filter((r) => channelApplies(r, input.channel))
     .filter((r) => isInForce(r, input.now))
-    .map((r) => ({ record: r, matchedBy: anchorMatches(r, input.personId, input.targetNormalized) }))
+    .map((r) => ({ record: r, matchedBy: anchorMatches(r, input.personId, input.targetNormalized, input.channel) }))
     .filter((x) => x.matchedBy !== null)
     // PG-001. Applicability, NOT severity — which is why it sits here, after
     // tenant, channel and anchor, and BEFORE the band sort. Folding purpose

@@ -29,6 +29,8 @@ const checkRateLimit = jest.fn();
 
 let ingestionEnabled = true;
 let tenantGateAllowed = true;
+/** The closed gate's reason (D7 F-5 wording cases); 'test' everywhere else. */
+let closedGateReason = 'test';
 
 jest.mock('../../services/userContextService', () => ({
   enforceCompanyAccess: (...a: unknown[]) => enforceCompanyAccess(...a),
@@ -49,7 +51,10 @@ jest.mock('../../services/leadIngestion/orchestrator', () => ({
 // c6 2026-11-20: the route's TENANT gate is now the import-wizard gate (ingestion + schema applied + the tenant's
 // `prospect_import` flag; its own conditions are pinned in piLdbRolloutGates). Same switch, new code.
 jest.mock('../../services/leadIngestion/prospectImportGate', () => ({
-  resolveProspectImportGate: async () => ({ allowed: tenantGateAllowed, reason: 'test' }),
+  resolveProspectImportGate: async () => ({ allowed: tenantGateAllowed, reason: closedGateReason }),
+  // D7 F-5: the route words a closed gate through the REAL message function, so its text is under test here.
+  prospectImportClosedMessage: (r: string) =>
+    jest.requireActual('../../services/leadIngestion/prospectImportGate').prospectImportClosedMessage(r),
 }));
 
 jest.mock('../../services/leadMapping/mappingEngine', () => ({
@@ -149,6 +154,7 @@ const call = async (r: NextApiRequest = req()) => {
 beforeEach(() => {
   ingestionEnabled = true;
   tenantGateAllowed = true;
+  closedGateReason = 'test';
   enforceCompanyAccess.mockResolvedValue({ userId: USER });
   requireCapability.mockResolvedValue({ ok: true, principal: { userId: USER } });
   checkRateLimit.mockResolvedValue({ allowed: true, remaining: 29, resetAt: 0, bypassed: false });
@@ -274,6 +280,8 @@ describe('the tenant is never taken from the body', () => {
     );
     expect(createGatewayMappingProposer).toHaveBeenCalledWith(
       expect.objectContaining({ tenantId: ORG_A, actorUserId: USER, sourceType: 'csv' }),
+      // CSV GA §4: the only dependency supplied is the OBSERVED billed-completion helper (aiMappingAvailability).
+      { runCompletion: expect.any(Function) },
     );
   });
 });
@@ -503,5 +511,33 @@ describe('this endpoint writes nothing', () => {
     const res = await call();
     expect(res._status).toBe(400);
     expect(res._json.code).toBe('MAPPING_PROPOSAL_FAILED');
+  });
+});
+
+describe('D7 F-5 / PL-165 - a closed import gate is worded by its reason, not as one fixed "not enabled"', () => {
+  it.each([
+    // Third column (CSV GA G1 item 5): the body carries the STABLE code only - the DB text after it ("db down")
+    // stays in the server log (publicGateReason.ts).
+    ['schema_not_ready', /temporarily unavailable on this platform/, 'schema_not_ready'],
+    ['flag_evaluation_failed:feature_flag_read_failed:db down', /temporarily unavailable \(its settings could not be read\)/, 'flag_evaluation_failed'],
+    ['ingestion:flag_evaluation_failed:feature_flag_read_failed:db down', /temporarily unavailable \(its settings could not be read\)/, 'ingestion:flag_evaluation_failed'],
+  ])('%s -> 404 PROSPECT_IMPORT_DISABLED, "temporarily unavailable", never "not enabled"', async (reason, text, publicReason) => {
+    tenantGateAllowed = false;
+    closedGateReason = reason;
+    const res = await call();
+    expect(res._status).toBe(404);
+    expect(res._json.code).toBe('PROSPECT_IMPORT_DISABLED');
+    expect(res._json.reason).toBe(publicReason);
+    expect(JSON.stringify(res._json)).not.toContain('db down');
+    expect(String(res._json.error)).toMatch(text);
+    expect(String(res._json.error)).not.toMatch(/not enabled/);
+  });
+
+  it('CONTROL: the company own flag off still says "not enabled"', async () => {
+    tenantGateAllowed = false;
+    closedGateReason = 'tenant_flag:flag_disabled';
+    const res = await call();
+    expect(res._status).toBe(404);
+    expect(res._json.error).toBe('Prospect import is not enabled.');
   });
 });

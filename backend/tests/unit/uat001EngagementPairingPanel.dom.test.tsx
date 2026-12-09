@@ -18,17 +18,17 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
-jest.mock('@/components/engagement/LinkedInOperationsPanel', () => ({
-  LinkedInOperationsPanel: () => <div data-testid="linkedin-ops-panel" />,
-}));
-jest.mock('@/components/engagement/BrowserOperationsPanel', () => ({
-  BrowserOperationsPanel: () => <div data-testid="browser-ops-panel" />,
-}));
-jest.mock('@/components/engagement/PlatformTabs', () => ({ PlatformTabs: () => <div data-testid="platform-tabs" /> }));
-jest.mock('@/components/engagement/PlatformHealthStrip', () => ({ PlatformHealthStrip: () => <div data-testid="health-strip" /> }));
+// Engagement redesign (owner 2026-12-07): the pairing panel moved from the /engagement header to
+// /settings/integrations/linkedin (same ExtensionStatusPanel, see engagementPlatformSettingsC4C7); the LinkedIn /
+// browser operations panels left /engagement; parked / not-connected notices became chip dots. The UAT-001 promises
+// are pinned where they now live: the panel itself, and the new header's dots and read-failure line.
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
+const { ExtensionStatusPanel } = require('../../../components/engagement/ExtensionStatusPanel');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
 const { InboxHeader } = require('../../../components/engagement/inbox/InboxHeader');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { buildEngagementChips } = require('../../../lib/engagement/engagementChips');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { default: SalesNavStoppedState } = require('../../../components/prospects/salesnav/SalesNavStoppedState');
 
@@ -37,93 +37,87 @@ const linkedInRow = {
   hasOpenTab: true, openTabCount: 1, hasSalesNavigatorTab: true,
 };
 
-function renderHeader(over: {
-  enabled?: boolean;
-  authenticated?: boolean;
-  error?: string | null;
-  onConnect?: () => Promise<void>;
-  platformConnections?: { reconnectPlatforms: string[]; error: string | null; onRetry: () => void };
-} = {}) {
-  const props = {
-    queueStats: { activeQueueFilter: 'Needs Response', actionableThreads: 0, connectedPlatformsCount: 1, visibleThreadCount: 0, refreshDisabled: false },
-    platformConnections: over.platformConnections,
-    browserAssist: {
-      enabled: over.enabled ?? false,
-      hasLinkedInConnection: true,
-      extensionPanel: {
-        loading: false,
-        error: over.error ?? null,
-        authenticated: over.authenticated ?? false,
-        platforms: [linkedInRow],
-        onRefresh: jest.fn(),
-        onTogglePlatform: jest.fn(async () => undefined),
-        onConnect: over.onConnect ?? jest.fn(async () => undefined),
-      },
-      linkedinPanel: {} as any,
-      browserOpsPanel: {} as any,
-    },
-    platformTabs: {} as any,
-    platformHealth: {} as any,
-    onRefreshWorkspace: jest.fn(),
-    onSetQueueFilter: jest.fn(),
-  };
-  return render(<InboxHeader {...props} />);
+function renderPanel(over: { enabled?: boolean; authenticated?: boolean; error?: string | null; onConnect?: () => Promise<void> } = {}) {
+  return render(
+    <ExtensionStatusPanel
+      loading={false}
+      error={over.error ?? null}
+      authenticated={over.authenticated ?? false}
+      platforms={[linkedInRow]}
+      onRefresh={jest.fn()}
+      onTogglePlatform={jest.fn(async () => undefined)}
+      onConnect={over.onConnect ?? jest.fn(async () => undefined)}
+      showPlatformGrid={over.enabled ?? false}
+    />,
+  );
 }
 
-describe('UAT-001 Engagement Center extension pairing', () => {
+function renderHeader(over: { reconnect?: string[]; error?: string | null; onRetry?: () => void } = {}) {
+  return render(
+    <InboxHeader
+      chips={buildEngagementChips({ connected: ['linkedin'], reconnect: over.reconnect ?? [], listState: over.error ? 'unknown' : 'ready', readFailed: Boolean(over.error) })}
+      counts={{ all: { messages: 0, reactions: 0 }, byPlatform: {} }}
+      selectedPlatform="all" onSelectPlatform={jest.fn()}
+      platformsReadError={over.error ?? null} onRetryPlatforms={over.onRetry ?? jest.fn()} refreshDisabled={false} onRefresh={jest.fn()} settingsHref="/settings/integrations/linkedin"
+    />,
+  );
+}
+
+describe('UAT-001 Engagement extension pairing (panel now on LinkedIn settings)', () => {
   it('shows the pairing panel with Connect extension while the browser-assist flag is OFF', () => {
-    renderHeader({ enabled: false });
+    renderPanel({ enabled: false });
     expect(screen.getByText('Omnivyra for LinkedIn extension')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Connect extension' })).toBeInTheDocument();
     expect(screen.getByText(/works on LinkedIn only/)).toBeInTheDocument();
   });
 
-  it('flag OFF: no browser-assist grid and no gated panels (nothing claims Sales Navigator or browser fallback)', () => {
-    renderHeader({ enabled: false, authenticated: true });
+  it('flag OFF: no browser-assist grid (nothing claims Sales Navigator or browser fallback)', () => {
+    renderPanel({ enabled: false, authenticated: true });
     expect(screen.queryByText(/Sales Navigator is open and ready/)).not.toBeInTheDocument();
     expect(screen.queryByText('Sales Navigator tab active')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('linkedin-ops-panel')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('browser-ops-panel')).not.toBeInTheDocument();
   });
 
-  it('CONTROL: flag ON keeps the full grid and the gated panels', () => {
-    renderHeader({ enabled: true, authenticated: true });
+  it('CONTROL: flag ON keeps the full grid', () => {
+    renderPanel({ enabled: true, authenticated: true });
     expect(screen.getByText('Omnivyra Extension')).toBeInTheDocument();
     expect(screen.getByText('Sales Navigator tab active')).toBeInTheDocument();
-    expect(screen.getByTestId('linkedin-ops-panel')).toBeInTheDocument();
-    expect(screen.getByTestId('browser-ops-panel')).toBeInTheDocument();
   });
 
   it('a failed Connect is shown, not swallowed', async () => {
-    renderHeader({ onConnect: jest.fn(async () => { throw new Error('Claim code expired'); }) });
+    renderPanel({ onConnect: jest.fn(async () => { throw new Error('Claim code expired'); }) });
     fireEvent.click(screen.getByRole('button', { name: 'Connect extension' }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Claim code expired'));
   });
 
   it('an extension that is not installed reads "Not detected", not "Disconnected"', () => {
-    renderHeader({ enabled: false, error: 'Timed out waiting for OMNIVYRA_EXTENSION_STATUS_RESPONSE' });
+    renderPanel({ enabled: false, error: 'Timed out waiting for OMNIVYRA_EXTENSION_STATUS_RESPONSE' });
     expect(screen.getByText('Not detected')).toBeInTheDocument();
     expect(screen.queryByText('Disconnected')).not.toBeInTheDocument();
     expect(screen.getByText(/was not detected in this browser/)).toBeInTheDocument();
   });
 
-  it('a parked platform shows a reconnect notice linking to /social-platforms', () => {
-    renderHeader({ platformConnections: { reconnectPlatforms: ['linkedin'], error: null, onRetry: jest.fn() } });
-    expect(screen.getByRole('status')).toHaveTextContent('LinkedIn needs to be reconnected');
-    expect(screen.getByRole('link', { name: 'Reconnect' })).toHaveAttribute('href', '/social-platforms');
+  it('/engagement: the header renders no pairing panel', () => {
+    renderHeader();
+    expect(screen.queryByText('Omnivyra for LinkedIn extension')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Connect extension' })).not.toBeInTheDocument();
+  });
+
+  it('a parked platform keeps its chip with a reconnect dot to its settings page', () => {
+    renderHeader({ reconnect: ['instagram'] });
+    expect(screen.getByTestId('chip-attention-instagram')).toHaveAttribute('href', '/settings/integrations/instagram#connection');
   });
 
   it('a failed platform read shows an explicit error with Retry', () => {
     const onRetry = jest.fn();
-    renderHeader({ platformConnections: { reconnectPlatforms: [], error: 'Service unavailable', onRetry } });
+    renderHeader({ error: 'Service unavailable', onRetry });
     expect(screen.getByRole('alert')).toHaveTextContent("couldn't load your connected platforms");
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it('CONTROL: nothing parked and no error renders neither notice', () => {
-    renderHeader({ platformConnections: { reconnectPlatforms: [], error: null, onRetry: jest.fn() } });
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  it('CONTROL: nothing parked and no error renders neither a dot nor an alert', () => {
+    renderHeader();
+    expect(screen.queryAllByTestId(/^chip-attention-/)).toHaveLength(0);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });

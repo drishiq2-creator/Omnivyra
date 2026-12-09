@@ -31,6 +31,7 @@
  */
 
 import { ingestSourceRecord } from '../prospectIdentity/ingestionBoundary';
+import { toPublicGateReason } from './publicGateReason';
 import { resolveUnifiedPerson, normalizeEmail, normalizePhone, type IdentityConflictError } from '../identityResolutionService';
 // G-2: opt-outs carried by an import are recorded through the ONE existing
 // suppression engine (canonical contact_governance_records + legacy mirror).
@@ -120,6 +121,7 @@ import type { CanonicalLeadInput, IdentityResolverPort } from '../../../lib/lead
 import { isSourceCategory } from '../../../lib/prospectProvenance/contract';
 import { durableLeadIntelligenceSink } from '../leadIntelligence/durableLeadIntelligenceSink';
 import { evaluateFeatureFlag } from '../featureFlagService';
+import type { ImportFileReference } from '../../../lib/prospects/import/importFileReference';
 
 /**
  * Records per SYNCHRONOUS ingestion request. NOT a maximum CSV size —
@@ -200,6 +202,9 @@ export interface IngestionGateDecision {
  */
 export async function resolveLeadIngestionGate(
   organizationId: string | null | undefined,
+  // PL-165: the availability status passes featureFlagService.evaluateFeatureFlagStrict so a read error surfaces as
+  // flag_evaluation_failed. Every other caller passes nothing and gets the unchanged reader.
+  deps: { evaluate?: typeof evaluateFeatureFlag } = {},
 ): Promise<IngestionGateDecision> {
   if (!isLeadIngestionEnabled()) {
     return { allowed: false, reason: 'global_kill_switch_off' };
@@ -212,7 +217,7 @@ export async function resolveLeadIngestionGate(
   }
 
   try {
-    const result = await evaluateFeatureFlag({
+    const result = await (deps.evaluate ?? evaluateFeatureFlag)({
       organizationId: org,
       flagKey: LEAD_INGESTION_FLAG_KEY,
       // Ingestion is per-ORGANISATION, not per-user, so there is no cohort key
@@ -232,6 +237,21 @@ export async function resolveLeadIngestionGate(
   }
 }
 
+/**
+ * CSV GA (B-1): evaluates a route-supplied tenant gate, fail-closed. The kill switch comes first (free, and it must
+ * close every tenant whatever a route decided); a thrown error or any answer other than `allowed === true` refuses.
+ */
+async function resolveRouteTenantGate(gate: () => Promise<IngestionGateDecision>): Promise<IngestionGateDecision> {
+  if (!isLeadIngestionEnabled()) return { allowed: false, reason: 'global_kill_switch_off' };
+  try {
+    const d = await gate();
+    const reason = typeof d?.reason === 'string' && d.reason ? d.reason : 'malformed_answer';
+    return d?.allowed === true ? { allowed: true, reason: `route_gate:${reason}` } : { allowed: false, reason: `route_gate:${reason}` };
+  } catch (e) {
+    return { allowed: false, reason: `route_gate:evaluation_failed:${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
 export interface IngestBatchInput {
   /** TENANT. Authoritative; a record claiming a different tenant is rejected. */
   organizationId: string;
@@ -248,6 +268,20 @@ export interface IngestBatchInput {
    * Keyed per entity by attribute column. Never built from a request as-is.
    */
   mappingProvenance?: BatchMappingProvenance;
+  /**
+   * Owner UAT 3 (CSV): the original file name (already sanitized by the route) and the file's batch reference.
+   * Recorded ONLY in this tenant's prospect_source_contributions.source_metadata (existing jsonb).
+   */
+  importFile?: ImportFileReference;
+  /**
+   * CSV GA (B-1): the CALLING ROUTE's own tenant gate (e.g. the prospect-import gate, which under general
+   * availability admits an entitled company that has no per-company `lead_ingestion` row). When supplied it
+   * REPLACES `resolveLeadIngestionGate` for this batch; it is still evaluated here, once, at batch time (a fresh
+   * read, so a suspension between the route check and the batch still stops it). Only a gated route passes it.
+   * It never widens access: the global kill switch is checked first, and a refusing, throwing or malformed answer
+   * fails the whole batch closed. Absent = exactly today's gate.
+   */
+  tenantGate?: () => Promise<IngestionGateDecision>;
 }
 
 /** Per-entity, per-attribute-column provenance (see ingestionBoundary). */
@@ -347,6 +381,8 @@ export async function ingestNormalizedRecord(
     now?: string;
     /** PI-LDB D: verified batch mapping provenance (see IngestBatchInput). */
     mappingProvenance?: BatchMappingProvenance;
+    /** Owner UAT 3: see IngestBatchInput.importFile. */
+    importFile?: ImportFileReference;
     /**
      * WS-2 seam ports. OPTIONAL by design: without them no enrichment planning
      * happens and ingestion behaves exactly as before, so wiring the planner
@@ -438,6 +474,9 @@ export async function ingestNormalizedRecord(
         companyId: record.organizationId,
         email: record.person?.email ?? null,
         phone: record.person?.phone ?? null,
+        // The as-typed form of a number the adapter combined with an explicit country code, so a person
+        // stored before the code was supplied is still found (no duplicate person for one phone).
+        phoneAlternates: record.person?.phoneAlternates ?? null,
         externalKeys: (record.person?.externalKeys ?? {}) as Record<string, { external_id?: string }>,
         // Operator-asserted evidence is refused, not attached, when it
         // contradicts the person it matched. Declared by the adapter on the
@@ -650,6 +689,7 @@ export async function ingestNormalizedRecord(
       ingestionRunId: options.ingestionRunId ?? null,
       personId,
       accountId,
+      ...(options.importFile ? { importFile: options.importFile } : {}),
     });
   }
 
@@ -934,6 +974,29 @@ async function recordSourceRestrictions(
 
   let count = 0;
   let preserved = 0;
+  // G-S delta LOW (pre-existing race): a restriction skipped as "preserved" is RE-CHECKED after the other writes
+  // (see the loop below). Without it, a releaseSuppression of that standing restriction between this read and the
+  // end of the record lost the import's own opt-out: nothing was written because something stronger "was there".
+  const preservedWrites: Array<{ channel: string; target: string; reason: SuppressionReason }> = [];
+  const write = async (w: { channel: string; target: string; reason: SuppressionReason }): Promise<Error | null> => {
+    try {
+      const written = await addSuppression({
+        companyId: record.organizationId,
+        channel: w.channel,
+        target: w.target,
+        reason: w.reason,
+        actor: null,
+        metadata: { source: `${record.source}_import` },
+      });
+      if (written?.complete !== true) {
+        return new Error(`the suppression was not recorded completely (${written?.legacyError ?? 'incomplete'})`);
+      }
+    } catch (e) {
+      const code = (e as { code?: unknown } | null)?.code;
+      return new Error(`the suppression write failed (${typeof code === 'string' && code ? code : (e as Error)?.name ?? 'error'})`);
+    }
+    return null;
+  };
   for (const w of writes.values()) {
     // ── READ BEFORE WRITE: an existing restriction is never rewritten ──
     let existing: Awaited<ReturnType<typeof isSuppressed>>;
@@ -947,26 +1010,40 @@ async function recordSourceRestrictions(
       if (!reason || reason.endsWith('_failclosed')) {
         return { ok: false, error: new Error(`the existing suppression state could not be read (${reason || 'no_reason'})`) };
       }
-      if (coversImportOptOut(existing.store, reason, w.channel)) { preserved += 1; continue; }
+      if (coversImportOptOut(existing.store, reason, w.channel)) { preservedWrites.push(w); continue; }
     } else if (existing?.suppressed !== false) {
       return { ok: false, error: new Error('the existing suppression state could not be read (malformed_answer)') };
     }
+    const failed = await write(w);
+    if (failed) return { ok: false, error: failed };
+    count += 1;
+  }
+
+  // The re-check. A restriction that STILL covers the import's opt-out is left exactly as it is (never overwritten:
+  // a stronger reason stays the reason). One that was released meanwhile - or whose state can no longer be read as
+  // covering - is no longer a reason to skip, so the import's own opt-out is written now. A failed re-read refuses
+  // the record (fail closed), exactly as the first read does. The window that remains is the time between this
+  // re-read and the write itself, instead of the whole record.
+  for (const w of preservedWrites) {
+    let again: Awaited<ReturnType<typeof isSuppressed>>;
     try {
-      const written = await addSuppression({
-        companyId: record.organizationId,
-        channel: w.channel,
-        target: w.target,
-        reason: w.reason,
-        actor: null,
-        metadata: { source: `${record.source}_import` },
-      });
-      if (written?.complete !== true) {
-        return { ok: false, error: new Error(`the suppression was not recorded completely (${written?.legacyError ?? 'incomplete'})`) };
-      }
+      again = await isSuppressed(record.organizationId, w.channel, w.target);
     } catch (e) {
-      const code = (e as { code?: unknown } | null)?.code;
-      return { ok: false, error: new Error(`the suppression write failed (${typeof code === 'string' && code ? code : (e as Error)?.name ?? 'error'})`) };
+      return { ok: false, error: new Error(`the existing suppression state could not be read (${(e as Error)?.name ?? 'error'})`) };
     }
+    const againReason = typeof again?.reason === 'string' ? again.reason : '';
+    if (again?.suppressed === true && againReason && !againReason.endsWith('_failclosed') && coversImportOptOut(again.store, againReason, w.channel)) {
+      preserved += 1;
+      continue;
+    }
+    if (again?.suppressed === true && (!againReason || againReason.endsWith('_failclosed'))) {
+      return { ok: false, error: new Error(`the existing suppression state could not be read (${againReason || 'no_reason'})`) };
+    }
+    if (again?.suppressed !== true && again?.suppressed !== false) {
+      return { ok: false, error: new Error('the existing suppression state could not be read (malformed_answer)') };
+    }
+    const failed = await write(w);
+    if (failed) return { ok: false, error: failed };
     count += 1;
   }
   return { ok: true, count, preserved };
@@ -1001,8 +1078,13 @@ export async function ingestLeadBatch(input: IngestBatchInput): Promise<Ingestio
   // passed down so every record is judged by the same decision. A refused
   // tenant fails the WHOLE batch before a single adapter runs — there is
   // nothing to translate for a tenant that may not ingest.
-  const gateDecision = await resolveLeadIngestionGate(organizationId);
+  const gateDecision = input.tenantGate
+    ? await resolveRouteTenantGate(input.tenantGate)
+    : await resolveLeadIngestionGate(organizationId);
   if (!gateDecision.allowed) {
+    // G1 item (5): the outcomes are returned to the caller, so they carry only the stable code; the detail
+    // (a thrown DB message, if any) is logged once by toPublicGateReason.
+    const publicReason = toPublicGateReason(gateDecision.reason, { organizationId, source });
     return {
       organizationId,
       source,
@@ -1014,7 +1096,7 @@ export async function ingestLeadBatch(input: IngestBatchInput): Promise<Ingestio
       outcomes: records.map(() => fail(
         null,
         'ingestion_disabled',
-        new Error(`lead ingestion is not enabled for this tenant (${gateDecision.reason})`),
+        new Error(`lead ingestion is not enabled for this tenant (${publicReason})`),
       )),
     };
   }
@@ -1108,6 +1190,7 @@ export async function ingestLeadBatch(input: IngestBatchInput): Promise<Ingestio
         // record inside, so a mid-batch flip still stops the next one.
         gateDecision,
         ...(input.mappingProvenance ? { mappingProvenance: input.mappingProvenance } : {}),
+        ...(input.importFile ? { importFile: input.importFile } : {}),
       }), raw));
     } catch (e) {
       outcomes.push(withIgnored(fail(translated.normalized.externalId ?? null, 'unexpected_failure', e), raw));

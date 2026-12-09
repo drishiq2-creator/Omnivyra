@@ -133,11 +133,21 @@ describe('PI-P1-W02 — the feature gate', () => {
     expect(ingestLeadBatch).not.toHaveBeenCalled();
   });
 
-  it('disabled: the method check still comes FIRST — a GET is 405, not 404', async () => {
+  // RETARGETED (2026-12-06): GET is now the read-only availability status (csvImportStatusRoute.test.ts), so the
+  // unsupported-method case moves to PUT. The property is unchanged: the method check comes FIRST, before the gate.
+  it('disabled: the method check still comes FIRST — a PUT is 405, not 404', async () => {
+    ingestionEnabled = false;
+    const res = await call({ method: 'PUT' });
+    expect(res._status).toBe(405);
+    expect(res._headers.Allow).toBe('GET, POST');
+  });
+
+  it('disabled: a GET (availability status) answers the SAME 404 LEAD_INGESTION_DISABLED as POST', async () => {
     ingestionEnabled = false;
     const res = await call({ method: 'GET' });
-    expect(res._status).toBe(405);
-    expect(res._headers.Allow).toBe('POST');
+    expect(res._status).toBe(404);
+    expect(res._json).toEqual({ error: 'Lead ingestion is not enabled.', code: 'LEAD_INGESTION_DISABLED' });
+    expect(enforceCompanyAccess).not.toHaveBeenCalled();
   });
 
   it('answers with the SAME code as the other entry points — one gate, not one per transport', async () => {
@@ -241,11 +251,18 @@ describe('PI-P1-W02 — the response and telemetry', () => {
   });
 
   it('emits ONE batch event carrying counts only — never a row payload', async () => {
+    // CSV GA §12: the event also carries the outcome breakdown the import history reads, so the outcome here
+    // honours the contract (`ok` + the WS-1 prospect verdict) rather than leaving the breakdown to guess.
+    ingestLeadBatch.mockResolvedValue({
+      ...OK, outcomes: [{ externalId: 'csv:abc', ok: true, prospectId: 'p-1', prospectOutcome: 'created', provenanceOutcome: 'created' }],
+    });
     await call();
     expect(trackEvent).toHaveBeenCalledTimes(1);
     const meta = trackEvent.mock.calls[0][0].metadata;
     expect(meta).toEqual({
       source: 'csv', total: 1, succeeded: 1, failed: 0, projected: 1, notProjected: 0,
+      created: 1, matched: 0, withoutProspect: 0, rejected: 0,
+      duplicatesParked: 0, recordsWithSuppression: 0, suppressionsRecorded: 0, suppressionsPreserved: 0,
     });
     expect(JSON.stringify(trackEvent.mock.calls[0][0])).not.toContain('dana@example.com');
   });

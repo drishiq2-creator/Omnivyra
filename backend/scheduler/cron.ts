@@ -134,6 +134,7 @@ import { refreshAnalyticsEnterpriseSnapshot } from '../services/analyticsEnterpr
 import { runReadinessSnapshotJob } from '../jobs/readinessSnapshotJob';
 import { runCommunityAiSchedulerCronStep } from './communityAiSchedulerCronJob';
 import { runEntitlementSettlementCronStep } from './entitlementSettlementCronJob';
+import { runCsvMappingFirstAnswerPurgeCronStep } from './csvMappingFirstAnswerPurgeCronJob';
 import { runHealthSnapshotJob } from '../jobs/healthSnapshotJob';
 import { runLifecycleSnapshotJob } from '../jobs/lifecycleSnapshotJob';
 import { runLeadThreadRecomputeQueueCleanup } from '../workers/leadThreadRecomputeWorker';
@@ -334,6 +335,7 @@ let lastAutoOptimizationRun = 0;
 let lastReadinessSnapshotRun = 0; // CSA-002 — daily readiness snapshot
 let lastCommunityAiSchedulerRun = 0; // Workstream D — Community AI scheduler (switch COMMUNITY_AI_SCHEDULER_CRON_ENABLED, default OFF)
 let lastEntitlementSettlementRun = 0; // ENTITLEMENT (Agent C) — plan-claim settlement sweep (settle-only; ON unless ENTITLEMENT_SETTLEMENT_SWEEP_DISABLED === 'true')
+let lastCsvMappingFirstAnswerPurgeRun = 0; // D-1 — daily purge of expired CSV mapping first answers (scope csv_mapping_first_answer only)
 let lastHealthSnapshotRun = 0;    // CSA-003 — daily health snapshot
 let lastLifecycleSnapshotRun = 0; // CSA-004 — daily lifecycle snapshot
 let lastEngagementPollingEnqueue = 0;
@@ -1167,6 +1169,11 @@ async function runSchedulerCycleBody(opts: { includePublishSafetyNet?: boolean }
   // terminal but whose own settlement was lost. Settle-only (never reserves or sends); inert until 20270315000040 is
   // applied; its key is in ALWAYS_RUN_JOBS. Never throws.
   lastEntitlementSettlementRun = (await runEntitlementSettlementCronStep(lastEntitlementSettlementRun, { shouldRun: shouldRunCronJob })).lastRunMs;
+
+  // D-1 (2026-12-08) — delete CSV mapping first answers older than CSV_MAPPING_FIRST_ANSWER_TTL_DAYS (scope
+  // 'csv_mapping_first_answer' of api_idempotency_keys ONLY). Expiry is also enforced at read time. Daily; its key
+  // is in ALWAYS_RUN_JOBS. Never throws.
+  lastCsvMappingFirstAnswerPurgeRun = (await runCsvMappingFirstAnswerPurgeCronStep(lastCsvMappingFirstAnswerPurgeRun, { shouldRun: shouldRunCronJob })).lastRunMs;
 
   // CSA-002 — daily Customer Readiness snapshot. Persists ONE snapshot per
   // company per day into customer_readiness_snapshots (idempotent), activating

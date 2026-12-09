@@ -398,6 +398,10 @@ export async function syncFromCommunityMessages(
   return { synced, errors };
 }
 
+/** E-10: engagement_messages.direction DEFAULT is 'inbound'; social engagement's canonical values are 'incoming' / 'outgoing'. */
+const LEGACY_DEFAULT_DIRECTION = 'inbound';
+const CANONICAL_INCOMING_DIRECTION = 'incoming';
+
 /**
  * Insert engagement_message (upsert by thread_id + platform_message_id to avoid duplicates).
  */
@@ -427,8 +431,20 @@ export async function insertMessage(input: NormalizedMessageInput): Promise<stri
       onConflict: 'thread_id,platform_message_id',
       ignoreDuplicates: false,
     })
-    .select('id')
+    .select('id, direction')
     .single();
+
+  if (!error && inserted?.id && inserted.direction === LEGACY_DEFAULT_DIRECTION && row.platform !== 'whatsapp') {
+    // E-10: the upsert states no direction (a re-sync must never overwrite an 'outgoing' set by mark-self /
+    // backfill-self-signals), so a NEW row takes the column default 'inbound' - not the canonical vocabulary for
+    // social engagement ('incoming' / 'outgoing'; WhatsApp alone uses inbound/outbound). Normalise only a row still
+    // at that default; best-effort (a failure leaves the old value, which every reader already treats as not-outgoing).
+    const { error: dirError } = await ownedDbTable('engagement_messages')
+      .update({ direction: CANONICAL_INCOMING_DIRECTION })
+      .eq('id', inserted.id)
+      .eq('direction', LEGACY_DEFAULT_DIRECTION);
+    if (dirError) console.warn('[engagementNormalization] insertMessage direction normalise error', dirError.message);
+  }
 
   if (error) {
     console.warn('[engagementNormalization] insertMessage error', error.message);

@@ -152,7 +152,11 @@ const ALWAYS_RUN_JOBS = new Set([
   'findDuePostsAndEnqueue',
   'conversationTriageWorker',
   'leadThreadQueueCleanup',
-  'connectorTokenRefresh',
+  // PL-203: token expiry is not optional work. cron.ts gates the social_accounts token refresh on this key; behind the
+  // never-written activity gate it never fired, so X 2-hour (and other) access tokens silently expired. Refreshing
+  // only touches tokens near expiry; the interval, usage overlay and admin override still apply.
+  // (Replaces the stale 'connectorTokenRefresh', which no cron caller passes to shouldRunCronJob.)
+  'socialAccountTokenRefresh',
   'intelligenceEventCleanup',
   'engagementSignalArchive',
   'confidenceCalibration',
@@ -186,6 +190,10 @@ const ALWAYS_RUN_JOBS = new Set([
   // re-sends) and inert until 20270315000040 is applied; listed so the never-written activity gate cannot keep a
   // reserved-but-terminal claim counted forever. Interval, usage overlay and admin override still apply.
   'entitlementSettlementSweep',
+  // D-1 (2026-12-08): the daily purge of expired CSV mapping first answers (api_idempotency_keys scope
+  // 'csv_mapping_first_answer' only). Storage hygiene that must not depend on the never-written activity set;
+  // interval, usage overlay and admin override still apply.
+  'csvMappingFirstAnswerPurge',
 ]);
 
 // Frequency tier → milliseconds

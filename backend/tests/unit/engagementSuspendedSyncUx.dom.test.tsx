@@ -127,7 +127,9 @@ describe('deriveInboxSyncNotice', () => {
       officialApiCheck: { status: 'done', processedPosts: 0, ingestedComments: 0, failedPosts: 0 },
     });
     expect(notice.lines.find((line: { key: string }) => line.key === 'official_api').text)
-      .toBe('Last check: no LinkedIn posts published through Omnivyra in the last 30 days.');
+      // C6 (map 1j defect): 0 processed with no published-post information no longer claims "nothing published"
+      // (engagementOfficialCheckResultC6 covers the published / not-published cases)
+      .toBe('Last check: no LinkedIn posts were checked.');
   });
 
   test('L-1 suspended + result unknown (lost response / partial): may have stored comments, never "failed"', () => {

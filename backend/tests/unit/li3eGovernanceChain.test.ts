@@ -33,18 +33,22 @@ jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: (name: string) => {
     const filters: Array<[string, unknown]> = [];
     const ins: Array<[string, unknown[]]> = [];
+    const likes: Array<[string, RegExp]> = [];
     const builder: Record<string, unknown> = {};
     const chain = () => builder;
 
     const matches = (r: Row) =>
       filters.every(([c, v]) => (v === null ? r[c] === null || r[c] === undefined : r[c] === v)) &&
-      ins.every(([c, vs]) => vs.includes(r[c] as never));
+      ins.every(([c, vs]) => vs.includes(r[c] as never)) &&
+      likes.every(([c, re]) => re.test(String(r[c] ?? '')));
 
     builder.select = () => chain();
     builder.limit = () => chain();
     builder.eq = (c: string, v: unknown) => { filters.push([c, v]); return chain(); };
     builder.is = (c: string, v: unknown) => { filters.push([c, v]); return chain(); };
     builder.in = (c: string, vs: unknown[]) => { ins.push([c, vs]); return chain(); };
+    // CT/G (2026-12-06): a phone target is read by a SQL LIKE pattern ('%' = any run); kept as a row predicate.
+    builder.like = (c: string, v: unknown) => { likes.push([c, new RegExp('^' + String(v).split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, (m) => '\\' + m)).join('.*') + '$')]); return chain(); };
 
     builder.insert = (row: Row) => ({
       select: () => ({

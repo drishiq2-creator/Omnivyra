@@ -194,8 +194,13 @@ describe('a partial import tells the truth', () => {
 
     // No rollback, and no pretending: the first chunk is durable.
     expect(result.succeeded).toBe(MAX_BATCH_SIZE);
-    expect(result.recordsSent).toBe(MAX_BATCH_SIZE);
-    expect(result.transportError).toContain('upstream exploded');
+    // CSV-client 3b: a 5xx chunk was SENT and may have landed. It is "outcome
+    // unknown", never "refused", and never "not sent".
+    expect(result.recordsSent).toBe(2 * MAX_BATCH_SIZE);
+    expect(result.transportError).toBeNull();
+    expect(result.unknownCount).toBe(MAX_BATCH_SIZE);
+    expect(result.outcomes).toHaveLength(2 * MAX_BATCH_SIZE);
+    expect(result.outcomes.slice(MAX_BATCH_SIZE).every((o) => o.outcomeUnknown === true)).toBe(true);
     expect(result.aborted).toBe(false);
   });
 
@@ -226,12 +231,14 @@ describe('a partial import tells the truth', () => {
         return {
           ok: true,
           status: 200,
-          json: { succeeded: body.records.length, failed: 0, outcomes: [] },
+          json: { succeeded: body.records.length, failed: 0, outcomes: body.records.map(() => ({ externalId: null, ok: true })) },
         };
       },
     });
     expect(result.succeeded).toBe(MAX_BATCH_SIZE);
-    expect(result.transportError).toBe('network died');
+    // CSV-client 3b: a lost response is unknown, not a refusal.
+    expect(result.transportError).toBeNull();
+    expect(result.unknownCount).toBe(MAX_BATCH_SIZE);
   });
 
   it('an abort stops the run and reports partial results, not a failure', async () => {
@@ -263,7 +270,7 @@ describe('retry', () => {
   it('retries only the records that did not land', () => {
     const outcomes: ImportOutcome[] = [
       { externalId: 'csv:0', ok: true },
-      { externalId: 'csv:1', ok: false, rejection: 'validation_failed' },
+      { externalId: 'csv:1', ok: false, rejection: 'duplicate_detection_failed' },
       { externalId: 'csv:2', ok: true },
       { externalId: 'csv:3', ok: false, rejection: 'identity_failed' },
       { externalId: 'csv:4', ok: true },
@@ -289,7 +296,7 @@ describe('retry', () => {
   it('retries a failed record whose row carried no reference', () => {
     // A null externalId is exactly the case an id-keyed retry would drop.
     const outcomes: ImportOutcome[] = [
-      { externalId: null, ok: false, rejection: 'validation_failed' },
+      { externalId: null, ok: false, rejection: 'account_resolution_failed' },
       { externalId: 'csv:1', ok: true },
       { externalId: 'csv:2', ok: true },
       { externalId: 'csv:3', ok: true },
@@ -347,7 +354,9 @@ describe('degenerate input', () => {
       ingestionRunId: 'run-1',
       post: async () => ({ ok: true, status: 200, json: { outcomes: 'not-an-array' } }),
     });
-    expect(result.outcomes).toEqual([]);
+    // CSV-client 3f: no usable outcomes for a sent chunk = 5 unknown, padded.
+    expect(result.outcomes).toHaveLength(5);
+    expect(result.unknownCount).toBe(5);
     expect(result.succeeded).toBe(0);
     expect(result.recordsSent).toBe(5);
   });

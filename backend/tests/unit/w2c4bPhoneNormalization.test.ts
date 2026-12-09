@@ -34,6 +34,8 @@ jest.mock('../../db/writeOwner', () => ({
         if (kind === 'eq') return r[col] === val;
         if (kind === 'is') return (r[col] ?? null) === val;
         if (kind === 'in') return Array.isArray(val) && (val as unknown[]).includes(r[col] ?? null);
+        // CT/G (2026-12-06): the governance readers widen a phone target to a SQL LIKE pattern ('%' = any run).
+        if (kind === 'like') return new RegExp(`^${String(val).split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, (m) => `\\${m}`)).join('.*')}$`).test(String(r[col] ?? ''));
         return true;
       });
 
@@ -74,6 +76,7 @@ jest.mock('../../db/writeOwner', () => ({
       eq: (c: string, v: unknown) => { st.filters.push(['eq', c, v]); return b; },
       is: (c: string, v: unknown) => { st.filters.push(['is', c, v]); return b; },
       in: (c: string, v: unknown) => { st.filters.push(['in', c, v]); return b; },
+      like: (c: string, v: unknown) => { st.filters.push(['like', c, v]); return b; },
       order: () => b,
       limit: () => exec('many'),
       maybeSingle: () => exec('maybe'),
@@ -195,15 +198,19 @@ describe('4C-4B — normalizeGovernanceTarget per channel', () => {
 
 // ── 3. M4 — the + makes two subjects out of one number ─────────────────────
 describe('4C-4B / M4 — a record for one form does not block the other', () => {
-  it('11. a canonical record on +1555… does not block 1555… (and vice versa)', async () => {
+  // RETARGETED (CT/G 2026-12-06, owner phone-country-code feature): the gap this test pinned ("pinning the gap, not
+  // endorsing it") is now CLOSED by the one shared phone match (contactGovernance.phoneMatchKey, last 9 digits): old
+  // typed rows (15550100000, 5550100000) and new E.164 rows (+15550100000) are the same contact for governance.
+  it('11. a canonical record on +1555… NOW blocks 1555… and the national 555… too (shared phone match)', async () => {
     db.tables.contact_governance_records = [govRow({ target_normalized: COMPACT })];
 
     expect((await isSuppressed(ORG, 'phone', COMPACT)).suppressed).toBe(true);
     expect((await isSuppressed(ORG, 'phone', SPACED)).suppressed).toBe(true);     // same key
     expect((await isSuppressed(ORG, 'phone', PUNCTUATED)).suppressed).toBe(true); // same key
-    // Different key — not blocked. Pinning the gap, not endorsing it.
-    expect((await isSuppressed(ORG, 'phone', NO_PLUS)).suppressed).toBe(false);
-    expect((await isSuppressed(ORG, 'phone', NATIONAL)).suppressed).toBe(false);
+    expect((await isSuppressed(ORG, 'phone', NO_PLUS)).suppressed).toBe(true);
+    expect((await isSuppressed(ORG, 'phone', NATIONAL)).suppressed).toBe(true);
+    // CONTROL: a different number is still not blocked.
+    expect((await isSuppressed(ORG, 'phone', '+15550100001')).suppressed).toBe(false);
   });
 
   it('12. a WhatsApp restriction blocks the same number given either way', async () => {
@@ -256,7 +263,9 @@ describe('4C-4B / M1+M2 — `mayContact` compares EXACTLY, which is why its call
       channel: 'phone', now: NOW, records: loaded.records,
     });
 
-    expect(raw.decision).toBe('allowed');          // the evaluator's exact-comparison contract
+    // RETARGETED (CT/G 2026-12-06): mayContact no longer compares a PHONE target exactly - it uses the shared phone
+    // match, so even a RAW spelling of the same number is blocked. Callers still normalise (normalised, below).
+    expect(raw.decision).toBe('blocked');
     expect(normalised.decision).toBe('blocked');   // what every caller now yields
     expect(normalised.governanceType).toBe('dnc_permanent');
   });

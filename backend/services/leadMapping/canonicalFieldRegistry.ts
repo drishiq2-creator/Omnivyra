@@ -33,6 +33,7 @@ export type CanonicalFieldKey =
   | 'referenceId'
   | 'email'
   | 'phone'
+  | 'phoneCountryCode'
   // ── contact detail
   | 'fullName'
   | 'firstName'
@@ -60,7 +61,12 @@ export type CanonicalFieldKey =
   | 'lastFundingAt'
   | 'companyCountryCode'
   | 'companyRegion'
-  | 'companyCity';
+  | 'companyCity'
+  // ── contact restrictions (G-2; read by the server's strict parseOptOutValue)
+  | 'optOut'
+  | 'emailOptOut'
+  | 'phoneOptOut'
+  | 'consentWithdrawn';
 
 import type { CanonicalDataType, TransformationName } from './mappingTypes';
 
@@ -89,6 +95,20 @@ export interface CanonicalFieldDef {
    */
   identityCritical: boolean;
   sensitivity: 'public' | 'business' | 'personal';
+  /**
+   * A contact restriction (opt-out / unsubscribe / consent withdrawn). A wrong
+   * mapping here does not degrade a row, it decides whether a person who said
+   * "do not contact me" is contactable. Like `identityCritical`, it can never
+   * reach `high_confidence_suggestion`: a tenant must confirm it, always.
+   * Values are NOT checked in the browser - the server's strict
+   * `parseOptOutValue` is the only parser, so the transformation is `trim`.
+   *
+   * EXCEPTION to "every column is a person/account column": a restriction is
+   * not stored on the person row. `column` here names the restriction, and the
+   * value travels as `NormalizedIngestionRecord.contactPreferences`, which the
+   * orchestrator records as a suppression (suppressionService).
+   */
+  contactRestriction?: true;
 }
 
 /**
@@ -119,7 +139,11 @@ export const POLYSEMOUS_HEADERS: Readonly<Record<string, readonly CanonicalField
   descriptions: ['description'],
   value: ['annualRevenue'],
   location: ['city', 'companyCity', 'countryCode', 'companyCountryCode'],
-  country: ['countryCode', 'companyCountryCode'],
+  country: ['countryCode', 'companyCountryCode', 'phoneCountryCode'],
+  // Owner phone feature: a bare "Country code" may be the person's country OR
+  // the phone's calling code. The VALUES decide which is suggested (+44 / 1-4
+  // digits vs letters); it is always asked, never auto-applied.
+  'country code': ['countryCode', 'phoneCountryCode'],
   region: ['region', 'companyRegion'],
   city: ['city', 'companyCity'],
   name: ['fullName', 'companyName'],
@@ -152,6 +176,25 @@ export const CANONICAL_FIELDS: readonly CanonicalFieldDef[] = [
     dataType: 'phone',
     synonyms: ['phone', 'phone number', 'telephone', 'mobile', 'cell', 'contact number', 'tel', 'mobile number'],
     defaultTransformation: 'digits_only_phone',
+    identityCritical: true,
+    sensitivity: 'personal',
+  },
+  {
+    // Owner phone feature (2026-12-06). Combined with the phone into one
+    // international number (E.164) by lib/leadIngestion/phoneNumber; never
+    // stored on its own. Identity-critical because it changes the phone the
+    // person is recognised by, so a tenant always confirms it.
+    key: 'phoneCountryCode',
+    entity: 'contact',
+    column: 'phone',
+    label: 'Phone country code',
+    description: "The calling code for the person's phone number, such as +44 or 1. Combined with the phone number into one international number. Not the person's country.",
+    dataType: 'text',
+    synonyms: [
+      'phone country code', 'dial code', 'dialing code', 'dialling code', 'calling code', 'country calling code',
+      'isd code', 'phone prefix', 'phone code',
+    ],
+    defaultTransformation: 'trim',
     identityCritical: true,
     sensitivity: 'personal',
   },
@@ -486,6 +529,64 @@ export const CANONICAL_FIELDS: readonly CanonicalFieldDef[] = [
     identityCritical: false,
     sensitivity: 'public',
   },
+  // ── CONTACT RESTRICTIONS ────────────────────────────────────────────────
+  // G-2. Every one needs tenant confirmation (`contactRestriction`), and every
+  // value is passed through trimmed only: the server's `parseOptOutValue`
+  // (manualAdapter.ts) is the single strict yes/no parser and refuses the row
+  // on anything else, so a client-side guess can never turn "opted out" into
+  // "contactable". A false value is NOT consent; it never releases a restriction.
+  {
+    key: 'optOut',
+    entity: 'contact',
+    column: 'opt_out',
+    label: 'Opted out (all channels)',
+    description: 'Yes means this person asked not to be contacted at all. Yes/no values only (yes, no, true, false, 1, 0, "unsubscribed", "opted out").',
+    dataType: 'text',
+    synonyms: ['unsubscribe', 'unsubscribed', 'opt out', 'opted out', 'optout', 'opt-out', 'dnc', 'do not contact'],
+    defaultTransformation: 'trim',
+    identityCritical: false,
+    sensitivity: 'personal',
+    contactRestriction: true,
+  },
+  {
+    key: 'emailOptOut',
+    entity: 'contact',
+    column: 'email_opt_out',
+    label: 'Opted out of email',
+    description: 'Yes means this person asked not to be emailed. Yes/no values only.',
+    dataType: 'text',
+    synonyms: ['do not email', 'donotemail', 'hasoptedoutofemail', 'has opted out of email', 'email opt out', 'email optout', 'email unsubscribed'],
+    defaultTransformation: 'trim',
+    identityCritical: false,
+    sensitivity: 'personal',
+    contactRestriction: true,
+  },
+  {
+    key: 'phoneOptOut',
+    entity: 'contact',
+    column: 'phone_opt_out',
+    label: 'Opted out of calls',
+    description: 'Yes means this person asked not to be phoned. Yes/no values only.',
+    dataType: 'text',
+    synonyms: ['do not call', 'donotcall', 'phone opt out', 'phone optout', 'do not phone', 'donotphone'],
+    defaultTransformation: 'trim',
+    identityCritical: false,
+    sensitivity: 'personal',
+    contactRestriction: true,
+  },
+  {
+    key: 'consentWithdrawn',
+    entity: 'contact',
+    column: 'consent_withdrawn',
+    label: 'Consent withdrawn',
+    description: 'Yes means this person withdrew their consent to be contacted. Yes/no values only. A consent-GIVEN column reads the other way round and must not be mapped here as it is.',
+    dataType: 'text',
+    synonyms: ['consent withdrawn', 'withdrew consent', 'consentwithdrawn', 'consent revoked'],
+    defaultTransformation: 'trim',
+    identityCritical: false,
+    sensitivity: 'personal',
+    contactRestriction: true,
+  },
 ];
 
 const BY_KEY: ReadonlyMap<CanonicalFieldKey, CanonicalFieldDef> = new Map(
@@ -520,6 +621,11 @@ export function allowedTargets(): ReadonlyArray<{
     description: f.description,
     dataType: f.dataType,
   }));
+}
+
+/** The contact-restriction subset, which can never auto-apply. */
+export function contactRestrictionKeys(): readonly CanonicalFieldKey[] {
+  return CANONICAL_FIELDS.filter((f) => f.contactRestriction === true).map((f) => f.key);
 }
 
 /** The identity-critical subset, which can never auto-apply. */

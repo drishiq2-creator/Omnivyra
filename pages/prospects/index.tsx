@@ -29,7 +29,7 @@
 import React from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
-import { isProspectImportUiEnabled } from '@/lib/prospects/import/prospectImportUi';
+import { useImportLinksVisible } from '@/components/prospects/import/useImportAvailability';
 import { isSalesNavUiEnabled } from '@/lib/prospects/salesnav/salesNavUi';
 import useSWR from 'swr';
 import { useCompanyContext } from '@/components/CompanyContext';
@@ -80,6 +80,8 @@ const formatDate = (iso: string | null): React.ReactNode => {
 
 export default function ProspectListPage() {
   const { selectedCompanyId } = useCompanyContext();
+  // Build switch AND this company's server-side availability (never the switch alone).
+  const importLinksVisible = useImportLinksVisible(selectedCompanyId);
   // R1: prospects selected for Apollo enrichment. Cleared when the company changes.
   const [selected, setSelected] = React.useState<string[]>([]);
   React.useEffect(() => { setSelected([]); }, [selectedCompanyId]);
@@ -149,7 +151,7 @@ export default function ProspectListPage() {
             </Link>
             {/* Round 30 / P0-3: the import route is reachable when the company already has prospects too, not only
                 from the empty state. Same switch as the empty-state link and the page itself. */}
-            {isProspectImportUiEnabled() ? (
+            {importLinksVisible ? (
               <Link
                 href="/prospects/import"
                 className="ml-4 mt-3 inline-block text-xs font-medium text-purple-600 hover:underline"
@@ -194,7 +196,7 @@ export default function ProspectListPage() {
                 {/* PI-LDB — the empty state now names an action the operator
                     can take. Describing where prospects come from without
                     saying how to add any left this screen a dead end. */}
-                {isProspectImportUiEnabled() ? (
+                {importLinksVisible ? (
                   <Link
                     href="/prospects/import"
                     className="mt-4 inline-block rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-700"

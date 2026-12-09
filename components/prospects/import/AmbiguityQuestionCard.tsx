@@ -25,6 +25,7 @@ const REASON_LABELS: Record<AmbiguityReason, string> = {
   competing_source_fields: 'Several columns are claiming the same destination',
   composite_field: 'This column looks like it holds more than one value',
   identity_critical: 'This decides who the record is, so it needs confirming',
+  contact_restriction: 'This decides whether the person may be contacted, so it needs confirming',
   schema_drift: 'Your saved mapping no longer matches this file',
 };
 

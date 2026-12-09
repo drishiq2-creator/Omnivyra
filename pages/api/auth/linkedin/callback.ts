@@ -327,13 +327,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     await setToken(accountId, tokenObj);
 
     // Phase 0 — persist actually-granted scopes. LinkedIn returns the granted
-    // scope set as a space-separated `scope` string on the token response;
-    // fall back to the originally-requested scopes if absent (LinkedIn omits
-    // `scope` when the granted set equals the request).
+    // scope set as a COMMA-separated `scope` string on the token response
+    // (E-9: it was split on spaces and stored as one scope); accept commas and
+    // whitespace. Fall back to the originally-requested scopes if absent
+    // (LinkedIn omits `scope` when the granted set equals the request).
     const requestedLinkedinScopes = 'openid profile email w_member_social';
     const grantedLinkedinScopes = normaliseScopes(
       tokenData.scope ?? requestedLinkedinScopes,
-      'space',
+      'comma_or_space',
     );
     await persistGrantedScopes({
       socialAccountId: accountId,

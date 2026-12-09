@@ -66,6 +66,13 @@ export type SourceCapability = typeof SOURCE_CAPABILITIES[number];
 export interface NormalizedPerson {
   email?: string | null;
   phone?: string | null;
+  /**
+   * Owner phone feature (2026-12-06): when `phone` was COMBINED with a separate
+   * calling code into E.164, the other exact form of the same input (the digits
+   * as typed, i.e. today's form), so identity resolution can find a person
+   * stored before the change. Matched exactly; never stored.
+   */
+  phoneAlternates?: string[] | null;
   fullName?: string | null;
   firstName?: string | null;
   lastName?: string | null;
