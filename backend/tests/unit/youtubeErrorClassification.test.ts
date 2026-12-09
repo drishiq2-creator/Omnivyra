@@ -217,9 +217,17 @@ describe('scope protection', () => {
     // existing video's metadata. That path is removed, so the URL must not return.
     // Any spelling of the URL (quotes, template, concatenated params) except
     // the /upload/ endpoint the resumable upload uses.
-    expect(src).not.toMatch(/googleapis\.com(?!\/upload)\/youtube\/v3\/videos/);
-    // Control: the pattern does catch the removed call's URL.
-    expect('axios.put(`https://www.googleapis.com/youtube/v3/videos`').toMatch(/googleapis\.com(?!\/upload)\/youtube\/v3\/videos/);
+    // G item 5: the pattern forbids the whole NON-upload v3 base, so a base
+    // constant + `/videos` (`${YT_API}/videos`) is caught too. This file needs
+    // no other v3 endpoint (thumbnails live in youtubeThumbnail.ts). Limit: a
+    // URL assembled from fragments ('googleapis' + '.com/...') is not caught.
+    const nonUploadV3 = /googleapis\.com(?!\/upload)\/youtube\/v3/;
+    expect(src).not.toMatch(nonUploadV3);
+    // Controls: the pattern catches the removed call's URL and a base constant,
+    // and does not catch the upload endpoint.
+    expect('axios.put(`https://www.googleapis.com/youtube/v3/videos`').toMatch(nonUploadV3);
+    expect("const YT_API = 'https://www.googleapis.com/youtube/v3';").toMatch(nonUploadV3);
+    expect("'https://www.googleapis.com/upload/youtube/v3/videos'").not.toMatch(nonUploadV3);
   });
 
   it('a missing title is still rejected before any network call', async () => {

@@ -393,6 +393,10 @@ async function sendUploadChunk(
   // error, 408 or 5xx after sending it), the video may exist. From then on only
   // a 2xx with an id, or a 308 proving bytes are still missing, is an answer;
   // anything else (incl. a readable 4xx to the status query) is unknown.
+  // INTENDED conservative case (G 12-09): a lost final send, then a partial
+  // 308 (which proved no video at that moment), then a readable 4xx is still
+  // UNKNOWN. The flag is never cleared: the 4xx says nothing about whether a
+  // later byte range completed the upload.
   let finalMayBeSent = false;
 
   const unknown = (why: string) => new YouTubePublishStepError(

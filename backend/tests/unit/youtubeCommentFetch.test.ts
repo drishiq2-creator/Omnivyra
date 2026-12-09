@@ -26,11 +26,18 @@ import {
   youtubeAdapter,
   YOUTUBE_COMMENT_LIMITS,
   youtubeCommentsDisabledBackoff,
+  youtubeForbiddenStreak,
+  youtubeForbiddenBackoff,
+  setBounded,
 } from '../../services/platformAdapters/youtubeAdapter';
 import { ProviderRequestError } from '../../services/engagement/providerRequestError';
 
 const realFetch = global.fetch;
-beforeEach(() => youtubeCommentsDisabledBackoff.clear());
+beforeEach(() => {
+  youtubeCommentsDisabledBackoff.clear();
+  youtubeForbiddenStreak.clear();
+  youtubeForbiddenBackoff.clear();
+});
 afterEach(() => { (global as any).fetch = realFetch; });
 
 type Route = (url: URL) => { status: number; body: unknown };
@@ -170,6 +177,106 @@ describe('commentsDisabled backoff (mocked)', () => {
     await fetchRaw().catch(() => undefined);
     await fetchRaw().catch(() => undefined);
     expect(urls).toHaveLength(2);
+  });
+
+  it('CRITICAL (G item 4): the backoff map is bounded; the oldest video is evicted first', async () => {
+    const max = YOUTUBE_COMMENT_LIMITS.commentsDisabledBackoffMaxEntries;
+    const far = Date.now() + 60_000;
+    for (let i = 0; i < max; i += 1) youtubeCommentsDisabledBackoff.set(`v${i}`, far);
+    stubFetch(() => googleError(403, 'commentsDisabled'));
+    await fetchRaw('newest').catch(() => undefined);
+    expect(youtubeCommentsDisabledBackoff.size).toBe(max);
+    expect(youtubeCommentsDisabledBackoff.has('v0')).toBe(false);
+    expect(youtubeCommentsDisabledBackoff.has('v1')).toBe(true);
+    expect(youtubeCommentsDisabledBackoff.has('newest')).toBe(true);
+  });
+});
+
+describe('setBounded (pure)', () => {
+  it('evicts the oldest beyond the cap, and a re-set key becomes the newest', () => {
+    const m = new Map<string, number>();
+    ['a', 'b', 'c'].forEach((k, i) => setBounded(m, k, i, 3));
+    setBounded(m, 'a', 9, 3); // a is now newest
+    setBounded(m, 'd', 4, 3); // evicts b, not a
+    expect([...m.keys()]).toEqual(['c', 'a', 'd']);
+    expect(m.get('a')).toBe(9);
+  });
+});
+
+describe('repeated forbidden / reasonless 403 backoff, per video (mocked, G item 3)', () => {
+  const N = YOUTUBE_COMMENT_LIMITS.forbiddenStreakThreshold;
+  let warn: jest.SpyInstance;
+  beforeEach(() => { warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined); });
+  afterEach(() => warn.mockRestore());
+
+  it.each([
+    ['forbidden', () => googleError(403, 'forbidden')],
+    ['no readable reason', () => ({ status: 403, body: '<html>Forbidden</html>' })],
+  ])('CRITICAL: after %s 403 x threshold, the video is not re-requested', async (_label, answer) => {
+    const urls = stubFetch(answer as Route);
+    for (let i = 0; i < N; i += 1) await fetchRaw().catch(() => undefined);
+    expect(urls).toHaveLength(N);
+    const next = await fetchRaw().catch((e) => e);
+    expect(urls).toHaveLength(N); // no request spent
+    expect(next).toBeInstanceOf(ProviderRequestError);
+    expect(next.status).toBe(403);
+    expect(next.kind).toBe('provider'); // still never parks the channel
+    expect(next.providerMessage).toMatch(/not re-requested/);
+  });
+
+  it('below the threshold every cycle is still requested', async () => {
+    const urls = stubFetch(() => googleError(403, 'forbidden'));
+    for (let i = 0; i < N - 1; i += 1) await fetchRaw().catch(() => undefined);
+    await fetchRaw().catch(() => undefined);
+    expect(urls).toHaveLength(N);
+  });
+
+  it('a success resets the run (403s must be CONSECUTIVE)', async () => {
+    let n = 0;
+    const urls = stubFetch(() => {
+      n += 1;
+      return n === N ? { status: 200, body: { items: [] } } : googleError(403, 'forbidden');
+    });
+    // N-1 forbidden, 1 success, N-1 forbidden: never N in a row.
+    for (let i = 0; i < 2 * N - 1; i += 1) await fetchRaw().catch(() => undefined);
+    await fetchRaw().catch(() => undefined);
+    expect(urls).toHaveLength(2 * N);
+  });
+
+  it('the backoff expires', async () => {
+    const urls = stubFetch(() => googleError(403, 'forbidden'));
+    const t0 = Date.now();
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(t0);
+    for (let i = 0; i < N; i += 1) await fetchRaw().catch(() => undefined);
+    spy.mockReturnValue(t0 + YOUTUBE_COMMENT_LIMITS.forbiddenBackoffMs + 1);
+    await fetchRaw().catch(() => undefined);
+    spy.mockRestore();
+    expect(urls).toHaveLength(N + 1);
+  });
+
+  it('only the refused video backs off', async () => {
+    const urls = stubFetch((url) => (url.searchParams.get('videoId') === 'vid'
+      ? googleError(403, 'forbidden')
+      : { status: 200, body: { items: [] } }));
+    for (let i = 0; i < N; i += 1) await fetchRaw('vid').catch(() => undefined);
+    await expect(fetchRaw('other')).resolves.toBeTruthy();
+    expect(urls).toHaveLength(N + 1);
+  });
+
+  it('a credential 403 (insufficientPermissions) never backs off: it must reach needs_reauth', async () => {
+    const urls = stubFetch(() => googleError(403, 'insufficientPermissions'));
+    for (let i = 0; i < N + 1; i += 1) await fetchRaw().catch(() => undefined);
+    expect(urls).toHaveLength(N + 1);
+  });
+
+  it('the backoff is logged with the video id and reason only, never the token', async () => {
+    stubFetch(() => googleError(403, 'forbidden'));
+    for (let i = 0; i < N; i += 1) await fetchRaw().catch(() => undefined);
+    expect(warn).toHaveBeenCalledTimes(1);
+    const logged = JSON.stringify(warn.mock.calls[0]);
+    expect(logged).toContain('"videoId":"vid"');
+    expect(logged).toContain('forbidden');
+    expect(logged).not.toContain('tok'); // fetchRaw's access token
   });
 });
 

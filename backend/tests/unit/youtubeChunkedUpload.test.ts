@@ -284,6 +284,84 @@ describe('publish outcomes (mocked)', () => {
     expect(classifyPublishAttempt(r as any)).toBe('ambiguous');
   });
 
+  // G 14ee9f7a8 item 1: the "unusable 308 position after a possibly-sent final"
+  // branch. Without it these fall back to INTERRUPTED/not_sent: the duplicate path.
+  // 12 bytes, CHUNK 8: chunk 1 = bytes 0-7 (confirmed), FINAL chunk = bytes 8-11.
+  it.each([
+    ['no Range header (would mean 0 held, before the final chunk even starts)', {}],
+    ['a Range before the final chunk (bytes=0-2)', { range: 'bytes=0-2' }],
+    ['an unparseable Range', { range: 'bytes=garbage' }],
+  ])('CRITICAL: final send lost, then the query 308 has %s -> outcome-unknown (ambiguous)', async (_label, headers) => {
+    const mod = await loadModule();
+    stubMedia(12);
+    stubSession();
+    mockPut
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-7' } }) // chunk 1 held
+      .mockRejectedValueOnce(new Error('ECONNRESET')) // final send lost
+      .mockResolvedValueOnce({ status: 308, headers }); // query: position unusable
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(ranges()).toEqual(['bytes 0-7/*', 'bytes 8-11/12', 'bytes */12']);
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    expect(r.error?.delivery).toBeUndefined();
+    expect(r.error?.message).not.toMatch(/no video was created/i);
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(r as any)).toBe('ambiguous');
+  });
+
+  it('the same unusable 308 on a FIRST final send (nothing ambiguous before it) stays a definite not_sent', async () => {
+    const mod = await loadModule();
+    stubMedia(12);
+    stubSession();
+    mockPut
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-7' } })
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-2' } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_INTERRUPTED');
+    expect(r.error?.delivery).toBe('not_sent');
+  });
+
+  it.each([
+    ['5xx', () => ({ status: 503, data: {} })],
+    ['network errors', () => { throw new Error('ECONNRESET'); }],
+  ])('CRITICAL: final send lost, then every query fails (%s) until the retries run out -> outcome-unknown', async (_label, answer) => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut
+      .mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      .mockImplementation(async () => answer());
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    expect(r.error?.delivery).toBeUndefined();
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(r as any)).toBe('ambiguous');
+    // Only the first PUT carried media; the rest were status queries.
+    expect(bodies().filter((n) => n > 0)).toEqual([4]);
+    expect(ranges().slice(1).every((h) => h === 'bytes */4')).toBe(true);
+  });
+
+  it.each([404, 410])('CRITICAL: final send lost, then the query answers %i (session gone) -> outcome-unknown', async (status) => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut
+      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockResolvedValueOnce({ status, data: { error: { message: 'Not Found' } } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    expect(r.error?.delivery).toBeUndefined();
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(r as any)).toBe('ambiguous');
+  });
+
   it('a 2xx without a video id on the final chunk is outcome-unknown, not success', async () => {
     const mod = await loadModule();
     stubMedia(4);

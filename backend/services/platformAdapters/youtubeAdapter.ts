@@ -31,9 +31,28 @@ export const YOUTUBE_COMMENT_LIMITS = {
   maxRequestsPerCall: 20,
   /** How long a video that answered 403 commentsDisabled is not re-requested (6 h). */
   commentsDisabledBackoffMs: 6 * 60 * 60 * 1000,
-  /** Entries kept in the in-process commentsDisabled backoff (oldest evicted first). */
+  /** Entries kept in EACH in-process backoff / streak map (oldest evicted first). */
   commentsDisabledBackoffMaxEntries: 5000,
+  /** Consecutive forbidden / reasonless 403s on one video before it is backed off. */
+  forbiddenStreakThreshold: 3,
+  /** How long such a video is not re-requested (6 h). */
+  forbiddenBackoffMs: 6 * 60 * 60 * 1000,
 } as const;
+
+/**
+ * Set `key` in an insertion-ordered map, re-inserting it as newest, and evict
+ * the oldest entries beyond `maxEntries`, so an in-process map never grows
+ * without bound. Exported for tests.
+ */
+export function setBounded<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 /**
  * videoId -> time (ms) until which a commentsDisabled video is not re-requested.
@@ -42,29 +61,83 @@ export const YOUTUBE_COMMENT_LIMITS = {
  */
 export const youtubeCommentsDisabledBackoff = new Map<string, number>();
 
-function rememberCommentsDisabled(videoId: string): void {
-  youtubeCommentsDisabledBackoff.delete(videoId);
-  youtubeCommentsDisabledBackoff.set(videoId, Date.now() + YOUTUBE_COMMENT_LIMITS.commentsDisabledBackoffMs);
-  while (youtubeCommentsDisabledBackoff.size > YOUTUBE_COMMENT_LIMITS.commentsDisabledBackoffMaxEntries) {
-    const oldest = youtubeCommentsDisabledBackoff.keys().next().value;
-    if (oldest === undefined) break;
-    youtubeCommentsDisabledBackoff.delete(oldest);
-  }
+/**
+ * Per-VIDEO backoff for repeated 403s that are neither a credential reason nor
+ * commentsDisabled: reason `forbidden`, or no readable reason (G 12-09 item 3).
+ * These are 'provider' (they must not park the channel), so without this the
+ * video would cost a quota unit every cycle forever.
+ *
+ * Keyed by video id ALONE (the adapter never sees the account; a token is not a
+ * key). If two tenants ever polled the same video with different accounts, one
+ * tenant's 403s would pause the other for up to forbiddenBackoffMs. Engagement
+ * polls each company's own posts, so CT accepted this; a per-account backoff is
+ * a registered post-launch item. Both maps exported for tests (`.clear()`).
+ */
+export const youtubeForbiddenStreak = new Map<string, number>();
+export const youtubeForbiddenBackoff = new Map<string, number>();
+
+function isForbiddenOrReasonless403(error: unknown): error is ProviderRequestError {
+  return error instanceof ProviderRequestError
+    && error.status === 403
+    && error.kind === 'provider'
+    && (error.providerCode === undefined || error.providerCode === 'forbidden');
 }
 
-function commentsDisabledBackoffError(videoId: string): ProviderRequestError | null {
-  const until = youtubeCommentsDisabledBackoff.get(videoId);
-  if (until === undefined) return null;
-  if (Date.now() >= until) { youtubeCommentsDisabledBackoff.delete(videoId); return null; }
-  // The same typed, non-auth answer YouTube gave, without spending a quota unit.
-  return new ProviderRequestError({
-    provider: 'youtube',
-    status: 403,
-    endpointCategory: 'comments',
-    kind: 'provider',
-    providerCode: 'commentsDisabled',
-    providerMessage: 'Comments are disabled on this video (recent answer; not re-requested until the backoff expires)',
+/** Record the outcome of one commentThreads request for the per-video backoffs. */
+function recordCommentFetchOutcome(videoId: string, error: unknown): void {
+  const limits = YOUTUBE_COMMENT_LIMITS;
+  if (error instanceof ProviderRequestError && error.status === 403 && error.providerCode === 'commentsDisabled') {
+    setBounded(youtubeCommentsDisabledBackoff, videoId, Date.now() + limits.commentsDisabledBackoffMs, limits.commentsDisabledBackoffMaxEntries);
+  }
+  if (!isForbiddenOrReasonless403(error)) {
+    // A success or any other failure breaks the run of consecutive 403s.
+    youtubeForbiddenStreak.delete(videoId);
+    return;
+  }
+  const streak = (youtubeForbiddenStreak.get(videoId) ?? 0) + 1;
+  if (streak < limits.forbiddenStreakThreshold) {
+    setBounded(youtubeForbiddenStreak, videoId, streak, limits.commentsDisabledBackoffMaxEntries);
+    return;
+  }
+  youtubeForbiddenStreak.delete(videoId);
+  setBounded(youtubeForbiddenBackoff, videoId, Date.now() + limits.forbiddenBackoffMs, limits.commentsDisabledBackoffMaxEntries);
+  // Video id + reason only: never the token or the response body.
+  console.warn('[youtube] comment fetch backed off after repeated HTTP 403', {
+    videoId,
+    reason: error.providerCode ?? 'none',
+    consecutive: streak,
+    backoffMs: limits.forbiddenBackoffMs,
   });
+}
+
+/** A typed, non-auth 403 for a video still in a backoff window, or null. */
+function backoffError(videoId: string): ProviderRequestError | null {
+  const now = Date.now();
+  const disabledUntil = youtubeCommentsDisabledBackoff.get(videoId);
+  if (disabledUntil !== undefined && now >= disabledUntil) youtubeCommentsDisabledBackoff.delete(videoId);
+  const forbiddenUntil = youtubeForbiddenBackoff.get(videoId);
+  if (forbiddenUntil !== undefined && now >= forbiddenUntil) youtubeForbiddenBackoff.delete(videoId);
+  // The same typed, non-auth answer YouTube gave, without spending a quota unit.
+  if (youtubeCommentsDisabledBackoff.has(videoId)) {
+    return new ProviderRequestError({
+      provider: 'youtube',
+      status: 403,
+      endpointCategory: 'comments',
+      kind: 'provider',
+      providerCode: 'commentsDisabled',
+      providerMessage: 'Comments are disabled on this video (recent answer; not re-requested until the backoff expires)',
+    });
+  }
+  if (youtubeForbiddenBackoff.has(videoId)) {
+    return new ProviderRequestError({
+      provider: 'youtube',
+      status: 403,
+      endpointCategory: 'comments',
+      kind: 'provider',
+      providerMessage: 'YouTube refused this video\'s comments repeatedly (HTTP 403); not re-requested until the backoff expires',
+    });
+  }
+  return null;
 }
 
 /**
@@ -280,7 +353,7 @@ export const youtubeAdapter: IPlatformAdapter = {
    * Every failure throws a ProviderRequestError with the real status.
    */
   async fetchComments(params: FetchCommentsParams): Promise<unknown> {
-    const backedOff = commentsDisabledBackoffError(params.platformPostId);
+    const backedOff = backoffError(params.platformPostId);
     if (backedOff) throw backedOff;
     return withRateLimit('youtube', async () => {
     const signal = AbortSignal.timeout(params.timeoutMs ?? COMMENT_FETCH_TIMEOUT_MS);
@@ -305,11 +378,10 @@ export const youtubeAdapter: IPlatformAdapter = {
       try {
         data = await youTubeGet('commentThreads', query, params.accessToken, signal, 'comments');
       } catch (error) {
-        if (error instanceof ProviderRequestError && error.status === 403 && error.providerCode === 'commentsDisabled') {
-          rememberCommentsDisabled(params.platformPostId);
-        }
+        recordCommentFetchOutcome(params.platformPostId, error);
         throw error;
       }
+      recordCommentFetchOutcome(params.platformPostId, null);
       if (first === null) first = data;
       if (Array.isArray(data?.items)) threads.push(...data.items);
       pageToken = typeof data?.nextPageToken === 'string' && data.nextPageToken ? data.nextPageToken : undefined;
