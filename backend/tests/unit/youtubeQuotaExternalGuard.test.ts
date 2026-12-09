@@ -36,7 +36,8 @@ jest.mock('../../services/externalApiHealthService', () => ({ updateApiHealth: j
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: () => ({ insert: async () => ({ error: null }), select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) }) } }));
 jest.mock('../../db/writeOwner', () => ({ ownedDbTable: () => ({ insert: async () => ({ error: null }), update: () => ({ eq: async () => ({ error: null }) }) }) }));
 
-import { executeExternalApiRequest } from '../../services/externalApi/execution';
+jest.mock('../../services/externalApi/usageLogging', () => ({ logExternalApiUsage: jest.fn(async () => undefined) }));
+import { executeExternalApiRequest, executeWithAccountLoop } from '../../services/externalApi/execution';
 import { YouTubeQuotaRefusedError } from '../../services/youtube/youtubeQuotaLedger';
 
 const YT = 'https://www.googleapis.com/youtube/v3/search?part=snippet&q=growth&key=K';
@@ -104,5 +105,38 @@ describe('the direct connection test is metered too', () => {
     expect(meter).toBeGreaterThan(-1);
     expect(fetchAt).toBeGreaterThan(meter);
     expect(src).toMatch(/await observeExternalYouTubeResponse\(details\.url, response\)/);
+  });
+});
+
+describe('G N2: a ledger refusal is its own outcome in the account loop', () => {
+  const { updateApiHealth } = require('../../services/externalApiHealthService');
+  const { logExternalApiUsage } = require('../../services/externalApi/usageLogging');
+  const loop = () => executeWithAccountLoop({
+    source: { id: 'src-1', company_id: null, name: 'Trend Feed', base_url: YT, retry_count: 0 } as never,
+    allAccounts: [{ id: 'acc-1' }, { id: 'acc-2' }] as never,
+    buildRequestFn: () => ({ details: { url: YT, method: 'GET', headers: {} } as never, missingEnv: [] }),
+    usageUserId: 'u-1', feature: null, companyId: null, recordHealth: true,
+  });
+  beforeEach(() => { (updateApiHealth as jest.Mock).mockClear(); (logExternalApiUsage as jest.Mock).mockClear(); jest.spyOn(console, 'warn').mockImplementation(() => undefined); });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('CRITICAL: refused -> quotaRefused, NO health penalty, NO network-error log, NO retry on the next account, nothing sent', async () => {
+    evalResult = 0;
+    const r = await loop();
+    expect(r).toMatchObject({ success: false, quotaRefused: 'quota', exhausted: false, clientError: false });
+    expect(updateApiHealth).not.toHaveBeenCalled();
+    expect(logExternalApiUsage).not.toHaveBeenCalled();
+    expect(evals).toHaveLength(1); // the ledger was asked ONCE: the second account was never tried
+    expect(sent).toHaveLength(0);
+  });
+  it('CONTROL: a real network failure still penalises health and moves to the next account', async () => {
+    evalResult = 1;
+    responses = [];
+    const { safeFetch } = require('../../../lib/security/safeFetch');
+    (safeFetch as jest.Mock).mockImplementation(async () => { throw new Error('ECONNRESET'); });
+    const r = await loop();
+    expect(r.success).toBe(false);
+    expect(r.quotaRefused).toBeUndefined();
+    expect(updateApiHealth).toHaveBeenCalled();
   });
 });

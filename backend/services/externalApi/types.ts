@@ -142,6 +142,12 @@ export type AccountLoopResult = {
   missingEnv: string[];
   health: { freshness_score: number; reliability_score: number } | null;
   healthScore: number | null;
+  /**
+   * G on 302ba0790 N2: the YouTube quota ledger refused the request BEFORE it was made (reason: quota /
+   * quota_exhausted / quota_unknown). Not a provider failure: no health penalty, no network-error log, no retry on
+   * another account (the ledger is per platform day, not per account).
+   */
+  quotaRefused?: string;
 };
 
 export type FetchSingleSourceResult = {
