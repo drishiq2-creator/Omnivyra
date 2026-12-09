@@ -47,26 +47,63 @@ export function isYouTubeDataApiUrl(rawUrl: string): boolean {
 }
 
 /**
- * Unit cost per resource (+ HTTP method). Google's published costs: list = 1, search.list = 100, insert/update/
- * delete = 50, videos.insert = 1,600. One place; unknown resources are charged the conservative write cost.
+ * Unit cost per resource + method, from Google's published YouTube Data API v3 quota costs (the quota calculator; taken
+ * from the documentation, NOT verified against live billing): list = 1, search.list = 100, most insert / update /
+ * delete = 50, videos.insert = 1,600, captions.list 50 / download 200 / insert 400 / update 450 / delete 50.
+ * G on 302ba0790 N6: an UNKNOWN resource, an unparseable URL or a method a known resource does not cost is charged the
+ * LARGEST published single cost (videos.insert, 1,600): truly conservative, never under-counted.
  */
 export const YOUTUBE_UNIT_COSTS = {
   list: 1,
   search: 100,
   write: 50,
   videoUpload: 1600,
+  captionsList: 50,
+  captionsDownload: 200,
+  captionsInsert: 400,
+  captionsUpdate: 450,
+  unknown: 1600,
 } as const;
+
+/** resource -> method -> units (a resource not listed, or a method it does not list, costs YOUTUBE_UNIT_COSTS.unknown). */
+const COSTS_BY_RESOURCE: Record<string, Partial<Record<'GET' | 'POST' | 'PUT' | 'DELETE', number>>> = {
+  search: { GET: 100 },
+  videos: { GET: 1, POST: 1600, PUT: 50, DELETE: 50 },
+  thumbnails: { POST: 50 },
+  commentthreads: { GET: 1, POST: 50 },
+  comments: { GET: 1, POST: 50, PUT: 50, DELETE: 50 },
+  channels: { GET: 1, PUT: 50 },
+  channelsections: { GET: 1, POST: 50, PUT: 50, DELETE: 50 },
+  playlists: { GET: 1, POST: 50, PUT: 50, DELETE: 50 },
+  playlistitems: { GET: 1, POST: 50, PUT: 50, DELETE: 50 },
+  subscriptions: { GET: 1, POST: 50, DELETE: 50 },
+  activities: { GET: 1 },
+  videocategories: { GET: 1 },
+  i18nlanguages: { GET: 1 },
+  i18nregions: { GET: 1 },
+  members: { GET: 1 },
+  membershipslevels: { GET: 1 },
+  watermarks: { POST: 50 },
+};
 
 export function youtubeUnitsFor(rawUrl: string, method = 'GET'): number {
   let u: URL;
-  try { u = new URL(rawUrl); } catch { return YOUTUBE_UNIT_COSTS.write; }
-  const m = /\/youtube\/v3\/([a-zA-Z]+)/.exec(u.pathname);
+  try { u = new URL(rawUrl); } catch { return YOUTUBE_UNIT_COSTS.unknown; }
+  const m = /\/youtube\/v3\/([a-zA-Z0-9]+)(\/[^?]*)?/.exec(u.pathname);
   const resource = (m?.[1] ?? '').toLowerCase();
-  const verb = String(method || 'GET').toUpperCase();
-  if (resource === 'search') return YOUTUBE_UNIT_COSTS.search;
-  if (resource === 'videos' && verb === 'POST') return YOUTUBE_UNIT_COSTS.videoUpload;
-  if (verb === 'GET') return YOUTUBE_UNIT_COSTS.list;
-  return YOUTUBE_UNIT_COSTS.write;
+  const sub = (m?.[2] ?? '').toLowerCase();
+  const verb = String(method || 'GET').toUpperCase() as 'GET' | 'POST' | 'PUT' | 'DELETE';
+  if (resource === 'captions') {
+    if (verb === 'GET') return sub && sub !== '/' ? YOUTUBE_UNIT_COSTS.captionsDownload : YOUTUBE_UNIT_COSTS.captionsList;
+    if (verb === 'POST') return YOUTUBE_UNIT_COSTS.captionsInsert;
+    if (verb === 'PUT') return YOUTUBE_UNIT_COSTS.captionsUpdate;
+    if (verb === 'DELETE') return YOUTUBE_UNIT_COSTS.write;
+    return YOUTUBE_UNIT_COSTS.unknown;
+  }
+  // videos/rate, videos/reportAbuse (POST 50) and videos/getRating (GET 1): the sub-path, not videos.insert.
+  if (resource === 'videos' && sub && sub !== '/') return verb === 'GET' ? YOUTUBE_UNIT_COSTS.list : YOUTUBE_UNIT_COSTS.write;
+  const cost = COSTS_BY_RESOURCE[resource]?.[verb];
+  return typeof cost === 'number' ? cost : YOUTUBE_UNIT_COSTS.unknown;
 }
 
 /** YYYY-MM-DD in America/Los_Angeles (Google's quota day). */
@@ -77,14 +114,27 @@ export function pacificQuotaDate(now: Date = new Date()): string {
   return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
+/**
+ * G on 302ba0790 N7: an env value is used only when it is a real number inside [min, max]; an EMPTY string, whitespace
+ * or anything non-numeric is the default (Number('') is 0, which used to pass as "0").
+ */
 const num = (raw: string | undefined, dflt: number, min: number, max: number): number => {
-  const v = Number(raw);
+  if (typeof raw !== 'string' || raw.trim() === '' || !/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())) return dflt;
+  const v = Number(raw.trim());
   return Number.isFinite(v) && v >= min && v <= max ? v : dflt;
 };
 
+/** N7: the publishing reserve never goes below this fraction of the day (a misconfiguration cannot starve publishing). */
+export const YOUTUBE_PUBLISH_RESERVE_FLOOR = 0.3;
+
+/**
+ * G on 302ba0790 N8 (CT takes it to the owner): these limits are GLOBAL. The intelligence sub-cap is one budget shared
+ * by ALL tenants, and the daily total pools every Google project / API key behind the YouTube sources (the ledger keys
+ * on the Pacific day only). Per-tenant or per-project budgets are not implemented.
+ */
 export function youtubeQuotaLimits(env: Record<string, string | undefined> = process.env) {
   const daily = Math.floor(num(env.YOUTUBE_DAILY_QUOTA_UNITS, 10_000, 1, 10_000_000));
-  const publishFraction = num(env.YOUTUBE_PUBLISH_RESERVE_FRACTION, 0.5, 0, 1);
+  const publishFraction = num(env.YOUTUBE_PUBLISH_RESERVE_FRACTION, 0.5, YOUTUBE_PUBLISH_RESERVE_FLOOR, 1);
   const intelFraction = num(env.YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION, 0.2, 0, 1);
   const readPool = Math.floor(daily * (1 - publishFraction));
   return { daily, readPool, publishReserve: daily - readPool, intelligenceCap: Math.floor(readPool * intelFraction) };

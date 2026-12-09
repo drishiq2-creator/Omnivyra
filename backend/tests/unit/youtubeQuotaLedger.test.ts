@@ -2,7 +2,8 @@
  * WP-YT-LEDGER (step 0a): the YouTube Data API daily quota ledger and its guard on the external-API fetch path.
  * Two layers, labelled honestly:
  *   - LOCAL INTEGRATION: the real Lua debit against a real Redis-compatible server, when YT_LEDGER_TEST_REDIS_URL is
- *     set (run locally against a throwaway Memurai on its own port). Skipped otherwise — NOT run in CI.
+ *     set (locally: a throwaway Memurai on its own port; in CI: the redis:7-alpine service of
+ *     .github/workflows/youtube-quota-ledger.yml, which fails if these tests are skipped).
  *   - UNIT: the guard's behaviour in fetchWithRetry / the connection test, with a fake Redis (fixtures only).
  */
 import IORedis from 'ioredis';
@@ -42,6 +43,43 @@ describe('URL classification and unit costs (decided on the parsed URL, never a 
   it('the quota day is the Pacific date', () => {
     expect(pacificQuotaDate(new Date('2026-12-09T07:30:00Z'))).toBe('2026-12-08'); // 23:30 PST
     expect(pacificQuotaDate(new Date('2026-12-09T08:30:00Z'))).toBe('2026-12-09');
+  });
+  it('G tests: the quota day follows DAYLIGHT time too (PDT, UTC-7)', () => {
+    expect(pacificQuotaDate(new Date('2026-07-15T06:30:00Z'))).toBe('2026-07-14'); // 23:30 PDT
+    expect(pacificQuotaDate(new Date('2026-07-15T07:30:00Z'))).toBe('2026-07-15'); // 00:30 PDT
+    // the switch day: 2026-03-08 02:00 PST -> 03:00 PDT
+    expect(pacificQuotaDate(new Date('2026-03-09T06:59:00Z'))).toBe('2026-03-08');
+    expect(pacificQuotaDate(new Date('2026-03-09T07:00:00Z'))).toBe('2026-03-09');
+  });
+  it('G N6: captions costs (list 50, download 200, insert 400, update 450, delete 50); videos.insert 1600', () => {
+    const C = 'https://www.googleapis.com/youtube/v3/captions';
+    expect(youtubeUnitsFor(`${C}?part=snippet&videoId=v`, 'GET')).toBe(50);
+    expect(youtubeUnitsFor(`${C}/cap123?tfmt=srt`, 'GET')).toBe(200);
+    expect(youtubeUnitsFor(`${C}?part=snippet`, 'POST')).toBe(400);
+    expect(youtubeUnitsFor(`${C}?part=snippet`, 'PUT')).toBe(450);
+    expect(youtubeUnitsFor(`${C}?id=cap123`, 'DELETE')).toBe(50);
+    expect(youtubeUnitsFor('https://www.googleapis.com/youtube/v3/videos?part=snippet,status', 'POST')).toBe(1600);
+    expect(youtubeUnitsFor('https://www.googleapis.com/youtube/v3/videos/rate?id=v&rating=like', 'POST')).toBe(50);
+  });
+  it('CRITICAL G N6: an UNKNOWN resource / method / unparseable URL is charged the largest published cost (1600)', () => {
+    expect(youtubeUnitsFor('https://www.googleapis.com/youtube/v3/someNewResource', 'GET')).toBe(1600);
+    expect(youtubeUnitsFor('https://www.googleapis.com/youtube/v3/search', 'POST')).toBe(1600);
+    expect(youtubeUnitsFor('::not a url::', 'GET')).toBe(1600);
+  });
+  it('CRITICAL G N7: an empty / non-numeric env value is the default (Number("") is 0); the publishing reserve floor is 0.3', () => {
+    expect(youtubeQuotaLimits({ YOUTUBE_PUBLISH_RESERVE_FRACTION: '' })).toMatchObject({ publishReserve: 5_000 });
+    expect(youtubeQuotaLimits({ YOUTUBE_PUBLISH_RESERVE_FRACTION: '   ' })).toMatchObject({ publishReserve: 5_000 });
+    expect(youtubeQuotaLimits({ YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION: '' })).toMatchObject({ intelligenceCap: 1_000 });
+    expect(youtubeQuotaLimits({ YOUTUBE_DAILY_QUOTA_UNITS: 'ten thousand' })).toMatchObject({ daily: 10_000 });
+    expect(youtubeQuotaLimits({ YOUTUBE_PUBLISH_RESERVE_FRACTION: '0.1' })).toMatchObject({ publishReserve: 5_000 }); // below the floor -> default
+    expect(youtubeQuotaLimits({ YOUTUBE_PUBLISH_RESERVE_FRACTION: '0.3' })).toMatchObject({ publishReserve: 3_000 }); // at the floor
+  });
+  it('G N7: the four YouTube ledger variables are registered in config/env.schema.ts', () => {
+    const { envSchema } = require('../../../config/env.schema');
+    const shape = (envSchema as any)?.shape ?? (envSchema as any)?._def?.schema?.shape ?? {};
+    for (const k of ['YOUTUBE_DAILY_QUOTA_UNITS', 'YOUTUBE_PUBLISH_RESERVE_FRACTION', 'YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION', 'YOUTUBE_TREND_CACHE_TTL_MS']) {
+      expect(Object.keys(shape)).toContain(k);
+    }
   });
   it('recognises Google\'s quota refusal bodies', () => {
     expect(isYouTubeQuotaExceededBody('{"error":{"errors":[{"reason":"quotaExceeded"}]}}')).toBe(true);
