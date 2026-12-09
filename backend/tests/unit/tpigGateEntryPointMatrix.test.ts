@@ -254,6 +254,7 @@ describe('every token / social-account persistence caller is gated (keyed from t
 // be allow-listed here with its reason. A gate elsewhere in the same file exempts nothing.
 const USE_ALLOWLIST: Record<string, string> = {
   'backend/auth/tokenRefreshFlows.ts::refreshExpiringSocialAccountsForCompany>anon@560': 'token REFRESH - renewing access must always work',
+  'backend/auth/tokenRefreshCore.ts::doRefreshTwitterTokenLocked': 'token REFRESH - renewing access must always work (NB-2: X re-read inside the refresh lock)',
   'backend/auth/metaAuthService.ts::getSocialAccountAuthContext': 'Meta token read/refresh behind getValidAccessToken; every getValidAccessToken caller is gated (scanned)',
   'backend/services/tenantCredentialDisconnect.ts::disconnectSocialAccounts': 'DISCONNECT - removing access must always work',
   'backend/adapters/platformAdapter.ts::publishToPlatform': 'the publish adapter itself; every publishToPlatform caller is gated or internal-only (scanned)',

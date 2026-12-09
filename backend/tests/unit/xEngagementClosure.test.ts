@@ -323,3 +323,37 @@ describe('webhook-triggered ingest (x-webhook-ingest)', () => {
     expect(f).not.toHaveBeenCalled();
   });
 });
+
+// ── TPIG USE gate (CT G pre-check 2026-12-09): reading a tenant's X mentions/DMs is a use of its integration ──
+let mockTpigRefuse: string | null = null;
+const mockTpigCalls: Array<Record<string, unknown>> = [];
+jest.mock('../../services/tpig/integrationGate', () => ({
+  ...jest.requireActual('../../services/tpig/integrationGate'),
+  integrationUseDecision: jest.fn(async (req: Record<string, unknown>) => {
+    mockTpigCalls.push(req);
+    return mockTpigRefuse ? { use: false, code: 'TPIG_AGREEMENT_REQUIRED', reason: mockTpigRefuse } : { use: true };
+  }),
+}));
+
+describe('TPIG: X ingestion is a gated use of the tenant integration', () => {
+  beforeEach(() => { process.env.X_MENTIONS_INGEST_ENABLED = 'true'; mockTpigCalls.length = 0; mockGetToken.mockClear(); });
+  afterEach(() => { mockTpigRefuse = null; });
+
+  it('CRITICAL: a refused agreement skips the account: no token read, no X call, nothing written', async () => {
+    mockTpigRefuse = 'TPIG_AGREEMENT_REQUIRED:social:x:missing';
+    const f = xFetch({ '/mentions': { body: mentionsBody('777', ['11']) } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(mockGetToken).not.toHaveBeenCalled();
+    expect(f).not.toHaveBeenCalled();
+    expect(mockMessages).toHaveLength(0);
+    expect(s.skipped['TPIG_AGREEMENT_REQUIRED:social:x:missing']).toBe(s.accounts);
+  });
+
+  it('CONTROL: the gate is asked with the account OWN company and social:x; allowed -> ingestion runs', async () => {
+    const f = xFetch({ '/users/1001/mentions': { body: mentionsBody('777', ['11']) }, '/users/2002/mentions': { body: { data: [] } } });
+    const s = await ingestXEngagement({ fetchImpl: f as any });
+    expect(mockTpigCalls.map((c) => c.organizationId).sort()).toEqual(['co-a', 'co-b']);
+    expect(mockTpigCalls.every((c) => c.providerKey === 'social:x')).toBe(true);
+    expect(s.mentions).toBe(1);
+  });
+});

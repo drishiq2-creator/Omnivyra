@@ -33,6 +33,7 @@ import { resolveSource, resolveAuthor, resolveThread, insertMessage } from '../e
 import { providerErrorFromResponse, ProviderRequestError } from './providerRequestError';
 import { normaliseStoredScopes } from '../../auth/oauthScopePersistence';
 import { runJob } from '../jobRunner';
+import { integrationUseDecision, socialProviderKey } from '../tpig/integrationGate';
 
 export const X_API = 'https://api.x.com/2';
 export const X_PLATFORM = 'x';
@@ -99,6 +100,11 @@ export async function listXAccountsForIngestion(): Promise<XAccount[]> {
 
 /** A usable access token, refreshed when near expiry, or null with a skip reason. */
 async function accessTokenFor(account: XAccount): Promise<{ token: string } | { skip: string }> {
+  // TPIG USE gate (CT G pre-check 2026-12-09): reading a tenant's X mentions/DMs is a USE of its integration,
+  // gated like engagementIngestionService (company from the account's OWN row, never the caller). A refusal skips
+  // the account with the reason: no token read, no provider call, nothing written. Mode 'off' reads nothing.
+  const tpigUse = await integrationUseDecision({ organizationId: account.company_id, providerKey: socialProviderKey('x') ?? '' });
+  if (tpigUse.use === false) return { skip: tpigUse.reason };
   const t = await getToken(account.id);
   if (!t?.access_token) return { skip: 'no_token' };
   if (t.is_active === false) return { skip: 'needs_reauth' };

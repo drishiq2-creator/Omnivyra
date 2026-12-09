@@ -199,6 +199,14 @@ export async function setToken(socialAccountId: string, token: TokenObject): Pro
 }
 
 /**
+ * True for a social_accounts row scrubbed by a Meta data-deletion request (metaUserDataService):
+ * its platform_user_id is the non-reversible 'deleted-<hash>' marker. Such a row is never re-used.
+ */
+export function isDeletionScrubbedRow(row: { platform_user_id?: unknown } | null | undefined): boolean {
+  return typeof row?.platform_user_id === 'string' && row.platform_user_id.startsWith('deleted-');
+}
+
+/**
  * Dual-write: upsert a social_accounts row from the community-ai connector flow.
  * Call this after saveToken() so connecting once covers both publishing and engagement.
  * Non-fatal — errors are logged but do not throw.
@@ -231,7 +239,7 @@ export async function dualWriteSocialAccount(opts: {
     let existing: { id: string } | null = null;
     {
       const strict = ownedDbTable('social_accounts')
-        .select('id')
+        .select('id, platform_user_id')
         .eq('user_id', userId)
         .eq('company_id', companyId)
         .eq('platform', platform);
@@ -248,7 +256,8 @@ export async function dualWriteSocialAccount(opts: {
         );
         return;
       }
-      existing = data ? { id: data.id } : null;
+      // A row scrubbed by a Meta data-deletion request is a deletion record, never re-used (see below).
+      existing = data && !isDeletionScrubbedRow(data) ? { id: data.id } : null;
     }
 
     // Relaxed fallback: same tenant + platform but DIFFERENT platform_user_id.
@@ -265,7 +274,7 @@ export async function dualWriteSocialAccount(opts: {
     // re-activates the row on every reconnect.
     if (!existing && platformUserId) {
       const relaxed = await ownedDbTable('social_accounts')
-        .select('id')
+        .select('id, platform_user_id')
         .eq('user_id', userId)
         .eq('company_id', companyId)
         .eq('platform', platform)
@@ -285,7 +294,11 @@ export async function dualWriteSocialAccount(opts: {
         );
         return;
       }
-      if (relaxed.data?.id) {
+      // CT (2026-12-09): the scrub of a Meta data-deletion request UPDATES the row, so it is the most
+      // recently updated one and this fallback would pick it on the next connect, re-activating the
+      // deletion record in place (new token, name, platform_user_id over the marker). A fresh connect
+      // gets a fresh row instead.
+      if (relaxed.data?.id && !isDeletionScrubbedRow(relaxed.data)) {
         existing = { id: relaxed.data.id };
       }
     }
