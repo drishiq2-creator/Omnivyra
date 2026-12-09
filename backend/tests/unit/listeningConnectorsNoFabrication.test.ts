@@ -71,8 +71,10 @@ describe('PL-212: no listening connector fabricates posts', () => {
     expect(mockPredictive).not.toHaveBeenCalled();
     expect(mockWriteSignal).not.toHaveBeenCalled();
     expect(mockDeduct).not.toHaveBeenCalled();
-    const final = updates.find((u) => u.status === 'FAILED' || u.status === 'COMPLETED' || u.status === 'COMPLETED_WITH_WARNINGS');
-    expect(final?.status).toBe('FAILED');
-    expect(JSON.stringify(updates)).toMatch(/LISTENING_CONNECTOR_NOT_IMPLEMENTED/);
+    // The FINAL status update (G NB: assert on its own fields, not on the whole update log).
+    const final = updates.filter((u) => 'completed_at' in u).pop();
+    expect(final).toMatchObject({ status: 'FAILED', progress_stage: 'FINISHED', confidence_index: null });
+    expect(final!.error).toMatch(/^facebook: LISTENING_CONNECTOR_NOT_IMPLEMENTED/);
+    expect(final!.error).toMatch(/linkedin: LISTENING_CONNECTOR_NOT_IMPLEMENTED/);
   });
 });

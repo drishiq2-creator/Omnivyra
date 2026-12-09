@@ -3,7 +3,7 @@ import { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { supabase } from '../../../backend/db/supabaseClient';
 import { getPlatformsWithTokensForOrg } from '../../../backend/services/platformTokenService';
-import { getPublicListeningPlatforms } from '../../../backend/services/postDiscoveryConnectors';
+import { getPublicListeningPlatforms, isListeningPlatformImplemented } from '../../../backend/services/postDiscoveryConnectors';
 import { getCanonicalProfile as getProfile } from '@/backend/services/context/canonicalProfileAdapter';
 
 type ExternalApiRow = {
@@ -24,7 +24,9 @@ type AssignmentRow = {
 type ListeningPlatform = {
   id: string;
   label: string;
-  availability: 'connected' | 'public';
+  /** PL-212 NB-3: 'connected_not_listenable' = an account is connected, but lead listening has no implemented
+   *  connector for it (a lead job there would be refused). Never offered as a listening source. */
+  availability: 'connected' | 'public' | 'connected_not_listenable';
   recommended?: boolean;
   recommendation_reason?: string | null;
 };
@@ -436,6 +438,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     for (const platform of connectedPlatforms) {
       const normalized = String(platform ?? '').trim().toLowerCase();
       if (!normalized) continue;
+      // PL-212 NB-3: a connected account is a listening source only if its connector is implemented
+      // (consistent with getPublicListeningPlatforms() and the 422 refusal in /api/leads/job/create).
+      if (!isListeningPlatformImplemented(normalized)) {
+        platformMap.set(normalized, {
+          id: normalized,
+          label: getPlatformLabel(normalized),
+          availability: 'connected_not_listenable',
+          recommended: false,
+          recommendation_reason: null,
+        });
+        continue;
+      }
       const recommendation = getPlatformRecommendation(normalized, profileText);
       platformMap.set(normalized, {
         id: normalized,
@@ -464,7 +478,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         return left.recommended ? -1 : 1;
       }
       if (left.availability !== right.availability) {
-        return left.availability === 'connected' ? -1 : 1;
+        const rank = (a: string) => (a === 'connected' ? 0 : a === 'public' ? 1 : 2); // not-listenable last
+        return rank(left.availability) - rank(right.availability);
       }
       return left.label.localeCompare(right.label);
     });

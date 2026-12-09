@@ -375,7 +375,10 @@ export async function processLeadJobV1(jobId: string): Promise<void> {
       status: finalStatus,
       total_found: totalFound,
       total_qualified: totalQualified,
-      confidence_index,
+      // PL-212 NB-4: a FAILED job has no confidence to report (was 10, which read as a weak-but-real result).
+      confidence_index: finalStatus === 'FAILED' ? null : confidence_index,
+      // PL-212 NB-5: a FAILED job ends at the terminal stage the crash path uses, not stuck at SCANNING.
+      ...(finalStatus === 'FAILED' ? { progress_stage: 'FINISHED' } : {}),
       completed_at: new Date().toISOString(),
       // PL-212: the per-platform failures were collected but never recorded, so a FAILED job said nothing about
       // why (e.g. LISTENING_CONNECTOR_NOT_IMPLEMENTED). Recorded in the existing `error` column; null when none.
