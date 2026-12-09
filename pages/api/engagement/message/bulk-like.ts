@@ -97,7 +97,11 @@ async function likeMessage(
     return refused('PLACEHOLDER_TARGET', 'Demo seed row: no real platform target to like.');
   }
 
-  const result = await executeAction(
+  // G pass (b) round 2 item 2: a THROW from the executor is never a bare 500 that drops the other outcomes. Nothing
+  // proves it happened before the provider call, so it is 'unconfirmed' (never offered as a retry).
+  let result: Awaited<ReturnType<typeof executeAction>>;
+  try {
+   result = await executeAction(
     {
       id: crypto.randomUUID(),
       tenant_id: organizationId,
@@ -112,7 +116,11 @@ async function likeMessage(
     },
     true,
     { source: 'bulk', persist: true, auto_insert: true }
-  );
+   );
+  } catch (err) {
+    console.error('[engagement/message/bulk-like] executor threw', err instanceof Error ? err.name : 'unknown');
+    return { message_id: messageId, outcome: 'unconfirmed', status: null, code: LIKE_UNCONFIRMED_CODE, reason: LIKE_UNCONFIRMED_MESSAGE, retryable: false };
+  }
 
   const verdict = classifyLikeExecution(result);
   if (verdict === 'unconfirmed') {
@@ -151,8 +159,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     });
     if (!roleGate) return;
 
-    // Client ids (strings only, de-duplicated, in the client's order). `requested` is exactly these.
-    const clientIds = (v: unknown): string[] => (Array.isArray(v) ? [...new Set(v.filter((x): x is string => typeof x === 'string' && x.length > 0))] : []);
+    // Client ids, de-duplicated, in the client's order. `requested` = the number of DISTINCT ids the client sent
+    // (a repeated id gets one outcome). G pass (b) round 2 item 3: a non-string / empty id is a bad request (400),
+    // never silently dropped.
+    for (const key of ['message_ids', 'thread_ids'] as const) {
+      const v = (body as Record<string, unknown>)[key];
+      if (v !== undefined && (!Array.isArray(v) || v.some((x) => typeof x !== 'string' || x.length === 0))) {
+        return res.status(400).json({ error: `${key} must be an array of non-empty string ids`, code: 'INVALID_IDS' });
+      }
+    }
+    const clientIds = (v: unknown): string[] => (Array.isArray(v) ? [...new Set(v as string[])] : []);
     const requestedMessageIds = clientIds(body.message_ids);
     const requestedThreadIds = requestedMessageIds.length > 0 ? [] : clientIds(body.thread_ids);
     if (requestedMessageIds.length === 0 && requestedThreadIds.length === 0) {

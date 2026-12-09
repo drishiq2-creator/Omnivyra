@@ -313,6 +313,26 @@ describe('/api/social/comments', () => {
     expect(mockGetComments).not.toHaveBeenCalled();
   });
 
+  it('G (b) round 2 item 4: not connected -> 409, integration refused -> 403; the raw service error is never echoed', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'No access token for social account (internal detail)', failure: 'config' }) as any);
+    const a = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(a.status).toBe(409);
+    expect(a.body).toMatchObject({ success: false, code: 'ACCOUNT_NOT_CONNECTED' });
+    expect(JSON.stringify(a.body)).not.toContain('internal detail');
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'AGREEMENT_NOT_IN_FORCE', failure: 'integration_refused' }) as any);
+    const b = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(b.status).toBe(403);
+    expect(b.body).toMatchObject({ success: false, code: 'INTEGRATION_NOT_PERMITTED' });
+    expect(JSON.stringify(b.body)).not.toContain('AGREEMENT_NOT_IN_FORCE');
+  });
+
+  it('G (b) round 2 item 4 (PL-219): the stored-comments read fails -> 503, never 200 success with []', async () => {
+    mockGetComments.mockImplementationOnce(async () => { throw new Error('post_comments read failed'); });
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(r.status).toBe(503);
+    expect(r.body).toMatchObject({ success: false, code: 'COMMENTS_READ_FAILED' });
+  });
+
   it('G (b) item 8: a failed (platform, postId, accountId) lookup is 503, not 400 "provide scheduled_post_id"', async () => {
     failTable('scheduled_posts', 'select');
     const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', platform: 'linkedin', postId: 'pp-a', accountId: 'sa-a' } });

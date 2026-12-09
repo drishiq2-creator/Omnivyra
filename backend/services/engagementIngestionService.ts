@@ -693,6 +693,8 @@ export type IngestFailureKind =
   | 'not_found'       // endpoint/resource absent — no credential will fix this
   | 'refresh_deferred' // D2: the cycle's refresh budget was spent; refresh tried next cycle
   | 'timeout'         // D2b: the provider did not answer within the request timeout
+  | 'integration_refused' // TPIG: the tenant's integration agreement refused this use (nothing read or sent)
+  | 'not_published'   // the post has no platform_post_id yet (nothing to read)
   | 'provider';       // any other provider or persistence failure
 
 export type IngestCommentsResult = {
@@ -853,7 +855,7 @@ export async function ingestComments(
   }
   const platformPostId = post.platform_post_id;
   if (!platformPostId) {
-    return { success: false, ingested: 0, error: 'Post not yet published (no platform_post_id)' };
+    return { success: false, ingested: 0, error: 'Post not yet published (no platform_post_id)', failure: 'not_published' };
   }
   // TPIG (Phase B, WS-C) USE gate, UNCONDITIONAL for every caller (polling processor, scheduler batch, LinkedIn
   // workspace, /api/social/comments): the company is derived server-side from the post's OWN social account
@@ -864,7 +866,7 @@ export async function ingestComments(
     providerKey: socialProviderKey(post.platform),
     resolveOrganizationId: () => resolvePublishingOrganization({ socialAccountId: post.social_account_id || null }),
   });
-  if (tpigUse.use === false) return { success: false, ingested: 0, error: tpigUse.reason };
+  if (tpigUse.use === false) return { success: false, ingested: 0, error: tpigUse.reason, failure: 'integration_refused' };
   let token = await getToken(post.social_account_id);
   if (!token?.access_token) {
     return { success: false, ingested: 0, error: 'No access token for social account', failure: 'config' };
@@ -1237,11 +1239,18 @@ export async function ingestCommunityChannel(
 /**
  * Return comments from DB for a scheduled post (after ingestion).
  */
+/**
+ * Stored comments for a post. THROWS on a read failure (PL-219, G pass b round 2 item 4): it answered [] and the
+ * route reported 200 success with no comments.
+ */
+export class CommentsReadError extends Error {
+  constructor() { super('post_comments read failed'); this.name = 'CommentsReadError'; }
+}
 export async function getCommentsForScheduledPost(scheduled_post_id: string): Promise<any[]> {
   const { data, error } = await ownedDbTable('post_comments')
     .select('*')
     .eq('scheduled_post_id', scheduled_post_id)
     .order('platform_created_at', { ascending: true });
-  if (error) return [];
+  if (error) throw new CommentsReadError();
   return data ?? [];
 }

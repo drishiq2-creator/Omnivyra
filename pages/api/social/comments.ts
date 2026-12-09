@@ -48,6 +48,22 @@ async function authorizeSocialAccount(
   return null;
 }
 
+/** Round 2 item 4: an ingest failure kind -> HTTP status + stable code + fixed text (never the raw error). */
+function commentFetchFailure(failure: string | undefined): { status: number; code: string; message: string } {
+  switch (failure) {
+    case 'config':
+    case 'needs_reauth':
+    case 'auth':
+      return { status: 409, code: 'ACCOUNT_NOT_CONNECTED', message: 'The social account needs to be reconnected before comments can be fetched.' };
+    case 'integration_refused':
+      return { status: 403, code: 'INTEGRATION_NOT_PERMITTED', message: 'This integration is not enabled for your company.' };
+    case 'not_published':
+      return { status: 409, code: 'POST_NOT_PUBLISHED', message: 'The post has not been published yet.' };
+    default:
+      return { status: 502, code: 'COMMENT_FETCH_FAILED', message: 'Comments could not be fetched from the platform. Please try again later.' };
+  }
+}
+
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -102,17 +118,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       const ingestResult = await ingestComments(resolvedScheduledPostId);
       if (!ingestResult.success) {
         // G pass (b) item 8: a failed fetch is not success (it answered success:true with the old stored list).
-        // Nothing was fetched from the platform; the reason is returned, never a fresh-looking list.
-        return res.status(502).json({
-          success: false,
-          platform,
-          action: 'fetch',
-          code: 'COMMENT_FETCH_FAILED',
-          error: ingestResult.error ?? 'Comments could not be fetched from the platform.',
-          ingested: 0,
-        });
+        // Round 2 item 4: the answer is a CODE + fixed text (the raw service / provider error is never echoed), and
+        // a not-connected account or an integration refusal is not a provider failure.
+        const f = commentFetchFailure(ingestResult.failure);
+        return res.status(f.status).json({ success: false, platform, action: 'fetch', code: f.code, error: f.message, ingested: 0 });
       }
-      const comments = await getCommentsForScheduledPost(resolvedScheduledPostId);
+      let comments: unknown[];
+      try {
+        comments = await getCommentsForScheduledPost(resolvedScheduledPostId);
+      } catch {
+        // PL-219: a failed read of the stored comments is 503, never 200 with [].
+        return res.status(503).json({ success: false, platform, action: 'fetch', code: 'COMMENTS_READ_FAILED', error: 'Stored comments could not be read. Please try again.' });
+      }
       return res.status(200).json({
         success: true,
         platform,
@@ -142,8 +159,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     return res.status(400).json({ error: `Unsupported action: ${action}` });
   } catch (error: any) {
-    console.error('Comment management error:', error);
-    return res.status(500).json({ error: error.message, success: false });
+    console.error('Comment management error:', error?.name ?? 'Error');
+    return res.status(500).json({ error: 'Comment request failed.', code: 'COMMENT_REQUEST_FAILED', success: false });
   }
 }
 

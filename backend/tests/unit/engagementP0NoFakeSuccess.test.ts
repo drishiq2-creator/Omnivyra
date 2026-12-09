@@ -12,6 +12,13 @@ let mockMessages: Row[] = [];
 let mockThreads: Row[] = [];
 /** Tables whose next read answers an error (G pass b B-1: a read failure is never "not found"). */
 let mockReadFails = new Set<string>();
+/** G (b) round 2 item 5: fail ONLY the n-th read of one table (1-based), not the whole table. */
+let mockFailNthRead: { table: string; n: number } | null = null;
+const mockReadCounts: Record<string, number> = {};
+const mockReadFailsNow = (table: string): boolean => {
+  mockReadCounts[table] = (mockReadCounts[table] ?? 0) + 1;
+  return mockReadFails.has(table) || (!!mockFailNthRead && mockFailNthRead.table === table && mockFailNthRead.n === mockReadCounts[table]);
+};
 
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 jest.mock('../../services/userContextService', () => ({
@@ -36,12 +43,12 @@ jest.mock('../../db/supabaseClient', () => {
       in: (k: string, v: unknown[]) => { filters[`in:${k}`] = v; return b; },
       upsert: async () => ({ error: null }),
       maybeSingle: async () => {
-        if (mockReadFails.has(table)) return { data: null, error: { message: 'read failed' } };
+        if (mockReadFailsNow(table)) return { data: null, error: { message: 'read failed' } };
         const rows = table === 'engagement_messages' ? mockMessages : mockThreads;
         return { data: rows.find((r) => r.id === filters.id) ?? null, error: null };
       },
       then: (ok: any, ko: any) => {
-        if (mockReadFails.has(table)) return Promise.resolve({ data: null, error: { message: 'read failed' } }).then(ok, ko);
+        if (mockReadFailsNow(table)) return Promise.resolve({ data: null, error: { message: 'read failed' } }).then(ok, ko);
         let data: Row[] = [];
         if (table === 'engagement_messages') data = mockMessages.filter((m) => (!filters['in:id'] || filters['in:id'].includes(m.id)) && (!filters['in:thread_id'] || filters['in:thread_id'].includes(m.thread_id)));
         if (table === 'engagement_threads') data = mockThreads.filter((t) => !filters['in:id'] || filters['in:id'].includes(t.id));
@@ -75,6 +82,8 @@ beforeEach(() => {
   mockMessages = [];
   mockThreads = [];
   mockReadFails = new Set();
+  mockFailNthRead = null;
+  for (const k of Object.keys(mockReadCounts)) delete mockReadCounts[k];
 });
 const seed = (...rows: Row[]) => { mockMessages = rows; mockThreads = rows.map((r) => ({ id: r.thread_id, organization_id: 'org-1' })); };
 
@@ -172,7 +181,7 @@ describe('G b B-1: bulk-like never reports a fake result', () => {
     expect(r.body.results.slice(20).map((o: Row) => o.code)).toEqual(['NOT_IN_BATCH', 'NOT_IN_BATCH']);
     expect(r.body).toMatchObject({ success: false, liked: 1 });
   });
-  it('CONTROL: thread mode likes the latest message of each found thread and names the thread', async () => {
+  it('thread mode likes the latest message of each found thread and names the thread (red at the base: new thread_id field)', async () => {
     seed(msg('m1', 'linkedin'));
     mockExec.mockResolvedValue({ ok: true, status: 'executed', platform_id: 'urn:li:like:1' });
     const r = await call(bulkLike, { organization_id: 'org-1', thread_ids: ['t-m1'] });
@@ -207,5 +216,76 @@ describe('G b item 9: /api/engagement/like uses the same contract', () => {
     const ok = await call(likeOne, likeBody);
     expect(ok.status).toBe(200);
     expect(ok.body).toMatchObject({ success: true, status: 'executed' });
+  });
+});
+
+// ── G pass (b) round 2 (2026-12-09) ──
+describe('G (b) round 2: one classifier, no lost outcomes, no silent drops, single-read failures', () => {
+  it('item 1: a result shape the old classifier did not know is UNCONFIRMED, never failed (fail-closed)', async () => {
+    seed(msg('m1', 'linkedin'));
+    mockExec.mockResolvedValue({ ok: false, status: 'something_new' });
+    const r = await call(bulkLike, { organization_id: 'org-1', message_ids: ['m1'] });
+    expect(r.body.results[0]).toMatchObject({ outcome: 'unconfirmed', retryable: false });
+  });
+  it('item 1 CONTROL: a pre-provider refusal (status failed, no provider id) is failed', async () => {
+    seed(msg('m1', 'linkedin'));
+    mockExec.mockResolvedValue({ ok: false, status: 'failed', error: 'PLATFORM_NOT_CONNECTED' });
+    const r = await call(bulkLike, { organization_id: 'org-1', message_ids: ['m1'] });
+    expect(r.body.results[0]).toMatchObject({ outcome: 'failed' });
+  });
+  it('CRITICAL item 2: an executor THROW on one item -> that item unconfirmed; the confirmed like is kept; 200, not 500', async () => {
+    seed(msg('m1', 'linkedin'), msg('m2', 'linkedin'));
+    mockExec.mockResolvedValueOnce({ ok: true, status: 'executed', platform_id: 'urn:li:like:1' }).mockRejectedValueOnce(new Error('socket hang up'));
+    const r = await call(bulkLike, { organization_id: 'org-1', message_ids: ['m1', 'm2'] });
+    expect(r.status).toBe(200);
+    expect(r.body.results).toEqual([
+      expect.objectContaining({ message_id: 'm1', outcome: 'liked' }),
+      expect.objectContaining({ message_id: 'm2', outcome: 'unconfirmed', retryable: false }),
+    ]);
+    expect(r.body).toMatchObject({ success: false, liked: 1, unconfirmed: 1 });
+  });
+  it('item 3: a non-string or empty id is a 400 (never silently dropped); nothing executed', async () => {
+    seed(msg('m1', 'linkedin'));
+    for (const bad of [['m1', 42], ['m1', ''], 'm1']) {
+      const r = await call(bulkLike, { organization_id: 'org-1', message_ids: bad });
+      expect(r.status).toBe(400);
+      expect(r.body).toMatchObject({ code: 'INVALID_IDS' });
+    }
+    expect(mockExec).not.toHaveBeenCalled();
+  });
+  it('item 3: requested = DISTINCT ids sent (a repeated id gets one outcome)', async () => {
+    seed(msg('m1', 'linkedin'));
+    mockExec.mockResolvedValue({ ok: true, status: 'executed', platform_id: 'urn:li:like:1' });
+    const r = await call(bulkLike, { organization_id: 'org-1', message_ids: ['m1', 'm1'] });
+    expect(r.body).toMatchObject({ requested: 1, liked: 1, success: true });
+    expect(mockExec).toHaveBeenCalledTimes(1);
+  });
+  it('CRITICAL item 5: the playbook read alone fails -> 503, nothing executed', async () => {
+    seed(msg('m1', 'linkedin'));
+    const { listPlaybooks } = require('../../services/playbooks/playbookService');
+    (listPlaybooks as jest.Mock).mockRejectedValueOnce(new Error('read failed'));
+    const r = await call(bulkLike, { organization_id: 'org-1', message_ids: ['m1'] });
+    expect(r.status).toBe(503);
+    expect(mockExec).not.toHaveBeenCalled();
+  });
+  it('CRITICAL item 5: ONLY the full-row prefetch fails (the id lookup succeeded) -> 503, nothing executed', async () => {
+    seed(msg('m1', 'linkedin'));
+    mockFailNthRead = { table: 'engagement_messages', n: 2 };
+    const r = await call(bulkLike, { organization_id: 'org-1', message_ids: ['m1'] });
+    expect(r.status).toBe(503);
+    expect(mockExec).not.toHaveBeenCalled();
+  });
+  it('CRITICAL item 5: like.ts — ONLY the thread read fails -> 503 (not 403), nothing executed', async () => {
+    seed(msg('m7', 'linkedin'));
+    mockFailNthRead = { table: 'engagement_threads', n: 1 };
+    const r = await call(likeOne, { organization_id: 'org-1', message_id: 'm7', platform: 'linkedin' });
+    expect(r.status).toBe(503);
+    expect(mockExec).not.toHaveBeenCalled();
+  });
+  it('item 5: a found thread with no message -> refused NO_MESSAGE (named), not success', async () => {
+    mockThreads = [{ id: 't-empty', organization_id: 'org-1' }];
+    const r = await call(bulkLike, { organization_id: 'org-1', thread_ids: ['t-empty'] });
+    expect(r.body).toMatchObject({ success: false, liked: 0, requested: 1 });
+    expect(r.body.results).toEqual([expect.objectContaining({ thread_id: 't-empty', message_id: null, outcome: 'refused', code: 'NO_MESSAGE' })]);
   });
 });

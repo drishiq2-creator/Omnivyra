@@ -8,6 +8,8 @@
  *                'pending'). NEVER offered as a retry (a retry could apply the action twice / hide a lost response).
  *   failed       a definite pre-send refusal or a provider refusal: nothing was applied.
  */
+import { classifyResultCertainty } from '../communityAiPersistedStatus';
+
 export type LikeExecutionClass = 'liked' | 'unconfirmed' | 'failed';
 
 type ResultLike = {
@@ -18,23 +20,19 @@ type ResultLike = {
   response?: unknown;
 };
 
-const OUTCOME_UNKNOWN = 'OUTCOME_UNKNOWN';
-
+/**
+ * G pass (b) round 2 item 1: no second classifier. This maps THE send-certainty classification
+ * (communityAiPersistedStatus.classifyResultCertainty) onto the three like outcomes:
+ *   confirmed_sent     -> liked
+ *   confirmed_not_sent -> failed
+ *   everything else    -> unconfirmed (sent_unconfirmed, outcome_unknown, in_flight): never offered as a retry.
+ * The previous own classifier fell through to 'failed' for any shape it did not know (fail-open).
+ */
 export function classifyLikeExecution(result: ResultLike | null | undefined): LikeExecutionClass {
-  if (!result) return 'unconfirmed'; // the call returned nothing: nothing proves it was not sent
-  if (result.ok === true && result.status === 'executed') return 'liked';
-  const response = (result.response && typeof result.response === 'object' ? result.response : {}) as Record<string, unknown>;
-  const errorCode = typeof result.error === 'object' && result.error ? (result.error as { code?: unknown }).code : result.error;
-  if (
-    result.status === 'sent_unverified'
-    || result.status === 'dispatched'
-    || result.status === 'pending'
-    || result.reason === OUTCOME_UNKNOWN
-    || errorCode === OUTCOME_UNKNOWN
-    || response.outcome_unknown === true
-    || response.provider_call_started === true
-  ) return 'unconfirmed';
-  return 'failed';
+  const certainty = classifyResultCertainty(result as Parameters<typeof classifyResultCertainty>[0]);
+  if (certainty === 'confirmed_sent') return 'liked';
+  if (certainty === 'confirmed_not_sent') return 'failed';
+  return 'unconfirmed';
 }
 
 /** Human / machine text for an unconfirmed like. */
