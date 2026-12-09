@@ -50,7 +50,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, isTestPath, repoRoot, scannedSourceCount, SOURCE_GLOBS, sqlCode, sqlFilesMatching } from '../helpers/sourcePopulation';
+import { filesMatching, isTestPath, repoRoot, scannedSourceCount, SOURCE_GLOBS, sqlCallMatches, sqlCode, sqlFilesMatching } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();   // one git rev-parse for this file (the helper itself resolves the root per call)
 
@@ -116,16 +116,21 @@ const invitationCreatedAt: Finder = where((t) => re(INVITATIONS).test(t) && t.in
 const RPCS = NAMES.filter((n) => !/^salesnav_account_/.test(n));
 const RPC_ALT = RPCS.join('|');
 const KW = ['SELECT', 'PERFORM', 'FROM', 'CALL'].map(ci).join('|');
-const SQL_CALL = `((${KW})[ \t]+|\\([ \t]*)(public\\.)?(${RPC_ALT})[ \t]*\\(`;
+// `public[ \t]*\.[ \t]*`: in the lexed view a quoted name public."f"( reads as `public. f (` (quotes blanked)
+const SQL_CALL = `((${KW})[ \t]+|\\([ \t]*)(public[ \t]*\\.[ \t]*)?(${RPC_ALT})[ \t]*\\(`;
+/** Does this SQL text CALL one of the RPCs? The shared helper's UNION count (raw + lexed runnable text; monotone). */
+const callsRpc = (sql: string) => sqlCallMatches(sql, new RegExp(SQL_CALL, 'g')).length > 0;
 /**
  * Migration SQL files that CALL one of the RPCs: candidates are the .sql files naming any RPC (one migrations-only git
- * grep), decided on sqlCode(text) - comments and single-quoted literals (RAISE / NOTICE message texts) blanked,
- * dollar-quoted bodies kept as code - so a message or comment that merely NAMES an RPC is not a call (G, TPIG 100).
+ * grep), decided by sqlCallMatches - comments and NEVER-EXECUTED literals (RAISE / NOTICE message texts, COMMENT ON,
+ * look-ups) blanked, dollar-quoted bodies AND runnable literal text (EXECUTE '...', a pg_cron job, LANGUAGE sql AS
+ * '...') kept as code - so a message or comment that merely NAMES an RPC is not a call, while a call written inside
+ * runnable text is (G, TPIG 100 / 100h).
  * `fresh`: a semantically identical candidate pattern with a different cache key (a planted untracked file is seen).
  */
 const sqlCallers = (o: { extraFiles?: readonly string[]; fresh?: boolean } = {}) =>
   sqlFilesMatching(o.fresh ? `(${RPC_ALT})` : RPC_ALT, { extraFiles: o.extraFiles })
-    .filter((rel) => new RegExp(SQL_CALL).test(sqlCode(fs.readFileSync(path.resolve(ROOT, rel), 'utf8'))));
+    .filter((rel) => callsRpc(fs.readFileSync(path.resolve(ROOT, rel), 'utf8')));
 const MIGRATION_080 = 'supabase/migrations/20270316000080_salesnav_account_invitations_and_usage_grants.sql';
 const ROLLBACK_080 = 'supabase/migrations/rollbacks/salesnav_account_invitations_and_usage_grants_rollback.sql';
 
@@ -204,7 +209,7 @@ describe('SN B2 caller population (080)', () => {
     // 080 itself defines, grants and drops them by name: the call-form pattern does not mistake those for calls
     const own = fs.readFileSync(path.join(ROOT, MIGRATION_080), 'utf8');
     expect(own).toMatch(/CREATE FUNCTION public\.redeem_salesnav_account_invitation\(/);
-    expect(new RegExp(SQL_CALL).test(sqlCode(own))).toBe(false);
+    expect(callsRpc(own)).toBe(false);
   });
 
   describe('failing controls', () => {
@@ -309,10 +314,20 @@ describe('SN B2 caller population (080)', () => {
       const [sAbs, sRel] = write('star_call.sql', "SELECT (public.create_salesnav_account_invitation(NULL, NULL, NULL, 'rpa', now())).*;\n");
       // RED: on the RAW text the call-form pattern DOES fire on the names-only file (the bug G found)
       expect(new RegExp(SQL_CALL).test(fs.readFileSync(nAbs, 'utf8'))).toBe(true);
-      // GREEN: decided on sqlCode, it is not a call; the $$ body call and the (f(...)).* form still are
+      // GREEN: decided on sqlCode / sqlCallMatches, it is not a call; the $$ body call and the (f(...)).* form still are
       expect(new RegExp(SQL_CALL).test(sqlCode(fs.readFileSync(nAbs, 'utf8')))).toBe(false);
-      const found = sqlCallers({ extraFiles: [nAbs, cAbs, sAbs] });
-      expect(found).toEqual([cRel, sRel].sort());
+      expect(callsRpc(fs.readFileSync(nAbs, 'utf8'))).toBe(false);
+      // G-100 A-1 / 100h B-1: a call written INSIDE runnable text (EXECUTE, a pg_cron job, a quoted schema-qualified
+      // name, a comment before "(" in ||-split dynamic SQL) IS a call
+      const [rAbs, rRel] = write('runnable_text_calls.sql', [
+        `DO $d$ BEGIN EXECUTE 'SELECT * FROM public."consent_salesnav_usage_grant"(''' || a || ''')'; END $d$;`,
+        '',
+      ].join('\n'));
+      const [jAbs, jRel] = write('cron_call.sql', "SELECT cron.schedule('j', '* * * * *', '-- nightly\nSELECT public.revoke_salesnav_usage_grants/**/(NULL)');\n");
+      expect(callsRpc(fs.readFileSync(rAbs, 'utf8'))).toBe(true);
+      expect(callsRpc(fs.readFileSync(jAbs, 'utf8'))).toBe(true);
+      const found = sqlCallers({ extraFiles: [nAbs, cAbs, sAbs, rAbs, jAbs] });
+      expect(found).toEqual([cRel, sRel, rRel, jRel].sort());
       expect(found).not.toContain(nRel);
       // the names-only file still NAMES the RPCs (the name pin sees it): only the call decision changed
       expect(sqlFilesMatching(RPC_ALT, { extraFiles: [nAbs] })).toContain(nRel);
