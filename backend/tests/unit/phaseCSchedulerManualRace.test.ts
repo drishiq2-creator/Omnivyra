@@ -70,7 +70,7 @@ let onSchedulerExecute: (() => Promise<void>) | null = null;
 // How the (spied) executor ends. 'executed' performs the REAL executor's
 // terminal persist (persist:true): status executed + lease cleared, only while
 // opts.lease_guard still matches the row (persistExecutionResult's CAS).
-type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error' | 'persist_error_before_send' | 'persisted_unknown' | 'refused';
+type ExecutorEnd = 'executed' | 'throw_after_send' | 'throw_before_send' | 'dedup' | 'persist_error' | 'persist_error_before_send' | 'persisted_unknown' | 'refused' | 'credentials_unavailable';
 let executorEnd: ExecutorEnd = 'executed';
 const leaseGuardsSeen: Array<{ source: string; guard: any }> = [];
 jest.mock('../../services/communityAiActionExecutor', () => ({
@@ -79,6 +79,11 @@ jest.mock('../../services/communityAiActionExecutor', () => ({
     leaseGuardsSeen.push({ source: opts?.source, guard: opts?.lease_guard ?? null });
     if (opts?.source === 'scheduler' && onSchedulerExecute) { const f = onSchedulerExecute; onSchedulerExecute = null; await f(); }
     if (executorEnd === 'throw_before_send') throw new Error('gate read failed');
+    if (executorEnd === 'credentials_unavailable') {
+      // Round 3 B-2: the REAL runtime's pre-send 'credentials' throw (PreSendUnavailableError, code CREDENTIALS_UNAVAILABLE).
+      const { PreSendUnavailableError } = jest.requireActual('../../services/communityAiActionExecutorRuntime');
+      throw new PreSendUnavailableError('credentials', null, 'the platform connection could not be checked');
+    }
     // A gate refusal (nothing sent) whose terminal write then failed: the real executor's persist_error shape.
     if (executorEnd === 'persist_error_before_send') return { ok: false, status: 'failed', error: 'STATE_MISMATCH', response: { persist_error: 'STATE_MISMATCH' } };
     if (opts?.send_boundary) opts.send_boundary.reached = true;
@@ -417,5 +422,37 @@ describe('review F-7: scheduler send-boundary honesty and tick accounting', () =
     executorEnd = 'executed';
     await tick();
     expect(db.actions[0].status).toBe('executed');
+  });
+});
+
+// ── G pass (a) round 3 B-2 (2026-12-09): a token that cannot be READ defers; it is never "Platform not connected" ──
+describe('round 3 B-2: the scheduler defers on an unreadable token, never fails or notifies', () => {
+  const { getToken } = require('../../services/platformTokenService');
+  const { notifyCommunityAi } = require('../../services/communityAiNotificationService');
+  beforeEach(() => {
+    db.actions = [{ ...row(), execution_mode: 'api' }];
+    (notifyCommunityAi as jest.Mock).mockClear();
+  });
+  afterEach(() => { (getToken as jest.Mock).mockImplementation(async () => null); });
+
+  it('CRITICAL: getToken THROWS (expired token + unreadable OAuth config) -> not failed, no notification, lease released, not run', async () => {
+    (getToken as jest.Mock).mockImplementation(async () => { const e = new Error('expired'); e.name = 'TokenTemporarilyUnavailableError'; throw e; });
+    await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    expect(runs).toEqual([]);
+    expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: null });
+    expect(notifyCommunityAi).not.toHaveBeenCalled();
+  });
+  it('CRITICAL: the executor throws the credentials pre-send gate -> released WITHOUT counting toward exhaustion', async () => {
+    (getToken as jest.Mock).mockImplementation(async () => ({ access_token: 'tok' }));
+    executorEnd = 'credentials_unavailable';
+    for (let i = 0; i < 7; i += 1) await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    expect(db.actions[0]).toMatchObject({ status: 'approved', dispatch_lease_id: null });
+    expect(db.actions[0].execution_result?.scheduler_pre_send_failures).toBeUndefined();
+    expect(notifyCommunityAi).not.toHaveBeenCalled();
+  });
+  it('CONTROL: a genuine "no token" (null) is still Platform not connected (final failed)', async () => {
+    (getToken as jest.Mock).mockImplementation(async () => null);
+    await runCommunityAiScheduler(new Date('2026-11-28T00:00:00Z'));
+    expect(db.actions[0].status).toBe('failed');
   });
 });

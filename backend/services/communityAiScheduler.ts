@@ -301,8 +301,14 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       let tokenRow: { access_token?: string | null } | null = null;
       try {
         tokenRow = await getToken(action.tenant_id, action.organization_id, (action.platform || '').toString().trim().toLowerCase());
-      } catch {
-        tokenRow = null;
+      } catch (tokenErr) {
+        // G pass (a) round 3 B-2: the token could not be READ (unreadable OAuth config with an expired token, or a read
+        // error). That is not "Platform not connected" (a final failure + notification): nothing was sent, so DEFER -
+        // release our lease, no terminal write, no notification, no browser fallback; the next tick retries.
+        notStarted += 1;
+        console.warn('COMMUNITY_AI_SCHEDULER_CREDENTIALS_DEFERRED', action.id, tokenErr instanceof Error ? tokenErr.name : 'unknown');
+        await releaseLeaseIfOurs(ownedDbTable, leaseRef);
+        continue;
       }
       if (!tokenRow?.access_token) {
         await refuse(failure('Platform not connected'), { event: true, notify: true });
@@ -364,6 +370,15 @@ export const runCommunityAiScheduler = async (now = new Date()): Promise<Schedul
       const disposition = postExecuteDisposition({ threw: true, error: execErr, sendBoundaryReached: sendBoundary.reached });
       if (disposition.kind === 'quarantine') {
         await quarantineAsUnknown(disposition.evidence);
+        continue;
+      }
+      // Round 3 B-2: the 'credentials' pre-send gate (token could not be read) is a DEFERRAL, never counted toward the
+      // exhaustion below (a config outage must not turn scheduled work into failures): release and retry next tick.
+      if ((execErr as { name?: unknown; code?: unknown } | null)?.name === 'PreSendUnavailableError'
+          && (execErr as { code?: unknown }).code === 'CREDENTIALS_UNAVAILABLE') {
+        notStarted += 1;
+        console.warn('COMMUNITY_AI_SCHEDULER_CREDENTIALS_DEFERRED', action.id, 'executor');
+        await releaseLeaseIfOurs(ownedDbTable, leaseRef);
         continue;
       }
       // Provably pre-send. Review F-7(d): recorded on the row and bounded, so a

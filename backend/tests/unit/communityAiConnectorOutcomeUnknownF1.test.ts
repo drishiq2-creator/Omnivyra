@@ -201,3 +201,33 @@ describe('F-1: real Facebook and YouTube connectors', () => {
     expect(refused.response?.api_error).toBe('forbidden');
   });
 });
+
+// ── G pass (a) round 3 B-2: a token that cannot be READ is the pre-send 'credentials' gate (no fallback, no call) ──
+describe('round 3 B-2: real executor, the token store cannot answer', () => {
+  const { getToken } = require('../../services/platformTokenService');
+  afterEach(() => { (getToken as jest.Mock).mockImplementation(async () => ({ access_token: 'test-token' })); });
+
+  it('CRITICAL: api mode + getToken throws -> CREDENTIALS_UNAVAILABLE (non-terminal blocked), NO browser fallback, no provider call', async () => {
+    scriptFetch([]);
+    (getToken as jest.Mock).mockImplementation(async () => { const e = new Error('expired'); e.name = 'TokenTemporarilyUnavailableError'; throw e; });
+    const result: any = await run(linkedinReply());
+    expect(result).toMatchObject({ ok: false, status: 'blocked', reason: 'CREDENTIALS_UNAVAILABLE' });
+    expect(result.response?.pre_send_unavailable).toBe('credentials');
+    expect(result.response?.fallback_from).toBeUndefined();
+    expect(result.status).not.toBe('dispatched');
+    expect(calls).toEqual([]);
+  });
+  it('CRITICAL: NO declared mode + getToken throws -> CREDENTIALS_UNAVAILABLE, never re-routed to browser', async () => {
+    scriptFetch([]);
+    (getToken as jest.Mock).mockImplementation(async () => { throw new Error('read failed'); });
+    const result: any = await run({ ...linkedinReply(), execution_mode: null });
+    expect(result).toMatchObject({ ok: false, status: 'blocked', reason: 'CREDENTIALS_UNAVAILABLE' });
+    expect(result.status).not.toBe('dispatched');
+  });
+  it('CONTROL: a genuine "no token" (null) in api mode is still PLATFORM_NOT_CONNECTED', async () => {
+    scriptFetch([]);
+    (getToken as jest.Mock).mockImplementation(async () => null);
+    const result: any = await run({ ...linkedinReply() });
+    expect(JSON.stringify(result)).toContain('PLATFORM_NOT_CONNECTED');
+  });
+});

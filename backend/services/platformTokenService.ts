@@ -18,6 +18,20 @@ import { ownedDbTable } from '../db/writeOwner';
 import { supabase } from '../db/supabaseClient';
 import { getToken as getTokenFromStore, isTokenExpiringSoon } from '../auth/tokenStore';
 import { refreshPlatformToken } from '../auth/tokenRefresh';
+import { PlatformOAuthConfigUnreadableError } from './platformOauthConfigService';
+
+/**
+ * G pass (a) round 3 B-2: the token is EXPIRED and could not be refreshed because the app's OAuth config could not be
+ * read. Says nothing about the account: callers DEFER (release, retry later), never "not connected" / failed /
+ * browser fallback.
+ */
+export class TokenTemporarilyUnavailableError extends Error {
+  readonly code = 'TOKEN_TEMPORARILY_UNAVAILABLE';
+  constructor(platform: string) {
+    super(`${platform} token temporarily unavailable (OAuth config unreadable)`);
+    this.name = 'TokenTemporarilyUnavailableError';
+  }
+}
 import { normalizePlatform } from '../constants/platforms';
 import { communityProviderKey, integrationUseDecision } from './tpig/integrationGate';
 
@@ -163,7 +177,18 @@ export const getToken = async (
   if (!tokenObj?.access_token) return null;
 
   if (isTokenExpiringSoon(tokenObj, 5)) {
-    const refreshed = await refreshPlatformToken(normalized, accountId, tokenObj);
+    let refreshed: Awaited<ReturnType<typeof refreshPlatformToken>> = null;
+    try {
+      refreshed = await refreshPlatformToken(normalized, accountId, tokenObj);
+    } catch (err) {
+      // G pass (a) round 3 B-2: since round 2 the refresh rethrows an unreadable OAuth config (it never parks). Here
+      // that must not become "not connected": a still-unexpired token is used as before (the parent behaviour); an
+      // EXPIRED one is temporarily unavailable (callers defer). Any other error propagates (callers defer on a throw).
+      if (!(err instanceof PlatformOAuthConfigUnreadableError)) throw err;
+      const expiresMs = tokenObj.expires_at ? Date.parse(String(tokenObj.expires_at)) : NaN;
+      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) throw new TokenTemporarilyUnavailableError(normalized);
+      console.warn('[platformTokenService] refresh skipped: OAuth config unreadable; using the unexpired token', { platform: normalized });
+    }
     if (refreshed?.access_token) {
       tokenObj = refreshed;
     }
