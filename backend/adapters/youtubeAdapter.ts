@@ -149,34 +149,152 @@ export function extractExistingYouTubeVideoId(mediaUrl: string): string | null {
   return id.length > 0 ? id : null;
 }
 
-async function downloadRemoteVideo(videoUrl: string): Promise<{
-  buffer: Buffer;
-  contentType: string;
-  contentLength: number;
-}> {
-  if (!/^https?:\/\//i.test(videoUrl)) {
-    throw new Error('YouTube upload expects an HTTP(S) video URL');
+/**
+ * A publish failure whose outcome this adapter KNOWS, returned as-is by
+ * publishToYouTube (no status-based reclassification).
+ *
+ * `delivery: 'not_sent'` is set only when no YouTube video can exist: the
+ * failure happened before the upload's final byte was sent. A resumable upload
+ * creates the video only when its last chunk completes.
+ */
+class YouTubePublishStepError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly retryable: boolean,
+    readonly delivery?: 'not_sent',
+  ) {
+    super(message);
+    this.name = 'YouTubePublishStepError';
   }
+}
 
-  // HARDEN-005: videoUrl is user-controlled media — block internal targets first.
-  const { assertUrlSafe } = await import('../../lib/security/safeFetch');
-  await assertUrlSafe(videoUrl);
-  const response = await axios.get<ArrayBuffer>(videoUrl, {
-    responseType: 'arraybuffer',
-    maxContentLength: 1024 * 1024 * 1024,
-    maxBodyLength: 1024 * 1024 * 1024,
-  });
+/**
+ * Upload tuning. The chunk size must be a multiple of 256 KiB (YouTube's
+ * resumable-upload rule for every chunk but the last). The byte cap is the
+ * limit the old fully-buffered download used; streaming lifts the memory reason
+ * for it, but raising it is a product decision, not part of this change.
+ * Exported mutable so tests can shorten retry delays. Production code never
+ * writes it.
+ */
+export const youtubeUploadTuning = {
+  chunkBytes: 8 * 1024 * 1024,
+  maxVideoBytes: 1024 * 1024 * 1024,
+  /** Delays before re-querying an interrupted chunk; its length is the retry count. */
+  retryDelaysMs: [1000, 3000, 9000] as number[],
+};
 
-  const buffer = Buffer.from(response.data);
-  const rawContentType = response.headers['content-type'];
+type MediaStream = AsyncIterable<Buffer | Uint8Array | string> & { destroy?: (e?: Error) => void };
+
+/**
+ * Open the video for reading WITHOUT buffering it. Every failure here happens
+ * before any YouTube request, so it is a definite `not_sent`.
+ */
+async function openRemoteVideo(videoUrl: string): Promise<{ stream: MediaStream; contentType: string }> {
+  if (!/^https?:\/\//i.test(videoUrl)) {
+    throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', 'YouTube upload expects an HTTP(S) video URL', false, 'not_sent');
+  }
+  try {
+    // HARDEN-005: videoUrl is user-controlled media — block internal targets first.
+    const { assertUrlSafe } = await import('../../lib/security/safeFetch');
+    await assertUrlSafe(videoUrl);
+  } catch (error: any) {
+    throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', `Video URL refused: ${error?.message || 'unsafe URL'}`, false, 'not_sent');
+  }
+  let response: any;
+  try {
+    response = await axios.get(videoUrl, { responseType: 'stream', maxContentLength: youtubeUploadTuning.maxVideoBytes });
+  } catch (error: any) {
+    // The status is the MEDIA host's, not YouTube's: it must not be read as a
+    // YouTube 401/403/429 by the status classification below.
+    const status = error?.response?.status;
+    throw new YouTubePublishStepError(
+      'YOUTUBE_MEDIA_FETCH_FAILED',
+      `Could not download the video${status ? ` (HTTP ${status})` : ''}: ${error?.message || 'download failed'}`,
+      true,
+      'not_sent',
+    );
+  }
+  const declared = Number(response?.headers?.['content-length']);
+  if (Number.isFinite(declared) && declared > youtubeUploadTuning.maxVideoBytes) {
+    response.data?.destroy?.();
+    throw new YouTubePublishStepError('YOUTUBE_MEDIA_TOO_LARGE', `Video is ${declared} bytes; the limit is ${youtubeUploadTuning.maxVideoBytes}`, false, 'not_sent');
+  }
+  const rawContentType = response?.headers?.['content-type'];
   return {
-    buffer,
-    contentType: typeof rawContentType === 'string' && rawContentType
-      ? rawContentType
-      : 'application/octet-stream',
-    contentLength: buffer.byteLength,
+    stream: response.data as MediaStream,
+    contentType: typeof rawContentType === 'string' && rawContentType ? rawContentType : 'application/octet-stream',
   };
 }
+
+/**
+ * Cut a byte stream into fixed-size chunks, flagging the last one. Holds at
+ * most two chunks: a full chunk is only yielded once more data proves it is
+ * not the last (the last chunk must carry the total size in Content-Range).
+ * Stream errors propagate; nothing final has been sent when they do.
+ */
+export async function* fixedSizeChunks(
+  source: AsyncIterable<Buffer | Uint8Array | string>,
+  chunkBytes: number,
+  maxBytes: number,
+): AsyncGenerator<{ data: Buffer; last: boolean }> {
+  let parts: Buffer[] = [];
+  let partsLen = 0;
+  let pending: Buffer | null = null;
+  let total = 0;
+  try {
+    for await (const piece of source) {
+      let b = Buffer.isBuffer(piece) ? piece : Buffer.from(piece as any);
+      total += b.length;
+      if (total > maxBytes) {
+        throw new YouTubePublishStepError('YOUTUBE_MEDIA_TOO_LARGE', `Video exceeds the ${maxBytes}-byte limit`, false, 'not_sent');
+      }
+      while (b.length > 0) {
+        const take = Math.min(chunkBytes - partsLen, b.length);
+        parts.push(b.subarray(0, take));
+        partsLen += take;
+        b = b.subarray(take);
+        if (partsLen === chunkBytes) {
+          if (pending) yield { data: pending, last: false };
+          pending = Buffer.concat(parts, partsLen);
+          parts = [];
+          partsLen = 0;
+        }
+      }
+    }
+  } catch (error: any) {
+    if (error instanceof YouTubePublishStepError) throw error;
+    // The media download broke. The final chunk has not been sent (it is only
+    // yielded after the stream ends), so no video exists.
+    throw new YouTubePublishStepError(
+      'YOUTUBE_MEDIA_FETCH_FAILED',
+      `The video download failed part-way: ${String(error?.message || error).slice(0, 200)}`,
+      true,
+      'not_sent',
+    );
+  }
+  const tail = partsLen > 0 ? Buffer.concat(parts, partsLen) : null;
+  if (pending && tail) {
+    yield { data: pending, last: false };
+    yield { data: tail, last: true };
+  } else if (pending) {
+    yield { data: pending, last: true };
+  } else if (tail) {
+    yield { data: tail, last: true };
+  } else {
+    throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', 'The video file is empty', false, 'not_sent');
+  }
+}
+
+/** Bytes YouTube confirms it holds, from a 308 `Range: bytes=0-N` header (absent = none). */
+export function confirmedBytesFrom308(headers: Record<string, unknown> | undefined): number | null {
+  const raw = headers?.range ?? headers?.Range;
+  if (raw === undefined || raw === null || raw === '') return 0;
+  const m = /^bytes=0-(\d+)$/.exec(String(raw).trim());
+  return m ? Number(m[1]) + 1 : null;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * Upload video file to YouTube
@@ -229,8 +347,163 @@ async function uploadVideoToYouTube(
   categoryId: string = '22',
   privacyStatus: YouTubeVisibility = 'public',
 ): Promise<string> {
-  const { buffer, contentType, contentLength } = await downloadRemoteVideo(videoUrl);
+  const { stream, contentType } = await openRemoteVideo(videoUrl);
+  try {
+    return await uploadOpenedVideo(stream, contentType, title, description, tags, token, categoryId, privacyStatus);
+  } finally {
+    // Stop the download if the upload ended early (refusal, interruption).
+    try { stream.destroy?.(); } catch { /* already closed */ }
+  }
+}
 
+/** YouTube statuses publishToYouTube maps to a definite (no-video) code. */
+const DEFINITE_YOUTUBE_STATUSES = new Set([400, 401, 403, 429]);
+
+/**
+ * Send one chunk of a resumable upload, resuming on 308 and querying the
+ * session after an interruption. Returns the video id when YouTube reports
+ * the upload complete, or null when YouTube holds the whole chunk and more
+ * chunks follow.
+ *
+ * Outcome rules:
+ *  - The video exists only once the LAST chunk completes. A failure on any
+ *    earlier chunk is definite: `not_sent`.
+ *  - After an interrupted request (network error, 408, 5xx) the session is
+ *    queried (`Content-Range: bytes * /total`) BEFORE anything is re-sent. So
+ *    a final chunk that YouTube in fact completed is collected as a success,
+ *    never uploaded twice.
+ *  - A final chunk whose outcome cannot be established is
+ *    YOUTUBE_UPLOAD_OUTCOME_UNKNOWN: ambiguous in publishOutcome, never re-sent.
+ */
+async function sendUploadChunk(
+  uploadUrl: string,
+  token: Token,
+  contentType: string,
+  data: Buffer,
+  start: number,
+  last: boolean,
+): Promise<string | null> {
+  const end = start + data.length; // exclusive
+  const total = last ? String(end) : '*';
+  const delays = youtubeUploadTuning.retryDelaysMs;
+  let confirmed = start;
+  let failures = 0;
+  let needQuery = false;
+
+  const interrupted = (why: string) => (last
+    ? new YouTubePublishStepError(
+      'YOUTUBE_UPLOAD_OUTCOME_UNKNOWN',
+      `The final part of the YouTube upload was interrupted (${why}) and YouTube did not confirm the result. The video may exist; it is not uploaded again automatically.`,
+      false,
+    )
+    : new YouTubePublishStepError(
+      'YOUTUBE_UPLOAD_INTERRUPTED',
+      `The YouTube upload was interrupted before it completed (${why}). No video was created.`,
+      true,
+      'not_sent',
+    ));
+  const backOff = async (why: string) => {
+    if (failures >= delays.length) throw interrupted(why);
+    await sleep(delays[failures]);
+    failures += 1;
+  };
+
+  while (true) {
+    let response: any = null;
+    try {
+      // ssrf-ok: uploadUrl returned by the YouTube resumable-upload API (trusted platform response)
+      response = needQuery
+        ? await axios.put(uploadUrl, Buffer.alloc(0), {
+          headers: {
+            Authorization: `Bearer ${token.access_token}`,
+            'Content-Length': '0',
+            'Content-Range': `bytes */${total}`,
+          },
+          validateStatus: () => true,
+        })
+        : await axios.put(uploadUrl, data.subarray(confirmed - start), {
+          headers: {
+            Authorization: `Bearer ${token.access_token}`,
+            'Content-Length': String(end - confirmed),
+            'Content-Type': contentType,
+            'Content-Range': `bytes ${confirmed}-${end - 1}/${total}`,
+          },
+          maxContentLength: Infinity,
+          maxBodyLength: Infinity,
+          validateStatus: () => true,
+        });
+    } catch (error: any) {
+      // Transport failure: the request may or may not have reached YouTube.
+      await backOff(`network error: ${String(error?.message || error).slice(0, 120)}`);
+      needQuery = true;
+      continue;
+    }
+
+    const status = Number(response?.status);
+    if (status === 408 || status >= 500) {
+      await backOff(`HTTP ${status}`);
+      needQuery = true;
+      continue;
+    }
+    if (status === 200 || status === 201) {
+      const id = response?.data?.id;
+      if (typeof id === 'string' && id) return id;
+      throw new YouTubePublishStepError(
+        'YOUTUBE_UPLOAD_OUTCOME_UNKNOWN',
+        'YouTube reported the upload complete but returned no video id. The video may exist; it is not uploaded again automatically.',
+        false,
+      );
+    }
+    if (status === 308) {
+      // 308 = the upload is NOT complete, so no video exists yet.
+      const held = confirmedBytesFrom308(response?.headers);
+      if (held === null || held < start || held > end) {
+        throw new YouTubePublishStepError(
+          'YOUTUBE_UPLOAD_INTERRUPTED',
+          `YouTube reported an upload position (${String(response?.headers?.range ?? 'none')}) this upload cannot resume from. No video was created.`,
+          true,
+          'not_sent',
+        );
+      }
+      if (held === end && !last) return null;
+      if (!needQuery && held <= confirmed) await backOff('no upload progress');
+      confirmed = held;
+      needQuery = false;
+      if (held === end) {
+        // The final chunk is fully held yet YouTube still says incomplete (308):
+        // no video exists, and there is nothing left to send.
+        throw new YouTubePublishStepError(
+          'YOUTUBE_UPLOAD_INTERRUPTED',
+          'YouTube received every byte but did not complete the upload. No video was created.',
+          true,
+          'not_sent',
+        );
+      }
+      continue;
+    }
+    // A readable refusal. A mapped status keeps its own (definite) code.
+    if (DEFINITE_YOUTUBE_STATUSES.has(status) || last) {
+      throw youTubeResponseError(response, 'YouTube upload failed');
+    }
+    throw new YouTubePublishStepError(
+      'YOUTUBE_UPLOAD_INTERRUPTED',
+      `YouTube refused part of the upload (HTTP ${status}). No video was created.`,
+      true,
+      'not_sent',
+    );
+  }
+}
+
+async function uploadOpenedVideo(
+  stream: MediaStream,
+  contentType: string,
+  title: string,
+  description: string,
+  tags: string[],
+  token: Token,
+  categoryId: string,
+  privacyStatus: YouTubeVisibility,
+): Promise<string> {
   const videoMetadata = {
     snippet: {
       title,
@@ -257,67 +530,33 @@ async function uploadVideoToYouTube(
       headers: {
         Authorization: `Bearer ${token.access_token}`,
         'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Length': String(contentLength),
+        // No X-Upload-Content-Length: the size is only known once the stream
+        // ends, and the final chunk's Content-Range carries it.
         'X-Upload-Content-Type': contentType,
       },
       validateStatus: () => true,
     }
   );
 
-  const uploadUrl = initiateResponse.headers.location as string | undefined;
+  const uploadUrl = initiateResponse.headers?.location as string | undefined;
   if (!uploadUrl) {
     throw youTubeResponseError(initiateResponse, 'Failed to initialize YouTube upload session');
   }
 
-  // ssrf-ok: uploadUrl returned by the YouTube resumable-upload API (trusted platform response)
-  const uploadResponse = await axios.put(uploadUrl, buffer, {
-    headers: {
-      Authorization: `Bearer ${token.access_token}`,
-      'Content-Length': String(contentLength),
-      'Content-Type': contentType,
-    },
-    maxContentLength: Infinity,
-    maxBodyLength: Infinity,
-    validateStatus: () => true,
-  });
-
-  if (uploadResponse.status < 200 || uploadResponse.status >= 300 || !uploadResponse.data?.id) {
-    throw youTubeResponseError(uploadResponse, 'YouTube upload failed');
+  // Stream the file in fixed-size chunks; at most two chunks are in memory.
+  let offset = 0;
+  for await (const chunk of fixedSizeChunks(stream, youtubeUploadTuning.chunkBytes, youtubeUploadTuning.maxVideoBytes)) {
+    const videoId = await sendUploadChunk(uploadUrl, token, contentType, chunk.data, offset, chunk.last);
+    if (videoId) return videoId;
+    if (chunk.last) break;
+    offset += chunk.data.length;
   }
-
-  return String(uploadResponse.data.id);
-}
-
-/**
- * Alternative: Create YouTube post/video using existing video URL
- * (If video is already uploaded to YouTube)
- */
-async function createYouTubeVideoFromUrl(
-  videoId: string,
-  title: string,
-  description: string,
-  token: Token
-): Promise<{ id: string }> {
-  // If video is already on YouTube, we just update metadata
-  const apiUrl = `https://www.googleapis.com/youtube/v3/videos`;
-  
-  const response = await axios.put(apiUrl, {
-    id: videoId,
-    snippet: {
-      title: title,
-      description: description,
-    },
-  }, {
-    headers: {
-      Authorization: `Bearer ${token.access_token}`,
-      'Content-Type': 'application/json',
-    },
-    params: {
-      part: 'snippet',
-    },
-  });
-
-  return response.data;
+  // Unreachable: the last chunk either returns an id or throws.
+  throw new YouTubePublishStepError(
+    'YOUTUBE_UPLOAD_OUTCOME_UNKNOWN',
+    'The YouTube upload ended without a result. The video may exist; it is not uploaded again automatically.',
+    false,
+  );
 }
 
 /**
@@ -413,61 +652,23 @@ export async function publishToYouTube(
     // Per-video visibility from the user's choice (falls back to 'public').
     const privacyStatus: YouTubeVisibility = resolveYouTubeVisibility(post.youtube_privacy);
 
-    // Video metadata
-    const videoMetadata = {
-      snippet: {
-        title: videoTitle,
-        description: description.substring(0, 5000), // YouTube max 5000 chars
-        tags: tags.slice(0, 50), // YouTube max 50 tags
-        categoryId,
-        defaultLanguage: 'en',
-      },
-      status: {
-        privacyStatus,
-        selfDeclaredMadeForKids: false,
-      },
-    };
-
-    // For now, we'll create a simplified upload flow
-    // In production, implement full resumable upload protocol for video files
-    // This requires:
-    // 1. Download video from URL (if URL provided)
-    // 2. Upload video in chunks using resumable upload
-    // 3. Create video resource with metadata
-
-    // Simplified approach: If video is already on YouTube (by URL/id), just update metadata
     const videoUrl = post.media_urls[0];
-    // Only a genuine YouTube watch URL means "already on YouTube" — see
-    // extractExistingYouTubeVideoId for what a bare `v=` match cost.
-    const existingVideoId = extractExistingYouTubeVideoId(videoUrl);
-
-    if (existingVideoId) {
-      // Video already exists on YouTube, just update metadata
-      
-      const updateUrl = 'https://www.googleapis.com/youtube/v3/videos';
-      await axios.put(updateUrl, {
-        id: existingVideoId,
-        snippet: videoMetadata.snippet,
-        status: videoMetadata.status,
-      }, {
-        headers: {
-          Authorization: `Bearer ${token.access_token}`,
-          'Content-Type': 'application/json',
-        },
-        params: {
-          part: 'snippet,status',
-        },
-      });
-
-      const postUrl = `https://www.youtube.com/watch?v=${existingVideoId}`;
-      
-      console.log(`✅ YouTube video metadata updated: ${postUrl}`);
-      
+    // YT-3: a link to a video that is ALREADY on YouTube is refused, before any
+    // request. This used to PUT the post's title, description and privacy over
+    // that existing video (silently rewriting a live video, possibly flipping it
+    // public or private) and report the rewrite as a NEW publish with the old
+    // video's id. Omnivyra publishes new videos only; owner decision (via CT-38,
+    // 2026-12-09): refuse, with no "update existing video" result.
+    // Only a genuine YouTube watch URL counts — see extractExistingYouTubeVideoId.
+    if (extractExistingYouTubeVideoId(videoUrl)) {
       return {
-        success: true,
-        platform_post_id: existingVideoId,
-        post_url: postUrl,
-        published_at: new Date(),
+        success: false,
+        error: {
+          code: 'YOUTUBE_EXISTING_VIDEO_REFUSED',
+          message: 'This post links to a video that is already on YouTube. Omnivyra uploads new videos only and does not change existing ones. Attach the video file instead.',
+          retryable: false,
+          delivery: 'not_sent',
+        },
       };
     }
 
@@ -497,6 +698,20 @@ export async function publishToYouTube(
       published_at: new Date(),
     };
   } catch (error: any) {
+    // A step that already knows its outcome (media fetch, interrupted or
+    // unconfirmed upload) is returned as-is, never reclassified by status.
+    if (error instanceof YouTubePublishStepError) {
+      console.error('YouTube publish step failed:', error.code, error.message);
+      return {
+        success: false,
+        error: {
+          code: error.code,
+          message: error.message,
+          retryable: error.retryable,
+          ...(error.delivery ? { delivery: error.delivery } : {}),
+        },
+      };
+    }
     console.error('YouTube API error:', error.response?.data || error.message);
 
     // Handle specific YouTube API errors
