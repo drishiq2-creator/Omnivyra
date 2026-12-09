@@ -538,6 +538,6 @@ describe('D7 F-5 / PL-165 - a closed import gate is worded by its reason, not as
     closedGateReason = 'tenant_flag:flag_disabled';
     const res = await call();
     expect(res._status).toBe(404);
-    expect(res._json.error).toBe('Prospect import is not enabled.');
+    expect(res._json.error).toBe('Target import is not enabled.');
   });
 });
