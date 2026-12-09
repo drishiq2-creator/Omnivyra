@@ -727,7 +727,7 @@ export function useSocialPlatforms() {
                   )}
                 </div>
               )}
-              {!oauthConfigured && !p.connected && isSuperAdmin && (
+              {!oauthConfigured && !p.connected && isSuperAdmin && !p.oauth_config_unreadable && (
                 <div className="mt-0.5 text-xs text-gray-400">
                   Add credentials in Super Admin → Platform Config
                 </div>
@@ -836,7 +836,8 @@ export function useSocialPlatforms() {
               </button>
             ) : oauthConfigured && !authPath ? (
               <span className="text-xs text-gray-400">Coming soon</span>
-            ) : isSuperAdmin ? (
+            ) : isSuperAdmin && !p.oauth_config_unreadable ? (
+              // G (a) round 3 N4: no "Configure" lock while the config merely could not be READ.
               <span className="inline-flex items-center gap-1 text-xs text-gray-400">
                 <Lock className="h-3.5 w-3.5" /> Configure
               </span>

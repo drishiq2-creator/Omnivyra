@@ -292,6 +292,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           platform,
           credentials_ok,
           credentials_unreadable,
+          credentials_detail: credentials_unreadable ? 'The OAuth configuration could not be read right now; try again.' : null,
           credentials_source,
           token_ok: true,
           token_detail: account_name
@@ -305,14 +306,30 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
       let tokenForValidation = tokenObj;
       if (platform === 'x' || platform === 'twitter') {
-        const refreshResult = await refreshTwitterTokenIfNeeded({
-          account_id: accountId,
-          access_token: tokenObj.access_token,
-          refresh_token: tokenObj.refresh_token ?? null,
-          token_expires_at: tokenObj.expires_at ?? null,
-        });
+        // G (a) round 3 N4: a near-expiry X refresh can THROW (unreadable OAuth config): answered as "could not be
+        // checked", never thrown out of the handler.
+        let refreshResult: Awaited<ReturnType<typeof refreshTwitterTokenIfNeeded>>;
+        try {
+          refreshResult = await refreshTwitterTokenIfNeeded({
+            account_id: accountId,
+            access_token: tokenObj.access_token,
+            refresh_token: tokenObj.refresh_token ?? null,
+            token_expires_at: tokenObj.expires_at ?? null,
+          });
+        } catch {
+          refreshResult = { status: 'refresh_failed', parkable: false };
+          token_ok = null;
+          token_detail = 'The token could not be checked right now (the OAuth configuration could not be read); try again.';
+          live_check_supported = true;
+        }
 
-        if (refreshResult.status === 'requires_reconnect') {
+        if (refreshResult.status === 'refresh_failed' && refreshResult.parkable === false) {
+          if (token_ok !== null) {
+            token_ok = null;
+            token_detail = 'The token refresh state could not be confirmed right now; try again.';
+            live_check_supported = true;
+          }
+        } else if (refreshResult.status === 'requires_reconnect') {
           token_ok = false;
           // Pull the persisted error reason so the admin sees the X error
           // class (e.g. invalid_grant) instead of a generic message.
@@ -346,6 +363,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
       if (token_ok === false && (token_detail === 'Reconnect required' || token_detail === 'refresh_failed')) {
         // Expired X tokens without a usable refresh token cannot be validated.
+      } else if (token_ok === null && live_check_supported && token_detail) {
+        // Round 3 N4: the refresh state could not be checked: no live test with a possibly stale token.
       } else {
         const result = await testToken(platform, tokenForValidation.access_token);
         token_ok = result.ok;
@@ -374,6 +393,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     platform,
     credentials_ok,
     credentials_unreadable,
+    // Round 3 N4: on EVERY branch (not only the no-account one).
+    credentials_detail: credentials_unreadable ? 'The OAuth configuration could not be read right now; try again.' : null,
     credentials_source,
     token_ok,
     token_detail,

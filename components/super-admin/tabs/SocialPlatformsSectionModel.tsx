@@ -53,6 +53,8 @@ export type AnalyticsProviderConfigSummary = {
 
 export type PlatformCheckResult = {
   credentials_ok: boolean;
+  /** G (a) round 3 N4: the OAuth config could not be read (not "missing"). */
+  credentials_unreadable?: boolean;
   credentials_source?: 'platform_config' | 'env' | null;
   token_ok: boolean | null;
   token_detail: string | null;
@@ -187,6 +189,15 @@ export function getPlatformStatus(
       icon: AlertCircle,
       label: 'Configured - not verified',
       title: 'Credentials are saved, but no live verification has been run yet.',
+    };
+  }
+
+  if (!checkResult.credentials_ok && checkResult.credentials_unreadable) {
+    return {
+      tone: 'warning',
+      icon: AlertCircle,
+      label: 'Could not be read',
+      title: 'The OAuth configuration could not be read right now. Nothing is known to be wrong with it; try again.',
     };
   }
 

@@ -42,6 +42,8 @@ const COMPANY_B = 'company-b';
 const ACCOUNTS = [
   { id: 'acct-a', company_id: COMPANY_A, platform: 'linkedin', account_name: 'Company A Page', username: 'a', is_active: true, platform_user_id: 'li-a', updated_at: '2026-01-01T00:00:00Z' },
   { id: 'acct-b', company_id: COMPANY_B, platform: 'linkedin', account_name: 'Company B Page', username: 'b', is_active: true, platform_user_id: 'li-b', updated_at: '2026-08-01T00:00:00Z' },
+  // G (a) round 3 N4: an X account for Company A (only X queries select it).
+  { id: 'acct-a-x', company_id: COMPANY_A, platform: 'x', account_name: 'Company A X', username: 'ax', is_active: true, platform_user_id: '1001', updated_at: '2026-01-01T00:00:00Z' },
 ];
 const MEMBERSHIP: Record<string, string[]> = {
   [MEMBER_A]: [COMPANY_A],
@@ -319,5 +321,24 @@ describe('NB-2: an unreadable OAuth config is "could not be read", never "not co
   it('CONTROL: a readable config is not flagged unreadable', async () => {
     const res = await verify(MEMBER_A, 'linkedin');
     expect(res.body).toMatchObject({ credentials_ok: true, credentials_unreadable: false });
+  });
+});
+
+describe('G (a) round 3 N4: "could not be read" on every branch; an X refresh throw is answered, not thrown', () => {
+  it('CRITICAL: an account exists and the resolver throws -> credentials_detail "could not be read" (not only on the no-account branch)', async () => {
+    const { getOAuthCredentialsForPlatform } = require('../../auth/oauthCredentialResolver');
+    (getOAuthCredentialsForPlatform as jest.Mock).mockImplementationOnce(async () => { throw new Error('platform_oauth_configs read failed'); });
+    const res = await verify(MEMBER_A, 'linkedin'); // acct-a exists
+    expect(res.body).toMatchObject({ credentials_ok: false, credentials_unreadable: true });
+    expect(String(res.body.credentials_detail)).toMatch(/could not be read/);
+  });
+  it('CRITICAL: X near-expiry refresh THROWS -> 200, token_ok null, "could not be checked", no live provider call', async () => {
+    const { refreshTwitterTokenIfNeeded } = require('../../auth/tokenRefresh');
+    (refreshTwitterTokenIfNeeded as jest.Mock).mockImplementationOnce(async () => { throw new Error('platform_oauth_configs read failed'); });
+    const res = await verify(MEMBER_A, 'x');
+    expect(res.statusCode).toBe(200);
+    expect(res.body.token_ok).toBeNull();
+    expect(String(res.body.token_detail)).toMatch(/could not be checked/);
+    expect(providerCalls).toEqual([]);
   });
 });
