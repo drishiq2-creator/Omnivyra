@@ -73,7 +73,8 @@ export function decideFromRows(input: {
   const a = input.agreement;
   const base: Partial<TpigDecision> = { providerKey: input.providerKey, agreementId: a?.agreementId ?? null, agreementVersion: a?.version ?? null };
   if (!a) return decision('agreement_unavailable', base);
-  if (a.status !== 'approved') return decision('draft_agreement', base);
+  // round 32: a placeholder text is never a valid instrument, whatever its declared status
+  if (a.status !== 'approved' || a.placeholder === true) return decision('draft_agreement', base);
   if (input.rows === LEDGER_UNREADABLE || !Array.isArray(input.rows)) return decision('unreadable', base);
 
   const grace = () => {

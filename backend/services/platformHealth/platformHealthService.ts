@@ -95,12 +95,14 @@ const POLLING_INGEST_PLATFORMS = new Set<string>([
 // one today (pages/api/whatsapp/webhook/index.ts).
 const WEBHOOK_INGEST_PLATFORMS = new Set<string>(['whatsapp']);
 
-// Browser-capable inbox platforms — those with at least one mode='browser'
-// entry in the engagement capability matrix. Used by the heartbeat
-// liveness check: an alive extension session marks ALL of these as
-// 'connected', so the badge flips to 'ok' as soon as the extension is
-// polling, not only after a successful end-to-end action.
-const BROWSER_CAPABLE_INBOX_PLATFORMS = ['linkedin', 'facebook', 'instagram', 'twitter'] as const;
+// Browser-capable inbox platforms — those with at least one api_verified
+// mode='browser' entry in the engagement capability matrix. Today that is
+// LinkedIn only (linkedin.dm): FIX-3 made the Facebook / Instagram / X
+// browser DMs 'unsupported' and the extension acts on LinkedIn only
+// (UAT-07, owner 2026-12-03 - a heartbeat must not present those platforms
+// as extension-connected). Used by the heartbeat liveness check: an alive
+// extension session marks these as 'connected'.
+const BROWSER_CAPABLE_INBOX_PLATFORMS = ['linkedin'] as const;
 
 // Which (platform, action) pairs have a real RPA script. Derived from
 // the presence of a script in rpaPlatformScripts.ts.
@@ -413,7 +415,6 @@ export async function getPlatformHealth(organizationId: string): Promise<Platfor
   for (const p of activeSocialPlatforms) {
     const normalized = normalize(p);
     connectedPlatforms.add(normalized);
-    if (normalized === 'instagram') connectedPlatforms.add('threads');
   }
   for (const p of connectedApi) connectedPlatforms.add(normalize(p));
   for (const p of rpaSessions.connected) connectedPlatforms.add(p);

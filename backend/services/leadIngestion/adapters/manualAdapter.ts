@@ -28,9 +28,21 @@
  */
 
 import { createHash } from 'node:crypto';
+import { combinePhone, type CombinePhoneResult } from '../../../../lib/leadIngestion/phoneNumber';
 import { normalizeEmail, normalizePhone } from '../../identityResolutionService';
 import { normalizeCountryCode, normalizeDisplayText } from '../../prospectIdentity/attributes';
 import type { AdapterResult, LeadSourceAdapter, NormalizedAccount, NormalizedIngestionRecord } from '../contracts';
+// G-2 - the opt-out / consent key screen lives in a shared pure module so the
+// browser import wizard applies the SAME screen to a file's headings. Re-exported
+// here unchanged: every existing caller (csv route, tests) keeps its import.
+import {
+  CONTACT_PREFERENCE_FIELDS,
+  findUnsupportedOptOutKey,
+  unsupportedOptOutKeyMessage,
+  type ContactPreferenceField,
+} from '../../../../lib/leadIngestion/contactPreferenceKeys';
+
+export { CONTACT_PREFERENCE_FIELDS, findUnsupportedOptOutKey, unsupportedOptOutKeyMessage };
 
 export const MANUAL_SOURCE = 'manual';
 
@@ -59,6 +71,13 @@ export interface ManualLeadInput {
   fullName?: string | null;
   email?: string | null;
   phone?: string | null;
+  /**
+   * Owner phone feature (2026-12-06): the phone's calling code from a SEPARATE
+   * column ("+44", "44", "0044", "+1-684"). Combined into `phone` as E.164 by the
+   * shared `combinePhone`; never stored on its own. Never inferred from a
+   * country ("DON'T GUESS").
+   */
+  phoneCountryCode?: string | number | null;
   jobTitle?: string | null;
   department?: string | null;
   companyName?: string | null;
@@ -117,6 +136,18 @@ export interface ManualLeadInput {
   companyCountryCode?: string | null;
   companyRegion?: string | null;
   companyCity?: string | null;
+
+  // ── G-2 contact restrictions (round 30B design section 2) ─────────────────
+  // A STRICT yes/no each (see `parseOptOutValue`): true, yes, y, 1, "opted out",
+  // "unsubscribed" / false, no, n, 0, empty. Any other value refuses the record -
+  // it is never guessed. A true value is recorded as a suppression through the
+  // existing suppressionService before the person is written; a false or absent
+  // value is NOT consent and never releases an existing restriction.
+  /** Do not contact on any channel. */
+  optOut?: boolean | string | number | null;
+  emailOptOut?: boolean | string | number | null;
+  phoneOptOut?: boolean | string | number | null;
+  consentWithdrawn?: boolean | string | number | null;
 }
 
 /**
@@ -128,12 +159,13 @@ export interface ManualLeadInput {
  */
 const MANUAL_INPUT_FIELD_SET = {
   organizationId: true, referenceId: true, firstName: true, lastName: true, fullName: true,
-  email: true, phone: true, jobTitle: true, department: true, companyName: true,
+  email: true, phone: true, phoneCountryCode: true, jobTitle: true, department: true, companyName: true,
   companyDomain: true, companyExternalId: true, countryCode: true, region: true, city: true,
   observedAt: true, metadata: true, industry: true, employeeCount: true, employeeBand: true,
   annualRevenue: true, revenueBand: true, foundedYear: true, technologies: true,
   fundingStage: true, lastFundingAt: true, companyCountryCode: true, companyRegion: true,
   companyCity: true, description: true,
+  optOut: true, emailOptOut: true, phoneOptOut: true, consentWithdrawn: true,
 } as const satisfies Record<keyof ManualLeadInput, true>;
 
 export const MANUAL_INPUT_FIELDS: readonly (keyof ManualLeadInput)[] =
@@ -157,6 +189,42 @@ const trimmed = (v: unknown): string | null => {
   const t = v.trim();
   return t.length ? t : null;
 };
+
+const OPT_OUT_TRUE = new Set(['true', 'yes', 'y', '1', 'opted out', 'unsubscribed']);
+const OPT_OUT_FALSE = new Set(['false', 'no', 'n', '0', '']);
+
+/**
+ * G-2 - a STRICT yes/no. Booleans, the numbers 1 / 0, and the listed tokens
+ * (case-insensitive, surrounding and repeated inner whitespace ignored) only.
+ * Anything else THROWS: a value the platform cannot read as yes or no is never
+ * guessed, because guessing "no" would import an opted-out person as
+ * contactable. The value itself is not echoed (it is row content).
+ */
+export function parseOptOutValue(value: unknown, field: string): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (value === 1) return true;
+    if (value === 0) return false;
+  } else if (typeof value === 'string') {
+    const token = value.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (OPT_OUT_TRUE.has(token)) return true;
+    if (OPT_OUT_FALSE.has(token)) return false;
+  }
+  throw new ManualInputError(`'${field}' is not a yes/no value`, field);
+}
+
+/**
+ * G-2 - the record's contact restrictions, or null when it carries none that
+ * are true (so a record without any keeps its exact previous shape).
+ */
+function contactPreferencesOf(input: ManualLeadInput): NormalizedIngestionRecord['contactPreferences'] {
+  const out: Partial<Record<ContactPreferenceField, boolean>> = {};
+  for (const field of CONTACT_PREFERENCE_FIELDS) {
+    if (parseOptOutValue(input[field], field)) out[field] = true;
+  }
+  return Object.keys(out).length ? out : null;
+}
 
 function assertMetadata(metadata: Record<string, unknown>): void {
   for (const key of Object.keys(metadata)) {
@@ -198,7 +266,14 @@ export function validateManualInput(input: ManualLeadInput): void {
 
   const rawPhone = trimmed(input.phone);
   if (rawPhone) {
-    const normalized = normalizePhone(rawPhone);
+    // Owner phone feature: combine with an explicit calling code BEFORE the
+    // 8-15 check. A conflicting or ambiguous code refuses the row.
+    const combined = combinedPhoneOf(input);
+    if (combined?.kind === 'refused') {
+      throw new ManualInputError(`'${rawPhone}': ${combined.message}`, 'phone');
+    }
+    const effective = combined && combined.kind !== 'unchanged' && hasCallingCode(input) ? combined.phone : rawPhone;
+    const normalized = normalizePhone(effective);
     if (!normalized || !PHONE_DIGITS.test(normalized)) {
       throw new ManualInputError(`'${rawPhone}' is not a usable phone number`, 'phone');
     }
@@ -235,6 +310,38 @@ export function validateManualInput(input: ManualLeadInput): void {
   if (input.countryCode != null && trimmed(input.countryCode) && !normalizeCountryCode(input.countryCode)) {
     throw new ManualInputError(`'${String(input.countryCode)}' is not an ISO 3166-1 alpha-2 country code`, 'countryCode');
   }
+
+  // G-2 - a malformed opt-out value refuses the record (throws).
+  for (const field of CONTACT_PREFERENCE_FIELDS) parseOptOutValue(input[field], field);
+
+  // G-2 (review C-2) - so does an opt-out under any other spelling: refused, never ignored.
+  const variant = findUnsupportedOptOutKey(input as unknown as Record<string, unknown>);
+  if (variant) throw new ManualInputError(unsupportedOptOutKeyMessage(variant), variant);
+}
+
+const hasCallingCode = (input: ManualLeadInput): boolean =>
+  input.phoneCountryCode !== undefined && input.phoneCountryCode !== null && String(input.phoneCountryCode).trim() !== '';
+
+/** The phone combined with the row's explicit calling code, or null with no phone. */
+function combinedPhoneOf(input: ManualLeadInput): CombinePhoneResult | null {
+  const rawPhone = trimmed(input.phone);
+  if (!rawPhone) return null;
+  return combinePhone(rawPhone, { callingCode: hasCallingCode(input) ? input.phoneCountryCode : undefined });
+}
+
+/**
+ * The phone to STORE: the E.164 form when an explicit code was combined (or
+ * agreed with the number's own prefix), otherwise exactly today's value. With
+ * the typed digits as an exact alternate for identity resolution.
+ */
+function storedPhoneOf(input: ManualLeadInput): { phone: string | null; alternates: string[] } {
+  const rawPhone = trimmed(input.phone);
+  const combined = combinedPhoneOf(input);
+  if (!rawPhone || !combined || !hasCallingCode(input) || combined.kind === 'unchanged' || combined.kind === 'refused') {
+    return { phone: rawPhone, alternates: [] };
+  }
+  const typed = normalizePhone(rawPhone);
+  return { phone: combined.phone, alternates: typed && typed !== combined.phone ? [typed] : [] };
 }
 
 /**
@@ -267,9 +374,12 @@ export function manualExternalId(input: ManualLeadInput): string {
 export function toNormalizedManualRecord(input: ManualLeadInput): NormalizedIngestionRecord {
   validateManualInput(input);
 
+  // The external id is computed from the AS-SUPPLIED phone (manualExternalId /
+  // csvExternalId read input.phone), never the combined E.164, so a re-import
+  // keys to the same record whether or not a code column is present.
   const externalId = manualExternalId(input);
   const email = trimmed(input.email);
-  const phone = trimmed(input.phone);
+  const { phone, alternates: phoneAlternates } = storedPhoneOf(input);
 
   return {
     organizationId: input.organizationId.trim(),
@@ -279,6 +389,7 @@ export function toNormalizedManualRecord(input: ManualLeadInput): NormalizedInge
     person: {
       email,
       phone,
+      ...(phoneAlternates.length > 0 ? { phoneAlternates } : {}),
       fullName: normalizeDisplayText(input.fullName)
         ?? normalizeDisplayText([trimmed(input.firstName), trimmed(input.lastName)].filter(Boolean).join(' ')),
       firstName: normalizeDisplayText(input.firstName),
@@ -328,6 +439,8 @@ export function toNormalizedManualRecord(input: ManualLeadInput): NormalizedInge
       }
       : null,
     observedAt: trimmed(input.observedAt),
+    // G-2 - spread only when present, so a record without restrictions is unchanged.
+    ...(() => { const p = contactPreferencesOf(input); return p ? { contactPreferences: p } : {}; })(),
     // A human typed this. Its reference is operator free text, so a conflict
     // with an existing person is refused rather than attached (contracts.ts).
     operatorAsserted: true,

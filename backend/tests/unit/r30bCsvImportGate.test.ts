@@ -115,6 +115,17 @@ describe('CSV route - the per-company prospect_import gate', () => {
     }
   });
 
+  it('F-5: schema_not_ready answers its own honest message, not "not enabled" (control: a closed flag keeps it)', async () => {
+    delete process.env.PI_LDB_SCHEMA_READY;
+    const res = await call();
+    expectImportClosed(res);
+    expect(res._json.reason).toBe('schema_not_ready');
+    expect(res._json.error).toBe("Prospect import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.");
+    process.env.PI_LDB_SCHEMA_READY = 'true';
+    evaluateFeatureFlag.mockResolvedValue({ enabled: false, reason: 'flag_disabled' });
+    expect((await call())._json.error).toBe('Prospect import is not enabled.');
+  });
+
   it('the tenant lead-ingestion gate closed -> the EXISTING LEAD_INGESTION_DISABLED contract (code unchanged)', async () => {
     tenantIngestionAllowed = false;
     const res = await call();

@@ -28,6 +28,7 @@ import '@testing-library/jest-dom';
 const requestMappingProposal = jest.fn();
 const approveMappingProfile = jest.fn();
 const submitChunks = jest.fn();
+const getImportAvailability = jest.fn();
 
 jest.mock('@/lib/apiFetch', () => ({ apiFetch: jest.fn() }));
 
@@ -50,6 +51,7 @@ jest.mock('@/components/prospects/import/importClient', () => {
   return {
     ImportApiError,
     requestMappingProposal: (...a: unknown[]) => requestMappingProposal(...a),
+    getImportAvailability: (...a: unknown[]) => getImportAvailability(...a),
     approveMappingProfile: (...a: unknown[]) => approveMappingProfile(...a),
     newRunId: () => 'run-test',
     // The real one is exercised in its own describe block below, against the
@@ -136,7 +138,7 @@ const proposal = (over: Record<string, unknown> = {}) => ({
     {
       sourceField: 'Email',
       status: 'high_confidence_suggestion',
-      candidate: { target: 'email', entity: 'contact', score: 0.95, evidence: [], dataTypeCompatibility: 'compatible', transformation: 'lowercase_email' },
+      candidate: { target: 'email', entity: 'contact', score: 0.95, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation: 'lowercase_email' },
       alternatives: [],
       ambiguity: null,
       reasoning: 'The heading and the values both look like email addresses.',
@@ -148,7 +150,7 @@ const proposal = (over: Record<string, unknown> = {}) => ({
     {
       sourceField: 'Full Name',
       status: 'high_confidence_suggestion',
-      candidate: { target: 'fullName', entity: 'contact', score: 0.9, evidence: [], dataTypeCompatibility: 'compatible', transformation: 'trim' },
+      candidate: { target: 'fullName', entity: 'contact', score: 0.9, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation: 'trim' },
       alternatives: [],
       ambiguity: null,
       reasoning: 'The heading names a person.',
@@ -160,7 +162,7 @@ const proposal = (over: Record<string, unknown> = {}) => ({
     {
       sourceField: 'Company',
       status: 'high_confidence_suggestion',
-      candidate: { target: 'companyName', entity: 'company', score: 0.8, evidence: [], dataTypeCompatibility: 'compatible', transformation: 'trim' },
+      candidate: { target: 'companyName', entity: 'company', score: 0.8, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation: 'trim' },
       alternatives: [
         { target: 'companyExternalId', entity: 'company', score: 0.4, evidence: [], dataTypeCompatibility: 'compatible', transformation: 'trim' },
       ],
@@ -185,6 +187,7 @@ async function uploadAndMap() {
   const { file, reads } = countingFile();
   const view = render(<ImportWizard companyId={COMPANY} />);
 
+  await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
   const input = document.querySelector('input[type="file"]') as HTMLInputElement;
   await act(async () => {
     fireEvent.change(input, { target: { files: [file] } });
@@ -196,6 +199,7 @@ async function uploadAndMap() {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  getImportAvailability.mockResolvedValue({ state: 'allowed' });
   requestMappingProposal.mockResolvedValue(proposal());
   approveMappingProfile.mockRejectedValue(
     new ImportApiError('not available', 'MAPPING_PROFILE_STORE_UNAVAILABLE', 501),
@@ -251,6 +255,7 @@ describe('parsing happens in the browser', () => {
 
   it('refuses a spreadsheet with an explanation instead of failing confusingly', async () => {
     render(<ImportWizard companyId={COMPANY} />);
+    await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
     const xlsx = { name: 'book.xlsx', text: async () => '' } as unknown as File;
 
@@ -375,8 +380,10 @@ describe('AI assistance is never claimed falsely', () => {
 
     expect(screen.getByText(/Mapped from column names only/i)).toBeInTheDocument();
     expect(screen.queryByText(/AI-assisted mapping/i)).not.toBeInTheDocument();
-    // And it explains itself where the tenant is reading the outcome.
-    expect(screen.getByText(/AI assistance was unavailable for this file/i)).toBeInTheDocument();
+    // And it explains itself where the tenant is reading the outcome - in ONE message (G-2 F-2: the forecast
+    // panel's second, differently worded "AI assistance was unavailable" sentence is gone).
+    expect(screen.getByText(/AI assistance was not available for this file/i)).toBeInTheDocument();
+    expect((document.body.textContent ?? '').match(/AI assistance was (un|not )available/gi) ?? []).toHaveLength(1);
   });
 
   it('claims AI assistance only when the server reports it', async () => {
@@ -433,10 +440,11 @@ describe('an ambiguity must be answered before continuing', () => {
     await uploadAndMap();
 
     expect(screen.getByRole('button', { name: /^Continue$/ })).toBeDisabled();
-    expect(screen.getByText(/1 question still to answer/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 column still needs a decision/i)).toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('radio', { name: /Your reference for them/i }));
+      // Owner brief 2026-12-07: the question cards became ONE review table; the answer is the row's destination.
+      fireEvent.change(screen.getByLabelText('Destination for Company'), { target: { value: 'companyExternalId' } });
     });
 
     await waitFor(() => expect(screen.getByRole('button', { name: /^Continue$/ })).toBeEnabled());
@@ -447,7 +455,8 @@ describe('an ambiguity must be answered before continuing', () => {
     await uploadAndMap();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('radio', { name: /Ignore this column/i }));
+      // The review table's explicit "leave it out" decision for an unresolved column.
+      fireEvent.click(screen.getByRole('button', { name: 'Leave out Company' }));
     });
 
     // A tenant is never forced to invent a destination for a column they do
@@ -460,7 +469,8 @@ describe('an ambiguity must be answered before continuing', () => {
     const { reads } = await uploadAndMap();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('radio', { name: /Your reference for them/i }));
+      // Owner brief 2026-12-07: the question cards became ONE review table; the answer is the row's destination.
+      fireEvent.change(screen.getByLabelText('Destination for Company'), { target: { value: 'companyExternalId' } });
     });
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /Re-check the other columns/i }));
@@ -483,16 +493,18 @@ describe('the feature gate is a state, not an error', () => {
     );
     const { file } = countingFile();
     render(<ImportWizard companyId={COMPANY} />);
+    await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
 
     await act(async () => {
       fireEvent.change(input, { target: { files: [file] } });
     });
 
+    // CSV-client 5: the SERVER's own words are shown, not a fixed sentence.
     await waitFor(() =>
-      expect(screen.getByText(/Importing is not enabled for this company/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Importing is not available for this company/i)).toBeInTheDocument(),
     );
-    expect(screen.getByText(/Nothing is wrong with your file/i)).toBeInTheDocument();
+    expect(screen.getByText('Lead ingestion is not enabled.')).toBeInTheDocument();
     // Not rendered as a failure the tenant should retry.
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
@@ -548,7 +560,8 @@ describe('importing', () => {
   it('reports the results and links to the Lead Database', async () => {
     await runImport();
 
-    expect(screen.getByText('2')).toBeInTheDocument();
+    // Scoped to the "Imported" tile: the file summary on the results page also shows row counts (owner UAT 2/6).
+    expect(within(screen.getByText('Imported', { selector: 'dt' }).closest('div') as HTMLElement).getByText('2')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /View your Lead Database/i })).toHaveAttribute(
       'href',
       '/lead-intelligence?tab=leads',
@@ -608,7 +621,9 @@ describe('importing', () => {
     submitChunks.mockResolvedValue({
       outcomes: [
         { externalId: 'csv:0', ok: true, prospectId: 'p-1', duplicatesParked: 1, leadProjection: { status: 'persisted', leadId: 'lead-1', reason: null, warnings: [], error: null } },
-        { externalId: 'csv:1', ok: false, rejection: 'validation_failed', error: 'email is not usable' },
+        // A RETRYABLE rejection: validation failures are permanent (CSV-client 3d)
+        // and are left out of the retry set.
+        { externalId: 'csv:1', ok: false, rejection: 'duplicate_detection_failed', error: 'duplicate check timed out' },
       ],
       succeeded: 1,
       failed: 1,

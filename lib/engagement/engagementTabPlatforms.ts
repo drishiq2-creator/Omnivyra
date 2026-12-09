@@ -1,28 +1,16 @@
 /**
- * UAT-001: which platform tabs the Engagement Center shows, and which of them are not working connections.
+ * The platform facts behind the /engagement chip row (lib/engagement/engagementChips.ts).
  *
- * LinkedIn is the Engagement Center's primary platform, so it ALWAYS has a tab - connected, needing reconnection
- * (the provider rejected the saved sign-in), or not connected at all - and never silently disappears. A tab that
- * is not a working connection is labelled. When the platform read failed, LinkedIn's state is unknown, so it is not
- * labelled "not connected" (the page shows the load error instead).
+ * The UAT-001 / UAT-05 tab builder (buildEngagementTabPlatforms) and the PlatformTabs component it fed were removed
+ * after the Engagement redesign (owner 2026-12-07): the chip row replaced them. What the chips still need:
+ *
+ *   ALWAYS_SHOWN_ENGAGEMENT_PLATFORMS  LinkedIn is the primary platform: it always has a chip (D2, UAT-001 - it never
+ *                                      silently disappears), with a warning dot when it is not connected;
+ *   INBOX_CAPABLE_PLATFORMS            the platforms the Engagement inbox can actually READ today: the platforms with a
+ *                                      comment normaliser in backend/services/engagementIngestionService.ts (parity
+ *                                      pinned in uatE05EngagementTabsRegistry). A connected platform outside it
+ *                                      (Pinterest, TikTok, Threads, WhatsApp) gets no chip (D3).
  */
-export type EngagementTabConnectionState = 'reconnect' | 'not_connected';
-
 export const ALWAYS_SHOWN_ENGAGEMENT_PLATFORMS = ['linkedin'] as const;
 
-export function buildEngagementTabPlatforms(input: {
-  connected: string[];
-  reconnect: string[];
-  readFailed: boolean;
-}): { slugs: string[]; state: Record<string, EngagementTabConnectionState> } {
-  const connected = new Set(input.connected);
-  const slugs = Array.from(new Set([...input.connected, ...input.reconnect, ...ALWAYS_SHOWN_ENGAGEMENT_PLATFORMS]));
-  const state: Record<string, EngagementTabConnectionState> = {};
-  for (const slug of input.reconnect) if (!connected.has(slug)) state[slug] = 'reconnect';
-  if (!input.readFailed) {
-    for (const slug of ALWAYS_SHOWN_ENGAGEMENT_PLATFORMS) {
-      if (!connected.has(slug) && !state[slug]) state[slug] = 'not_connected';
-    }
-  }
-  return { slugs, state };
-}
+export const INBOX_CAPABLE_PLATFORMS: ReadonlySet<string> = new Set(['linkedin', 'facebook', 'instagram', 'twitter', 'youtube', 'reddit']);

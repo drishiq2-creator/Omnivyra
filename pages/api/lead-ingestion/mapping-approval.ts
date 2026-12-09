@@ -2,7 +2,8 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { isLeadIngestionEnabled } from '../../../backend/services/leadIngestion/orchestrator';
-import { resolveProspectImportGate } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { resolveProspectImportGate, prospectImportClosedMessage } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { toPublicGateReason } from '../../../backend/services/leadIngestion/publicGateReason';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { withIdempotency } from '../../../backend/middleware/withIdempotency';
@@ -125,9 +126,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const gate = await resolveProspectImportGate(companyId);
   if (!gate.allowed) {
     return res.status(404).json({
-      error: 'Prospect import is not enabled.',
+      error: prospectImportClosedMessage(gate.reason),
       code: 'PROSPECT_IMPORT_DISABLED',
-      reason: gate.reason,
+      reason: toPublicGateReason(gate.reason, { companyId, route: 'mapping-approval' }),
     });
   }
 

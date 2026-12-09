@@ -17,6 +17,7 @@ import type {
   PlatformAggregate,
 } from './capabilityAggregationService';
 import { LISTENING_SCOPE_REQUIREMENTS } from './capabilityAggregationService';
+import { normaliseStoredScopes } from '../auth/oauthScopePersistence';
 
 export const ELIGIBILITY_BLOCKER_CODES = [
   'oauth_not_connected',
@@ -77,7 +78,9 @@ export function evaluateMonitoringEligibility(
   }
 
   const required = LISTENING_SCOPE_REQUIREMENTS[normalised] ?? [];
-  const missing = required.filter((s) => !platformRow.granted_scopes.includes(s));
+  // G N-2: normalised on read (the aggregate may be a cached one built before the fix).
+  const granted = normaliseStoredScopes(platformRow.granted_scopes);
+  const missing = required.filter((s) => !granted.includes(s));
   if (missing.length > 0) {
     blockers.push({ code: 'scope_insufficient', detail: missing.join(',') });
   }

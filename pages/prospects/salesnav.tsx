@@ -3,6 +3,9 @@
  * Omnivyra, Extract, the extension navigates). A route shell around `SalesNavExtract`, following
  * pages/prospects/import.tsx: the page owns the title, the chrome and the tenant, and fetches nothing itself.
  * `companyId` comes from CompanyContext; every route re-validates it against live membership (requireTenantAccess).
+ *
+ * UAT-23/24 (2026-12-06): the OPERATIONAL page only. Setup/admin (extension pairing and session revoke, including the
+ * revoke result carry-over, agreement, allocation) lives on /settings/integrations/sales-navigator.
  */
 import React from 'react';
 import Head from 'next/head';
@@ -10,7 +13,6 @@ import Link from 'next/link';
 import type { GetServerSideProps } from 'next';
 import { useCompanyContext } from '@/components/CompanyContext';
 import SalesNavExtract from '@/components/prospects/salesnav/SalesNavExtract';
-import { RevokeResultCarryOver } from '@/components/prospects/salesnav/ExtensionSessionRevokeControls';
 import { canSeeRevokeAdminControls } from '@/components/prospects/salesnav/extensionSessionRevokeClient';
 import { isSalesNavUiEnabled } from '@/lib/prospects/salesnav/salesNavUi';
 
@@ -19,9 +21,9 @@ export const getServerSideProps: GetServerSideProps = async () =>
   (isSalesNavUiEnabled() ? { props: {} } : { notFound: true });
 
 export default function SalesNavExtractPage() {
-  // G F-5 / delta-1: the revoke route's role set, minus the synthetic legacy super-admin role (display only; the server
-  // re-checks the membership role)
-  const { selectedCompanyId, userRole, companies, user } = useCompanyContext();
+  // display-only role (canSeeRevokeAdminControls: the admin role set minus the synthetic legacy super-admin role); the
+  // readiness state machine prefers the server's Company Admin answer
+  const { selectedCompanyId, userRole, user } = useCompanyContext();
   return (
     <>
       <Head><title>Sales Navigator | Omnivyra</title></Head>
@@ -34,15 +36,13 @@ export default function SalesNavExtractPage() {
             <h1 className="mt-2 text-2xl font-bold text-gray-900">Sales Navigator</h1>
             <Link href="/prospects" className="mt-3 inline-block text-xs font-medium text-purple-600 hover:underline">← Prospects</Link>
           </header>
-          {/* G F-4: OUTSIDE the per-company key, so a revoke that finishes after a company switch is still reported,
-              labelled with the company it was for */}
-          <RevokeResultCarryOver companies={Array.isArray(companies) ? companies : []} />
           {!selectedCompanyId ? (
             <div className="rounded-2xl border border-gray-200 bg-white p-10 text-center text-sm text-gray-500">
               Select a company first.
             </div>
           ) : (
-            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} isCompanyAdmin={canSeeRevokeAdminControls({ userRole, userId: user?.userId })} />
+            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} isCompanyAdmin={canSeeRevokeAdminControls({ userRole, userId: user?.userId })}
+              currentUserId={user?.userIdSource === 'server' ? user.userId ?? null : null} />
           )}
         </div>
       </main>

@@ -50,7 +50,18 @@ export interface CsvDiagnostic {
     /** A quoted field was never closed. Everything after it is one field. */
     | 'unterminated_quote'
     /** The file exceeded a hard limit and parsing stopped early. */
-    | 'truncated';
+    | 'truncated'
+    /**
+     * The character cap cut the LAST record part-way through. That record is
+     * left out rather than imported with a cut-short value.
+     */
+    | 'truncated_row'
+    /**
+     * The decoded text contains U+FFFD, the replacement character a decoder
+     * writes for bytes that are not valid UTF-8. Names and addresses with
+     * accents have very likely been damaged.
+     */
+    | 'not_utf8';
   /** 1-based record number as a human counts them, excluding the header. */
   row?: number;
   /** 1-based column position. */
@@ -68,6 +79,13 @@ export interface CsvParseResult {
    * headings is not here (round 30; counted in `excludedRows`).
    */
   rows: string[][];
+  /**
+   * The FILE row number of each entry in `rows` (parallel, same length): 1-based,
+   * counting the header as row 1 and counting blank lines, so it is the row a
+   * spreadsheet shows. A multi-line quoted value is one row. CLIENT-ONLY: it is
+   * shown to the tenant and never sent to the server.
+   */
+  rowNumbers: number[];
   /**
    * Round 30 / P0-3: data rows left out because they had MORE values than headings. Such a row almost always has an
    * unquoted delimiter inside a value, which shifts every later value into the wrong column, so importing its first N
@@ -156,6 +174,10 @@ export function sniffDelimiter(text: string): CsvDelimiter {
 
 interface RawParse {
   records: string[][];
+  /** The file row number (1-based, blank lines counted) of each record. */
+  ordinals: number[];
+  /** True when the final record was ended by the end of the text, not a line break. */
+  lastEndedByEof: boolean;
   truncated: boolean;
   unterminatedQuote: boolean;
 }
@@ -170,6 +192,9 @@ interface RawParse {
  */
 function parseRecords(text: string, delimiter: string, maxRows: number): RawParse {
   const records: string[][] = [];
+  const ordinals: number[] = [];
+  let ordinal = 0;
+  let lastEndedByEof = false;
   let field = '';
   let record: string[] = [];
   let inQuotes = false;
@@ -188,7 +213,8 @@ function parseRecords(text: string, delimiter: string, maxRows: number): RawPars
     // are normal and must not produce a phantom row of empty fields, which
     // would otherwise become a prospect with no attributes at all.
     const blank = record.length === 1 && record[0].trim() === '';
-    if (!blank) records.push(record);
+    ordinal += 1;
+    if (!blank) { records.push(record); ordinals.push(ordinal); }
     record = [];
   };
 
@@ -234,9 +260,13 @@ function parseRecords(text: string, delimiter: string, maxRows: number): RawPars
 
   // Whatever is still buffered is the final record: a file need not end in a
   // newline, and discarding the tail would silently drop the last prospect.
-  if (field !== '' || record.length > 0) endRecord();
+  if (field !== '' || record.length > 0) {
+    const before = records.length;
+    endRecord();
+    lastEndedByEof = records.length > before;
+  }
 
-  return { records, truncated, unterminatedQuote: inQuotes };
+  return { records, ordinals, lastEndedByEof, truncated, unterminatedQuote: inQuotes };
 }
 
 /**
@@ -251,8 +281,10 @@ export function parseDelimitedText(input: string, options: CsvParseOptions = {})
   const diagnostics: CsvDiagnostic[] = [];
 
   let text = stripBom(input);
+  let cutByCharacterCap = false;
   if (text.length > maxBytes) {
     text = text.slice(0, maxBytes);
+    cutByCharacterCap = true;
     diagnostics.push({
       kind: 'truncated',
       message:
@@ -261,10 +293,39 @@ export function parseDelimitedText(input: string, options: CsvParseOptions = {})
     });
   }
 
+  // U+FFFD is what a decoder writes for bytes that are not valid UTF-8 (an
+  // Excel "CSV" saved in a legacy code page, for instance). Advisory, not
+  // blocking: the file may still be usable, but the tenant must be told.
+  if (text.includes(String.fromCharCode(0xfffd))) {
+    diagnostics.push({
+      kind: 'not_utf8',
+      message: 'This file may not be UTF-8; export as UTF-8 CSV. Some characters could not be read and may be damaged.',
+    });
+  }
+
   const delimiter = sniffDelimiter(text);
 
   // +1 for the header, so `maxRows` means data rows as a user would count them.
-  const { records, truncated, unterminatedQuote } = parseRecords(text, delimiter, maxRows + 1);
+  const parsedRecords = parseRecords(text, delimiter, maxRows + 1);
+  const { truncated, unterminatedQuote } = parsedRecords;
+  const records = parsedRecords.records;
+  const ordinals = parsedRecords.ordinals;
+
+  // The character cap can land in the middle of a record. That record's last
+  // value would be cut short (an email missing its domain, a name missing its
+  // end), so it is left out and reported - never imported truncated. A cap
+  // that lands exactly on a line break leaves every record whole. The header
+  // (records[0]) is never dropped here.
+  if (cutByCharacterCap && !truncated && parsedRecords.lastEndedByEof && records.length > 1) {
+    records.pop();
+    const droppedRow = ordinals.pop();
+    diagnostics.push({
+      kind: 'truncated_row',
+      message:
+        `The character limit cut row ${droppedRow} part-way through, so that row was left out ` +
+        'rather than imported with a cut-short value.',
+    });
+  }
 
   if (truncated) {
     diagnostics.push({
@@ -283,11 +344,12 @@ export function parseDelimitedText(input: string, options: CsvParseOptions = {})
   }
 
   if (records.length === 0) {
-    return { headers: [], rows: [], excludedRows: 0, delimiter, diagnostics, importable: false };
+    return { headers: [], rows: [], rowNumbers: [], excludedRows: 0, delimiter, diagnostics, importable: false };
   }
 
   const headers = records[0].map((h) => h.trim());
   const dataRecords = records.slice(1);
+  const dataOrdinals = ordinals.slice(1);
 
   // ── Header integrity ────────────────────────────────────────────────────
   // Both of these BLOCK the import, and for the same reason: a mapping profile
@@ -358,11 +420,18 @@ export function parseDelimitedText(input: string, options: CsvParseOptions = {})
     }
     return record;
   });
-  const rows: string[][] = shaped.filter((r): r is string[] => r !== null);
+  const rows: string[][] = [];
+  const rowNumbers: number[] = [];
+  shaped.forEach((r, i) => {
+    if (r === null) return;
+    rows.push(r);
+    rowNumbers.push(dataOrdinals[i]);
+  });
 
   return {
     headers,
     rows,
+    rowNumbers,
     excludedRows,
     delimiter,
     diagnostics,

@@ -41,6 +41,9 @@ jest.mock('../../services/execution/suppressionService', () => {
   return {
     SUPPRESSION_REASONS: actual.SUPPRESSION_REASONS,
     isSuppressionReason: actual.isSuppressionReason,
+    // G review item 2: the route normalises / refuses the channel with the REAL rule.
+    normalizeSuppressionChannel: actual.normalizeSuppressionChannel,
+    WRITABLE_SUPPRESSION_CHANNELS: actual.WRITABLE_SUPPRESSION_CHANNELS,
     releaseSuppression: (...a: unknown[]) => (sinks.releaseSuppression as any)(...a),
     addSuppression: (...a: unknown[]) => (sinks.addSuppression as any)(...a),
     isSuppressed: (...a: unknown[]) => (sinks.isSuppressed as any)(...a),
@@ -248,5 +251,44 @@ describe('DR-3 — operator reason validation', () => {
 
     expect(r.status).toBe(201);
     expect(sinks.addSuppression).toHaveBeenCalledWith(expect.objectContaining({ reason: 'manual' }));
+  });
+});
+
+describe('G review item 2 - the suppress channel is normalised, and a channel that governs nothing is refused', () => {
+  it.each([['sms'], ['mobile'], ['SMS '], ['carrier-pigeon']])('channel %p -> 400 unsupported_channel, nothing written', async (channel) => {
+    const r = await post({ action: 'suppress', target: TARGET, channel, reason: 'unsubscribe' });
+    expect(r.status).toBe(400);
+    expect(r.body).toMatchObject({ error: 'unsupported_channel' });
+    expect(sinks.addSuppression).not.toHaveBeenCalled();
+  });
+
+  it.each([['Email ', 'email'], ['PHONE', 'phone'], ['WhatsApp', 'whatsapp'], ['fb', 'facebook'], ['*', '*']])(
+    'channel %p is written as %p',
+    async (channel, stored) => {
+      const r = await post({ action: 'suppress', target: TARGET, channel, reason: 'unsubscribe' });
+      expect(r.status).toBe(201);
+      expect((sinks.addSuppression.mock.calls[0] as unknown[])[0]).toMatchObject({ channel: stored });
+    },
+  );
+
+  it('CONTROL: no channel -> "*" exactly as before', async () => {
+    await post({ action: 'suppress', target: TARGET, reason: 'unsubscribe' });
+    expect((sinks.addSuppression.mock.calls[0] as unknown[])[0]).toMatchObject({ channel: '*' });
+  });
+});
+
+describe('G review item 3 - a release reports a broader restriction that still governs the channel', () => {
+  it('whatsapp release with a phone opt-out still in force -> 200 complete, stillGovernedBy names it, audit records it', async () => {
+    sinks.releaseSuppression.mockResolvedValue({ ...COMPLETE_RELEASE, stillGovernedBy: [{ channel: 'phone', governanceType: 'unsubscribe' }] } as unknown);
+    const r = await post({ action: 'release', target: '+15550100001', channel: 'whatsapp' });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ complete: true, stillGovernedBy: [{ channel: 'phone', governanceType: 'unsubscribe' }] });
+    expect((audit()[0].evidence as Record<string, unknown>).still_governed_by).toEqual([{ channel: 'phone', governanceType: 'unsubscribe' }]);
+  });
+
+  it('CONTROL: nothing else governs -> stillGovernedBy is []', async () => {
+    sinks.releaseSuppression.mockResolvedValue({ ...COMPLETE_RELEASE, stillGovernedBy: [] } as unknown);
+    const r = await post({ action: 'release', target: TARGET, channel: 'email' });
+    expect(r.body).toMatchObject({ complete: true, stillGovernedBy: [] });
   });
 });

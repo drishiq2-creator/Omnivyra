@@ -57,9 +57,11 @@ import {
 } from '@/components/engagement/inbox/helpers';
 import { getRecommendedThread } from '@/components/engagement/threadQueueModel';
 import { BROWSER_SYNC_SUSPENDED, BROWSER_SYNC_SUSPENDED_NOTICE } from '@/lib/engagement/browserSyncSuspension';
+import { EXTENSION_OTHER_COMPANY_MESSAGE } from '@/hooks/useBrowserAssist';
 import {
   deriveInboxSyncNotice,
-  LinkedInSyncError,
+  officialCheckOutcomeFromError,
+  officialCheckOutcomeFromResult,
   type LinkedInConnectionState,
   type OfficialApiCheckState,
 } from '@/lib/engagement/inboxSyncNotice';
@@ -139,6 +141,8 @@ export interface UseInboxOrchestratorDeps {
   // (POST /api/engagement/linkedin/sync). Optional; without syncLinkedInNow no check is offered.
   linkedInConnection?: LinkedInConnectionState;
   syncLinkedInNow?: () => Promise<LinkedInSyncResult | null>;
+  /** G D2 C-5: the extension's session belongs to ANOTHER company - nothing may wake, queue or sync through it. */
+  extensionForOtherCompany?: boolean;
 }
 
 // =====================================================================
@@ -182,6 +186,7 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     handleLike,
     linkedInConnection = 'unknown',
     syncLinkedInNow,
+    extensionForOtherCompany = false,
   } = deps;
 
   // ── Recommendation state ──
@@ -324,6 +329,19 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
       );
       if (uniquePlatforms.length === 0) return;
 
+      // G D2 C-5 - THE choke point for every caller (Refresh workspace, the sync notice, the initial / background
+      // sync): another company's extension session wakes nothing, queues nothing and syncs nothing here. Checked
+      // before the suspension so it holds on the day browser sync is un-suspended. The inbox DATA refresh for this
+      // company is the caller's and still runs (handleRefresh refreshes before calling this).
+      if (extensionForOtherCompany) {
+        setPlatformSyncTrust((current) => ({
+          status: 'warning',
+          lastSyncedAt: current.lastSyncedAt,
+          message: EXTENSION_OTHER_COMPANY_MESSAGE,
+        }));
+        return;
+      }
+
       // R-3: browser sync is suspended. Queue nothing, wake nothing, and say
       // so plainly rather than reporting a failed sync.
       if (BROWSER_SYNC_SUSPENDED) {
@@ -459,6 +477,7 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     },
     [
       organizationId,
+      extensionForOtherCompany,
       pollExtensionCommandsNow,
       refresh,
       refreshCounts,
@@ -666,22 +685,12 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     setOfficialApiCheck({ status: 'running' });
     let outcome: OfficialApiCheckState;
     try {
-      const result = await syncLinkedInNow();
-      outcome = result
-        ? {
-            status: 'done',
-            processedPosts: result.processedPosts,
-            ingestedComments: result.ingestedComments,
-            failedPosts: result.failedPosts,
-          }
-        // syncNow returns null only when it did not send anything (LinkedIn not enabled / no org).
-        : { status: 'failed', message: 'The LinkedIn check did not run.' };
+      // syncNow returns null only when it did not send anything (LinkedIn not enabled / no org).
+      outcome = officialCheckOutcomeFromResult(await syncLinkedInNow());
     } catch (checkError) {
       // L-1: only a refusal before any work is a failure. A lost response, a 5xx partway or anything unexpected
       // may have stored comments, so the result is unknown.
-      outcome = checkError instanceof LinkedInSyncError && checkError.outcome === 'refused'
-        ? { status: 'failed', message: checkError.message }
-        : { status: 'unknown' };
+      outcome = officialCheckOutcomeFromError(checkError);
     } finally {
       if (officialCheckInFlightOrgRef.current === checkOrg) officialCheckInFlightOrgRef.current = null;
     }

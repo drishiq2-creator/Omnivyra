@@ -132,6 +132,9 @@ function inboxKey(organizationId: string, filters: InboxFilters): string {
   return `/api/engagement/inbox?${params.toString()}`;
 }
 
+/** G N-1: whether the last answer for a key hit the server's thread limit (counts are then lower bounds). */
+const truncatedByKey = new Map<string, boolean>();
+
 async function fetchInboxList(key: string): Promise<InboxThread[]> {
   // Date.now()-derived lookback lives HERE, never in the key.
   const lookbackStart = new Date(
@@ -146,6 +149,7 @@ async function fetchInboxList(key: string): Promise<InboxThread[]> {
     });
   }
   if (body.error) throw new Error(body.error);
+  truncatedByKey.set(key, body.truncated === true);
   return sortByLatest(Array.isArray(body.items) ? body.items : []);
 }
 
@@ -153,6 +157,8 @@ export function useEngagementInbox(
   organizationId: string,
   filters: InboxFilters = {}
 ): InboxState & {
+  /** G N-1: the server's thread read hit its limit; counts built from `items` are lower bounds. */
+  truncated: boolean;
   refresh: () => Promise<void>;
   patchThread: (threadId: string, updater: (thread: InboxThread) => InboxThread) => void;
 } {
@@ -193,6 +199,7 @@ export function useEngagementInbox(
     // renders [] — same as before.
     items: data ?? [],
     loading: isLoading,
+    truncated: Boolean(key && data && truncatedByKey.get(key)),
     error: error ? (error instanceof Error ? error.message : 'Failed to fetch inbox') : null,
     refresh,
     patchThread,

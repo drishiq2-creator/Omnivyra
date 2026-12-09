@@ -9,6 +9,8 @@
  *   POST /api/engagement/reply  { organization_id, message_id, reply_text, platform }
  */
 
+import { replyPageOutcome, sendDraftReply } from '@/lib/engagement/replyOutcome';
+import { useReplyDraftKey } from '@/hooks/useReplyDraftKey';
 import { useState, useEffect, useCallback } from 'react';
 import ChatVoiceButton from '../../components/ChatVoiceButton';
 import Head from 'next/head';
@@ -64,7 +66,11 @@ export default function WhatsAppInboxPage() {
   const [replyText, setReplyText] = useState('');
   const [replying, setReplying] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
+  // G D9 C-22: one idempotency key per draft (thread + text), shared with ReplyComposer and the inbox page
+  const draftKey = useReplyDraftKey(selectedThread?.id ?? '');
   const [replySuccess, setReplySuccess] = useState(false);
+  // G D5 F-3: queued / may-have-been-sent is an AMBER notice, never the red error line
+  const [replyNotice, setReplyNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const fetchThreads = useCallback(async () => {
@@ -131,21 +137,30 @@ export default function WhatsAppInboxPage() {
     setReplying(true);
     setReplyError(null);
     setReplySuccess(false);
+    setReplyNotice(null);
     try {
-      const res = await fetch('/api/engagement/reply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
+      // G D5 C-12/C-13: ONE request + ONE page branch (lib/engagement/replyOutcome). A dropped request, an unparsable
+      // body, an unnamed 5xx, a queued or an outcome-unknown answer is an AMBER notice (text kept) - never "sent" and
+      // never a red failure that invites a resend.
+      // G D9 C-22 / G D10 C-24: the shared, tested send step (the draft key is handled only inside sendDraftReply)
+      const { sent, disposition } = await sendDraftReply({
+        draftKey,
+        text: replyText,
+        body: {
           organization_id: companyId,
           thread_id: selectedThread.id,
           message_id: lastInbound.id,
           reply_text: replyText.trim(),
           platform: 'whatsapp',
-        }),
+        },
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? 'Reply failed');
+      if (disposition.clearText) setReplyText('');
+      const outcome = replyPageOutcome(sent);
+      if (outcome.kind === 'error') throw new Error(outcome.message);
+      if (outcome.kind === 'notice') {
+        setReplyNotice(outcome.message);
+        return;
+      }
       setReplyText('');
       setReplySuccess(true);
       // Reload messages to show the outbound reply
@@ -310,6 +325,9 @@ export default function WhatsAppInboxPage() {
                   <>
                     {replyError && (
                       <p className="text-xs text-red-600 mb-2">{replyError}</p>
+                    )}
+                    {replyNotice && !replyError && (
+                      <p className="text-xs text-amber-700 mb-2" role="alert" data-testid="reply-notice">{replyNotice}</p>
                     )}
                     {replySuccess && (
                       <p className="text-xs text-green-600 mb-2">Reply sent.</p>

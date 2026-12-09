@@ -85,6 +85,8 @@ export type AmbiguityReason =
   | 'composite_field'
   /** The destination is identity-critical, so no auto-apply is permitted. */
   | 'identity_critical'
+  /** The destination is a contact restriction (opt-out), so no auto-apply is permitted. */
+  | 'contact_restriction'
   /** A stored profile exists but the source schema changed materially. */
   | 'schema_drift';
 

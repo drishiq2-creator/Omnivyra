@@ -29,6 +29,7 @@ import { normaliseHeader } from './mappingScorer';
 import { loadActiveProfile } from './mappingProfileStore';
 import type { StoredMappingProfile } from './mappingTypes';
 import type { AssertionMappingProvenance } from '../prospectIdentity/ingestionBoundary';
+import { contactPreferenceHeadingKind } from '../../../lib/leadIngestion/contactPreferenceKeys';
 
 const FINGERPRINT = /^[a-f0-9]{64}$/;
 const MAX_FIELDS = 200;
@@ -47,9 +48,15 @@ export interface VerifiedImportProvenance {
   person: Record<string, AssertionMappingProvenance>;
   /** Keyed by the ACCOUNT attribute column. */
   account: Record<string, AssertionMappingProvenance>;
-  /** The server-loaded profile that verified at least one field, else null. */
+  /**
+   * The server-loaded profile that verified at least one field, else null.
+   * G review item 9 - DIAGNOSTIC ONLY: no route or store consumes this or `unstamped` today (csv.ts reads only
+   * person/account). Kept because they are the verifier's observable outcome, asserted by
+   * piLdbImportMappingProvenance.test.ts; nothing is persisted from them. (Note also that the per-attribute
+   * provenance itself is not written yet: ingestionBoundary MAPPING_PROVENANCE_WRITES_ENABLED = false.)
+   */
   verifiedProfileId: string | null;
-  /** Fields that got no provenance, by reason (counts only). */
+  /** Fields that got no provenance, by reason (counts only). Diagnostic only - see verifiedProfileId. */
   unstamped: { invalid: number; duplicateTarget: number };
 }
 
@@ -79,6 +86,48 @@ export function parseSubmittedMapping(raw: unknown): SubmittedImportMapping | nu
     fields.push({ sourceField: sourceField.slice(0, MAX_FIELD_CHARS), target, method });
   }
   return { schemaFingerprint: m.schemaFingerprint, profileId: typeof m.profileId === 'string' ? m.profileId : null, fields };
+}
+
+/**
+ * Owner decision Q3 (2026-12-06) - the uploader's "This column is not an opt-out" confirmations, RECORDED with the
+ * import. The wizard asks for one per column that only its yes/no VALUE detector flagged (the column's header is not
+ * an opt-out spelling, so the server's key screen does not refuse it). This is a RECORD of a human decision, never a
+ * parser input: nothing here changes how a row is read or ingested.
+ *
+ * Body shape: `mapping.notOptOutConfirmations?: Array<{ column: string }>`, at most 50 entries, each column a
+ * non-blank string of at most 200 characters, no other keys. Absent = none. Unlike the rest of `mapping` (which
+ * only downgrades provenance when malformed), a malformed confirmation list is REFUSED: a record of a compliance
+ * decision that was silently dropped or truncated would be worse than none. Duplicates collapse; order is kept.
+ */
+export const MAX_NOT_OPT_OUT_CONFIRMATIONS = 50;
+export const MAX_CONFIRMATION_COLUMN_CHARS = 200;
+export type NotOptOutConfirmationsParse =
+  | { ok: true; columns: string[] }
+  | { ok: false; error: string };
+
+export function parseNotOptOutConfirmations(mapping: unknown): NotOptOutConfirmationsParse {
+  if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return { ok: true, columns: [] };
+  if (!('notOptOutConfirmations' in mapping)) return { ok: true, columns: [] };
+  const raw = (mapping as Record<string, unknown>).notOptOutConfirmations;
+  const bad = (why: string) => ({ ok: false as const, error: `mapping.notOptOutConfirmations ${why}` });
+  if (raw === undefined) return { ok: true, columns: [] };
+  if (!Array.isArray(raw)) return bad('must be an array of { column }');
+  if (raw.length > MAX_NOT_OPT_OUT_CONFIRMATIONS) return bad(`may hold at most ${MAX_NOT_OPT_OUT_CONFIRMATIONS} entries`);
+  const columns: string[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return bad('entries must be objects { column }');
+    const keys = Object.keys(entry);
+    if (keys.length !== 1 || keys[0] !== 'column') return bad('entries must have exactly one key, column');
+    const column = (entry as Record<string, unknown>).column;
+    if (typeof column !== 'string' || !column.trim()) return bad('column must be a non-blank string');
+    if (column.length > MAX_CONFIRMATION_COLUMN_CHARS) return bad(`column may be at most ${MAX_CONFIRMATION_COLUMN_CHARS} characters`);
+    // G review item 5 - a heading the shared key screen calls an opt-out / consent heading, or one of the four exact
+    // opt-out field names, can never be confirmed "not an opt-out": the confirmation exists only for columns that
+    // the VALUE detector alone flagged. The same screen the wizard and the server's key refusal use.
+    if (contactPreferenceHeadingKind(column) !== null) return bad('column is an opt-out or consent heading and cannot be confirmed as not an opt-out');
+    if (!columns.includes(column)) columns.push(column);
+  }
+  return { ok: true, columns };
 }
 
 export async function verifyImportMapping(input: VerifyImportMappingInput): Promise<VerifiedImportProvenance> {

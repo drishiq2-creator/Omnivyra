@@ -23,6 +23,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isBrowserAssistRuntimeEnabled } from '@/lib/featureFlags';
 import { useEngagementPlatformHealth } from '@/hooks/useEngagementPlatformHealth';
+import { PairingRefusalError } from '@/hooks/extensionPairingRefusal';
+import { isExtensionAutoPairSuppressed } from '@/lib/extensionAutoPairSuppression';
+import { useCompanyContext } from '@/components/CompanyContext';
+
+/**
+ * The signed-in Omnivyra user's id from the page's own session, ONLY when the server supplied it (userIdSource
+ * 'server', the #503 F-1 rule); null otherwise and outside the provider (e.g. a hook test) - then nothing is suppressed.
+ */
+function useSignedInUserIdSafe(): string | null {
+  try {
+    // eslint-disable-next-line react-hooks/rules-of-hooks
+    const u = useCompanyContext().user;
+    return u?.userIdSource === 'server' ? u.userId ?? null : null;
+  } catch {
+    return null;
+  }
+}
 import { useExtensionBridge } from '@/hooks/useExtensionBridge';
 import { useEngagementPlatformPreferences } from '@/hooks/useEngagementPlatformPreferences';
 import { useLinkedInEngagementWorkspace } from '@/hooks/useLinkedInEngagementWorkspace';
@@ -30,6 +47,40 @@ import {
   BACKGROUND_PLATFORM_SYNC_INTERVAL_MS,
   type PlatformSyncTrustState,
 } from '@/components/engagement/inbox/helpers';
+
+// =====================================================================
+// CT gap E-3 (2026-12-05, display only): whose company the extension session is for
+// =====================================================================
+// After a company switch the extension keeps its session for the PREVIOUS company. The panels must not call that
+// "Connected" here. Display only: the auto-pair below still reads the raw auth (an authenticated session of another
+// company is NOT re-paired automatically - an owner option), and its UAT-08/09 behaviour is unchanged.
+
+type ExtensionAuthLike = { isAuthenticated?: boolean | null; orgId?: string | null } | null | undefined;
+
+/**
+ * 'other_company' only when the session is authenticated AND reports a company that is not the active one. A session
+ * that does not report its company (an older build) keeps today's behaviour ('this_company'); an unanswered read is
+ * 'unknown', never "another company".
+ */
+export function extensionCompanyState(
+  auth: ExtensionAuthLike,
+  organizationId: string,
+): 'this_company' | 'other_company' | 'signed_out' | 'unknown' {
+  if (auth == null) return 'unknown';
+  if (auth.isAuthenticated !== true) return 'signed_out';
+  if (typeof auth.orgId === 'string' && auth.orgId && auth.orgId !== organizationId) return 'other_company';
+  return 'this_company';
+}
+
+/** G C-4: what a user action says when the extension's session belongs to another company. */
+export const EXTENSION_OTHER_COMPANY_MESSAGE =
+  'The Omnivyra extension is signed in for another company. Reconnect it for this company first.';
+
+/** The Engagement panels' view: "authenticated" means signed in for THIS company. */
+export function extensionPanelAuth(auth: ExtensionAuthLike, organizationId: string): { authenticated: boolean; signedInForOtherCompany: boolean } {
+  const state = extensionCompanyState(auth, organizationId);
+  return { authenticated: state === 'this_company', signedInForOtherCompany: state === 'other_company' };
+}
 
 // =====================================================================
 // useBrowserAssistState — Phase 35-D-5a (dumb container)
@@ -57,6 +108,10 @@ export function useBrowserAssistState() {
   });
 
   const attemptedExtensionAuthRef = useRef<string | null>(null);
+  // UAT-08: the server's re-pair cooldown after a revocation (409 PAIRING_RECENTLY_REVOKED + retry_after_seconds).
+  // While it runs the page does NOT auto-pair (every attempt would be refused and flip the button to "Connecting…");
+  // when it ends, the auto-pair runs once by itself - no hard refresh.
+  const [pairingCooldownUntil, setPairingCooldownUntil] = useState<number>(0);
   const initialPlatformSyncKeyRef = useRef<string | null>(null);
   const lastPlatformSyncAtRef = useRef<number>(0);
 
@@ -81,6 +136,8 @@ export function useBrowserAssistState() {
     attemptedExtensionAuthRef,
     initialPlatformSyncKeyRef,
     lastPlatformSyncAtRef,
+    pairingCooldownUntil,
+    setPairingCooldownUntil,
   };
 }
 
@@ -242,6 +299,8 @@ export function useBrowserAssistHandlers(
     setLinkedInSurfaceActionBusy,
     setLinkedInSurfaceActionStatus,
     attemptedExtensionAuthRef,
+    pairingCooldownUntil,
+    setPairingCooldownUntil,
   } = state;
   const {
     organizationId,
@@ -264,6 +323,17 @@ export function useBrowserAssistHandlers(
     refreshWorkQueue,
     refreshMessages,
   } = deps;
+  const signedInUserId = useSignedInUserIdSafe();
+
+  // primitives, so a re-read with the same answer does not re-run the pairing callbacks
+  const extensionAuthKnown = extensionAuth != null;
+  const extensionAuthenticated = extensionAuth?.isAuthenticated === true;
+  // G C-4 (tenant isolation): a session signed in for ANOTHER company authorises nothing on this company's page - no
+  // sync, no browser assist, no capture, no reply dispatch. Not re-paired automatically either (owner option).
+  const extensionForOtherCompany = extensionCompanyState(extensionAuth, organizationId) === 'other_company';
+  const ensureExtensionForThisCompany = useCallback(() => {
+    if (extensionForOtherCompany) throw new Error(EXTENSION_OTHER_COMPANY_MESSAGE);
+  }, [extensionForOtherCompany]);
 
   const handleToggleExtensionPlatform = useCallback(
     async (platform: string, enabled: boolean) => {
@@ -274,11 +344,18 @@ export function useBrowserAssistHandlers(
   );
 
   const bootstrapExtensionAuth = useCallback(async () => {
-    if (!organizationId || !extensionStatus?.runtimeId || extensionError) return false;
-    if (extensionAuth?.isAuthenticated) {
+    // UAT-09: extensionAuth null = the extension has not said whether it is signed in (never "signed out"): pairing
+    // now would replace a valid session. The bridge re-reads; this runs again when the answer arrives.
+    if (!organizationId || !extensionStatus?.runtimeId || extensionError || !extensionAuthKnown) return false;
+    if (extensionForOtherCompany) return false;          // G C-4: not this company's session; never pair over it
+    if (extensionAuthenticated) {
       attemptedExtensionAuthRef.current = null;
       return true;
     }
+
+    if (pairingCooldownUntil > Date.now()) return false;
+    // Owner 2026-12-06 (G F-W2): after a self-revoke on this page, never re-pair automatically (Connect clears it).
+    if (isExtensionAutoPairSuppressed(signedInUserId, organizationId)) return false;
 
     const attemptKey = `${organizationId}:${extensionStatus.runtimeId}`;
     if (attemptedExtensionAuthRef.current === attemptKey) return false;
@@ -287,19 +364,26 @@ export function useBrowserAssistHandlers(
     try {
       await authenticateExtensionViaClaimCode(organizationId);
       attemptedExtensionAuthRef.current = null;
+      setPairingCooldownUntil(0);
       return true;
     } catch (authError) {
       attemptedExtensionAuthRef.current = null;
+      if (authError instanceof PairingRefusalError && authError.cooldownUntilMs) setPairingCooldownUntil(authError.cooldownUntilMs);
       console.warn('[engagement] extension auto-auth failed:', authError);
       return false;
     }
   }, [
     authenticateExtensionViaClaimCode,
-    extensionAuth?.isAuthenticated,
+    extensionAuthKnown,
+    extensionAuthenticated,
+    extensionForOtherCompany,
+    pairingCooldownUntil,
+    setPairingCooldownUntil,
     extensionError,
     extensionStatus?.runtimeId,
     organizationId,
     attemptedExtensionAuthRef,
+    signedInUserId,
   ]);
 
   const handleRefreshExtensionPanel = useCallback(() => {
@@ -320,6 +404,7 @@ export function useBrowserAssistHandlers(
     setBrowserAssistError(null);
     setLinkedInSurfaceActionStatus(null);
     try {
+      ensureExtensionForThisCompany();
       await bootstrapExtensionAuth();
       await triggerPlatformSync('linkedin');
       const settleDelays = [1200, 2500, 4500];
@@ -336,7 +421,7 @@ export function useBrowserAssistHandlers(
         error instanceof Error ? error.message : 'LinkedIn browser assist is not available right now';
       setBrowserAssistError(message);
     }
-  }, [bootstrapExtensionAuth, triggerPlatformSync, refreshLinkedInOverview, refresh, refreshCounts, refreshWorkQueue, setBrowserAssistError, setLinkedInSurfaceActionStatus]);
+  }, [ensureExtensionForThisCompany, bootstrapExtensionAuth, triggerPlatformSync, refreshLinkedInOverview, refresh, refreshCounts, refreshWorkQueue, setBrowserAssistError, setLinkedInSurfaceActionStatus]);
 
   const handleRunPlatformBrowserAssist = useCallback(
     async (platform: string) => {
@@ -345,6 +430,7 @@ export function useBrowserAssistHandlers(
       setBrowserAssistStatusByPlatform((current) => ({ ...current, [browserActionPlatform]: null }));
       setBrowserAssistErrorByPlatform((current) => ({ ...current, [browserActionPlatform]: null }));
       try {
+        ensureExtensionForThisCompany();
         await bootstrapExtensionAuth();
         await triggerPlatformSync(browserActionPlatform);
         await new Promise((resolve) => window.setTimeout(resolve, 1500));
@@ -369,7 +455,7 @@ export function useBrowserAssistHandlers(
         setBrowserAssistBusyPlatform(null);
       }
     },
-    [bootstrapExtensionAuth, getBrowserActionPlatform, refresh, refreshCounts, refreshMessages, refreshWorkQueue, triggerPlatformSync, setBrowserAssistBusyPlatform, setBrowserAssistStatusByPlatform, setBrowserAssistErrorByPlatform]
+    [ensureExtensionForThisCompany, bootstrapExtensionAuth, getBrowserActionPlatform, refresh, refreshCounts, refreshMessages, refreshWorkQueue, triggerPlatformSync, setBrowserAssistBusyPlatform, setBrowserAssistStatusByPlatform, setBrowserAssistErrorByPlatform]
   );
 
   const handleCaptureLinkedInSurface = useCallback(
@@ -378,6 +464,7 @@ export function useBrowserAssistHandlers(
       setLinkedInSurfaceActionStatus(null);
       setLinkedInSurfaceActionBusy(surface);
       try {
+        ensureExtensionForThisCompany();
         const browserState = getBrowserPlatformState('linkedin');
         const surfaceReady =
           surface === 'sales_navigator'
@@ -418,6 +505,7 @@ export function useBrowserAssistHandlers(
       }
     },
     [
+      ensureExtensionForThisCompany,
       bootstrapExtensionAuth,
       executePlatformAction,
       getBrowserPlatformState,
@@ -434,6 +522,7 @@ export function useBrowserAssistHandlers(
   return {
     handleToggleExtensionPlatform,
     bootstrapExtensionAuth,
+    ensureExtensionForThisCompany,
     handleRefreshExtensionPanel,
     handleSyncLinkedIn,
     handleRunLinkedInBrowserAssist,
@@ -471,11 +560,12 @@ export function useBrowserAssistEffects(
   state: BrowserAssistState,
   deps: UseBrowserAssistEffectsDeps,
 ) {
-  const { attemptedExtensionAuthRef, initialPlatformSyncKeyRef, lastPlatformSyncAtRef } = state;
+  const { attemptedExtensionAuthRef, initialPlatformSyncKeyRef, lastPlatformSyncAtRef, pairingCooldownUntil, setPairingCooldownUntil } = state;
+  const extensionAuthKnown = deps.extensionAuth != null;
+  const extensionAuthenticated = deps.extensionAuth?.isAuthenticated === true;
   const {
     organizationId,
     extensionStatus,
-    extensionAuth,
     extensionError,
     bootstrapExtensionAuth,
     syncableBrowserPlatforms,
@@ -510,10 +600,12 @@ export function useBrowserAssistEffects(
     // Without this, the SW never gets an HMAC secret and every signed
     // POST returns SIGNATURE_UNAVAILABLE.
     if (!organizationId || !extensionStatus?.runtimeId || extensionError) return;
-    if (extensionAuth?.isAuthenticated) {
+    if (!extensionAuthKnown) return;       // UAT-09: sign-in state not known yet - never pair over a valid session
+    if (extensionAuthenticated) {
       attemptedExtensionAuthRef.current = null;
       return;
     }
+    if (pairingCooldownUntil > Date.now()) return;   // UAT-08: the server's cooldown is running
 
     const attemptKey = `${organizationId}:${extensionStatus.runtimeId}`;
     if (attemptedExtensionAuthRef.current === attemptKey) {
@@ -523,11 +615,23 @@ export function useBrowserAssistEffects(
   }, [
     browserAssistEnabled,
     bootstrapExtensionAuth,
-    extensionAuth?.isAuthenticated,
+    extensionAuthKnown,
+    extensionAuthenticated,
     extensionError,
     extensionStatus?.runtimeId,
     organizationId,
+    pairingCooldownUntil,
   ]);
+
+  // Effect 2b (UAT-08) - when the server's cooldown ends, clear it: Effect 2 then pairs once, with no hard refresh.
+  useEffect(() => {
+    if (!pairingCooldownUntil) return;
+    const id = window.setTimeout(() => {
+      attemptedExtensionAuthRef.current = null;
+      setPairingCooldownUntil(0);
+    }, Math.max(0, pairingCooldownUntil - Date.now()) + 250);
+    return () => window.clearTimeout(id);
+  }, [pairingCooldownUntil, setPairingCooldownUntil, attemptedExtensionAuthRef]);
 
   // Effect 3 — initial platform sync.
   useEffect(() => {
@@ -569,6 +673,8 @@ export function useBrowserAssistEffects(
     if (!organizationId || syncableBrowserPlatforms.length === 0) return;
 
     const runIfDue = () => {
+      // G B-2: no background refresh while the tab is hidden (it resumes on visibilitychange / focus)
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (Date.now() - lastPlatformSyncAtRef.current < BACKGROUND_PLATFORM_SYNC_INTERVAL_MS) return;
       void (async () => {
         const authenticated = await bootstrapExtensionAuth();

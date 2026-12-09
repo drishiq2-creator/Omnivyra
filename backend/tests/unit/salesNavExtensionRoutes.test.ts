@@ -32,9 +32,23 @@ const lead = (k: string, extra: Record<string, unknown> = {}) => ({ lead_key: k,
 
 function env(opts: { granted?: number; gate?: boolean } = {}) {
   const db = fakeDb();
-  const rpc = jest.fn(async (_fn: string, args: any) => {
+  // Package G (20270316000050): one fake for salesnav_allowance_reserve (WITH its idempotency ledger: the same key
+  // replays the original grant) and salesnav_allowance_status (allowance 150, today's count from the 074 rows)
+  const ledger = new Map<string, number>();
+  const rpc = jest.fn(async (fn: string, args: any) => {
+    if (fn === 'salesnav_allowance_status') {
+      const used = db.t.salesnav_daily_quota.filter((r) => r.member_id === args.p_member_id && r.usage_day === args.p_usage_day)
+        .reduce((n, r) => n + r.consumed, 0);
+      return { data: [{ eligibility_category: 'sales_navigator', member_allowance: 150, member_consumed: used, member_remaining: 150 - used,
+        company_allowance: 150, company_consumed: used, company_remaining: 150 - used, refusal: null }], error: null, status: 200 };
+    }
+    if (ledger.has(args.p_reservation_key)) {
+      const g0 = ledger.get(args.p_reservation_key)!;
+      return { data: [{ granted: g0, replayed: true, consumed: g0, remaining: 150 - g0, refusal: null }], error: null, status: 200 };
+    }
     const g = Math.min(args.p_count, opts.granted ?? 25);
-    return { data: [{ granted: g, consumed: g, remaining: 150 - g }], error: null, status: 200 };
+    if (g > 0) ledger.set(args.p_reservation_key, g);
+    return { data: [{ granted: g, replayed: false, consumed: g, remaining: 150 - g, refusal: g > 0 ? null : 'exhausted' }], error: null, status: 200 };
   });
   const ingest = jest.fn(async ({ records }: any) => ({
     organizationId: ORG, source: 's', total: records.length, succeeded: records.length, failed: 0,
@@ -113,10 +127,148 @@ describe('POST /runs/open and /status', () => {
     expect(res._json).toMatchObject({ enabled: true, bound: true, remaining_today: 110, cap: 150, run: { status: 'running' } });
     const broken = env();
     await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: broken.db.table });
-    const failing = { ...broken.deps, store: { ...broken.deps.store, table: (n: string) => (n === 'salesnav_daily_quota' ? fakeDb({ failTable: n }).table(n) : broken.db.table(n)) } };
+    // Package G: the allowance is read through salesnav_allowance_status; its failure -> null, never a full cap
+    const failing = { ...broken.deps, store: { ...broken.deps.store, rpc: (async () => ({ data: null, error: { message: 'down' }, status: 500 })) as never } };
     const r2 = call({});
     await statusHandler(r2.req, r2.res, failing);
     expect(r2.res._json.remaining_today).toBeNull();
+  });
+
+  // G delta2: /status showed OPEN runs only, so a run the server CLOSED (e.g. refused/quota_unreadable) was never shown
+  // and the popup's label for it was dead. With no open run, the member's most recent run CLOSED within 24 h is shown,
+  // in the same view (status + code). Field names unchanged.
+  describe('status: the most recent run closed within 24 h, when no run is open', () => {
+    const hoursAgo = (h: number) => new Date(NOW.getTime() - h * 3600_000).toISOString();
+    const closeAt = (row: Record<string, unknown>, h: number, status = 'refused', code = 'quota_unreadable') =>
+      Object.assign(row, { status, status_code: code, closed_at: hoursAgo(h), last_activity_at: hoursAgo(h), updated_at: hoursAgo(h) });
+    async function status(deps: SalesNavExtensionDeps) { const { req, res } = call({}); await statusHandler(req, res, deps); return res._json; }
+
+    it('a run closed refused/quota_unreadable 1 h ago is returned (status + code)', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 1);
+      const j = await status(e.deps);
+      expect(j.run).toMatchObject({ runId: e.runId, status: 'refused', code: 'quota_unreadable' });
+      expect(Object.keys(j).sort()).toEqual(['bound', 'cap', 'company_cap', 'company_remaining_today', 'enabled', 'gateReason',
+        'member_remaining_today', 'remaining_today', 'run'].sort());                     // no new field names
+    });
+
+    it('a run closed 25 h ago is NOT returned', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 25);
+      expect((await status(e.deps)).run).toBeNull();
+    });
+
+    it('of two runs closed within 24 h, the MOST RECENT is returned', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 2, 'completed', 'no_next_page');
+      e.db.t.salesnav_extraction_runs.push({ ...run0(e.db), id: 'run-newer' });
+      closeAt(e.db.t.salesnav_extraction_runs[1], 1);
+      closeAt(run0(e.db), 3, 'completed', 'no_next_page');                              // the older one, inserted first
+      expect((await status(e.deps)).run).toMatchObject({ runId: 'run-newer', status: 'refused', code: 'quota_unreadable' });
+    });
+
+    it('an OPEN run wins over a run closed 1 h ago', async () => {
+      const e = await withRun();
+      e.db.t.salesnav_extraction_runs.push({ ...run0(e.db), id: 'run-closed' });
+      closeAt(e.db.t.salesnav_extraction_runs[1], 1);
+      expect(run0(e.db).status).toBe('running');                                       // scenario: both exist
+      expect((await status(e.deps)).run).toMatchObject({ runId: e.runId, status: 'running' });
+    });
+
+    it('another member\'s or another company\'s closed run is never shown', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 1);
+      run0(e.db).member_id = 'ACoAAAextTest000077';
+      expect((await status(e.deps)).run).toBeNull();
+      run0(e.db).member_id = M1; run0(e.db).organization_id = 'org-other';
+      expect((await status(e.deps)).run).toBeNull();
+    });
+
+    // G delta3 R-1: a read failure is never shown as a run, never invents one, and is never mistaken for "no run":
+    // run stays null and the ADDITIVE run_unreadable: true says the read failed. On success the key is OMITTED, so the
+    // payload is byte-for-byte today's. Old extensions ignore the unknown key.
+    const BASE_KEYS = ['bound', 'cap', 'company_cap', 'company_remaining_today', 'enabled', 'gateReason',
+      'member_remaining_today', 'remaining_today', 'run'];
+    /** The runs table, with ONE builder method answering as a failed read; counts the calls of that method. */
+    function failingRunsRead(e: Awaited<ReturnType<typeof withRun>>, method: 'gte' | 'in') {
+      const calls = { n: 0 };
+      const table = (n: string) => {
+        const b = e.db.table(n);
+        if (n !== 'salesnav_extraction_runs') return b;
+        const failing = fakeDb({ failTable: n }).table(n);
+        // the builder chains return the RAW builder, so re-wrap every chained call (else the proxy is bypassed)
+        const proxy: any = new Proxy(b, { get: (t, p) => (p === method ? () => { calls.n += 1; return failing; }
+          : typeof (t as any)[p] === 'function' ? (...a: unknown[]) => { const r = (t as any)[p](...a); return r === t ? proxy : r; } : (t as any)[p]) });
+        return proxy;
+      };
+      return { table, calls };
+    }
+    /** Counts the closed-run reads (the only runs read that filters on closed_at with gte). */
+    function countingClosedReads(e: Awaited<ReturnType<typeof withRun>>, inner: (n: string) => any) {
+      const calls = { n: 0 };
+      const table = (n: string) => {
+        const b = inner(n);
+        if (n !== 'salesnav_extraction_runs') return b;
+        const proxy: any = new Proxy(b, { get: (t, p) => (typeof (t as any)[p] === 'function'
+          ? (...a: unknown[]) => { if (p === 'gte' && a[0] === 'closed_at') calls.n += 1; const r = (t as any)[p](...a); return r === t ? proxy : r; }
+          : (t as any)[p]) });
+        return proxy;
+      };
+      return { table, calls };
+    }
+
+    it('the CLOSED-run read failing (open read = none) -> run: null AND run_unreadable: true; everything else unchanged', async () => {
+      const e = await withRun();
+      closeAt(run0(e.db), 1);
+      const f = failingRunsRead(e, 'gte');
+      const j = await status({ ...e.deps, store: { ...e.deps.store, table: f.table } });
+      expect(f.calls.n).toBe(1);                                                        // scenario: the closed read WAS attempted
+      expect(j.run).toBeNull();
+      expect(j.run_unreadable).toBe(true);
+      expect(Object.keys(j).sort()).toEqual([...BASE_KEYS, 'run_unreadable'].sort()); // exactly ONE extra key
+      expect(j).toMatchObject({ enabled: true, bound: true, remaining_today: 150, cap: 150 });
+      const ok = await status(e.deps);                                                  // control: readable -> shown, no key
+      expect(ok.run).toMatchObject({ status: 'refused' });
+      expect('run_unreadable' in ok).toBe(false);
+    });
+
+    it('the OPEN-run read failing -> run: null AND run_unreadable: true; NO closed-run read is attempted', async () => {
+      const e = await withRun();
+      e.db.t.salesnav_extraction_runs.push({ ...run0(e.db), id: 'run-closed' });
+      closeAt(e.db.t.salesnav_extraction_runs[1], 1);
+      const f = failingRunsRead(e, 'in');
+      const c = countingClosedReads(e, f.table);
+      const j = await status({ ...e.deps, store: { ...e.deps.store, table: c.table } });
+      expect(f.calls.n).toBe(1);                                                        // scenario: the open read failed
+      expect(c.calls.n).toBe(0);                                                        // the closed run is NOT consulted
+      expect(j.run).toBeNull();
+      expect(j.run_unreadable).toBe(true);
+      expect(Object.keys(j).sort()).toEqual([...BASE_KEYS, 'run_unreadable'].sort());
+    });
+
+    it('control: both reads succeed with nothing to show -> run: null and NO run_unreadable key (payload as today)', async () => {
+      const none = env();
+      await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: none.db.table });
+      const j = await status(none.deps);
+      expect(j.bound).toBe(true);                                                       // scenario: a bound member, reads ran
+      expect(j.run).toBeNull();
+      expect(Object.keys(j).sort()).toEqual([...BASE_KEYS].sort());
+    });
+
+    it('control: an OPEN run -> shown, NO run_unreadable key', async () => {
+      const e = await withRun();
+      const j = await status(e.deps);
+      expect(j.run).toMatchObject({ runId: e.runId, status: 'running' });
+      expect(Object.keys(j).sort()).toEqual([...BASE_KEYS].sort());
+    });
+
+    it('control (old behaviour): no run at all -> run: null; a running run -> shown as before', async () => {
+      const none = env();
+      await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: none.db.table });
+      expect((await status(none.deps)).run).toBeNull();
+      const e = await withRun();
+      expect((await status(e.deps)).run).toMatchObject({ runId: e.runId, status: 'running' });
+    });
   });
 });
 
@@ -147,6 +299,63 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     expect(res._json).toEqual({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap', resumesAt: '2026-11-22T00:00:00.000Z' });
     expect(run0(e.db)).toMatchObject({ status: 'paused_daily_cap', pending_page_index: null });
   });
+  // G review I-1 (20270316000040): the combined quota function MISSING (migration not applied) is not "today's limit".
+  // 073/020's CHECK fixes paused_daily_cap to code daily_cap, so no new pause code can be added without editing an
+  // applied CHECK; the honest EXISTING code is refused/quota_unreadable (allowed by 073 and 020, unused until now).
+  it('the quota FUNCTION missing (PGRST202) -> stop refused/quota_unreadable, NOT paused_daily_cap; nothing reserved', async () => {
+    const e = await withRun();
+    const missing = jest.fn(async () => ({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 }));
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: missing as never, sleep: async () => {} } as never };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(missing).toHaveBeenCalledTimes(2);                 // scenario: attempted, and the miss CONFIRMED (N-3)
+    expect(res._json).toEqual({ command: 'stop', status: 'refused', code: 'quota_unreadable' });
+    expect(run0(e.db)).toMatchObject({ status: 'refused', status_code: 'quota_unreadable', pending_page_index: null });
+  });
+  // G delta1 N-3: a transient miss (stale PostgREST schema cache right after the apply) never closes the run
+  it('ONE miss then success -> the page is read; the run is NOT closed', async () => {
+    const e = await withRun();
+    const rpc = jest.fn()
+      .mockResolvedValueOnce({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 })
+      .mockResolvedValueOnce({ data: [{ granted: 25, consumed: 25, remaining: 125 }], error: null, status: 200 });
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: rpc as never, sleep: async () => {} } as never };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(res._json).toMatchObject({ command: 'read', pageIndex: 0, maxLeads: 25 });
+    expect(run0(e.db)).toMatchObject({ status: 'running', pending_page_index: 0, pending_granted: 25 });
+  });
+  it('ONE miss then another error -> the old fail-closed pause (paused_daily_cap), NOT closed', async () => {
+    const e = await withRun();
+    const rpc = jest.fn()
+      .mockResolvedValueOnce({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' }, status: 404 })
+      .mockResolvedValueOnce({ data: null, error: { code: '57014', message: 'timeout' }, status: 500 });
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: rpc as never, sleep: async () => {} } as never };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(res._json).toMatchObject({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap' });
+  });
+  it.each([
+    ['42883 (undefined_function, direct pg)', { data: null, error: { code: '42883', message: 'function does not exist' }, status: 404 }],
+  ])('the quota function missing as %s -> refused/quota_unreadable too', async (_l, answer) => {
+    const e = await withRun();
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: (async () => answer) as never, sleep: async () => {} } as never };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(run0(e.db)).toMatchObject({ status: 'refused', status_code: 'quota_unreadable' });
+  });
+  it('control: any OTHER quota error keeps today\'s fail-closed pause (granted 0 -> paused_daily_cap)', async () => {
+    const e = await withRun();
+    // 57014 (statement_timeout) can arrive AFTER the consume committed: a retry would charge the cap twice (G delta2 T-1)
+    const rpc = jest.fn(async () => ({ data: null, error: { code: '57014', message: 'timeout' }, status: 500 }));
+    const sleep = jest.fn(async () => {});
+    const deps = { ...e.deps, store: { ...e.deps.store, rpc: rpc as never, sleep } as never };
+    const { req, res } = call({ attestedMemberId: URN }, { id: e.runId });
+    await nextHandler(req, res, deps);
+    expect(res._json).toMatchObject({ command: 'paused', status: 'paused_daily_cap', code: 'daily_cap' });
+    expect(rpc).toHaveBeenCalledTimes(1);                     // EXACTLY once: only a "function missing" is re-checked
+    expect(sleep).not.toHaveBeenCalled();
+  });
   it('a DIFFERENT logged-in member -> stop refused/member_mismatch, and the run is closed', async () => {
     const e = await withRun();
     const { req, res } = call({ attestedMemberId: 'urn:li:fsd_profile:ACoAAAextTest000099' }, { id: e.runId });
@@ -162,7 +371,9 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     expect(res._json).toMatchObject({ command: 'stop', code: 'gate_closed' });
     expect(e.rpc).not.toHaveBeenCalled();
   });
-  it('cb DOUBLE-SPEND case: the mark fails after a granted consume -> 503 naming the spent cap; a retry consumes AGAIN, and at most one page is ingested', async () => {
+  // Package G (idempotent reservation keys): this test used to DEFEND the double charge ("a retry consumes AGAIN").
+  // The retry now carries the SAME key (salesnav_run:<run>:page:<n>), so the database replays the original grant.
+  it('cb DOUBLE-SPEND case: the mark fails after a granted consume -> 503 naming the spent cap; the retry REPLAYS the same key (charged once), and at most one page is ingested', async () => {
     const e = await withRun();
     let failMark = true;
     const table = (n: string) => {
@@ -184,7 +395,12 @@ describe('POST /runs/:id/next - the server decides, the answer is signed', () =>
     const retry = call({ attestedMemberId: URN }, { id: e.runId });
     await nextHandler(retry.req, retry.res, failing);
     expect(retry.res._json.command).toBe('read');
-    expect(e.rpc).toHaveBeenCalledTimes(2);                   // two consumes for one page: the owner-ruled direction
+    expect(e.rpc).toHaveBeenCalledTimes(2);                   // scenario: two reservation calls for one page ...
+    const calls = e.rpc.mock.calls.map((c: any[]) => c[1]);
+    expect(calls[0].p_reservation_key).toBe(`salesnav_run:${e.runId}:page:0`);
+    expect(calls[1].p_reservation_key).toBe(calls[0].p_reservation_key);   // ... under ONE key
+    const answers = await Promise.all(e.rpc.mock.results.map((r: any) => r.value));
+    expect(answers.map((a: any) => a.data[0].replayed)).toEqual([false, true]);   // the second charged nothing
     const page = call({ pageIndex: 0, finalUrl: LIST, outcome: 'ok', hasNextPage: true, listTotal: 60, reader_version: 'snr-1',
       attestedMemberId: URN, leads: Array.from({ length: 25 }, (_, i) => lead(`key00000${String(i).padStart(2, '0')}`)) }, { id: e.runId });
     await pagesHandler(page.req, page.res, failing);
@@ -416,5 +632,16 @@ describe('submitPage marks a run-ending refusal EXPLICITLY (89 R4): extra.closed
     const r: any = await submit(e, { outcome: 'ok', unknownCode: undefined, leads: [lead('keyZ00001')] });
     expect(r).toMatchObject({ kind: 'refusal', error: 'NO_RESERVATION' });
     expect(r.extra?.closed).toBeUndefined();
+  });
+});
+
+// Mutation U6 (G delta2): at the handler a failed read and "none" both give run: null, so the store's own answer is
+// pinned here - a failed read is 'unreadable', never a confirmed "no closed run".
+describe('findRecentlyClosedRun: a failed read is "unreadable", never null', () => {
+  it('read failure -> "unreadable"; control: readable with nothing closed -> null', async () => {
+    const { findRecentlyClosedRun } = await import('../../services/salesNav/store');
+    const failing = { table: (n: string) => fakeDb({ failTable: n }).table(n), now: () => NOW };
+    expect(await findRecentlyClosedRun(ORG, M1, failing)).toBe('unreadable');
+    expect(await findRecentlyClosedRun(ORG, M1, { table: fakeDb().table, now: () => NOW })).toBeNull();
   });
 });

@@ -29,7 +29,7 @@
 import React from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
-import { isProspectImportUiEnabled } from '@/lib/prospects/import/prospectImportUi';
+import { useImportLinksVisible } from '@/components/prospects/import/useImportAvailability';
 import { isSalesNavUiEnabled } from '@/lib/prospects/salesnav/salesNavUi';
 import useSWR from 'swr';
 import { useCompanyContext } from '@/components/CompanyContext';
@@ -80,13 +80,32 @@ const formatDate = (iso: string | null): React.ReactNode => {
 
 export default function ProspectListPage() {
   const { selectedCompanyId } = useCompanyContext();
+  // Build switch AND this company's server-side availability (never the switch alone).
+  const importLinksVisible = useImportLinksVisible(selectedCompanyId);
   // R1: prospects selected for Apollo enrichment. Cleared when the company changes.
   const [selected, setSelected] = React.useState<string[]>([]);
   React.useEffect(() => { setSelected([]); }, [selectedCompanyId]);
   const toggle = (id: string) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
 
-  const key = selectedCompanyId
+  // Gap (c), CT 2026-12-04: an OPTIONAL read-only filter the caller asked for in the address (the Sales Navigator run
+  // monitor links here with ?source=<source>&run=<run id>). Read once on the client (no router dependency); invalid
+  // values are ignored, never sent; the API filters - this page decides nothing.
+  const [filter, setFilter] = React.useState<{ source: string | null; run: string | null } | null>(null);
+  React.useEffect(() => {
+    let source: string | null = null; let run: string | null = null;
+    try {
+      const p = new URLSearchParams(window.location.search);
+      const s = p.get('source'); const r = p.get('run');
+      source = s && /^[a-z0-9_]{1,64}$/.test(s) ? s : null;
+      run = r && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r) ? r : null;
+    } catch { /* no address: no filter */ }
+    setFilter({ source, run });
+  }, []);
+
+  const key = selectedCompanyId && filter
     ? `/api/prospects?companyId=${encodeURIComponent(selectedCompanyId)}`
+      + (filter.source ? `&source=${encodeURIComponent(filter.source)}` : '')
+      + (filter.run ? `&run=${encodeURIComponent(filter.run)}` : '')
     : null;
 
   const { data, error, isLoading } = useSWR<ProspectListResult>(
@@ -108,6 +127,21 @@ export default function ProspectListPage() {
           <header className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Prospects</p>
             <h1 className="mt-2 text-2xl font-bold text-gray-900">Every prospect this company has</h1>
+            {filter && (filter.source || filter.run) && (
+              <p className="mt-2 text-sm text-gray-700" data-testid="prospects-filter">
+                {filter.run
+                  ? `Showing prospects imported by Sales Navigator run ${filter.run.slice(0, 8)}…`
+                  : `Showing prospects from source ${filter.source}`}
+                {filter.run && filter.source ? ` (source ${filter.source})` : ''}.{' '}
+                <Link href="/prospects" className="font-medium text-purple-600 hover:underline">Show all prospects</Link>
+                {/* G review Q4: the run filter covers at most 1000 people - said, never silent */}
+                {(data as { truncated?: boolean } | undefined)?.truncated === true && (
+                  <span className="block text-amber-800" data-testid="prospects-filter-truncated">
+                    Showing the first 1000 prospects from this run.
+                  </span>
+                )}
+              </p>
+            )}
             <p className="mt-2 max-w-3xl text-sm text-gray-600">
               The canonical pursuit record, newest first. Open one to see the identity, account, engagement,
               scoring and outreach readiness the platform can evidence for it.
@@ -117,7 +151,7 @@ export default function ProspectListPage() {
             </Link>
             {/* Round 30 / P0-3: the import route is reachable when the company already has prospects too, not only
                 from the empty state. Same switch as the empty-state link and the page itself. */}
-            {isProspectImportUiEnabled() ? (
+            {importLinksVisible ? (
               <Link
                 href="/prospects/import"
                 className="ml-4 mt-3 inline-block text-xs font-medium text-purple-600 hover:underline"
@@ -162,7 +196,7 @@ export default function ProspectListPage() {
                 {/* PI-LDB — the empty state now names an action the operator
                     can take. Describing where prospects come from without
                     saying how to add any left this screen a dead end. */}
-                {isProspectImportUiEnabled() ? (
+                {importLinksVisible ? (
                   <Link
                     href="/prospects/import"
                     className="mt-4 inline-block rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-700"

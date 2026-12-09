@@ -20,15 +20,23 @@
  * working) ingests nothing and answers 503 PAGE_SUBMIT_IN_PROGRESS, which a client treats as unconfirmed (it keeps the
  * outcome and resubmits later, then gets page_already_recorded).
  *
- * cb (2026-11-21): the reservation IS the 074 consume. Consume first, then mark the run pending. If the mark fails
- * after a granted consume, the cap stays spent and a retried decideNextPage consumes AGAIN - a double spend of cap for
- * one page, never more than one page ingested (owner-ruled direction: less reading, never more).
+ * cb (2026-11-21): the reservation IS the allowance consume. Consume first, then mark the run pending. If the mark
+ * fails after a granted consume, the allowance stays spent; a retried decideNextPage carries the SAME reservation key
+ * (Package G) and the database replays the original grant - charged once, never more than one page ingested.
+ *
+ * Owner decision D-1 (2026-12-04, F-1): "the daily READ limit = THE ALLOWANCE ITSELF". The allowance counts every
+ * record READ - imported, screened, held or duplicate alike - so it is RESERVED here, before the engine reads, for the
+ * page's read budget (maxLeads); the envelope refuses a page with more leads than its reservation, so reading can
+ * never exceed the reservation, and the reservation can never exceed the allowance (050 salesnav_allowance_reserve:
+ * atomic across account and company). Import needs no charge of its own: every imported record was read, so import
+ * <= read <= allowance. This keeps the customer notice (restrictionAck.ts: "Omnivyra limits reading to your daily
+ * cap") true. Design: C:/tmp/sn-readbudget-evidence/READ-BUDGET-DESIGN.md (supersedes harness gap 3's charge-on-import).
  */
 import { ingestLeadBatch } from '../leadIngestion/orchestrator';
 import { screenDiscoveredRecords, type ScreenFn } from '../prospectImportReview/screen';
 import {
   ACCEPTED_READER_VERSIONS, canonicalMemberId, isAllowedClose, isAllowedPause, isCommandedPage, isRepeatedPage, MAX_SALESNAV_PAGE,
-  pageReservationRequest, pageUrlFor, SALESNAV_RESUMABLE_STATUSES, SALESNAV_ROUTE_REPORTABLE_PAUSES, SALESNAV_SOURCE,
+  pageReservationRequest, pageUrlFor, salesNavReservationKey, SALESNAV_RESUMABLE_STATUSES, SALESNAV_ROUTE_REPORTABLE_PAUSES, SALESNAV_SOURCE,
   type SalesNavCallerContext, type SalesNavPagePosition, type SalesNavRunStatus,
 } from './contract';
 import { tallyProspectOutcomes } from '../../../lib/prospects/prospectOutcomeTally';
@@ -38,7 +46,7 @@ import { evaluateExecutionGovernance, type SalesNavGovernance } from '../automat
 import { validatePageEnvelope } from '../browserSecurity/pageReadResult';
 import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAdapter';
 import {
-  claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
+  allowanceStatusToday, claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
   releasePageSubmission, reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow,
   type SalesNavStoreDeps,
 } from './store';
@@ -75,7 +83,9 @@ export type NextDecision =
   | { readonly kind: 'paused'; readonly status: SalesNavRunStatus; readonly code: string | null; readonly resumesAt?: string;
       /** Round 4 (R-7): why the provider-evidence hook paused the run (a closed vocabulary, never data). */
       readonly reason?: string }
-  | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null }
+  | { readonly kind: 'stop'; readonly status: SalesNavRunStatus | string; readonly code: string | null;
+      /** why the server stopped the run, when its code alone is ambiguous (a closed vocabulary, never data) */
+      readonly reason?: string }
   | LoopRefusal;
 
 const nextUtcMidnight = (now: Date): string =>
@@ -179,7 +189,10 @@ export async function decideNextPage(
   if (canonicalMemberId(input.attestedMemberId) !== run.member_id && !deferAbsentToEvidence) return mismatchClose();
   // Fifth review finding 1 (B): the route gate AND TPIG, at execution time. A DECIDED refusal closes the run (as the
   // gate alone did); an UNREADABLE read refuses this request and writes NOTHING (B-Q6: a failed read is not a decision).
-  const gov = await evaluateExecutionGovernance(ctx, input.route, { gate: deps.gate, governance: deps.governance });
+  // G C-1: the account gate evaluates the RUN's member, through the run's own store
+  const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, input.route, {
+    gate: deps.gate, governance: deps.governance, store,
+  });
   // R-7: a deferred member-less request that will not reach a NEW reservation gets exactly today's answer
   if (deferAbsentToEvidence && gov.decision !== 'open') return mismatchClose();
   if (gov.decision === 'unreadable') {
@@ -216,7 +229,27 @@ export async function decideNextPage(
       pageIndex, listTotal: run.list_total, readSoFar: run.leads_read,
       lastHasNextPage: run.last_has_next_page, totalUnreliable: run.total_unreliable,
     });
-    const quota = await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested) }, store);
+    // D-1 (F-1): THE CHARGE - the page's READ budget, reserved BEFORE anything is read (screened or not, every record
+    // read counts). Package G: the reservation key is THIS page of THIS run, so a lost response / a retried /next / a
+    // re-issued page replays the original grant in the database instead of charging the allowance again
+    const reservationKey = salesNavReservationKey(run.id, pageIndex);
+    const quota = reservationKey
+      ? await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested), reservationKey }, store)
+      : { granted: 0, remaining: 0 } as Awaited<ReturnType<typeof reserveSalesNavQuota>>;
+    if (quota.granted <= 0 && quota.unavailable === 'quota_function_unavailable') {
+      // G review I-1: the quota function does not exist (20270316000050 not applied) - NOT today's limit, so never
+      // paused_daily_cap (which promises a resume tomorrow). 073/020's CHECK fixes the pause codes, so the honest
+      // EXISTING code is refused/quota_unreadable. Nothing was reserved.
+      await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'quota_unreadable', fence: lease }, store);
+      return { kind: 'stop', status: 'refused', code: 'quota_unreadable', reason: 'quota_function_unavailable' };
+    }
+    if (quota.granted <= 0 && quota.refusal && quota.refusal !== 'exhausted') {
+      // Package G: the account is not eligible (unverified / free), suspended, or not the company's - NOT today's limit,
+      // so never paused_daily_cap (which promises a resume tomorrow). 073/020's CHECK fixes the codes: the honest
+      // EXISTING one is refused/gate_closed; the reason says which allowance rule refused. Nothing was charged.
+      await closeSalesNavRun(ctx, { runId: run.id, status: 'refused', code: 'gate_closed', fence: lease }, store);
+      return { kind: 'stop', status: 'refused', code: 'gate_closed', reason: `allowance_${quota.refusal}` };
+    }
     if (quota.granted <= 0) {
       // ONLY the quota granting 0 pauses for the cap (never a computed 0)
       await pauseSalesNavRun(ctx, { runId: run.id, status: 'paused_daily_cap', code: 'daily_cap', fence: lease }, store);
@@ -224,7 +257,8 @@ export async function decideNextPage(
     }
     granted = Math.min(MAX_SALESNAV_PAGE, quota.granted);
     const marked = await markPendingReservation(ctx, { runId: run.id, pageIndex, granted, totalUnreliable: ask.totalUnreliable, fence: lease }, store);
-    // the cap is SPENT either way; a retry consumes again (header) - say so, never "nothing happened"
+    // the allowance is SPENT (once): a retry of this page carries the SAME reservation key and the database replays the
+    // original grant without charging again (Package G) - say so, never "nothing happened"
     if (marked !== 'ok') return { kind: 'refusal', http: 503, error: 'RESERVATION_NOT_RECORDED', extra: { capConsumed: granted } };
   }
   return { kind: 'read', runId: run.id, memberId: run.member_id, pageIndex, pageUrl: commanded.pageUrl, position: commanded.position, maxLeads: granted };
@@ -283,7 +317,7 @@ export async function submitPage(
   };
   // 89 (R4): a refusal that ENDS the run says so EXPLICITLY - extra.closed is whether the close actually APPLIED (a
   // failed close write leaves the run running, and an inferred "it has a code, so it closed" would then be wrong).
-  const closeWith = async (status: 'refused' | 'unknown', code: string, http: number, error: string): Promise<SubmitResult> => {
+  const closeWith = async (status: 'refused' | 'unknown', code: string, http: number, error: string, reason?: string): Promise<SubmitResult> => {
     let closed: boolean;
     if (status === 'unknown') {
       const r = await recordSalesNavPage(ctx, { runId: run.id, pageIndex: run.next_page_index, outcome: 'unknown', hasNextPage: null,
@@ -293,7 +327,7 @@ export async function submitPage(
     } else {
       closed = (await closeSalesNavRun(ctx, { runId: run.id, status, code, fence: lease }, store)) === 'ok';
     }
-    return { kind: 'refusal', http, error, extra: { closed, code, run: await view() } };
+    return { kind: 'refusal', http, error, extra: { closed, code, ...(reason ? { reason } : {}), run: await view() } };
   };
 
   if (canonicalMemberId(input.attestedMemberId) !== run.member_id) return closeWith('refused', 'member_mismatch', 409, 'MEMBER_MISMATCH');
@@ -332,11 +366,28 @@ export async function submitPage(
   // Fifth review finding 1 (B): the route gate AND TPIG before anything read is screened or ingested. A DECIDED
   // refusal closes the run refused/gate_closed under the fence and ingests NOTHING; an UNREADABLE read refuses and
   // writes nothing (the engine re-POSTs the same page; the single-flight claim below has not been taken).
-  const gov = await evaluateExecutionGovernance(ctx, input.route, { gate: deps.gate, governance: deps.governance });
+  // G C-1: the account gate evaluates the RUN's member, through the run's own store
+  const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, input.route, {
+    gate: deps.gate, governance: deps.governance, store,
+  });
   if (gov.decision === 'unreadable') {
     return { kind: 'refusal', http: 503, error: 'GOVERNANCE_UNREADABLE', extra: { reason: gov.reason } };
   }
   if (gov.decision !== 'open') return closeWith('refused', 'gate_closed', 403, 'GATE_CLOSED');
+
+  // G condition C-1 (review of d4d22612e): the page's read was reserved (and charged) at /next; a suspension, a revoked
+  // company entitlement or a revoked / expired seat that landed since must stop the IMPORT. ONE read of 050
+  // salesnav_allowance_status (read only), after governance and before anything is screened or ingested:
+  //   a refusal word -> close refused/gate_closed (reason allowance_<word>), import NOTHING;
+  //   unreadable     -> 503, import nothing, write nothing; the re-post is uncharged (/pages never reserves - the
+  //                     page's key was spent at /next);
+  //   no remaining   -> NOT a refusal (the status has no 'exhausted' word: that is the reserve's): this page was already
+  //                     reserved and read within the allowance, so it is imported.
+  const allowanceNow = await allowanceStatusToday(ctx.organizationId, run.member_id, store);
+  if (allowanceNow === 'unreadable') return { kind: 'refusal', http: 503, error: 'ALLOWANCE_UNREADABLE' };
+  if (allowanceNow.refusal && allowanceNow.refusal !== 'exhausted') {
+    return closeWith('refused', 'gate_closed', 403, 'GATE_CLOSED', `allowance_${allowanceNow.refusal}`);
+  }
 
   // validate every lead (the landed original fromWire: never store a /sales/ URL or credentials)
   const capturedAt = now.toISOString();
@@ -369,6 +420,8 @@ export async function submitPage(
     const screened = records.length
       ? await (deps.screen ?? screenDiscoveredRecords)({ organizationId: ctx.organizationId, source: SALESNAV_SOURCE, records, now: capturedAt })
       : { toIngest: [], skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 };
+    // D-1 (F-1): nothing is charged here - the page's read budget was reserved at /next and every record imported is
+    // one of the records read (at most pending_granted, the envelope above), so import <= read <= the allowance
     let created = 0; let updated = 0; let unchanged = 0; let failed = 0;
     if (screened.toIngest.length) {
       const batch = await (deps.ingest ?? ingestLeadBatch)({

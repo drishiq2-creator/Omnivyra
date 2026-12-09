@@ -8,9 +8,29 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
+import { closedEligibility, OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+// gap (b): the page also reads this user's recent runs on load (GET /api/salesnav/runs) - answered empty here,
+// outside the ordered queue, so the page's own calls are unchanged (the recent-runs behaviour: snRecentRunsPage)
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) })
+  : String(u).startsWith('/api/salesnav/runs?') && !((init as { method?: string } | undefined)?.method)
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
+// integration 2026-12-04: these tests exercise what happens AFTER submit with every gate open, so the onboarding
+// checklist (A's component, tested in snOnboarding* and snCompleteWorkflowPage) reports complete here
+jest.mock('../../../components/prospects/salesnav/request/SalesNavReadinessSummary', () => ({
+  __esModule: true,
+  default: ({ onSubmissionChange }: { onSubmissionChange?: (b: boolean) => void }) => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const R = require('react');
+    R.useEffect(() => { onSubmissionChange?.(true); }, [onSubmissionChange]);
+    return R.createElement('div', { 'data-testid': 'sn-readiness-summary' });
+  },
+}));
+
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { default: SalesNavExtract, gateMessage, runMessage } = require('../../../components/prospects/salesnav/SalesNavExtract');
@@ -18,7 +38,7 @@ const { default: SalesNavExtract, gateMessage, runMessage } = require('../../../
 const COMPANY = '11111111-2222-4333-8444-555555555555';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER - pending legal review. LinkedIn may restrict…', status: 'placeholder' };
-const setup = (over: Record<string, unknown> = {}) => ({ transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true, ...over });
+const setup = (over: Record<string, unknown> = {}) => ({ transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true, eligibility: OPEN_ELIGIBILITY, ...over });
 const RUN = { runId: 'run-1', transport: 'extension', urlKind: 'lead_list', status: 'running', code: null, pagesRead: 1, leadsRead: 25,
   listTotal: 60, added: 20, updated: 1, heldForReview: 2, skippedAlreadyHave: 2, dropped: 0, notReadOverCap: 0, retryAfterAt: null,
   startedAt: '2026-11-21T10:00:00Z', closedAt: null };
@@ -26,22 +46,19 @@ const RUN = { runId: 'run-1', transport: 'extension', urlKind: 'lead_list', stat
 beforeEach(() => mockApiFetch.mockReset());
 
 describe('SalesNavExtract', () => {
-  it('shows the EXACT acknowledgement text and records acceptance with the SHOWN version + hash', async () => {
-    mockApiFetch
-      .mockResolvedValueOnce(json(200, setup({ acked: false, gate: { allowed: false, reason: 'ack_missing' } })))
-      .mockResolvedValueOnce(json(200, {}))                                    // POST /ack
-      .mockResolvedValueOnce(json(200, setup()));                              // setup again
+  // Follow-up 2026-12-06: the notice is read and accepted in the settings page's Customer agreement section (the
+  // exact text, the checkbox, the SHOWN version + hash: snuxSettingsSalesNavPins.dom.test.tsx). Here it is a named
+  // prerequisite with a link, and nothing is posted.
+  it('the LinkedIn notice is named with a link to #sn-customer-agreement; no text, checkbox or Accept; nothing is posted', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ acked: false, gate: { allowed: false, reason: 'ack_missing' } })));
     render(<SalesNavExtract companyId={COMPANY} />);
-    expect(await screen.findByTestId('ack-text')).toHaveTextContent('PLACEHOLDER - pending legal review');
-    const accept = screen.getByRole('button', { name: 'Accept' });
-    expect(accept).toBeDisabled();                                             // not without the checkbox
-    fireEvent.click(screen.getByRole('checkbox'));
-    fireEvent.click(accept);
-    await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(3));
-    const [url, init] = mockApiFetch.mock.calls[1];
-    expect(url).toBe(`/api/salesnav/ack?companyId=${COMPANY}`);
-    expect(JSON.parse(init.body)).toEqual({ transport: 'extension', shownVersion: ACK.version, shownTextSha256: ACK.textSha256 });
-    expect(await screen.findByRole('button', { name: 'Extract' })).toBeInTheDocument();
+    const needed = await screen.findByTestId('ack-needed');
+    expect(needed).toHaveTextContent('has not been accepted');
+    expect(screen.getByTestId('ack-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-customer-agreement');
+    expect(screen.queryByTestId('ack-text')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
+    expect(mockApiFetch.mock.calls.some(([u]) => String(u).startsWith('/api/salesnav/ack'))).toBe(false);
   });
 
   it('an UNREADABLE ack state says "couldn\'t check" and offers NO accept button - never "not accepted"', async () => {
@@ -49,13 +66,18 @@ describe('SalesNavExtract', () => {
     render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByText(/couldn't check whether you've already accepted/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
+    expect(screen.getByTestId('ack-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-customer-agreement');
   });
 
-  it('a closed gate (acked) explains itself and offers no Extract', async () => {
+  it('a closed gate (acked) explains itself; Extract is shown DISABLED with the gate as an unmet prerequisite; nothing is posted', async () => {
     mockApiFetch.mockResolvedValueOnce(json(200, setup({ gate: { allowed: false, reason: 'tenant_flag_off:salesnav_extraction' } })));
     render(<SalesNavExtract companyId={COMPANY} />);
     expect(await screen.findByTestId('gate-closed')).toHaveTextContent('not switched on for your company');
-    expect(screen.queryByRole('button', { name: 'Extract' })).toBeNull();
+    fireEvent.change(screen.getByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(screen.getByTestId('submit-unmet')).toHaveTextContent('not switched on for your company');
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
   });
 
   it('Extract starts the run with the pasted URL, then shows its live status with Cancel', async () => {
@@ -65,7 +87,7 @@ describe('SalesNavExtract', () => {
       .mockResolvedValue(json(200, RUN));
     render(<SalesNavExtract companyId={COMPANY} />);
     fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: ' https://www.linkedin.com/sales/lists/people/123 ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
     expect(await screen.findByTestId('run-message')).toHaveTextContent('Reading your list');
     const [url, init] = mockApiFetch.mock.calls[1];
     // Runtime Control Tower (owner 2026-11-28): the URL goes to the Control Tower; the customer sends NO transport
@@ -75,15 +97,42 @@ describe('SalesNavExtract', () => {
     expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
   });
 
+  it('round 32: an UNVERIFIED subscription keeps Extract disabled with the reason; nothing is posted (control: open gates post)', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ eligibility: closedEligibility(['subscription_unverified']) })));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(screen.getByTestId('submit-unmet')).toHaveTextContent('Omnivyra has no Sales Navigator seat on record for the connected account');
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    expect(screen.queryByRole('button', { name: 'Confirm extraction' })).toBeNull();
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('round 32: a setup WITHOUT eligibility (older server) keeps Extract disabled - never open by default', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ eligibility: undefined })));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+  });
+
+  it('a link that is not a Sales Navigator list is refused BEFORE submit, in plain words; nothing is posted', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup()));
+    render(<SalesNavExtract companyId={COMPANY} />);
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://x' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('not on linkedin.com');
+    expect(screen.getByRole('button', { name: 'Extract' })).toBeDisabled();
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ['URL_REFUSED', 422, 'not a Sales Navigator'],
     ['MEMBER_UNRESOLVED', 409, 'Connect your LinkedIn account first'],
     ['RUN_ALREADY_OPEN', 409, 'already open'],
-  ])('a %s refusal reads as plain words', async (code, status, text) => {
+  ])('a %s refusal from the SERVER reads as plain words', async (code, status, text) => {
     mockApiFetch.mockResolvedValueOnce(json(200, setup())).mockResolvedValueOnce(json(status, { error: code }));
     render(<SalesNavExtract companyId={COMPANY} />);
-    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://x' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(text);
   });
 });
@@ -104,7 +153,7 @@ describe('the messages the page shows', () => {
       .mockResolvedValue(json(200, run));
     render(<SalesNavExtract companyId={COMPANY} />);
     fireEvent.change(await screen.findByLabelText('Sales Navigator list or search link'), { target: { value: 'https://www.linkedin.com/sales/lists/people/123' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Extract' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Extract' })); fireEvent.click(screen.getByRole('button', { name: 'Confirm extraction' }));
     return screen.findByTestId('run-message');
   };
 

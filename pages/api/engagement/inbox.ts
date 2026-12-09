@@ -4,7 +4,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  * GET /api/engagement/inbox
  * SYSTEM 1: General Engagement Inbox — thread-based items from engagement_threads.
  * Used by: /engagement page, InboxDashboard, useEngagementInbox hook.
- * Returns: { items: InboxThread[] }
+ * Returns: { items: InboxThread[], truncated: boolean } (truncated = the thread read hit `limit`)
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -583,7 +583,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       people_reaction_eligible: isPeopleReactionThread(item, nowMs),
     }));
 
-    return res.status(200).json({ items });
+    // G N-1: the thread read hit its limit - every count built from these items is a lower bound.
+    const truncated = threads.length >= limit;
+    return res.status(200).json({ items, truncated });
   } catch (err) {
     console.error('[engagement/inbox]', err);
     return res.status(500).json({

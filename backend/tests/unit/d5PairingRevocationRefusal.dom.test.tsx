@@ -9,16 +9,28 @@
  *   PAIRING_USER_INVALID            -> this account can't pair; sign in as an active member;
  *   SESSION_REVOCATION_LOOKUP_ERROR -> couldn't check just now; try again in a moment.
  * Anything else (incl. an older extension that sends no code) keeps the existing message - each surface has a control.
- * Surfaces: the Sales Navigator readiness panel, the Sales Navigator setup pairing (SalesNavExtract), and the
- * Engagement page's Connect (useExtensionBridge.authenticateExtensionViaClaimCode -> pairExtensionWithClaimCode, the
- * same helper; ExtensionStatusPanel shows the thrown message).
+ * Surfaces: the Sales Navigator readiness panel, and the Engagement page's Connect
+ * (useExtensionBridge.authenticateExtensionViaClaimCode -> pairExtensionWithClaimCode, the same helper;
+ * ExtensionStatusPanel shows the thrown message).
+ *
+ * Follow-up 2026-12-06 (UAT-17): the operational page (SalesNavExtract) no longer pairs - it links to the settings
+ * page's ONE sign-in. Its three pins here (PAIRING_RECENTLY_REVOKED 30 s, PAIRING_USER_INVALID, no code keeps the
+ * existing message) moved to snuxSettingsSalesNavPins.dom.test.tsx, through the real bridge on that one sign-in; this
+ * file keeps one pin that the operational page offers no pairing to refuse.
  */
 import React from 'react';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
 const mockApiFetch = jest.fn();
-jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
+// integration 2026-12-04: the page now mounts the onboarding checklist, which reads the TPIG governance routes; they
+// answer 404 here (TPIG off), OUTSIDE this file's ordered mock queue, so the page's own calls are unchanged
+// gap (b): the page also reads this user's recent runs on load (GET /api/salesnav/runs) - answered empty here,
+// outside the ordered queue, so the page's own calls are unchanged (the recent-runs behaviour: snRecentRunsPage)
+jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => (String(u).startsWith('/api/integration-governance/')
+  ? Promise.resolve({ ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) })
+  : String(u).startsWith('/api/salesnav/runs?') && !((init as { method?: string } | undefined)?.method)
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ runs: [] }) }) : mockApiFetch(u, init)) }));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { pairingRefusalText } = require('../../../hooks/extensionPairingRefusal');
@@ -98,22 +110,14 @@ describe('postMessage surfaces (Sales Navigator setup pairing, Engagement Connec
   const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' };
   const setup = { transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: false };
 
-  async function extractPair(data: unknown) {
+  it('SalesNavExtract (UAT-17): no pairing control, so no claim code is ever sent from the operational page; it links to the settings sign-in', async () => {
     mockApiFetch.mockResolvedValue(json(200, setup));
     render(<SalesNavExtract companyId={COMPANY} />);
-    fireEvent.click(await screen.findByTestId('pair-extension'));
-    await waitFor(() => expect(posted.some((m) => m.type === 'OMNIVYRA_CLAIM_CODE')).toBe(true));
-    await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'salesnav', data });
-    return screen.findByRole('alert');
-  }
-  it('SalesNavExtract: PAIRING_RECENTLY_REVOKED with 30 seconds', async () => {
-    expect(await extractPair(refusal('PAIRING_RECENTLY_REVOKED', { retryable: true, retryAfterSeconds: 30 }))).toHaveTextContent(T_REVOKED(30));
-  });
-  it('SalesNavExtract: PAIRING_USER_INVALID', async () => {
-    expect(await extractPair(refusal('PAIRING_USER_INVALID'))).toHaveTextContent(T_USER);
-  });
-  it('CONTROL SalesNavExtract: no code keeps the existing message', async () => {
-    expect(await extractPair({ success: false })).toHaveTextContent("The Sales Navigator extension couldn't sign in. Please try again.");
+    expect(await screen.findByTestId('connect-extension-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-browser-extension');
+    expect(screen.queryByTestId('pair-extension')).toBeNull();
+    await reply({ type: 'OMNIVYRA_CLAIM_CODE_RESULT', product: 'salesnav', data: refusal('PAIRING_RECENTLY_REVOKED', { retryAfterSeconds: 30 }) });
+    expect(posted.some((m) => m.type === 'OMNIVYRA_CLAIM_CODE')).toBe(false);
+    expect(screen.queryByText(T_REVOKED(30))).toBeNull();
   });
 
   async function engagementConnect(data: unknown): Promise<string> {

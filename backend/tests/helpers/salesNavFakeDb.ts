@@ -6,9 +6,14 @@ export const OPEN = ['queued', 'running', 'paused_daily_cap', 'auth_expired', 'p
  */
 export type Row = Record<string, any>;
 export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
-  const t: Record<string, Row[]> = { salesnav_member_owner: [], salesnav_member_bindings: [], salesnav_extraction_runs: [], salesnav_daily_quota: [] };
+  const t: Record<string, Row[]> = { salesnav_member_owner: [], salesnav_member_bindings: [], salesnav_extraction_runs: [], salesnav_daily_quota: [],
+    // 20270316000050 (round32 Package G, the revised allowance): the configuration tables the admin service writes
+    // (the counters, ledger and audit are written only inside the database functions, faked through rpc)
+    salesnav_allowance_policy: [], salesnav_company_allowance: [], salesnav_account_allowance: [],
+    // G-3: Super Admin seat evidence (the ONLY eligibility record)
+    salesnav_account_eligibility: [] };
   let seq = 0;
-  const violation = (name: string, row: Row): string | null => {
+  const violation = (name: string, row: Row, self?: Row): string | null => {
     if (name === 'salesnav_member_owner' && t[name].some((r) => r.member_id === row.member_id)) return '23505';
     if (name === 'salesnav_member_bindings') {
       if (!t.salesnav_member_owner.some((o) => o.member_id === row.member_id && o.organization_id === row.organization_id)) return '23503';
@@ -17,6 +22,13 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     }
     if (name === 'salesnav_extraction_runs' && OPEN.includes(row.status)
       && t[name].some((r) => r.member_id === row.member_id && OPEN.includes(r.status) && r.id !== row.id)) return '23505';
+    // 20270316000050: the configuration primary keys
+    if (name === 'salesnav_account_allowance' && t[name].some((r) => r !== row && r !== self && r.organization_id === row.organization_id
+      && r.member_id === row.member_id && r.provider === row.provider && r.product === row.product)) return '23505';
+    if (name === 'salesnav_account_eligibility' && t[name].some((r) => r !== row && r !== self && r.organization_id === row.organization_id
+      && r.member_id === row.member_id && r.provider === row.provider && r.product === row.product)) return '23505';
+    if (name === 'salesnav_company_allowance' && t[name].some((r) => r !== row && r !== self && r.organization_id === row.organization_id
+      && r.provider === row.provider && r.product === row.product)) return '23505';
     // 20270315000080: one run per (company, submission key), in EVERY status
     if (name === 'salesnav_extraction_runs' && row.submission_key != null
       && t[name].some((r) => r !== row && r.id !== row.id && r.organization_id === row.organization_id && r.submission_key === row.submission_key)) return '23505:submission_key';
@@ -70,6 +82,12 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
           ...(name === 'salesnav_extraction_runs' ? { lease_owner: null, lease_generation: 0, lease_expires_at: null, uncertain_page_index: null } : {}),
           ...payload };
         if (name !== 'salesnav_extraction_runs') delete row.id;
+        // 050 (G-SNDA-D2): the eligibility trigger ALWAYS computes prior_refs ('{}' on INSERT) - a caller value is ignored
+        if (name === 'salesnav_account_eligibility') {
+          row.prior_refs = [];
+          // 060: revoked_role is the server's (the revoker's role), never a caller value
+          row.revoked_role = row.revoked_by ? row.actor_role ?? null : null;
+        }
         const v = violation(name, row);
         if (v === '23505:submission_key') {
           return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "salesnav_extraction_runs_submission_key_uq"' }, status: 409 };
@@ -88,9 +106,34 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
       if (op === 'update') {
         for (const r of match) {
           const next = { ...r, ...payload };
-          const v = violation(name, next);
+          const v = violation(name, next, r);
           if (v) return { data: null, error: { code: v.slice(0, 5) }, status: 409, count: null };
+          // 050 (G-SNDA-D2): the trigger's bookkeeping only - prior_refs := OLD.prior_refs (|| OLD.evidence_ref when the
+          // reference changes); a caller value is ignored. The trigger's REFUSALS are not mirrored here, so the service's
+          // own pre-check is what the unit tests prove (the database refusals are proven by the PG17 replay).
+          const priorRefs = name === 'salesnav_account_eligibility'
+            ? (payload && 'evidence_ref' in payload && payload.evidence_ref !== r.evidence_ref
+              ? [...(r.prior_refs ?? []), r.evidence_ref] : [...(r.prior_refs ?? [])])
+            : null;
+          // 060: revoked_role - stamped with the revoker's role on a revoke, kept while revoked, cleared on a restore;
+          // G-SEATS060-D1 G60-1: a Super Admin RE-revoke (a new revoker) of a revoked record stamps super_admin;
+          // V-3: a same-ref write by another role on a Super-Admin-revoked record keeps the Super Admin as revoked_by
+          const elig = name === 'salesnav_account_eligibility';
+          const newRef = !!(payload && 'evidence_ref' in payload && payload.evidence_ref !== r.evidence_ref);
+          const keepRevoker = elig && !newRef && r.revoked_by != null && next.revoked_by != null && next.revoked_by !== r.revoked_by
+            && (r.revoked_role ?? 'super_admin') === 'super_admin' && next.actor_role !== 'super_admin';
+          const revokedRole = elig
+            ? (next.revoked_by == null ? null
+              : newRef ? null
+              : r.revoked_by == null ? (next.actor_role ?? null)
+              : (next.actor_role === 'super_admin' && (next.revoked_by !== r.revoked_by || r.revoked_role !== 'super_admin')) ? 'super_admin'   // G60D2-2
+              : (r.revoked_role ?? null))
+            : undefined;
+          const keptRevoker = keepRevoker ? r.revoked_by : undefined;
           Object.assign(r, payload, name === 'salesnav_extraction_runs' ? uncertainOnClear(r, next) : {});
+          if (priorRefs) r.prior_refs = priorRefs;
+          if (revokedRole !== undefined) r.revoked_role = revokedRole;
+          if (keptRevoker !== undefined) r.revoked_by = keptRevoker;
         }
         return { data: null, error: null, status: 204, count: match.length };
       }

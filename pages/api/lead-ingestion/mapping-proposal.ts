@@ -2,13 +2,15 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { isLeadIngestionEnabled } from '../../../backend/services/leadIngestion/orchestrator';
-import { resolveProspectImportGate } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { resolveProspectImportGate, prospectImportClosedMessage } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { toPublicGateReason } from '../../../backend/services/leadIngestion/publicGateReason';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { fingerprintSchema, proposeFieldMappings } from '../../../backend/services/leadMapping/mappingEngine';
 import { allowedTargets } from '../../../backend/services/leadMapping/canonicalFieldRegistry';
-import { createGatewayMappingProposer } from '../../../backend/services/leadMapping/gatewayProposer';
+import { createObservedMappingProposer, deriveAiMappingStatus } from '../../../backend/services/leadMapping/aiMappingAvailability';
 import { loadProfileContext, type MappingProfileContext } from '../../../backend/services/leadMapping/mappingProfileStore';
+import { createFirstAnswerCachingProposer } from '../../../backend/services/leadMapping/mappingFirstAnswerCache';
 import { checkRateLimit } from '../../../lib/auth/rateLimit';
 import {
   isSubmittableTarget,
@@ -20,15 +22,19 @@ import {
  *
  *   POST /api/lead-ingestion/mapping-proposal?company_id=<uuid>
  *   body: { source, headers[], samples{}, fieldDescriptions? }
- *   →  { proposals[], requiresReview, profile, degraded, allowedTargets[], aiAssisted }
+ *   →  { proposals[], requiresReview, profile, degraded, allowedTargets[], aiAssisted, aiStatus }
  *
  * ─── SERVER PROPOSES, CLIENT APPLIES ──────────────────────────────────────
  * This route owns mapping SEMANTICS and the canonical destination allowlist;
  * the browser owns the file. The response carries `allowedTargets` so the
  * review UI never holds its own copy of the vocabulary and structurally cannot
  * offer a destination this server would refuse. A field destination is never
- * accepted FROM the browser here — this endpoint is read-only and writes
- * nothing at all.
+ * accepted FROM the browser here — this endpoint writes no mapping, profile or
+ * prospect data. Its ONLY write (D-1, 2026-12-08) is the company's cached first
+ * AI answer for the file shape (mappingFirstAnswerCache.ts: the vote fields
+ * only - heading, target keys, confidence number, uncertain flag; the model's
+ * free-text reasoning is not stored, so no model prose that could echo a
+ * sample is kept).
  *
  * ─── NO FILE AND NO ROWS REACH THIS ROUTE ─────────────────────────────────
  * Only headings and a handful of representative values per column. The rows
@@ -132,9 +138,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const gate = await resolveProspectImportGate(companyId);
   if (!gate.allowed) {
     return res.status(404).json({
-      error: 'Prospect import is not enabled.',
+      error: prospectImportClosedMessage(gate.reason),
       code: 'PROSPECT_IMPORT_DISABLED',
-      reason: gate.reason,
+      reason: toPublicGateReason(gate.reason, { companyId, route: 'mapping-proposal' }),
     });
   }
 
@@ -243,12 +249,21 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
   const storedProfile = context.profile;
 
-  const proposer = createGatewayMappingProposer({
+  // CSV GA §4: the SAME approved gateway proposer, observed, so the response can say WHY AI did not assist
+  // (aiMappingAvailability.ts). Same context, same billed call, same degrade-to-deterministic behaviour.
+  const { proposer: observedProposer, observed } = createObservedMappingProposer({
     tenantId: companyId,
     actorUserId: guard.principal.userId,
     sourceType: source,
     schemaFingerprint,
   });
+  // D-1 (owner option (a), 2026-12-08): the company's FIRST AI answer for this file shape is reused for free
+  // (mappingFirstAnswerCache.ts). A hit never reaches the observed proposer, so no model call, credit hold, charge
+  // or usage row; the engine still scores the vote against THIS file, so provenance ('model_vote' evidence, the
+  // model echo's self-reported confidence, aiStatus 'assisted') is as on the first answer. The model's free-text
+  // reasoning is never stored (G N-1), so a hit's echo has reasoning null. A miss is today's call plus a stored copy
+  // of the vote fields only.
+  const { proposer } = createFirstAnswerCachingProposer({ companyId }, observedProposer);
 
   try {
     const result = await proposeFieldMappings(
@@ -271,11 +286,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // honest way to answer "was this AI-assisted" is to look. Telling a tenant
     // their mapping was AI-assisted when the model was never reached is the
     // precise failure this field exists to prevent.
-    const proposerFailed = result.degraded.some(
-      (d) => d.sourceField === '*' || d.cause.startsWith('proposer_unavailable'),
-    );
-    const aiAssisted =
-      !proposerFailed && result.proposals.some((p) => p.model !== null);
+    //
+    // CSV GA §4: ONE authority. `aiStatus` names the reason when AI did not assist
+    // (shared/leadMapping/aiMappingStatus.ts); `aiAssisted` is derived from it, so the two cannot disagree.
+    const aiStatus = deriveAiMappingStatus({ observed: observed(), degraded: result.degraded, proposals: result.proposals });
+    const aiAssisted = aiStatus.state === 'assisted';
 
     return res.status(200).json({
       version: 'pi-ldb.mapping.1',
@@ -298,12 +313,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         };
       }),
       aiAssisted,
+      aiStatus,
     });
   } catch (error) {
     // `proposeFieldMappings` degrades rather than throwing for a model
     // failure, so reaching here means the ENGINE itself could not run — a
     // malformed schema or a registry problem. Reported as a client error with
-    // nothing altered, because this endpoint writes nothing.
+    // nothing altered, because this endpoint writes no mapping data.
     return res.status(400).json({
       error: error instanceof Error ? error.message : 'mapping proposal failed',
       code: 'MAPPING_PROPOSAL_FAILED',

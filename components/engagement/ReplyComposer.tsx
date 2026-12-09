@@ -7,6 +7,8 @@ import ChatVoiceButton from '../ChatVoiceButton';
 import { recordEngagementEvent } from '@/lib/engagementTelemetry';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
+import { useReplyDraftKey } from '@/hooks/useReplyDraftKey';
+import { REPLY_ALREADY_POSTED_MESSAGE, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_SENT_UNCONFIRMED_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 
 export interface ReplyComposerProps {
   threadId: string;
@@ -24,11 +26,26 @@ export interface ReplyComposerProps {
     platform: string;
     replyText: string;
     messageType?: string | null;
+    /** G D8 C-18: the draft's idempotency key. */
+    idempotencyKey?: string;
   }) => Promise<{ mode?: string; platform?: string; message?: string } | void>;
   onRequestSuggestions?: () => void;
   disabled?: boolean;
   className?: string;
 }
+
+/**
+ * G D3 C-7: an outcome is SUCCESS only when it says so. A known failure throws (the error branch); anything else -
+ * 'browser_unknown', a missing or an unrecognised mode - is UNKNOWN and is never shown or counted as sent.
+ */
+const REPLY_SUCCESS_MODES = new Set(['api_confirmed', 'api_sent', 'browser_dispatched']);
+// G D4 C-10: browser_unverified (ran in the tab - most likely SENT) and browser_pending (claimed, in flight) are NOT
+// failures: a red error with the text kept invited a resend. They take the unknown branch with their own wording.
+const REPLY_FAILURE_MODES = new Set(['browser_failed', 'browser_queued']);
+const UNVERIFIED_SUFFIX = 'It may have been sent - check the conversation (and the queue) before sending it again.';
+const IN_FLIGHT_SUFFIX = 'It is in flight - check the queue before sending it again.';
+const UNKNOWN_OUTCOME_FALLBACK =
+  "Omnivyra couldn't confirm whether this reply was sent or is still queued. Check the queue before sending it again.";
 
 export const ReplyComposer = React.memo(function ReplyComposer({
   threadId,
@@ -49,6 +66,21 @@ export const ReplyComposer = React.memo(function ReplyComposer({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  // G D3 C-7: an unknown outcome stays on screen (no auto-clear) until the next send attempt, a Dismiss, or a thread
+  // change (G D4 C-11: the composer instance is reused across threads, so a warning must not follow the user)
+  const [unknownOutcome, setUnknownOutcome] = useState<string | null>(null);
+  // G D8 C-18 / G D9 C-22 + F5: ONE idempotency key per draft (thread + text), shared with the reply pages
+  // (hooks/useReplyDraftKey, sessionStorage-backed). Reused on every resend of the same draft - above all after an
+  // unknown outcome or a lost response - renewed per replyDraftDisposition.
+  const draftKey = useReplyDraftKey(threadId);
+  const outcomeThreadRef = useRef(threadId);
+  useEffect(() => {
+    if (outcomeThreadRef.current === threadId) return;
+    outcomeThreadRef.current = threadId;
+    setUnknownOutcome(null);
+    setError(null);
+    setSuccessMessage(null);
+  }, [threadId]);
 
   useEffect(() => {
     const handler = () => textareaRef.current?.focus();
@@ -90,6 +122,9 @@ export const ReplyComposer = React.memo(function ReplyComposer({
     setSending(true);
     setError(null);
     setSuccessMessage(null);
+    setUnknownOutcome(null);
+    const idempotencyKey = draftKey.keyFor(trimmed);
+    let definiteFailure = true;
 
     try {
       let executionMessage: string | null = null;
@@ -101,43 +136,60 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           platform,
           replyText: trimmed,
           messageType,
+          idempotencyKey,
         });
-        if (
-          executionResult
-          && typeof executionResult === 'object'
-          && ['browser_failed', 'browser_unverified', 'browser_queued', 'browser_pending'].includes(String(executionResult.mode || ''))
-        ) {
-          throw new Error(executionResult.message || 'Browser delivery was not confirmed.');
+        const mode = executionResult && typeof executionResult === 'object' ? String(executionResult.mode || '') : '';
+        if (REPLY_FAILURE_MODES.has(mode)) {
+          // a queued-but-not-delivered action exists: keep its key for the resend
+          if (mode === 'browser_queued') definiteFailure = false;
+          throw new Error((executionResult as { message?: string }).message || 'Browser delivery was not confirmed.');
+        }
+        if (!REPLY_SUCCESS_MODES.has(mode)) {
+          // UNKNOWN: keep the text, record nothing, keep the thread, keep the message visible, point to the queue
+          const msg = executionResult && typeof executionResult === 'object' ? executionResult.message : null;
+          const lead = msg ? `${msg} ` : '';
+          // G D7 C-16: the reply EXISTS (mirrored / already posted): clear the text so one more click cannot re-send it
+          if (mode === 'sent_unconfirmed' || mode === 'already_posted') { setText(''); if (!isControlled) setInternalValue(''); draftKey.renew(trimmed); }
+          setUnknownOutcome((mode === 'sent_unconfirmed' || mode === 'already_posted') && msg ? msg
+            : mode === 'browser_unverified' ? `${lead}${UNVERIFIED_SUFFIX}`
+            : mode === 'browser_pending' ? `${lead}${IN_FLIGHT_SUFFIX}`
+              : msg && /queue/i.test(msg) ? msg : `${lead}${UNKNOWN_OUTCOME_FALLBACK}`);
+          return;
         }
         if (executionResult && typeof executionResult === 'object' && executionResult.message) {
           executionMessage = executionResult.message;
         }
       } else {
-        const res = await fetch('/api/engagement/reply', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({
-            organization_id: organizationId,
-            thread_id: threadId,
-            message_id: messageId,
-            reply_text: trimmed,
-            platform,
-          }),
+        // ONE request + classification (lib/engagement/replyOutcome): queued and outcome-unknown answers - including a
+        // dropped request, an unparsable body and an unnamed 5xx (G D5 C-13) - are UNKNOWN (C-7 / G D4 C-9): keep the
+        // text, record nothing, keep the thread; only real failures are red.
+        const sent = await sendReplyRequest({
+          organization_id: organizationId,
+          thread_id: threadId,
+          message_id: messageId,
+          reply_text: trimmed,
+          platform,
+          idempotency_key: idempotencyKey,
         });
-
-        const json = (await res.json().catch(() => ({}))) as {
-          error?: string;
-          status?: string;
-          confirmed?: boolean;
-          platform_id?: string | null;
-          success?: boolean;
-        };
-        if (!res.ok) {
-          throw new Error(json.error || res.statusText || 'Failed to send reply');
+        const json = (sent.json ?? {}) as { error?: string; confirmed?: boolean; platform_id?: string | null };
+        if (sent.kind === 'failed') {
+          throw new Error(json.error || 'Failed to send reply');
         }
-        if (json.status !== 'executed' || json.success !== true) {
-          throw new Error(json.error || 'Platform did not confirm the reply was sent');
+        if (sent.kind === 'queued') {
+          setUnknownOutcome(`Your reply was queued for delivery on ${platform}, and the platform has not confirmed it yet. ${UNKNOWN_OUTCOME_FALLBACK}`);
+          return;
+        }
+        if (sent.kind === 'outcome_unknown') {
+          setUnknownOutcome(REPLY_MAY_HAVE_BEEN_SENT_MESSAGE);
+          return;
+        }
+        if (sent.kind === 'sent_unconfirmed' || sent.kind === 'already_posted') {
+          // G D7 C-16: the reply exists - clear the text (no second click re-sends it); keep the amber notice
+          setText('');
+          if (!isControlled) setInternalValue('');
+          draftKey.renew(trimmed);
+          setUnknownOutcome(sent.kind === 'sent_unconfirmed' ? REPLY_SENT_UNCONFIRMED_MESSAGE : REPLY_ALREADY_POSTED_MESSAGE);
+          return;
         }
         // Three visible states:
         //   confirmed=true  → "Confirmed by X (id: ...)" — platform returned a verifiable id.
@@ -152,6 +204,7 @@ export const ReplyComposer = React.memo(function ReplyComposer({
 
       setText('');
       if (!isControlled) setInternalValue('');
+      draftKey.renew(trimmed);   // confirmed: the next draft gets a new key
       void recordEngagementEvent('reply_sent', {
         organization_id: organizationId,
         thread_id: threadId,
@@ -160,11 +213,13 @@ export const ReplyComposer = React.memo(function ReplyComposer({
       setSuccessMessage(executionMessage || 'Reply confirmed by the platform.');
       onReplySent?.();
     } catch (err) {
+      // a definite failure sent nothing: the retry is a new attempt with a new key
+      if (definiteFailure) draftKey.renew(trimmed);
       setError(err instanceof Error ? err.message : 'Failed to send reply');
     } finally {
       setSending(false);
     }
-  }, [text, sending, disabled, unsupportedReason, onExecuteReply, threadId, messageId, platform, organizationId, messageType, isControlled, setText, onReplySent]);
+  }, [text, sending, disabled, unsupportedReason, onExecuteReply, threadId, messageId, platform, organizationId, messageType, isControlled, setText, onReplySent, draftKey]);
 
   const composerDisabled = disabled || Boolean(unsupportedReason);
 
@@ -216,7 +271,15 @@ export const ReplyComposer = React.memo(function ReplyComposer({
           {error}
         </p>
       )}
-      {successMessage && !error && (
+      {unknownOutcome && !error && (
+        <div className="flex items-start gap-2 text-sm text-amber-700" role="alert" data-testid="reply-outcome-unknown">
+          <p className="flex-1">{unknownOutcome}</p>
+          <button type="button" onClick={() => setUnknownOutcome(null)} className="shrink-0 text-xs text-amber-800 underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+      {successMessage && !error && !unknownOutcome && (
         <p className="text-sm text-emerald-700" role="status">
           {successMessage}
         </p>

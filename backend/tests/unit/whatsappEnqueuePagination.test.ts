@@ -7,7 +7,7 @@
  * recording fake that, like a free worker, completes each batch as soon as it is queued.
  */
 
-const mockBatches: Array<{ ids: string[]; jobId: string; delay: number }> = [];
+const mockBatches: Array<{ ids: string[]; jobId: string; delay: number; chain?: unknown }> = [];
 
 jest.mock('../../db/writeOwner', () => ({ ownedDbTable: (t: string) => require('../helpers/fakeWhatsappDb').fakeTable(t) }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => require('../helpers/fakeWhatsappDb').fakeTable(t) } }));
@@ -19,8 +19,8 @@ jest.mock('../../services/whatsappRateLimiter', () => ({
   getBroadcastChunkStrategy: () => ({ batch_size: 2, delay_ms: 1000 }),
 }));
 jest.mock('../../middleware/queueBackpressure', () => ({
-  enqueueOrThrow: async (_q: unknown, _n: unknown, _j: unknown, data: { recipient_ids: string[] }, opts: { jobId: string; delay: number }) => {
-    mockBatches.push({ ids: data.recipient_ids, jobId: opts.jobId, delay: opts.delay });
+  enqueueOrThrow: async (_q: unknown, _n: unknown, _j: unknown, data: { recipient_ids: string[]; held_chain?: unknown }, opts: { jobId: string; delay: number }) => {
+    mockBatches.push({ ids: data.recipient_ids, jobId: opts.jobId, delay: opts.delay, chain: data.held_chain });
     const { fakeDb } = require('../helpers/fakeWhatsappDb');
     for (const r of fakeDb.tables.whatsapp_broadcast_recipients) {
       if (data.recipient_ids.includes(r.id)) r.status = 'sent';
@@ -65,7 +65,11 @@ describe('enqueueBroadcast', () => {
     seed(['r5', 'r3', 'r1', 'r4', 'r2']);
     await enqueueBroadcast('b1', 'free');
     expect(mockBatches.map((b) => b.ids)).toEqual([['r1', 'r2'], ['r3', 'r4'], ['r5']]);
-    expect(mockBatches.map((b) => b.jobId)).toEqual(['wa-batch-b1-0', 'wa-batch-b1-1', 'wa-batch-b1-2']);
+    // RETARGETED (G-S NO on b0fbc4dae, BLOCKING 2a): one fresh run token per enqueue, so a re-enqueue is never
+    // deduped by BullMQ against a kept job; within a run the batch index still orders the jobs.
+    const token = /^wa-batch-b1-(.+)-0$/.exec(mockBatches[0].jobId)?.[1];
+    expect(token).toBeTruthy();
+    expect(mockBatches.map((b) => b.jobId)).toEqual([0, 1, 2].map((n) => `wa-batch-b1-${token}-${n}`));
     expect(mockBatches.map((b) => b.delay)).toEqual([0, 1000, 2000]);
   });
 
@@ -85,6 +89,41 @@ describe('enqueueBroadcast', () => {
     );
     await enqueueBroadcast('b1', 'free');
     expect(queued()).toEqual(['r1', 'r2']);
+  });
+
+  it('G-S BLOCKING 2a: a second enqueue of the same broadcast gets DIFFERENT jobIds (never a silent BullMQ dedup)', async () => {
+    seed(['r1']);
+    await enqueueBroadcast('b1', 'free');
+    fakeDb.tables.whatsapp_broadcast_recipients[0].status = 'pending';   // e.g. held, then re-enqueued
+    await enqueueBroadcast('b1', 'free');
+    expect(mockBatches).toHaveLength(2);
+    expect(mockBatches[0].jobId).not.toBe(mockBatches[1].jobId);
+  });
+
+  it('G-S 2 (fix4 b): every batch of one enqueue carries the SAME held_chain (the run token); a new enqueue a new one', async () => {
+    seed(['r1', 'r2', 'r3']);
+    await enqueueBroadcast('b1', 'free');
+    const first = mockBatches.map((b) => b.chain);
+    expect(first).toHaveLength(2);
+    expect(typeof first[0]).toBe('string');
+    expect(new Set(first).size).toBe(1);
+    for (const r of fakeDb.tables.whatsapp_broadcast_recipients) r.status = 'pending';
+    mockBatches.length = 0;
+    await enqueueBroadcast('b1', 'free');
+    expect(mockBatches[0].chain).not.toBe(first[0]);
+  });
+
+  it('G-S BLOCKING 2b: enqueue never overwrites governance_held (only a run with no held recipient releases it)', async () => {
+    seed(['r1']);
+    fakeDb.tables.whatsapp_broadcasts[0].status = 'governance_held';
+    await enqueueBroadcast('b1', 'free');
+    expect(fakeDb.tables.whatsapp_broadcasts[0].status).toBe('governance_held');
+  });
+
+  it('CONTROL: a draft broadcast is set running by the enqueue', async () => {
+    seed(['r1']);
+    await enqueueBroadcast('b1', 'free');
+    expect(fakeDb.tables.whatsapp_broadcasts[0].status).toBe('running');
   });
 
   it('a failed recipient read fails the enqueue rather than marking a partial broadcast running', async () => {

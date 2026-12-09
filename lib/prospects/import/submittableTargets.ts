@@ -46,6 +46,9 @@ export const SUBMITTABLE_TARGETS = [
   'referenceId',
   'email',
   'phone',
+  // owner phone feature: combined with `phone` into E.164 (server and client
+  // use lib/leadIngestion/phoneNumber); never stored on its own.
+  'phoneCountryCode',
   // contact detail
   'fullName',
   'firstName',
@@ -74,6 +77,12 @@ export const SUBMITTABLE_TARGETS = [
   'companyCountryCode',
   'companyRegion',
   'companyCity',
+  // contact restrictions (G-2). Submitted trimmed and unchecked: the server's
+  // strict `parseOptOutValue` is the only parser of these values.
+  'optOut',
+  'emailOptOut',
+  'phoneOptOut',
+  'consentWithdrawn',
 ] as const;
 
 export type SubmittableTarget = (typeof SUBMITTABLE_TARGETS)[number];
@@ -113,6 +122,7 @@ export const IDENTITY_TARGETS: readonly SubmittableTarget[] = [
   'referenceId',
   'email',
   'phone',
+  'phoneCountryCode',
   'companyName',
   'companyDomain',
   'companyExternalId',

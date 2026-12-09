@@ -51,7 +51,10 @@ function agreementView(a: AgreementVersion | null) {
     material: a.material, scopes: [...a.scopes],
     // A DRAFT is never shown to a customer as agreement wording (CT integration fix): its text and hash are withheld,
     // so nothing can be read, or echoed back for acceptance, until counsel approves the version.
-    text: a.status === 'approved' ? a.text : null, textSha256: a.status === 'approved' ? a.textSha256 : null,
+    // round 32: a placeholder is withheld exactly like a draft, and says it is one
+    placeholder: a.placeholder === true,
+    text: a.status === 'approved' && a.placeholder !== true ? a.text : null,
+    textSha256: a.status === 'approved' && a.placeholder !== true ? a.textSha256 : null,
   };
 }
 

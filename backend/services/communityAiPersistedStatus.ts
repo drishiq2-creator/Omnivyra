@@ -148,6 +148,21 @@ export function classifyResultCertainty(result: ResultLike | null | undefined): 
   if (status === 'sent_unverified') return 'sent_unconfirmed';
   if (status === 'dispatched') return 'in_flight';
   if (reasonCode(result) === OUTCOME_UNKNOWN_SKIP_REASON) return 'outcome_unknown';
+  // G D6 C-14 / G D7 finding 3: a result whose TERMINAL WRITE failed (response.persist_error) is outcome_unknown when the
+  // run WAS a send - the executor marks that with reason OUTCOME_UNKNOWN (handled just above); a provider platform id is
+  // the same evidence from an older executor. A pre-provider refusal whose write failed stays confirmed_not_sent
+  // (matching postExecuteDisposition: before the send boundary = provably unsent).
+  const response = (result as { response?: unknown }).response;
+  const platformId = (result as { platform_id?: unknown }).platform_id;
+  if (response && typeof response === 'object' && (response as { persist_error?: unknown }).persist_error
+      && typeof platformId === 'string' && platformId.length > 0) return 'outcome_unknown';
+  if (status === 'failed' && hasProviderMessageId(result as Record<string, unknown>)) {
+    // G N-3 (PL-202 mirror, in memory): a provider message id is the provider's own receipt of a send. A 'failed'
+    // result carrying one (result.platform_id or result.response.platform_id - runApiExecution keeps the connector
+    // reply under response) may have reached the recipient: never confirmed_not_sent, so the executor's API->browser
+    // fallback (mayAutoResend) can never re-send it.
+    return 'outcome_unknown';
+  }
   if (status === 'failed' || status === 'blocked' || status === 'skipped') return 'confirmed_not_sent';
   return 'outcome_unknown';
 }
@@ -222,6 +237,15 @@ type PersistedRowLike = {
   dispatch_lease_expires_at?: unknown;
 };
 
+const isNonEmptyId = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0;
+
+/** PL-202: execution_result.platform_id or execution_result.response.platform_id is a non-empty string. */
+function hasProviderMessageId(er: Record<string, unknown>): boolean {
+  if (isNonEmptyId(er.platform_id)) return true;
+  const resp = er.response && typeof er.response === 'object' ? (er.response as Record<string, unknown>) : null;
+  return !!resp && isNonEmptyId(resp.platform_id);
+}
+
 /** Certainty of a stored community_ai_actions row at `nowMs`. */
 export function classifyPersistedCertainty(row: PersistedRowLike | null | undefined, nowMs: number = Date.now()): SendCertainty {
   if (!row) return 'outcome_unknown';
@@ -233,6 +257,12 @@ export function classifyPersistedCertainty(row: PersistedRowLike | null | undefi
   const er = row.execution_result && typeof row.execution_result === 'object' ? (row.execution_result as Record<string, unknown>) : null;
   if (status === 'failed' && er && er.source === 'lease_reaper' && LEASE_REAPER_UNKNOWN_CODES.has(String(er.error_code ?? ''))) {
     // R2 legacy: the old reaper labelled a claimed, unreported dispatch 'failed'.
+    return 'outcome_unknown';
+  }
+  if (status === 'failed' && er && hasProviderMessageId(er)) {
+    // PL-202: a provider message id is the provider's own receipt of a send. A row labelled 'failed' that carries one
+    // (a terminal write that failed after the send, an older executor's mislabel) may have reached the recipient:
+    // re-sending it is a duplicate DM. Never confirmed_not_sent.
     return 'outcome_unknown';
   }
   if (status === 'failed' && er && er.source === 'extension') {
