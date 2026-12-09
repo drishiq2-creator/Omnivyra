@@ -35,10 +35,14 @@
  * carries platform, handle, originating feed record, source URL, observed time,
  * evidence and tenant.
  *
- * --- NEW PROSPECTS (owner decision 3) --------------------------------------
- * Community / listening / scheduled-detection events may create a prospect
- * (discovery sources). An engagement event may only ENRICH an existing one,
- * unless it passes the explicit rule in bridge/engagementQualification.ts.
+ * --- NEW PROSPECTS: REVIEW FOR ALL SOURCES (owner, 2026-12-09) --------------
+ * Supersedes owner decision 3 (2026-10-30, "discovery sources may create"). NO
+ * source creates a prospect automatically: community feed, listening /
+ * scheduled-detection and engagement events may only ENRICH an EXISTING
+ * prospect (newProspect.allowed is always false). A person becomes a prospect /
+ * lead only through a deliberate user promotion via the canonical ingestion
+ * path (leadIngestion/orchestrator.ts ingestLeadBatch). The engagement
+ * qualification rule is still computed and recorded as evidence only.
  *
  * ─── NEVER THROWS ─────────────────────────────────────────────────────────
  * All entry points return a `BridgeOutcome` and never throw; outcomes are
@@ -54,8 +58,12 @@ import type { BridgeDeps, BridgeKind, BridgeOutcome, BridgeSourceEvent, GateDeci
 export type { BridgeOutcome } from './bridge/types';
 export { qualifyEngagementForNewProspect, ENGAGEMENT_NEW_PROSPECT_MIN_INTENT, ENGAGEMENT_QUALIFICATION_RULE } from './bridge/engagementQualification';
 
-/** Discovery sources (community / listening) may create a prospect; the rule name is recorded as evidence. */
-const DISCOVERY_NEW_PROSPECT = { allowed: true, rule: 'discovery_source', reason: 'discovery_source' } as const;
+/**
+ * Owner 2026-12-09 (REVIEW FOR ALL SOURCES): community-feed and listening (scheduled-detection) events may only
+ * ENRICH an existing prospect; they never create one. Before, they used { allowed: true, rule: 'discovery_source' }.
+ */
+export const SOURCE_REQUIRES_REVIEW = 'source_requires_review' as const;
+const DISCOVERY_ENRICH_ONLY = { allowed: false, rule: 'review_for_all_sources', reason: SOURCE_REQUIRES_REVIEW } as const;
 export { getBridgeCounters, resetBridgeCounters } from './bridge/observability';
 
 type Row = Record<string, unknown>;
@@ -186,7 +194,7 @@ export function buildCommunityFeedEvent(feed: Row, signal: Row | null): BuildRes
         platformUserId: feedAuthorPlatformUserId(feed) ?? str(sig.platform_user_id),
         authorHandle: str(author.author_handle) ?? str(sigMeta.author_handle),
       },
-      newProspect: { ...DISCOVERY_NEW_PROSPECT },
+      newProspect: { ...DISCOVERY_ENRICH_ONLY },
       platform: lower(feed.platform),
       sourceUrl: contentUrl,
       observedAt: observed.observedAt,
@@ -349,7 +357,7 @@ export function buildScheduledDetectionEvent(signal: Row): BuildResult {
       sourceRecordKey: id,
       prospectSource: 'listening',
       identity: { platform, platformUserId: str(signal.platform_user_id), authorHandle: str(meta.author_handle) },
-      newProspect: { ...DISCOVERY_NEW_PROSPECT },
+      newProspect: { ...DISCOVERY_ENRICH_ONLY },
       platform: lower(platform),
       sourceUrl: url,
       observedAt: observed.observedAt,

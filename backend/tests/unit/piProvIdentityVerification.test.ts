@@ -9,7 +9,9 @@
  *   - later verification links the person to the EXISTING prospect (acceptance #4)
  *   - cross-tenant isolation of the same handle
  */
-import { makeWorld, makeFakeDb, feedItem, listeningSignal, ORG_A, ORG_B, type DbOp } from './piProvBridge.helpers';
+import { makeWorld, makeFakeDb, feedItem, listeningSignal, seedHandleProspect, ORG_A, ORG_B, type DbOp } from './piProvBridge.helpers';
+// REVIEW FOR ALL SOURCES (owner 2026-12-09): the community feed never CREATES a prospect any more; identity
+// verification is exercised against an EXISTING handle-anchored prospect (seedHandleProspect).
 
 const mockDbRef: { current: ReturnType<typeof makeFakeDb> | null } = { current: null };
 jest.mock('../../db/writeOwner', () => ({
@@ -166,7 +168,7 @@ describe('adoption identity port: never creates a person from a bare handle', ()
 });
 
 describe('bridge with its REAL production deps (PostgREST double): acceptance #3', () => {
-  it('unverified handle ⇒ prospect without a person; no unified_persons / identity_claims write; evidence preserved', async () => {
+  it('unverified handle with no existing prospect ⇒ NOTHING created (no prospect, no person, no claim); the handle lookup stays tenant-scoped', async () => {
     const contributions: Array<Record<string, unknown>> = [];
     const sourceRecords: Array<Record<string, unknown>> = [];
     mockDbRef.current = claimsDb([], (op) => (op.table === 'lead_signals' && op.op === 'select'
@@ -181,30 +183,17 @@ describe('bridge with its REAL production deps (PostgREST double): acceptance #3
     } as unknown as typeof real;
 
     const out = await bridgeCommunityFeedItem(feedItem(ORG_A), deps);
-    expect(out).toMatchObject({ status: 'bridged', identityStatus: 'unverified', personId: null, prospectPath: 'created' });
+    expect(out).toMatchObject({ status: 'skipped', reason: 'not_qualified_for_new_prospect:source_requires_review' });
 
     const ops = mockDbRef.current.ops;
     for (const t of PERSON_TABLES) expect(writesTo(ops, t)).toEqual([]);
     expect(resolvePersonMock).not.toHaveBeenCalled();
-    const leadInsert = ops.find((o) => o.table === 'canonical_leads' && o.op === 'insert');
-    expect(leadInsert?.payload).toMatchObject({
-      company_id: ORG_A, unified_person_id: null, external_lead_key: 'community:feed-1', source: 'community',
-      lead_metadata: expect.objectContaining({ sourceIdentity: { platform: 'reddit', platformUserId: 'u_alice' }, identityStatus: 'unverified' }),
-    });
+    expect(ops.filter((o) => o.table === 'canonical_leads' && o.op !== 'select')).toEqual([]);
     // handle lookup is tenant-scoped and keyed by the normalised identity
     const handleRead = ops.find((o) => o.table === 'canonical_leads' && o.filters.some(([k]) => k === 'contains:lead_metadata'));
     expect(handleRead?.filters).toEqual(expect.arrayContaining([['company_id', ORG_A], ['contains:lead_metadata', { sourceIdentity: { platform: 'reddit', platformUserId: 'u_alice' } }]]));
-
-    expect(sourceRecords[0]).toMatchObject({ organizationId: ORG_A, personId: null, provider: 'community', sourceRecordId: 'feed-1' });
-    expect((sourceRecords[0].rawPayload as Record<string, Record<string, unknown>>).opportunity_feed_item.author_metadata).toMatchObject({ platform_user_id: 'u_alice', author_handle: 'alice' });
-    expect(contributions[0]).toMatchObject({
-      organizationId: ORG_A, platform: 'reddit', sourceUrl: 'https://reddit.com/r/saas/comments/abc',
-      observedAt: '2026-10-29T09:00:00.000Z', opportunityFeedItemId: 'feed-1', leadSignalId: 'sig-1', contactId: 'contact-1',
-    });
-    expect(contributions[0].evidence).toMatchObject({
-      sourceIdentity: { platform: 'reddit', platformUserId: 'u_alice', authorHandle: 'alice' },
-      identityVerification: { status: 'unverified' },
-    });
+    // nothing to enrich ⇒ no source record, no contribution (evidence on the enrichment path: piProvBridgeCommunity)
+    expect([sourceRecords.length, contributions.length]).toEqual([0, 0]);
   });
 });
 
@@ -212,12 +201,13 @@ describe('acceptance #4: later verification links the person to the existing pro
   it('replay of the same item after verification attaches the person; no second prospect', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
     const first = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     expect(first).toMatchObject({ personId: null, identityStatus: 'unverified' });
 
     w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
     const again = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
-    expect(again).toMatchObject({ prospectId: first.prospectId, prospectPath: 'own_key', identityStatus: 'verified', personId: 'p-verified', personAttached: true });
+    expect(again).toMatchObject({ prospectId: first.prospectId, prospectPath: 'existing_handle', identityStatus: 'verified', personId: 'p-verified', personAttached: true });
     expect(w.prospects).toHaveLength(1);
     expect(w.prospects[0].personId).toBe('p-verified');
   });
@@ -225,6 +215,7 @@ describe('acceptance #4: later verification links the person to the existing pro
   it('a NEW item by the now-verified author joins the handle-anchored prospect and attaches the person', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
     const first = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
     const second = await bridgeCommunityFeedItem(feedItem(ORG_A, { id: 'feed-2', signal_id: 'sig-2' }), w.deps);
@@ -256,15 +247,18 @@ describe('acceptance #4: later verification links the person to the existing pro
 });
 
 describe('cross-tenant isolation of the same handle', () => {
-  it('two tenants get separate handle-only prospects; a claim in one tenant verifies nothing in the other', async () => {
+  it('two tenants keep separate handle-only prospects; a claim in one tenant verifies nothing in the other', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
     w.gateOpen.add(ORG_B);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice', 'lead-a');
+    seedHandleProspect(w, ORG_B, 'reddit', 'u_alice', 'lead-b');
     w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-a' });
     const a = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     const b = await bridgeCommunityFeedItem(feedItem(ORG_B, { id: 'feed-b', signal_id: null }), w.deps);
     expect(a).toMatchObject({ identityStatus: 'verified', personId: 'p-a' });
-    expect(b).toMatchObject({ identityStatus: 'unverified', personId: null, prospectPath: 'created' });
+    expect(b).toMatchObject({ identityStatus: 'unverified', personId: null, prospectPath: 'existing_handle', prospectId: 'lead-b' });
+    expect(a.prospectId).toBe('lead-a');
     expect(a.prospectId).not.toBe(b.prospectId);
     // a second ORG_B item joins ORG_B's prospect, never ORG_A's
     const b2 = await bridgeCommunityFeedItem(feedItem(ORG_B, { id: 'feed-b2', signal_id: null }), w.deps);

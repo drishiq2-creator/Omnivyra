@@ -97,9 +97,12 @@ const rawSignal = {
   is_comment: false, metadata: { subreddit: 'saas', profile_company: 'Acme' },
 };
 
-describe('community feed: adoptLead keeps working, then the bridge runs', () => {
-  it('adopts with the author id lifted to the top level, then bridges into the canonical model', async () => {
+// REVIEW FOR ALL SOURCES (owner 2026-12-09) supersedes the community adoption: a community feed item is a SIGNAL;
+// it is NOT adopted into Lead Intelligence and the bridge only ENRICHES an existing prospect.
+describe('community feed: NOT adopted; the bridge enriches an existing prospect', () => {
+  it('CRITICAL: the feed item is never adopted into Lead Intelligence; the bridge enriches the existing prospect', async () => {
     mockDbRef.current = producerDb();
+    mockWorldRef.current!.prospects.push({ id: 'lead-existing', org: ORG_A, key: 'import:lead-existing', personId: null, source: 'import', metadata: { sourceIdentity: { platform: 'reddit', platformUserId: 'u_alice' } } });
     // the lead_signals row the listening pipeline wrote (read by the bridge, tenant-scoped)
     mockWorldRef.current!.signals.push(listeningSignal(ORG_A, {
       source_id: 't3', metadata: { content_url: 'https://reddit.com/r/saas/abc', posted_at: '2026-10-29T09:00:00.000Z' },
@@ -111,11 +114,8 @@ describe('community feed: adoptLead keeps working, then the bridge runs', () => 
     });
     expect(res?.created).toBe(true);
 
-    expect(adopt).toHaveBeenCalledTimes(1);
-    const [source, row] = adopt.mock.calls[0];
-    expect(source).toBe('community');
-    expect(row).toMatchObject({ id: 'feed-1', platform_user_id: 'u_alice', author_metadata: expect.objectContaining({ platform_user_id: 'u_alice' }) });
-    expect(mockOrder).toEqual(['adopt:community', 'bridge']);
+    expect(adopt).not.toHaveBeenCalled();
+    expect(mockOrder).toEqual(['bridge']);
 
     const w = mockWorldRef.current!;
     expect(w.contributions).toHaveLength(1);

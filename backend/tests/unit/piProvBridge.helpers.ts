@@ -198,3 +198,13 @@ export function makeFakeDb(handler: DbHandler) {
   };
   return { ops, table };
 }
+
+/**
+ * REVIEW FOR ALL SOURCES (owner 2026-12-09): no bridge source creates a prospect any more, so tests that need a
+ * prospect to bridge INTO seed one, as an existing handle-anchored prospect (what a deliberate promotion or an
+ * import would have created). Returns its id.
+ */
+export function seedHandleProspect(w: FakeWorld, org: string, platform: string, platformUserId: string, id = 'lead-existing'): string {
+  w.prospects.push({ id, org, key: `import:${id}`, personId: null, source: 'import', metadata: { sourceIdentity: { platform, platformUserId } } });
+  return id;
+}

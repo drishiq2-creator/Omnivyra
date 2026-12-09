@@ -84,9 +84,11 @@ describe.each([
 ])('gate closed — %s', (_label, value) => {
   beforeEach(() => { if (value === undefined) delete process.env[FLAG]; else process.env[FLAG] = value; });
 
-  it('community adoption still runs, engagement adoption does NOT, and nothing canonical is touched', async () => {
+  // REVIEW FOR ALL SOURCES (owner 2026-12-09): the community feed is no longer adopted either (was: adopted even with
+  // the gate closed). No source is adopted into Lead Intelligence; a user promotes deliberately.
+  it('CRITICAL: NO adoption at all (community or engagement), and nothing canonical is touched', async () => {
     await runBoth();
-    expect(adopt.mock.calls.map((c) => c[0])).toEqual(['community']);
+    expect(adopt).not.toHaveBeenCalled();
     const touched = mockDbRef.current!.ops.map((o) => o.table);
     for (const t of CANONICAL_TABLES) expect(touched).not.toContain(t);
     // the bridge did run, and was refused by the gate — observable, not silent

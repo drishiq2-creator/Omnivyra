@@ -18,7 +18,12 @@ import {
   BRIDGE_CATEGORIES,
 } from '../../services/prospectProvenance/communityBridge';
 import { isSourceCategory } from '../../../lib/prospectProvenance/contract';
-import { makeWorld, feedItem, listeningSignal, engagementSignal, ORG_A, ORG_B } from './piProvBridge.helpers';
+import { makeWorld, feedItem, listeningSignal, engagementSignal, seedHandleProspect, ORG_A, ORG_B } from './piProvBridge.helpers';
+import { SOURCE_REQUIRES_REVIEW } from '../../services/prospectProvenance/communityBridge';
+
+// REVIEW FOR ALL SOURCES (owner 2026-12-09) supersedes owner decision 3 (2026-10-30, "discovery sources may create"):
+// community / listening events never create a prospect; they may only ENRICH an existing one. Tests that needed a
+// prospect seed one (seedHandleProspect); tests about creation now assert that nothing is created.
 
 beforeEach(() => resetBridgeCounters());
 
@@ -67,13 +72,14 @@ describe('community feed → canonical prospect: evidence preserved', () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
     w.signals.push(listeningSignal(ORG_A));
+    const existing = seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
 
     const out = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
 
-    expect(out).toMatchObject({ status: 'bridged', reason: 'recorded', leadCreated: true, prospectPath: 'created', contribution: 'inserted', contributionRole: 'originating', externalRef: 'community:feed-1', identityStatus: 'unverified', personId: null });
-    // Unverified handle: the prospect exists WITHOUT a person, anchored to the normalised social identity.
-    expect(w.prospects).toEqual([expect.objectContaining({ org: ORG_A, key: 'community:feed-1', source: 'community', personId: null })]);
-    expect(w.prospects[0].metadata).toMatchObject({ sourceIdentity: { platform: 'reddit', platformUserId: 'u_alice' }, identityStatus: 'unverified' });
+    expect(out).toMatchObject({ status: 'bridged', reason: 'recorded', leadCreated: false, prospectPath: 'existing_handle', contribution: 'inserted', contributionRole: 'contributing', externalRef: 'community:feed-1', identityStatus: 'unverified', personId: null, prospectId: existing });
+    // Enriched the existing prospect; no prospect was created.
+    expect(w.prospects).toHaveLength(1);
+    expect(w.calls).not.toContain('resolveOrCreateProspect');
     expect(w.calls).not.toContain('attachPersonToProspect');
     expect(w.sourceRecords).toEqual([expect.objectContaining({ org: ORG_A, provider: 'community', recordId: 'feed-1', runId: 'exec-1', observedAt: '2026-10-29T09:00:00.000Z', personId: null })]);
 
@@ -82,7 +88,7 @@ describe('community feed → canonical prospect: evidence preserved', () => {
     expect(c).toMatchObject({
       organization_id: ORG_A,
       canonical_lead_id: out.prospectId,
-      contribution_role: 'originating',
+      contribution_role: 'contributing',
       source_category: 'social_listening',
       external_ref: 'community:feed-1',
       source_record_id: out.sourceRecordId,
@@ -116,9 +122,20 @@ describe('community feed → canonical prospect: evidence preserved', () => {
     expect(noTrace.ok && noTrace.event.observedAtBasis).toBe('feed_created_at');
   });
 
+  it('CRITICAL: REVIEW FOR ALL SOURCES - a community / listening item with no existing prospect creates NOTHING', async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    w.signals.push(listeningSignal(ORG_A));
+    const out = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    expect(out).toMatchObject({ status: 'skipped', reason: `not_qualified_for_new_prospect:${SOURCE_REQUIRES_REVIEW}` });
+    expect([w.prospects.length, w.sourceRecords.length, w.contributions.length]).toEqual([0, 0, 0]);
+    expect(w.calls).not.toContain('resolveOrCreateProspect');
+  });
+
   it('a missing lead_signals row degrades to feed-only evidence (no url, no contact) rather than dropping it', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
     const out = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     expect(out.status).toBe('bridged');
     expect(w.contributions[0]).toMatchObject({ source_url: null, contact_id: null, lead_signal_id: 'sig-1' });
@@ -130,16 +147,18 @@ describe('idempotency', () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
     w.signals.push(listeningSignal(ORG_A));
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
     const first = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     const second = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
-    expect(second).toMatchObject({ status: 'bridged', reason: 'already_recorded', contribution: 'duplicate', prospectId: first.prospectId, prospectPath: 'own_key' });
+    expect(second).toMatchObject({ status: 'bridged', reason: 'already_recorded', contribution: 'duplicate', prospectId: first.prospectId, prospectPath: 'existing_handle' });
     expect([w.prospects.length, w.sourceRecords.length, w.contributions.length]).toEqual([1, 1, 1]);
   });
 
-  it('a retry after a failed source-record write still records the ORIGINATING contribution', async () => {
+  it('a retry after a failed source-record write still records the contribution', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
     w.signals.push(listeningSignal(ORG_A));
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
     w.failNext.ingestSourceRecord = new Error('boom');
     const failed = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     expect(failed).toMatchObject({ status: 'failed', reason: 'source_record_failed:boom' });
@@ -147,19 +166,20 @@ describe('idempotency', () => {
     expect(w.contributions).toHaveLength(0);
 
     const retried = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
-    expect(retried).toMatchObject({ status: 'bridged', prospectPath: 'own_key', contributionRole: 'originating' });
+    expect(retried).toMatchObject({ status: 'bridged', prospectPath: 'existing_handle', contributionRole: 'contributing' });
     expect(w.prospects).toHaveLength(1);
   });
 
   it('a second item by the SAME author contributes to the existing prospect — never a second canonical lead', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
     const first = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     const second = await bridgeCommunityFeedItem(feedItem(ORG_A, { id: 'feed-2', signal_id: 'sig-2' }), w.deps);
     expect(second).toMatchObject({ status: 'bridged', prospectPath: 'existing_handle', leadCreated: false, contributionRole: 'contributing', prospectId: first.prospectId });
     expect(w.prospects).toHaveLength(1);
     expect(w.contributions.map((c) => [c.external_ref, c.contribution_role])).toEqual([
-      ['community:feed-1', 'originating'], ['community:feed-2', 'contributing'],
+      ['community:feed-1', 'contributing'], ['community:feed-2', 'contributing'],
     ]);
   });
 
@@ -183,11 +203,14 @@ describe('tenant isolation', () => {
     w.gateOpen.add(ORG_A);
     w.gateOpen.add(ORG_B);
     w.signals.push(listeningSignal(ORG_A), listeningSignal(ORG_B));
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice', 'lead-a');
+    seedHandleProspect(w, ORG_B, 'reddit', 'u_alice', 'lead-b');
     const a = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     const b = await bridgeCommunityFeedItem(feedItem(ORG_B, { id: 'feed-b' }), w.deps);
     expect([a.personId, b.personId]).toEqual([null, null]);
     expect(a.prospectId).not.toBe(b.prospectId);
-    expect(b).toMatchObject({ prospectPath: 'created', contributionRole: 'originating' });
+    expect([a.prospectId, b.prospectId]).toEqual(['lead-a', 'lead-b']);
+    expect(b).toMatchObject({ prospectPath: 'existing_handle', contributionRole: 'contributing' });
     for (const c of w.contributions) {
       const lead = w.prospects.find((p) => p.id === c.canonical_lead_id)!;
       expect(lead.org).toBe(c.organization_id);
@@ -198,6 +221,7 @@ describe('tenant isolation', () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
     w.signals.push(listeningSignal(ORG_B)); // same id, other tenant
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
     await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     expect(w.contributions[0]).toMatchObject({ contact_id: null, source_url: null });
     expect(buildCommunityFeedEvent(feedItem(ORG_A), listeningSignal(ORG_B))).toEqual({ ok: false, reason: 'signal_tenant_mismatch' });
@@ -269,9 +293,12 @@ describe('engagement signal → canonical prospect', () => {
   it('the same author seen through listening and engagement on the same platform joins one prospect', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
+    const existing = seedHandleProspect(w, ORG_A, 'linkedin', 'li_bob');
     const viaFeed = await bridgeCommunityFeedItem(feedItem(ORG_A, { platform: 'linkedin', author_metadata: { platform_user_id: 'li_bob' } }), w.deps);
     const viaEngagement = await bridgeEngagementSignal(engagementSignal(ORG_A), w.deps);
-    expect(viaEngagement).toMatchObject({ prospectId: viaFeed.prospectId, prospectPath: 'existing_handle', contributionRole: 'contributing' });
+    expect(viaFeed).toMatchObject({ prospectId: existing, prospectPath: 'existing_handle' });
+    expect(viaEngagement).toMatchObject({ prospectId: existing, prospectPath: 'existing_handle', contributionRole: 'contributing' });
+    expect(w.prospects).toHaveLength(1);
   });
 });
 
@@ -283,13 +310,24 @@ describe('scheduled lead detection → canonical prospect', () => {
       id: 'sig-job', source_id: 'https://x.com/a/status/1', platform: 'twitter', platform_user_id: 'carol',
       metadata: { job_id: 'job-9', mode: 'REACTIVE', posted_at: '2026-10-27T00:00:00.000Z', source_url: 'https://x.com/a/status/1', signal_type: 'EXPLICIT' },
     }));
+    const existing = seedHandleProspect(w, ORG_A, 'twitter', 'carol');
     const out = await bridgeScheduledDetectionSignal(ORG_A, 'sig-job', w.deps);
-    expect(out).toMatchObject({ status: 'bridged', externalRef: 'lead_detection:sig-job' });
+    expect(out).toMatchObject({ status: 'bridged', externalRef: 'lead_detection:sig-job', prospectId: existing, leadCreated: false });
     expect(w.contributions[0]).toMatchObject({
       source_category: 'social_listening', platform: 'twitter', source_url: 'https://x.com/a/status/1',
       observed_at: '2026-10-27T00:00:00.000Z', ingestion_run_id: 'job-9', lead_signal_id: 'sig-job',
     });
-    expect(w.prospects[0]).toMatchObject({ source: 'listening' });
+    expect(w.prospects).toHaveLength(1); // enriched, never created
+  });
+
+  it('CRITICAL: REVIEW FOR ALL SOURCES - a scheduled-detection (listening job) signal with no existing prospect creates NOTHING', async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    w.signals.push(listeningSignal(ORG_A, { id: 'sig-job', source_id: 'https://x.com/a/status/1', platform: 'twitter', platform_user_id: 'carol', metadata: { job_id: 'job-9', posted_at: '2026-10-27T00:00:00.000Z' } }));
+    const out = await bridgeScheduledDetectionSignal(ORG_A, 'sig-job', w.deps);
+    expect(out).toMatchObject({ status: 'skipped', reason: `not_qualified_for_new_prospect:${SOURCE_REQUIRES_REVIEW}` });
+    expect([w.prospects.length, w.contributions.length]).toEqual([0, 0]);
+    expect(w.calls).not.toContain('resolveOrCreateProspect');
   });
 
   it("never reads another tenant's signal", async () => {

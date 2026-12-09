@@ -11,7 +11,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { makeWorld, makeFakeDb, engagementSignal, feedItem, ORG_A, ORG_B, type DbOp } from './piProvBridge.helpers';
+import { makeWorld, makeFakeDb, engagementSignal, feedItem, seedHandleProspect, ORG_A, ORG_B, type DbOp } from './piProvBridge.helpers';
 
 const mockDbRef: { current: ReturnType<typeof makeFakeDb> | null } = { current: null };
 
@@ -114,9 +114,10 @@ describe('engagement adoption respects BOTH controls (real resolveLeadIngestionG
 });
 
 describe('engagement ENRICHES an existing prospect and never creates or adopts (owner 2026-12-09)', () => {
-  it('enriches the prospect a community item created for the same author (contributing), even when unqualified', async () => {
+  it('enriches the existing prospect a community item also enriched for the same author (contributing), even when unqualified', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'linkedin', 'li_bob');
     const feed = await bridgeCommunityFeedItem(feedItem(ORG_A, { platform: 'linkedin', author_metadata: { platform_user_id: 'li_bob' } }), w.deps);
     const res = await admitEngagementSignal(engagementSignal(ORG_A, { intent_score: 0.3, total_score: 0.3 }), w.deps);
     expect(res.qualification.qualified).toBe(false);
@@ -124,7 +125,7 @@ describe('engagement ENRICHES an existing prospect and never creates or adopts (
     // Enrichment still happens; adoption into Lead Intelligence does not.
     expect(res).toMatchObject({ adopt: false, adoptReason: ENGAGEMENT_REQUIRES_REVIEW });
     expect(w.prospects).toHaveLength(1);
-    expect(w.contributions.map((c) => [c.source_category, c.contribution_role])).toEqual([['social_listening', 'originating'], ['engagement', 'contributing']]);
+    expect(w.contributions.map((c) => [c.source_category, c.contribution_role])).toEqual([['social_listening', 'contributing'], ['engagement', 'contributing']]);
   });
 
   it('enriches the prospect of a VERIFIED person', async () => {
@@ -185,6 +186,7 @@ describe('engagement ENRICHES an existing prospect and never creates or adopts (
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
     w.gateOpen.add(ORG_B);
+    seedHandleProspect(w, ORG_A, 'linkedin', 'li_bob');
     await bridgeCommunityFeedItem(feedItem(ORG_A, { platform: 'linkedin', author_metadata: { platform_user_id: 'li_bob' } }), w.deps);
     const b = await admitEngagementSignal(engagementSignal(ORG_B, { intent_score: 0.3 }), w.deps);
     expect(b.bridge).toMatchObject({ status: 'skipped', reason: `not_qualified_for_new_prospect:${ENGAGEMENT_REQUIRES_REVIEW}` });
