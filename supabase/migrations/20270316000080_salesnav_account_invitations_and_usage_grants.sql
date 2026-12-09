@@ -159,9 +159,19 @@
 -- serialise concurrent definer calls on the same member; FOR SHARE does not (shared locks are compatible). A removal
 -- that waits on the lock proceeds when the definer commits; a definer that waits on a removal re-reads the committed
 -- row (READ COMMITTED re-check) and refuses.
--- KNOWN WRITER SET of public.user_company_roles (production catalog read by the coordinator, 2026-12-09, + repo grep):
---   TS : backend/services/userManagementService.ts (DELETE); backend/apiHandlers/company/usersShared.ts and
---        backend/apiHandlers/superAdmin/usersShared.ts (UPDATE).
+-- KNOWN WRITER SET of public.user_company_roles (production catalog read by the coordinator, 2026-12-09, + repo grep;
+-- TS list completed per G-080F NB-F1, each verified on main 69db03aae):
+--   TS : UPDATE - backend/apiHandlers/company/usersShared.ts, backend/apiHandlers/superAdmin/usersShared.ts,
+--        pages/api/company/users.ts (:357), pages/api/company/users/[userId]/role.ts (:86),
+--        pages/api/team/self-joined.ts (:75), pages/api/team/accept-invite.ts (:164),
+--        pages/api/admin/revoke-super-admin.ts (:62), backend/apiHandlers/superAdmin/usersMutations.ts (:554),
+--        backend/apiHandlers/superAdmin/usersRead.ts (:228), backend/apiHandlers/superAdmin/usersCreateShared.ts (:319),
+--        backend/services/onboardingInvitationAcceptance.ts (:129), backend/services/userManagementService.ts (:124, :228);
+--        DELETE - backend/services/userManagementService.ts, pages/api/company/users.ts (:421),
+--        pages/api/company/users/reinvite.ts (:185), pages/api/team/self-joined.ts (:105),
+--        pages/api/super-admin/companies.ts (:427), backend/apiHandlers/superAdmin/usersMutations.ts (:402).
+--        (soft_delete_company reaches the rows only indirectly, through disable_company_cascade below.)
+--        Line numbers are as of main 69db03aae; the rule below holds for any row-level UPDATE / DELETE, wherever it is.
 --   SQL: activate_invitation_membership(uuid, uuid, timestamptz) (UPDATE, activation); assign_super_admin(uuid, uuid)
 --        (UPDATE); disable_company_cascade(uuid, uuid, text) (UPDATE, company-wide deactivation);
 --        hard_delete_company(uuid, uuid, text) (DELETE); and the trigger trg_guard_super_admin_membership_company
