@@ -7,8 +7,10 @@ import { logOAuthEvent, safeHost, type OAuthFailurePoint } from '../../../../bac
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
 import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
 import {
+  THREADS_STATE_PROVIDER,
   ThreadsOAuthError,
   completeThreadsConnection,
+  isUuid,
   persistThreadsConnection,
   resolveThreadsAppCredentials,
 } from '../../../../backend/services/threadsOAuthService';
@@ -54,6 +56,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     failure('invalid_oauth_state', decoded.reason ?? 'state signature invalid');
     return res.status(401).json({ error: 'invalid_oauth_state' });
   }
+  // CT G NB-4: the start route always signs the user and the provider into the state; a state
+  // without either (or minted by another provider's flow) is refused. Single-use state is a
+  // repo-wide gap, not handled here.
+  if (!decoded.userId || decoded.provider !== THREADS_STATE_PROVIDER) {
+    failure('invalid_oauth_state', !decoded.userId ? 'state has no user' : 'state is for another provider');
+    return res.status(401).json({ error: 'invalid_oauth_state' });
+  }
+  // CT G NB-5: a company id that is not a UUID is refused, never saved as "no company".
+  if (decoded.companyId !== undefined && !isUuid(decoded.companyId)) {
+    failure('invalid_oauth_state', 'company id is not a UUID');
+    return res.status(401).json({ error: 'invalid_oauth_state' });
+  }
 
   try {
     // ROUTE-AUTH-001: written for the SESSION user only, in a company that user belongs to.
@@ -62,7 +76,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       failure('unauthorized', 'no session');
       return fail('Login session required — please log in and try again');
     }
-    if (decoded.userId && decoded.userId !== sessionUser.id) {
+    if (decoded.userId !== sessionUser.id) {
       failure('invalid_oauth_state', 'state user does not match session user');
       return fail('This connection was started by a different user — please try again');
     }

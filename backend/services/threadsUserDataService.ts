@@ -62,6 +62,20 @@ export function parseThreadsSignedRequest(signedRequest: unknown, appSecret: str
 export type PrivacySecret = { ok: true; secret: string } | { ok: false; reason: 'not_configured' | 'lookup_failed' };
 
 /**
+ * The config read for the privacy callbacks, with SOCIAL-3E's privacy option
+ * (`includeDisabledForPrivacyCallback`, social-fix dc0387c9e). Typed as an assignment, not a
+ * cast: the one-argument getPlatformOAuthConfig on origin/main is assignable to it (the option
+ * is then ignored and a disabled row still yields no secret), and the social-fix signature
+ * matches it. It takes effect only when S5 ships (TH01-SEAMS.md S5: the alias removal, this
+ * call and the real-service test ship together).
+ */
+type PrivacyConfigReader = (
+  platform: 'threads',
+  opts: { includeDisabledForPrivacyCallback: true },
+) => ReturnType<typeof getPlatformOAuthConfig>;
+const readThreadsConfigForPrivacy: PrivacyConfigReader = getPlatformOAuthConfig;
+
+/**
  * The Threads app secret for the privacy callbacks: the 'threads' config row, EVEN IF
  * DISABLED (privacy exception). The facebook row (current alias) is not the Threads secret
  * and is refused.
@@ -69,7 +83,7 @@ export type PrivacySecret = { ok: true; secret: string } | { ok: false; reason: 
 export async function getThreadsAppSecretForPrivacyCallback(): Promise<PrivacySecret> {
   let cfg;
   try {
-    cfg = await getPlatformOAuthConfig('threads');
+    cfg = await readThreadsConfigForPrivacy('threads', { includeDisabledForPrivacyCallback: true });
   } catch {
     return { ok: false, reason: 'lookup_failed' };
   }

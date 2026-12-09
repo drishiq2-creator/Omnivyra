@@ -125,3 +125,24 @@ describe('completeThreadsConnection', () => {
     expect(err.message).toContain('[REDACTED]');
   });
 });
+
+describe('CT G review 2026-12-10 (NB-2, NB-6)', () => {
+  it('NB-2: a config READ failure is "unreadable", not "not configured"', async () => {
+    mockGetConfig.mockRejectedValue(Object.assign(new Error('platform_oauth_configs read failed'), { name: 'PlatformOAuthConfigUnreadableError' }));
+    expect(await resolveThreadsAppCredentials()).toEqual({ ok: false, code: 'THREADS_APP_CONFIG_UNREADABLE' });
+  });
+
+  it('NB-6: a transport error that echoes the URL never carries the secret or token', async () => {
+    const q = happy();
+    queue = [q[0]];
+    const realFetch = (global as any).fetch;
+    (global as any).fetch = jest.fn((url: string, init?: RequestInit) =>
+      String(url).includes('th_exchange_token')
+        ? Promise.reject(new Error(`request to ${url} failed, reason: ECONNRESET`))
+        : realFetch(url, init));
+    const err: any = await completeThreadsConnection({ code: 'c', redirectUri: 'r', credentials: CREDS }).catch((e) => e);
+    expect(err.code).toBe('THREADS_LONG_LIVED_EXCHANGE_UNREACHABLE');
+    expect(err.message).not.toContain('app-secret');
+    expect(err.message).not.toContain('THshort');
+  });
+});

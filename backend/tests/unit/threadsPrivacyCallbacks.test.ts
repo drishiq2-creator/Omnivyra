@@ -76,6 +76,8 @@ describe('privacy exception: the Threads secret is readable when the integration
   it('a disabled threads row still yields its secret; the facebook alias or no row does not', async () => {
     mockConfig.mockResolvedValue({ platform: 'threads', client_id: 'th-app', client_secret: SECRET, enabled: false });
     expect(await getThreadsAppSecretForPrivacyCallback()).toEqual({ ok: true, secret: SECRET });
+    // B-1: the read asks for the disabled row's credentials (SOCIAL-3E's privacy option).
+    expect(mockConfig).toHaveBeenLastCalledWith('threads', { includeDisabledForPrivacyCallback: true });
     mockConfig.mockResolvedValue({ platform: 'facebook', client_id: 'fb', client_secret: 'fb-secret', enabled: true });
     expect(await getThreadsAppSecretForPrivacyCallback()).toEqual({ ok: false, reason: 'not_configured' });
     mockConfig.mockResolvedValue(null);

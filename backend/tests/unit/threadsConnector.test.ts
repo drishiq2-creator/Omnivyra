@@ -4,13 +4,50 @@
  * seam), so these tests call the module directly; nothing here proves the
  * executor reaches it or that live Threads accepts the reply.
  */
+import { seed, failTable, consumeRefusals } from '../helpers/routeAuthHarness';
+
+jest.mock('../../db/supabaseClient', () => require('../helpers/routeAuthHarness').supabaseModule());
+jest.mock('../../db/writeOwner', () => require('../helpers/routeAuthHarness').writeOwnerModule());
+
 import { executeThreadsAction, executeAction } from '../../services/platformConnectors/threadsConnector';
+
+const ORG = '11111111-1111-4111-8111-111111111111';
+const OTHER_ORG = '22222222-2222-4222-8222-222222222222';
+const INBOUND_REPLY = '18000000000000101'; // a reply someone sent to ORG, stored inbound
+const OWN_POST = '18000000000000500'; // a post ORG published
+const OTHER_POST = '18000000000000600'; // a post another company published
+const STRANGER_POST = '18000000000000999'; // any public post: nothing stored
+
+/** Engagement storage as ingestion writes it (engagement_threads / engagement_messages / scheduled_posts). */
+function seedEngagement(): void {
+  seed({
+    engagement_threads: [
+      { id: 'th-org', platform: 'threads', platform_thread_id: OWN_POST, organization_id: ORG },
+      { id: 'th-other', platform: 'threads', platform_thread_id: OTHER_POST, organization_id: OTHER_ORG },
+    ],
+    engagement_messages: [
+      { id: 'm1', thread_id: 'th-org', platform: 'threads', platform_message_id: INBOUND_REPLY, direction: 'incoming' },
+      { id: 'm2', thread_id: 'th-other', platform: 'threads', platform_message_id: '18000000000000102', direction: 'incoming' },
+      { id: 'm3', thread_id: 'th-org', platform: 'threads', platform_message_id: '18000000000000103', direction: 'outgoing' },
+      { id: 'm4', thread_id: 'th-org', platform: 'instagram', platform_message_id: '18000000000000104', direction: 'incoming' },
+    ],
+    scheduled_posts: [
+      { id: 'sp1', platform: 'threads', platform_post_id: OWN_POST, social_account_id: 'sa-org' },
+      { id: 'sp2', platform: 'threads', platform_post_id: OTHER_POST, social_account_id: 'sa-other' },
+    ],
+    social_accounts: [
+      { id: 'sa-org', platform: 'threads', company_id: ORG },
+      { id: 'sa-other', platform: 'threads', company_id: OTHER_ORG },
+    ],
+  });
+}
 
 type Reply = { status: number; body?: unknown; throws?: string };
 const calls: Array<{ url: string; body: string }> = [];
 let queue: Reply[] = [];
 
 beforeEach(() => {
+  seedEngagement();
   calls.length = 0;
   queue = [];
   (global as any).fetch = jest.fn((url: string, init?: RequestInit) => {
@@ -24,7 +61,7 @@ beforeEach(() => {
 });
 
 const action = (over: Record<string, unknown> = {}) =>
-  ({ action_type: 'reply', target_id: '18000000000000101', suggested_text: 'Thanks!', execution_mode: 'api', ...over }) as any;
+  ({ action_type: 'reply', organization_id: ORG, target_id: INBOUND_REPLY, suggested_text: 'Thanks!', execution_mode: 'api', ...over }) as any;
 const GRANTED = { grantedScopes: ['threads_basic', 'threads_content_publish', 'threads_manage_replies'] };
 
 describe('threadsConnector (mocked)', () => {
@@ -96,6 +133,82 @@ describe('threadsConnector (mocked)', () => {
     expect(r).toMatchObject({ success: false, outcome_unknown: true });
     expect(r.error).toMatch(/^THREADS_PUBLISH_OUTCOME_UNKNOWN/);
     expect(r.platform_id).toBeUndefined();
+    expect(calls.filter((c) => c.url.endsWith('threads_publish'))).toHaveLength(1);
+  });
+});
+
+describe('B-2: no cold replies (CT G review 2026-12-10)', () => {
+  const ok = () => [
+    { status: 200, body: { id: 'c-1' } },
+    { status: 200, body: { id: '18000000000000777' } },
+    { status: 200, body: { permalink: 'https://www.threads.com/@me/post/Z' } },
+  ];
+
+  it('RED-FIRST: a public post nobody sent us is refused before anything is sent', async () => {
+    const r = await executeThreadsAction(action({ target_id: STRANGER_POST }), 'tok', GRANTED);
+    expect(r).toEqual({ success: false, error: 'THREADS_REPLY_TARGET_NOT_INBOUND' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['an inbound reply stored in ANOTHER company\'s thread', '18000000000000102'],
+    ['our own outgoing message (not inbound)', '18000000000000103'],
+    ['an inbound message on another platform with the same id', '18000000000000104'],
+    ['a post ANOTHER company published', OTHER_POST],
+  ])('refused: %s', async (_n, target) => {
+    const r = await executeThreadsAction(action({ target_id: target }), 'tok', GRANTED);
+    expect(r.error).toBe('THREADS_REPLY_TARGET_NOT_INBOUND');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('allowed: an inbound reply to this company (column-default direction \'inbound\' too)', async () => {
+    queue = ok();
+    expect((await executeThreadsAction(action(), 'tok', GRANTED)).success).toBe(true);
+    seed({
+      engagement_threads: [{ id: 'th-org', platform: 'threads', platform_thread_id: OWN_POST, organization_id: ORG }],
+      engagement_messages: [{ id: 'm9', thread_id: 'th-org', platform: 'threads', platform_message_id: '18000000000000109', direction: 'inbound' }],
+      scheduled_posts: [], social_accounts: [],
+    });
+    queue = ok();
+    expect((await executeThreadsAction(action({ target_id: '18000000000000109' }), 'tok', GRANTED)).success).toBe(true);
+  });
+
+  it('allowed: a post this company published', async () => {
+    queue = ok();
+    const r = await executeThreadsAction(action({ target_id: OWN_POST }), 'tok', GRANTED);
+    expect(r.success).toBe(true);
+    expect(calls[0].body).toContain(`reply_to_id=${OWN_POST}`);
+  });
+
+  it.each(['engagement_messages', 'engagement_threads', 'scheduled_posts', 'social_accounts'])(
+    'a failed %s read refuses pre-send (never "allowed")',
+    async (table) => {
+      failTable(table, 'select');
+      const target = table === 'engagement_messages' || table === 'engagement_threads' ? INBOUND_REPLY : OWN_POST;
+      // For the post path the message lookup must come back empty first.
+      const r = await executeThreadsAction(action({ target_id: target }), 'tok', GRANTED);
+      expect(r).toEqual({ success: false, error: 'THREADS_REPLY_TARGET_CHECK_UNAVAILABLE' });
+      expect(r.outcome_unknown).toBeUndefined();
+      expect(calls).toHaveLength(0);
+      consumeRefusals();
+    },
+  );
+
+  it('no organisation (or not a UUID) -> refused, no lookup trusted, nothing sent', async () => {
+    for (const org of [undefined, '', 'not-a-uuid']) {
+      const r = await executeThreadsAction(action({ organization_id: org }), 'tok', GRANTED);
+      expect(r.error).toBe('THREADS_REPLY_TARGET_UNVERIFIED');
+    }
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('NB-1 through the connector: a transient error after threads_publish is outcome_unknown', () => {
+  it('code 2 on threads_publish, container not PUBLISHED -> outcome_unknown, sent once', async () => {
+    queue = [{ status: 200, body: { id: 'c' } }, { status: 400, body: { error: { code: 2, message: 'unavailable' } } }, { status: 200, body: { status: 'FINISHED' } }];
+    const r = await executeThreadsAction(action(), 'tok', GRANTED);
+    expect(r).toMatchObject({ success: false, outcome_unknown: true });
+    expect(r.error).toMatch(/^THREADS_PUBLISH_OUTCOME_UNKNOWN/);
     expect(calls.filter((c) => c.url.endsWith('threads_publish'))).toHaveLength(1);
   });
 });

@@ -93,6 +93,7 @@ describe('GET /api/auth/threads (start)', () => {
     expect(u.searchParams.get('scope')).toBe('threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies');
     const st = decodeOAuthState(u.searchParams.get('state') ?? undefined);
     expect(st).toMatchObject({ valid: true, userId: USER_A, companyId: UCO_A });
+    expect(st.provider).toBe('threads'); // NB-4: signed provider discriminator
   });
 
   it('the Facebook app config (current alias) is refused, never sent to Threads', async () => {
@@ -105,7 +106,7 @@ describe('GET /api/auth/threads (start)', () => {
 
 const socialWrites = () => writeCalls(['social_accounts']);
 const cb = (as: 'A' | 'B' | null, st: Record<string, unknown>, extra: Record<string, string> = {}) =>
-  invoke(callback, { method: 'GET', as, query: { code: 'AQB-code#_', state: encodeOAuthState(st), ...extra } });
+  invoke(callback, { method: 'GET', as, query: { code: 'AQB-code#_', state: encodeOAuthState({ provider: 'threads', ...st }), ...extra } });
 
 describe('GET /api/auth/threads/callback', () => {
   it('state for company B finished by session A -> denied, no Threads call, nothing written', async () => {
@@ -158,5 +159,39 @@ describe('GET /api/auth/threads/callback', () => {
     const exchange = fetchMock.mock.calls.find((c) => String(c[0]).endsWith('/oauth/access_token')) as any;
     expect(String(exchange[1].body)).toContain('code=AQB-code&'); // "#_" stripped
     expect(String(r.redirect)).not.toMatch(/THlong|THshort|th-secret/);
+  });
+});
+
+describe('CT G review 2026-12-10: state, company id, scope persistence (NB-3, NB-4, NB-5)', () => {
+  it('NB-4: a valid state WITHOUT a user is refused before any Threads call', async () => {
+    const r = await cb('A', { companyId: UCO_A, returnTo: '/social-platforms' });
+    expect(r.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(socialWrites()).toHaveLength(0);
+  });
+
+  it('NB-4: a state minted for another provider (or none) is refused', async () => {
+    for (const provider of ['facebook', '']) {
+      const r = await invoke(callback, { method: 'GET', as: 'A', query: { code: 'c', state: encodeOAuthState({ provider, companyId: UCO_A, userId: USER_A }) } });
+      expect(r.status).toBe(401);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('NB-5: a non-UUID company id is refused (start 400; callback 401), never saved as "no company"', async () => {
+    const s = await invoke(start, { method: 'GET', as: 'A', query: { companyId: 'acme-inc' } });
+    expect(s.status).toBe(400);
+    expect(s.redirect ?? null).toBeNull();
+    const r = await cb('A', { companyId: 'acme-inc', userId: USER_A });
+    expect(r.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(socialWrites()).toHaveLength(0);
+  });
+
+  it('NB-3: granted scopes not saved -> the connect FAILS (no success redirect)', async () => {
+    mockPersistScopes.mockResolvedValueOnce({ persisted: false, scope_version_hash: 'h' });
+    const r = await cb('A', { companyId: UCO_A, userId: USER_A, returnTo: '/social-platforms' });
+    expect(String(r.redirect)).not.toMatch(/success=true|connected=threads/);
+    expect(decodeURIComponent(String(r.redirect))).toMatch(/error=Could not save the Threads permissions/);
   });
 });

@@ -91,15 +91,20 @@ export function countLinks(text: string): number {
 
 const isVideoUrl = (url: string) => /\.(mp4|mov)(\?|#|$)/i.test(url);
 
-type MetaError = { code?: number; error_subcode?: number; message?: string; type?: string };
+type MetaError = { code?: number; error_subcode?: number; message?: string; type?: string; is_transient?: boolean };
 
-/** Meta error-body codes: 190 = invalid token; 10 / 200-299 = permission; 4/17/32/613 = rate limits. */
+/**
+ * Meta error-body codes: 190 = invalid token; 10 / 200-299 = permission; 4/17/32/613 = rate limits;
+ * 1 (unknown) / 2 (service temporarily unavailable) or `is_transient: true` = a transient server-side
+ * failure, which is AMBIGUOUS (CT G NB-1): after threads_publish it cannot prove nothing was posted.
+ */
 function classifyMeta(status: number, err: MetaError | undefined): 'unauthorized' | 'permission' | 'rate_limit' | 'validation' | 'ambiguous' {
   const code = typeof err?.code === 'number' ? err.code : null;
   if (status === 401 || code === 190) return 'unauthorized';
   if (status === 429 || code === 4 || code === 17 || code === 32 || code === 613) return 'rate_limit';
   if (status === 403 || code === 10 || (code !== null && code >= 200 && code <= 299)) return 'permission';
   if (status === 408 || status >= 500) return 'ambiguous';
+  if (code === 1 || code === 2 || err?.is_transient === true) return 'ambiguous';
   return 'validation';
 }
 
@@ -317,11 +322,22 @@ export async function fetchThreadsReplies(params: FetchCommentsParams & { maxPag
     const q = new URLSearchParams({ fields: THREADS_REPLY_FIELDS.join(','), limit: '50' });
     if (after) q.set('after', after);
     const url = `${THREADS_API}/${encodeURIComponent(params.platformPostId)}/replies?${q}`;
-    // ssrf-ok: fixed Threads API host
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${params.accessToken}`, Accept: 'application/json' },
-      signal: AbortSignal.timeout(timeout),
-    });
+    let response: Response;
+    try {
+      // ssrf-ok: fixed Threads API host
+      response = await fetch(url, {
+        headers: { Authorization: `Bearer ${params.accessToken}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(timeout),
+      });
+    } catch (e: unknown) {
+      // A timeout keeps its own error (ingestion treats it as "asked, not answered").
+      const name = String((e as { name?: unknown } | null)?.name ?? '');
+      if (name === 'TimeoutError' || name === 'AbortError') throw e;
+      // CT G NB-10: any other network failure is a provider-request failure, never "the adapter
+      // could not try", so ingestion does not fall through to the legacy fetcher. Status 0 = no
+      // HTTP answer; the raw message is not carried (it can name the URL).
+      throw new ProviderRequestError({ provider: 'threads', status: 0, endpointCategory: 'replies', kind: 'provider', providerMessage: 'network error (no HTTP response)' });
+    }
     if (!response.ok) throw await providerErrorFromResponse(response, { provider: 'threads', endpointCategory: 'replies' });
     const body: any = await response.json().catch(() => null);
     if (!body || !Array.isArray(body.data)) {
@@ -335,8 +351,33 @@ export async function fetchThreadsReplies(params: FetchCommentsParams & { maxPag
   return { data };
 }
 
-const toLegacy = (r: PublishResult): AdapterPublishResult =>
-  r.success ? { success: true, platform_post_id: r.platform_post_id, post_url: r.post_url } : { success: false, error: `${r.error?.code}: ${r.error?.message}` };
+/**
+ * The legacy string shape keeps the outcome class readable (CT G NB-7): the error always
+ * starts with the code, and an unknown outcome is never flattened into a plain failure. A
+ * caller that only reads `success` sees false either way; one that parses the code can tell
+ * THREADS_PUBLISH_OUTCOME_UNKNOWN (do not retry) from a refusal.
+ */
+export function threadsLegacyError(r: PublishResult): string {
+  const code = r.error?.code ?? 'THREADS_PUBLISH_FAILED';
+  const unknownOutcome = !r.success && code === 'THREADS_PUBLISH_OUTCOME_UNKNOWN';
+  return `${code}: ${unknownOutcome ? 'outcome unknown, do not retry; ' : ''}${r.error?.message ?? ''}`.trim();
+}
+
+/** Legacy shapes plus an explicit `outcome_unknown` flag (a structural extension of the base types). */
+export type ThreadsLegacyPublishResult = AdapterPublishResult & { outcome_unknown?: true };
+export type ThreadsLegacyReplyResult = { success: boolean; error?: string; outcome_unknown?: true };
+
+const isUnknownOutcome = (r: PublishResult) => !r.success && r.error?.code === 'THREADS_PUBLISH_OUTCOME_UNKNOWN';
+
+const toLegacy = (r: PublishResult): ThreadsLegacyPublishResult =>
+  r.success
+    ? { success: true, platform_post_id: r.platform_post_id, post_url: r.post_url }
+    : { success: false, error: threadsLegacyError(r), ...(isUnknownOutcome(r) ? { outcome_unknown: true as const } : {}) };
+
+const toLegacyReply = (r: PublishResult): ThreadsLegacyReplyResult =>
+  r.success
+    ? { success: true }
+    : { success: false, error: threadsLegacyError(r), ...(isUnknownOutcome(r) ? { outcome_unknown: true as const } : {}) };
 
 export const threadsAdapter: IPlatformAdapter = {
   platformKey: 'threads',
@@ -357,7 +398,7 @@ export const threadsAdapter: IPlatformAdapter = {
   async replyToComment(threadId: string, message: string, credentials: PlatformCredentials): Promise<{ success: boolean; error?: string }> {
     return withRateLimit('threads', async () => {
       const r = await publishThreadsCore({ text: message, replyToId: threadId }, credentials.access_token);
-      return r.success ? { success: true } : { success: false, error: `${r.error?.code}: ${r.error?.message}` };
+      return toLegacyReply(r);
     });
   },
 

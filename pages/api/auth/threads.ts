@@ -7,7 +7,9 @@ import { enforceCompanyAccess } from '../../../backend/services/userContextServi
 import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../backend/services/tpig/integrationGate';
 import {
   THREADS_OAUTH_SCOPES,
+  THREADS_STATE_PROVIDER,
   buildThreadsAuthorizeUrl,
+  isUuid,
   resolveThreadsAppCredentials,
 } from '../../../backend/services/threadsOAuthService';
 
@@ -28,6 +30,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(401).json({ error: 'Login session required — please log in and try again' });
     }
     const companyId = (req.query.companyId as string) || undefined;
+    // CT G NB-5: a company id that is not a UUID is refused, never dropped.
+    if (companyId !== undefined && !isUuid(companyId)) {
+      return res.status(400).json({ error: 'Invalid company' });
+    }
     if (companyId) {
       const access = await enforceCompanyAccess({ req, res, companyId });
       if (!access) return;
@@ -44,7 +50,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
 
     const returnTo = (req.query.returnTo as string) || '';
-    const state = encodeOAuthState({ companyId, userId: user.id, returnTo });
+    const state = encodeOAuthState({ companyId, userId: user.id, returnTo, provider: THREADS_STATE_PROVIDER });
     const redirectUri = getCanonicalOAuthRedirectUri('threads', req);
     return res.redirect(buildThreadsAuthorizeUrl({ clientId: resolved.credentials.clientId, redirectUri, state }));
   } catch (error: any) {

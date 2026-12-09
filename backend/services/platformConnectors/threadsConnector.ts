@@ -21,13 +21,79 @@
  * never assumes a Facebook/Instagram grant covers Threads.
  *
  * Like: the Threads API has no like endpoint -> THREADS_LIKE_NOT_SUPPORTED.
+ *
+ * NO COLD REPLIES (CT G review B-2, 2026-12-10): the API accepts a reply_to_id of ANY public
+ * post, so the reply goes out only when the target is
+ *   (a) a reply someone sent to this company, stored inbound (engagement_messages, platform
+ *       'threads', direction incoming/inbound, in a thread of this organisation), or
+ *   (b) a post this company published (scheduled_posts on a 'threads' social account of
+ *       this company).
+ * Anything else is refused before anything is sent. A failed lookup refuses too
+ * (THREADS_REPLY_TARGET_CHECK_UNAVAILABLE): never read as "allowed". Same pattern as the
+ * X DM guard (social-fix twitterConnector / xDmConversationIsOpen): status-checked reads.
  */
 import type { PlatformConnector, ExecutionResult } from './baseConnector';
+import { supabase } from '../../db/supabaseClient';
 import { missingThreadsScopes, publishThreadsCore, THREADS_SCOPES_FOR } from '../platformAdapters/threadsAdapter';
 
 export type ThreadsConnectorContext = { grantedScopes?: unknown };
 
 const DEFINITE_PUBLISH_REJECTIONS = /^THREADS_PUBLISH_REJECTED_/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** engagement_messages.direction: 'incoming' (canonical) or 'inbound' (column default, E-10). */
+const INBOUND_DIRECTIONS = ['incoming', 'inbound'];
+
+class ReplyTargetCheckError extends Error {}
+
+const idsOf = (rows: unknown, field: string): string[] =>
+  Array.isArray(rows)
+    ? [...new Set(rows.map((r) => (r as Record<string, unknown>)?.[field]).filter((v): v is string => typeof v === 'string' && v !== ''))]
+    : [];
+
+/**
+ * True only when `targetId` is an inbound Threads reply to, or a Threads post of, this
+ * organisation. Throws ReplyTargetCheckError when any read fails (caller refuses pre-send).
+ */
+export async function threadsReplyTargetIsAllowed(organizationId: string, targetId: string): Promise<boolean> {
+  const { data: msgs, error: mErr } = await supabase
+    .from('engagement_messages')
+    .select('thread_id')
+    .eq('platform', 'threads')
+    .eq('platform_message_id', targetId)
+    .in('direction', INBOUND_DIRECTIONS)
+    .limit(50);
+  if (mErr || !Array.isArray(msgs)) throw new ReplyTargetCheckError('engagement_messages read failed');
+  const threadIds = idsOf(msgs, 'thread_id');
+  if (threadIds.length > 0) {
+    const { data: threads, error: tErr } = await supabase
+      .from('engagement_threads')
+      .select('id')
+      .in('id', threadIds)
+      .eq('organization_id', organizationId)
+      .limit(1);
+    if (tErr || !Array.isArray(threads)) throw new ReplyTargetCheckError('engagement_threads read failed');
+    if (threads.length > 0) return true;
+  }
+
+  const { data: posts, error: pErr } = await supabase
+    .from('scheduled_posts')
+    .select('social_account_id')
+    .eq('platform', 'threads')
+    .eq('platform_post_id', targetId)
+    .limit(50);
+  if (pErr || !Array.isArray(posts)) throw new ReplyTargetCheckError('scheduled_posts read failed');
+  const accountIds = idsOf(posts, 'social_account_id');
+  if (accountIds.length === 0) return false;
+  const { data: accounts, error: aErr } = await supabase
+    .from('social_accounts')
+    .select('id')
+    .in('id', accountIds)
+    .eq('platform', 'threads')
+    .eq('company_id', organizationId)
+    .limit(1);
+  if (aErr || !Array.isArray(accounts)) throw new ReplyTargetCheckError('social_accounts read failed');
+  return accounts.length > 0;
+}
 
 export async function executeThreadsAction(
   action: Parameters<PlatformConnector['executeAction']>[0],
@@ -48,6 +114,17 @@ export async function executeThreadsAction(
   if (!action.suggested_text || !action.suggested_text.trim()) return { success: false, error: 'SUGGESTED_TEXT_REQUIRED' };
   if (!action.target_id) return { success: false, error: 'TARGET_ID_REQUIRED' };
   if (!authToken) return { success: false, error: 'THREADS_NO_TOKEN' };
+
+  // B-2: no cold replies. Pre-send: every refusal here means nothing was attempted.
+  const organizationId = typeof action.organization_id === 'string' ? action.organization_id : '';
+  if (!UUID.test(organizationId)) return { success: false, error: 'THREADS_REPLY_TARGET_UNVERIFIED' };
+  let allowed: boolean;
+  try {
+    allowed = await threadsReplyTargetIsAllowed(organizationId, String(action.target_id));
+  } catch {
+    return { success: false, error: 'THREADS_REPLY_TARGET_CHECK_UNAVAILABLE' };
+  }
+  if (!allowed) return { success: false, error: 'THREADS_REPLY_TARGET_NOT_INBOUND' };
 
   let result;
   try {

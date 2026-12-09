@@ -54,10 +54,18 @@ export type ThreadsAppCredentials = { clientId: string; clientSecret: string };
 
 export type ThreadsCredentialResolution =
   | { ok: true; credentials: ThreadsAppCredentials }
-  | { ok: false; code: 'THREADS_APP_NOT_CONFIGURED' | 'THREADS_APP_DISABLED' | 'THREADS_APP_SHARES_FACEBOOK_CONFIG' };
+  | { ok: false; code: 'THREADS_APP_NOT_CONFIGURED' | 'THREADS_APP_DISABLED' | 'THREADS_APP_SHARES_FACEBOOK_CONFIG' | 'THREADS_APP_CONFIG_UNREADABLE' };
 
 export async function resolveThreadsAppCredentials(): Promise<ThreadsCredentialResolution> {
-  const cfg = await getPlatformOAuthConfig('threads');
+  let cfg;
+  try {
+    cfg = await getPlatformOAuthConfig('threads');
+  } catch {
+    // CT G NB-2: a config READ failure (social-fix: PlatformOAuthConfigUnreadableError) is
+    // "unreadable", never "not configured". Caught generically so this compiles on origin/main,
+    // where that class does not exist yet; TH01-SEAMS.md S5.
+    return { ok: false, code: 'THREADS_APP_CONFIG_UNREADABLE' };
+  }
   if (!cfg || !cfg.client_id || !cfg.client_secret || cfg.client_id.includes('your_')) {
     return { ok: false, code: 'THREADS_APP_NOT_CONFIGURED' };
   }
@@ -76,6 +84,14 @@ export function buildThreadsAuthorizeUrl(input: { clientId: string; redirectUri:
   });
   return `${THREADS_AUTHORIZE_URL}?${params.toString()}`;
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function isUuid(v: unknown): v is string {
+  return typeof v === 'string' && UUID_RE.test(v);
+}
+
+/** OAuth state provider discriminator for this flow (signed; the callback refuses any other). */
+export const THREADS_STATE_PROVIDER = 'threads';
 
 /** Strip the "#_" Meta appends to the code (docs), plus surrounding whitespace. */
 export function cleanThreadsCode(code: string): string {
@@ -101,7 +117,9 @@ async function call(url: string, init: RequestInit, step: string, secrets: reado
     // ssrf-ok: fixed Threads hosts only
     res = await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (e: any) {
-    throw new ThreadsOAuthError(`THREADS_${step}_UNREACHABLE`, `Threads ${step.toLowerCase()} request failed: ${String(e?.message ?? e).slice(0, 120)}`);
+    // CT G NB-6: a transport error message can carry the request URL (query: secret, token).
+    const detail = scrub(String(e?.message ?? e), secrets).slice(0, 120);
+    throw new ThreadsOAuthError(`THREADS_${step}_UNREACHABLE`, `Threads ${step.toLowerCase()} request failed: ${detail}`);
   }
   const raw = await res.text().catch(() => '');
   let body: any = null;
@@ -220,7 +238,11 @@ export async function persistThreadsConnection(input: {
   const { setToken } = await import('../auth/tokenStore');
   const { persistGrantedScopes } = await import('../auth/oauthScopePersistence');
   const c = input.connection;
-  const companyId = input.companyId && /^[0-9a-f-]{36}$/i.test(input.companyId) ? input.companyId : null;
+  // CT G NB-5: a company id that is not a UUID is refused, never silently saved as "no company".
+  if (input.companyId !== null && !isUuid(input.companyId)) {
+    throw new ThreadsOAuthError('THREADS_INVALID_COMPANY', 'The company for this connection is not valid');
+  }
+  const companyId = input.companyId;
   const now = new Date().toISOString();
 
   let q = supabase
@@ -260,6 +282,11 @@ export async function persistThreadsConnection(input: {
   }
   // Threads has no refresh token: the long-lived token itself is refreshed (th_refresh_token).
   await setToken(accountId, { access_token: c.accessToken, expires_at: c.expiresAt, token_type: 'Bearer' });
-  await persistGrantedScopes({ socialAccountId: accountId, platform: 'threads', grantedScopes: c.grantedScopes });
+  // CT G NB-3: the granted scopes are what every Threads operation checks; if they were not
+  // saved the connection is not usable as stated, so the connect fails (the user retries).
+  const scopes = await persistGrantedScopes({ socialAccountId: accountId, platform: 'threads', grantedScopes: c.grantedScopes });
+  if (!scopes.persisted) {
+    throw new ThreadsOAuthError('THREADS_ACCOUNT_SAVE_FAILED', 'Could not save the Threads permissions; please connect again');
+  }
   return accountId;
 }

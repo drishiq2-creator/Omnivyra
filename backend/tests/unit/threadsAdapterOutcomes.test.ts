@@ -233,3 +233,95 @@ describe('like', () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+// ---- CT G review 2026-12-10 (NB-1, NB-7, NB-9, NB-10) ----
+
+describe('NB-1: a Meta transient error after threads_publish is ambiguous, never a rejection', () => {
+  it.each([
+    ['code 2 (service unavailable)', { status: 400, body: { error: { code: 2, message: 'Service temporarily unavailable' } } }],
+    ['code 1 (unknown error)', { status: 400, body: { error: { code: 1, message: 'An unknown error occurred' } } }],
+    ['is_transient', { status: 400, body: { error: { code: 100, is_transient: true, message: 'transient' } } }],
+  ])('%s -> one reconcile, then THREADS_PUBLISH_OUTCOME_UNKNOWN (not REJECTED_VALIDATION)', async (_n, reply) => {
+    queue = [{ status: 200, body: { id: 'c' } }, reply as Reply, { status: 200, body: { status: 'FINISHED' } }];
+    const r = await publishThreadsCore({ text: 'hi' }, 't', noSleep);
+    expect(r.error).toMatchObject({ code: 'THREADS_PUBLISH_OUTCOME_UNKNOWN', retryable: false });
+    expect(calls.filter((c) => c.url.endsWith('threads_publish'))).toHaveLength(1);
+    expect(calls[2].url).toContain('/c?fields=status');
+  });
+
+  it('control: a plain validation 400 (code 100, not transient) is still REJECTED_VALIDATION', async () => {
+    queue = [{ status: 200, body: { id: 'c' } }, { status: 400, body: { error: { code: 100, message: 'Invalid parameter' } } }];
+    const r = await publishThreadsCore({ text: 'hi' }, 't', noSleep);
+    expect(r.error?.code).toBe('THREADS_PUBLISH_REJECTED_VALIDATION');
+  });
+
+  it('a transient error at the CONTAINER step is not_sent and retryable (threads_publish never sent)', async () => {
+    queue = [{ status: 400, body: { error: { code: 2, message: 'unavailable' } } }];
+    const r = await publishThreadsCore({ text: 'hi' }, 't', noSleep);
+    expect(r.error).toMatchObject({ code: 'THREADS_CONTAINER_FAILED', delivery: 'not_sent', retryable: true });
+  });
+});
+
+describe('NB-7: the legacy shapes keep an unknown outcome distinct', () => {
+  const unknownPublish = () => [{ status: 200, body: { id: 'c' } }, { status: 503, body: {} }, { status: 200, body: { status: 'FINISHED' } }];
+
+  it('publishContent: outcome_unknown flag + code prefix; a refusal carries no flag', async () => {
+    queue = unknownPublish();
+    const r: any = await threadsAdapter.publishContent({ content: 'hi' } as any, TOKEN as any);
+    expect(r).toMatchObject({ success: false, outcome_unknown: true });
+    expect(r.error).toMatch(/^THREADS_PUBLISH_OUTCOME_UNKNOWN: outcome unknown, do not retry;/);
+    queue = [{ status: 400, body: { error: { code: 100, message: 'bad' } } }];
+    const refused: any = await threadsAdapter.publishContent({ content: 'hi' } as any, TOKEN as any);
+    expect(refused.error).toMatch(/^THREADS_VALIDATION_ERROR:/);
+    expect(refused.outcome_unknown).toBeUndefined();
+  });
+
+  it('replyToComment: same distinction', async () => {
+    queue = unknownPublish();
+    const r: any = await threadsAdapter.replyToComment('18000000000000101', 'hi', TOKEN as any);
+    expect(r).toMatchObject({ success: false, outcome_unknown: true });
+    expect(r.error).toMatch(/^THREADS_PUBLISH_OUTCOME_UNKNOWN:/);
+  });
+});
+
+describe('NB-9: behaviour the old adapter got wrong (red-first against 69db03aae)', () => {
+  it('replyToComment refuses over-length text and sends nothing (old: sliced to 500 and replied)', async () => {
+    const r: any = await threadsAdapter.replyToComment('18000000000000101', 'x'.repeat(501), TOKEN as any);
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^THREADS_TEXT_TOO_LONG:/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('fetchComments on a 500 throws; it never reports "no replies" (old: { data: [] })', async () => {
+    queue = [{ status: 500, body: { error: { message: 'oops' } } }];
+    let thrown: unknown = null;
+    try { await threadsAdapter.fetchComments({ platformPostId: 'p1', accessToken: 't' }); } catch (e) { thrown = e; }
+    expect(isProviderRequestError(thrown)).toBe(true);
+  });
+
+  it('fetchComments on a network error throws; it never reports "no replies" (old: { data: [] })', async () => {
+    queue = [{ status: 0, throws: 'getaddrinfo ENOTFOUND graph.threads.net' }];
+    let thrown: unknown = null;
+    try { await threadsAdapter.fetchComments({ platformPostId: 'p1', accessToken: 't' }); } catch (e) { thrown = e; }
+    expect(thrown).not.toBeNull();
+  });
+});
+
+describe('NB-10: a network error is a provider-request failure, so ingestion never falls back to the legacy fetcher', () => {
+  it('non-timeout network error -> ProviderRequestError (status 0, no raw message carried)', async () => {
+    queue = [{ status: 0, throws: 'connect ECONNREFUSED https://graph.threads.net/v1.0/p1/replies?access_token=SECRET' }];
+    let thrown: any = null;
+    try { await fetchThreadsReplies({ platformPostId: 'p1', accessToken: 't' }); } catch (e) { thrown = e; }
+    expect(isProviderRequestError(thrown)).toBe(true);
+    expect(thrown.status).toBe(0);
+    expect(String(thrown.message)).not.toContain('SECRET');
+  });
+
+  it('a timeout keeps its TimeoutError name (ingestion: asked, not answered; no legacy re-issue either)', async () => {
+    (global as any).fetch = jest.fn(() => Promise.reject(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })));
+    let thrown: any = null;
+    try { await fetchThreadsReplies({ platformPostId: 'p1', accessToken: 't' }); } catch (e) { thrown = e; }
+    expect(thrown?.name).toBe('TimeoutError');
+    expect(isProviderRequestError(thrown)).toBe(false);
+  });
+});
