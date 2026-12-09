@@ -146,3 +146,47 @@ describe('UAT-001 /api/engagement/integrations', () => {
     expect(res.body).toEqual({ error: 'INTEGRATIONS_UNREADABLE' });
   });
 });
+
+// GAP-ENG-01 (CT 2026-12-09): production Facebook/Instagram are is_active=true + connection_state
+// PROVIDER_REAUTH_REQUIRED. They counted as "connected" and were never flagged for reconnect.
+describe('GAP-ENG-01: an ACTIVE account the provider rejected needs reconnect', () => {
+  test('CRITICAL: active + PROVIDER_REAUTH_REQUIRED -> listed AND flagged, with reason provider_reauth', async () => {
+    db.accounts = [
+      account({ platform: 'facebook', connection_state: 'PROVIDER_REAUTH_REQUIRED' }),
+      account({ platform: 'instagram', connection_state: 'PROVIDER_REAUTH_REQUIRED', platform_user_id: 'ig-1' }),
+      account({ platform: 'linkedin', connection_state: 'CONNECTED' }),
+    ];
+    const res = await call();
+    expect(res.statusCode).toBe(200);
+    expect(res.body.platforms).toEqual(expect.arrayContaining(['facebook', 'instagram', 'linkedin']));
+    expect(res.body.reconnect_platforms).toEqual(['facebook', 'instagram']);
+    expect(res.body.needs_reconnect).toEqual({ facebook: 'provider_reauth', instagram: 'provider_reauth' });
+  });
+
+  test('CRITICAL: active + TOKEN_EXPIRED is flagged too', async () => {
+    db.accounts = [account({ platform: 'youtube', connection_state: 'TOKEN_EXPIRED' })];
+    const res = await call();
+    expect(res.body.needs_reconnect).toEqual({ youtube: 'provider_reauth' });
+  });
+
+  test('another org user with a HEALTHY account on the platform -> not flagged', async () => {
+    db.roles = [role('u1'), role('u2')];
+    db.accounts = [
+      account({ platform: 'facebook', connection_state: 'PROVIDER_REAUTH_REQUIRED' }),
+      account({ platform: 'facebook', user_id: 'u2', connection_state: 'CONNECTED', platform_user_id: 'fb-2' }),
+    ];
+    const res = await call();
+    expect(res.body.reconnect_platforms).toEqual([]);
+    expect(res.body.needs_reconnect).toEqual({});
+  });
+
+  test('CONTROL: a null / CONNECTED / LIVE_VERIFIED state is healthy; a parked row keeps reason parked', async () => {
+    db.accounts = [
+      account({ platform: 'linkedin', connection_state: null }),
+      account({ platform: 'twitter', connection_state: 'LIVE_VERIFIED' }),
+      account({ platform: 'pinterest', is_active: false, platform_user_id: 'pin-1' }),
+    ];
+    const res = await call();
+    expect(res.body.needs_reconnect).toEqual({ pinterest: 'parked' });
+  });
+});

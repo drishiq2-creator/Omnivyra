@@ -223,6 +223,58 @@ export async function getPlatformsWithActiveSocialAccountsForOrg(
   return platformSet(saRows);
 }
 
+/** connection_state values that mean the provider has rejected the stored credential: only a user reconnect fixes them. */
+export const RECONNECT_REQUIRED_STATES: readonly string[] = ['PROVIDER_REAUTH_REQUIRED', 'TOKEN_EXPIRED'];
+
+export type ReconnectReason = 'parked' | 'provider_reauth';
+
+/**
+ * GAP-ENG-01 (CT, 2026-12-09): the reconnect signal, per platform, for an org.
+ * A platform NEEDS RECONNECT when no account on it is healthy AND at least one account is either
+ *   - 'parked':          is_active=false with the credential still stored (UAT-001, below), or
+ *   - 'provider_reauth': is_active=true but connection_state in RECONNECT_REQUIRED_STATES.
+ * The second case is what production Facebook/Instagram look like (is_active=true +
+ * PROVIDER_REAUTH_REQUIRED): before, they counted as "connected" and were never flagged.
+ * A platform where another org user still has a healthy account is not flagged.
+ */
+export async function getReconnectHealthForOrg(
+  organization_id: string,
+): Promise<{ needsReconnect: Record<string, ReconnectReason>; healthyPlatforms: string[] }> {
+  const userIds = await activeOrgUserIds(organization_id);
+  if (userIds.length === 0) return { needsReconnect: {}, healthyPlatforms: [] };
+
+  const [active, parked] = await Promise.all([
+    ownedDbTable('social_accounts')
+      .select('platform, connection_state')
+      .in('user_id', userIds)
+      .eq('is_active', true)
+      .or(`company_id.eq.${organization_id},company_id.is.null`)
+      .not('platform_user_id', 'like', 'planning_%'),
+    ownedDbTable('social_accounts')
+      .select('platform')
+      .in('user_id', userIds)
+      .eq('is_active', false)
+      .or(`company_id.eq.${organization_id},company_id.is.null`)
+      .not('access_token', 'is', null)
+      .not('platform_user_id', 'like', 'planning_%'),
+  ]);
+  if (active.error) throw new Error(`social_accounts read failed: ${active.error.message}`);
+  if (parked.error) throw new Error(`social_accounts read failed: ${parked.error.message}`);
+
+  const healthy = new Set<string>();
+  const reauth = new Set<string>();
+  for (const r of (active.data ?? []) as Array<{ platform?: string | null; connection_state?: string | null }>) {
+    if (!r.platform) continue;
+    const p = normalizePlatform(r.platform);
+    if (RECONNECT_REQUIRED_STATES.includes(String(r.connection_state ?? ''))) reauth.add(p);
+    else healthy.add(p);
+  }
+  const needsReconnect: Record<string, ReconnectReason> = {};
+  for (const p of platformSet(parked.data)) if (!healthy.has(p)) needsReconnect[p] = 'parked';
+  for (const p of reauth) if (!healthy.has(p)) needsReconnect[p] = 'provider_reauth';
+  return { needsReconnect, healthyPlatforms: Array.from(healthy).sort() };
+}
+
 /**
  * UAT-001: platforms whose account was PARKED for reconnection - markSocialAccountNeedsReauth sets is_active=false
  * and keeps the stored credential, whereas a user disconnect (DELETE /api/accounts/[platform]) also clears
@@ -232,18 +284,9 @@ export async function getPlatformsWithActiveSocialAccountsForOrg(
 export async function getPlatformsNeedingReconnectForOrg(
   organization_id: string,
 ): Promise<string[]> {
-  const userIds = await activeOrgUserIds(organization_id);
-  if (userIds.length === 0) return [];
-
-  const { data: saRows, error } = await ownedDbTable('social_accounts')
-    .select('platform')
-    .in('user_id', userIds)
-    .eq('is_active', false)
-    .or(`company_id.eq.${organization_id},company_id.is.null`)
-    .not('access_token', 'is', null)
-    .not('platform_user_id', 'like', 'planning_%');
-  if (error) throw new Error(`social_accounts read failed: ${error.message}`);
-  return platformSet(saRows);
+  // GAP-ENG-01: same predicate as getReconnectHealthForOrg (parked OR active-but-reauth, no healthy account).
+  const { needsReconnect } = await getReconnectHealthForOrg(organization_id);
+  return Object.keys(needsReconnect).sort();
 }
 
 async function activeOrgUserIds(organization_id: string): Promise<string[]> {
