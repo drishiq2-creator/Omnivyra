@@ -60,6 +60,10 @@ function db(tenantFlagOn: boolean) {
         : { data: null, error: null };
     }
     if (op.table === 'contacts' && op.op === 'upsert') return { data: { id: 'contact-9', unified_person_id: null }, error: null };
+    // G N4: an EXISTING handle-anchored prospect for the author, so an OPEN gate has something to enrich.
+    if (op.table === 'canonical_leads' && op.op === 'select' && op.filters.some(([k]) => k === 'contains:lead_metadata')) {
+      return { data: terminal === 'many' ? [{ id: 'lead-handle' }] : { id: 'lead-handle' }, error: null };
+    }
     if (op.table === 'lead_signals' && op.op === 'upsert') return { data: { id: 'esig-1' }, error: null };
     if (op.op === 'insert' || op.op === 'upsert') {
       const row = { ...(op.payload as object), id: `${op.table}-${++seq}` };
@@ -78,25 +82,30 @@ const engagementInput = (over: Record<string, unknown> = {}) => ({
 
 beforeEach(() => { adopt.mockClear(); resetBridgeCounters(); });
 
-describe('engagement adoption respects BOTH controls (real resolveLeadIngestionGate)', () => {
+// G N4: the matrix separates gate-OPEN (the bridge ENRICHES the existing prospect: a contribution is written) from
+// gate-CLOSED (no canonical read or write at all). Adoption never happens in any cell (REVIEW FOR ALL, 2026-12-09).
+describe('engagement respects BOTH controls (real resolveLeadIngestionGate); never adopted', () => {
   it.each([
     ['kill switch off, tenant flag off', undefined, false, false],
     ['kill switch off, tenant flag ON', undefined, true, false],
     ['kill switch ON, tenant flag off', 'true', false, false],
-    // Owner 2026-12-09 (REVIEW FOR ALL): even with BOTH controls on, an engagement signal is never adopted and
-    // never creates a prospect (was: adopted + prospect created at intent 0.9).
-    ['kill switch ON, tenant flag ON', 'true', true, false],
-  ])('%s', async (_label, killSwitch, tenantFlag, expectAdopt) => {
+    ['kill switch ON, tenant flag ON', 'true', true, true],
+  ])('%s', async (_label, killSwitch, tenantFlag, gateOpen) => {
     if (killSwitch === undefined) delete process.env[FLAG]; else process.env[FLAG] = killSwitch;
     mockDbRef.current = db(tenantFlag);
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     await writeLeadSignal({ canonical: engagementInput() });
     warn.mockRestore();
-    expect(adopt.mock.calls.map((c) => c[0])).toEqual(expectAdopt ? ['engagement'] : []);
+    expect(adopt).not.toHaveBeenCalled(); // never adopted, in every cell
     const ops = mockDbRef.current.ops;
-    expect(expectAdopt).toBe(false);
-    expect(canonicalWrites(ops)).toEqual([]);
-    expect(ops.filter((o) => o.table === 'canonical_leads' && o.op !== 'select')).toEqual([]);
+    expect(ops.filter((o) => o.table === 'canonical_leads' && o.op !== 'select')).toEqual([]); // never a prospect created
+    const contributionWrites = ops.filter((o) => o.table === 'prospect_source_contributions' && o.op !== 'select');
+    if (gateOpen) {
+      expect(contributionWrites.length).toBeGreaterThan(0); // the existing prospect WAS enriched
+    } else {
+      expect(canonicalWrites(ops)).toEqual([]);
+      expect(ops.filter((o) => o.table === 'canonical_leads')).toEqual([]); // not even read
+    }
     for (const t of ['unified_persons', 'identity_claims']) expect(ops.filter((o) => o.table === t && o.op !== 'select')).toEqual([]);
     // the kill switch is checked before any flag read
     if (killSwitch === undefined) expect(ops.map((o) => o.table)).not.toContain('feature_flags');

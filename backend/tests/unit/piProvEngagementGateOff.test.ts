@@ -1,8 +1,8 @@
 /**
  * A4 — with the REAL PI ingestion gate (`resolveLeadIngestionGate`) and the real
- * bridge wiring, a closed gate means NO canonical write of any kind. Lead
- * Intelligence adoption keeps running for the community feed, but ENGAGEMENT
- * adoption is gated by both controls (owner decision 3, 2026-10-30) and does not run.
+ * bridge wiring, a closed gate means NO canonical write of any kind, and NO source is adopted into
+ * Lead Intelligence (REVIEW FOR ALL SOURCES, 2026-12-09, superseding owner decision 3 of 2026-10-30 under
+ * which the community feed was still adopted).
  *
  * Production default: ENABLE_LEAD_INGESTION unset ⇒ kill switch off; tenant
  * `lead_ingestion` flag absent ⇒ off. Neither is changed by this work.

@@ -130,9 +130,11 @@ export function feedAuthorPlatformUserId(feed: Row): string | null {
 }
 
 /**
- * The feed row as handed to `adoptLead('community', …)`, with the author id also
- * lifted to the top level so the existing adapter resolves the person. Additive:
- * every original key is kept; nothing is overwritten.
+ * The feed row in the shape `adoptLead('community', …)` expects, with the author id also lifted to the top level so
+ * the adapter resolves the person. Additive: every original key is kept; nothing is overwritten.
+ * NOTE (REVIEW FOR ALL SOURCES, 2026-12-09): no production caller since the community feed stopped adopting into
+ * Lead Intelligence; kept because the adoption-runtime identity tests (piProvIdentityVerification) build their input
+ * with it.
  */
 export function withCommunityAuthorIdentity(feed: Row): Row {
   const platformUserId = feedAuthorPlatformUserId(feed);
@@ -307,6 +309,8 @@ export function buildEngagementSignalEvent(signal: Row, qualification: Engagemen
         // Campaign/content attribution (previously dropped at engagementNormalizationService).
         scheduledPostId: str(meta.scheduled_post_id),
         scores: { scale: 'unit', intent: num(signal.intent_score), total: num(signal.total_score), confidence: num(signal.confidence_score) },
+        // G N3: the qualification VERDICT is kept as evidence (it no longer grants creation: REVIEW FOR ALL).
+        qualification: { rule: qualification.rule, qualified: qualification.qualified, reason: qualification.reason, intentScore: qualification.intentScore },
       },
       sourceMetadata: { migrationSource: str(signal.migration_source), contactKey: str(signal.contact_key) },
       rawPayload: {

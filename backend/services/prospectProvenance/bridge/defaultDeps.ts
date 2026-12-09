@@ -41,6 +41,18 @@ export function defaultBridgeDeps(): BridgeDeps {
       const { resolveVerifiedSocialPerson } = await import('./verifiedIdentity');
       return resolveVerifiedSocialPerson(organizationId, [{ platform, platformUserId }]);
     },
+    findContributionLeadByExternalRef: async (organizationId, externalRef) => {
+      const { ownedDbTable } = await import('../../../db/writeOwner');
+      const { data, error } = await ownedDbTable('prospect_source_contributions')
+        .select('canonical_lead_id')
+        .eq('organization_id', organizationId)  // tenant boundary — never optional
+        .eq('external_ref', externalRef)
+        .order('created_at', { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw new Error(`prospect_source_contributions external_ref lookup failed: ${error.message}`);
+      return (data as { canonical_lead_id?: string } | null)?.canonical_lead_id ?? null;
+    },
     findProspectByKey: async (organizationId, externalLeadKey, source) => {
       const { resolveProspectShadow } = await import('../../prospectIdentity/prospectResolution');
       const r = await resolveProspectShadow(organizationId, { externalLeadKey, source });

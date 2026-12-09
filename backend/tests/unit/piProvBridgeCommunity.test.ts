@@ -150,7 +150,7 @@ describe('idempotency', () => {
     seedHandleProspect(w, ORG_A, 'reddit', 'u_alice');
     const first = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     const second = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
-    expect(second).toMatchObject({ status: 'bridged', reason: 'already_recorded', contribution: 'duplicate', prospectId: first.prospectId, prospectPath: 'existing_handle' });
+    expect(second).toMatchObject({ status: 'bridged', reason: 'already_recorded', contribution: 'duplicate', prospectId: first.prospectId, prospectPath: 'own_contribution' }); // G N1
     expect([w.prospects.length, w.sourceRecords.length, w.contributions.length]).toEqual([1, 1, 1]);
   });
 
@@ -336,5 +336,31 @@ describe('scheduled lead detection → canonical prospect', () => {
     w.signals.push(listeningSignal(ORG_B, { id: 'sig-x' }));
     await expect(bridgeScheduledDetectionSignal(ORG_A, 'sig-x', w.deps)).resolves.toMatchObject({ status: 'failed', reason: 'signal_not_found' });
     expect(w.prospects).toHaveLength(0);
+  });
+});
+
+describe('G N3 (2026-12-09)', () => {
+  it('own_key: a replay against a pre-existing OWN-KEY prospect stays on it (no second prospect, duplicate contribution)', async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    w.signals.push(listeningSignal(ORG_A));
+    // a prospect keyed by this event's own external_ref (e.g. created before REVIEW FOR ALL SOURCES)
+    w.prospects.push({ id: 'lead-own', org: ORG_A, key: 'community:feed-1', personId: null, source: 'community', metadata: {} });
+    const first = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    expect(first).toMatchObject({ status: 'bridged', prospectId: 'lead-own', prospectPath: 'own_key' });
+    const again = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    expect(again).toMatchObject({ prospectId: 'lead-own', contribution: 'duplicate' });
+    expect([w.prospects.length, w.contributions.length]).toEqual([1, 1]);
+  });
+
+  it('the engagement qualification VERDICT is recorded as evidence ({rule, qualified, reason}), creation still refused', async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'linkedin', 'li_bob');
+    await bridgeEngagementSignal(engagementSignal(ORG_A, { platform_user_id: 'li_bob', intent_score: 0.9 }), w.deps);
+    expect(w.contributions[0].evidence).toMatchObject({
+      qualification: { rule: 'engagement.high_intent.v1', qualified: true, reason: 'high_intent', intentScore: 0.9 },
+      newProspectRule: { allowed: false, reason: 'engagement_requires_review' },
+    });
   });
 });

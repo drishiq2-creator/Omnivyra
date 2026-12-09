@@ -197,6 +197,45 @@ describe('bridge with its REAL production deps (PostgREST double): acceptance #3
   });
 });
 
+describe('G N2: real production deps, ENRICH path - evidence preserved end to end', () => {
+  it('a handle prospect returned by the canonical_leads read is enriched with the full evidence (no prospect created)', async () => {
+    const contributions: Array<Record<string, unknown>> = [];
+    const sourceRecords: Array<Record<string, unknown>> = [];
+    mockDbRef.current = claimsDb([], (op) => {
+      if (op.table === 'lead_signals' && op.op === 'select') return { data: listeningSignal(ORG_A), error: null };
+      // the tenant-scoped handle lookup answers with an existing handle-anchored prospect
+      if (op.table === 'canonical_leads' && op.op === 'select' && op.filters.some(([k]) => k === 'contains:lead_metadata')) {
+        return { data: [{ id: 'lead-handle' }], error: null };
+      }
+      return null;
+    });
+    const real = defaultBridgeDeps();
+    const deps = {
+      ...real,
+      gate: async () => ({ allowed: true, reason: 'tenant_flag:test' }),
+      ingestSourceRecord: async (input: Record<string, unknown>) => { sourceRecords.push(input); return { sourceRecordId: 'src-1' }; },
+      recordContribution: async (input: Record<string, unknown>) => { contributions.push(input); return { status: 'inserted' as const, id: 'psc-1', role: 'contributing' as const, roleDowngraded: false }; },
+    } as unknown as typeof real;
+
+    const out = await bridgeCommunityFeedItem(feedItem(ORG_A), deps);
+    expect(out).toMatchObject({ status: 'bridged', identityStatus: 'unverified', personId: null, prospectId: 'lead-handle', prospectPath: 'existing_handle', leadCreated: false });
+
+    const ops = mockDbRef.current.ops;
+    for (const t of PERSON_TABLES) expect(writesTo(ops, t)).toEqual([]);
+    expect(ops.filter((o) => o.table === 'canonical_leads' && o.op !== 'select')).toEqual([]); // enriched, never created
+    expect(sourceRecords[0]).toMatchObject({ organizationId: ORG_A, personId: null, provider: 'community', sourceRecordId: 'feed-1' });
+    expect((sourceRecords[0].rawPayload as Record<string, Record<string, unknown>>).opportunity_feed_item.author_metadata).toMatchObject({ platform_user_id: 'u_alice', author_handle: 'alice' });
+    expect(contributions[0]).toMatchObject({
+      organizationId: ORG_A, canonicalLeadId: 'lead-handle', platform: 'reddit', sourceUrl: 'https://reddit.com/r/saas/comments/abc',
+      observedAt: '2026-10-29T09:00:00.000Z', opportunityFeedItemId: 'feed-1', leadSignalId: 'sig-1', contactId: 'contact-1',
+    });
+    expect(contributions[0].evidence).toMatchObject({
+      sourceIdentity: { platform: 'reddit', platformUserId: 'u_alice', authorHandle: 'alice' },
+      identityVerification: { status: 'unverified' },
+    });
+  });
+});
+
 describe('acceptance #4: later verification links the person to the existing prospect', () => {
   it('replay of the same item after verification attaches the person; no second prospect', async () => {
     const w = makeWorld();
@@ -207,7 +246,8 @@ describe('acceptance #4: later verification links the person to the existing pro
 
     w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
     const again = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
-    expect(again).toMatchObject({ prospectId: first.prospectId, prospectPath: 'existing_handle', identityStatus: 'verified', personId: 'p-verified', personAttached: true });
+    // G N1: a replay of an already-recorded event is found by its own contribution (own_contribution).
+    expect(again).toMatchObject({ prospectId: first.prospectId, prospectPath: 'own_contribution', identityStatus: 'verified', personId: 'p-verified', personAttached: true });
     expect(w.prospects).toHaveLength(1);
     expect(w.prospects[0].personId).toBe('p-verified');
   });
@@ -264,5 +304,44 @@ describe('cross-tenant isolation of the same handle', () => {
     const b2 = await bridgeCommunityFeedItem(feedItem(ORG_B, { id: 'feed-b2', signal_id: null }), w.deps);
     expect(b2).toMatchObject({ prospectId: b.prospectId, prospectPath: 'existing_handle' });
     expect(w.prospects.filter((p) => p.org === ORG_B)).toHaveLength(1);
+  });
+});
+
+describe('G N1 (2026-12-09): a replay after identity verification never writes a duplicate contribution', () => {
+  it('CRITICAL: the replayed event stays on the lead it was first recorded on (own_contribution) - no new row', async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    const handleLead = seedHandleProspect(w, ORG_A, 'reddit', 'u_alice', 'lead-h');
+    const first = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    expect(first).toMatchObject({ status: 'bridged', prospectId: handleLead });
+    expect(w.contributions).toHaveLength(1);
+
+    // Later the author is verified, and that person already anchors a DIFFERENT prospect (e.g. from discovery).
+    w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
+    w.prospects.push({ id: 'lead-s', org: ORG_A, key: 'apollo:1', personId: 'p-verified', source: 'apollo', metadata: {} });
+
+    const replay = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    expect(replay).toMatchObject({ status: 'bridged', reason: 'already_recorded', contribution: 'duplicate', prospectId: handleLead, prospectPath: 'own_contribution' });
+    expect(w.contributions).toHaveLength(1); // no second row on the person's prospect
+    expect(w.contributions.filter((c) => c.external_ref === 'community:feed-1')).toHaveLength(1);
+  });
+
+  it('CONTROL: a NEW event by the verified author still goes to the person\'s prospect', async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice', 'lead-h');
+    await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
+    w.prospects.push({ id: 'lead-s', org: ORG_A, key: 'apollo:1', personId: 'p-verified', source: 'apollo', metadata: {} });
+    const next = await bridgeCommunityFeedItem(feedItem(ORG_A, { id: 'feed-2', signal_id: 'sig-2' }), w.deps);
+    expect(next).toMatchObject({ status: 'bridged', prospectId: 'lead-s', prospectPath: 'existing_person' });
+  });
+
+  it('the lookup is tenant-scoped: another tenant\'s contribution with the same external_ref is never used', async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_B);
+    w.contributions.push({ id: 'psc-x', organization_id: ORG_A, canonical_lead_id: 'lead-a', external_ref: 'community:feed-1', contribution_role: 'originating' });
+    const b = await bridgeCommunityFeedItem(feedItem(ORG_B, { signal_id: null }), w.deps);
+    expect(b.prospectId).not.toBe('lead-a');
   });
 });

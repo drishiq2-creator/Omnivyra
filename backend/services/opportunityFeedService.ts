@@ -559,7 +559,7 @@ export async function recordOpportunityFromSignal(
   // Lead Intelligence record (Active Leads continues to roll these up). Fail-open.
   // Then (A4) the same item is bridged into the canonical PI prospect model with
   // its provenance — only when the existing PI ingestion gate allows the tenant.
-  await adoptAndBridgeCommunityFeedItem(feedItem as unknown as Record<string, unknown>);
+  await enrichOnlyBridgeCommunityFeedItem(feedItem as unknown as Record<string, unknown>);
 
   return {
     feed_item: feedItem,
@@ -578,14 +578,14 @@ export async function recordOpportunityFromSignal(
  * a verified person (prospectProvenance/bridge/verifiedIdentity.ts). It cannot throw (it returns an observed
  * outcome); the guard below exists so a defect there can never cost the tenant the feed item already durable.
  */
-async function adoptAndBridgeCommunityFeedItem(feedItem: Record<string, unknown>): Promise<void> {
+async function enrichOnlyBridgeCommunityFeedItem(feedItem: Record<string, unknown>): Promise<void> {
   try {
     // Owner 2026-12-09 (REVIEW FOR ALL SOURCES): a community feed item is a SIGNAL. It is no longer adopted into
     // Lead Intelligence here (was: adoptLeadAsync('community', ...)), and the bridge below may only ENRICH an
     // existing prospect. Promotion to a lead is a deliberate user action through the canonical ingestion path.
     await bridgeCommunityFeedItem(feedItem);
   } catch (err) {
-    console.warn('[opportunityFeed] adoption/bridge guard tripped', {
+    console.warn('[opportunityFeed] enrich-only bridge guard tripped', {
       feedItemId: feedItem?.id ?? null,
       error: err instanceof Error ? err.message : String(err),
     });

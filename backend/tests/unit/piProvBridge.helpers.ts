@@ -84,6 +84,10 @@ export function makeWorld(): FakeWorld {
       w.calls.push('findProspectsForPerson');
       return w.prospects.filter((p) => p.org === org && p.personId === personId).map((p) => p.id).slice(0, 2);
     },
+    findContributionLeadByExternalRef: async (org, externalRef) => {
+      w.calls.push('findContributionLeadByExternalRef');
+      return w.contributions.find((c) => c.organization_id === org && c.external_ref === externalRef)?.canonical_lead_id ?? null;
+    },
     findProspectsForHandle: async (org, platform, handle) => {
       w.calls.push('findProspectsForHandle');
       return w.prospects.filter((p) => {

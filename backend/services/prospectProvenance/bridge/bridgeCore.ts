@@ -27,9 +27,12 @@
  *   3. Exactly ONE prospect in this tenant anchored to the same normalised
  *      social identity (created earlier while the author was unverified) ->
  *      contribute to it. More than one -> refuse (`ambiguous_handle_prospects`).
- *   4. None -> create ONLY when `event.newProspect.allowed` (discovery sources;
- *      engagement only via the explicit qualification rule). Otherwise skipped
- *      (`not_qualified_for_new_prospect`) with NO write of any kind.
+ *   4. None -> create ONLY when `event.newProspect.allowed`. Since REVIEW FOR ALL
+ *      SOURCES (owner, 2026-12-09) NO bridge source sets it (community, listening and
+ *      engagement are all enrich-only), so this is skipped
+ *      (`not_qualified_for_new_prospect:<reason>`) with NO write of any kind.
+ *   (0. An event already recorded in this tenant stays on the lead it was first
+ *      recorded on: `own_contribution`, G N1.)
  *   After 1-4: a VERIFIED person is attached to the chosen prospect when the
  *   prospect has none (`attachPersonToProspect`, never re-anchors). That is how a
  *   later verification links the person to the existing handle-only prospect
@@ -139,8 +142,18 @@ export async function bridgeSourceEvent(
     let aliasOf: string | null = null;
     const idFields = { personId, identityStatus, reconciliation };
     try {
-      prospectId = await deps.findProspectByKey(org, externalRef, event.prospectSource);
-      if (prospectId) {
+      // G N1 (2026-12-09): an event already recorded in this tenant stays on the lead it was FIRST recorded on (the
+      // writer's per-lead unique key then answers 'duplicate'), never a second row on a reconciliation survivor.
+      const priorLead = deps.findContributionLeadByExternalRef
+        ? await deps.findContributionLeadByExternalRef(org, externalRef)
+        : null;
+      prospectId = priorLead ?? await deps.findProspectByKey(org, externalRef, event.prospectSource);
+      if (priorLead) {
+        leadCreated = false;
+        prospectPath = 'own_contribution';
+        const [terminal] = await survivorsOf([priorLead]);
+        if (terminal && terminal !== priorLead) aliasOf = terminal;
+      } else if (prospectId) {
         leadCreated = true;
         prospectPath = 'own_key';
         const [terminal] = await survivorsOf([prospectId]);
@@ -205,7 +218,7 @@ export async function bridgeSourceEvent(
     if (personId && prospectPath !== 'existing_person' && !aliasOf) {
       try {
         let personElsewhere = false;
-        if (prospectPath === 'own_key' && deps.resolveSurvivors) {
+        if ((prospectPath === 'own_key' || prospectPath === 'own_contribution') && deps.resolveSurvivors) {
           const others = (await survivorsOf(await deps.findProspectsForPerson(org, personId))).filter((id) => id !== prospectId);
           personElsewhere = others.length > 0;
         }
