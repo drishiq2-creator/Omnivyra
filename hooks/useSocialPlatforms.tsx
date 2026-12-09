@@ -41,6 +41,8 @@ interface PlatformStatus {
   auth_path: string | null;
   category: 'social' | 'community';
   oauth_configured: boolean;
+  /** G (a) round 2 NB-2: the config read failed; "not configured" could not be established. */
+  oauth_config_unreadable?: boolean;
   available?: boolean;
   connected: boolean;
   connection_status?: 'connected' | 'disconnected' | 'not_connected';
@@ -53,6 +55,8 @@ interface PlatformStatus {
 
 interface CheckResult {
   credentials_ok: boolean;
+  /** G (a) round 2 NB-2: the OAuth config could not be read (not "missing"). */
+  credentials_unreadable?: boolean;
   token_ok: boolean | null;
   token_detail: string | null;
   checked_at: string;
@@ -583,7 +587,9 @@ export function useSocialPlatforms() {
           saveCachedChecks(next);
           return next;
         });
-        if (!result.credentials_ok) {
+        if (!result.credentials_ok && result.credentials_unreadable) {
+          notify('error', `${p.platform_label}: the OAuth configuration could not be read right now. Try again.`);
+        } else if (!result.credentials_ok) {
           notify('error', `${p.platform_label}: OAuth credentials not configured.`);
         } else if (result.token_ok === false) {
           notify('error', `${p.platform_label}: ${result.token_detail || 'Token invalid — reconnect.'}`);
@@ -606,6 +612,11 @@ export function useSocialPlatforms() {
     const age = Math.round((Date.now() - new Date(c.checked_at).getTime()) / 60000);
     const ageLabel = age < 1 ? 'just now' : age < 60 ? `${age}m ago` : `${Math.round(age / 60)}h ago`;
 
+    if (!c.credentials_ok && c.credentials_unreadable) return (
+      <span className="inline-flex items-center gap-1 text-xs text-amber-600" title={`Checked ${ageLabel}`}>
+        <AlertCircle className="h-3 w-3" /> Could not be read
+      </span>
+    );
     if (!c.credentials_ok) return (
       <span className="inline-flex items-center gap-1 text-xs text-red-500" title={`Checked ${ageLabel}`}>
         <XCircle className="h-3 w-3" /> Credentials missing
@@ -644,6 +655,13 @@ export function useSocialPlatforms() {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200">
           <AlertCircle className="h-3 w-3" /> Disconnected
+        </span>
+      );
+    }
+    if (!p.oauth_configured && !isThreads && p.oauth_config_unreadable) {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200">
+          <AlertCircle className="h-3 w-3" /> Status could not be read
         </span>
       );
     }

@@ -304,3 +304,20 @@ describe('I — input handling', () => {
     expect(providerCalls).toEqual([]);
   });
 });
+
+/* ── G pass (a) round 2 NB-2 ─────────────────────────────────────────── */
+
+describe('NB-2: an unreadable OAuth config is "could not be read", never "not configured"', () => {
+  it('CRITICAL: resolver throws -> credentials_unreadable:true with a "could not be read" detail', async () => {
+    const { getOAuthCredentialsForPlatform } = require('../../auth/oauthCredentialResolver');
+    (getOAuthCredentialsForPlatform as jest.Mock).mockImplementationOnce(async () => { throw new Error('platform_oauth_configs read failed'); });
+    const res = await verify(MEMBER_B, 'tiktok'); // no account for B on tiktok: the no-account branch
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ credentials_ok: false, credentials_unreadable: true });
+    expect(String(res.body.token_detail)).toMatch(/could not be read/);
+  });
+  it('CONTROL: a readable config is not flagged unreadable', async () => {
+    const res = await verify(MEMBER_A, 'linkedin');
+    expect(res.body).toMatchObject({ credentials_ok: true, credentials_unreadable: false });
+  });
+});

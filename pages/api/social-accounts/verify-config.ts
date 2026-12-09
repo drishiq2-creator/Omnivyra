@@ -226,7 +226,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const checked_at = new Date().toISOString();
   const credentialPlatform = platform === 'threads' ? 'instagram' : platform;
-  const creds = await getOAuthCredentialsForPlatform(credentialPlatform).catch(() => null);
+  // G pass (a) round 2 NB-2: an unreadable OAuth config is reported as such (credentials_unreadable), never as
+  // "credentials missing".
+  let credentials_unreadable = false;
+  const creds = await getOAuthCredentialsForPlatform(credentialPlatform).catch(() => { credentials_unreadable = true; return null; });
   const credentials_ok = !!(creds?.client_id && creds?.client_secret);
   const credentials_source = creds?.source ?? null;
 
@@ -288,6 +291,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         return res.status(200).json({
           platform,
           credentials_ok,
+          credentials_unreadable,
           credentials_source,
           token_ok: true,
           token_detail: account_name
@@ -361,12 +365,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       ? live_check_supported
         ? 'No connected account found - connect an account to test live'
         : 'Live verification is not implemented for this platform yet'
-      : null;
+      : credentials_unreadable
+        ? 'The OAuth configuration could not be read right now; try again.'
+        : null;
   }
 
   return res.status(200).json({
     platform,
     credentials_ok,
+    credentials_unreadable,
     credentials_source,
     token_ok,
     token_detail,
