@@ -39,6 +39,7 @@ import {
   bridgeEngagementSignal,
   qualifyEngagementForNewProspect,
   ENGAGEMENT_NEW_PROSPECT_MIN_INTENT,
+  ENGAGEMENT_REQUIRES_REVIEW,
   resetBridgeCounters,
 } from '../../services/prospectProvenance/communityBridge';
 
@@ -82,7 +83,9 @@ describe('engagement adoption respects BOTH controls (real resolveLeadIngestionG
     ['kill switch off, tenant flag off', undefined, false, false],
     ['kill switch off, tenant flag ON', undefined, true, false],
     ['kill switch ON, tenant flag off', 'true', false, false],
-    ['kill switch ON, tenant flag ON', 'true', true, true],
+    // Owner 2026-12-09 (REVIEW FOR ALL): even with BOTH controls on, an engagement signal is never adopted and
+    // never creates a prospect (was: adopted + prospect created at intent 0.9).
+    ['kill switch ON, tenant flag ON', 'true', true, false],
   ])('%s', async (_label, killSwitch, tenantFlag, expectAdopt) => {
     if (killSwitch === undefined) delete process.env[FLAG]; else process.env[FLAG] = killSwitch;
     mockDbRef.current = db(tenantFlag);
@@ -91,13 +94,9 @@ describe('engagement adoption respects BOTH controls (real resolveLeadIngestionG
     warn.mockRestore();
     expect(adopt.mock.calls.map((c) => c[0])).toEqual(expectAdopt ? ['engagement'] : []);
     const ops = mockDbRef.current.ops;
-    if (!expectAdopt) {
-      expect(canonicalWrites(ops)).toEqual([]);
-    } else {
-      // Qualified + gate open: the bridge created the prospect — WITHOUT a person.
-      const lead = ops.find((o) => o.table === 'canonical_leads' && o.op === 'insert');
-      expect(lead?.payload).toMatchObject({ company_id: ORG_A, unified_person_id: null, external_lead_key: 'engagement:msg-1', source: 'engagement' });
-    }
+    expect(expectAdopt).toBe(false);
+    expect(canonicalWrites(ops)).toEqual([]);
+    expect(ops.filter((o) => o.table === 'canonical_leads' && o.op !== 'select')).toEqual([]);
     for (const t of ['unified_persons', 'identity_claims']) expect(ops.filter((o) => o.table === t && o.op !== 'select')).toEqual([]);
     // the kill switch is checked before any flag read
     if (killSwitch === undefined) expect(ops.map((o) => o.table)).not.toContain('feature_flags');
@@ -114,7 +113,7 @@ describe('engagement adoption respects BOTH controls (real resolveLeadIngestionG
   });
 });
 
-describe('engagement enriches an existing prospect; creates only when qualified', () => {
+describe('engagement ENRICHES an existing prospect and never creates or adopts (owner 2026-12-09)', () => {
   it('enriches the prospect a community item created for the same author (contributing), even when unqualified', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
@@ -122,7 +121,8 @@ describe('engagement enriches an existing prospect; creates only when qualified'
     const res = await admitEngagementSignal(engagementSignal(ORG_A, { intent_score: 0.3, total_score: 0.3 }), w.deps);
     expect(res.qualification.qualified).toBe(false);
     expect(res.bridge).toMatchObject({ status: 'bridged', prospectId: feed.prospectId, prospectPath: 'existing_handle', contributionRole: 'contributing', leadCreated: false });
-    expect(res).toMatchObject({ adopt: true, adoptReason: 'bridged' });
+    // Enrichment still happens; adoption into Lead Intelligence does not.
+    expect(res).toMatchObject({ adopt: false, adoptReason: ENGAGEMENT_REQUIRES_REVIEW });
     expect(w.prospects).toHaveLength(1);
     expect(w.contributions.map((c) => [c.source_category, c.contribution_role])).toEqual([['social_listening', 'originating'], ['engagement', 'contributing']]);
   });
@@ -133,7 +133,8 @@ describe('engagement enriches an existing prospect; creates only when qualified'
     w.claims.push({ org: ORG_A, platform: 'linkedin', value: 'li_bob', personId: 'p-bob' });
     w.prospects.push({ id: 'lead-apollo', org: ORG_A, key: 'apollo:1', personId: 'p-bob', source: 'apollo', metadata: {} });
     const res = await admitEngagementSignal(engagementSignal(ORG_A, { intent_score: 0.1 }), w.deps);
-    expect(res.bridge).toMatchObject({ status: 'bridged', prospectId: 'lead-apollo', prospectPath: 'existing_person', identityStatus: 'verified', contributionRole: 'contributing' });
+    expect(res.bridge).toMatchObject({ status: 'bridged', prospectId: 'lead-apollo', prospectPath: 'existing_person', identityStatus: 'verified', contributionRole: 'contributing', leadCreated: false });
+    expect(res).toMatchObject({ adopt: false, adoptReason: ENGAGEMENT_REQUIRES_REVIEW });
     expect(w.prospects).toHaveLength(1);
   });
 
@@ -141,31 +142,43 @@ describe('engagement enriches an existing prospect; creates only when qualified'
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
     const res = await admitEngagementSignal(engagementSignal(ORG_A, { intent_score: 0.65, total_score: 0.65 }), w.deps);
-    expect(res.bridge).toMatchObject({ status: 'skipped', reason: 'not_qualified_for_new_prospect:below_high_intent' });
-    expect(res).toMatchObject({ adopt: false, adoptReason: 'not_qualified_no_existing_prospect' });
+    expect(res.bridge).toMatchObject({ status: 'skipped', reason: `not_qualified_for_new_prospect:${ENGAGEMENT_REQUIRES_REVIEW}` });
+    expect(res).toMatchObject({ adopt: false, adoptReason: ENGAGEMENT_REQUIRES_REVIEW });
     expect([w.prospects.length, w.sourceRecords.length, w.contributions.length]).toEqual([0, 0, 0]);
     expect(w.calls).not.toContain('resolveOrCreateProspect');
     expect(w.calls).not.toContain('ingestSourceRecord');
   });
 
-  it('qualified engagement creates a prospect (originating) under the rule, recorded as evidence', async () => {
+  it.each([0.7, 0.9, 0.99])('CRITICAL: HIGH-intent engagement (%s) with nothing to enrich creates NO prospect and is NOT adopted', async (score) => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
-    const res = await admitEngagementSignal(engagementSignal(ORG_A, { intent_score: 0.7 }), w.deps);
-    expect(res.bridge).toMatchObject({ status: 'bridged', prospectPath: 'created', contributionRole: 'originating', personId: null });
-    expect(res).toMatchObject({ adopt: true });
-    expect(w.prospects[0]).toMatchObject({ key: 'engagement:msg-1', source: 'engagement', personId: null });
-    expect(w.prospects[0].metadata).toMatchObject({ newProspectRule: 'engagement.high_intent.v1' });
-    expect(w.contributions[0].evidence).toMatchObject({ newProspectRule: { rule: 'engagement.high_intent.v1', allowed: true, reason: 'high_intent' } });
+    const res = await admitEngagementSignal(engagementSignal(ORG_A, { intent_score: score, total_score: score }), w.deps);
+    expect(res.qualification.qualified).toBe(true); // it WOULD have qualified under the old rule
+    expect(res.bridge).toMatchObject({ status: 'skipped', reason: `not_qualified_for_new_prospect:${ENGAGEMENT_REQUIRES_REVIEW}` });
+    expect(res).toMatchObject({ adopt: false, adoptReason: ENGAGEMENT_REQUIRES_REVIEW });
+    expect([w.prospects.length, w.sourceRecords.length, w.contributions.length]).toEqual([0, 0, 0]);
+    expect(w.calls).not.toContain('resolveOrCreateProspect');
   });
 
-  it('a replay of a created engagement prospect converges on its own key even if the score is later lower', async () => {
+  it.each([
+    ['an Omnivyra-published post (scheduled path)', { metadata: { lead_intent: 'buying_intent', scheduled_post_id: 'sp-1' } }],
+    ['a native post', { metadata: { lead_intent: 'buying_intent', origin: 'native_post', platform_post_id: 'p-9' } }],
+  ])('CRITICAL: REVIEW FOR ALL - a high-intent comment on %s creates nothing and is never adopted', async (_label, over) => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
-    await bridgeEngagementSignal(engagementSignal(ORG_A, { intent_score: 0.9 }), w.deps);
-    const again = await bridgeEngagementSignal(engagementSignal(ORG_A, { intent_score: 0.2 }), w.deps);
-    expect(again).toMatchObject({ status: 'bridged', prospectPath: 'own_key', contribution: 'duplicate' });
-    expect(w.prospects).toHaveLength(1);
+    const res = await admitEngagementSignal(engagementSignal(ORG_A, { intent_score: 0.95, ...over }), w.deps);
+    expect(res).toMatchObject({ adopt: false, adoptReason: ENGAGEMENT_REQUIRES_REVIEW });
+    expect(w.prospects).toHaveLength(0);
+  });
+
+  it('CRITICAL: end to end, writeLeadSignal with both controls ON never calls adoptLeadAsync and writes no canonical lead', async () => {
+    process.env[FLAG] = 'true';
+    mockDbRef.current = db(true);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await writeLeadSignal({ canonical: engagementInput({ intent_score: 0.99, total_score: 0.99 }) });
+    warn.mockRestore();
+    expect(adopt).not.toHaveBeenCalled();
+    expect(mockDbRef.current.ops.filter((o) => o.table === 'canonical_leads' && o.op !== 'select')).toEqual([]);
   });
 
   it('per tenant: an existing prospect in tenant A is never enriched by tenant B engagement', async () => {
@@ -174,7 +187,7 @@ describe('engagement enriches an existing prospect; creates only when qualified'
     w.gateOpen.add(ORG_B);
     await bridgeCommunityFeedItem(feedItem(ORG_A, { platform: 'linkedin', author_metadata: { platform_user_id: 'li_bob' } }), w.deps);
     const b = await admitEngagementSignal(engagementSignal(ORG_B, { intent_score: 0.3 }), w.deps);
-    expect(b.bridge).toMatchObject({ status: 'skipped', reason: 'not_qualified_for_new_prospect:below_high_intent' });
+    expect(b.bridge).toMatchObject({ status: 'skipped', reason: `not_qualified_for_new_prospect:${ENGAGEMENT_REQUIRES_REVIEW}` });
     expect(w.contributions.every((c) => c.organization_id === ORG_A)).toBe(true);
   });
 });

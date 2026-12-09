@@ -248,17 +248,22 @@ describe('identity and failure posture', () => {
 });
 
 describe('engagement signal → canonical prospect', () => {
-  it('records category engagement with the engagement_message_id and the campaign post', async () => {
+  it('records category engagement with the engagement_message_id and the campaign post (enrichment path)', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);
-    const out = await bridgeEngagementSignal(engagementSignal(ORG_A), w.deps);
-    expect(out).toMatchObject({ status: 'bridged', externalRef: 'engagement:msg-1', contributionRole: 'originating' });
+    // Owner 2026-12-09 (REVIEW FOR ALL): engagement never CREATES a prospect, so the evidence is checked on the
+    // enrichment path - an existing prospect for a verified person with this handle.
+    w.claims.push({ org: ORG_A, platform: 'linkedin', value: 'li_bob', personId: 'p-bob' });
+    w.prospects.push({ id: 'lead-apollo', org: ORG_A, key: 'apollo:1', personId: 'p-bob', source: 'apollo', metadata: {} });
+    const out = await bridgeEngagementSignal(engagementSignal(ORG_A, { platform_user_id: 'li_bob' }), w.deps);
+    expect(out).toMatchObject({ status: 'bridged', externalRef: 'engagement:msg-1', contributionRole: 'contributing', prospectId: 'lead-apollo', leadCreated: false });
     expect(w.contributions[0]).toMatchObject({
       source_category: 'engagement', platform: 'linkedin', engagement_message_id: 'msg-1', lead_signal_id: 'esig-1',
       contact_id: 'contact-9', observed_at: '2026-10-29T08:30:00.000Z', ingestion_run_id: null,
     });
     expect(w.contributions[0].evidence).toMatchObject({ scheduledPostId: 'sp-77', threadId: 'thread-1', observedAtBasis: 'message_created_at' });
-    expect(w.prospects[0]).toMatchObject({ key: 'engagement:msg-1', source: 'engagement' });
+    expect(w.prospects).toHaveLength(1); // enriched, never created
+    expect(w.prospects[0]).toMatchObject({ key: 'apollo:1', source: 'apollo' });
   });
 
   it('the same author seen through listening and engagement on the same platform joins one prospect', async () => {

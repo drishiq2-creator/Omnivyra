@@ -141,7 +141,10 @@ describe('community feed: adoptLead keeps working, then the bridge runs', () => 
   });
 });
 
-describe('D-1 regression: engagement signals adopt (and bridge) — gate open, qualified', () => {
+// D-1 (2026-10-30) made engagement signals adopt + bridge. Owner 2026-12-09 (REVIEW FOR ALL, via CT) supersedes the
+// adoption half: an engagement signal is NEVER adopted into Lead Intelligence and NEVER creates a prospect, on an
+// Omnivyra-published or a native post. The D-1 wiring (persisted row, bridge runs, evidence carried) still holds.
+describe('D-1 wiring under REVIEW FOR ALL: engagement signals bridge (enrich only) and are never adopted', () => {
   const input = {
     organization_id: ORG_A, source_type: 'engagement' as const, source_id: 'msg-1', thread_id: 'thread-1',
     platform: 'LinkedIn', platform_user_id: 'li_bob', content_text: 'pricing?', intent_score: 0.8, total_score: 0.8,
@@ -149,28 +152,29 @@ describe('D-1 regression: engagement signals adopt (and bridge) — gate open, q
     metadata: { lead_intent: 'buying_intent', author_id: 'author-1', scheduled_post_id: 'sp-77' },
   };
 
-  it('adopts the PERSISTED signal row (tenant, platform, user, contact, metadata) — not the write receipt', async () => {
+  it('CRITICAL: a high-intent engagement signal is NEVER adopted; the bridge enriches the existing prospect with the PERSISTED row', async () => {
     mockDbRef.current = producerDb();
+    // Owner 2026-12-09 (REVIEW FOR ALL) supersedes owner decision 3 (2026-10-30): engagement is never adopted and
+    // never creates a prospect; it may only ENRICH an existing one, so the bridge is exercised against one here.
+    mockWorldRef.current!.claims.push({ org: ORG_A, platform: 'linkedin', value: 'li_bob', personId: 'p-bob' });
+    mockWorldRef.current!.prospects.push({ id: 'lead-apollo', org: ORG_A, key: 'apollo:1', personId: 'p-bob', source: 'apollo', metadata: {} });
     const out = await writeLeadSignal({ canonical: input });
     expect(out).toEqual({ mode: 'canonical_only', canonical: { id: 'esig-1', inserted: true } });
-    expect(adopt).toHaveBeenCalledTimes(1);
-    const [source, row] = adopt.mock.calls[0];
-    expect(source).toBe('engagement');
-    expect(row).toMatchObject({
-      id: 'esig-1', organization_id: ORG_A, source_type: 'engagement', source_id: 'msg-1', platform: 'linkedin',
-      platform_user_id: 'li_bob', contact_id: 'contact-9', thread_id: 'thread-1',
-      metadata: expect.objectContaining({ scheduled_post_id: 'sp-77' }),
-    });
-    // one gate evaluation governs both; the bridge runs first, adoption follows its decision
-    expect(mockOrder).toEqual(['bridge', 'adopt:engagement']);
+    expect(adopt).not.toHaveBeenCalled();
+    expect(mockOrder).toEqual(['bridge']);
     expect(mockWorldRef.current!.contributions[0]).toMatchObject({
       source_category: 'engagement', engagement_message_id: 'msg-1', lead_signal_id: 'esig-1', contact_id: 'contact-9',
     });
     expect(mockWorldRef.current!.contributions[0].evidence).toMatchObject({ scheduledPostId: 'sp-77' });
   });
 
-  it('an unchanged re-detection does not adopt again, but the idempotent bridge still converges', async () => {
+  it('an unchanged re-detection is not adopted either, and the idempotent bridge still converges', async () => {
     mockDbRef.current = producerDb({ leadSignalExists: { id: 'esig-1', total_score: 0.9, confidence_score: 0.9 } });
+    // Owner 2026-12-09 (REVIEW FOR ALL) supersedes owner decision 3 (2026-10-30): engagement is never adopted and
+    // never creates a prospect; it may only ENRICH an existing one, so the bridge is exercised against one here.
+    mockWorldRef.current!.claims.push({ org: ORG_A, platform: 'linkedin', value: 'li_bob', personId: 'p-bob' });
+    mockWorldRef.current!.prospects.push({ id: 'lead-apollo', org: ORG_A, key: 'apollo:1', personId: 'p-bob', source: 'apollo', metadata: {} });
+
     const out = await writeLeadSignal({ canonical: input });
     expect(out.canonical).toEqual({ id: 'esig-1', inserted: false });
     expect(adopt).not.toHaveBeenCalled();
@@ -190,11 +194,14 @@ describe('D-1 regression: engagement signals adopt (and bridge) — gate open, q
 describe('campaign scheduled_post_id is preserved', () => {
   it('processMessageForLeads carries campaign_context and the platform message time into the signal metadata', async () => {
     mockDbRef.current = producerDb();
+    mockWorldRef.current!.claims.push({ org: ORG_A, platform: 'linkedin', value: 'li_bob', personId: 'p-bob' });
+    mockWorldRef.current!.prospects.push({ id: 'lead-apollo', org: ORG_A, key: 'apollo:1', personId: 'p-bob', source: 'apollo', metadata: {} });
     const r = await processMessageForLeads({
       organization_id: ORG_A, message_id: 'msg-1', thread_id: 'thread-1', author_id: 'author-1',
       content: 'can we get a demo? pricing please', intent: 'buying', thread_context: 'ctx',
       campaign_context: { scheduled_post_id: 'sp-77' },
     });
+    // (evidence is checked on the enrichment path; see REVIEW FOR ALL above)
     expect(r.detected).toBe(true);
     const upsert = mockDbRef.current.ops.find((o) => o.table === 'lead_signals' && o.op === 'upsert');
     expect((upsert?.payload as { metadata: Record<string, unknown> }).metadata).toMatchObject({
