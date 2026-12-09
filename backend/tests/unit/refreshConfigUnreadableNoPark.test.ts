@@ -7,7 +7,9 @@
  *
  * Now the config error is rethrown before anything is recorded: the sweep counts an error and parks nothing; publish
  * answers a retryable "temporarily unavailable" (not_sent) and parks nothing; no refresh outcome (and so no retry
- * count) is written. Real tokenRefreshFlows + platformAdapter; the resolver, token store and DB are fixtures.
+ * count) is written. SCOPE (round 3 N1): the real tokenRefreshFlows sweep + refreshPlatformToken; the YouTube
+ * refresher is a stand-in that calls the (fixture) resolver, the other platforms' refreshers are REAL. The publish path
+ * is covered separately with the real refresher in publishRefreshConfigUnreadableReal.test.ts.
  */
 export {};
 

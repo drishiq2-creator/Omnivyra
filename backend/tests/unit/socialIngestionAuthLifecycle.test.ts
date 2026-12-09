@@ -156,6 +156,24 @@ describe('C — a failed refresh must fail loudly, never fall through', () => {
   });
 });
 
+describe('G pass (a) round 3 N2: a refresh whose state is UNKNOWN never parks', () => {
+  const unknownState = (name: string) => Object.assign(new Error(name), { name });
+  it.each(['RefreshStateUnknownError', 'PlatformOAuthConfigUnreadableError'])('CRITICAL: 401 + refresh throws %s -> deferred, NOT parked', async (name) => {
+    mockAdapterFetch.mockRejectedValueOnce(authError());
+    mockRefresh.mockRejectedValueOnce(unknownState(name));
+    const r = await ingestComments('post-1');
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ success: false, failure: 'refresh_deferred' });
+  });
+  it('proactive refresh with an unknown state -> deferred; the still-valid token is used, nothing parked', async () => {
+    mockGetToken.mockResolvedValue({ access_token: 'still-valid', refresh_token: 'r', is_active: true, __expiringSoon: true });
+    mockRefresh.mockRejectedValueOnce(unknownState('RefreshStateUnknownError'));
+    await ingestComments('post-1');
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
+    expect(mockAdapterFetch).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'still-valid' }));
+  });
+});
+
 describe('D — quarantine stops the retry loop', () => {
   it('CRITICAL: a parked account is skipped without touching the provider', async () => {
     mockGetToken.mockResolvedValue({ access_token: 'dead', refresh_token: 'r', is_active: false });

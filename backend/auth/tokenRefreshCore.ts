@@ -694,6 +694,19 @@ async function doRefreshTwitterTokenInner(
   }
 }
 
+/**
+ * G pass (a) round 3 N2: an X refresh whose 'refresh_failed' proves nothing about the credential (parkable:false: the
+ * in-lock re-read failed, or the rotated token's storage is unverified). The TokenObject-or-null API below cannot
+ * carry `parkable`, and null reads as "rejected" (callers park): it throws this instead, and callers DEFER.
+ */
+export class RefreshStateUnknownError extends Error {
+  readonly code = 'REFRESH_STATE_UNKNOWN';
+  constructor(readonly platform: string) {
+    super(`${platform} refresh state unknown (not a rejection)`);
+    this.name = 'RefreshStateUnknownError';
+  }
+}
+
 export async function refreshTwitterToken(
   socialAccountId: string,
   currentToken: TokenObject
@@ -705,6 +718,7 @@ export async function refreshTwitterToken(
     token_expires_at: new Date(0).toISOString(),
   });
 
+  if (result.status === 'refresh_failed' && result.parkable === false) throw new RefreshStateUnknownError('x');
   if (result.status !== 'refreshed' || !result.access_token) return null;
   return {
     access_token: result.access_token,

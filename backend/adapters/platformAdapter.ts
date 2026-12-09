@@ -331,7 +331,9 @@ export async function publishToPlatform(
   } catch (error: any) {
     // G pass (a) round 2 B-1: the app's OAuth config could not be read (or the refresh state is unknown). Nothing
     // was sent and the account was NOT parked: an honest, retryable "temporarily unavailable", never "session expired".
-    if (error instanceof PlatformOAuthConfigUnreadableError || error instanceof PublishTemporarilyUnavailableError) {
+    // Round 3 N3: only while nothing was dispatched (these errors are raised before the adapter call; the guard makes
+    // that explicit so a later throw can never be mislabelled not_sent).
+    if (!dispatched && (error instanceof PlatformOAuthConfigUnreadableError || error instanceof PublishTemporarilyUnavailableError)) {
       console.error('❌ Publish deferred: credentials temporarily unavailable', error.name);
       return {
         success: false,

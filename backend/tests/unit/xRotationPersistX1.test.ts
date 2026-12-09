@@ -56,7 +56,7 @@ jest.mock('axios', () => {
   return { __esModule: true, default: { post }, post };
 });
 
-import { refreshTwitterTokenIfNeeded, recordRefreshOutcome, ROTATION_PERSIST_BACKOFF_MS } from '../../auth/tokenRefreshCore';
+import { refreshTwitterTokenIfNeeded, refreshTwitterToken, RefreshStateUnknownError, recordRefreshOutcome, ROTATION_PERSIST_BACKOFF_MS } from '../../auth/tokenRefreshCore';
 
 const X = { account_id: 'acc-1', access_token: 'OLD-ACCESS', refresh_token: 'OLD-REFRESH', token_expires_at: '2000-01-01T00:00:00Z' } as any;
 
@@ -157,5 +157,14 @@ describe('G pass (a) round 2', () => {
     mockRefuseNextUpdates = 1;
     await expect(recordRefreshOutcome('acc-1', 'success', null)).resolves.toBe(true);
     expect(account.refresh_retry_count).toBe(0);
+  });
+});
+
+describe('G pass (a) round 3 N2: the TokenObject API carries an unknown refresh state as a throw', () => {
+  afterEach(() => jest.restoreAllMocks());
+  it('CRITICAL: refreshTwitterToken throws RefreshStateUnknownError for parkable:false (never null = "rejected")', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    mockTokenReads = [null]; // the in-lock re-read fails
+    await expect(refreshTwitterToken('acc-1', { access_token: 'OLD-ACCESS', refresh_token: 'OLD-REFRESH' } as any)).rejects.toBeInstanceOf(RefreshStateUnknownError);
   });
 });

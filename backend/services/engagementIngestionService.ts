@@ -798,6 +798,12 @@ async function lastRefreshTimedOut(socialAccountId: string): Promise<boolean> {
   }
 }
 
+/** True for a refresh that could not decide anything about the credential (round 3 N2 / round 2 B-1). */
+function isRefreshStateUnknown(err: unknown): boolean {
+  const name = (err as { name?: unknown } | null)?.name;
+  return name === 'RefreshStateUnknownError' || name === 'PlatformOAuthConfigUnreadableError';
+}
+
 /** refreshPlatformToken, within the cycle budget when there is one (no budget = unchanged). */
 async function refreshWithinBudget(
   budget: RefreshBudget | undefined,
@@ -805,7 +811,17 @@ async function refreshWithinBudget(
   socialAccountId: string,
   token: Awaited<ReturnType<typeof getToken>>,
 ): Promise<{ deferred: true } | { deferred: false; token: Awaited<ReturnType<typeof refreshPlatformToken>> }> {
-  if (!budget) return { deferred: false, token: await refreshPlatformToken(platform, socialAccountId, token as any) };
+  if (!budget) {
+    try {
+      return { deferred: false, token: await refreshPlatformToken(platform, socialAccountId, token as any) };
+    } catch (err) {
+      if (isRefreshStateUnknown(err)) {
+        console.warn('[engagementIngestion] refresh_deferred: refresh state unknown', { platform, error: (err as Error).name });
+        return { deferred: true };
+      }
+      throw err;
+    }
+  }
   const until = refreshBackoffUntil.get(socialAccountId);
   if (until !== undefined && Date.now() < until) {
     budget.backedOff += 1;
@@ -822,6 +838,14 @@ async function refreshWithinBudget(
   let refreshed: Awaited<ReturnType<typeof refreshPlatformToken>> = null;
   try {
     refreshed = await refreshPlatformToken(platform, socialAccountId, token as any);
+  } catch (err) {
+    // G pass (a) round 3 N2 (+ round 2 B-1): the refresh state is UNKNOWN (unreadable OAuth config, or an X refresh that
+    // proves nothing). Not a rejection: deferred to the next cycle, never parked.
+    if (isRefreshStateUnknown(err)) {
+      console.warn('[engagementIngestion] refresh_deferred: refresh state unknown', { platform, error: (err as Error).name });
+      return { deferred: true };
+    }
+    throw err;
   } finally {
     budget.remainingMs += budget.reserveMs - (Date.now() - started);
   }

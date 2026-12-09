@@ -184,7 +184,8 @@ export const getToken = async (
       // G pass (a) round 3 B-2: since round 2 the refresh rethrows an unreadable OAuth config (it never parks). Here
       // that must not become "not connected": a still-unexpired token is used as before (the parent behaviour); an
       // EXPIRED one is temporarily unavailable (callers defer). Any other error propagates (callers defer on a throw).
-      if (!(err instanceof PlatformOAuthConfigUnreadableError)) throw err;
+      // Round 3 N2: an X refresh whose state is unknown (RefreshStateUnknownError) is treated the same way.
+      if (!(err instanceof PlatformOAuthConfigUnreadableError) && (err as { name?: unknown } | null)?.name !== 'RefreshStateUnknownError') throw err;
       const expiresMs = tokenObj.expires_at ? Date.parse(String(tokenObj.expires_at)) : NaN;
       if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) throw new TokenTemporarilyUnavailableError(normalized);
       console.warn('[platformTokenService] refresh skipped: OAuth config unreadable; using the unexpired token', { platform: normalized });
