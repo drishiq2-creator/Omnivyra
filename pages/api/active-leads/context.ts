@@ -310,6 +310,7 @@ function buildIntegrationReadinessSummary(
 ): IntegrationReadinessSummary {
   const connectedCount = platforms.filter((platform) => platform.availability === 'connected').length;
   const publicCount = platforms.filter((platform) => platform.availability === 'public').length;
+  const notListenableCount = platforms.filter((platform) => platform.availability === 'connected_not_listenable').length;
 
   const highlights: string[] = [];
   if (connectedCount > 0) {
@@ -317,6 +318,9 @@ function buildIntegrationReadinessSummary(
   }
   if (publicCount > 0) {
     highlights.push(`${publicCount} public listening source${publicCount === 1 ? '' : 's'} ready`);
+  }
+  if (notListenableCount > 0) {
+    highlights.push(`${notListenableCount} connected account${notListenableCount === 1 ? '' : 's'} not available for lead listening`);
   }
   if (communityCount > 0) {
     highlights.push(`${communityCount} communit${communityCount === 1 ? 'y' : 'ies'} assigned`);
@@ -343,9 +347,11 @@ function buildIntegrationReadinessSummary(
     };
   }
 
+  // PL-212 NB-c: with no connected-and-listenable and no public listening source, the old copy ("can still rely on
+  // public listening paths") was false. Say what is true.
   return {
-    headline: 'Integration setup is still limited',
-    body: 'Active Leads can still rely on public listening paths, but lead quality will stay shallow until more business-relevant sources are connected or assigned.',
+    headline: 'No listening source is available yet',
+    body: 'Active Leads cannot scan social conversations right now: lead listening is not yet available for any connected or public platform. You can still add leads through imports, or promote a person deliberately from the engagement inbox.',
     status: 'limited',
     highlights,
   };

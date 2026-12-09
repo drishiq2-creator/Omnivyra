@@ -443,6 +443,8 @@ export async function processLeadJobV1(jobId: string): Promise<void> {
     } catch {
       // cluster failures must not affect job completion
     }
+    // PL-212 NB-d (pre-existing): a COMPLETED job ended at 'CLUSTERING'; it now ends at the terminal stage too.
+    await ownedDbTable('lead_jobs_v1').update({ progress_stage: 'FINISHED' }).eq('id', jobId);
   }
 
   console.info({ jobId, phase: 'FINISHED' });

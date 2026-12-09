@@ -64,7 +64,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (platformList.length === 0) {
       return res.status(400).json({ error: 'At least one platform is required' });
     }
-    // PL-212 NB-2: refuse BEFORE any insert or queueing when a requested platform has no implemented listening
+    if (regionListTrimmed.length === 0) {
+      return res.status(400).json({ error: 'At least one region is required' });
+    }
+    // PL-212 NB-2 (NB-e: after the request-shape checks): refuse BEFORE any insert or queueing when a requested platform has no implemented listening
     // connector. The job would only end FAILED (LISTENING_CONNECTOR_NOT_IMPLEMENTED); no row, no queue, a typed 4xx.
     const notImplemented = platformList.filter((p: string) => !isListeningPlatformImplemented(p));
     if (notImplemented.length > 0) {
@@ -73,9 +76,6 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         code: LISTENING_CONNECTOR_NOT_IMPLEMENTED,
         platforms: notImplemented,
       });
-    }
-    if (regionListTrimmed.length === 0) {
-      return res.status(400).json({ error: 'At least one region is required' });
     }
 
     const keywordList = Array.isArray(keywords)
