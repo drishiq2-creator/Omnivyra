@@ -49,6 +49,8 @@ const logCacheEvent = (type: 'CACHE_HIT' | 'CACHE_MISS', input: { source: string
  * api_key_env_name) and the runtime values - method, URL with query, headers, key env name - with secrets MASKED
  * (maskedUrl / maskedHeaders). So a user whose overrides shape the request differently, or an admin edit to the
  * source, never reads another request's cached answer.
+ * DECIDED (CT, 12-10): no provider-account id in the key. The cached payload is public trend data fixed by the request,
+ * so an identical merged request returns the same answer whichever account pays; splitting by account only spends quota.
  */
 export function trendCacheKey(input: {
   source: ExternalApiSource;
