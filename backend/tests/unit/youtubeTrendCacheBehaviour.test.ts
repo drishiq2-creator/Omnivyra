@@ -190,7 +190,7 @@ describe('G on 991a56f19 N-c: a quota refusal is reported as "quota refused", ne
     (executeWithAccountLoop as jest.Mock).mockImplementationOnce(async () => ({
       success: false, payload: null, accountId: null, exhausted: false, clientError: false, missingEnv: [], health: null, healthScore: null, quotaRefused: 'quota',
     }));
-    const quotaRefusals: Array<{ source_id: string; reason: string }> = [];
+    const quotaRefusals: Array<{ source_id: string; source_name: string; reason: string }> = [];
     await fetchTrendsFromApis('co-1', 'US', 'tech', { userId: 'u-1', quotaRefusals });
     expect(quotaRefusals).toEqual([expect.objectContaining({ source_id: 'yt-1', reason: 'quota' })]);
   });
