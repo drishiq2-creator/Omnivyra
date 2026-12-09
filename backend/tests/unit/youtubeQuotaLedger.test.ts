@@ -103,11 +103,7 @@ describe('owner 2026-12-09: YouTube trend sources are called less often (result 
     expect(trendCacheTtlMsFor('https://api.example.com/trends', DEFAULT, {})).toBe(DEFAULT);
     expect(trendCacheTtlMsFor(null, DEFAULT, {})).toBe(DEFAULT);
   });
-  it('both trend-fetching cache writes use the YouTube-aware TTL', () => {
-    const src = require('fs').readFileSync(require('path').join(__dirname, '../../services/externalApi/trendFetching.ts'), 'utf8') as string;
-    expect(src.match(/setCachedResponse\(cacheKey, loopResult\.payload, trendCacheTtlMsFor\(source\.base_url, DEFAULT_CACHE_TTL_MS\)\)/g)).toHaveLength(2);
-    expect(src).not.toMatch(/setCachedResponse\(cacheKey, loopResult\.payload, DEFAULT_CACHE_TTL_MS\)/);
-  });
+  // (G on 302ba0790: the source pin on the two cache writes is replaced by youtubeTrendCacheBehaviour.test.ts.)
 });
 
 describe('G N1: a ledger command that never answers fails CLOSED (quota_unknown), it does not hang', () => {

@@ -208,6 +208,8 @@ export type TrendApiResultItem = {
   source: { id: string; name?: string };
   payload: any;
   health?: { freshness_score: number; reliability_score: number } | null;
+  /** G on 302ba0790 N4: when the payload came from the trend cache, the time it was FETCHED (not now). */
+  detected_at?: Date | string;
 };
 
 /**
@@ -223,8 +225,10 @@ export function buildNormalizedSignalsFromTrendResults(
   const detectedAtStr = toDetectedAt(detectedAt);
   const signals: NormalizedSignalInput[] = [];
 
-  for (const { source, payload } of results) {
+  for (const { source, payload, detected_at: itemDetectedAt } of results) {
     if (!payload) continue;
+    // N4: a cached payload keeps the time it was fetched; a fresh one uses the call's detectedAt.
+    const rowDetectedAt = itemDetectedAt ? toDetectedAt(itemDetectedAt) : detectedAtStr;
     const items = Array.isArray(payload?.items) ? payload.items : [];
     for (const item of items) {
       const topic = item?.topic ?? item?.title ?? '';
@@ -241,7 +245,7 @@ export function buildNormalizedSignalsFromTrendResults(
         signal_type: signalType,
         topic: String(topic).trim(),
         confidence_score: confidence,
-        detected_at: detectedAtStr,
+        detected_at: rowDetectedAt,
         source_url: payload?.source_url ?? item?.url ?? null,
         normalized_payload: item ? { topic, ...item } : null,
         raw_payload: item ?? null,

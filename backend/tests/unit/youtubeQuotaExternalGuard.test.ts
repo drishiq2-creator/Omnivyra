@@ -33,7 +33,20 @@ jest.mock('../../services/usageEnforcementService', () => ({ checkUsageBeforeExe
 jest.mock('../../services/usageLedgerService', () => ({ logUsageEvent: jest.fn(async () => undefined) }));
 jest.mock('../../services/usageMeterService', () => ({ incrementUsageMeter: jest.fn(async () => undefined) }));
 jest.mock('../../services/externalApiHealthService', () => ({ updateApiHealth: jest.fn(async () => undefined) }));
-jest.mock('../../db/supabaseClient', () => ({ supabase: { from: () => ({ insert: async () => ({ error: null }), select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) }) } }));
+let mockSourceRow: Row | null = null;
+jest.mock('../../db/supabaseClient', () => ({
+  supabase: {
+    from: (table: string) => {
+      const b: any = {
+        insert: async () => ({ error: null }), select: () => b, eq: () => b, or: () => b, update: () => b,
+        maybeSingle: async () => ({ data: null, error: null }),
+        // G replacement of the source pin: the connection test reads its source row with .single().
+        single: async () => (table === 'external_api_sources' && mockSourceRow ? { data: mockSourceRow, error: null } : { data: null, error: { message: 'nf' } }),
+      };
+      return b;
+    },
+  },
+}));
 jest.mock('../../db/writeOwner', () => ({ ownedDbTable: () => ({ insert: async () => ({ error: null }), update: () => ({ eq: async () => ({ error: null }) }) }) }));
 
 jest.mock('../../services/externalApi/usageLogging', () => ({ logExternalApiUsage: jest.fn(async () => undefined) }));
@@ -97,14 +110,24 @@ describe('external-API YouTube guard (name-agnostic, per attempt)', () => {
   });
 });
 
-describe('the direct connection test is metered too', () => {
-  it('apiConnectionTestService meters a YouTube URL before safeFetch and observes the response', () => {
-    const src = require('fs').readFileSync(require('path').join(__dirname, '../../services/apiConnectionTestService.ts'), 'utf8') as string;
-    const meter = src.indexOf('await meterExternalYouTubeAttempt(details.url');
-    const fetchAt = src.indexOf('await safeFetch(details.url');
-    expect(meter).toBeGreaterThan(-1);
-    expect(fetchAt).toBeGreaterThan(meter);
-    expect(src).toMatch(/await observeExternalYouTubeResponse\(details\.url, response\)/);
+describe('the direct connection test is metered too (by behaviour; replaces the source pin)', () => {
+  const { testApiConnection } = require('../../services/apiConnectionTestService');
+  beforeEach(() => { mockSourceRow = { id: 'src-1', company_id: null, name: 'Trend Feed', base_url: YT, method: 'GET', auth_type: 'none', is_active: true }; });
+  afterEach(() => { mockSourceRow = null; });
+  it('CRITICAL: a refused debit means the connection test sends NOTHING (a failed test)', async () => {
+    evalResult = 0;
+    const r = await testApiConnection({ apiId: 'src-1', platformScope: true });
+    expect(r.success).toBe(false);
+    expect(sent).toEqual([]);
+    expect(evals).toHaveLength(1);
+  });
+  it('CONTROL: an admitted debit sends once (metered BEFORE the request: 100 units), and a quotaExceeded answer marks the day exhausted', async () => {
+    evalResult = 1;
+    responses = [{ status: 403, body: '{"error":{"errors":[{"reason":"quotaExceeded"}]}}' }];
+    await testApiConnection({ apiId: 'src-1', platformScope: true });
+    expect(evals).toEqual([{ units: 100 }]);
+    expect(sent).toHaveLength(1);
+    expect(sets.some((k) => /exhausted/.test(k))).toBe(true);
   });
 });
 

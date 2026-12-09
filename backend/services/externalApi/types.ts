@@ -83,6 +83,8 @@ export type ExternalApiFetchResult = {
   health?: { freshness_score: number; reliability_score: number } | null;
   health_score?: number | null;
   cache_hit: boolean;
+  /** G on 302ba0790 N4: when cache_hit, the time the cached payload was fetched. */
+  detected_at?: string;
   missing_env?: string[];
 };
 
