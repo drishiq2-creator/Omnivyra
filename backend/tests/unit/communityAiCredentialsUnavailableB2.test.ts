@@ -16,6 +16,8 @@ let refreshThrowsConfigUnreadable = false;
 let refreshThrowsStateUnknown = false;
 /** Which read fails (one at a time): the DB answers an error for it. */
 let failRead: null | 'user_company_roles' | 'social_accounts:list' | 'social_accounts:token' = null;
+/** Round 5: the postgrest-js blank-404 shape {status 204, data null, error null} for one read. */
+let blank404: null | 'user_company_roles' | 'social_accounts:list' | 'social_accounts:token' = null;
 let members: Row[] = [{ user_id: 'u-1' }];
 let accounts: Row[] = [{ id: 'sa-1' }];
 let tpigUnreadable = false;
@@ -30,13 +32,22 @@ jest.mock('../../services/tpig/integrationGate', () => ({
 jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: (table: string) => {
     const b: any = { select: () => b, eq: () => b, in: () => b, or: () => b, order: () => b, limit: () => b, not: () => b };
-    b.maybeSingle = async () => (failRead === 'social_accounts:token' && table === 'social_accounts'
-      ? { data: null, error: { message: 'read failed' } }
-      : { data: tokenRow, error: null });
+    const singleAnswer = () => (table === 'social_accounts' && failRead === 'social_accounts:token'
+      ? { data: null, error: { message: 'read failed' }, status: 500 }
+      : table === 'social_accounts' && blank404 === 'social_accounts:token'
+        ? { data: null, error: null, status: 204 }
+        : { data: tokenRow, error: null, status: 200 });
+    b.maybeSingle = async () => singleAnswer();
+    // Round 5: present so a code path using .single() fails on BEHAVIOUR, never on a missing-method TypeError.
+    b.single = async () => singleAnswer();
     b.then = (ok: any, ko: any) => Promise.resolve(
-      table === 'user_company_roles' ? (failRead === 'user_company_roles' ? { data: null, error: { message: 'read failed' } } : { data: members, error: null })
-        : table === 'social_accounts' ? (failRead === 'social_accounts:list' ? { data: null, error: { message: 'read failed' } } : { data: accounts, error: null })
-          : { data: [], error: null },
+      table === 'user_company_roles'
+        ? (failRead === 'user_company_roles' ? { data: null, error: { message: 'read failed' }, status: 500 }
+          : blank404 === 'user_company_roles' ? { data: null, error: null, status: 204 } : { data: members, error: null, status: 200 })
+        : table === 'social_accounts'
+          ? (failRead === 'social_accounts:list' ? { data: null, error: { message: 'read failed' }, status: 500 }
+            : blank404 === 'social_accounts:list' ? { data: null, error: null, status: 204 } : { data: accounts, error: null, status: 200 })
+          : { data: [], error: null, status: 200 },
     ).then(ok, ko);
     return b;
   },
@@ -64,7 +75,7 @@ const row = (over: Row = {}) => ({ access_token: 'enc:still-valid', refresh_toke
 
 beforeEach(() => {
   refreshThrowsConfigUnreadable = false; refreshThrowsStateUnknown = false;
-  failRead = null; tpigUnreadable = false;
+  failRead = null; blank404 = null; tpigUnreadable = false;
   members = [{ user_id: 'u-1' }]; accounts = [{ id: 'sa-1' }];
   tokenRow = row();
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -100,6 +111,10 @@ describe('round 4 BL-1: every READ failure throws (callers defer); only a real e
     ['the token row read', () => { failRead = 'social_accounts:token'; }, 'token_row'],
     ['a token that does not decrypt', () => { tokenRow = row({ access_token: 'UNDECRYPTABLE' }); }, 'token_decrypt'],
     ['an unreadable TPIG agreement', () => { tpigUnreadable = true; }, 'tpig_agreement'],
+    // Round 5 BL-1 residual: the blank-404 shape (204, data null, error null) is a read failure, not "none".
+    ['the member read answers a blank 404 (204)', () => { blank404 = 'user_company_roles'; }, 'members'],
+    ['the account lookup answers a blank 404 (204)', () => { blank404 = 'social_accounts:list'; }, 'accounts'],
+    ['the token row read answers a blank 404 (204)', () => { blank404 = 'social_accounts:token'; }, 'token_row'],
   ] as const)('CRITICAL: %s fails -> TokenStoreReadError, never null', async (_label, arrange, what) => {
     arrange();
     const p = getToken('t', 'org-1', 'linkedin');

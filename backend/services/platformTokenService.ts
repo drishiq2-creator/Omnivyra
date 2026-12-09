@@ -54,12 +54,28 @@ export { isTransientTokenPathError } from './tokenPathErrors';
  * Round 4 BL-1: this module's own token read (tokenStore.getToken is shared and answers null on a read OR decrypt
  * failure). null ONLY for no row / no stored access token; a read error or a decrypt failure THROWS.
  */
+/**
+ * G pass (a) round 5 BL-1 residual: postgrest-js answers a blank 404 as {status 204, data null, error null} (and a 404
+ * with an array body as {status 200, data []}). Neither is "no row" / "no member". Local copies of the Assignment A
+ * okMaybeSingle / okList pattern (the branches have not merged): a single-row read is absent ONLY for status 200 +
+ * data null; a list read is a list ONLY for status 200 + an array. Anything else throws TokenStoreReadError.
+ */
+type TokenReadAnswer = { data: unknown; error: unknown; status?: number };
+function okSingleRow(answer: TokenReadAnswer, what: TokenStoreReadError['what']): Record<string, any> | null {
+  if (answer.error || answer.status !== 200 || Array.isArray(answer.data)) throw new TokenStoreReadError(what);
+  return (answer.data ?? null) as Record<string, any> | null;
+}
+function okRows(answer: TokenReadAnswer, what: TokenStoreReadError['what']): Array<Record<string, any>> {
+  if (answer.error || answer.status !== 200 || !Array.isArray(answer.data)) throw new TokenStoreReadError(what);
+  return answer.data as Array<Record<string, any>>;
+}
+
 async function readConnectorToken(accountId: string): Promise<TokenObject | null> {
-  const { data, error } = await ownedDbTable('social_accounts')
+  const answer = await ownedDbTable('social_accounts')
     .select('access_token, refresh_token, token_expires_at, is_active')
     .eq('id', accountId)
     .maybeSingle();
-  if (error) throw new TokenStoreReadError('token_row');
+  const data = okSingleRow(answer as TokenReadAnswer, 'token_row');
   if (!data || !data.access_token) return null;
   try {
     return {
@@ -104,16 +120,16 @@ async function resolveSocialAccountIdForOrg(
 ): Promise<string | null> {
   const platformsToMatch = PLATFORM_ALIASES[platform] ?? [platform];
 
-  const { data: roleRows, error: rolesError } = await ownedDbTable('user_company_roles')
+  const rolesAnswer = await ownedDbTable('user_company_roles')
     .select('user_id')
     .eq('company_id', organizationId)
     .eq('status', 'active');
-  // Round 4 BL-1: a failed read is not "no member" / "no account".
-  if (rolesError) throw new TokenStoreReadError('members');
-  const userIds = (roleRows ?? []).map((r: { user_id: string }) => r.user_id).filter(Boolean);
+  // Round 4 BL-1 / round 5: a failed read (error, a blank-404 204, a non-list) is not "no member" / "no account".
+  const roleRows = okRows(rolesAnswer as TokenReadAnswer, 'members');
+  const userIds = roleRows.map((r) => r.user_id as string).filter(Boolean);
   if (userIds.length === 0) return null;
 
-  const { data: rows, error: rowsError } = await ownedDbTable('social_accounts')
+  const rowsAnswer = await ownedDbTable('social_accounts')
     .select('id')
     .in('user_id', userIds)
     .eq('is_active', true)
@@ -121,9 +137,9 @@ async function resolveSocialAccountIdForOrg(
     .or(`company_id.eq.${organizationId},company_id.is.null`)
     .order('updated_at', { ascending: false })
     .limit(1);
-  if (rowsError) throw new TokenStoreReadError('accounts');
+  const rows = okRows(rowsAnswer as TokenReadAnswer, 'accounts');
 
-  return (rows ?? [])[0]?.id ?? null;
+  return rows[0]?.id ?? null;
 }
 
 /**
