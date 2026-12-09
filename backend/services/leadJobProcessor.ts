@@ -78,9 +78,10 @@ function clamp01(n: number): number {
 async function setProgressStageBestEffort(jobId: string, stage: 'CLUSTERING' | 'FINISHED'): Promise<void> {
   try {
     const { error } = await ownedDbTable('lead_jobs_v1').update({ progress_stage: stage }).eq('id', jobId);
-    if (error) console.warn('[leadJob] progress_stage update failed (job status unchanged)', { jobId, stage, error: error.message });
+    // A returned error is surfaced as a throw, so the ONE catch below reports both failure forms identically.
+    if (error) throw new Error(error.message);
   } catch (err) {
-    console.warn('[leadJob] progress_stage update threw (job status unchanged)', { jobId, stage, error: err instanceof Error ? err.message : String(err) });
+    console.warn('[leadJob] progress_stage update failed (job status unchanged)', { jobId, stage, error: err instanceof Error ? err.message : String(err) });
   }
 }
 
