@@ -694,6 +694,7 @@ export type IngestFailureKind =
   | 'refresh_deferred' // D2: the cycle's refresh budget was spent; refresh tried next cycle
   | 'timeout'         // D2b: the provider did not answer within the request timeout
   | 'integration_refused' // TPIG: the tenant's integration agreement refused this use (nothing read or sent)
+  | 'integration_unreadable' // TPIG: the agreement could not be READ (a read failure, not a refusal; retry)
   | 'not_published'   // the post has no platform_post_id yet (nothing to read)
   | 'provider';       // any other provider or persistence failure
 
@@ -890,7 +891,10 @@ export async function ingestComments(
     providerKey: socialProviderKey(post.platform),
     resolveOrganizationId: () => resolvePublishingOrganization({ socialAccountId: post.social_account_id || null }),
   });
-  if (tpigUse.use === false) return { success: false, ingested: 0, error: tpigUse.reason, failure: 'integration_refused' };
+  if (tpigUse.use === false) {
+    // G (b)(c) round 3 NB-1: an UNREADABLE agreement is not a refusal (carry the code).
+    return { success: false, ingested: 0, error: tpigUse.reason, failure: tpigUse.code === 'TPIG_AGREEMENT_UNREADABLE' ? 'integration_unreadable' : 'integration_refused' };
+  }
   let token = await getToken(post.social_account_id);
   if (!token?.access_token) {
     return { success: false, ingested: 0, error: 'No access token for social account', failure: 'config' };

@@ -289,3 +289,14 @@ describe('G (b) round 2: one classifier, no lost outcomes, no silent drops, sing
     expect(r.body.results).toEqual([expect.objectContaining({ thread_id: 't-empty', message_id: null, outcome: 'refused', code: 'NO_MESSAGE' })]);
   });
 });
+
+describe('G (b)(c) round 3 NB-4: bulk-like never echoes a raw error', () => {
+  it('an unexpected throw -> 500 with fixed text (BULK_LIKE_FAILED), the raw message is not returned', async () => {
+    const { resolveUserContext } = require('../../services/userContextService');
+    (resolveUserContext as jest.Mock).mockRejectedValueOnce(new Error('relation "secret_table" does not exist'));
+    const r = await call(bulkLike, { organization_id: 'org-1', message_ids: ['m1'] });
+    expect(r.status).toBe(500);
+    expect(r.body).toMatchObject({ success: false, error: 'BULK_LIKE_FAILED' });
+    expect(JSON.stringify(r.body)).not.toContain('secret_table');
+  });
+});

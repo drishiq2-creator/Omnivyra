@@ -333,6 +333,20 @@ describe('/api/social/comments', () => {
     expect(r.body).toMatchObject({ success: false, code: 'COMMENTS_READ_FAILED' });
   });
 
+  it('G (b)(c) round 3 NB-1: an UNREADABLE integration agreement is 503 (retryable), not 403 "not enabled"', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'TPIG_AGREEMENT_UNREADABLE:social:linkedin', failure: 'integration_unreadable' }) as any);
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(r.status).toBe(503);
+    expect(r.body).toMatchObject({ success: false, code: 'INTEGRATION_STATE_UNREADABLE', retryable: true });
+  });
+
+  it('G (b)(c) round 3 NB-4: the platform says not found -> 404, NOT retryable', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'not found', failure: 'not_found' }) as any);
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(r.status).toBe(404);
+    expect(r.body).toMatchObject({ success: false, code: 'COMMENTS_NOT_AVAILABLE', retryable: false });
+  });
+
   it('G (b) item 8: a failed (platform, postId, accountId) lookup is 503, not 400 "provide scheduled_post_id"', async () => {
     failTable('scheduled_posts', 'select');
     const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', platform: 'linkedin', postId: 'pp-a', accountId: 'sa-a' } });

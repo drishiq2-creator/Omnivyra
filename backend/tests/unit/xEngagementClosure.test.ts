@@ -10,6 +10,7 @@ let mockCursorReadFails = false;
 const mockCursorNots: string[] = [];
 /** user_company_roles rows (active members) for companyOwnXIds. */
 let mockMembers: Row[] = [];
+let mockMembersFail = false;
 /** In-memory stand-in for the shared Redis DM-poll slot (SET NX PX). */
 const mockRedisKeys = new Map<string, number>();
 let mockRedisDown = false;
@@ -51,7 +52,8 @@ function chain(table: string) {
         if (q.ins.user_id) rows = rows.filter((a) => (q.ins.user_id as unknown[]).includes(a.user_id));
         r = { data: rows, error: null };
       }
-      else if (table === 'user_company_roles') r = { data: mockMembers.filter((m) => m.company_id === q.filters.company_id), error: null };
+      else if (table === 'user_company_roles') r = mockMembersFail ? { data: null, error: { message: 'read failed' } }
+        : { data: mockMembers.filter((m) => m.company_id === q.filters.company_id && (!q.filters.status || m.status === q.filters.status)), error: null };
       else if (table === 'engagement_messages' && q.mode === 'update') { mockUpdates.push({ table, patch: q.patch!, id: q.filters.id }); r = { data: null, error: null }; }
       else if (table === 'engagement_messages' && q.filters.thread_id) {
         const field = (row: Row, k: string) => (k.startsWith('raw_payload->>') ? row.raw_payload?.[k.slice('raw_payload->>'.length)] : row[k]);
@@ -123,7 +125,7 @@ function xFetch(routes: Record<string, { status?: number; body?: unknown }>) {
 beforeEach(() => {
   process.env = { ...saved };
   mockAccounts.splice(0, mockAccounts.length, ACC_A, ACC_B);
-  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockMembers = []; mockRedisKeys.clear(); mockRedisDown = false;
+  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockMembers = []; mockMembersFail = false; mockRedisKeys.clear(); mockRedisDown = false;
   process.env.X_WEBHOOK_INGEST_ENABLED = 'true'; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
   mockThreadRow = null; mockDmRows = []; mockThreadReadFails = false;
   mockTenantStatus = 'completed'; mockRunJob.mockClear();
@@ -551,5 +553,35 @@ describe('G (c) round 2 NB-1 / NB-2: "us" is every own X account, including comp
     expect(r).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
     expect(fetchSpy).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
+  });
+});
+
+describe('G (b)(c) round 3 NB-3 / NB-5: the own-set is exact, and fails closed', () => {
+  const dmAction = { id: 'a1', tenant_id: 't', organization_id: 'co-a', platform: 'x', action_type: 'dm', target_id: '1001-4004', suggested_text: 'hi' } as any;
+  let fetchSpy: jest.SpyInstance;
+  beforeEach(() => {
+    fetchSpy = jest.spyOn(global as any, 'fetch').mockImplementation(async () => ({ ok: true, status: 201, headers: new Map([['content-type', 'application/json']]), json: async () => ({ data: { dm_event_id: '9002' } }), text: async () => JSON.stringify({ data: { dm_event_id: '9002' } }) }) as any);
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, user_id: 'u-1' }, { id: 'sa-legacy', company_id: null, user_id: 'u-old', platform: 'x', platform_user_id: '4004', granted_scopes: ALL });
+    mockThreadRow = { id: 'th1' };
+    mockDmRows = [{ id: 'm-l', thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: '4004' } }];
+  });
+  afterEach(() => fetchSpy.mockRestore());
+
+  it('NB-3: an INACTIVE member’s company-less X account is not "us" (it is a counterpart: the conversation is open)', async () => {
+    mockMembers = [{ user_id: 'u-1', company_id: 'co-a', status: 'active' }, { user_id: 'u-old', company_id: 'co-a', status: 'inactive' }];
+    const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
+    expect(r).toMatchObject({ success: true });
+  });
+  it('CRITICAL NB-3: a members read failure -> DM_CONVERSATION_CHECK_UNAVAILABLE, nothing sent', async () => {
+    mockMembersFail = true;
+    const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
+    expect(r).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('CRITICAL NB-5: more members than the cap -> fail closed (DM_CONVERSATION_CHECK_UNAVAILABLE), never a partial own-set', async () => {
+    mockMembers = Array.from({ length: 501 }, (_, i) => ({ user_id: `u-${i}`, company_id: 'co-a', status: 'active' }));
+    const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
+    expect(r).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

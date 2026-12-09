@@ -209,19 +209,31 @@ const X_ID_RE = /^[0-9]{1,32}$/;
  * X accounts with NO company that belong to the company's active members (legacy rows connected before company
  * binding). Throws on any read failure (never "nobody is us").
  */
+/**
+ * G (b)(c) round 3 NB-5: a TRUNCATED own-set makes the DM consent gate LOOSER (a missing own id reads as "someone
+ * else wrote to us"). Each read asks for at most CAP+1 rows; more than CAP throws (fail closed: the gate answers
+ * DM_CONVERSATION_CHECK_UNAVAILABLE) instead of silently using a partial list.
+ */
+export const COMPANY_OWN_X_IDS_CAP = 500;
+const overCap = (rows: unknown[] | null | undefined) => Array.isArray(rows) && rows.length > COMPANY_OWN_X_IDS_CAP;
+
 export async function companyOwnXIds(organizationId: string): Promise<string[]> {
   const { data: bound, error } = await supabase
     .from('social_accounts')
     .select('platform_user_id')
     .in('platform', ['x', 'twitter'])
-    .eq('company_id', organizationId);
+    .eq('company_id', organizationId)
+    .limit(COMPANY_OWN_X_IDS_CAP + 1);
   if (error) throw new Error('social_accounts read failed');
+  if (overCap(bound)) throw new Error('company X accounts exceed the own-id cap');
   const { data: members, error: mErr } = await supabase
     .from('user_company_roles')
     .select('user_id')
     .eq('company_id', organizationId)
-    .eq('status', 'active');
+    .eq('status', 'active')
+    .limit(COMPANY_OWN_X_IDS_CAP + 1);
   if (mErr) throw new Error('user_company_roles read failed');
+  if (overCap(members)) throw new Error('company members exceed the own-id cap');
   const userIds = ((members ?? []) as Array<{ user_id?: unknown }>).map((m) => m.user_id).filter((v): v is string => typeof v === 'string');
   let unbound: Array<{ platform_user_id?: unknown }> = [];
   if (userIds.length > 0) {
@@ -230,8 +242,10 @@ export async function companyOwnXIds(organizationId: string): Promise<string[]> 
       .select('platform_user_id')
       .in('platform', ['x', 'twitter'])
       .in('user_id', userIds)
-      .is('company_id', null);
+      .is('company_id', null)
+      .limit(COMPANY_OWN_X_IDS_CAP + 1);
     if (uErr) throw new Error('social_accounts read failed');
+    if (overCap(data)) throw new Error('member X accounts exceed the own-id cap');
     unbound = (data ?? []) as Array<{ platform_user_id?: unknown }>;
   }
   return [...new Set([...((bound ?? []) as Array<{ platform_user_id?: unknown }>), ...unbound]

@@ -49,18 +49,24 @@ async function authorizeSocialAccount(
 }
 
 /** Round 2 item 4: an ingest failure kind -> HTTP status + stable code + fixed text (never the raw error). */
-function commentFetchFailure(failure: string | undefined): { status: number; code: string; message: string } {
+function commentFetchFailure(failure: string | undefined): { status: number; code: string; message: string; retryable: boolean } {
   switch (failure) {
     case 'config':
     case 'needs_reauth':
     case 'auth':
-      return { status: 409, code: 'ACCOUNT_NOT_CONNECTED', message: 'The social account needs to be reconnected before comments can be fetched.' };
+      return { status: 409, code: 'ACCOUNT_NOT_CONNECTED', message: 'The social account needs to be reconnected before comments can be fetched.', retryable: false };
     case 'integration_refused':
-      return { status: 403, code: 'INTEGRATION_NOT_PERMITTED', message: 'This integration is not enabled for your company.' };
+      return { status: 403, code: 'INTEGRATION_NOT_PERMITTED', message: 'This integration is not enabled for your company.', retryable: false };
+    case 'integration_unreadable':
+      // Round 3 NB-1: the agreement could not be READ: temporarily unavailable, not "not enabled".
+      return { status: 503, code: 'INTEGRATION_STATE_UNREADABLE', message: 'The integration settings could not be read right now. Please try again.', retryable: true };
     case 'not_published':
-      return { status: 409, code: 'POST_NOT_PUBLISHED', message: 'The post has not been published yet.' };
+      return { status: 409, code: 'POST_NOT_PUBLISHED', message: 'The post has not been published yet.', retryable: false };
+    case 'not_found':
+      // Round 3 NB-4: the platform says the post / comments resource does not exist: retrying cannot help.
+      return { status: 404, code: 'COMMENTS_NOT_AVAILABLE', message: 'The platform reports that this post or its comments are not available.', retryable: false };
     default:
-      return { status: 502, code: 'COMMENT_FETCH_FAILED', message: 'Comments could not be fetched from the platform. Please try again later.' };
+      return { status: 502, code: 'COMMENT_FETCH_FAILED', message: 'Comments could not be fetched from the platform. Please try again later.', retryable: true };
   }
 }
 
@@ -121,7 +127,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         // Round 2 item 4: the answer is a CODE + fixed text (the raw service / provider error is never echoed), and
         // a not-connected account or an integration refusal is not a provider failure.
         const f = commentFetchFailure(ingestResult.failure);
-        return res.status(f.status).json({ success: false, platform, action: 'fetch', code: f.code, error: f.message, ingested: 0 });
+        return res.status(f.status).json({ success: false, platform, action: 'fetch', code: f.code, error: f.message, retryable: f.retryable, ingested: 0 });
       }
       let comments: unknown[];
       try {

@@ -285,9 +285,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       console.error('[engagement/message/bulk-like] read failed', err.message);
       return res.status(503).json({ success: false, error: 'ENGAGEMENT_READ_FAILED', message: 'Could not read the messages to like. Nothing was liked; try again.' });
     }
-    const msg = (err as Error)?.message ?? 'Failed';
-    console.error('[engagement/message/bulk-like]', msg);
-    return res.status(500).json({ error: msg });
+    // G (b)(c) round 3 NB-4: fixed text to the client (the raw error is logged by name only).
+    console.error('[engagement/message/bulk-like] failed', (err as Error)?.name ?? 'Error');
+    return res.status(500).json({ success: false, error: 'BULK_LIKE_FAILED', message: 'The like request could not be processed. Please try again.' });
   }
 }
 
