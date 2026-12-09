@@ -13,6 +13,17 @@
  *
  * CALL_SITE_PINS lists every call (G's 15) that still reaches YouTube unmetered, including those whose URL comes from
  * a constant on another line; a pin whose text is gone fails (stale) so this list cannot silently outlive a migration.
+ *
+ * WHAT A LITERAL SCAN CANNOT SEE (G on 991a56f19 N-a; documented limits, partly closed below):
+ *   - a URL assembled at runtime from pieces (host / 'youtube' / 'v3' in separate literals, or from env / DB values):
+ *     the SPLIT scan below flags literals that look like such pieces (a googleapis.com literal that names youtube
+ *     outside 'youtube/v3', or a bare '/v3' path piece next to a googleapis.com literal); a URL that comes entirely
+ *     from configuration (e.g. external_api_sources.base_url) is metered at runtime by the fetchWithRetry guard,
+ *     not by this test;
+ *   - a NEW call that reuses an existing URL constant (e.g. YOUTUBE_API): the per-file identifier count below pins
+ *     how many times each such constant is used, so a new use fails until it is listed;
+ *   - code outside the scanned roots / file types (scanned: backend, pages/api, lib, utils, shared, modules, features;
+ *     .ts .tsx .js, not tests, not .d.ts, not node_modules).
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -53,6 +64,17 @@ export const PENDING_MIGRATION: Pending[] = [
   { file: 'pages/api/auth/youtube/callback.ts', contains: 'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', count: 1, why: 'OAuth callback channel read (:150)', owner: 'SOCIAL-3E', movesIn: 'token-lifecycle call-site package' },
 ];
 
+/**
+ * N-a: files that build YouTube URLs from a CONSTANT: the exact number of identifier uses of that constant (the
+ * declaration excluded). A new use (a new unmetered call) or a removed one (a migration) fails until this is updated.
+ */
+export const URL_CONSTANT_USES: Array<{ file: string; identifier: string; uses: number; owner: Owner }> = [
+  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', identifier: 'YOUTUBE_API', uses: 3, owner: 'YT-01' },
+];
+
+/** N-a: literals that look like PIECES of a split YouTube URL; each must be named here (none today). */
+export const SPLIT_ALLOWLIST: Entry[] = [];
+
 /** Every unmetered CALL (G's 15), pinned by its call text, including calls whose URL is a constant elsewhere. */
 export const CALL_SITE_PINS: Array<{ file: string; contains: string; owner: Owner }> = [
   { file: 'backend/adapters/youtubeAdapter.ts', contains: 'const initiateResponse = await axios.post(', owner: 'YT-01' },
@@ -61,9 +83,10 @@ export const CALL_SITE_PINS: Array<{ file: string; contains: string; owner: Owne
   { file: 'backend/adapters/youtubeAdapter.ts', contains: 'await axios.put(updateUrl, {', owner: 'YT-01' },
   { file: 'backend/adapters/youtubeThumbnail.ts', contains: 'const resp = await axios.post(', owner: 'YT-01' },
   { file: 'backend/services/socialPlatformPublisher.ts', contains: 'youtube/v3/videos?part=snippet,status', owner: 'SOCIAL-3E' },
+  // N-b: pinned on the YOUTUBE_API use itself (a generic fetch line could stay while the call moved).
+  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/commentThreads?part=snippet,replies', owner: 'YT-01' },
+  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/comments?part=snippet`', owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'const response = await fetch(u.toString(), {', owner: 'YT-01' },
-  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'const res = await fetch(', owner: 'YT-01' },
-  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'const response = await fetch(', owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/channels`', owner: 'YT-01' },
   { file: 'backend/services/platformConnectors/youtubeConnector.ts', contains: 'const { data } = await providerRequest(', owner: 'YT-01' },
   { file: 'backend/services/platformAnalyticsIngester.ts', contains: 'youtube/v3/videos?part=statistics', owner: 'SOCIAL-3E' },
@@ -76,9 +99,38 @@ export const CALL_SITE_PINS: Array<{ file: string; contains: string; owner: Owne
 
 export type Occurrence = { file: string; line: number; text: string };
 
+/** N-a: literals that look like pieces of a split YouTube URL (host + youtube outside 'youtube/v3', or a bare v3 piece). */
+export function splitPieceOccurrences(file: string, source: string): Occurrence[] {
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, /\.(tsx|jsx)$/.test(file) ? ts.ScriptKind.TSX : (file.endsWith('.js') ? ts.ScriptKind.JS : ts.ScriptKind.TS));
+  const lits: Occurrence[] = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isStringLiteralLike(n) || ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n)) {
+      lits.push({ file, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, text: (n as ts.LiteralLikeNode).text });
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  const hasGoogleapis = lits.some((l) => /googleapis\.com/.test(l.text));
+  return lits.filter((l) =>
+    (/googleapis\.com/.test(l.text) && /youtube/i.test(l.text) && !PATTERN.test(l.text) && !/googleapis\.com\/auth\/youtube/.test(l.text))
+    || (hasGoogleapis && /^\/?v3(\/|$)/.test(l.text)));
+}
+
+/** N-a: identifier uses of a URL constant (the declaration name itself excluded). */
+export function identifierUses(file: string, source: string, identifier: string): number {
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  let n = 0;
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && node.text === identifier && !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)) n += 1;
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return n;
+}
+
 /** Every string / template literal containing youtube/v3 in one file (comments never count). */
 export function literalOccurrences(file: string, source: string): Occurrence[] {
-  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, /\.(tsx|jsx)$/.test(file) ? ts.ScriptKind.TSX : (file.endsWith('.js') ? ts.ScriptKind.JS : ts.ScriptKind.TS));
   const out: Occurrence[] = [];
   const visit = (n: ts.Node): void => {
     if (ts.isStringLiteralLike(n) || ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n)) {
@@ -101,12 +153,13 @@ function sourceFiles(): string[] {
       if (e.isDirectory()) {
         if (e.name === 'node_modules' || r === 'backend/tests') continue;
         walk(r);
-      } else if (/\.tsx?$/.test(e.name) && !e.name.endsWith('.d.ts')) {
+      } else if (/\.(tsx?|js)$/.test(e.name) && !e.name.endsWith('.d.ts')) {
         out.push(r);
       }
     }
   };
-  for (const d of ['backend', 'pages/api', 'lib']) walk(d);
+  // N-a: .js too, and the other source roots that exist in this repo.
+  for (const d of ['backend', 'pages/api', 'lib', 'utils', 'shared', 'modules', 'features']) walk(d);
   return out;
 }
 
@@ -136,6 +189,15 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
     expect(noBypassProblems(occurrences, ALL_ENTRIES)).toEqual([]);
   });
 
+  it('N-a: no unlisted PIECE of a split YouTube URL anywhere in scope', () => {
+    const pieces = sourceFiles().flatMap((f) => splitPieceOccurrences(f, read(f)));
+    expect(noBypassProblems(pieces, SPLIT_ALLOWLIST)).toEqual([]);
+  });
+
+  it('N-a: each URL constant is used exactly as often as listed (a new use is a new unmetered call)', () => {
+    for (const c of URL_CONSTANT_USES) expect({ file: c.file, uses: identifierUses(c.file, read(c.file), c.identifier) }).toEqual({ file: c.file, uses: c.uses });
+  });
+
   it('every pending call-site pin still exists (a migrated call must leave this list)', () => {
     const stale = CALL_SITE_PINS.filter((p) => !read(p.file).includes(p.contains)).map((p) => `${p.file}: "${p.contains}"`);
     expect(stale).toEqual([]);
@@ -162,6 +224,17 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
   });
   it('RED CONTROL: an entry whose occurrence is gone (migrated) fails as STALE', () => {
     expect(noBypassProblems([], [ALLOWLIST[0]])).toEqual([`STALE entry ${ALLOWLIST[0].file} "${ALLOWLIST[0].contains}": expected 2 occurrence(s), found 0`]);
+  });
+  it('RED CONTROL (N-a): a split URL (host and youtube/v3 in separate pieces) is flagged', () => {
+    const src = "const h = 'https://www.googleapis.com/'; const p = 'youtube' + '/v3/search';\nconst q = 'https://www.googleapis.com/youtube' + '/v3';\n";
+    expect(splitPieceOccurrences('backend/x.ts', src).length).toBeGreaterThan(0);
+  });
+  it('RED CONTROL (N-a): a NEW use of a listed URL constant changes the count', () => {
+    const src = read('backend/services/platformAdapters/youtubeAdapter.ts') + "\nexport const planted = () => fetch(`${YOUTUBE_API}/search`);\n";
+    expect(identifierUses('x.ts', src, 'YOUTUBE_API')).toBe(URL_CONSTANT_USES[0].uses + 1);
+  });
+  it('CONTROL: an OAuth scope URL (googleapis.com/auth/youtube) is not a split piece', () => {
+    expect(splitPieceOccurrences('x.ts', "const s = 'https://www.googleapis.com/auth/youtube.readonly';\n")).toEqual([]);
   });
   it('CONTROL: comments are not occurrences; the ledger module is exempt', () => {
     expect(literalOccurrences('x.ts', '// https://www.googleapis.com/youtube/v3/videos\n/* youtube/v3 */\n')).toEqual([]);
