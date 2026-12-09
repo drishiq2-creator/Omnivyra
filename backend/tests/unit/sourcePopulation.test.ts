@@ -6,13 +6,14 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, isTestPath, repoRoot, sqlCode, sqlFilesMatching, SqlLexError } from '../helpers/sourcePopulation';
+import { filesMatching, isTestPath, repoRoot, sqlCallMatches, sqlCode, sqlFilesMatching, SqlLexError } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();
 
 describe('sourcePopulation.sqlCode: comments and never-executed literals blanked, runnable literals and dollar-quoted bodies kept', () => {
   const CALL = /\bsalesnav_allowance_limits\s*\(/g;
-  const calls = (sql: string) => (sqlCode(sql).match(CALL) ?? []).length;
+  const calls = (sql: string) => sqlCallMatches(sql, CALL).length;
+  const rawCalls = (sql: string) => (sqlCode(sql).match(CALL) ?? []).length;
 
   it('a RAISE text naming the function (G NB-B1 regression) is not code', () => {
     const sql = "DO $p$ BEGIN RAISE EXCEPTION 'TPIG100 preflight: expected exactly one public.salesnav_allowance_limits (20270316000060)'; END $p$;";
@@ -50,10 +51,43 @@ describe('sourcePopulation.sqlCode: comments and never-executed literals blanked
     // escapes inside the runnable text: '' and E'\'' are one quote, so the inner literal ends where SQL says
     expect(calls("DO $$ BEGIN EXECUTE 'SELECT ''x'', \"salesnav_allowance_limits\"(a,b)'; END $$;")).toBe(1);
     expect(calls("DO $$ BEGIN EXECUTE E'SELECT \\'x\\', salesnav_allowance_limits/* c */(a,b)'; END $$;")).toBe(1);
-    // an inner RAISE text in the runnable text is still a message, not a call
-    expect(calls("DO $$ BEGIN EXECUTE 'DO $i$ BEGIN RAISE NOTICE ''salesnav_allowance_limits(a)''; END $i$'; END $$;")).toBe(0);
+    // union rule: an inner RAISE text in runnable text is in the RAW view, so it over-counts (the accepted, safe side)
+    expect(calls("DO $$ BEGIN EXECUTE 'DO $i$ BEGIN RAISE NOTICE ''salesnav_allowance_limits(a)''; END $i$'; END $$;")).toBe(1);
     // text that does not lex as SQL is kept raw (fail-closed)
     expect(calls("SELECT 'it''s \"open salesnav_allowance_limits(a)';")).toBe(1);
+  });
+  // G-100h2 regressions of the lexed view (each counted 1 on the raw view, 0 on 5a5bbe9c4): E'' escapes that are REAL
+  // characters at runtime (\n, \r\n, \x27, \047, ') and quote pairing across fragments / depths.
+  const G100H2_REGRESSIONS: readonly string[] = [
+    "SELECT cron.schedule('j','0 * * * *', E'-- hourly\\nSELECT salesnav_allowance_limits(a, b)');",
+    "DO $$ BEGIN EXECUTE E'SELECT 1; -- x\\r\\nSELECT salesnav_allowance_limits(a,b)'; END $$;",
+    "DO $$ BEGIN EXECUTE E'SELECT \\x27--\\x27, salesnav_allowance_limits(a,b)'; END $$;",
+    "DO $$ BEGIN EXECUTE E'SELECT \\047--\\047, salesnav_allowance_limits(a,b)'; END $$;",
+    "DO $$ BEGIN EXECUTE E'SELECT \\u0027--\\u0027, salesnav_allowance_limits(a,b)'; END $$;",
+    "DO $$ BEGIN EXECUTE 'SELECT ''' || '--'', salesnav_allowance_limits(a,b)'; END $$;",
+    "DO $$ BEGIN EXECUTE 'DO $i$ BEGIN PERFORM E''a\\'''', ''--''; PERFORM salesnav_allowance_limits(a,b); END $i$'; END $$;",
+  ];
+  it('G-100h2: runtime-real E\'\' escapes and fragment quote pairing never hide a call (union with the raw view)', () => {
+    expect(G100H2_REGRESSIONS.map(calls)).toEqual(G100H2_REGRESSIONS.map(() => 1));
+  });
+  it('union rule is MONOTONE: on every probe, sqlCallMatches finds at least what the raw view finds', () => {
+    const corpus = [
+      ...G100H2_REGRESSIONS,
+      `DO $$ BEGIN EXECUTE 'SELECT * FROM public."salesnav_allowance_limits"($1,$2)' USING a,b; END $$;`,
+      "DO $$ BEGIN EXECUTE 'SELECT * FROM salesnav_allowance_limits/**/($1,$2)' USING a,b; END $$;",
+      "DO $$ BEGIN EXECUTE 'SELECT 1 -- salesnav_allowance_limits(a,b)'; END $$;",
+      "DO $$ BEGIN EXECUTE 'SELECT 1 /* salesnav_allowance_limits(a,b) */'; END $$;",
+      "DO $$ BEGIN EXECUTE E'SELECT\\tsalesnav_allowance_limits(a,b)'; END $$;",
+      "SELECT 'a', salesnav_allowance_limits(a,b), 'b';",
+      "DO $$ BEGIN RAISE NOTICE 'salesnav_allowance_limits(a)'; END $$;",
+    ];
+    for (const sql of corpus) expect({ sql, n: calls(sql) >= rawCalls(sql) }).toEqual({ sql, n: true });
+    // and on every real migration / rollback
+    for (const rel of sqlFilesMatching('salesnav_allowance_limits')) {
+      const sql = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      expect({ rel, n: calls(sql) >= rawCalls(sql) }).toEqual({ rel, n: true });
+    }
+    expect(() => sqlCallMatches('SELECT 1', /x/)).toThrow(/global/);
   });
   it('G-100 A-1: ONLY never-executed literals are blanked (RAISE message / USING, to_regprocedure, ::regprocedure, signature, COMMENT ON)', () => {
     expect(calls("DO $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'salesnav_allowance_limits(a)'; END $$;")).toBe(0);

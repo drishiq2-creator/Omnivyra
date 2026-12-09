@@ -20,7 +20,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { filesMatching, repoRoot, scannedSourceCount, sqlCode, sqlFilesMatching } from '../helpers/sourcePopulation';
+import { filesMatching, repoRoot, scannedSourceCount, sqlCallMatches, sqlCode, sqlFilesMatching } from '../helpers/sourcePopulation';
 
 const ROOT = repoRoot();
 
@@ -102,10 +102,11 @@ export function sqlCallsOfLimits(files: ReadonlyArray<readonly [string, string]>
       if (end > start) bodies.push({ fn: m[1].toLowerCase(), start, end });
     }
     const perFn = new Map<string, number>();
-    for (const m of sql.matchAll(/\bsalesnav_allowance_limits\s*\(/gi)) {
-      const i = m.index!;
+    // the UNION of the raw and lexed views of runnable literal text (monotone; G-100h B-1 / CT union rule)
+    for (const m of sqlCallMatches(raw, /\bsalesnav_allowance_limits\s*\(/gi)) {
+      const i = m.index;
       const before = sql.slice(Math.max(0, i - 160), i).replace(/\s+/g, ' ');
-      const after = sql.slice(i + m[0].length, i + m[0].length + 40);
+      const after = raw.slice(i + m.text.length, i + m.text.length + 40);
       if (/(?:CREATE (?:OR REPLACE )?FUNCTION|ALTER FUNCTION|DROP FUNCTION(?: IF EXISTS)?|COMMENT ON FUNCTION|ON FUNCTION) (?:[\w"]+\.)?$/i.test(before)) continue;
       if (/^\s*uuid\s*,\s*text\s*\)/i.test(after)) continue;   // a signature, not a call
       const body = bodies.find((b) => i >= b.start && i < b.end);

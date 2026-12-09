@@ -26,8 +26,9 @@
  * to_regprocedure('...'), '...'::regprocedure, COMMENT ON ... IS, a pure signature 'f(uuid, text)') and KEPT
  * everywhere else (EXECUTE '...', a pg_cron job, LANGUAGE sql AS '...' run their text - G-100 A-1); dollar-quoted
  * bodies lexed as code, a dollar-quoted TEXT that does not lex kept raw. It THROWS (SqlLexError) on input that ends
- * inside a literal / identifier / comment / dollar quote, never blanking to EOF (G-100 A-2). Scan sqlCode(text), never
- * the raw text (G NB-B1). Fail-closed: prose in another literal reads as code - pin it by exact file:line.
+ * inside a literal / identifier / comment / dollar quote, never blanking to EOF (G-100 A-2). Count calls with
+ * sqlCallMatches(text, /.../g) - the union of the raw and lexed views of runnable text (monotone, G-100h) - never with
+ * a regex over the raw file (G NB-B1). Fail-closed: prose in another literal reads as code - pin it by exact file:line.
  *
  * LIMITS - what a text scan cannot pin, and must therefore NOT be done for pinned functions / tables:
  *  - DYNAMICALLY BUILT NAMES. rpc(`salesnav_${x}`), rpc(prefix + name), a name assembled from config or an import, or a
@@ -161,32 +162,58 @@ const DOLLAR_TAG = /\$(?:[A-Za-z_\u0080-￿][A-Za-z0-9_\u0080-￿]*)?\$/y;
  * '' escapes, E'...' with backslash escapes) ONLY in a context where it is never executed - a RAISE message
  * (or RAISE ... USING MESSAGE/DETAIL/HINT =), a to_regprocedure(...) / to_regclass(...) argument, a '...'::regprocedure
  * cast, a COMMENT ON ... IS text, or a literal that is only a signature ('public.f(uuid, text)'). Every OTHER literal
- * keeps its text (only its two quote characters are blanked): EXECUTE '...', a pg_cron job, a LANGUAGE sql AS '...'
- * body run their text (G-100 A-1), and that text is itself LEXED as SQL (lexRunnableText, G-100h B-1), so a quoted name
- * or a comment before "(" inside it still reads as a call. Fail-closed: a prose literal elsewhere reads as code; pin it
- * by file:line. Not seen (dynamic-name limit above): a zero-argument signature literal 'f()' is blanked as a signature.
+ * keeps its text RAW (only its two quote characters are blanked): EXECUTE '...', a pg_cron job, a LANGUAGE sql AS '...'
+ * body run their text (G-100 A-1). Fail-closed: a prose literal elsewhere reads as code; pin it by file:line.
+ * Not seen (dynamic-name limit above): a zero-argument signature literal 'f()' is blanked as a signature.
+ * To COUNT CALLS use sqlCallMatches (below), never a regex over sqlCode alone: it also sees a quoted name or a
+ * comment before "(" INSIDE runnable text (G-100h B-1), by the union rule.
  * Dollar-quoted strings ($$...$$, $tag$...$tag$) are lexed as code (function / DO bodies), each on its own: one that
  * does not lex as code (a dollar-quoted TEXT such as $c$don't$c$) is kept raw, never blanked (G-100 A-2).
  * THROWS SqlLexError when the input ends inside a literal, a quoted identifier, a block comment or a dollar quote:
  * a scanner must never silently blank the rest of a file (G-100 A-2).
  */
 export function sqlCode(sql: string): string {
+  return sqlView(sql, false);
+}
+
+/**
+ * EVERY match of a call pattern in SQL CODE, by the UNION RULE for runnable literal text (CT decision 2026-12-09,
+ * after G-100h B-1 / G-100h2): a match counts if it is found in EITHER view -
+ *   - the RAW view (sqlCode: runnable literal text kept exactly as written), or
+ *   - the LEXED view (runnable literal text lexed as SQL after same-length escape stand-ins, so a quoted name "f"( or a
+ *     comment before "(" inside it reads as a call).
+ * Lexing may only ADD matches, never remove one the raw view has: the result is MONOTONE (never fewer than the raw
+ * view), so an imperfect stand-in (E'' \n, \x27, \047, a concatenated fragment) can never hide a call. Over-counting
+ * prose inside runnable text is the accepted, safe direction. Matches are merged by start offset; sorted.
+ * `re` must be a global RegExp.
+ */
+export function sqlCallMatches(sql: string, re: RegExp): Array<{ index: number; line: number; text: string }> {
+  if (!re.global) throw new Error('sqlCallMatches: the pattern must be global (/g)');
+  const byIndex = new Map<number, string>();
+  for (const view of [sqlView(sql, false), sqlView(sql, true)]) {
+    for (const m of view.matchAll(re)) if (!byIndex.has(m.index!)) byIndex.set(m.index!, m[0]);
+  }
+  return [...byIndex.entries()].sort((a, b) => a[0] - b[0])
+    .map(([index, text]) => ({ index, line: sql.slice(0, index).split('\n').length, text }));
+}
+
+function sqlView(sql: string, lexRunnable: boolean): string {
   const out = sql.split('');
-  lexSqlRange(sql, out, 0, sql.length);
+  lexSqlRange(sql, out, 0, sql.length, lexRunnable);
   return out.join('');
 }
 
 /**
- * A RUNNABLE literal's text is SQL itself (EXECUTE '...', a pg_cron job, LANGUAGE sql AS '...'), so it is LEXED like a
- * dollar body (G-100h B-1): a quoted name ("f"( ) or a comment before "(" ( f/x x/( ) inside it still reads as a call.
- * Its escapes are first replaced with same-length text ('' -> " '", and in an E'' string \' -> " '", \\ -> "  "), so
- * offsets survive. Text that does not lex as SQL (plain prose) is kept raw - fail-closed.
+ * LEXED view only: a RUNNABLE literal's text (EXECUTE '...', a pg_cron job, LANGUAGE sql AS '...') is lexed like a
+ * dollar body after same-length escape stand-ins ('' -> " '", and in an E'' string \' -> " '", other \x -> "  "), so
+ * offsets survive. The stand-ins are approximate (\n, \x27 ... are real characters at runtime), which is why the
+ * lexed view is only ever UNIONED with the raw view (sqlCallMatches). Text that does not lex stays raw.
  */
 function lexRunnableText(text: string, escapes: boolean, out: string[], at: number): void {
   const inner = (escapes ? text.replace(/\\./g, (m) => (m === "\\'" ? " '" : '  ')) : text).replace(/''/g, " '");
   const innerOut = inner.split('');
   try {
-    lexSqlRange(inner, innerOut, 0, inner.length);
+    lexSqlRange(inner, innerOut, 0, inner.length, true);
   } catch (e) {
     if (!(e instanceof SqlLexError)) throw e;
     return;   // kept raw
@@ -197,7 +224,7 @@ function lexRunnableText(text: string, escapes: boolean, out: string[], at: numb
   }
 }
 
-function lexSqlRange(sql: string, out: string[], from: number, to: number): void {
+function lexSqlRange(sql: string, out: string[], from: number, to: number, lexRunnable: boolean): void {
   const blank = (k: number) => { if (k < to && out[k] !== '\n' && out[k] !== '\r') out[k] = ' '; };
   const fail = (what: string, at: number) => {
     throw new SqlLexError(`sqlCode: input ends inside ${what} opened at line ${sql.slice(0, at).split('\n').length}`);
@@ -249,7 +276,7 @@ function lexSqlRange(sql: string, out: string[], from: number, to: number): void
       const after = sql.slice(j + 1, Math.min(to, j + 40));
       const text = sql.slice(at + 1, j);
       const neverExecuted = NON_EXEC_BEFORE.some((re) => re.test(before)) || NON_EXEC_AFTER.test(after) || PURE_SIGNATURE.test(text);
-      if (neverExecuted) { for (let k = at; k <= j; k++) blank(k); } else { blank(at); blank(j); lexRunnableText(text, escapes, out, at + 1); }
+      if (neverExecuted) { for (let k = at; k <= j; k++) blank(k); } else { blank(at); blank(j); if (lexRunnable) lexRunnableText(text, escapes, out, at + 1); }
       i = j + 1;
       continue;
     }
@@ -263,7 +290,7 @@ function lexSqlRange(sql: string, out: string[], from: number, to: number): void
         if (close < 0 || close + tag.length > to) fail(`a dollar quote ${tag}`, i);
         const saved = out.slice(start, close);
         try {
-          lexSqlRange(sql, out, start, close);
+          lexSqlRange(sql, out, start, close, lexRunnable);
         } catch (e) {
           if (!(e instanceof SqlLexError)) throw e;
           for (let k = start; k < close; k++) out[k] = saved[k - start];   // dollar-quoted TEXT: kept raw (fail-closed)
