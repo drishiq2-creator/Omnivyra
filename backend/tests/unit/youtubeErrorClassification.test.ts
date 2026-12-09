@@ -215,7 +215,11 @@ describe('scope protection', () => {
     expect(src).not.toMatch(/youtube\/v[^3]/);
     // YT-01 / YT-3: the non-upload videos endpoint was used ONLY to rewrite an
     // existing video's metadata. That path is removed, so the URL must not return.
-    expect(src).not.toContain("'https://www.googleapis.com/youtube/v3/videos'");
+    // Any spelling of the URL (quotes, template, concatenated params) except
+    // the /upload/ endpoint the resumable upload uses.
+    expect(src).not.toMatch(/googleapis\.com(?!\/upload)\/youtube\/v3\/videos/);
+    // Control: the pattern does catch the removed call's URL.
+    expect('axios.put(`https://www.googleapis.com/youtube/v3/videos`').toMatch(/googleapis\.com(?!\/upload)\/youtube\/v3\/videos/);
   });
 
   it('a missing title is still rejected before any network call', async () => {

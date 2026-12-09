@@ -200,6 +200,90 @@ describe('publish outcomes (mocked)', () => {
     expect(bodies().filter((n) => n > 0)).toEqual([4]);
   });
 
+  // G B1 (7463eaf16): after an ambiguous final send, a readable 4xx on the
+  // session QUERY says nothing about whether the earlier send completed. It
+  // was mapped to a NO_POST_CREATED code, so the publisher re-published and
+  // opened a new session: a duplicate video.
+  it.each([
+    [401, { error: { message: 'Invalid Credentials' } }],
+    [403, { error: { message: 'quota', errors: [{ reason: 'quotaExceeded' }] } }],
+    [429, { error: { message: 'slow down' } }],
+    [400, { error: { message: 'bad request' } }],
+  ])('CRITICAL B1: final send lost, then the query answers %i -> outcome-unknown (ambiguous)', async (status, data) => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut
+      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockResolvedValueOnce({ status, data });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    expect(r.error?.delivery).toBeUndefined();
+    expect(r.error?.retryable).toBe(false);
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(r as any)).toBe('ambiguous');
+  });
+
+  it('CRITICAL B1: once the final chunk may have been sent, a later 4xx stays outcome-unknown (sticky)', async () => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut
+      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-1' } }) // query: 2 bytes missing
+      .mockResolvedValueOnce({ status: 401, data: { error: { message: 'Invalid Credentials' } } }); // resend refused
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(ranges()).toEqual(['bytes 0-3/4', 'bytes */4', 'bytes 2-3/4']);
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+  });
+
+  it('a 4xx on the FIRST final send (nothing ambiguous before it) is still a definite refusal', async () => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut.mockResolvedValueOnce({ status: 401, data: { error: { message: 'Invalid Credentials' } } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UNAUTHORIZED');
+  });
+
+  // G B2: YouTube holding every byte yet answering 308 is contradictory; the
+  // session may still finalize. Never "not_sent", never "no video was created".
+  it('CRITICAL B2: a final 308 holding the full range is outcome-unknown (direct send)', async () => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut.mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-3' } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    expect(r.error?.delivery).toBeUndefined();
+    expect(r.error?.message).not.toMatch(/no video was created/i);
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(r as any)).toBe('ambiguous');
+  });
+
+  it('CRITICAL B2: a final 308 holding the full range is outcome-unknown (after a lost send)', async () => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut
+      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-3' } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(r as any)).toBe('ambiguous');
+  });
+
   it('a 2xx without a video id on the final chunk is outcome-unknown, not success', async () => {
     const mod = await loadModule();
     stubMedia(4);
