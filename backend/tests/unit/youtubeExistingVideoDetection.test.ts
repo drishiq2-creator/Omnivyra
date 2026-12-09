@@ -71,10 +71,11 @@ const loadHelper = async () =>
 
 /** A healthy resumable upload: download -> INIT (Location) -> PUT (id). */
 function stubHealthyUpload() {
-  mockGet.mockResolvedValue({
-    data: new ArrayBuffer(64),
+  // The adapter streams the download (responseType 'stream'); a Readable stands in.
+  mockGet.mockImplementation(async () => ({
+    data: require('stream').Readable.from([Buffer.alloc(64)]),
     headers: { 'content-type': 'video/mp4' },
-  });
+  }));
   mockPost.mockResolvedValue({
     status: 200,
     headers: { location: 'https://upload.googleapis.com/resumable/session-1' },
@@ -144,8 +145,10 @@ describe('publish flow routing', () => {
     );
   });
 
-  it('a genuine YouTube watch URL still takes the metadata-update path (preserved)', async () => {
-    mockPut.mockResolvedValue({ status: 200, data: { id: 'dQw4w9WgXcQ' } });
+  it('YT-3: a genuine YouTube watch URL is REFUSED (not_sent), never rewritten as a "new" publish', async () => {
+    // Changed by YT-01 (owner decision via CT-38, 2026-12-09). This test used
+    // to PRESERVE the metadata PUT: the post's title, description and privacy
+    // were written over an existing live video and reported as a new publish.
     const publishToYouTube = await load();
 
     const result = await publishToYouTube(
@@ -154,12 +157,17 @@ describe('publish flow routing', () => {
       TOKEN,
     );
 
-    expect(result.success).toBe(true);
-    expect(result.platform_post_id).toBe('dQw4w9WgXcQ');
-    expect(result.post_url).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
-    expect(metadataUpdates()).toHaveLength(1);
-    // Nothing was downloaded or uploaded for an already-published video.
+    expect(result.success).toBe(false);
+    expect(result.platform_post_id).toBeUndefined();
+    expect(result.error?.code).toBe('YOUTUBE_EXISTING_VIDEO_REFUSED');
+    expect(result.error?.delivery).toBe('not_sent');
+    expect(result.error?.retryable).toBe(false);
+    // No request of any kind: nothing modified, downloaded or uploaded.
+    expect(mockPut).not.toHaveBeenCalled();
     expect(mockPost).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(result as any)).toBe('not_created');
   });
 
   it('an ordinary media file with no query string is unaffected', async () => {

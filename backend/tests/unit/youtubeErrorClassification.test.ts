@@ -71,10 +71,11 @@ const load = async () => (await import('../../adapters/youtubeAdapter')).publish
 
 /** The video download that precedes any upload. */
 function stubDownload() {
-  mockGet.mockResolvedValue({
-    data: new ArrayBuffer(16),
+  // The adapter streams the download (responseType 'stream'); a Readable stands in.
+  mockGet.mockImplementation(async () => ({
+    data: require('stream').Readable.from([Buffer.alloc(16)]),
     headers: { 'content-type': 'video/mp4' },
-  });
+  }));
 }
 
 beforeEach(() => {
@@ -172,15 +173,20 @@ describe('resumable upload failures keep their status', () => {
     expect(r.error?.retryable).toBe(false);
   });
 
-  it('a 5xx on the upload PUT stays a retryable generic API error', async () => {
+  it('a 5xx on the FINAL upload PUT that YouTube never resolves is outcome-unknown, never retried (YT-01)', async () => {
+    // Changed by YT-01: the final chunk may have completed before the 5xx, so
+    // this is no longer a "retryable generic error" that would upload a second
+    // copy. The session is queried; with no answer the outcome is unknown.
+    (await import('../../adapters/youtubeAdapter')).youtubeUploadTuning.retryDelaysMs = [0, 0];
     stubDownload();
     mockPost.mockResolvedValue({ status: 200, headers: { location: 'https://upload.example/session' }, data: {} });
     mockPut.mockResolvedValue({ status: 503, data: { error: { message: 'Backend Error' } } });
 
     const r = await (await load())(basePost() as any, ACCOUNT as any, TOKEN as any);
 
-    expect(r.error?.code).toBe('YOUTUBE_API_ERROR');
-    expect(r.error?.retryable).toBe(true);
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    expect(r.error?.retryable).toBe(false);
+    expect((r.error as any)?.delivery).toBeUndefined();
   });
 
   it('a successful upload is still reported as published (happy path preserved)', async () => {
@@ -223,8 +229,12 @@ describe('scope protection', () => {
   });
 
   it('a 429 is still the retryable rate-limit failure', async () => {
+    // YT-01: the 429 now comes from YouTube (upload INIT). It used to be
+    // simulated on the media DOWNLOAD, i.e. a CDN's 429 was reported as a
+    // YouTube rate limit; that is now YOUTUBE_MEDIA_FETCH_FAILED (see
+    // youtubeChunkedUpload.test.ts).
     stubDownload();
-    mockGet.mockRejectedValueOnce({ response: { status: 429, data: { error: { message: 'slow down' } } } });
+    mockPost.mockResolvedValue({ status: 429, headers: {}, data: { error: { message: 'slow down' } } });
 
     const r = await (await load())(basePost() as any, ACCOUNT as any, TOKEN as any);
 

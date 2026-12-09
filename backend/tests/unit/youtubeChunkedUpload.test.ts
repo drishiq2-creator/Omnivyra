@@ -1,0 +1,338 @@
+/**
+ * YT-01 / YT-1: YouTube video upload is streamed in fixed-size resumable chunks,
+ * and every failure reports an outcome the publish queue can trust.
+ *
+ * WHY THIS EXISTS
+ * ---------------
+ * The adapter downloaded the whole video into one Buffer (up to 1 GiB per
+ * publish, in the worker) and sent it as ONE PUT. A dropped connection on that
+ * PUT could not be resumed, and a 5xx after YouTube had in fact created the
+ * video was reported as a retryable generic error: a second upload, a duplicate
+ * video. A failed media DOWNLOAD (the CDN's status) was classified as if YouTube
+ * had answered, so a CDN 403 read as "check the youtube.upload scope" and a CDN
+ * 5xx read as "the post may exist".
+ *
+ * Every test is MOCKED: axios is replaced, nothing reaches YouTube, Google or
+ * any media host, and no credential is used. Provider behaviour encoded here
+ * (308 + Range, Content-Range: bytes * /total status queries) is the documented
+ * resumable-upload protocol, not an observation of a live call.
+ */
+
+export {};
+
+import { Readable } from 'stream';
+
+jest.mock('@/config', () => ({ config: {}, getValidatedConfig: () => ({}) }));
+jest.mock('../../adapters/mediaCover', () => ({ resolveCoverBrand: jest.fn(async () => ({})) }));
+jest.mock('../../adapters/youtubeThumbnail', () => ({
+  generateBrandedYouTubeThumbnail: jest.fn(async () => null),
+  setYouTubeThumbnail: jest.fn(async () => undefined),
+}));
+jest.mock('../../../lib/security/safeFetch', () => ({
+  assertUrlSafe: jest.fn(async () => undefined),
+  outboundBreakerFor: () => ({ call: (fn: any) => fn() }),
+}));
+
+const mockGet = jest.fn();
+const mockPost = jest.fn();
+const mockPut = jest.fn();
+jest.mock('axios', () => ({
+  __esModule: true,
+  default: {
+    get: (...a: any[]) => mockGet(...a),
+    post: (...a: any[]) => mockPost(...a),
+    put: (...a: any[]) => mockPut(...a),
+  },
+}));
+
+const ACCOUNT = { id: 'a1', platform: 'youtube', platform_user_id: 'UC-channel' };
+const TOKEN = { access_token: 'tok' };
+const SESSION = 'https://upload.googleapis.com/resumable/session-1';
+const CHUNK = 8;
+
+const basePost = () => ({
+  id: 'p1',
+  platform: 'youtube',
+  title: 'A title',
+  content: 'A title\n\nA description body',
+  media_urls: ['https://cdn.example.com/clip.mp4'],
+  scheduled_for: new Date().toISOString(),
+});
+
+async function loadModule() {
+  const mod = await import('../../adapters/youtubeAdapter');
+  mod.youtubeUploadTuning.chunkBytes = CHUNK;
+  mod.youtubeUploadTuning.retryDelaysMs = [0, 0];
+  return mod;
+}
+
+/** The media host streams `bytes` in pieces of `piece` bytes. */
+function stubMedia(bytes: number, piece = 5, headers: Record<string, string> = { 'content-type': 'video/mp4' }) {
+  mockGet.mockImplementation(async () => {
+    const pieces: Buffer[] = [];
+    for (let i = 0; i < bytes; i += piece) pieces.push(Buffer.alloc(Math.min(piece, bytes - i), i % 251));
+    return { data: Readable.from(pieces), headers };
+  });
+}
+
+function stubSession() {
+  mockPost.mockResolvedValue({ status: 200, headers: { location: SESSION }, data: {} });
+}
+
+const ranges = () => mockPut.mock.calls.map(([, , cfg]) => cfg?.headers?.['Content-Range']);
+const bodies = () => mockPut.mock.calls.map(([, body]) => (Buffer.isBuffer(body) ? body.length : -1));
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  jest.resetModules();
+});
+
+describe('YT-1 streamed, chunked upload (mocked)', () => {
+  it('CRITICAL: the video is downloaded as a STREAM, never buffered whole', async () => {
+    const mod = await loadModule();
+    stubMedia(20);
+    stubSession();
+    mockPut
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-7' } })
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-15' } })
+      .mockResolvedValueOnce({ status: 200, data: { id: 'vid-1' } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.success).toBe(true);
+    expect(r.platform_post_id).toBe('vid-1');
+    expect(mockGet.mock.calls[0][1]).toEqual(expect.objectContaining({ responseType: 'stream' }));
+    expect(mockGet.mock.calls[0][1]?.responseType).not.toBe('arraybuffer');
+  });
+
+  it('CRITICAL: each PUT carries at most one chunk, with the total only on the last', async () => {
+    const mod = await loadModule();
+    stubMedia(20);
+    stubSession();
+    mockPut
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-7' } })
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-15' } })
+      .mockResolvedValueOnce({ status: 201, data: { id: 'vid-1' } });
+
+    await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(bodies()).toEqual([8, 8, 4]);
+    expect(ranges()).toEqual(['bytes 0-7/*', 'bytes 8-15/*', 'bytes 16-19/20']);
+    expect(mockPut.mock.calls.every(([url]) => url === SESSION)).toBe(true);
+  });
+
+  it('a file of exactly one chunk is sent once, as the final chunk', async () => {
+    const mod = await loadModule();
+    stubMedia(CHUNK);
+    stubSession();
+    mockPut.mockResolvedValueOnce({ status: 200, data: { id: 'vid-1' } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.platform_post_id).toBe('vid-1');
+    expect(ranges()).toEqual(['bytes 0-7/8']);
+  });
+
+  it('a 308 that holds only part of a chunk resumes from the confirmed byte', async () => {
+    const mod = await loadModule();
+    stubMedia(12);
+    stubSession();
+    mockPut
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-4' } }) // only 5 of 8 held
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-7' } })
+      .mockResolvedValueOnce({ status: 200, data: { id: 'vid-1' } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.platform_post_id).toBe('vid-1');
+    expect(ranges()).toEqual(['bytes 0-7/*', 'bytes 5-7/*', 'bytes 8-11/12']);
+    expect(bodies()).toEqual([8, 3, 4]);
+  });
+
+  it('an interrupted chunk is resumed after querying the session (no blind re-send)', async () => {
+    const mod = await loadModule();
+    stubMedia(12);
+    stubSession();
+    mockPut
+      .mockRejectedValueOnce(new Error('socket hang up'))
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-7' } }) // status query: all held
+      .mockResolvedValueOnce({ status: 200, data: { id: 'vid-1' } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.platform_post_id).toBe('vid-1');
+    expect(ranges()).toEqual(['bytes 0-7/*', 'bytes */*', 'bytes 8-11/12']);
+  });
+});
+
+describe('publish outcomes (mocked)', () => {
+  it('CRITICAL: a final chunk YouTube completed despite a dropped reply is collected, not uploaded twice', async () => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut
+      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockResolvedValueOnce({ status: 201, data: { id: 'vid-done' } }); // status query: complete
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.success).toBe(true);
+    expect(r.platform_post_id).toBe('vid-done');
+    expect(ranges()).toEqual(['bytes 0-3/4', 'bytes */4']);
+    // Exactly one PUT carried the media.
+    expect(bodies().filter((n) => n > 0)).toEqual([4]);
+  });
+
+  it('CRITICAL: a final chunk whose result YouTube never confirms is outcome-unknown (never re-sent)', async () => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut.mockRejectedValue(new Error('ETIMEDOUT'));
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.success).toBe(false);
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    expect(r.error?.delivery).toBeUndefined();
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(r as any)).toBe('ambiguous');
+    // Only the first PUT carried media; every later one was a status query.
+    expect(bodies().filter((n) => n > 0)).toEqual([4]);
+  });
+
+  it('a 2xx without a video id on the final chunk is outcome-unknown, not success', async () => {
+    const mod = await loadModule();
+    stubMedia(4);
+    stubSession();
+    mockPut.mockResolvedValueOnce({ status: 200, data: {} });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.success).toBe(false);
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+  });
+
+  it('an interruption BEFORE the final chunk is definite: no video can exist', async () => {
+    const mod = await loadModule();
+    stubMedia(20);
+    stubSession();
+    mockPut.mockResolvedValue({ status: 503, data: {} });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_INTERRUPTED');
+    expect(r.error?.delivery).toBe('not_sent');
+    const { classifyPublishAttempt } = await import('../../queue/publishOutcome');
+    expect(classifyPublishAttempt(r as any)).toBe('not_created');
+    // The final chunk was never sent.
+    expect(ranges().some((x) => /\/20$/.test(String(x)))).toBe(false);
+  });
+
+  it('a 401 mid-upload keeps its auth code (reconnect), not a generic error', async () => {
+    const mod = await loadModule();
+    stubMedia(20);
+    stubSession();
+    mockPut
+      .mockResolvedValueOnce({ status: 308, headers: { range: 'bytes=0-7' } })
+      .mockResolvedValueOnce({ status: 401, data: { error: { message: 'Invalid Credentials' } } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_UNAUTHORIZED');
+    expect(r.error?.retryable).toBe(false);
+  });
+
+  it('CRITICAL: a media-host failure is YOUTUBE_MEDIA_FETCH_FAILED and not_sent, with no YouTube request', async () => {
+    const mod = await loadModule();
+    mockGet.mockRejectedValue({ message: 'Request failed', response: { status: 503 } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_MEDIA_FETCH_FAILED');
+    expect(r.error?.delivery).toBe('not_sent');
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(mockPut).not.toHaveBeenCalled();
+  });
+
+  it("a media host's 403 is not reported as a YouTube permission problem", async () => {
+    const mod = await loadModule();
+    mockGet.mockRejectedValue({ message: 'Forbidden', response: { status: 403 } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_MEDIA_FETCH_FAILED');
+    expect(r.error?.message).not.toMatch(/youtube\.upload scope/);
+  });
+
+  it('a stream that breaks mid-download stops before the final chunk: not_sent', async () => {
+    const mod = await loadModule();
+    stubSession();
+    mockGet.mockImplementation(async () => ({
+      data: Readable.from((async function* () {
+        yield Buffer.alloc(8);
+        yield Buffer.alloc(8);
+        throw new Error('connection reset by media host');
+      })()),
+      headers: { 'content-type': 'video/mp4' },
+    }));
+    mockPut.mockResolvedValue({ status: 308, headers: { range: 'bytes=0-7' } });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.success).toBe(false);
+    expect(r.error?.delivery).toBe('not_sent');
+    expect(ranges().every((x) => /\/\*$/.test(String(x)))).toBe(true);
+  });
+
+  it('a declared size over the limit is refused before any YouTube request', async () => {
+    const mod = await loadModule();
+    mod.youtubeUploadTuning.maxVideoBytes = 10;
+    stubMedia(4, 5, { 'content-type': 'video/mp4', 'content-length': '11' });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_MEDIA_TOO_LARGE');
+    expect(r.error?.delivery).toBe('not_sent');
+    expect(mockPost).not.toHaveBeenCalled();
+  });
+
+  it('an undeclared size over the limit stops while streaming, before the final chunk', async () => {
+    const mod = await loadModule();
+    mod.youtubeUploadTuning.maxVideoBytes = 18;
+    stubMedia(30);
+    stubSession();
+    mockPut.mockImplementation(async (_u: string, _b: unknown, cfg: any) => {
+      const m = /bytes (\d+)-(\d+)/.exec(cfg.headers['Content-Range']);
+      return { status: 308, headers: { range: `bytes=0-${m![2]}` } };
+    });
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_MEDIA_TOO_LARGE');
+    expect(r.error?.delivery).toBe('not_sent');
+    expect(ranges().every((x) => /\/\*$/.test(String(x)))).toBe(true);
+  });
+});
+
+describe('fixedSizeChunks (pure)', () => {
+  const collect = async (pieces: number[], size: number) => {
+    const { fixedSizeChunks } = await import('../../adapters/youtubeAdapter');
+    const out: Array<[number, boolean]> = [];
+    for await (const c of fixedSizeChunks(Readable.from(pieces.map((n) => Buffer.alloc(n))), size, 1e9)) {
+      out.push([c.data.length, c.last]);
+    }
+    return out;
+  };
+
+  it('splits on chunk boundaries and flags only the last', async () => {
+    expect(await collect([3, 3, 3, 3, 3], 4)).toEqual([[4, false], [4, false], [4, false], [3, true]]);
+  });
+
+  it('an exact multiple ends with a full last chunk', async () => {
+    expect(await collect([8, 8], 4)).toEqual([[4, false], [4, false], [4, false], [4, true]]);
+  });
+
+  it('an empty file is refused', async () => {
+    await expect(collect([], 4)).rejects.toThrow(/empty/);
+  });
+});
