@@ -555,10 +555,9 @@ export async function recordOpportunityFromSignal(
     occurred_at: feedItem.created_at,
   });
 
-  // Phase 3 — a newly classified community opportunity also becomes a canonical
-  // Lead Intelligence record (Active Leads continues to roll these up). Fail-open.
-  // Then (A4) the same item is bridged into the canonical PI prospect model with
-  // its provenance — only when the existing PI ingestion gate allows the tenant.
+  // The item is a SIGNAL (REVIEW FOR ALL SOURCES, 2026-12-09): it is NOT adopted into Lead Intelligence and creates
+  // no prospect. The bridge may only ENRICH an existing canonical PI prospect with its provenance, and only when the
+  // PI ingestion gate allows the tenant. Fail-open.
   await enrichOnlyBridgeCommunityFeedItem(feedItem as unknown as Record<string, unknown>);
 
   return {

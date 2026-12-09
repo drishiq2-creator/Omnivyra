@@ -218,7 +218,10 @@ export async function bridgeSourceEvent(
     if (personId && prospectPath !== 'existing_person' && !aliasOf) {
       try {
         let personElsewhere = false;
-        if ((prospectPath === 'own_key' || prospectPath === 'own_contribution') && deps.resolveSurvivors) {
+        // G (063e12483) item 4: no longer conditional on resolveSurvivors. findProspectsForPerson is a REQUIRED dep and
+        // survivorsOf() falls back to the ids themselves when resolveSurvivors is absent, so the check is safe for
+        // every BridgeDeps: never attach the person to this prospect while the same person anchors ANOTHER one.
+        if (prospectPath === 'own_key' || prospectPath === 'own_contribution') {
           const others = (await survivorsOf(await deps.findProspectsForPerson(org, personId))).filter((id) => id !== prospectId);
           personElsewhere = others.length > 0;
         }

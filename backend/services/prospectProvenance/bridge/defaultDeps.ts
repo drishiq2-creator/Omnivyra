@@ -43,14 +43,19 @@ export function defaultBridgeDeps(): BridgeDeps {
     },
     findContributionLeadByExternalRef: async (organizationId, externalRef) => {
       const { ownedDbTable } = await import('../../../db/writeOwner');
-      const { data, error } = await ownedDbTable('prospect_source_contributions')
+      const { data, error, status } = await ownedDbTable('prospect_source_contributions')
         .select('canonical_lead_id')
         .eq('organization_id', organizationId)  // tenant boundary — never optional
         .eq('external_ref', externalRef)
         .order('created_at', { ascending: true })
+        .order('id', { ascending: true })       // deterministic tie-break
         .limit(1)
         .maybeSingle();
       if (error) throw new Error(`prospect_source_contributions external_ref lookup failed: ${error.message}`);
+      // A read failure is never absence. postgrest-js (2.105.3, dist/index.cjs:359-384) answers a TRUE 0-row
+      // maybeSingle with status 200 + data null; a blank 404 becomes {status: 204, data: null, error: null}, which
+      // must NOT read as "no prior contribution" (that would bring back the N1 duplicate). Only 200 is an answer.
+      if (status !== 200) throw new Error(`prospect_source_contributions external_ref lookup: unexpected status ${status}`);
       return (data as { canonical_lead_id?: string } | null)?.canonical_lead_id ?? null;
     },
     findProspectByKey: async (organizationId, externalLeadKey, source) => {

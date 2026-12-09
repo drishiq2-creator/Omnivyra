@@ -53,13 +53,15 @@ function claimsDb(claims: Array<{ org: string; platform: string; value: string; 
     const f = (k: string) => op.filters.find(([fk]) => fk === k)?.[1];
     if (op.table === 'identity_claims' && op.op === 'select') {
       const rows = claims.filter((c) => c.org === f('organization_id') && c.platform === f('platform') && c.value === f('normalized_value'));
-      return { data: rows.map((r) => ({ person_id: r.personId })), error: null };
+      return { data: rows.map((r) => ({ person_id: r.personId })), error: null, status: 200 };
     }
     if (op.op === 'insert' || op.op === 'upsert') {
       const row = { ...(op.payload as object), id: `${op.table}-${++seq}` };
-      return { data: terminal === 'many' ? [row] : row, error: null };
+      return { data: terminal === 'many' ? [row] : row, error: null, status: 201 };
     }
-    return { data: terminal === 'many' ? [] : null, error: null };
+    // postgrest-js always carries an HTTP status; a successful read is 200 (the production prior-contribution lookup
+    // refuses any other status, so a status-less double would be unfaithful).
+    return { data: terminal === 'many' ? [] : null, error: null, status: 200 };
   });
 }
 
@@ -202,10 +204,10 @@ describe('G N2: real production deps, ENRICH path - evidence preserved end to en
     const contributions: Array<Record<string, unknown>> = [];
     const sourceRecords: Array<Record<string, unknown>> = [];
     mockDbRef.current = claimsDb([], (op) => {
-      if (op.table === 'lead_signals' && op.op === 'select') return { data: listeningSignal(ORG_A), error: null };
+      if (op.table === 'lead_signals' && op.op === 'select') return { data: listeningSignal(ORG_A), error: null, status: 200 };
       // the tenant-scoped handle lookup answers with an existing handle-anchored prospect
       if (op.table === 'canonical_leads' && op.op === 'select' && op.filters.some(([k]) => k === 'contains:lead_metadata')) {
-        return { data: [{ id: 'lead-handle' }], error: null };
+        return { data: [{ id: 'lead-handle' }], error: null, status: 200 };
       }
       return null;
     });
@@ -343,5 +345,43 @@ describe('G N1 (2026-12-09): a replay after identity verification never writes a
     w.contributions.push({ id: 'psc-x', organization_id: ORG_A, canonical_lead_id: 'lead-a', external_ref: 'community:feed-1', contribution_role: 'originating' });
     const b = await bridgeCommunityFeedItem(feedItem(ORG_B, { signal_id: null }), w.deps);
     expect(b.prospectId).not.toBe('lead-a');
+  });
+});
+
+describe('G (063e12483) items 2-4: the production prior-contribution lookup and the replay attach rule', () => {
+  const lookup = (handler: (op: DbOp) => { data: unknown; error: unknown; status?: number }) => {
+    mockDbRef.current = makeFakeDb((op) => handler(op) as never);
+    return defaultBridgeDeps().findContributionLeadByExternalRef!(ORG_A, 'community:feed-1');
+  };
+
+  it('sends the tenant filter and the deterministic tie-break', async () => {
+    await lookup(() => ({ data: null, error: null, status: 200 }));
+    const read = mockDbRef.current!.ops.find((o) => o.table === 'prospect_source_contributions')!;
+    expect(read.filters).toEqual(expect.arrayContaining([['organization_id', ORG_A], ['external_ref', 'community:feed-1'], ['order:created_at', true], ['order:id', true]]));
+  });
+  it('CRITICAL: a read error throws (never "no prior contribution")', async () => {
+    await expect(lookup(() => ({ data: null, error: { message: 'boom' }, status: 500 }))).rejects.toThrow(/lookup failed: boom/);
+  });
+  it('CRITICAL: the postgrest-js blank-404 shape {status 204, data null, error null} THROWS (read failure is never absence)', async () => {
+    await expect(lookup(() => ({ data: null, error: null, status: 204 }))).rejects.toThrow(/unexpected status 204/);
+  });
+  it('a TRUE 0-row answer (status 200, data null) is absence -> null', async () => {
+    await expect(lookup(() => ({ data: null, error: null, status: 200 }))).resolves.toBeNull();
+  });
+  it('a found contribution returns its lead', async () => {
+    await expect(lookup(() => ({ data: { canonical_lead_id: 'lead-h' }, error: null, status: 200 }))).resolves.toBe('lead-h');
+  });
+
+  it.each([['without', false], ['with', true]] as const)('CRITICAL item 4: the N1 replay never attaches the person when it anchors ANOTHER prospect (%s resolveSurvivors)', async (_l, wireSurvivors) => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    if (wireSurvivors) (w.deps as any).resolveSurvivors = async (_org: string, ids: string[]) => new Map(ids.map((i) => [i, i]));
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice', 'lead-h');
+    await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
+    w.prospects.push({ id: 'lead-s', org: ORG_A, key: 'apollo:1', personId: 'p-verified', source: 'apollo', metadata: {} });
+    const replay = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    expect(replay).toMatchObject({ prospectId: 'lead-h', prospectPath: 'own_contribution', personAttached: false });
+    expect(w.prospects.find((p) => p.id === 'lead-h')!.personId).toBeNull();
   });
 });

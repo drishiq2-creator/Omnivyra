@@ -1,13 +1,11 @@
 /**
- * Workstream B — engagement adoption gating and the new-prospect rule
- * (owner decision 3, 2026-10-30).
+ * Engagement gating under REVIEW FOR ALL SOURCES (owner, 2026-12-09; supersedes owner decision 3 of 2026-10-30).
  *
- *   - adoptLead('engagement') + the engagement bridge run only when BOTH
- *     `ENABLE_LEAD_INGESTION` AND the tenant `lead_ingestion` flag are on (REAL
- *     `resolveLeadIngestionGate`, 4 combinations)
- *   - engagement ENRICHES an existing prospect (contributing)
- *   - unqualified engagement with nothing to enrich creates NO prospect and is not adopted
- *   - qualified engagement creates per the explicit rule
+ *   - the engagement bridge runs only when BOTH `ENABLE_LEAD_INGESTION` AND the tenant `lead_ingestion` flag are on
+ *     (REAL `resolveLeadIngestionGate`, 4 combinations): gate OPEN = an existing prospect is ENRICHED; gate CLOSED =
+ *     no canonical read or write at all
+ *   - an engagement signal is NEVER adopted into Lead Intelligence (adoptLead('engagement')) in any combination
+ *   - engagement NEVER creates a prospect, at any intent; the qualification verdict is kept as evidence only
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -53,23 +51,24 @@ const canonicalWrites = (ops: DbOp[]) => ops.filter((o) => CANONICAL_WRITE_TABLE
 
 function db(tenantFlagOn: boolean) {
   let seq = 0;
+  // Every answer carries an HTTP status, as postgrest-js does (the production prior-contribution lookup requires 200).
   return makeFakeDb((op, terminal) => {
     if (op.table === 'feature_flags' && op.op === 'select') {
       return tenantFlagOn
-        ? { data: { flag_key: 'lead_ingestion', enabled: true, rollout_percent: 100, rollout_cohort: null }, error: null }
-        : { data: null, error: null };
+        ? { data: { flag_key: 'lead_ingestion', enabled: true, rollout_percent: 100, rollout_cohort: null }, error: null, status: 200 }
+        : { data: null, error: null, status: 200 };
     }
-    if (op.table === 'contacts' && op.op === 'upsert') return { data: { id: 'contact-9', unified_person_id: null }, error: null };
+    if (op.table === 'contacts' && op.op === 'upsert') return { data: { id: 'contact-9', unified_person_id: null }, error: null, status: 200 };
     // G N4: an EXISTING handle-anchored prospect for the author, so an OPEN gate has something to enrich.
     if (op.table === 'canonical_leads' && op.op === 'select' && op.filters.some(([k]) => k === 'contains:lead_metadata')) {
-      return { data: terminal === 'many' ? [{ id: 'lead-handle' }] : { id: 'lead-handle' }, error: null };
+      return { data: terminal === 'many' ? [{ id: 'lead-handle' }] : { id: 'lead-handle' }, error: null, status: 200 };
     }
-    if (op.table === 'lead_signals' && op.op === 'upsert') return { data: { id: 'esig-1' }, error: null };
+    if (op.table === 'lead_signals' && op.op === 'upsert') return { data: { id: 'esig-1' }, error: null, status: 200 };
     if (op.op === 'insert' || op.op === 'upsert') {
       const row = { ...(op.payload as object), id: `${op.table}-${++seq}` };
-      return { data: terminal === 'many' ? [row] : row, error: null };
+      return { data: terminal === 'many' ? [row] : row, error: null, status: 200 };
     }
-    return { data: terminal === 'many' ? [] : null, error: null };
+    return { data: terminal === 'many' ? [] : null, error: null, status: 200 };
   });
 }
 
