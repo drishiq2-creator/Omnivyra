@@ -38,6 +38,15 @@ import { logger } from '../services/logger';
 import { CAPABILITY_LOG_EVENTS, type CapabilityLogPayload } from '../../lib/shared/social/capabilityEvents';
 import type { PublishResult } from './platformAdapterTypes';
 export type { PublishResult } from './platformAdapterTypes';
+import { PlatformOAuthConfigUnreadableError } from '../services/platformOauthConfigService';
+
+/** The account's refresh state is unknown (not a rejection): publish defers, never parks (G pass a round 2 NB-3). */
+class PublishTemporarilyUnavailableError extends Error {
+  constructor(platform: string) {
+    super(`${platform} credentials temporarily unavailable`);
+    this.name = 'PublishTemporarilyUnavailableError';
+  }
+}
 
 const GENERIC_POST_TYPES = new Set(['post', 'feed_post']);
 const VIDEO_URL = /\.(mp4|mov|avi|webm)(\?|#|$)/i;
@@ -204,6 +213,11 @@ export async function publishToPlatform(
         token_expires_at: token.expires_at ?? null,
       });
 
+      // G pass (a) round 2 NB-3: a refresh_failed that proves nothing about the credential (in-lock re-read failed,
+      // rotated-token storage unverified) is NOT parked: the post fails as temporarily unavailable and retries.
+      if (refreshResult.status === 'refresh_failed' && refreshResult.parkable === false) {
+        throw new PublishTemporarilyUnavailableError(socialAccount.platform);
+      }
       if (refreshResult.status === 'requires_reconnect' || refreshResult.status === 'refresh_failed') {
         // The credential is proven unrecoverable: refresh was attempted and the
         // provider refused. Park the connection so the rest of the product stops
@@ -315,6 +329,20 @@ export async function publishToPlatform(
 
     return result;
   } catch (error: any) {
+    // G pass (a) round 2 B-1: the app's OAuth config could not be read (or the refresh state is unknown). Nothing
+    // was sent and the account was NOT parked: an honest, retryable "temporarily unavailable", never "session expired".
+    if (error instanceof PlatformOAuthConfigUnreadableError || error instanceof PublishTemporarilyUnavailableError) {
+      console.error('❌ Publish deferred: credentials temporarily unavailable', error.name);
+      return {
+        success: false,
+        error: {
+          code: 'CREDENTIALS_TEMPORARILY_UNAVAILABLE',
+          message: 'Publishing is temporarily unavailable: the connection could not be checked right now. Nothing was sent; it will be retried.',
+          retryable: true,
+          delivery: 'not_sent' as const,
+        },
+      };
+    }
     console.error(`❌ Publish error:`, error.message);
     return {
       success: false,

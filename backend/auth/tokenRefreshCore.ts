@@ -43,6 +43,11 @@ export type TwitterTokenRefreshResult = {
   refresh_token?: string | null;
   token_expires_at?: string | null;
   status: TwitterTokenRefreshStatus;
+  /**
+   * G pass (a) round 2 NB-3: false when a 'refresh_failed' proves nothing about the credential (the in-lock re-read
+   * failed, or a rotated token's storage could not be verified). Callers must not park on it. Absent = unchanged.
+   */
+  parkable?: boolean;
 };
 
 function isExpiredOrNearExpiry(expiresAt: string | null | undefined): boolean {
@@ -486,7 +491,12 @@ async function recordRefreshOutcomeInner(
       patch.is_active = false;
     }
 
-    const { error: writeError } = await ownedDbTable('social_accounts').update(patch).eq('id', accountId);
+    let { error: writeError } = await ownedDbTable('social_accounts').update(patch).eq('id', accountId);
+    // G pass (a) round 2 NB-7: a lost SUCCESS record leaves the old refresh_retry_count, so the next transient
+    // failure counts on from it and can park a healthy account early. One immediate retry for success.
+    if (writeError && status === 'success') {
+      ({ error: writeError } = await ownedDbTable('social_accounts').update(patch).eq('id', accountId));
+    }
     // G pass (a) NB-c: the returned error was never checked (a refused write looked recorded).
     if (writeError) throw new Error(writeError.message || 'social_accounts update refused');
     return true;
@@ -528,7 +538,7 @@ async function doRefreshTwitterTokenLocked(
   if (!current) {
     console.warn('[tokenRefresh] X token re-read inside the refresh lock failed; not refreshing with a possibly spent token',
       JSON.stringify({ account_id: account.account_id }));
-    return { status: 'refresh_failed' };
+    return { status: 'refresh_failed', parkable: false };
   }
   if (!isExpiredOrNearExpiry(current.expires_at ?? null)) {
     return {
@@ -647,7 +657,7 @@ async function doRefreshTwitterTokenInner(
         console.error('[tokenRefresh] rotated X token write failed and the row could not be re-read; not parking',
           JSON.stringify({ account_id: account.account_id }));
         await recordRefreshOutcome(account.account_id, 'failed', 'rotation_persist_unverified');
-        return { status: 'refresh_failed' };
+        return { status: 'refresh_failed', parkable: false };
       }
       console.error(
         '[tokenRefresh][CRITICAL] X rotated refresh_token could not be stored; reconnect required',

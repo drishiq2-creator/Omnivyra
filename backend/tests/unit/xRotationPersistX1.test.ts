@@ -10,6 +10,8 @@
 type Row = Record<string, any>;
 let account: Row;
 let mockUpdateRefused = false;
+/** Refuse only the next N updates (NB-7). */
+let mockRefuseNextUpdates = 0;
 function table(name: string) {
   if (name !== 'social_accounts') throw new Error(`unexpected table ${name}`);
   let patch: Row | null = null;
@@ -19,6 +21,7 @@ function table(name: string) {
     update: (p: Row) => { patch = p; return api; },
     maybeSingle: async () => ({ data: { refresh_retry_count: account.refresh_retry_count }, error: null }),
     then: (res: any, rej: any) => {
+      if (patch && mockRefuseNextUpdates > 0) { mockRefuseNextUpdates -= 1; return Promise.resolve({ data: null, error: { message: 'refused' } }).then(res, rej); }
       if (patch && mockUpdateRefused) return Promise.resolve({ data: null, error: { message: 'refused' } }).then(res, rej);
       if (patch) Object.assign(account, patch);
       return Promise.resolve({ data: null, error: null }).then(res, rej);
@@ -118,6 +121,7 @@ describe('G pass (a) NB-c: re-read before parking; the outcome record is never s
     mockTokenReads = [OLD_TOKEN, null];
     const r = await refreshTwitterTokenIfNeeded(X);
     expect(r.status).toBe('refresh_failed');
+    expect(r.parkable).toBe(false); // round 2 NB-3: callers must not park on it
     expect(account.is_active).toBe(true);
     expect(account.refresh_status).toBe('REFRESH_FAILED_RETRYABLE');
     expect(account.last_refresh_error).toBe('rotation_persist_unverified');
@@ -137,5 +141,21 @@ describe('G pass (a) NB-c: re-read before parking; the outcome record is never s
     expect(errSpy).toHaveBeenCalledWith('[tokenRefresh] REFRESH_OUTCOME_NOT_RECORDED', expect.stringContaining('"would_park":true'));
     mockUpdateRefused = false;
     await expect(recordRefreshOutcome('acc-1', 'success', null)).resolves.toBe(true);
+  });
+});
+
+describe('G pass (a) round 2', () => {
+  afterEach(() => { mockRefuseNextUpdates = 0; jest.restoreAllMocks(); });
+  it('NB-3: the in-lock re-read failing -> refresh_failed with parkable:false', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    mockTokenReads = [null];
+    const r = await refreshTwitterTokenIfNeeded(X);
+    expect(r).toMatchObject({ status: 'refresh_failed', parkable: false });
+  });
+  it('NB-7: a refused SUCCESS record is retried once, so the old retry count does not survive', async () => {
+    account.refresh_retry_count = 3;
+    mockRefuseNextUpdates = 1;
+    await expect(recordRefreshOutcome('acc-1', 'success', null)).resolves.toBe(true);
+    expect(account.refresh_retry_count).toBe(0);
   });
 });
