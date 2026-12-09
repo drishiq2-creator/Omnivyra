@@ -777,6 +777,20 @@
       "reason": "Renders only the caller's own or a public template (404 otherwise); usage count untouched on denial.",
       "evidence": "template\\.user_id !== user\\.id && template\\.is_public !== true"
     },
+    "pages/api/threads/data-deletion-status.ts": {
+      "kind": "public",
+      "reason": "Threads data-deletion status page (TH-01): shows only whether a confirmation code verifies (HMAC under the Threads app secret); no lookup, no personal data, no writes."
+    },
+    "pages/api/threads/data-deletion.ts": {
+      "kind": "webhook-signature",
+      "verifier": "parseThreadsSignedRequest",
+      "reason": "Threads Data Deletion callback (TH-01): Meta signed_request verified with HMAC-SHA256 under the Threads app secret, constant time, issued_at window, fail closed (503 secret unavailable, 401 invalid) before any read or write; the subject is the verified Threads user id only."
+    },
+    "pages/api/threads/deauthorize.ts": {
+      "kind": "webhook-signature",
+      "verifier": "parseThreadsSignedRequest",
+      "reason": "Threads Deauthorize callback (TH-01): Meta signed_request verified with HMAC-SHA256 under the Threads app secret, constant time, issued_at window, fail closed (503 secret unavailable, 401 invalid) before any read or write; parks only the verified Threads user's accounts."
+    },
     "pages/api/track.ts": {
       "kind": "public",
       "reason": "Public website tracking pixel for installed customer snippets; writes anonymous events keyed by account id.",
