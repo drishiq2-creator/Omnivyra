@@ -1,6 +1,7 @@
 import type { CommunityAiAction } from '../communityAiActionExecutor';
 import { connectorFailure, ProviderCallError, providerRequest, type PlatformConnector } from './baseConnector';
 import { xDmSendGate, type XDmSendGate } from '../engagement/xEngagementIngestion';
+import { isDmActionType } from '../dmActionTypes';
 
 const TWITTER_API = 'https://api.twitter.com/2';
 
@@ -116,7 +117,7 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
       return { success: true, platform_id: extractTwitterId(result), platform_response: result };
     }
 
-    if (action.action_type === 'dm') {
+    if (isDmActionType(action.action_type)) { // the shared DM type list (round 6 short G item 3)
       // X closure (2026-12-08): a DM is sent ONLY into an existing conversation in which
       // the other person has written to this company (an incoming DM is stored). A
       // follow, like, mention or public profile is not consent to an unsolicited DM, so

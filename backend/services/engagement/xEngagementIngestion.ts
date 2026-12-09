@@ -510,6 +510,9 @@ export async function xDmSendGate(socialAccountId: string, organizationId: strin
     .from('social_accounts')
     .select('id, company_id, platform_user_id, is_active, granted_scopes, platform')
     .eq('id', socialAccountId)
+    // Tenant scoping in the query as well as in code (round 6 short G item 1): another company's id -> no row ->
+    // DM_TOKEN_ACCOUNT_NOT_ELIGIBLE.
+    .eq('company_id', organizationId)
     .maybeSingle();
   const senderRow = gateSingleRow(senderAnswer as GateReadAnswer, 'social_accounts');
   const sender = senderRow && ['x', 'twitter'].includes(String(senderRow.platform)) ? senderRow as { id?: unknown; company_id?: unknown; platform_user_id?: unknown; is_active?: unknown; granted_scopes?: unknown } : null;

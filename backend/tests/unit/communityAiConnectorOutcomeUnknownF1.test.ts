@@ -299,5 +299,10 @@ describe('round 6 NB-8: one DM action-type list', () => {
     const contractsSrc: string = fs.readFileSync(path.join(__dirname, '../../services/communityAiActionExecutorContracts.ts'), 'utf8');
     expect(runtime).toMatch(/normalizePlatform\(action\.platform\) === 'twitter' && isDmActionType\(action\.action_type\)/);
     expect(contractsSrc).toMatch(/if \(!isDmActionType\(actionType\)\) return null;/);
+    // round 6 short G item 3: the connector's DM branch uses the same list; the only definition is dmActionTypes.ts
+    const connector: string = fs.readFileSync(path.join(__dirname, '../../services/platformConnectors/twitterConnector.ts'), 'utf8');
+    expect(connector).toMatch(/if \(isDmActionType\(action\.action_type\)\)/);
+    expect(connector).not.toMatch(/action_type === 'dm'/);
+    expect(contractsSrc).not.toMatch(/new Set\(\['dm'\]\)/);
   });
 });

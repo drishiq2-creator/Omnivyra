@@ -59,7 +59,8 @@ function chain(table: string) {
         if (mockAccountRow) return { data: mockAccountRow, error: null, status: 200 }; // the webhook-trigger tests
         // Round 6 NB-2: the consent gate reads the SENDING account by id.
         if (mockSender204) return { data: null, error: null, status: 204 };
-        const hit = mockAccounts.find((a) => a.id === q.filters.id);
+        // id AND company_id (tenant scoping in the query, round 6 short G item 1) are evaluated.
+        const hit = mockAccounts.find((a) => a.id === q.filters.id && (!('company_id' in q.filters) || (a.company_id ?? null) === q.filters.company_id));
         return { data: hit ? { platform: 'x', ...hit } : null, error: null, status: 200 };
       }
       return { data: null, error: null, status: 200 };
@@ -714,5 +715,30 @@ describe('G (c) round 6 NB-1 / NB-2: every consent-gate read fails CLOSED (check
     mockDmRows = Array.from({ length: 600 }, (_, i) => ownDm(i));
     expect(await send()).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('round 6 short G item 2: a sender reached BY ID that is not an eligible X account of this company is refused', () => {
+  const dmAction = { id: 'a1', tenant_id: 't', organization_id: 'co-a', platform: 'x', action_type: 'dm', target_id: '777-1001', suggested_text: 'hi' } as any;
+  let fetchSpy: jest.SpyInstance;
+  beforeEach(() => {
+    fetchSpy = jest.spyOn(global as any, 'fetch').mockImplementation(async () => ({ ok: true, status: 201, headers: new Map([['content-type', 'application/json']]), json: async () => ({ data: { dm_event_id: '9005' } }), text: async () => JSON.stringify({ data: { dm_event_id: '9005' } }) }) as any);
+    mockThreadRow = { id: 'th1' };
+    mockDmRows = [{ id: 'm-c', thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: '777' } }];
+  });
+  afterEach(() => fetchSpy.mockRestore());
+  it.each([
+    ['a non-X account', { ...ACC_A, platform: 'linkedin' }],
+    ['an inactive account', { ...ACC_A, is_active: false }],
+    ['a non-numeric platform_user_id', { ...ACC_A, platform_user_id: 'urn:li:person:1' }],
+    ['another company’s account (excluded by the SQL filter)', { ...ACC_A, company_id: 'co-b' }],
+  ] as const)('CRITICAL: %s -> DM_TOKEN_ACCOUNT_NOT_ELIGIBLE, nothing sent', async (_label, sender) => {
+    mockAccounts.splice(0, mockAccounts.length, sender as any);
+    expect(await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' })).toMatchObject({ success: false, error: 'DM_TOKEN_ACCOUNT_NOT_ELIGIBLE' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('CONTROL: the eligible X account of this company with a counterpart DM -> sent', async () => {
+    mockAccounts.splice(0, mockAccounts.length, ACC_A);
+    expect(await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' })).toMatchObject({ success: true });
   });
 });

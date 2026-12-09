@@ -64,14 +64,9 @@ export class CredentialsUnavailableError extends Error {
   }
 }
 
-/**
- * G pass (a) round 6 NB-8: the ONE list of direct-message action types. buildDmCommandChain (the browser DM chain) and
- * the runtime's X-DM API-only rule both use it, so a new DM type cannot reach one and miss the other.
- */
-export const DM_ACTION_TYPES: ReadonlySet<string> = new Set(['dm']);
-export function isDmActionType(actionType: unknown): boolean {
-  return DM_ACTION_TYPES.has(String(actionType ?? '').trim().toLowerCase());
-}
+/** G pass (a) round 6 NB-8: the ONE DM action-type list lives in ./dmActionTypes (re-exported here). */
+import { isDmActionType } from './dmActionTypes';
+export { DM_ACTION_TYPES, isDmActionType } from './dmActionTypes';
 
 /** Thrown by resolveExecutionMode for a declared mode outside the closed enum (fail closed: never probed or defaulted). */
 export const EXECUTION_MODE_INVALID = 'EXECUTION_MODE_INVALID';
