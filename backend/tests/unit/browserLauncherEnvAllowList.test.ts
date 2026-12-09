@@ -43,7 +43,8 @@ const PLANTED: Record<string, string> = {
 const NEUTRAL: Record<string, string> = {
   DB_PASS: 'neutral-db-pass-planted',
   PGPASS: 'neutral-pgpass-planted',
-  SERVICE_ROLE_JWT: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.neutral-planted-sig',
+  // a JWT-shaped literal here tripped the secret gates (CI 12-09); the scrub matches KEY NAMES only, so any distinct value tests the same thing
+  SERVICE_ROLE_JWT: 'neutral-service-role-placeholder-not-a-jwt',
   STRIPE_SK: 'sk_live_neutral_planted',
   WEBHOOK_SIGNING: 'whsec_neutral_planted',
 };
