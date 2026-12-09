@@ -47,7 +47,9 @@ export async function getOAuthCredentialsForPlatform(
 ): Promise<OAuthCredentials | null> {
   const normalized = platform.toLowerCase().replace(/^twitter$/, 'x');
 
-  // 1. Try platform_oauth_configs (global config)
+  // 1. Try platform_oauth_configs (global config). G pass (a) BL-2: an unreadable row THROWS
+  // (PlatformOAuthConfigUnreadableError) and is rethrown here: never the env fallback, which would skip the
+  // disabled check below. Routes answer 503.
   const config = await getPlatformOAuthConfig(normalized);
   // SA-1 / G-15 (2026-12-08): a platform a Super Admin DISABLED is off: no credentials, and
   // no silent fall-through to the env fallback below. Before, `enabled` was read and ignored,
@@ -109,6 +111,7 @@ function envCredentialsFor(normalized: string): OAuthCredentials | null {
  * stop a person's legitimate privacy request. No other caller may use this.
  */
 export async function getMetaAppSecretForPrivacyCallback(): Promise<string | null> {
+  // Throws when the row is unreadable (the privacy routes answer 503 and Meta retries); env only when no row.
   const config = await getPlatformOAuthConfig('facebook', { includeDisabledForPrivacyCallback: true });
   if (config?.client_secret) return config.client_secret;
   return envCredentialsFor('facebook')?.client_secret || null;

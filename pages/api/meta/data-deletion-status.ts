@@ -4,6 +4,12 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  * /api/meta/data-deletion (G-05). The deletion runs before a code is issued, so a code
  * that verifies (HMAC under the Facebook app secret; nothing stored) is COMPLETED.
  * Anything else is reported as not recognised. Shows no personal data.
+ *
+ * G pass (a) BL-2: when the app secret cannot be read (config unreadable) the page answers 503 "temporarily
+ * unavailable", never "not recognised" (a read failure is not an unknown code).
+ * NB-f: the code is an HMAC under the CURRENT Facebook app secret. Rotating the app secret (Super Admin or env)
+ * invalidates every status link issued before the rotation: those links then show "not recognised" although the
+ * deletion was done. Rotate only with that accepted (the deletion itself is not affected).
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { getMetaAppSecretForPrivacyCallback } from '../../../backend/auth/oauthCredentialResolver';
@@ -21,13 +27,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
   let secret: string | undefined;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
   try {
     secret = (await getMetaAppSecretForPrivacyCallback()) || undefined;
   } catch {
-    secret = undefined;
+    console.error('[meta-data-deletion-status] app secret lookup failed');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(503).send(page('Temporarily unavailable',
+      'The status of this request cannot be checked right now. Please try again in a few minutes.'));
   }
   const code = typeof req.query.code === 'string' ? req.query.code : '';
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   if (verifyDeletionConfirmationCode(code, secret)) {
     return res.status(200).send(page('Data deletion completed',

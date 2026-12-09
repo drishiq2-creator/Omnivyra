@@ -304,6 +304,8 @@ async function verifyMetaUserDataDeleted(fbUserId: string, fp: Footprint): Promi
 /**
  * Self-verifying confirmation code (no storage, no migration): the deletion runs
  * synchronously BEFORE a code is issued, so any code that verifies was completed.
+ * NB-f (G pass a): the code is keyed with the CURRENT Facebook app secret, so rotating that secret invalidates
+ * every status link issued before the rotation (they show "not recognised"; the deletions stand).
  */
 export function issueDeletionConfirmationCode(appSecret: string, now: number = Date.now()): string {
   const ts = now.toString(36);
