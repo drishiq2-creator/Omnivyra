@@ -34,7 +34,7 @@ export const getServerSideProps: GetServerSideProps = async () =>
   (isProspectImportUiEnabled() ? { props: {} } : { notFound: true });
 
 export default function ProspectImportPage() {
-  const { selectedCompanyId } = useCompanyContext();
+  const { selectedCompanyId, selectedCompanyName } = useCompanyContext();
 
   return (
     <>
@@ -68,7 +68,7 @@ export default function ProspectImportPage() {
             // Keyed on the tenant so switching companies mid-flow resets the
             // wizard rather than carrying one company's parsed file into
             // another's import.
-            <ImportWizard key={selectedCompanyId} companyId={selectedCompanyId} />
+            <ImportWizard key={selectedCompanyId} companyId={selectedCompanyId} companyName={selectedCompanyName} />
           )}
         </div>
       </main>

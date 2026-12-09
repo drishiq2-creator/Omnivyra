@@ -5,6 +5,7 @@ import CommunityAiLayout from './community-ai/CommunityAiLayout';
 import SectionCard from './community-ai/SectionCard';
 import { fetchWithAuth } from './community-ai/fetchWithAuth';
 import type { PendingAction } from './community-ai/types';
+import { outcomeUnknownTitle } from './community-ai/outcomeUnknownTitle';
 import {
   validateActionAgainstPlaybook,
   type PlaybookValidationInput,
@@ -270,7 +271,7 @@ export default function CommunityActionsView({ d }: { d: S }) {
                         {action.outcome_unknown && (
                           <span
                             className="inline-flex w-fit items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-orange-50 text-orange-700 border border-orange-200"
-                            title={`Outcome unknown (${action.skip_reason}): it may have been sent. Check the platform before acting again.`}
+                            title={outcomeUnknownTitle(action)}
                           >
                             Outcome unknown
                           </span>

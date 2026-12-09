@@ -12,7 +12,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  *   - available:false (table absent / read error) = "nothing is seen": the client shows every thread.
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { enforceCompanyAccess } from '../../../backend/services/userContextService';
+import { enforceCompanyAccess, resolveUserContext } from '../../../backend/services/userContextService';
 import {
   isCompanyAdmin,
   parseSeenRequest,
@@ -24,6 +24,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  // Authentication is answered FIRST (AUTH-CTX-001 shape): a caller with no session gets 401 whatever the body, never
+  // a 400 that describes the body to someone who may not call this route at all. The tenant check needs the body's
+  // organization_id, so it stays after validation (enforceCompanyAccess below).
+  const caller = await resolveUserContext(req);
+  if (caller.authenticated === false) {
+    return res.status(401).json({
+      error: 'Authentication required. Please sign in again.',
+      code: 'UNAUTHENTICATED',
+      reason: caller.authError ?? 'INVALID_AUTH',
+    });
   }
 
   const parsed = parseSeenRequest(req.body);

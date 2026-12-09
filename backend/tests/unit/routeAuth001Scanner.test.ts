@@ -105,6 +105,28 @@ describe('R1 — authentication must be invoked', () => {
     expect(gate.PRIMITIVES.requireSuperAdminGaWriteAccess.level).toBe('platform');
   });
 
+  it('CSV GA: requireProspectImportAccess (the shared import guard: enforceCompanyAccess + requireCapability(PROSPECT_INGEST) + the import gate) is a tenant primitive', () => {
+    const src = `import { requireProspectImportAccess } from '../../../backend/services/leadIngestion/prospectImportAccess';
+      ${DB_IMPORT}
+      export default async function handler(req, res) {
+        const access = await requireProspectImportAccess(req, res, { reason: 'history', contract: 'folded' });
+        if (!access) return;
+        await supabase.from('pi_source_records').select('id').eq('organization_id', access.companyId);
+        res.status(200).json({ ok: true });
+      }`;
+    expect(rules(src, 'pages/api/lead-ingestion/fixture.ts')).toEqual([]);
+    expect(gate.PRIMITIVES.requireProspectImportAccess.level).toBe('tenant');
+  });
+
+  it('CONTROL: requireProspectImportAccess imported from any other module does not count', () => {
+    const src = `import { requireProspectImportAccess } from '../../../backend/services/somethingElse';
+      export default async function handler(req, res) {
+        const access = await requireProspectImportAccess(req, res, { reason: 'x', contract: 'folded' });
+        if (!access) return; res.status(200).end();
+      }`;
+    expect(rules(src, 'pages/api/lead-ingestion/fixture.ts')).toContain('R1');
+  });
+
   it('requireSuperAdminGaWriteAccess imported from any other module does not count', () => {
     const src = `import { requireSuperAdminGaWriteAccess } from '../../../backend/services/somethingElse';
       export default async function handler(req, res) {

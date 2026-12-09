@@ -87,7 +87,7 @@ const ALLOWED = [
 const confident = (sourceField: string, key: string, transformation = 'trim') => ({
   sourceField,
   status: 'high_confidence_suggestion',
-  candidate: { target: key, entity: 'contact', score: 0.95, evidence: [], dataTypeCompatibility: 'compatible', transformation },
+  candidate: { target: key, entity: 'contact', score: 0.95, evidence: ['exact_synonym', 'samples_conform'], dataTypeCompatibility: 'compatible', transformation },
   alternatives: [],
   ambiguity: null,
   reasoning: 'r',
@@ -196,6 +196,9 @@ describe('1 - an opt-out column is never dropped', () => {
     await act(async () => {
       fireEvent.change(screen.getByLabelText('Destination for Unsubscribe'), { target: { value: 'optOut' } });
     });
+    expect(continueButton()).toBeDisabled(); // mapped, but its meaning is not yet confirmed
+    // Owner brief 2026-12-07: a restriction column's meaning is confirmed explicitly, whatever the confidence.
+    await act(async () => { fireEvent.click(screen.getByRole('checkbox', { name: 'Confirm the meaning of Unsubscribe' })); });
     await waitFor(() => expect(continueButton()).toBeEnabled());
 
     await act(async () => { fireEvent.click(continueButton()); });
@@ -356,7 +359,9 @@ describe('3 - results', () => {
     await importAll(3);
     const callout = screen.getByTestId('outcome-unknown');
     expect(callout).toHaveTextContent(/Outcome unknown for 2 records/);
-    expect(callout).toHaveTextContent(/Retry is safe \(idempotent\) and will not double-import/);
+    // G-1 (6): database-level deduplication covers email only - the copy says what a retry does, never "safe".
+    expect(callout).toHaveTextContent(/a row with an email address that did land is matched and updated, but a row without one could be added a second time/);
+    expect(callout).not.toHaveTextContent(/Retry is safe|idempotent|will not double-import/);
     expect(callout).not.toHaveTextContent(/refused|not sent/i);
     expect(screen.getAllByText('Outcome unknown')).toHaveLength(2);
   });

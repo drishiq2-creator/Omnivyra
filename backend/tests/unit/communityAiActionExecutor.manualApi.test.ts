@@ -179,6 +179,24 @@ describe('communityAiActionExecutor — manual api-mode', () => {
     expect(result.error).toMatchObject({ code: 'OUTCOME_UNKNOWN', cause: 'API_EXECUTION_TIMEOUT' });
   });
 
+  it('G N-3: a connector failure that carries a provider message id is NOT re-sent through the browser fallback', async () => {
+    mockLinkedInExecuteAction.mockResolvedValueOnce({
+      success: false,
+      error: 'LINKEDIN_RATE_LIMIT',
+      platform_id: 'urn:li:comment:(123,789)',
+    } as any);
+    const result = await executeAction(
+      { ...baseAction(), execution_mode: 'api' },
+      true,
+      { source: 'manual', notify: false, webhook: false },
+    );
+    expect(mockLinkedInExecuteAction).toHaveBeenCalledTimes(1);          // the API call happened (scenario exists)
+    expect(result.status).toBe('failed');                               // ... and the connector reported failure
+    expect(result.status).not.toBe('dispatched');                       // no browser re-send queued
+    expect(result.response?.fallback_from).toBeUndefined();
+    expect(result.response?.fallback_refused).toBe('API_OUTCOME_UNKNOWN');
+  });
+
   // Review F-1: the former "socket hang up" test mocked a connector that
   // REJECTS, which no real connector did (each caught into success:false, the
   // actual defect). Replaced by communityAiConnectorOutcomeUnknownF1.test.ts,
