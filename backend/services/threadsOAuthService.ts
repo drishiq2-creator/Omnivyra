@@ -66,11 +66,14 @@ export async function resolveThreadsAppCredentials(): Promise<ThreadsCredentialR
     // where that class does not exist yet; TH01-SEAMS.md S5.
     return { ok: false, code: 'THREADS_APP_CONFIG_UNREADABLE' };
   }
-  if (!cfg || !cfg.client_id || !cfg.client_secret || cfg.client_id.includes('your_')) {
+  if (!cfg) return { ok: false, code: 'THREADS_APP_NOT_CONFIGURED' };
+  if (cfg.platform !== 'threads') return { ok: false, code: 'THREADS_APP_SHARES_FACEBOOK_CONFIG' };
+  // CT G N-5: a disabled row comes back with blank credentials (B-3), so `enabled` is checked
+  // before the credentials: a Super-Admin-disabled Threads app says DISABLED, not NOT_CONFIGURED.
+  if (!cfg.enabled) return { ok: false, code: 'THREADS_APP_DISABLED' };
+  if (!cfg.client_id || !cfg.client_secret || cfg.client_id.includes('your_')) {
     return { ok: false, code: 'THREADS_APP_NOT_CONFIGURED' };
   }
-  if (cfg.platform !== 'threads') return { ok: false, code: 'THREADS_APP_SHARES_FACEBOOK_CONFIG' };
-  if (!cfg.enabled) return { ok: false, code: 'THREADS_APP_DISABLED' };
   return { ok: true, credentials: { clientId: cfg.client_id, clientSecret: cfg.client_secret } };
 }
 
@@ -286,7 +289,19 @@ export async function persistThreadsConnection(input: {
   // saved the connection is not usable as stated, so the connect fails (the user retries).
   const scopes = await persistGrantedScopes({ socialAccountId: accountId, platform: 'threads', grantedScopes: c.grantedScopes });
   if (!scopes.persisted) {
-    throw new ThreadsOAuthError('THREADS_ACCOUNT_SAVE_FAILED', 'Could not save the Threads permissions; please connect again');
+    // CT G N-4: the row already holds the new token (setToken marks it CONNECTED). Park it as
+    // needs-reconnect so it never looks connected with unsaved (or stale) scopes; the next
+    // connect upserts the same row. If even that write fails, say so.
+    const { error: parkError } = await supabase
+      .from('social_accounts')
+      .update({ is_active: false, connection_state: 'PROVIDER_REAUTH_REQUIRED', last_provider_error: 'threads_scopes_not_saved', updated_at: new Date().toISOString() })
+      .eq('id', accountId);
+    throw new ThreadsOAuthError(
+      'THREADS_ACCOUNT_SAVE_FAILED',
+      parkError
+        ? 'Could not save the Threads permissions, and the account could not be marked for reconnection; please connect again'
+        : 'Could not save the Threads permissions; the account is marked for reconnection, please connect again',
+    );
   }
   return accountId;
 }

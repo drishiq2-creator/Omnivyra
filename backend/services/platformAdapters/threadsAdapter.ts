@@ -363,20 +363,14 @@ export function threadsLegacyError(r: PublishResult): string {
   return `${code}: ${unknownOutcome ? 'outcome unknown, do not retry; ' : ''}${r.error?.message ?? ''}`.trim();
 }
 
-/** Legacy shapes plus an explicit `outcome_unknown` flag (a structural extension of the base types). */
+/** The legacy publish shape plus an explicit `outcome_unknown` flag (a structural extension of the base type). */
 export type ThreadsLegacyPublishResult = AdapterPublishResult & { outcome_unknown?: true };
-export type ThreadsLegacyReplyResult = { success: boolean; error?: string; outcome_unknown?: true };
 
 const isUnknownOutcome = (r: PublishResult) => !r.success && r.error?.code === 'THREADS_PUBLISH_OUTCOME_UNKNOWN';
 
 const toLegacy = (r: PublishResult): ThreadsLegacyPublishResult =>
   r.success
     ? { success: true, platform_post_id: r.platform_post_id, post_url: r.post_url }
-    : { success: false, error: threadsLegacyError(r), ...(isUnknownOutcome(r) ? { outcome_unknown: true as const } : {}) };
-
-const toLegacyReply = (r: PublishResult): ThreadsLegacyReplyResult =>
-  r.success
-    ? { success: true }
     : { success: false, error: threadsLegacyError(r), ...(isUnknownOutcome(r) ? { outcome_unknown: true as const } : {}) };
 
 export const threadsAdapter: IPlatformAdapter = {
@@ -395,11 +389,13 @@ export const threadsAdapter: IPlatformAdapter = {
     });
   },
 
-  async replyToComment(threadId: string, message: string, credentials: PlatformCredentials): Promise<{ success: boolean; error?: string }> {
-    return withRateLimit('threads', async () => {
-      const r = await publishThreadsCore({ text: message, replyToId: threadId }, credentials.access_token);
-      return toLegacyReply(r);
-    });
+  /**
+   * CT G N-6: refused, nothing sent. This path carries no organisation, so it cannot run the
+   * no-cold-reply check (threadsConnector B-2) and must never become a way around it. Threads
+   * replies go through executeThreadsAction (threadsConnector), which checks the target.
+   */
+  async replyToComment(): Promise<{ success: boolean; error?: string }> {
+    return { success: false, error: 'THREADS_REPLY_USE_CONNECTOR: replies go through the Threads engagement connector, which checks the reply target' };
   },
 
   async likeComment(): Promise<{ success: boolean; error?: string }> {

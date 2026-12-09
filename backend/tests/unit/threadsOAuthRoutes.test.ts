@@ -4,7 +4,7 @@
  * row and every Threads HTTP call (fixtures from developers.facebook.com/
  * documentation/threads, read 2026-12-09). No live call.
  */
-import { seed, invoke, writeCalls, USER_A, USER_B } from '../helpers/routeAuthHarness';
+import { seed, invoke, writeCalls, rows, failTable, consumeRefusals, USER_A, USER_B } from '../helpers/routeAuthHarness';
 
 jest.mock('@/config', () => ({ config: { DEV_USER_ID: '', NODE_ENV: 'production', OAUTH_STATE_HMAC_KEY: 'th01-test-hmac-key' } }));
 jest.mock('../../db/supabaseClient', () => require('../helpers/routeAuthHarness').supabaseModule());
@@ -193,5 +193,30 @@ describe('CT G review 2026-12-10: state, company id, scope persistence (NB-3, NB
     const r = await cb('A', { companyId: UCO_A, userId: USER_A, returnTo: '/social-platforms' });
     expect(String(r.redirect)).not.toMatch(/success=true|connected=threads/);
     expect(decodeURIComponent(String(r.redirect))).toMatch(/error=Could not save the Threads permissions/);
+    // CT G N-4: the token-bearing row is parked as needs-reconnect, never left looking connected.
+    const row = (rows('social_accounts') as any[]).find((a) => a.platform === 'threads' && a.platform_user_id === TH_USER);
+    expect(row).toMatchObject({ is_active: false, connection_state: 'PROVIDER_REAUTH_REQUIRED', last_provider_error: 'threads_scopes_not_saved' });
+    expect(decodeURIComponent(String(r.redirect))).toMatch(/marked for reconnection/);
+  });
+
+  it('N-4: a later successful connect re-activates the same row (upsert, not a duplicate)', async () => {
+    mockPersistScopes.mockResolvedValueOnce({ persisted: false, scope_version_hash: 'h' });
+    await cb('A', { companyId: UCO_A, userId: USER_A, returnTo: '/social-platforms' });
+    const r = await cb('A', { companyId: UCO_A, userId: USER_A, returnTo: '/social-platforms' });
+    expect(r.redirect).toMatch(/connected=threads/);
+    const mine = (rows('social_accounts') as any[]).filter((a) => a.platform === 'threads' && a.platform_user_id === TH_USER);
+    expect(mine).toHaveLength(1);
+    expect(mine[0].is_active).toBe(true);
+  });
+
+  it('N-4: if parking the row also fails, the message says so honestly', async () => {
+    mockPersistScopes.mockImplementationOnce(async () => {
+      failTable('social_accounts', 'update');
+      return { persisted: false, scope_version_hash: 'h' };
+    });
+    const r = await cb('A', { companyId: UCO_A, userId: USER_A, returnTo: '/social-platforms' });
+    expect(decodeURIComponent(String(r.redirect))).toMatch(/could not be marked for reconnection/);
+    expect(String(r.redirect)).not.toMatch(/success=true/);
+    consumeRefusals();
   });
 });

@@ -146,3 +146,14 @@ describe('CT G review 2026-12-10 (NB-2, NB-6)', () => {
     expect(err.message).not.toContain('THshort');
   });
 });
+
+describe('CT G N-5: a Super-Admin-disabled Threads app says DISABLED', () => {
+  it('a disabled row as the real service returns it (blank credentials, B-3) -> THREADS_APP_DISABLED, not NOT_CONFIGURED', async () => {
+    mockGetConfig.mockResolvedValue({ platform: 'threads', client_id: '', client_secret: '', auth_url: null, token_url: null, scopes: [], enabled: false });
+    expect(await resolveThreadsAppCredentials()).toEqual({ ok: false, code: 'THREADS_APP_DISABLED' });
+  });
+  it('control: an enabled row with blank credentials is NOT_CONFIGURED', async () => {
+    mockGetConfig.mockResolvedValue({ platform: 'threads', client_id: '', client_secret: '', enabled: true });
+    expect(await resolveThreadsAppCredentials()).toEqual({ ok: false, code: 'THREADS_APP_NOT_CONFIGURED' });
+  });
+});

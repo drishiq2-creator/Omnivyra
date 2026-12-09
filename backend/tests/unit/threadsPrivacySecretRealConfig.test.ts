@@ -17,6 +17,7 @@ jest.mock('../../auth/credentialEncryption', () => ({
 }));
 
 import { getThreadsAppSecretForPrivacyCallback } from '../../services/threadsUserDataService';
+import { getPlatformOAuthConfig } from '../../services/platformOauthConfigService';
 
 const row = (platform: string, enabled: boolean, secret: string) => ({
   platform,
@@ -29,6 +30,21 @@ const row = (platform: string, enabled: boolean, secret: string) => ({
 });
 
 describe('Threads privacy secret through the real platformOauthConfigService', () => {
+  // CT G N-1: POSITIVE control. The same harness + mocks DO return a decrypted secret through
+  // the real service, so the "pending S5" cases below fail because of the alias / missing
+  // option, not because this fixture can never produce a secret.
+  it('POSITIVE CONTROL: the real service returns the decrypted facebook secret from this harness', async () => {
+    seed({ platform_oauth_configs: [row('facebook', true, 'facebook-secret')] });
+    expect(await getPlatformOAuthConfig('facebook')).toMatchObject({
+      platform: 'facebook', client_id: 'facebook-app-id', client_secret: 'facebook-secret', enabled: true,
+    });
+  });
+
+  it('pending S5 (delete when S5 lands): today the real service answers "threads" with the FACEBOOK row (the alias), which is why the cases below fail', async () => {
+    seed({ platform_oauth_configs: [row('threads', true, 'threads-secret'), row('facebook', true, 'facebook-secret')] });
+    expect((await getPlatformOAuthConfig('threads'))?.platform).toBe('facebook');
+  });
+
   it.failing('pending S5 (flip to it when S5 lands): an ENABLED threads row yields the Threads secret', async () => {
     seed({ platform_oauth_configs: [row('threads', true, 'threads-secret'), row('facebook', true, 'facebook-secret')] });
     expect(await getThreadsAppSecretForPrivacyCallback()).toEqual({ ok: true, secret: 'threads-secret' });

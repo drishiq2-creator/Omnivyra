@@ -276,19 +276,18 @@ describe('NB-7: the legacy shapes keep an unknown outcome distinct', () => {
     expect(refused.outcome_unknown).toBeUndefined();
   });
 
-  it('replyToComment: same distinction', async () => {
-    queue = unknownPublish();
+  it('N-6: adapter replyToComment refuses every reply and sends nothing (no org = no cold-reply check)', async () => {
     const r: any = await threadsAdapter.replyToComment('18000000000000101', 'hi', TOKEN as any);
-    expect(r).toMatchObject({ success: false, outcome_unknown: true });
-    expect(r.error).toMatch(/^THREADS_PUBLISH_OUTCOME_UNKNOWN:/);
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^THREADS_REPLY_USE_CONNECTOR:/);
+    expect(calls).toHaveLength(0);
   });
 });
 
 describe('NB-9: behaviour the old adapter got wrong (red-first against 69db03aae)', () => {
-  it('replyToComment refuses over-length text and sends nothing (old: sliced to 500 and replied)', async () => {
+  it('replyToComment with over-length text sends nothing (old: sliced to 500 and replied)', async () => {
     const r: any = await threadsAdapter.replyToComment('18000000000000101', 'x'.repeat(501), TOKEN as any);
     expect(r.success).toBe(false);
-    expect(r.error).toMatch(/^THREADS_TEXT_TOO_LONG:/);
     expect(calls).toHaveLength(0);
   });
 
