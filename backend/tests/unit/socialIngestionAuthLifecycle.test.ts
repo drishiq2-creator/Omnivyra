@@ -43,6 +43,12 @@ jest.mock('../../services/platformRegistryService', () => ({ getPlatformCategory
 jest.mock('../../services/engagementNormalizationService', () => ({ syncFromPostComments: jest.fn() }));
 jest.mock('../../db/campaignVersionStore', () => ({ getLatestCampaignVersionByCampaignId: jest.fn() }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: {} }));
+/** G (b)(c) round 3 NB-1: the TPIG USE decision, controllable (default: the real gate). */
+let mockTpigUse: { use: false; code: string; reason: string } | null = null;
+jest.mock('../../services/tpig/integrationGate', () => {
+  const actual = jest.requireActual('../../services/tpig/integrationGate');
+  return { ...actual, integrationUseDecisionFor: async (...a: any[]) => mockTpigUse ?? actual.integrationUseDecisionFor(...a) };
+});
 jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: () => ({
     select: () => ({ eq: () => ({ eq: () => ({ limit: () => ({ maybeSingle: async () => ({ data: null }) }) }) }) }),
@@ -171,6 +177,21 @@ describe('G pass (a) round 3 N2: a refresh whose state is UNKNOWN never parks', 
     await ingestComments('post-1');
     expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
     expect(mockAdapterFetch).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'still-valid' }));
+  });
+});
+
+describe('G (b)(c) round 3 NB-1: the TPIG code is carried (unreadable is not a refusal)', () => {
+  afterEach(() => { mockTpigUse = null; });
+  it('CRITICAL: TPIG_AGREEMENT_UNREADABLE -> failure integration_unreadable; nothing fetched', async () => {
+    mockTpigUse = { use: false, code: 'TPIG_AGREEMENT_UNREADABLE', reason: 'TPIG_AGREEMENT_UNREADABLE:social:linkedin' };
+    const r = await ingestComments('post-1');
+    expect(r).toMatchObject({ success: false, failure: 'integration_unreadable' });
+    expect(mockAdapterFetch).not.toHaveBeenCalled();
+  });
+  it('CONTROL: TPIG_AGREEMENT_REQUIRED -> failure integration_refused', async () => {
+    mockTpigUse = { use: false, code: 'TPIG_AGREEMENT_REQUIRED', reason: 'TPIG_AGREEMENT_REQUIRED:social:linkedin:none' };
+    const r = await ingestComments('post-1');
+    expect(r).toMatchObject({ success: false, failure: 'integration_refused' });
   });
 });
 
