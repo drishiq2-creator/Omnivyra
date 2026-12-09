@@ -167,6 +167,23 @@ describe('Integration hub — Sales Navigator settings entry', () => {
     expect(integrationHubAreas(false).map((a) => a.key)).toEqual(INTEGRATION_HUB_AREAS.map((a) => a.key));
   });
 
+  // #512 G NB-3: "linked, not absorbed" (same as Social Platforms). On every page that renders the hub, the Sales
+  // Navigator entry is a plain link and never the active section. CONTROL: the same entry DOES take aria-current when
+  // its own key is the active one, so the assertion below cannot pass vacuously.
+  it('the Sales Navigator entry is a plain link on every hub page; it is active only for its own key (control)', () => {
+    process.env[ENV] = 'true';
+    for (const active of ['api', 'prospect_sources', 'enrichment', 'social', 'outreach', 'intelligence']) {
+      const r = render(<IntegrationHubNav active={active} />);
+      const link = screen.getByText('Sales Navigator').closest('a');
+      expect(link).toHaveAttribute('href', SALESNAV_SETTINGS_PATH);
+      expect(link).not.toHaveAttribute('aria-current');
+      r.unmount();
+    }
+    const c = render(<IntegrationHubNav active="sales_navigator" />);
+    expect(screen.getByText('Sales Navigator').closest('a')).toHaveAttribute('aria-current', 'page');
+    c.unmount();
+  });
+
   it('the rendered nav follows the page build switch (only the exact string "true" shows the link)', () => {
     process.env[ENV] = 'true';
     const { unmount } = render(<IntegrationHubNav active="social" />);

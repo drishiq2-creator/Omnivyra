@@ -104,6 +104,9 @@ export const INTEGRATION_HUB_AREAS: readonly IntegrationHubArea[] = Object.freez
  * one), and ONLY under the page's own build switch (NEXT_PUBLIC_SALESNAV_UI_ENABLED via isSalesNavUiEnabled), so the
  * link can never lead to the page's 404. The page itself is open to every company role and re-checks authority on
  * every change, so no role filter is added here. The canonical list above stays exactly as it was.
+ *
+ * LINKED, NOT ABSORBED (#512 G NB-3): like Social Platforms, the Sales Navigator settings page lives outside the hub
+ * and does not render this nav, so its entry is a plain link that is never shown as the active section.
  */
 export const SALES_NAVIGATOR_HUB_AREA: IntegrationHubArea = Object.freeze({
   key: 'sales_navigator',
