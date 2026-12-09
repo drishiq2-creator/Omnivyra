@@ -395,6 +395,18 @@ describe('G (e3b4c2f2b) items 1-2: every production lookup refuses a non-answer'
     await expect(deps().findContributionLeadByExternalRef!(ORG_A, 'community:feed-1')).rejects.toThrow(/unexpected array answer/);
   });
 
+  it.each([[{ canonical_lead_id: null }], [{}], [{ canonical_lead_id: 42 }], [{ canonical_lead_id: '' }]])('CRITICAL combined G NB-3: a PRESENT row without a valid canonical_lead_id (%j) throws - never "no prior lead"', async (data) => {
+    withDb({ data, error: null, status: 200 });
+    await expect(deps().findContributionLeadByExternalRef!(ORG_A, 'community:feed-1')).rejects.toThrow(/without a valid canonical_lead_id/);
+  });
+
+  it('CONTROL: a real absence (200, data null) is null; a valid row returns its lead id', async () => {
+    withDb({ data: null, error: null, status: 200 });
+    await expect(deps().findContributionLeadByExternalRef!(ORG_A, 'community:feed-1')).resolves.toBeNull();
+    withDb({ data: { canonical_lead_id: 'lead-1' }, error: null, status: 200 });
+    await expect(deps().findContributionLeadByExternalRef!(ORG_A, 'community:feed-1')).resolves.toBe('lead-1');
+  });
+
   it.each(['findProspectsForPerson', 'findProspectsForHandle'] as const)('CRITICAL item 2: %s throws on the blank-404 shape (204, data null, error null) - never []', async (fn) => {
     withDb({ data: null, error: null, status: 204 });
     const call = fn === 'findProspectsForPerson'
@@ -423,7 +435,7 @@ describe('G (e3b4c2f2b) items 1-2: every production lookup refuses a non-answer'
     (w.deps as any).findProspectsForPerson = async () => { throw new Error('canonical_leads person lookup: unexpected status 204'); };
     const replay = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
     expect(replay).toMatchObject({ status: 'failed' });
-    expect(replay.personAttached).not.toBe(true);
+    expect(replay.personAttached).toBe(false);
     expect(w.prospects.find((p) => p.id === 'lead-h')!.personId).toBeNull();
   });
 });

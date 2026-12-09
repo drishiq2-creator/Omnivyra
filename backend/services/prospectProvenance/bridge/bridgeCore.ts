@@ -215,6 +215,9 @@ export async function bridgeSourceEvent(
     // Never onto an absorbed alias, and (when reconciliation is wired) never onto
     // a prospect while the same verified person already anchors another one.
     let personAttached = false;
+    // Combined G NB-4: a failure BEFORE the attach write is a definite "not attached"; a throw FROM the attach write is
+    // unknown (it may have committed), so personAttached is then left out rather than claimed false.
+    let attachWriteStarted = false;
     if (personId && prospectPath !== 'existing_person' && !aliasOf) {
       try {
         let personElsewhere = false;
@@ -225,9 +228,15 @@ export async function bridgeSourceEvent(
           const others = (await survivorsOf(await deps.findProspectsForPerson(org, personId))).filter((id) => id !== prospectId);
           personElsewhere = others.length > 0;
         }
-        if (!personElsewhere) personAttached = (await deps.attachPersonToProspect(org, prospectId, personId)).attached;
+        if (!personElsewhere) {
+          attachWriteStarted = true;
+          personAttached = (await deps.attachPersonToProspect(org, prospectId, personId)).attached;
+        }
       } catch (e) {
-        return done({ status: 'failed', reason: `person_attach_failed:${(e as Error).message}`, ...idFields, prospectId, leadCreated, prospectPath, aliasOf });
+        return done({
+          status: 'failed', reason: `person_attach_failed:${(e as Error).message}`, ...idFields, prospectId, leadCreated, prospectPath, aliasOf,
+          ...(attachWriteStarted ? {} : { personAttached: false }),
+        });
       }
     }
 

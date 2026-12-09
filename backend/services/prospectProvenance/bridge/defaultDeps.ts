@@ -73,8 +73,13 @@ export function defaultBridgeDeps(): BridgeDeps {
         .order('id', { ascending: true })       // deterministic tie-break
         .limit(1)
         .maybeSingle();
-      const row = okMaybeSingle(answer, 'prospect_source_contributions external_ref lookup') as { canonical_lead_id?: string } | null;
-      return row?.canonical_lead_id ?? null;
+      const row = okMaybeSingle(answer, 'prospect_source_contributions external_ref lookup') as { canonical_lead_id?: unknown } | null;
+      if (!row) return null;
+      // Combined G NB-3: a PRESENT row without a valid lead id is not absence (it would read as "no prior lead").
+      if (typeof row.canonical_lead_id !== 'string' || row.canonical_lead_id === '') {
+        throw new Error('prospect_source_contributions external_ref lookup: a row without a valid canonical_lead_id');
+      }
+      return row.canonical_lead_id;
     },
     findProspectByKey: async (organizationId, externalLeadKey, source) => {
       const { resolveProspectShadow } = await import('../../prospectIdentity/prospectResolution');
