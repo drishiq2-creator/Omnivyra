@@ -31,7 +31,8 @@ jest.mock('../../../components/CompanyContext', () => ({
   useCompanyContext: () => ctx,
 }));
 
-import IntegrationHubNav, { INTEGRATION_HUB_AREAS } from '../../../components/integrations/IntegrationHubNav';
+import IntegrationHubNav, { INTEGRATION_HUB_AREAS, integrationHubAreas } from '../../../components/integrations/IntegrationHubNav';
+import { SALESNAV_SETTINGS_PATH } from '../../../components/prospects/salesnav/request/operationalReadiness';
 import ProspectSourcesPage from '../../../pages/integrations/prospect-sources';
 import EnrichmentProvidersPage from '../../../pages/integrations/enrichment';
 import OutreachConfigurationPage from '../../../pages/integrations/outreach';
@@ -137,6 +138,47 @@ describe('Phase 1 — the navigation spine', () => {
     render(<IntegrationHubNav active="enrichment" />);
     expect(screen.getByText('Enrichment Providers')).toHaveAttribute('aria-current', 'page');
     expect(screen.getByText('Target Sources')).not.toHaveAttribute('aria-current');
+  });
+});
+
+// GAP-SN-02 (2026-12-09): the Sales Navigator settings page had no route from Settings/Integrations. It is listed in
+// the hub ONLY under the page's own build switch, so the link can never lead to its 404.
+describe('Integration hub — Sales Navigator settings entry', () => {
+  const ENV = 'NEXT_PUBLIC_SALESNAV_UI_ENABLED';
+  const saved = process.env[ENV];
+  afterEach(() => {
+    if (saved === undefined) delete process.env[ENV]; else process.env[ENV] = saved;
+  });
+
+  it('switch ON: listed once, right after Target Sources, pointing at the existing settings constant', () => {
+    const areas = integrationHubAreas(true);
+    const keys = areas.map((a) => a.key);
+    expect(keys.filter((k) => k === 'sales_navigator')).toHaveLength(1);
+    expect(keys.indexOf('sales_navigator')).toBe(keys.indexOf('prospect_sources') + 1);
+    const sn = areas.find((a) => a.key === 'sales_navigator')!;
+    expect(sn.href).toBe(SALESNAV_SETTINGS_PATH);
+    expect(sn.label).toBe('Sales Navigator');
+    expect(sn.ready).toBe(true);
+    // every canonical section is still there, in order
+    expect(keys.filter((k) => k !== 'sales_navigator')).toEqual(INTEGRATION_HUB_AREAS.map((a) => a.key));
+  });
+
+  it('switch OFF: the hub is exactly the canonical sections, with no Sales Navigator entry', () => {
+    expect(integrationHubAreas(false).map((a) => a.key)).toEqual(INTEGRATION_HUB_AREAS.map((a) => a.key));
+  });
+
+  it('the rendered nav follows the page build switch (only the exact string "true" shows the link)', () => {
+    process.env[ENV] = 'true';
+    const { unmount } = render(<IntegrationHubNav active="social" />);
+    expect(screen.getByText('Sales Navigator').closest('a')).toHaveAttribute('href', SALESNAV_SETTINGS_PATH);
+    unmount();
+
+    for (const off of [undefined, '', 'false', 'TRUE', '1']) {
+      if (off === undefined) delete process.env[ENV]; else process.env[ENV] = off;
+      const r = render(<IntegrationHubNav active="social" />);
+      expect(screen.queryByText('Sales Navigator')).toBeNull();
+      r.unmount();
+    }
   });
 });
 

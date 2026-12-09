@@ -1,5 +1,7 @@
 import React from 'react';
 import Link from 'next/link';
+import { SALESNAV_SETTINGS_PATH } from '../prospects/salesnav/request/operationalReadiness';
+import { isSalesNavUiEnabled } from '../../lib/prospects/salesnav/salesNavUi';
 
 /**
  * PHASE-1A — the Company Admin integration hub navigation.
@@ -96,11 +98,32 @@ export const INTEGRATION_HUB_AREAS: readonly IntegrationHubArea[] = Object.freez
   },
 ]);
 
+/**
+ * GAP-SN-02 (2026-12-09): the Sales Navigator integration settings page had no route from Settings / Integrations;
+ * the only way in was Prospects -> Sales Navigator -> settings. It is listed here right after Target Sources (it is
+ * one), and ONLY under the page's own build switch (NEXT_PUBLIC_SALESNAV_UI_ENABLED via isSalesNavUiEnabled), so the
+ * link can never lead to the page's 404. The page itself is open to every company role and re-checks authority on
+ * every change, so no role filter is added here. The canonical list above stays exactly as it was.
+ */
+export const SALES_NAVIGATOR_HUB_AREA: IntegrationHubArea = Object.freeze({
+  key: 'sales_navigator',
+  label: 'Sales Navigator',
+  href: SALESNAV_SETTINGS_PATH,
+  ready: true,
+  description: 'Sales Navigator integration settings: extension, accounts and readiness',
+});
+
+export function integrationHubAreas(salesNavUiEnabled: boolean = isSalesNavUiEnabled()): readonly IntegrationHubArea[] {
+  if (!salesNavUiEnabled) return INTEGRATION_HUB_AREAS;
+  const at = INTEGRATION_HUB_AREAS.findIndex((a) => a.key === 'prospect_sources') + 1;
+  return [...INTEGRATION_HUB_AREAS.slice(0, at), SALES_NAVIGATOR_HUB_AREA, ...INTEGRATION_HUB_AREAS.slice(at)];
+}
+
 export default function IntegrationHubNav({ active }: { active: string }) {
   return (
     <nav aria-label="Integration areas" className="mb-6 border-b border-gray-200">
       <ul className="flex flex-wrap gap-1">
-        {INTEGRATION_HUB_AREAS.map((area) => {
+        {integrationHubAreas().map((area) => {
           const isActive = area.key === active;
           const base = 'inline-block rounded-t-lg px-4 py-2 text-sm font-medium transition-colors';
 
