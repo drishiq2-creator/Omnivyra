@@ -258,7 +258,10 @@ export async function getReconnectHealthForOrg(
       .eq('is_active', false)
       .or(`company_id.eq.${organization_id},company_id.is.null`)
       .not('access_token', 'is', null)
-      .not('platform_user_id', 'like', 'planning_%'),
+      .not('platform_user_id', 'like', 'planning_%')
+      // G pass (a) NB-b: a row scrubbed by a Meta data-deletion request keeps access_token '' (not null) and is a
+      // deletion record, never "needs reconnect".
+      .not('platform_user_id', 'like', 'deleted-%'),
   ]);
   if (active.error) throw new Error(`social_accounts read failed: ${active.error.message}`);
   if (parked.error) throw new Error(`social_accounts read failed: ${parked.error.message}`);

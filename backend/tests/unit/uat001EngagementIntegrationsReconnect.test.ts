@@ -189,4 +189,15 @@ describe('GAP-ENG-01: an ACTIVE account the provider rejected needs reconnect', 
     const res = await call();
     expect(res.body.needs_reconnect).toEqual({ pinterest: 'parked' });
   });
+
+  test('G (a) NB-b: a row scrubbed by a Meta data-deletion request (deleted-% marker, empty access_token) is NOT "needs reconnect"', async () => {
+    db.accounts = [
+      account({ platform: 'instagram', is_active: false, access_token: '', platform_user_id: 'deleted-0123456789abcdef01234567' }),
+      account({ platform: 'threads', is_active: false, access_token: '', platform_user_id: 'deleted-89abcdef0123456701234567' }),
+    ];
+    const res = await call();
+    expect(res.statusCode).toBe(200);
+    expect(res.body.needs_reconnect).toEqual({});
+    expect(res.body.reconnect_platforms).toEqual([]);
+  });
 });
