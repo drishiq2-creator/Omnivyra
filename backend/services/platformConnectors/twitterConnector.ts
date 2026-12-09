@@ -134,8 +134,13 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
         // The account must have GRANTED dm.write (accounts connected before 2026-12-08 have not: they reconnect X to
         // enable DMs), and the other person must have written to THIS account in this conversation. Never assumed.
         gate = await xDmSendGate(socialAccountId, String(action.organization_id), conversationId);
-      } catch {
-        // Pre-send: nothing was attempted. Not "closed", not "open".
+      } catch (gateErr) {
+        // Pre-send: nothing was attempted. Not "closed", not "open". Round 4 NB-d: the reason is logged (name + reason
+        // code only; no ids or text).
+        console.warn('[twitterConnector] DM consent check unavailable', {
+          error: gateErr instanceof Error ? gateErr.name : 'unknown',
+          reason: (gateErr as { reason?: unknown } | null)?.reason ?? null,
+        });
         return { success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' };
       }
       if (gate === 'scope_not_granted') return { success: false, error: 'X_DM_SCOPE_NOT_GRANTED: reconnect X to enable direct messages' };

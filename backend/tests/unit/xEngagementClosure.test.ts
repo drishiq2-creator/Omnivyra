@@ -35,6 +35,7 @@ function chain(table: string) {
   const b: any = {
     select: () => b, order: () => b, limit: () => b,
     in: (k: string, v: unknown[]) => { q.ins[k] = v; return b; },
+    range: (from: number, to: number) => { q.range = [from, to]; return b; },
     is: (k: string, v: unknown) => { q.filters[k] = v; return b; },
     not: (k: string, op: string, v: unknown) => { q.nots.push([k, op, v]); return b; },
     eq: (k: string, v: unknown) => { q.filters[k] = v; return b; },
@@ -50,10 +51,12 @@ function chain(table: string) {
         // company_id (eq or is null) and user_id (in) are evaluated; other filters are not needed here.
         let rows = 'company_id' in q.filters ? mockAccounts.filter((a) => (a.company_id ?? null) === q.filters.company_id) : mockAccounts;
         if (q.ins.user_id) rows = rows.filter((a) => (q.ins.user_id as unknown[]).includes(a.user_id));
+        if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1);
         r = { data: rows, error: null };
       }
       else if (table === 'user_company_roles') r = mockMembersFail ? { data: null, error: { message: 'read failed' } }
-        : { data: mockMembers.filter((m) => m.company_id === q.filters.company_id && (!q.filters.status || m.status === q.filters.status)), error: null };
+        : { data: mockMembers.filter((m) => m.company_id === q.filters.company_id && (!q.filters.status || m.status === q.filters.status))
+          .slice(q.range ? q.range[0] : 0, q.range ? q.range[1] + 1 : undefined), error: null };
       else if (table === 'engagement_messages' && q.mode === 'update') { mockUpdates.push({ table, patch: q.patch!, id: q.filters.id }); r = { data: null, error: null }; }
       else if (table === 'engagement_messages' && q.filters.thread_id) {
         const field = (row: Row, k: string) => (k.startsWith('raw_payload->>') ? row.raw_payload?.[k.slice('raw_payload->>'.length)] : row[k]);
@@ -578,10 +581,23 @@ describe('G (b)(c) round 3 NB-3 / NB-5: the own-set is exact, and fails closed',
     expect(r).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
-  it('CRITICAL NB-5: more members than the cap -> fail closed (DM_CONVERSATION_CHECK_UNAVAILABLE), never a partial own-set', async () => {
-    mockMembers = Array.from({ length: 501 }, (_, i) => ({ user_id: `u-${i}`, company_id: 'co-a', status: 'active' }));
+  it('CRITICAL round 4 NB-d: a company with MANY members (2,500, paged) is not blocked, and a member’s company-less account deep in the list is still "us"', async () => {
+    mockMembers = Array.from({ length: 2500 }, (_, i) => ({ user_id: `u-${i}`, company_id: 'co-a', status: 'active' }));
+    // the legacy account belongs to the LAST member (page 3, chunk 13): it must still be found -> its DM is not consent
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, user_id: 'u-0' }, { id: 'sa-legacy', company_id: null, user_id: 'u-2499', platform: 'x', platform_user_id: '4004', granted_scopes: ALL });
+    const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
+    expect(r).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('CRITICAL NB-5: above the HARD cap -> fail closed (DM_CONVERSATION_CHECK_UNAVAILABLE) with the reason logged, never a partial own-set', async () => {
+    const { COMPANY_OWN_X_IDS_CAP } = require('../../services/engagement/xEngagementIngestion');
+    mockMembers = Array.from({ length: COMPANY_OWN_X_IDS_CAP + 1 }, (_, i) => ({ user_id: `u-${i}`, company_id: 'co-a', status: 'active' }));
+    const err = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
     expect(r).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
     expect(fetchSpy).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith('[twitterConnector] DM consent check unavailable', expect.objectContaining({ reason: 'over_cap' }));
+    err.mockRestore(); warn.mockRestore();
   });
 });

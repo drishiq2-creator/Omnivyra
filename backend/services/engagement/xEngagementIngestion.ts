@@ -205,50 +205,72 @@ export async function ingestXMentions(account: XAccount, token: string, fetchImp
 const X_ID_RE = /^[0-9]{1,32}$/;
 
 /**
+ * G (b)(c) round 3 NB-5 / round 4 NB-d: a TRUNCATED own-set makes the DM consent gate LOOSER, so every read is PAGED to
+ * completion (OWN_X_IDS_PAGE rows a page; member ids are queried in chunks). Only above a hard ceiling of
+ * COMPANY_OWN_X_IDS_CAP rows (an anomaly, not a big company) does it throw, with the reason logged, and the gate answers
+ * DM_CONVERSATION_CHECK_UNAVAILABLE. A company with more than 500 members is NOT blocked any more.
+ */
+export const COMPANY_OWN_X_IDS_CAP = 20_000;
+const OWN_X_IDS_PAGE = 1000;
+const MEMBER_CHUNK = 200;
+
+export class CompanyOwnXIdsError extends Error {
+  constructor(readonly reason: 'read_failed' | 'over_cap', readonly what: string) {
+    super(`company own X ids ${reason}: ${what}`);
+    this.name = 'CompanyOwnXIdsError';
+  }
+}
+
+/** Read every row of a query, page by page; throws on a read error or above the cap. */
+async function readAllPages<T>(what: string, page: (from: number, to: number) => PromiseLike<{ data: unknown; error: unknown }>): Promise<T[]> {
+  const out: T[] = [];
+  for (let from = 0; ; from += OWN_X_IDS_PAGE) {
+    const { data, error } = await page(from, from + OWN_X_IDS_PAGE - 1);
+    if (error) throw new CompanyOwnXIdsError('read_failed', what);
+    const rows = (Array.isArray(data) ? data : []) as T[];
+    out.push(...rows);
+    if (out.length > COMPANY_OWN_X_IDS_CAP) {
+      console.error('[xEngagement] own X id read over the hard cap; failing closed', { what, cap: COMPANY_OWN_X_IDS_CAP });
+      throw new CompanyOwnXIdsError('over_cap', what);
+    }
+    if (rows.length < OWN_X_IDS_PAGE) return out;
+  }
+}
+
+/**
  * Every X user id that is "us" for a company (G pass c round 2 NB-1 / NB-2): its X accounts (active or not), plus
  * X accounts with NO company that belong to the company's active members (legacy rows connected before company
  * binding). Throws on any read failure (never "nobody is us").
  */
-/**
- * G (b)(c) round 3 NB-5: a TRUNCATED own-set makes the DM consent gate LOOSER (a missing own id reads as "someone
- * else wrote to us"). Each read asks for at most CAP+1 rows; more than CAP throws (fail closed: the gate answers
- * DM_CONVERSATION_CHECK_UNAVAILABLE) instead of silently using a partial list.
- */
-export const COMPANY_OWN_X_IDS_CAP = 500;
-const overCap = (rows: unknown[] | null | undefined) => Array.isArray(rows) && rows.length > COMPANY_OWN_X_IDS_CAP;
-
 export async function companyOwnXIds(organizationId: string): Promise<string[]> {
-  const { data: bound, error } = await supabase
+  const bound = await readAllPages<{ platform_user_id?: unknown }>('company_x_accounts', (from, to) => supabase
     .from('social_accounts')
     .select('platform_user_id')
     .in('platform', ['x', 'twitter'])
     .eq('company_id', organizationId)
-    .limit(COMPANY_OWN_X_IDS_CAP + 1);
-  if (error) throw new Error('social_accounts read failed');
-  if (overCap(bound)) throw new Error('company X accounts exceed the own-id cap');
-  const { data: members, error: mErr } = await supabase
+    .order('id', { ascending: true })
+    .range(from, to));
+  const members = await readAllPages<{ user_id?: unknown }>('company_members', (from, to) => supabase
     .from('user_company_roles')
     .select('user_id')
     .eq('company_id', organizationId)
     .eq('status', 'active')
-    .limit(COMPANY_OWN_X_IDS_CAP + 1);
-  if (mErr) throw new Error('user_company_roles read failed');
-  if (overCap(members)) throw new Error('company members exceed the own-id cap');
-  const userIds = ((members ?? []) as Array<{ user_id?: unknown }>).map((m) => m.user_id).filter((v): v is string => typeof v === 'string');
-  let unbound: Array<{ platform_user_id?: unknown }> = [];
-  if (userIds.length > 0) {
-    const { data, error: uErr } = await supabase
+    .order('user_id', { ascending: true })
+    .range(from, to));
+  const userIds = [...new Set(members.map((m) => m.user_id).filter((v): v is string => typeof v === 'string'))];
+  const unbound: Array<{ platform_user_id?: unknown }> = [];
+  for (let i = 0; i < userIds.length; i += MEMBER_CHUNK) {
+    const chunk = userIds.slice(i, i + MEMBER_CHUNK);
+    unbound.push(...await readAllPages<{ platform_user_id?: unknown }>('member_x_accounts', (from, to) => supabase
       .from('social_accounts')
       .select('platform_user_id')
       .in('platform', ['x', 'twitter'])
-      .in('user_id', userIds)
+      .in('user_id', chunk)
       .is('company_id', null)
-      .limit(COMPANY_OWN_X_IDS_CAP + 1);
-    if (uErr) throw new Error('social_accounts read failed');
-    if (overCap(data)) throw new Error('member X accounts exceed the own-id cap');
-    unbound = (data ?? []) as Array<{ platform_user_id?: unknown }>;
+      .order('id', { ascending: true })
+      .range(from, to)));
   }
-  return [...new Set([...((bound ?? []) as Array<{ platform_user_id?: unknown }>), ...unbound]
+  return [...new Set([...bound, ...unbound]
     .map((r) => r.platform_user_id).filter((v): v is string => typeof v === 'string' && X_ID_RE.test(v)))];
 }
 
