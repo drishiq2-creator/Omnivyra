@@ -43,12 +43,15 @@ const logCacheEvent = (type: 'CACHE_HIT' | 'CACHE_MISS', input: { source: string
 };
 
 /**
- * G on 302ba0790 N3: the trend cache key. Per COMPANY (not per user: two users of one company share one result), and
- * it includes a hash of the RESOLVED request inputs (runtime overrides / company-profile values, geo, category, the
- * source URL), so a different resolved request never reads another request's cached answer.
+ * G on 302ba0790 N3 / G on 991a56f19 B1: the trend cache key. Per COMPANY (two users of one company share one result
+ * when they make the SAME request) and it hashes the EFFECTIVE request: the request buildExternalApiRequest actually
+ * builds from the per-user merged source (mergeSourceWithAccess: query_params_override / headers_override /
+ * api_key_env_name) and the runtime values - method, URL with query, headers, key env name - with secrets MASKED
+ * (maskedUrl / maskedHeaders). So a user whose overrides shape the request differently, or an admin edit to the
+ * source, never reads another request's cached answer.
  */
 export function trendCacheKey(input: {
-  source: Pick<ExternalApiSource, 'id' | 'base_url'>;
+  source: ExternalApiSource;
   companyId: string | null | undefined;
   usageUserId: string;
   geo?: string;
@@ -56,14 +59,37 @@ export function trendCacheKey(input: {
   runtimeValues: Record<string, unknown>;
 }): string {
   const stable = (v: Record<string, unknown>) => JSON.stringify(Object.keys(v).sort().map((k) => [k, v[k]]));
+  let effective: Record<string, unknown>;
+  try {
+    // Credential-free build (the account's own key is not part of the request SHAPE); secrets are masked anyway.
+    const { details } = buildExternalApiRequest(input.source, {
+      queryParams: { geo: input.geo, category: input.category },
+      runtimeValues: input.runtimeValues as Record<string, string>,
+      accountCredentials: null,
+    });
+    effective = {
+      method: String(details.method ?? 'GET').toUpperCase(),
+      url: details.maskedUrl ?? '',
+      headers: stable((details.maskedHeaders ?? {}) as Record<string, unknown>),
+    };
+  } catch {
+    // A source that cannot be built still keys on every field that shapes its request (never a shared key).
+    const src = input.source as ExternalApiSource & Record<string, unknown>;
+    effective = { base_url: src.base_url ?? '', method: src.method ?? null, query_params: src.query_params ?? null, headers: src.headers ?? null };
+  }
+  const keyEnv = (input.source as ExternalApiSource & { api_key_env_name?: unknown }).api_key_env_name ?? null;
   const requestHash = createHash('sha256')
-    .update(stable({ base_url: input.source.base_url ?? '', geo: input.geo ?? null, category: input.category ?? null, rv: stable(input.runtimeValues ?? {}) }))
+    .update(stable({ ...effective, key_env: keyEnv, rv: stable(input.runtimeValues ?? {}) }))
     .digest('hex').slice(0, 16);
   const scope = input.companyId ? `co:${input.companyId}` : `user:${input.usageUserId}`;
   return `${buildCacheKey({ apiId: input.source.id, geo: input.geo, category: input.category, userId: scope })}::rq:${requestHash}`;
 }
 
-/** N4: cached trend results carry the time they were fetched. A pre-envelope entry reads with createdAt null. */
+/**
+ * N4: cached trend results carry the time they were fetched. A pre-envelope entry reads with createdAt null.
+ * G on 991a56f19 N-d (accepted): entries written before the envelope (and under the old per-user key) are simply never
+ * read again under the new key and expire within one TTL; no migration is needed.
+ */
 type TrendCacheEnvelope = { __trendCacheV: 1; payload: unknown; created_at: string };
 async function readTrendCache(key: string, apiId: string): Promise<{ payload: any; createdAt: string | null } | null> {
   const cached = await getCachedResponse<any>(key, apiId);

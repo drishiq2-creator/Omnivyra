@@ -34,7 +34,11 @@ jest.mock('../../services/externalApi/internalHelpers', () => ({
   buildProfileRuntimeValues: jest.fn(async () => profile),
 }));
 let sources: Row[] = [];
-jest.mock('../../services/externalApi/userAccess', () => ({ getExternalApiSourcesForUser: jest.fn(async () => sources) }));
+/** G on 991a56f19 B1: per-user merged sources (mergeSourceWithAccess applies query_params_override etc.). */
+let sourcesByUser: Record<string, Row[]> | null = null;
+jest.mock('../../services/externalApi/userAccess', () => ({
+  getExternalApiSourcesForUser: jest.fn(async (_c: string, userId: string | null) => (sourcesByUser && userId && sourcesByUser[userId]) || sources),
+}));
 jest.mock('../../services/externalApi/execution', () => ({
   ...jest.requireActual('../../services/externalApi/execution'),
   executeWithAccountLoop: jest.fn(async (input: Row) => {
@@ -51,7 +55,7 @@ const NEWS_SOURCE = { id: 'news-1', name: 'News', base_url: 'https://api.example
 const SIX_HOURS = 6 * 3600 * 1000;
 
 beforeEach(() => {
-  store.clear(); providerCalls.length = 0; profile = { industry: 'saas' };
+  store.clear(); providerCalls.length = 0; profile = { industry: 'saas' }; sourcesByUser = null;
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   (require('../../services/externalApiHealthService').updateApiHealth as jest.Mock).mockClear();
@@ -118,5 +122,46 @@ describe('N4: a cache hit is not a fresh provider success', () => {
     await fetchTrendsFromApis('co-1', 'US', 'tech', { userId: 'u-2' });
     const created = ([...store.values()][0].value as Row).created_at;
     expect((insertFromTrendApiResults as jest.Mock).mock.calls[0][0][0]).toMatchObject({ cache_hit: true, detected_at: created });
+  });
+});
+
+describe('G on 991a56f19 B1: the key hashes the EFFECTIVE request (per-user overrides, admin edits)', () => {
+  it('CRITICAL: two users whose query_params_override differ get DIFFERENT keys (each user’s own request is made)', async () => {
+    sourcesByUser = {
+      'u-1': [{ ...YT_SOURCE, query_params: { regionCode: 'US' } }],
+      'u-2': [{ ...YT_SOURCE, query_params: { regionCode: 'IN' } }],
+    };
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-2' });
+    expect(providerCalls).toHaveLength(2);
+  });
+  it('CRITICAL: different headers_override shape a different request -> different key', async () => {
+    sourcesByUser = {
+      'u-1': [{ ...YT_SOURCE, headers: { 'X-Locale': 'en' } }],
+      'u-2': [{ ...YT_SOURCE, headers: { 'X-Locale': 'hi' } }],
+    };
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-2' });
+    expect(providerCalls).toHaveLength(2);
+  });
+  it('CRITICAL: an admin edit to the source (query_params) is honoured at once, not after 6 h', async () => {
+    sources = [{ ...YT_SOURCE, query_params: { maxResults: '10' } }];
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+    sources = [{ ...YT_SOURCE, query_params: { maxResults: '25' } }];
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+    expect(providerCalls).toHaveLength(2);
+  });
+  it('CONTROL: two users with the SAME effective request still share one result', async () => {
+    sourcesByUser = { 'u-1': [{ ...YT_SOURCE, query_params: { regionCode: 'US' } }], 'u-2': [{ ...YT_SOURCE, query_params: { regionCode: 'US' } }] };
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-2' });
+    expect(providerCalls).toHaveLength(1);
+  });
+  it('the key never contains a secret value (the hash is over the MASKED request)', async () => {
+    process.env.YT_TEST_KEY = 'SECRET-KEY-VALUE-123';
+    sources = [{ ...YT_SOURCE, auth_type: 'query', api_key_env_name: 'YT_TEST_KEY', query_params: { key: '{{env.YT_TEST_KEY}}' } }];
+    await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+    expect([...store.keys()].join('|')).not.toContain('SECRET-KEY-VALUE-123');
+    delete process.env.YT_TEST_KEY;
   });
 });
