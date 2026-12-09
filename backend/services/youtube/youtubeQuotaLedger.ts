@@ -1,0 +1,185 @@
+/**
+ * YouTube Data API v3 daily quota ledger (WP-YT-LEDGER, native-post design v2.4 §5, step 0a).
+ *
+ * WHY: the YouTube Data API quota is ONE daily unit budget per Google Cloud project, shared by every Omnivyra
+ * company and by publishing (an upload costs ~1,600 units; the default budget is 10,000/day). Intelligence sources
+ * configured in `external_api_sources` (presets "YouTube Trends" / "YouTube Shorts Trends", search.list = 100 units)
+ * were calling it with NO metering — three were active in production (CT read, 2026-12-09). Nothing bounded them,
+ * so they could consume the budget publishing and comment reading depend on.
+ *
+ * WHAT (this package, step 0a): the ledger + metering of every request that goes through the external-API fetch
+ * path (`externalApi/internalHelpers.ts fetchWithRetry`, which DB-configured sources, trend fetching and the
+ * external-API test routes reach) and the direct connection test (`apiConnectionTestService`). Other YouTube call
+ * sites (publishing, comment reads/replies, analytics, probes) migrate onto this ledger in later packages.
+ *
+ * MODEL (owner Q3, CT decisions):
+ *   - budget = YOUTUBE_DAILY_QUOTA_UNITS (default 10,000), keyed by the Pacific date (Google resets at PT midnight);
+ *   - ~50% reserved for PUBLISHING (YOUTUBE_PUBLISH_RESERVE_FRACTION, default 0.5); reads use the rest;
+ *   - intelligence (search.list etc.) has a SUB-CAP inside the read pool (YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION of the
+ *     read pool, default 0.2) so 100-unit searches can never consume every company's read share;
+ *   - debit BEFORE every attempt (Google charges failed and retried requests too); a debit is never refunded once a
+ *     request may have been sent;
+ *   - a provider `quotaExceeded` answer marks the day exhausted: further reads are refused until PT midnight;
+ *   - Redis unreadable: reads (incl. intelligence) FAIL CLOSED (`quota_unknown`). (Publishing is never blocked by the
+ *     ledger; that rule applies when publishing migrates.)
+ * Keys share one hash tag per day (`yt:q:{<date>}:…`) so the Lua debit stays single-slot on a Redis cluster.
+ */
+import type IORedis from 'ioredis';
+
+export type YouTubeQuotaKind = 'intelligence' | 'read' | 'write' | 'publish';
+export type YouTubeQuotaRefusal = 'quota' | 'quota_unknown' | 'quota_exhausted';
+
+export class YouTubeQuotaRefusedError extends Error {
+  readonly code = 'YOUTUBE_QUOTA_REFUSED' as const;
+  constructor(readonly reason: YouTubeQuotaRefusal, readonly kind: YouTubeQuotaKind, readonly units: number) {
+    super(`YOUTUBE_QUOTA_REFUSED:${reason}: ${units} unit(s) of ${kind} not admitted`);
+    this.name = 'YouTubeQuotaRefusedError';
+  }
+}
+
+const YOUTUBE_HOSTS = new Set(['www.googleapis.com', 'youtube.googleapis.com']);
+
+/** True for any YouTube Data API v3 URL (incl. the upload host path), decided on the PARSED URL, never a name. */
+export function isYouTubeDataApiUrl(rawUrl: string): boolean {
+  let u: URL;
+  try { u = new URL(rawUrl); } catch { return false; }
+  return YOUTUBE_HOSTS.has(u.hostname.toLowerCase()) && /\/youtube\/v3(\/|$)/.test(u.pathname);
+}
+
+/**
+ * Unit cost per resource (+ HTTP method). Google's published costs: list = 1, search.list = 100, insert/update/
+ * delete = 50, videos.insert = 1,600. One place; unknown resources are charged the conservative write cost.
+ */
+export const YOUTUBE_UNIT_COSTS = {
+  list: 1,
+  search: 100,
+  write: 50,
+  videoUpload: 1600,
+} as const;
+
+export function youtubeUnitsFor(rawUrl: string, method = 'GET'): number {
+  let u: URL;
+  try { u = new URL(rawUrl); } catch { return YOUTUBE_UNIT_COSTS.write; }
+  const m = /\/youtube\/v3\/([a-zA-Z]+)/.exec(u.pathname);
+  const resource = (m?.[1] ?? '').toLowerCase();
+  const verb = String(method || 'GET').toUpperCase();
+  if (resource === 'search') return YOUTUBE_UNIT_COSTS.search;
+  if (resource === 'videos' && verb === 'POST') return YOUTUBE_UNIT_COSTS.videoUpload;
+  if (verb === 'GET') return YOUTUBE_UNIT_COSTS.list;
+  return YOUTUBE_UNIT_COSTS.write;
+}
+
+/** YYYY-MM-DD in America/Los_Angeles (Google's quota day). */
+export function pacificQuotaDate(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '00';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+const num = (raw: string | undefined, dflt: number, min: number, max: number): number => {
+  const v = Number(raw);
+  return Number.isFinite(v) && v >= min && v <= max ? v : dflt;
+};
+
+export function youtubeQuotaLimits(env: Record<string, string | undefined> = process.env) {
+  const daily = Math.floor(num(env.YOUTUBE_DAILY_QUOTA_UNITS, 10_000, 1, 10_000_000));
+  const publishFraction = num(env.YOUTUBE_PUBLISH_RESERVE_FRACTION, 0.5, 0, 1);
+  const intelFraction = num(env.YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION, 0.2, 0, 1);
+  const readPool = Math.floor(daily * (1 - publishFraction));
+  return { daily, readPool, publishReserve: daily - readPool, intelligenceCap: Math.floor(readPool * intelFraction) };
+}
+
+const KEY_TTL_SECONDS = 48 * 3600;
+export const youtubeQuotaKeys = (date: string) => ({
+  total: `yt:q:{${date}}:total`,
+  read: `yt:q:{${date}}:read`,
+  intelligence: `yt:q:{${date}}:intelligence`,
+  exhausted: `yt:q:{${date}}:exhausted`,
+});
+
+/**
+ * Lua (one slot via the hash tag): refuse if the day is marked exhausted or any limit would be exceeded; otherwise
+ * INCRBY every counter and set the TTL. KEYS: total, read, intelligence, exhausted. ARGV: units, daily, readPool,
+ * intelligenceCap, ttl. Returns 1 admitted, 0 over a limit, -1 exhausted.
+ */
+const DEBIT_INTELLIGENCE_SCRIPT = `
+if redis.call('EXISTS', KEYS[4]) == 1 then return -1 end
+local units = tonumber(ARGV[1])
+local total = tonumber(redis.call('GET', KEYS[1]) or '0')
+local read = tonumber(redis.call('GET', KEYS[2]) or '0')
+local intel = tonumber(redis.call('GET', KEYS[3]) or '0')
+if total + units > tonumber(ARGV[2]) or read + units > tonumber(ARGV[3]) or intel + units > tonumber(ARGV[4]) then return 0 end
+for i = 1, 3 do
+  redis.call('INCRBY', KEYS[i], units)
+  redis.call('EXPIRE', KEYS[i], tonumber(ARGV[5]))
+end
+return 1
+`;
+
+export interface YouTubeQuotaDeps {
+  redis: () => Pick<IORedis, 'eval' | 'set'>;
+  now: () => Date;
+  env: Record<string, string | undefined>;
+}
+
+function defaultDeps(): YouTubeQuotaDeps {
+  return {
+    // Lazy: the queue client is only loaded when a YouTube request is actually metered.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    redis: () => require('../../queue/bullmqClient').getSharedRedisClient(),
+    now: () => new Date(),
+    env: process.env,
+  };
+}
+
+/**
+ * Debit `units` of intelligence before ONE request attempt. Throws YouTubeQuotaRefusedError when not admitted:
+ * over a limit ('quota'), the day already exhausted ('quota_exhausted'), or the ledger unreadable ('quota_unknown',
+ * fail closed). Never returns without either admitting or throwing.
+ */
+export async function debitYouTubeIntelligence(units: number, deps: YouTubeQuotaDeps = defaultDeps()): Promise<void> {
+  const keys = youtubeQuotaKeys(pacificQuotaDate(deps.now()));
+  const limits = youtubeQuotaLimits(deps.env);
+  let result: unknown;
+  try {
+    result = await deps.redis().eval(
+      DEBIT_INTELLIGENCE_SCRIPT, 4, keys.total, keys.read, keys.intelligence, keys.exhausted,
+      String(units), String(limits.daily), String(limits.readPool), String(limits.intelligenceCap), String(KEY_TTL_SECONDS),
+    );
+  } catch {
+    throw new YouTubeQuotaRefusedError('quota_unknown', 'intelligence', units);
+  }
+  const r = Number(result);
+  if (r === 1) return;
+  throw new YouTubeQuotaRefusedError(r === -1 ? 'quota_exhausted' : 'quota', 'intelligence', units);
+}
+
+/** Google answered quotaExceeded: stop further reads for the rest of the Pacific day. Best-effort. */
+export async function markYouTubeQuotaExhausted(deps: YouTubeQuotaDeps = defaultDeps()): Promise<void> {
+  const keys = youtubeQuotaKeys(pacificQuotaDate(deps.now()));
+  try { await deps.redis().set(keys.exhausted, '1', 'EX', KEY_TTL_SECONDS); } catch { /* reads still fail closed on the next debit if Redis is down */ }
+}
+
+/** True when a YouTube error response body is a daily-quota refusal (reason quotaExceeded / dailyLimitExceeded). */
+export function isYouTubeQuotaExceededBody(body: string): boolean {
+  return /"reason"\s*:\s*"(quotaExceeded|dailyLimitExceeded)"/.test(body);
+}
+
+/**
+ * The guard the external-API fetch path calls BEFORE every attempt: a no-op for non-YouTube URLs; for a YouTube Data
+ * API URL it debits the attempt's units as intelligence or throws YouTubeQuotaRefusedError.
+ */
+export async function meterExternalYouTubeAttempt(url: string, method = 'GET', deps?: YouTubeQuotaDeps): Promise<void> {
+  if (!isYouTubeDataApiUrl(url)) return;
+  await debitYouTubeIntelligence(youtubeUnitsFor(url, method), deps);
+}
+
+/** After a YouTube response: if Google says the daily quota is spent, mark the day exhausted. Reads a CLONE. */
+export async function observeExternalYouTubeResponse(url: string, response: Response, deps?: YouTubeQuotaDeps): Promise<void> {
+  if (!isYouTubeDataApiUrl(url) || response.status !== 403) return;
+  try {
+    const body = await response.clone().text();
+    if (isYouTubeQuotaExceededBody(body)) await markYouTubeQuotaExhausted(deps);
+  } catch { /* unreadable body: nothing to mark */ }
+}

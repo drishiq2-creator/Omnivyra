@@ -179,10 +179,15 @@ export async function testApiConnection(input: {
     // network. A blocked target throws and surfaces as a normal failed result
     // via the catch below (no behavior change for legitimate external APIs).
     const { safeFetch } = await import('../../lib/security/safeFetch');
+    // WP-YT-LEDGER: a connection test against a YouTube Data API URL costs real quota (search.list = 100 units).
+    // It is metered like every other external YouTube request; a refusal surfaces as a failed test via the catch.
+    const { meterExternalYouTubeAttempt, observeExternalYouTubeResponse } = await import('./youtube/youtubeQuotaLedger');
+    await meterExternalYouTubeAttempt(details.url, details.method);
     const response = await safeFetch(details.url, {
       method: details.method,
       headers: details.headers as Record<string, string>,
     }, { timeoutMs: DEFAULT_TIMEOUT_MS, maxBytes: 2 * 1024 * 1024 });
+    await observeExternalYouTubeResponse(details.url, response);
     const latencyMs = Date.now() - start;
 
     let message: string;

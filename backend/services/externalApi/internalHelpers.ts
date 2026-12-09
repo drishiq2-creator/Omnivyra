@@ -11,6 +11,7 @@ import { safeFetch } from '../../../lib/security/safeFetch';
 import type { ExternalApiSource } from './types';
 import { isEnvVarName } from '../../security/credentialSafety';
 import { isPlatformInfrastructureSecretName } from './infrastructureSecretNames';
+import { meterExternalYouTubeAttempt, observeExternalYouTubeResponse } from '../youtube/youtubeQuotaLedger';
 
 // ── Core defaults ─────────────────────────────────────────────────────────────
 export const DEFAULT_TIMEOUT_MS = 5000;
@@ -112,8 +113,13 @@ export const fetchWithRetry = async (
 ): Promise<Response> => {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt <= retryCount; attempt += 1) {
+    // WP-YT-LEDGER: a YouTube Data API request is metered BEFORE every attempt (Google charges retries too). A
+    // refusal (over the intelligence sub-cap, day exhausted, or ledger unreadable) throws OUTSIDE the try below,
+    // so it is never retried as if it were a network error. A no-op for every other host.
+    await meterExternalYouTubeAttempt(url, init?.method ?? 'GET');
     try {
       const response = await fetchWithTimeoutInit(url, init, timeoutMs);
+      await observeExternalYouTubeResponse(url, response);
       if (!response.ok && shouldRetryResponse(response.status) && attempt < retryCount) {
         const backoff = 500 * Math.pow(2, attempt);
         await sleep(backoff);
