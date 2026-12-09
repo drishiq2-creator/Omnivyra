@@ -56,10 +56,15 @@ export async function ingestSignals(
     }
   }
 
-  const { results, queryHash, queryContext } = await fetchSingleSourceWithQueryBuilder(
+  const { results, queryHash, queryContext, quotaRefused } = await fetchSingleSourceWithQueryBuilder(
     apiSourceId,
     companyId
   );
+  // G on 991a56f19 N-c: the YouTube quota ledger refused (no request made): say so, not "no data".
+  if (results.length === 0 && quotaRefused) {
+    console.warn('[intelligence] source skipped: YouTube quota refused', { apiSourceId, reason: quotaRefused });
+    return { signals_inserted: 0, signals_skipped: 0, skipped_reason: `youtube_quota_refused:${quotaRefused}` };
+  }
 
   console.log('[intelligence] raw results fetched', { count: results.length });
   if (results.length === 0) {

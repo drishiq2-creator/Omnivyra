@@ -121,6 +121,14 @@ describe('the direct connection test is metered too (by behaviour; replaces the 
     expect(sent).toEqual([]);
     expect(evals).toHaveLength(1);
   });
+  it('CRITICAL G on 991a56f19 N-c: a refused test is reported as YOUTUBE_QUOTA_REFUSED and records NO failed health test', async () => {
+    const { updateApiHealth } = require('../../services/externalApiHealthService');
+    (updateApiHealth as jest.Mock).mockClear();
+    evalResult = 0;
+    const r = await testApiConnection({ apiId: 'src-1', platformScope: true });
+    expect(r).toMatchObject({ success: false, code: 'YOUTUBE_QUOTA_REFUSED' });
+    expect(updateApiHealth).not.toHaveBeenCalled();
+  });
   it('CONTROL: an admitted debit sends once (metered BEFORE the request: 100 units), and a quotaExceeded answer marks the day exhausted', async () => {
     evalResult = 1;
     responses = [{ status: 403, body: '{"error":{"errors":[{"reason":"quotaExceeded"}]}}' }];
@@ -161,5 +169,35 @@ describe('G N2: a ledger refusal is its own outcome in the account loop', () => 
     expect(r.success).toBe(false);
     expect(r.quotaRefused).toBeUndefined();
     expect(updateApiHealth).toHaveBeenCalled();
+  });
+});
+
+describe('G on 991a56f19 N-c: validateExternalApiSource on a refusal', () => {
+  const { updateApiHealth } = require('../../services/externalApiHealthService');
+  beforeEach(() => {
+    mockSourceRow = { id: 'src-1', company_id: null, name: 'Trend Feed', base_url: YT, method: 'GET', auth_type: 'none', is_active: true, retry_count: 0 };
+    (updateApiHealth as jest.Mock).mockClear();
+    // an earlier test replaces safeFetch with a network failure: restore the scripted fake
+    const { safeFetch } = require('../../../lib/security/safeFetch');
+    (safeFetch as jest.Mock).mockImplementation(async (url: string) => {
+      sent.push(url);
+      const r = responses.shift() ?? { status: 200, body: '{"items":[]}' };
+      return new Response(r.body, { status: r.status, headers: { 'content-type': 'application/json' } });
+    });
+  });
+  afterEach(() => { mockSourceRow = null; });
+  it('CRITICAL: a refusal throws the typed YouTubeQuotaRefusedError and applies NO health penalty (nothing sent)', async () => {
+    evalResult = 0;
+    const { validateExternalApiSource } = require('../../services/externalApi/singleSourceFetcher');
+    await expect(validateExternalApiSource('src-1')).rejects.toBeInstanceOf(YouTubeQuotaRefusedError);
+    expect(updateApiHealth).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+  });
+  it('CONTROL: an admitted validation still records health', async () => {
+    evalResult = 1;
+    responses = [{ status: 200, body: '{"items":[]}' }];
+    const { validateExternalApiSource } = require('../../services/externalApi/singleSourceFetcher');
+    await validateExternalApiSource('src-1');
+    expect(updateApiHealth).toHaveBeenCalledWith(expect.objectContaining({ apiId: 'src-1', success: true }));
   });
 });

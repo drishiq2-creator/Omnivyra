@@ -38,6 +38,24 @@ export class YouTubeQuotaRefusedError extends Error {
   }
 }
 
+/**
+ * G on 991a56f19 N-c: the typed answer an admin surface gives for a ledger refusal (no request was made), or null
+ * when `error` is not one. Recognised by name and code so a second copy of this module still matches. HTTP 429.
+ */
+export function youtubeQuotaRefusalBody(error: unknown):
+  | { error: string; code: 'YOUTUBE_QUOTA_REFUSED'; reason: string; kind: string; units: number }
+  | null {
+  const e = error as { name?: unknown; code?: unknown; reason?: unknown; kind?: unknown; units?: unknown } | null;
+  if (!e || e.name !== 'YouTubeQuotaRefusedError' || e.code !== 'YOUTUBE_QUOTA_REFUSED') return null;
+  return {
+    error: 'YouTube quota refused: no request was made',
+    code: 'YOUTUBE_QUOTA_REFUSED',
+    reason: String(e.reason ?? 'quota'),
+    kind: String(e.kind ?? 'intelligence'),
+    units: Number(e.units ?? 0),
+  };
+}
+
 const YOUTUBE_HOSTS = new Set(['www.googleapis.com', 'youtube.googleapis.com']);
 
 /** True for any YouTube Data API v3 URL (incl. the upload host path), decided on the PARSED URL, never a name. */

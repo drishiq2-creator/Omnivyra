@@ -86,6 +86,8 @@ export type ExternalApiFetchResult = {
   /** G on 302ba0790 N4: when cache_hit, the time the cached payload was fetched. */
   detected_at?: string;
   missing_env?: string[];
+  /** G on 991a56f19 N-c: the YouTube quota ledger refused the request (none was made); the reason. Payload is null. */
+  quota_refused?: string;
 };
 
 export type ExternalApiFetchSummary = {
@@ -153,6 +155,8 @@ export type AccountLoopResult = {
 };
 
 export type FetchSingleSourceResult = {
+  /** G on 991a56f19 N-c: set when the YouTube quota ledger refused the request (results is then empty). */
+  quotaRefused?: string;
   results: Array<{
     source: ExternalApiSource;
     payload: any;

@@ -5,6 +5,7 @@ import { buildCacheKey, getCacheStats, getCachedResponse, setCachedResponse } fr
 import { normalizeExternalTrends } from '../../../backend/services/trendNormalizationService';
 import { resolveUserContext } from '../../../backend/services/userContextService';
 import { Role } from '../../../backend/services/rbacService';
+import { youtubeQuotaRefusalBody } from '../../../backend/services/youtube/youtubeQuotaLedger';
 import { withRBAC } from '../../../backend/middleware/withRBAC';
 import { assertTestableEnvVarName } from '../../../backend/services/externalApi/testEnvAllowlist';
 
@@ -211,6 +212,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       },
     });
   } catch (error: any) {
+    // G on 991a56f19 N-c: a YouTube quota-ledger refusal (no request made) is a typed 429, not a failed test.
+    const refused = youtubeQuotaRefusalBody(error);
+    if (refused) return res.status(429).json(refused);
     return res.status(500).json({
       error: 'Failed to test API',
       detail: normalizeError(error),

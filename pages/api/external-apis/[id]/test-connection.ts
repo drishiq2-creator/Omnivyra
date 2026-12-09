@@ -123,6 +123,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (result.code === PLATFORM_SOURCE_SUPER_ADMIN_ONLY) {
       return res.status(403).json({ error: 'FORBIDDEN_ROLE', code: result.code, message: result.message });
     }
+    // G on 991a56f19 N-c: the YouTube quota ledger refused (no request made, nothing recorded): a typed 429.
+    if (result.code === 'YOUTUBE_QUOTA_REFUSED') return res.status(429).json(result);
     return res.status(200).json(result);
   } catch (err: any) {
     const message = redactDiagnosticMessage(err?.message ?? 'Test failed');

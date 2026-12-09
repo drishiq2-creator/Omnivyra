@@ -221,6 +221,11 @@ export async function testApiConnection(input: {
     return result;
   } catch (error: any) {
     const latencyMs = Date.now() - start;
+    // G on 991a56f19 N-c: a YouTube quota-ledger refusal made no request: reported as such, and NOT persisted as a
+    // failed test (that would penalise the source's health for a request that never happened).
+    if (error?.name === 'YouTubeQuotaRefusedError') {
+      return { success: false, status: 0, message: String(error.message), latency_ms: latencyMs, code: 'YOUTUBE_QUOTA_REFUSED' };
+    }
     const msg =
       error?.name === 'AbortError'
         ? 'Request timed out'

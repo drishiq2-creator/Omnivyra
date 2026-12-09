@@ -38,10 +38,19 @@ let sources: Row[] = [];
 let sourcesByUser: Record<string, Row[]> | null = null;
 jest.mock('../../services/externalApi/userAccess', () => ({
   getExternalApiSourcesForUser: jest.fn(async (_c: string, userId: string | null) => (sourcesByUser && userId && sourcesByUser[userId]) || sources),
+  getExternalApiSourceById: jest.fn(async (id: string) => sources.find((s) => s.id === id) ?? null),
 }));
+jest.mock('../../services/intelligenceQueryBuilder', () => ({
+  expand: jest.fn(async () => ({ runtimeValues: {}, queryParams: {}, queryHash: 'h' })),
+}));
+/** G on 991a56f19 N-c: the account loop's ledger refusal (no request was made). */
+let loopRefusal: string | null = null;
 jest.mock('../../services/externalApi/execution', () => ({
   ...jest.requireActual('../../services/externalApi/execution'),
   executeWithAccountLoop: jest.fn(async (input: Row) => {
+    if (loopRefusal) {
+      return { success: false, payload: null, accountId: null, exhausted: false, clientError: false, missingEnv: [], health: null, healthScore: null, quotaRefused: loopRefusal };
+    }
     const built = input.buildRequestFn(null, null);
     providerCalls.push({ source: input.source.name, url: built.details?.url ?? '' });
     return { success: true, payload: { items: [{ topic: 'growth' }] }, accountId: null, exhausted: false, clientError: false, missingEnv: [], health: null, healthScore: 1 };
@@ -55,7 +64,7 @@ const NEWS_SOURCE = { id: 'news-1', name: 'News', base_url: 'https://api.example
 const SIX_HOURS = 6 * 3600 * 1000;
 
 beforeEach(() => {
-  store.clear(); providerCalls.length = 0; profile = { industry: 'saas' }; sourcesByUser = null;
+  store.clear(); providerCalls.length = 0; profile = { industry: 'saas' }; sourcesByUser = null; loopRefusal = null;
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   (require('../../services/externalApiHealthService').updateApiHealth as jest.Mock).mockClear();
@@ -163,5 +172,41 @@ describe('G on 991a56f19 B1: the key hashes the EFFECTIVE request (per-user over
     await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
     expect([...store.keys()].join('|')).not.toContain('SECRET-KEY-VALUE-123');
     delete process.env.YT_TEST_KEY;
+  });
+});
+
+describe('G on 991a56f19 N-c: a quota refusal is reported as "quota refused", never as "no data"', () => {
+  it('CRITICAL fetchExternalTrends: the refused source is a result with quota_refused (payload null), nothing cached', async () => {
+    sources = [YT_SOURCE];
+    loopRefusal = 'quota_exhausted';
+    const out = await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+    expect(out.results).toEqual([expect.objectContaining({ payload: null, cache_hit: false, quota_refused: 'quota_exhausted' })]);
+    expect(out.results[0].source.id).toBe('yt-1');
+    expect(store.size).toBe(0);
+  });
+  it('CRITICAL fetchTrendsFromApis: the caller learns which source was refused and why', async () => {
+    sources = [YT_SOURCE, NEWS_SOURCE];
+    const { executeWithAccountLoop } = require('../../services/externalApi/execution');
+    (executeWithAccountLoop as jest.Mock).mockImplementationOnce(async () => ({
+      success: false, payload: null, accountId: null, exhausted: false, clientError: false, missingEnv: [], health: null, healthScore: null, quotaRefused: 'quota',
+    }));
+    const quotaRefusals: Array<{ source_id: string; reason: string }> = [];
+    await fetchTrendsFromApis('co-1', 'US', 'tech', { userId: 'u-1', quotaRefusals });
+    expect(quotaRefusals).toEqual([expect.objectContaining({ source_id: 'yt-1', reason: 'quota' })]);
+  });
+  it('CRITICAL fetchSingleSourceWithQueryBuilder: no results AND quotaRefused (the poller can tell refused from empty)', async () => {
+    sources = [YT_SOURCE];
+    loopRefusal = 'quota_unknown';
+    const { fetchSingleSourceWithQueryBuilder } = require('../../services/externalApi/singleSourceFetcher');
+    const out = await fetchSingleSourceWithQueryBuilder('yt-1', 'co-1');
+    expect(out).toMatchObject({ results: [], quotaRefused: 'quota_unknown' });
+  });
+  it('CONTROL: an admitted source reports no refusal', async () => {
+    sources = [YT_SOURCE];
+    const quotaRefusals: unknown[] = [];
+    const out = await fetchExternalTrends('co-1', 'US', 'tech', { userId: 'u-1' });
+    await fetchTrendsFromApis('co-1', 'US', 'tech', { userId: 'u-9', quotaRefusals } as never);
+    expect(out.results[0].quota_refused).toBeUndefined();
+    expect(quotaRefusals).toEqual([]);
   });
 });

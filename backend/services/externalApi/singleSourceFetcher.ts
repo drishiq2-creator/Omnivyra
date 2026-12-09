@@ -152,7 +152,8 @@ export async function fetchSingleSourceWithQueryBuilder(
     recordHealth: true,
   });
 
-  if (!loopResult.success) return { results: [] };
+  // G on 991a56f19 N-c: a ledger refusal is reported (the poller says "quota refused", not "no data").
+  if (!loopResult.success) return loopResult.quotaRefused ? { results: [], quotaRefused: loopResult.quotaRefused } : { results: [] };
 
   const payload = loopResult.payload;
   const itemsCount = Array.isArray(payload?.items) ? payload.items.length : 0;
@@ -280,7 +281,10 @@ export async function validateExternalApiSource(
       freshness_score: healthUpdate?.freshness_score ?? 1,
       reliability_score: healthUpdate?.reliability_score ?? 1,
     };
-  } catch {
+  } catch (error: any) {
+    // G on 991a56f19 N-c: a YouTube quota-ledger refusal made no request: no health penalty; the caller gets the
+    // typed refusal (the validate route answers 429 YOUTUBE_QUOTA_REFUSED).
+    if (error?.name === 'YouTubeQuotaRefusedError') throw error;
     await updateApiHealth({ apiId: source.id, success: false, latencyMs: 0 });
     return { freshness_score: 0, reliability_score: 0 };
   }

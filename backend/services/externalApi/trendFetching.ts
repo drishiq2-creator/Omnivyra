@@ -114,6 +114,11 @@ export async function fetchTrendsFromApis(
     userId?: string | null;
     selectedApiIds?: string[] | null;
     feature?: string | null;
+    /**
+     * G on 991a56f19 N-c: filled with every source the YouTube quota ledger refused (no request made), so a caller
+     * can say "quota refused" instead of "no data". The return type stays TrendSignal[] for existing callers.
+     */
+    quotaRefusals?: Array<{ source_id: string; source_name: string; reason: string }>;
   }
 ): Promise<TrendSignal[]> {
   const userId = options?.userId ?? null;
@@ -189,6 +194,8 @@ export async function fetchTrendsFromApis(
         health_score: loopResult.healthScore,
         cache_hit: false,
       });
+    } else if (loopResult.quotaRefused) {
+      options?.quotaRefusals?.push({ source_id: source.id, source_name: source.name, reason: loopResult.quotaRefused });
     }
   }
 
@@ -358,6 +365,16 @@ export async function fetchExternalTrends(
           health: loopResult.health ?? health ?? undefined,
           health_score: loopResult.healthScore,
           cache_hit: false,
+        });
+      } else if (loopResult.quotaRefused) {
+        // G on 991a56f19 N-c: reported as a refusal (no request made), not silently dropped as "no data".
+        results.push({
+          source,
+          payload: null,
+          health: loopResult.health ?? health ?? undefined,
+          health_score: loopResult.healthScore,
+          cache_hit: false,
+          quota_refused: loopResult.quotaRefused,
         });
       } else if (loopResult.missingEnv.length > 0) {
         results.push({
