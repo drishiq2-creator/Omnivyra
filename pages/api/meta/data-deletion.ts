@@ -13,7 +13,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  *   https://www.omnivyra.com/api/meta/data-deletion
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
+import { getMetaAppSecretForPrivacyCallback } from '../../../backend/auth/oauthCredentialResolver';
 import {
   parseMetaSignedRequest,
   deleteMetaUserData,
@@ -29,7 +29,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
   let secret: string | undefined;
   try {
-    secret = (await getOAuthCredentialsForPlatform('facebook'))?.client_secret || undefined;
+    secret = (await getMetaAppSecretForPrivacyCallback()) || undefined;
   } catch {
     console.error('[meta-data-deletion] app secret lookup failed');
     return res.status(503).json({ error: 'Temporarily unavailable' });

@@ -26,7 +26,11 @@ export type PlatformOAuthConfig = {
  * Returns null if platform not configured or disabled.
  */
 export async function getPlatformOAuthConfig(
-  platform: string
+  platform: string,
+  /** ONLY for the Meta privacy callbacks (deauthorize / data deletion): read the credentials of a DISABLED row
+   *  too (enabled stays false in the result). Owner 2026-12-09: privacy requests are honoured even when the
+   *  integration is disabled. Every other caller omits this and gets no credentials for a disabled platform. */
+  opts: { includeDisabledForPrivacyCallback?: boolean } = {},
 ): Promise<PlatformOAuthConfig | null> {
   const raw = platform.toLowerCase();
   // Meta (facebook app) covers facebook + instagram + whatsapp; Threads is derived from Instagram.
@@ -47,7 +51,8 @@ export async function getPlatformOAuthConfig(
   // when its secret was missing or failed to decrypt, and null means "not configured here", so
   // the resolver fell through to the env credentials: a platform a Super Admin switched off kept
   // connecting and refreshing. A disabled platform is now reported as disabled, with no credentials.
-  if ((data as { enabled?: boolean }).enabled === false) {
+  const disabled = (data as { enabled?: boolean }).enabled === false;
+  if (disabled && !opts.includeDisabledForPrivacyCallback) {
     return {
       platform: (data as { platform: string }).platform,
       client_id: '',

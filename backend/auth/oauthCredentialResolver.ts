@@ -62,6 +62,11 @@ export async function getOAuthCredentialsForPlatform(
   }
 
   // 2. Fallback to .env (migration / backward compatibility)
+  return envCredentialsFor(normalized);
+}
+
+/** The env fallback for one platform (shared by the normal and the privacy-callback resolvers). */
+function envCredentialsFor(normalized: string): OAuthCredentials | null {
   const envKeys = PLATFORM_ENV_MAP[normalized];
   if (envKeys) {
     const envCandidates = [envKeys.id];
@@ -93,4 +98,18 @@ export async function getOAuthCredentialsForPlatform(
   }
 
   return null;
+}
+
+/**
+ * The Meta app secret for the PRIVACY callbacks ONLY: /api/meta/deauthorize, /api/meta/data-deletion and
+ * /api/meta/data-deletion-status. Owner decision 2026-12-09 (confirmed to CT): Meta deauthorization and
+ * data-deletion requests are honoured even when the Facebook integration is DISABLED in Super Admin, so a
+ * disabled row's secret is still used here to verify the signed_request (and the env fallback still applies).
+ * Disabling stops new connections and execution (getOAuthCredentialsForPlatform returns null); it must not
+ * stop a person's legitimate privacy request. No other caller may use this.
+ */
+export async function getMetaAppSecretForPrivacyCallback(): Promise<string | null> {
+  const config = await getPlatformOAuthConfig('facebook', { includeDisabledForPrivacyCallback: true });
+  if (config?.client_secret) return config.client_secret;
+  return envCredentialsFor('facebook')?.client_secret || null;
 }

@@ -44,6 +44,11 @@ jest.mock('../../auth/oauthCredentialResolver', () => ({
     if (mockLookupThrows) throw new Error('read failed');
     return mockSecret ? { client_id: 'cid', client_secret: mockSecret, source: 'test' } : null;
   }),
+  // 2026-12-09: the privacy callbacks resolve the secret through this (works for a DISABLED row too).
+  getMetaAppSecretForPrivacyCallback: jest.fn(async () => {
+    if (mockLookupThrows) throw new Error('read failed');
+    return mockSecret;
+  }),
 }));
 
 import {

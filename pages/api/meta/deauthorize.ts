@@ -12,7 +12,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  *   https://www.omnivyra.com/api/meta/deauthorize
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
+import { getMetaAppSecretForPrivacyCallback } from '../../../backend/auth/oauthCredentialResolver';
 import { parseMetaSignedRequest, deauthorizeMetaUser, metaUserRef } from '../../../backend/services/metaUserDataService';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -22,7 +22,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
   let secret: string | undefined;
   try {
-    secret = (await getOAuthCredentialsForPlatform('facebook'))?.client_secret || undefined;
+    secret = (await getMetaAppSecretForPrivacyCallback()) || undefined;
   } catch {
     console.error('[meta-deauthorize] app secret lookup failed');
     return res.status(503).json({ error: 'Temporarily unavailable' });

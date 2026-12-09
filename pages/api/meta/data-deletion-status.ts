@@ -6,7 +6,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
  * Anything else is reported as not recognised. Shows no personal data.
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
+import { getMetaAppSecretForPrivacyCallback } from '../../../backend/auth/oauthCredentialResolver';
 import { verifyDeletionConfirmationCode } from '../../../backend/services/metaUserDataService';
 
 function page(title: string, body: string): string {
@@ -22,7 +22,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
   let secret: string | undefined;
   try {
-    secret = (await getOAuthCredentialsForPlatform('facebook'))?.client_secret || undefined;
+    secret = (await getMetaAppSecretForPrivacyCallback()) || undefined;
   } catch {
     secret = undefined;
   }

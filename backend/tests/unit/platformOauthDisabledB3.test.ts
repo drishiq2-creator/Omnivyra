@@ -72,3 +72,62 @@ describe('B-3: a disabled platform has no credentials on any path', () => {
     expect(src).not.toMatch(/(config|process\.env)\.[A-Z_]*(CLIENT|APP)_(ID|SECRET)/);
   });
 });
+
+// Owner decision 2026-12-09 (confirmed to CT): Meta deauthorize / data-deletion requests are honoured even when
+// Facebook is DISABLED. Only the privacy-callback resolver reads a disabled row's secret; nothing else does.
+import { getMetaAppSecretForPrivacyCallback } from '../../auth/oauthCredentialResolver';
+
+describe('privacy callbacks: a disabled Facebook row still verifies Meta privacy requests', () => {
+  const fb = { platform: 'facebook', oauth_authorize_url: null, oauth_token_url: null, oauth_scopes: [] };
+
+  it('CRITICAL: disabled row with stored credentials -> the privacy resolver returns ITS secret', async () => {
+    row = { ...fb, enabled: false, oauth_client_id_encrypted: 'enc:db-fid', oauth_client_secret_encrypted: 'enc:db-fsec' };
+    expect(await getMetaAppSecretForPrivacyCallback()).toBe('db-fsec');
+  });
+
+  it('CRITICAL: ...while every other caller still gets NO credentials for the disabled row (B-3 intact)', async () => {
+    row = { ...fb, enabled: false, oauth_client_id_encrypted: 'enc:db-fid', oauth_client_secret_encrypted: 'enc:db-fsec' };
+    expect(await getOAuthCredentialsForPlatform('facebook')).toBeNull();
+    expect(await getOAuthCredentialsForPlatform('instagram')).toBeNull();
+  });
+
+  it('disabled row with no stored secret -> the env Meta secret still verifies privacy requests', async () => {
+    row = { ...fb, enabled: false, oauth_client_id_encrypted: null, oauth_client_secret_encrypted: null };
+    expect(await getMetaAppSecretForPrivacyCallback()).toBe('env-fsec');
+  });
+
+  it('CONTROL: enabled row -> same secret as the normal resolver', async () => {
+    row = { ...fb, enabled: true, oauth_client_id_encrypted: 'enc:db-fid', oauth_client_secret_encrypted: 'enc:db-fsec' };
+    expect(await getMetaAppSecretForPrivacyCallback()).toBe('db-fsec');
+    expect((await getOAuthCredentialsForPlatform('facebook'))?.client_secret).toBe('db-fsec');
+  });
+
+  it('the three Meta privacy routes use the privacy resolver, and only they do', () => {
+    const root = path.join(__dirname, '../../..');
+    for (const r of ['pages/api/meta/deauthorize.ts', 'pages/api/meta/data-deletion.ts', 'pages/api/meta/data-deletion-status.ts']) {
+      const src = fs.readFileSync(path.join(root, r), 'utf8');
+      expect(src).toMatch(/getMetaAppSecretForPrivacyCallback\(\)/);
+      expect(src).not.toMatch(/getOAuthCredentialsForPlatform/);
+    }
+  });
+
+  it('no OTHER file calls the privacy resolver or passes includeDisabledForPrivacyCallback', () => {
+    const root = path.join(__dirname, '../../..');
+    const allowed = new Set([
+      'pages/api/meta/deauthorize.ts', 'pages/api/meta/data-deletion.ts', 'pages/api/meta/data-deletion-status.ts',
+      'backend/auth/oauthCredentialResolver.ts', 'backend/services/platformOauthConfigService.ts',
+    ]);
+    const offenders: string[] = [];
+    const walk = (dir: string): void => {
+      for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+        const rel = `${dir}/${e.name}`;
+        if (e.isDirectory()) { if (e.name !== 'node_modules' && e.name !== 'tests') walk(rel); continue; }
+        if (!/\.(ts|tsx)$/.test(e.name) || allowed.has(rel)) continue;
+        const src = fs.readFileSync(path.join(root, rel), 'utf8');
+        if (/getMetaAppSecretForPrivacyCallback|includeDisabledForPrivacyCallback/.test(src)) offenders.push(rel);
+      }
+    };
+    for (const d of ['pages', 'backend', 'lib']) walk(d);
+    expect(offenders).toEqual([]);
+  });
+});
