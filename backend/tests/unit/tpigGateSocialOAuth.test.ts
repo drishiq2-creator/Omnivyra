@@ -95,7 +95,7 @@ const YT = 'openid email profile https://www.googleapis.com/auth/youtube https:/
 const CASES: Case[] = [
   // ── 1. social OAuth starts (before the provider redirect) ──
   { name: 'start linkedin', mod: 'auth/linkedin', kind: 'start', providers: ['social:linkedin'], query: CO, url: 'https://www.linkedin.com/oauth/v2/authorization?', scope: 'openid profile email w_member_social' },
-  { name: 'start x', mod: 'auth/x', kind: 'start', providers: ['social:x'], query: CO, url: 'https://twitter.com/i/oauth2/authorize?', scope: 'tweet.read tweet.write media.write users.read like.read like.write follows.write dm.read dm.write offline.access' },
+  { name: 'start x', mod: 'auth/x', kind: 'start', providers: ['social:x'], query: CO, url: 'https://twitter.com/i/oauth2/authorize?', scope: 'tweet.read tweet.write media.write users.read like.write follows.write dm.read dm.write offline.access' },
   { name: 'start youtube', mod: 'auth/youtube', kind: 'start', providers: ['social:youtube'], query: CO, url: 'https://accounts.google.com/o/oauth2/v2/auth?', scope: YT },
   { name: 'start instagram (+threads)', mod: 'auth/instagram', kind: 'start', providers: ['social:instagram', 'social:threads'], query: CO, url: 'https://www.facebook.com/v22.0/dialog/oauth?', scope: 'pages_show_list,pages_read_engagement,instagram_basic,instagram_manage_comments,instagram_manage_insights,instagram_content_publish,business_management' }, // G-07 (2026-12-08): + instagram_manage_comments
   { name: 'start facebook', mod: 'auth/facebook/index', kind: 'start', providers: ['social:facebook'], query: CO, url: 'https://www.facebook.com/v22.0/dialog/oauth?', scope: FB },
@@ -112,7 +112,7 @@ const CASES: Case[] = [
   { name: 'callback spotify', mod: 'auth/spotify/callback', kind: 'callback', providers: ['social:spotify'] },
   // ── 2. community-ai connectors: starts ──
   { name: 'connector start linkedin', mod: 'community-ai/connectors/linkedin/auth', kind: 'start', providers: ['community:linkedin', 'social:linkedin'], query: TQ, url: 'https://www.linkedin.com/oauth/v2/authorization?', scope: 'openid profile email w_member_social' },
-  { name: 'connector start x', mod: 'community-ai/connectors/x/auth', kind: 'start', providers: ['community:x', 'social:x'], query: TQ, url: 'https://twitter.com/i/oauth2/authorize?', scope: 'tweet.read tweet.write media.write users.read like.read like.write follows.write dm.read dm.write offline.access' }, // X-2 (2026-12-08): + media.write
+  { name: 'connector start x', mod: 'community-ai/connectors/x/auth', kind: 'start', providers: ['community:x', 'social:x'], query: TQ, url: 'https://twitter.com/i/oauth2/authorize?', scope: 'tweet.read tweet.write media.write users.read like.write follows.write dm.read dm.write offline.access' }, // X-2 (2026-12-08): + media.write
   { name: 'connector start youtube', mod: 'community-ai/connectors/youtube/auth', kind: 'start', providers: ['community:youtube', 'social:youtube'], query: TQ, url: 'https://accounts.google.com/o/oauth2/v2/auth?', scope: YT },
   { name: 'connector start reddit', mod: 'community-ai/connectors/reddit/auth', kind: 'start', providers: ['community:reddit', 'social:reddit'], query: TQ, url: 'https://www.reddit.com/api/v1/authorize?', scope: 'identity read submit vote subscribe' },
   { name: 'connector start meta', mod: 'community-ai/connectors/meta/auth', kind: 'start', providers: ['community:meta', 'social:facebook'], query: TQ, url: 'https://www.facebook.com/v22.0/dialog/oauth?', scope: FB },

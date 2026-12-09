@@ -46,7 +46,9 @@ const ID_RE = /^[0-9]{1,32}$/;
 
 function kindOfEventType(eventType: unknown): XTriggerKind | null {
   const t = String(eventType ?? '').toLowerCase();
-  if (t === 'dm.received' || t === 'dm.sent' || t === 'chat.received' || t === 'chat.sent') return 'dm';
+  // G (c) N-1: only RECEIVED DMs trigger a (billed) read. Our own sent DMs (dm.sent / chat.sent) are not new
+  // engagement; they are picked up by the next received-DM read or the poll.
+  if (t === 'dm.received' || t === 'chat.received') return 'dm';
   if (t === 'post.mention.create') return 'mention';
   return null;
 }
@@ -69,7 +71,12 @@ export function extractXWebhookTriggers(payload: unknown): { triggers: XTrigger[
   const items: any[] = Array.isArray(p.data) ? p.data : p.data && typeof p.data === 'object' ? [p.data] : [];
   for (const item of items) add(item?.filter?.user_id ?? item?.for_user_id, kindOfEventType(item?.event_type));
   if (p.for_user_id !== undefined) {
-    if (Array.isArray(p.direct_message_events) && p.direct_message_events.length) add(p.for_user_id, 'dm');
+    // N-1: a batch made only of DMs the account itself SENT (message_create.sender_id = for_user_id) triggers no
+    // read; an event without a readable sender still triggers (never lose a received DM).
+    const forUser = String(p.for_user_id);
+    const received = Array.isArray(p.direct_message_events)
+      && p.direct_message_events.some((e: any) => String(e?.message_create?.sender_id ?? '') !== forUser);
+    if (received) add(p.for_user_id, 'dm');
     if (Array.isArray(p.tweet_create_events) && p.tweet_create_events.length) add(p.for_user_id, 'mention');
   }
   if (out.size === 0 && items.length === 0 && p.for_user_id === undefined) ignored += 1;

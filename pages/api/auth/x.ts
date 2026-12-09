@@ -23,10 +23,10 @@ function getXRedirectBase(req: NextApiRequest) {
 }
 
 /** The scopes this route requests (also the scopes the TPIG gate checks against the accepted agreement). */
-// 2026-12-08 (X closure): + like.read (who liked our posts), dm.read / dm.write (Engagement Command Center
-// conversations; DMs are sent only into an existing conversation). The app permission is
+// 2026-12-08 (X closure): + dm.read / dm.write (Engagement Command Center conversations; DMs are sent only
+// into an existing conversation). G (c) N-6: like.read is NOT requested (no flow reads like lists). The app permission is
 // "Read, Write and Direct Messages". Existing accounts get these on their next reconnect.
-const X_SCOPES: readonly string[] = ['tweet.read', 'tweet.write', 'media.write', 'users.read', 'like.read', 'like.write', 'follows.write', 'dm.read', 'dm.write', 'offline.access'];
+const X_SCOPES: readonly string[] = ['tweet.read', 'tweet.write', 'media.write', 'users.read', 'like.write', 'follows.write', 'dm.read', 'dm.write', 'offline.access'];
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {

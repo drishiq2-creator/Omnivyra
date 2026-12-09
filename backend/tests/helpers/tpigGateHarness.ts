@@ -19,7 +19,7 @@ export const USER = '33333333-3333-4333-8333-333333333333';
 /** Every scope any wired entry point requests (an acceptance that covers them all). */
 export const ALL_REQUESTED_SCOPES: readonly string[] = [
   'openid', 'profile', 'email', 'w_member_social',
-  'tweet.read', 'tweet.write', 'media.write', 'users.read', 'like.read', 'like.write', 'follows.write', 'dm.read', 'dm.write', 'offline.access',
+  'tweet.read', 'tweet.write', 'media.write', 'users.read', 'like.write', 'follows.write', 'dm.read', 'dm.write', 'offline.access',
   'https://www.googleapis.com/auth/youtube', 'https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.force-ssl',
   'pages_show_list', 'pages_read_engagement', 'pages_manage_posts', 'pages_manage_engagement', 'business_management', 'public_profile',
   'instagram_basic', 'instagram_manage_insights', 'instagram_content_publish', 'instagram_manage_comments',

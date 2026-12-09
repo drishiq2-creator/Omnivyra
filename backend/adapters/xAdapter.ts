@@ -163,6 +163,18 @@ export async function publishToX(
       } catch (mediaError: any) {
         const detail = mediaError?.response?.data || mediaError?.message || 'unknown error';
         console.warn('⚠️ X media upload failed — refusing to post text-only:', detail);
+        // G (c) N-9: a 402 during the upload is the Pay-Per-Use billing state (credits exhausted / spend cap),
+        // not a transient upload failure: the same NOT-retryable refusal as a 402 on the post itself.
+        if (mediaError?.response?.status === 402) {
+          return {
+            success: false,
+            error: {
+              code: 'X_CREDITS_EXHAUSTED',
+              message: 'X refused the media upload: the X API credits are exhausted or the spending cap is reached. Top up credits in the X Developer Console. Nothing was published.',
+              retryable: false,
+            },
+          };
+        }
         return {
           success: false,
           error: {

@@ -7,6 +7,19 @@ type Row = Record<string, any>;
 const mockAccounts: Row[] = [];
 let mockCursor: Record<string, string | null> = {};
 let mockCursorReadFails = false;
+const mockCursorNots: string[] = [];
+/** In-memory stand-in for the shared Redis DM-poll slot (SET NX PX). */
+const mockRedisKeys = new Map<string, number>();
+let mockRedisDown = false;
+jest.mock('../../../lib/redis/canonicalClient', () => ({
+  getStandaloneRedis: async () => {
+    if (mockRedisDown) throw new Error('redis down');
+    return { set: async (k: string, _v: string, _px: string, ttl: number, nx: string) => {
+      if (nx !== 'NX' || mockRedisKeys.has(k)) return null;
+      mockRedisKeys.set(k, ttl); return 'OK';
+    } };
+  },
+}), { virtual: true });
 const mockUpdates: Array<{ table: string; patch: Row; id?: unknown }> = [];
 let mockThreadRow: Row | null = null;
 /** Stored DM rows the send gate reads (thread th1). Filters are EVALUATED (eq + not is null + not in). */
@@ -44,6 +57,7 @@ function chain(table: string) {
       else if (table === 'engagement_messages') {
         if (mockCursorReadFails) r = { data: null, error: { message: 'read failed' } };
         else {
+          mockCursorNots.push(...q.nots.map(([k, op, v]: [string, string, unknown]) => `${k} ${op} ${String(v)}`));
           const key = `${q.filters.message_type}|${q.filters['raw_payload->>x_account_id']}|${q.filters['raw_payload->>x_org_id']}`;
           r = { data: mockCursor[key] ? [{ platform_message_id: mockCursor[key] }] : [], error: null };
         }
@@ -99,7 +113,8 @@ function xFetch(routes: Record<string, { status?: number; body?: unknown }>) {
 beforeEach(() => {
   process.env = { ...saved };
   mockAccounts.splice(0, mockAccounts.length, ACC_A, ACC_B);
-  mockCursor = {}; mockCursorReadFails = false; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
+  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockRedisKeys.clear(); mockRedisDown = false;
+  process.env.X_WEBHOOK_INGEST_ENABLED = 'true'; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
   mockThreadRow = null; mockDmRows = []; mockThreadReadFails = false;
   mockTenantStatus = 'completed'; mockRunJob.mockClear();
   calls = [];
@@ -421,5 +436,85 @@ describe('TPIG: X ingestion is a gated use of the tenant integration', () => {
     expect(mockTpigCalls.map((c) => c.organizationId).sort()).toEqual(['co-a', 'co-b']);
     expect(mockTpigCalls.every((c) => c.providerKey === 'social:x')).toBe(true);
     expect(s.mentions).toBe(1);
+  });
+});
+
+// ── G pass (c) non-blocking (2026-12-09) ──
+describe('G (c) N-1 / N-2: webhook-triggered ingest is switched and keyed per attempt', () => {
+  const dm = { data: [{ id: '902', text: 'hi', sender_id: '777', dm_conversation_id: '777-1001', created_at: '2026-12-08T10:02:00Z' }], includes: { users: [] } };
+  beforeEach(() => { mockAccountRow = { ...ACC_A, platform: 'x', is_active: true }; });
+
+  it('CRITICAL (N-1, money): X_WEBHOOK_INGEST_ENABLED unset -> no account read, no X call', async () => {
+    delete process.env.X_WEBHOOK_INGEST_ENABLED;
+    const f = xFetch({ '/dm_events': { body: dm } });
+    const r = await ingestXForTriggeredAccount('sa-a', ['dm'], f as any, { jobId: 'xwh-1', attempt: 1 });
+    expect(r.skipped).toBe('webhook_ingest_disabled');
+    expect(f).not.toHaveBeenCalled();
+    expect(mockRunJob).not.toHaveBeenCalled();
+  });
+  it('N-1: only the strict value "true" switches it on', async () => {
+    process.env.X_WEBHOOK_INGEST_ENABLED = 'yes';
+    expect((await ingestXForTriggeredAccount('sa-a', ['dm'], xFetch({}) as any)).skipped).toBe('webhook_ingest_disabled');
+  });
+  it('CRITICAL (N-2): each BullMQ attempt has its OWN idempotency key (a retry is never skipped by the failed attempt\'s DLQ entry)', async () => {
+    const f = xFetch({ '/dm_events': { body: dm } });
+    await ingestXForTriggeredAccount('sa-a', ['dm'], f as any, { jobId: 'xwh-abc', attempt: 1 });
+    await ingestXForTriggeredAccount('sa-a', ['dm'], f as any, { jobId: 'xwh-abc', attempt: 2 });
+    const keys = mockRunJob.mock.calls.map((c) => c[0].idempotencyKey);
+    expect(keys).toEqual([
+      'queue:x-engagement-ingest:co-a:sa-a:trigger:xwh-abc:a1',
+      'queue:x-engagement-ingest:co-a:sa-a:trigger:xwh-abc:a2',
+    ]);
+    expect(mockRunJob.mock.calls.map((c) => c[0].attempt)).toEqual([1, 2]);
+  });
+  it('N-2: the processor passes the job id and attempt (attemptsMade + 1)', async () => {
+    const { processEngagementPollingQueueJob } = require('../../queue/jobProcessors/engagementWebhookIngestProcessor');
+    const spy = jest.spyOn(require('../../services/engagement/xEngagementIngestion'), 'ingestXForTriggeredAccount').mockResolvedValue({ mentions: 0, dms: 0, skipped: null, stopped: null });
+    await processEngagementPollingQueueJob({ id: 'xwh-9', name: 'x-webhook-ingest', attemptsMade: 2, data: { source: 'x-webhook', socialAccountId: '11111111-1111-4111-8111-111111111111', kinds: ['dm'] } });
+    expect(spy).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111', ['dm'], undefined, { jobId: 'xwh-9', attempt: 3 });
+    spy.mockRestore();
+  });
+});
+
+describe('G (c) N-1: only RECEIVED DMs trigger a read', () => {
+  const { extractXWebhookTriggers } = require('../../services/xWebhook');
+  it('X Activity API: dm.sent / chat.sent trigger nothing; dm.received does', () => {
+    expect(extractXWebhookTriggers({ data: { event_type: 'dm.sent', filter: { user_id: '5' } } }).triggers).toEqual([]);
+    expect(extractXWebhookTriggers({ data: { event_type: 'chat.sent', filter: { user_id: '5' } } }).triggers).toEqual([]);
+    expect(extractXWebhookTriggers({ data: { event_type: 'dm.received', filter: { user_id: '5' } } }).triggers).toEqual([{ xUserId: '5', kind: 'dm' }]);
+  });
+  it('Account Activity: a batch of only our own sent DMs triggers nothing; one received DM triggers', () => {
+    const own = { type: 'message_create', message_create: { sender_id: '5', target: { recipient_id: '9' } } };
+    const theirs = { type: 'message_create', message_create: { sender_id: '9', target: { recipient_id: '5' } } };
+    expect(extractXWebhookTriggers({ for_user_id: '5', direct_message_events: [own] }).triggers).toEqual([]);
+    expect(extractXWebhookTriggers({ for_user_id: '5', direct_message_events: [own, theirs] }).triggers).toEqual([{ xUserId: '5', kind: 'dm' }]);
+  });
+});
+
+describe('G (c) N-5: the since_id cursor never takes a row without a timestamp', () => {
+  it('the cursor read excludes NULL platform_created_at (DESC puts NULLs first)', async () => {
+    process.env.X_MENTIONS_INGEST_ENABLED = 'true';
+    mockAccounts.splice(0, mockAccounts.length, ACC_A);
+    await ingestXEngagement({ fetchImpl: xFetch({ '/mentions': { body: { data: [] } } }) as any });
+    expect(mockCursorNots).toContain('platform_created_at is null');
+  });
+});
+
+describe('G (c) N-10: one DM poll per interval across ALL processes', () => {
+  beforeEach(() => { process.env.X_DM_INGEST_ENABLED = 'true'; mockAccounts.splice(0, mockAccounts.length, ACC_A); });
+  it('CRITICAL: a second process (fresh in-process timestamp) does not poll while the shared slot is held', async () => {
+    const f = xFetch({ '/dm_events': { body: { data: [] } } });
+    await ingestXEngagement({ fetchImpl: f as any, now: () => 50_000_000 });
+    __resetXIngestThrottle(); // another worker / a restart: its own timestamp is 0
+    await ingestXEngagement({ fetchImpl: f as any, now: () => 50_000_000 + 1_000 });
+    expect(calls.filter((u) => u.includes('/dm_events'))).toHaveLength(1);
+    expect([...mockRedisKeys.entries()]).toEqual([['omnivyra:x-engagement:dm-poll-slot', 60 * 60 * 1000]]);
+  });
+  it('CRITICAL: Redis unavailable -> no DM poll (never an unthrottled billed read)', async () => {
+    mockRedisDown = true;
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = xFetch({ '/dm_events': { body: { data: [] } } });
+    await ingestXEngagement({ fetchImpl: f as any, now: () => 70_000_000 });
+    expect(calls.filter((u) => u.includes('/dm_events'))).toHaveLength(0);
   });
 });

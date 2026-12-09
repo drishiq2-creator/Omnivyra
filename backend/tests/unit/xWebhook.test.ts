@@ -186,7 +186,8 @@ describe('trigger extraction (tolerant of documented shapes)', () => {
 describe('worker dispatch', () => {
   it('x-webhook-ingest runs the targeted ingest for that account only', async () => {
     await processEngagementPollingQueueJob({ id: 'xwh-1', name: 'x-webhook-ingest', data: { socialAccountId: ACC, kinds: ['dm', 'mention', 'bogus'] } });
-    expect(mockTriggered).toHaveBeenCalledWith(ACC, ['dm', 'mention']);
+    // G (c) N-2: plus the job id and attempt (no attemptsMade on the job = first attempt).
+    expect(mockTriggered).toHaveBeenCalledWith(ACC, ['dm', 'mention'], undefined, { jobId: 'xwh-1', attempt: 1 });
   });
   it('malformed x-webhook-ingest data does nothing', async () => {
     await processEngagementPollingQueueJob({ id: 'x', name: 'x-webhook-ingest', data: { socialAccountId: 'not-a-uuid', kinds: ['dm'] } });

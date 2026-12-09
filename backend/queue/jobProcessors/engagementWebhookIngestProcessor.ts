@@ -37,7 +37,7 @@ export type WebhookIngestResult = {
   skipped_not_eligible: number;
 };
 
-type QueueJobLike = { id?: string | null; name?: string; data?: unknown };
+type QueueJobLike = { id?: string | null; name?: string; data?: unknown; attemptsMade?: number };
 
 /** Valid post ids from a webhook job's data, or null when the data is not ours. */
 export function readWebhookIngestPostIds(data: unknown): string[] | null {
@@ -65,7 +65,11 @@ export async function processEngagementPollingQueueJob(job: QueueJobLike | undef
       return null;
     }
     const { ingestXForTriggeredAccount } = await import('../../services/engagement/xEngagementIngestion');
-    const result = await ingestXForTriggeredAccount(x.socialAccountId, x.kinds);
+    // G (c) N-2: the run is keyed on THIS job + attempt (BullMQ attemptsMade counts finished attempts).
+    const result = await ingestXForTriggeredAccount(x.socialAccountId, x.kinds, undefined, {
+      jobId: job.id ?? null,
+      attempt: (typeof job.attemptsMade === 'number' ? job.attemptsMade : 0) + 1,
+    });
     console.log('[engagementWebhookIngest] x', { jobId: job.id ?? null, ...result });
     return result;
   }

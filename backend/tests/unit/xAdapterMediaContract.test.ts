@@ -148,6 +148,12 @@ describe('X closure (2026-12-08): billing and permission refusals are not "retry
     const r = await load().publishToX(TEXT_POST, ACCOUNT, TOKEN);
     expect(r.error).toMatchObject({ code: 'TWITTER_FORBIDDEN', retryable: false });
   });
+  it('G (c) N-9: HTTP 402 during the MEDIA UPLOAD → X_CREDITS_EXHAUSTED, not retryable; nothing published', async () => {
+    mockUploadXMedia.mockRejectedValueOnce({ response: { status: 402, data: { type: 'https://api.x.com/2/problems/credits-depleted' } }, message: 'Request failed with status code 402' });
+    const r = await load().publishToX(POST, ACCOUNT, TOKEN);
+    expect(r.error).toMatchObject({ code: 'X_CREDITS_EXHAUSTED', retryable: false });
+    expect(mockPost).not.toHaveBeenCalled();
+  });
   it('CONTROL: a 500 stays a retryable API error', async () => {
     mockPost.mockRejectedValueOnce({ response: { status: 500, data: {} } });
     const r = await load().publishToX(TEXT_POST, ACCOUNT, TOKEN);

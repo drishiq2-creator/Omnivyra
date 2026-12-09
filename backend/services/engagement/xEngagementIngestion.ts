@@ -16,8 +16,11 @@
  *   X_MENTIONS_INGEST_ENABLED=true  — GET /2/users/:id/mentions with since_id (only
  *     NEW mentions are returned); a first run reads at most X_FIRST_RUN_MENTIONS.
  *   X_DM_INGEST_ENABLED=true        — GET /2/dm_events (no since_id exists), at most
- *     X_DM_PAGE_SIZE events, at most once per X_DM_POLL_INTERVAL_MS per process.
- * Webhook delivery (when registered) is the cheaper real-time path; this is the
+ *     X_DM_PAGE_SIZE events, at most once per X_DM_POLL_INTERVAL_MS ACROSS ALL PROCESSES
+ *     (a shared Redis slot, G (c) N-10; Redis unavailable = no DM poll, never an extra billed read).
+ *   X_WEBHOOK_INGEST_ENABLED=true   — a webhook delivery triggers a small read for that account (G (c) N-1:
+ *     each triggered run bills up to X_DM_TRIGGER_PAGE_SIZE DM events, so it is OFF by default too).
+ * Webhook delivery (when registered and switched on) is the cheaper real-time path; polling is the
  * fallback and backfill.
  *
  * A read failure for the cursor skips the account (a missing cursor would trigger
@@ -45,6 +48,7 @@ export const X_DM_POLL_INTERVAL_MS = 60 * 60 * 1000;
 const on = (env: Record<string, string | undefined>, k: string) => String(env[k] ?? 'false').trim().toLowerCase() === 'true';
 export const xMentionsIngestEnabled = (env: Record<string, string | undefined> = process.env) => on(env, 'X_MENTIONS_INGEST_ENABLED');
 export const xDmIngestEnabled = (env: Record<string, string | undefined> = process.env) => on(env, 'X_DM_INGEST_ENABLED');
+export const xWebhookIngestEnabled = (env: Record<string, string | undefined> = process.env) => on(env, 'X_WEBHOOK_INGEST_ENABLED');
 
 /** Engagement thread id for a DM conversation (prefixed: a group DM id is numeric like a post id). */
 export const xDmThreadKey = (dmConversationId: string) => `dm:${dmConversationId}`;
@@ -102,7 +106,8 @@ export async function listXAccountsForIngestion(): Promise<XAccount[]> {
 async function accessTokenFor(account: XAccount): Promise<{ token: string } | { skip: string }> {
   // TPIG USE gate (CT G pre-check 2026-12-09): reading a tenant's X mentions/DMs is a USE of its integration,
   // gated like engagementIngestionService (company from the account's OWN row, never the caller). A refusal skips
-  // the account with the reason: no token read, no provider call, nothing written. Mode 'off' reads nothing.
+  // the account with the reason: no token read, no provider call, nothing written. In mode 'off' (the default) the
+  // gate itself reads nothing and allows the use (it is not a refusal).
   const tpigUse = await integrationUseDecision({ organizationId: account.company_id, providerKey: socialProviderKey('x') ?? '' });
   if (tpigUse.use === false) return { skip: tpigUse.reason };
   const t = await getToken(account.id);
@@ -126,6 +131,8 @@ async function newestIngestedId(account: XAccount, kind: 'mention' | 'dm'): Prom
     .eq('message_type', kind)
     .eq('raw_payload->>x_account_id', account.platform_user_id)
     .eq('raw_payload->>x_org_id', account.company_id)
+    // G (c) N-5: DESC puts NULLs first, so a row without a timestamp became since_id. Excluded.
+    .not('platform_created_at', 'is', null)
     .order('platform_created_at', { ascending: false })
     .limit(1);
   if (error) throw new Error('engagement_messages cursor read failed');
@@ -246,15 +253,20 @@ export type XTriggeredIngestResult = { mentions: number; dms: number; skipped: s
 
 /**
  * Webhook-triggered ingest for ONE account (x-webhook-ingest job). Re-reads the account
- * row: only an active, company-bound X account is read. Independent of the polling
- * switches (registering the webhook is the opt-in).
+ * row: only an active, company-bound X account is read. Behind its OWN switch
+ * X_WEBHOOK_INGEST_ENABLED (default off, G (c) N-1): every triggered run is billed.
+ *
+ * `trigger` names the BullMQ job + attempt: the run's idempotency key is per ATTEMPT (G (c) N-2). A per-minute key
+ * meant a retry within the minute found the failed attempt's DLQ entry and was skipped (the trigger was lost).
  */
 export async function ingestXForTriggeredAccount(
   socialAccountId: string,
   kinds: ReadonlyArray<'dm' | 'mention'>,
   fetchImpl: FetchLike = fetch,
+  trigger: { jobId?: string | null; attempt?: number | null } = {},
 ): Promise<XTriggeredIngestResult> {
   const out: XTriggeredIngestResult = { mentions: 0, dms: 0, skipped: null, stopped: null };
+  if (!xWebhookIngestEnabled()) { out.skipped = 'webhook_ingest_disabled'; return out; }
   const { data, error } = await supabase
     .from('social_accounts')
     .select('id, company_id, platform_user_id, platform, is_active, granted_scopes')
@@ -272,13 +284,16 @@ export async function ingestXForTriggeredAccount(
   const wantDms = kinds.includes('dm') && xMissingScopes(account.granted_scopes, X_DM_READ_SCOPES).length === 0;
   if (!wantMentions && !wantDms) { out.skipped = 'scope_not_granted'; return out; }
   try {
-    const guarded = await underTenantGuard(account, `trigger:${Math.floor(Date.now() / 60_000)}`, async () => {
+    const attempt = Number.isInteger(trigger.attempt) && (trigger.attempt as number) > 0 ? (trigger.attempt as number) : 1;
+    // No job id (direct call): a unique label, never one shared with an earlier failed run.
+    const runLabel = trigger.jobId ? `trigger:${trigger.jobId}:a${attempt}` : `trigger:direct:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+    const guarded = await underTenantGuard(account, runLabel, async () => {
       const t = await accessTokenFor(account);
       if ('skip' in t) return { skip: t.skip, mentions: 0, dms: 0 };
       const mentions = wantMentions ? await ingestXMentions(account, t.token, fetchImpl) : 0;
       const dms = wantDms ? await ingestXDirectMessages(account, t.token, fetchImpl, X_DM_TRIGGER_PAGE_SIZE) : 0;
       return { skip: null as string | null, mentions, dms };
-    });
+    }, attempt);
     if (guarded.ok === false && guarded.reason === 'pressure_rejected') {
       // The company's ingestion slot is busy: retry via BullMQ (a webhook trigger must not be lost).
       throw new Error('[xEngagementIngest] tenant ingestion busy; retry');
@@ -299,7 +314,7 @@ export async function ingestXForTriggeredAccount(
  * soft-deleted / suspended company is never written to. Shares the batch poll's
  * per-tenant concurrency key.
  */
-async function underTenantGuard<T>(account: XAccount, label: string, fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; reason: string }> {
+async function underTenantGuard<T>(account: XAccount, label: string, fn: () => Promise<T>, attempt?: number): Promise<{ ok: true; value: T } | { ok: false; reason: string }> {
   const outcome = await runJob(
     {
       jobName: 'queue:x-engagement-ingest',
@@ -308,6 +323,7 @@ async function underTenantGuard<T>(account: XAccount, label: string, fn: () => P
       principalKind: 'queue:engagement-polling',
       idempotencyKey: `queue:x-engagement-ingest:${account.company_id}:${account.id}:${label}`,
       retryOwner: 'external',
+      ...(attempt ? { attempt } : {}),
       concurrency: { key: `tenant:${account.company_id}:queue:engagement-polling`, max: 1, maxPerSecond: 10, maxRetriesPerMinute: 12 },
     } as any,
     fn,
@@ -321,15 +337,36 @@ let lastDmPollAt = 0;
 /** Test hook. */
 export function __resetXIngestThrottle(): void { lastDmPollAt = 0; }
 
+export const X_DM_POLL_SLOT_KEY = 'omnivyra:x-engagement:dm-poll-slot';
+/**
+ * G (c) N-10: one DM poll per X_DM_POLL_INTERVAL_MS across ALL worker processes (the in-process timestamp alone
+ * let every replica / restart poll, and each poll is billed). SET NX PX on a shared key: only the process that
+ * sets it polls. Redis unavailable -> no DM poll this run (never an unthrottled billed read).
+ */
+async function claimSharedDmPollSlot(now: number): Promise<boolean> {
+  try {
+    const { getStandaloneRedis } = await import('../../../lib/redis/canonicalClient');
+    const client = await getStandaloneRedis('x-engagement');
+    return (await client.set(X_DM_POLL_SLOT_KEY, String(now), 'PX', X_DM_POLL_INTERVAL_MS, 'NX')) === 'OK';
+  } catch (err) {
+    console.warn('[xEngagementIngest] DM poll slot unavailable; DM poll skipped', err instanceof Error ? err.name : 'unknown');
+    return false;
+  }
+}
+
 /** One ingestion run across all connected X accounts (each part behind its switch). */
-export async function ingestXEngagement(opts: { fetchImpl?: FetchLike; now?: () => number } = {}): Promise<XIngestSummary> {
+export async function ingestXEngagement(opts: { fetchImpl?: FetchLike; now?: () => number; claimDmPollSlot?: (now: number) => Promise<boolean> } = {}): Promise<XIngestSummary> {
   const now = opts.now ?? Date.now;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const summary: XIngestSummary = { accounts: 0, mentions: 0, dms: 0, skipped: {}, stopped: null };
   const doMentions = xMentionsIngestEnabled();
-  const doDms = xDmIngestEnabled() && now() - lastDmPollAt >= X_DM_POLL_INTERVAL_MS;
+  // In-process check first (no Redis round trip every tick), then the shared slot (N-10).
+  let doDms = xDmIngestEnabled() && now() - lastDmPollAt >= X_DM_POLL_INTERVAL_MS;
+  if (doDms) {
+    lastDmPollAt = now();
+    doDms = await (opts.claimDmPollSlot ?? claimSharedDmPollSlot)(now());
+  }
   if (!doMentions && !doDms) return summary;
-  if (doDms) lastDmPollAt = now();
   const skip = (k: string) => { summary.skipped[k] = (summary.skipped[k] ?? 0) + 1; };
 
   for (const account of await listXAccountsForIngestion()) {
