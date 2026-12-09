@@ -51,14 +51,15 @@ export type SessionStoreReadiness = 'ready' | 'not_ready' | 'unreadable';
  */
 const STORE_SHAPE_MISSING = new Set(['42703', '42P01', 'PGRST204', 'PGRST205']);
 export async function sessionStoreReady(organizationId: string): Promise<SessionStoreReadiness> {
-  let r: { error?: { code?: unknown } | null } | null | undefined;
+  let r: { data?: unknown; error?: { code?: unknown } | null } | null | undefined;
   try {
     r = await ownedDbTable('rpa_sessions')
       .select('organization_id, provider_account_id, session_state, encryption_key_id, bound_by_user_id, reauth_reason, revoked_at')
       .eq('organization_id', organizationId).limit(1);
   } catch { return 'unreadable'; }
   if (!r) return 'unreadable';
-  if (!r.error) return 'ready';
+  // G round-3 NB-6: a null error is not an answer - 'ready' only when rows came back as an array
+  if (!r.error) return Array.isArray(r.data) ? 'ready' : 'unreadable';
   return STORE_SHAPE_MISSING.has(String(r.error.code ?? '')) ? 'not_ready' : 'unreadable';
 }
 

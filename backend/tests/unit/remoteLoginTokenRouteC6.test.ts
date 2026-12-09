@@ -15,7 +15,7 @@ const ENV = { SALESNAV_REMOTE_LOGIN_ENABLED: 'true', SALESNAV_REMOTE_LOGIN_WS_UR
 const TENANT = { userId: 'user-1', supabaseUid: 'u', organizationId: 'org-1', role: 'COMPANY_ADMIN', bypass: false, isPlatformSuperAdmin: false };
 const OPEN = jest.fn(async () => ({ allowed: true, reason: 'cleared' }));
 
-function call(over: { env?: Record<string, string | undefined>; method?: string; role?: string | null; gate?: unknown; tenant?: unknown; storeReady?: 'ready' | 'not_ready' | 'unreadable' } = {}) {
+function call(over: { env?: Record<string, string | undefined>; method?: string; role?: string | null; gate?: unknown; tenant?: unknown; storeReady?: 'ready' | 'not_ready' | 'unreadable'; storeReadyFn?: () => Promise<any> } = {}) {
   const res: any = { statusCode: 0, body: undefined, headers: {} as Record<string, string> };
   res.setHeader = (k: string, v: string) => { res.headers[k] = v; return res; };
   res.status = (c: number) => { res.statusCode = c; return res; };
@@ -28,7 +28,7 @@ function call(over: { env?: Record<string, string | undefined>; method?: string;
   const gate = jest.fn(async () => (over.gate ?? { allowed: true, reason: 'cleared' }));
   const req: any = { method: over.method ?? 'POST', query: { companyId: 'org-1' }, headers: {} };
   return remoteLoginTokenHandler(req, res, { env: over.env ?? ENV, requireTenant: requireTenant as never, gate: gate as never, newId: () => 'ls-fixed',
-    storeReady: async () => over.storeReady ?? 'ready' })
+    storeReady: over.storeReadyFn ?? (async () => over.storeReady ?? 'ready') })
     .then(() => ({ res, gate, requireTenant }));
 }
 
@@ -87,6 +87,16 @@ describe('G-FLOW N-7: store-readiness preflight', () => {
     expect(res.body).toEqual({ error: 'STORE_UNREADABLE' });
   });
 
+  it('G round-3 NB-5: the store preflight REJECTS (the .catch path) -> 503 STORE_UNREADABLE, no token; CONTROL: resolving ready -> 200', async () => {
+    let rejected = false;
+    const { res } = await call({ storeReadyFn: () => { rejected = true; return Promise.reject(new Error('socket hang up')); } });
+    expect(rejected).toBe(true);                                               // the scenario: the preflight rejected
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toEqual({ error: 'STORE_UNREADABLE' });
+    const ok = await call({ storeReadyFn: async () => 'ready' });
+    expect(ok.res.statusCode).toBe(200);
+  });
+
   it('sessionStoreReady: answered -> ready; a missing table/column (the migration not applied) -> not_ready; any other error, or a throw -> unreadable', async () => {
     jest.resetModules();
     const answer: { v: unknown } = { v: { data: [], error: null, status: 200 } };
@@ -102,6 +112,11 @@ describe('G-FLOW N-7: store-readiness preflight', () => {
     for (const code of ['42703', '42P01', 'PGRST204', 'PGRST205']) {
       answer.v = { data: null, error: { code }, status: 400 };
       expect([code, await ready('org-1')]).toEqual([code, 'not_ready']);
+    }
+    // G round-3 NB-6: a null error is not an answer - {data:null, error:null} (or a non-array) is 'unreadable', never 'ready'
+    for (const v of [{ data: null, error: null, status: 204 }, { data: { x: 1 }, error: null, status: 200 }]) {
+      answer.v = v;
+      expect([v, await ready('org-1')]).toEqual([v, 'unreadable']);
     }
     for (const v of [{ data: null, error: { code: '57014' }, status: 500 }, { data: null, error: { message: 'fetch failed', code: '' }, status: 0 }, new Error('socket hang up')]) {
       answer.v = v;
