@@ -70,6 +70,28 @@ BEGIN
 END
 $pre$;
 
+-- PREFLIGHT (G-100 rel NB-2; symmetric with the migration's own $limits_pre$): the APPLIED allowance gate
+-- (20270316000060) is at its production pre-image on EVERY facet BEFORE anything is dropped; on any drift the rollback
+-- is refused here (the postcondition below re-checks the same facets after the DROPs).
+DO $limits_pre$
+DECLARE v_got text;
+BEGIN
+  PERFORM set_config('search_path', 'pg_catalog', true);
+  IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = 'salesnav_allowance_limits') <> 1 THEN
+    RAISE EXCEPTION 'TPIG100 rollback preflight: expected exactly one public.salesnav_allowance_limits (20270316000060)';
+  END IF;
+  SELECT md5(p.prosrc) || ' ' || length(p.prosrc)::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' '
+         || coalesce(p.proacl::text, 'NULL') || ' ' || coalesce(p.proconfig::text, 'NULL') || ' ' || p.prosecdef::text
+         || ' ' || p.provolatile::text || ' ' || p.proowner::regrole::text
+    INTO v_got FROM pg_proc p WHERE p.oid = to_regprocedure('public.salesnav_allowance_limits(uuid, text)');
+  IF v_got IS DISTINCT FROM '5fcc843c4802147d8d39d30417c020f1 7475 4b5d96fcd9e228f4ce488c8f10fbd788 {postgres=X/postgres,service_role=X/postgres} {"search_path=pg_catalog, public, pg_temp"} false s postgres' THEN
+    RAISE EXCEPTION 'TPIG100 rollback preflight: public.salesnav_allowance_limits(uuid, text) is not the applied 060 function (facets: %; expected body md5 5fcc843c / 7475, functiondef md5 4b5d96fc, proacl {postgres=X/postgres,service_role=X/postgres}, proconfig {"search_path=pg_catalog, public, pg_temp"}, INVOKER, STABLE, owner postgres) - drift: stop and reconcile; nothing was dropped',
+      coalesce(v_got, 'absent');
+  END IF;
+END
+$limits_pre$;
+
 DROP INDEX public.uq_consent_tpig_live_version;
 ALTER TABLE public.consent_records DROP CONSTRAINT consent_records_tpig_text_hash_chk;
 
