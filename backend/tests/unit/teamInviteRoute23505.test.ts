@@ -103,6 +103,21 @@ describe('the invite response says what really happened to the email', () => {
     expect(res.body.message).not.toMatch(PROMISE);
   });
 
+  // #513 G B-NB2: an invitation that was accepted or replaced before its email left is not a failed send, and offering
+  // Reinvite would invite a redundant (or duplicate) invitation.
+  it('no_longer_pending (accepted or replaced) says so and never offers Reinvite', async () => {
+    mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
+    mockDispatch.mockResolvedValue('no_longer_pending');
+    const res = await call();
+    expect(res.statusCode).toBe(201);
+    expect(res.body.delivery).toBe('no_longer_pending');
+    expect(res.body.message).toMatch(/no longer pending/i);
+    expect(res.body.message).toMatch(/accepted or replaced/i);
+    expect(res.body.message).not.toMatch(/Reinvite/);
+    expect(res.body.message).not.toMatch(PROMISE);
+    expect(res.body.message).not.toMatch(RETRY_ASK);
+  });
+
   it('retry_queued (failed BEFORE the provider call, the cron retries) may say it will be retried', async () => {
     mockCreateAndSend.mockResolvedValue({ id: 'inv-1', emailJobId: 'job-1', emailJobReplayed: false, replayed: false });
     mockDispatch.mockResolvedValue('retry_queued');
@@ -153,9 +168,21 @@ it('a 23505 race answers 409 with a plain message, not the raw constraint text',
   expect(JSON.stringify(failed!.metadata)).not.toContain('duplicate key');
 });
 
-it('CONTROL: a non-23505 failure still takes the previous 400 path', async () => {
-  mockCreateAndSend.mockRejectedValue(new Error('INVITATION_NORMALIZE_FAILED:x'));
+// #513 G B-NB1: a non-23505 failure still answers 400, but with a fixed message and a stable code, never the raw
+// error text (it can carry database detail such as relation names or row values).
+it('a non-23505 failure answers 400 with a fixed message and a code, never the raw error text', async () => {
+  mockCreateAndSend.mockRejectedValue(new Error('INVITATION_NORMALIZE_FAILED:permission denied for table invitations'));
   const res = await call();
   expect(res.statusCode).toBe(400);
-  expect(res.body.error).toBe('INVITATION_NORMALIZE_FAILED:x');
+  expect(res.body.code).toBe('INVITATION_NORMALIZE_FAILED');
+  expect(res.body.error).toMatch(/invitation could not be created/i);
+  expect(JSON.stringify(res.body)).not.toMatch(/permission denied|table invitations/);
+});
+
+it('a failure with no recognisable code answers the generic FAILED_TO_INVITE_USER code', async () => {
+  mockCreateAndSend.mockRejectedValue(new Error('socket hang up'));
+  const res = await call();
+  expect(res.statusCode).toBe(400);
+  expect(res.body.code).toBe('FAILED_TO_INVITE_USER');
+  expect(JSON.stringify(res.body)).not.toContain('socket hang up');
 });

@@ -143,7 +143,7 @@ async function invitationSendDecision(invitationId: string): Promise<'send' | 'i
  * What the inline caller needs to know beyond the outcome (#513 G B-1): whether the provider call was attempted, and
  * whether any outcome could not be recorded. The cron passes nothing and is unaffected.
  */
-type ProcessProbe = { invoked: boolean; finalizeFailed: boolean };
+type ProcessProbe = { invoked: boolean; finalizeFailed: boolean; notPending: boolean };
 
 async function processOne(
   job: ClaimedJob,
@@ -162,6 +162,7 @@ async function processOne(
   if (job.template_key === 'team_invite_magic_link' && job.invitation_id) {
     const decision = await invitationSendDecision(job.invitation_id);
     if (decision === 'inactive') {
+      if (probe) probe.notPending = true; // #513 G B-NB2: accepted or replaced, not a failed send
       await record(job.id, 'dead', { error: 'SKIPPED:INVITATION_NOT_PENDING' });
       return 'skipped';
     }
@@ -260,15 +261,17 @@ const CLAIM_COLUMNS =
 /**
  * What the inline send can truthfully tell the person who just sent an invitation (#513 G B-1):
  *   'sent'         - the provider accepted it.
- *   'not_sent'     - dead-lettered BEFORE any provider call (superseded invitation, unbuildable job): it will never go
- *                    out by itself. Sending again is a deliberate user action (Reinvite).
+ *   'not_sent'     - dead-lettered BEFORE any provider call (unbuildable job): it will never go out by itself. Sending
+ *                    again is a deliberate user action (Reinvite).
+ *   'no_longer_pending' - its invitation was accepted or replaced before the email left (#513 G B-NB2): dead-lettered
+ *                    before any provider call, and NOT a failed send, so Reinvite is not suggested.
  *   'retry_queued' - failed BEFORE any provider call AND the retry was recorded: the cron will send it.
  *   'unconfirmed'  - anything this request cannot vouch for: the provider was called and answered an error or never
  *                    answered (a lost response: it may have been delivered, and the cron may retry it), an outcome
  *                    could not be recorded, the job was not claimed here (the cron holds it, or it is not pending), or
  *                    the claim itself failed. Never promised, never "try again".
  */
-export type InlineDispatchOutcome = 'sent' | 'not_sent' | 'retry_queued' | 'unconfirmed';
+export type InlineDispatchOutcome = 'sent' | 'not_sent' | 'no_longer_pending' | 'retry_queued' | 'unconfirmed';
 
 /**
  * Attempt ONE just-enqueued job now, inside the request that queued it, so an
@@ -281,7 +284,7 @@ export type InlineDispatchOutcome = 'sent' | 'not_sent' | 'retry_queued' | 'unco
  * here. A claimed job is processed by the SAME processOne the cron uses.
  */
 export async function dispatchEmailJobNow(jobId: string): Promise<InlineDispatchOutcome> {
-  const probe: ProcessProbe = { invoked: false, finalizeFailed: false };
+  const probe: ProcessProbe = { invoked: false, finalizeFailed: false, notPending: false };
   try {
     const now = new Date().toISOString();
     const { data, error } = await supabase
@@ -303,6 +306,7 @@ export async function dispatchEmailJobNow(jobId: string): Promise<InlineDispatch
     if (result === 'sent') return 'sent';
     if (probe.invoked || probe.finalizeFailed) return 'unconfirmed';
     if (result === 'failed') return 'retry_queued';
+    if (probe.notPending) return 'no_longer_pending';
     return 'not_sent'; // dead / decode_failed / skipped, all before any provider call, all recorded
   } catch (err: any) {
     logger.warn('email_jobs_inline_dispatch_failed', { jobId, invoked: probe.invoked, message: err?.message ?? String(err) });

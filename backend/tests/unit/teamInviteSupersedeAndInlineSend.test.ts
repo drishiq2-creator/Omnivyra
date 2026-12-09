@@ -266,11 +266,17 @@ describe('3. dispatchEmailJobNow — immediate send of one job', () => {
     expect((mockTables.email_jobs ?? [])[0]).toMatchObject({ status: 'failed', locked_at: null });
   });
 
-  it('a pending job whose invitation was superseded is NOT sent and reports not_sent (it will never go out)', async () => {
-    seedPendingInvitation('inv-1', { revoked_at: '2026-12-03T00:00:00.000Z' });
+  // #513 G B-NB2: an invitation that is no longer pending is its own answer, not not_sent: "Use Reinvite" would prompt a
+  // redundant invitation. The job is still dead-lettered with the same SKIPPED reason, and nothing is sent.
+  it.each([
+    ['superseded (revoked)', { revoked_at: '2026-12-03T00:00:00.000Z' }],
+    ['accepted', { accepted_at: '2026-12-03T00:00:00.000Z' }],
+  ])('a pending job whose invitation was %s is NOT sent and reports no_longer_pending', async (_l, extra) => {
+    seedPendingInvitation('inv-1', extra);
     inviteJob('job-1', 'inv-1');
-    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('not_sent');
+    await expect(dispatchEmailJobNow('job-1')).resolves.toBe('no_longer_pending');
     expect(mockInvocations).toHaveLength(0);
+    expect(finalizeFor('job-1')[0].args).toMatchObject({ p_status: 'dead', p_error: 'SKIPPED:INVITATION_NOT_PENDING' });
   });
 
   it('a job that cannot be built (legacy pre-rendered row) is dead-lettered: not_sent, no provider call', async () => {

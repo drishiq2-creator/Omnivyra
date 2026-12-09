@@ -23,6 +23,8 @@ const INVITE_DELIVERY_MESSAGE = {
   sent: 'Invitation sent',
   retry_queued: 'Invitation created. The email could not be sent yet and will be retried automatically.',
   not_sent: 'Invitation created, but the invitation email could not be sent. Use Reinvite to send a new one.',
+  // #513 G B-NB2: not a failed send, so no Reinvite prompt (it would create a redundant invitation).
+  no_longer_pending: 'This invitation is no longer pending: it was accepted or replaced. No email was sent for it.',
   unconfirmed: 'Invitation created, but we could not confirm the email was sent. Check with the recipient before sending another.',
 } as const;
 
@@ -290,7 +292,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           error: 'An invitation for this email was just sent. Refresh the list before sending another.',
         });
       }
-      return res.status(400).json({ error: error?.message || 'FAILED_TO_INVITE_USER' });
+      // #513 G B-NB1: a fixed message and a stable code, never the raw error text (it can carry database detail).
+      return res.status(400).json({
+        error: 'The invitation could not be created. Nothing was sent.',
+        code: inviteFailureCode(error),
+      });
     }
   }
 
