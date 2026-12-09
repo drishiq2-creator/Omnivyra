@@ -44,7 +44,7 @@ import {
 } from '../../../backend/services/instagramWebhookIntake';
 import { getOAuthCredentialsForPlatform } from '../../../backend/auth/oauthCredentialResolver';
 import { getEngagementPollingQueue } from '../../../backend/queue/bullmqClient';
-import { safeEnqueue } from '../../../backend/middleware/queueBackpressure';
+import { enqueueWithOutcome, isEnqueuePending } from '../../../backend/middleware/queueBackpressure';
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
@@ -110,19 +110,23 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     let enqueued = 0;
     if (triggers.length > 0) {
-      const queue = getEngagementPollingQueue();
       for (const trigger of triggers) {
         const data: EngagementWebhookIngestJobData = {
           source: 'instagram-webhook',
           scheduledPostIds: [trigger.scheduledPostId],
         };
         try {
+          // G pass (b) item 3: the queue is obtained inside the try (a failure is 503 + redelivery, not 500).
+          const queue = getEngagementPollingQueue();
           const now = Date.now();
-          const accepted = await safeEnqueue(queue, 'engagement-polling', ENGAGEMENT_WEBHOOK_INGEST_JOB, data, {
+          // G pass (b) item 2: a job DEDUPLICATED into an identical parked job will run, so the delivery is
+          // accepted (was "not accepted" -> 503 under overflow). Anything that will not run -> 503.
+          const outcome = await enqueueWithOutcome(queue, 'engagement-polling', ENGAGEMENT_WEBHOOK_INGEST_JOB, data, {
             jobId: instagramWebhookJobId(trigger.scheduledPostId, now),
             delay: instagramWebhookJobDelayMs(now),
+            onDeferred: 'retract',
           });
-          if (!accepted) throw new Error('enqueue not accepted');
+          if (!isEnqueuePending(outcome)) throw new Error(`enqueue not accepted: ${outcome.status}`);
           enqueued += 1;
         } catch {
           console.error('[instagram-webhook] enqueue failed', { owned: triggers.length, enqueued });

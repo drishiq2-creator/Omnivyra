@@ -39,9 +39,32 @@ jest.mock('../../auth/oauthCredentialResolver', () => ({
     return { client_id: 'cid', client_secret: mockSigningSecret, source: 'test' };
   }),
 }));
-jest.mock('../../queue/bullmqClient', () => ({ getEngagementPollingQueue: jest.fn(() => mockQueue) }));
+let mockQueueThrows = false;
+jest.mock('../../queue/bullmqClient', () => ({ getEngagementPollingQueue: jest.fn(() => { if (mockQueueThrows) throw new Error('redis config'); return mockQueue; }) }));
 const mockEnqueue = jest.fn(async (..._a: unknown[]): Promise<unknown> => ({ id: 'j' }));
-jest.mock('../../middleware/queueBackpressure', () => ({ safeEnqueue: (...a: unknown[]) => mockEnqueue(...a) }));
+// G pass (b) items 2-3: the route uses enqueueWithOutcome + the REAL isEnqueuePending. mockEnqueue keeps its old
+// meaning: a job object = enqueued, null = not accepted, a throw = unavailable; or it may return an outcome itself.
+const mockOutcome = async (...a: unknown[]): Promise<any> => {
+  try {
+    const r: any = await mockEnqueue(...a);
+    if (r && typeof r === 'object' && 'status' in r) return r;
+    return r ? { status: 'enqueued', id: r.id ?? null } : { status: 'rejected_redis_critical' };
+  } catch (e) {
+    return { status: 'unavailable', errorName: (e as Error)?.name ?? 'Error', cause: e };
+  }
+};
+jest.mock('../../middleware/queueBackpressure', () => ({
+  enqueueWithOutcome: (...a: unknown[]) => mockOutcome(...a),
+  isEnqueuePending: jest.requireActual('../../middleware/queueBackpressure').isEnqueuePending,
+  // The real safeEnqueue contract over the same fixtures (enqueued -> job, unavailable -> rethrow, anything else
+  // incl. deduplicated -> null), so the pre-fix route can run under these tests.
+  safeEnqueue: async (...a: unknown[]) => {
+    const o = await mockOutcome(...a);
+    if (o.status === 'enqueued') return { id: o.id };
+    if (o.status === 'unavailable') throw o.cause;
+    return null;
+  },
+}));
 const mockIngest = jest.fn(async (..._a: unknown[]) => ({ success: true, ingested: 2 }));
 jest.mock('../../services/engagementIngestionService', () => ({
   ingestComments: (...a: unknown[]) => mockIngest(...a),
@@ -375,6 +398,22 @@ describe('pages/api/instagram/webhook', () => {
     mockEnqueue.mockImplementationOnce(async () => { throw new Error('redis down'); });
     expect((await post(h, payload)).status).toBe(503);
     expect((await post(h, payload)).status).toBe(200); // control: healthy path
+  });
+
+  it('G (b) item 2: a delivery DEDUPLICATED into an identical parked job is accepted (200), not 503', async () => {
+    const h = load();
+    setOwnership();
+    mockEnqueue.mockImplementationOnce(async () => ({ status: 'deduplicated', id: 'xyz' }));
+    expect((await post(h, delivery([{ id: ACC_A, changes: [commentChange(MEDIA_A, '7')] }]))).status).toBe(200);
+  });
+
+  it('G (b) item 3: a failure obtaining the queue is 503 (Meta redelivers), not 500', async () => {
+    const h = load();
+    setOwnership();
+    mockQueueThrows = true;
+    try {
+      expect((await post(h, delivery([{ id: ACC_A, changes: [commentChange(MEDIA_A, '7')] }]))).status).toBe(503);
+    } finally { mockQueueThrows = false; }
   });
 
   it('POST: oversize body → 413; invalid JSON (validly signed) → 400; other methods → 405', async () => {

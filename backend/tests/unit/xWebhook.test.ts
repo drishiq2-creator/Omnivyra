@@ -31,9 +31,32 @@ jest.mock('../../db/supabaseClient', () => ({
   },
 }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
-jest.mock('../../queue/bullmqClient', () => ({ getEngagementPollingQueue: () => ({ name: 'engagement-polling' }) }));
+let mockQueueThrows = false;
+jest.mock('../../queue/bullmqClient', () => ({ getEngagementPollingQueue: () => { if (mockQueueThrows) throw new Error('redis config'); return { name: 'engagement-polling' }; } }));
 const mockEnqueue = jest.fn(async (..._a: unknown[]): Promise<unknown> => ({ id: 'j' }));
-jest.mock('../../middleware/queueBackpressure', () => ({ safeEnqueue: (...a: unknown[]) => mockEnqueue(...a) }));
+// G pass (b) items 2-3: the route uses enqueueWithOutcome + the REAL isEnqueuePending. mockEnqueue keeps its old
+// meaning: a job object = enqueued, null = not accepted, a throw = unavailable; or it may return an outcome itself.
+const mockOutcome = async (...a: unknown[]): Promise<any> => {
+  try {
+    const r: any = await mockEnqueue(...a);
+    if (r && typeof r === 'object' && 'status' in r) return r;
+    return r ? { status: 'enqueued', id: r.id ?? null } : { status: 'rejected_redis_critical' };
+  } catch (e) {
+    return { status: 'unavailable', errorName: (e as Error)?.name ?? 'Error', cause: e };
+  }
+};
+jest.mock('../../middleware/queueBackpressure', () => ({
+  enqueueWithOutcome: (...a: unknown[]) => mockOutcome(...a),
+  isEnqueuePending: jest.requireActual('../../middleware/queueBackpressure').isEnqueuePending,
+  // The real safeEnqueue contract over the same fixtures (enqueued -> job, unavailable -> rethrow, anything else
+  // incl. deduplicated -> null), so the pre-fix route can run under these tests.
+  safeEnqueue: async (...a: unknown[]) => {
+    const o = await mockOutcome(...a);
+    if (o.status === 'enqueued') return { id: o.id };
+    if (o.status === 'unavailable') throw o.cause;
+    return null;
+  },
+}));
 const mockTriggered = jest.fn(async (..._a: unknown[]) => ({ mentions: 1, dms: 2, skipped: null, stopped: null }));
 jest.mock('../../services/engagement/xEngagementIngestion', () => ({
   ingestXForTriggeredAccount: (...a: unknown[]) => mockTriggered(...a),
@@ -138,6 +161,14 @@ describe('deliveries', () => {
     mockAccountsFail = false;
     mockEnqueue.mockImplementationOnce(async () => null);
     expect((await post(h, dmEvent('1001'))).out.status).toBe(503);
+  });
+
+  it('deduplicated into a parked identical job = accepted (200); a failure obtaining the queue = 503, not 500', async () => {
+    const h = load();
+    mockEnqueue.mockImplementationOnce(async () => ({ status: 'deduplicated', id: 'xwh-1' }));
+    expect((await post(h, dmEvent('1001'))).out.status).toBe(200);
+    mockQueueThrows = true;
+    try { expect((await post(h, dmEvent('1001'))).out.status).toBe(503); } finally { mockQueueThrows = false; }
   });
 
   it('a burst of 500 deliveries for one account in a window is ONE pending job', async () => {

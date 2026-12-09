@@ -31,7 +31,7 @@ import {
   type XWebhookIngestJobData,
 } from '../../../backend/services/xWebhook';
 import { getEngagementPollingQueue } from '../../../backend/queue/bullmqClient';
-import { safeEnqueue } from '../../../backend/middleware/queueBackpressure';
+import { enqueueWithOutcome, isEnqueuePending } from '../../../backend/middleware/queueBackpressure';
 
 export const config = { api: { bodyParser: false } };
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -81,16 +81,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
     let enqueued = 0;
     if (accounts.length) {
-      const queue = getEngagementPollingQueue();
       const now = Date.now();
       for (const a of accounts) {
         const data: XWebhookIngestJobData = { source: 'x-webhook', socialAccountId: a.socialAccountId, kinds: a.kinds };
         try {
-          const accepted = await safeEnqueue(queue, 'engagement-polling', X_WEBHOOK_INGEST_JOB, data, {
+          // Same as the Instagram webhook (G pass b items 2-3): queue inside the try; deduplicated = accepted.
+          const queue = getEngagementPollingQueue();
+          const outcome = await enqueueWithOutcome(queue, 'engagement-polling', X_WEBHOOK_INGEST_JOB, data, {
             jobId: xWebhookJobId(a, now),
             delay: xWebhookJobDelayMs(now),
+            onDeferred: 'retract',
           });
-          if (!accepted) throw new Error('not accepted');
+          if (!isEnqueuePending(outcome)) throw new Error(`not accepted: ${outcome.status}`);
           enqueued += 1;
         } catch {
           console.error('[x-webhook] enqueue failed', { accounts: accounts.length, enqueued });
