@@ -486,28 +486,46 @@ export type XDmSendGate = 'open' | 'closed' | 'scope_not_granted' | 'account_not
  *     x_sender_id existed do not count (fail closed until re-read).
  * Throws on any read failure (never "closed" by accident, never "open").
  */
+/**
+ * G (c) round 6 NB-2: status-checked reads for the consent gate (local copies of the okRows / okSingleRow pattern). A
+ * blank-404 (204), an error, or the wrong shape is a READ FAILURE (the gate answers DM_CONVERSATION_CHECK_UNAVAILABLE),
+ * never a terminal refusal (NOT_ELIGIBLE / REQUIRES_EXISTING_CONVERSATION).
+ * Known residual (round 6 NB-5 / NB-6): postgrest-js turns a 404 WITH a JSON-array body into {status 200, data []},
+ * which cannot be told apart from a real empty list; and a 200 with an empty body only comes from a misbehaving
+ * server. Both are accepted here as "no rows" (for this gate that means closed, i.e. fail closed).
+ */
+type GateReadAnswer = { data: unknown; error: unknown; status?: number };
+function gateRows(answer: GateReadAnswer, what: string): Array<Record<string, unknown>> {
+  if (answer.error || answer.status !== 200 || !Array.isArray(answer.data)) throw new Error(`${what} read failed`);
+  return answer.data as Array<Record<string, unknown>>;
+}
+function gateSingleRow(answer: GateReadAnswer, what: string): Record<string, unknown> | null {
+  if (answer.error || answer.status !== 200 || Array.isArray(answer.data)) throw new Error(`${what} read failed`);
+  return (answer.data ?? null) as Record<string, unknown> | null;
+}
+
 export async function xDmSendGate(socialAccountId: string, organizationId: string, dmConversationId: string): Promise<XDmSendGate> {
-  const { data: rows, error } = await supabase
+  // The sending account itself, by id (one row; no list that could be capped by the server's max-rows).
+  const senderAnswer = await supabase
     .from('social_accounts')
-    .select('id, company_id, platform_user_id, is_active, granted_scopes')
-    .in('platform', ['x', 'twitter'])
-    .eq('company_id', organizationId);
-  if (error) throw new Error('social_accounts read failed');
-  const own = (rows ?? []) as Array<{ id?: unknown; company_id?: unknown; platform_user_id?: unknown; is_active?: unknown; granted_scopes?: unknown }>;
-  const sender = own.find((r) => r.id === socialAccountId);
+    .select('id, company_id, platform_user_id, is_active, granted_scopes, platform')
+    .eq('id', socialAccountId)
+    .maybeSingle();
+  const senderRow = gateSingleRow(senderAnswer as GateReadAnswer, 'social_accounts');
+  const sender = senderRow && ['x', 'twitter'].includes(String(senderRow.platform)) ? senderRow as { id?: unknown; company_id?: unknown; platform_user_id?: unknown; is_active?: unknown; granted_scopes?: unknown } : null;
   if (!sender || sender.is_active === false || sender.company_id !== organizationId
     || typeof sender.platform_user_id !== 'string' || !/^[0-9]{1,32}$/.test(sender.platform_user_id)) return 'account_not_eligible';
   if (xMissingScopes(sender.granted_scopes, X_DM_WRITE_SCOPES).length > 0) return 'scope_not_granted';
   // Every X id that is "us": the company's X accounts (active or not) and its members' company-less X accounts.
   const ownIds = [...new Set([sender.platform_user_id, ...(await companyOwnXIds(organizationId))])];
 
-  const { data: thread, error: tErr } = await ownedDbTable('engagement_threads')
+  const threadAnswer = await ownedDbTable('engagement_threads')
     .select('id')
     .eq('platform', X_PLATFORM)
     .eq('platform_thread_id', xDmThreadKey(dmConversationId))
     .eq('organization_id', organizationId)
     .maybeSingle();
-  if (tErr) throw new Error('engagement_threads read failed');
+  const thread = gateSingleRow(threadAnswer as GateReadAnswer, 'engagement_threads') as { id?: unknown } | null;
   if (!thread?.id) return 'closed';
   // Round 5 item 6: the own-id exclusion is done IN CODE (a `not.in.(ids)` filter overflows the URL for a large company
   // and would fail closed through a URL limit). Candidate DMs are read by keyset (status-checked) and the first one
@@ -524,9 +542,7 @@ export async function xDmSendGate(socialAccountId: string, organizationId: strin
       .not('raw_payload->>x_sender_id', 'is', null)
       .neq('raw_payload->>x_sender_id', sender.platform_user_id);
     if (after) q = q.gt('id', after);
-    const { data: msgs, error: mErr, status } = await q.order('id', { ascending: true }).limit(DM_CONSENT_PAGE);
-    if (mErr || status !== 200 || !Array.isArray(msgs)) throw new Error('engagement_messages read failed');
-    const rows = msgs as Array<{ id?: unknown; raw_payload?: { x_sender_id?: unknown } | null }>;
+    const rows = gateRows(await q.order('id', { ascending: true }).limit(DM_CONSENT_PAGE) as GateReadAnswer, 'engagement_messages') as Array<{ id?: unknown; raw_payload?: { x_sender_id?: unknown } | null }>;
     const counterpart = rows.some((m) => {
       const sid = m.raw_payload?.x_sender_id;
       return typeof sid === 'string' && /^[0-9]{1,32}$/.test(sid) && !ownSet.has(sid);

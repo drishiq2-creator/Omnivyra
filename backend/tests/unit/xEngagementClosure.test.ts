@@ -13,6 +13,10 @@ let mockMembers: Row[] = [];
 let mockMembersFail = false;
 /** Round 5 item 2: the members read answers the postgrest-js blank-404 shape (204, data null, error null). */
 let mockMembers204 = false;
+/** Round 6 NB-2 / NB-1: blank-404 (204) answers for the gate's sender / thread reads, and the consent scan pages. */
+let mockSender204 = false;
+let mockThread204 = false;
+let mockConsentPageFail: null | 'error' | '204' = null;
 const mockConsentQueries: Array<{ nots: string[] }> = [];
 /** In-memory stand-in for the shared Redis DM-poll slot (SET NX PX). */
 const mockRedisKeys = new Map<string, number>();
@@ -49,8 +53,15 @@ function chain(table: string) {
     eq: (k: string, v: unknown) => { q.filters[k] = v; return b; },
     update: (p: Row) => { q.patch = p; q.mode = 'update'; return b; },
     maybeSingle: async () => {
-      if (table === 'engagement_threads') return mockThreadReadFails ? { data: null, error: { message: 'x' }, status: 500 } : { data: mockThreadRow, error: null, status: 200 };
-      if (table === 'social_accounts') return { data: mockAccountRow, error: null, status: 200 };
+      if (table === 'engagement_threads') return mockThreadReadFails ? { data: null, error: { message: 'x' }, status: 500 }
+        : mockThread204 ? { data: null, error: null, status: 204 } : { data: mockThreadRow, error: null, status: 200 };
+      if (table === 'social_accounts') {
+        if (mockAccountRow) return { data: mockAccountRow, error: null, status: 200 }; // the webhook-trigger tests
+        // Round 6 NB-2: the consent gate reads the SENDING account by id.
+        if (mockSender204) return { data: null, error: null, status: 204 };
+        const hit = mockAccounts.find((a) => a.id === q.filters.id);
+        return { data: hit ? { platform: 'x', ...hit } : null, error: null, status: 200 };
+      }
       return { data: null, error: null, status: 200 };
     },
     then: (ok: any, ko: any) => {
@@ -84,7 +95,9 @@ function chain(table: string) {
             throw new Error(`unmodelled filter ${op}`);
           }));
         mockConsentQueries.push({ nots: q.nots.map(([k, op]: [string, string]) => `${k} ${op}`) });
-        r = { data: page(rows), error: null, status: 200 };
+        r = mockConsentPageFail === 'error' ? { data: null, error: { message: 'read failed' }, status: 500 }
+          : mockConsentPageFail === '204' ? { data: null, error: null, status: 204 }
+            : { data: page(rows), error: null, status: 200 };
       }
       else if (table === 'engagement_messages') {
         if (mockCursorReadFails) r = { data: null, error: { message: 'read failed' } };
@@ -145,7 +158,8 @@ function xFetch(routes: Record<string, { status?: number; body?: unknown }>) {
 beforeEach(() => {
   process.env = { ...saved };
   mockAccounts.splice(0, mockAccounts.length, ACC_A, ACC_B);
-  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockMembers = []; mockMembersFail = false; mockMembers204 = false; mockConsentQueries.length = 0; mockRedisKeys.clear(); mockRedisDown = false;
+  mockCursor = {}; mockCursorReadFails = false; mockCursorNots.length = 0; mockMembers = []; mockMembersFail = false; mockMembers204 = false; mockConsentQueries.length = 0;
+  mockSender204 = false; mockThread204 = false; mockConsentPageFail = null; mockAccountRow = null; mockRedisKeys.clear(); mockRedisDown = false;
   process.env.X_WEBHOOK_INGEST_ENABLED = 'true'; mockUpdates.length = 0; mockThreads.length = 0; mockMessages.length = 0;
   mockThreadRow = null; mockDmRows = []; mockThreadReadFails = false;
   mockTenantStatus = 'completed'; mockRunJob.mockClear();
@@ -658,5 +672,47 @@ describe('G (c) round 5 items 2 + 6: the own-set is never short, and never filte
     mockDmRows = [{ id: 'm-them', thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: '4004' } }];
     const r = await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
     expect(r).toMatchObject({ success: true });
+  });
+});
+
+describe('G (c) round 6 NB-1 / NB-2: every consent-gate read fails CLOSED (check unavailable), never a terminal refusal', () => {
+  const dmAction = { id: 'a1', tenant_id: 't', organization_id: 'co-a', platform: 'x', action_type: 'dm', target_id: '777-1001', suggested_text: 'hi' } as any;
+  let fetchSpy: jest.SpyInstance;
+  const ownDm = (i: number) => ({ id: `m-${String(i).padStart(6, '0')}`, thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: '1003' } });
+  beforeEach(() => {
+    fetchSpy = jest.spyOn(global as any, 'fetch').mockImplementation(async () => ({ ok: true, status: 201, headers: new Map([['content-type', 'application/json']]), json: async () => ({ data: { dm_event_id: '9004' } }), text: async () => JSON.stringify({ data: { dm_event_id: '9004' } }) }) as any);
+    mockAccounts.splice(0, mockAccounts.length, { ...ACC_A, user_id: 'u-1' }, { ...ACC_A, id: 'sa-a2', platform_user_id: '1003', user_id: 'u-1' });
+    mockMembers = [{ user_id: 'u-1', company_id: 'co-a', status: 'active' }];
+    mockThreadRow = { id: 'th1' };
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
+  const send = () => executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' });
+
+  it.each([
+    ['the sending-account read answers 204', () => { mockSender204 = true; }],
+    ['the thread read answers 204', () => { mockThread204 = true; }],
+    ['a consent-scan page answers 204', () => { mockDmRows = [ownDm(1)]; mockConsentPageFail = '204'; }],
+    ['a consent-scan page answers an error', () => { mockDmRows = [ownDm(1)]; mockConsentPageFail = 'error'; }],
+  ] as const)('CRITICAL: %s -> DM_CONVERSATION_CHECK_UNAVAILABLE, nothing sent', async (_label, arrange) => {
+    arrange();
+    expect(await send()).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('CRITICAL: the consent scan over its 20,000-row cap -> DM_CONVERSATION_CHECK_UNAVAILABLE, nothing sent', async () => {
+    mockDmRows = Array.from({ length: 20_001 }, (_, i) => ownDm(i));
+    expect(await send()).toMatchObject({ success: false, error: 'DM_CONVERSATION_CHECK_UNAVAILABLE' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+  it('multi-page scan: 600 own-account DMs, then a counterpart on page 2 -> open (the DM is sent)', async () => {
+    mockDmRows = [...Array.from({ length: 600 }, (_, i) => ownDm(i)), { id: 'm-999999', thread_id: 'th1', message_type: 'dm', direction: 'incoming', raw_payload: { kind: 'dm', x_account_id: '1001', x_sender_id: '777' } }];
+    expect(await send()).toMatchObject({ success: true });
+    expect(mockConsentQueries.length).toBeGreaterThanOrEqual(2);
+  });
+  it('CONTROL: 600 own-account DMs and NO counterpart -> closed (REQUIRES_EXISTING_CONVERSATION), nothing sent', async () => {
+    mockDmRows = Array.from({ length: 600 }, (_, i) => ownDm(i));
+    expect(await send()).toMatchObject({ success: false, error: 'DM_REQUIRES_EXISTING_CONVERSATION' });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
