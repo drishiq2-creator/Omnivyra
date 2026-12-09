@@ -154,6 +154,23 @@ async function persistRotatedTokenWithRetry(accountId: string, token: TokenObjec
   }
 }
 
+/**
+ * G pass (a) NB-c: after every write attempt reported a failure, was the rotated token stored anyway (the commit
+ * succeeded and the response was lost)? true = the row holds exactly the rotated pair; false = it holds another
+ * token (the write really failed); 'unknown' = the row could not be read (getToken answers null on a read error,
+ * which is not proof of absence). Never logs a token value.
+ */
+async function rotatedTokenIsStored(accountId: string, rotated: TokenObject): Promise<boolean | 'unknown'> {
+  let current: TokenObject | null;
+  try {
+    current = await getToken(accountId);
+  } catch {
+    return 'unknown';
+  }
+  if (!current) return 'unknown';
+  return current.access_token === rotated.access_token && (current.refresh_token ?? null) === (rotated.refresh_token ?? null);
+}
+
 export async function refreshTwitterTokenIfNeeded(
   account: TwitterTokenRefreshInput
 ): Promise<TwitterTokenRefreshResult> {
@@ -226,7 +243,7 @@ export async function recordRefreshOutcome(
   accountId: string,
   status: RefreshOutcomeStatus,
   error: string | null,
-): Promise<void> {
+): Promise<boolean> {
   // A skip is an OBSERVATION, not an outcome: stamp only that the sweep looked.
   //
   // refresh_status is CHECK-constrained to
@@ -241,13 +258,16 @@ export async function recordRefreshOutcome(
   // token_expires_at already say which one it was.
   if (status === 'skipped') {
     try {
-      await ownedDbTable('social_accounts')
+      const { error: skipError } = await ownedDbTable('social_accounts')
         .update({ last_refresh_attempt_at: new Date().toISOString() })
         .eq('id', accountId);
+      if (skipError) throw new Error(skipError.message);
+      return true;
     } catch (err: any) {
-      console.warn('[tokenRefresh] failed to record refresh skip:', err?.message);
+      // An observation stamp only (never parks): logged, returned as not recorded.
+      console.warn('[tokenRefresh] failed to record refresh skip:', err instanceof Error ? err.name : 'unknown');
+      return false;
     }
-    return;
   }
   return recordRefreshOutcomeInner(accountId, status, error);
 }
@@ -330,7 +350,7 @@ async function recordRefreshOutcomeInner(
   accountId: string,
   status: 'success' | 'failed' | 'requires_reconnect',
   error: string | null,
-): Promise<void> {
+): Promise<boolean> {
   // â”€â”€ Deterministic token-lifecycle state machine (PHASE EX3/EX5) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   // Lifecycle columns added in supabase/migrations/20260517_x_token_lifecycle
   // _columns.sql. Writes are serialized per-account by the surrounding
@@ -466,11 +486,27 @@ async function recordRefreshOutcomeInner(
       patch.is_active = false;
     }
 
-    await ownedDbTable('social_accounts').update(patch).eq('id', accountId);
+    const { error: writeError } = await ownedDbTable('social_accounts').update(patch).eq('id', accountId);
+    // G pass (a) NB-c: the returned error was never checked (a refused write looked recorded).
+    if (writeError) throw new Error(writeError.message || 'social_accounts update refused');
+    return true;
   } catch (err: any) {
-    // Non-fatal â€” telemetry write failure must not bubble up over the actual refresh result.
-    console.warn('[tokenRefresh] failed to record refresh outcome:', err?.message);
+    // NOT swallowed (G pass a NB-c): the refresh RESULT still reaches the caller (it is the truth about the token),
+    // but the lost bookkeeping is reported at error level with a stable marker and returned as false, so a caller
+    // that depends on the record (a park) can see it. Message only (the DB error can quote the row: name + text).
+    console.error('[tokenRefresh] REFRESH_OUTCOME_NOT_RECORDED', JSON.stringify({
+      account_id: accountId,
+      status,
+      would_park: patchWouldPark(status, error),
+      error: err instanceof Error ? err.name : 'unknown',
+    }));
+    return false;
   }
+}
+
+/** True when this outcome parks the account (the record matters most): reconnect required / invalid_grant. */
+function patchWouldPark(status: string, error: string | null): boolean {
+  return status === 'requires_reconnect' || (error ?? '').toLowerCase().includes('invalid_grant');
 }
 
 /**
@@ -591,6 +627,28 @@ async function doRefreshTwitterTokenInner(
     // account is recorded honestly as needing a reconnect (the refresh chain is
     // broken), never left looking refreshable with the old token.
     if (!(await persistRotatedTokenWithRetry(account.account_id, refreshed))) {
+      // NB-c: every attempt reported a failure, but a commit whose response was lost is a STORED token. Re-read and
+      // compare before parking: stored -> success (never park a working account); unreadable -> a retryable
+      // failure (the next refresh re-reads inside the lock: the rotated token is still valid, or the old one fails
+      // invalid_grant and parks then); a different token stored -> the chain is broken, park as before.
+      const stored = await rotatedTokenIsStored(account.account_id, refreshed);
+      if (stored === true) {
+        console.warn('[tokenRefresh] rotated X token write reported failure but the row holds it (lost response)',
+          JSON.stringify({ account_id: account.account_id }));
+        await recordRefreshOutcome(account.account_id, 'success', null);
+        return {
+          access_token: refreshed.access_token,
+          refresh_token: refreshed.refresh_token ?? null,
+          token_expires_at: refreshed.expires_at ?? null,
+          status: 'refreshed',
+        };
+      }
+      if (stored === 'unknown') {
+        console.error('[tokenRefresh] rotated X token write failed and the row could not be re-read; not parking',
+          JSON.stringify({ account_id: account.account_id }));
+        await recordRefreshOutcome(account.account_id, 'failed', 'rotation_persist_unverified');
+        return { status: 'refresh_failed' };
+      }
       console.error(
         '[tokenRefresh][CRITICAL] X rotated refresh_token could not be stored; reconnect required',
         JSON.stringify({ account_id: account.account_id }),
