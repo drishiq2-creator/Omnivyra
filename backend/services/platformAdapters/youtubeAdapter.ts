@@ -27,11 +27,45 @@ const YOUTUBE_API = 'https://www.googleapis.com/youtube/v3';
 export const YOUTUBE_COMMENT_LIMITS = {
   /** commentThreads pages (100 threads each) per call. */
   maxThreadPages: 5,
-  /** comments.list pages (100 replies each) per thread whose replies were cut short. */
-  maxReplyPagesPerThread: 2,
-  /** Hard ceiling on provider requests per call, across threads and replies. */
+  /** Hard ceiling on provider requests per call. */
   maxRequestsPerCall: 20,
+  /** How long a video that answered 403 commentsDisabled is not re-requested (6 h). */
+  commentsDisabledBackoffMs: 6 * 60 * 60 * 1000,
+  /** Entries kept in the in-process commentsDisabled backoff (oldest evicted first). */
+  commentsDisabledBackoffMaxEntries: 5000,
 } as const;
+
+/**
+ * videoId -> time (ms) until which a commentsDisabled video is not re-requested.
+ * In-process only: a worker restart forgets it and costs one request per video,
+ * which is the pre-YT-01 behaviour. Exported for tests (`.clear()`).
+ */
+export const youtubeCommentsDisabledBackoff = new Map<string, number>();
+
+function rememberCommentsDisabled(videoId: string): void {
+  youtubeCommentsDisabledBackoff.delete(videoId);
+  youtubeCommentsDisabledBackoff.set(videoId, Date.now() + YOUTUBE_COMMENT_LIMITS.commentsDisabledBackoffMs);
+  while (youtubeCommentsDisabledBackoff.size > YOUTUBE_COMMENT_LIMITS.commentsDisabledBackoffMaxEntries) {
+    const oldest = youtubeCommentsDisabledBackoff.keys().next().value;
+    if (oldest === undefined) break;
+    youtubeCommentsDisabledBackoff.delete(oldest);
+  }
+}
+
+function commentsDisabledBackoffError(videoId: string): ProviderRequestError | null {
+  const until = youtubeCommentsDisabledBackoff.get(videoId);
+  if (until === undefined) return null;
+  if (Date.now() >= until) { youtubeCommentsDisabledBackoff.delete(videoId); return null; }
+  // The same typed, non-auth answer YouTube gave, without spending a quota unit.
+  return new ProviderRequestError({
+    provider: 'youtube',
+    status: 403,
+    endpointCategory: 'comments',
+    kind: 'provider',
+    providerCode: 'commentsDisabled',
+    providerMessage: 'Comments are disabled on this video (recent answer; not re-requested until the backoff expires)',
+  });
+}
 
 /**
  * YouTube error reasons that are NOT a rejected credential, although YouTube
@@ -40,46 +74,58 @@ export const YOUTUBE_COMMENT_LIMITS = {
  * ProviderRequestError's default maps every 403 to 'auth', and ingestion treats
  * 'auth' as "refresh, retry, then park the account as needs_reauth". YouTube
  * answers 403 `commentsDisabled` for one video whose comments are turned off,
- * and 403 `quotaExceeded` when the project's daily quota is spent. Neither is
- * fixed by reconnecting, and a default 'auth' would park the whole channel.
+ * 403 `quotaExceeded` when the project's daily quota is spent, and 403
+ * `forbidden` for one resource. None is fixed by reconnecting, and a default
+ * 'auth' would park the whole channel.
+ *
+ * So (G 12-09, agreed with CT): a 403 is 'auth' ONLY when a reason names the
+ * credential; any other 403, including one with no readable reason, is
+ * 'provider'. A 401 stays 'auth'. Reasons are read across all of `errors[]`.
  */
 const YOUTUBE_RATE_REASONS = new Set(['quotaExceeded', 'rateLimitExceeded', 'userRateLimitExceeded', 'dailyLimitExceeded']);
-const YOUTUBE_NON_AUTH_403_REASONS = new Set(['commentsDisabled']);
+const YOUTUBE_AUTH_403_REASONS = new Set(['insufficientPermissions', 'authError']);
 
-function youTubeFailureKind(status: number, reason: string | undefined): ProviderFailureKind | undefined {
-  if (reason && YOUTUBE_RATE_REASONS.has(reason)) return 'rate_limited';
-  if (status === 403 && reason && YOUTUBE_NON_AUTH_403_REASONS.has(reason)) return 'provider';
-  return undefined; // classifyStatus default: 401/403 auth, 404 not_found, 429 rate_limited
+function youTubeFailure(status: number, reasons: string[]): { kind: ProviderFailureKind | undefined; reason: string | undefined } {
+  const rate = reasons.find((r) => YOUTUBE_RATE_REASONS.has(r));
+  if (rate) return { kind: 'rate_limited', reason: rate };
+  if (status === 403) {
+    const auth = reasons.find((r) => YOUTUBE_AUTH_403_REASONS.has(r));
+    return auth ? { kind: 'auth', reason: auth } : { kind: 'provider', reason: reasons[0] };
+  }
+  return { kind: undefined, reason: reasons[0] }; // classifyStatus default: 401 auth, 404 not_found, 429 rate_limited
 }
 
 /**
  * A typed error from a failed YouTube Data API response, carrying the real HTTP
- * status and the first `error.errors[].reason`. A plain Error would send
- * ingestion to the legacy fetcher and lose the status, so a 401 would never
- * become needs_reauth.
+ * status and the deciding `error.errors[].reason` (the matched one, else the
+ * first). A plain Error would send ingestion to the legacy fetcher and lose the
+ * status, so a 401 would never become needs_reauth.
  */
 export async function youTubeProviderError(
   response: { status: number; text: () => Promise<string> },
   endpointCategory: string,
 ): Promise<ProviderRequestError> {
-  let reason: string | undefined;
+  const reasons: string[] = [];
   let message: string | undefined;
   try {
     const body = await response.text();
     const parsed = body ? JSON.parse(body) : null;
-    const r = parsed?.error?.errors?.[0]?.reason;
-    if (typeof r === 'string' && r) reason = r.slice(0, 80);
+    const errs = parsed?.error?.errors;
+    (Array.isArray(errs) ? errs : []).forEach((e: any) => {
+      if (typeof e?.reason === 'string' && e.reason) reasons.push(e.reason.slice(0, 80));
+    });
     const m = parsed?.error?.message;
     // Google error messages carry no credential material; cap the length anyway.
     if (typeof m === 'string' && m) message = m.slice(0, 300);
   } catch {
     // Unreadable or non-JSON body: the status alone still classifies the failure.
   }
+  const { kind, reason } = youTubeFailure(response.status, reasons);
   return new ProviderRequestError({
     provider: 'youtube',
     status: response.status,
     endpointCategory,
-    kind: youTubeFailureKind(response.status, reason),
+    kind,
     providerCode: reason,
     providerMessage: message,
   });
@@ -105,49 +151,32 @@ async function youTubeGet(
 }
 
 /**
- * Read every reply of the threads whose inline `replies` were cut short.
+ * The replies YouTube already inlined in each thread (`replies.comments`), as
+ * YouTube comment resources: `snippet.parentId` is the top-level comment id and
+ * `snippet.videoId` the thread's video (copied from the thread when absent).
  *
- * commentThreads.list returns at most a few replies inline (`replies.comments`),
- * while `snippet.totalReplyCount` gives the true count. The rest are only
- * available from comments.list?parentId=<thread id>. Replies are returned as
- * YouTube comment resources: `snippet.parentId` is the top-level comment id, and
- * `snippet.videoId` is the thread's video (copied from the thread when absent).
+ * Replies beyond the inline ones are NOT paged here (G 12-09): each
+ * comments.list page costs a quota unit and nothing ingests replies until
+ * SOCIAL-3E's hook lands. The threads that have more are listed in
+ * `incompleteThreadIds`, so that hook can page exactly those later.
  */
-async function collectReplies(
-  threads: any[],
-  accessToken: string,
-  signal: AbortSignal,
-  budget: { remaining: number },
-): Promise<{ replies: any[]; truncated: boolean }> {
+function inlineReplies(threads: any[]): { replies: any[]; incompleteThreadIds: string[] } {
   const replies: any[] = [];
+  const incompleteThreadIds: string[] = [];
   const seen = new Set<string>();
-  let truncated = false;
-  const push = (reply: any, thread: any) => {
-    const id = typeof reply?.id === 'string' ? reply.id : '';
-    if (!id || seen.has(id)) return;
-    seen.add(id);
-    const videoId = reply?.snippet?.videoId ?? thread?.snippet?.videoId ?? null;
-    replies.push({ ...reply, snippet: { ...(reply?.snippet ?? {}), parentId: reply?.snippet?.parentId ?? thread?.id, videoId } });
-  };
   for (const thread of threads) {
     const inline: any[] = Array.isArray(thread?.replies?.comments) ? thread.replies.comments : [];
-    inline.forEach((r) => push(r, thread));
+    inline.forEach((reply) => {
+      const id = typeof reply?.id === 'string' ? reply.id : '';
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const videoId = reply?.snippet?.videoId ?? thread?.snippet?.videoId ?? null;
+      replies.push({ ...reply, snippet: { ...(reply?.snippet ?? {}), parentId: reply?.snippet?.parentId ?? thread?.id, videoId } });
+    });
     const total = Number(thread?.snippet?.totalReplyCount ?? 0);
-    if (!(total > inline.length) || typeof thread?.id !== 'string') continue;
-    let pageToken: string | undefined;
-    for (let page = 0; page < YOUTUBE_COMMENT_LIMITS.maxReplyPagesPerThread; page += 1) {
-      if (budget.remaining <= 0) { truncated = true; break; }
-      budget.remaining -= 1;
-      const query: Record<string, string> = { part: 'snippet', parentId: thread.id, maxResults: '100', textFormat: 'plainText' };
-      if (pageToken) query.pageToken = pageToken;
-      const data = await youTubeGet('comments', query, accessToken, signal, 'replies');
-      (Array.isArray(data?.items) ? data.items : []).forEach((r: any) => push(r, thread));
-      pageToken = typeof data?.nextPageToken === 'string' && data.nextPageToken ? data.nextPageToken : undefined;
-      if (!pageToken) break;
-      if (page === YOUTUBE_COMMENT_LIMITS.maxReplyPagesPerThread - 1) truncated = true;
-    }
+    if (total > inline.length && typeof thread?.id === 'string') incompleteThreadIds.push(thread.id);
   }
-  return { replies, truncated };
+  return { replies, incompleteThreadIds };
 }
 
 async function fetchJson(url: string, token: string, params?: Record<string, string>): Promise<any> {
@@ -251,6 +280,8 @@ export const youtubeAdapter: IPlatformAdapter = {
    * Every failure throws a ProviderRequestError with the real status.
    */
   async fetchComments(params: FetchCommentsParams): Promise<unknown> {
+    const backedOff = commentsDisabledBackoffError(params.platformPostId);
+    if (backedOff) throw backedOff;
     return withRateLimit('youtube', async () => {
     const signal = AbortSignal.timeout(params.timeoutMs ?? COMMENT_FETCH_TIMEOUT_MS);
     const budget = { remaining: YOUTUBE_COMMENT_LIMITS.maxRequestsPerCall };
@@ -270,19 +301,29 @@ export const youtubeAdapter: IPlatformAdapter = {
         maxResults: '100',
       };
       if (pageToken) query.pageToken = pageToken;
-      const data = await youTubeGet('commentThreads', query, params.accessToken, signal, 'comments');
+      let data: any;
+      try {
+        data = await youTubeGet('commentThreads', query, params.accessToken, signal, 'comments');
+      } catch (error) {
+        if (error instanceof ProviderRequestError && error.status === 403 && error.providerCode === 'commentsDisabled') {
+          rememberCommentsDisabled(params.platformPostId);
+        }
+        throw error;
+      }
       if (first === null) first = data;
       if (Array.isArray(data?.items)) threads.push(...data.items);
       pageToken = typeof data?.nextPageToken === 'string' && data.nextPageToken ? data.nextPageToken : undefined;
       if (!pageToken) break;
     }
-    const { replies, truncated: repliesTruncated } = await collectReplies(threads, params.accessToken, signal, budget);
+    const { replies, incompleteThreadIds } = inlineReplies(threads);
     const { nextPageToken: _omit, ...meta } = (first && typeof first === 'object') ? first : ({} as any);
     return {
       ...meta,
       items: threads,
       replies,
-      pagination: { thread_pages: pages, truncated: truncated || repliesTruncated },
+      // Threads with more replies than YouTube inlined (not paged here; see inlineReplies).
+      replies_incomplete_thread_ids: incompleteThreadIds,
+      pagination: { thread_pages: pages, truncated },
     };
     });
   },

@@ -389,7 +389,17 @@ async function sendUploadChunk(
   let confirmed = start;
   let failures = 0;
   let needQuery = false;
+  // Sticky (G B1): once the FINAL chunk may have reached YouTube (a transport
+  // error, 408 or 5xx after sending it), the video may exist. From then on only
+  // a 2xx with an id, or a 308 proving bytes are still missing, is an answer;
+  // anything else (incl. a readable 4xx to the status query) is unknown.
+  let finalMayBeSent = false;
 
+  const unknown = (why: string) => new YouTubePublishStepError(
+    'YOUTUBE_UPLOAD_OUTCOME_UNKNOWN',
+    `The final part of the YouTube upload may have completed, but YouTube did not confirm it (${why}). The video may exist; it is not uploaded again automatically.`,
+    false,
+  );
   const interrupted = (why: string) => (last
     ? new YouTubePublishStepError(
       'YOUTUBE_UPLOAD_OUTCOME_UNKNOWN',
@@ -434,6 +444,7 @@ async function sendUploadChunk(
         });
     } catch (error: any) {
       // Transport failure: the request may or may not have reached YouTube.
+      if (last) finalMayBeSent = true;
       await backOff(`network error: ${String(error?.message || error).slice(0, 120)}`);
       needQuery = true;
       continue;
@@ -441,6 +452,7 @@ async function sendUploadChunk(
 
     const status = Number(response?.status);
     if (status === 408 || status >= 500) {
+      if (last) finalMayBeSent = true;
       await backOff(`HTTP ${status}`);
       needQuery = true;
       continue;
@@ -458,6 +470,8 @@ async function sendUploadChunk(
       // 308 = the upload is NOT complete, so no video exists yet.
       const held = confirmedBytesFrom308(response?.headers);
       if (held === null || held < start || held > end) {
+        // After a possibly-sent final chunk an unusable position proves nothing.
+        if (finalMayBeSent) throw unknown(`unusable upload position ${String(response?.headers?.range ?? 'none')}`);
         throw new YouTubePublishStepError(
           'YOUTUBE_UPLOAD_INTERRUPTED',
           `YouTube reported an upload position (${String(response?.headers?.range ?? 'none')}) this upload cannot resume from. No video was created.`,
@@ -466,22 +480,22 @@ async function sendUploadChunk(
         );
       }
       if (held === end && !last) return null;
+      if (held === end) {
+        // G B2: YouTube holds EVERY byte of the upload. Whether it finalises a
+        // video from them is not ours to know, so this is never "not created".
+        throw unknown('YouTube holds every byte but reported the upload incomplete');
+      }
       if (!needQuery && held <= confirmed) await backOff('no upload progress');
+      // Here held < end: YouTube proves bytes are missing, so no video exists
+      // yet and resending the missing tail is safe.
       confirmed = held;
       needQuery = false;
-      if (held === end) {
-        // The final chunk is fully held yet YouTube still says incomplete (308):
-        // no video exists, and there is nothing left to send.
-        throw new YouTubePublishStepError(
-          'YOUTUBE_UPLOAD_INTERRUPTED',
-          'YouTube received every byte but did not complete the upload. No video was created.',
-          true,
-          'not_sent',
-        );
-      }
       continue;
     }
-    // A readable refusal. A mapped status keeps its own (definite) code.
+    // G B1: after a possibly-sent final chunk, a refusal (even a readable 4xx
+    // to the status query) does not prove the video was not created.
+    if (finalMayBeSent) throw unknown(`HTTP ${status} after an unconfirmed final send`);
+    // A readable refusal to a first send. A mapped status keeps its own (definite) code.
     if (DEFINITE_YOUTUBE_STATUSES.has(status) || last) {
       throw youTubeResponseError(response, 'YouTube upload failed');
     }
