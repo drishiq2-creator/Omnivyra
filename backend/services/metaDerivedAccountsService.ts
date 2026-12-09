@@ -1,5 +1,5 @@
 import { supabase } from '../db/supabaseClient';
-import { encryptTokenColumns, setToken, type TokenObject } from '../auth/tokenStore';
+import { encryptTokenColumns, isDeletionScrubbedRow, setToken, type TokenObject } from '../auth/tokenStore';
 import { metaPageTokenExpiresAt } from '../auth/metaLongLivedToken';
 import { ownedDbTable } from '../db/writeOwner';
 import { assertIntegrationAgreements } from './tpig/integrationGate';
@@ -146,9 +146,13 @@ async function upsertSocialAccount(input: {
   extraColumns: Record<string, unknown>;
   fallbackMetrics: Record<string, unknown>;
 }) {
+  // G pass (a) BL-1: a row scrubbed by a Meta data-deletion request (platform_user_id 'deleted-<hash>') is a
+  // deletion record and is NEVER re-used by either lookup (the scrub sets updated_at = now, so the relaxed lookup
+  // picked it as the newest row and the next connect RE-ACTIVATED it; tokenStore had the same bug, 70bbdfbeb).
+  // A lookup failure throws (it used to read as "no row" and insert a duplicate).
   // Strict find by platform_user_id.
   const baseQuery = ownedDbTable('social_accounts')
-    .select('id')
+    .select('id, platform_user_id')
     .eq('user_id', input.userId)
     .eq('platform', input.platform)
     .eq('platform_user_id', input.platformUserId);
@@ -158,8 +162,9 @@ async function upsertSocialAccount(input: {
 
   let existing: { id: string } | null = null;
   {
-    const { data } = await baseQuery.maybeSingle();
-    existing = data ? { id: data.id } : null;
+    const { data, error: strictError } = await baseQuery.maybeSingle();
+    if (strictError) throw new Error(`social_accounts lookup failed: ${strictError.message}`);
+    existing = data && !isDeletionScrubbedRow(data) ? { id: data.id } : null;
   }
 
   // Relaxed fallback when strict miss: re-use the existing (user, company,
@@ -170,15 +175,18 @@ async function upsertSocialAccount(input: {
   // older one is permanently is_active=false and shows "Not connected".
   if (!existing) {
     const relaxedQ = ownedDbTable('social_accounts')
-      .select('id')
+      .select('id, platform_user_id')
       .eq('user_id', input.userId)
       .eq('platform', input.platform)
+      .not('platform_user_id', 'like', 'deleted-%')
       .order('updated_at', { ascending: false })
       .limit(1);
     if (input.companyId) relaxedQ.eq('company_id', input.companyId);
     else relaxedQ.is('company_id', null);
-    const { data: relaxed } = await relaxedQ.maybeSingle();
-    if (relaxed?.id) existing = { id: relaxed.id };
+    const { data: relaxed, error: relaxedError } = await relaxedQ.maybeSingle();
+    if (relaxedError) throw new Error(`social_accounts lookup failed: ${relaxedError.message}`);
+    // The filter is the first line; this is the second (never re-use a deletion record).
+    if (relaxed?.id && !isDeletionScrubbedRow(relaxed)) existing = { id: relaxed.id };
   }
   const encrypted = encryptTokenColumns(input.token);
   const common = {
