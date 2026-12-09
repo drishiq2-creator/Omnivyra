@@ -11,6 +11,13 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
  * any platform. It now follows /api/engagement/like exactly: the capability map first (unsupported
  * -> refused, never attempted), execution_mode from the capability (never 'manual'), and a like
  * counts only when the executor reports status 'executed'. Every message gets its own outcome.
+ *
+ * G pass (b) 2026-12-09:
+ *  B-1 every read checks its error (a failed read answers 503, never "not found" / "liked 0, success"); EVERY id
+ *      the client sent gets an outcome (refused NOT_FOUND / NOT_IN_BATCH / NO_MESSAGE); `requested` is the ids the
+ *      client sent; success only when at least one like was attempted and every requested id was liked.
+ *  B-2 a like whose outcome is unknown (sent_unverified, OUTCOME_UNKNOWN / provider_call_started, dispatched) is
+ *      'unconfirmed' and is never offered as a retry; 'failed' is only a definite pre-send or provider refusal.
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -23,6 +30,12 @@ import { executeAction } from '../../../../backend/services/communityAiActionExe
 import { listPlaybooks } from '../../../../backend/services/playbooks/playbookService';
 import { incrementReplyLike } from '../../../../backend/services/responsePerformanceService';
 import { resolveEngagementCapability } from '../../../../backend/services/engagementCapabilityMap';
+import { classifyLikeExecution, executionErrorText, LIKE_UNCONFIRMED_CODE, LIKE_UNCONFIRMED_MESSAGE } from '../../../../backend/services/engagement/likeExecutionOutcome';
+
+/** A database read failed: the route answers 503 (never "not found", never "nothing to like"). */
+class BulkLikeReadError extends Error {
+  constructor(what: string) { super(`${what} read failed`); this.name = 'BulkLikeReadError'; }
+}
 
 const MAX_BATCH = 20;
 
@@ -39,11 +52,17 @@ type LikeContext = {
   actingUserId: string | null;
 };
 
-/** Per-message outcome. Only 'liked' means the provider confirmed the like. */
-export type BulkLikeOutcome =
-  | { message_id: string; outcome: 'liked'; platform_id: string | null }
-  | { message_id: string; outcome: 'refused'; code: string; reason: string }
-  | { message_id: string; outcome: 'failed'; status: string | null; error: string };
+/**
+ * Per-id outcome. Only 'liked' means the provider confirmed the like. 'unconfirmed' = it may have been applied
+ * (never retried). In thread mode an outcome also names the client's thread_id (message_id null when the thread
+ * yielded no message).
+ */
+type OutcomeIds = { message_id: string | null; thread_id?: string };
+export type BulkLikeOutcome = OutcomeIds & (
+  | { outcome: 'liked'; platform_id: string | null }
+  | { outcome: 'refused'; code: string; reason: string }
+  | { outcome: 'unconfirmed'; status: string | null; code: typeof LIKE_UNCONFIRMED_CODE; reason: string; retryable: false }
+  | { outcome: 'failed'; status: string | null; error: string });
 
 /**
  * OPT-010 W2-7: the three lookups that previously ran PER MESSAGE (message
@@ -95,9 +114,12 @@ async function likeMessage(
     { source: 'bulk', persist: true, auto_insert: true }
   );
 
-  if (!result.ok || result.status !== 'executed') {
-    const error = typeof result.error === 'string' ? result.error : (result.error as { code?: string } | undefined)?.code ?? 'Execution failed';
-    return { message_id: messageId, outcome: 'failed', status: result.status ?? null, error };
+  const verdict = classifyLikeExecution(result);
+  if (verdict === 'unconfirmed') {
+    return { message_id: messageId, outcome: 'unconfirmed', status: result?.status ?? null, code: LIKE_UNCONFIRMED_CODE, reason: LIKE_UNCONFIRMED_MESSAGE, retryable: false };
+  }
+  if (verdict === 'failed') {
+    return { message_id: messageId, outcome: 'failed', status: result?.status ?? null, error: executionErrorText(result) };
   }
   void incrementReplyLike(messageId).catch(() => {});
   return { message_id: messageId, outcome: 'liked', platform_id: typeof result.platform_id === 'string' ? result.platform_id : null };
@@ -129,77 +151,98 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     });
     if (!roleGate) return;
 
-    let messageIds: Array<{ id: string; platform: string }> = [];
+    // Client ids (strings only, de-duplicated, in the client's order). `requested` is exactly these.
+    const clientIds = (v: unknown): string[] => (Array.isArray(v) ? [...new Set(v.filter((x): x is string => typeof x === 'string' && x.length > 0))] : []);
+    const requestedMessageIds = clientIds(body.message_ids);
+    const requestedThreadIds = requestedMessageIds.length > 0 ? [] : clientIds(body.thread_ids);
+    if (requestedMessageIds.length === 0 && requestedThreadIds.length === 0) {
+      return res.status(400).json({ error: 'message_ids or thread_ids required' });
+    }
+    const requested = requestedMessageIds.length > 0 ? requestedMessageIds : requestedThreadIds;
+    const notInBatch = (id: string): BulkLikeOutcome => (requestedMessageIds.length > 0
+      ? { message_id: id, outcome: 'refused', code: 'NOT_IN_BATCH', reason: `Only the first ${MAX_BATCH} ids are processed per request.` }
+      : { message_id: null, thread_id: id, outcome: 'refused', code: 'NOT_IN_BATCH', reason: `Only the first ${MAX_BATCH} ids are processed per request.` });
+    const inBatch = requested.slice(0, MAX_BATCH);
+    /** Outcomes decided before any execution (not found / not in batch), keyed by the client's id. */
+    const preDecided = new Map<string, BulkLikeOutcome>();
+    for (const id of requested.slice(MAX_BATCH)) preDecided.set(id, notInBatch(id));
 
-    if (Array.isArray(body.message_ids) && body.message_ids.length > 0) {
-      const ids = body.message_ids.slice(0, MAX_BATCH);
-      const { data: msgs } = await supabase
+    /** Work list in the client's order: [client id, message to like]. */
+    const work: Array<{ clientId: string; id: string; platform: string; threadId?: string }> = [];
+    if (requestedMessageIds.length > 0) {
+      const { data: msgs, error: msgsError } = await supabase
         .from('engagement_messages')
         .select('id, platform')
         .eq('organization_id', organizationId)
-        .in('id', ids);
-      messageIds = (msgs ?? []).map((m: { id: string; platform?: string }) => ({
-        id: m.id,
-        platform: m.platform ?? '', // missing platform -> refused by the capability gate, never assumed
-      }));
-    } else if (Array.isArray(body.thread_ids) && body.thread_ids.length > 0) {
-      const threadIds = body.thread_ids.slice(0, MAX_BATCH);
-      const { data: threads } = await supabase
+        .in('id', inBatch);
+      if (msgsError) throw new BulkLikeReadError('engagement_messages');
+      const found = new Map(((msgs ?? []) as Array<{ id: string; platform?: string }>).map((m) => [m.id, m]));
+      for (const id of inBatch) {
+        const m = found.get(id);
+        if (!m) { preDecided.set(id, { message_id: id, outcome: 'refused', code: 'NOT_FOUND', reason: 'Message not found' }); continue; }
+        work.push({ clientId: id, id: m.id, platform: m.platform ?? '' }); // missing platform -> refused by the capability gate
+      }
+    } else {
+      const { data: threads, error: threadsError } = await supabase
         .from('engagement_threads')
         .select('id')
         .eq('organization_id', organizationId)
-        .in('id', threadIds);
-      const validThreadIds = (threads ?? []).map((t: { id: string }) => t.id);
-      if (validThreadIds.length === 0) {
-        return res.status(200).json({ success: true, liked: 0, requested: 0, results: [] });
-      }
-      const { data: msgs } = await supabase
-        .from('engagement_messages')
-        .select('id, thread_id, platform')
-        .eq('organization_id', organizationId)
-        .in('thread_id', validThreadIds)
-        .order('platform_created_at', { ascending: false });
-      const seenThreads = new Set<string>();
-      for (const m of msgs ?? []) {
-        const msg = m as { id: string; thread_id: string; platform?: string };
-        if (!seenThreads.has(msg.thread_id)) {
-          seenThreads.add(msg.thread_id);
-          messageIds.push({ id: msg.id, platform: msg.platform ?? '' });
+        .in('id', inBatch);
+      if (threadsError) throw new BulkLikeReadError('engagement_threads');
+      const validThreadIds = new Set(((threads ?? []) as Array<{ id: string }>).map((t) => t.id));
+      const latestByThread = new Map<string, { id: string; platform?: string }>();
+      if (validThreadIds.size > 0) {
+        const { data: msgs, error: msgsError } = await supabase
+          .from('engagement_messages')
+          .select('id, thread_id, platform')
+          .eq('organization_id', organizationId)
+          .in('thread_id', [...validThreadIds])
+          .order('platform_created_at', { ascending: false });
+        if (msgsError) throw new BulkLikeReadError('engagement_messages');
+        for (const m of (msgs ?? []) as Array<{ id: string; thread_id: string; platform?: string }>) {
+          if (!latestByThread.has(m.thread_id)) latestByThread.set(m.thread_id, m);
         }
       }
-    } else {
-      return res.status(400).json({ error: 'message_ids or thread_ids required' });
+      for (const tid of inBatch) {
+        if (!validThreadIds.has(tid)) { preDecided.set(tid, { message_id: null, thread_id: tid, outcome: 'refused', code: 'NOT_FOUND', reason: 'Thread not found' }); continue; }
+        const m = latestByThread.get(tid);
+        if (!m) { preDecided.set(tid, { message_id: null, thread_id: tid, outcome: 'refused', code: 'NO_MESSAGE', reason: 'Thread has no message to like' }); continue; }
+        work.push({ clientId: tid, id: m.id, platform: m.platform ?? '', threadId: tid });
+      }
     }
+    const messageIds = work;
 
     // OPT-010 W2-7: prefetch once — full message rows, their threads' org
     // ids, and the org's active playbook (loop-invariant). 3 queries total
     // instead of 3 per message; platform executeAction calls remain serial.
     const idList = messageIds.map((m) => m.id);
-    const { data: fullMessages } =
+    const { data: fullMessages, error: fullError } =
       idList.length > 0
         ? await supabase
             .from('engagement_messages')
             .select('id, thread_id, platform_message_id, post_comment_id, platform, raw_payload')
             .eq('organization_id', organizationId)
             .in('id', idList)
-        : { data: [] as any[] };
+        : { data: [] as any[], error: null };
+    if (fullError) throw new BulkLikeReadError('engagement_messages');
     const messageById = new Map(
       (fullMessages ?? []).map((m: any) => [m.id as string, m])
     );
     const threadIdList = Array.from(
       new Set((fullMessages ?? []).map((m: any) => m.thread_id as string).filter(Boolean))
     );
-    const { data: threadRows } =
+    const { data: threadRows, error: threadRowsError } =
       threadIdList.length > 0
         ? await supabase
             .from('engagement_threads')
             .select('id, organization_id')
             .in('id', threadIdList)
-        : { data: [] as any[] };
+        : { data: [] as any[], error: null };
+    if (threadRowsError) throw new BulkLikeReadError('engagement_threads');
     const threadOrgById = new Map(
       (threadRows ?? []).map((t: any) => [t.id as string, t.organization_id as string])
     );
-    const activePlaybooks = (await listPlaybooks(organizationId, organizationId)).filter(
+    const activePlaybooks = (await listPlaybooks(organizationId, organizationId).catch(() => { throw new BulkLikeReadError('playbooks'); })).filter(
       (p: { status?: string }) => p.status === 'active'
     );
     const ctx: LikeContext = {
@@ -209,15 +252,23 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       actingUserId: roleGate.userId ?? null,
     };
 
-    const results: BulkLikeOutcome[] = [];
-    for (const { id, platform } of messageIds) {
-      results.push(await likeMessage(organizationId, id, platform, ctx));
+    const executed = new Map<string, BulkLikeOutcome>();
+    for (const w of messageIds) {
+      const o = await likeMessage(organizationId, w.id, w.platform, ctx);
+      executed.set(w.clientId, w.threadId ? { ...o, thread_id: w.threadId } : o);
     }
+    // One outcome per client id, in the client's order.
+    const results: BulkLikeOutcome[] = requested.map((id) => executed.get(id) ?? preDecided.get(id)!);
     const liked = results.filter((r) => r.outcome === 'liked').length;
+    const unconfirmed = results.filter((r) => r.outcome === 'unconfirmed').length;
 
-    // success only when every requested like was confirmed by the provider.
-    return res.status(200).json({ success: liked === results.length, liked, requested: results.length, results });
+    // success only when at least one like was requested and every requested id was confirmed by the provider.
+    return res.status(200).json({ success: results.length > 0 && liked === results.length, liked, unconfirmed, requested: requested.length, results });
   } catch (err) {
+    if (err instanceof BulkLikeReadError) {
+      console.error('[engagement/message/bulk-like] read failed', err.message);
+      return res.status(503).json({ success: false, error: 'ENGAGEMENT_READ_FAILED', message: 'Could not read the messages to like. Nothing was liked; try again.' });
+    }
     const msg = (err as Error)?.message ?? 'Failed';
     console.error('[engagement/message/bulk-like]', msg);
     return res.status(500).json({ error: msg });
