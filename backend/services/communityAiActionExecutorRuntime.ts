@@ -349,6 +349,12 @@ const PRE_SEND_GATE_TEXT: Record<PreSendGate, string> = {
 };
 export const PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS = ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS;
 
+/** Round 4 SAFETY: an X (Twitter) direct message: only the API connector's consent gate may send it. */
+function isXDirectMessage(action: CommunityAiAction): boolean {
+  const p = String(action.platform ?? '').trim().toLowerCase();
+  return (p === 'x' || p === 'twitter') && String(action.action_type ?? '').trim().toLowerCase() === 'dm';
+}
+
 /** Thrown before the send boundary for a caller with a pre-send path; carries the gate's code. */
 export class PreSendUnavailableError extends Error {
   constructor(readonly gate: PreSendGate, readonly reason: string | null, message: string) {
@@ -903,6 +909,20 @@ const runExecution = async (
     return preSendUnavailable('entitlement', action, options, reason, message);
   }
 
+  // G pass (a) round 4 SAFETY: an X direct message goes ONLY through the API connector, whose consent gate
+  // (xDmSendGate: an existing conversation the other person started, dm.write on the token-owning account) is the only
+  // place consent is checked. A browser / RPA / manual route would bypass it, so it is refused here, before the send
+  // boundary (nothing dispatched).
+  if (isXDirectMessage(action) && executionMode !== 'api') {
+    return {
+      ok: false,
+      status: 'failed',
+      error: 'X_DM_API_ONLY',
+      response: { fallback_refused: 'X_DM_CONSENT_GATE', reason: 'X direct messages are sent only through the API consent gate' },
+      execution_mode: executionMode,
+    } as ExecutionResult;
+  }
+
   // ── Send boundary: everything above is gates and reads; the switch below
   // is where a provider call / send / dispatch can happen.
   if (options?.send_boundary) options.send_boundary.reached = true;
@@ -943,6 +963,14 @@ const runExecution = async (
         result = {
           ...result,
           response: { ...(result.response || {}), fallback_refused: 'API_OUTCOME_UNKNOWN' },
+        };
+      } else if (!result.ok && isXDirectMessage(action)) {
+        // Round 4 SAFETY: a refused X DM (closed conversation, scope not granted, consent check unavailable, token
+        // account not eligible) or any other failed X DM is NEVER retried through the browser: that would bypass
+        // the consent gate.
+        result = {
+          ...result,
+          response: { ...(result.response || {}), fallback_refused: 'X_DM_CONSENT_GATE' },
         };
       } else if (!result.ok && !browserFallbackAllowed) {
         result = {

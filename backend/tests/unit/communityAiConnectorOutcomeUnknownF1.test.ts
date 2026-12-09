@@ -231,3 +231,37 @@ describe('round 3 B-2: real executor, the token store cannot answer', () => {
     expect(JSON.stringify(result)).toContain('PLATFORM_NOT_CONNECTED');
   });
 });
+
+// ── G pass (a) round 4 SAFETY: a refused X DM is never retried through the browser (consent gate bypass) ──
+describe('round 4 SAFETY: X DMs only through the API consent gate', () => {
+  const xDm = (over: Record<string, unknown> = {}) => ({
+    id: 'action-dm', tenant_id: 'tenant-1', organization_id: 'org-1', platform: 'x', action_type: 'dm' as const,
+    target_id: '777-1001', suggested_text: 'hello', playbook_id: null, execution_mode: 'api' as const, ...over,
+  });
+  it('CRITICAL: the connector REFUSES the DM (closed conversation / unknown token owner) + manual source -> NO browser dispatch', async () => {
+    scriptFetch([]);
+    const result: any = await run(xDm());
+    expect(result.ok).toBe(false);
+    expect(result.status).not.toBe('dispatched');
+    expect(result.response?.fallback_from).toBeUndefined();
+    expect(result.response?.fallback_refused).toBe('X_DM_CONSENT_GATE');
+    expect(writeCalls()).toEqual([]);
+  });
+  it('CRITICAL: an X DM declared browser (or rpa / manual) is refused before the send boundary: X_DM_API_ONLY, nothing dispatched', async () => {
+    for (const mode of ['browser', 'manual'] as const) {
+      scriptFetch([]);
+      const result: any = await run(xDm({ execution_mode: mode }));
+      expect(result).toMatchObject({ ok: false, status: 'failed', error: 'X_DM_API_ONLY' });
+      expect(result.status).not.toBe('dispatched');
+    }
+    // rpa without a permitting playbook is refused even earlier (PLAYBOOK_REQUIRED): also never dispatched.
+    const rpa: any = await run(xDm({ execution_mode: 'rpa' }));
+    expect(rpa).toMatchObject({ ok: false, status: 'failed' });
+    expect(rpa.status).not.toBe('dispatched');
+  });
+  it('CONTROL: a refused LinkedIn reply still falls back to the browser (unchanged)', async () => {
+    scriptFetch([USERINFO_OK, { status: 422, body: JSON.stringify({ message: 'bad' }) }]);
+    const result: any = await run(linkedinReply());
+    expect(result.response?.fallback_from).toBe('api');
+  });
+});
