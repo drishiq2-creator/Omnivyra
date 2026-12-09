@@ -54,6 +54,9 @@ describe('/api/cron/email-jobs — safe to run frequently', () => {
     expect(src).toContain("rpc('finalize_email_job'");
     expect(src).toContain('computeNextAttemptAt(job.retry_count)');
     expect(src).toMatch(/job\.retry_count \+ 1 < job\.max_retries/);
-    expect(src).toContain("finalize(job.id, 'dead'");
+    // #513 G: processOne finalizes through `record`, a wrapper that must still delegate to finalize (it only notes a
+    // failed finalize for the inline-send outcome). Pin both halves so dead-lettering cannot silently bypass the RPC.
+    expect(src).toMatch(/const record: typeof finalize = async \(\.\.\.args\) => \{\s*const ok = await finalize\(\.\.\.args\);/);
+    expect(src).toContain("record(job.id, 'dead'");
   });
 });
