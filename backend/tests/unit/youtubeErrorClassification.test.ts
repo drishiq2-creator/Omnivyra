@@ -212,8 +212,10 @@ describe('scope protection', () => {
       'utf8',
     );
     expect(src).toContain('https://www.googleapis.com/upload/youtube/v3/videos');
-    expect(src).toContain('https://www.googleapis.com/youtube/v3/videos');
     expect(src).not.toMatch(/youtube\/v[^3]/);
+    // YT-01 / YT-3: the non-upload videos endpoint was used ONLY to rewrite an
+    // existing video's metadata. That path is removed, so the URL must not return.
+    expect(src).not.toContain("'https://www.googleapis.com/youtube/v3/videos'");
   });
 
   it('a missing title is still rejected before any network call', async () => {
