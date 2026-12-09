@@ -385,3 +385,45 @@ describe('G (063e12483) items 2-4: the production prior-contribution lookup and 
     expect(w.prospects.find((p) => p.id === 'lead-h')!.personId).toBeNull();
   });
 });
+
+describe('G (e3b4c2f2b) items 1-2: every production lookup refuses a non-answer', () => {
+  const deps = () => defaultBridgeDeps();
+  const withDb = (answer: { data: unknown; error: unknown; status?: number }) => { mockDbRef.current = makeFakeDb(() => answer as never); };
+
+  it('CRITICAL item 1: the issue-295 shape (404 + JSON array -> status 200, data []) is NOT absence for the single-row lookup', async () => {
+    withDb({ data: [], error: null, status: 200 });
+    await expect(deps().findContributionLeadByExternalRef!(ORG_A, 'community:feed-1')).rejects.toThrow(/unexpected array answer/);
+  });
+
+  it.each(['findProspectsForPerson', 'findProspectsForHandle'] as const)('CRITICAL item 2: %s throws on the blank-404 shape (204, data null, error null) - never []', async (fn) => {
+    withDb({ data: null, error: null, status: 204 });
+    const call = fn === 'findProspectsForPerson'
+      ? deps().findProspectsForPerson(ORG_A, 'p-1')
+      : deps().findProspectsForHandle(ORG_A, 'reddit', 'u_alice');
+    await expect(call).rejects.toThrow(/unexpected status 204/);
+  });
+
+  it.each(['findProspectsForPerson', 'findProspectsForHandle'] as const)('%s: a non-list 200 throws; a real list (and a real empty list) is returned', async (fn) => {
+    const run = () => (fn === 'findProspectsForPerson' ? deps().findProspectsForPerson(ORG_A, 'p-1') : deps().findProspectsForHandle(ORG_A, 'reddit', 'u_alice'));
+    withDb({ data: null, error: null, status: 200 });
+    await expect(run()).rejects.toThrow(/expected a list/);
+    withDb({ data: [{ id: 'l1' }, { id: 'l2' }], error: null, status: 200 });
+    await expect(run()).resolves.toEqual(['l1', 'l2']);
+    withDb({ data: [], error: null, status: 200 });
+    await expect(run()).resolves.toEqual([]);
+  });
+
+  it('CRITICAL item 2 end to end: a failed person lookup during a replay FAILS CLOSED - the person is never attached', async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice', 'lead-h');
+    await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
+    // the "does this person anchor another prospect?" read fails (what the production dep now does on a blank 404)
+    (w.deps as any).findProspectsForPerson = async () => { throw new Error('canonical_leads person lookup: unexpected status 204'); };
+    const replay = await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    expect(replay).toMatchObject({ status: 'failed' });
+    expect(replay.personAttached).not.toBe(true);
+    expect(w.prospects.find((p) => p.id === 'lead-h')!.personId).toBeNull();
+  });
+});

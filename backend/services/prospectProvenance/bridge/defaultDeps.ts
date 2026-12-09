@@ -30,6 +30,28 @@ import type { BridgeDeps } from './types';
 
 let cached: BridgeDeps | null = null;
 
+/**
+ * A read failure is NEVER an empty answer (G on 063e12483 / e3b4c2f2b). postgrest-js 2.105.3 (dist/index.cjs:359-384):
+ *   - a TRUE 0-row maybeSingle  -> status 200, data null            (absence)
+ *   - a blank 404               -> status 204, data null, error null (NOT an answer)
+ *   - a 404 with a JSON-array body (issue 295) -> status 200, data [] (for maybeSingle: NOT a row; for a list it is
+ *     indistinguishable from a real empty list by design of the library)
+ * Throws on an error, on any status but 200, and on a shape that is not what the read asked for.
+ */
+type ReadAnswer = { data: unknown; error: { message?: string } | null; status?: number };
+export function okMaybeSingle(answer: ReadAnswer, what: string): unknown {
+  if (answer.error) throw new Error(`${what} failed: ${answer.error.message ?? 'error'}`);
+  if (answer.status !== 200) throw new Error(`${what}: unexpected status ${answer.status}`);
+  if (Array.isArray(answer.data)) throw new Error(`${what}: unexpected array answer to a single-row read`);
+  return answer.data ?? null;
+}
+export function okList(answer: ReadAnswer, what: string): unknown[] {
+  if (answer.error) throw new Error(`${what} failed: ${answer.error.message ?? 'error'}`);
+  if (answer.status !== 200) throw new Error(`${what}: unexpected status ${answer.status}`);
+  if (!Array.isArray(answer.data)) throw new Error(`${what}: expected a list, got ${answer.data === null ? 'null' : typeof answer.data}`);
+  return answer.data;
+}
+
 export function defaultBridgeDeps(): BridgeDeps {
   if (cached) return cached;
   cached = {
@@ -43,7 +65,7 @@ export function defaultBridgeDeps(): BridgeDeps {
     },
     findContributionLeadByExternalRef: async (organizationId, externalRef) => {
       const { ownedDbTable } = await import('../../../db/writeOwner');
-      const { data, error, status } = await ownedDbTable('prospect_source_contributions')
+      const answer = await ownedDbTable('prospect_source_contributions')
         .select('canonical_lead_id')
         .eq('organization_id', organizationId)  // tenant boundary — never optional
         .eq('external_ref', externalRef)
@@ -51,12 +73,8 @@ export function defaultBridgeDeps(): BridgeDeps {
         .order('id', { ascending: true })       // deterministic tie-break
         .limit(1)
         .maybeSingle();
-      if (error) throw new Error(`prospect_source_contributions external_ref lookup failed: ${error.message}`);
-      // A read failure is never absence. postgrest-js (2.105.3, dist/index.cjs:359-384) answers a TRUE 0-row
-      // maybeSingle with status 200 + data null; a blank 404 becomes {status: 204, data: null, error: null}, which
-      // must NOT read as "no prior contribution" (that would bring back the N1 duplicate). Only 200 is an answer.
-      if (status !== 200) throw new Error(`prospect_source_contributions external_ref lookup: unexpected status ${status}`);
-      return (data as { canonical_lead_id?: string } | null)?.canonical_lead_id ?? null;
+      const row = okMaybeSingle(answer, 'prospect_source_contributions external_ref lookup') as { canonical_lead_id?: string } | null;
+      return row?.canonical_lead_id ?? null;
     },
     findProspectByKey: async (organizationId, externalLeadKey, source) => {
       const { resolveProspectShadow } = await import('../../prospectIdentity/prospectResolution');
@@ -65,25 +83,24 @@ export function defaultBridgeDeps(): BridgeDeps {
     },
     findProspectsForPerson: async (organizationId, personId) => {
       const { ownedDbTable } = await import('../../../db/writeOwner');
-      const { data, error } = await ownedDbTable('canonical_leads')
+      const answer = await ownedDbTable('canonical_leads')
         .select('id')
         .eq('company_id', organizationId)       // tenant boundary — never optional
         .eq('unified_person_id', personId)
         .order('created_at', { ascending: true })
         .limit(2);
-      if (error) throw new Error(`canonical_leads person lookup failed: ${error.message}`);
-      return ((data ?? []) as Array<{ id: string }>).map((r) => r.id);
+      // A failed read must never become [] here: [] makes personElsewhere false and ALLOWS an attach.
+      return (okList(answer, 'canonical_leads person lookup') as Array<{ id: string }>).map((r) => r.id);
     },
     findProspectsForHandle: async (organizationId, platform, normalizedPlatformUserId) => {
       const { ownedDbTable } = await import('../../../db/writeOwner');
-      const { data, error } = await ownedDbTable('canonical_leads')
+      const answer = await ownedDbTable('canonical_leads')
         .select('id')
         .eq('company_id', organizationId)       // tenant boundary — never optional
         .contains('lead_metadata', { sourceIdentity: { platform, platformUserId: normalizedPlatformUserId } })
         .order('created_at', { ascending: true })
         .limit(2);
-      if (error) throw new Error(`canonical_leads handle lookup failed: ${error.message}`);
-      return ((data ?? []) as Array<{ id: string }>).map((r) => r.id);
+      return (okList(answer, 'canonical_leads handle lookup') as Array<{ id: string }>).map((r) => r.id);
     },
     reconcileVerifiedIdentity: async (organizationId, platform, platformUserId) => {
       const { reconcileVerifiedSocialIdentity } = await import('../identityReconciliation');

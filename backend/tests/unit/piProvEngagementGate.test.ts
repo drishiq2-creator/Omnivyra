@@ -58,15 +58,15 @@ function db(tenantFlagOn: boolean) {
         ? { data: { flag_key: 'lead_ingestion', enabled: true, rollout_percent: 100, rollout_cohort: null }, error: null, status: 200 }
         : { data: null, error: null, status: 200 };
     }
-    if (op.table === 'contacts' && op.op === 'upsert') return { data: { id: 'contact-9', unified_person_id: null }, error: null, status: 200 };
+    if (op.table === 'contacts' && op.op === 'upsert') return { data: { id: 'contact-9', unified_person_id: null }, error: null, status: 201 };
     // G N4: an EXISTING handle-anchored prospect for the author, so an OPEN gate has something to enrich.
     if (op.table === 'canonical_leads' && op.op === 'select' && op.filters.some(([k]) => k === 'contains:lead_metadata')) {
       return { data: terminal === 'many' ? [{ id: 'lead-handle' }] : { id: 'lead-handle' }, error: null, status: 200 };
     }
-    if (op.table === 'lead_signals' && op.op === 'upsert') return { data: { id: 'esig-1' }, error: null, status: 200 };
+    if (op.table === 'lead_signals' && op.op === 'upsert') return { data: { id: 'esig-1' }, error: null, status: 201 };
     if (op.op === 'insert' || op.op === 'upsert') {
       const row = { ...(op.payload as object), id: `${op.table}-${++seq}` };
-      return { data: terminal === 'many' ? [row] : row, error: null, status: 200 };
+      return { data: terminal === 'many' ? [row] : row, error: null, status: 201 };
     }
     return { data: terminal === 'many' ? [] : null, error: null, status: 200 };
   });
