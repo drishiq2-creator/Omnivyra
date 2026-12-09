@@ -376,7 +376,12 @@ export async function processLeadJobV1(jobId: string): Promise<void> {
       total_found: totalFound,
       total_qualified: totalQualified,
       confidence_index,
-      completed_at: new Date().toISOString()
+      completed_at: new Date().toISOString(),
+      // PL-212: the per-platform failures were collected but never recorded, so a FAILED job said nothing about
+      // why (e.g. LISTENING_CONNECTOR_NOT_IMPLEMENTED). Recorded in the existing `error` column; null when none.
+      error: platformErrors.length > 0
+        ? platformErrors.map((e) => `${e.platform}: ${e.error}`).join('; ').slice(0, 2000)
+        : null,
     })
     .eq('id', jobId)
     .select('*');
