@@ -425,6 +425,59 @@ describe('G (e3b4c2f2b) items 1-2: every production lookup refuses a non-answer'
     await expect(run()).resolves.toEqual([]);
   });
 
+  // Combined G short item 1: the "omitted" half of NB-4. A throw FROM the attach write may have committed, so the
+  // result must NOT claim personAttached:false (lost-response rule): the key is absent.
+  const attachThrowsReplay = async () => {
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice', 'lead-h');
+    await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
+    (w.deps as any).findProspectsForPerson = async () => [];
+    (w.deps as any).attachPersonToProspect = async () => { throw new Error('socket hang up after the UPDATE was sent'); };
+    return bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+  };
+  it('CRITICAL: the attach WRITE throws -> failed, and personAttached is OMITTED (unknown), never claimed false', async () => {
+    const r = await attachThrowsReplay();
+    expect(r).toMatchObject({ status: 'failed' });
+    expect(String(r.reason)).toMatch(/^person_attach_failed:/);
+    expect('personAttached' in r).toBe(false);
+  });
+  it('MUTATION CONTROL: a bridgeCore that ALWAYS emits personAttached:false on person_attach_failed goes red here', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const file = path.join(__dirname, '../../services/prospectProvenance/bridge/bridgeCore.ts');
+    const src: string = fs.readFileSync(file, 'utf8');
+    const mutated = src.replace('...(attachWriteStarted ? {} : { personAttached: false }),', 'personAttached: false,');
+    expect(mutated).not.toBe(src); // the mutation applies to the real source
+    // The mutant is written as a SIBLING file (its relative imports resolve), loaded through jest's own transform, and
+    // always deleted. Nothing in the real source is changed.
+    const mutantFile = path.join(path.dirname(file), `bridgeCore.mutant-${process.pid}.tmp.ts`);
+    let r: any;
+    fs.writeFileSync(mutantFile, mutated);
+    try {
+      jest.isolateModules(() => { r = require(mutantFile); });
+    } finally {
+      fs.unlinkSync(mutantFile);
+    }
+    expect(fs.existsSync(mutantFile)).toBe(false);
+    // Drive the MUTATED core with the same world as the real test; the "omitted" assertion must fail on it.
+    const { bridgeSourceEvent } = r;
+    expect(typeof bridgeSourceEvent).toBe('function');
+    const w = makeWorld();
+    w.gateOpen.add(ORG_A);
+    seedHandleProspect(w, ORG_A, 'reddit', 'u_alice', 'lead-h');
+    await bridgeCommunityFeedItem(feedItem(ORG_A), w.deps);
+    w.claims.push({ org: ORG_A, platform: 'reddit', value: 'u_alice', personId: 'p-verified' });
+    (w.deps as any).findProspectsForPerson = async () => [];
+    (w.deps as any).attachPersonToProspect = async () => { throw new Error('socket hang up'); };
+    const { buildCommunityFeedEvent } = require('../../services/prospectProvenance/communityBridge');
+    const built = buildCommunityFeedEvent(feedItem(ORG_A), await w.deps.loadLeadSignal(ORG_A, String(feedItem(ORG_A).signal_id)));
+    const mutatedOut = await bridgeSourceEvent(built.event, w.deps);
+    expect(mutatedOut.status).toBe('failed');
+    expect('personAttached' in mutatedOut).toBe(true); // the variant the real test rejects
+  });
+
   it('CRITICAL item 2 end to end: a failed person lookup during a replay FAILS CLOSED - the person is never attached', async () => {
     const w = makeWorld();
     w.gateOpen.add(ORG_A);

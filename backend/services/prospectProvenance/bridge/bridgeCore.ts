@@ -91,7 +91,7 @@ export async function bridgeSourceEvent(
     try {
       externalRef = namespacedExternalRef(event.provider, event.sourceRecordKey);
     } catch (e) {
-      return done({ status: 'failed', reason: `invalid_external_ref:${(e as Error).message}` });
+      return done({ status: 'failed', reason: `invalid_external_ref:${(e as Error).message}`, personAttached: false }); // no attach attempted
     }
 
     const gate = options.gateDecision ?? await deps.gate(org);
@@ -109,7 +109,7 @@ export async function bridgeSourceEvent(
     try {
       verdict = await deps.resolveVerifiedPerson(org, platform, platformUserId);
     } catch (e) {
-      return done({ status: 'failed', reason: `identity_failed:${(e as Error).message}` });
+      return done({ status: 'failed', reason: `identity_failed:${(e as Error).message}`, personAttached: false }); // no attach attempted
     }
     const personId: string | null = verdict.status === 'verified' ? verdict.personId : null;
     const identityStatus: 'verified' | 'unverified' = personId ? 'verified' : 'unverified';
@@ -199,7 +199,7 @@ export async function bridgeSourceEvent(
               },
             }, at);
             if (!created.prospectId) {
-              return done({ status: 'failed', reason: `prospect_unresolved:${created.outcome}`, ...idFields });
+              return done({ status: 'failed', reason: `prospect_unresolved:${created.outcome}`, ...idFields, personAttached: false });
             }
             prospectId = created.prospectId;
             leadCreated = true; // keyed by this event's externalRef either way
@@ -208,7 +208,7 @@ export async function bridgeSourceEvent(
         }
       }
     } catch (e) {
-      return done({ status: 'failed', reason: `prospect_failed:${(e as Error).message}`, ...idFields });
+      return done({ status: 'failed', reason: `prospect_failed:${(e as Error).message}`, ...idFields, personAttached: false });
     }
 
     // -- LINK A VERIFIED PERSON (never re-anchors; never creates) ----------
