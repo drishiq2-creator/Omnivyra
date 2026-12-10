@@ -152,6 +152,8 @@ function extDeps(userId: string, orgId = ids.ORG): SalesNavExtensionDeps {
     // RPC applies: one owning company per member, one member per user and transport) - the throwaway schema's harness
     // RPC serves salesnav_* functions only and the member roles live in the FakeTpigDb, so the real 080 redeem (with its
     // membership check) is proven by the 080 replay and the bind-role unit suite, not here.
+    // (G Q6 INFO) the stand-in answers the STORE's bind reasons (e.g. store_unreadable, no_user), which are not all
+    // 080 redeem codes; only the success path ('redeemed') is exercised by this suite.
     accountInvitation: async () => 'synthetic-invitation',
     rpc: async (fn: string, args: Record<string, unknown>) => {
       if (fn !== 'redeem_salesnav_account_invitation') return { data: null, error: { code: 'PGRST202' }, status: 404 };

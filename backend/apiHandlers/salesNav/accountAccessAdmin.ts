@@ -24,7 +24,8 @@ import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimi
  *                                                      pending_consent / consented); USABLE only from
  *                                                      salesnav_usage_grant_usable (THE rule; never re-derived here),
  *                                                      called for consented unrevoked grants only (at most
- *                                                      USABLE_CHECK_LIMIT; a non-answer -> null = unknown); plus
+ *                                                      USABLE_CHECK_LIMIT, USABLE_CONCURRENCY at a time; a
+ *                                                      non-answer -> null = unknown); plus
  *                                                      `accounts`: the member ids this company holds (073 owner rows)
  *   POST /api/salesnav/admin/grants?companyId=        { memberId, granteeUserId } -> create_salesnav_usage_grant; the
  *                                                      granter is the signed-in admin
@@ -43,6 +44,8 @@ export const INVITATION_DEFAULT_HOURS = 72;
 export const INVITATION_MAX_HOURS = 168;
 export const ACCESS_LIST_LIMIT = 200;
 export const USABLE_CHECK_LIMIT = 50;
+/** G Q7: at most this many usable() checks in flight at once (the list keeps the read's order). */
+export const USABLE_CONCURRENCY = 5;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TRANSPORTS = new Set(['extension', 'rpa']);
@@ -179,7 +182,9 @@ export async function accountAccessInvitationsHandler(req: NextApiRequest, res: 
   }
   const mapped = typeof code === 'string' ? INVITATION_CODES[code] : undefined;
   if (mapped) return res.status(mapped[0]).json({ error: mapped[1] });
+  // G F3: an answered but blank / unrecognised answer may follow a commit: audited unknown, never "nothing changed"
   console.warn('[salesnav] invitation create: unexpected answer', { organization_id: ctx.org });
+  await auditFor(ctx, 'salesnav_invitation.create_unknown', 'salesnav_invitation', inviteeUserId, { ...meta, answer: 'unexpected' });
   return res.status(503).json({ error: 'UNEXPECTED_ANSWER' });
 }
 
@@ -194,10 +199,15 @@ export async function accountAccessInvitationRevokeHandler(req: NextApiRequest, 
     await auditFor(ctx, 'salesnav_invitation.revoke_unknown', 'salesnav_invitation', id, { reason: 'admin_revoked' });
     return res.status(200).json({ revoked: 'unknown' });
   }
-  const n = countOf(r);
-  if (kind === 'refused' || n === null) {
+  if (kind === 'refused') {
     console.warn('[salesnav] invitation revoke refused', { organization_id: ctx.org });
     return res.status(503).json({ error: 'REVOKE_UNAVAILABLE' });
+  }
+  const n = countOf(r);
+  if (n === null) {
+    // G F3: ANSWERED but not a count (blank / unrecognised) - it may have committed: unknown, never "nothing changed"
+    await auditFor(ctx, 'salesnav_invitation.revoke_unknown', 'salesnav_invitation', id, { reason: 'admin_revoked', answer: 'unexpected' });
+    return res.status(503).json({ error: 'UNEXPECTED_ANSWER' });
   }
   if (n > 0) await auditFor(ctx, 'salesnav_invitation.revoked', 'salesnav_invitation', id, { reason: 'admin_revoked' });
   return res.status(200).json({ revoked: n });
@@ -225,26 +235,30 @@ export async function accountAccessGrantsHandler(req: NextApiRequest, res: NextA
       .select('id, member_id, grantee_user_id, granted_at, owner_user_id, owner_consented_at, revoked_at, revoke_reason')
       .eq('organization_id', ctx.org).order('granted_at', { ascending: false }).limit(ACCESS_LIST_LIMIT + 1));
     if (!rows) return res.status(503).json({ error: 'STORE_UNREADABLE' });
-    let checks = 0;
-    const grants = [];
-    for (const r of rows.slice(0, ACCESS_LIST_LIMIT)) {
-      const state = r.revoked_at ? 'revoked' : r.owner_consented_at ? 'consented' : 'pending_consent';
-      let usable: boolean | null = false;
-      if (state === 'consented') {
-        if (checks >= USABLE_CHECK_LIMIT) {
-          usable = null;
-        } else {
-          checks += 1;
-          const u = await callRpc(ctx, 'salesnav_usage_grant_usable', { p_organization_id: ctx.org, p_member_id: r.member_id, p_grantee_user_id: r.grantee_user_id });
-          const d = answerKind(u) === 'answered' ? (u as { data?: unknown }).data : undefined;
-          usable = typeof d === 'boolean' ? d : null;
-        }
+    const listed = rows.slice(0, ACCESS_LIST_LIMIT).map((r) => ({
+      r, state: r.revoked_at ? 'revoked' : r.owner_consented_at ? 'consented' : 'pending_consent',
+    }));
+    // G Q7: at most USABLE_CHECK_LIMIT checks (the first consented grants in the read's order; beyond -> null =
+    // "couldn't check", never guessed), run USABLE_CONCURRENCY at a time
+    const toCheck = listed.filter((x) => x.state === 'consented').slice(0, USABLE_CHECK_LIMIT);
+    const usableOf = new Map<Record<string, unknown>, boolean | null>();
+    let next = 0;
+    const worker = async () => {
+      while (next < toCheck.length) {
+        const { r } = toCheck[next];
+        next += 1;
+        const u = await callRpc(ctx, 'salesnav_usage_grant_usable', { p_organization_id: ctx.org, p_member_id: r.member_id, p_grantee_user_id: r.grantee_user_id });
+        const d = answerKind(u) === 'answered' ? (u as { data?: unknown }).data : undefined;
+        usableOf.set(r, typeof d === 'boolean' ? d : null);
       }
-      grants.push({
-        id: r.id, member_id: r.member_id, grantee_user_id: r.grantee_user_id, granted_at: r.granted_at,
-        owner_user_id: r.owner_user_id ?? null, state, usable, revoke_reason: r.revoke_reason ?? null,
-      });
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(USABLE_CONCURRENCY, toCheck.length) }, worker));
+    const grants = listed.map(({ r, state }) => ({
+      id: r.id, member_id: r.member_id, grantee_user_id: r.grantee_user_id, granted_at: r.granted_at,
+      owner_user_id: r.owner_user_id ?? null, state,
+      usable: state === 'consented' ? (usableOf.has(r) ? usableOf.get(r)! : null) : false,
+      revoke_reason: r.revoke_reason ?? null,
+    }));
     // the accounts THIS company holds (the 073 owner rows: member ids only), for the grant form; a failed read is never
     // "no accounts"
     const owned = await readRows(() => table('salesnav_member_owner').select('member_id')
@@ -279,7 +293,9 @@ export async function accountAccessGrantsHandler(req: NextApiRequest, res: NextA
   }
   const mapped = typeof code === 'string' ? GRANT_CODES[code] : undefined;
   if (mapped) return res.status(mapped[0]).json(mapped[1]);
+  // G F3: an answered but blank / unrecognised answer may follow a commit: audited unknown, never "nothing changed"
   console.warn('[salesnav] usage grant create: unexpected answer', { organization_id: ctx.org });
+  await auditFor(ctx, 'salesnav_usage_grant.create_unknown', 'salesnav_usage_grant', member, { ...meta, answer: 'unexpected' });
   return res.status(503).json({ error: 'UNEXPECTED_ANSWER' });
 }
 
@@ -298,10 +314,15 @@ export async function accountAccessGrantRevokeHandler(req: NextApiRequest, res: 
     await auditFor(ctx, 'salesnav_usage_grant.revoke_unknown', 'salesnav_usage_grant', grantId, { member_id: member, reason: 'admin_revoked' });
     return res.status(200).json({ revoked: 'unknown' });
   }
-  const n = countOf(r);
-  if (kind === 'refused' || n === null) {
+  if (kind === 'refused') {
     console.warn('[salesnav] usage grant revoke refused', { organization_id: ctx.org });
     return res.status(503).json({ error: 'REVOKE_UNAVAILABLE' });
+  }
+  const n = countOf(r);
+  if (n === null) {
+    // G F3: ANSWERED but not a count (blank / unrecognised) - it may have committed: unknown, never "nothing changed"
+    await auditFor(ctx, 'salesnav_usage_grant.revoke_unknown', 'salesnav_usage_grant', grantId, { member_id: member, reason: 'admin_revoked', answer: 'unexpected' });
+    return res.status(503).json({ error: 'UNEXPECTED_ANSWER' });
   }
   if (n > 0) await auditFor(ctx, 'salesnav_usage_grant.revoked', 'salesnav_usage_grant', grantId, { member_id: member, reason: 'admin_revoked', count: n });
   return res.status(200).json({ revoked: n });

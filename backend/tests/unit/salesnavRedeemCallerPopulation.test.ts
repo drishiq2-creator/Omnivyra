@@ -505,3 +505,27 @@ describe('SN B2 caller population (080)', () => {
     });
   });
 });
+
+// G F4 (B3): redeemExtensionInvitation's member argument is security-relevant (it must be the extension's ATTESTED
+// member of a signed /bind request), so its callers are pinned exactly: the defining module and bindHandler only.
+describe('SN B3: callers of redeemExtensionInvitation (the invited redeem wrapper)', () => {
+  const NAME = word('redeemExtensionInvitation');
+  const DEFINER = 'backend/services/salesNav/accountInvitations.ts';
+  const ALLOWED_REDEEM_WRAPPER_CALLERS = ['backend/apiHandlers/salesNav/extensionRoutes.ts'];
+  test('the callers are EXACTLY bindHandler\'s file (plus the definer)', () => {
+    expect(filesMatching(NAME)).toEqual([DEFINER, ...ALLOWED_REDEEM_WRAPPER_CALLERS].sort());
+  });
+  test('control: a new caller (fixture) is detected and would fail the pin', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sn-b3-redeem-'));
+    try {
+      const abs = path.join(dir, 'caller.ts');
+      fs.writeFileSync(abs, "import { redeemExtensionInvitation } from 'x';\nexport const f = (b: any) => redeemExtensionInvitation('i', 'u', 'o', b.memberId);\n");
+      const rel = path.relative(ROOT, abs).replace(/\\/g, '/');
+      const found = filesMatching(NAME, { extraFiles: [abs] });
+      expect(found).toEqual([DEFINER, ...ALLOWED_REDEEM_WRAPPER_CALLERS, rel].sort());
+      expect(found).not.toEqual([DEFINER, ...ALLOWED_REDEEM_WRAPPER_CALLERS].sort());
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

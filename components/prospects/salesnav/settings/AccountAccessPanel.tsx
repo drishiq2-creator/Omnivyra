@@ -152,7 +152,8 @@ export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { comp
               <li key={i.id} className="flex items-center gap-3 text-xs" data-testid="sn-access-invitation" data-state={i.state}>
                 <span className="text-gray-800">{nameOf(i.invitee_user_id)}</span>
                 <span className="text-gray-600">{INVITATION_STATE_TEXT[i.state] ?? i.state}</span>
-                {i.state === 'open' && (
+                {/* G F2: an EXPIRED invitation still holds the slot (one open per member); revoking frees it */}
+                {(i.state === 'open' || i.state === 'expired') && (
                   <button type="button" data-testid="sn-access-invitation-revoke" disabled={working}
                     onClick={() => { void run(`/api/salesnav/admin/invitations/revoke${q}`, { invitationId: i.id }, 'Invitation revoked.'); }}
                     className="rounded-lg border border-red-300 px-2 py-0.5 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50">Revoke</button>

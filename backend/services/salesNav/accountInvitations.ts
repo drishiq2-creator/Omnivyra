@@ -14,7 +14,7 @@ import { answerKind } from './store';
  *   session's, and member is the extension's ATTESTED member (the signed request), canonicalised by the caller - never
  *   any other request input.
  */
-export type RedeemAnswer = { kind: 'answered'; code: string } | { kind: 'refused' } | { kind: 'lost' };
+export type RedeemAnswer = { kind: 'answered'; code: string } | { kind: 'refused' } | { kind: 'lost' } | { kind: 'unknown' };
 
 export interface AccountInvitationDeps {
   readonly table?: (name: string) => any;
@@ -50,5 +50,7 @@ export async function redeemExtensionInvitation(
   if (kind === 'lost') return { kind: 'lost' };
   if (kind === 'refused') return { kind: 'refused' };
   const code = (r as { data?: unknown }).data;
-  return typeof code === 'string' ? { kind: 'answered', code } : { kind: 'refused' };
+  // G F3: an ANSWERED but blank / non-text answer (e.g. a blank 404 {204, null, null}) may follow a commit: unknown,
+  // never a refusal
+  return typeof code === 'string' && code ? { kind: 'answered', code } : { kind: 'unknown' };
 }

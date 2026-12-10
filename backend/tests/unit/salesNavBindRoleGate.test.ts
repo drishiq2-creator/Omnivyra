@@ -169,10 +169,15 @@ describe('POST /bind: Company Admin (or a live invitation) only', () => {
       [{ data: 'account_binding_conflict', error: null, status: 200 }, 409, { error: 'ACCOUNT_BINDING_CONFLICT' }],
       [{ data: 'store_conflict', error: null, status: 200 }, 503, { error: 'STORE_UNREADABLE' }],
       [{ data: 'invalid_arguments', error: null, status: 200 }, 503, { error: 'STORE_UNREADABLE' }],
-      [{ data: 'something_new', error: null, status: 200 }, 503, { error: 'STORE_UNREADABLE' }],
+      // G F3: a code OUTSIDE the 080 contract is not a known no-write refusal - it may have committed
+      [{ data: 'something_new', error: null, status: 200 }, 503, { error: 'BIND_OUTCOME_UNKNOWN', bound: 'unknown' }],
       [{ data: null, error: { code: 'XX000', message: 'boom' }, status: 500 }, 503, { error: 'STORE_UNREADABLE' }],
       // LOST (the lost-response rule): it may have redeemed - never "not bound", never a refusal to retry against
-      [undefined, 200, { bound: 'unknown' }],
+      // G F1(a): a NON-2xx that claims nothing (the extension caches the member on r.ok) and carries the unknown outcome
+      [undefined, 503, { error: 'BIND_OUTCOME_UNKNOWN', bound: 'unknown' }],
+      // G F3: an answered-but-blank answer (e.g. a blank 404 {204, null, null}) can follow a commit: unknown, not refused
+      [{ data: null, error: null, status: 204 }, 503, { error: 'BIND_OUTCOME_UNKNOWN', bound: 'unknown' }],
+      [{ data: 42, error: null, status: 200 }, 503, { error: 'BIND_OUTCOME_UNKNOWN', bound: 'unknown' }],
     ];
     for (const [answer, status, json] of cases) {
       const e = env({ companyRole: roles({ [`${USER}@${ORG}`]: 'CONTENT_CREATOR' }), accountInvitation: async () => INV, rpc: async () => answer as never });
@@ -202,6 +207,59 @@ describe('POST /bind: Company Admin (or a live invitation) only', () => {
     e.db.t.salesnav_member_bindings[0].member_id = M1;
     const c2 = call({ memberId: URN });
     await bindHandler(c2.req, c2.res, e.deps);
+    expect(c2.res._status).toBe(200);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  // G F1(b): a retry after a lost redeem must be safe whether or not it committed. A committed redeem leaves NO open
+  // invitation, so a non-admin who is ALREADY bound (extension) to exactly the attested member gets 200 bound:true.
+  it('F1(b) re-bind is idempotent: no open invitation but already bound to the SAME attested member -> 200, no RPC, nothing written', async () => {
+    const rpc = jest.fn();
+    const e = env({ companyRole: roles({ [`${USER}@${ORG}`]: 'CONTENT_CREATOR' }), accountInvitation: async () => null, rpc });
+    // CONTROL first: not bound -> the fixed refusal
+    const c0 = call({ memberId: URN });
+    await bindHandler(c0.req, c0.res, e.deps);
+    expect([c0.res._status, c0.res._json]).toEqual([403, { ...SALESNAV_BIND_ROLE_REFUSED_BODY }]);
+    // the scenario: the lost redeem DID commit -> the binding exists for this user, extension transport, this member
+    e.db.t.salesnav_member_bindings.push({ organization_id: ORG, user_id: USER, transport: 'extension', member_id: M1 });
+    const c1 = call({ memberId: URN });
+    await bindHandler(c1.req, c1.res, e.deps);
+    expect([c1.res._status, c1.res._json]).toEqual([200, { bound: true }]);
+    expect(rpc).not.toHaveBeenCalled();
+    expect(e.db.t.salesnav_member_bindings).toHaveLength(1);
+  });
+
+  it('F1(b) is narrow: bound to ANOTHER member, bound on the rpa transport only, or an unresolvable member -> the fixed refusal', async () => {
+    for (const row of [
+      { organization_id: ORG, user_id: USER, transport: 'extension', member_id: 'ACoAAAotherMember0001' },
+      { organization_id: ORG, user_id: USER, transport: 'rpa', member_id: M1 },
+      { organization_id: 'org-b', user_id: USER, transport: 'extension', member_id: M1 },
+    ]) {
+      const e = env({ companyRole: roles({ [`${USER}@${ORG}`]: 'CONTENT_CREATOR' }), accountInvitation: async () => null });
+      e.db.t.salesnav_member_bindings.push(row);
+      const { req, res } = call({ memberId: URN });
+      await bindHandler(req, res, e.deps);
+      expect([row, res._status, res._json]).toEqual([row, 403, { ...SALESNAV_BIND_ROLE_REFUSED_BODY }]);
+    }
+    const e2 = env({ companyRole: roles({ [`${USER}@${ORG}`]: 'CONTENT_CREATOR' }), accountInvitation: async () => null });
+    e2.db.t.salesnav_member_bindings.push({ organization_id: ORG, user_id: USER, transport: 'extension', member_id: M1 });
+    const c2 = call({ memberId: 'not-a-member' });
+    await bindHandler(c2.req, c2.res, e2.deps);
+    expect([c2.res._status, c2.res._json]).toEqual([403, { ...SALESNAV_BIND_ROLE_REFUSED_BODY }]);
+  });
+
+  it('F5: the redeem path refuses (503, no RPC) unless the active extension binding store IS salesnav_member_bindings', async () => {
+    const rpc = jest.fn(async () => ({ data: 'redeemed', error: null, status: 200 }));
+    const port = (path: string) => ({ path, bind: jest.fn(), memberFor: async () => null, boundInCompany: async () => false }) as never;
+    const e = env({ companyRole: roles({ [`${USER}@${ORG}`]: 'CONTENT_CREATOR' }), accountInvitation: async () => INV, rpc, binding: port('extension_account_bindings') });
+    const { req, res } = call({ memberId: URN });
+    await bindHandler(req, res, e.deps);
+    expect([res._status, res._json]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+    expect(rpc).not.toHaveBeenCalled();
+    // CONTROL: the same call with the salesnav_member_bindings port redeems
+    const e2 = env({ companyRole: roles({ [`${USER}@${ORG}`]: 'CONTENT_CREATOR' }), accountInvitation: async () => INV, rpc, binding: port('salesnav_member_bindings') });
+    const c2 = call({ memberId: URN });
+    await bindHandler(c2.req, c2.res, e2.deps);
     expect(c2.res._status).toBe(200);
     expect(rpc).toHaveBeenCalledTimes(1);
   });

@@ -299,10 +299,13 @@ const defaultCompanyRole = async (userId: string, organizationId: string): Promi
  * answers no role is a refusal (fixed 403). The role comes only from the server (never from the request).
  * SN B3: the invitation is the session user's OPEN extension invitation in the session company (080); its id is returned
  * so /bind can REDEEM it. A Company Admin never reads or redeems an invitation (the ordinary bind path).
+ * G F1(b): a non-admin with NO open invitation who is ALREADY bound (extension transport, this company) to exactly the
+ * attested member is answered bound (idempotent re-bind): a retry after a lost redeem that DID commit (which consumed
+ * the invitation) must not be refused forever. Nothing is written on that path. Anything else -> the fixed refusal.
  */
 async function bindRoleGate(
-  a: NonNullable<Awaited<ReturnType<typeof authed>>>, res: NextApiResponse, deps: SalesNavExtensionDeps,
-): Promise<{ admin: true } | { invitationId: string } | null> {
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<{ admin: true } | { invitationId: string } | { alreadyBound: true } | null> {
   try {
     const role = normalizeRole(await (deps.companyRole ?? defaultCompanyRole)(a.s.userId, a.ctx.organizationId));
     if (role === Role.COMPANY_ADMIN) return { admin: true };
@@ -310,6 +313,10 @@ async function bindRoleGate(
       ? await deps.accountInvitation(a.ctx)
       : await openExtensionInvitation(a.ctx.organizationId, a.s.userId, { table: deps.store?.table });
     if (typeof inv === 'string' && inv !== 'unreadable') return { invitationId: inv };
+    if (inv === null) {
+      const member = canonicalMemberId(body(req).memberId);
+      if (member && (await boundMember(a.ctx.organizationId, a.s.userId, 'extension', a.store)) === member) return { alreadyBound: true };
+    }
   } catch {
     // fail closed below
   }
@@ -328,25 +335,35 @@ const REDEEM_NOT_PERMITTED = new Set([
  * backend/services/salesNav/accountInvitations.ts: the CAS,
  * the 073 owner claim and the binding in ONE transaction). The member is the extension's ATTESTED member (this signed
  * request), canonicalised; user and company are the session's. C7 is kept: a server-login binding of this user naming
- * ANOTHER member refuses first (the RPC only checks the extension transport). A lost answer is 'unknown' (it may have
- * redeemed): never "not bound".
+ * ANOTHER member refuses first (the RPC only checks the extension transport).
+ * G F1(a) / F3: a LOST answer, or an answered but blank / unrecognised one (it may have committed), is answered with a
+ * NON-2xx that claims nothing: 503 BIND_OUTCOME_UNKNOWN, bound 'unknown' (the extension caches the member only on a 2xx;
+ * a retry is safe: F1(b) answers an already-bound member, an open invitation is redeemed, nothing else binds).
+ * G F5: the redeem writes salesnav_member_bindings, so it runs ONLY while that is the ACTIVE extension binding store.
  */
 async function redeemInvitedBind(
   a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps, invitationId: string,
 ) {
+  if ((deps.binding ?? activeExtensionBinding).path !== 'salesnav_member_bindings') {
+    console.warn('[salesnav] invited redeem refused: the active extension binding store is not salesnav_member_bindings');
+    return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  }
   const member = canonicalMemberId(body(req).memberId);
   if (!member) return res.status(422).json({ error: 'MEMBER_UNRESOLVED' });
   const srv = await boundMember(a.ctx.organizationId, a.s.userId, 'rpa', a.store);
   if (srv === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
   if (srv && srv !== member) return res.status(409).json({ error: 'ACCOUNT_BINDING_CONFLICT' });
   const out = await redeemExtensionInvitation(invitationId, a.s.userId, a.ctx.organizationId, member, { rpc: deps.rpc });
-  if (out.kind === 'lost') return res.status(200).json({ bound: 'unknown' });
+  if (out.kind === 'lost' || out.kind === 'unknown') return res.status(503).json({ error: 'BIND_OUTCOME_UNKNOWN', bound: 'unknown' });
   if (out.kind !== 'answered') return res.status(503).json({ error: 'STORE_UNREADABLE' });
   if (out.code === 'redeemed') return res.status(200).json({ bound: true });
   if (REDEEM_NOT_PERMITTED.has(out.code)) return res.status(403).json({ ...SALESNAV_BIND_ROLE_REFUSED_BODY });
   if (out.code === 'member_owned_by_another_company') return res.status(409).json({ error: 'MEMBER_OWNED_BY_ANOTHER_COMPANY' });
   if (out.code === 'account_binding_conflict') return res.status(409).json({ error: 'ACCOUNT_BINDING_CONFLICT' });
-  return res.status(503).json({ error: 'STORE_UNREADABLE' });   // store_conflict, invalid_arguments, an unknown code
+  // the contract's no-write refusals (080: store_conflict = nothing written, safe to retry; invalid_arguments)
+  if (out.code === 'store_conflict' || out.code === 'invalid_arguments') return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  // G F3: a code outside the contract is not a known refusal - it may have committed
+  return res.status(503).json({ error: 'BIND_OUTCOME_UNKNOWN', bound: 'unknown' });
 }
 
 // -- POST /bind ---------------------------------------------------------------------------------------------------
@@ -354,8 +371,9 @@ export async function bindHandler(req: NextApiRequest, res: NextApiResponse, dep
   const a = await authed(req, res, deps);
   if (!a) return;
   if (legalStop(res, deps)) return;
-  const gate = await bindRoleGate(a, res, deps);
+  const gate = await bindRoleGate(a, req, res, deps);
   if (!gate) return;
+  if ('alreadyBound' in gate) return res.status(200).json({ bound: true });
   if ('invitationId' in gate) return redeemInvitedBind(a, req, res, deps, gate.invitationId);
   const out = await (deps.binding ?? activeExtensionBinding).bind(a.ctx, body(req).memberId, a.store);
   // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back

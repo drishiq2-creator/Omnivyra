@@ -9,7 +9,7 @@
  */
 import {
   accountAccessGrantRevokeHandler, accountAccessGrantsHandler, accountAccessInvitationRevokeHandler,
-  accountAccessInvitationsHandler, INVITATION_DEFAULT_HOURS, type AccountAccessDeps,
+  accountAccessInvitationsHandler, INVITATION_DEFAULT_HOURS, USABLE_CHECK_LIMIT, USABLE_CONCURRENCY, type AccountAccessDeps,
 } from '../../apiHandlers/salesNav/accountAccessAdmin';
 
 type Row = Record<string, any>;
@@ -377,6 +377,69 @@ describe('GET /api/salesnav/admin/grants (list)', () => {
       : undefined);
     const bad = await call(accountAccessGrantsHandler, A, 'GET');
     expect([bad.statusCode, bad.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+  });
+});
+
+describe('G Q7: the usable() checks are bounded (count AND concurrency)', () => {
+  it(`at most USABLE_CHECK_LIMIT (${50}) checks, at most USABLE_CONCURRENCY in flight; beyond the limit usable is null, never guessed`, async () => {
+    expect(USABLE_CHECK_LIMIT).toBe(50);
+    for (let i = 0; i < USABLE_CHECK_LIMIT + 3; i += 1) {
+      db.grants.push({ id: `g${String(i).padStart(3, '0')}`, organization_id: ORG, member_id: M, grantee_user_id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+        granted_at: `2026-12-10T10:${String(59 - (i % 60)).padStart(2, '0')}:${String(i).padStart(2, '0')}Z`, owner_user_id: ADMIN, owner_consented_at: 'c', revoked_at: null, revoke_reason: null });
+    }
+    let inFlight = 0; let maxInFlight = 0;
+    rpcOverride = (fn) => {
+      if (fn !== 'salesnav_usage_grant_usable') return undefined;
+      inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise((res) => setTimeout(() => { inFlight -= 1; res({ data: true, error: null, status: 200 }); }, 1));
+    };
+    const r = await call(accountAccessGrantsHandler, A, 'GET');
+    expect(r.statusCode).toBe(200);
+    expect(rpcCalls.filter((c) => c.fn === 'salesnav_usage_grant_usable')).toHaveLength(USABLE_CHECK_LIMIT);
+    expect(maxInFlight).toBeGreaterThan(1);                      // checks overlap (bounded concurrency, not serial)
+    expect(maxInFlight).toBeLessThanOrEqual(USABLE_CONCURRENCY);
+    const usable = r.body.grants.map((g: Row) => g.usable);
+    expect(usable.filter((u: unknown) => u === true)).toHaveLength(USABLE_CHECK_LIMIT);
+    expect(usable.filter((u: unknown) => u === null)).toHaveLength(3);
+    // the order of the list is the read's order (the checks do not reorder it)
+    expect(r.body.grants.map((g: Row) => g.id)).toEqual([...db.grants].sort((a, b) => (a.granted_at < b.granted_at ? 1 : -1)).map((g) => g.id));
+  });
+});
+
+describe('G F3: an ANSWERED but blank / unrecognised write answer may follow a commit -> unknown, never "nothing changed"', () => {
+  beforeEach(() => {
+    db.invitations.push({ id: INV1, organization_id: ORG, invitee_user_id: EMP, transport: 'extension', expires_at: new Date(NOW + 3600e3).toISOString(), redeemed_at: null, revoked_at: null });
+    db.grants.push({ id: G1, organization_id: ORG, member_id: M, grantee_user_id: EMP, owner_user_id: null, revoked_at: null });
+  });
+  const blanks = [{ data: null, error: null, status: 204 }, { data: 'x', error: null, status: 200 }, { data: -1, error: null, status: 200 }];
+  it('invitation revoke: blank/unrecognised -> 503 UNEXPECTED_ANSWER + audited revoke_unknown (CONTROL: a refusal stays REVOKE_UNAVAILABLE)', async () => {
+    for (const b of blanks) {
+      audits.length = 0;
+      rpcOverride = () => Promise.resolve(b);
+      const r = await call(accountAccessInvitationRevokeHandler, A, 'POST', { invitationId: INV1 });
+      expect([b, r.statusCode, r.body]).toEqual([b, 503, { error: 'UNEXPECTED_ANSWER' }]);
+      expect(audits).toEqual([expect.objectContaining({ action: 'salesnav_invitation.revoke_unknown' })]);
+    }
+    rpcOverride = () => refused();
+    const rf = await call(accountAccessInvitationRevokeHandler, A, 'POST', { invitationId: INV1 });
+    expect([rf.statusCode, rf.body]).toEqual([503, { error: 'REVOKE_UNAVAILABLE' }]);
+  });
+  it('grant revoke: blank/unrecognised -> 503 UNEXPECTED_ANSWER + audited revoke_unknown', async () => {
+    for (const b of blanks) {
+      audits.length = 0;
+      rpcOverride = () => Promise.resolve(b);
+      const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { memberId: M, grantId: G1 });
+      expect([b, r.statusCode, r.body]).toEqual([b, 503, { error: 'UNEXPECTED_ANSWER' }]);
+      expect(audits).toEqual([expect.objectContaining({ action: 'salesnav_usage_grant.revoke_unknown' })]);
+    }
+  });
+  it('create invitation / create grant: a blank answer -> 503 UNEXPECTED_ANSWER + audited create_unknown', async () => {
+    rpcOverride = () => Promise.resolve({ data: null, error: null, status: 204 });
+    const i = await call(accountAccessInvitationsHandler, A, 'POST', { inviteeUserId: EMP, transport: 'extension' });
+    expect([i.statusCode, i.body]).toEqual([503, { error: 'UNEXPECTED_ANSWER' }]);
+    const g = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP });
+    expect([g.statusCode, g.body]).toEqual([503, { error: 'UNEXPECTED_ANSWER' }]);
+    expect(audits.map((a) => a.action)).toEqual(['salesnav_invitation.create_unknown', 'salesnav_usage_grant.create_unknown']);
   });
 });
 

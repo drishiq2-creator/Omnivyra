@@ -122,6 +122,18 @@ describe('AccountAccessPanel', () => {
     expect(screen.getByTestId('sn-access-grants-none')).toBeInTheDocument();
   });
 
+  it('G F2: an EXPIRED invitation still holds the slot, so it offers Revoke too; redeemed / revoked do not', async () => {
+    const inv = (id: string, state: string) => ({ id, invitee_user_id: EMP, transport: 'extension', expires_at: 'x', state, redeemed_member_id: null });
+    serve({ inv: async () => json(200, { invitations: [inv('e1', 'expired'), inv('r1', 'redeemed'), inv('v1', 'revoked'), inv('o1', 'open')] }) });
+    render(<AccountAccessPanel companyId={COMPANY} isCompanyAdmin />);
+    const rows = await screen.findAllByTestId('sn-access-invitation');
+    const hasRevoke = Object.fromEntries(rows.map((r) => [r.getAttribute('data-state'), r.querySelector('[data-testid="sn-access-invitation-revoke"]') !== null]));
+    expect(hasRevoke).toEqual({ expired: true, redeemed: false, revoked: false, open: true });
+    fireEvent.click(rows.find((r) => r.getAttribute('data-state') === 'expired')!.querySelector('[data-testid="sn-access-invitation-revoke"]')!);
+    await waitFor(() => expect(posts(INV_REVOKE_URL)).toHaveLength(1));
+    expect(JSON.parse(posts(INV_REVOKE_URL)[0][1].body)).toEqual({ invitationId: 'e1' });
+  });
+
   it('grant state text: usable comes from the server answer only (true / false / null are distinct)', () => {
     expect(grantStateText({ state: 'consented', usable: true })).toBe('Can use this account');
     expect(grantStateText({ state: 'consented', usable: false })).toMatch(/Not usable/);
