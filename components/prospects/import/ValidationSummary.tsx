@@ -20,7 +20,7 @@ import { AlertTriangle, Ban, CheckCircle2, Info } from 'lucide-react';
 import type { ColumnOutcome } from '@/lib/prospects/import/applyMapping';
 import type { DegradedFieldView } from '@/lib/prospects/import/types';
 import type { CsvDiagnostic } from '@/lib/leadIngestion/csvParser';
-import { AI_MAPPING_COLUMN_LIMIT, AI_MAPPING_TOO_LARGE_CAUSE } from './aiMappingNotices';
+import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 
 /** Plain language for the applier's rule names. */
 const FAILURE_LABELS: Readonly<Record<string, string>> = {
@@ -47,6 +47,7 @@ const DIAGNOSTIC_LABELS: Readonly<Record<CsvDiagnostic['kind'], string>> = {
 export default function ValidationSummary({
   columns,
   recordCount,
+  counts,
   emptyRows,
   diagnostics,
   degraded,
@@ -54,6 +55,8 @@ export default function ValidationSummary({
 }: {
   columns: readonly ColumnOutcome[];
   recordCount: number;
+  /** Owner UAT 6: when given, "all look importable" is said only when no row is forecast rejected or withheld. */
+  counts?: ImportRowCounts;
   emptyRows: number;
   diagnostics: readonly CsvDiagnostic[];
   /** The engine's degraded entries — including an unavailable AI proposer. */
@@ -74,13 +77,8 @@ export default function ValidationSummary({
 
   // The engine records ONE degraded entry for the whole call when the model
   // could not be reached. That is not a per-column problem and must not be
-  // presented as one.
-  const proposerUnavailable = degraded.some(
-    (d) => d.sourceField === '*' || d.cause.startsWith('proposer_unavailable'),
-  );
-  // The cost bound (gatewayProposer AI_MAPPING_MAX_COLUMNS / _MAX_INPUT_TOKENS): refused before billing. Keyed on
-  // the error NAME the engine records - never on server text.
-  const proposerTooLarge = degraded.some((d) => d.cause === AI_MAPPING_TOO_LARGE_CAUSE);
+  // presented as one. G-2 F-2: nor is it worded here - the mapping step's AI status note (aiMappingNotice, from the
+  // server's aiStatus) is the ONE message about AI availability.
   const degradedColumns = degraded.filter(
     (d) => d.sourceField !== '*' && !d.cause.startsWith('proposer_unavailable'),
   );
@@ -92,7 +90,8 @@ export default function ValidationSummary({
     emptyRows === 0 &&
     advisory.length === 0 &&
     degradedColumns.length === 0 &&
-    !encoding;
+    !encoding &&
+    (counts === undefined || (counts.rejected === 0 && counts.withheld === 0));
 
   return (
     <div className="space-y-3">
@@ -100,8 +99,18 @@ export default function ValidationSummary({
         <p className="flex items-start gap-2 text-sm text-emerald-700">
           <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <span>
-            All {recordCount.toLocaleString()} record{recordCount === 1 ? '' : 's'} look importable.
+            All {(counts?.importable ?? recordCount).toLocaleString()} record{(counts?.importable ?? recordCount) === 1 ? '' : 's'} look importable.
             The server checks each one again as it imports.
+          </span>
+        </p>
+      ) : null}
+
+      {counts !== undefined && counts.rejected > 0 ? (
+        <p className="flex items-start gap-2 text-sm text-rose-700" data-testid="forecast-rejected">
+          <Ban className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>
+            {counts.rejected.toLocaleString()} record{counts.rejected === 1 ? ' is' : 's are'} expected to be rejected by
+            the server (see the row-level issues below); the other {counts.importable.toLocaleString()} look importable.
           </span>
         </p>
       ) : null}
@@ -199,18 +208,6 @@ export default function ValidationSummary({
             ))}
           </ul>
         </details>
-      ) : null}
-
-      {proposerUnavailable ? (
-        <p className="flex items-start gap-2 rounded-lg bg-gray-50 px-4 py-3 text-xs text-gray-600">
-          <Info className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" aria-hidden="true" />
-          <span>
-            These destinations were worked out from your column names and the shape of their values.
-            {proposerTooLarge
-              ? ` This file has too many or too long columns for AI suggestions (up to ${AI_MAPPING_COLUMN_LIMIT} columns), so none were requested and no credits were charged. You can set any destination yourself.`
-              : ' AI assistance was unavailable for this file, so nothing here was AI-assisted.'}
-          </span>
-        </p>
       ) : null}
 
       {degradedColumns.length > 0 ? (

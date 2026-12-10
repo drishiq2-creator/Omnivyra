@@ -84,7 +84,7 @@ export default function IcpDiscoveryPanel({ companyId, versionId, version }: {
       <h3 className="text-sm font-semibold text-gray-900">Find people matching ICP version {version} (Apollo)</h3>
       <p className="mt-1 text-xs text-gray-600">
         Only mandatory criteria become search filters. Leads that look like someone you already have are
-        not imported; they wait in the review list on the Prospects page.
+        not imported; they wait in the review list on the Targets page.
       </p>
       <label className="mt-3 block text-xs text-gray-700">
         At most

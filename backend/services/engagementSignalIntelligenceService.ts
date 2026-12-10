@@ -107,7 +107,70 @@ function normalizePostTitle(value: string | null | undefined): string {
   return text.length > 120 ? `${text.slice(0, 117)}...` : text;
 }
 
-function buildSignals(rows: ContentAnalyticsRow[]): {
+/**
+ * HP-4 (#499 consumer check, CT 2026-12-10): how many of the company's posts published in the window have NO analytics
+ * row on any date. Since #499 a failed or empty provider read writes no row (it used to write zeros, which counted as
+ * low-confidence rows below), so unmeasured posts must be counted here or the confidence would rise as reads fail.
+ * COVERAGE_UNREADABLE = the post list or the coverage could not be read: unknown, never "all measured". It is an
+ * explicit state, not null, so a failed read can never be taken for an empty answer.
+ */
+const COVERAGE_UNREADABLE = { unreadable: true } as const;
+type MeasurementCoverage =
+  | { unreadable: false; published: number; unmeasured: number; partial: boolean }
+  | typeof COVERAGE_UNREADABLE;
+
+const COVERAGE_POST_LIMIT = 500;
+const COVERAGE_IN_CHUNK = 100;
+/**
+ * CT G F4 (2026-12-10): content_analytics holds many rows per post, so one IN-list answer can exceed PostgREST's row
+ * cap and be cut short silently. The coverage read asks for the exact count and pages (offset by the rows actually
+ * served, whatever the server cap is) until every matching row is read. Bounded: past this many pages the coverage is
+ * UNREADABLE (unknown), never a guess.
+ */
+const COVERAGE_MAX_PAGES = 50;
+
+async function readMeasurementCoverage(companyId: string, since: string): Promise<MeasurementCoverage> {
+  try {
+    const posts = await supabase
+      .from('scheduled_posts')
+      .select('id')
+      .eq('company_id', companyId)
+      .eq('status', 'published')
+      .gte('published_at', since)
+      .order('published_at', { ascending: false })
+      .limit(COVERAGE_POST_LIMIT);
+    if (posts.error || !Array.isArray(posts.data)) return COVERAGE_UNREADABLE;
+    const ids = (posts.data as Array<{ id?: unknown }>).map((r) => String(r.id ?? '')).filter(Boolean);
+    if (ids.length === 0) return { unreadable: false, published: 0, unmeasured: 0, partial: false };
+    const measured = new Set<string>();
+    let pages = 0;
+    for (let i = 0; i < ids.length; i += COVERAGE_IN_CHUNK) {
+      const chunk = ids.slice(i, i + COVERAGE_IN_CHUNK);
+      for (let offset = 0; ; ) {
+        if (++pages > COVERAGE_MAX_PAGES) return COVERAGE_UNREADABLE;
+        const cov = await supabase
+          .from('content_analytics')
+          .select('scheduled_post_id', { count: 'exact' })
+          .in('scheduled_post_id', chunk)
+          .order('id', { ascending: true })
+          .range(offset, offset + 999);
+        // No exact count = no way to know the answer is complete: unreadable, never "the rest are unmeasured".
+        if (cov.error || !Array.isArray(cov.data) || typeof cov.count !== 'number') return COVERAGE_UNREADABLE;
+        for (const r of cov.data as Array<{ scheduled_post_id?: unknown }>) measured.add(String(r.scheduled_post_id ?? ''));
+        offset += cov.data.length;
+        if (offset >= cov.count) break;
+        // The count says more rows exist but the server served none: the rest cannot be read.
+        if (cov.data.length === 0) return COVERAGE_UNREADABLE;
+      }
+    }
+    // CT (b): exactly the cap means more posts may exist: the coverage is partial, never presented as complete.
+    return { unreadable: false, published: ids.length, unmeasured: ids.filter((id) => !measured.has(id)).length, partial: ids.length >= COVERAGE_POST_LIMIT };
+  } catch {
+    return COVERAGE_UNREADABLE;
+  }
+}
+
+function buildSignals(rows: ContentAnalyticsRow[], coverage: MeasurementCoverage = { unreadable: false, published: 0, unmeasured: 0, partial: false }): {
   signals: NormalizedEngagementSignal[];
   warnings: string[];
   confidence: EngagementSignalConfidence;
@@ -206,13 +269,33 @@ function buildSignals(rows: ContentAnalyticsRow[]): {
     warnings.push('Some social engagement rows were excluded because the data was incomplete or unreliable.');
   }
 
+  // strict is off: narrow with an explicit comparison (truthiness does not narrow a boolean-literal union).
+  const unmeasured = coverage.unreadable === true ? 0 : coverage.unmeasured;
+  if (coverage.unreadable === true) {
+    warnings.push('Whether every published post was measured could not be checked.');
+  } else if (unmeasured > 0) {
+    // CT G F5 (2026-12-10): a post published minutes ago has simply not been polled yet: "no analytics yet".
+    warnings.push(`${unmeasured} of ${coverage.published} published posts have no analytics yet.`);
+  }
+  if (coverage.unreadable === false && coverage.partial) {
+    warnings.push(`Measurement coverage was checked for the latest ${COVERAGE_POST_LIMIT} posts only.`);
+  }
+
   if (signals.length === 0) {
     warnings.push('No reliable social engagement signals are available.');
   }
 
-  const confidence: EngagementSignalConfidence = signals.length === 0 || lowConfidenceRows > rows.length / 2
-    ? 'low_confidence'
-    : 'high';
+  // HP-4: unmeasured posts lower the confidence. CT G F6 (2026-12-10): judged per POST (unmeasured / published), never
+  // mixed with per-row counts - 10 measured posts with 30 rows each do not outweigh 100 unmeasured posts. Unreliable
+  // rows keep their own per-row rule.
+  const published = coverage.unreadable === true ? 0 : coverage.published;
+  const confidence: EngagementSignalConfidence =
+    signals.length === 0
+    || coverage.unreadable === true
+    || lowConfidenceRows > rows.length / 2
+    || (published > 0 && unmeasured > published / 2)
+      ? 'low_confidence'
+      : 'high';
 
   return {
     signals,
@@ -292,7 +375,7 @@ export async function getEngagementSignalsDashboardData(
     };
   }
 
-  const built = buildSignals((data ?? []) as ContentAnalyticsRow[]);
+  const built = buildSignals((data ?? []) as ContentAnalyticsRow[], await readMeasurementCoverage(companyId, since));
   return {
     label: ENGAGEMENT_LABEL,
     confidence: built.confidence,

@@ -117,7 +117,7 @@ describe('C — empty state', () => {
   it('an empty list says there are none, and is not an error', async () => {
     respond(result([]));
     render(withSwr(<ProspectListPage />));
-    await waitFor(() => expect(screen.getByText('No prospects yet')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('No targets yet')).toBeInTheDocument());
     expect(screen.queryByText(/unavailable/i)).not.toBeInTheDocument();
   });
 
@@ -126,8 +126,8 @@ describe('C — empty state', () => {
     delete process.env.NEXT_PUBLIC_PROSPECT_IMPORT_ENABLED;
     respond(result([]));
     render(withSwr(<ProspectListPage />));
-    await waitFor(() => expect(screen.getByText('No prospects yet')).toBeInTheDocument());
-    expect(screen.queryByText('Import prospects from a file')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText('No targets yet')).toBeInTheDocument());
+    expect(screen.queryByText('Import targets from a file')).not.toBeInTheDocument();
   });
 
   it('control: with the flag on, the empty state links to the import page', async () => {
@@ -135,8 +135,8 @@ describe('C — empty state', () => {
     try {
       respond(result([]));
       render(withSwr(<ProspectListPage />));
-      await waitFor(() => expect(screen.getByText('Import prospects from a file')).toBeInTheDocument());
-      expect(screen.getByText('Import prospects from a file').closest('a')).toHaveAttribute('href', '/prospects/import');
+      await waitFor(() => expect(screen.getByText('Import targets from a file')).toBeInTheDocument());
+      expect(screen.getByText('Import targets from a file').closest('a')).toHaveAttribute('href', '/prospects/import');
     } finally {
       delete process.env.NEXT_PUBLIC_PROSPECT_IMPORT_ENABLED;
     }
@@ -152,11 +152,11 @@ describe('C — empty state', () => {
     try {
       respond(result([]));
       render(withSwr(<ProspectListPage />));
-      await waitFor(() => expect(screen.getByText('No prospects yet')).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByText('No targets yet')).toBeInTheDocument());
       await waitFor(() => expect(mockApiFetch.mock.calls.some(([u]) => String(u).startsWith('/api/lead-ingestion/csv?company_id=company-1'))).toBe(true));
       // let the availability promise settle
       await act(async () => { await Promise.resolve(); });
-      expect(screen.queryByText('Import prospects from a file')).not.toBeInTheDocument();
+      expect(screen.queryByText('Import targets from a file')).not.toBeInTheDocument();
       expect(screen.queryByTestId('prospects-import-link')).not.toBeInTheDocument();
     } finally {
       delete process.env.NEXT_PUBLIC_PROSPECT_IMPORT_ENABLED;
@@ -168,15 +168,15 @@ describe('D — failure states', () => {
   it('an API failure reports unavailable, never an empty list', async () => {
     mockApiFetch.mockRejectedValue(new Error('503 prospect_repository_unavailable'));
     render(withSwr(<ProspectListPage />));
-    await waitFor(() => expect(screen.getByText(/Prospects are unavailable/i)).toBeInTheDocument());
-    expect(screen.queryByText('No prospects yet')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText(/Targets are unavailable/i)).toBeInTheDocument());
+    expect(screen.queryByText('No targets yet')).not.toBeInTheDocument();
   });
 
   it('CRITICAL: a malformed payload is unavailable, not "no prospects"', async () => {
     respond({ version: 'ws10.1', organizationId: 'company-1' });
     render(withSwr(<ProspectListPage />));
-    await waitFor(() => expect(screen.getByText(/Prospects are unavailable/i)).toBeInTheDocument());
-    expect(screen.queryByText('No prospects yet')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText(/Targets are unavailable/i)).toBeInTheDocument());
+    expect(screen.queryByText('No targets yet')).not.toBeInTheDocument();
   });
 
   it('no company selected reads nothing and asks for one', async () => {

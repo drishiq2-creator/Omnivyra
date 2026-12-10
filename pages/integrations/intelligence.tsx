@@ -96,7 +96,7 @@ export default function IntelligenceProvidersPage() {
               <p className="mt-1 text-sm text-gray-500">
                 Intelligence about <strong className="font-semibold text-gray-700">your own
                 market</strong> — not about individual companies you might sell to. It is not a
-                prospect source and not an enrichment provider, and it needs no configuration.
+                target source and not an enrichment provider, and it needs no configuration.
               </p>
               <Link
                 href="/market-pulse"

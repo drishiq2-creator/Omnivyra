@@ -65,6 +65,14 @@ describe('threading', () => {
     expect(settingsProps[settingsProps.length - 1].currentUserId).toBeNull();
     expect(settingsProps[settingsProps.length - 1].isCompanyAdmin).toBe(false);
   });
+  it('G B-1 RED-FIRST: a platform SUPER_ADMIN keeps the revoke controls but can NOT accept company agreements; CONTROL: COMPANY_ADMIN can', () => {
+    mockCtx = { selectedCompanyId: COMPANY, userRole: 'SUPER_ADMIN', companies, user: { userId: USER_B, userIdSource: 'server' } };
+    render(<Page />);
+    expect(settingsProps[settingsProps.length - 1]).toMatchObject({ isCompanyAdmin: true, canAcceptCompanyAgreements: false });
+    mockCtx = { selectedCompanyId: COMPANY, userRole: 'COMPANY_ADMIN', companies, user: { userId: USER_B, userIdSource: 'server' } };
+    render(<Page />);
+    expect(settingsProps[settingsProps.length - 1]).toMatchObject({ isCompanyAdmin: true, canAcceptCompanyAgreements: true });
+  });
   it('the legacy super-admin sentinel never sees the admin controls', () => {
     mockCtx = { selectedCompanyId: COMPANY, userRole: 'SUPER_ADMIN', companies, user: { userId: 'legacy_super_admin', userIdSource: 'legacy' } };
     render(<Page />);

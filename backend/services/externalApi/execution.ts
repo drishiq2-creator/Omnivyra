@@ -29,6 +29,7 @@ import { ownedDbTable } from '../../db/writeOwner';
 import { createSourceEnvResolver } from './envResolutionPolicy';
 import { reportableMissingEnvName } from './credentialReference';
 import { integrationUseDecision } from '../tpig/integrationGate';
+import { isYouTubeQuotaRefusal, refusalFollowedRealFailure } from '../youtube/youtubeQuotaLedger';
 
 const UNKNOWN_ORG = '00000000-0000-0000-0000-000000000000';
 
@@ -214,6 +215,9 @@ export const executeExternalApiRequest = async (input: {
     }
     return { response, latencyMs };
   } catch (error: any) {
+    // G N2 / G on 991a56f19 N-c-3: a YouTube quota-ledger refusal of THIS attempt (not sent): no usage event for it,
+    // rethrown for the caller (which can tell from the error whether earlier attempts may have reached YouTube).
+    if (isYouTubeQuotaRefusal(error)) throw error;
     const latencyMs = Date.now() - startedAt;
     void logUsageEvent({
       organization_id: orgId,
@@ -713,6 +717,23 @@ export async function executeWithAccountLoop(input: {
         healthScore: finalHealthScore,
       };
     } catch (error: any) {
+      // G on 302ba0790 N2 / G on 991a56f19 N-c-3: the YouTube quota ledger refused THIS attempt (it was not sent). Its
+      // own outcome: no network-error usage log and NO retry on the next account (the ledger is per platform day).
+      // No health penalty for the refused attempt; an EARLIER attempt that really failed (5xx / 429 / network) inside
+      // this request's retries still counts, as it would have without the refusal.
+      if (isYouTubeQuotaRefusal(error)) {
+        console.warn('EXTERNAL_API_YOUTUBE_QUOTA_REFUSED', {
+          source: input.source.name, accountId, attempt: attemptNumber, reason: error.reason,
+          earlierAttemptsMayHaveReachedYouTube: error.earlierAttemptsMayHaveReachedYouTube,
+        });
+        if (input.recordHealth && refusalFollowedRealFailure(error)) {
+          await updateApiHealth({ apiId: input.source.id, success: false, latencyMs: 0, accountId });
+        }
+        return {
+          success: false, payload: null, accountId, exhausted: false, clientError: false,
+          missingEnv: collectedMissingEnv, health: finalHealth, healthScore: finalHealthScore, quotaRefused: String(error.reason ?? 'quota'),
+        };
+      }
       // Network / timeout — continue to next account
       if (input.recordHealth) {
         await updateApiHealth({ apiId: input.source.id, success: false, latencyMs: 0, accountId });

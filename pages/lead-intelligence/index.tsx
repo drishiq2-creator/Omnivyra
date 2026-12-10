@@ -5,6 +5,7 @@ import { useRouter } from 'next/router';
 import { useCompanyContext } from '@/components/CompanyContext';
 import OverviewPanel from '@/components/lead-intelligence/OverviewPanel';
 import LeadListPanel from '@/components/lead-intelligence/LeadListPanel';
+import LeadsViewToggle from '@/components/lead-intelligence/LeadsViewToggle';
 
 type Tab = 'overview' | 'leads';
 
@@ -28,8 +29,13 @@ export default function LeadIntelligenceWorkspacePage() {
       <main className="min-h-screen bg-gray-50 px-4 py-8 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-7xl space-y-6">
           <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Lead Intelligence</p>
-            <h1 className="mt-2 text-2xl font-bold text-gray-900">The single workspace for every lead source</h1>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Lead Intelligence</p>
+                <h1 className="mt-2 text-2xl font-bold text-gray-900">The single workspace for every lead source</h1>
+              </div>
+              <LeadsViewToggle active="intelligence" />
+            </div>
             <p className="mt-2 max-w-3xl text-sm text-gray-600">
               Website, blog, forms, CRM, community, engagement, MarketPulse, referral, partner, API, import and more — unified,
               searchable, and scored. Everything here is served by the canonical Lead Intelligence repository.

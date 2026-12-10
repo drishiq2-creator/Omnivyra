@@ -29,9 +29,26 @@
 import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { execFile } from 'child_process';
+import {
+  BROWSER_SANDBOX_REFUSED,
+  SANDBOX_PROBE_RETRY_MS,
+  UNSANDBOXED_OPT_OUT_ENV,
+  isChromiumSandboxStartFailure,
+  launcherSandboxDecision,
+  needsNamespaceProbe,
+  probeUserNamespaceCapability,
+  type BrowserSandboxRefusalReason,
+  type ExecFileLike,
+  type LauncherSandboxDecision,
+  type SandboxCapability,
+} from './browserSandbox';
 import type { Browser } from 'playwright';
 import { BROWSER_RUNTIME_REFUSED, browserRuntimeDecision } from './browserRuntimeEnv';
 import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';
+import { processHealthRefusal, readProcessHealth, type ProcessHealth } from './processHealth';
+import { settleWithin, type Settled } from './settleWithin';
+import { scrubbedBrowserEnv } from '../browserSecurity/launchBaseline';
 
 /**
  * Chromium switches for the worker container. Each candidate was evaluated:
@@ -46,14 +63,16 @@ import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';
  *                           otherwise probes GPU initialisation and falls back to
  *                           SwiftShader. Harmless for headless page work and PDF,
  *                           and already used by htmlToPdfRenderer.
- *  --no-sandbox             NOT ADDED BY HAND, sandbox stays OFF via
- *                           `chromiumSandbox: false`. Dockerfile.worker has no USER
- *                           directive, so the worker runs as root, and Chromium
- *                           refuses to start its sandbox as root. Playwright's default
- *                           is already chromiumSandbox=false (it appends --no-sandbox
- *                           itself), so this is the behaviour production has always
- *                           had - stated explicitly so it cannot drift. Turning the
- *                           sandbox on requires a non-root USER first.
+ *  --no-sandbox             NEVER ADDED BY HAND. The sandbox is decided per launch by
+ *                           browserSandbox.ts (BROWSER-ROOT-1) and passed as
+ *                           `chromiumSandbox`: ON for a non-root process (on Linux only
+ *                           when unprivileged user namespaces are usable, else the launch
+ *                           is REFUSED); OFF as root (Chromium refuses its sandbox as
+ *                           uid 0 - the image today, logged once) unless
+ *                           OMNIVYRA_BROWSER_REQUIRE_SANDBOX=true, which refuses root;
+ *                           OFF for any uid with the audited opt-out
+ *                           OMNIVYRA_BROWSER_ALLOW_UNSANDBOXED_ROOT=true (rollback lever).
+ *                           With chromiumSandbox=false Playwright appends --no-sandbox itself.
  *  --no-zygote              REJECTED. "Zygote could not fork" is a symptom: fork()
  *                           failing with EAGAIN because the container ran out of
  *                           pids/threads (see the zombie analysis in the soak
@@ -90,6 +109,19 @@ export function isBrowserRuntimeRefused(err: unknown): err is BrowserRuntimeRefu
   return Boolean(err) && (err as { code?: unknown }).code === BROWSER_RUNTIME_REFUSED;
 }
 
+/** BROWSER-ROOT-1: the sandbox decision refused this launch. Thrown before Playwright is imported or spawned. */
+export class BrowserSandboxRefusedError extends Error {
+  readonly code = BROWSER_SANDBOX_REFUSED;
+  constructor(readonly reason: string, readonly detail: string, readonly purpose: string) {
+    super(`${BROWSER_SANDBOX_REFUSED}: ${reason} (purpose=${purpose}): ${detail}`);
+    this.name = 'BrowserSandboxRefusedError';
+  }
+}
+
+export function isBrowserSandboxRefused(err: unknown): err is BrowserSandboxRefusedError {
+  return Boolean(err) && (err as { code?: unknown }).code === BROWSER_SANDBOX_REFUSED;
+}
+
 /**
  * The launch options this module actually passes - a structural subset of Playwright's
  * `LaunchOptions` (playwright-core types.d.ts), declared locally because the repository's
@@ -113,6 +145,12 @@ export interface BrowserLaunchOptions {
   handleSIGHUP: boolean;
   args: string[];
   proxy?: BrowserLaunchProxy;
+  /**
+   * BROWSER-ENV-1: the browser child's environment. Always set (Playwright's default is the whole process.env): the
+   * scrubbed allow-list from launchBaseline.scrubbedBrowserEnv - PATH, HOME, TMPDIR, LANG (+ the Windows loader keys on
+   * win32 only). No secret ever reaches Chromium; Playwright itself still runs in the worker with the full env.
+   */
+  env: Record<string, string>;
 }
 
 type ChromiumLike = { launch: (options?: BrowserLaunchOptions) => Promise<Browser> };
@@ -142,27 +180,107 @@ type LauncherDeps = {
   procRoot: string;
   platform: NodeJS.Platform;
   kill: (pid: number, signal: NodeJS.Signals) => void;
+  /** process.getuid; null where it does not exist (Windows). */
+  getuid: (() => number) | null;
+  /** Runs the namespace probe asynchronously (browserSandbox.probeUserNamespaceCapability). */
+  execFile: ExecFileLike;
+  /** Clock for the failed-probe retry window. */
+  now: () => number;
 };
 const realDeps = (): LauncherDeps => ({
   procRoot: '/proc',
   platform: process.platform,
   kill: (pid, signal) => { process.kill(pid, signal); },
+  getuid: typeof process.getuid === 'function' ? () => (process.getuid as () => number)() : null,
+  execFile: execFile as unknown as ExecFileLike,
+  now: () => Date.now(),
 });
 let deps: LauncherDeps = realDeps();
 let envOverrideForTests: Record<string, string | undefined> | null = null;
+/**
+ * The namespace probe's last answer. ok:true is kept for the process lifetime (a property of the container); a
+ * failure is kept only SANDBOX_PROBE_RETRY_MS, then probed again (a transient failure must not disable the sandbox
+ * for good). Never set on root or with the opt-out: those never probe.
+ */
+let sandboxCapability: { cap: SandboxCapability; at: number } | null = null;
+let sandboxProbeInFlight: Promise<void> | null = null;
+const loggedUnsandboxedKinds = new Set<string>();
+const NOT_PROBED: SandboxCapability = { ok: false, unprobed: true, detail: 'the namespace probe has not run yet (launchBrowser / prepareBrowserSandbox run it)' };
+
+const sandboxEnv = () => envOverrideForTests ?? process.env;
+
+/**
+ * Run the namespace probe if this process needs it and has no usable answer: never on root, never with the opt-out,
+ * never again after ok:true, again after a failure only once SANDBOX_PROBE_RETRY_MS has passed. Async and bounded
+ * (execFile with a timeout): the event loop is never blocked. Concurrent callers share one probe. Never rejects.
+ * launchBrowser awaits it; a caller that builds options itself (the soak harness's raw path) awaits it first.
+ */
+export async function prepareBrowserSandbox(): Promise<void> {
+  if (!needsNamespaceProbe({ getuid: deps.getuid, env: sandboxEnv(), platform: deps.platform })) return;
+  if (sandboxCapability) {
+    if (sandboxCapability.cap.ok === true) return;
+    if (deps.now() - sandboxCapability.at < SANDBOX_PROBE_RETRY_MS) return;
+  }
+  if (!sandboxProbeInFlight) {
+    sandboxProbeInFlight = probeUserNamespaceCapability(deps.execFile)
+      .then((cap) => { sandboxCapability = { cap, at: deps.now() }; })
+      .finally(() => { sandboxProbeInFlight = null; });
+  }
+  await sandboxProbeInFlight;
+}
+
+/**
+ * BROWSER-ROOT-1: this process's sandbox decision (the test env override, else process.env). See browserSandbox.ts.
+ * SYNC: it reads the probe's last answer and never spawns; an unprobed non-root Linux process is refused.
+ * Exported so the soak harness and diagnostics report the same decision the launcher applies.
+ */
+export function launchSandboxDecision(): LauncherSandboxDecision {
+  return launcherSandboxDecision({
+    getuid: deps.getuid,
+    env: sandboxEnv(),
+    platform: deps.platform,
+    capability: () => (sandboxCapability ? sandboxCapability.cap : NOT_PROBED),
+  });
+}
+
+export type BrowserSandboxStatus =
+  | { kind: Exclude<LauncherSandboxDecision['kind'], 'refused'> }
+  | { kind: 'refused'; reason: BrowserSandboxRefusalReason }
+  | { kind: 'unprobed' };
+
+/**
+ * The source of the omnivyra_browser_sandbox posture gauge on the TOKEN-GATED /metrics (healthServer.ts
+ * WORKER_POSTURE_GAUGES; G R2-1 - never the public /health): CLOSED values only - the decision kind and, when refused,
+ * the reason code. Never the detail text (it carries probe stderr), the uid or any env value. 'unprobed' = a non-root
+ * Linux worker that has not launched a browser yet. Never spawns anything.
+ */
+export function browserSandboxStatus(): BrowserSandboxStatus {
+  if (!sandboxCapability && needsNamespaceProbe({ getuid: deps.getuid, env: sandboxEnv(), platform: deps.platform })) {
+    const d = launcherSandboxDecision({ getuid: deps.getuid, env: sandboxEnv(), platform: deps.platform, capability: () => ({ ok: true }) });
+    if (d.kind !== 'refused') return { kind: 'unprobed' };
+  }
+  const d = launchSandboxDecision();
+  return d.kind === 'refused' ? { kind: 'refused', reason: d.reason } : { kind: d.kind };
+}
 
 /** The exact options every launch uses. Exported so tests and the soak harness see the same thing. */
 export function buildLaunchOptions(id: string, opts: Omit<LaunchBrowserOptions, 'purpose' | 'playwright'> = {}): BrowserLaunchOptions {
+  // BROWSER-ROOT-1: a refused sandbox decision throws here too, so no caller (the soak harness's raw path included)
+  // can build launch options that bypass it.
+  const sandbox = launchSandboxDecision();
+  if (sandbox.kind === 'refused') throw new BrowserSandboxRefusedError(sandbox.reason, sandbox.detail, 'build-launch-options');
   const timeout = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_LAUNCH_TIMEOUT_MS;
   // The three handleSIG* flags come from the ONE shared source
   // (backend/services/playwrightLaunchOptions.ts, GI-NEW-1), applied last so
   // nothing above can re-enable Playwright's own signal handlers.
   return withWorkerSignalOwnership({
     headless: true,
-    chromiumSandbox: false,
+    chromiumSandbox: sandbox.chromiumSandbox,
     timeout,
     args: [...CONTAINER_CHROMIUM_ARGS, ...(opts.extraArgs ?? []), `${BROWSER_MARKER_SWITCH}${id}`],
     ...(opts.proxy ? { proxy: opts.proxy } : {}),
+    // BROWSER-ENV-1: an explicit allow-list env for EVERY launch (all launch sites come through here)
+    env: scrubbedBrowserEnv(),
   });
 }
 
@@ -190,6 +308,25 @@ export async function launchBrowser(opts: LaunchBrowserOptions): Promise<Browser
   if (decision.allowed !== true) {
     throw new BrowserRuntimeRefusedError((decision as { reason: string }).reason, opts.purpose);
   }
+  // C10: refuse (NOT attempted) under process pressure - pids near the cgroup limit or a pile of zombies - so a
+  // recurrence of the 2026-11-27 crash-loop is a visible, recoverable "engine unavailable", not a silent crash.
+  // Only positive evidence refuses; an unreadable /proc or cgroup never does (processHealth.ts).
+  let pressure: string | null = null;
+  try { pressure = processHealthRefusal((processHealthReaderForTests ?? readProcessHealth)()); } catch { pressure = null; }
+  // G-FLOW N-6: a fallback that needs no /proc - this process's own registry of open browsers
+  if (!pressure && registry.size >= MAX_OPEN_BROWSERS) pressure = 'process_health:open_browsers';
+  if (pressure) {
+    console.warn(`[browserRuntime] launch refused: ${pressure} (purpose=${opts.purpose}, open=${registry.size})`);
+    throw new BrowserRuntimeRefusedError(pressure, opts.purpose);
+  }
+  // BROWSER-ROOT-1: refused BEFORE Playwright is imported, so a refusal is always "not attempted".
+  await prepareBrowserSandbox();
+  const sandbox = launchSandboxDecision();
+  if (sandbox.kind === 'refused') throw new BrowserSandboxRefusedError(sandbox.reason, sandbox.detail, opts.purpose);
+  if (sandbox.chromiumSandbox === false && !loggedUnsandboxedKinds.has(sandbox.kind)) {
+    loggedUnsandboxedKinds.add(sandbox.kind);
+    console.warn(`[browserRuntime] BROWSER-ROOT-1: Chromium launches WITHOUT its sandbox (${sandbox.kind}, uid=${sandbox.uid}, first purpose=${opts.purpose}); logged once per process`);
+  }
   const pw = opts.playwright ?? (await importPlaywright());
   const chromium = pw?.chromium;
   if (!chromium || typeof chromium.launch !== 'function') {
@@ -199,7 +336,25 @@ export async function launchBrowser(opts: LaunchBrowserOptions): Promise<Browser
   // buildLaunchOptions already applies the flags; the wrap here is idempotent and
   // keeps this direct launch visible to the signal-ownership scan
   // (backend/tests/unit/playwrightSignalOwnership.test.ts).
-  const browser = await chromium.launch(withWorkerSignalOwnership(buildLaunchOptions(id, opts)));
+  const options = buildLaunchOptions(id, opts);
+  let browser: Browser;
+  try {
+    browser = await chromium.launch(withWorkerSignalOwnership(options));
+  } catch (err) {
+    // BROWSER-ROOT-1: the probe passed but Chromium still could not start its sandbox (e.g. a seccomp or LSM rule the
+    // probe does not exercise). Same coded refusal as a failed probe, and the probe answer is invalidated so the next
+    // launches refuse early until the retry window - never a silent downgrade.
+    const message = String((err as { message?: unknown })?.message ?? err);
+    if (options.chromiumSandbox === true && isChromiumSandboxStartFailure(message)) {
+      const first = message.split('\n').find((l) => isChromiumSandboxStartFailure(l)) ?? message.split('\n')[0];
+      const detail = `Chromium could not start its sandbox (${first.trim().slice(0, 200)}); the rollback is ${UNSANDBOXED_OPT_OUT_ENV}=true`;
+      if (needsNamespaceProbe({ getuid: deps.getuid, env: sandboxEnv(), platform: deps.platform })) {
+        sandboxCapability = { cap: { ok: false, detail: 'Chromium reported no usable sandbox' }, at: deps.now() };
+      }
+      throw new BrowserSandboxRefusedError('sandbox_unavailable', detail, opts.purpose);
+    }
+    throw err;
+  }
   registry.set(id, { id, purpose: opts.purpose, browser, launchedAt: Date.now() });
   const b = browser as unknown as { on?: (event: string, fn: () => void) => unknown };
   if (typeof b.on === 'function') {
@@ -259,16 +414,6 @@ function forceKill(entry: OpenBrowser): number {
   return killed;
 }
 
-type Settled = 'ok' | 'timeout' | 'error';
-function settleWithin(work: () => Promise<unknown>, ms: number): Promise<Settled> {
-  return new Promise<Settled>((resolve) => {
-    const timer = setTimeout(() => resolve('timeout'), ms);
-    if (typeof timer.unref === 'function') timer.unref();
-    Promise.resolve()
-      .then(work)
-      .then(() => { clearTimeout(timer); resolve('ok'); }, () => { clearTimeout(timer); resolve('error'); });
-  });
-}
 
 export type BrowserCloseOutcome = 'closed' | 'force_killed' | 'failed';
 
@@ -354,6 +499,15 @@ export async function releaseBrowserResources(
 }
 
 /** Test-only: replace the runtime env the gate reads (null restores process.env). */
+/** G-FLOW N-6: at most this many browsers open in one process, whatever /proc says (it may be unreadable). */
+export const MAX_OPEN_BROWSERS = 8;
+
+let processHealthReaderForTests: (() => ProcessHealth) | null = null;
+/** Tests only (C10): the process-health reader launchBrowser consults (null = the real /proc + cgroup read). */
+export function __setProcessHealthReaderForTests(fn: (() => ProcessHealth) | null): void {
+  processHealthReaderForTests = fn;
+}
+
 export function __setBrowserRuntimeEnvForTests(env: Record<string, string | undefined> | null): void {
   envOverrideForTests = env;
 }
@@ -361,6 +515,9 @@ export function __setBrowserRuntimeEnvForTests(env: Record<string, string | unde
 /** Test-only: replace /proc root, platform and the kill function (null restores the real ones). */
 export function __setLauncherDepsForTests(partial: Partial<LauncherDeps> | null): void {
   deps = partial ? { ...realDeps(), ...partial } : realDeps();
+  sandboxCapability = null;
+  sandboxProbeInFlight = null;
+  loggedUnsandboxedKinds.clear();
 }
 
 /** Test-only: forget every registered browser without closing it. */

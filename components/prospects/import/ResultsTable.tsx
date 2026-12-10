@@ -45,6 +45,7 @@ import Link from 'next/link';
 import { REJECTION_LABELS, type ImportOutcome } from '@/lib/prospects/import/types';
 import { needsAttention } from '@/lib/leadIntelligence/projectionResult';
 import { tallyProspectOutcomes } from '@/lib/prospects/prospectOutcomeTally';
+import type { ImportRowCounts } from '@/lib/prospects/import/importRowCounts';
 
 const PAGE_SIZE = 25;
 
@@ -61,6 +62,8 @@ export default function ResultsTable({
   aborted,
   profileSaveNote,
   excludedRows = 0,
+  counts,
+  retryHoldSeconds = 0,
   onRetry,
   onStartOver,
 }: {
@@ -81,6 +84,13 @@ export default function ResultsTable({
   profileSaveNote: string | null;
   /** Round 30: rows the file check left out before submission (more values than headings). */
   excludedRows?: number;
+  /** Owner UAT 6: the same row counts the mapping and confirm pages showed. */
+  counts?: ImportRowCounts;
+  /**
+   * G-1 (6): seconds Retry is still held after a 409 IDEMPOTENCY_IN_PROGRESS (the server was still running those
+   * rows). While above 0 the button is disabled and the reason is shown.
+   */
+  retryHoldSeconds?: number;
   onRetry: () => void;
   onStartOver: () => void;
 }) {
@@ -100,6 +110,12 @@ export default function ResultsTable({
   );
 
   const tally = useMemo(() => tallyProspectOutcomes(outcomes), [outcomes]);
+
+  // Sent records with no outcome at all (the run stopped, or a chunk was refused before them).
+  const notAttempted = counts ? Math.max(0, counts.sent - succeeded - failed - unknownCount) : 0;
+  // Overlapping sub-counts of the imported rows, from the per-record outcomes (never added to the total).
+  const importedWithDuplicates = outcomes.filter((o) => o?.ok && ((o.duplicatesParked ?? 0) > 0 || (o.duplicatesAlreadyOpen ?? 0) > 0)).length;
+  const importedSuppressed = outcomes.filter((o) => o?.ok && ((o.suppressionsRecorded ?? 0) + (o.suppressionsPreserved ?? 0)) > 0).length;
 
   // The fail-open projection gap: imported, but not in the Lead Database.
   // `needsAttention` is the shared predicate, so the screen and the server
@@ -155,6 +171,23 @@ export default function ResultsTable({
             : 'Import finished with problems'}
         </h2>
 
+        {counts ? (
+          <p className="mt-2 text-sm text-gray-700" data-testid="results-reconciliation">
+            {counts.total.toLocaleString()} row{counts.total === 1 ? '' : 's'} in the file = {succeeded.toLocaleString()} imported
+            {' + '}{failed.toLocaleString()} failed
+            {unknownCount > 0 ? ` + ${unknownCount.toLocaleString()} outcome unknown` : ''}
+            {notAttempted > 0 ? ` + ${notAttempted.toLocaleString()} not attempted` : ''}
+            {' + '}{counts.withheld.toLocaleString()} not sent
+          </p>
+        ) : null}
+        {counts ? (
+          <p className="mt-1 text-xs text-gray-600" data-testid="results-overlaps">
+            Of the {succeeded.toLocaleString()} imported: {(tally.updated + tally.unchanged).toLocaleString()} matched existing
+            targets · {importedWithDuplicates.toLocaleString()} with possible duplicates parked for review ·{' '}
+            {importedSuppressed.toLocaleString()} with a do-not-contact restriction recorded or kept (stored, never contacted).
+          </p>
+        ) : null}
+
         <dl className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div className="rounded-xl bg-emerald-50 p-4">
             <dt className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-emerald-700">
@@ -201,11 +234,11 @@ export default function ResultsTable({
 
         <dl className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="prospect-tally">
           <div className="rounded-xl bg-gray-50 p-4">
-            <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">New prospects</dt>
+            <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">New targets</dt>
             <dd className="mt-1 text-2xl font-bold text-gray-900" data-testid="tally-new">{tally.newProspects.toLocaleString()}</dd>
           </div>
           <div className="rounded-xl bg-gray-50 p-4">
-            <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">Existing prospects updated</dt>
+            <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">Existing targets updated</dt>
             <dd className="mt-1 text-2xl font-bold text-gray-900" data-testid="tally-updated">{tally.updated.toLocaleString()}</dd>
           </div>
           <div className="rounded-xl bg-gray-50 p-4">
@@ -218,7 +251,7 @@ export default function ResultsTable({
           <p className="mt-4 rounded-lg bg-gray-50 px-4 py-3 text-xs text-gray-700" data-testid="tally-other">
             {(tally.withoutProspect + tally.unclassified).toLocaleString()} imported record
             {tally.withoutProspect + tally.unclassified === 1 ? ' was' : 's were'} stored without being counted as a
-            new or existing prospect.
+            new or existing target.
           </p>
         ) : null}
 
@@ -268,8 +301,9 @@ export default function ResultsTable({
           >
             Outcome unknown for {unknownCount.toLocaleString()} record{unknownCount === 1 ? '' : 's'}: the
             connection or the server failed after {unknownCount === 1 ? 'it was' : 'they were'} sent, so{' '}
-            {unknownCount === 1 ? 'it' : 'they'} may or may not have been imported. Retry is safe
-            (idempotent) and will not double-import.
+            {unknownCount === 1 ? 'it' : 'they'} may or may not have been imported. A retry sends{' '}
+            {unknownCount === 1 ? 'it' : 'them'} again: a row with an email address that did land is matched and
+            updated, but a row without one could be added a second time - check your Lead Database first.
           </p>
         ) : null}
 
@@ -301,7 +335,7 @@ export default function ResultsTable({
               {notProjected.length === 1 ? '' : 's'} will be missing details in your Lead Database
             </p>
             <p className="mt-1 text-xs text-amber-800">
-              The prospect, person and employer were all saved, so nothing was lost. The step that
+              The target, person and employer were all saved, so nothing was lost. The step that
               records their name and job title for the Lead Database did not complete, so those rows
               will list without a name and cannot be found by searching for one.
             </p>
@@ -330,7 +364,7 @@ export default function ResultsTable({
               </ul>
             ) : null}
             <p className="mt-2 text-xs text-amber-800">
-              Retrying these rows is safe — a row that did land is updated, not duplicated.
+              Retrying sends these rows again; a row with an email address is matched and updated, not duplicated.
             </p>
           </div>
         ) : null}
@@ -340,7 +374,7 @@ export default function ResultsTable({
             <button
               type="button"
               onClick={onRetry}
-              disabled={retrying}
+              disabled={retrying || retryHoldSeconds > 0}
               className="inline-flex items-center gap-2 rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-700 disabled:cursor-not-allowed disabled:bg-gray-300"
             >
               <RotateCcw
@@ -351,6 +385,13 @@ export default function ResultsTable({
                 ? 'Retrying…'
                 : `Retry ${retryableCount.toLocaleString()} record${retryableCount === 1 ? '' : 's'}`}
             </button>
+          ) : null}
+          {retryableCount > 0 && retryHoldSeconds > 0 ? (
+            <p className="w-full text-xs font-medium text-amber-900" data-testid="retry-hold" role="status">
+              Retry is paused for {retryHoldSeconds} more second{retryHoldSeconds === 1 ? '' : 's'}: the server said these
+              records were still being imported, so sending them again now could race that import. Check your Lead
+              Database before retrying.
+            </p>
           ) : null}
 
           <Link
@@ -365,7 +406,7 @@ export default function ResultsTable({
             href="/prospects"
             className="text-sm font-medium text-purple-600 hover:underline"
           >
-            All prospects
+            All targets
           </Link>
 
           <button
@@ -379,8 +420,8 @@ export default function ResultsTable({
 
         {retryableCount > 0 ? (
           <p className="mt-2 text-xs text-gray-500">
-            Retrying is safe: each row keeps the same identity, so a row that did import is updated
-            rather than duplicated.
+            Retrying sends only the rows without a confirmed import. A row with an email address that did
+            import is matched and updated; a row without an email address could be added a second time.
           </p>
         ) : null}
       </div>
@@ -479,11 +520,11 @@ export default function ResultsTable({
                             href={`/prospects/${encodeURIComponent(outcome.prospectId)}`}
                             className="font-medium text-purple-600 hover:underline"
                           >
-                            Open prospect
+                            Open target
                           </Link>
                         ) : (
                           <span className="text-gray-400">
-                            Imported without a prospect record — the row had no reference to
+                            Imported without a target record — the row had no reference to
                             identify it by.
                           </span>
                         )}
@@ -503,7 +544,7 @@ export default function ResultsTable({
                       </>
                     ) : outcome.outcomeUnknown ? (
                       <span className="text-amber-800">
-                        Sent, but the answer was lost. Retry is safe and will not double-import.
+                        Sent, but the answer was lost. It may have been imported - check before retrying.
                       </span>
                     ) : (
                       <>

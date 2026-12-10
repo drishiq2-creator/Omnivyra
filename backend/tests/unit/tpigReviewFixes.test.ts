@@ -67,7 +67,7 @@ describe('SF-1: idempotency', () => {
     const r = await acceptIntegrationAgreement({
       organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'social:linkedin', shownVersion: 'v2', shownTextSha256: a.textSha256,
       legalCompanyName: 'Acme', authorityConfirmed: true, acceptedByName: 'Ada', timezone: 'UTC', idempotencyKey: 'key-00000001',
-    }, { catalogue: c, isAdmin: async () => true });
+    }, { catalogue: c, isAdmin: async () => true, readRows: async () => [] });
     expect(r).toMatchObject({ replayed: true, agreementVersion: 'v1' });
     // the payload carried the display name as accepted (renderer nit)
     expect((mockRpc.mock.calls[0][1] as { p: Record<string, unknown> }).p.provider_display_name).toBe('LinkedIn');
@@ -82,7 +82,7 @@ describe('SF-1: idempotency', () => {
     const e = await acceptIntegrationAgreement({
       organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'social:linkedin', shownVersion: 'v1', shownTextSha256: a.textSha256,
       legalCompanyName: 'Acme', authorityConfirmed: true, acceptedByName: 'Ada', timezone: 'UTC', idempotencyKey: 'key-00000001',
-    }, { catalogue: c, isAdmin: async () => true }).catch((x) => x);
+    }, { catalogue: c, isAdmin: async () => true, readRows: async () => [] }).catch((x) => x);
     expect(e).toBeInstanceOf(TpigAcceptRefused);
     expect(e.code).toBe('idempotency_conflict');
   });

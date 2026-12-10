@@ -83,12 +83,43 @@ export async function upsertFeatureFlag(input: {
   return data as FeatureFlag;
 }
 
+/**
+ * CSV GA G1 (finding 1) - the flag_key of one row, read BEFORE an activate/revert by id, so the route can decide
+ * who may touch that key. A LIST read accepted only with status 200 and an array (postgrest-js turns a blank 404
+ * into { status: 204, error: null }, which is unreadable here, never absent). Throws
+ * `feature_flag_read_failed:<why>` when unreadable; the caller fails closed. Reads only.
+ */
+export async function readFeatureFlagKeyById(args: {
+  organizationId: string;
+  flagId: string;
+}): Promise<{ state: 'absent' } | { state: 'present'; flagKey: string }> {
+  const answer = (await ownedDbTable('feature_flags')
+    .select('id, flag_key')
+    .eq('organization_id', args.organizationId)
+    .eq('id', args.flagId)) as { data?: unknown; error?: { message?: string } | null; status?: number } | null;
+  if (!answer) throw new Error('feature_flag_read_failed:no_answer');
+  if (answer.error) throw new Error(`feature_flag_read_failed:${answer.error.message ?? 'error'}`);
+  if (answer.status !== 200 || !Array.isArray(answer.data)) {
+    throw new Error(`feature_flag_read_failed:unexpected_answer_${String(answer.status)}`);
+  }
+  if (answer.data.length > 1) throw new Error('feature_flag_read_failed:duplicate_rows');
+  if (answer.data.length === 0) return { state: 'absent' };
+  const flagKey = (answer.data[0] as { flag_key?: unknown }).flag_key;
+  if (typeof flagKey !== 'string' || !flagKey) throw new Error('feature_flag_read_failed:malformed_flag_key');
+  return { state: 'present', flagKey };
+}
+
 export async function activateFlag(args: {
   organizationId: string;
   flagId: string;
   actorUserId: string | null;
+  /**
+   * CSV GA G1: when set, the update also matches this flag_key, so the row the caller was authorised for (by key)
+   * is the only row it can change - a key decided on a stale read changes nothing.
+   */
+  expectedFlagKey?: string;
 }): Promise<FeatureFlag | null> {
-  const { data, error } = await ownedDbTable('feature_flags')
+  let q = ownedDbTable('feature_flags')
     .update({
       enabled: true,
       activated_by: args.actorUserId,
@@ -97,7 +128,9 @@ export async function activateFlag(args: {
       reverted_by: null,
     })
     .eq('organization_id', args.organizationId)
-    .eq('id', args.flagId)
+    .eq('id', args.flagId);
+  if (args.expectedFlagKey !== undefined) q = q.eq('flag_key', args.expectedFlagKey);
+  const { data, error } = await q
     .select('*')
     .maybeSingle();
   if (error) throw new Error(`feature_flag_activate_failed:${error.message}`);
@@ -108,15 +141,19 @@ export async function revertFlag(args: {
   organizationId: string;
   flagId: string;
   actorUserId: string | null;
+  /** CSV GA G1: as activateFlag.expectedFlagKey. */
+  expectedFlagKey?: string;
 }): Promise<FeatureFlag | null> {
-  const { data, error } = await ownedDbTable('feature_flags')
+  let q = ownedDbTable('feature_flags')
     .update({
       enabled: false,
       reverted_by: args.actorUserId,
       reverted_at: new Date().toISOString(),
     })
     .eq('organization_id', args.organizationId)
-    .eq('id', args.flagId)
+    .eq('id', args.flagId);
+  if (args.expectedFlagKey !== undefined) q = q.eq('flag_key', args.expectedFlagKey);
+  const { data, error } = await q
     .select('*')
     .maybeSingle();
   if (error) throw new Error(`feature_flag_revert_failed:${error.message}`);
@@ -200,4 +237,41 @@ export async function evaluateFeatureFlagStrict(args: {
   // i.e. "not enabled" - a CLOSED answer, never an open one, so the gate still fails closed; only the wording
   // ("not enabled" rather than "temporarily unavailable") can be wrong in that case.
   return decideFeatureFlag(data as FeatureFlag | null, args);
+}
+
+/**
+ * CSV import GA (Agent B, 2026-12-07) - the TRI-STATE reader. Under general availability an ABSENT row is no longer
+ * "off": it defers to the tenant's subscription entitlement, while a PRESENT row is the Super Admin's explicit word
+ * about this tenant (enabled = explicit grant, anything else = explicit restriction that nothing overrides). So
+ * "absent" must be PROVEN, never inferred:
+ *   - a LIST read (no maybeSingle), accepted only with status 200 and an array - postgrest-js turns a blank 404 into
+ *     { status: 204, error: null }, which here is unreadable, not absent (closes the KNOWN LIMIT noted above for
+ *     this reader's callers);
+ *   - more than one row for (org, key) breaks the UNIQUE the table declares: unreadable, not a guess.
+ * Unreadable throws `feature_flag_read_failed:<why>`; callers fail closed. The decision about a present row is
+ * decideFeatureFlag, exactly as the other two readers. Reads only; writes nothing.
+ */
+export type FeatureFlagTriState =
+  | { state: 'absent' }
+  | { state: 'present'; enabled: boolean; reason: string };
+
+export async function evaluateFeatureFlagTriState(args: {
+  organizationId: string;
+  flagKey: string;
+  cohortKey: string | null;
+  cohortValue?: string;
+}): Promise<FeatureFlagTriState> {
+  const answer = (await ownedDbTable('feature_flags')
+    .select('*')
+    .eq('organization_id', args.organizationId)
+    .eq('flag_key', args.flagKey)) as { data?: unknown; error?: { message?: string } | null; status?: number } | null;
+  if (!answer) throw new Error('feature_flag_read_failed:no_answer');
+  if (answer.error) throw new Error(`feature_flag_read_failed:${answer.error.message ?? 'error'}`);
+  if (answer.status !== 200 || !Array.isArray(answer.data)) {
+    throw new Error(`feature_flag_read_failed:unexpected_answer_${String(answer.status)}`);
+  }
+  if (answer.data.length > 1) throw new Error('feature_flag_read_failed:duplicate_rows');
+  if (answer.data.length === 0) return { state: 'absent' };
+  const decision = decideFeatureFlag(answer.data[0] as FeatureFlag, args);
+  return { state: 'present', enabled: decision.enabled === true, reason: decision.reason };
 }

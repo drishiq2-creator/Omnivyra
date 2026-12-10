@@ -96,7 +96,7 @@ describe.each(ROUTES)('/api/lead-ingestion/%s - the per-company prospect_import 
     evaluateFeatureFlag.mockResolvedValue({ enabled: false, reason: 'no_flag_row' });
     const res = await call();
     expectImportClosed(res);
-    expect(res._json).toEqual({ error: 'Prospect import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED', reason: 'tenant_flag:no_flag_row' });
+    expect(res._json).toEqual({ error: 'Target import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED', reason: 'tenant_flag:no_flag_row' });
   });
 
   it('prospect_import disabled -> 404', async () => {
@@ -138,7 +138,7 @@ describe.each(ROUTES)('/api/lead-ingestion/%s - the per-company prospect_import 
       evaluateFeatureFlag.mockResolvedValue(answer);
       const res = await call();
       expectImportClosed(res);
-      expect(res._json).toEqual({ error: 'Prospect import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED', reason });
+      expect(res._json).toEqual({ error: 'Target import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED', reason });
     });
 
     it('schema-ready UNSET + the flag read THROWS -> 404, fails closed', async () => {

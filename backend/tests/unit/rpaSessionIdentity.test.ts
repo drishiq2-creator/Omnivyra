@@ -148,7 +148,7 @@ describe('the REAL runner: identity on the NEUTRAL page before the target (5th r
     expect(r).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_ACCOUNT_MISMATCH' });
     expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
     expect(markRpaSessionReauthRequired).toHaveBeenCalledWith(
-      { organizationId: 'org-1', platform: 'linkedin', providerAccountId: BOUND }, 'account_mismatch',
+      { organizationId: 'org-1', platform: 'linkedin', providerAccountId: BOUND, purpose: 'rpa_linkedin_action' }, 'account_mismatch',
       { source: 'rpa_runner' }, { updatedAt: '2026-11-28T10:00:00.000Z' });
     expect(resolveSelector).not.toHaveBeenCalled();
     // the identity read ran in an isolated world with universal access OFF
@@ -178,7 +178,7 @@ describe('the REAL runner: identity on the NEUTRAL page before the target (5th r
     launchWith(p);
     expect(await runRpaScript(task(), LIKE)).toEqual({ success: false, terminal: true, target_visited: false, error: 'RPA_SESSION_ACCOUNT_MISMATCH' });
     expect(markRpaSessionReauthRequired).toHaveBeenCalledWith(
-      { organizationId: 'org-1', platform: 'linkedin', providerAccountId: BOUND }, 'account_mismatch',
+      { organizationId: 'org-1', platform: 'linkedin', providerAccountId: BOUND, purpose: 'rpa_linkedin_action' }, 'account_mismatch',
       { source: 'rpa_runner' }, { updatedAt: '2026-11-28T10:00:00.000Z' });
     expect(dbl.visited).toEqual([RPA_IDENTITY_PAGE.linkedin]);
     expect(resolveSelector).not.toHaveBeenCalled();

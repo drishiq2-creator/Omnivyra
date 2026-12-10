@@ -26,6 +26,8 @@ export const REFUSAL_TEXT: Record<string, string> = {
   account_suspended: 'suspended by your company', not_eligible: 'no seat on record', eligibility_expired: 'seat record expired',
   company_not_entitled: 'company not entitled', company_suspended: 'company suspended', not_owner: 'not this company\'s account',
   attestation_agreement_lapsed: 'Seat attestation paused: the company\'s Sales Navigator agreement must be accepted again.',
+  // owner brief §7 (display-only word): the allowance check lapses an attestation because a newer acceptance row exists
+  attestation_newer_acceptance_live: 'Seat attestation not counted: a newer acceptance of the Sales Navigator agreement is on record. Withdraw the current acceptance, accept the agreement again, then record the attestation again.',
 };
 
 export default function SalesNavAllocationPanel({ companyId, isCompanyAdmin }: { companyId: string; isCompanyAdmin: boolean }) {

@@ -49,7 +49,7 @@ const script = loadSalesNavReaderScript as jest.Mock;
 const ORG = '00000000-0000-4000-8000-0000000000d2';
 const RUN = '00000000-0000-4000-8000-0000000000d3';
 const MEMBER = 'ACoAAAw2Member000001';
-const KEY = { organizationId: ORG, platform: 'linkedin', providerAccountId: MEMBER };
+const KEY = { organizationId: ORG, platform: 'linkedin', providerAccountId: MEMBER, purpose: 'salesnav_read' };   // C1
 const VERSION = { updatedAt: '2026-11-29T10:00:00Z' };
 const STATE = { cookies: [], origins: [] };
 const ctx = { organizationId: ORG, initiatedBy: 'user-d2' };
@@ -112,7 +112,9 @@ describe('W2 reader session: E\'s opener behind A\'s port', () => {
     const r = await openFor('people_search', `urn:li:fsd_profile:${MEMBER}`);
     expect(restore).toHaveBeenCalledWith(KEY);
     expect(openE).toHaveBeenCalledWith({ actingMemberUrn: `urn:li:fsd_profile:${MEMBER}`, urlKind: 'search', storageState: STATE });
-    expect(r).toMatchObject({ ok: true, session: { readPage, observedMemberId: MEMBER, readerVersion: 'v-reader' } });
+    // disconnect: E's readPage is wrapped by the per-page stored-session re-check (salesNavReaderSessionRevokedMidDrive.test.ts)
+    expect(r).toMatchObject({ ok: true, session: { observedMemberId: MEMBER, readerVersion: 'v-reader' } });
+    expect(typeof r.session.readPage).toBe('function');
     await r.session.close();
     expect(close).toHaveBeenCalledTimes(1);
     expect(wipe).not.toHaveBeenCalled();

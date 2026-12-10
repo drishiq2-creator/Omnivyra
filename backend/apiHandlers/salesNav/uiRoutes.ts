@@ -31,6 +31,7 @@ import { SALESNAV_TRANSPORTS, type SalesNavTransport } from '../../services/sale
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import { buildSalesNavReadiness, type SalesNavReadinessDeps } from '../../services/salesNav/readiness';
 import { readSalesNavEligibility, type EligibilityReadDeps } from '../../services/salesNav/accountEligibilityRead';
+import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
 import {
   ackCoversCurrentText, readLatestSalesNavAck, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
@@ -39,7 +40,7 @@ import {
   closeSalesNavRun, listUserRuns, loadRun, loadRunSubmission, toRunStatusView, type SalesNavStoreDeps,
 } from '../../services/salesNav/store';
 
-export interface SalesNavUiDeps {
+export interface SalesNavUiDeps extends AllowanceActorDeps {
   readonly requireTenant?: typeof requireTenantAccess;
   readonly gate?: typeof salesNavRouteGate;
   /** Round 30: the legal switch for /ack (default: the strict env read). Tests only. */
@@ -134,6 +135,16 @@ export async function ackHandler(req: NextApiRequest, res: NextApiResponse, deps
   // ROUTE-AUTH-001: the primitive is INVOKED directly (provenance-checked by check-route-auth); deps only for tests
   const tenant = deps.requireTenant ? await deps.requireTenant(req, res, companyId) : await requireTenantAccess(req, res, companyId);
   if (!tenant) return;
+  // SN B1 (owner brief 2026-12-08 §2/§3/§6): the acknowledgement is recorded COMPANY-WIDE, so only the Company Admin of
+  // THIS company records it. G B-1 (ea6cfb516): a platform Super Admin is REFUSED - it has no routine company-level role
+  // and requireTenantAccess lets it in without membership; the allocation convention does not extend to agreements.
+  // The role comes from the session (allowanceActor -> rbacService.getUserCompanyRole), never the request. After the
+  // tenant check (a non-member learns nothing), BEFORE the legal stop and the write. 401 / 503 come from the resolver.
+  const actor = await resolveAllowanceActor(req, res, { organizationId: String(companyId) }, deps);
+  if (!actor) return;
+  if (actor.role !== 'company_admin' || actor.organizationId !== String(companyId)) {
+    return res.status(403).json({ error: 'COMPANY_ADMIN_REQUIRED' });
+  }
   const b = body(req);
   if (!isTransport(b.transport)) return res.status(400).json({ error: 'TRANSPORT_INVALID' });
   if (typeof b.shownVersion !== 'string' || typeof b.shownTextSha256 !== 'string') {
@@ -154,6 +165,7 @@ export async function ackHandler(req: NextApiRequest, res: NextApiResponse, deps
   } catch (e) {
     if (e instanceof SalesNavAckRefused) {
       if (e.code === 'stale_text') return res.status(409).json({ error: 'ACK_TEXT_STALE' });
+      if (e.code === 'notice_not_final') return res.status(409).json({ error: 'NOTICE_NOT_FINAL' });
       if (e.code === 'no_user') return res.status(401).json({ error: 'NO_USER' });
       return res.status(503).json({ error: 'ACK_WRITE_FAILED' });
     }
@@ -185,6 +197,7 @@ export function legacyStartAnswer(result: ControlPlaneSubmitResult, url: unknown
       return { status: 403, body: { error: 'GATE_CLOSED', reason: reasons.length && reasons.every((r) => r === 'legal_not_cleared') ? 'legal_not_cleared' : 'gate_closed' } };
     }
     if (result.reason.startsWith('url_')) return { status: 422, body: { error: 'URL_REFUSED', refused: result.reason.slice(4) } };
+    if (result.reason === 'member_cooldown') return { status: 429, body: { error: 'MEMBER_COOLING_DOWN', until: result.until ?? null, retryable: false } };
     const [status, error] = LEGACY_REFUSAL[result.reason] ?? [503, 'SUBMIT_FAILED'];
     return { status, body: { error } };
   }
@@ -282,6 +295,10 @@ export async function resumeRunHandler(req: NextApiRequest, res: NextApiResponse
   if (out.reason === 'entitlement_unavailable') return res.status(503).json({ error: 'ENTITLEMENT_UNAVAILABLE' });
   if (out.reason === 'entitlement_quota_exceeded') return res.status(403).json({ error: 'PLAN_LIMIT_EXCEEDED' });
   if (out.reason === 'gate_closed') return res.status(403).json({ error: 'GATE_CLOSED', reason: (out as { gate?: string }).gate ?? 'gate_closed' });
+  // G-FLOW B-1 / N-1: a dedicated status with the end time, never "try again"
+  if (out.reason === 'member_cooldown') {
+    return res.status(429).json({ error: 'MEMBER_COOLING_DOWN', until: (out as { until?: string }).until ?? null, cause: (out as { cause?: string }).cause ?? null, retryable: false });
+  }
   return res.status(409).json({ error: 'RUN_NOT_RESUMABLE', reason: out.reason });
 }
 
@@ -296,6 +313,8 @@ export async function cancelRunCore(
   const r = await closeSalesNavRun({ organizationId: org, initiatedBy: userId }, { runId, status: 'cancelled', code: 'user_cancelled' }, store);
   if (r === 'ok') return res.status(200).json({ cancelled: true });
   if (r === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  // G-FLOW D2: the member's cool-down could not be recorded durably - the cancel would erase it; refused, nothing changed
+  if (r === 'signal_unrecorded') return res.status(503).json({ error: 'COOLDOWN_SIGNAL_UNRECORDED' });
   return res.status(409).json({ error: 'RUN_NOT_OPEN' });
 }
 

@@ -184,6 +184,13 @@ export async function runPendingPostPolls(batchSize = 50): Promise<void> {
       }
 
       const raw = await ingester(poll.platform_post_id, token.access_token);
+      // SH-9 / LI-7: an empty result is not a measurement. Never store it as zeros and never close the poll on it;
+      // record a failed attempt (status 'failed' after 3). The ingesters throw on a failed read; this guards the rest.
+      if (!raw || typeof raw !== 'object' || Object.keys(raw).length === 0) {
+        console.warn(`[analyticsIngestion] poll ${poll.id}: provider returned no metrics (attempt ${attempts})`);
+        await markPollFailed(poll.id, attempts);
+        continue;
+      }
 
       const analyticsDate = new Date().toISOString().split('T')[0];
       await upsertPostAnalytics({

@@ -423,6 +423,56 @@ describe('ENG-004-CLOSE §C2 — G-23 platform message identity is tenant-scoped
 // §D — scope: nothing from a later gate leaked in
 // ---------------------------------------------------------------------------
 
+/** The fs calls the G-19 walk makes (injectable so a vanishing entry can be tested deterministically). */
+type WalkFs = {
+  readdirSync: (p: string) => Array<{ name: string; isDirectory: () => boolean }>;
+  readFileSync: (p: string) => string;
+};
+const realWalkFs: WalkFs = {
+  readdirSync: (p) => fs.readdirSync(p, { withFileTypes: true }),
+  readFileSync: (p) => fs.readFileSync(p, 'utf8'),
+};
+const isEnoent = (e: unknown) => (e as { code?: unknown } | null)?.code === 'ENOENT';
+/**
+ * G-19: every .ts / .tsx under the roots that names the legacy auto-reply path (this suite excluded).
+ * An ENTRY (a child dir or file) that was listed and is gone before it is read (ENOENT: another suite removed its
+ * scratch dir mid-walk) is skipped - it holds nothing to find. A missing ROOT, and any other error, still throws.
+ */
+function legacyAutoReplyOffenders(roots: string[], cwd: string, fsx: WalkFs = realWalkFs): string[] {
+  const offenders: string[] = [];
+  const walk = (dir: string, isRoot: boolean): void => {
+    let entries: ReturnType<WalkFs['readdirSync']>;
+    try {
+      entries = fsx.readdirSync(dir);
+    } catch (e) {
+      if (!isRoot && isEnoent(e)) return;
+      throw e;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name === '.next') continue;
+        walk(full, false);
+        continue;
+      }
+      if (!/\.(ts|tsx)$/.test(entry.name)) continue;
+      const rel = path.relative(cwd, full).split(path.sep).join('/');
+      // This suite names the symbols in its own prose; exclude only itself.
+      if (rel === 'backend/tests/unit/eng004EngagementMessageTenant.test.ts') continue;
+      let src: string;
+      try {
+        src = fsx.readFileSync(full);
+      } catch (e) {
+        if (isEnoent(e)) continue;
+        throw e;
+      }
+      if (/autoReplyService|attemptAutoReply/.test(src)) offenders.push(rel);
+    }
+  };
+  for (const r of roots) walk(path.join(cwd, r), true);
+  return offenders;
+}
+
 describe('ENG-004 §D — the gate stayed in scope', () => {
   it('no inbound email, MX, SES-inbound or reply ingestion was added', () => {
     // TypeScript only. The migration is deliberately NOT in this list: `code()`
@@ -468,28 +518,67 @@ describe('ENG-004 §D — the gate stayed in scope', () => {
   });
 
   it('G-19: no import, call or module reference to the legacy auto-reply path remains', () => {
-    const roots = ['backend', 'pages', 'lib', 'scripts'];
-    const offenders: string[] = [];
+    expect(legacyAutoReplyOffenders(['backend', 'pages', 'lib', 'scripts'], process.cwd())).toEqual([]);
+  });
 
-    const walk = (dir: string): void => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (entry.name === 'node_modules' || entry.name === '.next') continue;
-          walk(full);
-          continue;
-        }
-        if (!/\.(ts|tsx)$/.test(entry.name)) continue;
-        const rel = path.relative(process.cwd(), full).split(path.sep).join('/');
-        // This suite names the symbols in its own prose; exclude only itself.
-        if (rel === 'backend/tests/unit/eng004EngagementMessageTenant.test.ts') continue;
-        const src = fs.readFileSync(full, 'utf8');
-        if (/autoReplyService|attemptAutoReply/.test(src)) offenders.push(rel);
-      }
+  // 080 merge (b5a0fb5a0, CT option b): the walk above ran in a parallel jest worker beside suites that plant and
+  // remove scratch dirs inside backend/ and scripts/ (sourcePopulation, the 080 pins). An entry listed by readdirSync
+  // and gone before it is read threw ENOENT and failed G-19 once. Designed before the run, with a FAKE fs, so the
+  // vanishing entry is deterministic.
+  describe('G-19 walk: an entry that vanishes mid-walk is skipped; nothing else is', () => {
+    const enoent = (p: string) => Object.assign(new Error(`ENOENT: no such file or directory, '${p}'`), { code: 'ENOENT' });
+    const eacces = (p: string) => Object.assign(new Error(`EACCES: permission denied, '${p}'`), { code: 'EACCES' });
+    const norm = (p: string) => p.split(path.sep).join('/');
+    type Node = { dir: Record<string, Node> } | { text: string } | { gone: 'dir' | 'file' } | { denied: true };
+    const fakeFs = (tree: Record<string, Node>): WalkFs => {
+      const at = (p: string): Node | undefined => {
+        const parts = norm(p).replace(/^\/cwd\/?/, '').split('/').filter(Boolean);
+        let n: Node | undefined = { dir: tree };
+        for (const part of parts) n = n && 'dir' in n ? n.dir[part] : undefined;
+        return n;
+      };
+      return {
+        readdirSync: (p) => {
+          const n = at(p);
+          if (n && 'gone' in n) throw enoent(p);
+          if (n && 'denied' in n) throw eacces(p);
+          if (!n || !('dir' in n)) throw enoent(p);
+          return Object.entries(n.dir).map(([name, c]) => ({
+            name, isDirectory: () => 'dir' in c || ('gone' in c && c.gone === 'dir') || 'denied' in c,
+          }));
+        },
+        readFileSync: (p) => {
+          const n = at(p);
+          if (n && 'text' in n) return n.text;
+          throw enoent(p);
+        },
+      };
     };
-    for (const r of roots) walk(path.join(process.cwd(), r));
+    const CWD = path.join(path.sep, 'cwd');
 
-    expect(offenders).toEqual([]);
+    it('a directory listed and then removed before it is read is skipped', () => {
+      const fsx = fakeFs({ backend: { dir: { ok: { dir: { 'a.ts': { text: 'x' } } }, __tmp__: { gone: 'dir' } } } });
+      expect(legacyAutoReplyOffenders(['backend'], CWD, fsx)).toEqual([]);
+    });
+    it('a file listed and then removed before it is read is skipped', () => {
+      const fsx = fakeFs({ backend: { dir: { 'a.ts': { text: 'x' }, 'b.ts': { gone: 'file' } } } });
+      expect(legacyAutoReplyOffenders(['backend'], CWD, fsx)).toEqual([]);
+    });
+    it('control: a REAL offender is still found, next to a vanished dir and a vanished file', () => {
+      const fsx = fakeFs({ backend: { dir: {
+        __tmp__: { gone: 'dir' }, 'b.ts': { gone: 'file' },
+        svc: { dir: { 'x.ts': { text: "import { attemptAutoReply } from './autoReplyService';" } } },
+      } } });
+      expect(legacyAutoReplyOffenders(['backend'], CWD, fsx)).toEqual(['backend/svc/x.ts']);
+    });
+    it('control: any OTHER error still throws (EACCES)', () => {
+      const fsx = fakeFs({ backend: { dir: { locked: { denied: true } } } });
+      expect(() => legacyAutoReplyOffenders(['backend'], CWD, fsx)).toThrow(/EACCES/);
+    });
+    it('control: a missing ROOT still throws (the scan must never silently shrink)', () => {
+      const fsx = fakeFs({ backend: { dir: {} } });
+      expect(() => legacyAutoReplyOffenders(['backend', 'lib'], CWD, fsx)).toThrow(/ENOENT/);
+    });
   });
 
   it('G-19 positive control: the SHARED collaborators it used are untouched and still reachable', () => {

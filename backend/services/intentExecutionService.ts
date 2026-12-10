@@ -190,6 +190,10 @@ const ALWAYS_RUN_JOBS = new Set([
   // re-sends) and inert until 20270315000040 is applied; listed so the never-written activity gate cannot keep a
   // reserved-but-terminal claim counted forever. Interval, usage overlay and admin override still apply.
   'entitlementSettlementSweep',
+  // D-1 (2026-12-08): the daily purge of expired CSV mapping first answers (api_idempotency_keys scope
+  // 'csv_mapping_first_answer' only). Storage hygiene that must not depend on the never-written activity set;
+  // interval, usage overlay and admin override still apply.
+  'csvMappingFirstAnswerPurge',
 ]);
 
 // Frequency tier → milliseconds

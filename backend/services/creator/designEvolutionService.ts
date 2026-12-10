@@ -20,7 +20,7 @@ import {
 import type { PerfRollup } from '../../../lib/creator-templates/designPerformance';
 import { getCollection, buildResolver, removeTemplateFromCollection, replaceTemplateInCollection, getCollectionCompanyId } from './collectionService';
 import { getCampaignDesignSystem } from './campaignDesignSystemService';
-import { getCampaignDesignPerformance, getCompanyDesignPerformance, type ScoredRollup } from './designPerformanceService';
+import { getCampaignDesignPerformance, getCompanyDesignPerformance, type ScoredRollup, type CampaignPerformance } from './designPerformanceService';
 
 function visualConsistency(members: CreatorTemplate[]): 'strong' | 'weak' | 'unknown' {
   if (members.length < 2) return 'unknown';
@@ -98,18 +98,36 @@ async function analyze(collectionId: string, templateRollups: ScoredRollup[], re
   return { ...analysis, recommendations: [...analysis.recommendations, ...blueprintRecs] };
 }
 
+/**
+ * CT G F3 (HP-4, 2026-12-10): the analysis says whether performance was READ. When it was not, the members carry no
+ * measurements (so no performance-based finding can fire) and the first weakness says so: the structural
+ * recommendations (missing families, story blueprints) stay, but nothing reads as "performance was checked".
+ */
+export type EvolutionAnalysisResult = EvolutionAnalysis & { performanceReadState: 'ok' | 'unreadable' };
+
+export const EVOLUTION_PERFORMANCE_UNREADABLE =
+  'Performance could not be read right now: performance-based recommendations are not shown.';
+
+async function analyzeWithReadState(collectionId: string, perf: CampaignPerformance, requiredFamilies: TemplateAssetFamily[]): Promise<EvolutionAnalysisResult | null> {
+  const unreadable = perf.readState === 'unreadable';
+  const analysis = await analyze(collectionId, unreadable ? [] : perf.templates, requiredFamilies, [], null);
+  if (!analysis) return null;
+  if (!unreadable) return { ...analysis, performanceReadState: 'ok' };
+  return { ...analysis, weaknesses: [EVOLUTION_PERFORMANCE_UNREADABLE, ...analysis.weaknesses], performanceReadState: 'unreadable' };
+}
+
 /** Campaign dashboard evolution analysis. */
-export async function analyzeCampaignEvolution(campaignId: string): Promise<EvolutionAnalysis | null> {
+export async function analyzeCampaignEvolution(campaignId: string): Promise<EvolutionAnalysisResult | null> {
   const ds = await getCampaignDesignSystem(campaignId);
   if (!ds) return null;
   const perf = await getCampaignDesignPerformance(campaignId);
-  return analyze(ds.collectionId, perf.templates, ds.requiredFamilies, [], null);
+  return analyzeWithReadState(ds.collectionId, perf, ds.requiredFamilies);
 }
 
 /** Collection editor evolution analysis (company-wide performance). */
-export async function analyzeCollectionEvolution(collectionId: string, companyId: string): Promise<EvolutionAnalysis | null> {
+export async function analyzeCollectionEvolution(collectionId: string, companyId: string): Promise<EvolutionAnalysisResult | null> {
   const perf = await getCompanyDesignPerformance(companyId);
-  return analyze(collectionId, perf.templates, ['image', 'carousel', 'infographic'], [], null);
+  return analyzeWithReadState(collectionId, perf, ['image', 'carousel', 'infographic']);
 }
 
 /**

@@ -55,7 +55,8 @@ const URN = `urn:li:fsd_profile:${M1}`;
 const LIST = 'https://www.linkedin.com/sales/lists/people/9000000000000000002?sortCriteria=CREATED_TIME&sortOrder=DESCENDING';
 const SECRET_COOKIE = 'synthetic-li-at-cookie-value-r32-DO-NOT-LEAK';
 const STATE: PlaywrightStorageState = { cookies: [{ name: 'li_at', value: SECRET_COOKIE, domain: '.linkedin.com', path: '/' }], origins: [] } as never;
-const KEY = (org = ORG, member = M1) => ({ organizationId: org, platform: 'linkedin', providerAccountId: member });
+// C1: a Sales Navigator READ session (the purpose is sealed inside the ciphertext)
+const KEY = (org = ORG, member = M1) => ({ organizationId: org, platform: 'linkedin', providerAccountId: member, purpose: 'salesnav_read' as const });
 const NOW = Date.parse('2026-12-03T12:00:00Z');
 
 /** An rpa_sessions row sealed by the REAL store code under the CURRENT (mocked) key. */
@@ -74,11 +75,13 @@ afterEach(() => { mockConfig.ENCRYPTION_KEY = 'e'.repeat(64); mockConfig.ENCRYPT
 
 // ===================================================================================================================
 describe('0. the prohibitions stay in force (decision #17; dispatch off)', () => {
-  it('RPA login is disabled in code; the default eligibility and availability answer login_disabled whatever is stored', async () => {
+  it('C11: the hand-over login block stays in code (RPA_LOGIN_DISABLED true); the Playwright block is lifted for server-sign-in sessions only - set explicitly, it still answers login_disabled', async () => {
     expect(RPA_LOGIN_DISABLED).toBe(true);
-    expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG, memberId: M1, userId: USER })).toMatchObject({ eligible: false, reason: 'login_disabled' });
-    expect(await playwrightEligibilityFor({ organizationId: ORG, memberId: M1, userId: USER }, { worker: { available: async () => true } }))
+    expect(await rpaTenantSessionEligibility({ rpaLoginDisabled: true }).forMember({ organizationId: ORG, memberId: M1, userId: USER })).toMatchObject({ eligible: false, reason: 'login_disabled' });
+    expect(await playwrightEligibilityFor({ organizationId: ORG, memberId: M1, userId: USER }, { worker: { available: async () => true }, rpaLoginDisabled: true }))
       .toEqual({ eligible: false, reason: 'rpa_login_disabled' });
+    // CONTROL: the default instance (block lifted) now READS the store - with no run user it refuses before any read
+    expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG, memberId: M1 })).toEqual({ eligible: false, reason: 'no_session', detail: 'user_missing' });
   });
   it('the worker dispatch switch is OFF unless exactly "true" (never set here)', () => {
     expect(salesNavWorkerDispatchEnabled({})).toBe(false);
@@ -161,7 +164,9 @@ describe('5. browser lifecycle and process cleanup (fake playwright; no browser 
     __resetBrowserRegistryForTests();
     procRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'r32-proc-'));
     kill = jest.fn();
-    __setLauncherDepsForTests({ procRoot, platform: 'linux', kill });
+    // BROWSER-ROOT-1: uid 0 = today's root image, so this lifecycle suite never depends on the host's uid or on a real
+    // namespace probe (a non-root Linux runner would otherwise probe for real). Sandbox branches: browserLauncherSandbox.test.ts.
+    __setLauncherDepsForTests({ procRoot, platform: 'linux', kill, getuid: () => 0 });
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     jest.spyOn(console, 'info').mockImplementation(() => undefined);
   });

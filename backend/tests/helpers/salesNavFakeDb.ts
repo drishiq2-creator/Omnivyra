@@ -11,7 +11,9 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     // (the counters, ledger and audit are written only inside the database functions, faked through rpc)
     salesnav_allowance_policy: [], salesnav_company_allowance: [], salesnav_account_allowance: [],
     // G-3: Super Admin seat evidence (the ONLY eligibility record)
-    salesnav_account_eligibility: [] };
+    salesnav_account_eligibility: [],
+    // G-FLOW B-1: the durable member cool-down signal (audit_events) and its company lookup
+    companies: [], audit_events: [] };
   let seq = 0;
   const violation = (name: string, row: Row, self?: Row): string | null => {
     if (name === 'salesnav_member_owner' && t[name].some((r) => r.member_id === row.member_id)) return '23505';
@@ -82,6 +84,7 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
           ...(name === 'salesnav_extraction_runs' ? { lease_owner: null, lease_generation: 0, lease_expires_at: null, uncertain_page_index: null } : {}),
           ...payload };
         if (name !== 'salesnav_extraction_runs') delete row.id;
+        if (name === 'audit_events' && !row.created_at) row.created_at = new Date().toISOString();
         // 050 (G-SNDA-D2): the eligibility trigger ALWAYS computes prior_refs ('{}' on INSERT) - a caller value is ignored
         if (name === 'salesnav_account_eligibility') {
           row.prior_refs = [];
@@ -142,6 +145,22 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     };
     return b;
   };
-  return { t, table };
+  /**
+   * 20270316000090 salesnav_release_member_owner(p_member, p_org): the SQL locks the owner row FOR UPDATE, then checks for
+   * a binding of the member in the company, and deletes the owner only when none remains (proven on PG17 in the 090
+   * replay, incl. the two-session race). Single-threaded here, so lock + check + delete is one step by construction.
+   */
+  const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+  const rpc = async (fn: string, args: Record<string, unknown>) => {
+    rpcCalls.push({ fn, args });
+    if (fn !== 'salesnav_release_member_owner') return { data: null, error: { code: 'PGRST202', message: 'not faked' }, status: 404 };
+    const owner = t.salesnav_member_owner.find((o) => o.member_id === args.p_member);
+    if (!owner) return { data: 'absent', error: null, status: 200 };
+    if (owner.organization_id !== args.p_org) return { data: 'other_company', error: null, status: 200 };
+    if (t.salesnav_member_bindings.some((b) => b.member_id === args.p_member && b.organization_id === args.p_org)) return { data: 'in_use', error: null, status: 200 };
+    t.salesnav_member_owner = t.salesnav_member_owner.filter((o) => o !== owner);
+    return { data: 'released', error: null, status: 200 };
+  };
+  return { t, table, rpc, rpcCalls };
 }
 

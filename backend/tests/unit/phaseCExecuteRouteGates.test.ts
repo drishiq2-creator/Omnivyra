@@ -116,7 +116,11 @@ describe('closed execution-mode enum at the route', () => {
 });
 
 describe('rpa / browser need a playbook that explicitly permits them', () => {
+  // C1: LinkedIn rpa is refused before these gates (linkedinEngagementRpaC1.test.ts); the generic rpa gates run on
+  // another platform here.
+  const RPA_PLATFORM = 'reddit';
   it.each(['rpa', 'browser'])('%s with no playbook: 400 PLAYBOOK_REQUIRED, no transition (was: ran)', async (mode) => {
+    store.actions = [row({ platform: mode === 'rpa' ? RPA_PLATFORM : 'linkedin' })];
     const res = await post({ execution_mode: mode });
     expect(res.statusCode).toBe(400);
     expect(res.body).toMatchObject({ error: 'PLAYBOOK_VIOLATION', reason: 'PLAYBOOK_REQUIRED' });
@@ -134,7 +138,7 @@ describe('rpa / browser need a playbook that explicitly permits them', () => {
 
   it.each([['rpa', 'rpa_allowed'], ['browser', 'browser_allowed']])('CONTROL: %s with a permitting playbook reaches the executor', async (mode, flag) => {
     // rpa also needs an approval of record (S-2); browser does not.
-    store.actions = [row({ playbook_id: 'pb-1', approved_at: mode === 'rpa' ? '2026-11-01T00:00:00Z' : null })];
+    store.actions = [row({ playbook_id: 'pb-1', approved_at: mode === 'rpa' ? '2026-11-01T00:00:00Z' : null, platform: mode === 'rpa' ? RPA_PLATFORM : 'linkedin' })];
     currentPlaybook = { execution_modes: { [flag]: true } };
     const res = await post({ execution_mode: mode });
     expect(res.statusCode).toBe(200);
@@ -142,7 +146,7 @@ describe('rpa / browser need a playbook that explicitly permits them', () => {
   });
 
   it('a queued rpa run (non-worker runtime) is answered 202 queued, not 400', async () => {
-    store.actions = [row({ playbook_id: 'pb-1', approved_at: '2026-11-01T00:00:00Z' })];
+    store.actions = [row({ playbook_id: 'pb-1', approved_at: '2026-11-01T00:00:00Z', platform: RPA_PLATFORM })];
     currentPlaybook = { execution_modes: { rpa_allowed: true } };
     (executeAction as jest.Mock).mockImplementationOnce(async () => ({ ok: false, status: 'failed', error: 'RPA_QUEUED_FOR_WORKER', reason: 'NOT_ATTEMPTED' }));
     const res = await post({ execution_mode: 'rpa' });
@@ -194,5 +198,33 @@ describe('playbook limits read real history (was: null)', () => {
     currentPlaybook = pbLimit;
     const res = await post({ execution_mode: 'manual' });
     expect(res.statusCode).toBe(200);
+  });
+});
+
+describe('C1 (E-7): LinkedIn engagement RPA is not activated at the manual execute route', () => {
+  it('linkedin + rpa (fully permitted and approved otherwise): 403 RPA_LINKEDIN_ACTIONS_NOT_ACTIVATED, nothing written, executor never called', async () => {
+    store.actions = [row({ playbook_id: 'pb-1', approved_at: '2026-11-01T00:00:00Z', platform: 'linkedin' })];
+    currentPlaybook = { execution_modes: { rpa_allowed: true } };
+    const res = await post({ execution_mode: 'rpa' });
+    expect(res.statusCode).toBe(403);
+    expect(res.body).toEqual({ error: 'RPA_LINKEDIN_ACTIONS_NOT_ACTIVATED' });
+    expect(store.updates).toEqual([]);
+    expect(executeAction).not.toHaveBeenCalled();
+  });
+  it('a STORED rpa mode on a LinkedIn row (no body mode) is refused the same way', async () => {
+    store.actions = [row({ playbook_id: 'pb-1', approved_at: '2026-11-01T00:00:00Z', platform: 'LinkedIn', execution_mode: 'rpa' })];
+    currentPlaybook = { execution_modes: { rpa_allowed: true } };
+    const res = await post({});
+    expect(res.statusCode).toBe(403);
+    expect(executeAction).not.toHaveBeenCalled();
+  });
+  it('CONTROL: the same action on another platform reaches the executor; LinkedIn manual still executes', async () => {
+    store.actions = [row({ playbook_id: 'pb-1', approved_at: '2026-11-01T00:00:00Z', platform: 'reddit' })];
+    currentPlaybook = { execution_modes: { rpa_allowed: true } };
+    expect((await post({ execution_mode: 'rpa' })).statusCode).toBe(200);
+    store.actions = [row({ platform: 'linkedin' })];
+    currentPlaybook = null;
+    expect((await post({ execution_mode: 'manual' })).statusCode).toBe(200);
+    expect(executeAction).toHaveBeenCalledTimes(2);
   });
 });

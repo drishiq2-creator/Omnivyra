@@ -37,8 +37,7 @@ import type {
 import { SIGNAL_EXCERPT_MAX_LENGTH, TYPE_VALUE_MULTIPLIER } from '../types/opportunityFeed';
 import type { RawSignal } from '../types/listeningConnector';
 import type { ModerationDecision } from './moderation/moderationGateService';
-import { adoptLeadAsync } from './leadIntelligence/leadIntelligenceRuntime';
-import { bridgeCommunityFeedItem, withCommunityAuthorIdentity } from './prospectProvenance/communityBridge';
+import { bridgeCommunityFeedItem } from './prospectProvenance/communityBridge';
 
 // ---------------------------------------------------------------------------
 // PR-OPA-6 — Value-aware priority ranking
@@ -556,11 +555,10 @@ export async function recordOpportunityFromSignal(
     occurred_at: feedItem.created_at,
   });
 
-  // Phase 3 — a newly classified community opportunity also becomes a canonical
-  // Lead Intelligence record (Active Leads continues to roll these up). Fail-open.
-  // Then (A4) the same item is bridged into the canonical PI prospect model with
-  // its provenance — only when the existing PI ingestion gate allows the tenant.
-  await adoptAndBridgeCommunityFeedItem(feedItem as unknown as Record<string, unknown>);
+  // The item is a SIGNAL (REVIEW FOR ALL SOURCES, 2026-12-09): it is NOT adopted into Lead Intelligence and creates
+  // no prospect. The bridge may only ENRICH an existing canonical PI prospect with its provenance, and only when the
+  // PI ingestion gate allows the tenant. Fail-open.
+  await enrichOnlyBridgeCommunityFeedItem(feedItem as unknown as Record<string, unknown>);
 
   return {
     feed_item: feedItem,
@@ -573,29 +571,20 @@ export async function recordOpportunityFromSignal(
 }
 
 /**
- * Lead Intelligence adoption, then the provenance bridge — in that order, and
- * awaited (this runs in the listening worker, sequentially per signal).
- *
- * Serialised: two signals from one author in one execution converge on one
- * prospect (the bridge finds the first one by the author's normalised social
- * identity). Neither step creates a person from the author's handle (owner
- * decision 2026-10-30): adoption's identity port and the bridge only LINK a
- * verified person (prospectProvenance/bridge/verifiedIdentity.ts).
- *
- * Neither step can throw: `adoptLeadAsync` is fail-open and the bridge returns
- * an observed outcome. The guard below exists so that even a defect there can
- * never cost the tenant the feed item that is already durable.
- *
- * The adoption row lifts `author_metadata.platform_user_id` to the top level
- * (`withCommunityAuthorIdentity`), so the community adapter keeps the author id
- * as identity EVIDENCE on the lead; every original key is preserved.
+ * The provenance bridge for one community feed item (enrich-only since 2026-12-09, REVIEW FOR ALL SOURCES: no
+ * Lead Intelligence adoption and no prospect creation here). Awaited, in the listening worker, sequentially per
+ * signal. It never creates a person from the author's handle (owner decision 2026-10-30): the bridge only LINKS
+ * a verified person (prospectProvenance/bridge/verifiedIdentity.ts). It cannot throw (it returns an observed
+ * outcome); the guard below exists so a defect there can never cost the tenant the feed item already durable.
  */
-async function adoptAndBridgeCommunityFeedItem(feedItem: Record<string, unknown>): Promise<void> {
+async function enrichOnlyBridgeCommunityFeedItem(feedItem: Record<string, unknown>): Promise<void> {
   try {
-    await adoptLeadAsync('community', withCommunityAuthorIdentity(feedItem));
+    // Owner 2026-12-09 (REVIEW FOR ALL SOURCES): a community feed item is a SIGNAL. It is no longer adopted into
+    // Lead Intelligence here (was: adoptLeadAsync('community', ...)), and the bridge below may only ENRICH an
+    // existing prospect. Promotion to a lead is a deliberate user action through the canonical ingestion path.
     await bridgeCommunityFeedItem(feedItem);
   } catch (err) {
-    console.warn('[opportunityFeed] adoption/bridge guard tripped', {
+    console.warn('[opportunityFeed] enrich-only bridge guard tripped', {
       feedItemId: feedItem?.id ?? null,
       error: err instanceof Error ? err.message : String(err),
     });

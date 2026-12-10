@@ -18,9 +18,10 @@
  * (their complete provenance, attached as `sources[]` / `evidence[]`). The legacy
  * `active_leads` reader was REMOVED: production `active_leads` is the legacy shape
  * with no `organization_id`, so the read failed with 42703 on every call and
- * contributed nothing (PI-STATE-OF-PROGRAMME DEFECT-009). Community signals reach
- * this view through `lead_intelligence` (adoptLead('community')) and, as canonical
- * prospects, through their provenance contributions.
+ * contributed nothing (PI-STATE-OF-PROGRAMME DEFECT-009). Since REVIEW FOR ALL SOURCES
+ * (owner, 2026-12-09) community signals are no longer adopted into `lead_intelligence`;
+ * they reach this view only as provenance contributions ENRICHING existing canonical
+ * prospects. A person becomes a lead only through a deliberate promotion.
  *
  * Caps are VISIBLE: each bulk read has a deterministic order and reads cap+1 rows;
  * hitting a cap sets `truncated` / `truncatedSources` on the result and logs once.

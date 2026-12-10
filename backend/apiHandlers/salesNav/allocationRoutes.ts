@@ -38,13 +38,17 @@ import {
   listSeatEligibility, readCentralPolicy, readCompanyEntitlement, setAccountAllocation, setAccountSuspended,
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
-import { allowanceStatusToday, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { ALLOWANCE_CURRENCY_LAPSED, ALLOWANCE_NEWER_ACCEPTANCE_LIVE, allowanceForDisplay } from '../../services/salesNav/allowanceDisplay';
+import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
 import { ownedDbTable } from '../../db/writeOwner';
 
 export interface AllocationDeps extends AllowanceActorDeps {
   /** Tests only (the live-membership guard). */
   readonly requireTenant?: typeof requireTenantAccess;
   readonly store?: SalesNavStoreDeps;
+  /** Owner brief §7: the seat / agreement currency check applied before an account's allowance is shown (default: the seat-evidence adapter). Tests only. */
+  readonly subscription?: MemberSubscriptionEligibilityPort;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -82,7 +86,7 @@ export function accountKeyFor(companyId: string, memberId: string): string {
 }
 const labelFor = (memberId: string) => `LinkedIn account ending ${memberId.slice(-4)}`;
 
-async function readAll(org: string, store: SalesNavStoreDeps) {
+async function readAll(org: string, store: SalesNavStoreDeps, subscription?: MemberSubscriptionEligibilityPort) {
   const members = await listSeatEligibility(org, store);
   if (members === 'unreadable') return 'unreadable' as const;
   const entitlement = await readCompanyEntitlement(org, store);
@@ -107,7 +111,8 @@ async function readAll(org: string, store: SalesNavStoreDeps) {
   let eligibleAllocationTotal: number | null = 0;
   const accounts: Account[] = [];
   for (const m of members) {
-    const s = await allowanceStatusToday(org, m.memberId, store);
+    // Owner brief §7: the SAME seat / agreement currency check the run gate applies, BEFORE the figure is shown
+    const s = await allowanceForDisplay(org, m.memberId, store, { subscription });
     if (s !== 'unreadable') { cap = s.companyAllowance; companyUsed = s.companyConsumed; }
     accounts.push({
       // the evidence reference is the Super Admin's; a Company Admin sees the state only - and never the member id
@@ -119,7 +124,8 @@ async function readAll(org: string, store: SalesNavStoreDeps) {
     });
     if (m.state === 'verified' && !m.suspended) {
       if (s === 'unreadable') eligibleAllocationTotal = null;
-      else if (s.refusal !== 'attestation_agreement_lapsed' && eligibleAllocationTotal !== null) {
+      // neither lapse is counted: the app's (agreement not current) nor the database's (a newer acceptance row exists)
+      else if (s.refusal !== ALLOWANCE_CURRENCY_LAPSED && s.refusal !== ALLOWANCE_NEWER_ACCEPTANCE_LIVE && eligibleAllocationTotal !== null) {
         eligibleAllocationTotal += Math.min(m.dailyAllocation ?? policy.defaultDaily, policy.maxDaily, ACCOUNT_CEILING);
       }
     }
@@ -152,7 +158,7 @@ export async function allocationHandler(req: NextApiRequest, res: NextApiRespons
 
   if (req.method === 'GET') {
     let view;
-    try { view = await readAll(companyId, store); } catch { view = 'unreadable' as const; }
+    try { view = await readAll(companyId, store, deps.subscription); } catch { view = 'unreadable' as const; }
     if (view === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
     return res.status(200).json(view);
   }
@@ -188,7 +194,7 @@ export async function allocationHandler(req: NextApiRequest, res: NextApiRespons
     if (r.ok !== true) return res.status(STATUS[r.error] ?? 500).json({ error: r.error });
   }
   let view;
-  try { view = await readAll(companyId, store); } catch { view = 'unreadable' as const; }
+  try { view = await readAll(companyId, store, deps.subscription); } catch { view = 'unreadable' as const; }
   const key = accountKeyFor(companyId, memberId);
   return res.status(200).json({ ok: true, account: view === 'unreadable' ? null : view.accounts.find((a) => a.accountKey === key) ?? null });
 }

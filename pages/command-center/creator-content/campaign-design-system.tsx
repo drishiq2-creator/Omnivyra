@@ -8,7 +8,11 @@ import type { TemplateCollection } from '../../../lib/creator-templates/collecti
 
 interface DesignRecommendation { collection: TemplateCollection; score: number; reasons: string[]; matchedFamilies: string[] }
 interface ScoredRollup { key: string; assetCount: number; performance: { score: number; explanation: string }; ctr: number; engagementRate: number; byPlatform: { platform: string; ctr: number }[] }
-interface CampaignPerf { assetCount: number; templates: ScoredRollup[]; collections: ScoredRollup[]; campaignDesign: ScoredRollup | null; weakFamilies: string[]; recommendations: string[] }
+/** HP-4 / CT G F1: readState 'unreadable' = the performance read failed (unknown), never "nothing measured". */
+interface CampaignPerf { readState?: 'ok' | 'unreadable'; assetCount: number; templates: ScoredRollup[]; collections: ScoredRollup[]; campaignDesign: ScoredRollup | null; weakFamilies: string[]; recommendations: string[] }
+const PERFORMANCE_UNREADABLE_TEXT = 'Performance could not be read right now.';
+/** A failed fetch is unreadable too: the card says so instead of disappearing. */
+const UNREADABLE_PERF: CampaignPerf = { readState: 'unreadable', assetCount: 0, templates: [], collections: [], campaignDesign: null, weakFamilies: [], recommendations: [] };
 interface EvoRec { id: string; type: string; title: string; evidence: string[]; impactedMetrics: string[]; expectedBenefit: string; confidence: { level: string; value: number } }
 interface EvoAnalysis { collectionId: string; strengths: string[]; weaknesses: string[]; recommendations: EvoRec[] }
 
@@ -44,12 +48,16 @@ export default function CampaignDesignSystemPage() {
 
   // Performance intelligence (deterministic) — measured analytics rolled up to
   // templates / collections / campaign design system.
+  // CT G2 L2: only with a design system attached (the route 404s without one), and an answer for an OLDER design
+  // system (a request superseded by a reload) is ignored, so a late failure never overwrites a newer result.
   React.useEffect(() => {
-    if (!campaignId) return;
+    if (!campaignId || !ds) return;
+    let ignore = false;
     fetch(`/api/creator-templates/design-performance/${encodeURIComponent(campaignId)}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (d?.performance) setPerf(d.performance); })
-      .catch(() => { /* best-effort */ });
+      .then((d) => { if (!ignore) setPerf(d?.performance ? d.performance : UNREADABLE_PERF); })
+      .catch(() => { if (!ignore) setPerf(UNREADABLE_PERF); });
+    return () => { ignore = true; };
   }, [campaignId, ds]);
 
   // Evolution analysis (deterministic, read-only) — strengths / weaknesses /
@@ -182,8 +190,13 @@ export default function CampaignDesignSystemPage() {
           {perf ? (
             <div style={card}>
               <div style={{ fontSize: 13, fontWeight: 800, color: '#93c5fd', textTransform: 'uppercase', letterSpacing: 0.4 }}>Performance intelligence</div>
-              {perf.assetCount === 0 ? (
-                <div style={{ fontSize: 12.5, color: '#64748b', marginTop: 8 }}>No measured performance yet — publish assets to build intelligence.</div>
+              {perf.readState === 'unreadable' ? (
+                <div role="status" style={{ fontSize: 12.5, color: '#fbbf24', marginTop: 8 }}>{PERFORMANCE_UNREADABLE_TEXT}</div>
+              ) : perf.assetCount === 0 ? (
+                // The server's empty-state text (it knows whether posts were published), never a fixed "publish" line.
+                <ul style={{ fontSize: 12.5, color: '#64748b', marginTop: 8, paddingLeft: 18, lineHeight: 1.7 }}>
+                  {(perf.recommendations.length ? perf.recommendations : ['No measured performance yet.']).map((r) => <li key={r}>{r}</li>)}
+                </ul>
               ) : (
                 <>
                   <div style={{ fontSize: 12.5, color: '#94a3b8', marginTop: 6 }}>{perf.assetCount} measured asset(s)</div>

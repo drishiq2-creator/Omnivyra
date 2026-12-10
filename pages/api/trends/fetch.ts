@@ -16,12 +16,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (!companyId) {
       return res.status(400).json({ error: 'companyId required' });
     }
+    // G on 991a56f19 N-c-2: sources the YouTube quota ledger refused are named, so "no trends" is not "no data".
+    const quotaRefusals: Array<{ source_id: string; source_name: string; reason: string }> = [];
     const trends = await fetchTrendsFromApis(companyId, geo, category, {
       recordHealth: true,
       minReliability: 0.3,
       userId: user?.userId,
+      quotaRefusals,
     });
-    return res.status(200).json({ trends });
+    // Only when something was refused, so the response is unchanged for every existing caller otherwise.
+    return res.status(200).json(quotaRefusals.length > 0 ? { trends, quota_refused: quotaRefusals } : { trends });
   } catch (error: any) {
     console.error('Error fetching trends:', error);
     return res.status(500).json({ error: 'Failed to fetch trend signals' });

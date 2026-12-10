@@ -43,6 +43,8 @@ const MEMBER = 'ACoAAArealschemaMem001';
 const SECRET = 'SYNTHETIC-REALSCHEMA-COOKIE-VALUE';
 const STATE = { cookies: [{ name: 'synthetic_sess', value: SECRET, domain: '.example.invalid', path: '/' }], origins: [] };
 const K = (org = ORG) => ({ organizationId: org, platform: 'linkedin', providerAccountId: MEMBER });
+/** C1: a server sign-in session is sealed for Sales Navigator reads (remoteLoginSession saves with this purpose). */
+const KP = (org = ORG) => ({ ...K(org), purpose: 'salesnav_read' });
 const ACTOR = { actorUserId: null, source: 'realschema_test' };
 /** P0-5: the run user the eligibility read is asked for; the row's binder is set to it (bound_by_user_id has no FK). */
 const RUN_USER = '0eda0896-0000-4000-8000-0000000000a1';
@@ -114,10 +116,11 @@ describe('encrypted at rest, restored exactly (real rpa_sessions)', () => {
 });
 
 describe('lifecycle on the real row: eligibility and the identity-mismatch wipe', () => {
-  it('eligible -> expired -> session_invalid; the default (login disabled) instance is never eligible', async () => {
+  it('eligible -> expired -> session_invalid; an unscoped session is purpose_mismatch (C1, not wiped); the default instance reads (C11), the explicit block answers login_disabled', async () => {
     await inRollback(async () => {
       await tenants();
-      await store.saveRpaSession(K(), STATE, { expires_at: new Date(Date.now() + 3_600_000).toISOString() }, ACTOR);
+      // C1: saved exactly as the server sign-in saves it (purpose salesnav_read sealed in the envelope)
+      await store.saveRpaSession(KP(), STATE, { expires_at: new Date(Date.now() + 3_600_000).toISOString() }, ACTOR);
       // P0-5: a row with no binder is nobody's session; bound to the run user it is eligible for that user only
       expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER })).toEqual({ eligible: false, reason: 'no_session', detail: 'bound_by_other_user' });
       await bindTo(RUN_USER);
@@ -125,8 +128,21 @@ describe('lifecycle on the real row: eligibility and the identity-mismatch wipe'
       expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: '0eda0896-0000-4000-8000-0000000000a2' }))
         .toEqual({ eligible: false, reason: 'no_session', detail: 'bound_by_other_user' });
       expect(await open.forMember({ organizationId: ORG_2, memberId: MEMBER, userId: RUN_USER })).toMatchObject({ eligible: false, reason: 'no_session' });
+      // C11: the DEFAULT instance no longer short-circuits (SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED = false): it reads the same answer
       expect(await rpaTenantSessionEligibility().forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER }))
+        .toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${MEMBER}` });
+      // CONTROL: the block, when set explicitly, still answers login_disabled before any read
+      expect(await rpaTenantSessionEligibility({ rpaLoginDisabled: true }).forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER }))
         .toEqual({ eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' });
+      // C1: an UNSCOPED session (no purpose sealed - e.g. one saved before C1) is refused as purpose_mismatch and NOT wiped
+      const unscoped = store.sealRpaSession(K(), STATE);
+      await q(`UPDATE public.rpa_sessions SET storage_state = $1::jsonb, encryption_key_id = $2 WHERE organization_id = $3`, [JSON.stringify(unscoped.envelope), unscoped.keyId, ORG]);
+      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER })).toEqual({ eligible: false, reason: 'session_invalid', detail: 'purpose_mismatch' });
+      expect((await rowOf()).session_state).toBe('active');
+      // control: the same row re-sealed for salesnav_read is eligible again
+      const scoped = store.sealRpaSession(KP(), STATE);
+      await q(`UPDATE public.rpa_sessions SET storage_state = $1::jsonb, encryption_key_id = $2 WHERE organization_id = $3`, [JSON.stringify(scoped.envelope), scoped.keyId, ORG]);
+      expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER })).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${MEMBER}` });
       await q(`UPDATE public.rpa_sessions SET expires_at = now() - interval '1 minute' WHERE organization_id = $1`, [ORG]);
       expect(await open.forMember({ organizationId: ORG, memberId: MEMBER, userId: RUN_USER })).toEqual({ eligible: false, reason: 'session_invalid', detail: 'expired' });
     });

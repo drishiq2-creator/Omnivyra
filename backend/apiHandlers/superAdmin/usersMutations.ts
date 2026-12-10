@@ -4,6 +4,7 @@ import { supabase } from '../../db/supabaseClient';
 import { Role, ALL_ROLES } from '../../services/rbacService';
 import { normalizeRole } from '../../services/rbacPrimitives';
 import { createAndSendInvitation } from '../../services/invitationService';
+import { inviteFailureNotice } from '../../services/invitationOutcomeMessages';
 import { requireAdminRateLimit } from '../../services/requestAccessService';
 import { withIdempotency } from '../../middleware/withIdempotency';
 import { logger } from '../../services/logger';
@@ -178,6 +179,8 @@ export async function handleUsersPost(req: NextApiRequest, res: NextApiResponse)
         role: desiredRole,
         invitedBy: null,
         idempotencyKey: String(req.headers['idempotency-key'] ?? ''),
+        // #513 G NB-4: a new invitation replaces a still-pending one, as on Team Management (else 23505 on reinvite).
+        supersedeActive: true,
       });
 
       // Override path: record the override domain on company_domains via the
@@ -309,10 +312,17 @@ export async function handleUsersPost(req: NextApiRequest, res: NextApiResponse)
         },
       });
     } catch (error: any) {
-      logger.error('super_admin_users_post_failed', { message: error?.message || String(error) });
+      // #513 CI: a failed re-invite (supersedeActive) carries the fate of the earlier invitation it had revoked.
+      const previousInvitation: string | null = typeof error?.previousInvitation === 'string' ? error.previousInvitation : null;
+      logger.error('super_admin_users_post_failed', { message: error?.message || String(error), previousInvitation });
+      // G2 N1: the same sentences as Team Management, incl. a replay or an insert whose outcome could not be confirmed.
+      const failureCode = typeof error?.message === 'string' ? error.message.split(':')[0].trim() : null;
+      const notice = inviteFailureNotice(failureCode, previousInvitation);
       return res.status(500).json({
         error: 'INTERNAL_SERVER_ERROR',
         details: error?.message || String(error),
+        ...(previousInvitation ? { previousInvitation } : {}),
+        ...(notice ? { message: notice } : {}),
       });
     }
   }

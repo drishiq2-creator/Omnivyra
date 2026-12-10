@@ -74,10 +74,13 @@ describe('buildSalesNavReadiness', () => {
     expect(r.engines.chrome.reasons).toEqual(['provider_agreement_draft']);
   });
 
-  it('the deployed login block is on: by default the managed browser always names it', () => {
+  it('C11: the deployed Playwright login block is lifted (server sign-in only): by default it is no longer named; set, it is', () => {
     const r = buildSalesNavReadiness({ extensionGate: OPEN, ...notice },
       { env: { SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, providerAgreement: () => 'approved' });
-    expect(r.engines.playwright).toEqual({ status: 'unavailable', reasons: ['browser_login_disabled'] });
+    expect(r.engines.playwright).toEqual({ status: 'decided_at_submission', reasons: [] });
+    const blocked = buildSalesNavReadiness({ extensionGate: OPEN, ...notice },
+      { env: { SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, providerAgreement: () => 'approved', rpaLoginDisabled: true });
+    expect(blocked.engines.playwright).toEqual({ status: 'unavailable', reasons: ['browser_login_disabled'] });
   });
 });
 

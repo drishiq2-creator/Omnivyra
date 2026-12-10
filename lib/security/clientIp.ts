@@ -52,13 +52,34 @@ function trustedProxyHops(): number {
 }
 
 /**
+ * An explicit trust decision for a caller that does not sit behind the web platform (e.g. the browser worker's own
+ * HTTP server on Railway, which has its own opt-in switch). When `trustedProxyHops` is given it is the ONLY source of
+ * trust: the VERCEL branch and TRUSTED_PROXY_HOPS are ignored. 0 = the socket peer only; n = the n-th entry from the
+ * RIGHT of X-Forwarded-For (validated as an IP, else the socket peer).
+ */
+export interface TrustedClientIpOptions {
+  readonly trustedProxyHops?: number;
+}
+
+function explicitHops(n: number): number {
+  return Number.isInteger(n) && n > 0 && n < 16 ? n : 0;
+}
+
+/**
  * The client IP as established by the platform, or the socket peer.
  * Returns 'unknown' only when nothing parses as an IP.
  */
-export function getTrustedClientIp(req: RequestLike): string {
+export function getTrustedClientIp(req: RequestLike, opts?: TrustedClientIpOptions): string {
   const headers = req.headers ?? {};
 
-  if (process.env.VERCEL) {
+  if (opts && opts.trustedProxyHops !== undefined) {
+    const hops = explicitHops(opts.trustedProxyHops);
+    if (hops > 0) {
+      const list = splitList(firstHeader(headers['x-forwarded-for']));
+      const ip = normaliseIp(list[list.length - hops]);
+      if (ip) return ip;
+    }
+  } else if (process.env.VERCEL) {
     const candidates = [
       firstHeader(headers['x-real-ip']),
       splitList(firstHeader(headers['x-vercel-forwarded-for']))[0],

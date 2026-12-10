@@ -547,4 +547,63 @@ describe('R-2 / R-3 — invites never rewrite an existing SUPER_ADMIN membership
     expect(mem(SA_IN_A)).toMatchObject({ role: 'SUPER_ADMIN', status: 'active' });
     expect(mockCreateInvitation).not.toHaveBeenCalled();
   });
+
+  // #513 G NB-4 (2026-12-09): the super-admin add/reinvite path posts a NEW invitation for an email that may still
+  // hold a pending one, exactly like Team Management's Reinvite; without supersedeActive the insert hits
+  // invitations_active_unique (23505). Same rule as /api/company/users.
+  it('R-4 super-admin POST /api/super-admin/users for a fresh invitee asks for the pending invitation to be superseded', async () => {
+    world();
+    const r = await invoke(superAdminUsersRoute as never, {
+      method: 'POST', body: { companyId: CO_A, email: 'fresh-sa@example.test', role: 'CONTENT_CREATOR' },
+      headers: { 'x-test-user': PSA, 'idempotency-key': key() },
+    });
+    expect(r.status).toBeLessThan(300);
+    expect(mockCreateInvitation).toHaveBeenCalledTimes(1);
+    expect(mockCreateInvitation).toHaveBeenCalledWith(expect.objectContaining({
+      email: 'fresh-sa@example.test', companyId: CO_A, supersedeActive: true,
+    }));
+  });
+});
+
+// #513 CI (2026-12-10): the super-admin re-invite path (supersedeActive) also reports the earlier invitation's fate.
+describe('#513 — super-admin POST reports previousInvitation on a failed re-invite', () => {
+  it('"unconfirmed": the 500 carries previousInvitation and says the earlier invitation may no longer work', async () => {
+    world();
+    mockCreateInvitation.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('INVITATION_CREATE_FAILED'), { previousInvitation: 'unconfirmed' });
+    });
+    const r = await invoke(superAdminUsersRoute as never, {
+      method: 'POST', body: { companyId: CO_A, email: 'fresh-sa@example.test', role: 'CONTENT_CREATOR' },
+      headers: { 'x-test-user': PSA, 'idempotency-key': key() },
+    });
+    expect(r.status).toBe(500);
+    expect(r.body).toMatchObject({ previousInvitation: 'unconfirmed' });
+    expect(String((r.body as Record<string, unknown>).message)).toMatch(/earlier invitation for this email may no longer work/i);
+  });
+
+  it('CONTROL: a failure without previousInvitation keeps the existing answer (no extra field)', async () => {
+    world();
+    mockCreateInvitation.mockImplementationOnce(async () => { throw new Error('boom'); });
+    const r = await invoke(superAdminUsersRoute as never, {
+      method: 'POST', body: { companyId: CO_A, email: 'fresh-sa@example.test', role: 'CONTENT_CREATOR' },
+      headers: { 'x-test-user': PSA, 'idempotency-key': key() },
+    });
+    expect(r.status).toBe(500);
+    expect(r.body).not.toHaveProperty('previousInvitation');
+  });
+});
+
+describe('#513 G2 N1 — super-admin POST: a replay that could not be confirmed says to send again', () => {
+  it('INVITATION_REPLAY_UNCONFIRMED: the 500 message says send again (even when previousInvitation is not "unconfirmed")', async () => {
+    world();
+    mockCreateInvitation.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('INVITATION_REPLAY_UNCONFIRMED'), { previousInvitation: 'not_restored_newer_exists' });
+    });
+    const r = await invoke(superAdminUsersRoute as never, {
+      method: 'POST', body: { companyId: CO_A, email: 'fresh-sa@example.test', role: 'CONTENT_CREATOR' },
+      headers: { 'x-test-user': PSA, 'idempotency-key': key() },
+    });
+    expect(r.status).toBe(500);
+    expect(String((r.body as Record<string, unknown>).message)).toMatch(/send the invitation again/i);
+  });
 });

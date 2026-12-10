@@ -11,6 +11,7 @@
  * (bounds: 0..the policy max; the route adds: never above the company entitlement). The database audits every change
  * (050's DEFINER trigger; proven on PostgreSQL by the synthetic acceptance harness, step 3).
  */
+import { fixturePort } from '../helpers/tpigCurrencyFixturePort';
 import { accountKeyFor, allocationHandler, type AllocationDeps } from '../../apiHandlers/salesNav/allocationRoutes';
 import { resolveAllowanceActor } from '../../services/salesNav/allowanceActor';
 import { recordSeatEvidence, setCentralPolicy, setCompanyAllowance } from '../../services/salesNav/allowancePolicy';
@@ -303,5 +304,46 @@ describe('UAT-19/21/22 (accounts panel): the read fields the accounts section ne
     expect(g._status).toBe(200);
     expect(g._json.accounts[0].ownerUserIds).toBeNull();
     expect(g._json.accounts[0].allowance).toBe(150);
+  });
+});
+
+// Owner brief §7 (2026-12-08): the Company Admin allocation view shows an account's allowance only after the SAME
+// seat / agreement currency check the run gate applies (allowanceDisplay.allowanceForDisplay).
+describe('owner §7: the allocation view applies the seat / agreement currency check', () => {
+  const FF = 'forward_flow_A_stamped_then_B_accepted_A_live';
+  it('forward flow (A stamped, B accepted): the account shows 0 + attestation_agreement_lapsed and is not counted', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const g = await get({ ...e.deps, subscription: fixturePort(FF) } as never);
+    expect(g._status).toBe(200);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 0, refusal: 'attestation_agreement_lapsed' });
+  });
+  it('CONTROL: current -> the real allowance (150), no refusal', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const g = await get({ ...e.deps, subscription: fixturePort(FF, { catalogue: 'A' }) } as never);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 150, refusal: null });
+  });
+});
+
+describe('owner §7: the allocation view names the SQL-side lapse the app does not see (revert loop)', () => {
+  const RL = 'revert_loop_live_A_live_B_catalogue_A';
+  const lapsed = (e: Awaited<ReturnType<typeof env>>) => ({ ...e.store, rpc: (async (fn: string) => (fn === 'salesnav_allowance_status'
+    ? { data: [{ eligibility: 'lapsed', member_allowance: 0, member_consumed: 0, member_remaining: 0, company_allowance: 300, company_consumed: 7,
+        company_remaining: 293, refusal: 'attestation_agreement_lapsed' }], error: null, status: 200 }
+    : { data: null, error: { message: fn }, status: 500 })) as never });
+  it('Node current, SQL lapsed: the account shows 0 + attestation_newer_acceptance_live', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const superActor = await resolveAllowanceActor(call('GET').req, call('GET').res, { organizationId: ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: SUPER_ID }) });
+    expect(await recordSeatEvidence(superActor!, { organizationId: ORG, memberId: M1, evidenceRef: 'SN-SEAT-RL', expiresAt: '2027-06-01T00:00:00Z' }, e.store)).toEqual({ ok: true });
+    // scenario exists: with the database NOT lapsing it, this verified account IS counted (150)
+    expect((await get({ ...e.deps, subscription: fixturePort(RL) } as never))._json.company.eligibleAllocationTotal).toBe(150);
+    const g = await get({ ...e.deps, store: lapsed(e), subscription: fixturePort(RL) } as never);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 0, refusal: 'attestation_newer_acceptance_live' });
+    // not counted in the eligible-allocation total (the database's own sum excludes it too)
+    expect(g._json.company.eligibleAllocationTotal).toBe(0);
+  });
+  it('CONTROL: Node lapsed too -> attestation_agreement_lapsed', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const g = await get({ ...e.deps, store: lapsed(e), subscription: fixturePort('forward_flow_A_stamped_then_B_accepted_A_live') } as never);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 0, refusal: 'attestation_agreement_lapsed' });
   });
 });

@@ -5,6 +5,7 @@
  * sources for a company and aggregate results into TrendSignal arrays or
  * ExternalApiFetchSummary payloads.
  */
+import { createHash } from 'crypto';
 import {
   getCachedResponse,
   setCachedResponse,
@@ -13,7 +14,6 @@ import {
   clearLastRateLimitedSources,
   getLastRateLimitedSources,
 } from '../redisExternalApiCache';
-import { updateApiHealth } from '../externalApiHealthService';
 import { insertFromTrendApiResults } from '../intelligenceSignalStore';
 import { getTrendRanking, getTrendRelevance, isOmnivyraEnabled } from '../omnivyraClientV1';
 import { resolveAllAccountsForRequest } from '../providerAccountService';
@@ -23,8 +23,9 @@ import type {
   ExternalApiFetchResult,
   ExternalApiFetchSummary,
 } from './types';
-import { buildUsageUserId, logExternalApiUsage } from './usageLogging';
+import { buildUsageUserId } from './usageLogging';
 import { buildProfileRuntimeValues, DEFAULT_CACHE_TTL_MS } from './internalHelpers';
+import { trendCacheTtlMsFor } from '../youtube/youtubeQuotaLedger';
 import { getExternalApiSourcesForUser } from './userAccess';
 import { getHealthForSource } from './dbHelpers';
 import { executeWithAccountLoop, buildExternalApiRequest } from './execution';
@@ -41,6 +42,86 @@ const logCacheEvent = (type: 'CACHE_HIT' | 'CACHE_MISS', input: { source: string
   console.log(`EXTERNAL_API_${type}`, { source: input.source });
 };
 
+/**
+ * G on 302ba0790 N3 / G on 991a56f19 B1: the trend cache key. Per COMPANY (two users of one company share one result
+ * when they make the SAME request) and it hashes the EFFECTIVE request: the request buildExternalApiRequest actually
+ * builds from the per-user merged source (mergeSourceWithAccess: query_params_override / headers_override /
+ * api_key_env_name) and the runtime values - method, URL with query, headers, key env name - with secrets MASKED
+ * (maskedUrl / maskedHeaders). So a user whose overrides shape the request differently, or an admin edit to the
+ * source, never reads another request's cached answer.
+ * DECIDED (CT, 12-10): no provider-account id in the key. The cached payload is public trend data fixed by the request,
+ * so an identical merged request returns the same answer whichever account pays; splitting by account only spends quota.
+ */
+type TrendCacheKeyInput = {
+  source: ExternalApiSource;
+  companyId: string | null | undefined;
+  usageUserId: string;
+  geo?: string;
+  category?: string;
+  runtimeValues: Record<string, unknown>;
+};
+
+/**
+ * G on 13af313b0 NB-2: the exact string the request hash is taken over. Exported so a test can prove what goes INTO
+ * the hash (the masked request, the raw templates such as {{YT_TEST_KEY}}) and that no resolved secret ever does;
+ * the hash itself cannot show that.
+ */
+export function trendCacheKeyMaterial(input: TrendCacheKeyInput): string {
+  const stable = (v: Record<string, unknown>) => JSON.stringify(Object.keys(v).sort().map((k) => [k, v[k]]));
+  let effective: Record<string, unknown>;
+  try {
+    // Credential-free build (the account's own key is not part of the request SHAPE); secrets are masked anyway.
+    const { details } = buildExternalApiRequest(input.source, {
+      queryParams: { geo: input.geo, category: input.category },
+      runtimeValues: input.runtimeValues as Record<string, string>,
+      accountCredentials: null,
+    });
+    effective = {
+      method: String(details.method ?? 'GET').toUpperCase(),
+      url: details.maskedUrl ?? '',
+      headers: stable((details.maskedHeaders ?? {}) as Record<string, unknown>),
+    };
+  } catch {
+    // A source that cannot be built still keys on every field that shapes its request (never a shared key).
+    const src = input.source as ExternalApiSource & Record<string, unknown>;
+    effective = { base_url: src.base_url ?? '', method: src.method ?? null, query_params: src.query_params ?? null, headers: src.headers ?? null };
+  }
+  const keyEnv = (input.source as ExternalApiSource & { api_key_env_name?: unknown }).api_key_env_name ?? null;
+  // G B1-a: masking hides WHICH env placeholder a template names ({{A_KEY}} and {{B_KEY}} both mask to ****), so the
+  // raw merged query_params / headers TEMPLATES are hashed too (the configured strings, never resolved env values).
+  const src = input.source as ExternalApiSource & Record<string, unknown>;
+  const templates = {
+    tq: stable(((src.query_params ?? {}) as Record<string, unknown>)),
+    th: stable(((src.headers ?? {}) as Record<string, unknown>)),
+  };
+  return stable({ ...effective, ...templates, key_env: keyEnv, rv: stable(input.runtimeValues ?? {}) });
+}
+
+export function trendCacheKey(input: TrendCacheKeyInput): string {
+  const requestHash = createHash('sha256').update(trendCacheKeyMaterial(input)).digest('hex').slice(0, 16);
+  const scope = input.companyId ? `co:${input.companyId}` : `user:${input.usageUserId}`;
+  return `${buildCacheKey({ apiId: input.source.id, geo: input.geo, category: input.category, userId: scope })}::rq:${requestHash}`;
+}
+
+/**
+ * N4: cached trend results carry the time they were fetched. A pre-envelope entry reads with createdAt null.
+ * G on 991a56f19 N-d (accepted): entries written before the envelope (and under the old per-user key) are simply never
+ * read again under the new key and expire within one TTL; no migration is needed.
+ */
+type TrendCacheEnvelope = { __trendCacheV: 1; payload: unknown; created_at: string };
+async function readTrendCache(key: string, apiId: string): Promise<{ payload: any; createdAt: string | null } | null> {
+  const cached = await getCachedResponse<any>(key, apiId);
+  if (!cached) return null;
+  if (cached && typeof cached === 'object' && (cached as TrendCacheEnvelope).__trendCacheV === 1) {
+    return { payload: (cached as TrendCacheEnvelope).payload, createdAt: (cached as TrendCacheEnvelope).created_at ?? null };
+  }
+  return { payload: cached, createdAt: null };
+}
+async function writeTrendCache(key: string, payload: unknown, ttlMs: number): Promise<void> {
+  const envelope: TrendCacheEnvelope = { __trendCacheV: 1, payload, created_at: new Date().toISOString() };
+  await setCachedResponse(key, envelope, ttlMs);
+}
+
 export async function fetchTrendsFromApis(
   companyId?: string | null,
   geo?: string,
@@ -51,6 +132,11 @@ export async function fetchTrendsFromApis(
     userId?: string | null;
     selectedApiIds?: string[] | null;
     feature?: string | null;
+    /**
+     * G on 991a56f19 N-c: filled with every source the YouTube quota ledger refused (no request made), so a caller
+     * can say "quota refused" instead of "no data". The return type stays TrendSignal[] for existing callers.
+     */
+    quotaRefusals?: Array<{ source_id: string; source_name: string; reason: string }>;
   }
 ): Promise<TrendSignal[]> {
   const userId = options?.userId ?? null;
@@ -66,6 +152,10 @@ export async function fetchTrendsFromApis(
     payload: any;
     health?: { freshness_score: number; reliability_score: number } | null;
     health_score?: number | null;
+    /** N4: true when the payload came from the trend cache (no provider request). */
+    cache_hit?: boolean;
+    /** N4: the time a cached payload was fetched. */
+    detected_at?: string;
   }> = [];
   const recordHealth = options?.recordHealth ?? true;
   const minReliability = options?.minReliability ?? 0;
@@ -81,28 +171,19 @@ export async function fetchTrendsFromApis(
       continue;
     }
 
-    const cacheKey = buildCacheKey({ apiId: source.id, geo, category, userId: usageUserId });
-    const cached = await getCachedResponse<any>(cacheKey, source.id);
+    const cacheKey = trendCacheKey({ source, companyId, usageUserId, geo, category, runtimeValues: profileRuntimeValues ?? {} });
+    const cached = await readTrendCache(cacheKey, source.id);
     if (cached) {
+      // N4: a cache hit made NO provider request: no fresh success, no health update; the result keeps the time it
+      // was fetched (detected_at) and says it came from the cache.
       logCacheEvent('CACHE_HIT', { source: source.name });
-      const healthUpdate = recordHealth
-        ? await updateApiHealth({ apiId: source.id, success: true, latencyMs: 0 })
-        : null;
-      await logExternalApiUsage({
-        apiSourceId: source.id,
-        userId: usageUserId,
-        success: true,
-        feature: options?.feature ?? null,
-        companyId: companyId ?? null,
-        accountId: primaryAccountId,
-        attempt_number: 1,
-        outcome: 'success',
-      });
       results.push({
         source,
-        payload: cached,
+        payload: cached.payload,
         health,
-        health_score: healthUpdate?.health_score ?? null,
+        health_score: null,
+        cache_hit: true,
+        ...(cached.createdAt ? { detected_at: cached.createdAt } : {}),
       });
       continue;
     }
@@ -123,13 +204,16 @@ export async function fetchTrendsFromApis(
     });
 
     if (loopResult.success && loopResult.payload !== null) {
-      await setCachedResponse(cacheKey, loopResult.payload, DEFAULT_CACHE_TTL_MS);
+      await writeTrendCache(cacheKey, loopResult.payload, trendCacheTtlMsFor(source.base_url, DEFAULT_CACHE_TTL_MS));
       results.push({
         source,
         payload: loopResult.payload,
         health: loopResult.health ?? health ?? undefined,
         health_score: loopResult.healthScore,
+        cache_hit: false,
       });
+    } else if (loopResult.quotaRefused) {
+      options?.quotaRefusals?.push({ source_id: source.id, source_name: source.name, reason: loopResult.quotaRefused });
     }
   }
 
@@ -258,29 +342,18 @@ export async function fetchExternalTrends(
         continue;
       }
 
-      const cacheKey = buildCacheKey({ apiId: source.id, geo, category, userId: usageUserId });
-      const cached = await getCachedResponse<any>(cacheKey, source.id);
+      const cacheKey = trendCacheKey({ source, companyId, usageUserId, geo, category, runtimeValues });
+      const cached = await readTrendCache(cacheKey, source.id);
       if (cached) {
+        // N4: no provider request was made: no fresh success / health; the fetch time is carried.
         logCacheEvent('CACHE_HIT', { source: source.name });
-        const healthUpdate = recordHealth
-          ? await updateApiHealth({ apiId: source.id, success: true, latencyMs: 0 })
-          : null;
-        await logExternalApiUsage({
-          apiSourceId: source.id,
-          userId: usageUserId,
-          success: true,
-          feature: options?.feature ?? null,
-          companyId: companyId ?? null,
-          accountId: primaryAccountId,
-          attempt_number: 1,
-          outcome: 'success',
-        });
         results.push({
           source,
-          payload: cached,
+          payload: cached.payload,
           health,
-          health_score: healthUpdate?.health_score ?? null,
+          health_score: null,
           cache_hit: true,
+          ...(cached.createdAt ? { detected_at: cached.createdAt } : {}),
         });
         continue;
       }
@@ -303,13 +376,23 @@ export async function fetchExternalTrends(
       if (loopResult.missingEnv.length > 0) missingEnv.push(...loopResult.missingEnv);
 
       if (loopResult.success && loopResult.payload !== null) {
-        await setCachedResponse(cacheKey, loopResult.payload, DEFAULT_CACHE_TTL_MS);
+        await writeTrendCache(cacheKey, loopResult.payload, trendCacheTtlMsFor(source.base_url, DEFAULT_CACHE_TTL_MS));
         results.push({
           source,
           payload: loopResult.payload,
           health: loopResult.health ?? health ?? undefined,
           health_score: loopResult.healthScore,
           cache_hit: false,
+        });
+      } else if (loopResult.quotaRefused) {
+        // G on 991a56f19 N-c: reported as a refusal (no request made), not silently dropped as "no data".
+        results.push({
+          source,
+          payload: null,
+          health: loopResult.health ?? health ?? undefined,
+          health_score: loopResult.healthScore,
+          cache_hit: false,
+          quota_refused: loopResult.quotaRefused,
         });
       } else if (loopResult.missingEnv.length > 0) {
         results.push({

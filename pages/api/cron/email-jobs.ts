@@ -98,7 +98,7 @@ async function finalize(
     providerMessageId?: string | null;
     nextAttemptAt?: Date | null;
   } = {},
-): Promise<void> {
+): Promise<boolean> {
   const { error } = await supabase.rpc('finalize_email_job', {
     p_job_id: jobId,
     p_status: status,
@@ -112,13 +112,69 @@ async function finalize(
       status,
       message: error.message,
     });
+    return false;
   }
+  return true;
 }
 
-async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' | 'decode_failed' | 'skipped'> {
+/**
+ * An invitation email is only worth sending while its invitation is still
+ * pending. A re-invite revokes the earlier invitation; its queued email would
+ * otherwise still go out carrying a link that no longer works.
+ *
+ *   'inactive' — the row was read and is revoked or accepted: skip the send.
+ *   'unknown'  — the read failed: do not send now, retry later.
+ *   'send'     — pending, or no row returned (unchanged behaviour; a missing
+ *                row is not proof of revocation).
+ */
+async function invitationSendDecision(invitationId: string): Promise<'send' | 'inactive' | 'unknown'> {
+  const { data, error } = await supabase
+    .from('invitations')
+    .select('id, accepted_at, revoked_at')
+    .eq('id', invitationId)
+    .maybeSingle();
+  if (error) return 'unknown';
+  const row = data as { accepted_at: string | null; revoked_at: string | null } | null;
+  if (row && (row.revoked_at !== null || row.accepted_at !== null)) return 'inactive';
+  return 'send';
+}
+
+/**
+ * What the inline caller needs to know beyond the outcome (#513 G B-1): whether the provider call was attempted, and
+ * whether any outcome could not be recorded. The cron passes nothing and is unaffected.
+ */
+type ProcessProbe = { invoked: boolean; finalizeFailed: boolean; notPending: boolean };
+
+async function processOne(
+  job: ClaimedJob,
+  probe?: ProcessProbe,
+): Promise<'sent' | 'failed' | 'dead' | 'decode_failed' | 'skipped'> {
+  const record: typeof finalize = async (...args) => {
+    const ok = await finalize(...args);
+    if (!ok && probe) probe.finalizeFailed = true;
+    return ok;
+  };
   await emitEvent(job.id, 'claimed', null, { worker_retry_count: job.retry_count });
   if (job.retry_count > 0) {
     await emitEvent(job.id, 'retried', null, { attempt: job.retry_count + 1 });
+  }
+
+  if (job.template_key === 'team_invite_magic_link' && job.invitation_id) {
+    const decision = await invitationSendDecision(job.invitation_id);
+    if (decision === 'inactive') {
+      if (probe) probe.notPending = true; // #513 G B-NB2: accepted or replaced, not a failed send
+      await record(job.id, 'dead', { error: 'SKIPPED:INVITATION_NOT_PENDING' });
+      return 'skipped';
+    }
+    if (decision === 'unknown') {
+      const message = 'INVITATION_STATE_READ_FAILED';
+      if (job.retry_count + 1 < job.max_retries) {
+        await record(job.id, 'failed', { error: message, nextAttemptAt: computeNextAttemptAt(job.retry_count) });
+        return 'failed';
+      }
+      await record(job.id, 'dead', { error: message });
+      return 'dead';
+    }
   }
 
   // TPIG Phase B: the test-recipient allowlist is enforced AGAIN here, immediately before any send, for the TPIG
@@ -127,7 +183,7 @@ async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' |
   if (job.job_type === TPIG_AGREEMENT_NOTICE_TEMPLATE || job.template_key === TPIG_AGREEMENT_NOTICE_TEMPLATE) {
     const decision = tpigRecipientDecision(job.recipient_email);
     if (decision.deliverable !== true) {
-      await finalize(job.id, 'dead', { error: `SKIPPED:${decision.reason}` });
+      await record(job.id, 'dead', { error: `SKIPPED:${decision.reason}` });
       return 'skipped';
     }
   }
@@ -149,7 +205,7 @@ async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' |
         template: job.template_key,
         error: envelope.error,
       });
-      await finalize(job.id, 'dead', { error: `ENVELOPE_FAILED:${envelope.error}` });
+      await record(job.id, 'dead', { error: `ENVELOPE_FAILED:${envelope.error}` });
       return 'decode_failed';
     }
     body = envelope.body;
@@ -160,16 +216,18 @@ async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' |
     // the typed Edge Function without a template type, so we dead-letter
     // and log loudly. This codepath is NOT used by Phase 2.A.1 enqueues.
     logger.warn('email_jobs_worker_legacy_row_dead_lettered', { jobId: job.id });
-    await finalize(job.id, 'dead', { error: 'LEGACY_PRE_RENDERED_ROW_UNSUPPORTED' });
+    await record(job.id, 'dead', { error: 'LEGACY_PRE_RENDERED_ROW_UNSUPPORTED' });
     return 'decode_failed';
   } else {
-    await finalize(job.id, 'dead', { error: 'MISSING_TEMPLATE_AND_PRE_RENDERED' });
+    await record(job.id, 'dead', { error: 'MISSING_TEMPLATE_AND_PRE_RENDERED' });
     return 'decode_failed';
   }
 
   await emitEvent(job.id, 'sending');
 
   try {
+    // From here on the request may reach the provider: a failure is no longer proof that nothing was sent.
+    if (probe) probe.invoked = true;
     const { data, error } = await supabase.functions.invoke('send-transactional-email', {
       body,
     });
@@ -182,18 +240,77 @@ async function processOne(job: ClaimedJob): Promise<'sent' | 'failed' | 'dead' |
       ? (data as Record<string, unknown>).messageId
       : undefined;
     const providerMessageId = typeof rawMessageId === 'string' ? rawMessageId : null;
-    await finalize(job.id, 'sent', { providerMessageId });
+    await record(job.id, 'sent', { providerMessageId });
     return 'sent';
   } catch (err: any) {
     const message = err?.message ?? String(err);
     const willRetry = job.retry_count + 1 < job.max_retries;
     if (willRetry) {
       const next = computeNextAttemptAt(job.retry_count);
-      await finalize(job.id, 'failed', { error: message, nextAttemptAt: next });
+      await record(job.id, 'failed', { error: message, nextAttemptAt: next });
       return 'failed';
     }
-    await finalize(job.id, 'dead', { error: message });
+    await record(job.id, 'dead', { error: message });
     return 'dead';
+  }
+}
+
+const CLAIM_COLUMNS =
+  'id, job_type, template_key, payload, payload_encrypted, recipient_email, subject, html, retry_count, max_retries, invitation_id, correlation_id, idempotency_key, payload_hash, request_id';
+
+/**
+ * What the inline send can truthfully tell the person who just sent an invitation (#513 G B-1):
+ *   'sent'         - the provider accepted it.
+ *   'not_sent'     - dead-lettered BEFORE any provider call (unbuildable job): it will never go out by itself. Sending
+ *                    again is a deliberate user action (Reinvite).
+ *   'no_longer_pending' - its invitation was accepted or replaced before the email left (#513 G B-NB2): dead-lettered
+ *                    before any provider call, and NOT a failed send, so Reinvite is not suggested.
+ *   'retry_queued' - failed BEFORE any provider call AND the retry was recorded: the cron will send it.
+ *   'unconfirmed'  - anything this request cannot vouch for: the provider was called and answered an error or never
+ *                    answered (a lost response: it may have been delivered, and the cron may retry it), an outcome
+ *                    could not be recorded, the job was not claimed here (the cron holds it, or it is not pending), or
+ *                    the claim itself failed. Never promised, never "try again".
+ */
+export type InlineDispatchOutcome = 'sent' | 'not_sent' | 'no_longer_pending' | 'retry_queued' | 'unconfirmed';
+
+/**
+ * Attempt ONE just-enqueued job now, inside the request that queued it, so an
+ * invitation email leaves in seconds instead of waiting for the next cron tick
+ * (up to 10 minutes). Never throws.
+ *
+ * The claim is a compare-and-set on the row (pending, unlocked, not dead) -
+ * the same state claim_email_jobs requires - so the cron and this path can
+ * never both hold the job, and a FAILED row (the cron's backoff) is never taken
+ * here. A claimed job is processed by the SAME processOne the cron uses.
+ */
+export async function dispatchEmailJobNow(jobId: string): Promise<InlineDispatchOutcome> {
+  const probe: ProcessProbe = { invoked: false, finalizeFailed: false, notPending: false };
+  try {
+    const now = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('email_jobs')
+      .update({ status: 'processing', locked_at: now, locked_by: `inline-${randomBytes(4).toString('hex')}`, updated_at: now })
+      .eq('id', jobId)
+      .eq('status', 'pending')
+      .is('locked_at', null)
+      .is('dead_lettered_at', null)
+      .select(CLAIM_COLUMNS)
+      .maybeSingle();
+    if (error) {
+      // The claim may have applied with its answer lost: the row's state is unknown here.
+      logger.warn('email_jobs_inline_claim_failed', { jobId, message: error.message });
+      return 'unconfirmed';
+    }
+    if (!data) return 'unconfirmed';
+    const result = await processOne(data as unknown as ClaimedJob, probe);
+    if (result === 'sent') return 'sent';
+    if (probe.invoked || probe.finalizeFailed) return 'unconfirmed';
+    if (result === 'failed') return 'retry_queued';
+    if (probe.notPending) return 'no_longer_pending';
+    return 'not_sent'; // dead / decode_failed / skipped, all before any provider call, all recorded
+  } catch (err: any) {
+    logger.warn('email_jobs_inline_dispatch_failed', { jobId, invoked: probe.invoked, message: err?.message ?? String(err) });
+    return 'unconfirmed';
   }
 }
 
