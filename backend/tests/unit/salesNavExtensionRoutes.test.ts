@@ -63,6 +63,9 @@ function env(opts: { granted?: number; gate?: boolean } = {}) {
     governance: TPIG_PASS_THROUGH as never,
     // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
     legalCleared: () => true,
+    // SN B1: /bind is Company Admin (or invitation) only; these tests bind as the company's admin (the gate itself is
+    // salesNavBindRoleGate.test.ts)
+    companyRole: async () => 'COMPANY_ADMIN',
     store: { table: db.table, rpc, now: () => NOW },
     screen: screen as never,
     ingest: ingest as never,

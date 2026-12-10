@@ -76,20 +76,27 @@ export function ackCoversCurrentText(latest: AckRow | null): boolean {
 }
 
 export class SalesNavAckRefused extends Error {
-  constructor(readonly code: 'stale_text' | 'no_user' | 'write_failed') { super(`salesnav_ack:${code}`); }
+  constructor(readonly code: 'stale_text' | 'no_user' | 'write_failed' | 'notice_not_final') { super(`salesnav_ack:${code}`); }
 }
+
+/** The notice in force (version, status, fingerprint). Tests inject a 'final' stand-in; production uses the repo's. */
+export type SalesNavNoticeInForce = { readonly version: string; readonly status: string; readonly textSha256: string };
 
 /**
  * Record the user's acknowledgement of the text they were SHOWN. The shown version and text hash must be the
  * current ones (verified here, server-side): an acknowledgement of a text we no longer show is refused.
+ * SN B1: a notice whose wording STATUS is not final ('placeholder', draft, counsel review) is never acknowledged
+ * (notice_not_final) - the same rule as the gate (noticeIsFinal), checked before anything is written.
  */
 export async function recordSalesNavAck(
   ctx: SalesNavCallerContext,
   input: { transport: SalesNavTransport; shownVersion: string; shownTextSha256: string },
-  deps: { record?: typeof recordConsent; now?: () => Date } = {},
+  deps: { record?: typeof recordConsent; now?: () => Date; notice?: SalesNavNoticeInForce } = {},
 ): Promise<{ acceptedVersion: string }> {
+  const notice = deps.notice ?? SALESNAV_RESTRICTION_ACK;
   if (!ctx.initiatedBy) throw new SalesNavAckRefused('no_user');
-  if (input.shownVersion !== SALESNAV_RESTRICTION_ACK.version || input.shownTextSha256 !== SALESNAV_RESTRICTION_ACK.textSha256) {
+  if (!noticeIsFinal(notice.status)) throw new SalesNavAckRefused('notice_not_final');
+  if (input.shownVersion !== notice.version || input.shownTextSha256 !== notice.textSha256) {
     throw new SalesNavAckRefused('stale_text');
   }
   try {
@@ -102,11 +109,11 @@ export async function recordSalesNavAck(
       // RecordConsentInput requires a scope (CI-839 TS2345): what was acknowledged - the transport's restriction
       scopeSnapshot: [input.transport],
       source: 'ui',
-      consentVersion: SALESNAV_RESTRICTION_ACK.version,
-      metadata: { text_sha256: SALESNAV_RESTRICTION_ACK.textSha256, wording_status: SALESNAV_RESTRICTION_ACK.status },
+      consentVersion: notice.version,
+      metadata: { text_sha256: notice.textSha256, wording_status: notice.status },
     });
   } catch {
     throw new SalesNavAckRefused('write_failed');
   }
-  return { acceptedVersion: SALESNAV_RESTRICTION_ACK.version };
+  return { acceptedVersion: notice.version };
 }

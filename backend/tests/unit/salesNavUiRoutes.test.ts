@@ -8,7 +8,7 @@ import {
   ackHandler, cancelRunSessionHandler, resumeRunHandler, runStatusHandler, setupHandler, startRunHandler,
   type SalesNavUiDeps,
 } from '../../apiHandlers/salesNav/uiRoutes';
-import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
@@ -38,6 +38,8 @@ function deps(db = fakeDb(), over: Partial<SalesNavUiDeps> = {}): SalesNavUiDeps
     gate: gateOpen,
     // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
     legalCleared: () => true,
+    // SN B1: /ack is Company Admin only (salesNavAckAdminOnly.test.ts); the session user here is the company's admin
+    userCompanyRole: async () => ({ role: 'COMPANY_ADMIN' as never, userId: '00000000-0000-4000-8000-0000000000ad' }),
     readAck: async () => ({ consent_version: SALESNAV_RESTRICTION_ACK.version, granted_by: USER, granted_at: 'x' }),
     store: { table: db.table, rpc: leaseRpc(db, null, () => NOW) as never, now: () => NOW },
     now: () => NOW,
@@ -116,7 +118,10 @@ describe('POST /ack', () => {
   });
   it('a stale text -> 409 ACK_TEXT_STALE (real recorder)', async () => {
     const { req, res } = call('POST', { companyId: ORG }, { ...shown, shownVersion: 'old' });
-    await ackHandler(req, res, deps());
+    // SN B1: the real recorder refuses a non-final notice first; the stale-text check runs on a FINAL one (TEST ONLY)
+    const record = jest.fn();
+    await ackHandler(req, res, deps(fakeDb(), { recordAck: (c, i) => recordSalesNavAck(c, i, { record: record as never, notice: { ...SALESNAV_RESTRICTION_ACK, status: 'final' } }) }));
+    expect(record).not.toHaveBeenCalled();
     expect(res._status).toBe(409);
     expect(res._json.error).toBe('ACK_TEXT_STALE');
   });

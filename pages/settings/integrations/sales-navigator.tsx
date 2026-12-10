@@ -46,6 +46,7 @@ export default function SalesNavIntegrationSettingsPage() {
           ) : (
             <SalesNavIntegrationSettings key={selectedCompanyId} companyId={selectedCompanyId} companyName={companyName} userName={userName || null}
               isCompanyAdmin={canSeeRevokeAdminControls({ userRole, userId: user?.userId })}
+              canAcceptCompanyAgreements={userRole === 'COMPANY_ADMIN'}
               currentUserId={user?.userIdSource === 'server' ? user.userId ?? null : null} />
           )}
         </div>

@@ -164,7 +164,7 @@ async function enableEverything() {
   await configureSalesNavCompany(ORG);
   await recordSalesNavAck(ctx, {
     transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256,
-  });
+  }, { notice: SALESNAV_RESTRICTION_ACK });   // SN B1: the notice in force here (TEST ONLY, status switchable, default 'final')
 }
 
 describe('Sales Navigator, one page end to end on the real schema', () => {

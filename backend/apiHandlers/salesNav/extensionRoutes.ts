@@ -35,6 +35,8 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireExtensionAuth } from '../../middleware/extensionAuthMiddleware';
 import { deriveExtensionHmacSecret } from '../../services/extensionSessionService';
+import { getUserRole } from '../../services/rbacService';
+import { normalizeRole, Role } from '../../services/rbacPrimitives';
 import { recordExtensionHeartbeat } from '../../services/extensionHeartbeat';
 import {
   EXTENSION_UPGRADE_REQUIRED, meetsMinimumVersion, readExtensionVersion, salesNavMinimumVersionPolicy, type MinimumVersionPolicy,
@@ -84,6 +86,16 @@ export interface SalesNavExtensionDeps {
    * env read SALESNAV_EXTENSION_ATTESTATION_REQUIRED - REQUIRED unless exactly 'false' (fail-safe; 'false' = rollback). Tests only.
    */
   readonly attestationRequired?: boolean;
+  /**
+   * SN B1 (owner brief 2026-12-08 §3/§6): the caller's role IN the session company, for the /bind gate (default: the
+   * existing rbacService.getUserRole - the ACTIVE user_company_roles row, normalised). Tests only.
+   */
+  readonly companyRole?: (userId: string, organizationId: string) => Promise<string | null>;
+  /**
+   * SN B1: does the session user hold a LIVE Sales Navigator account invitation for themselves in the session company?
+   * Default: false (defaultHasAccountInvitation; invitations are package B2). Injected by tests and, later, by B2.
+   */
+  readonly hasAccountInvitation?: (ctx: SalesNavCallerContext) => Promise<boolean>;
 }
 
 /** The route-reportable close pairs live in loop.ts (ONE allowlist for every browser route). */
@@ -269,11 +281,47 @@ function legalStop(res: NextApiResponse, deps: SalesNavExtensionDeps): boolean {
   return true;
 }
 
+/** SN B1: the ONE fixed /bind role refusal (like the legal-stop body: no member, binding or role state). */
+export const SALESNAV_BIND_ROLE_REFUSED_BODY = Object.freeze({
+  error: 'BIND_NOT_PERMITTED', reason: 'company_admin_or_invitation_required',
+} as const);
+
+/**
+ * TODO(B2): replace with the real invitation read (a live, unredeemed Sales Navigator account invitation issued by
+ * the Company Admin to THIS user in THIS company). Until B2 lands no invitation exists, so only a Company Admin binds.
+ */
+const defaultHasAccountInvitation = async (_ctx: SalesNavCallerContext): Promise<boolean> => false;
+const defaultCompanyRole = async (userId: string, organizationId: string): Promise<string | null> =>
+  (await getUserRole(userId, organizationId)).role;
+
+/**
+ * SN B1 (owner brief 2026-12-08: ONLY the Company Admin initiates adding a Sales Navigator account): the session user
+ * may bind only as a COMPANY_ADMIN of the session company, or with a live account invitation for themselves there.
+ * Runs after the signature and the legal stop, BEFORE anything is read or bound. Fail closed: a lookup that throws or
+ * answers no role is a refusal (fixed 403). The role comes only from the server (never from the request).
+ */
+async function bindRoleRefused(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, res: NextApiResponse, deps: SalesNavExtensionDeps,
+): Promise<boolean> {
+  let allowed = false;
+  try {
+    const role = normalizeRole(await (deps.companyRole ?? defaultCompanyRole)(a.s.userId, a.ctx.organizationId));
+    allowed = role === Role.COMPANY_ADMIN;
+    if (!allowed) allowed = (await (deps.hasAccountInvitation ?? defaultHasAccountInvitation)(a.ctx)) === true;
+  } catch {
+    allowed = false;
+  }
+  if (allowed) return false;
+  res.status(403).json({ ...SALESNAV_BIND_ROLE_REFUSED_BODY });
+  return true;
+}
+
 // -- POST /bind ---------------------------------------------------------------------------------------------------
 export async function bindHandler(req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps = {}) {
   const a = await authed(req, res, deps);
   if (!a) return;
   if (legalStop(res, deps)) return;
+  if (await bindRoleRefused(a, res, deps)) return;
   const out = await (deps.binding ?? activeExtensionBinding).bind(a.ctx, body(req).memberId, a.store);
   // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back
   if (!('reason' in out)) return res.status(200).json({ bound: true });
