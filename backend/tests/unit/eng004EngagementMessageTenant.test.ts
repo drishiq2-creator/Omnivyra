@@ -324,8 +324,10 @@ describe('ENG-004-CLOSE §B2 — the residual unscoped sites are exactly the cla
    * If a FIFTH appears, this test fails — which is the point.
    */
   // ENG-004-G19: autoReplyService was REMOVED, so the residual set is two.
+  // NP-3 (2026-12-10): engagementNormalizationService no longer reads or writes engagement_messages through the table
+  // builder at all - every message write is public.merge_engagement_message (20270316000120), which derives the tenant
+  // from the thread - so the residual set is one.
   const EXPECTED_UNSCOPED = [
-    'backend/services/engagementNormalizationService.ts',
     'scripts/operator/db/backfill_lead_signals.ts',
   ];
 
@@ -410,12 +412,16 @@ describe('ENG-004-CLOSE §C2 — G-23 platform message identity is tenant-scoped
     for (const f of [
       'backend/queue/jobProcessors/whatsappWebhookProcessor.ts',
       'backend/services/bulkEngagementService.ts',
-      'backend/services/engagementNormalizationService.ts',
       'backend/services/engagementOutboundMirrorService.ts',
       'pages/api/engagement/reply.ts',
     ]) {
       expect(code(f)).toContain("onConflict: 'thread_id,platform_message_id'");
     }
+    // NP-3 (2026-12-10): engagementNormalizationService writes through public.merge_engagement_message, whose arbiter is
+    // the same thread-scoped key (its tenant-index conflicts are merged, not retargeted).
+    expect(code('backend/services/engagementNormalizationService.ts')).toContain("ownedDbRpc('merge_engagement_message'");
+    expect(read('supabase/migrations/20270316000120_merge_engagement_message.sql'))
+      .toContain('ON CONFLICT (thread_id, platform_message_id) DO UPDATE');
   });
 });
 
