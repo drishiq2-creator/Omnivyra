@@ -111,9 +111,13 @@ function normalizePostTitle(value: string | null | undefined): string {
  * HP-4 (#499 consumer check, CT 2026-12-10): how many of the company's posts published in the window have NO analytics
  * row on any date. Since #499 a failed or empty provider read writes no row (it used to write zeros, which counted as
  * low-confidence rows below), so unmeasured posts must be counted here or the confidence would rise as reads fail.
- * null = the post list or the coverage could not be read: unknown, never "all measured".
+ * COVERAGE_UNREADABLE = the post list or the coverage could not be read: unknown, never "all measured". It is an
+ * explicit state, not null, so a failed read can never be taken for an empty answer.
  */
-type MeasurementCoverage = { published: number; unmeasured: number; partial: boolean } | null;
+const COVERAGE_UNREADABLE = { unreadable: true } as const;
+type MeasurementCoverage =
+  | { unreadable?: false; published: number; unmeasured: number; partial: boolean }
+  | typeof COVERAGE_UNREADABLE;
 
 const COVERAGE_POST_LIMIT = 500;
 const COVERAGE_IN_CHUNK = 100;
@@ -128,7 +132,7 @@ async function readMeasurementCoverage(companyId: string, since: string): Promis
       .gte('published_at', since)
       .order('published_at', { ascending: false })
       .limit(COVERAGE_POST_LIMIT);
-    if (posts.error || !Array.isArray(posts.data)) return null;
+    if (posts.error || !Array.isArray(posts.data)) return COVERAGE_UNREADABLE;
     const ids = (posts.data as Array<{ id?: unknown }>).map((r) => String(r.id ?? '')).filter(Boolean);
     if (ids.length === 0) return { published: 0, unmeasured: 0, partial: false };
     const measured = new Set<string>();
@@ -137,13 +141,13 @@ async function readMeasurementCoverage(companyId: string, since: string): Promis
         .from('content_analytics')
         .select('scheduled_post_id')
         .in('scheduled_post_id', ids.slice(i, i + COVERAGE_IN_CHUNK));
-      if (cov.error || !Array.isArray(cov.data)) return null;
+      if (cov.error || !Array.isArray(cov.data)) return COVERAGE_UNREADABLE;
       for (const r of cov.data as Array<{ scheduled_post_id?: unknown }>) measured.add(String(r.scheduled_post_id ?? ''));
     }
     // CT (b): exactly the cap means more posts may exist: the coverage is partial, never presented as complete.
     return { published: ids.length, unmeasured: ids.filter((id) => !measured.has(id)).length, partial: ids.length >= COVERAGE_POST_LIMIT };
   } catch {
-    return null;
+    return COVERAGE_UNREADABLE;
   }
 }
 
@@ -246,13 +250,13 @@ function buildSignals(rows: ContentAnalyticsRow[], coverage: MeasurementCoverage
     warnings.push('Some social engagement rows were excluded because the data was incomplete or unreliable.');
   }
 
-  const unmeasured = coverage?.unmeasured ?? 0;
-  if (coverage === null) {
+  const unmeasured = coverage.unreadable ? 0 : coverage.unmeasured;
+  if (coverage.unreadable) {
     warnings.push('Whether every published post was measured could not be checked.');
   } else if (unmeasured > 0) {
     warnings.push(`${unmeasured} of ${coverage.published} published posts could not be measured: no analytics were read for them.`);
   }
-  if (coverage?.partial) {
+  if (!coverage.unreadable && coverage.partial) {
     warnings.push(`Measurement coverage was checked for the latest ${COVERAGE_POST_LIMIT} posts only.`);
   }
 
@@ -262,7 +266,7 @@ function buildSignals(rows: ContentAnalyticsRow[], coverage: MeasurementCoverage
 
   // Unmeasured posts count against confidence like unreliable rows (HP-4): 2 good of 10 published is not 'high'.
   const confidence: EngagementSignalConfidence =
-    signals.length === 0 || coverage === null || lowConfidenceRows + unmeasured > (rows.length + unmeasured) / 2
+    signals.length === 0 || coverage.unreadable || lowConfidenceRows + unmeasured > (rows.length + unmeasured) / 2
       ? 'low_confidence'
       : 'high';
 
