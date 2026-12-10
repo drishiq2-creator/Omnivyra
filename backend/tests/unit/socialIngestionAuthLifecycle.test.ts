@@ -43,6 +43,12 @@ jest.mock('../../services/platformRegistryService', () => ({ getPlatformCategory
 jest.mock('../../services/engagementNormalizationService', () => ({ syncFromPostComments: jest.fn() }));
 jest.mock('../../db/campaignVersionStore', () => ({ getLatestCampaignVersionByCampaignId: jest.fn() }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: {} }));
+/** G (b)(c) round 3 NB-1: the TPIG USE decision, controllable (default: the real gate). */
+let mockTpigUse: { use: false; code: string; reason: string } | null = null;
+jest.mock('../../services/tpig/integrationGate', () => {
+  const actual = jest.requireActual('../../services/tpig/integrationGate');
+  return { ...actual, integrationUseDecisionFor: async (...a: any[]) => mockTpigUse ?? actual.integrationUseDecisionFor(...a) };
+});
 jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: () => ({
     select: () => ({ eq: () => ({ eq: () => ({ limit: () => ({ maybeSingle: async () => ({ data: null }) }) }) }) }),
@@ -153,6 +159,39 @@ describe('C — a failed refresh must fail loudly, never fall through', () => {
     expect(mockMarkNeedsReauth).toHaveBeenCalledTimes(1);
     expect(mockAdapterFetch).toHaveBeenCalledTimes(2);   // and no third attempt
     expect(mockRefresh).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('G pass (a) round 3 N2: a refresh whose state is UNKNOWN never parks', () => {
+  const unknownState = (name: string) => Object.assign(new Error(name), { name });
+  it.each(['RefreshStateUnknownError', 'PlatformOAuthConfigUnreadableError'])('CRITICAL: 401 + refresh throws %s -> deferred, NOT parked', async (name) => {
+    mockAdapterFetch.mockRejectedValueOnce(authError());
+    mockRefresh.mockRejectedValueOnce(unknownState(name));
+    const r = await ingestComments('post-1');
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ success: false, failure: 'refresh_deferred' });
+  });
+  it('proactive refresh with an unknown state -> deferred; the still-valid token is used, nothing parked', async () => {
+    mockGetToken.mockResolvedValue({ access_token: 'still-valid', refresh_token: 'r', is_active: true, __expiringSoon: true });
+    mockRefresh.mockRejectedValueOnce(unknownState('RefreshStateUnknownError'));
+    await ingestComments('post-1');
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
+    expect(mockAdapterFetch).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'still-valid' }));
+  });
+});
+
+describe('G (b)(c) round 3 NB-1: the TPIG code is carried (unreadable is not a refusal)', () => {
+  afterEach(() => { mockTpigUse = null; });
+  it('CRITICAL: TPIG_AGREEMENT_UNREADABLE -> failure integration_unreadable; nothing fetched', async () => {
+    mockTpigUse = { use: false, code: 'TPIG_AGREEMENT_UNREADABLE', reason: 'TPIG_AGREEMENT_UNREADABLE:social:linkedin' };
+    const r = await ingestComments('post-1');
+    expect(r).toMatchObject({ success: false, failure: 'integration_unreadable' });
+    expect(mockAdapterFetch).not.toHaveBeenCalled();
+  });
+  it('CONTROL: TPIG_AGREEMENT_REQUIRED -> failure integration_refused', async () => {
+    mockTpigUse = { use: false, code: 'TPIG_AGREEMENT_REQUIRED', reason: 'TPIG_AGREEMENT_REQUIRED:social:linkedin:none' };
+    const r = await ingestComments('post-1');
+    expect(r).toMatchObject({ success: false, failure: 'integration_refused' });
   });
 });
 

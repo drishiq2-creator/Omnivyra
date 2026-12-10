@@ -51,6 +51,23 @@ export type CommunityAiAction = {
 /** Closed set; the runtime list lives in communityAiExecutionModes.EXECUTION_MODES (client-safe). */
 export type ExecutionMode = 'api' | 'rpa' | 'browser' | 'manual';
 
+/**
+ * G pass (a) round 3 B-2: the token store could not answer (a throw from getToken: unreadable OAuth config with an
+ * expired token, or any read error). It is NOT "no token": the mode probe must not fall back to 'browser' and the API
+ * run must not answer PLATFORM_NOT_CONNECTED. The runtime turns it into the pre-send 'credentials' gate (deferral).
+ */
+export class CredentialsUnavailableError extends Error {
+  readonly code = 'CREDENTIALS_UNAVAILABLE';
+  constructor(readonly causeName: string) {
+    super('The platform connection could not be checked right now, so nothing was sent. It will be retried.');
+    this.name = 'CredentialsUnavailableError';
+  }
+}
+
+/** G pass (a) round 6 NB-8: the ONE DM action-type list lives in ./dmActionTypes (re-exported here). */
+import { isDmActionType } from './dmActionTypes';
+export { DM_ACTION_TYPES, isDmActionType } from './dmActionTypes';
+
 /** Thrown by resolveExecutionMode for a declared mode outside the closed enum (fail closed: never probed or defaulted). */
 export const EXECUTION_MODE_INVALID = 'EXECUTION_MODE_INVALID';
 
@@ -415,8 +432,9 @@ export const resolveExecutionMode = async (
       normalizePlatform(action.platform)
     );
     if (tokenRow?.access_token) return 'api';
-  } catch {
-    /* token lookup failure is treated as "no API available" */
+  } catch (err) {
+    // Round 3 B-2: a lookup that could not answer is not "no API available" (that silently re-routed to browser).
+    throw new CredentialsUnavailableError(err instanceof Error ? err.name : 'unknown');
   }
   // Browser is a safe fallback when API is unavailable; the extension layer
   // will itself refuse unsupported (platform, action) pairs.
@@ -528,22 +546,34 @@ export const runApiExecution = async (action: CommunityAiAction): Promise<Execut
   if (!connector?.executeAction) {
     return { ok: false, status: 'failed', error: 'PLATFORM_NOT_SUPPORTED', execution_mode: 'api' };
   }
-  let tokenRow: { access_token?: string | null } | null = null;
+  let tokenRow: { access_token?: string | null; social_account_id?: string | null } | null = null;
   try {
     tokenRow = await getToken(
       action.tenant_id,
       action.organization_id,
       normalizePlatform(action.platform)
     );
-  } catch {
-    tokenRow = null;
+  } catch (err) {
+    // Round 3 B-2: not PLATFORM_NOT_CONNECTED (a terminal failure for a transient read). Nothing was called: the
+    // pre-send 'credentials' gate (non-terminal; the runtime defers it). Only a genuine "no token" is not connected.
+    const e = new CredentialsUnavailableError(err instanceof Error ? err.name : 'unknown');
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: e.code,
+      error: { code: e.code, message: e.message, retryable: true },
+      // Round 5 item 4: the REAL cause (error name) travels with the gate, so a caller can tell a known transient
+      // token-path error from a bug.
+      response: { pre_send_unavailable: 'credentials', pre_send_cause: e.causeName },
+      execution_mode: 'api',
+    } as ExecutionResult;
   }
   if (!tokenRow?.access_token) {
     return { ok: false, status: 'failed', error: 'PLATFORM_NOT_CONNECTED', execution_mode: 'api' };
   }
   try {
     const response = await withTimeout(
-      connector.executeAction(action, tokenRow.access_token),
+      connector.executeAction(action, tokenRow.access_token, { socialAccountId: tokenRow.social_account_id ?? null }),
       EXECUTION_TIMEOUTS_MS.api,
       'API_EXECUTION',
     );
@@ -735,7 +765,7 @@ export const prepareBrowserDispatch = (chain?: CommandChainStep[]): ExecutionRes
  */
 export function buildDmCommandChain(action: CommunityAiAction): CommandChainStep[] | null {
   const actionType = (action.action_type || '').toString().toLowerCase();
-  if (actionType !== 'dm') return null;
+  if (!isDmActionType(actionType)) return null;
 
   const text = (action.suggested_text || '').toString();
   if (!text.trim()) return null;

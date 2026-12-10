@@ -49,6 +49,12 @@ jest.mock('../../auth/tokenStore', () => ({
   isTokenExpiringSoon: () => false,
 }));
 jest.mock('../../auth/tokenRefresh', () => ({ refreshPlatformToken: jest.fn(async () => null) }));
+// G pass (a) round 4 BL-1: platformTokenService reads the connector token itself (a read / decrypt error THROWS instead
+// of tokenStore.getToken's null); the decryptor is the spy that proves whether the token was read.
+jest.mock('../../auth/encryptionKeyRing', () => ({
+  ...jest.requireActual('../../auth/encryptionKeyRing'),
+  decryptWithKeyRing: jest.fn((v: string) => v.replace(/^enc:/, '')),
+}));
 jest.mock('../../db/queries', () => ({ getScheduledPost: jest.fn() }));
 jest.mock('../../services/providerReconciliation/providers', () => ({}));
 jest.mock('../../services/providerReconciliation/driftDetection', () => ({
@@ -238,18 +244,19 @@ describe('data-vendor key use: tenantCredentialPort.resolveCredential', () => {
 describe('community connector use: platformTokenService.getToken', () => {
   beforeEach(() => {
     db.set('user_company_roles', { user_id: 'u1' });
-    db.set('social_accounts', { id: 'acc-ig' });
+    db.set('social_accounts', { id: 'acc-ig', access_token: 'enc:at', refresh_token: null, token_expires_at: null, is_active: true });
+    (require('../../auth/encryptionKeyRing').decryptWithKeyRing as jest.Mock).mockClear();
   });
   it('mode unset: the account token is read as today; ledger never read', async () => {
     const t = await platformTokenService.getToken(ORG, ORG, 'instagram');
-    expect(t).toMatchObject({ access_token: 'at' });
-    expect(tokenStore.getToken).toHaveBeenCalledWith('acc-ig');
+    expect(t).toMatchObject({ access_token: 'at', social_account_id: 'acc-ig' });
+    expect(require('../../auth/encryptionKeyRing').decryptWithKeyRing).toHaveBeenCalledWith('enc:at');
     offUnread();
   });
   it('enforce, no acceptance: "no token" (callers skip); the token is never read; Instagram maps to community:meta', async () => {
     enforceNone();
     expect(await platformTokenService.getToken(ORG, ORG, 'instagram')).toBeNull();
-    expect(tokenStore.getToken).not.toHaveBeenCalled();
+    expect(require('../../auth/encryptionKeyRing').decryptWithKeyRing).not.toHaveBeenCalled();
     expect(assertSpy.mock.calls[0][0]).toMatchObject({ organizationId: ORG, providerKey: 'community:meta' });
   });
   it('enforce, accepted: returned (control)', async () => {

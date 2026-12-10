@@ -56,6 +56,22 @@ const isInfluencerOutreach = (action: any) => {
   );
 };
 
+/**
+ * Actions an auto-rule may NEVER execute without a human, whatever the rule says. G N5 (2026-12-09, defence in
+ * depth): 'dm' is hard-blocked too. A direct message is outreach, and engagement never establishes outreach consent
+ * (owner rule); the community_ai_auto_rules CHECK does not allow 'dm' today and prod has 0 active rules, so this is
+ * unreachable now and stays blocked if either changes.
+ */
+export function isAutoRuleHardBlocked(action: any, actionType: string, risk: string | null | undefined): boolean {
+  return (
+    actionType === 'follow' ||
+    actionType === 'dm' ||
+    isInfluencerOutreach(action) ||
+    risk === 'high' ||
+    containsUrl(action?.suggested_text)
+  );
+}
+
 const resolveTargetId = (action: any) => {
   return (
     action?.target_id ||
@@ -369,11 +385,7 @@ export const evaluateAutoRules = async (input: AutoRuleInput) => {
       const actionType = (normalizedAction.action_type || '').toString().toLowerCase();
       const risk = normalizeRisk(normalizedAction.risk_level);
 
-      const isHardBlocked =
-        actionType === 'follow' ||
-        isInfluencerOutreach(normalizedAction) ||
-        risk === 'high' ||
-        containsUrl(normalizedAction.suggested_text);
+      const isHardBlocked = isAutoRuleHardBlocked(normalizedAction, actionType, risk);
 
       if (
         isHardBlocked ||

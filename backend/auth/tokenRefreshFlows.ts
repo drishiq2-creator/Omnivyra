@@ -22,6 +22,7 @@ import { getToken, setToken, markSocialAccountNeedsReauth, TokenObject } from '.
 import { supabase } from '../db/supabaseClient';
 import { config } from '@/config';
 import { getOAuthCredentialsForPlatform } from './oauthCredentialResolver';
+import { PlatformOAuthConfigUnreadableError } from '../services/platformOauthConfigService';
 import { withRefreshLock } from './refreshLock';
 import { buildXRefreshLockKey } from './refreshAccountResolver';
 // SEC91-B6: never log raw AxiosErrors / provider bodies (they carry client secrets / tokens).
@@ -425,6 +426,11 @@ export async function refreshPlatformToken(
     await safeRecord(socialAccountId, 'failed', 'refresh_returned_no_token');
     return null;
   } catch (err: unknown) {
+    // G pass (a) round 2 B-1: the app's OWN OAuth config could not be read. That says nothing about this account's
+    // token: nothing is recorded (no 'failed', no retry count), and the throw reaches the caller, which must not
+    // park (the sweep counts an error; publish fails 'temporarily unavailable'). Returning null here read as
+    // "provider rejected" and parked every account near expiry on one read blip.
+    if (err instanceof PlatformOAuthConfigUnreadableError) throw err;
     // Reported as 'failed' WITH the provider text: the recorder's existing state
     // machine is what classifies terminal from transient (invalid_grant ->
     // PROVIDER_REAUTH_REQUIRED, invalid_client -> fatal, everything else ->

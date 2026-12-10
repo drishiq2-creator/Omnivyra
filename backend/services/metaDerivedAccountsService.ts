@@ -1,5 +1,6 @@
 import { supabase } from '../db/supabaseClient';
-import { encryptTokenColumns, setToken, type TokenObject } from '../auth/tokenStore';
+import { encryptTokenColumns, isDeletionScrubbedRow, setToken, type TokenObject } from '../auth/tokenStore';
+import { metaPageTokenExpiresAt } from '../auth/metaLongLivedToken';
 import { ownedDbTable } from '../db/writeOwner';
 import { assertIntegrationAgreements } from './tpig/integrationGate';
 
@@ -27,7 +28,8 @@ type DerivedAccountInput = {
   pageId: string | null;
   pageName: string | null;
   pageAccessToken: string;
-  expiresAt: string;
+  /** Expiry to store for this row's token; null = no expiry (Page token from a long-lived user token). */
+  expiresAt: string | null;
   permissions: string[];
   instagram: MetaInstagramAccount;
 };
@@ -36,7 +38,14 @@ type UpsertDerivedAccountsInput = {
   userId: string;
   companyId?: string | null;
   accessToken: string;
+  /** The USER token's expiry. */
   expiresAt: string;
+  /**
+   * G-01: true when `accessToken` is a long-lived user token, so the Page tokens
+   * read from /me/accounts have no expiry. Callers that hold only a short-lived
+   * token leave it false and the Page tokens get the user token's expiry.
+   */
+  pageTokensFromLongLivedUserToken?: boolean;
   permissions?: string[];
 };
 
@@ -137,9 +146,13 @@ async function upsertSocialAccount(input: {
   extraColumns: Record<string, unknown>;
   fallbackMetrics: Record<string, unknown>;
 }) {
+  // G pass (a) BL-1: a row scrubbed by a Meta data-deletion request (platform_user_id 'deleted-<hash>') is a
+  // deletion record and is NEVER re-used by either lookup (the scrub sets updated_at = now, so the relaxed lookup
+  // picked it as the newest row and the next connect RE-ACTIVATED it; tokenStore had the same bug, 70bbdfbeb).
+  // A lookup failure throws (it used to read as "no row" and insert a duplicate).
   // Strict find by platform_user_id.
   const baseQuery = ownedDbTable('social_accounts')
-    .select('id')
+    .select('id, platform_user_id')
     .eq('user_id', input.userId)
     .eq('platform', input.platform)
     .eq('platform_user_id', input.platformUserId);
@@ -149,8 +162,9 @@ async function upsertSocialAccount(input: {
 
   let existing: { id: string } | null = null;
   {
-    const { data } = await baseQuery.maybeSingle();
-    existing = data ? { id: data.id } : null;
+    const { data, error: strictError } = await baseQuery.maybeSingle();
+    if (strictError) throw new Error(`social_accounts lookup failed: ${strictError.message}`);
+    existing = data && !isDeletionScrubbedRow(data) ? { id: data.id } : null;
   }
 
   // Relaxed fallback when strict miss: re-use the existing (user, company,
@@ -161,15 +175,19 @@ async function upsertSocialAccount(input: {
   // older one is permanently is_active=false and shows "Not connected".
   if (!existing) {
     const relaxedQ = ownedDbTable('social_accounts')
-      .select('id')
+      .select('id, platform_user_id')
       .eq('user_id', input.userId)
       .eq('platform', input.platform)
+      // NULL platform_user_id rows stay eligible (SQL NOT LIKE alone would drop them; G round 2 NB-6 review).
+      .or('platform_user_id.is.null,platform_user_id.not.like.deleted-%')
       .order('updated_at', { ascending: false })
       .limit(1);
     if (input.companyId) relaxedQ.eq('company_id', input.companyId);
     else relaxedQ.is('company_id', null);
-    const { data: relaxed } = await relaxedQ.maybeSingle();
-    if (relaxed?.id) existing = { id: relaxed.id };
+    const { data: relaxed, error: relaxedError } = await relaxedQ.maybeSingle();
+    if (relaxedError) throw new Error(`social_accounts lookup failed: ${relaxedError.message}`);
+    // The filter is the first line; this is the second (never re-use a deletion record).
+    if (relaxed?.id && !isDeletionScrubbedRow(relaxed)) existing = { id: relaxed.id };
   }
   const encrypted = encryptTokenColumns(input.token);
   const common = {
@@ -253,7 +271,7 @@ async function upsertInstagramAndThreads(input: DerivedAccountInput): Promise<{
     : input.instagram.name || 'Instagram Account';
   const token: TokenObject = {
     access_token: input.pageAccessToken,
-    expires_at: input.expiresAt,
+    expires_at: input.expiresAt ?? undefined,
     token_type: 'Bearer',
     scope: input.permissions.join(','),
   };
@@ -367,7 +385,14 @@ export async function syncInstagramAndThreadsFromMeta(input: UpsertDerivedAccoun
         pageId: page.id,
         pageName: page.name ?? null,
         pageAccessToken: page.access_token || input.accessToken,
-        expiresAt: input.expiresAt,
+        // A real Page token from a long-lived user token: no expiry. The user-token
+        // fallback (no Page token returned) keeps the user token's expiry.
+        expiresAt: page.access_token
+          ? metaPageTokenExpiresAt({
+            derivedFromLongLivedUserToken: input.pageTokensFromLongLivedUserToken === true,
+            userTokenExpiresAt: input.expiresAt,
+          })
+          : input.expiresAt,
         permissions: input.permissions ?? [],
         instagram,
       });

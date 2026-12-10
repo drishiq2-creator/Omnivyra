@@ -28,6 +28,7 @@ import type {
   RawSignal,
 } from '../../types/listeningConnector';
 import { getToken } from '../platformTokenService';
+import { isTransientTokenPathError } from '../tokenPathErrors';
 
 const REDDIT_API = 'https://oauth.reddit.com';
 const USER_AGENT = 'omnivyra-listening/1.0 (by /u/omnivyra-bot)';
@@ -122,10 +123,26 @@ function keywordMatches(text: string, keywords: string[]): boolean {
   return keywords.some((kw) => lower.includes(kw.toLowerCase()));
 }
 
+/**
+ * G pass (a) round 4 NB-g: getToken now THROWS when the token cannot be READ (it used to answer null). The listening
+ * pipeline must treat that as "temporarily unavailable" - never a crash of the stream (the keyword stream checks every
+ * sub-connector in one loop) and never "scope missing". A known transient token-path error answers { unreadable };
+ * anything else (a bug) still throws.
+ */
+async function readOAuthToken(organizationId: string): Promise<{ token: string | null; unreadable: boolean }> {
+  try {
+    // tenant_id == organization_id in the consolidated token model.
+    const token = await getToken(organizationId, organizationId, 'reddit');
+    return { token: token?.access_token ?? null, unreadable: false };
+  } catch (err) {
+    if (!isTransientTokenPathError(err)) throw err;
+    console.warn('[redditListening] OAuth token temporarily unreadable', { error: err instanceof Error ? err.name : 'unknown' });
+    return { token: null, unreadable: true };
+  }
+}
+
 async function fetchOAuthToken(organizationId: string): Promise<string | null> {
-  // tenant_id == organization_id in the consolidated token model.
-  const token = await getToken(organizationId, organizationId, 'reddit');
-  return token?.access_token ?? null;
+  return (await readOAuthToken(organizationId)).token;
 }
 
 /**
@@ -190,8 +207,9 @@ export const redditListeningConnector: ListeningConnector = {
     if (!SUBREDDIT_RE.test(input.sourceIdentifier)) {
       reasons.push('source_identifier_invalid_subreddit_name');
     }
-    const token = await fetchOAuthToken(input.organizationId);
-    if (!token) reasons.push('oauth_token_unavailable');
+    const t = await readOAuthToken(input.organizationId);
+    if (t.unreadable) reasons.push('oauth_token_temporarily_unreadable');
+    else if (!t.token) reasons.push('oauth_token_unavailable');
     return { eligible: reasons.length === 0, reasons };
   },
 
@@ -207,8 +225,10 @@ export const redditListeningConnector: ListeningConnector = {
   },
 
   async validateScopes(input): Promise<ConnectorScopeValidation> {
-    const token = await fetchOAuthToken(input.organizationId);
-    if (!token) {
+    const t = await readOAuthToken(input.organizationId);
+    // An unreadable token is not "scope missing": say so (the stream skips this connector this run).
+    if (t.unreadable) return { sufficient: false, granted: [], required: REQUIRED_SCOPES, missing: ['oauth_token_temporarily_unreadable'] };
+    if (!t.token) {
       return { sufficient: false, granted: [], required: REQUIRED_SCOPES, missing: REQUIRED_SCOPES };
     }
     // We don't currently re-parse the OAuth response per request; the
@@ -223,7 +243,9 @@ export const redditListeningConnector: ListeningConnector = {
   async validateRateLimits(input): Promise<ConnectorRateLimit> {
     // Cheap probe: HEAD-ish call against /api/v1/me to inspect headers.
     // If unauthorised, we surface this as a transient `available=false`.
-    const token = await fetchOAuthToken(input.organizationId);
+    const t = await readOAuthToken(input.organizationId);
+    if (t.unreadable) return { available: false, reset_at: null, remaining: null, detail: 'oauth_token_temporarily_unreadable' };
+    const token = t.token;
     if (!token) return { available: false, reset_at: null, remaining: null, detail: 'no_oauth_token' };
     try {
       const resp = await fetch(`${REDDIT_API}/api/v1/me`, {
@@ -288,7 +310,10 @@ export const redditListeningConnector: ListeningConnector = {
       throw new Error('source_identifier_invalid_subreddit_name');
     }
 
-    const token = await fetchOAuthToken(input.organizationId);
+    const t = await readOAuthToken(input.organizationId);
+    // Retryable: the execution is marked failed with this reason and the next scheduled run tries again.
+    if (t.unreadable) throw new Error('oauth_token_temporarily_unreadable');
+    const token = t.token;
     if (!token) throw new Error('oauth_token_unavailable');
 
     const signals: RawSignal[] = [];

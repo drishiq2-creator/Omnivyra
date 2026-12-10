@@ -364,3 +364,52 @@ describe('contact governance UNAVAILABLE is not a decision about the recipient',
     expect(sim.sends).toBe(0);
   });
 });
+
+// G pass (a) round 3 B-2 / round 4 NB-f: the 'credentials' pre-send gate through the REAL runtime and the REAL route.
+describe('credentials UNAVAILABLE (the token could not be read) is not "not connected"', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { getToken } = require('../../services/platformTokenService');
+  const tokenUnreadable = () => (getToken as jest.Mock).mockImplementation(async () => { throw Object.assign(new Error('read failed'), { name: 'TokenStoreReadError' }); });
+  afterEach(() => { (getToken as jest.Mock).mockImplementation(async () => null); });
+  const apiRow = (over: Row = {}) => row({ status: 'approved', execution_mode: 'api', ...over });
+
+  it('REAL runtime, caller WITH a pre-send path: throws PreSendUnavailableError CREDENTIALS_UNAVAILABLE and the send boundary is reset (false)', async () => {
+    db.actions = [apiRow()];
+    tokenUnreadable();
+    const boundary = { reached: false };
+    await expect(executeAction(apiRow() as any, true, { source: 'manual', persist: true, send_boundary: boundary }))
+      // round 5 item 4: the gate carries the REAL cause (error name) as its reason
+      .rejects.toMatchObject({ name: 'PreSendUnavailableError', code: 'CREDENTIALS_UNAVAILABLE', reason: 'TokenStoreReadError' });
+    expect(boundary.reached).toBe(false);
+    expect(theRow()).toMatchObject({ status: 'approved', skip_reason: null });
+  });
+  it('REAL route (manual execute): 503 EXECUTION_NOT_STARTED retryable; the row is untouched and claimable', async () => {
+    db.actions = [row({ status: 'pending', execution_mode: 'api' })];
+    tokenUnreadable();
+    const res = await execute({ action_id: 'act-1', approved: true });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toMatchObject({ error: 'EXECUTION_NOT_STARTED', retryable: true });
+    expect(theRow().status).not.toBe('failed');
+    expect(theRow().dispatch_lease_id).toBeNull();
+  });
+  it('auto/bulk (no pre-send path; mode probed): the attempt is recorded; after 5 it is SURFACED as failed CREDENTIALS_UNAVAILABLE_EXHAUSTED, sent:false, notified', async () => {
+    // execution_mode null: the mode PROBE reads the token (an automated api run without a playbook is refused earlier).
+    db.actions = [apiRow({ execution_mode: null })];
+    tokenUnreadable();
+    for (let i = 1; i <= 5; i++) {
+      const out = await executeAction(apiRow({ execution_mode: null }) as any, true, { source: 'auto', persist: true });
+      if (i < 5) {
+        expect(out).toMatchObject({ ok: false, status: 'blocked', reason: 'CREDENTIALS_UNAVAILABLE' });
+        expect(theRow()).toMatchObject({ status: 'approved' });
+      }
+    }
+    expect(theRow()).toMatchObject({ status: 'failed' });
+    expect(theRow().execution_result).toMatchObject({ error: 'CREDENTIALS_UNAVAILABLE_EXHAUSTED', response: { credentials_unavailable_attempts: 5, sent: false } });
+    expect(notifyCommunityAi).toHaveBeenCalledWith(expect.objectContaining({ action_id: 'act-1', event_type: 'failed' }));
+  });
+  it('CONTROL: a genuine "no token" (null) is still PLATFORM_NOT_CONNECTED', async () => {
+    db.actions = [apiRow()];
+    const out = await executeAction(apiRow() as any, true, { source: 'manual', persist: true });
+    expect(JSON.stringify(out)).toContain('PLATFORM_NOT_CONNECTED');
+  });
+});

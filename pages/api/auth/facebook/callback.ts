@@ -2,6 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
 import { NextApiRequest, NextApiResponse } from 'next';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { setToken, encryptTokenColumns, TokenObject } from '../../../../backend/auth/tokenStore';
+import { exchangeForLongLivedMetaUserToken, metaPageTokenExpiresAt } from '../../../../backend/auth/metaLongLivedToken';
 import { getOAuthCredentialsForPlatform } from '../../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 import { getBaseUrl } from '../../../../backend/auth/getBaseUrl';
@@ -171,24 +172,28 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     const tokenData = await tokenResponse.json();
 
-    // Exchange short-lived token for long-lived (60 days)
-    const longLivedResponse = await fetch(
-      `https://graph.facebook.com/v22.0/oauth/access_token?` +
-      new URLSearchParams({
-        grant_type: 'fb_exchange_token',
-        client_id: oauthCredentials.client_id,
-        client_secret: oauthCredentials.client_secret,
-        fb_exchange_token: tokenData.access_token,
-      })
-    );
+    // Exchange the short-lived token for a long-lived one (~60 days). G-01: this is
+    // REQUIRED, not best-effort. A Page token derived from a short-lived user token
+    // dies within about an hour, so a failed exchange is refused rather than stored
+    // as if it would last (the old code silently fell back to the short-lived token).
+    const longLived = await exchangeForLongLivedMetaUserToken(tokenData.access_token, oauthCredentials);
+    if (longLived.ok === false) {
+      logOAuthEvent({
+        event: 'oauth_failure',
+        provider: 'facebook',
+        callback_host: callbackHost,
+        company_id: companyId ?? null,
+        state_user_id: stateUserId ?? null,
+        failure_point: 'token_exchange_failed',
+        failure_detail: `long_lived_exchange_failed HTTP ${longLived.httpStatus ?? 'network'}`,
+      });
+      throw new Error('Facebook did not issue a long-lived token. Please try connecting again.');
+    }
+    const longLivedData = { scope: longLived.scope };
 
-    const longLivedData = longLivedResponse.ok
-      ? await longLivedResponse.json()
-      : tokenData;
-
-    const accessToken = longLivedData.access_token ?? tokenData.access_token;
-    const expiresIn = longLivedData.expires_in ?? tokenData.expires_in ?? 5184000;
-    const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+    const accessToken = longLived.accessToken;
+    // The USER token's expiry. The Page token stored below gets none (see metaLongLivedToken.ts).
+    const expiresAt = longLived.expiresAt;
 
     // Get Facebook user profile
     const profileResponse = await fetch(
@@ -285,9 +290,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
     }
 
+    // G-01: a Page token from a long-lived user token has NO expiry; stamping the
+    // user token's 60 days on it is what parked every Meta account on day 60. With
+    // no Page resolved the row keeps the user token (inactive) and its real expiry.
+    const storedExpiresAt = resolvedPage
+      ? metaPageTokenExpiresAt({ derivedFromLongLivedUserToken: true, userTokenExpiresAt: expiresAt })
+      : expiresAt;
     const tokenObj: TokenObject = {
       access_token: resolvedPage ? resolvedPage.accessToken : accessToken,
-      expires_at: expiresAt,
+      expires_at: storedExpiresAt ?? undefined,
       token_type: 'Bearer',
     };
     const encryptedCols = encryptTokenColumns(tokenObj);
@@ -309,7 +320,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         .update({
           account_name: accountName,
           is_active: Boolean(resolvedPage),
-          token_expires_at: expiresAt,
+          // Written explicitly (also when null): setToken skips a null expiry, which would
+          // leave a reconnected row carrying its old, past timestamp.
+          token_expires_at: storedExpiresAt,
           last_sync_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
           last_provider_error: pageTargetProblem,
@@ -327,7 +340,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           platform_user_id: profile.id,
           account_name: accountName,
           is_active: Boolean(resolvedPage),
-          token_expires_at: expiresAt,
+          // Written explicitly (also when null): setToken skips a null expiry, which would
+          // leave a reconnected row carrying its old, past timestamp.
+          token_expires_at: storedExpiresAt,
           last_sync_at: new Date().toISOString(),
           access_token: encryptedCols.access_token,
           refresh_token: encryptedCols.refresh_token,
@@ -375,6 +390,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         companyId: companyId || null,
         accessToken,
         expiresAt,
+        pageTokensFromLongLivedUserToken: true,
         permissions: String(tokenData.scope || longLivedData.scope || '')
           .split(',')
           .map((item) => item.trim())

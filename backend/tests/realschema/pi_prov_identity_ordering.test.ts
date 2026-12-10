@@ -17,6 +17,12 @@
  *               absorbed prospect's key BEFORE reconciliation;
  *   reader      `leadIntelligenceReadService.searchLeads` / `getLeadProfile`.
  *
+ * REVIEW FOR ALL SOURCES (owner 2026-12-09, SOCIAL-3E dfc26d6cf): a community post no longer CREATES a prospect.
+ * Each ordering first pins that rule on the real path (the post is skipped; no prospect, no person), then builds
+ * the person-less handle prospect as a LEGACY FIXTURE - created before 2026-12-09, which production holds - through
+ * the real bridge writers with only the old creation rule restored (see legacyCommunityProspect). Reconciliation,
+ * aliasing, operations continuity, tenant isolation and the database refusals are tested on that state unchanged.
+ *
  * Each ordering must end with ONE canonical prospect as seen by the reader
  * (the absorbed one recorded as an ALIAS of the survivor, both rows kept), every
  * contribution preserved and visible on the survivor, no person created from
@@ -75,6 +81,18 @@ jest.mock('../../db/supabaseClient', () => {
       };
     }
   });
+
+  // PostgREST's HTTP status for a PostgreSQL error (SQLSTATE), as postgrest-js reports it in `status`.
+  const pgErrorStatus = (code: unknown): number => {
+    const c = String(code ?? '');
+    if (c === '23505' || c === '23503') return 409;               // unique / foreign key violation
+    if (c === '42501') return 403;                                // insufficient privilege
+    if (c === '42883' || c === '42P01' || c === 'PGRST202') return 404;   // undefined function / table
+    if (c.startsWith('40') || c.startsWith('53') || c.startsWith('57') || c.startsWith('XX')) return 500;
+    return 400;                                                   // everything else (CHECK, raise, data errors, ...)
+  };
+  const statusTextOf = (s: number): string =>
+    ({ 200: 'OK', 201: 'Created', 204: 'No Content', 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found', 406: 'Not Acceptable', 409: 'Conflict', 500: 'Internal Server Error' } as Record<number, string>)[s] ?? '';
 
   const typeCache = new Map<string, Map<string, string>>();
   const colTypes = async (table: string): Promise<Map<string, string>> => {
@@ -139,7 +157,10 @@ jest.mock('../../db/supabaseClient', () => {
         return `"${f.col}" ${f.op} $${params.length}`;
       }).join(' AND ')}`;
     };
-    const exec = async (): Promise<{ data: unknown; error: unknown }> => {
+    // FAITHFUL HTTP status (postgrest-js 2.x): the production readers check `status` (e.g. findContributionLeadByExternalRef
+    // throws unless 200), so every answer carries the status PostgREST would send: 200 read / maybeSingle (0 rows too),
+    // 201 insert / upsert, 200 update / delete with a representation (204 without), 406 + PGRST116, 4xx/5xx on a PG error.
+    const exec = async (): Promise<{ data: unknown; error: unknown; status: number; statusText: string }> => {
       const types = await colTypes(table);
       const params: unknown[] = [];
       let sql: string;
@@ -171,14 +192,16 @@ jest.mock('../../db/supabaseClient', () => {
         if (st.limit !== null) sql += ` LIMIT ${st.limit}`;
       }
       const r = await run(sql, params);
-      if (r.error) return { data: null, error: r.error };
+      if (r.error) { const s = pgErrorStatus((r.error as Row).code); return { data: null, error: r.error, status: s, statusText: statusTextOf(s) }; }
       const rows = (r.res.rows as Row[]).map((x) => normalize(r.res.fields, x));
-      if (st.op !== 'select' && !st.selected) return { data: null, error: null };
-      if (st.mode === 'many') return { data: rows, error: null };
+      const okStatus = st.op === 'insert' || st.op === 'upsert' ? 201 : (st.op !== 'select' && !st.selected ? 204 : 200);
+      const ok = (data: unknown) => ({ data, error: null, status: okStatus, statusText: statusTextOf(okStatus) });
+      if (st.op !== 'select' && !st.selected) return ok(null);
+      if (st.mode === 'many') return ok(rows);
       if (rows.length > 1 || (st.mode === 'single' && rows.length === 0)) {
-        return { data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: `${rows.length} rows`, hint: null } };
+        return { data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: `${rows.length} rows`, hint: null }, status: 406, statusText: 'Not Acceptable' };
       }
-      return { data: rows[0] ?? null, error: null };
+      return ok(rows[0] ?? null);
     };
     const b: Record<string, unknown> = {
       select: (c?: string) => { st.selected = true; if (typeof c === 'string') st.selectCols = c; return b; },
@@ -226,8 +249,8 @@ jest.mock('../../db/supabaseClient', () => {
     const keys = Object.keys(args);
     const params = keys.map((k) => { const v = args[k]; return v !== null && typeof v === 'object' ? JSON.stringify(v) : v; });
     const r = await run(`SELECT public."${fn}"(${keys.map((k, i) => `${k} => $${i + 1}`).join(', ')}) AS result`, params);
-    if (r.error) return { data: null, error: r.error };
-    return { data: r.res.rows[0]?.result ?? null, error: null };
+    if (r.error) { const s = pgErrorStatus((r.error as Row).code); return { data: null, error: r.error, status: s, statusText: statusTextOf(s) }; }
+    return { data: r.res.rows[0]?.result ?? null, error: null, status: 200, statusText: 'OK' };
   }
 
   return {
@@ -249,7 +272,9 @@ import { db, inRollback, seedTenants, attempt, ORG_A, ORG_B } from './setup';
 const { safeFetch } = require('../../../lib/security/safeFetch');
 const { ingestNormalizedRecord } = require('../../services/leadIngestion/orchestrator');
 const { translateApolloPerson } = require('../../services/leadIngestion/adapters/apolloAdapter');
-const { bridgeCommunityFeedItem } = require('../../services/prospectProvenance/communityBridge');
+const { bridgeCommunityFeedItem, buildCommunityFeedEvent, SOURCE_REQUIRES_REVIEW } = require('../../services/prospectProvenance/communityBridge');
+const { bridgeSourceEvent } = require('../../services/prospectProvenance/bridge/bridgeCore');
+const { defaultBridgeDeps } = require('../../services/prospectProvenance/bridge/defaultDeps');
 const { reconcileVerifiedSocialIdentity } = require('../../services/prospectProvenance/identityReconciliation');
 const { searchLeads, getLeadProfile } = require('../../services/leadIntelligence/leadIntelligenceReadService');
 const ops = require('../../services/operations/operationalCoreService');
@@ -318,6 +343,51 @@ async function verifyHandle(org: string, personId: string): Promise<void> {
 const discover = (org: string) => ingestNormalizedRecord(translateApolloPerson(apolloRaw(), org), { ingestionRunId: 'disc-run-cb1', now: DISCOVERY_AT });
 const bridge = (feed: Record<string, unknown>) => bridgeCommunityFeedItem(feed);
 
+/**
+ * Owner decision 2026-12-09 (REVIEW FOR ALL SOURCES, SOCIAL-3E dfc26d6cf): a community post never creates a prospect.
+ * Pinned on the real path: the FIRST post by an unknown handle is skipped and writes no prospect and no person.
+ */
+async function expectNewRuleRefuses(org: string, feed: Record<string, unknown>): Promise<void> {
+  const leadsBefore = await count('canonical_leads', 'company_id', org);
+  const personsBefore = await count('unified_persons', 'company_id', org);
+  const refused = await bridge(feed);
+  expect(refused).toMatchObject({ status: 'skipped', reason: `not_qualified_for_new_prospect:${SOURCE_REQUIRES_REVIEW}` });
+  expect(await count('canonical_leads', 'company_id', org)).toBe(leadsBefore);
+  expect(await count('unified_persons', 'company_id', org)).toBe(personsBefore);
+}
+
+/**
+ * LEGACY FIXTURE: a person-less, handle-anchored prospect exactly as the community bridge created it BEFORE 2026-12-09.
+ * Production holds such prospects, and closure-B reconciliation must keep absorbing them; after dfc26d6cf no code path
+ * creates new ones, so the fixture builds one through the REAL writers: the real event builder
+ * (buildCommunityFeedEvent), the real bridge core (bridgeSourceEvent -> WS-1 resolveOrCreateProspect + the LI-2 /
+ * provenance writers, production defaultBridgeDeps), with ONLY the pre-12-09 creation rule restored
+ * ({ allowed: true, rule: 'discovery_source' }). The metadata shape it writes is bridgeCore.ts:180-186
+ * (provenanceBridge, sourceCategory, externalRef, sourceIdentity, identityStatus, newProspectRule) and is asserted
+ * literally below, together with the handle lookup (bridge/defaultDeps.ts findProspectsForHandle) that reconciliation
+ * depends on - so a future change to that shape or lookup breaks this fixture LOUDLY rather than silently.
+ */
+async function legacyCommunityProspect(org: string, feed: Record<string, unknown>): Promise<any> {
+  const deps = defaultBridgeDeps();
+  const signal = await deps.loadLeadSignal(org, String(feed.signal_id));
+  const built = buildCommunityFeedEvent(feed, signal);
+  expect(built.ok).toBe(true);
+  const event = { ...built.event, newProspect: { allowed: true, rule: 'discovery_source', reason: 'discovery_source' } };
+  const out = await bridgeSourceEvent(event, deps);
+  expect(out).toMatchObject({ status: 'bridged', identityStatus: 'unverified', personId: null, prospectPath: 'created', leadCreated: true });
+  const meta = (await q(`SELECT lead_metadata FROM public.canonical_leads WHERE id=$1 AND company_id=$2`, [out.prospectId, org])).rows[0].lead_metadata;
+  expect(meta).toMatchObject({
+    provenanceBridge: expect.any(String),
+    sourceCategory: 'community',
+    externalRef: `community:${feed.id}`,
+    sourceIdentity: { platform: 'reddit', platformUserId: HANDLE },
+    identityStatus: 'unverified',
+    newProspectRule: 'discovery_source',
+  });
+  expect(await deps.findProspectsForHandle(org, 'reddit', HANDLE)).toContain(out.prospectId);
+  return out;
+}
+
 const leadsOf = async (org: string) =>
   (await q(`SELECT id, source, unified_person_id, external_lead_key, lead_metadata FROM public.canonical_leads WHERE company_id=$1 ORDER BY external_lead_key`, [org])).rows;
 const contributionsOf = async (org: string) =>
@@ -349,8 +419,8 @@ interface Ordered {
 async function orderingA(org: string, verify = true): Promise<Ordered> {
   await openGate(org);
   const feed1 = await communityFeedItem(org, 1, '2026-10-01T08:00:00.000Z');
-  const b1 = await bridge(feed1);
-  expect(b1).toMatchObject({ status: 'bridged', identityStatus: 'unverified', personId: null, prospectPath: 'created', leadCreated: true });
+  await expectNewRuleRefuses(org, feed1);                 // today: the post alone creates nothing
+  const b1 = await legacyCommunityProspect(org, feed1);   // the pre-12-09 prospect production already holds
   // A handle alone creates NO person and NO claim.
   expect(await count('unified_persons', 'company_id', org)).toBe(0);
   expect(await count('identity_claims', 'organization_id', org)).toBe(0);
@@ -384,9 +454,10 @@ async function orderingB(org: string): Promise<Ordered> {
   expect(d).toMatchObject({ ok: true });
   const personsBefore = await count('unified_persons', 'company_id', org);
   const feed1 = await communityFeedItem(org, 1, '2026-10-21T08:00:00.000Z');
-  const b1 = await bridge(feed1);
-  // Unverified: the existing person is NOT matched by handle; a person-less prospect is created.
-  expect(b1).toMatchObject({ status: 'bridged', identityStatus: 'unverified', personId: null, prospectPath: 'created' });
+  // Unverified: the existing person is NOT matched by handle; today the post creates nothing ...
+  await expectNewRuleRefuses(org, feed1);
+  // ... and the person-less prospect a pre-12-09 bridge created is the legacy fixture.
+  const b1 = await legacyCommunityProspect(org, feed1);
   expect(b1.prospectId).not.toBe(d.prospectId);
   expect(await count('unified_persons', 'company_id', org)).toBe(personsBefore);
   const absorbedView = (await canonicalViews(org)).find((v: any) => v.sourceRef.id === b1.prospectId);
@@ -401,8 +472,16 @@ async function orderingB(org: string): Promise<Ordered> {
     prospectId: d.prospectId, prospectPath: 'existing_person', leadCreated: false, contributionRole: 'contributing',
   });
   // Replaying the first post: idempotent on the absorbed prospect, never given the person.
+  // DESIGNED answer (G N1, SOCIAL-3E 063e12483+): a replay of an already-recorded event stays on its FIRST lead
+  // (prospectPath 'own_contribution'), the writer answers 'duplicate', no contribution is added, the alias / survivor is
+  // reported and the person is NOT attached to the absorbed lead. Anything else is a product finding, not a test edit.
+  const contributionsBeforeReplay = (await contributionsOf(org)).length;
   const replay = await bridge(feed1);
-  expect(replay).toMatchObject({ status: 'bridged', reason: 'already_recorded', prospectId: b1.prospectId, aliasOf: d.prospectId, personAttached: false });
+  expect(replay).toMatchObject({
+    status: 'bridged', reason: 'already_recorded', prospectPath: 'own_contribution', contribution: 'duplicate',
+    prospectId: b1.prospectId, aliasOf: d.prospectId, personAttached: false,
+  });
+  expect((await contributionsOf(org)).length).toBe(contributionsBeforeReplay);
   return { survivor: d.prospectId, absorbed: b1.prospectId, personId: d.personId, absorbedKey, feeds: [feed1, feed2] };
 }
 
@@ -537,8 +616,8 @@ describe('closure-B — one verified identity ⇒ ONE canonical prospect, either
       await openGate(ORG_B);
       const dB = await discover(ORG_B);
       const fB = await communityFeedItem(ORG_B, 1, '2026-10-21T08:00:00.000Z');
-      const bB = await bridge(fB);
-      expect(bB).toMatchObject({ status: 'bridged', identityStatus: 'unverified', prospectPath: 'created' });
+      await expectNewRuleRefuses(ORG_B, fB);
+      const bB = await legacyCommunityProspect(ORG_B, fB);   // B's own pre-12-09 handle prospect
       // Tenant A's claim does not verify tenant B's author; nothing is aliased in B.
       expect(await reconcileVerifiedSocialIdentity(ORG_B, { platform: 'reddit', platformUserId: HANDLE })).toMatchObject({ status: 'unverified' });
       expect(await aliasesOf(ORG_B)).toEqual([]);

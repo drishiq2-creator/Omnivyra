@@ -31,7 +31,7 @@ import type { PublishResult } from './platformAdapterTypes';
 import { PipelineErrorCode } from '../../lib/shared/pipelineErrorCodes';
 import { formatContentForPlatform } from '../utils/contentFormatter';
 import { config } from '@/config';
-import { planXMediaComposition, uploadXMedia } from './xMedia';
+import { isXApiResponseError, planXMediaComposition, uploadXMedia } from './xMedia';
 
 interface ScheduledPost {
   id: string;
@@ -163,6 +163,20 @@ export async function publishToX(
       } catch (mediaError: any) {
         const detail = mediaError?.response?.data || mediaError?.message || 'unknown error';
         console.warn('⚠️ X media upload failed — refusing to post text-only:', detail);
+        // G (c) N-9: a 402 during the upload is the Pay-Per-Use billing state (credits exhausted / spend cap),
+        // not a transient upload failure: the same NOT-retryable refusal as a 402 on the post itself.
+        // Round 2 NB-4: only a 402 FROM THE X API is the billing state; a 402 from the media's own host is an
+        // ordinary (retryable) media failure.
+        if (mediaError?.response?.status === 402 && isXApiResponseError(mediaError)) {
+          return {
+            success: false,
+            error: {
+              code: 'X_CREDITS_EXHAUSTED',
+              message: 'X refused the media upload: the X API credits are exhausted or the spending cap is reached. Top up credits in the X Developer Console. Nothing was published.',
+              retryable: false,
+            },
+          };
+        }
         return {
           success: false,
           error: {
@@ -224,6 +238,33 @@ export async function publishToX(
         error: {
           code: 'TWITTER_UNAUTHORIZED',
           message: 'Token expired or invalid. Please reconnect account.',
+          retryable: false,
+        },
+      };
+    }
+
+    // X closure (2026-12-08): Pay-Per-Use refuses with HTTP 402 (type .../credits-depleted)
+    // when the account's API credits are exhausted or the spend cap is reached. That is a
+    // billing state, not a bad post and not a disconnected account; retrying cannot help.
+    if (error.response?.status === 402) {
+      return {
+        success: false,
+        error: {
+          code: 'X_CREDITS_EXHAUSTED',
+          message: 'X refused the request: the X API credits are exhausted or the spending cap is reached. Top up credits in the X Developer Console.',
+          retryable: false,
+        },
+      };
+    }
+
+    // 403: the token lacks a scope, the post is a duplicate, or X's policy forbids it
+    // (e.g. a reply to an author who did not mention this account). Not transient.
+    if (error.response?.status === 403) {
+      return {
+        success: false,
+        error: {
+          code: 'TWITTER_FORBIDDEN',
+          message: error.response?.data?.detail || 'X refused this request (permission or policy).',
           retryable: false,
         },
       };

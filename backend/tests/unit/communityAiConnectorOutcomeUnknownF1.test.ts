@@ -201,3 +201,108 @@ describe('F-1: real Facebook and YouTube connectors', () => {
     expect(refused.response?.api_error).toBe('forbidden');
   });
 });
+
+// ── G pass (a) round 3 B-2: a token that cannot be READ is the pre-send 'credentials' gate (no fallback, no call) ──
+describe('round 3 B-2: real executor, the token store cannot answer', () => {
+  const { getToken } = require('../../services/platformTokenService');
+  afterEach(() => { (getToken as jest.Mock).mockImplementation(async () => ({ access_token: 'test-token' })); });
+
+  it('CRITICAL: api mode + getToken throws -> CREDENTIALS_UNAVAILABLE (non-terminal blocked), NO browser fallback, no provider call', async () => {
+    scriptFetch([]);
+    (getToken as jest.Mock).mockImplementation(async () => { const e = new Error('expired'); e.name = 'TokenTemporarilyUnavailableError'; throw e; });
+    const result: any = await run(linkedinReply());
+    expect(result).toMatchObject({ ok: false, status: 'blocked', reason: 'CREDENTIALS_UNAVAILABLE' });
+    expect(result.response?.pre_send_unavailable).toBe('credentials');
+    expect(result.response?.fallback_from).toBeUndefined();
+    expect(result.status).not.toBe('dispatched');
+    expect(calls).toEqual([]);
+  });
+  it('CRITICAL: NO declared mode + getToken throws -> CREDENTIALS_UNAVAILABLE, never re-routed to browser', async () => {
+    scriptFetch([]);
+    (getToken as jest.Mock).mockImplementation(async () => { throw new Error('read failed'); });
+    const result: any = await run({ ...linkedinReply(), execution_mode: null });
+    expect(result).toMatchObject({ ok: false, status: 'blocked', reason: 'CREDENTIALS_UNAVAILABLE' });
+    expect(result.status).not.toBe('dispatched');
+  });
+  it('CONTROL: a genuine "no token" (null) in api mode is still PLATFORM_NOT_CONNECTED', async () => {
+    scriptFetch([]);
+    (getToken as jest.Mock).mockImplementation(async () => null);
+    const result: any = await run({ ...linkedinReply() });
+    expect(JSON.stringify(result)).toContain('PLATFORM_NOT_CONNECTED');
+  });
+});
+
+// ── G pass (a) round 4 SAFETY: a refused X DM is never retried through the browser (consent gate bypass) ──
+describe('round 4 SAFETY: X DMs only through the API consent gate', () => {
+  const xDm = (over: Record<string, unknown> = {}) => ({
+    id: 'action-dm', tenant_id: 'tenant-1', organization_id: 'org-1', platform: 'x', action_type: 'dm' as const,
+    target_id: '777-1001', suggested_text: 'hello', playbook_id: null, execution_mode: 'api' as const, ...over,
+  });
+  it('CRITICAL: the connector REFUSES the DM (closed conversation / unknown token owner) + manual source -> NO browser dispatch', async () => {
+    scriptFetch([]);
+    const result: any = await run(xDm());
+    expect(result.ok).toBe(false);
+    expect(result.status).not.toBe('dispatched');
+    expect(result.response?.fallback_from).toBeUndefined();
+    expect(result.response?.fallback_refused).toBe('X_DM_CONSENT_GATE');
+    expect(writeCalls()).toEqual([]);
+  });
+  it('CRITICAL: an X DM declared browser (or rpa / manual) is refused before the send boundary: X_DM_API_ONLY, nothing dispatched', async () => {
+    for (const mode of ['browser', 'manual'] as const) {
+      scriptFetch([]);
+      const result: any = await run(xDm({ execution_mode: mode }));
+      expect(result).toMatchObject({ ok: false, status: 'failed', error: 'X_DM_API_ONLY' });
+      expect(result.status).not.toBe('dispatched');
+    }
+    // rpa without a permitting playbook is refused even earlier (PLAYBOOK_REQUIRED): also never dispatched.
+    const rpa: any = await run(xDm({ execution_mode: 'rpa' }));
+    expect(rpa).toMatchObject({ ok: false, status: 'failed' });
+    expect(rpa.status).not.toBe('dispatched');
+  });
+  it('round 5 item 1: every X alias is covered (normalizePlatform): platform "tw" / "twitter/x" declared browser -> X_DM_API_ONLY', async () => {
+    for (const platform of ['tw', 'twitter/x', 'Twitter']) {
+      scriptFetch([]);
+      const result: any = await run(xDm({ platform, execution_mode: 'browser' }));
+      expect(result).toMatchObject({ ok: false, status: 'failed', error: 'X_DM_API_ONLY' });
+    }
+  });
+  it('round 5 item 3: X_DM_API_ONLY is decided BEFORE the entitlement reservation (no claim is opened)', async () => {
+    const { entitlementCalls } = require('../helpers/entitlementDoubles');
+    const before = entitlementCalls.decide.length;
+    scriptFetch([]);
+    const result: any = await run(xDm({ execution_mode: 'browser' }));
+    expect(result.error).toBe('X_DM_API_ONLY');
+    expect(entitlementCalls.decide.length).toBe(before); // decideEntitlement (the reservation) was never asked
+  });
+  it('round 6 NB-3: X_DM_API_ONLY is decided BEFORE the outreach safeguard (which reserves the send for the recipient)', async () => {
+    const safeguard = require('../../services/outreachSafeguard/outreachSafeguard');
+    const spy = jest.spyOn(safeguard, 'checkOutreachSafeguard');
+    scriptFetch([]);
+    const result: any = await run(xDm({ execution_mode: 'browser' }));
+    expect(result.error).toBe('X_DM_API_ONLY');
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+  it('CONTROL: a refused LinkedIn reply still falls back to the browser (unchanged)', async () => {
+    scriptFetch([USERINFO_OK, { status: 422, body: JSON.stringify({ message: 'bad' }) }]);
+    const result: any = await run(linkedinReply());
+    expect(result.response?.fallback_from).toBe('api');
+  });
+});
+
+describe('round 6 NB-8: one DM action-type list', () => {
+  it('buildDmCommandChain and the X API-only rule share DM_ACTION_TYPES', () => {
+    const contracts = require('../../services/communityAiActionExecutorContracts');
+    expect([...contracts.DM_ACTION_TYPES]).toEqual(['dm']);
+    const fs = require('fs'); const path = require('path');
+    const runtime: string = fs.readFileSync(path.join(__dirname, '../../services/communityAiActionExecutorRuntime.ts'), 'utf8');
+    const contractsSrc: string = fs.readFileSync(path.join(__dirname, '../../services/communityAiActionExecutorContracts.ts'), 'utf8');
+    expect(runtime).toMatch(/normalizePlatform\(action\.platform\) === 'twitter' && isDmActionType\(action\.action_type\)/);
+    expect(contractsSrc).toMatch(/if \(!isDmActionType\(actionType\)\) return null;/);
+    // round 6 short G item 3: the connector's DM branch uses the same list; the only definition is dmActionTypes.ts
+    const connector: string = fs.readFileSync(path.join(__dirname, '../../services/platformConnectors/twitterConnector.ts'), 'utf8');
+    expect(connector).toMatch(/if \(isDmActionType\(action\.action_type\)\)/);
+    expect(connector).not.toMatch(/action_type === 'dm'/);
+    expect(contractsSrc).not.toMatch(/new Set\(\['dm'\]\)/);
+  });
+});
