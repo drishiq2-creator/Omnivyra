@@ -155,6 +155,30 @@ describe('CT G NO on 593d83d17..2c561a5e7 (2026-12-10)', () => {
     const d = await getEngagementSignalsDashboardData(CO);
     expect(d.warnings.join(' ')).toMatch(/could not be checked/i);
     expect(d.confidence).toBe('low_confidence');
+    // CT G2 L3: the EMPTY-PAGE guard stops it (page 1: 300 rows, page 2: empty), never the 50-page cap.
+    expect(mockCalls.filter((c) => c.inIds)).toHaveLength(2);
+  });
+
+  it('CT G2 L3: the 50-page cap - pages that never run dry and never reach the count are unreadable after exactly 50 calls', async () => {
+    mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => goodRow(i));
+    mockPublished = published(100);
+    mockCoverage = { ...coveredDaily(Array.from({ length: 100 }, (_, i) => i), 200), count: 1_000_000 };
+    mockRowCap = 1; // one row per answer: every page is non-empty, the count is never reached
+    const d = await getEngagementSignalsDashboardData(CO);
+    expect(d.warnings.join(' ')).toMatch(/could not be checked/i);
+    expect(d.confidence).toBe('low_confidence');
+    expect(mockCalls.filter((c) => c.inIds)).toHaveLength(50);
+  });
+
+  it('CT G2 INFO: the per-row rule on its own - every post measured, but most rows unreliable: low_confidence', async () => {
+    const incomplete = (i: number) => ({ ...goodRow(i), platform: '' });
+    mockAnalyticsRows = [goodRow(0), goodRow(1), incomplete(0), incomplete(1), incomplete(1)];
+    mockPublished = published(2);
+    mockCoverage = covered([0, 1]);
+    const d = await getEngagementSignalsDashboardData(CO);
+    expect(d.warnings.join(' ')).not.toMatch(/no analytics yet|could not be checked/i); // the post rule is NOT what fires
+    expect(d.warnings.join(' ')).toMatch(/excluded/i);
+    expect(d.confidence).toBe('low_confidence');
   });
 
   it('F6: 10 measured posts (300 good rows) + 100 unmeasured posts is NOT high confidence (post-level ratio)', async () => {

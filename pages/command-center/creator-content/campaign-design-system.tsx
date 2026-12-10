@@ -48,12 +48,16 @@ export default function CampaignDesignSystemPage() {
 
   // Performance intelligence (deterministic) — measured analytics rolled up to
   // templates / collections / campaign design system.
+  // CT G2 L2: only with a design system attached (the route 404s without one), and an answer for an OLDER design
+  // system (a request superseded by a reload) is ignored, so a late failure never overwrites a newer result.
   React.useEffect(() => {
-    if (!campaignId) return;
+    if (!campaignId || !ds) return;
+    let ignore = false;
     fetch(`/api/creator-templates/design-performance/${encodeURIComponent(campaignId)}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { setPerf(d?.performance ? d.performance : UNREADABLE_PERF); })
-      .catch(() => { setPerf(UNREADABLE_PERF); });
+      .then((d) => { if (!ignore) setPerf(d?.performance ? d.performance : UNREADABLE_PERF); })
+      .catch(() => { if (!ignore) setPerf(UNREADABLE_PERF); });
+    return () => { ignore = true; };
   }, [campaignId, ds]);
 
   // Evolution analysis (deterministic, read-only) — strengths / weaknesses /

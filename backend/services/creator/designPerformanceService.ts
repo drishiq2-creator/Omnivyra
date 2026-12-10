@@ -128,6 +128,12 @@ function mapRow(attribution: DesignAttribution, post: Record<string, unknown>, r
 
 const ANALYTICS_PAGE_SIZE = 1000;
 const CAMPAIGN_IN_CHUNK = 100; // bound the IN-list size for company-wide rollups
+/**
+ * CT G2 L1 (2026-12-10): the server may cap an answer below ANALYTICS_PAGE_SIZE, so a short page is NOT the end. The
+ * loop asks for the exact count, advances by the rows actually served and stops at the count. No count, an empty
+ * page before the count, or more than this many pages (all chunks together) is unreadable - never a partial rollup.
+ */
+const ANALYTICS_MAX_PAGES = 500;
 
 /**
  * Canonical campaign→company join (campaigns.company_id, indexed). Returns the
@@ -162,19 +168,20 @@ async function loadAssetPerformanceForCampaigns(campaignIds: string[]): Promise<
   // HP-4 (a): a failed page read throws (unreadable); it never ends the loop as if there were no more rows.
   try {
     const out: AssetPerformance[] = [];
+    let pages = 0;
     for (let ci = 0; ci < campaignIds.length; ci += CAMPAIGN_IN_CHUNK) {
       const chunk = campaignIds.slice(ci, ci + CAMPAIGN_IN_CHUNK);
-      for (let offset = 0; ; offset += ANALYTICS_PAGE_SIZE) {
-        const { data, error } = await supabase
+      for (let offset = 0; ; ) {
+        if (++pages > ANALYTICS_MAX_PAGES) throw new DesignPerformanceUnreadable('content_analytics');
+        const { data, error, count } = await supabase
           .from('content_analytics')
-          .select('*, scheduled_posts!inner(design_attribution, content_type, platform)')
+          .select('*, scheduled_posts!inner(design_attribution, content_type, platform)', { count: 'exact' })
           .in('scheduled_posts.campaign_id', chunk)
           .order('id', { ascending: true })
           .range(offset, offset + ANALYTICS_PAGE_SIZE - 1);
         // CT G F2 (2026-12-10): postgrest-js turns a blank 404 into { data: null, error: null }. Only an ARRAY is an
         // answer; anything else is unreadable, never "no more rows".
-        if (error || !Array.isArray(data)) throw new DesignPerformanceUnreadable('content_analytics');
-        if (data.length === 0) break;
+        if (error || !Array.isArray(data) || typeof count !== 'number') throw new DesignPerformanceUnreadable('content_analytics');
         for (const r of data as Record<string, unknown>[]) {
           const post = (r.scheduled_posts && typeof r.scheduled_posts === 'object' ? r.scheduled_posts : {}) as Record<string, unknown>;
           const raw = (post.design_attribution && typeof post.design_attribution === 'object' ? post.design_attribution : {}) as Partial<DesignAttribution>;
@@ -185,7 +192,10 @@ async function loadAssetPerformanceForCampaigns(campaignIds: string[]): Promise<
           if (!(attribution.templateId || attribution.collectionId || attribution.campaignDesignSystemId)) continue;
           out.push(mapRow(attribution, post, r));
         }
-        if (data.length < ANALYTICS_PAGE_SIZE) break;
+        offset += data.length;
+        if (offset >= count) break;
+        // The count says more rows exist but the server served none: the rest cannot be read.
+        if (data.length === 0) throw new DesignPerformanceUnreadable('content_analytics');
       }
     }
     return out;

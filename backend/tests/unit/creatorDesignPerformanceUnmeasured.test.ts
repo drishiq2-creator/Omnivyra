@@ -11,15 +11,26 @@ let mockAnalyticsError: { message: string } | null = null;
 let mockCampaignsError: { message: string } | null = null;
 /** CT G F2 (2026-12-10): postgrest-js turns a blank 404 into { data: null, error: null }. */
 let mockAnalyticsBlank = false;
+/**
+ * CT G2 L1 (2026-12-10): the analytics rows, served like PostgREST - the requested range, never more than
+ * mockAnalyticsCap rows per answer, and the exact match count (mockAnalyticsCount overrides it; undefined = the real
+ * total, null = no count in the answer).
+ */
+let mockAnalyticsRows: Array<Record<string, unknown>> = [];
+let mockAnalyticsCap = 1000;
+let mockAnalyticsCount: number | null | undefined;
+let mockAnalyticsCalls = 0;
 let mockPublishedCount: { count: number | null; error: { message: string } | null } = { count: 0, error: null };
 const mockCountCalls: Array<{ table: string; status?: unknown; ids?: unknown[] }> = [];
 
 function mockBuilder(table: string) {
-  const call: { table: string; status?: unknown; ids?: unknown[] } = { table };
+  const call: { table: string; status?: unknown; ids?: unknown[]; count?: boolean; range?: [number, number] } = { table };
   const b: Record<string, unknown> = {};
   const chain = () => b;
   Object.assign(b, {
-    select: chain, order: chain, range: chain,
+    select: (_c: string, opts?: { count?: unknown }) => { if (opts?.count && table === 'content_analytics') call.count = true; return b; },
+    order: chain,
+    range: (from: number, to: number) => { call.range = [from, to]; return b; },
     eq: (c: string, v: unknown) => { if (c === 'status') call.status = v; return b; },
     in: (c: string, ids: unknown[]) => { if (c === 'campaign_id') call.ids = ids; return b; },
     then: (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => {
@@ -27,7 +38,14 @@ function mockBuilder(table: string) {
       if (table === 'scheduled_posts') { mockCountCalls.push(call); out = { data: null, status: 200, ...mockPublishedCount }; }
       else if (table === 'campaigns') out = mockCampaignsError ? { data: null, error: mockCampaignsError } : { data: [{ id: 'camp-1' }], error: null };
       else if (mockAnalyticsBlank) out = { data: null, error: null, status: 404 };
-      else out = mockAnalyticsError ? { data: null, error: mockAnalyticsError } : { data: [], error: null, status: 200 }; // content_analytics: no measured rows
+      else if (mockAnalyticsError) out = { data: null, error: mockAnalyticsError };
+      else {
+        mockAnalyticsCalls += 1;
+        const [from, to] = call.range ?? [0, mockAnalyticsRows.length - 1];
+        const page = mockAnalyticsRows.slice(from, Math.min(to + 1, from + mockAnalyticsCap));
+        const count = mockAnalyticsCount !== undefined ? mockAnalyticsCount : mockAnalyticsRows.length;
+        out = { data: page, error: null, status: 200, count: call.count ? count : null };
+      }
       return Promise.resolve(out).then(res, rej);
     },
   });
@@ -130,5 +148,54 @@ describe('CT G NO on 593d83d17..2c561a5e7 (2026-12-10)', () => {
     expect(r).not.toMatch(/have not been measured/i);
     expect(r).toMatch(/4 published posts/);
     expect(r).toMatch(/linked to a design/i);
+  });
+});
+
+describe('CT G2 L1 (2026-12-10): the analytics page loop never takes a capped answer for the end', () => {
+  const row = (i: number) => ({
+    id: `ca-${i}`, platform: 'linkedin', impressions: 10, likes: 1,
+    scheduled_posts: { content_type: 'image', platform: 'linkedin', design_attribution: { templateId: `tpl-${i % 3}` } },
+  });
+  beforeEach(() => {
+    mockCountCalls.length = 0; mockAnalyticsError = null; mockCampaignsError = null; mockAnalyticsBlank = false;
+    mockPublishedCount = { count: 3, error: null }; mockAnalyticsCap = 1000; mockAnalyticsCount = undefined; mockAnalyticsCalls = 0;
+  });
+  afterAll(() => { mockAnalyticsRows = []; mockAnalyticsCount = undefined; mockAnalyticsCap = 1000; });
+
+  it('a server cap of 500 rows per answer: all 1200 rows are read (pages advance by the rows served)', async () => {
+    mockAnalyticsRows = Array.from({ length: 1200 }, (_, i) => row(i));
+    mockAnalyticsCap = 500;
+    const p = await getCampaignDesignPerformance('camp-1');
+    expect(p.readState).toBe('ok');
+    expect(p.assetCount).toBe(1200);
+    expect(mockAnalyticsCalls).toBe(3);
+  });
+
+  it('CONTROL: 1200 rows with no lower cap are read in 2 pages', async () => {
+    mockAnalyticsRows = Array.from({ length: 1200 }, (_, i) => row(i));
+    const p = await getCampaignDesignPerformance('camp-1');
+    expect(p.assetCount).toBe(1200);
+    expect(mockAnalyticsCalls).toBe(2);
+  });
+
+  it('no exact count in the answer: unreadable, never "complete"', async () => {
+    mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => row(i));
+    mockAnalyticsCount = null;
+    expect((await getCampaignDesignPerformance('camp-1')).readState).toBe('unreadable');
+  });
+
+  it('the count says more rows exist but the next page is empty: unreadable after exactly 2 calls (the empty-page guard, not the page cap)', async () => {
+    mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => row(i));
+    mockAnalyticsCount = 5000;
+    expect((await getCampaignDesignPerformance('camp-1')).readState).toBe('unreadable');
+    expect(mockAnalyticsCalls).toBe(2);
+  });
+
+  it('the page cap: a count that keeps growing past the cap is unreadable, never an endless loop', async () => {
+    mockAnalyticsRows = Array.from({ length: 1200 }, (_, i) => row(i));
+    mockAnalyticsCap = 1;
+    mockAnalyticsCount = 1_000_000;
+    expect((await getCampaignDesignPerformance('camp-1')).readState).toBe('unreadable');
+    expect(mockAnalyticsCalls).toBe(500); // ANALYTICS_MAX_PAGES: the 501st page is never requested
   });
 });
