@@ -35,6 +35,10 @@ let mockRestoreFault: null | 'error' | 'throw' | 'unique' | 'status204' = null;
 let mockBeforeRestore: (() => void) | null = null;
 /** Runs once just after an idempotency-key lookup on invitations (simulates a concurrent same-key request). */
 let mockAfterKeyLookup: (() => void) | null = null;
+/** #513 G2 B1: how the supersede UPDATE (revoked_at = <stamp>) answers. It still APPLIES (the answer is what is lost). */
+let mockNormalizeAnswer: null | 'status204' | 'noCodeError' | 'pgError' = null;
+/** #513 G2 N3: the invitation insert APPLIES but its answer is blank (204, no data, no error). */
+let mockInsertBlank = false;
 
 function mockMatch(r: Row, filters: Array<[string, unknown[]]>): boolean {
   return filters.every(([m, a]) => {
@@ -76,6 +80,12 @@ function mockBuilder(table: string) {
       if (fault === 'status204') return Promise.resolve({ data: null, error: null, status: 204 } as Res).then(res, rej);
       return Promise.resolve({ data: null, error: { code: '08006', message: 'synthetic connection failure' }, status: 503 } as Res).then(res, rej);
     }
+    if (table === 'invitations' && op === 'update' && mockNormalizeAnswer === 'pgError'
+      && typeof (payload as Row | null)?.revoked_at === 'string') {
+      // a refused statement (42501): it did NOT run
+      mockNormalizeAnswer = null;
+      return Promise.resolve({ data: null, error: { code: '42501', message: 'permission denied for table invitations' }, status: 403 } as Res).then(res, rej);
+    }
     if (table === 'invitations' && op === 'select' && mockFailInvitationRead) {
       out = { data: null, error: { message: 'synthetic read failure' }, status: 500 };
     } else if (op === 'insert' && table === 'invitations' && mockFailInvitationInsert) {
@@ -98,12 +108,21 @@ function mockBuilder(table: string) {
         p.id = p.id ?? `${table}-${++mockSeq}`;
         rows.push(p);
         out = { data: single ? { id: p.id } : [p], error: null, status: 201 };
+        if (table === 'invitations' && mockInsertBlank) { mockInsertBlank = false; out = { data: null, error: null, status: 204 }; }
       }
     } else if (op === 'update') {
       const hit = rows.filter((r) => mockMatch(r, filters));
       for (const r of hit) Object.assign(r, payload);
       const data = hit.map((r) => ({ ...r }));
       out = { data: single ? (data[0] ?? null) : data, error: null, status: 200 };
+      const isNormalize = table === 'invitations' && typeof (payload as Row | null)?.revoked_at === 'string';
+      if (isNormalize && mockNormalizeAnswer) {
+        const a = mockNormalizeAnswer;
+        mockNormalizeAnswer = null;
+        out = a === 'status204'
+          ? { data: null, error: null, status: 204 }
+          : { data: null, error: { message: 'TypeError: fetch failed' }, status: 0 };
+      }
     } else {
       const hit = rows.filter((r) => mockMatch(r, filters)).map((r) => ({ ...r }));
       out = { data: single ? (hit[0] ?? null) : hit, error: null, status: 200 };
@@ -163,6 +182,8 @@ function reset(): void {
   mockRestoreFault = null;
   mockBeforeRestore = null;
   mockAfterKeyLookup = null;
+  mockNormalizeAnswer = null;
+  mockInsertBlank = false;
 }
 
 function seedPendingInvitation(id: string, extra: Row = {}): void {
@@ -464,5 +485,114 @@ describe('5. the restore outcome is proven and surfaced, never swallowed', () =>
     const out = await reinvite({ idempotencyKey: 'idem-race' });
     expect(out).toMatchObject({ id: 'inv-same-key', replayed: true });
     expect(mockTables.invitations.find((r) => r.id === 'inv-same-key')).toMatchObject({ revoked_at: null });
+  });
+});
+
+// #513 G2 (CT 2026-12-10): G NO on 713ba581c (B1) plus N2-N5.
+describe('6. #513 G2 — every lost answer is "unconfirmed", never "none" / "not created" / a replay success', () => {
+  const reinvite = (extra: Row = {}) => createInvitation({
+    email: EMAIL, companyId: COMPANY, role: 'CONTENT_CREATOR', invitedBy: 'admin-1', supersedeActive: true, ...extra,
+  });
+  const caught = (p: Promise<unknown>) => p.then(() => null, (e: unknown) => e as Record<string, unknown>);
+  let errorLog: jest.SpyInstance;
+  let warnLog: jest.SpyInstance;
+  beforeEach(() => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { logger } = require('../../services/logger');
+    errorLog = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+    warnLog = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => { errorLog.mockRestore(); warnLog.mockRestore(); });
+
+  it.each([
+    ['answers 204 with no rows', 'status204'],
+    ['answers an error with no database code (fetch failed)', 'noCodeError'],
+  ] as const)('B1: the supersede %s (it may have committed): INVITATION_NORMALIZE_UNCONFIRMED before any insert, previousInvitation "unconfirmed"', async (_l, a) => {
+    seedPendingInvitation('inv-old');
+    mockNormalizeAnswer = a;
+    const err = await caught(reinvite());
+    expect(err).not.toBeNull();
+    expect(String(err!.message)).toMatch(/^INVITATION_NORMALIZE_UNCONFIRMED/);
+    expect(err!.previousInvitation).toBe('unconfirmed');
+    expect(mockTables.invitations.filter((r) => r.id !== 'inv-old')).toHaveLength(0); // no insert was attempted
+    expect(mockTables.invitations.find((r) => r.id === 'inv-old')?.revoked_at).toBeTruthy(); // the scenario: it DID commit
+  });
+
+  it('B1 (non-supersede caller): a lost normalize answer is still refused before the insert, without claiming a live invitation was lost', async () => {
+    mockNormalizeAnswer = 'status204';
+    const err = await caught(createInvitation({ email: EMAIL, companyId: COMPANY, role: 'CONTENT_CREATOR', invitedBy: 'a' }));
+    expect(String(err!.message)).toMatch(/^INVITATION_NORMALIZE_UNCONFIRMED/);
+    expect(err!.previousInvitation).toBe('none');
+  });
+
+  it('B1 CONTROL: a supersede refused with a database error code (did not run) stays INVITATION_NORMALIZE_FAILED, nothing revoked', async () => {
+    seedPendingInvitation('inv-old');
+    mockNormalizeAnswer = 'pgError';
+    const err = await caught(reinvite());
+    expect(String(err!.message)).toMatch(/^INVITATION_NORMALIZE_FAILED/);
+    expect(mockTables.invitations.find((r) => r.id === 'inv-old')?.revoked_at).toBeNull();
+  });
+
+  it('N3: an insert answered blank (no error, no row) is INVITATION_CREATE_UNCONFIRMED, never "not created"', async () => {
+    seedPendingInvitation('inv-old');
+    mockInsertBlank = true;
+    const err = await caught(reinvite());
+    expect(String(err!.message)).toMatch(/^INVITATION_CREATE_UNCONFIRMED/);
+    expect(err!.previousInvitation).toBeDefined();
+  });
+
+  it('N4: the key lookup throws after a failed restore: the error still carries previousInvitation', async () => {
+    mockAfterKeyLookup = () => seedPendingInvitation('inv-same-key', { idempotency_key: 'idem-race' });
+    mockRestoreFault = 'error';
+    mockBeforeRestore = () => { mockFailInvitationRead = true; };
+    const err = await caught(reinvite({ idempotencyKey: 'idem-race' }));
+    expect(String(err!.message)).toMatch(/INVITATION_LOOKUP_FAILED/);
+    expect(err!.previousInvitation).toBe('unconfirmed');
+  });
+
+  it('N5: a replay whose same-key invitation lost to a newer one (not_restored_newer_exists): never a success', async () => {
+    mockAfterKeyLookup = () => seedPendingInvitation('inv-same-key', { idempotency_key: 'idem-race' });
+    mockRestoreFault = 'unique';
+    const err = await caught(reinvite({ idempotencyKey: 'idem-race' }));
+    expect(String(err!.message)).toMatch(/^INVITATION_REPLAY_UNCONFIRMED/);
+    expect(err!.previousInvitation).toBe('not_restored_newer_exists');
+  });
+
+  it('N2: the replay guard tests membership: a same-key invitation this call did NOT revoke is replayed even when another restore failed', async () => {
+    // inv-old (same email) IS revoked by this call's supersede and its restore fails ('unconfirmed'). The same-key
+    // invitation has another email, so the supersede never touched it: its link is live and the replay is honest.
+    seedPendingInvitation('inv-old');
+    mockAfterKeyLookup = () => seedPendingInvitation('inv-same-key', { idempotency_key: 'idem-race', email: 'other@example.test' });
+    mockRestoreFault = 'error';
+    const out = await reinvite({ idempotencyKey: 'idem-race' }).then((v) => v, (e) => e);
+    expect(mockTables.invitations.find((r) => r.id === 'inv-old')?.revoked_at).toBeTruthy(); // the scenario: a failed restore
+    expect(mockTables.invitations.find((r) => r.id === 'inv-same-key')?.revoked_at).toBeNull(); // ...of a DIFFERENT row
+    expect(out).toMatchObject({ id: 'inv-same-key', replayed: true });
+  });
+
+  it('N5: a row revoked again with a DIFFERENT stamp (someone else) is not revived; outcome not_restored_newer_exists', async () => {
+    seedPendingInvitation('inv-old');
+    mockFailInvitationInsert = true;
+    mockBeforeRestore = () => { Object.assign(mockTables.invitations.find((r) => r.id === 'inv-old')!, { revoked_at: '2026-12-10T23:59:59.000Z' }); };
+    const err = await caught(reinvite());
+    expect(err!.previousInvitation).toBe('not_restored_newer_exists');
+    expect(mockTables.invitations.find((r) => r.id === 'inv-old')?.revoked_at).toBe('2026-12-10T23:59:59.000Z');
+  });
+
+  it('N2: an expired-row restore failure in a NON-supersede call logs at warn, not error', async () => {
+    seedPendingInvitation('inv-expired', { expires_at: '2000-01-01T00:00:00.000Z' });
+    mockFailInvitationInsert = true;
+    mockRestoreFault = 'error';
+    await caught(createInvitation({ email: EMAIL, companyId: COMPANY, role: 'CONTENT_CREATOR', invitedBy: 'a' }));
+    expect(warnLog).toHaveBeenCalledWith('invitation_restore_not_proven', expect.objectContaining({ outcome: 'unconfirmed' }));
+    expect(errorLog).not.toHaveBeenCalledWith('invitation_restore_not_proven', expect.anything());
+  });
+
+  it('N2 CONTROL: the same failure in a supersede call logs at error', async () => {
+    seedPendingInvitation('inv-old');
+    mockFailInvitationInsert = true;
+    mockRestoreFault = 'error';
+    await caught(reinvite());
+    expect(errorLog).toHaveBeenCalledWith('invitation_restore_not_proven', expect.objectContaining({ outcome: 'unconfirmed' }));
   });
 });

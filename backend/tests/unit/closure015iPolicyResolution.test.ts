@@ -592,3 +592,18 @@ describe('#513 — super-admin POST reports previousInvitation on a failed re-in
     expect(r.body).not.toHaveProperty('previousInvitation');
   });
 });
+
+describe('#513 G2 N1 — super-admin POST: a replay that could not be confirmed says to send again', () => {
+  it('INVITATION_REPLAY_UNCONFIRMED: the 500 message says send again (even when previousInvitation is not "unconfirmed")', async () => {
+    world();
+    mockCreateInvitation.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('INVITATION_REPLAY_UNCONFIRMED'), { previousInvitation: 'not_restored_newer_exists' });
+    });
+    const r = await invoke(superAdminUsersRoute as never, {
+      method: 'POST', body: { companyId: CO_A, email: 'fresh-sa@example.test', role: 'CONTENT_CREATOR' },
+      headers: { 'x-test-user': PSA, 'idempotency-key': key() },
+    });
+    expect(r.status).toBe(500);
+    expect(String((r.body as Record<string, unknown>).message)).toMatch(/send the invitation again/i);
+  });
+});

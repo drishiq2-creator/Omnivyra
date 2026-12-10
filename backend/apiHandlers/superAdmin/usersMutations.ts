@@ -4,7 +4,7 @@ import { supabase } from '../../db/supabaseClient';
 import { Role, ALL_ROLES } from '../../services/rbacService';
 import { normalizeRole } from '../../services/rbacPrimitives';
 import { createAndSendInvitation } from '../../services/invitationService';
-import { previousInvitationNotice } from '../../services/invitationOutcomeMessages';
+import { inviteFailureNotice } from '../../services/invitationOutcomeMessages';
 import { requireAdminRateLimit } from '../../services/requestAccessService';
 import { withIdempotency } from '../../middleware/withIdempotency';
 import { logger } from '../../services/logger';
@@ -315,7 +315,9 @@ export async function handleUsersPost(req: NextApiRequest, res: NextApiResponse)
       // #513 CI: a failed re-invite (supersedeActive) carries the fate of the earlier invitation it had revoked.
       const previousInvitation: string | null = typeof error?.previousInvitation === 'string' ? error.previousInvitation : null;
       logger.error('super_admin_users_post_failed', { message: error?.message || String(error), previousInvitation });
-      const notice = previousInvitationNotice(previousInvitation);
+      // G2 N1: the same sentences as Team Management, incl. a replay or an insert whose outcome could not be confirmed.
+      const failureCode = typeof error?.message === 'string' ? error.message.split(':')[0].trim() : null;
+      const notice = inviteFailureNotice(failureCode, previousInvitation);
       return res.status(500).json({
         error: 'INTERNAL_SERVER_ERROR',
         details: error?.message || String(error),

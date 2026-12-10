@@ -70,14 +70,23 @@ async function normalizeInvitationState(
     .is('revoked_at', null);
   if (!supersedeActive) revoke = revoke.lt('expires_at', now);
 
-  const { data, error } = await revoke.select('id');
+  const { data, error, status } = await revoke.select('id') as {
+    data: unknown; error: { message?: string; code?: string } | null; status?: number;
+  };
 
-  if (error) {
+  // A refusal with a database code did not run: proven failed, nothing revoked.
+  if (error && typeof error.code === 'string' && error.code !== '') {
     throw new Error(`INVITATION_NORMALIZE_FAILED:${error.message}`);
   }
-  const revokedIds = Array.isArray(data)
-    ? (data as Array<{ id?: unknown }>).map((r) => r?.id).filter((id): id is string => typeof id === 'string')
-    : [];
+  // #513 G2 B1: a lost or unproven answer (no code, a non-200, no row list) may have COMMITTED the revoke. Refuse
+  // before any insert, and never as 'none': with supersedeActive a live invitation may now be revoked.
+  if (error || status !== 200 || !Array.isArray(data)) {
+    throw Object.assign(new Error('INVITATION_NORMALIZE_UNCONFIRMED'), {
+      previousInvitation: (supersedeActive ? 'unconfirmed' : 'none') as PreviousInvitationOutcome,
+    });
+  }
+  const revokedIds = (data as Array<{ id?: unknown }>)
+    .map((r) => r?.id).filter((id): id is string => typeof id === 'string');
   return { revokedAt: now, revokedIds };
 }
 
@@ -102,6 +111,7 @@ export type PreviousInvitationOutcome = 'none' | 'restored' | 'not_restored_newe
 async function restoreSupersededInvitations(
   companyId: string,
   revoked: { revokedAt: string; revokedIds: string[] },
+  supersedeActive: boolean,
 ): Promise<PreviousInvitationOutcome> {
   if (revoked.revokedIds.length === 0) return 'none';
   let outcome: PreviousInvitationOutcome;
@@ -128,7 +138,10 @@ async function restoreSupersededInvitations(
     outcome = 'unconfirmed';
   }
   if (outcome !== 'restored') {
-    logger.error('invitation_restore_not_proven', { outcome, ids: revoked.revokedIds, companyId, code: dbCode });
+    // G2 N2: a supersede revoked LIVE invitations (error); otherwise only expired ones were revoked (warn).
+    const detail = { outcome, ids: revoked.revokedIds, companyId, code: dbCode, supersedeActive };
+    if (supersedeActive) logger.error('invitation_restore_not_proven', detail);
+    else logger.warn('invitation_restore_not_proven', detail);
   }
   return outcome;
 }
@@ -198,13 +211,23 @@ export async function createInvitation(input: {
   if (error || !data?.id) {
     // #513 G NB-1: no new invitation was created, so the ones this call revoked go live again (also on the replay
     // path below: a replayed re-invite must not leave its own original invitation revoked).
-    const previousInvitation = await restoreSupersededInvitations(input.companyId, superseded);
-    if (error?.code === '23505' && effectiveIdempotencyKey) {
-      const existing = await findExistingByIdempotencyKey(effectiveIdempotencyKey);
+    const previousInvitation = await restoreSupersededInvitations(input.companyId, superseded, input.supersedeActive === true);
+    // #513 G2 N3: no error but no row = the insert's answer was lost; the invitation may exist. Never "not created".
+    if (!error) {
+      throw Object.assign(new Error('INVITATION_CREATE_UNCONFIRMED'), { previousInvitation });
+    }
+    if (error.code === '23505' && effectiveIdempotencyKey) {
+      let existing: { id: string; expires_at: string } | null;
+      try {
+        existing = await findExistingByIdempotencyKey(effectiveIdempotencyKey);
+      } catch (lookupErr) {
+        // G2 N4: the earlier invitation's fate rides on this error too.
+        throw Object.assign(lookupErr instanceof Error ? lookupErr : new Error(String(lookupErr)), { previousInvitation });
+      }
       if (existing) {
-        // #513 CI: this request's supersede may have revoked that very invitation. The replay is a success only when
-        // nothing was revoked or everything was proven restored; never a success with a possibly revoked link.
-        if (previousInvitation !== 'none' && previousInvitation !== 'restored') {
+        // #513 CI / G2 N2: this request's supersede may have revoked THAT invitation. If it did, the replay is a
+        // success only when the restore was proven; never a success with a possibly revoked link.
+        if (superseded.revokedIds.includes(existing.id) && previousInvitation !== 'restored') {
           throw Object.assign(new Error('INVITATION_REPLAY_UNCONFIRMED'), { previousInvitation });
         }
         return {

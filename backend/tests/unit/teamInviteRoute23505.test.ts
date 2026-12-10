@@ -229,3 +229,13 @@ describe('the earlier invitation (previousInvitation) is never left implied', ()
     expect(res.body.previousInvitation).toBe('not_restored_newer_exists');
   });
 });
+
+// #513 G2 N3 (CT 2026-12-10): an insert whose answer was lost may HAVE created the invitation.
+it('INVITATION_CREATE_UNCONFIRMED: "may have been created; check the team list", never "not created / Nothing was sent"', async () => {
+  mockCreateAndSend.mockRejectedValue(Object.assign(new Error('INVITATION_CREATE_UNCONFIRMED'), { previousInvitation: 'restored' }));
+  const res = await call();
+  expect(res.statusCode).toBeGreaterThanOrEqual(400);
+  expect(res.body.code).toBe('INVITATION_CREATE_UNCONFIRMED');
+  expect(res.body.error).toBe('The invitation may have been created. Check the team list before sending again.');
+  expect(res.body.error).not.toMatch(/could not be created|nothing was sent/i);
+});

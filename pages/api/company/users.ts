@@ -12,7 +12,7 @@ import {
   Role,
 } from '../../../backend/services/rbacService';
 import { createAndSendInvitation } from '../../../backend/services/invitationService';
-import { PREVIOUS_INVITATION_UNCONFIRMED } from '../../../backend/services/invitationOutcomeMessages';
+import { inviteFailureNotice, PREVIOUS_INVITATION_UNCONFIRMED } from '../../../backend/services/invitationOutcomeMessages';
 import { dispatchEmailJobNow } from '../cron/email-jobs';
 
 /**
@@ -298,11 +298,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           ...previousField,
         });
       }
-      // #513 CI: a replayed request whose invitation could not be confirmed as still valid. The first request may
-      // have sent its email, so never "Nothing was sent".
-      if (code === 'INVITATION_REPLAY_UNCONFIRMED') {
-        return res.status(400).json({
-          error: `This invitation request was already made, but its invitation could not be confirmed. ${PREVIOUS_INVITATION_UNCONFIRMED}`,
+      // #513 CI / G2 N3: an outcome that could not be confirmed is never "not created / Nothing was sent": a replayed
+      // request (the first may have sent its email) or an insert whose answer was lost (it may exist).
+      if (code === 'INVITATION_REPLAY_UNCONFIRMED' || code === 'INVITATION_CREATE_UNCONFIRMED') {
+        return res.status(code === 'INVITATION_CREATE_UNCONFIRMED' ? 500 : 400).json({
+          error: inviteFailureNotice(code, previousInvitation),
           code,
           ...previousField,
         });
