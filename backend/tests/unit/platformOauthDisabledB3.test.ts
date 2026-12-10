@@ -116,6 +116,9 @@ describe('privacy callbacks: a disabled Facebook row still verifies Meta privacy
     const allowed = new Set([
       'pages/api/meta/deauthorize.ts', 'pages/api/meta/data-deletion.ts', 'pages/api/meta/data-deletion-status.ts',
       'backend/auth/oauthCredentialResolver.ts', 'backend/services/platformOauthConfigService.ts',
+      // TH-01 5c (CT condition A, 2026-12-10): the Threads privacy callbacks read the config with
+      // includeDisabledForPrivacyCallback, like the Meta ones above.
+      'backend/services/threadsUserDataService.ts',
     ]);
     const offenders: string[] = [];
     const walk = (dir: string): void => {

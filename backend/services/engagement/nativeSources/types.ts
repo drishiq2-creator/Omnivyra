@@ -16,11 +16,18 @@ import type { CanonicalPlatform } from '../../../constants/platforms';
 import type { ProviderFailureKind } from '../providerRequestError';
 import type { YouTubeQuotaRefusal } from '../../youtube/youtubeQuotaLedger';
 
+/**
+ * The platforms a native source may serve (CT decision 2026-12-10, option b): the canonical list plus 'threads', which
+ * is NOT in CANONICAL_PLATFORMS (constants/platforms.ts stays unchanged, so no UI list changes). Used ONLY by the
+ * native-source contract and registry.
+ */
+export type NativePlatform = CanonicalPlatform | 'threads';
+
 /** The connected account the orchestrator runs (one social_accounts row, company-bound, active). */
 export type NativeAccount = {
   id: string;
   company_id: string;
-  platform: CanonicalPlatform;
+  platform: NativePlatform;
   platform_user_id: string;
   /** Facebook: the selected Page id (a run without one stops as 'facebook_page_not_selected'). Others: null. */
   linked_page_id: string | null;
@@ -64,8 +71,10 @@ export type RawComment = {
 /**
  * One engagement row, provider-neutral.
  * - direction (design §2 G2, "is_own"): 'outgoing' when the author IS the connected account (YouTube
- *   authorChannelId == the channel; Facebook from.id == linked_page_id; Instagram from.id == the IG user id; Threads
- *   the author's user id == platform_user_id), otherwise 'incoming'. Outgoing rows never become lead signals.
+ *   authorChannelId == the channel; Facebook from.id == linked_page_id; Instagram from.id == the IG user id), otherwise
+ *   'incoming'. Threads (CT 2026-12-10): reply objects carry no author user id, only a username, and the provider
+ *   states ownership itself - is_reply_owned_by_me decides 'outgoing' / 'incoming', and RawComment.authorPlatformId
+ *   may be null. Outgoing rows never become lead signals.
  * - like_count / reply_count: null = the provider did not say (never 0 for "unknown": an unknown count must not
  *   overwrite a known one).
  * - raw_payload: provider facts worth keeping (ids, permalink); the orchestrator adds ingest_path.
@@ -92,6 +101,12 @@ export type NormalisedEngagementRow = {
  *   (Facebook filter=stream; Instagram via each comment's replies edge; YouTube inlined replies). A provider that
  *   orders by top-level thread (YouTube) stops on the thread order it documents; replies that order cannot surface
  *   are the reply sweep's job (listReplies), never silently dropped.
+ * - YouTube channel-wide read (decided with YT-01, 2026-12-10; Google's docs do not say whether order=time ranks a
+ *   thread by its top-level comment or its latest activity): keep each row whose own createdAt >= since, and stop
+ *   paging only after a page that held NO row in the window (at most one extra page). ONE exception to the own-time
+ *   rule: an OLD top-level row is still returned when it is repliesIncomplete AND its thread shows activity inside the
+ *   window (an inlined reply newer than since, or a newer updatedAt), so the sweep can reach its un-inlined replies.
+ *   The writer merge is idempotent, so re-returning that row changes nothing.
  * - pageCap: the most provider pages this call may read.
  * - exhausted: true only when the read reached the END (nothing older left within `since`); false at a cap / stop.
  * - pageToken (comments): resume from this provider page; null or absent = start from `since`.
@@ -103,7 +118,7 @@ export type PostListOptions = { since: string; pageCap: number };
 export type CommentListOptions = { since: string | null; pageCap: number; pageToken?: string | null };
 
 export interface NativeEngagementSource {
-  platform: CanonicalPlatform;
+  platform: NativePlatform;
   listRecentPosts(acct: NativeAccount, token: string, o: PostListOptions): Promise<{ posts: NativePost[]; exhausted: boolean }>;
   listComments(
     acct: NativeAccount,
@@ -154,7 +169,9 @@ export interface NativeEngagementSource {
  *     through unchanged; the orchestrator maps its reason with YOUTUBE_QUOTA_REASON_TO_STOPPED.
  */
 export const NATIVE_SOURCE_ERROR_TABLE: ReadonlyArray<{ when: string; kind: ProviderFailureKind; stopped: NativeRunStopped | 'skip_post' }> = [
-  { when: '401, or 403 that is NOT a provider rate/quota code (Google reason, Meta code)', kind: 'auth', stopped: 'auth' },
+  { when: '401, or a 403 whose provider reason is an AUTH reason (YouTube insufficientPermissions / authError; Meta OAuthException 190 / 102 / 10 / 200-299)', kind: 'auth', stopped: 'auth' },
+  { when: 'a 403 that is neither auth nor rate on ONE post\'s read (YouTube commentsDisabled / forbidden / no reason; the per-video rule live in youTubeFailure, G 12-09): skip that post, the account run continues', kind: 'provider', stopped: 'skip_post' },
+  { when: 'a 403 that is neither auth nor rate on the ACCOUNT-level read (posts / channel listing)', kind: 'provider', stopped: 'provider' },
   { when: 'provider rate-limit codes: Google 403 reason rateLimitExceeded / userRateLimitExceeded / quotaExceeded / dailyLimitExceeded; Meta error code 4, 17, 32, 613 (on 400 or 403)', kind: 'rate_limited', stopped: 'rate_limited' },
   { when: '429', kind: 'rate_limited', stopped: 'rate_limited' },
   { when: '5xx', kind: 'provider', stopped: 'provider' },
@@ -251,7 +268,7 @@ export interface NativeBackoff {
 export type ScheduledSkipDecision = 'skip_scheduled' | 'read_native' | 'unknown';
 export type NativeSkipLookup = (input: {
   organizationId: string;
-  platform: CanonicalPlatform;
+  platform: NativePlatform;
   platformPostIds: string[];
   now: Date;
 }) => Promise<Map<string, ScheduledSkipDecision>>;

@@ -11,7 +11,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { nativeSourceFor, registeredNativePlatforms } from '../../services/engagement/nativeSources';
-import type { NativeEngagementSource, NativeAccount, RawComment } from '../../services/engagement/nativeSources/types';
+import type { NativeEngagementSource, NativeAccount, NativePlatform, RawComment } from '../../services/engagement/nativeSources/types';
 import {
   NATIVE_BACKOFF_KEY, NATIVE_BACKOFF_RATE_START_SECONDS, NATIVE_BACKOFF_RATE_MAX_SECONDS,
   NATIVE_SOURCE_ERROR_TABLE, YOUTUBE_QUOTA_REASON_TO_STOPPED,
@@ -39,8 +39,10 @@ const FORBIDDEN: Array<[string, RegExp]> = [
 describe('native source contract: the registry', () => {
   it('nothing is registered before its owner\'s source passes G', () => {
     expect(registeredNativePlatforms()).toEqual([]);
-    for (const p of ['facebook', 'instagram', 'youtube', 'threads', 'x', 'linkedin'] as const) {
-      expect(nativeSourceFor(p as any)).toBeNull();
+    // 'threads' is a NativePlatform (not in CANONICAL_PLATFORMS): typed without a cast since 2026-12-10.
+    const platforms: NativePlatform[] = ['facebook', 'instagram', 'youtube', 'threads', 'x', 'linkedin'];
+    for (const p of platforms) {
+      expect(nativeSourceFor(p)).toBeNull();
     }
   });
 });
@@ -124,6 +126,11 @@ describe('native source contract: the shapes compile and the skip rule can reuse
     expect(byKind('rate_limited')).toMatch(/613/);
     expect(byKind('rate_limited')).toMatch(/429/);
     expect(byKind('provider')).toMatch(/no answer/);
+    // YT-01 / G 12-09: one video with comments disabled skips that video; it never parks the channel until reconnect.
+    const disabled = NATIVE_SOURCE_ERROR_TABLE.find((r) => /commentsDisabled/.test(r.when))!;
+    expect([disabled.kind, disabled.stopped]).toEqual(['provider', 'skip_post']);
+    expect(byKind('auth')).toMatch(/insufficientPermissions/);
+    expect(byKind('auth')).not.toMatch(/commentsDisabled/);
     expect(NATIVE_SOURCE_ERROR_TABLE.some((r) => r.stopped === 'skip_post')).toBe(true);
   });
 
