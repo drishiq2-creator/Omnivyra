@@ -67,6 +67,17 @@ it('G-REL-1: the 060 refusal attestation_agreement_lapsed has a plain label (nev
   expect(screen.getByTestId(`allocation-row-${K2}`)).toHaveTextContent('0 today: suspended by your company');   // control
 });
 
+it('owner §7: attestation_newer_acceptance_live has a plain label naming the recovery (never the raw word)', async () => {
+  const K4 = 'acct_00000000000000000000aaa4';
+  mockApiFetch.mockResolvedValueOnce(json(200, { ...VIEW, accounts: [...VIEW.accounts,
+    { accountKey: K4, label: 'LinkedIn account ending 0004', state: 'verified', dailyAllocation: null, suspended: false, allowance: 0, usedToday: 0, refusal: 'attestation_newer_acceptance_live' }] }));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  const row = await screen.findByTestId(`allocation-row-${K4}`);
+  expect(row).toHaveTextContent('0 today: Seat attestation not counted: a newer acceptance of the Sales Navigator agreement is on record. Withdraw the current acceptance, accept the agreement again, then record the attestation again.');
+  expect(row).not.toHaveTextContent('attestation_newer_acceptance_live');
+});
+
 it('saving POSTs { companyId, memberId, dailyAllocation } and re-reads; an empty field resets to the policy default (null)', async () => {
   mockApiFetch.mockResolvedValueOnce(json(200, VIEW)).mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW))
     .mockResolvedValueOnce(json(200, { ok: true })).mockResolvedValueOnce(json(200, VIEW));

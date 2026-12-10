@@ -9,6 +9,8 @@ import {
 } from '../../services/salesNav/restrictionAck';
 
 const ctx = { organizationId: 'org-1', initiatedBy: 'user-1' };
+/** SN B1: recordSalesNavAck refuses a non-final notice; these cases record the repo text as if counsel-final (TEST ONLY). */
+const FINAL_ACK_NOTICE = { ...SALESNAV_RESTRICTION_ACK, status: 'final' };
 const CURRENT = { consent_version: SALESNAV_RESTRICTION_ACK.version, granted_by: 'user-1', granted_at: '2026-11-21T00:00:00Z' };
 const flagsOn = async () => ({ enabled: true, reason: 'on' }) as never;
 // CT ruling 2026-12-04: the gate also requires a FINAL notice; the repo's text is a placeholder, so the open fixture
@@ -104,15 +106,15 @@ describe('the acknowledgement store', () => {
     expect(ackCoversCurrentText(null)).toBe(false);
   });
 
-  it('records the shown text with version, hash, placeholder status, user, company, transport platform', async () => {
+  it('records the shown text with version, hash, wording status, user, company, transport platform (a FINAL notice)', async () => {
     const record = jest.fn(async () => ({}) as never);
     await recordSalesNavAck(ctx, {
       transport: 'unipile', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256,
-    }, { record, now: () => new Date('2026-11-21T10:00:00Z') });
+    }, { record, now: () => new Date('2026-11-21T10:00:00Z'), notice: FINAL_ACK_NOTICE });
     expect(record).toHaveBeenCalledWith(expect.objectContaining({
       organizationId: 'org-1', platform: 'salesnav:unipile', capability: 'salesnav_linkedin_restriction_ack',
       grantedBy: 'user-1', grantedAt: '2026-11-21T10:00:00.000Z', consentVersion: SALESNAV_RESTRICTION_ACK.version,
-      metadata: { text_sha256: SALESNAV_RESTRICTION_ACK.textSha256, wording_status: 'placeholder' },
+      metadata: { text_sha256: SALESNAV_RESTRICTION_ACK.textSha256, wording_status: 'final' },
     }));
   });
 
@@ -121,7 +123,7 @@ describe('the acknowledgement store', () => {
     ['a different text hash', { shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: 'f'.repeat(64) }],
   ])('refuses to record %s (stale_text) and writes nothing', async (_l, shown) => {
     const record = jest.fn();
-    await expect(recordSalesNavAck(ctx, { transport: 'unipile', ...shown }, { record: record as never }))
+    await expect(recordSalesNavAck(ctx, { transport: 'unipile', ...shown }, { record: record as never, notice: FINAL_ACK_NOTICE }))
       .rejects.toEqual(new SalesNavAckRefused('stale_text'));
     expect(record).not.toHaveBeenCalled();
   });
@@ -136,6 +138,6 @@ describe('the acknowledgement store', () => {
     const record = async () => { throw new Error('insert failed'); };
     await expect(recordSalesNavAck(ctx, {
       transport: 'unipile', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256,
-    }, { record: record as never })).rejects.toEqual(new SalesNavAckRefused('write_failed'));
+    }, { record: record as never, notice: FINAL_ACK_NOTICE })).rejects.toEqual(new SalesNavAckRefused('write_failed'));
   });
 });

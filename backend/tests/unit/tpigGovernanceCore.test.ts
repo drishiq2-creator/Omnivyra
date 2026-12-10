@@ -128,8 +128,13 @@ describe('central decision (pure)', () => {
   });
   it('missing acceptance -> required', () => expect(d([])).toMatchObject({ allowed: false, state: 'required' }));
   it('unreadable ledger -> unreadable', () => expect(d(LEDGER_UNREADABLE)).toMatchObject({ allowed: false, state: 'unreadable' }));
-  it('withdrawn newest row -> withdrawn (an OLDER unrevoked row does not revive it)', () => {
-    expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: '55555555-5555-4555-8555-555555555555' })])).toMatchObject({ allowed: false, state: 'withdrawn' });
+  it('withdrawn newest row -> withdrawn (an OLDER unrevoked row of ANOTHER version or text does not revive it)', () => {
+    const OLDER = '55555555-5555-4555-8555-555555555555';
+    expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: OLDER }, { text_sha256: 'f'.repeat(64) })])).toMatchObject({ allowed: false, state: 'withdrawn' });
+    expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: OLDER, consent_version: 'v0' })])).toMatchObject({ allowed: false, state: 'withdrawn' });
+    // Owner option (i), 2026-12-08 (CHANGED from "an older unrevoked row does not revive it"): an older LIVE row at the
+    // CURRENT version AND text is itself a current acceptance (the DB index key of 20270316000100), so it stays current.
+    expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: OLDER })])).toMatchObject({ allowed: true, state: 'current', consentRecordId: OLDER });
   });
   it('draft agreement -> draft_agreement, even with a current-looking acceptance', () => {
     expect(decideFromRows({ agreement: parseAgreement(approved({ status: 'draft' }) as never), providerKey: 'social:linkedin', rows: [row()], now: NOW }))
@@ -245,7 +250,7 @@ describe('acceptance (D-2)', () => {
 
   it('CONTROL: a Company Admin with the declaration records ONE atomic acceptance with every D-2 field', async () => {
     const record = jest.fn(async () => ok);
-    const r = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, record, now: () => NOW });
+    const r = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, readRows: async () => [], record, now: () => NOW });
     expect(r).toMatchObject({ ...ok, agreementId: 'provider-social-linkedin', agreementVersion: 'v1' });
     const p = (record.mock.calls[0] as unknown as [Record<string, unknown>])[0];
     expect(p).toMatchObject({
@@ -270,7 +275,7 @@ describe('acceptance (D-2)', () => {
     ['bad key', { idempotencyKey: 'x' }, {}, 'invalid_idempotency_key'],
   ])('refuses: %s', async (_n, over, depsOver, code) => {
     const record = jest.fn(async () => ok);
-    const e = await acceptIntegrationAgreement({ ...base, ...(over as object) } as never, { catalogue: c, isAdmin: async () => true, record, ...(depsOver as object) }).catch((x) => x);
+    const e = await acceptIntegrationAgreement({ ...base, ...(over as object) } as never, { catalogue: c, isAdmin: async () => true, readRows: async () => [], record, ...(depsOver as object) }).catch((x) => x);
     expect(e).toBeInstanceOf(TpigAcceptRefused);
     expect(e.code).toBe(code);
     expect(record).not.toHaveBeenCalled();
@@ -278,13 +283,13 @@ describe('acceptance (D-2)', () => {
 
   it('a DRAFT agreement can never be accepted (repository catalogue)', async () => {
     const draft = loadAgreementCatalogue().agreements.get('provider-social-linkedin')!;
-    const e = await acceptIntegrationAgreement({ ...base, shownVersion: draft.version, shownTextSha256: draft.textSha256 }, { isAdmin: async () => true, record: jest.fn() }).catch((x) => x);
+    const e = await acceptIntegrationAgreement({ ...base, shownVersion: draft.version, shownTextSha256: draft.textSha256 }, { isAdmin: async () => true, readRows: async () => [], record: jest.fn() }).catch((x) => x);
     expect(e.code).toBe('agreement_not_approved');
   });
 
   it('the database role re-check refusal surfaces as not_company_admin', async () => {
     const { TpigLedgerWriteFailed } = jest.requireActual('../../services/tpig/integrationAgreementLedger');
-    const e = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, record: async () => { throw new TpigLedgerWriteFailed('not_company_admin'); } }).catch((x) => x);
+    const e = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, readRows: async () => [], record: async () => { throw new TpigLedgerWriteFailed('not_company_admin'); } }).catch((x) => x);
     expect(e.code).toBe('not_company_admin');
   });
 
@@ -292,7 +297,7 @@ describe('acceptance (D-2)', () => {
     const order: string[] = [];
     const record = jest.fn(async () => { order.push('commit'); return ok; });
     const r = await acceptIntegrationAgreement(base, {
-      catalogue: c, isAdmin: async () => true, record,
+      catalogue: c, isAdmin: async () => true, readRows: async () => [], record,
       afterCommit: [{ name: 'document', run: async () => { order.push('document'); throw new Error('render down'); } }, { name: 'email', run: async () => { order.push('email'); } }],
     });
     expect(order).toEqual(['commit', 'document', 'email']);
@@ -302,7 +307,7 @@ describe('acceptance (D-2)', () => {
 
   it('no hook runs when the commit fails (no email for an unrecorded acceptance)', async () => {
     const hook = jest.fn();
-    const e = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, record: async () => { throw new Error('db'); }, afterCommit: [{ name: 'email', run: hook }] }).catch((x) => x);
+    const e = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, readRows: async () => [], record: async () => { throw new Error('db'); }, afterCommit: [{ name: 'email', run: hook }] }).catch((x) => x);
     expect(e.code).toBe('write_failed');
     expect(hook).not.toHaveBeenCalled();
   });
@@ -312,18 +317,18 @@ describe('acceptance (D-2)', () => {
     const gen = { ...base, kind: 'general' as const, providerKey: undefined, shownVersion: 'g1', shownTextSha256: g.textSha256 };
     it('CONTROL: every configured platform declared -> recorded with the declarations', async () => {
       const record = jest.fn(async () => ok);
-      await acceptIntegrationAgreement({ ...gen, declarations: { linkedin: 'connect_now', x: 'not_intended' } }, { catalogue: c, isAdmin: async () => true, record });
+      await acceptIntegrationAgreement({ ...gen, declarations: { linkedin: 'connect_now', x: 'not_intended' } }, { catalogue: c, isAdmin: async () => true, readRows: async () => [], record });
       expect((record.mock.calls[0] as unknown as [Record<string, unknown>])[0]).toMatchObject({ agreement_kind: 'general', platform: 'tpig', declarations: { linkedin: 'connect_now', x: 'not_intended' } });
     });
     it('a missing, invalid or extra declaration refuses', async () => {
       for (const d of [{ linkedin: 'connect_now' }, { linkedin: 'connect_now', x: 'maybe' }, { linkedin: 'connect_now', x: 'connect_later', myspace: 'connect_now' }]) {
-        const e = await acceptIntegrationAgreement({ ...gen, declarations: d }, { catalogue: c, isAdmin: async () => true, record: jest.fn() }).catch((x) => x);
+        const e = await acceptIntegrationAgreement({ ...gen, declarations: d }, { catalogue: c, isAdmin: async () => true, readRows: async () => [], record: jest.fn() }).catch((x) => x);
         expect(e.code).toBe('declarations_incomplete');
       }
     });
     it('D-1 unresolved (no selection): refused, nothing completed against an invented list', async () => {
       const c0 = cat([approved(), generalApproved()]);
-      const e = await acceptIntegrationAgreement({ ...gen, declarations: {} }, { catalogue: c0, isAdmin: async () => true, record: jest.fn() }).catch((x) => x);
+      const e = await acceptIntegrationAgreement({ ...gen, declarations: {} }, { catalogue: c0, isAdmin: async () => true, readRows: async () => [], record: jest.fn() }).catch((x) => x);
       expect(e.code).toBe('platform_selection_unresolved');
     });
   });

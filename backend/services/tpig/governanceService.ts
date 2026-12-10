@@ -18,8 +18,8 @@ import {
   resolveProvider, resolveProviderForEntryPoint, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
-  LEDGER_UNREADABLE, type LedgerUnreadable, readTpigRows, TPIG_GENERAL_CAPABILITY, TPIG_PROVIDER_CAPABILITY,
-  type TpigLedgerRow,
+  LEDGER_UNREADABLE, type LedgerUnreadable, readCurrentPairRows, readTpigRows, TPIG_GENERAL_CAPABILITY, TPIG_PROVIDER_CAPABILITY,
+  TPIG_ROW_WINDOW, type TpigCapability, type TpigLedgerRow,
 } from './integrationAgreementLedger';
 import { transitionGrace, type TransitionContext } from './transitionPolicy';
 
@@ -59,6 +59,45 @@ function decision(state: TpigState, base: Partial<TpigDecision> = {}): TpigDecis
 }
 
 /**
+ * THE "current acceptance" rule (owner option (i), 2026-12-08) - the ONE place it is written; decideFromRows, the
+ * acceptance pre-check (acceptanceService) and the history view all use it. An acceptance is current when ANY LIVE row
+ * (revoked_at null) is an approved acceptance of THIS agreement whose (consent_version, metadata.text_sha256) equals the
+ * catalogue's CURRENT (version, textSha256) - the same key as the database index uq_consent_tpig_live_version
+ * (20270316000100), not only the newest row. A withdrawn row never matches. Rows newest first: the newest match wins.
+ */
+export function findCurrentAcceptance(
+  agreement: Pick<AgreementVersion, 'agreementId' | 'version' | 'textSha256'>, rows: readonly TpigLedgerRow[],
+): TpigLedgerRow | null {
+  for (const r of rows) {
+    if (!r || r.revoked_at) continue;
+    const m = meta(r);
+    if (r.consent_version === agreement.version && m.text_sha256 === agreement.textSha256
+        && m.agreement_status === 'approved' && m.agreement_id === agreement.agreementId) return r;
+  }
+  return null;
+}
+
+/**
+ * The rows a decision (or the acceptance pre-check) is made from: the newest-row window, plus - ONLY when the window
+ * is full (TPIG_ROW_WINDOW rows, so it may not hold every row) and holds no current acceptance - the bounded read of
+ * exactly the current (version, text) pair, appended after the window (older than every window row, so the newest-row
+ * states are unchanged). Either read unreadable -> LEDGER_UNREADABLE (fail closed; never "not current").
+ */
+export async function readRowsForDecision(
+  organizationId: string, capability: TpigCapability, platform: string,
+  agreement: Pick<AgreementVersion, 'agreementId' | 'version' | 'textSha256'>,
+  deps: { read?: typeof readTpigRows; readPair?: typeof readCurrentPairRows } = {},
+): Promise<TpigLedgerRow[] | LedgerUnreadable> {
+  const rows = await (deps.read ?? readTpigRows)(organizationId, capability, platform);
+  if (rows === LEDGER_UNREADABLE || !Array.isArray(rows)) return LEDGER_UNREADABLE;
+  if (rows.length < TPIG_ROW_WINDOW || findCurrentAcceptance(agreement, rows)) return rows;
+  const pair = await (deps.readPair ?? readCurrentPairRows)(organizationId, capability, platform, agreement.version, agreement.textSha256);
+  if (pair === LEDGER_UNREADABLE || !Array.isArray(pair)) return LEDGER_UNREADABLE;
+  const seen = new Set(rows.map((r) => r?.id));
+  return [...rows, ...pair.filter((r) => r && !seen.has(r.id))];
+}
+
+/**
  * PURE: the decision for one agreement given the ledger rows (newest first, withdrawn included).
  * `requestedScopes` = the scopes/functionality the entry point is about to establish (empty = the agreement's own).
  */
@@ -82,6 +121,19 @@ export function decideFromRows(input: {
     return g ? decision('transition_grace', { ...base, graceEndsAt: g.endsAt }) : null;
   };
 
+  // Option (i): a live acceptance of the CURRENT (version, text) is current, whichever row is newest.
+  const live = findCurrentAcceptance(a, input.rows);
+  if (live) {
+    const liveAccepted = { ...base, acceptedVersion: live.consent_version, consentRecordId: live.id, acceptedAt: live.granted_at };
+    const haveLive = new Set(scopesOf(live));
+    const missingLive = (input.requestedScopes ?? []).filter((s) => !haveLive.has(s));
+    if (missingLive.length > 0) return decision('scope_not_accepted', { ...liveAccepted, missingScopes: missingLive });
+    return decision('current', liveAccepted);
+  }
+
+  // No live row matches the current pair: every other state (withdrawn / required / superseded /
+  // current_immaterial_update / text_changed / transition grace / scope) is decided from the NEWEST row exactly as
+  // before option (i).
   const newest = input.rows[0];
   if (!newest) return grace() ?? decision('required', base);
   const accepted = { ...base, acceptedVersion: newest.consent_version, consentRecordId: newest.id, acceptedAt: newest.granted_at };
@@ -93,7 +145,8 @@ export function decideFromRows(input: {
 
   let state: TpigState;
   if (newest.consent_version === a.version) {
-    state = m.text_sha256 === a.textSha256 ? 'current' : 'text_changed';
+    // Same version, live, approved, this agreement: had the text matched, findCurrentAcceptance would have returned it.
+    state = 'text_changed';
   } else {
     // A NEWER version than the one accepted: material -> renewed acceptance (grace only if the owner configured
     // one and the provider allows it); immaterial -> the earlier acceptance stays current.
@@ -124,6 +177,8 @@ export interface DecideRequest {
 export interface GovernanceDeps {
   catalogue?: AgreementCatalogue;
   read?: typeof readTpigRows;
+  /** The bounded current-pair read (default readCurrentPairRows). Tests only. */
+  readPair?: typeof readCurrentPairRows;
   now?: () => Date;
 }
 
@@ -149,7 +204,7 @@ export async function decideIntegrationAgreement(req: DecideRequest, deps: Gover
       return decision('agreement_unavailable', { providerKey: p.key, agreementId: p.agreementId });
     }
     if (a.status !== 'approved') return decideFromRows({ agreement: a, providerKey: p.key, rows: [], now: new Date(0) });
-    const rows = await (deps.read ?? readTpigRows)(req.organizationId, TPIG_PROVIDER_CAPABILITY, tpigProviderPlatform(p.key));
+    const rows = await readRowsForDecision(req.organizationId, TPIG_PROVIDER_CAPABILITY, tpigProviderPlatform(p.key), a, deps);
     const transition = req.transition && !p.immediateSuspension ? { ...req.transition, policy: req.transition.policy ?? c.transition } : null;
     return decideFromRows({
       agreement: a, providerKey: p.key, rows, requestedScopes: req.requestedScopes, transition,
@@ -168,7 +223,7 @@ export async function decideGeneralAcknowledgement(organizationId: unknown, deps
     const a = resolveAgreement(c, c.generalAgreementId);
     if (!a || a.kind !== 'general') return decision('agreement_unavailable', { agreementId: c.generalAgreementId });
     if (a.status !== 'approved') return decideFromRows({ agreement: a, providerKey: null, rows: [], now: new Date(0) });
-    const rows = await (deps.read ?? readTpigRows)(organizationId, TPIG_GENERAL_CAPABILITY, TPIG_GENERAL_PLATFORM);
+    const rows = await readRowsForDecision(organizationId, TPIG_GENERAL_CAPABILITY, TPIG_GENERAL_PLATFORM, a, deps);
     return decideFromRows({ agreement: a, providerKey: null, rows, now: (deps.now ?? (() => new Date()))() });
   } catch {
     return decision('unreadable');

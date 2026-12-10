@@ -3,6 +3,7 @@
  * rules, each with a control. Synthetic identities only (no LinkedIn data; the member ids are made-up canonical
  * shapes). Nothing reads .env; no network.
  */
+import { fixturePort } from '../helpers/tpigCurrencyFixturePort';
 import {
   accountRefusal, AUTHORISED_SUBSCRIPTION_MECHANISMS, evaluateRequestReadiness, normaliseSubscription, toAccountReadinessSignal,
   type SalesNavEligibilitySignals, type SubscriptionSignal,
@@ -339,5 +340,49 @@ describe("C-1 (G): the gate evaluates the RUN's member, never only the user's CU
   });
   it('checkAccountEligibility answers the RUN member id it evaluated (never dropped)', async () => {
     expect(await checkAccountEligibility(ORG, USER, deps(M2), M2)).toMatchObject({ eligible: true, memberId: M2 });
+  });
+});
+
+// Owner brief §7 (2026-12-08): the readiness read shows an allowance only after the SAME seat / agreement currency
+// check the run gate applies - it reuses the adapter answer it already reads (allowanceDisplay.allowanceAfterCurrency).
+describe('owner §7: the readiness read applies the seat / agreement currency check to the allowance', () => {
+  const FF = 'forward_flow_A_stamped_then_B_accepted_A_live';
+  const base = (subscription: unknown): EligibilityReadDeps => ({
+    env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true' }, now: () => NOW, table: quotaDb(40).table,
+    membership: async () => 'active', oauth: async () => 'connected', agreement: async () => 'accepted',
+    gate: async () => ({ allowed: true, reason: 'cleared' }),
+    binding: { path: 'salesnav_member_bindings', memberFor: async () => M1, boundInCompany: async () => true, bind: async () => ({}) as never },
+    chrome: async () => 'ready', managed: async () => 'login_disabled',
+    subscription: subscription as never, store: { rpc: statusRpc() },
+  });
+  it('forward flow (A stamped, B accepted): allowance 0 with refusal attestation_agreement_lapsed (red before: 150)', async () => {
+    const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base(fixturePort(FF)));
+    expect(v.allowance).toMatchObject({ dailyLimit: 0, remaining: 0, refusal: 'attestation_agreement_lapsed' });
+    expect(v.readiness.canSubmit).toBe(false);
+  });
+  it('CONTROL: current -> the database allowance (150, 110 left)', async () => {
+    const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base(fixturePort(FF, { catalogue: 'A' })));
+    expect(v.allowance).toMatchObject({ dailyLimit: 150, remaining: 110, refusal: null });
+  });
+});
+
+describe('owner §7: the readiness read names the SQL-side lapse the app does not see (revert loop)', () => {
+  const RL = 'revert_loop_live_A_live_B_catalogue_A';
+  const base = (subscription: unknown): EligibilityReadDeps => ({
+    env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true' }, now: () => NOW, table: quotaDb(0).table,
+    membership: async () => 'active', oauth: async () => 'connected', agreement: async () => 'accepted',
+    gate: async () => ({ allowed: true, reason: 'cleared' }),
+    binding: { path: 'salesnav_member_bindings', memberFor: async () => M1, boundInCompany: async () => true, bind: async () => ({}) as never },
+    chrome: async () => 'ready', managed: async () => 'login_disabled',
+    subscription: subscription as never, store: { rpc: statusRpc({ member_allowance: 0, member_consumed: 0, refusal: 'attestation_agreement_lapsed' }) },
+  });
+  it('Node current, SQL lapsed: allowance 0 with refusal attestation_newer_acceptance_live; submit closed', async () => {
+    const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base(fixturePort(RL)));
+    expect(v.allowance).toMatchObject({ dailyLimit: 0, remaining: 0, refusal: 'attestation_newer_acceptance_live' });
+    expect(v.readiness.canSubmit).toBe(false);
+  });
+  it('CONTROL: Node lapsed too -> attestation_agreement_lapsed', async () => {
+    const v = await readSalesNavEligibility({ organizationId: ORG, userId: USER }, base(fixturePort('forward_flow_A_stamped_then_B_accepted_A_live')));
+    expect(v.allowance).toMatchObject({ dailyLimit: 0, refusal: 'attestation_agreement_lapsed' });
   });
 });

@@ -305,6 +305,9 @@ describe('integration 2026-12-04: the URL field is always usable; submit is disa
     ['company_not_entitled', 'no Sales Navigator entitlement', "Ask your Omnivyra Super Admin to set your company's Sales Navigator entitlement.", 'Omnivyra'],
     ['account_suspended', 'suspended this account', 'Ask your company administrator to resume it.', 'Your company administrator'],
     ['eligibility_expired', 'seat record for this account has expired', 'renew your Sales Navigator seat record', 'Omnivyra'],
+    // owner brief §7 / coordinator 2026-12-08: the database's newest-row rule lapses an attestation the app still honours
+    ['attestation_newer_acceptance_live', 'a newer acceptance of that agreement is also on record',
+      'withdraw the current acceptance, accept the Sales Navigator agreement again and then record the seat attestation again', 'Your company administrator'],
   ])("C's refusal %s is shown instead of an allowance, with next step and who acts", (refusal, why, next, who) => {
     renderForm(closedEligibility(['allowance_refused'], {}) && { ...closedEligibility(['allowance_refused']), allowance: { dailyLimit: 0, usedToday: 0, remaining: 0, companyCap: 0, companyRemaining: 0, refusal } });
     const a = screen.getByTestId('request-allowance');

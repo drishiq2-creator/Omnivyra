@@ -4,6 +4,7 @@
  * reservation (consume-on-reserve, idempotent per page, cb's double-spend case), /pages ingesting at most the grant
  * and never without a reservation, the closed outcome mapping (a9 v0.2) and the member / reader-version refusals.
  */
+import { fixturePort } from '../helpers/tpigCurrencyFixturePort';
 import {
   bindHandler, cancelRunExtensionHandler, closeHandler, nextHandler, openRunHandler, pagesHandler, pauseHandler,
   statusHandler, type SalesNavExtensionDeps,
@@ -63,6 +64,9 @@ function env(opts: { granted?: number; gate?: boolean } = {}) {
     governance: TPIG_PASS_THROUGH as never,
     // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
     legalCleared: () => true,
+    // SN B1: /bind is Company Admin (or invitation) only; these tests bind as the company's admin (the gate itself is
+    // salesNavBindRoleGate.test.ts)
+    companyRole: async () => 'COMPANY_ADMIN',
     store: { table: db.table, rpc, now: () => NOW },
     screen: screen as never,
     ingest: ingest as never,
@@ -643,5 +647,53 @@ describe('findRecentlyClosedRun: a failed read is "unreadable", never null', () 
     const failing = { table: (n: string) => fakeDb({ failTable: n }).table(n), now: () => NOW };
     expect(await findRecentlyClosedRun(ORG, M1, failing)).toBe('unreadable');
     expect(await findRecentlyClosedRun(ORG, M1, { table: fakeDb().table, now: () => NOW })).toBeNull();
+  });
+});
+
+// Owner brief §7 (2026-12-08): a prerequisite is green only when actually satisfied - /status shows an allowance only
+// after the SAME seat / agreement currency check the run gate applies (allowanceDisplay.allowanceForDisplay).
+describe('owner §7: /status applies the seat / agreement currency check before showing an allowance', () => {
+  const FF = 'forward_flow_A_stamped_then_B_accepted_A_live';
+  async function statusWith(subscription: unknown) {
+    const e = env();
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: e.db.table, now: () => NOW });
+    const { req, res } = call({});
+    await statusHandler(req, res, { ...e.deps, subscription } as never);
+    return res._json;
+  }
+  it('forward flow (A stamped, B accepted): cap 0, remaining 0, allowance_refusal attestation_agreement_lapsed - never the database 150', async () => {
+    expect(await statusWith(fixturePort(FF))).toMatchObject({ bound: true, cap: 0, remaining_today: 0, member_remaining_today: 0, allowance_refusal: 'attestation_agreement_lapsed' });
+  });
+  it('CONTROL: the stamped acceptance is the current one -> the real allowance (150), no refusal', async () => {
+    const j = await statusWith(fixturePort(FF, { catalogue: 'A' }));
+    expect(j).toMatchObject({ cap: 150, remaining_today: 150 });
+    expect(j.allowance_refusal).toBeUndefined();
+  });
+  it('the currency check cannot answer -> every allowance figure null (never a figure the gate might refuse)', async () => {
+    expect(await statusWith({ readMemberSubscriptionEligibility: async () => { throw new Error('down'); } }))
+      .toMatchObject({ cap: null, remaining_today: null, company_cap: null });
+  });
+});
+
+// Coordinator 2026-12-08 (060 kept as applied): the database's "newest row" rule can lapse an attestation the app
+// still honours (the revert loop). The display names it, with the recovery: never 'agreement must be accepted again'.
+describe('owner §7: /status names the SQL-side lapse the app does not see (revert loop)', () => {
+  const RL = 'revert_loop_live_A_live_B_catalogue_A';
+  const lapsedRpc = (e: ReturnType<typeof env>) => (async (fn: string, a: any) => (fn === 'salesnav_allowance_status'
+    ? { data: [{ eligibility_category: 'sales_navigator', member_allowance: 0, member_consumed: 0, member_remaining: 0,
+        company_allowance: 150, company_consumed: 0, company_remaining: 150, refusal: 'attestation_agreement_lapsed' }], error: null, status: 200 }
+    : e.rpc(fn, a))) as never;
+  async function statusWith(subscription: unknown) {
+    const e = env();
+    await bindSalesNavMember({ organizationId: ORG, initiatedBy: USER }, 'extension', M1, { table: e.db.table, now: () => NOW });
+    const { req, res } = call({});
+    await statusHandler(req, res, { ...e.deps, store: { ...e.deps.store, rpc: lapsedRpc(e) }, subscription } as never);
+    return res._json;
+  }
+  it('Node current (stamped A), SQL lapsed (B is newer): cap 0 + allowance_refusal attestation_newer_acceptance_live', async () => {
+    expect(await statusWith(fixturePort(RL))).toMatchObject({ cap: 0, remaining_today: 0, allowance_refusal: 'attestation_newer_acceptance_live' });
+  });
+  it('CONTROL: Node lapsed too (forward flow) -> the agreement word stays attestation_agreement_lapsed', async () => {
+    expect(await statusWith(fixturePort('forward_flow_A_stamped_then_B_accepted_A_live'))).toMatchObject({ cap: 0, allowance_refusal: 'attestation_agreement_lapsed' });
   });
 });

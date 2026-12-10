@@ -23,8 +23,10 @@ import {
   tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
-  type RecordAcceptanceResult, recordTpigAcceptance, TpigLedgerWriteFailed, withdrawTpigAcceptance,
+  LEDGER_UNREADABLE, readCurrentPairRows, readTpigRows, type RecordAcceptanceResult, recordTpigAcceptance, TPIG_GENERAL_CAPABILITY,
+  TPIG_PROVIDER_CAPABILITY, TpigLedgerWriteFailed, withdrawTpigAcceptance,
 } from './integrationAgreementLedger';
+import { findCurrentAcceptance, readRowsForDecision } from './governanceService';
 import { ACK_UNREADABLE, isTenantCompanyAdmin } from '../compliance/tenantDataAck';
 import { ownedDbTable } from '../../db/writeOwner';
 
@@ -37,7 +39,11 @@ export type AcceptRefusal =
   | 'invalid_idempotency_key' | 'platform_selection_unresolved' | 'declarations_incomplete' | 'scope_not_covered'
   | 'membership_unknown' | 'not_company_admin' | 'idempotency_conflict' | 'write_failed'
   /** Round 32: the registered text is a placeholder / draft stand-in (isPlaceholderAgreement), never agreement wording. */
-  | 'agreement_placeholder';
+  | 'agreement_placeholder'
+  /** SN B1: the company already holds a CURRENT, non-withdrawn acceptance of this exact version (governanceService rule). */
+  | 'already_accepted_current_version'
+  /** SN B1: the company's acceptance ledger could not be read, so "already accepted?" is unknown (fail closed). */
+  | 'acceptance_state_unreadable';
 
 export class TpigAcceptRefused extends Error {
   constructor(readonly code: AcceptRefusal) { super(`tpig acceptance refused: ${code}`); this.name = 'TpigAcceptRefused'; }
@@ -81,6 +87,10 @@ export interface AcceptDeps {
   catalogue?: AgreementCatalogue;
   isAdmin?: typeof isTenantCompanyAdmin;
   record?: typeof recordTpigAcceptance;
+  /** SN B1: the company's acceptance rows for the agreement's ledger platform (default: readTpigRows). Tests only. */
+  readRows?: typeof readTpigRows;
+  /** The bounded current-pair read (default readCurrentPairRows), consulted when the window is full. Tests only. */
+  readPair?: typeof readCurrentPairRows;
   now?: () => Date;
   /** Post-commit hooks (documents, notifications, request resolution). Each failure is reported, never thrown. */
   afterCommit?: ReadonlyArray<{ name: string; run: (ctx: PostCommitContext) => Promise<unknown> }>;
@@ -147,16 +157,37 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   if (admin === ACK_UNREADABLE || (admin !== true && admin !== false)) throw new TpigAcceptRefused('membership_unknown');
   if (!admin) throw new TpigAcceptRefused('not_company_admin');
 
-  const acceptedAt = (deps.now ?? (() => new Date()))().toISOString();
+  const now = (deps.now ?? (() => new Date()))();
+  const acceptedAt = now.toISOString();
   const declaration = authorityDeclaration(legal);
   const idem = `${input.userId}:${input.idempotencyKey}`;
+  const platform = input.kind === 'general' ? TPIG_GENERAL_PLATFORM : tpigProviderPlatform(providerKey as string);
+
+  // SN B1 (once per version): a company that already holds a CURRENT, non-withdrawn acceptance of THIS exact version
+  // is not asked to accept it again - a new key is refused. "Current" is THE shared rule (governanceService
+  // findCurrentAcceptance, option (i): ANY live approved acceptance of this agreement at the current version and text,
+  // the same key as the DB index of 20270316000100; a withdrawn row never counts). The SAME key is
+  // left to the database, which replays the stored acceptance exactly as before. Unreadable -> refused (fail closed).
+  // The window + (when full) the bounded current-pair read, so an acceptance older than the window is still seen.
+  const rows = await readRowsForDecision(
+    input.organizationId, input.kind === 'general' ? TPIG_GENERAL_CAPABILITY : TPIG_PROVIDER_CAPABILITY, platform, a,
+    { read: deps.readRows, readPair: deps.readPair },
+  );
+  if (rows === LEDGER_UNREADABLE || !Array.isArray(rows)) throw new TpigAcceptRefused('acceptance_state_unreadable');
+  const sameKey = rows.some((r) => {
+    const m = r?.metadata;
+    return !!m && typeof m === 'object' && (m as Record<string, unknown>).idempotency_key === idem;
+  });
+  if (!sameKey && findCurrentAcceptance(a, rows) !== null) {
+    throw new TpigAcceptRefused('already_accepted_current_version');
+  }
   let result: RecordAcceptanceResult;
   try {
     result = await (deps.record ?? recordTpigAcceptance)({
       organization_id: input.organizationId,
       accepted_by: input.userId,
       agreement_kind: input.kind,
-      platform: input.kind === 'general' ? TPIG_GENERAL_PLATFORM : tpigProviderPlatform(providerKey as string),
+      platform,
       provider_key: providerKey,
       integration_name: integrationName,
       provider_display_name: providerDisplayName,
@@ -184,6 +215,8 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   } catch (e) {
     if (e instanceof TpigLedgerWriteFailed && e.reason === 'not_company_admin') throw new TpigAcceptRefused('not_company_admin');
     if (e instanceof TpigLedgerWriteFailed && e.reason === 'idempotency_conflict') throw new TpigAcceptRefused('idempotency_conflict');
+    // 20270316000100: a concurrent request recorded this version and text first (DB TP410) - the same refusal as above.
+    if (e instanceof TpigLedgerWriteFailed && e.reason === 'already_accepted_current_version') throw new TpigAcceptRefused('already_accepted_current_version');
     throw new TpigAcceptRefused('write_failed');
   }
 
