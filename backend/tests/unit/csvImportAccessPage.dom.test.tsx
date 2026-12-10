@@ -6,10 +6,17 @@
  *   - Suspend needs a reason; Clear is a separate, explicitly confirmed action;
  *   - a failed audit is shown as a warning, never as a clean success;
  *   - the Super Admin Engagement tab links to the page, next to Sales Navigator.
+ * #A2 G (2026-12-10):
+ *   - B2: the action always targets the company shown; typing a new id drops the loaded state, a late answer for an
+ *     earlier id is ignored, and the panel names the company it acts on;
+ *   - B1: a change whose answer is not a 2xx (or never arrives) may have been applied: the state is dropped, no action
+ *     is offered, and a Load is required (the old "keeps the previous state" test defended the bug);
+ *   - N1: a row with a rollout restriction is "Enabled with restrictions", never "Enabled";
+ *   - N2: the effective gate answer is shown beside the stored setting.
  */
 import React from 'react';
 import '@testing-library/jest-dom';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 
 const apiFetch = jest.fn();
 jest.mock('../../../lib/apiFetch', () => ({ apiFetch: (...a: unknown[]) => apiFetch(...a) }));
@@ -19,6 +26,7 @@ import CsvImportAccessPage from '../../../pages/super-admin/csv-import-access';
 import CommunityAiTab from '../../../components/super-admin/tabs/CommunityAiTab';
 
 const CO = '11111111-1111-4111-8111-111111111111';
+const OTHER = '22222222-2222-4222-8222-222222222222';
 const reply = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
 async function loadCompany(getBody: unknown, status = 200) {
@@ -94,13 +102,75 @@ describe('CSV import access page', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(/audit record could not be written/i);
   });
 
-  it('a failed change shows the server error and keeps the previous state; no false success', async () => {
+  it.each([
+    ['a 500 CHANGE_UNCONFIRMED', () => apiFetch.mockResolvedValueOnce(reply(500, { error: 'CHANGE_UNCONFIRMED', message: 'The change may have been applied; reload before acting.' }))],
+    ['a 409 STATE_CHANGED', () => apiFetch.mockResolvedValueOnce(reply(409, { error: 'STATE_CHANGED', message: 'This setting was changed by someone else. Reload before acting.' }))],
+    ['a network error', () => apiFetch.mockRejectedValueOnce(new Error('offline'))],
+  ])('after %s the old state is dropped, no action is offered, and a Load is required (no false success)', async (_l, arrange) => {
     await loadCompany({ companyId: CO, access: { state: 'not_set' } });
     await screen.findByText(/^Not set$/);
-    apiFetch.mockResolvedValueOnce(reply(500, { error: 'WRITE_FAILED', message: 'The change could not be saved.' }));
+    arrange();
     fireEvent.click(screen.getByRole('button', { name: /^grant$/i }));
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/could not be saved/i));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/reload|load the company again/i));
+    expect(screen.queryByText(/^Not set$/)).toBeNull();
+    expect(screen.queryByText(/^Enabled$/)).toBeNull();
+    for (const name of [/^grant$/i, /^suspend$/i, /^clear$/i]) expect(screen.queryByRole('button', { name })).toBeNull();
+    // A fresh Load brings the actions back.
+    apiFetch.mockResolvedValueOnce(reply(200, { companyId: CO, access: { state: 'enabled', note: null, changedBy: null, changedAt: null } }));
+    fireEvent.click(screen.getByRole('button', { name: /^load$/i }));
+    expect(await screen.findByText(/^Enabled$/)).toBeInTheDocument();
+  });
+
+  it('B2: typing a different company id drops the loaded state; nothing can act on the old company', async () => {
+    await loadCompany({ companyId: CO, access: { state: 'enabled', note: null, changedBy: null, changedAt: null } });
+    await screen.findByText(/^Enabled$/);
+    fireEvent.change(screen.getByLabelText(/company id/i), { target: { value: OTHER } });
+    expect(screen.queryByText(/^Enabled$/)).toBeNull();
+    for (const name of [/^grant$/i, /^suspend$/i, /^clear$/i]) expect(screen.queryByRole('button', { name })).toBeNull();
+    expect(apiFetch).toHaveBeenCalledTimes(1); // nothing was posted
+  });
+
+  it('B2: a late answer for an earlier id is ignored; the panel names the company it acts on', async () => {
+    let releaseA: (v: unknown) => void = () => {};
+    apiFetch.mockImplementationOnce(() => new Promise((r) => { releaseA = r; }));
+    apiFetch.mockResolvedValueOnce(reply(200, { companyId: OTHER, companyName: 'Other Co', access: { state: 'not_set' } }));
+    render(<CsvImportAccessPage />);
+    const input = screen.getByLabelText(/company id/i);
+    fireEvent.change(input, { target: { value: CO } });
+    fireEvent.click(screen.getByRole('button', { name: /^load$/i }));
+    fireEvent.change(input, { target: { value: OTHER } });
+    fireEvent.click(screen.getByRole('button', { name: /^load$/i }));
+    await screen.findByText(/^Not set$/);
+    await act(async () => { releaseA(reply(200, { companyId: CO, companyName: 'First Co', access: { state: 'enabled', note: null, changedBy: null, changedAt: null } })); });
     expect(screen.getByText(/^Not set$/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Enabled$/)).toBeNull();
+    const panel = screen.getByTestId('access-panel');
+    expect(panel).toHaveTextContent(OTHER);
+    expect(panel).toHaveTextContent('Other Co');
+    expect(panel).not.toHaveTextContent(CO);
+    // The action posts the company shown.
+    apiFetch.mockResolvedValueOnce(reply(200, { ok: true, companyId: OTHER, access: { state: 'enabled', note: null, changedBy: null, changedAt: null }, audit: 'recorded' }));
+    fireEvent.click(screen.getByRole('button', { name: /^grant$/i }));
+    await screen.findByText(/^Enabled$/);
+    expect(JSON.parse(apiFetch.mock.calls[2][1].body).companyId).toBe(OTHER);
+  });
+
+  it('N1: a row with a rollout restriction is "Enabled with restrictions", never "Enabled"', async () => {
+    await loadCompany({ companyId: CO, access: { state: 'restricted', rolloutCohort: 'beta', rolloutPercent: 50, changedBy: null, changedAt: null } });
+    expect(await screen.findByText(/^Enabled with restrictions$/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Enabled$/)).toBeNull();
+    expect(screen.getByTestId('access-panel')).toHaveTextContent(/gate will refuse/i);
+    expect(screen.getByRole('button', { name: /^grant$/i })).toBeInTheDocument(); // Grant removes the restriction
+  });
+
+  it.each([
+    [{ allowed: true, reason: 'tenant_flag:flag_enabled_full_rollout' }, /can import now/i],
+    [{ allowed: false, reason: 'ingestion:global_kill_switch_off' }, /cannot import now/i],
+    [null, /could not be checked/i],
+  ])('N2: the effective gate answer is shown beside the setting (%j)', async (effective, text) => {
+    await loadCompany({ companyId: CO, access: { state: 'enabled', note: null, changedBy: null, changedAt: null }, effective });
+    await screen.findByText(/^Enabled$/);
+    expect(screen.getByTestId('effective-access')).toHaveTextContent(text);
   });
 });
 

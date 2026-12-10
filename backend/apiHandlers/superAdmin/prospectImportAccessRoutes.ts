@@ -1,53 +1,83 @@
 /**
- * GAP-CSV-01 / A2: GET / POST /api/super-admin/prospect-import-access. The route has ALREADY proven the caller is a
- * platform Super Admin (requireSuperAdminUser) before this runs.
+ * GAP-CSV-01 / A2: GET / POST /api/super-admin/prospect-import-access. The route has ALREADY proven the caller's
+ * authority before this runs (GET: requireSuperAdminUser; POST: requireCapability(BILLING_PLAN_MANAGE) with platform
+ * authority and step-up).
  *
- *   GET  ?companyId=<uuid>                              -> 200 { companyId, access }
- *   POST { companyId, action: 'grant' }                 -> 200 { ok, access, audit }
+ *   GET  ?companyId=<uuid>                              -> 200 { companyId, companyName, access, effective }
+ *   POST { companyId, action: 'grant' }                 -> 200 { ok, companyId, access, audit, effective }
  *   POST { companyId, action: 'suspend', reason }       -> reason required (1..500 chars, trimmed), stored in rationale
  *   POST { companyId, action: 'clear', confirm: true }  -> deletes ONLY this company's prospect_import row
  *
- * 400 bad input · 404 unknown company · 503 state unreadable (never "not set"; no change made) · 500 write failed.
+ * `effective` is the import gate's own answer for the company now ({ allowed, reason }), or null when it could not be
+ * evaluated: in pilot mode the stored setting is a Super Admin grant, not the whole decision.
+ *
+ * 400 bad input · 404 unknown company · 409 STATE_CHANGED (changed by someone else; nothing of ours written) ·
+ * 503 ACCESS_STATUS_UNREADABLE (the read BEFORE the change failed; nothing was changed) ·
+ * 500 CHANGE_UNCONFIRMED (the change may have been applied; it is audited with new_state 'unknown'; reload).
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import {
   changeProspectImportAccess,
-  companyExists,
+  readCompany,
   ProspectImportAccessError,
   readProspectImportAccess,
   SUSPEND_REASON_MAX,
   type AccessAction,
 } from '../../services/leadIngestion/prospectImportAccessAdmin';
+import { resolveProspectImportAvailability } from '../../services/leadIngestion/prospectImportGate';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACTIONS: readonly AccessAction[] = ['grant', 'suspend', 'clear'];
 
+/** Only a failure of the read BEFORE any change may say "Nothing was changed" (A2 G B1). */
 function fail(res: NextApiResponse, err: unknown) {
   if (err instanceof ProspectImportAccessError) {
     if (err.code === 'COMPANY_NOT_FOUND') return res.status(404).json({ error: 'COMPANY_NOT_FOUND' });
     if (err.code === 'UNREADABLE') {
       return res.status(503).json({ error: 'ACCESS_STATUS_UNREADABLE', message: 'Status could not be read. Nothing was changed.' });
     }
-    return res.status(500).json({ error: 'WRITE_FAILED', message: 'The change could not be saved.' });
+    if (err.code === 'STALE') {
+      return res.status(409).json({
+        error: 'STATE_CHANGED',
+        message: "This company's setting was changed by someone else. Nothing was changed by you; reload before acting.",
+      });
+    }
+    return res.status(500).json({
+      error: 'CHANGE_UNCONFIRMED',
+      message: 'The change may have been applied; reload before acting.',
+      audit: err.audit ?? 'failed',
+    });
   }
-  return res.status(500).json({ error: 'INTERNAL_ERROR' });
+  // Not one of ours (it may have come from anywhere, including after a write): never claim nothing happened.
+  return res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Something went wrong; reload before acting.' });
 }
 
-async function requireCompany(res: NextApiResponse, companyId: unknown): Promise<string | null> {
+async function requireCompany(res: NextApiResponse, companyId: unknown): Promise<{ id: string; name: string | null } | null> {
   if (typeof companyId !== 'string' || !UUID.test(companyId)) {
     res.status(400).json({ error: 'companyId must be a uuid' });
     return null;
   }
   try {
-    if (!(await companyExists(companyId))) {
+    const company = await readCompany(companyId);
+    if (!company) {
       res.status(404).json({ error: 'COMPANY_NOT_FOUND' });
       return null;
     }
+    return company;
   } catch (err) {
     fail(res, err);
     return null;
   }
-  return companyId;
+}
+
+/** The import gate's own answer now (A2 G N2), or null when it could not be evaluated - never a guess. */
+async function effectiveAccess(companyId: string): Promise<{ allowed: boolean; reason: string } | null> {
+  try {
+    const d = await resolveProspectImportAvailability(companyId);
+    return d && typeof d.allowed === 'boolean' && typeof d.reason === 'string' ? { allowed: d.allowed, reason: d.reason } : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function prospectImportAccessHandler(
@@ -56,10 +86,11 @@ export async function prospectImportAccessHandler(
   actor: { id: string },
 ): Promise<unknown> {
   if (req.method === 'GET') {
-    const companyId = await requireCompany(res, req.query.companyId);
-    if (!companyId) return;
+    const company = await requireCompany(res, req.query.companyId);
+    if (!company) return;
     try {
-      return res.status(200).json({ companyId, access: await readProspectImportAccess(companyId) });
+      const access = await readProspectImportAccess(company.id);
+      return res.status(200).json({ companyId: company.id, companyName: company.name, access, effective: await effectiveAccess(company.id) });
     } catch (err) {
       return fail(res, err);
     }
@@ -81,11 +112,14 @@ export async function prospectImportAccessHandler(
       return res.status(400).json({ error: 'CONFIRM_REQUIRED', message: 'Clearing must be confirmed explicitly.' });
     }
 
-    const companyId = await requireCompany(res, body.companyId);
-    if (!companyId) return;
+    const company = await requireCompany(res, body.companyId);
+    if (!company) return;
     try {
-      const result = await changeProspectImportAccess({ companyId, actorUserId: actor.id, action, reason });
-      return res.status(200).json({ ok: true, companyId, access: result.state, audit: result.audit });
+      const result = await changeProspectImportAccess({ companyId: company.id, actorUserId: actor.id, action, reason });
+      return res.status(200).json({
+        ok: true, companyId: company.id, companyName: company.name, access: result.state, audit: result.audit,
+        effective: await effectiveAccess(company.id),
+      });
     } catch (err) {
       return fail(res, err);
     }

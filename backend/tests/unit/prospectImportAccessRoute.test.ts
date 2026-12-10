@@ -1,61 +1,93 @@
 /**
  * GAP-CSV-01 / A2 (owner 2026-12-09): /api/super-admin/prospect-import-access — the Super Admin grants, suspends
  * (reason required, stored in feature_flags.rationale) and clears (confirmed) CSV import for ONE company. Pins:
- *   - only a platform Super Admin reaches it (Company Admin / Member / signed-out refused BEFORE any DB access);
+ *   - GET: only a platform Super Admin (requireSuperAdminUser); POST: requireCapability(BILLING_PLAN_MANAGE) with
+ *     platform authority AND step-up (the guard itself is driven for real in prospectImportAccessGuard.test.ts);
  *   - an unreadable state is 503, never "not set"; no change is made while the state is unknown;
  *   - clear deletes ONLY that company's prospect_import row;
  *   - every change is audited (who, what, when, reason, previous state), and a failed audit is never a clean success.
+ * A2 G (2026-12-10):
+ *   - B1: a change that may have been applied is CHANGE_UNCONFIRMED ("may have been applied; reload"), audited with
+ *     new_state 'unknown' BEFORE the answer; "Nothing was changed" only for a failure of the read BEFORE the change;
+ *   - N1: a row with rollout_cohort / rollout_percent < 100 is 'restricted' (the gate refuses it), never 'enabled';
+ *   - N2: the effective gate answer and the company name are returned beside the stored setting;
+ *   - N4: the write is conditional on the row as read (id + updated_at) with exactly-one-row proof; a row changed by
+ *     someone else is 409 STATE_CHANGED and nothing is written;
+ *   - N5: clear's delete returns its rows; the count is in the audit;
+ *   - N7: grant / suspend never overwrite created_by; "changed by" is the last actor field (activated_by / reverted_by).
  */
 export {};
 
 type Row = Record<string, unknown>;
 const mockDb: Record<string, Row[]> = {};
 const mockAudit: Row[] = [];
+const mockGuardCalls: Row[] = [];
 let mockFailRead: string | null = null; // table whose SELECT answers an error
+let mockFailFlagReadAfter: number | null = null; // the feature_flags SELECT number (1-based) from which reads fail
 let mockFailAudit = false;
+/** How the next feature_flags write fails: 'error' answers an error without applying; 'lost' applies, then throws. */
+let mockWriteFault: null | 'error' | 'lost' | 'unique' = null;
+/** Runs just before a feature_flags write applies (simulates someone else changing the row in between). */
+let mockBeforeWrite: (() => void) | null = null;
 let mockDbCalls = 0;
+let mockFlagReads = 0;
 let mockSeq = 0;
+let mockClock = 0;
+const mockStamp = () => `2026-12-10T00:00:${String(++mockClock).padStart(2, '0')}.000000+00:00`;
 
 function mockBuilder(table: string) {
   mockDbCalls += 1;
   const filters: Array<[string, unknown]> = [];
   let op: 'select' | 'insert' | 'update' | 'delete' = 'select';
   let payload: Row | null = null;
-  let single = false;
-  let maybe = false;
+  let selected = false;
   const b: Record<string, unknown> = {};
-  b.select = () => b;
+  b.select = () => { selected = true; return b; };
   b.eq = (c: string, v: unknown) => { filters.push([c, v]); return b; };
   b.limit = () => b;
-  b.maybeSingle = () => { maybe = true; return b; };
-  b.single = () => { single = true; return b; };
-  b.insert = (p: Row) => { op = 'insert'; payload = p; return b; };
-  b.update = (p: Row) => { op = 'update'; payload = p; return b; };
-  b.delete = () => { op = 'delete'; return b; };
+  b.insert = (p: Row) => { op = 'insert'; payload = p; selected = false; return b; };
+  b.update = (p: Row) => { op = 'update'; payload = p; selected = false; return b; };
+  b.delete = () => { op = 'delete'; selected = false; return b; };
   b.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => {
-    const rows = (mockDb[table] ??= []);
-    const match = (r: Row) => filters.every(([c, v]) => r[c] === v);
-    let out: Row;
-    if (op === 'select' && mockFailRead === table) {
-      out = { data: null, error: { message: 'synthetic read failure' }, status: 500 };
-    } else if (op === 'insert') {
-      const r = { id: `row-${++mockSeq}`, updated_at: '2026-12-09T10:00:00.000Z', ...(payload as Row) };
-      rows.push(r);
-      out = { data: single ? r : [r], error: null, status: 201 };
-    } else if (op === 'update') {
-      const hit = rows.filter(match);
-      hit.forEach((r) => Object.assign(r, payload, { updated_at: '2026-12-09T11:00:00.000Z' }));
-      out = { data: single ? (hit[0] ?? null) : hit, error: null, status: 200 };
-    } else if (op === 'delete') {
-      const keep = rows.filter((r) => !match(r));
-      const removed = rows.length - keep.length;
-      mockDb[table] = keep;
-      out = { data: null, error: null, status: 204, count: removed };
-    } else {
-      const hit = rows.filter(match).map((r) => ({ ...r }));
-      out = { data: maybe || single ? (hit[0] ?? null) : hit, error: null, status: 200 };
-    }
-    return Promise.resolve(out).then(res, rej);
+    const run = (): Row => {
+      const rows = (mockDb[table] ??= []);
+      const match = (r: Row) => filters.every(([c, v]) => r[c] === v);
+      if (op === 'select') {
+        if (table === 'feature_flags') {
+          mockFlagReads += 1;
+          if (mockFailFlagReadAfter !== null && mockFlagReads >= mockFailFlagReadAfter) {
+            return { data: null, error: { message: 'synthetic read failure' }, status: 500 };
+          }
+        }
+        if (mockFailRead === table) return { data: null, error: { message: 'synthetic read failure' }, status: 500 };
+        return { data: rows.filter(match).map((r) => ({ ...r })), error: null, status: 200 };
+      }
+      // a write
+      if (table === 'feature_flags' && mockBeforeWrite) { const f = mockBeforeWrite; mockBeforeWrite = null; f(); }
+      const fault = table === 'feature_flags' ? mockWriteFault : null;
+      if (fault) mockWriteFault = null;
+      if (fault === 'error') return { data: null, error: { message: 'synthetic write failure', code: 'XX000' }, status: 500 };
+      let out: Row[];
+      if (op === 'insert') {
+        const p = payload as Row;
+        if (fault === 'unique' || rows.some((r) => r.organization_id === p.organization_id && r.flag_key === p.flag_key)) {
+          return { data: null, error: { message: 'duplicate key value violates unique constraint "feature_flag_unique"', code: '23505' }, status: 409 };
+        }
+        const r = { id: `row-${++mockSeq}`, updated_at: mockStamp(), ...p };
+        rows.push(r);
+        out = [r];
+      } else if (op === 'update') {
+        out = rows.filter(match);
+        out.forEach((r) => Object.assign(r, payload, { updated_at: mockStamp() }));
+      } else {
+        out = rows.filter(match);
+        mockDb[table] = rows.filter((r) => !match(r));
+      }
+      if (fault === 'lost') throw new Error('socket hang up (the write applied; its answer was lost)');
+      // PostgREST: an insert answers 201, an update/delete 200 (204 when nothing is selected).
+      return { data: selected ? out.map((r) => ({ id: r.id })) : null, error: null, status: !selected ? 204 : op === 'insert' ? 201 : 200 };
+    };
+    return new Promise<Row>((ok) => ok(run())).then(res, rej);
   };
   return b;
 }
@@ -74,21 +106,46 @@ jest.mock('../../services/requestAccessService', () => ({
     if (role !== 'SUPER_ADMIN') { res.status(403).json({ error: 'SUPER_ADMIN_REQUIRED' }); return null; }
     return { id: 'sa-1' };
   },
+  requireAdminRateLimit: async () => true,
+}));
+jest.mock('../../security/requireCapability', () => ({
+  requireCapability: async (req: { headers: Record<string, string> }, res: { status: (c: number) => { json: (b: unknown) => void } }, opts: Row) => {
+    mockGuardCalls.push(opts);
+    const role = req.headers['x-test-role'];
+    if (!role) { res.status(401).json({ error: 'UNAUTHENTICATED' }); return { ok: false, sent: true }; }
+    if (role !== 'SUPER_ADMIN') { res.status(403).json({ error: 'Forbidden', code: 'PLATFORM_SUPER_ADMIN_REQUIRED' }); return { ok: false, sent: true }; }
+    return { ok: true, principal: { userId: 'sa-1' } };
+  },
+}));
+let mockEffective: unknown = { allowed: true, reason: 'tenant_flag:flag_enabled_full_rollout' };
+jest.mock('../../services/leadIngestion/prospectImportGate', () => ({
+  resolveProspectImportAvailability: async () => {
+    if (mockEffective instanceof Error) throw mockEffective;
+    return mockEffective;
+  },
 }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 
 import handler from '../../../pages/api/super-admin/prospect-import-access';
+import { BILLING_PLAN_MANAGE } from '../../../shared/contracts/security';
 
 const CO = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
+const READ_AT = '2026-12-01T00:00:00.000000+00:00';
 
 function reset(): void {
   for (const k of Object.keys(mockDb)) delete mockDb[k];
   mockAudit.length = 0;
+  mockGuardCalls.length = 0;
   mockFailRead = null;
+  mockFailFlagReadAfter = null;
   mockFailAudit = false;
+  mockWriteFault = null;
+  mockBeforeWrite = null;
   mockDbCalls = 0;
-  mockDb.companies = [{ id: CO }, { id: OTHER }];
+  mockFlagReads = 0;
+  mockEffective = { allowed: true, reason: 'tenant_flag:flag_enabled_full_rollout' };
+  mockDb.companies = [{ id: CO, name: 'Acme Ltd' }, { id: OTHER, name: 'Other Co' }];
   mockDb.feature_flags = [];
 }
 beforeEach(reset);
@@ -99,8 +156,11 @@ async function call(method: string, opts: { role?: string; query?: Row; body?: R
   await (handler as any)(req, res);
   return res;
 }
+const SA = 'SUPER_ADMIN';
 const flag = (org: string, enabled: boolean, extra: Row = {}): Row =>
-  ({ id: `f-${org}-${String(enabled)}`, organization_id: org, flag_key: 'prospect_import', enabled, rationale: null, updated_at: '2026-12-01T00:00:00.000Z', ...extra });
+  ({ id: `f-${org}-${String(enabled)}`, organization_id: org, flag_key: 'prospect_import', enabled, rationale: null,
+    rollout_cohort: null, rollout_percent: null, created_by: 'creator-0', activated_by: null, reverted_by: null,
+    activated_at: null, reverted_at: null, updated_at: READ_AT, ...extra });
 
 describe('who may use it', () => {
   it.each([
@@ -115,52 +175,109 @@ describe('who may use it', () => {
     expect(mockDbCalls).toBe(0);
     expect(mockDb.feature_flags).toHaveLength(0);
   });
+
+  it('N3: POST is an entitlement write: BILLING_PLAN_MANAGE with platform authority and step-up', async () => {
+    await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    expect(mockGuardCalls).toEqual([expect.objectContaining({
+      capability: BILLING_PLAN_MANAGE, requirePlatformAuthority: true, requireStepUp: true,
+    })]);
+  });
+
+  it('GET stays the read-only Super Admin check (no capability guard)', async () => {
+    await call('GET', { role: SA, query: { companyId: CO } });
+    expect(mockGuardCalls).toHaveLength(0);
+  });
 });
 
 describe('GET — the company state, never guessed', () => {
-  it('no row: not_set', async () => {
-    const r = await call('GET', { role: 'SUPER_ADMIN', query: { companyId: CO } });
+  it('no row: not_set, with the company name and the effective gate answer (N2)', async () => {
+    mockEffective = { allowed: false, reason: 'tenant_flag:no_flag_row' };
+    const r = await call('GET', { role: SA, query: { companyId: CO } });
     expect(r.statusCode).toBe(200);
-    expect(r.body).toMatchObject({ companyId: CO, access: { state: 'not_set' } });
+    expect(r.body).toMatchObject({ companyId: CO, companyName: 'Acme Ltd', access: { state: 'not_set' },
+      effective: { allowed: false, reason: 'tenant_flag:no_flag_row' } });
+  });
+
+  it('N2: an effective gate that throws is reported as null (unknown), never as allowed', async () => {
+    mockEffective = new Error('boom');
+    const r = await call('GET', { role: SA, query: { companyId: CO } });
+    expect(r.statusCode).toBe(200);
+    expect(r.body.effective).toBeNull();
   });
 
   it('an enabled row: enabled; a disabled row: suspended with its reason', async () => {
-    mockDb.feature_flags.push(flag(CO, true), flag(OTHER, false, { rationale: 'Unpaid invoice', activated_by: 'sa-0' }));
-    expect((await call('GET', { role: 'SUPER_ADMIN', query: { companyId: CO } })).body.access).toMatchObject({ state: 'enabled' });
-    expect((await call('GET', { role: 'SUPER_ADMIN', query: { companyId: OTHER } })).body.access)
+    mockDb.feature_flags.push(flag(CO, true), flag(OTHER, false, { rationale: 'Unpaid invoice', reverted_by: 'sa-0' }));
+    expect((await call('GET', { role: SA, query: { companyId: CO } })).body.access).toMatchObject({ state: 'enabled' });
+    expect((await call('GET', { role: SA, query: { companyId: OTHER } })).body.access)
       .toMatchObject({ state: 'suspended', reason: 'Unpaid invoice', changedBy: 'sa-0' });
+  });
+
+  it.each([
+    ['a cohort', { rollout_cohort: 'beta' }],
+    ['a percent below 100', { rollout_percent: 50 }],
+    ['a percent of 0', { rollout_percent: 0 }],
+  ])('N1: an enabled row with %s is restricted (the gate will refuse), never enabled', async (_l, extra) => {
+    mockDb.feature_flags.push(flag(CO, true, extra));
+    const access = (await call('GET', { role: SA, query: { companyId: CO } })).body.access;
+    expect(access.state).toBe('restricted');
+    expect(access).toMatchObject({ rolloutCohort: (extra as Row).rollout_cohort ?? null, rolloutPercent: (extra as Row).rollout_percent ?? null });
+  });
+
+  it('N1 CONTROL: an enabled row with percent 100 and no cohort is enabled', async () => {
+    mockDb.feature_flags.push(flag(CO, true, { rollout_percent: 100 }));
+    expect((await call('GET', { role: SA, query: { companyId: CO } })).body.access.state).toBe('enabled');
+  });
+
+  it('N7: "changed by" is the last actor field, never created_by', async () => {
+    mockDb.feature_flags.push(flag(CO, true, { created_by: 'creator-0', activated_by: 'sa-7', activated_at: '2026-12-02T00:00:00Z' }));
+    mockDb.feature_flags.push(flag(OTHER, true, { created_by: 'creator-0' }));
+    expect((await call('GET', { role: SA, query: { companyId: CO } })).body.access)
+      .toMatchObject({ changedBy: 'sa-7', changedAt: '2026-12-02T00:00:00Z' });
+    expect((await call('GET', { role: SA, query: { companyId: OTHER } })).body.access).toMatchObject({ changedBy: null });
   });
 
   it('an unreadable flag read is 503, never not_set', async () => {
     mockFailRead = 'feature_flags';
-    const r = await call('GET', { role: 'SUPER_ADMIN', query: { companyId: CO } });
+    const r = await call('GET', { role: SA, query: { companyId: CO } });
     expect(r.statusCode).toBe(503);
     expect(JSON.stringify(r.body)).not.toContain('not_set');
   });
 
   it('two rows for the key is unreadable (503), never one of them', async () => {
     mockDb.feature_flags.push(flag(CO, true), flag(CO, false, { id: 'dup' }));
-    expect((await call('GET', { role: 'SUPER_ADMIN', query: { companyId: CO } })).statusCode).toBe(503);
+    expect((await call('GET', { role: SA, query: { companyId: CO } })).statusCode).toBe(503);
   });
 
   it('a malformed company id is 400; an unknown company is 404; an unreadable company read is 503', async () => {
-    expect((await call('GET', { role: 'SUPER_ADMIN', query: { companyId: 'not-a-uuid' } })).statusCode).toBe(400);
-    expect((await call('GET', { role: 'SUPER_ADMIN', query: { companyId: '33333333-3333-4333-8333-333333333333' } })).statusCode).toBe(404);
+    expect((await call('GET', { role: SA, query: { companyId: 'not-a-uuid' } })).statusCode).toBe(400);
+    expect((await call('GET', { role: SA, query: { companyId: '33333333-3333-4333-8333-333333333333' } })).statusCode).toBe(404);
     mockFailRead = 'companies';
-    expect((await call('GET', { role: 'SUPER_ADMIN', query: { companyId: CO } })).statusCode).toBe(503);
+    expect((await call('GET', { role: SA, query: { companyId: CO } })).statusCode).toBe(503);
   });
 });
 
 describe('POST — grant / suspend / clear', () => {
-  it('grant creates an enabled row, reports the state read back, and audits it', async () => {
-    const r = await call('POST', { role: 'SUPER_ADMIN', body: { companyId: CO, action: 'grant' } });
+  it('grant on no row inserts an enabled row (created_by + activated_by = actor), reports the state read back, audits it', async () => {
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
     expect(r.statusCode).toBe(200);
-    expect(r.body).toMatchObject({ ok: true, access: { state: 'enabled' }, audit: 'recorded' });
-    expect(mockDb.feature_flags).toEqual([expect.objectContaining({ organization_id: CO, flag_key: 'prospect_import', enabled: true })]);
+    expect(r.body).toMatchObject({ ok: true, access: { state: 'enabled', changedBy: 'sa-1' }, audit: 'recorded', effective: { allowed: true } });
+    expect(mockDb.feature_flags).toEqual([expect.objectContaining({
+      organization_id: CO, flag_key: 'prospect_import', enabled: true, created_by: 'sa-1', activated_by: 'sa-1',
+    })]);
     expect(mockAudit).toEqual([expect.objectContaining({
       actorUserId: 'sa-1', action: 'PROSPECT_IMPORT_ACCESS_GRANT', targetType: 'company', targetId: CO,
       metadata: expect.objectContaining({ previous_state: 'not_set', new_state: 'enabled' }),
     })]);
+  });
+
+  it('N7 + N1: grant on a suspended, restricted row keeps created_by, clears the restriction and the reason', async () => {
+    mockDb.feature_flags.push(flag(CO, false, { rationale: 'Unpaid', rollout_cohort: 'beta', rollout_percent: 10, reverted_by: 'sa-0' }));
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    expect(r.statusCode).toBe(200);
+    expect(r.body.access).toMatchObject({ state: 'enabled', changedBy: 'sa-1' });
+    expect(mockDb.feature_flags[0]).toMatchObject({
+      enabled: true, created_by: 'creator-0', activated_by: 'sa-1', rollout_cohort: null, rollout_percent: null, rationale: null,
+    });
   });
 
   it.each([
@@ -170,67 +287,149 @@ describe('POST — grant / suspend / clear', () => {
     ['too long', 'x'.repeat(501)],
   ])('suspend with a %s reason is 400 and writes nothing', async (_l, reason) => {
     mockDb.feature_flags.push(flag(CO, true));
-    const r = await call('POST', { role: 'SUPER_ADMIN', body: { companyId: CO, action: 'suspend', reason } });
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'suspend', reason } });
     expect(r.statusCode).toBe(400);
     expect(r.body).toMatchObject({ error: 'REASON_REQUIRED' });
     expect(mockDb.feature_flags[0]).toMatchObject({ enabled: true, rationale: null });
     expect(mockAudit).toHaveLength(0);
   });
 
-  it('suspend with a reason disables the row, stores the reason, and audits both', async () => {
+  it('suspend with a reason disables the row, stores the reason, keeps created_by, and audits both', async () => {
     mockDb.feature_flags.push(flag(CO, true));
-    const r = await call('POST', { role: 'SUPER_ADMIN', body: { companyId: CO, action: 'suspend', reason: '  Unpaid invoice  ' } });
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'suspend', reason: '  Unpaid invoice  ' } });
     expect(r.statusCode).toBe(200);
-    expect(r.body.access).toMatchObject({ state: 'suspended', reason: 'Unpaid invoice' });
-    expect(mockDb.feature_flags[0]).toMatchObject({ enabled: false, rationale: 'Unpaid invoice' });
+    expect(r.body.access).toMatchObject({ state: 'suspended', reason: 'Unpaid invoice', changedBy: 'sa-1' });
+    expect(mockDb.feature_flags[0]).toMatchObject({ enabled: false, rationale: 'Unpaid invoice', created_by: 'creator-0', reverted_by: 'sa-1' });
     expect(mockAudit[0]).toMatchObject({ action: 'PROSPECT_IMPORT_ACCESS_SUSPEND', metadata: expect.objectContaining({ reason: 'Unpaid invoice', previous_state: 'enabled', new_state: 'suspended' }) });
   });
 
   it('clear without an explicit confirmation is 400 and writes nothing', async () => {
     mockDb.feature_flags.push(flag(CO, false));
     for (const confirm of [undefined, false, 'true', 1]) {
-      const r = await call('POST', { role: 'SUPER_ADMIN', body: { companyId: CO, action: 'clear', confirm } });
+      const r = await call('POST', { role: SA, body: { companyId: CO, action: 'clear', confirm } });
       expect(r.statusCode).toBe(400);
       expect(r.body).toMatchObject({ error: 'CONFIRM_REQUIRED' });
     }
     expect(mockDb.feature_flags).toHaveLength(1);
   });
 
-  it('clear with confirm:true deletes ONLY this company\'s prospect_import row', async () => {
+  it('clear with confirm:true deletes ONLY this company\'s prospect_import row; the audit carries the row count (N5)', async () => {
     mockDb.feature_flags.push(
       flag(CO, false),
-      { id: 'other-key', organization_id: CO, flag_key: 'lead_ingestion', enabled: true },
+      { id: 'other-key', organization_id: CO, flag_key: 'lead_ingestion', enabled: true, updated_at: READ_AT },
       flag(OTHER, true),
     );
-    const r = await call('POST', { role: 'SUPER_ADMIN', body: { companyId: CO, action: 'clear', confirm: true } });
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'clear', confirm: true } });
     expect(r.statusCode).toBe(200);
     expect(r.body.access).toEqual({ state: 'not_set' });
     expect(mockDb.feature_flags.map((f) => f.id).sort()).toEqual(['f-' + OTHER + '-true', 'other-key'].sort());
-    expect(mockAudit[0]).toMatchObject({ action: 'PROSPECT_IMPORT_ACCESS_CLEAR', metadata: expect.objectContaining({ previous_state: 'suspended', new_state: 'not_set' }) });
+    expect(mockAudit[0]).toMatchObject({ action: 'PROSPECT_IMPORT_ACCESS_CLEAR',
+      metadata: expect.objectContaining({ previous_state: 'suspended', new_state: 'not_set', deleted_rows: 1 }) });
   });
 
-  it('no change is made while the current state is unreadable (503)', async () => {
+  it('no change is made while the current state is unreadable (503, "Nothing was changed")', async () => {
     mockFailRead = 'feature_flags';
-    const r = await call('POST', { role: 'SUPER_ADMIN', body: { companyId: CO, action: 'grant' } });
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
     expect(r.statusCode).toBe(503);
+    expect(r.body.message).toMatch(/Nothing was changed/);
     expect(mockDb.feature_flags).toHaveLength(0);
     expect(mockAudit).toHaveLength(0);
   });
 
   it('a failed audit is never a clean success: the change stands and the answer says audit failed', async () => {
     mockFailAudit = true;
-    const r = await call('POST', { role: 'SUPER_ADMIN', body: { companyId: CO, action: 'grant' } });
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
     expect(r.statusCode).toBe(200);
     expect(r.body).toMatchObject({ access: { state: 'enabled' }, audit: 'failed' });
   });
 
   it('an unknown action is 400; an unknown company is 404; both write nothing', async () => {
-    expect((await call('POST', { role: 'SUPER_ADMIN', body: { companyId: CO, action: 'delete_all' } })).statusCode).toBe(400);
-    expect((await call('POST', { role: 'SUPER_ADMIN', body: { companyId: '33333333-3333-4333-8333-333333333333', action: 'grant' } })).statusCode).toBe(404);
+    expect((await call('POST', { role: SA, body: { companyId: CO, action: 'delete_all' } })).statusCode).toBe(400);
+    expect((await call('POST', { role: SA, body: { companyId: '33333333-3333-4333-8333-333333333333', action: 'grant' } })).statusCode).toBe(404);
     expect(mockDb.feature_flags).toHaveLength(0);
   });
 
   it('any other method is 405', async () => {
-    expect((await call('DELETE', { role: 'SUPER_ADMIN', body: { companyId: CO } })).statusCode).toBe(405);
+    expect((await call('DELETE', { role: SA, body: { companyId: CO } })).statusCode).toBe(405);
+  });
+});
+
+describe('B1 — a change that may have been applied is never reported as "not made"', () => {
+  const UNCONFIRMED = /may have been applied/i;
+  function expectUnconfirmed(r: any, action: string, writeProven: boolean) {
+    expect(r.statusCode).toBe(500);
+    expect(r.body).toMatchObject({ error: 'CHANGE_UNCONFIRMED' });
+    expect(r.body.message).toMatch(UNCONFIRMED);
+    expect(r.body.message).toMatch(/reload/i);
+    expect(JSON.stringify(r.body)).not.toMatch(/Nothing was changed|could not be saved/i);
+    // audited BEFORE the answer, with the outcome unknown
+    expect(mockAudit).toEqual([expect.objectContaining({
+      actorUserId: 'sa-1', action: `PROSPECT_IMPORT_ACCESS_${action}`, targetId: CO,
+      metadata: expect.objectContaining({ new_state: 'unknown', write_proven: writeProven }),
+    })]);
+  }
+
+  it('the read-back fails after a successful write: CHANGE_UNCONFIRMED, audited (write proven)', async () => {
+    mockFailFlagReadAfter = 2; // read 1 = before, read 2 = the read-back
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    expectUnconfirmed(r, 'GRANT', true);
+    expect(mockDb.feature_flags).toEqual([expect.objectContaining({ enabled: true })]); // it WAS applied
+  });
+
+  it('the write applies but its answer is lost (throws): CHANGE_UNCONFIRMED, audited', async () => {
+    mockDb.feature_flags.push(flag(CO, true));
+    mockWriteFault = 'lost';
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'suspend', reason: 'Unpaid' } });
+    expectUnconfirmed(r, 'SUSPEND', false);
+    expect(mockDb.feature_flags[0]).toMatchObject({ enabled: false }); // it WAS applied
+  });
+
+  it('the write answers an error: CHANGE_UNCONFIRMED (its effect is not proven either way), audited', async () => {
+    mockDb.feature_flags.push(flag(CO, false));
+    mockWriteFault = 'error';
+    expectUnconfirmed(await call('POST', { role: SA, body: { companyId: CO, action: 'clear', confirm: true } }), 'CLEAR', false);
+  });
+
+  it('a failed audit on that path is reported too', async () => {
+    mockFailFlagReadAfter = 2;
+    mockFailAudit = true;
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    expect(r.statusCode).toBe(500);
+    expect(r.body).toMatchObject({ error: 'CHANGE_UNCONFIRMED', audit: 'failed' });
+  });
+});
+
+describe('N4 — the write is conditional on the row as read', () => {
+  const STATE_CHANGED = { error: 'STATE_CHANGED' };
+
+  it.each([
+    ['grant', { action: 'grant' }],
+    ['suspend', { action: 'suspend', reason: 'Unpaid' }],
+    ['clear', { action: 'clear', confirm: true }],
+  ])('%s on a row changed by someone else since the read: 409, nothing written by us, nothing audited', async (_l, body) => {
+    mockDb.feature_flags.push(flag(CO, true));
+    mockBeforeWrite = () => { Object.assign(mockDb.feature_flags[0], { enabled: true, rationale: 'theirs', updated_at: '2026-12-10T09:59:59.000000+00:00' }); };
+    const r = await call('POST', { role: SA, body: { companyId: CO, ...body } });
+    expect(r.statusCode).toBe(409);
+    expect(r.body).toMatchObject(STATE_CHANGED);
+    expect(r.body.message).toMatch(/reload/i);
+    expect(mockDb.feature_flags).toEqual([expect.objectContaining({ enabled: true, rationale: 'theirs' })]);
+    expect(mockAudit).toHaveLength(0);
+  });
+
+  it('grant on no row when someone else creates it first (unique violation): 409, theirs stands', async () => {
+    mockBeforeWrite = () => { mockDb.feature_flags.push(flag(CO, false, { rationale: 'theirs' })); };
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    expect(r.statusCode).toBe(409);
+    expect(r.body).toMatchObject(STATE_CHANGED);
+    expect(mockDb.feature_flags).toEqual([expect.objectContaining({ enabled: false, rationale: 'theirs' })]);
+    expect(mockAudit).toHaveLength(0);
+  });
+
+  it('CONTROL: an unchanged row is written (exactly one row)', async () => {
+    mockDb.feature_flags.push(flag(CO, true));
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'suspend', reason: 'Unpaid' } });
+    expect(r.statusCode).toBe(200);
+    expect(mockDb.feature_flags[0]).toMatchObject({ enabled: false });
   });
 });
