@@ -1,12 +1,12 @@
 /**
  * Native base gates (2026-12-10): scripts/check-outbound-ssrf.js (CI: typecheck-baseline.yml + predeploy) found two
  * raw dynamic-URL outbound calls on the social-fix line, both bypassing lib/security/safeFetch:
- *   - backend/auth/metaLongLivedToken.ts: the default fetchImpl was the raw global fetch, and the exchange put
- *     client_secret + fb_exchange_token in the URL query (TOKEN-URL-1 class).
+ *   - backend/auth/metaLongLivedToken.ts: the default fetchImpl was the raw global fetch.
  *   - backend/services/engagement/xEngagementIngestion.ts: xGet called an injected fetch with a caller-built URL, and
  *     the default was the raw global fetch.
- * After the fix: production paths default to safeFetch; xGet can only address api.x.com (it takes a path); the Meta
- * exchange POSTs its credentials in a form body to a constant Graph URL.
+ * After the fix: production paths default to safeFetch; xGet can only address api.x.com (it takes a path). The Meta
+ * exchange keeps today's https GET unchanged (CT 12-10): moving its credentials out of the URL is PL-238, which needs
+ * one live check on a test app first.
  */
 const mockSafeFetch = jest.fn();
 jest.mock('../../../lib/security/safeFetch', () => ({
@@ -62,21 +62,18 @@ describe('Meta long-lived token exchange', () => {
     expect(mockSafeFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('CRITICAL the client secret and the short-lived token travel in a POST form body, never in the URL', async () => {
-    const calls: Array<{ url: string; init: any }> = [];
-    const f = async (url: string, init?: any) => { calls.push({ url, init }); return okJson({ access_token: 'L', expires_in: 100 }); };
-    await exchangeForLongLivedMetaUserToken('SHORT-TOKEN-VALUE', creds, f as any);
-    expect(calls).toHaveLength(1);
-    const { url, init } = calls[0];
-    expect(url).toBe('https://graph.facebook.com/v22.0/oauth/access_token');
-    expect(url).not.toContain('CSEC-SECRET-VALUE');
-    expect(url).not.toContain('SHORT-TOKEN-VALUE');
-    expect(String(init?.method).toUpperCase()).toBe('POST');
-    const body = new URLSearchParams(String(init?.body));
-    expect(body.get('grant_type')).toBe('fb_exchange_token');
-    expect(body.get('client_id')).toBe('cid-123');
-    expect(body.get('client_secret')).toBe('CSEC-SECRET-VALUE');
-    expect(body.get('fb_exchange_token')).toBe('SHORT-TOKEN-VALUE');
+  it('the request is unchanged: the same https GET to the Graph token endpoint (PL-238 moves the credentials later)', async () => {
+    mockSafeFetch.mockResolvedValue(okJson({ access_token: 'L', expires_in: 100 }));
+    await exchangeForLongLivedMetaUserToken('SHORT-TOKEN-VALUE', creds);
+    expect(mockSafeFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = mockSafeFetch.mock.calls[0];
+    const u = new URL(String(url));
+    expect(u.protocol).toBe('https:'); // safeFetch refuses credential query params only over plain http
+    expect(`${u.origin}${u.pathname}`).toBe('https://graph.facebook.com/v22.0/oauth/access_token');
+    expect(init?.method ?? 'GET').toBe('GET');
+    expect(u.searchParams.get('grant_type')).toBe('fb_exchange_token');
+    expect(u.searchParams.get('client_id')).toBe('cid-123');
+    expect(u.searchParams.get('fb_exchange_token')).toBe('SHORT-TOKEN-VALUE');
   });
 
   it('CONTROL: a refused exchange is still ok:false with the status (behaviour unchanged)', async () => {
