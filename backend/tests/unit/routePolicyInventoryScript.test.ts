@@ -74,6 +74,28 @@ describe('scanSource', () => {
   });
 });
 
+/**
+ * Every route declaring a policy, as `<file> <category>`, sorted. Origins: Task 3b Batch 1 (company-scoped x4),
+ * Batch 2a/2b (public: blog sitemap, blogs public x2, forms embed), INT-003 Wave 1 (leads intelligence x2),
+ * SEO IndexNow (indexnow-key, 2026-10-26, 5c1bd9790) and SN gap (a) allocation (admin, 2026-12-04, 3cf16ec06).
+ */
+const DECLARED_ROUTES: readonly string[] = [
+  'pages/api/blog/sitemap.ts public',
+  'pages/api/blogs/[id]/public.ts public',
+  'pages/api/blogs/public.ts public',
+  'pages/api/companies/[id]/efficiency-score.ts company-scoped',
+  'pages/api/companies/[id]/learnings.ts company-scoped',
+  'pages/api/companies/[id]/outcome-history.ts company-scoped',
+  'pages/api/forms/[id]/embed.ts public',
+  'pages/api/governance/company-analytics.ts company-scoped',
+  'pages/api/indexnow-key.ts public',
+  'pages/api/leads/[id]/intelligence.ts company-scoped',
+  'pages/api/leads/intelligence.ts company-scoped',
+  'pages/api/salesnav/allocation.ts admin',
+];
+const declaredRoutes = (routes: Array<{ file: string; declared: boolean; category: string | null }>): string[] =>
+  routes.filter((r) => r.declared).map((r) => `${r.file} ${r.category}`).sort();
+
 describe('scanRepo + inventory (C-4)', () => {
   test('scans the real route tree and the inventory reconciles', () => {
     const routes = scanRepo();
@@ -84,16 +106,24 @@ describe('scanRepo + inventory (C-4)', () => {
     expect(inventory.schema).toBe(1);
     expect(inventory.totals.routes).toBe(routes.length);
     expect(inventory.totals.declared + inventory.totals.undeclared).toBe(routes.length);
-    // Task 3b Batch 1 (4 company-scoped) + Batch 2a (3 public) + Batch 2b (1 public) = 8,
-    // plus the two INT-003 Wave 1 read endpoints that correctly declare
-    // company-scoped policies (/api/leads/intelligence and
-    // /api/leads/[id]/intelligence) = 10. This count grows by design as routes
-    // adopt declarations; the invariants that matter — every route accounted
-    // for, and zero drift between declaration and implementation — are the two
-    // assertions around this one.
-    expect(inventory.totals.declared).toBe(10);
+    // THE DECLARED INVENTORY, by name and category (2026-12-09: was a bare `toBe(10)` that went stale when
+    // indexnow-key.ts and salesnav/allocation.ts declared policies without updating it). The list grows by design
+    // as routes adopt declarations: a new declaration adds its own line here, so the change names itself in review.
+    expect(declaredRoutes(routes)).toEqual(DECLARED_ROUTES);
+    expect(inventory.totals.declared).toBe(DECLARED_ROUTES.length);
     // And none of them drift from their implementation.
     expect(inventory.totals.withDrift).toBe(0);
+  });
+
+  test('FAILING CONTROL: a newly declared route (or a changed category) is NOT silently absorbed by the pin', () => {
+    const routes = scanRepo();
+    const planted = [...routes, { file: 'pages/api/zz-planted/route.ts', declared: true, category: 'public', v: 1, tenantSource: null, issues: [], drift: [] }];
+    expect(declaredRoutes(planted)).not.toEqual(DECLARED_ROUTES);
+    expect(declaredRoutes(planted).filter((r) => !DECLARED_ROUTES.includes(r))).toEqual(['pages/api/zz-planted/route.ts public']);
+    const recategorised = routes.map((r: { file: string; category: string | null }) =>
+      (r.file === 'pages/api/salesnav/allocation.ts' ? { ...r, category: 'public' } : r));
+    expect(declaredRoutes(recategorised)).not.toEqual(DECLARED_ROUTES);
+    expect(buildInventory(planted, '2026-08-02T00:00:00.000Z').totals.declared).toBe(DECLARED_ROUTES.length + 1);
   });
 
   test('writeInventory emits the artifact to a target directory', () => {

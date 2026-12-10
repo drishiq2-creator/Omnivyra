@@ -4,7 +4,7 @@ import {
   getPlatformsWithTokensForOrg,
 } from '../platformTokenService';
 import { resolveEngagementCapability } from '../engagementCapabilityMap';
-import { checkRpaSessionRow, type RpaSessionReauthReason } from '../rpaWorker/rpaSessionStore';
+import { checkRpaSessionRow, RPA_SESSION_ANY_PURPOSE, type RpaSessionReauthReason } from '../rpaWorker/rpaSessionStore';
 
 /**
  * Per-org platform-health resolver.
@@ -180,6 +180,8 @@ async function loadRpaSessionPlatforms(organizationId: string): Promise<{
           // The ciphertext is bound to the stored (lower-cased) platform name.
           platform: row.platform.toLowerCase(),
           providerAccountId: row.provider_account_id ?? '',
+          // C1: a connection STATUS, not a restore - a session sealed for any purpose counts as connected
+          purpose: RPA_SESSION_ANY_PURPOSE,
         },
         nowMs,
       );

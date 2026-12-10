@@ -124,10 +124,10 @@ const ProspectIntelligencePanel: React.FC<ProspectIntelligencePanelProps> = ({ c
     : null;
   const { data, error, isLoading } = useSWR<ProspectDetail>(key, (u: string) => apiFetch(u).then((r) => r.json()));
 
-  if (!companyId) return <p className="text-sm text-gray-500">Select a company to view prospect intelligence.</p>;
-  if (isLoading) return <p className="text-sm text-gray-500">Loading prospect intelligence…</p>;
-  if (error) return <p className="text-sm text-rose-600">Prospect intelligence is unavailable. It has not been altered — only unread.</p>;
-  if (!data) return <p className="text-sm text-gray-500">No prospect found in this company.</p>;
+  if (!companyId) return <p className="text-sm text-gray-500">Select a company to view target intelligence.</p>;
+  if (isLoading) return <p className="text-sm text-gray-500">Loading target intelligence…</p>;
+  if (error) return <p className="text-sm text-rose-600">Target intelligence is unavailable. It has not been altered — only unread.</p>;
+  if (!data) return <p className="text-sm text-gray-500">No target found in this company.</p>;
 
   const eng = data.engagement.data;
   const acct = data.account.data;
@@ -139,7 +139,7 @@ const ProspectIntelligencePanel: React.FC<ProspectIntelligencePanelProps> = ({ c
   return (
     <div className="space-y-4">
       <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
-        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Prospect</p>
+        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Target</p>
         <h2 className="mt-1 text-lg font-bold text-gray-900">{data.prospectId}</h2>
         <div className="mt-3 grid gap-x-8 sm:grid-cols-2">
           <Row label="Person" value={show(data.personId)} />

@@ -141,6 +141,8 @@ const SECRET_1 = 'FAKE-COOKIE-ONE-DO-NOT-LOG-91ab';
 const SECRET_2 = 'FAKE-COOKIE-TWO-DO-NOT-LOG-27cd';
 const stateWith = (secret: string) => ({ cookies: [{ name: 'fake_sess', value: secret, domain: '.example.invalid', path: '/' }], origins: [] });
 const K = (org: string, account: string, platform = 'linkedin') => ({ organizationId: org, platform, providerAccountId: account });
+// C1: the runner restores only sessions sealed for LinkedIn ACTIONS
+const KA = (org: string, account: string) => ({ ...K(org, account), purpose: 'rpa_linkedin_action' as const });
 const ACTOR = { actorUserId: '00000000-0000-0000-0000-0000000000ff', source: 'unit_test' };
 const FUTURE = () => new Date(Date.now() + 3_600_000).toISOString();
 const PAST = () => new Date(Date.now() - 60_000).toISOString();
@@ -379,8 +381,8 @@ describe('R4 restoration verifies identity before Playwright', () => {
   const SCRIPT = { targetUrl: 'https://www.linkedin.com/feed/update/urn:li:activity:1/', steps: [] };
 
   it('the runner hands Playwright exactly the state of the task\'s own tenant + account', async () => {
-    await store.saveRpaSession(K(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
-    await store.saveRpaSession(K(ORG_A, ACCT_2), stateWith(SECRET_2), undefined, ACTOR);
+    await store.saveRpaSession(KA(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
+    await store.saveRpaSession(KA(ORG_A, ACCT_2), stateWith(SECRET_2), undefined, ACTOR);
     const contexts: unknown[] = [];
     mockLaunch.mockResolvedValue(browserWith(page('https://www.linkedin.com/feed/'), contexts));
     const r = await runRpaScript(task(ACCT_2), SCRIPT);
@@ -391,7 +393,7 @@ describe('R4 restoration verifies identity before Playwright', () => {
   });
 
   it('a task that names no provider account is refused before any browser launch (review2 S3-3: own code + metric)', async () => {
-    await store.saveRpaSession(K(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
+    await store.saveRpaSession(KA(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
     const r = await runRpaScript(task(), SCRIPT);
     expect(r).toMatchObject({ success: false, error: 'RPA_SESSION_ACCOUNT_UNBOUND' });
     expect(mockLaunch).not.toHaveBeenCalled();
@@ -408,8 +410,8 @@ describe('R4 restoration verifies identity before Playwright', () => {
   });
 
   it('a mis-bound session is refused before any browser launch', async () => {
-    await store.saveRpaSession(K(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
-    await store.saveRpaSession(K(ORG_A, ACCT_2), stateWith(SECRET_2), undefined, ACTOR);
+    await store.saveRpaSession(KA(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
+    await store.saveRpaSession(KA(ORG_A, ACCT_2), stateWith(SECRET_2), undefined, ACTOR);
     findRow(ORG_A, ACCT_2)!.storage_state = JSON.parse(JSON.stringify(findRow(ORG_A, ACCT_1)!.storage_state));
     const r = await runRpaScript(task(ACCT_2), SCRIPT);
     expect(r).toMatchObject({ success: false, error: 'RPA_NO_SESSION' });
@@ -483,7 +485,7 @@ describe('R5 expiry, reauthentication-required and login wall', () => {
   });
 
   it('runner: a login wall after navigation fails definitely, touches nothing and wipes the session', async () => {
-    await store.saveRpaSession(K(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
+    await store.saveRpaSession(KA(ORG_A, ACCT_1), stateWith(SECRET_1), undefined, ACTOR);
     const p = {
       goto: jest.fn(async () => undefined), waitForTimeout: jest.fn(async () => undefined),
       url: () => 'https://www.linkedin.com/authwall?trk=fake', screenshot: jest.fn(), close: jest.fn(async () => undefined),
@@ -570,5 +572,60 @@ describe('R7 audit: who / when / what, never the secret', () => {
     expect(everything).not.toContain(SECRET_1);
     expect(everything).not.toContain('fake_sess');
     expect(everything).not.toContain(ciphertext.split(':')[2]);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe('C1: purpose-scoped sessions (sealed inside the ciphertext)', () => {
+  const KP = (purpose?: 'salesnav_read' | 'rpa_linkedin_action' | 'any') => ({ ...K(ORG_A, ACCT_1), ...(purpose ? { purpose } : {}) });
+
+  it('a Sales Navigator session restores only for salesnav_read; for LinkedIn actions it is purpose_mismatch and NOT wiped', async () => {
+    await store.saveRpaSession(KP('salesnav_read'), stateWith(SECRET_1), undefined, ACTOR);
+    expect(await store.restoreRpaSession(KP('rpa_linkedin_action'))).toEqual({ ok: false, reason: 'purpose_mismatch' });
+    expect(await store.restoreRpaSession(KP())).toEqual({ ok: false, reason: 'purpose_mismatch' });            // unscoped caller
+    expect(findRow(ORG_A, ACCT_1)!.session_state).toBe('active');                                              // nothing wiped
+    expect(await store.restoreRpaSession(KP('salesnav_read'))).toMatchObject({ ok: true, state: stateWith(SECRET_1) }); // control
+    expect(loggedText()).toContain('RPA_SESSION_PURPOSE_MISMATCH');
+    expect(loggedText()).not.toContain(SECRET_1);
+  });
+
+  it('the purpose is inside the ciphertext: no column, no plaintext field carries it', async () => {
+    await store.saveRpaSession(KP('salesnav_read'), stateWith(SECRET_1), undefined, ACTOR);
+    const row = findRow(ORG_A, ACCT_1)!;
+    expect(Object.keys(row.storage_state).sort()).toEqual(['account_tier_verified', 'alg', 'ciphertext', 'format']);
+    expect(row).not.toHaveProperty('purpose');
+    expect(JSON.stringify(row)).not.toContain('salesnav_read');
+    // the save is audited with the purpose (never the secret)
+    expect(mockTables.audit_events.at(-1)).toMatchObject({ action: 'rpa_session.saved', metadata: expect.objectContaining({ purpose: 'salesnav_read' }) });
+  });
+
+  it("'any' is status-only: checkRpaSessionRow says connected, restoreRpaSession refuses (never hands out state)", async () => {
+    await store.saveRpaSession(KP('salesnav_read'), stateWith(SECRET_1), undefined, ACTOR);
+    const row = findRow(ORG_A, ACCT_1)!;
+    expect(store.checkRpaSessionRow(row, KP('any'))).toEqual({ status: 'connected' });
+    expect(store.checkRpaSessionRow(row, KP('rpa_linkedin_action'))).toEqual({ status: 'reauth_required', reason: 'purpose_mismatch' });
+    expect(await store.restoreRpaSession(KP('any'))).toEqual({ ok: false, reason: 'purpose_mismatch' });
+    expect(() => store.sealRpaSession(KP('any'), stateWith(SECRET_1))).toThrow();
+    expect(() => store.sealRpaSession({ ...K(ORG_A, ACCT_1), purpose: 'bogus' }, stateWith(SECRET_1))).toThrow('RPA_SESSION_KEY_INVALID');
+  });
+
+  it('the REAL runner refuses a Sales Navigator session before any browser launch; control: an action session launches', async () => {
+    await store.saveRpaSession(KP('salesnav_read'), stateWith(SECRET_1), undefined, ACTOR);
+    const task = {
+      tenant_id: ORG_A, organization_id: ORG_A, platform: 'linkedin', action_type: 'like' as const,
+      target_url: 'https://www.linkedin.com/feed/update/urn:li:activity:1/', action_id: 'act-1', provider_account_id: ACCT_1,
+    };
+    const script = { targetUrl: task.target_url, steps: [] };
+    expect(await runRpaScript(task, script)).toMatchObject({ success: false, error: 'RPA_NO_SESSION' });
+    expect(mockLaunch).not.toHaveBeenCalled();
+    expect(findRow(ORG_A, ACCT_1)!.session_state).toBe('active');
+    // CONTROL: the same account sealed for LinkedIn actions reaches the launcher
+    await store.saveRpaSession(KP('rpa_linkedin_action'), stateWith(SECRET_1), undefined, ACTOR);
+    mockLaunch.mockResolvedValue(secureBrowserDouble({
+      goto: jest.fn(async () => undefined), waitForTimeout: jest.fn(async () => undefined),
+      url: () => 'https://www.linkedin.com/feed/', screenshot: jest.fn(async () => Buffer.from('')), close: jest.fn(async () => undefined),
+    }).browser);
+    expect(await runRpaScript(task, script)).toMatchObject({ success: true });
+    expect(mockLaunch).toHaveBeenCalledTimes(1);
   });
 });

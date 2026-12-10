@@ -21,7 +21,7 @@ import { SALESNAV_ELIGIBILITY_MECHANISM } from '../../services/salesNav/contract
 import { buildSalesNavReadiness } from '../../services/salesNav/readiness';
 import { salesNavProductionGovernance } from '../../services/automationControlPlane/executionGovernance';
 import { RPA_LOGIN_DISABLED } from '../../services/rpaWorker/rpaLoginBlock';
-import { RPA_TENANT_SESSION_ELIGIBILITY } from '../../services/rpaWorker/tenantSessionEligibility';
+import { rpaTenantSessionEligibility } from '../../services/rpaWorker/tenantSessionEligibility';
 import { playwrightEligibilityFor } from '../../services/sessionAvailability/sessionAvailability';
 import { salesNavWorkerDispatchEnabled } from '../../services/workerDispatch/dispatchFlag';
 import { GOVERNANCE_NOT_WIRED, READER_SESSION_NOT_WIRED } from '../../services/workerDispatch/salesNavDispatchPorts';
@@ -74,12 +74,14 @@ describe('production configuration refuses the synthetic authorisation', () => {
     ev.put('productionGovernanceReason', d.reason);
   });
 
-  it('managed Playwright: login disabled, dispatch off, ports fail closed, readiness unavailable', async () => {
-    ev.check('8 Production refuses', 'RPA_LOGIN_DISABLED (owner decision #17)', true, RPA_LOGIN_DISABLED);
-    ev.check('8 Production refuses', 'production session eligibility', { eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' },
-      await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG, memberId: MEMBER, userId: USER }));
-    ev.check('8 Production refuses', 'production Playwright availability', { eligible: false, reason: 'rpa_login_disabled' },
-      await playwrightEligibilityFor({ organizationId: ORG, memberId: MEMBER, userId: USER }, { worker: { available: async () => true } } as any));
+  it('managed Playwright: hand-over login disabled, dispatch off, ports fail closed, readiness unavailable', async () => {
+    ev.check('8 Production refuses', 'RPA_LOGIN_DISABLED (hand-over routes, owner: forever)', true, RPA_LOGIN_DISABLED);
+    // C11: the Playwright block is lifted for server-sign-in sessions only; an unreadable session store never selects
+    const unreadable = () => { throw new Error('session store unreachable (test)'); };
+    ev.check('8 Production refuses', 'production session eligibility (store unreadable)', { eligible: false, reason: 'unreadable', detail: 'read_failed' },
+      await rpaTenantSessionEligibility({ table: unreadable as never }).forMember({ organizationId: ORG, memberId: MEMBER, userId: USER }));
+    ev.check('8 Production refuses', 'production Playwright availability (no worker)', { eligible: false, reason: 'worker_unavailable' },
+      await playwrightEligibilityFor({ organizationId: ORG, memberId: MEMBER, userId: USER }, { worker: { available: async () => false } } as any));
     ev.check('8 Production refuses', 'SALESNAV_WORKER_DISPATCH_ENABLED (this process)', false, salesNavWorkerDispatchEnabled());
     ev.check('8 Production refuses', 'CONTROL: the dispatch flag opens only on exactly "true"', true, salesNavWorkerDispatchEnabled({ SALESNAV_WORKER_DISPATCH_ENABLED: 'true' }));
     ev.check('8 Production refuses', 'unwired dispatch governance port', { decision: 'unreadable', reason: 'governance_not_wired' }, await GOVERNANCE_NOT_WIRED(ctx, 'rpa'));
@@ -87,8 +89,8 @@ describe('production configuration refuses the synthetic authorisation', () => {
     const r = buildSalesNavReadiness({ extensionGate: { allowed: false, reason: 'legal_not_cleared' }, noticeWordingStatus: 'placeholder', noticeAccepted: false });
     ev.check('8 Production refuses', 'readiness (production env): provider authorisation', { extension: false, playwright: false }, r.providerAuthorisation);
     ev.check('8 Production refuses', 'readiness (production env): Chrome engine', 'unavailable', r.engines.chrome.status);
-    ev.check('8 Production refuses', 'readiness (production env): Playwright engine reasons include', true,
-      r.engines.playwright.reasons.includes('legal_not_cleared') && r.engines.playwright.reasons.includes('browser_login_disabled'));
+    ev.check('8 Production refuses', 'readiness (production env): Playwright engine reasons include legal_not_cleared', true,
+      r.engines.playwright.reasons.includes('legal_not_cleared'));
   });
 
   it('no production source file refers to the harness or its synthetic authorisation', () => {

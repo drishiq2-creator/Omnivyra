@@ -30,11 +30,11 @@ export default function SalesNavExtractPage() {
       <main className="min-h-screen bg-gray-50 px-4 py-8 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-3xl space-y-6">
           <header className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Prospects</p>
+            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Targets</p>
             {/* Round 30 / P0-1: a neutral header. What is (and is not) available is said by the component below, from
                 the server's gate - this header never claims Omnivyra reads Sales Navigator. */}
             <h1 className="mt-2 text-2xl font-bold text-gray-900">Sales Navigator</h1>
-            <Link href="/prospects" className="mt-3 inline-block text-xs font-medium text-purple-600 hover:underline">← Prospects</Link>
+            <Link href="/prospects" className="mt-3 inline-block text-xs font-medium text-purple-600 hover:underline">← Targets</Link>
           </header>
           {!selectedCompanyId ? (
             <div className="rounded-2xl border border-gray-200 bg-white p-10 text-center text-sm text-gray-500">

@@ -343,6 +343,24 @@ describe('S-3: RPA retry flush re-checks contact governance', () => {
     await expect(checkRpaRetryAuthorised(retryTask)).resolves.toEqual({ ok: false, reason: 'RPA_RETRY_OUTCOME_UNKNOWN', terminal: true });
   });
 
+  it('PL-202: a failed row carrying a provider message id (execution_result.platform_id) is outcome-unknown: refused, TERMINAL', async () => {
+    seedAuthor(ORG_A, CLEAN_PERSON, { platformMessageId: COMMENT });
+    db.tables.community_ai_actions.push({ ...rowOfRecord(), execution_result: { source: 'executor', error: 'PERSIST_FAILED', platform_id: 'urn:li:message:abc' } });
+    await expect(checkRpaRetryAuthorised(retryTask)).resolves.toEqual({ ok: false, reason: 'RPA_RETRY_OUTCOME_UNKNOWN', terminal: true });
+  });
+
+  it('PL-202: ... also when the id sits at execution_result.response.platform_id', async () => {
+    seedAuthor(ORG_A, CLEAN_PERSON, { platformMessageId: COMMENT });
+    db.tables.community_ai_actions.push({ ...rowOfRecord(), execution_result: { source: 'executor', error: 'X', response: { platform_id: 'msg-1' } } });
+    await expect(checkRpaRetryAuthorised(retryTask)).resolves.toEqual({ ok: false, reason: 'RPA_RETRY_OUTCOME_UNKNOWN', terminal: true });
+  });
+
+  it('PL-202 CONTROL: an empty-string platform_id is no evidence of a send: authorised', async () => {
+    seedAuthor(ORG_A, CLEAN_PERSON, { platformMessageId: COMMENT });
+    db.tables.community_ai_actions.push({ ...rowOfRecord(), execution_result: { source: 'executor', error: 'RPA_QUEUED_FOR_WORKER', platform_id: '' } });
+    await expect(checkRpaRetryAuthorised(retryTask)).resolves.toEqual({ ok: true });
+  });
+
   it('review F-6 CONTROL: a deferred RPA run (failed + RPA_QUEUED_FOR_WORKER, provably unsent) is still authorised', async () => {
     seedAuthor(ORG_A, CLEAN_PERSON, { platformMessageId: COMMENT });
     db.tables.community_ai_actions.push({ ...rowOfRecord(), execution_result: { source: 'executor', error: 'RPA_QUEUED_FOR_WORKER', reason: 'NOT_ATTEMPTED' } });

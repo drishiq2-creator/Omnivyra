@@ -27,6 +27,7 @@
  */
 
 import { supabase } from '../../../db/supabaseClient';
+import { CSV_MAPPING_FIRST_ANSWER_SCOPE } from '../../leadMapping/mappingFirstAnswerScope';
 import { ownedDbTable } from '../../../db/writeOwner';
 import { logger } from '../../logger';
 import { emitAnomaly } from '../billingAuditEmitter';
@@ -242,6 +243,9 @@ export async function purgeExpiredApiIdempotencyKeys(opts?: {
     .from('api_idempotency_keys')
     .select('id, status, updated_at')
     .in('status', [...TERMINAL_STATUSES])
+    // CT D-1 (c): the CSV first-answer cache has its OWN 30-day purge (csvMappingFirstAnswerPurge); an all-scope
+    // retention, possibly shorter, never cuts that owner-confirmed window.
+    .neq('scope', CSV_MAPPING_FIRST_ANSWER_SCOPE)
     .lt('updated_at', cutoff)
     .order('updated_at', { ascending: true })
     .order('id', { ascending: true })
@@ -261,6 +265,7 @@ export async function purgeExpiredApiIdempotencyKeys(opts?: {
       .in('id', rows.map((r) => r.id))
       // Re-assert the predicate in the DELETE itself (see header).
       .in('status', [...TERMINAL_STATUSES])
+      .neq('scope', CSV_MAPPING_FIRST_ANSWER_SCOPE)
       .lt('updated_at', cutoff)
       .select('id, status');
 

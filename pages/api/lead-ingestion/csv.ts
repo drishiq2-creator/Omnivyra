@@ -8,20 +8,24 @@ import {
   isProspectImportGateEvaluationFailure,
   resolveProspectImportAvailability,
 } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { toPublicGateReason } from '../../../backend/services/leadIngestion/publicGateReason';
 import { createHash } from 'crypto';
 import { verifyImportMapping, parseNotOptOutConfirmations } from '../../../backend/services/leadMapping/importMappingProvenance';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { trackEvent } from '../../../backend/services/telemetry/telemetryDispatcher';
+import { withIdempotency } from '../../../backend/middleware/withIdempotency';
 import { registerBuiltInLeadSources } from '../../../backend/services/leadIngestion';
 import { CSV_SOURCE } from '../../../backend/services/leadIngestion/adapters/csvAdapter';
 import { findUnsupportedOptOutKey, unsupportedOptOutKeyMessage } from '../../../backend/services/leadIngestion/adapters/manualAdapter';
+import { csvBatchHistoryMetadata } from '../../../backend/services/leadIngestion/csvImportHistory';
+import { parseImportFileReference } from '../../../lib/prospects/import/importFileReference';
 
 /**
  * PI-P1-W02 — the callable entry point for the CSV / spreadsheet adapter.
  *
  *   POST /api/lead-ingestion/csv?company_id=<uuid>
- *   body: { records: CsvLeadInput[], ingestionRunId?: string }
+ *   body: { records: CsvLeadInput[], ingestionRunId?: string, importFile?: { fileName?, batchRef? } }
  *   →  { source, total, succeeded, failed, outcomes[] }
  *
  *   GET  /api/lead-ingestion/csv?company_id=<uuid>      (read-only availability status)
@@ -169,7 +173,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
     return res.status(200).json({
       allowed: status.allowed,
-      reason: status.reason,
+      reason: toPublicGateReason(status.reason, { companyId, route: 'csv GET' }),
       message: status.allowed ? null : prospectImportClosedMessage(status.reason),
     });
   }
@@ -180,13 +184,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       return res.status(404).json({
         error: 'Lead ingestion is not enabled.',
         code: 'LEAD_INGESTION_DISABLED',
-        reason: gate.reason.slice('ingestion:'.length),
+        reason: toPublicGateReason(gate.reason.slice('ingestion:'.length), { companyId, route: 'csv' }),
       });
     }
     return res.status(404).json({
       error: prospectImportClosedMessage(gate.reason),
       code: 'PROSPECT_IMPORT_DISABLED',
-      reason: gate.reason,
+      reason: toPublicGateReason(gate.reason, { companyId, route: 'csv' }),
     });
   }
 
@@ -236,6 +240,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const ingestionRunId = typeof body.ingestionRunId === 'string' ? body.ingestionRunId : null;
 
+  // Owner UAT 3: the original file name + the file's batch reference. RE-SANITIZED here (never trusted): no path,
+  // no control/format characters, bounded. A malformed value records nothing and never refuses the import. It is
+  // recorded only on THIS tenant's batch event and provenance rows - never in a record, a key or a digest.
+  const importFile = parseImportFileReference(body.importFile);
+
   // PI-LDB D: field-level mapping provenance. The browser's description is
   // RE-VERIFIED against the tenant's stored profile (a request-supplied profile
   // id is never used); a malformed or unverifiable description only downgrades
@@ -254,6 +263,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       source: CSV_SOURCE,
       records: records as Array<Record<string, unknown>>,
       ingestionRunId,
+      // CSV GA B-1: the orchestrator re-evaluates THIS route's gate at batch time (not the per-company
+      // lead_ingestion row alone), so a GA-eligible company ingests and a suspension still stops the batch.
+      tenantGate: () => resolveProspectImportGate(companyId),
+      ...(importFile ? { importFile } : {}),
       ...(verified ? { mappingProvenance: { person: verified.person, account: verified.account } } : {}),
     });
 
@@ -279,6 +292,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         // Owner decision Q3: column NAMES the uploader confirmed are not opt-outs. Names only - never a cell value.
         // Present only when the uploader confirmed at least one, so an import without any keeps its exact shape.
         ...(confirmations.columns.length ? { notOptOutConfirmations: confirmations.columns } : {}),
+        // Owner UAT 3: which file this batch came from (tenant's own event only). Present only when sent.
+        ...(importFile?.fileName ? { importFileName: importFile.fileName } : {}),
+        ...(importFile?.batchRef ? { importBatchRef: importFile.batchRef } : {}),
+        // CSV GA §12 (csvImportHistory.ts): the import history is read from THESE events - the outcome breakdown,
+        // counts only, never a record identity or value.
+        ...csvBatchHistoryMetadata(result.outcomes),
       },
     });
 
@@ -304,4 +323,57 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
 }
 
-export default __createApiRoute(handler, { route: '/api/lead-ingestion/csv' });
+/**
+ * Owner brief 2026-12-07 §14 (Agent B) - A RETRIED CHUNK NEVER RUNS TWICE.
+ *
+ * The POST is wrapped in the EXISTING idempotency middleware (withIdempotency, the `api_idempotency_keys` store
+ * that 43 routes already use: caller-scoped, payload-hashed, in-flight lock, completed answers replayed). The key:
+ *   - the `Idempotency-Key` header when the client sends one (the wizard's per-chunk-attempt key, see B-needs.md);
+ *   - otherwise, derived from the client-generated per-import `ingestionRunId` the wizard ALREADY sends with every
+ *     chunk, plus a digest of THIS chunk's records (the same per-chunk identity the telemetry dedup key uses);
+ *   - a POST with neither has no import identity to dedupe on and runs exactly as before.
+ * So a re-sent chunk (a lost response, a proxy replay, a double submit) answers the FIRST execution's response and
+ * never ingests again, never emits a second `lead.ingestion_batch` event; a concurrent duplicate gets 409
+ * IDEMPOTENCY_IN_PROGRESS; the same key with a different payload gets 409 IDEMPOTENCY_CONFLICT.
+ *
+ * AUTH FIRST: the middleware refuses a caller it cannot authenticate (401 IDEMPOTENCY_PRINCIPAL_REQUIRED) before
+ * anything runs, and the handler still performs every check of its own (kill switch, membership, PROSPECT_INGEST,
+ * tenant gate). 401/403/429 and 5xx are never cached as completed. `authorize` reserves NOTHING when the tenant gate
+ * is closed, so a refusal is never replayed after the gate opens; the handler answers that refusal itself.
+ * The GET (availability status) is never wrapped.
+ */
+const CSV_IDEMPOTENCY_SCOPE = 'lead-ingestion-csv';
+
+function csvChunkIdempotencyKey(body: unknown): string | null {
+  if (!isRecord(body)) return null;
+  const runId = typeof body.ingestionRunId === 'string' ? body.ingestionRunId.trim() : '';
+  if (!runId || !Array.isArray(body.records) || !body.records.every(isRecord)) return null;
+  return csvBatchDedupKey(runId, body.records as Array<Record<string, unknown>>);
+}
+
+async function mayReserveCsvImport(req: NextApiRequest): Promise<boolean> {
+  if (!isLeadIngestionEnabled()) return false;
+  const companyId = typeof req.query.company_id === 'string' ? req.query.company_id : '';
+  if (!UUID.test(companyId)) return false;
+  return (await resolveProspectImportGate(companyId)).allowed === true;
+}
+
+const idempotentPost = withIdempotency(handler, {
+  scope: CSV_IDEMPOTENCY_SCOPE,
+  methods: ['POST'],
+  authorize: mayReserveCsvImport,
+});
+
+async function csvRoute(req: NextApiRequest, res: NextApiResponse) {
+  if (req.method !== 'POST') return handler(req, res);
+  const supplied = String(req.headers?.['idempotency-key'] ?? '').trim();
+  if (!supplied) {
+    const derived = csvChunkIdempotencyKey(isRecord(req.body) ? req.body : null);
+    if (!derived) return handler(req, res);
+    if (!req.headers) (req as { headers: NextApiRequest['headers'] }).headers = {};
+    req.headers['idempotency-key'] = derived;
+  }
+  return idempotentPost(req, res);
+}
+
+export default __createApiRoute(csvRoute, { route: '/api/lead-ingestion/csv' });

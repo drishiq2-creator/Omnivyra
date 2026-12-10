@@ -250,10 +250,17 @@ const numberOrNull = (v: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
-/** Only the two directions the model defines. Anything else is UNKNOWN. */
+/**
+ * Only the two directions the model defines. Anything else is UNKNOWN.
+ * E-10: engagement_messages carries two vocabularies - WhatsApp writes inbound/outbound, every social writer
+ * (LinkedIn extension, reply, bulk, outbound mirror, mark-self, insertMessage) writes incoming/outgoing. They are
+ * the same two facts; reading only one made every LinkedIn message "direction unknown".
+ */
 const direction = (v: unknown): 'inbound' | 'outbound' | null => {
   const s = text(v)?.toLowerCase() ?? null;
-  return s === 'inbound' || s === 'outbound' ? s : null;
+  if (s === 'inbound' || s === 'incoming') return 'inbound';
+  if (s === 'outbound' || s === 'outgoing') return 'outbound';
+  return null;
 };
 
 const msOf = (t: string | null): number | null => {

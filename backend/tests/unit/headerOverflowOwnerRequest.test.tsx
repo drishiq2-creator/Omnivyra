@@ -32,7 +32,8 @@ import WebsiteLeadCaptureSection from '../../../components/command-center/Websit
 import { WEBSITE_LEAD_CAPTURE_LINKS } from '../../../lib/nav/websiteLeadCapture';
 
 /* Measured widths, approximating the real header (icon + label + chevron + padding). */
-const ITEM_WIDTH: Record<string, number> = { Reports: 118, Content: 116, Campaigns: 138, Engagement: 146, Prospect: 124 };
+// NAV-ENGAGEMENT-001 (owner 2026-12-08): Prospect merged into Engagement - four top-level menus.
+const ITEM_WIDTH: Record<string, number> = { Reports: 118, Content: 116, Campaigns: 138, Engagement: 146 };
 const HOME = 40; const MORE = 96; const GAP = 4;
 /** Nav inner width by viewport: container min(V - 17px scrollbar, 1280) minus px-6, logo, divider and the right cluster. */
 const navWidthFor = (viewport: number) => Math.min(viewport - 17, 1280) - 48 - 116 - 13 - 420;
@@ -94,9 +95,10 @@ it('"More" lists the folded menus\' items, grouped under their menu name', async
   await act(async () => { render(<GlobalHeader />); });
   const more = screen.getAllByRole('button').find((b) => /^\s*More/.test(b.textContent || ''))!;
   await act(async () => { fireEvent.click(more); });
-  // Prospect is the last menu, so it folds first; its items are reachable through More.
-  expect(screen.getByText('Prospect', { selector: 'div' })).toBeInTheDocument();
+  // Engagement is the last menu, so it folds first; its items are reachable through More.
+  expect(screen.getAllByText('Engagement', { selector: 'div' }).length).toBeGreaterThan(0);
   expect(screen.getAllByRole('link', { name: /Active Leads/ }).length).toBeGreaterThan(0);
+  expect(screen.getAllByRole('link', { name: /Targets/ }).length).toBeGreaterThan(0);
 });
 
 describe('structure: the nav can shrink, the right cluster cannot (the hidden-avatar cause)', () => {

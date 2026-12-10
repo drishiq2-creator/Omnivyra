@@ -13,9 +13,11 @@
  *   orgBlocked    rpa_queue_state BLOCKED                      the existing per-org RPA brake
  *   heavySlot     withHeavyJobSlot                             the existing process-wide browser-heavy slot
  *   chromiumReady rpaEnvReady (memoized probe)                 the existing Chromium readiness probe
- * Still NOT operational: RPA_LOGIN_DISABLED (owner #17) stops every drive at the sessions port, the legal flags and
- * TPIG keep governance closed, and the dispatch flag is OFF by default.
+ * Still NOT operational: no Sales Navigator session exists until a user signs in through the server browser (C5/C6,
+ * its WebSocket switch is OFF by default; C11 lifted RPA_LOGIN_DISABLED for that path only), the legal flags and TPIG
+ * keep governance closed, and the dispatch flag is OFF by default.
  */
+import { activeExtensionBinding, storeDepsFor } from '../salesNav/memberBinding';
 import { ownedDbTable } from '../../db/writeOwner';
 import { RPA_TENANT_SESSION_ELIGIBILITY } from '../rpaWorker/tenantSessionEligibility';
 import { evaluateExecutionGovernance } from '../automationControlPlane/executionGovernance';
@@ -55,6 +57,9 @@ export function startSalesNavDispatch(): SalesNavDispatcher | null {
     governance: DISPATCH_GOVERNANCE,
     entitlement: DISPATCH_ENTITLEMENT,
     readerSession: salesNavReaderSessionPort(),
+    // C7: the drive's reservations ask "is the member bound in the company" through THE binding port (extension OR the
+    // server-browser sign-in), as the Control Plane does - never the extension table alone
+    loopDeps: { store: storeDepsFor(activeExtensionBinding) },
     orgBlocked: async (org) => {
       const { getRpaQueueState } = await import('../rpaWorker/rpaQueueState');
       return (await getRpaQueueState(org)).status === 'BLOCKED';

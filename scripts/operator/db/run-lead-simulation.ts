@@ -29,6 +29,7 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 import { supabase } from '../../../backend/db/supabaseClient';
 import { processLeadJobV1 } from '../../../backend/services/leadJobProcessor';
 import { getTopClusters } from '../../../backend/services/leadClusterService';
+import { isListeningPlatformImplemented, LISTENING_CONNECTOR_NOT_IMPLEMENTED } from '../../../backend/services/postDiscoveryConnectors';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -69,10 +70,18 @@ async function main() {
   }
 
   // 2) Create job
+  // PL-212 NB-b: this script inserted a job directly, bypassing the API's 422. It refuses the same way: a platform
+  // without an implemented listening connector would only produce a FAILED job.
+  const simulationPlatforms = ['reddit'];
+  const notImplemented = simulationPlatforms.filter((p) => !isListeningPlatformImplemented(p));
+  if (notImplemented.length > 0) {
+    console.error(`${LISTENING_CONNECTOR_NOT_IMPLEMENTED}: lead listening is not available for: ${notImplemented.join(', ')}. No job created.`);
+    process.exit(1);
+  }
   const { data: job, error: insertErr } = await ownedDbTable('lead_jobs_v1')
     .insert({
       company_id: companyId,
-      platforms: ['reddit'],
+      platforms: simulationPlatforms,
       regions: ['US'],
       keywords: ['service'],
       mode: 'REACTIVE',

@@ -7,8 +7,25 @@
 import http from 'http';
 import { renderPrometheusText, PROMETHEUS_CONTENT_TYPE } from '../observability';
 import { constantTimeEqual } from '../security/constantTimeEqual';
+import { processHealthStatus, readProcessHealth } from '../services/browserRuntime/processHealth';
+import { getRpaEnvReadiness } from '../services/rpaWorker/rpaEnv';
 
 let _startedAt = Date.now();
+
+/** C10: the browser-runtime process health as one word; never throws. Served ONLY as the token-gated /metrics posture
+ *  gauge omnivyra_browser_runtime_ok (CT 12-08: not on the public /health). G-FLOW N-6: cached 5 s (a scrape never
+ *  re-scans /proc more often). */
+export const BROWSER_RUNTIME_STATUS_CACHE_MS = 5_000;
+let _browserRuntimeCache: { at: number; value: 'ok' | 'pressure' | 'unknown' } | null = null;
+export function browserRuntimeStatus(nowMs: number = Date.now(), read: () => ReturnType<typeof readProcessHealth> = readProcessHealth): 'ok' | 'pressure' | 'unknown' {
+  if (_browserRuntimeCache && nowMs - _browserRuntimeCache.at < BROWSER_RUNTIME_STATUS_CACHE_MS) return _browserRuntimeCache.value;
+  let value: 'ok' | 'pressure' | 'unknown';
+  try { value = processHealthStatus(read()); } catch { value = 'unknown'; }
+  _browserRuntimeCache = { at: nowMs, value };
+  return value;
+}
+/** Tests only. */
+export function __resetBrowserRuntimeStatusCacheForTests(): void { _browserRuntimeCache = null; }
 
 /**
  * Same token contract as pages/api/observability/metrics.ts — a Bearer token
@@ -54,6 +71,63 @@ export function setCronStatus(status: CronStatus): void {
   _cronStatus = status;
 }
 
+/**
+ * Worker POSTURE gauges (security / readiness state of this worker), served ONLY on the token-gated /metrics, never on
+ * the PUBLIC /health (CT decision 2026-12-05: posture is not public). THE ONE LIST: a new posture gauge (e.g.
+ * BROWSER-ROOT-1's sandbox decision) is one more entry here; nothing else changes.
+ *
+ * Every label value must come from a CLOSED union (never an error message), and `read` must not throw on a hot path -
+ * the renderer skips a gauge that throws rather than failing the scrape.
+ */
+export interface WorkerPostureGauge {
+  readonly name: string;
+  readonly help: string;
+  readonly read: () => ReadonlyArray<{ readonly labels: Readonly<Record<string, string>>; readonly value: number }>;
+}
+
+export const WORKER_POSTURE_GAUGES: readonly WorkerPostureGauge[] = Object.freeze([
+  {
+    // G F3: 1 = the rpa-env-probe launched Chromium; 0 = not ready (reason = closed code) or never probed (unknown).
+    name: 'omnivyra_rpa_env_ready',
+    help: 'RPA browser environment readiness (1 ready, 0 not ready or not yet probed)',
+    read: () => {
+      const r = getRpaEnvReadiness();
+      return [{ labels: { reason: r.reason_code ?? 'none', status: r.status }, value: r.status === 'ready' ? 1 : 0 }];
+    },
+  },
+  {
+    // C10 (CT 12-08: moved off the public /health): 1 = the process-health guard sees no pressure; 0 = pressure or
+    // unreadable (status says which). Closed union; no counts, pids or paths.
+    name: 'omnivyra_browser_runtime_ok',
+    help: 'Browser runtime process health (1 ok, 0 pressure or unknown)',
+    read: () => {
+      const status = browserRuntimeStatus();
+      return [{ labels: { status }, value: status === 'ok' ? 1 : 0 }];
+    },
+  },
+]);
+
+const escapeLabel = (v: string): string => v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+
+/** Prometheus 0.0.4 text for WORKER_POSTURE_GAUGES. Fail-safe per gauge. */
+export function renderWorkerPostureGauges(gauges: readonly WorkerPostureGauge[] = WORKER_POSTURE_GAUGES): string {
+  const lines: string[] = [];
+  for (const g of gauges) {
+    try {
+      // G2: build the whole gauge first and append it only once it rendered completely, so a gauge that throws (in
+      // read() or part-way through its series) leaves no orphan HELP/TYPE lines - and never takes the scrape down.
+      const own: string[] = [`# HELP ${g.name} ${g.help}`, `# TYPE ${g.name} gauge`];
+      for (const s of g.read()) {
+        if (!Number.isFinite(s.value)) continue;
+        const labels = Object.keys(s.labels).sort().map((k) => `${k}="${escapeLabel(String(s.labels[k]))}"`).join(',');
+        own.push(`${g.name}${labels ? `{${labels}}` : ''} ${s.value}`);
+      }
+      lines.push(...own);
+    } catch { /* skip this gauge, never the scrape */ }
+  }
+  return lines.length ? `${lines.join('\n')}\n` : '';
+}
+
 export function startHealthServer(port = 8080): http.Server {
   const server = http.createServer((req, res) => {
     const path = (req.url || '').split('?')[0];
@@ -76,7 +150,7 @@ export function startHealthServer(port = 8080): http.Server {
         return;
       }
       try {
-        const body = renderPrometheusText();
+        const body = renderPrometheusText() + renderWorkerPostureGauges();
         res.writeHead(200, { 'Content-Type': PROMETHEUS_CONTENT_TYPE, 'Cache-Control': 'no-store' });
         res.end(body);
       } catch (err) {
@@ -147,6 +221,8 @@ export function startHealthServer(port = 8080): http.Server {
       // PUBLIC (the worker's port gets a public domain so the metrics scraper can reach it): status only.
       // The free-text degraded reason is a raw startCron error message - it can name hosts or connection
       // details - so it is NOT served or stored here; main.ts logs it where it is raised.
+      // Posture (rpa env readiness, sandbox ...) is NOT served here: it is on the token-gated /metrics
+      // (WORKER_POSTURE_GAUGES). This port is public.
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         status: 'ok',

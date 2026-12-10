@@ -78,7 +78,7 @@ describe('CSV route - the per-company prospect_import gate', () => {
     evaluateFeatureFlag.mockResolvedValue({ enabled: false, reason: 'flag_disabled' });
     const res = await call();
     expectImportClosed(res);
-    expect(res._json).toEqual({ error: 'Prospect import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED', reason: 'tenant_flag:flag_disabled' });
+    expect(res._json).toEqual({ error: 'Target import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED', reason: 'tenant_flag:flag_disabled' });
   });
 
   it('flag missing (no row) -> 404', async () => {
@@ -120,10 +120,10 @@ describe('CSV route - the per-company prospect_import gate', () => {
     const res = await call();
     expectImportClosed(res);
     expect(res._json.reason).toBe('schema_not_ready');
-    expect(res._json.error).toBe("Prospect import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.");
+    expect(res._json.error).toBe("Target import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.");
     process.env.PI_LDB_SCHEMA_READY = 'true';
     evaluateFeatureFlag.mockResolvedValue({ enabled: false, reason: 'flag_disabled' });
-    expect((await call())._json.error).toBe('Prospect import is not enabled.');
+    expect((await call())._json.error).toBe('Target import is not enabled.');
   });
 
   it('the tenant lead-ingestion gate closed -> the EXISTING LEAD_INGESTION_DISABLED contract (code unchanged)', async () => {

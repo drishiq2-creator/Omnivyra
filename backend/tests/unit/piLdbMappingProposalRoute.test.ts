@@ -280,6 +280,8 @@ describe('the tenant is never taken from the body', () => {
     );
     expect(createGatewayMappingProposer).toHaveBeenCalledWith(
       expect.objectContaining({ tenantId: ORG_A, actorUserId: USER, sourceType: 'csv' }),
+      // CSV GA §4: the only dependency supplied is the OBSERVED billed-completion helper (aiMappingAvailability).
+      { runCompletion: expect.any(Function) },
     );
   });
 });
@@ -514,16 +516,19 @@ describe('this endpoint writes nothing', () => {
 
 describe('D7 F-5 / PL-165 - a closed import gate is worded by its reason, not as one fixed "not enabled"', () => {
   it.each([
-    ['schema_not_ready', /temporarily unavailable on this platform/],
-    ['flag_evaluation_failed:feature_flag_read_failed:db down', /temporarily unavailable \(its settings could not be read\)/],
-    ['ingestion:flag_evaluation_failed:feature_flag_read_failed:db down', /temporarily unavailable \(its settings could not be read\)/],
-  ])('%s -> 404 PROSPECT_IMPORT_DISABLED, "temporarily unavailable", never "not enabled"', async (reason, text) => {
+    // Third column (CSV GA G1 item 5): the body carries the STABLE code only - the DB text after it ("db down")
+    // stays in the server log (publicGateReason.ts).
+    ['schema_not_ready', /temporarily unavailable on this platform/, 'schema_not_ready'],
+    ['flag_evaluation_failed:feature_flag_read_failed:db down', /temporarily unavailable \(its settings could not be read\)/, 'flag_evaluation_failed'],
+    ['ingestion:flag_evaluation_failed:feature_flag_read_failed:db down', /temporarily unavailable \(its settings could not be read\)/, 'ingestion:flag_evaluation_failed'],
+  ])('%s -> 404 PROSPECT_IMPORT_DISABLED, "temporarily unavailable", never "not enabled"', async (reason, text, publicReason) => {
     tenantGateAllowed = false;
     closedGateReason = reason;
     const res = await call();
     expect(res._status).toBe(404);
     expect(res._json.code).toBe('PROSPECT_IMPORT_DISABLED');
-    expect(res._json.reason).toBe(reason);
+    expect(res._json.reason).toBe(publicReason);
+    expect(JSON.stringify(res._json)).not.toContain('db down');
     expect(String(res._json.error)).toMatch(text);
     expect(String(res._json.error)).not.toMatch(/not enabled/);
   });
@@ -533,6 +538,6 @@ describe('D7 F-5 / PL-165 - a closed import gate is worded by its reason, not as
     closedGateReason = 'tenant_flag:flag_disabled';
     const res = await call();
     expect(res._status).toBe(404);
-    expect(res._json.error).toBe('Prospect import is not enabled.');
+    expect(res._json.error).toBe('Target import is not enabled.');
   });
 });

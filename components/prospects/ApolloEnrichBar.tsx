@@ -73,7 +73,7 @@ export default function ApolloEnrichBar({ companyId, prospectIds, onDone }: {
       <TenantDataNotice companyId={companyId} categories={['vendor_data', 'contact_data']} />
       <div className="flex flex-wrap items-center gap-3">
         <span className="text-gray-800">
-          {ids.length} prospect{ids.length === 1 ? '' : 's'} selected
+          {ids.length} target{ids.length === 1 ? '' : 's'} selected
           {prospectIds.length > MAX_PROSPECTS ? ` (only the first ${MAX_PROSPECTS} are used)` : ''}
         </span>
         {!preview ? (
@@ -93,8 +93,8 @@ export default function ApolloEnrichBar({ companyId, prospectIds, onDone }: {
           <p className="mt-1 text-xs text-gray-600" data-testid="apollo-enrich-cost">
             {preview.funding === 'tenant_apollo_key'
               ? `This run: ~${preview.vendorUnits ?? preview.estimate.estimatedProviderCalls} Apollo credit(s), billed to your own Apollo account. No Omnivyra credits are charged.`
-              : 'No Apollo access: add your own Apollo key in Integrations to enrich prospects.'}
-            {preview.estimate.unreadable.length ? ` ${preview.estimate.unreadable.length} prospect(s) could not be read and will be skipped.` : ''}
+              : 'No Apollo access: add your own Apollo key in Integrations to enrich targets.'}
+            {preview.estimate.unreadable.length ? ` ${preview.estimate.unreadable.length} target(s) could not be read and will be skipped.` : ''}
           </p>
           <div className="mt-2 flex gap-2">
             <button type="button"
