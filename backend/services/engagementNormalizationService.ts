@@ -188,6 +188,7 @@ async function updateExistingThread(
       .update({ social_account_id: socialAccountId })
       .eq('id', existing.id)
       .is('social_account_id', null);
+    // dropped-error-exempt: a best-effort WRITE on a thread that exists; the thread id returned is still true, the fill is retried on the next sync.
     if (error) console.warn('[engagementNormalization] resolveThread social_account_id error', error.message);
   }
   if (!payload) return;
@@ -198,6 +199,7 @@ async function updateExistingThread(
     let swap = ownedDbTable('engagement_threads').update({ raw_payload: merged }).eq('id', existing.id);
     swap = stored === null ? swap.is('raw_payload', null) : swap.eq('raw_payload', JSON.stringify(stored));
     const { data: swapped, error } = await swap.select('id');
+    // dropped-error-exempt: the compare-and-swap is a best-effort WRITE (void); nothing reads this as an answer, and the merge is retried on the next sync.
     if (error) {
       console.warn('[engagementNormalization] resolveThread raw_payload error', error.message);
       return;
