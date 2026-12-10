@@ -188,6 +188,9 @@ export async function runRpaScript(task: RpaTask, script: RpaScript): Promise<Rp
     organizationId: task.organization_id,
     platform: task.platform,
     providerAccountId: task.provider_account_id ?? '',
+    // C1: only a session sealed for LinkedIn ACTIONS is ever restored here - a Sales Navigator read session
+    // (purpose salesnav_read) is refused as purpose_mismatch, before any browser starts.
+    purpose: 'rpa_linkedin_action',
   };
   if (!sessionKey.providerAccountId.trim()) {
     console.warn(`[rpaPlaywrightRunner] ${RPA_SESSION_ACCOUNT_UNBOUND}: task names no provider account (activation prerequisite)`, {

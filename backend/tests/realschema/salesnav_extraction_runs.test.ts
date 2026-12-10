@@ -216,13 +216,15 @@ describe('no client role can read or write the three tables', () => {
 });
 
 describe('service_role holds ONLY what a code path needs (b3, C163)', () => {
-  it('service_role may INSERT a binding, but NOT UPDATE or DELETE one, and NOT DELETE a run', () => inRollback(async () => {
+  it('service_role may INSERT a binding, but NOT UPDATE one, and NOT DELETE a run (DELETE of a binding: 090)', () => inRollback(async () => {
     await seedTenants();
     await own(M1, ORG_A);
     expect(await bind(ORG_A, 'unipile', M1)).toBe('ok');
     await db.query('SET LOCAL ROLE service_role');
     expect(await attempt(`UPDATE public.salesnav_member_bindings SET bound_at = now() WHERE member_id = $1`, [M1])).toBe('42501');
-    expect(await attempt(`DELETE FROM public.salesnav_member_bindings WHERE member_id = $1`, [M1])).toBe('42501');
+    // 20270316000090 grants DELETE (only) on bindings - the server-login undo and the Company Admin unlink; pinned in
+    // backend/tests/realschema/salesnav_member_owner_release.test.ts
+    expect(await attempt(`DELETE FROM public.salesnav_member_bindings WHERE member_id = $1`, [M1])).toBe('ok');
     expect(await attempt(`DELETE FROM public.salesnav_extraction_runs`)).toBe('42501');
     expect(await attempt(`TRUNCATE public.salesnav_member_owner`)).toBe('42501');
   }));

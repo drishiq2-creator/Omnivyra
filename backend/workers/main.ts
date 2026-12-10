@@ -24,7 +24,15 @@ import { assertQueueConsumerRuntimeAllowed } from '../queue/queueNamespace';
 
 // Start health server immediately — before anything else so Railway healthchecks
 // always get a response even if Redis/workers fail to initialise.
-startHealthServer(config.PORT ? parseInt(config.PORT, 10) : undefined);
+const healthServer = startHealthServer(config.PORT ? parseInt(config.PORT, 10) : undefined);
+// G-FLOW N-6: say at boot whether the browser process-health guard can see /proc and the pids cgroup ('unknown' = the
+// guard falls back to the open-browser cap only)
+try {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const ph = require('../services/browserRuntime/processHealth');
+  const status = ph.processHealthStatus(ph.readProcessHealth());
+  (status === 'unknown' ? console.warn : console.info)(`[browserRuntime] process health at boot: ${status}`);
+} catch { console.warn('[browserRuntime] process health at boot: unknown'); }
 
 // Fail fast if any required env var is missing
 validateWorkerEnv();
@@ -666,6 +674,30 @@ async function main(): Promise<void> {
     const dispatch = salesNavDispatch;
     if (dispatch) runtimeStops.push({ label: 'salesnav dispatch', stop: () => dispatch.stop() });
     if (bootAbortedByShutdown('salesnav dispatch')) { dispatch?.stop(); return; }
+  }
+
+  // C6 (option A1): the Sales Navigator server-browser SIGN-IN WebSocket on this worker's HTTP server. Browser worker
+  // only, SALESNAV_REMOTE_LOGIN_WS_ENABLED strictly 'true' (default OFF: the module is never loaded and no 'upgrade'
+  // listener exists). Needs a Railway public domain on this service (REMOTE-LOGIN-THREAT-MODEL.md). Non-fatal.
+  if (isBrowserWorkerRuntime() && process.env.SALESNAV_REMOTE_LOGIN_WS_ENABLED === 'true') {
+    try {
+      const { mountRemoteLoginGateway } = await import('./remoteLoginWiring');
+      mountRemoteLoginGateway(healthServer, withHeavyJobSlot);
+    } catch (err) {
+      console.error('[main] remote sign-in endpoint failed to mount (non-fatal):', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // Package D (e) (virality-3e, ORPHAN-CLEANUP.md): sweep live Chromium processes that left the launcher registry (C10
+  // only refuses new launches; this frees). Browser worker only; Linux only inside; never a tracked browser. Non-fatal.
+  if (isBrowserWorkerRuntime()) {
+    try {
+      const { startOrphanBrowserSweep } = await import('../services/browserRuntime/orphanBrowserSweep');
+      const stopSweep = startOrphanBrowserSweep();
+      runtimeStops.push({ label: 'orphan browser sweep', stop: stopSweep });
+    } catch (err) {
+      console.error('[main] orphan browser sweep failed to start (non-fatal):', err instanceof Error ? err.message : String(err));
+    }
   }
 
   // Scheduler — runs the 10-min social-account token refresh (X tokens

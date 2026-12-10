@@ -26,9 +26,10 @@
  * execution governance (executionGovernance.ts: route gate + TPIG); C's entitlement (units 0) before a run is created
  * or restarted; D's availability read per engine (stand-in adapters over today's ports until it is wired).
  */
+import { memberCooldown as readMemberCooldown, type MemberCooldown } from '../salesNav/memberCooldown';
 import { createHash, randomUUID } from 'crypto';
 import { assertTenantAccess } from '../../security/TenantGuard';
-import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
+import { SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED } from '../rpaWorker/rpaLoginBlock';
 import { rpaTenantSessionEligibility } from '../rpaWorker/tenantSessionEligibility';
 import { ownedDbTable } from '../../db/writeOwner';
 import { emitOrchestrationEvent, type OrchestrationEvent } from '../orchestration/orchestrationEventService';
@@ -206,6 +207,8 @@ export interface EngineSelectionDeps {
   /** The ONE orchestration event per submission (default: emitOrchestrationEvent, fire-and-forget). */
   readonly emit?: (e: OrchestrationEvent) => Promise<void>;
   readonly store?: SalesNavStoreDeps;
+  /** C3: the member-wide cool-down (salesNav/memberCooldown). Default: read from the run registry (store.table). */
+  readonly memberCooldown?: (memberId: string) => Promise<MemberCooldown | 'unreadable'>;
 }
 
 // -- the canonical request (contracts/WORKFLOW-SUBMISSION.md §1.1) ---------------------------------------------------
@@ -240,7 +243,9 @@ export const RETRYABLE_SUBMIT_REFUSALS: readonly string[] = [
 ];
 
 export type ControlPlaneSubmitResult =
-  | { readonly outcome: 'refused'; readonly reason: string; readonly retryable: boolean; readonly gates?: Record<string, string> }
+  | { readonly outcome: 'refused'; readonly reason: string; readonly retryable: boolean; readonly gates?: Record<string, string>;
+      /** member_cooldown only: when the member's cool-down ends (ISO) and why. */
+      readonly until?: string; readonly cause?: string }
   | { readonly outcome: 'engine_selected'; readonly runId: string; readonly engine: LeaseEngine;
       readonly reason: EngineSelectionReason; readonly detail: string; readonly idempotent: boolean }
   | { readonly outcome: 'customer_intervention_required'; readonly runId: string; readonly detail: string; readonly idempotent: boolean }
@@ -314,7 +319,7 @@ function extensionEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligibi
 function playwrightEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligibilityRead {
   return {
     async eligibilityFor({ organizationId, memberId, userId }) {
-      if (deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED) return { eligible: false, reason: 'rpa_login_disabled' };
+      if (deps.rpaLoginDisabled ?? SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED) return { eligible: false, reason: 'rpa_login_disabled' };
       let avail: boolean | 'unreadable';
       try { avail = await (deps.worker ?? WORKER_RUNTIME_NOT_WIRED).available(); } catch { avail = 'unreadable'; }
       if (avail !== true) return { eligible: false, reason: avail === 'unreadable' ? 'worker_unreadable' : 'worker_unavailable' };
@@ -473,6 +478,15 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
     return refuse('gate_closed', { extension: gates.extension.reason, rpa: gates.rpa.reason });
   }
 
+  // C3: after a site rate limit / checkpoint the LinkedIn member cools down (every transport, every company): no run
+  // is created, adopted or (re)started meanwhile. Before any write; an unreadable answer refuses (store_unreadable).
+  let cool: MemberCooldown | 'unreadable';
+  try {
+    cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: store.table, now: store.now, organizationId: ctx.organizationId })))(member);
+  } catch { cool = 'unreadable'; }
+  if (!cool || cool === 'unreadable') return refuse('store_unreadable');
+  if (cool.cooling === true) return { outcome: 'refused', reason: 'member_cooldown', retryable: false, until: cool.until, cause: cool.cause };
+
   if (!run) {
     const open = await findOpenRun(ctx.organizationId, member, store);
     if (open === 'unreadable') return refuse('store_unreadable');
@@ -535,7 +549,7 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
 
 export type ResumeExtractionResult =
   | { readonly resumed: true; readonly nextPageIndex: number }
-  | { readonly resumed: false; readonly reason: string; readonly gate?: string };
+  | { readonly resumed: false; readonly reason: string; readonly gate?: string; readonly until?: string; readonly cause?: string };
 
 /**
  * Resume a paused run (the web app's POST /runs/:id/resume; a workflow may call it too). The route gate AND TPIG for
@@ -553,6 +567,14 @@ export async function resumeExtraction(
   const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, run.active_route, deps);
   if (gov.decision === 'unreadable') return { resumed: false, reason: 'governance_unreadable', gate: gov.reason };
   if (gov.decision !== 'open') return { resumed: false, reason: 'gate_closed', gate: gov.reason };
+  // G-FLOW B-1: a member cooling down after a checkpoint / site rate limit is never resumed (the safe version: also when
+  // the user says the checkpoint is cleared - the owner may relax that later). Unreadable refuses.
+  let cool: MemberCooldown | 'unreadable';
+  try {
+    cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: store.table, now: store.now, organizationId: ctx.organizationId })))(run.member_id);
+  } catch { cool = 'unreadable'; }
+  if (!cool || cool === 'unreadable') return { resumed: false, reason: 'store_unreadable' };
+  if (cool.cooling === true) return { resumed: false, reason: 'member_cooldown', until: cool.until, cause: cool.cause };
   const ent = await entitlementRefusal(ctx.organizationId, run.id, deps);
   if (ent) return { resumed: false, reason: ent };
   return resumeSalesNavRun(ctx, { runId: run.id }, store);

@@ -2,7 +2,7 @@
 import {
   parseSalesNavUrl, pageUrlFor, canonicalMemberId, isAllowedClose, isRepeatedPage, pageReservationRequest, isCommandedPage, connectionDegreeOf, effectiveRunStatus,
   SALESNAV_STATUS_CODES, SALESNAV_TERMINAL_STATUSES, SALESNAV_RUN_STATUSES, SALESNAV_TRANSPORTS, SALESNAV_SOURCE,
-  MAX_SALESNAV_PAGE, DEFAULT_SALESNAV_DAILY_CAP, MAX_SALESNAV_DAILY_CAP, resolveDailyCap, parseListTotal,
+  MAX_SALESNAV_PAGE, parseListTotal,
   isAllowedPause, SALESNAV_RESUMABLE_STATUSES,
 } from '../../services/salesNav/contract';
 
@@ -122,8 +122,6 @@ describe('the job model', () => {
     expect(SALESNAV_SOURCE).toBe('linkedin_sales_navigator');
     expect(SALESNAV_TRANSPORTS).toEqual(['extension', 'unipile', 'vayne', 'rpa']);
     expect(MAX_SALESNAV_PAGE).toBe(25);
-    expect(DEFAULT_SALESNAV_DAILY_CAP).toBe(150);
-    expect(MAX_SALESNAV_DAILY_CAP).toBe(200);
   });
 });
 
@@ -148,13 +146,14 @@ describe('isRepeatedPage - the set-overlap backstop (v1.3)', () => {
   });
 });
 
-describe('resolveDailyCap (owner 2026-11-21: default 150, hard max 200)', () => {
-  it('honours an integer 1..200', () => {
-    for (const v of [1, 150, 175, 200]) expect(resolveDailyCap(v)).toBe(v);
-    expect(resolveDailyCap(' 180 ')).toBe(180);
-  });
-  it('anything else falls back to the DEFAULT (never more reading)', () => {
-    for (const v of [undefined, null, 0, -5, 201, 500, 150.5, Number.NaN, '1,000', 'abc', {}, '']) expect(resolveDailyCap(v)).toBe(150);
+describe('G-FLOW N-8: the dead Node-side daily cap is gone (the database allowance is THE limit)', () => {
+  it('DEFAULT_SALESNAV_DAILY_CAP / MAX_SALESNAV_DAILY_CAP / resolveDailyCap no longer exist', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const c = require('../../services/salesNav/contract') as Record<string, unknown>;
+    expect(c.DEFAULT_SALESNAV_DAILY_CAP).toBeUndefined();
+    expect(c.MAX_SALESNAV_DAILY_CAP).toBeUndefined();
+    expect(c.resolveDailyCap).toBeUndefined();
+    expect(c.SALESNAV_ACCOUNT_DAILY_CEILING).toBe(200);                              // control: the real ceiling stays
   });
 });
 

@@ -153,7 +153,7 @@ describe('engine selection (gate stubbed open)', () => {
     w.presence.liveSessions.mockResolvedValue([{ userId: USER2, product: 'salesnav' }]);
     // P0-5: another user's session is never a candidate (its member is not even consulted)
     expect(await submit(w)).toMatchObject({ outcome: 'customer_intervention_required',
-      detail: 'extension:session_user_mismatch,playwright:rpa_login_disabled' });
+      detail: 'extension:session_user_mismatch,playwright:worker_unavailable' });
     expect(w.runs()[0]).toMatchObject({ status: 'queued', engine_selection_reason: 'customer_intervention_required' });
   });
   it('ACCOUNT MISMATCH: the run user\'s OWN live session is bound to a different member -> member_mismatch', async () => {
@@ -167,7 +167,7 @@ describe('engine selection (gate stubbed open)', () => {
   it('a live session of ANOTHER product (or an unstated one) is not eligible: product must be exactly salesnav', async () => {
     const w = await world();
     w.presence.liveSessions.mockResolvedValue([{ userId: USER, product: 'linkedin_engagement' }, { userId: USER, product: null }]);
-    expect(await submit(w)).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:product_not_salesnav,playwright:rpa_login_disabled' });
+    expect(await submit(w)).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:product_not_salesnav,playwright:worker_unavailable' });
   });
   it('the DEFAULT presence reads the heartbeat PRODUCT (20270315000030): a legacy row is null (never eligible), a salesnav row says so', async () => {
     // Agent E: this case used to pin the gap ("cannot state the product"); the product is now recorded on the heartbeat
@@ -178,11 +178,11 @@ describe('engine selection (gate stubbed open)', () => {
     const failing = () => { const b: any = { select: () => b, eq: () => b, gte: () => b, order: () => b, limit: async () => ({ data: null, error: { message: 'down' } }) }; return b; };
     expect(await extensionSessionsPresence(failing as never, () => NOW).liveSessions(ORG)).toBe('unreadable');
   });
-  it('no live extension; Playwright today: RPA login is disabled (owner decision #17) -> customer intervention, nothing runs', async () => {
+  it('no live extension; Playwright: no worker runtime (C11: the login block no longer answers first) -> customer intervention, nothing runs', async () => {
     const w = await world();
     w.presence.liveSessions.mockResolvedValue([]);
     const out = await submit(w);
-    expect(out).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:no_live_session,playwright:rpa_login_disabled' });
+    expect(out).toMatchObject({ outcome: 'customer_intervention_required', detail: 'extension:no_live_session,playwright:worker_unavailable' });
     const run = w.runs()[0];
     expect(run).toMatchObject({ status: 'queued', lease_owner: null });
     // a queued intervention run executes NOWHERE: no lease, no page
@@ -263,5 +263,80 @@ describe('exactly ONE canonical run, idempotent on repeat submit', () => {
     expect((second as any).runId).toBe((first as any).runId);                       // the same run was adopted
     expect(second).not.toMatchObject({ engine: 'extension' });                       // never USER2's session
     expect(w.runs()[0].status).toBe('queued');
+  });
+});
+
+describe('C3: a member cooling down after a rate limit / checkpoint gets NO new run (default cool-down read)', () => {
+  const signal = (over: Record<string, unknown>) => ({
+    id: 'run-old', organization_id: 'org-other', transport: 'extension', member_id: M1, canonical_url: LIST2,
+    created_at: '2026-11-28T09:00:00Z', ...over,
+  });
+  it('a site rate limit with a stated Retry-After in the future -> refused member_cooldown, no run created', async () => {
+    const w = await world();
+    w.db.t.salesnav_extraction_runs.push(signal({ status: 'rate_limited', status_code: 'site_rate_limit', last_activity_at: '2026-11-28T11:00:00Z', retry_after_at: '2026-11-28T13:00:00Z' }));
+    expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'member_cooldown', retryable: false, until: '2026-11-28T13:00:00.000Z', cause: 'site_rate_limit' });
+    expect(w.runs()).toHaveLength(1);                                   // only the old run
+  });
+  it('a checkpoint pause within the window (in ANOTHER company) -> refused member_cooldown', async () => {
+    const w = await world();
+    w.db.t.salesnav_extraction_runs.push(signal({ status: 'auth_expired', status_code: 'checkpoint', last_activity_at: '2026-11-28T08:00:00Z', retry_after_at: null }));
+    expect(await submit(w)).toMatchObject({ outcome: 'refused', reason: 'member_cooldown' });
+  });
+  it('CONTROL: the stated wait is over -> a run is created and an engine selected', async () => {
+    const w = await world();
+    w.db.t.salesnav_extraction_runs.push(signal({ status: 'rate_limited', status_code: 'site_rate_limit', last_activity_at: '2026-11-28T10:00:00Z', retry_after_at: '2026-11-28T11:00:00Z' }));
+    expect(await submit(w)).toMatchObject({ outcome: 'engine_selected' });
+  });
+  it('an unreadable cool-down refuses (store_unreadable, retryable), never proceeds', async () => {
+    const w = await world({ memberCooldown: async () => 'unreadable' });
+    expect(await submit(w)).toEqual({ outcome: 'refused', reason: 'store_unreadable', retryable: true });
+    expect(w.runs()).toHaveLength(0);
+  });
+});
+
+describe('G-FLOW B-1: the checkpoint / rate-limit cool-down survives resume and cancel (durable signal)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { pauseSalesNavRun, closeSalesNavRun, loadRun } = require('../../services/salesNav/store');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { resumeExtraction } = require('../../services/automationControlPlane/salesNavEngineSelection');
+  const H = 60 * 60_000;
+  const at = (ms: number) => new Date(NOW.getTime() + ms);
+  async function pausedOnCheckpoint() {
+    const w = await world();
+    w.db.t.companies.push({ id: ORG });
+    const out = await submit(w);
+    expect(out).toMatchObject({ outcome: 'engine_selected', engine: 'extension' });
+    const runId = (out as { runId: string }).runId;
+    const run = w.runs().find((r: any) => r.id === runId);
+    run.status = 'running'; run.active_route = 'extension';
+    expect(await pauseSalesNavRun(ctx, { runId, status: 'auth_expired', code: 'checkpoint' }, w.store)).toBe('ok');
+    return { w, runId };
+  }
+  const depsAt = (w: Awaited<ReturnType<typeof world>>, ms: number) => ({ ...w.deps, store: { ...w.store, now: () => at(ms) } });
+
+  it('a checkpoint pause records the durable signal (audit_events salesnav_member.cooldown, until +24 h)', async () => {
+    const { w } = await pausedOnCheckpoint();
+    expect(w.db.t.audit_events).toEqual([expect.objectContaining({
+      company_id: ORG, action: 'salesnav_member.cooldown', resource_id: M1,
+      metadata: expect.objectContaining({ cause: 'checkpoint', until: at(24 * H).toISOString() }),
+    })]);
+  });
+  it('pause on checkpoint, then RESUME within 24 h -> refused member_cooldown with the end time (resume clears status_code, the signal holds)', async () => {
+    const { w, runId } = await pausedOnCheckpoint();
+    expect(await resumeExtraction(ctx, runId, depsAt(w, 2 * H))).toEqual({ resumed: false, reason: 'member_cooldown', until: at(24 * H).toISOString(), cause: 'checkpoint' });
+    expect((await loadRun(ORG, runId, w.store)).status).toBe('auth_expired');
+  });
+  it('CONTROL: resume after 24 h succeeds', async () => {
+    const { w, runId } = await pausedOnCheckpoint();
+    expect(await resumeExtraction(ctx, runId, depsAt(w, 25 * H))).toMatchObject({ resumed: true });
+  });
+  it('cancel, then SUBMIT within 24 h -> refused member_cooldown (cancel overwrote status_code; the signal holds); CONTROL: after 24 h a run is created', async () => {
+    const { w, runId } = await pausedOnCheckpoint();
+    expect(await closeSalesNavRun(ctx, { runId, status: 'cancelled', code: 'user_cancelled' }, w.store)).toBe('ok');
+    expect((await loadRun(ORG, runId, w.store)).status_code).toBe('user_cancelled');
+    const refused = await submitSalesNavExtraction(req(ctx, { provider: 'linkedin_sales_navigator', url: LIST }), depsAt(w, 3 * H));
+    expect(refused).toEqual({ outcome: 'refused', reason: 'member_cooldown', retryable: false, until: at(24 * H).toISOString(), cause: 'checkpoint' });
+    expect(await submitSalesNavExtraction(req(ctx, { provider: 'linkedin_sales_navigator', url: LIST }), depsAt(w, 25 * H)))
+      .toMatchObject({ outcome: 'engine_selected' });
   });
 });

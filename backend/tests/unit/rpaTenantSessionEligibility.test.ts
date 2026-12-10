@@ -48,7 +48,7 @@ const USER_B = 'user-b';
 const STATE = { cookies: [{ name: 'synthetic', value: 'SYNTHETIC-ELIGIBILITY-VALUE', domain: '.example.invalid', path: '/' }], origins: [] };
 
 function activeRow(org: string, member: string, over: Row = {}): Row {
-  const { envelope, keyId } = sealRpaSession({ organizationId: org, platform: 'linkedin', providerAccountId: member }, STATE);
+  const { envelope, keyId } = sealRpaSession({ organizationId: org, platform: 'linkedin', providerAccountId: member, purpose: 'salesnav_read' }, STATE);
   return {
     organization_id: org, platform: 'linkedin', provider_account_id: member, session_state: 'active',
     encryption_key_id: keyId, expires_at: null, storage_state: envelope, bound_by_user_id: USER_A, ...over,
@@ -60,13 +60,18 @@ const ask = (org: string, member: string, userId: string | null = USER_A) => ope
 beforeEach(() => { mockRows.length = 0; mockFail.read = false; });
 
 describe('login disabled (owner #17): ineligible with an explicit reason', () => {
-  it('the production constant is true and the default instance answers login_disabled/rpa_login_disabled even with an eligible row', async () => {
+  it('C11: the hand-over block stays (RPA_LOGIN_DISABLED true) but the DEFAULT instance now reads: a server-sign-in session (salesnav_read) is eligible; an unscoped one is not', async () => {
     mockRows.push(activeRow(ORG_A, M1));
     expect(RPA_LOGIN_DISABLED).toBe(true);
-    expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG_A, memberId: M1 }))
+    expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG_A, memberId: M1, userId: USER_A }))
+      .toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${M1}` });
+    // CONTROL: the block, when set, still answers login_disabled before any read
+    expect(await rpaTenantSessionEligibility({ rpaLoginDisabled: true }).forMember({ organizationId: ORG_A, memberId: M1, userId: USER_A }))
       .toEqual({ eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' });
-    // CONTROL: the same row with the block lifted (test only) is eligible
-    expect(await ask(ORG_A, M1)).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${M1}` });
+    const { envelope, keyId } = sealRpaSession({ organizationId: ORG_A, platform: 'linkedin', providerAccountId: M1 }, STATE);
+    mockRows[0] = { ...mockRows[0], storage_state: envelope, encryption_key_id: keyId };
+    expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG_A, memberId: M1, userId: USER_A }))
+      .toEqual({ eligible: false, reason: 'session_invalid', detail: 'purpose_mismatch' });
   });
   it('rpaLoginDisabled: true is checked before any read', async () => {
     mockFail.read = true;
@@ -162,11 +167,13 @@ describe("P0-5: only the RUN USER's own session is eligible (bound_by_user_id), 
 describe('through the Control Plane decision (the port as Agent A consumes it)', () => {
   const ctx = { organizationId: ORG_A, initiatedBy: 'user-a' };
   const gates = { extension: { allowed: false, reason: 'legal_not_cleared' }, rpa: { allowed: true, reason: 'cleared' } };
-  it('the default instance + the real block -> intervention with playwright:rpa_login_disabled', async () => {
+  it('C11: the default instance with the block set (test) -> intervention with playwright:rpa_login_disabled; CONTROL: the production default (block lifted) selects rpa for a server-sign-in session', async () => {
     mockRows.push(activeRow(ORG_A, M1));
-    const r = await evaluateEngineEligibility(ctx, M1, gates, { worker: { available: async () => true }, sessions: RPA_TENANT_SESSION_ELIGIBILITY });
+    const r = await evaluateEngineEligibility(ctx, M1, gates, { rpaLoginDisabled: true, worker: { available: async () => true }, sessions: RPA_TENANT_SESSION_ELIGIBILITY });
     expect(r).toMatchObject({ engine: null, reason: 'customer_intervention_required' });
     expect(r.detail).toContain('playwright:rpa_login_disabled');
+    expect(await evaluateEngineEligibility(ctx, M1, gates, { worker: { available: async () => true }, sessions: RPA_TENANT_SESSION_ELIGIBILITY }))
+      .toMatchObject({ engine: 'rpa', reason: 'playwright_eligible' });
   });
   it('block lifted (test only): an eligible row selects rpa; an expired one is playwright:session_session_invalid', async () => {
     mockRows.push(activeRow(ORG_A, M1));
@@ -174,5 +181,21 @@ describe('through the Control Plane decision (the port as Agent A consumes it)',
     expect(await evaluateEngineEligibility(ctx, M1, gates, deps)).toMatchObject({ engine: 'rpa', reason: 'playwright_eligible' });
     mockRows[0].expires_at = new Date(Date.now() - 1000).toISOString();
     expect((await evaluateEngineEligibility(ctx, M1, gates, deps)).detail).toContain('playwright:session_session_invalid');
+  });
+});
+
+describe('C1: only a session sealed for Sales Navigator READS is eligible (block lifted in the test only)', () => {
+  it('a session sealed for LinkedIn ACTIONS -> session_invalid/purpose_mismatch; control: the same member sealed salesnav_read is eligible', async () => {
+    const { envelope, keyId } = sealRpaSession({ organizationId: ORG_A, platform: 'linkedin', providerAccountId: M1, purpose: 'rpa_linkedin_action' }, STATE);
+    mockRows.push({ ...activeRow(ORG_A, M1), storage_state: envelope, encryption_key_id: keyId });
+    expect(await ask(ORG_A, M1)).toEqual({ eligible: false, reason: 'session_invalid', detail: 'purpose_mismatch' });
+    mockRows.length = 0;
+    mockRows.push(activeRow(ORG_A, M1));
+    expect(await ask(ORG_A, M1)).toEqual({ eligible: true, sessionRef: `rpa_sessions:linkedin:${M1}` });
+  });
+  it('an UNSCOPED (legacy-shape) seal is not eligible either', async () => {
+    const { envelope, keyId } = sealRpaSession({ organizationId: ORG_A, platform: 'linkedin', providerAccountId: M1 }, STATE);
+    mockRows.push({ ...activeRow(ORG_A, M1), storage_state: envelope, encryption_key_id: keyId });
+    expect(await ask(ORG_A, M1)).toEqual({ eligible: false, reason: 'session_invalid', detail: 'purpose_mismatch' });
   });
 });

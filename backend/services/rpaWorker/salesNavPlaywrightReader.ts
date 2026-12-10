@@ -17,7 +17,9 @@ import { memberFromServerBytes } from '../browserSecurity/serverIdentity';
  *   3. navigate through the SECURE target only (browserSecurity/secureBrowserContext: route guard + egress proxy) and
  *      check EVERY main-frame hop, the network URL and the page URL against the navigation allow-list:
  *        a hop off the list            -> close refused/url_not_allowed (OFF_ALLOWLIST_REDIRECT); nothing is read
- *        no response / HTTP >= 400 / pushState divergence -> unknown/page_unconfirmed (the page WAS attempted)
+ *        C2: HTTP 429 on the main document  -> close rate_limited/site_rate_limit, retryAfterAt ONLY when the site
+ *                                         STATED a Retry-After (seconds or HTTP date; never inferred, clamped to 7 days)
+ *        no response / other HTTP >= 400 / pushState divergence -> unknown/page_unconfirmed (the page WAS attempted)
  *   4. evaluate THE ONE reader (lib/salesnav, bytes unchanged) in a CDP ISOLATED WORLD with a deadline; the world
  *      returns ONE size-checked JSON string { r: reader result, m: the member the page shows }
  *   5. validate it (browserSecurity/pageReadResult): an envelope failure -> unknown/page_unconfirmed; a 'read' whose
@@ -55,6 +57,27 @@ export interface SalesNavPlaywrightReaderInput {
   readonly onStop?: (stop: SalesNavReaderStop) => void;
   /** Tests only: the reader source (default: lib/salesnav from disk). */
   readonly readerScript?: () => string | null;
+  /** Tests only: the clock a stated Retry-After in seconds is added to. */
+  readonly now?: () => number;
+}
+
+/** A stated wait is honoured up to this far ahead (a larger one is clamped, never ignored). */
+export const MAX_STATED_RETRY_AFTER_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * PURE (C2, the idea of R4 salesNavPageState.statedRetryAfter): a Retry-After the site STATED - delta seconds or an
+ * HTTP date - as an ISO time, else null. Never invents a wait; a past date or garbage is null; clamped to 7 days.
+ */
+export function statedRetryAfter(header: string | null | undefined, nowMs: number): string | null {
+  if (typeof header !== 'string') return null;
+  const v = header.trim();
+  if (!v) return null;
+  let at: number;
+  if (/^\d{1,10}$/.test(v)) at = nowMs + Number(v) * 1000;
+  else if (/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(v)) at = Date.parse(v);
+  else return null;
+  if (!Number.isFinite(at) || at <= nowMs) return null;
+  return new Date(Math.min(at, nowMs + MAX_STATED_RETRY_AFTER_MS)).toISOString();
 }
 
 type ReadOut = Awaited<ReturnType<EngineReadPage>>;
@@ -130,6 +153,12 @@ export function createSalesNavPlaywrightReader(input: SalesNavPlaywrightReaderIn
     if (verdict.verdict === 'off_allowlist') {
       input.onStop?.({ outcome: 'refused', code: 'OFF_ALLOWLIST_REDIRECT', pageIndex: cmd.pageIndex });
       return closeStop('refused', 'url_not_allowed');
+    }
+    // C2: LinkedIn answered the page itself with HTTP 429 - an honest rate limit (was: unknown/page_unconfirmed, which
+    // lost the cause and the stated wait). Only a LOADED main document on the allow-list (checked above) gets here.
+    if (verdict.verdict === 'failed' && nav.kind === 'loaded' && nav.status === 429) {
+      input.onStop?.({ outcome: 'rate_limited', code: 'HTTP_429', pageIndex: cmd.pageIndex });
+      return { ...closeStop('rate_limited', 'site_rate_limit'), retryAfterAt: statedRetryAfter(nav.retryAfterHeader, (input.now ?? Date.now)()) };
     }
     if (verdict.verdict !== 'ok') return unknownPage(nav.networkUrl, 'page_unconfirmed', null);
     const finalUrl = verdict.finalUrl;

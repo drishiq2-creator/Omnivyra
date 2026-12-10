@@ -107,6 +107,8 @@ const ORG_B = '00000000-0000-0000-0000-0000000000b2';
 const ACCT = 'ACoAAAfakeBinding00001';
 const STATE = { cookies: [{ name: 'fake', value: 'FAKE-BINDING-COOKIE', domain: '.example.invalid', path: '/' }], origins: [] };
 const K = (org: string) => ({ organizationId: org, platform: 'linkedin', providerAccountId: ACCT });
+// C1: the runner restores only sessions sealed for LinkedIn ACTIONS
+const KA = (org: string) => ({ ...K(org), purpose: 'rpa_linkedin_action' as const });
 const as = (userId: string, admin = false) => ({ actorUserId: userId, actorIsAdmin: admin, source: 'unit_test' });
 const rowOf = (org: string) => mockTables.rpa_sessions.find((r) => r.organization_id === org && r.provider_account_id === ACCT);
 
@@ -244,7 +246,7 @@ describe('S3-5: a wipe is fenced on the session row version the caller observed'
   });
 
   it('the REAL runner: a login wall seen on a session replaced mid-run does not wipe the fresh login', async () => {
-    await store.saveRpaSession(K(ORG_A), STATE, undefined, as('user-1'));
+    await store.saveRpaSession(KA(ORG_A), STATE, undefined, as('user-1'));
     const pageAt = (url: string) => ({
       goto: jest.fn(async () => { if (onGoto) { const f = onGoto; onGoto = null; await f(); } }),
       waitForTimeout: jest.fn(async () => undefined),
@@ -257,7 +259,7 @@ describe('S3-5: a wipe is fenced on the session row version the caller observed'
     const browserWith = (p: unknown) => secureBrowserDouble(p).browser;
     mockLaunch.mockResolvedValue(browserWith(pageAt('https://www.linkedin.com/login')));
     // While the run is on the page (old session), the user completes a fresh login.
-    onGoto = async () => { await tick(); await store.saveRpaSession(K(ORG_A), FRESH, undefined, as('user-1')); };
+    onGoto = async () => { await tick(); await store.saveRpaSession(KA(ORG_A), FRESH, undefined, as('user-1')); };
     const task = {
       tenant_id: ORG_A, organization_id: ORG_A, platform: 'linkedin', action_type: 'like' as const,
       target_url: 'https://www.linkedin.com/feed/update/urn:li:activity:1/', action_id: 'act-1', provider_account_id: ACCT,
@@ -265,7 +267,7 @@ describe('S3-5: a wipe is fenced on the session row version the caller observed'
     const r = await runRpaScript(task, { targetUrl: task.target_url, steps: [] });
     expect(r).toMatchObject({ success: false, error: 'RPA_SESSION_LOGIN_WALL' });
     expect(rowOf(ORG_A).session_state).toBe('active');
-    expect(await store.restoreRpaSession(K(ORG_A))).toMatchObject({ ok: true, state: FRESH });
+    expect(await store.restoreRpaSession(KA(ORG_A))).toMatchObject({ ok: true, state: FRESH });
 
     // CONTROL: without a fresh login in between, the same login wall wipes the session.
     mockLaunch.mockResolvedValue(browserWith(pageAt('https://www.linkedin.com/login')));

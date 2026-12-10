@@ -197,7 +197,8 @@ describe('S-2: rpa execute without an approval of record never answers 202 queue
 
   it('no approved_at: 403 approval required, requirement recorded, executor (queue) never called', async () => {
     currentPlaybook = pbRpa;
-    store.actions = [row({ risk_level: 'low' })];
+    // C1: LinkedIn rpa is refused before this gate (phaseCExecuteRouteGates C1); the S-2 gate runs on another platform
+    store.actions = [row({ risk_level: 'low', platform: 'reddit' })];
     const res = await execute({ execution_mode: 'rpa' });
     expect(res.statusCode).toBe(403);
     expect(res.body).toMatchObject({ error: 'APPROVAL_REQUIRED', reason: 'RPA_REQUIRES_APPROVAL_OF_RECORD', requires_human_approval: true });
@@ -208,7 +209,7 @@ describe('S-2: rpa execute without an approval of record never answers 202 queue
 
   it('END TO END: refuse -> approve -> execute reaches the executor and the queued run is a 202 the worker gate will accept', async () => {
     currentPlaybook = pbRpa;
-    store.actions = [row({ risk_level: 'low' })];
+    store.actions = [row({ risk_level: 'low', platform: 'reddit' })];
     expect((await execute({ execution_mode: 'rpa' })).statusCode).toBe(403);
     expect((await approve()).statusCode).toBe(200);
     (executeAction as jest.Mock).mockImplementationOnce(async () => ({ ok: false, status: 'failed', error: 'RPA_QUEUED_FOR_WORKER', reason: 'NOT_ATTEMPTED' }));

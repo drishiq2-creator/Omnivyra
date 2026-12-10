@@ -32,6 +32,9 @@ import path from 'path';
 import type { Browser } from 'playwright';
 import { BROWSER_RUNTIME_REFUSED, browserRuntimeDecision } from './browserRuntimeEnv';
 import { withWorkerSignalOwnership } from '../playwrightLaunchOptions';
+import { processHealthRefusal, readProcessHealth, type ProcessHealth } from './processHealth';
+import { settleWithin, type Settled } from './settleWithin';
+import { scrubbedBrowserEnv } from '../browserSecurity/launchBaseline';
 
 /**
  * Chromium switches for the worker container. Each candidate was evaluated:
@@ -113,6 +116,12 @@ export interface BrowserLaunchOptions {
   handleSIGHUP: boolean;
   args: string[];
   proxy?: BrowserLaunchProxy;
+  /**
+   * BROWSER-ENV-1: the browser child's environment. Always set (Playwright's default is the whole process.env): the
+   * scrubbed allow-list from launchBaseline.scrubbedBrowserEnv - PATH, HOME, TMPDIR, LANG (+ the Windows loader keys on
+   * win32 only). No secret ever reaches Chromium; Playwright itself still runs in the worker with the full env.
+   */
+  env: Record<string, string>;
 }
 
 type ChromiumLike = { launch: (options?: BrowserLaunchOptions) => Promise<Browser> };
@@ -163,6 +172,8 @@ export function buildLaunchOptions(id: string, opts: Omit<LaunchBrowserOptions, 
     timeout,
     args: [...CONTAINER_CHROMIUM_ARGS, ...(opts.extraArgs ?? []), `${BROWSER_MARKER_SWITCH}${id}`],
     ...(opts.proxy ? { proxy: opts.proxy } : {}),
+    // BROWSER-ENV-1: an explicit allow-list env for EVERY launch (all launch sites come through here)
+    env: scrubbedBrowserEnv(),
   });
 }
 
@@ -189,6 +200,17 @@ export async function launchBrowser(opts: LaunchBrowserOptions): Promise<Browser
   const decision = browserLaunchDecision();
   if (decision.allowed !== true) {
     throw new BrowserRuntimeRefusedError((decision as { reason: string }).reason, opts.purpose);
+  }
+  // C10: refuse (NOT attempted) under process pressure - pids near the cgroup limit or a pile of zombies - so a
+  // recurrence of the 2026-11-27 crash-loop is a visible, recoverable "engine unavailable", not a silent crash.
+  // Only positive evidence refuses; an unreadable /proc or cgroup never does (processHealth.ts).
+  let pressure: string | null = null;
+  try { pressure = processHealthRefusal((processHealthReaderForTests ?? readProcessHealth)()); } catch { pressure = null; }
+  // G-FLOW N-6: a fallback that needs no /proc - this process's own registry of open browsers
+  if (!pressure && registry.size >= MAX_OPEN_BROWSERS) pressure = 'process_health:open_browsers';
+  if (pressure) {
+    console.warn(`[browserRuntime] launch refused: ${pressure} (purpose=${opts.purpose}, open=${registry.size})`);
+    throw new BrowserRuntimeRefusedError(pressure, opts.purpose);
   }
   const pw = opts.playwright ?? (await importPlaywright());
   const chromium = pw?.chromium;
@@ -259,16 +281,6 @@ function forceKill(entry: OpenBrowser): number {
   return killed;
 }
 
-type Settled = 'ok' | 'timeout' | 'error';
-function settleWithin(work: () => Promise<unknown>, ms: number): Promise<Settled> {
-  return new Promise<Settled>((resolve) => {
-    const timer = setTimeout(() => resolve('timeout'), ms);
-    if (typeof timer.unref === 'function') timer.unref();
-    Promise.resolve()
-      .then(work)
-      .then(() => { clearTimeout(timer); resolve('ok'); }, () => { clearTimeout(timer); resolve('error'); });
-  });
-}
 
 export type BrowserCloseOutcome = 'closed' | 'force_killed' | 'failed';
 
@@ -354,6 +366,15 @@ export async function releaseBrowserResources(
 }
 
 /** Test-only: replace the runtime env the gate reads (null restores process.env). */
+/** G-FLOW N-6: at most this many browsers open in one process, whatever /proc says (it may be unreadable). */
+export const MAX_OPEN_BROWSERS = 8;
+
+let processHealthReaderForTests: (() => ProcessHealth) | null = null;
+/** Tests only (C10): the process-health reader launchBrowser consults (null = the real /proc + cgroup read). */
+export function __setProcessHealthReaderForTests(fn: (() => ProcessHealth) | null): void {
+  processHealthReaderForTests = fn;
+}
+
 export function __setBrowserRuntimeEnvForTests(env: Record<string, string | undefined> | null): void {
   envOverrideForTests = env;
 }

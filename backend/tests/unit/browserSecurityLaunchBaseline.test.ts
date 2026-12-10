@@ -279,14 +279,16 @@ describe('assessLaunchConformance', () => {
   });
 
   // CURRENT STATE of the reconcile-scope launcher at this head. These are the gaps the coordination brief closes;
-  // when browserLauncher adopts the baseline, the owner flips both expectations to [] (BROWSER-SECURITY-BASELINE 7.1).
+  // when browserLauncher adopts the baseline, the owner flips the expectations to [] (BROWSER-SECURITY-BASELINE 7.1).
+  // BROWSER-ENV-1 (CT 2026-12-05): the env gap is CLOSED - buildLaunchOptions passes the scrubbed allow-list env, so
+  // 'env_inherited' / 'env_key_not_allowed' are gone (platform = this process's, whose scrubbed keys the launcher uses).
   it('CURRENT GAP: browserLauncher.buildLaunchOptions for an unproxied purpose (ads / reddit / probe / soak)', () => {
-    expect(assessLaunchConformance({ options: buildLaunchOptions('id', {}) as unknown as Record<string, unknown>, platform: 'linux', sandbox: SANDBOXED }))
-      .toEqual(['sandbox_off', 'env_inherited', 'no_proxy', 'webrtc_udp_not_disabled', 'quic_not_disabled']);
+    expect(assessLaunchConformance({ options: buildLaunchOptions('id', {}) as unknown as Record<string, unknown>, platform: process.platform, sandbox: SANDBOXED }))
+      .toEqual(['sandbox_off', 'no_proxy', 'webrtc_udp_not_disabled', 'quic_not_disabled']);
   });
   it('CURRENT GAP: the runner / Sales Navigator reader call shape (proxy + secure args already passed)', () => {
     const o = buildLaunchOptions('id', { proxy: { server: 'http://127.0.0.1:40000', bypass: '<-loopback>' }, extraArgs: SECURE_BROWSER_ARGS });
-    expect(assessLaunchConformance({ options: o as unknown as Record<string, unknown>, platform: 'linux', sandbox: SANDBOXED })).toEqual(['sandbox_off', 'env_inherited']);
+    expect(assessLaunchConformance({ options: o as unknown as Record<string, unknown>, platform: process.platform, sandbox: SANDBOXED })).toEqual(['sandbox_off']);
   });
 });
 
@@ -338,6 +340,7 @@ describe('launch-site inventory (server code under backend/, lib/, pages/)', () 
       'rpa-env-probe': ['backend/services/rpaWorker/rpaEnv.ts'],
       'rpa-script': ['backend/services/rpaWorker/rpaPlaywrightRunner.ts'],
       'salesnav-reader': ['backend/services/browserSecurity/salesNavReaderSession.ts'],
+      'salesnav-login': ['backend/services/browserSecurity/remoteLoginSession.ts'],
     });
     for (const p of Object.keys(purposes)) expect(BROWSER_LAUNCH_PROFILES[p]?.purpose).toBe(p);
     expect(direct).toEqual({

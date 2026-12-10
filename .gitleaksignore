@@ -45,3 +45,18 @@ eaf6a33432919b6a457f7442e2fe0599931dfc54:backend/tests/unit/engagementSuspendedS
 #    cover only that historic commit. Precedent: a75dcef25, bbbca00e6, 4a957d29e.
 ef2573c0ddf2cf97d6f023300c2a66bb100a6079:backend/tests/unit/gsB0fbc4daeReleaseProbe.test.ts:discord-client-id:302
 ef2573c0ddf2cf97d6f023300c2a66bb100a6079:backend/tests/unit/gsB0fbc4daeReleaseProbe.test.ts:discord-client-id:303
+#
+# SN C (PR #515, feat/salesnav-server-login-20261207), 3 findings, reproduced locally with gitleaks 8.30.1 (the CI
+# version; release zip checked against the release checksums, whose linux_x64 sha256 is CI's pinned 551f6fc8) over CI's
+# exact range 69db03aae..843f2c303 --no-merges: 68 commits, 3 leaks, the same as CI.
+#  - fc1e97162 browserLauncherEnvAllowList.test.ts:36, rules jwt + supabase-service-role-jwt (one literal): a FABRICATED
+#    planted env value (G F5 'neutral' var). Its payload is {"role":"service_role"} only (no ref / iss / exp), and the
+#    signature is 19 characters, so it is not a real key. The launcher scrub matches key NAMES only, so the value's shape
+#    was never under test. Fixed forward in the SN C follow-up commit (value 'neutral-service-role-placeholder-not-a-jwt').
+#  - fae0498dc remoteLoginEnvScrubSignInPath.test.ts:31, rule generic-api-key: the synthetic canary planted under the
+#    encryption-key variable name (its value is the literal word SYNTHETIC plus a canary tag; the test proves it never
+#    reaches the sign-in Chromium). Not a key. Left as is: the tree secret gate does not flag it; only this commit added it.
+# These three fingerprints cover only those historic commits. Nothing broader; no rule widened.
+fae0498dc41bc5c473331529009d06bf6883e836:backend/tests/unit/remoteLoginEnvScrubSignInPath.test.ts:generic-api-key:31
+fc1e97162bdad97c1d66a0514024f1c79caf74da:backend/tests/unit/browserLauncherEnvAllowList.test.ts:jwt:36
+fc1e97162bdad97c1d66a0514024f1c79caf74da:backend/tests/unit/browserLauncherEnvAllowList.test.ts:supabase-service-role-jwt:36

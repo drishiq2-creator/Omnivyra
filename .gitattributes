@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# G packaging pin: the 090 owner-release migration and its rollback are always LF (an explicit text, not auto-detected)
+supabase/migrations/20270316000090_salesnav_member_owner_release.sql text eol=lf
+supabase/migrations/rollbacks/salesnav_member_owner_release_rollback.sql text eol=lf
