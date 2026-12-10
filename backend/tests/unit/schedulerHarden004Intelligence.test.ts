@@ -96,9 +96,19 @@ jest.mock('../../queue/leadQueueObservability', () => ({
   recordLeadQueueEnqueue: (...a: unknown[]) => recordLeadQueueEnqueue(...a),
 }));
 
+// PL-212 NB-1: enqueueScheduledLeadDetection schedules only platforms with an IMPLEMENTED listening connector (none
+// today -> the run is skipped). These HARDEN-004 tests are about the throttle and the bulk insert, so they pin the
+// implemented set explicitly; the default "all three implemented" keeps every original assertion meaningful (the
+// throttle, not the early return, is what the throttle test exercises).
+let mockImplemented = new Set<string>(['reddit', 'linkedin', 'twitter']);
+jest.mock('../../services/postDiscoveryConnectors', () => ({
+  isListeningPlatformImplemented: (p: string) => mockImplemented.has(String(p).toLowerCase()),
+}));
+
 import { enqueueScheduledLeadDetection, runCompanyTrendRelevance } from '../../scheduler/schedulerIntelligenceJobs';
 
 beforeEach(() => {
+  mockImplemented = new Set<string>(['reddit', 'linkedin', 'twitter']);
   jest.clearAllMocks();
   dbCalls.length = 0;
   for (const k of Object.keys(dbResponses)) delete dbResponses[k];
@@ -166,6 +176,32 @@ describe('enqueueScheduledLeadDetection — batched throttle + bulk insert/enque
     expect(res).toEqual({ enqueued: 0, errors: [] });
     expect(jobQueueAddBulk).not.toHaveBeenCalled();
     expect(dbCalls.filter((c) => c.table === 'lead_jobs_v1' && c.op === 'insert')).toHaveLength(0);
+    // the THROTTLE refused them (the recent-jobs read happened), not the no-connector early return
+    expect(dbCalls.some((c) => c.table === 'lead_jobs_v1' && c.op === 'select')).toBe(true);
+  });
+
+  it('PL-212 NB-a: a MIXED implemented set schedules ONLY the implemented platforms', async () => {
+    mockImplemented = new Set(['reddit']);
+    dbResponses['company_profiles:select'] = { data: [{ company_id: 'A' }], error: null };
+    dbResponses['lead_jobs_v1:select'] = { data: [], error: null };
+    dbResponses['lead_jobs_v1:insert'] = (calls: TableCall[]) => {
+      const rows = (calls.find((c) => c.op === 'insert')?.args[0] ?? []) as Array<{ company_id: string }>;
+      return { data: rows.map((r) => ({ id: `lj-${r.company_id}`, company_id: r.company_id })), error: null };
+    };
+    const res = await enqueueScheduledLeadDetection();
+    expect(res.enqueued).toBe(1);
+    const insertedRows = dbCalls.find((c) => c.table === 'lead_jobs_v1' && c.op === 'insert')!.args[0] as Array<Record<string, unknown>>;
+    expect(insertedRows[0]).toMatchObject({ platforms: ['reddit'] });
+  });
+
+  it('PL-212 NB-1: NO implemented connector -> the run is skipped before any read (logged)', async () => {
+    mockImplemented = new Set();
+    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    const res = await enqueueScheduledLeadDetection();
+    expect(res).toEqual({ enqueued: 0, errors: [] });
+    expect(dbCalls).toHaveLength(0);
+    expect(info).toHaveBeenCalledWith('[scheduledLeadDetection] skipped: no implemented listening connector', expect.anything());
+    info.mockRestore();
   });
 });
 

@@ -70,6 +70,21 @@ function clamp01(n: number): number {
   return Math.max(0, Math.min(1, Number(n)));
 }
 
+/**
+ * PL-212 N-4: a progress-stage write AFTER the job's final status is display-only. It is best-effort: an error is
+ * checked and logged, a throw is caught and logged, and neither can reach the outer catch (which would rewrite a
+ * COMPLETED job as FAILED).
+ */
+async function setProgressStageBestEffort(jobId: string, stage: 'CLUSTERING' | 'FINISHED'): Promise<void> {
+  try {
+    const { error } = await ownedDbTable('lead_jobs_v1').update({ progress_stage: stage }).eq('id', jobId);
+    // A returned error is surfaced as a throw, so the ONE catch below reports both failure forms identically.
+    if (error) throw new Error(error.message);
+  } catch (err) {
+    console.warn('[leadJob] progress_stage update failed (job status unchanged)', { jobId, stage, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 export async function processLeadJobV1(jobId: string): Promise<void> {
   try {
   console.info({ jobId, phase: 'STARTED' });
@@ -375,8 +390,16 @@ export async function processLeadJobV1(jobId: string): Promise<void> {
       status: finalStatus,
       total_found: totalFound,
       total_qualified: totalQualified,
-      confidence_index,
-      completed_at: new Date().toISOString()
+      // PL-212 NB-4: a FAILED job has no confidence to report (was 10, which read as a weak-but-real result).
+      confidence_index: finalStatus === 'FAILED' ? null : confidence_index,
+      // PL-212 NB-5: a FAILED job ends at the terminal stage the crash path uses, not stuck at SCANNING.
+      ...(finalStatus === 'FAILED' ? { progress_stage: 'FINISHED' } : {}),
+      completed_at: new Date().toISOString(),
+      // PL-212: the per-platform failures were collected but never recorded, so a FAILED job said nothing about
+      // why (e.g. LISTENING_CONNECTOR_NOT_IMPLEMENTED). Recorded in the existing `error` column; null when none.
+      error: platformErrors.length > 0
+        ? platformErrors.map((e) => `${e.platform}: ${e.error}`).join('; ').slice(0, 2000)
+        : null,
     })
     .eq('id', jobId)
     .select('*');
@@ -429,12 +452,14 @@ export async function processLeadJobV1(jobId: string): Promise<void> {
   }
 
   if (finalStatus === 'COMPLETED' || finalStatus === 'COMPLETED_WITH_WARNINGS') {
-    await ownedDbTable('lead_jobs_v1').update({ progress_stage: 'CLUSTERING' }).eq('id', jobId);
+    await setProgressStageBestEffort(jobId, 'CLUSTERING');
     try {
       await generateIntentClusters(companyId);
     } catch {
       // cluster failures must not affect job completion
     }
+    // PL-212 NB-d (pre-existing): a COMPLETED job ended at 'CLUSTERING'; it now ends at the terminal stage too.
+    await setProgressStageBestEffort(jobId, 'FINISHED');
   }
 
   console.info({ jobId, phase: 'FINISHED' });
