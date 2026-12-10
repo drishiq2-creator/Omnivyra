@@ -40,10 +40,17 @@
  *   GRANTS writer pin (CT option A, 2026-12-10, after the main merge dry run): a client write counts only when it
  *   TARGETS the grants table - the same .from(<grants>) / table(<grants>) chain, or a const alias of the name - so a
  *   file that merely names the table and writes ANOTHER table is not a grant writer. Raw SQL writes as before.
+ *   (G N3) The writer pin follows the table name only into the same chain or a const/let/var alias of the name. A
+ *   SAVED builder (const q = db.from(<grants>); q.update(...)), a destructured name, or the name passed as a parameter
+ *   is not followed here: those are caught by the READER pin instead (any mention of the table outside the one probe).
  * - GRANTS reader pin, ONE exemption (CT option A): the SN C unlink handler's existence probe (G NB-3, "is 080
- *   applied?": PGRST205 / 42P01 = missing) - EXACTLY the shape GRANT_PROBE.shape, ONCE, in GRANT_PROBE.file only. Its
- *   answer is used only as missing / present / unreadable; no grant data is read. In that file the comments and that
- *   one probe are removed before the pin looks; any other mention (another select, a filter, a second probe) is caught.
+ *   applied?": PGRST205 / 42P01 = missing) - EXACTLY the shape GRANT_PROBE.shape, ONCE, in GRANT_PROBE.file only, and
+ *   only executed in place as `await <shape>;` (left boundary; G B1 / N2). Its answer is used only as missing / present
+ *   / unreadable; no grant data is read. In that file whole-line comments and that one awaited probe are removed before
+ *   the pin looks; any other mention (another select, a filter or chain on the probe, a saved or returned probe builder,
+ *   a second probe) is caught.
+ * - (G N4, a pre-existing limit of every pin here) a table or RPC name SPLIT across concatenated strings
+ *   ('salesnav_account_' + 'usage_grants') or built at runtime is not detected anywhere in the repo; see NOT PINNABLE.
  * - NB-2: no writer sets created_at on salesnav_account_invitations (the create RPC never takes it). Heuristic: a
  *   non-test file mentioning both 'salesnav_account_invitations' and 'created_at' must be on
  *   ALLOWED_INVITATION_CREATED_AT_FILES (empty).
@@ -117,40 +124,48 @@ const GRANT_PROBE = {
   shape: "table('salesnav_account_usage_grants').select('id').limit(1)",
   reason: 'SN C unlink: "is 080 applied?" existence probe (G NB-3); result used only as missing/present/unreadable',
 } as const;
-/** JS/TS comments blanked (newlines kept); quoted strings and template literals left intact. */
-function stripJsComments(src: string): string {
-  let out = '';
-  let st: 'code' | 'sq' | 'dq' | 'tpl' | 'line' | 'block' = 'code';
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i];
-    const n = src[i + 1];
-    if (st === 'code') {
-      if (c === '/' && n === '/') { st = 'line'; out += '  '; i++; continue; }
-      if (c === '/' && n === '*') { st = 'block'; out += '  '; i++; continue; }
-      if (c === "'") st = 'sq'; else if (c === '"') st = 'dq'; else if (c === '`') st = 'tpl';
-      out += c;
-    } else if (st === 'line') {
-      if (c === '\n') { st = 'code'; out += c; } else out += ' ';
-    } else if (st === 'block') {
-      if (c === '*' && n === '/') { st = 'code'; out += '  '; i++; } else out += c === '\n' ? c : ' ';
-    } else {
-      out += c;
-      if (c === '\\') { if (n !== undefined) { out += n; i++; } continue; }
-      if ((st === 'sq' && c === "'") || (st === 'dq' && c === '"') || (st === 'tpl' && c === '`')) st = 'code';
+/**
+ * WHOLE-LINE comments removed: a line whose first non-blank text is `//`, and a block comment that STARTS a line (`/*`
+ * or `/**` first) up to its `*\/` (text after the `*\/` is kept as code). Nothing on a code line is ever removed, so a
+ * `//` or `/*` inside a string or a regex literal cannot hide a read later on that line (G N1). Trailing comments stay
+ * (a mention there is still caught: stricter, never looser).
+ */
+function stripWholeLineComments(src: string): string {
+  const out: string[] = [];
+  let inBlock = false;
+  for (const line of src.split('\n')) {
+    if (inBlock) {
+      const end = line.indexOf('*/');
+      if (end < 0) { out.push(''); continue; }
+      inBlock = false;
+      out.push(line.slice(end + 2));
+      continue;
     }
+    const t = line.trimStart();
+    if (t.startsWith('//')) { out.push(''); continue; }
+    if (t.startsWith('/*')) {
+      const start = line.indexOf('/*');
+      const end = line.indexOf('*/', start + 2);
+      if (end < 0) { inBlock = true; out.push(''); } else out.push(line.slice(end + 2));
+      continue;
+    }
+    out.push(line);
   }
-  return out;
+  return out.join('\n');
 }
 /**
- * The text the GRANTS reader pin decides on: unchanged, except the probe file - comments removed, and the probe removed
- * ONLY when the shape occurs exactly once AND ends its statement (`shape;`), so nothing can be chained onto it.
+ * The text the GRANTS reader pin decides on: unchanged, except the probe file - whole-line comments removed, and the
+ * probe removed ONLY when the shape occurs exactly once AND is executed in place: `await <shape>;` with a left boundary
+ * (G B1 / N2). So the probe's builder is never saved, returned or chained - any of those leaves the table name in the
+ * text and the pin fails.
  */
-const PROBE_STATEMENT = new RegExp(GRANT_PROBE.shape.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + String.raw`\s*;`);
+const PROBE_STATEMENT = new RegExp(
+  String.raw`(^|[^A-Za-z0-9_$.])await\s+` + GRANT_PROBE.shape.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + String.raw`\s*;`);
 const grantReaderText = (rel: string, t: string): string => {
   if (rel !== GRANT_PROBE.file) return t;
-  const code = stripJsComments(t);
+  const code = stripWholeLineComments(t);
   if (code.split(GRANT_PROBE.shape).length !== 2 || !PROBE_STATEMENT.test(code)) return t;
-  return code.replace(PROBE_STATEMENT, ';');
+  return code.replace(PROBE_STATEMENT, '$1;');
 };
 const isDirectGrantReader = (rel: string, t: string) => re(GRANTS).test(grantReaderText(rel, t));
 const directGrantReader: Finder = (o) => candidates(o).filter((rel) => isDirectGrantReader(rel, textOf(rel)));
@@ -435,6 +450,22 @@ describe('SN B2 caller population (080)', () => {
         expect(isDirectGrantReader(P, BASE + "  const u = 'http://x'; const g = table('salesnav_account_usage_grants').select('*');\n")).toBe(true);
         expect(isDirectGrantReader(P, BASE + '  const u = "a/*b"; const g = table(\'salesnav_account_usage_grants\').select(\'*\');\n')).toBe(true);
       });
+      // G on 3cbec509d (designed before the run; RED on the 3cbec509d rule, GREEN after the fix)
+      test('G B1: a SAVED probe builder reused for a full read, or a helper RETURNING the builder, is caught', () => {
+        const noProbe = BASE.replace(PROBE_LINE, '');
+        expect(isDirectGrantReader(P, noProbe
+          + `  const q = ${GRANT_PROBE.shape};\n  const rows = await q.select('*').eq('member_id', m);\n`)).toBe(true);
+        expect(isDirectGrantReader(P, noProbe
+          + `  function probe(table: any) { return ${GRANT_PROBE.shape}; }\n  const rows = await probe(t).select('*');\n`)).toBe(true);
+      });
+      test('G N1: a // inside a regex literal does not hide a grant read later on the same line', () => {
+        expect(isDirectGrantReader(P, BASE
+          + "  const isUrl = /https?:\\/\\//; const g = await table('salesnav_account_usage_grants').select('*');\n")).toBe(true);
+      });
+      test('G N2: the shape needs a left boundary (a longer identifier ending in the shape is not the probe)', () => {
+        expect(isDirectGrantReader(P, BASE.replace(`await ${GRANT_PROBE.shape}`, `await x${GRANT_PROBE.shape}`))).toBe(true);
+      });
+
       test('a real grant WRITE in the probe file is caught (same chain, multi-line chain, const alias, raw SQL)', () => {
         expect(isDirectGrantWrite(BASE + "  await db.from('salesnav_account_usage_grants').update({ revoked_at: null }).eq('id', x);\n")).toBe(true);
         expect(isDirectGrantWrite(BASE + "  await table('salesnav_account_usage_grants')\n    .delete()\n    .eq('id', x);\n")).toBe(true);
@@ -446,14 +477,10 @@ describe('SN B2 caller population (080)', () => {
         expect(re(GRANTS).test(BASE) && re(JS_WRITE).test(BASE)).toBe(true);
         expect(isDirectGrantWrite(BASE)).toBe(false);
       });
-      test('the real SN C probe file (present once main is merged): not a reader or writer; a planted read / write in it is', () => {
-        const abs = path.join(ROOT, P);
-        if (!fs.existsSync(abs)) {
-          // on the 080 branch alone (SN C not merged yet) the file does not exist: nothing to check, and no pin sees it
-          expect(directGrantReader()).not.toContain(P);
-          return;
-        }
-        const real = fs.readFileSync(abs, 'utf8');
+      // G N5: a SKIP (not a pass) when the file is absent (the 080 branch before main was merged into it)
+      const REAL_PRESENT = fs.existsSync(path.join(ROOT, P));
+      (REAL_PRESENT ? test : test.skip)('the real SN C probe file: not a reader or writer; a planted read / write in it is', () => {
+        const real = fs.readFileSync(path.join(ROOT, P), 'utf8');
         expect(real.split(GRANT_PROBE.shape)).toHaveLength(2);   // exactly one probe of the allowed shape
         expect(directGrantReader()).not.toContain(P);
         expect(directGrantWrite()).not.toContain(P);
