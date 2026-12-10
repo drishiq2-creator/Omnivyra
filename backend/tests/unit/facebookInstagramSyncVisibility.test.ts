@@ -27,6 +27,12 @@ const warns: string[] = [];
 
 let syncImpl: () => Promise<unknown> = async () => ({ instagramAccounts: [], threadsAccounts: [] });
 
+// Native base gates 12-10: the long-lived Meta exchange now defaults to safeFetch (POST, credentials in the body).
+// Route safeFetch to this suite's global fetch stub so one stub answers every Graph call, and no real request is made.
+jest.mock('../../../lib/security/safeFetch', () => ({
+  ...jest.requireActual('../../../lib/security/safeFetch'),
+  safeFetch: (url: string, init?: RequestInit) => (global as any).fetch(url, init),
+}));
 jest.mock('@/config', () => ({ config: {} }));
 jest.mock('../../../lib/platform/routeFactory', () => ({
   createApiRoute: (h: unknown) => h,
@@ -83,11 +89,12 @@ jest.mock('../../services/metaDerivedAccountsService', () => ({
 /** The three Graph calls the handler makes before reaching the sync block. */
 const okJson = (body: unknown) => ({ ok: true, json: async () => body, text: async () => JSON.stringify(body) });
 beforeAll(() => {
-  (global as any).fetch = jest.fn(async (url: string) => {
-    if (String(url).includes('oauth/access_token') && !String(url).includes('fb_exchange_token')) {
+  (global as any).fetch = jest.fn(async (url: string, init?: { body?: unknown }) => {
+    const exchange = String(init?.body ?? '').includes('fb_exchange_token');
+    if (String(url).includes('oauth/access_token') && !exchange) {
       return okJson({ access_token: 'short', scope: 'pages_show_list,public_profile' });
     }
-    if (String(url).includes('fb_exchange_token') || String(url).includes('oauth/access_token')) {
+    if (exchange) {
       return okJson({ access_token: 'long', expires_in: 5184000, scope: 'pages_show_list,public_profile' });
     }
     return okJson({ id: 'fb-1', name: 'Kuldeep Rawat' });
