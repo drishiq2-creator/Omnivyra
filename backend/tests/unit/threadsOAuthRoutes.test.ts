@@ -219,4 +219,20 @@ describe('CT G review 2026-12-10: state, company id, scope persistence (NB-3, NB
     expect(String(r.redirect)).not.toMatch(/success=true/);
     consumeRefusals();
   });
+
+  it('N4-a: the park update matches 0 rows (error null) -> the honest "could not be marked" message', async () => {
+    mockPersistScopes.mockImplementationOnce(async () => {
+      // The row vanishes before the park: the update returns error:null with 0 rows.
+      const t = rows('social_accounts') as any[];
+      const i = t.findIndex((a) => a.platform === 'threads' && a.platform_user_id === TH_USER);
+      expect(i).toBeGreaterThanOrEqual(0); // the scenario exists (the row was saved first)
+      t.splice(i, 1);
+      return { persisted: false, scope_version_hash: 'h' };
+    });
+    const r = await cb('A', { companyId: UCO_A, userId: USER_A, returnTo: '/social-platforms' });
+    const msg = decodeURIComponent(String(r.redirect));
+    expect(msg).toMatch(/could not be marked for reconnection/);
+    expect(msg).not.toMatch(/the account is marked for reconnection/);
+    expect(String(r.redirect)).not.toMatch(/success=true|connected=threads/);
+  });
 });

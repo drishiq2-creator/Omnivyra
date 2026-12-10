@@ -292,15 +292,19 @@ export async function persistThreadsConnection(input: {
     // CT G N-4: the row already holds the new token (setToken marks it CONNECTED). Park it as
     // needs-reconnect so it never looks connected with unsaved (or stale) scopes; the next
     // connect upserts the same row. If even that write fails, say so.
-    const { error: parkError } = await supabase
+    // CT N4-a: a null error is not an answer (a blank 404 or 0 matched rows also give error:null);
+    // only exactly one returned row proves the park happened.
+    const { data: parked, error: parkError } = await supabase
       .from('social_accounts')
       .update({ is_active: false, connection_state: 'PROVIDER_REAUTH_REQUIRED', last_provider_error: 'threads_scopes_not_saved', updated_at: new Date().toISOString() })
-      .eq('id', accountId);
+      .eq('id', accountId)
+      .select('id');
+    const parkProven = !parkError && Array.isArray(parked) && parked.length === 1;
     throw new ThreadsOAuthError(
       'THREADS_ACCOUNT_SAVE_FAILED',
-      parkError
-        ? 'Could not save the Threads permissions, and the account could not be marked for reconnection; please connect again'
-        : 'Could not save the Threads permissions; the account is marked for reconnection, please connect again',
+      parkProven
+        ? 'Could not save the Threads permissions; the account is marked for reconnection, please connect again'
+        : 'Could not save the Threads permissions, and the account could not be marked for reconnection; please connect again',
     );
   }
   return accountId;
