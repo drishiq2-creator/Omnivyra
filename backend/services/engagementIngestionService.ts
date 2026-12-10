@@ -499,7 +499,7 @@ async function persistComments(rows: IngestCommentRow[]): Promise<void> {
  * than proceeding, while a post whose account resolves no company is counted
  * into an explicit orphan bucket and skipped.
  */
-type IngestTenantResolution =
+export type IngestTenantResolution =
   | { state: 'resolved'; organizationId: string }
   | { state: 'unowned' }
   | { state: 'refused'; reason: IngestAttributionRefusal; candidateCount: number }
@@ -565,7 +565,8 @@ function readCompanyId(value: unknown): { kind: 'absent' } | { kind: 'id'; id: s
  * lookup. Closing that requires changing that seam's signature, which is shared
  * with 13 authorization callers.
  */
-async function resolveIngestTenant(post: {
+// Exported for the native-post skip rule (design §3): one tenant rule, never a copy.
+export async function resolveIngestTenant(post: {
   campaign_id?: string | null;
   social_account_id?: string | null;
   user_id?: string | null;
