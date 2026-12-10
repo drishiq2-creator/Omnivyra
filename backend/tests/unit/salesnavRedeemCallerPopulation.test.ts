@@ -37,6 +37,13 @@
  *   invitation (service_role holds SELECT only on the invitations table). Empty allow-lists today.
  * - Direct writes (.insert / .update / .upsert / .delete in a file naming the table, or raw INSERT / UPDATE / DELETE
  *   SQL) to either table outside tests: NONE (the database refuses them too; the pins keep the code honest).
+ *   GRANTS writer pin (CT option A, 2026-12-10, after the main merge dry run): a client write counts only when it
+ *   TARGETS the grants table - the same .from(<grants>) / table(<grants>) chain, or a const alias of the name - so a
+ *   file that merely names the table and writes ANOTHER table is not a grant writer. Raw SQL writes as before.
+ * - GRANTS reader pin, ONE exemption (CT option A): the SN C unlink handler's existence probe (G NB-3, "is 080
+ *   applied?": PGRST205 / 42P01 = missing) - EXACTLY the shape GRANT_PROBE.shape, ONCE, in GRANT_PROBE.file only. Its
+ *   answer is used only as missing / present / unreadable; no grant data is read. In that file the comments and that
+ *   one probe are removed before the pin looks; any other mention (another select, a filter, a second probe) is caught.
  * - NB-2: no writer sets created_at on salesnav_account_invitations (the create RPC never takes it). Heuristic: a
  *   non-test file mentioning both 'salesnav_account_invitations' and 'created_at' must be on
  *   ALLOWED_INVITATION_CREATED_AT_FILES (empty).
@@ -104,10 +111,62 @@ const re = (ere: string) => new RegExp(ere);
 
 const mentions = (name: string): Finder => where((t) => t.includes(name));
 // any mention of the grants table outside tests is a direct read (readers must call salesnav_usage_grant_usable)
-const directGrantReader: Finder = where((t) => re(GRANTS).test(t));
-// a file that names the table AND writes through the client (.insert/.update/.upsert/.delete), or raw SQL
-const directGrantWrite: Finder = where((t) =>
-  (re(GRANTS).test(t) && re(JS_WRITE).test(t)) || re(sqlWrite('salesnav_account_usage_grants')).test(t));
+// (CT option A) except EXACTLY ONE existence probe of the allowed shape in GRANT_PROBE.file, comments removed there
+const GRANT_PROBE = {
+  file: 'backend/apiHandlers/salesNav/remoteLoginDisconnect.ts',
+  shape: "table('salesnav_account_usage_grants').select('id').limit(1)",
+  reason: 'SN C unlink: "is 080 applied?" existence probe (G NB-3); result used only as missing/present/unreadable',
+} as const;
+/** JS/TS comments blanked (newlines kept); quoted strings and template literals left intact. */
+function stripJsComments(src: string): string {
+  let out = '';
+  let st: 'code' | 'sq' | 'dq' | 'tpl' | 'line' | 'block' = 'code';
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    const n = src[i + 1];
+    if (st === 'code') {
+      if (c === '/' && n === '/') { st = 'line'; out += '  '; i++; continue; }
+      if (c === '/' && n === '*') { st = 'block'; out += '  '; i++; continue; }
+      if (c === "'") st = 'sq'; else if (c === '"') st = 'dq'; else if (c === '`') st = 'tpl';
+      out += c;
+    } else if (st === 'line') {
+      if (c === '\n') { st = 'code'; out += c; } else out += ' ';
+    } else if (st === 'block') {
+      if (c === '*' && n === '/') { st = 'code'; out += '  '; i++; } else out += c === '\n' ? c : ' ';
+    } else {
+      out += c;
+      if (c === '\\') { if (n !== undefined) { out += n; i++; } continue; }
+      if ((st === 'sq' && c === "'") || (st === 'dq' && c === '"') || (st === 'tpl' && c === '`')) st = 'code';
+    }
+  }
+  return out;
+}
+/**
+ * The text the GRANTS reader pin decides on: unchanged, except the probe file - comments removed, and the probe removed
+ * ONLY when the shape occurs exactly once AND ends its statement (`shape;`), so nothing can be chained onto it.
+ */
+const PROBE_STATEMENT = new RegExp(GRANT_PROBE.shape.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + String.raw`\s*;`);
+const grantReaderText = (rel: string, t: string): string => {
+  if (rel !== GRANT_PROBE.file) return t;
+  const code = stripJsComments(t);
+  if (code.split(GRANT_PROBE.shape).length !== 2 || !PROBE_STATEMENT.test(code)) return t;
+  return code.replace(PROBE_STATEMENT, ';');
+};
+const isDirectGrantReader = (rel: string, t: string) => re(GRANTS).test(grantReaderText(rel, t));
+const directGrantReader: Finder = (o) => candidates(o).filter((rel) => isDirectGrantReader(rel, textOf(rel)));
+// a client write that TARGETS the grants table (same chain, or a const alias of the name), or raw SQL (CT option A)
+const GRANTS_LIT = String.raw`['"${'`'}]salesnav_account_usage_grants['"${'`'}]`;
+/** <from|table>( <target> ) ...chain up to the statement's ';'... .insert|.update|.upsert|.delete( */
+const writeChain = (target: string) => new RegExp(
+  String.raw`(^|[^A-Za-z0-9_$])(from|table)\s*\(\s*` + target + String.raw`\s*\)[^;]*?\.(insert|update|upsert|delete)\s*\(`);
+const ALIAS_DECL = new RegExp(String.raw`(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(:[^=]*)?=\s*` + GRANTS_LIT, 'g');
+const escapeRe = (s: string) => s.replace(/[$]/g, '\\$');
+const isDirectGrantWrite = (t: string): boolean => {
+  if (writeChain(GRANTS_LIT).test(t) || re(sqlWrite('salesnav_account_usage_grants')).test(t)) return true;
+  const aliases = [...t.matchAll(ALIAS_DECL)].map((m) => m[2]);
+  return aliases.some((a) => writeChain(escapeRe(a)).test(t));
+};
+const directGrantWrite: Finder = where(isDirectGrantWrite);
 const directInvitationWrite: Finder = where((t) =>
   (re(INVITATIONS).test(t) && re(JS_WRITE).test(t)) || re(sqlWrite('salesnav_account_invitations')).test(t));
 const invitationCreatedAt: Finder = where((t) => re(INVITATIONS).test(t) && t.includes('created_at'));
@@ -345,6 +404,62 @@ describe('SN B2 caller population (080)', () => {
       fs.writeFileSync(abs, "export const x = db.from('salesnav_member_bindings').select('member_id').order('created_at');\n");
       const rel = path.relative(ROOT, abs).replace(/\\/g, '/');
       for (const pin of PINS) expect(pin.find({ extraFiles: [abs] })).not.toContain(rel);
+    });
+
+    // CT option A (2026-12-10). Designed before the run. The probe file's text is SYNTHETIC here (the real file is on
+    // main, not on this branch); the real file is checked below once it is present.
+    describe('CT option A: the one grants existence probe, and writes that TARGET the grants table', () => {
+      const P = GRANT_PROBE.file;
+      const PROBE_LINE = `  try { r = await ${GRANT_PROBE.shape}; } catch { return 'unreadable'; }\n`;
+      const BASE = [
+        '/**\n * every writer of salesnav_account_usage_grants is an 080 RPC (a comment naming the table)\n */\n',
+        '// line comment: salesnav_account_usage_grants\n',
+        PROBE_LINE,
+        "  await db.from('salesnav_member_bindings').delete().eq('member_id', m);\n",
+        "  await db.from('audit_events').insert({ action: 'salesnav_usage_grant.revoked' });\n",
+      ].join('');
+
+      test('the exact probe, once, in the probe file (comments naming the table too): neither a reader nor a writer', () => {
+        expect(isDirectGrantReader(P, BASE)).toBe(false);
+        expect(isDirectGrantWrite(BASE)).toBe(false);   // names the table + writes OTHER tables: not a grant write
+      });
+      test('a real grant READ in the probe file is caught (select *, select member_id, a filter on the probe)', () => {
+        expect(isDirectGrantReader(P, BASE + "  const g = await table('salesnav_account_usage_grants').select('*');\n")).toBe(true);
+        expect(isDirectGrantReader(P, BASE + "  const g = await db.from('salesnav_account_usage_grants').select('member_id');\n")).toBe(true);
+        expect(isDirectGrantReader(P, BASE.replace(GRANT_PROBE.shape, GRANT_PROBE.shape + ".is('revoked_at', null)"))).toBe(true);
+        expect(isDirectGrantReader(P, BASE.replace(GRANT_PROBE.shape, "table('salesnav_account_usage_grants').select('member_id').limit(1)"))).toBe(true);
+      });
+      test('a second probe, the probe in ANOTHER file, or a read hidden after a string with // is caught', () => {
+        expect(isDirectGrantReader(P, BASE + PROBE_LINE)).toBe(true);
+        expect(isDirectGrantReader('backend/apiHandlers/salesNav/other.ts', PROBE_LINE)).toBe(true);
+        expect(isDirectGrantReader(P, BASE + "  const u = 'http://x'; const g = table('salesnav_account_usage_grants').select('*');\n")).toBe(true);
+        expect(isDirectGrantReader(P, BASE + '  const u = "a/*b"; const g = table(\'salesnav_account_usage_grants\').select(\'*\');\n')).toBe(true);
+      });
+      test('a real grant WRITE in the probe file is caught (same chain, multi-line chain, const alias, raw SQL)', () => {
+        expect(isDirectGrantWrite(BASE + "  await db.from('salesnav_account_usage_grants').update({ revoked_at: null }).eq('id', x);\n")).toBe(true);
+        expect(isDirectGrantWrite(BASE + "  await table('salesnav_account_usage_grants')\n    .delete()\n    .eq('id', x);\n")).toBe(true);
+        expect(isDirectGrantWrite(BASE + "  const G: string = 'salesnav_account_usage_grants';\n  await db.from(G).upsert({});\n")).toBe(true);
+        expect(isDirectGrantWrite(BASE + "  await sql`UPDATE public.salesnav_account_usage_grants SET revoked_at = NULL`;\n")).toBe(true);
+        expect(isDirectGrantReader(P, BASE + "  await db.from('salesnav_account_usage_grants').insert({});\n")).toBe(true);
+      });
+      test('the old co-occurrence rule would have flagged the probe file; the targeted rule does not (the fix is real)', () => {
+        expect(re(GRANTS).test(BASE) && re(JS_WRITE).test(BASE)).toBe(true);
+        expect(isDirectGrantWrite(BASE)).toBe(false);
+      });
+      test('the real SN C probe file (present once main is merged): not a reader or writer; a planted read / write in it is', () => {
+        const abs = path.join(ROOT, P);
+        if (!fs.existsSync(abs)) {
+          // on the 080 branch alone (SN C not merged yet) the file does not exist: nothing to check, and no pin sees it
+          expect(directGrantReader()).not.toContain(P);
+          return;
+        }
+        const real = fs.readFileSync(abs, 'utf8');
+        expect(real.split(GRANT_PROBE.shape)).toHaveLength(2);   // exactly one probe of the allowed shape
+        expect(directGrantReader()).not.toContain(P);
+        expect(directGrantWrite()).not.toContain(P);
+        expect(isDirectGrantReader(P, real + "\nconst g = () => table('salesnav_account_usage_grants').select('*');\n")).toBe(true);
+        expect(isDirectGrantWrite(real + "\nconst w = () => table('salesnav_account_usage_grants').update({ revoked_at: null });\n")).toBe(true);
+      });
     });
   });
 });
