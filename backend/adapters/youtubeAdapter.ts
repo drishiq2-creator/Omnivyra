@@ -214,7 +214,14 @@ async function openRemoteVideo(videoUrl: string): Promise<{ stream: MediaStream;
       if (error.reason === 'response_too_large') {
         throw new YouTubePublishStepError('YOUTUBE_MEDIA_TOO_LARGE', `Video exceeds the ${maxBytes}-byte limit`, false, 'not_sent');
       }
-      throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', `Video URL refused: ${error?.message || 'unsafe URL'}`, false, 'not_sent');
+      // The detail (reason + redacted target) goes to the server log only: the
+      // user-facing message must not confirm which internal target was blocked.
+      console.warn('[youtube] video download refused by the SSRF guard:', String(error?.message || error.reason).slice(0, 300));
+      if (error.reason === 'dns_resolution_failed') {
+        // A lookup failure is transient, not a blocked destination (CT G 12-10).
+        throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', 'Could not download the video: the media host could not be resolved', true, 'not_sent');
+      }
+      throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', 'Video URL refused: blocked destination', false, 'not_sent');
     }
     throw new YouTubePublishStepError(
       'YOUTUBE_MEDIA_FETCH_FAILED',
