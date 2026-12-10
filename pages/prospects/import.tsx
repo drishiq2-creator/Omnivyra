@@ -26,6 +26,8 @@ import Head from 'next/head';
 import Link from 'next/link';
 import { useCompanyContext } from '@/components/CompanyContext';
 import ImportWizard from '@/components/prospects/import/ImportWizard';
+import ImportHistoryPanel from '@/components/prospects/import/history/ImportHistoryPanel';
+import { useImportLinksVisible } from '@/components/prospects/import/useImportAvailability';
 import type { GetServerSideProps } from 'next';
 import { isProspectImportUiEnabled } from '@/lib/prospects/import/prospectImportUi';
 
@@ -35,6 +37,9 @@ export const getServerSideProps: GetServerSideProps = async () =>
 
 export default function ProspectImportPage() {
   const { selectedCompanyId, selectedCompanyName } = useCompanyContext();
+  // GAP-CSV-04: the history is shown under the SAME server answer that shows the import links. A user who may not
+  // import sees no history section (the API would refuse them anyway), and nothing is asked before a company is chosen.
+  const historyVisible = useImportLinksVisible(selectedCompanyId);
 
   return (
     <>
@@ -70,6 +75,19 @@ export default function ProspectImportPage() {
             // another's import.
             <ImportWizard key={selectedCompanyId} companyId={selectedCompanyId} companyName={selectedCompanyName} />
           )}
+
+          {selectedCompanyId && historyVisible ? (
+            <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" aria-labelledby="import-history-heading">
+              <h2 id="import-history-heading" className="text-lg font-semibold text-gray-900">Import history</h2>
+              <p className="mt-1 text-sm text-gray-600">
+                Every CSV import recorded for this company: who imported which file, when, and what happened to each row.
+              </p>
+              <div className="mt-4">
+                {/* Keyed on the tenant, like the wizard, so one company's history never shows under another. */}
+                <ImportHistoryPanel key={selectedCompanyId} companyId={selectedCompanyId} />
+              </div>
+            </section>
+          ) : null}
         </div>
       </main>
     </>

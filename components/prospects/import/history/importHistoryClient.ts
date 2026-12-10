@@ -47,7 +47,11 @@ export type HistoryResult<T> =
   | { state: 'refused'; message: string }
   | { state: 'unavailable' };
 
-async function getJson<T>(url: string, signal?: AbortSignal): Promise<HistoryResult<T>> {
+async function getJson<T>(
+  url: string,
+  signal?: AbortSignal,
+  isData: (body: object) => boolean = () => true,
+): Promise<HistoryResult<T>> {
   let res: Response;
   try {
     res = await apiFetch(url, { method: 'GET', signal });
@@ -55,7 +59,13 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<HistoryRes
     return { state: 'unavailable' };
   }
   const body = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
-  if (res.ok && body && typeof body === 'object') return { state: 'ok', data: body };
+  if (res.ok) {
+    // CSV04 G NB-2: an OK answer is data only in the expected shape; anything else is unavailable (the panel's
+    // "could not be loaded" alert), never a crash and never an empty history.
+    return body && typeof body === 'object' && !Array.isArray(body) && isData(body)
+      ? { state: 'ok', data: body }
+      : { state: 'unavailable' };
+  }
   if (res.status === 401 || res.status === 403 || res.status === 404) {
     return { state: 'refused', message: (body && typeof body.error === 'string' && body.error) || 'You do not have access to this import history.' };
   }
@@ -64,7 +74,8 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<HistoryRes
 
 export function fetchCsvImportHistory(companyId: string, signal?: AbortSignal) {
   return getJson<CsvImportHistoryPageView>(
-    `/api/lead-ingestion/import-history?company_id=${encodeURIComponent(companyId)}`, signal);
+    `/api/lead-ingestion/import-history?company_id=${encodeURIComponent(companyId)}`, signal,
+    (body) => Array.isArray((body as { entries?: unknown }).entries));
 }
 
 export function fetchCsvBatchRecords(companyId: string, batchRef: string, signal?: AbortSignal) {
