@@ -67,7 +67,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // Global gates FIRST (free, and they tell an unauthorised caller nothing): ingestion on AND the PI-LDB schema
   // applied. Vendor profiles are platform-wide, so there is no per-tenant flag here.
   if (!isLeadIngestionEnabled() || !isPiLdbSchemaReady()) {
-    return res.status(404).json({ error: 'Prospect import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED' });
+    return res.status(404).json({ error: 'Target import is not enabled.', code: 'PROSPECT_IMPORT_DISABLED' });
   }
 
   const guard = await requireCapability(req, res, {

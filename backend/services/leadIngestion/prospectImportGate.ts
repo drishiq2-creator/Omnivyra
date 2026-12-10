@@ -43,14 +43,14 @@ export interface ProspectImportGateDecision { allowed: boolean; reason: string }
  * `prospect_import` that import "is not enabled" would send them to the wrong owner.
  */
 export const PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE =
-  "Prospect import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.";
+  "Target import is temporarily unavailable on this platform (the import data schema is not ready). Your company's access is unchanged.";
 /**
  * PL-165 - a flag that could not be READ is not a flag that is off. Either layer can fail to read: this gate's own
  * `prospect_import` read (`flag_evaluation_failed:...`) or the wrapped lead-ingestion gate's (`ingestion:flag_evaluation_failed:...`).
  * Nothing was decided about the company, so the honest answer is "unavailable right now", never "not enabled".
  */
 export const PROSPECT_IMPORT_STATUS_UNREADABLE_MESSAGE =
-  "Prospect import is temporarily unavailable (its settings could not be read). Your company's access is unchanged; please try again shortly.";
+  "Target import is temporarily unavailable (its settings could not be read). Your company's access is unchanged; please try again shortly.";
 export function isProspectImportGateEvaluationFailure(reason: string): boolean {
   // GA: an entitlement that could not be READ is the same kind of unknown as an unreadable flag.
   return /^(ingestion:)?flag_evaluation_failed(:|$)/.test(reason) || /^entitlement_unavailable(:|$)/.test(reason);
@@ -58,11 +58,11 @@ export function isProspectImportGateEvaluationFailure(reason: string): boolean {
 
 /** GA closed-gate wording. Each names the layer that closed it, so the company goes to the right owner. */
 export const PROSPECT_IMPORT_PLATFORM_OFF_MESSAGE =
-  "Prospect import is not available on this platform at the moment. Your company's access is unchanged.";
+  "Target import is not available on this platform at the moment. Your company's access is unchanged.";
 export const PROSPECT_IMPORT_RESTRICTED_MESSAGE =
-  'Prospect import has been restricted for your company by the platform administrator.';
+  'Target import has been restricted for your company by the platform administrator.';
 export const PROSPECT_IMPORT_NOT_ENTITLED_MESSAGE =
-  "Prospect import is not included in your company's subscription.";
+  "Target import is not included in your company's subscription.";
 
 export function prospectImportClosedMessage(reason: string): string {
   if (reason === 'schema_not_ready') return PROSPECT_IMPORT_SCHEMA_NOT_READY_MESSAGE;
@@ -70,7 +70,7 @@ export function prospectImportClosedMessage(reason: string): string {
   if (reason === 'platform:off') return PROSPECT_IMPORT_PLATFORM_OFF_MESSAGE;
   if (reason.startsWith('tenant_restricted:')) return PROSPECT_IMPORT_RESTRICTED_MESSAGE;
   if (reason.startsWith('not_entitled:')) return PROSPECT_IMPORT_NOT_ENTITLED_MESSAGE;
-  return 'Prospect import is not enabled.';
+  return 'Target import is not enabled.';
 }
 
 type GateDeps = {
