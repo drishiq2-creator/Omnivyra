@@ -8,7 +8,7 @@
  *   POST { companyId, action: 'suspend', reason }       -> reason required (1..500 chars, trimmed), stored in rationale
  *   POST { companyId, action: 'clear', confirm: true }  -> deletes ONLY this company's prospect_import row
  *
- * `effective` is the import gate's own answer for the company now ({ allowed, reason }), or null when it could not be
+ * `effective` is the CSV gate's own answer for the company now (allowed + reason), or null when it could not be
  * evaluated: in pilot mode the stored setting is a Super Admin grant, not the whole decision.
  *
  * 400 bad input · 404 unknown company · 409 STATE_CHANGED (changed by someone else; nothing of ours written) ·
@@ -70,7 +70,7 @@ async function requireCompany(res: NextApiResponse, companyId: unknown): Promise
   }
 }
 
-/** The import gate's own answer now (A2 G N2), or null when it could not be evaluated - never a guess. */
+/** The CSV gate's own answer now (A2 G N2), or null when it could not be evaluated - never a guess. */
 async function effectiveAccess(companyId: string): Promise<{ allowed: boolean; reason: string } | null> {
   try {
     const d = await resolveProspectImportAvailability(companyId);

@@ -16,7 +16,7 @@
  *  - B1 an answer never claims "not made" for a change that may have been made. Only a failure of the read BEFORE
  *    the change is UNREADABLE ("nothing was changed"). A write that errors, throws or cannot be read back is
  *    CHANGE_UNCONFIRMED, and it is audited (new_state 'unknown') BEFORE the error is raised.
- *  - N1 an enabled row with a rollout cohort or a percent below 100 is 'restricted': the import gate evaluates it
+ *  - N1 an enabled row with a rollout cohort or a percent below 100 is 'restricted': the CSV gate evaluates it
  *    with no cohort key and refuses it (featureFlagService.decideFeatureFlag), so it is never shown as 'enabled'.
  *  - N4 the write is conditional on the row as read (id + updated_at, or the unique key for an insert) and proves
  *    exactly one row; a row changed by someone else in between is STALE and nothing of ours is written.
