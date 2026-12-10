@@ -139,6 +139,8 @@ describe('POST through the real guard', () => {
     expectRole(COMPANY_ADMIN, A, 'COMPANY_ADMIN');
     const r = await post(COMPANY_ADMIN, { companyId: A, action: 'grant' });
     expect(r.statusCode).toBe(403);
+    // G2 item 4: refused because it does not HOLD the capability, not for any other reason (e.g. a missing step-up).
+    expect(r.body).toMatchObject({ code: 'CAPABILITY_NOT_HELD' });
     expectNothingHappened();
     expect(mockSecurityAudit.some((e) => e.decision === 'allowed' || e.decision === 'elevated_route_accessed')).toBe(false);
   });

@@ -29,6 +29,10 @@ let mockFailAudit = false;
 let mockWriteFault: null | 'error' | 'lost' | 'unique' = null;
 /** Runs just before a feature_flags write applies (simulates someone else changing the row in between). */
 let mockBeforeWrite: (() => void) | null = null;
+/** Runs just after a feature_flags write applied (simulates another admin changing the row before our read-back). */
+let mockAfterWrite: (() => void) | null = null;
+/** Forces the HTTP status of the next feature_flags write answer (the rows still apply and are returned). */
+let mockWriteStatus: number | null = null;
 let mockDbCalls = 0;
 let mockFlagReads = 0;
 let mockSeq = 0;
@@ -84,8 +88,11 @@ function mockBuilder(table: string) {
         mockDb[table] = rows.filter((r) => !match(r));
       }
       if (fault === 'lost') throw new Error('socket hang up (the write applied; its answer was lost)');
+      if (table === 'feature_flags' && mockAfterWrite) { const f = mockAfterWrite; mockAfterWrite = null; f(); }
+      const forced = table === 'feature_flags' ? mockWriteStatus : null;
+      if (forced !== null) mockWriteStatus = null;
       // PostgREST: an insert answers 201, an update/delete 200 (204 when nothing is selected).
-      return { data: selected ? out.map((r) => ({ id: r.id })) : null, error: null, status: !selected ? 204 : op === 'insert' ? 201 : 200 };
+      return { data: selected ? out.map((r) => ({ id: r.id })) : null, error: null, status: forced ?? (!selected ? 204 : op === 'insert' ? 201 : 200) };
     };
     return new Promise<Row>((ok) => ok(run())).then(res, rej);
   };
@@ -119,6 +126,8 @@ jest.mock('../../security/requireCapability', () => ({
 }));
 let mockEffective: unknown = { allowed: true, reason: 'tenant_flag:flag_enabled_full_rollout' };
 jest.mock('../../services/leadIngestion/prospectImportGate', () => ({
+  // The REAL classifier: a mock that lacked it would make the route throw inside effectiveAccess and pass by accident.
+  isProspectImportGateEvaluationFailure: jest.requireActual('../../services/leadIngestion/prospectImportGate').isProspectImportGateEvaluationFailure,
   resolveProspectImportAvailability: async () => {
     if (mockEffective instanceof Error) throw mockEffective;
     return mockEffective;
@@ -142,6 +151,8 @@ function reset(): void {
   mockFailAudit = false;
   mockWriteFault = null;
   mockBeforeWrite = null;
+  mockAfterWrite = null;
+  mockWriteStatus = null;
   mockDbCalls = 0;
   mockFlagReads = 0;
   mockEffective = { allowed: true, reason: 'tenant_flag:flag_enabled_full_rollout' };
@@ -431,5 +442,88 @@ describe('N4 — the write is conditional on the row as read', () => {
     const r = await call('POST', { role: SA, body: { companyId: CO, action: 'suspend', reason: 'Unpaid' } });
     expect(r.statusCode).toBe(200);
     expect(mockDb.feature_flags[0]).toMatchObject({ enabled: false });
+  });
+});
+
+describe('A2 G2 (CT 2026-12-10) — the six follow-ups', () => {
+  it('1: a gate that could not EVALUATE (flag_evaluation_failed) is null ("could not be checked"), never a denial', async () => {
+    mockEffective = { allowed: false, reason: 'flag_evaluation_failed:feature_flags_read_error' };
+    const g = await call('GET', { role: SA, query: { companyId: CO } });
+    expect(g.statusCode).toBe(200);
+    expect(g.body.effective).toBeNull();
+    mockEffective = { allowed: false, reason: 'ingestion:flag_evaluation_failed' };
+    const p = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    expect(p.statusCode).toBe(200);
+    expect(p.body.effective).toBeNull();
+  });
+
+  it('1 CONTROL: a real denial is still reported as a denial', async () => {
+    mockEffective = { allowed: false, reason: 'tenant_flag:no_flag_row' };
+    const g = await call('GET', { role: SA, query: { companyId: CO } });
+    expect(g.body.effective).toEqual({ allowed: false, reason: 'tenant_flag:no_flag_row' });
+  });
+
+  it('2: a proven write whose read-back shows a later change by someone else reports BOTH (intended vs read back)', async () => {
+    mockDb.feature_flags.push(flag(CO, false));
+    mockAfterWrite = () => { Object.assign(mockDb.feature_flags[0], { enabled: false, rationale: 'theirs', updated_at: '2026-12-10T09:59:59.000000+00:00' }); };
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    expect(r.statusCode).toBe(200);
+    expect(r.body).toMatchObject({ writeProven: true, intendedState: 'enabled', access: { state: 'suspended' } });
+    expect(mockAudit[0]).toMatchObject({ metadata: expect.objectContaining({
+      write_proven: true, intended_state: 'enabled', new_state: 'suspended', previous_state: 'suspended',
+    }) });
+  });
+
+  it('2 CONTROL: a normal write reports intended = read back, write proven', async () => {
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    expect(r.body).toMatchObject({ writeProven: true, intendedState: 'enabled', access: { state: 'enabled' } });
+    expect(mockAudit[0]).toMatchObject({ metadata: expect.objectContaining({ write_proven: true, intended_state: 'enabled', new_state: 'enabled' }) });
+  });
+
+  it('5: clear with no row is a no-op: 200 nothing-to-clear, no write, NO audit row', async () => {
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'clear', confirm: true } });
+    expect(r.statusCode).toBe(200);
+    expect(r.body).toMatchObject({ ok: true, changed: false, outcome: 'NOTHING_TO_CLEAR', access: { state: 'not_set' } });
+    expect(mockAudit).toHaveLength(0);
+    expect(mockDb.feature_flags).toHaveLength(0);
+  });
+
+  it('5 CONTROL: clear with a row still deletes it and audits it (changed: true)', async () => {
+    mockDb.feature_flags.push(flag(CO, true));
+    const r = await call('POST', { role: SA, body: { companyId: CO, action: 'clear', confirm: true } });
+    expect(r.body).toMatchObject({ ok: true, changed: true, access: { state: 'not_set' } });
+    expect(mockAudit).toHaveLength(1);
+  });
+
+  it.each([
+    ['an insert answered 200 (not 201)', null, 200, { action: 'grant' }],
+    ['an update answered 201 (not 200)', true, 201, { action: 'suspend', reason: 'Unpaid' }],
+    ['a delete answered 201 (not 200)', true, 201, { action: 'clear', confirm: true }],
+  ])('6: %s is not a proven write: CHANGE_UNCONFIRMED, audited', async (_l, existing, status, body) => {
+    if (existing) mockDb.feature_flags.push(flag(CO, true));
+    mockWriteStatus = status as number;
+    const r = await call('POST', { role: SA, body: { companyId: CO, ...body } });
+    expect(r.statusCode).toBe(500);
+    expect(r.body).toMatchObject({ error: 'CHANGE_UNCONFIRMED' });
+    expect(mockAudit[0]).toMatchObject({ metadata: expect.objectContaining({ new_state: 'unknown', write_proven: false }) });
+  });
+});
+
+describe('A2 G2 item 3 — the step-up names THIS action, at the same strength', () => {
+  it('POST passes a route-specific stepUpOverride: the BILLING_PLAN_MANAGE strength, its own reason', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { getStepUpPolicy } = jest.requireActual('../../security/stepup/StepUpPolicyRegistry');
+    const registered = getStepUpPolicy(BILLING_PLAN_MANAGE);
+    expect(registered).not.toBeNull(); // the scenario exists: a registered policy to match
+    await call('POST', { role: SA, body: { companyId: CO, action: 'grant' } });
+    const override = mockGuardCalls[0]?.stepUpOverride as Row | undefined;
+    expect(override).toBeDefined();
+    const { reason: overrideReason, ...overrideStrength } = override as Row;
+    const { reason: registeredReason, ...registeredStrength } = registered as Row;
+    expect(overrideStrength).toEqual(registeredStrength);
+    expect(overrideStrength).toMatchObject({ phishingResistantOnly: true, trustedDeviceRequired: true, maxAgeSeconds: 600 });
+    expect(overrideReason).toMatch(/CSV import access/);
+    expect(overrideReason).not.toMatch(/pricing/i);
+    expect(registeredReason).toMatch(/pricing plans/); // the shared registry is untouched
   });
 });

@@ -64,9 +64,12 @@ function rowsOf(r: ListAnswer): Array<Record<string, unknown>> | undefined {
   return r.data as Array<Record<string, unknown>>;
 }
 
-/** Rows a write returned via .select(): PostgREST answers an insert 201 and an update/delete 200. */
-function writtenRowsOf(r: ListAnswer): Array<Record<string, unknown>> | undefined {
-  if (!r || r.error != null || (r.status !== 200 && r.status !== 201) || !Array.isArray(r.data)) return undefined;
+/**
+ * Rows a write returned via .select(). PostgREST answers an insert 201 and an update/delete 200 (A2 G2 item 6): the
+ * status must be the one THIS operation answers, so any other status is not a proven write.
+ */
+function writtenRowsOf(r: ListAnswer, expectedStatus: 200 | 201): Array<Record<string, unknown>> | undefined {
+  if (!r || r.error != null || r.status !== expectedStatus || !Array.isArray(r.data)) return undefined;
   return r.data as Array<Record<string, unknown>>;
 }
 
@@ -125,7 +128,22 @@ export async function readProspectImportAccess(companyId: string): Promise<Prosp
 
 export type AccessAction = 'grant' | 'suspend' | 'clear';
 
-export type AccessChangeResult = { state: ProspectImportAccessState; audit: 'recorded' | 'failed' };
+/**
+ * The answer to a change. `state` is the state READ BACK after the write; `intendedState` is what this change set.
+ * They differ when someone else changed the row between our proven write and the read-back (A2 G2 item 2).
+ * `changed: false` is a no-op (clear with no row): nothing was written and nothing was audited (A2 G2 item 5).
+ */
+export type AccessChangeResult =
+  | {
+    changed: true;
+    state: ProspectImportAccessState;
+    intendedState: ProspectImportAccessState['state'];
+    writeProven: true;
+    audit: 'recorded' | 'failed';
+  }
+  | { changed: false; outcome: 'NOTHING_TO_CLEAR'; state: ProspectImportAccessState };
+
+const INTENDED: Record<AccessAction, ProspectImportAccessState['state']> = { grant: 'enabled', suspend: 'suspended', clear: 'not_set' };
 
 async function audit(input: { actorUserId: string; action: AccessAction; companyId: string }, metadata: Record<string, unknown>) {
   try {
@@ -155,6 +173,8 @@ export async function changeProspectImportAccess(input: {
 }): Promise<AccessChangeResult> {
   const row = await readFlagRow(input.companyId); // throws UNREADABLE: nothing was changed
   const before = stateOf(row);
+  // A2 G2 item 5: clearing a row that does not exist is a no-op. Nothing is written and nothing is audited.
+  if (input.action === 'clear' && !row) return { changed: false, outcome: 'NOTHING_TO_CLEAR', state: before };
   const reason = input.action === 'suspend' ? (input.reason ?? null) : null;
   const now = new Date().toISOString();
 
@@ -165,12 +185,11 @@ export async function changeProspectImportAccess(input: {
   try {
     let answer: ListAnswer & { error?: { code?: string } | null };
     if (input.action === 'clear') {
-      answer = row
-        ? await ownedDbTable('feature_flags').delete()
-          .eq('id', row.id).eq('organization_id', input.companyId).eq('flag_key', PROSPECT_IMPORT_FLAG_KEY)
-          .eq('updated_at', row.updated_at)
-          .select('id') as typeof answer
-        : { data: [], error: null, status: 200 }; // nothing to clear: no write at all
+      if (!row) throw new Error('unreachable: clear with no row returned above');
+      answer = await ownedDbTable('feature_flags').delete()
+        .eq('id', row.id).eq('organization_id', input.companyId).eq('flag_key', PROSPECT_IMPORT_FLAG_KEY)
+        .eq('updated_at', row.updated_at)
+        .select('id') as typeof answer;
     } else {
       const change = input.action === 'grant'
         ? {
@@ -187,7 +206,7 @@ export async function changeProspectImportAccess(input: {
           .insert({ organization_id: input.companyId, flag_key: PROSPECT_IMPORT_FLAG_KEY, created_by: input.actorUserId, ...change })
           .select('id') as typeof answer;
     }
-    const rows = writtenRowsOf(answer);
+    const rows = writtenRowsOf(answer, row ? 200 : 201); // update / delete answer 200, an insert 201
     if (answer?.error && (answer.error as { code?: string }).code === '23505' && !row) {
       stale = true; // someone else created the row first: our insert did not happen
       affected = 0;
@@ -197,7 +216,7 @@ export async function changeProspectImportAccess(input: {
     } else {
       affected = rows.length;
       if (row && affected === 0) stale = true; // the row is no longer the one we read: nothing of ours was written
-      else if (affected !== (row || input.action !== 'clear' ? 1 : 0)) unconfirmed = `write_rows_${affected}`;
+      else if (affected !== 1) unconfirmed = `write_rows_${affected}`;
     }
   } catch {
     unconfirmed = 'write_threw';
@@ -205,13 +224,18 @@ export async function changeProspectImportAccess(input: {
   }
   if (stale) throw new ProspectImportAccessError('STALE');
 
-  const base = { previous_state: before.state, reason, ...(input.action === 'clear' ? { deleted_rows: affected < 0 ? null : affected } : {}) };
+  const intendedState = INTENDED[input.action];
+  const base = {
+    previous_state: before.state, intended_state: intendedState, reason,
+    ...(input.action === 'clear' ? { deleted_rows: affected < 0 ? null : affected } : {}),
+  };
   if (unconfirmed) {
     const a = await audit(input, { ...base, new_state: 'unknown', write_proven: false, outcome: unconfirmed });
     throw new ProspectImportAccessError('CHANGE_UNCONFIRMED', unconfirmed, a);
   }
 
-  // The answer reports the state as READ BACK, never as assumed from the action.
+  // The answer reports the state as READ BACK, never as assumed from the action. The write is proven, so the intended
+  // state is reported beside it: a read-back that differs shows a later change by someone else (A2 G2 item 2).
   let after: ProspectImportAccessState;
   try {
     after = await readProspectImportAccess(input.companyId);
@@ -220,6 +244,6 @@ export async function changeProspectImportAccess(input: {
     throw new ProspectImportAccessError('CHANGE_UNCONFIRMED', 'read_back_failed', a);
   }
 
-  const a = await audit(input, { ...base, new_state: after.state });
-  return { state: after, audit: a };
+  const a = await audit(input, { ...base, new_state: after.state, write_proven: true });
+  return { changed: true, state: after, intendedState, writeProven: true, audit: a };
 }

@@ -4,7 +4,10 @@
  * authority and step-up).
  *
  *   GET  ?companyId=<uuid>                              -> 200 { companyId, companyName, access, effective }
- *   POST { companyId, action: 'grant' }                 -> 200 { ok, companyId, access, audit, effective }
+ *   POST { companyId, action: 'grant' }                 -> 200 { ok, changed: true, companyId, access (read back),
+ *                                                           intendedState, writeProven, audit, effective }
+ *   POST clear with no row                              -> 200 { ok, changed: false, outcome: 'NOTHING_TO_CLEAR' }
+ *                                                           (no write, no audit row)
  *   POST { companyId, action: 'suspend', reason }       -> reason required (1..500 chars, trimmed), stored in rationale
  *   POST { companyId, action: 'clear', confirm: true }  -> deletes ONLY this company's prospect_import row
  *
@@ -24,7 +27,10 @@ import {
   SUSPEND_REASON_MAX,
   type AccessAction,
 } from '../../services/leadIngestion/prospectImportAccessAdmin';
-import { resolveProspectImportAvailability } from '../../services/leadIngestion/prospectImportGate';
+import {
+  isProspectImportGateEvaluationFailure,
+  resolveProspectImportAvailability,
+} from '../../services/leadIngestion/prospectImportGate';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACTIONS: readonly AccessAction[] = ['grant', 'suspend', 'clear'];
@@ -70,11 +76,17 @@ async function requireCompany(res: NextApiResponse, companyId: unknown): Promise
   }
 }
 
-/** The CSV gate's own answer now (A2 G N2), or null when it could not be evaluated - never a guess. */
+/**
+ * The CSV gate's own answer now (A2 G N2), or null when it could not be evaluated - never a guess. The gate does not
+ * throw on a failed evaluation: it answers { allowed: false, reason: 'flag_evaluation_failed:...' }. That is "could
+ * not be checked", never a denial (A2 G2 item 1).
+ */
 async function effectiveAccess(companyId: string): Promise<{ allowed: boolean; reason: string } | null> {
   try {
     const d = await resolveProspectImportAvailability(companyId);
-    return d && typeof d.allowed === 'boolean' && typeof d.reason === 'string' ? { allowed: d.allowed, reason: d.reason } : null;
+    if (!d || typeof d.allowed !== 'boolean' || typeof d.reason !== 'string') return null;
+    if (isProspectImportGateEvaluationFailure(d.reason)) return null;
+    return { allowed: d.allowed, reason: d.reason };
   } catch {
     return null;
   }
@@ -116,8 +128,17 @@ export async function prospectImportAccessHandler(
     if (!company) return;
     try {
       const result = await changeProspectImportAccess({ companyId: company.id, actorUserId: actor.id, action, reason });
+      if (!result.changed) {
+        // A2 G2 item 5: nothing to clear. Nothing was written and nothing was audited.
+        return res.status(200).json({
+          ok: true, changed: false, outcome: result.outcome, companyId: company.id, companyName: company.name,
+          access: result.state, effective: await effectiveAccess(company.id),
+        });
+      }
       return res.status(200).json({
-        ok: true, companyId: company.id, companyName: company.name, access: result.state, audit: result.audit,
+        ok: true, changed: true, companyId: company.id, companyName: company.name,
+        // A2 G2 item 2: the write is proven; `access` is the state read back, `intendedState` what this change set.
+        access: result.state, intendedState: result.intendedState, writeProven: result.writeProven, audit: result.audit,
         effective: await effectiveAccess(company.id),
       });
     } catch (err) {

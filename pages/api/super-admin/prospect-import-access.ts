@@ -2,7 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeF
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireAdminRateLimit, requireSuperAdminUser } from '../../../backend/services/requestAccessService';
 import { requireCapability } from '../../../backend/security/requireCapability';
-import { BILLING_PLAN_MANAGE } from '../../../shared/contracts/security';
+import { BILLING_PLAN_MANAGE, type StepUpRequirement } from '../../../shared/contracts/security';
 import { prospectImportAccessHandler } from '../../../backend/apiHandlers/superAdmin/prospectImportAccessRoutes';
 
 /**
@@ -16,7 +16,18 @@ import { prospectImportAccessHandler } from '../../../backend/apiHandlers/superA
  * passkey step-up policy - plus requirePlatformAuthority (an active canonical platform SUPER_ADMIN; a direct
  * capability grant is not enough) and requireStepUp. SUPER_ADMIN_DASHBOARD_VIEW is deliberately NOT used: it has no
  * step-up policy, so `requireStepUp: true` on it would require nothing. A per-route write rate limit runs first.
+ *
+ * A2 G2 item 3: the step-up policy is route-specific. It has the same strength as the registered BILLING_PLAN_MANAGE
+ * policy (passkey, trusted device, 10 minutes) and its own reason; the shared registry is not changed. A unit test
+ * pins the strength to the registry's, so the two cannot drift apart.
  */
+const CSV_IMPORT_ACCESS_STEP_UP: StepUpRequirement = {
+  capability: BILLING_PLAN_MANAGE,
+  maxAgeSeconds: 600,
+  phishingResistantOnly: true,
+  trustedDeviceRequired: true,
+  reason: "Confirm with a passkey on a trusted device to change a company's CSV import access.",
+};
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method === 'GET') {
     const user = await requireSuperAdminUser(req, res);
@@ -30,6 +41,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       reason: 'super-admin changes a company CSV import entitlement',
       requirePlatformAuthority: true,
       requireStepUp: true,
+      stepUpOverride: CSV_IMPORT_ACCESS_STEP_UP,
     });
     if (guard.ok !== true) return; // 401 / 403 already answered
     return prospectImportAccessHandler(req, res, { id: guard.principal.userId });
