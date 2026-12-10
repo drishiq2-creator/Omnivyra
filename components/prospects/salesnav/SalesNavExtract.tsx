@@ -297,7 +297,7 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false, cur
           <p className="mt-3 text-sm">
             {/* gap (c): straight to THIS run's records (the /prospects source + run filter) */}
             <a href={`/prospects?source=${SALESNAV_SOURCE}&run=${encodeURIComponent(runId)}`} className="font-medium text-purple-700 hover:underline" data-testid="run-pi-link">
-              View this run&apos;s prospects in Prospect Intelligence
+              View this run&apos;s targets in Target Intelligence
             </a>
             <span className="text-gray-600"> - leads accepted from this run appear there as they are imported.</span>
           </p>
@@ -323,7 +323,7 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false, cur
                       <button type="button" disabled={runId === r.runId} onClick={() => { setRun(null); setSubmitted(null); setRunId(r.runId); }}
                         className="rounded-lg border border-gray-300 px-2 py-1 text-gray-700 disabled:opacity-50">Monitor</button>
                       <a href={`/prospects?source=${SALESNAV_SOURCE}&run=${encodeURIComponent(r.runId)}`} data-testid={`recent-pi-link-${r.runId}`}
-                        className="font-medium text-purple-700 hover:underline">Prospect Intelligence</a>
+                        className="font-medium text-purple-700 hover:underline">Target Intelligence</a>
                     </li>
                   ))}
                 </ul>

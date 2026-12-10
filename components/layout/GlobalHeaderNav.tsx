@@ -21,7 +21,6 @@ import {
   MessageSquare,
   Moon,
   PenTool,
-  Radar,
   Settings,
   Shield,
   Sparkles,
@@ -64,7 +63,19 @@ type HeaderChildItem = {
    * exactly as before, so every existing menu is unchanged.
    */
   group?: string;
+  /**
+   * A planned destination shown but not clickable (e.g. "Promotion — In planning").
+   * Rendered as plain text, never a link, and left out of the menu's item count.
+   */
+  disabled?: boolean;
+  /** Short pill next to the label, e.g. "In planning". */
+  badge?: string;
 };
+
+/** The number shown next to a menu: only items a user can actually open. */
+export function navChildCount(item: { children: ReadonlyArray<{ disabled?: boolean }> }): number {
+  return item.children.filter((c) => !c.disabled).length;
+}
 
 export type HeaderNavItem = {
   // CREATOR-071: stable navigation id — identity no longer relies on display label.
@@ -171,47 +182,35 @@ export const HEADER_NAV_ITEMS: HeaderNavItem[] = [
     ],
   },
   {
+    // NAV-ENGAGEMENT-001 (owner 2026-12-08): Engagement and Prospect are ONE menu.
+    //   Engage            - the conversation inbox (formerly "Engagement Center")
+    //   Leads             - Market Pulse, Active Leads, Targets
+    //   Promotion         - shown, not clickable, until it is built ("In planning")
+    // "Targets" (formerly Prospects: people who fit the profile but have not shown
+    // interest yet) opens Lead Intelligence, which toggles to the Targets list.
+    // Supersedes PROSPECT-IA-001's top-level Prospect menu; every route is unchanged.
+    id: 'engagement',
     label: 'Engagement',
     href: '/command-center/engagement',
     icon: MessageSquare,
-    description: 'Conversation, market pulse, leads, and intelligence.',
+    description: 'Engage with conversations, work your leads, and promote.',
+    // '/integrations' and '/leads' are deliberately not claimed: they belong to the Command Center's
+    // website section (owner 2026-11-20) and were the source of a former double-active state.
     matchers: [
       '/command-center/engagement',
       '/engagement',
       '/intelligence',
+      '/prospects',
+      '/lead-intelligence',
+      '/command-center/active-leads',
     ],
     children: [
-      { label: 'Engagement Center', href: '/command-center/engagement', description: 'Conversation inbox and action queue.' },
-      { label: 'Market Pulse', href: '/dashboard/intelligence?intelTab=market-pulse', description: 'Pulse, trend, and audience movement view.' },
-      // Active Leads moved to Prospect (owner 2026-11-20); its route is unchanged.
-      // BETA-008 (RULE 8): "Intelligence" (→ /intelligence) hidden for Beta — admin-gated shell.
-    ],
-  },
-  {
-    // PROSPECT-IA-001 — Prospect is the domain, not Lead Intelligence.
-    //
-    // `canonical_leads` IS the Prospect (prospectIntelligenceRead.ts maps
-    // prospectId -> canonical_leads.id), and Account and Person hang off that same
-    // row. Lead Intelligence is one lens over it, so it nests here rather than
-    // owning the top level. Account Intelligence is deliberately absent: the
-    // service exists but no UI does, and a menu entry to nothing is worse than
-    // no entry.
-    id: 'prospect',
-    label: 'Prospect',
-    href: '/prospects',
-    icon: Radar,
-    description: 'The canonical prospect record and the lead intelligence read over it.',
-    // '/integrations' and '/leads' are deliberately not claimed here: they were the only source of a double-active
-    // state with the former Web & Capture group, and they now belong to the Command Center's website section.
-    // Owner 2026-11-20: Prospect is where a user sees their LEADS and the ACTIVITY on them (open a lead for its
-    // timeline, status, notes and tasks). Active Leads lives here only. ICP is added once its 403-safe page lands
-    // (c6 feat/pi-icp-menu-link-20261120); main's ICP page mis-renders a 403 today.
-    matchers: ['/prospects', '/lead-intelligence', '/command-center/active-leads'],
-    children: [
-      { label: 'Prospects', href: '/prospects', description: 'Every prospect this company has, newest first.' },
-      { label: 'Overview', href: '/lead-intelligence', group: 'Lead Intelligence', description: 'Totals, intent, source and status distribution.' },
-      { label: 'All Leads', href: '/lead-intelligence?tab=leads', group: 'Lead Intelligence', description: 'Unified list across every source. Open a lead for its activity.' },
-      { label: 'Active Leads', href: '/command-center/active-leads', group: 'Work your leads', description: 'Lead review and action workspace.' },
+      { label: 'Engage', href: '/command-center/engagement', description: 'Conversation inbox and action queue across your social platforms.' },
+      { label: 'Market Pulse', href: '/dashboard/intelligence?intelTab=market-pulse', group: 'Leads', description: 'Pulse, trend, and audience movement view.' },
+      { label: 'Active Leads', href: '/command-center/active-leads', group: 'Leads', description: 'Lead review and action workspace.' },
+      { label: 'Targets', href: '/lead-intelligence', group: 'Leads', description: 'People who fit your profile but have not shown interest yet.' },
+      // BETA-008 (RULE 8): "Intelligence" (-> /intelligence) stays hidden for Beta - admin-gated shell.
+      { label: 'Promotion', href: '#promotion-in-planning', disabled: true, badge: 'In planning', description: 'Promote your best content and offers. Coming soon.' },
     ],
   },
   // "Web & Capture" was removed from the header (owner 2026-11-20). Its five destinations are now LINKED from the
@@ -435,7 +434,7 @@ export function NavDropdown({
         <item.icon className="h-4 w-4" />
         {isContentMenu && unifiedCreation ? 'Create Marketing' : item.label}
         <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500">
-          {item.children.length}
+          {navChildCount(item)}
         </span>
         <ChevronDown className={`h-3.5 w-3.5 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
@@ -586,13 +585,27 @@ export function NavDropdown({
               // rendered once, when it changes. Ungrouped children are untouched.
               const previousGroup = childIndex > 0 ? item.children[childIndex - 1].group : undefined;
               const showGroupHeading = Boolean(child.group) && child.group !== previousGroup;
+              // An ungrouped item after a group gets a divider, so it does not read as part of that group.
+              const showGroupEnd = !child.group && Boolean(previousGroup);
               return (
                 <React.Fragment key={child.href}>
+                  {showGroupEnd ? <div className="mx-2.5 my-1 border-t border-slate-100" /> : null}
                   {showGroupHeading ? (
                     <div className="px-2.5 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">
                       {child.group}
                     </div>
                   ) : null}
+                  {child.disabled ? (
+                    <div aria-disabled="true" className="block cursor-default rounded-lg px-2.5 py-1.5 text-slate-400">
+                      <div className="flex items-center gap-2 text-sm font-semibold leading-4.5">
+                        {child.label}
+                        {child.badge ? (
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-500">{child.badge}</span>
+                        ) : null}
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-4 text-slate-400">{child.description}</div>
+                    </div>
+                  ) : (
                   <Link
                     href={child.href}
                     className={`block rounded-lg px-2.5 py-1.5 transition-colors ${
@@ -602,6 +615,7 @@ export function NavDropdown({
                     <div className="text-sm font-semibold leading-4.5">{child.label}</div>
                     <div className="mt-0.5 text-[11px] leading-4 text-slate-500">{child.description}</div>
                   </Link>
+                  )}
                 </React.Fragment>
               );
             })}

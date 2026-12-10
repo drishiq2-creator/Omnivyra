@@ -30,11 +30,11 @@ export default function ProspectDetailPage() {
 
   return (
     <>
-      <Head><title>Prospect Intelligence | Omnivyra</title></Head>
+      <Head><title>Target Intelligence | Omnivyra</title></Head>
       <main className="min-h-screen bg-gray-50 px-4 py-8 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-5xl space-y-6">
           <header className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Prospect Intelligence</p>
+            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Target Intelligence</p>
             <h1 className="mt-2 text-2xl font-bold text-gray-900">Everything the platform can evidence</h1>
             <p className="mt-2 max-w-3xl text-sm text-gray-600">
               Identity, account, engagement, ICP fit, scoring, next best action and outreach readiness — each shown
@@ -42,7 +42,7 @@ export default function ProspectDetailPage() {
               evaluated, this page says so rather than showing a number.
             </p>
             <Link href="/prospects" className="mt-3 inline-block text-xs font-medium text-purple-600 hover:underline">
-              ← Prospects
+              ← Targets
             </Link>
           </header>
 
@@ -62,7 +62,7 @@ export default function ProspectDetailPage() {
                 <ProblemObservationsPanel companyId={selectedCompanyId ?? ''} prospectId={prospectId} />
               </>
             )
-            : <p className="text-sm text-gray-500">No prospect selected.</p>}
+            : <p className="text-sm text-gray-500">No target selected.</p>}
         </div>
       </main>
     </>

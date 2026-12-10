@@ -467,6 +467,15 @@ const SCHEDULED_LEAD_REGIONS = ['GLOBAL'];
  * Called by cron at 07:00 and 18:00.
  */
 export async function enqueueScheduledLeadDetection(): Promise<{ enqueued: number; errors: string[] }> {
+  // PL-212 NB-1: only platforms with an IMPLEMENTED listening connector are scheduled. With none implemented (today),
+  // every scheduled job would end FAILED (LISTENING_CONNECTOR_NOT_IMPLEMENTED) and burn each company's 2-per-24h
+  // throttle, so the run is skipped and says so.
+  const { isListeningPlatformImplemented } = await import('../services/postDiscoveryConnectors');
+  const scheduledPlatforms = SCHEDULED_LEAD_PLATFORMS.filter(isListeningPlatformImplemented);
+  if (scheduledPlatforms.length === 0) {
+    console.info('[scheduledLeadDetection] skipped: no implemented listening connector', { configured: SCHEDULED_LEAD_PLATFORMS });
+    return { enqueued: 0, errors: [] };
+  }
   const { jobQueue } = await import('../queue/jobQueue');
   const { recordLeadQueueEnqueue } = await import('../queue/leadQueueObservability');
   const { data: companies, error } = await ownedDbTable('company_profiles')
@@ -508,7 +517,7 @@ export async function enqueueScheduledLeadDetection(): Promise<{ enqueued: numbe
 
   const rowFor = (companyId: string) => ({
     company_id: companyId,
-    platforms: SCHEDULED_LEAD_PLATFORMS,
+    platforms: scheduledPlatforms,
     regions: SCHEDULED_LEAD_REGIONS,
     keywords: null,
     mode: 'REACTIVE',

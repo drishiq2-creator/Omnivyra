@@ -102,7 +102,7 @@ describe('GET availability status', () => {
     dbAnswer = { data: null, error: null };
     const res = await call();
     expect(res._status).toBe(200);
-    expect(res._json).toEqual({ allowed: false, reason: 'ingestion:tenant_flag:no_flag_row', message: 'Prospect import is not enabled.' });
+    expect(res._json).toEqual({ allowed: false, reason: 'ingestion:tenant_flag:no_flag_row', message: 'Target import is not enabled.' });
     expectNothingWritten();
   });
 

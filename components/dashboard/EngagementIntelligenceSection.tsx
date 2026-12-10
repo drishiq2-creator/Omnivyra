@@ -181,7 +181,7 @@ export default function EngagementIntelligenceSection({
             href="/engagement"
             className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
           >
-            Open Engagement Center
+            Open Engage
           </Link>
           <Link
             href="/engagement/analytics"
@@ -204,7 +204,7 @@ export default function EngagementIntelligenceSection({
             title="Track your first interaction"
             description="As soon as conversations, replies, and performance signals start coming in, this section will turn them into a clear engagement summary."
             primaryAction={{
-              label: 'Open Engagement Center',
+              label: 'Open Engage',
               onClick: () => {
                 trackActivationEvent('empty_state_primary_clicked', {
                   accountId: companyId,

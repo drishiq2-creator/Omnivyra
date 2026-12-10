@@ -111,7 +111,7 @@ describe('resolveProspectImportAvailability - unknown is reported as unknown', (
     const s = await resolveProspectImportAvailability(ORG);
     expect(s).toEqual({ allowed: false, reason: 'ingestion:tenant_flag:no_flag_row' });
     expect(isProspectImportGateEvaluationFailure(s.reason)).toBe(false);
-    expect(prospectImportClosedMessage(s.reason)).toBe('Prospect import is not enabled.');
+    expect(prospectImportClosedMessage(s.reason)).toBe('Target import is not enabled.');
   });
 
   it('both flags enabled + schema ready -> allowed', async () => {

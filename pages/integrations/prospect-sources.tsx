@@ -211,9 +211,9 @@ export default function ProspectSourcesPage() {
     <div className="min-h-screen bg-gray-50">
       <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
         <div className="mb-6">
-          <h1 className="text-xl font-bold text-gray-900 sm:text-2xl">Prospect Sources</h1>
+          <h1 className="text-xl font-bold text-gray-900 sm:text-2xl">Target Sources</h1>
           <p className="mt-1 text-sm text-gray-500">
-            Where prospect records come from. Each row shows three separate things: whether the
+            Where target records come from. Each row shows three separate things: whether the
             capability is built, whether it is configured, and whether it has been verified against
             the provider.
           </p>
@@ -236,7 +236,7 @@ export default function ProspectSourcesPage() {
         <section id="discovery" className="mb-8">
           <h2 className="mb-1 text-base font-semibold text-gray-900">Discovery providers</h2>
           <p className="mb-3 text-sm text-gray-500">
-            A discovery provider would find prospects you do not already have.{' '}
+            A discovery provider would find targets you do not already have.{' '}
             <strong className="font-semibold text-gray-700">None is implemented</strong>, so none can
             be connected here. Provider credentials that are useful today are under{' '}
             <Link href="/integrations/enrichment" className="font-medium text-indigo-700 hover:text-indigo-900">
