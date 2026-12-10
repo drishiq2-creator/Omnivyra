@@ -223,10 +223,11 @@ export async function writeLeadSignal(input: LeadSignalWriteInput): Promise<Lead
  * `ENABLE_LEAD_INGESTION` AND the tenant `lead_ingestion` flag — evaluated ONCE
  * by `admitEngagementSignal`. Gate closed ⇒ no adoption, no canonical write.
  *
- * Gate open: the bridge ENRICHES an existing prospect, or creates one only when
- * the signal passes the explicit qualification rule
- * (prospectProvenance/bridge/engagementQualification.ts). Adoption follows the
- * same decision: an unqualified signal with no prospect to enrich is not adopted.
+ * Gate open: the bridge ENRICHES an existing prospect and nothing else. Owner decision 2026-12-09 (REVIEW
+ * FOR ALL): an engagement signal NEVER creates a canonical prospect and is NEVER adopted into Lead
+ * Intelligence, whether the comment was on an Omnivyra-published or a native post; becoming a lead takes a
+ * deliberate review through the canonical ingestion path. admitEngagementSignal therefore always answers
+ * adopt:false (reason 'engagement_requires_review'), so adoptLeadAsync below is never reached for engagement.
  *
  * Neither step creates a person from the author's handle (owner decision 2).
  *

@@ -27,9 +27,12 @@
  *   3. Exactly ONE prospect in this tenant anchored to the same normalised
  *      social identity (created earlier while the author was unverified) ->
  *      contribute to it. More than one -> refuse (`ambiguous_handle_prospects`).
- *   4. None -> create ONLY when `event.newProspect.allowed` (discovery sources;
- *      engagement only via the explicit qualification rule). Otherwise skipped
- *      (`not_qualified_for_new_prospect`) with NO write of any kind.
+ *   4. None -> create ONLY when `event.newProspect.allowed`. Since REVIEW FOR ALL
+ *      SOURCES (owner, 2026-12-09) NO bridge source sets it (community, listening and
+ *      engagement are all enrich-only), so this is skipped
+ *      (`not_qualified_for_new_prospect:<reason>`) with NO write of any kind.
+ *   (0. An event already recorded in this tenant stays on the lead it was first
+ *      recorded on: `own_contribution`, G N1.)
  *   After 1-4: a VERIFIED person is attached to the chosen prospect when the
  *   prospect has none (`attachPersonToProspect`, never re-anchors). That is how a
  *   later verification links the person to the existing handle-only prospect
@@ -88,7 +91,7 @@ export async function bridgeSourceEvent(
     try {
       externalRef = namespacedExternalRef(event.provider, event.sourceRecordKey);
     } catch (e) {
-      return done({ status: 'failed', reason: `invalid_external_ref:${(e as Error).message}` });
+      return done({ status: 'failed', reason: `invalid_external_ref:${(e as Error).message}`, personAttached: false }); // no attach attempted
     }
 
     const gate = options.gateDecision ?? await deps.gate(org);
@@ -106,7 +109,7 @@ export async function bridgeSourceEvent(
     try {
       verdict = await deps.resolveVerifiedPerson(org, platform, platformUserId);
     } catch (e) {
-      return done({ status: 'failed', reason: `identity_failed:${(e as Error).message}` });
+      return done({ status: 'failed', reason: `identity_failed:${(e as Error).message}`, personAttached: false }); // no attach attempted
     }
     const personId: string | null = verdict.status === 'verified' ? verdict.personId : null;
     const identityStatus: 'verified' | 'unverified' = personId ? 'verified' : 'unverified';
@@ -139,8 +142,18 @@ export async function bridgeSourceEvent(
     let aliasOf: string | null = null;
     const idFields = { personId, identityStatus, reconciliation };
     try {
-      prospectId = await deps.findProspectByKey(org, externalRef, event.prospectSource);
-      if (prospectId) {
+      // G N1 (2026-12-09): an event already recorded in this tenant stays on the lead it was FIRST recorded on (the
+      // writer's per-lead unique key then answers 'duplicate'), never a second row on a reconciliation survivor.
+      const priorLead = deps.findContributionLeadByExternalRef
+        ? await deps.findContributionLeadByExternalRef(org, externalRef)
+        : null;
+      prospectId = priorLead ?? await deps.findProspectByKey(org, externalRef, event.prospectSource);
+      if (priorLead) {
+        leadCreated = false;
+        prospectPath = 'own_contribution';
+        const [terminal] = await survivorsOf([priorLead]);
+        if (terminal && terminal !== priorLead) aliasOf = terminal;
+      } else if (prospectId) {
         leadCreated = true;
         prospectPath = 'own_key';
         const [terminal] = await survivorsOf([prospectId]);
@@ -186,7 +199,7 @@ export async function bridgeSourceEvent(
               },
             }, at);
             if (!created.prospectId) {
-              return done({ status: 'failed', reason: `prospect_unresolved:${created.outcome}`, ...idFields });
+              return done({ status: 'failed', reason: `prospect_unresolved:${created.outcome}`, ...idFields, personAttached: false });
             }
             prospectId = created.prospectId;
             leadCreated = true; // keyed by this event's externalRef either way
@@ -195,23 +208,35 @@ export async function bridgeSourceEvent(
         }
       }
     } catch (e) {
-      return done({ status: 'failed', reason: `prospect_failed:${(e as Error).message}`, ...idFields });
+      return done({ status: 'failed', reason: `prospect_failed:${(e as Error).message}`, ...idFields, personAttached: false });
     }
 
     // -- LINK A VERIFIED PERSON (never re-anchors; never creates) ----------
     // Never onto an absorbed alias, and (when reconciliation is wired) never onto
     // a prospect while the same verified person already anchors another one.
     let personAttached = false;
+    // Combined G NB-4: a failure BEFORE the attach write is a definite "not attached"; a throw FROM the attach write is
+    // unknown (it may have committed), so personAttached is then left out rather than claimed false.
+    let attachWriteStarted = false;
     if (personId && prospectPath !== 'existing_person' && !aliasOf) {
       try {
         let personElsewhere = false;
-        if (prospectPath === 'own_key' && deps.resolveSurvivors) {
+        // G (063e12483) item 4: no longer conditional on resolveSurvivors. findProspectsForPerson is a REQUIRED dep and
+        // survivorsOf() falls back to the ids themselves when resolveSurvivors is absent, so the check is safe for
+        // every BridgeDeps: never attach the person to this prospect while the same person anchors ANOTHER one.
+        if (prospectPath === 'own_key' || prospectPath === 'own_contribution') {
           const others = (await survivorsOf(await deps.findProspectsForPerson(org, personId))).filter((id) => id !== prospectId);
           personElsewhere = others.length > 0;
         }
-        if (!personElsewhere) personAttached = (await deps.attachPersonToProspect(org, prospectId, personId)).attached;
+        if (!personElsewhere) {
+          attachWriteStarted = true;
+          personAttached = (await deps.attachPersonToProspect(org, prospectId, personId)).attached;
+        }
       } catch (e) {
-        return done({ status: 'failed', reason: `person_attach_failed:${(e as Error).message}`, ...idFields, prospectId, leadCreated, prospectPath, aliasOf });
+        return done({
+          status: 'failed', reason: `person_attach_failed:${(e as Error).message}`, ...idFields, prospectId, leadCreated, prospectPath, aliasOf,
+          ...(attachWriteStarted ? {} : { personAttached: false }),
+        });
       }
     }
 
