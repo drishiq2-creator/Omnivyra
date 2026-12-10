@@ -28,10 +28,7 @@ export type MetaLongLivedExchange =
   | { ok: true; accessToken: string; expiresAt: string; scope: string | null }
   | { ok: false; httpStatus: number | null };
 
-type FetchLike = (url: string, init?: RequestInit) => Promise<{ ok: boolean; status: number; json: () => Promise<any> }>;
-
-/** The Graph token endpoint. A constant: no caller-influenced URL reaches the network here. */
-export const META_OAUTH_TOKEN_URL = 'https://graph.facebook.com/v22.0/oauth/access_token';
+type FetchLike = (url: string) => Promise<{ ok: boolean; status: number; json: () => Promise<any> }>;
 
 /**
  * Exchange a short-lived Meta user token for a long-lived one. Returns `ok: false`
@@ -45,18 +42,15 @@ export async function exchangeForLongLivedMetaUserToken(
 ): Promise<MetaLongLivedExchange> {
   let response: Awaited<ReturnType<FetchLike>>;
   try {
-    // Native base gates 12-10 (check-outbound-ssrf + TOKEN-URL-1 class): the secret and the short-lived token travel
-    // in a POST form body, never in the URL (URLs reach logs, proxies and error text). Default transport: safeFetch.
-    response = await fetchImpl(META_OAUTH_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'fb_exchange_token',
-        client_id: credentials.client_id,
-        client_secret: credentials.client_secret,
-        fb_exchange_token: shortLivedToken,
-      }).toString(),
-    });
+    response = await fetchImpl(
+      'https://graph.facebook.com/v22.0/oauth/access_token?' +
+        new URLSearchParams({
+          grant_type: 'fb_exchange_token',
+          client_id: credentials.client_id,
+          client_secret: credentials.client_secret,
+          fb_exchange_token: shortLivedToken,
+        }),
+    );
   } catch {
     return { ok: false, httpStatus: null };
   }

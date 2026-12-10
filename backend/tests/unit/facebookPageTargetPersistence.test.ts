@@ -32,7 +32,7 @@ import {
 
 export {};
 
-// Native base gates 12-10: the long-lived Meta exchange now defaults to safeFetch (POST, credentials in the body).
+// Native base gates 12-10: the long-lived Meta exchange now defaults to safeFetch (same GET as before).
 // Route safeFetch to this suite's global fetch stub so one stub answers every Graph call, and no real request is made.
 jest.mock('../../../lib/security/safeFetch', () => ({
   ...jest.requireActual('../../../lib/security/safeFetch'),
