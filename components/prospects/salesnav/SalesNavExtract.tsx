@@ -12,21 +12,55 @@
  * engine was chosen and why, or what the customer must do first ("needs your action"), with "Check again" to re-ask.
  * Anything the page could not read is shown as "couldn't check", never as "not accepted" / "not connected".
  *
- * Round 30 / P0-1: while the LEGAL switch is closed (gate reason `legal_not_cleared`) none of the four states is
- * shown: no acknowledgement, no list input, no Extract. The page renders SalesNavStoppedState instead - what is
- * unavailable, and the supported route (the customer's own data through the import wizard). The server refuses
- * /ack, /bind, /runs and /pages in this state regardless of what any page renders.
+ * Round 32 (Agent B, owner brief section 6): the open-gate list input is the saved-list REQUEST form
+ * (request/SalesNavRequestForm.tsx: the account, the methods shown as information, the remaining allowance, every
+ * closed gate with why / next / who, a confirmation step) and the run panel is the RUN MONITOR (run/SalesNavRunMonitor:
+ * accepted is never success; waiting / running / counts / end states with reasons). Both read setup.eligibility.
+ *
+ * Integration 2026-12-04 (feat/sn-complete-20261204): the page ALWAYS shows the whole workflow, in order, each part
+ * with its honest state and next action - also while the LEGAL switch is closed:
+ *   1. the onboarding checklist (Agent A: agreement, association, seat evidence, provider authorisation, engines);
+ *   2. the saved-list request form (Agent B) - the URL field is always there and checked as it is pasted (THE shared
+ *      allow-list parser); submit stays DISABLED until every prerequisite passes, with the exact unmet list beside it;
+ *   3. the run monitor for a submitted run, with a link to the Prospect Intelligence records.
+ * Under the legal stop (gate reason `legal_not_cleared`) submit can NEVER enable (a page-level hard stop, whatever
+ * the readiness says) and start() refuses to POST; the server ALSO refuses (GATE_CLOSED legal_not_cleared) - and
+ * /ack, /bind, /runs and /pages - regardless of what any page renders. No acknowledgement panel is offered under the
+ * stop (the server refuses /ack).
+ *
+ * UAT-20 / UAT-23 / UAT-24 (2026-12-06, Agent C): this is the OPERATIONAL lead-acquisition page only. Setup and admin
+ * (the onboarding checklist, allocation, the readiness panel with extension pairing + revoke, extension-session revoke)
+ * moved to /settings/integrations/sales-navigator. The stopped state (SalesNavStoppedState: under the legal stop,
+ * Omnivyra does not read / extract / sync leads, and the supported import route) STAYS here - it is operational
+ * information about what the customer can do instead (G review F3, R30 P0-1). Item 1 above is now a compact readiness
+ * summary (request/SalesNavReadinessSummary.tsx) computed from THE same state machine (onboarding/onboardingSteps.ts):
+ * ready / not ready, each open prerequisite BY NAME (never a step number) with reason, responsible party, next action,
+ * internal/external dependency and a link to the matching settings section. Recent runs show accepted / duplicate /
+ * rejected counts and a Prospect Intelligence link per run.
+ *
+ * Follow-up 2026-12-06 (UAT-17 + the notice): items 2 and 3 above are no longer ACTED on here. The page holds NO pairing
+ * control: an unconnected account and a run that "needs your action" link to the ONE sign-in on the settings page
+ * (#sn-browser-extension). The LinkedIn notice is read and accepted in the settings page's Customer agreement section
+ * (#sn-customer-agreement); this page names it as an open prerequisite with a link (still never under the legal stop,
+ * and an unreadable acceptance is "couldn't check").
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  acceptSalesNavRestriction, cancelSalesNavRun, getSalesNavExtraction, getSalesNavSetup, resumeSalesNavRun,
+  cancelSalesNavRun, getSalesNavExtraction, getSalesNavSetup, listRecentSalesNavRuns, resumeSalesNavRun,
   SalesNavApiError, submitSalesNavExtraction, type SalesNavExecution, type SalesNavExtractionView, type SalesNavRunView,
   type SalesNavSetup,
 } from './salesNavClient';
+import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_SOURCE } from '@/backend/services/salesNav/contract';
+import SalesNavRequestForm from './request/SalesNavRequestForm';
 import SalesNavStoppedState from './SalesNavStoppedState';
-import SalesNavReadinessPanel from './SalesNavReadinessPanel';
-import { pairExtensionWithClaimCode } from '@/hooks/useExtensionBridge';
-import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES } from '@/backend/services/salesNav/contract';
+import SalesNavRunMonitor from './run/SalesNavRunMonitor';
+import { runMessage } from './run/runMonitorModel';
+import SalesNavReadinessSummary from './request/SalesNavReadinessSummary';
+import { settingsHref } from './request/operationalReadiness';
+import type { SalesNavAccountReadinessSignal } from './onboarding/readinessTypes';
+
+/** The run status words now live with the run monitor (run/runMonitorModel.ts); re-exported for existing importers. */
+export { runMessage };
 
 const POLL_MS = 5000;
 
@@ -35,40 +69,26 @@ export function gateMessage(reason: string): string {
   if (reason === 'legal_not_cleared') return 'Sales Navigator extraction is not yet enabled for this route. Omnivyra enables it after its legal review.';
   if (reason.startsWith('tenant_flag_off')) return 'Sales Navigator extraction is not switched on for your company yet.';
   if (reason.startsWith('flag_unreadable') || reason === 'ack_unreadable') return "We couldn't check whether extraction is enabled right now. Please try again.";
-  if (reason === 'ack_missing') return 'Please read and accept the LinkedIn notice below to continue.';
-  if (reason === 'ack_text_changed') return 'The LinkedIn notice has changed. Please read and accept it again.';
+  if (reason === 'ack_missing') return 'The LinkedIn notice has not been accepted. Read and accept it in Sales Navigator settings (Customer agreement).';
+  if (reason === 'ack_text_changed') return 'The LinkedIn notice has changed. Read and accept it again in Sales Navigator settings (Customer agreement).';
+  if (reason === 'notice_not_final') return "The LinkedIn notice is still awaiting Omnivyra's legal approval, so extraction cannot start yet.";
   return 'Sales Navigator extraction is not available right now.';
 }
 
-/** What a run's status means to the user (statuses / codes: the shared contract's closed sets). */
-export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { reconciliationRequired?: boolean; neverStarted?: boolean }): string {
-  if (run.reconciliationRequired) {
-    return 'Stopped: a page may have been read but was not confirmed. It needs a review in Omnivyra before this list can continue.';
-  }
-  // review 3 R3-9: a run that never started was closed (unknown/run_stale) - it did not stall while reading
-  if (run.neverStarted && run.status === 'unknown') {
-    return 'Not started: this run was waiting to start and was closed before anything was read. Nothing was imported - start it again.';
-  }
-  switch (run.status) {
-    case 'running': return 'Reading your list. Keep Chrome open with the Omnivyra extension signed in.';
-    case 'queued': return 'Starting…';
-    case 'paused_daily_cap': return "Paused for today's limit. It continues after midnight (UTC) - press Resume then.";
-    case 'auth_expired': return 'LinkedIn signed you out (or asked for a check). Sign in to LinkedIn in Chrome, then press Resume.';
-    case 'paused_engine_unavailable': return 'The extension stopped before reading; press Resume.';
-    case 'completed': return run.code === 'empty_first_page' ? 'Done - the list was empty.' : 'Done - the whole list was read.';
-    case 'cancelled': return 'Cancelled.';
-    case 'rate_limited': return 'Stopped: LinkedIn asked us to slow down. Nothing more was read; try again later.';
-    case 'refused':
-      if (run.code === 'reader_version_unsupported') return 'Stopped: please update the Omnivyra extension, then start again.';
-      if (run.code === 'member_mismatch') return 'Stopped: a different LinkedIn account is signed in than the one connected.';
-      if (run.code === 'url_not_allowed') return 'Stopped: LinkedIn redirected away from the list.';
-      return 'Stopped: extraction is not enabled for your company right now.';
-    case 'unknown': return run.code === 'run_stale'
-      ? 'Stalled: no page arrived for two minutes. Is Chrome open with the extension signed in?'
-      : 'Stopped: we could not confirm a page was read correctly, so nothing further was imported.';
-    default: return 'Stopped: something went wrong while reading.';
-  }
-}
+/** The legal stop, as the server's gate says it (gate.ts salesNavRouteGate: reason `legal_not_cleared`). */
+export const isLegalStop = (setup: SalesNavSetup | null | undefined): boolean =>
+  !!setup && setup.gate?.allowed !== true && setup.gate?.reason === 'legal_not_cleared';
+
+/** The words for the legal stop next to the disabled submit (provider authorisation, NOT the customer's consent). */
+export const LEGAL_STOP_PREREQUISITE =
+  "Omnivyra's legal and provider review is pending, so Sales Navigator extraction is not authorised yet and Omnivyra refuses every request. Who acts: Omnivyra (owner and counsel).";
+/** UAT-20: names no step number; the open prerequisites are listed by name in the Readiness summary above. */
+export const ONBOARDING_PREREQUISITE = 'Every Sales Navigator prerequisite listed under Readiness above must be met (see Sales Navigator settings).';
+/** UAT-17: the ONE extension sign-in lives on the settings page; this page only links to it. */
+export const CONNECT_EXTENSION_HREF = settingsHref('sn-browser-extension');
+export const CONNECT_EXTENSION_LABEL = 'Connect the extension in Sales Navigator settings';
+/** The LinkedIn notice is accepted in the settings page's Customer agreement section. */
+export const NOTICE_HREF = settingsHref('sn-customer-agreement');
 
 /**
  * Agent E (2026-11-28): the open / resumable sets come from THE contract (contract.ts, pure, no imports) instead of a
@@ -78,12 +98,14 @@ export function runMessage(run: Pick<SalesNavRunView, 'status' | 'code'> & { rec
 export const OPEN: ReadonlySet<string> = new Set<string>(SALESNAV_OPEN_STATUSES);
 export const RESUMABLE: ReadonlySet<string> = new Set<string>(SALESNAV_RESUMABLE_STATUSES);
 
-export default function SalesNavExtract({ companyId }: { companyId: string }) {
+/** isCompanyAdmin: the page's display-only role (the readiness state machine prefers the server's Company Admin answer). */
+export default function SalesNavExtract({ companyId, isCompanyAdmin = false, currentUserId = null }: {
+  companyId: string; isCompanyAdmin?: boolean;
+  /** CT gap E-2: the signed-in Omnivyra user's id, so an extension session of ANOTHER user of this company is not shown as this user's. */
+  currentUserId?: string | null;
+}) {
   const [setup, setSetup] = useState<SalesNavSetup | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
-  const [accepting, setAccepting] = useState(false);
-  const [agreed, setAgreed] = useState(false);
-  const [url, setUrl] = useState('');
   const [startError, setStartError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
@@ -92,8 +114,11 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   const [submitted, setSubmitted] = useState<{ url: string; execution: SalesNavExecution } | null>(null);
   const [startActions, setStartActions] = useState<SalesNavExecution['actions']>([]);
   const [runError, setRunError] = useState<string | null>(null);
-  const [pairing, setPairing] = useState(false);
-  const [pairNote, setPairNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [checking, setChecking] = useState(false);
+  /** Gap (b): this user's recent runs (null = loading, 'unreadable' = the read failed - never "no runs"). */
+  const [recent, setRecent] = useState<SalesNavRunView[] | 'unreadable' | null>(null);
+  /** Step 9 of the onboarding checklist (true ONLY when every mandatory step passes). */
+  const [onboardingComplete, setOnboardingComplete] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadSetup = useCallback(async () => {
@@ -103,6 +128,17 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   }, [companyId]);
 
   useEffect(() => { void loadSetup(); }, [loadSetup]);
+
+  // gap (b): after a reload the run monitor comes back - read this user's recent runs; an OPEN one is monitored
+  const loadRecent = useCallback(async () => {
+    try {
+      const runs = await listRecentSalesNavRuns(companyId);
+      setRecent(runs);
+      const open = runs.find((r) => OPEN.has(r.status));
+      if (open) setRunId((cur) => cur ?? open.runId);
+    } catch { setRecent('unreadable'); }
+  }, [companyId]);
+  useEffect(() => { void loadRecent(); }, [loadRecent]);
 
   const pollRun = useCallback(async (id: string) => {
     try { setRun(await getSalesNavExtraction(companyId, id)); setRunError(null); }
@@ -117,24 +153,21 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
   }, [runId, pollRun]);
 
   useEffect(() => {                                   // stop polling once the run has ended
-    if (run && !OPEN.has(run.status) && timer.current) { clearInterval(timer.current); timer.current = null; }
-  }, [run]);
+    if (run && !OPEN.has(run.status) && timer.current) {
+      clearInterval(timer.current); timer.current = null;
+      void loadSetup();                                 // the remaining allowance after the run
+      void loadRecent();                                // and the run's final line in the recent runs
+    }
+  }, [run, loadSetup, loadRecent]);
 
-  async function accept() {
-    if (!setup) return;
-    setAccepting(true);
-    try {
-      await acceptSalesNavRestriction(companyId, { version: setup.ack.version, textSha256: setup.ack.textSha256 });
-      await loadSetup();
-    } catch (e) {
-      setSetupError(e instanceof SalesNavApiError && e.code === 'ACK_TEXT_STALE'
-        ? 'The notice changed while you were reading it. Please read the new text.'
-        : "We couldn't record your acceptance. Please try again.");
-      await loadSetup();
-    } finally { setAccepting(false); setAgreed(false); }
+  async function checkAgain() {
+    setChecking(true);
+    try { await loadSetup(); } finally { setChecking(false); }
   }
 
-  async function start(listUrl: string = url.trim()) {
+  async function start(listUrl: string) {
+    // the legal stop never POSTs (the form is disabled too; the server refuses on its own as well)
+    if (!setup || isLegalStop(setup)) return;
     setStartError(null); setStartActions([]); setStarting(true);
     try {
       const r = await submitSalesNavExtraction(companyId, listUrl);
@@ -156,24 +189,6 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
     } finally { setStarting(false); }
   }
 
-  /**
-   * Review 2 S4-10: sign the Omnivyra SALES NAVIGATOR extension in for this company - the claim code is addressed to
-   * product 'salesnav' (that package answers nothing else) and only its reply counts. Pairing redeems a session and
-   * nothing more: no run is started, nothing is read; the connection itself is still the extension's to report.
-   */
-  async function pair() {
-    setPairNote(null); setPairing(true);
-    try {
-      const r = await pairExtensionWithClaimCode(companyId, 'salesnav');
-      setPairNote(r?.success
-        ? { ok: true, text: 'The Sales Navigator extension is signed in. Open LinkedIn in Chrome so it can connect your account.' }
-        : { ok: false, text: "The Sales Navigator extension couldn't sign in. Please try again." });
-      if (r?.success) await loadSetup();
-    } catch {
-      setPairNote({ ok: false, text: "We couldn't reach the Omnivyra Sales Navigator extension. Is it installed in this Chrome profile?" });
-    } finally { setPairing(false); }
-  }
-
   async function act(kind: 'cancel' | 'resume') {
     if (!runId) return;
     try {
@@ -183,52 +198,61 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
     } catch { setRunError(kind === 'cancel' ? "We couldn't cancel the run. Please try again." : "We couldn't resume the run yet."); }
   }
 
+  // 1. the compact READINESS summary - always first, whatever the gate says. It reads THE onboarding state machine
+  // (onboardingSteps.ts) and only reports; setup itself is on /settings/integrations/sales-navigator (UAT-23/24).
+  const checklist = (
+    <SalesNavReadinessSummary key={companyId} companyId={companyId} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId}
+      onSubmissionChange={setOnboardingComplete}
+      accountSignal={setup?.eligibility?.accountReadiness as SalesNavAccountReadinessSignal | undefined}
+      setupState={setup ? { state: 'ok', setup } : setupError ? { state: 'unreadable' } : { state: 'loading' }}
+      onRefreshSetup={loadSetup} />
+  );
   if (setupError && !setup) {
-    return <section className="rounded-2xl border border-red-200 bg-white p-6 text-sm text-red-700" role="alert">{setupError}</section>;
-  }
-  if (!setup) return <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-500">Loading…</section>;
-
-  // THE legal stop first: it outranks every other state, including an acknowledgement nobody has given yet. Still no
-  // acknowledgement, list input or Extract - but (owner 2026-12-01) the readiness of each capability is shown, and
-  // Omnivyra's own extension sign-in is testable. Linking a LinkedIn account / extraction / messaging stay stopped.
-  if (!setup.gate.allowed && setup.gate.reason === 'legal_not_cleared') {
     return (
       <div className="space-y-6">
-        <SalesNavReadinessPanel companyId={companyId} readiness={setup.readiness} bound={setup.bound} />
-        <SalesNavStoppedState />
+        {checklist}
+        <section className="rounded-2xl border border-red-200 bg-white p-6 text-sm text-red-700" role="alert">{setupError}</section>
+      </div>
+    );
+  }
+  if (!setup) {
+    return (
+      <div className="space-y-6">
+        {checklist}
+        <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-500">Loading…</section>
       </div>
     );
   }
 
-  const needsAck = setup.acked !== true;
+  // THE legal stop outranks every other state: no acknowledgement, no extension-account linking, no extraction - but the
+  // whole workflow is SHOWN (owner 2026-12-04), with submit disabled and the stop named as the first unmet prerequisite.
+  const legalStop = isLegalStop(setup);
+  const needsAck = !legalStop && setup.acked !== true;
+  const hardStops = [
+    ...(legalStop ? [LEGAL_STOP_PREREQUISITE] : !setup.gate.allowed ? [gateMessage(setup.gate.reason)] : []),
+    ...(onboardingComplete ? [] : [ONBOARDING_PREREQUISITE]),
+  ];
   return (
     <div className="space-y-6">
+      {checklist}
       {setupError && <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800" role="alert">{setupError}</div>}
 
-      {!setup.gate.allowed && !needsAck && (
+      {!legalStop && !setup.gate.allowed && !needsAck && (
         <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-700" data-testid="gate-closed">
           {gateMessage(setup.gate.reason)}
         </section>
       )}
 
+      {/* the LinkedIn notice: named here, accepted in settings (never offered under the legal stop - needsAck) */}
       {needsAck && (
-        <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="ack-panel">
-          <h2 className="text-base font-semibold text-gray-900">Before you extract from Sales Navigator</h2>
-          {setup.acked === null
-            ? <p className="mt-2 text-sm text-amber-700" role="alert">We couldn't check whether you've already accepted this notice. Please try again.</p>
-            : (
-              <>
-                <p className="mt-3 whitespace-pre-line text-sm text-gray-700" data-testid="ack-text">{setup.ack.text}</p>
-                <label className="mt-4 flex items-center gap-2 text-sm text-gray-800">
-                  <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-                  I have read this and accept it for my company.
-                </label>
-                <button type="button" disabled={!agreed || accepting} onClick={() => { void accept(); }}
-                  className="mt-3 rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
-                  {accepting ? 'Saving…' : 'Accept'}
-                </button>
-              </>
-            )}
+        <section className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900" data-testid="ack-needed">
+          <p className="font-semibold">LinkedIn notice</p>
+          <p className="mt-1">{setup.acked === null
+            ? "We couldn't check whether you've already accepted the LinkedIn notice. Open Sales Navigator settings to check it again."
+            : 'The LinkedIn notice has not been accepted. Who acts: you. Read and accept it in Sales Navigator settings.'}</p>
+          <a href={NOTICE_HREF} data-testid="ack-settings-link" className="mt-1 inline-block font-medium text-purple-700 hover:underline">
+            Open the LinkedIn notice in Sales Navigator settings
+          </a>
         </section>
       )}
 
@@ -239,60 +263,76 @@ export default function SalesNavExtract({ companyId }: { companyId: string }) {
               : setup.bound === null ? "We couldn't check your LinkedIn connection right now."
                 : 'Connect your LinkedIn account: open LinkedIn in Chrome with the Omnivyra extension signed in.'}
           </p>
+          {/* UAT-17: no pairing control here - the ONE sign-in is on the settings page */}
           {setup.bound !== true && (
-            <div className="space-y-1">
-              <button type="button" disabled={pairing} onClick={() => { void pair(); }} data-testid="pair-extension"
-                className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700 disabled:opacity-50">
-                {pairing ? 'Signing in…' : 'Sign in the Sales Navigator extension'}
-              </button>
-              {pairNote && <p className={`text-sm ${pairNote.ok ? 'text-gray-700' : 'text-red-700'}`} role={pairNote.ok ? 'status' : 'alert'}>{pairNote.text}</p>}
-            </div>
+            <a href={CONNECT_EXTENSION_HREF} data-testid="connect-extension-link"
+              className="inline-block rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700 hover:bg-purple-50">
+              {CONNECT_EXTENSION_LABEL}
+            </a>
           )}
-          <label className="block text-sm font-medium text-gray-800" htmlFor="salesnav-url">Sales Navigator list or search link</label>
-          <input id="salesnav-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://www.linkedin.com/sales/lists/people/…" className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm" />
-          <button type="button" disabled={!url.trim() || starting} onClick={() => { void start(); }}
-            className="rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
-            {starting ? 'Starting…' : 'Extract'}
-          </button>
-          {startError && <p className="text-sm text-red-700" role="alert">{startError}</p>}
-          {startError && startActions.length > 0 && <ActionList actions={startActions} testId="start-actions" />}
         </section>
       )}
+
+      {/* 2. the saved-list request form - ALWAYS shown; submit disabled until every prerequisite passes */}
+      <SalesNavRequestForm eligibility={setup.eligibility} starting={starting} onSubmit={(u) => { void start(u); }}
+        onCheckAgain={() => { void checkAgain(); }} checking={checking} hardStops={hardStops} readinessShownAbove={!onboardingComplete} />
+      {startError && <p className="text-sm text-red-700" role="alert">{startError}</p>}
+      {startError && startActions.length > 0 && <ActionList actions={startActions} testId="start-actions" />}
 
       {runId && (
         <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="run-panel">
           {run ? (
             <>
-              {/* a queued run waiting for the customer is NOT "Starting…": the Control Tower's words say what is needed */}
-              <p className="text-sm font-medium text-gray-900" data-testid="run-message">
-                {waitingForCustomer(run) ? run.execution.message : runMessage(run)}
-              </p>
-              <ExecutionPanel execution={run.execution} showMessage={false} pairing={pairing} onPair={() => { void pair(); }}
-                onCheckAgain={submitted && waitingForCustomer(run) ? () => { void start(submitted.url); } : null} checking={starting} />
-              <dl className="mt-3 grid grid-cols-2 gap-2 text-sm text-gray-700 sm:grid-cols-3">
-                <div><dt className="text-gray-500">Pages read</dt><dd>{run.pagesRead}</dd></div>
-                <div><dt className="text-gray-500">Added</dt><dd>{run.added}</dd></div>
-                <div><dt className="text-gray-500">Updated</dt><dd>{run.updated}</dd></div>
-                <div><dt className="text-gray-500">Skipped (already have)</dt><dd>{run.skippedAlreadyHave}</dd></div>
-                <div><dt className="text-gray-500">Held for review</dt><dd>{run.heldForReview}</dd></div>
-                <div><dt className="text-gray-500">Not checked / not imported</dt><dd>{run.dropped}</dd></div>
-              </dl>
-              <div className="mt-4 flex gap-2">
-                {RESUMABLE.has(run.status) && !run.reconciliationRequired && (
-                  <button type="button" onClick={() => { void act('resume'); }} className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700">Resume</button>
-                )}
-                {OPEN.has(run.status) && (
-                  <button type="button" onClick={() => { void act('cancel'); }} className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700">Cancel</button>
-                )}
-              </div>
+              {/* round 32: the run monitor - a queued run waiting for the customer shows the Control Tower's words */}
+              <SalesNavRunMonitor run={run} allowance={setup.eligibility?.allowance} accountRefusal={setup.eligibility?.readiness?.account?.refusal ?? null}
+                agreement={setup.eligibility?.signals?.agreement ?? null} integration={setup.eligibility?.signals?.integration ?? null} providerAuthorisation={setup.eligibility?.signals?.providerAuthorisation ?? null} onResume={() => { void act('resume'); }} onCancel={() => { void act('cancel'); }}>
+                <ExecutionPanel execution={run.execution} showMessage={false}
+                  onCheckAgain={submitted && waitingForCustomer(run) ? () => { void start(submitted.url); } : null} checking={starting} />
+              </SalesNavRunMonitor>
             </>
           ) : submitted
-            ? <ExecutionPanel execution={submitted.execution} showMessage pairing={pairing} onPair={() => { void pair(); }} onCheckAgain={null} checking={starting} />
+            ? <ExecutionPanel execution={submitted.execution} showMessage onCheckAgain={null} checking={starting} />
             : <p className="text-sm text-gray-500">Loading run…</p>}
           {runError && <p className="mt-2 text-sm text-amber-700" role="alert">{runError}</p>}
+          <p className="mt-3 text-sm">
+            {/* gap (c): straight to THIS run's records (the /prospects source + run filter) */}
+            <a href={`/prospects?source=${SALESNAV_SOURCE}&run=${encodeURIComponent(runId)}`} className="font-medium text-purple-700 hover:underline" data-testid="run-pi-link">
+              View this run&apos;s prospects in Prospect Intelligence
+            </a>
+            <span className="text-gray-600"> - leads accepted from this run appear there as they are imported.</span>
+          </p>
         </section>
       )}
+
+      {/* gap (b): this user's recent runs, so a reload never loses the monitor (newest first; the server's order) */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="recent-runs">
+        <h2 className="text-base font-semibold text-gray-900">Your recent Sales Navigator runs</h2>
+        {recent === null ? <p className="mt-2 text-sm text-gray-500">Loading…</p>
+          : recent === 'unreadable' ? <p className="mt-2 text-sm text-amber-700" role="alert">We couldn&apos;t load your recent runs. Please reload the page.</p>
+            : recent.length === 0 ? <p className="mt-2 text-sm text-gray-600">You have no Sales Navigator runs in this company yet.</p>
+              : (
+                <ul className="mt-2 divide-y divide-gray-100">
+                  {recent.map((r) => (
+                    <li key={r.runId} className="flex flex-wrap items-center gap-3 py-2 text-sm" data-testid={`recent-run-${r.runId}`}>
+                      <span className="text-gray-800">{runMessage(r)}</span>
+                      {/* UAT-24: the outcome per run - accepted / duplicate / rejected - and where the leads are */}
+                      <span className="text-gray-600" data-testid={`recent-accepted-${r.runId}`}>{`${r.added + r.updated} accepted`}</span>
+                      <span className="text-gray-600" data-testid={`recent-duplicates-${r.runId}`}>{`${r.skippedAlreadyHave} duplicates`}</span>
+                      <span className="text-gray-600" data-testid={`recent-rejected-${r.runId}`}>{`${r.dropped} rejected`}</span>
+                      <span className="text-gray-500">{r.startedAt ? `started ${r.startedAt.slice(0, 16).replace('T', ' ')} UTC` : ''}</span>
+                      <button type="button" disabled={runId === r.runId} onClick={() => { setRun(null); setSubmitted(null); setRunId(r.runId); }}
+                        className="rounded-lg border border-gray-300 px-2 py-1 text-gray-700 disabled:opacity-50">Monitor</button>
+                      <a href={`/prospects?source=${SALESNAV_SOURCE}&run=${encodeURIComponent(r.runId)}`} data-testid={`recent-pi-link-${r.runId}`}
+                        className="font-medium text-purple-700 hover:underline">Prospect Intelligence</a>
+                    </li>
+                  ))}
+                </ul>
+              )}
+      </section>
+
+      {/* G review F3 (R30 P0-1): under the legal stop, what is unavailable (Omnivyra does not read, extract or sync
+          leads) and what to do instead (the supported file-import route) - operational information, so it stays here */}
+      {legalStop && <SalesNavStoppedState />}
     </div>
   );
 }
@@ -313,8 +353,8 @@ function ActionList({ actions, testId }: { actions: SalesNavExecution['actions']
  * The Control Tower's view of the run: which engine it chose and why, or what the customer must do first. Built from
  * the server's closed vocabularies only - no member, session or lease identifiers ever reach this component.
  */
-export function ExecutionPanel({ execution, showMessage, pairing, onPair, onCheckAgain, checking }: {
-  execution: SalesNavExecution | undefined; showMessage: boolean; pairing: boolean; onPair: () => void;
+export function ExecutionPanel({ execution, showMessage, onCheckAgain, checking }: {
+  execution: SalesNavExecution | undefined; showMessage: boolean;
   onCheckAgain: (() => void) | null; checking: boolean;
 }) {
   if (!execution) return null;
@@ -328,11 +368,12 @@ export function ExecutionPanel({ execution, showMessage, pairing, onPair, onChec
           <p className="text-sm font-semibold text-amber-900">Needs your action</p>
           <ActionList actions={execution.actions} testId="needs-action-list" />
           <div className="mt-2 flex gap-2">
+            {/* UAT-17: the sign-in is the settings page's; this is a link to it, never a pairing control */}
             {execution.actions.some((a) => a.code === 'pair_extension') && (
-              <button type="button" disabled={pairing} onClick={onPair} data-testid="needs-action-pair"
-                className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700 disabled:opacity-50">
-                {pairing ? 'Signing in…' : 'Sign in the Sales Navigator extension'}
-              </button>
+              <a href={CONNECT_EXTENSION_HREF} data-testid="needs-action-connect-link"
+                className="rounded-lg border border-purple-600 px-3 py-1.5 text-sm text-purple-700 hover:bg-purple-50">
+                {CONNECT_EXTENSION_LABEL}
+              </a>
             )}
             {onCheckAgain && (
               <button type="button" disabled={checking} onClick={onCheckAgain}

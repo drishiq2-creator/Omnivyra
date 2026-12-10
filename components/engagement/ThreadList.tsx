@@ -69,6 +69,8 @@ export interface ThreadListProps {
   authorFilter?: { authorName: string; platform: string } | null;
   onClearAuthorFilter?: () => void;
   className?: string;
+  /** G B-2: attach each rendered row so the page can tell which rows were really on screen (useViewportSeen). */
+  rowRef?: (threadId: string, el: Element | null) => void;
 }
 
 /**
@@ -132,6 +134,7 @@ export const ThreadList = React.memo(function ThreadList({
   authorFilter,
   onClearAuthorFilter,
   className = '',
+  rowRef,
 }: ThreadListProps) {
   const groupedAndSorted = useMemo(() => groupThreadsByQueue(items), [items]);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
@@ -238,12 +241,13 @@ export const ThreadList = React.memo(function ThreadList({
         </div>
         <div className="flex-1 overflow-y-auto min-h-0">
           {peopleReactionItems.map((thread) => (
-            <PostCard
-              key={thread.thread_id}
-              thread={thread}
-              selected={thread.thread_id === selectedThreadId}
-              onClick={() => onSelectThread(thread)}
-            />
+            <div key={thread.thread_id} ref={rowRef ? (el) => rowRef(thread.thread_id, el) : undefined} data-testid={`thread-row-${thread.thread_id}`}>
+              <PostCard
+                thread={thread}
+                selected={thread.thread_id === selectedThreadId}
+                onClick={() => onSelectThread(thread)}
+              />
+            </div>
           ))}
         </div>
       </div>
@@ -323,6 +327,8 @@ export const ThreadList = React.memo(function ThreadList({
               return (
                 <div
                   key={thread.thread_id}
+                  ref={rowRef ? (el) => rowRef(thread.thread_id, el) : undefined}
+                  data-testid={`thread-row-${thread.thread_id}`}
                   className={`flex items-start gap-2 w-full text-left p-3 border-b border-slate-100 hover:bg-slate-50 transition-colors transition-opacity duration-200 border-l-4 ${priorityBorder} ${isSelected ? 'bg-blue-50 shadow-[inset_0_0_0_1px_rgba(59,130,246,0.08)]' : ''} ${isRecommended ? recommendationIsFading ? 'bg-indigo-50/10' : 'bg-indigo-50/20' : ''} ${isExitingRecommendation ? 'bg-indigo-50/10 opacity-70' : ''}`}
                 >
                   {triageDotColor && (

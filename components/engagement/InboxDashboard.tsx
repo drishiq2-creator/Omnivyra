@@ -1,5 +1,7 @@
 /**
- * InboxDashboard - top-level layout: PlatformTabs, ThreadList, ThreadView.
+ * InboxDashboard - /engagement: chip row, Messages / Reactions lists, conversation, AI assistant.
+ * Engagement redesign (owner 2026-12-07): operations and status live on /settings/integrations/[platform]; the
+ * extension's pairing hooks stay mounted here with nothing rendered (map 4a).
  */
 
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
@@ -9,6 +11,9 @@ import {
   selectNeedsResponseThreads,
   selectPeopleReactionThreads,
 } from '@/lib/engagement/queueRules';
+import { countPlatformChips, filterThreadsByChip } from '@/lib/engagement/platformChipCounts';
+import { seenListKey, useThreadSeen } from '@/hooks/useThreadSeen';
+import { useViewportSeen } from '@/hooks/useViewportSeen';
 import { ThreadList } from '@/components/engagement/ThreadList';
 import { ThreadView } from '@/components/engagement/ThreadView';
 import { AIEngagementAssistant } from '@/components/engagement/AIEngagementAssistant';
@@ -18,7 +23,11 @@ import { useEngagementInbox } from '@/hooks/useEngagementInbox';
 import { usePlatformCounts } from '@/hooks/usePlatformCounts';
 import { useWorkQueue } from '@/hooks/useWorkQueue';
 import { useCompanyIntegrations } from '@/hooks/useCompanyIntegrations';
-import { buildEngagementTabPlatforms } from '@/lib/engagement/engagementTabPlatforms';
+import { buildEngagementChips } from '@/lib/engagement/engagementChips';
+import { engagementSettingsHref, engagementSettingsTarget, SOCIAL_ACCOUNTS_HREF } from '@/lib/engagement/engagementPlatformSettings';
+import { BROWSER_SYNC_SUSPENDED } from '@/lib/engagement/browserSyncSuspension';
+import { InboxSuspendedLine } from '@/components/engagement/inbox/InboxSuspendedLine';
+import { formatQueueCount } from '@/components/engagement/inbox/EngagementChipRow';
 import { useEngagementMessages } from '@/hooks/useEngagementMessages';
 import { useReply } from '@/hooks/useReply';
 import {
@@ -26,8 +35,11 @@ import {
   useBrowserAssistData,
   useBrowserAssistHandlers,
   useBrowserAssistEffects,
+  extensionPanelAuth,
 } from '@/hooks/useBrowserAssist';
 import { useInboxOrchestrator } from '@/hooks/useInboxOrchestrator';
+import { InboxSyncNoticeCard } from '@/components/engagement/inbox/InboxSyncNoticeCard';
+import { linkedInConnectionFromList } from '@/lib/engagement/inboxSyncNotice';
 import type { InboxThread } from '@/hooks/useEngagementInbox';
 import { normalizePlatform } from '@/utils/platformIcons';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
@@ -36,10 +48,7 @@ import {
   filterThreadsForQueue,
   getThreadQueueCounts,
 } from './threadQueueModel';
-import {
-  EXTENSION_SYNC_PLATFORM_SET,
-  GENERIC_BROWSER_ASSIST_PLATFORM_SET,
-} from './inbox/helpers';
+import { EXTENSION_SYNC_PLATFORM_SET } from './inbox/helpers';
 import {
   likeEngagementMessage,
 } from '@/features/engagement/data/engagement.api';
@@ -50,6 +59,21 @@ export interface InboxDashboardProps {
    *  per-thread assignment / reply-lock collaboration UI. */
   actingUserId?: string;
   className?: string;
+}
+
+/** matchMedia as state; false when matchMedia is unavailable (then only the mobile tab decides). */
+function useMediaQuery(query: string): boolean {
+  const get = () => (typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia(query).matches : false);
+  const [matches, setMatches] = useState(get);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia(query);
+    const onChange = () => setMatches(mql.matches);
+    onChange();
+    mql.addEventListener?.('change', onChange);
+    return () => mql.removeEventListener?.('change', onChange);
+  }, [query]);
+  return matches;
 }
 
 function InboxDashboardComponent({
@@ -65,18 +89,7 @@ function InboxDashboardComponent({
   const browserState = useBrowserAssistState();
   const {
     browserAssistEnabled,
-    browserAssistError,
     setBrowserAssistError,
-    browserAssistBusyPlatform,
-    setBrowserAssistBusyPlatform,
-    browserAssistStatusByPlatform,
-    setBrowserAssistStatusByPlatform,
-    browserAssistErrorByPlatform,
-    setBrowserAssistErrorByPlatform,
-    linkedInSurfaceActionBusy,
-    setLinkedInSurfaceActionBusy,
-    linkedInSurfaceActionStatus,
-    setLinkedInSurfaceActionStatus,
     platformSyncTrust,
     setPlatformSyncTrust,
     attemptedExtensionAuthRef,
@@ -97,21 +110,20 @@ function InboxDashboardComponent({
   // already runs there) and avoids a double-fetch on initial render.
   const isFirstFilterRender = useRef(true);
 
+  // Engagement redesign C2: the inbox is fetched ONCE, without a platform filter; the selected chip filters on the
+  // client. A platform in the server query made every other chip's count drop to 0 after a click.
   const filters = useMemo(
     () => ({
-      platform: selectedPlatform && selectedPlatform !== 'all' ? selectedPlatform : undefined,
       priority: undefined as 'high' | 'medium' | 'low' | undefined,
     }),
-    [selectedPlatform]
+    []
   );
 
   const {
-    counts,
     loading: countsLoading,
     refresh: refreshCounts,
   } = usePlatformCounts(organizationId);
   const {
-    workQueue,
     loading: workQueueLoading,
     refresh: refreshWorkQueue,
   } = useWorkQueue(organizationId);
@@ -119,9 +131,10 @@ function InboxDashboardComponent({
     platforms: integrations,
     reconnectPlatforms: reconnectIntegrations,
     error: integrationsError,
+    listState: integrationsListState,
     refresh: refreshIntegrations,
   } = useCompanyIntegrations(organizationId);
-  // UAT-001: parked platforms are shown with a "reconnect" notice instead of silently disappearing.
+  // UAT-001: parked platforms keep a chip with a warning dot instead of silently disappearing.
   const reconnectPlatformSlugs = useMemo(
     () => Array.from(new Set(reconnectIntegrations.map((integration) => normalizePlatform(integration.platform)).filter(Boolean))),
     [reconnectIntegrations]
@@ -144,37 +157,30 @@ function InboxDashboardComponent({
   // workspace preferences, LinkedIn workspace) extracted into
   // useBrowserAssistData. Returns a flat object whose keys match the
   // names this component already uses, so the destructure is byte-equivalent.
+  // Engagement redesign: these hooks stay mounted on /engagement (automatic pairing, browser-mode replies, the
+  // other-company guard) although nothing of the extension is rendered here any more (map 4a).
   const {
-    platformHealth,
-    platformHealthLoading,
-    refreshPlatformHealth,
     extensionStatus,
     extensionAuth,
-    extensionLoading,
     extensionError,
     refreshExtension,
     mergedPlatforms,
-    updatingBrowserPlatform,
-    extensionAuthenticating,
     setBrowserPlatformEnabled,
     authenticateExtensionViaClaimCode,
     pollExtensionCommandsNow,
     triggerPlatformSync,
     executePlatformAction,
     workspacePreferenceMap,
-    workspacePreferencesLoading,
     refreshWorkspacePreferences,
-    updatingWorkspacePlatform,
     setWorkspacePlatformEnabled,
     linkedinOverview,
-    linkedinOverviewLoading,
-    linkedinSyncing,
-    linkedinOverviewError,
-    linkedinLastSyncResult,
     refreshLinkedInOverview,
     syncLinkedInNow,
   } = useBrowserAssistData({ organizationId, integrations, hasLinkedInConnection });
-  const { items, loading, error, refresh, patchThread } = useEngagementInbox(organizationId, filters);
+  // CT gap E-3 / G C-4 / C-5: "signed in" means signed in for THIS company. Computed here so the orchestrator's sync
+  // choke point (C-5) and the panels read the same answer. The auto-pair keeps reading the raw extensionAuth.
+  const extensionHere = extensionPanelAuth(extensionAuth, organizationId);
+  const { items, loading, error, refresh, patchThread, truncated: inboxTruncated } = useEngagementInbox(organizationId, filters);
   useEffect(() => {
     if (isFirstFilterRender.current) {
       isFirstFilterRender.current = false;
@@ -224,7 +230,7 @@ function InboxDashboardComponent({
   // row exists), the thread drops out of the queue until the counterparty
   // sends something new — otherwise the operator sees their own replies
   // sitting in the inbox waiting for action that's already been taken.
-  const dmThreads = useMemo(
+  const allDmThreads = useMemo(
     () => selectNeedsResponseThreads(filteredItems),
     [filteredItems]
   );
@@ -240,9 +246,43 @@ function InboxDashboardComponent({
   // ms-level drift on every render would re-create the array reference,
   // invalidate visibleQueueItems, fire the recommendation useEffect, and
   // trigger an infinite re-render loop ("Maximum update depth exceeded").
-  const postThreads = useMemo(
+  const allPostThreads = useMemo(
     () => selectPeopleReactionThreads(filteredItems),
     [filteredItems]
+  );
+  // Owner queue rules 2026-12-07 - company-wide "seen" (hooks/useThreadSeen, lib/engagement/queueRules hiddenBySeen):
+  // a skipped message stays 2 days after a company admin first saw it; a seen reaction is not shown in a later view.
+  // No seen answer hides nothing. The displayed rows are recorded below (visibleQueueItems).
+  const seenCandidates = useMemo(() => [...allDmThreads, ...allPostThreads], [allDmThreads, allPostThreads]);
+  const {
+    isHidden: isSeenHidden,
+    recordDisplayed: recordSeenDisplayed,
+    isCompanyAdmin,
+  } = useThreadSeen(organizationId, seenCandidates);
+  const queuedDmThreads = useMemo(
+    () => allDmThreads.filter((t) => !isSeenHidden(t)),
+    [allDmThreads, isSeenHidden]
+  );
+  const queuedPostThreads = useMemo(
+    () => allPostThreads.filter((t) => !isSeenHidden(t)),
+    [allPostThreads, isSeenHidden]
+  );
+  // C1: chip counts from the FULL lists of every platform (never the 10 displayed, never only the selected chip).
+  const chipCounts = useMemo(
+    () => countPlatformChips(queuedDmThreads, queuedPostThreads),
+    [queuedDmThreads, queuedPostThreads]
+  );
+  const dmThreads = useMemo(
+    () => filterThreadsByChip(queuedDmThreads, selectedPlatform),
+    [queuedDmThreads, selectedPlatform]
+  );
+  const postThreads = useMemo(
+    () => filterThreadsByChip(queuedPostThreads, selectedPlatform),
+    [queuedPostThreads, selectedPlatform]
+  );
+  const chipFilteredItems = useMemo(
+    () => filterThreadsByChip(filteredItems, selectedPlatform),
+    [filteredItems, selectedPlatform]
   );
 
   const needsResponseQueueItems = useMemo(
@@ -258,6 +298,23 @@ function InboxDashboardComponent({
       ? needsResponseQueueItems
       : filterThreadsForQueue(dmThreads, activeQueueFilter).slice(0, NEEDS_RESPONSE_VISIBLE_LIMIT);
   }, [activeQueueFilter, dmThreads, needsResponseQueueItems, postThreads]);
+  // G B-2 (owner rule "seen = rows actually displayed"): a row is recorded as seen only after it has intersected the
+  // viewport while the tab is visible AND the list pane is shown (on a phone the list is hidden while the Conversation
+  // or AI pane is open). The server records only for a company admin.
+  const isMdUp = useMediaQuery('(min-width: 768px)');
+  const listPaneShown = mobileTab === 'threads' || isMdUp;
+  const { rowRef: seenRowRef, onScreen: rowsOnScreen } = useViewportSeen(listPaneShown);
+  const rowsSeenOnScreen = useMemo(
+    () => visibleQueueItems.filter((t) => rowsOnScreen.has(t.thread_id)),
+    [visibleQueueItems, rowsOnScreen]
+  );
+  // Keyed by content, not array identity: the inbox hook hands a fresh [] on every render while loading.
+  const onScreenSeenKey = seenListKey(rowsSeenOnScreen);
+  const rowsSeenOnScreenRef = useRef(rowsSeenOnScreen);
+  rowsSeenOnScreenRef.current = rowsSeenOnScreen;
+  useEffect(() => {
+    recordSeenDisplayed(rowsSeenOnScreenRef.current);
+  }, [recordSeenDisplayed, onScreenSeenKey]);
 
   const peopleReactedCount = postThreads.length;
 
@@ -281,86 +338,35 @@ function InboxDashboardComponent({
   // tab: DM threads where the other party replied last. Computing from
   // filteredItems would inflate the badge with post threads (now under
   // People Reaction) and self-replied DMs that we already filter out.
-  const queueCounts = useMemo(() => getThreadQueueCounts(needsResponseQueueItems), [needsResponseQueueItems]);
+  // C1: the Needs Response badge counts every waiting message for the chip, not the 10 displayed.
+  const queueCounts = useMemo(
+    () => getThreadQueueCounts(filterThreadsForQueue(dmThreads, 'Needs Response')),
+    [dmThreads]
+  );
 
-  // Per-platform counts for the platform tabs. These are derived client-side
-  // from the same filtered universes the rest of the UI uses, so the tab
-  // badge for each platform = (DMs needing attention + posts with reactions)
-  // and matches what the user sees when they click that platform tab.
-  // Server-side `counts` is ignored here because it doesn't apply the
-  // "I-replied-last" or DM/post split filters.
-  const platformCounts = useMemo(() => {
-    type Tier = 'low' | 'medium' | 'high';
-    const tierFromScore = (score: number): Tier => {
-      if (score >= 60) return 'high';
-      if (score >= 30) return 'medium';
-      return 'low';
-    };
-    const tierRank: Record<Tier, number> = { low: 0, medium: 1, high: 2 };
-    const next: Record<string, { thread_count: number; unread_count: number; max_priority_tier: Tier }> = {};
-    const all = [...needsResponseQueueItems, ...postThreads];
-    for (const t of all) {
-      const slug = (t.platform || '').toLowerCase().trim();
-      if (!slug) continue;
-      const cell = next[slug] ?? { thread_count: 0, unread_count: 0, max_priority_tier: 'low' as Tier };
-      cell.thread_count += 1;
-      cell.unread_count += t.unread_count ?? 0;
-      const tier = tierFromScore(Number(t.priority_score ?? 0));
-      if (tierRank[tier] > tierRank[cell.max_priority_tier]) cell.max_priority_tier = tier;
-      next[slug] = cell;
-    }
-    return next;
-  }, [needsResponseQueueItems, postThreads]);
-
-  // Client-side workQueue replaces the server's stale per-platform actionable
-  // counts. Same filtered universe as platformCounts: actionable_threads =
-  // # of (DMs needing attention + posts with reactions) for that platform.
-  // The orange badge on the platform tabs reads from this.
-  const clientWorkQueue = useMemo(() => {
-    const byPlatform: Record<string, { actionable_threads: number; high_priority_threads: number }> = {};
-    for (const t of needsResponseQueueItems) {
-      const slug = (t.platform || '').toLowerCase().trim();
-      if (!slug) continue;
-      const cell = byPlatform[slug] ?? { actionable_threads: 0, high_priority_threads: 0 };
-      cell.actionable_threads += 1;
-      const isHigh = (t.triage_priority ?? 0) >= 7 || (t.priority_score ?? 0) >= 60;
-      if (isHigh) cell.high_priority_threads += 1;
-      byPlatform[slug] = cell;
-    }
-    for (const t of postThreads) {
-      const slug = (t.platform || '').toLowerCase().trim();
-      if (!slug) continue;
-      const cell = byPlatform[slug] ?? { actionable_threads: 0, high_priority_threads: 0 };
-      cell.actionable_threads += 1;
-      byPlatform[slug] = cell;
-    }
-    return {
-      platforms: Object.entries(byPlatform).map(([platform, v]) => ({
-        platform,
-        actionable_threads: v.actionable_threads,
-        high_priority_threads: v.high_priority_threads,
-      })),
-    };
-  }, [needsResponseQueueItems, postThreads]);
-  // UAT-001: LinkedIn is the Engagement Center's primary platform - it always has a tab, even when it is not
-  // connected or needs reconnecting, so it never silently disappears. Connected counts stay honest (connected only).
-  const { slugs: tabPlatformSlugs, state: tabConnectionState } = useMemo(
-    () => buildEngagementTabPlatforms({
+  // Chip counts (chipCounts above) are derived client-side from the same lists the user sees; the server's
+  // platform-counts endpoint is not used because it does not apply the queue rules.
+  const actionableThreads = queueCounts.needsResponse;
+  // C8: the chip row (D1-D4) with LinkedIn's attention dot (connection, extension for THIS company, server blockers).
+  const linkedInExtensionState: 'connected' | 'not_connected' | 'not_detected' | 'unknown' = extensionError
+    ? 'not_detected'
+    : extensionAuth == null ? 'unknown' : extensionHere.authenticated ? 'connected' : 'not_connected';
+  const linkedInBlockerCount = linkedinOverview?.blockers?.length ?? 0;
+  const chips = useMemo(
+    () => buildEngagementChips({
       connected: connectedPlatformSlugs,
       reconnect: reconnectPlatformSlugs,
+      listState: integrationsListState,
       readFailed: Boolean(integrationsError),
+      // owner 2026-12-07: the extension dot is for company admins only (the seen route's COMPANY_ADMIN resolution);
+      // connection problems (not connected, needs reconnecting) and server blockers still show to everyone
+      linkedIn: { extension: isCompanyAdmin ? linkedInExtensionState : 'unknown', blockers: linkedInBlockerCount },
     }),
-    [connectedPlatformSlugs, reconnectPlatformSlugs, integrationsError]
+    [connectedPlatformSlugs, reconnectPlatformSlugs, integrationsListState, integrationsError, isCompanyAdmin, linkedInExtensionState, linkedInBlockerCount]
   );
-  const actionableThreads = queueCounts.needsResponse;
-  const connectedPlatformsCount = connectedPlatformSlugs.length;
-  const connectedPlatformSet = useMemo(
-    () => new Set(connectedPlatformSlugs),
-    [connectedPlatformSlugs]
-  );
-  const connectedPlatformHealth = useMemo(
-    () => platformHealth.filter((platform) => connectedPlatformSet.has(normalizePlatform(platform.platform))),
-    [connectedPlatformSet, platformHealth]
+  const settingsHref = useMemo(
+    () => engagementSettingsTarget(selectedPlatform, connectedPlatformSlugs),
+    [selectedPlatform, connectedPlatformSlugs]
   );
   const extensionPanelPlatforms = useMemo(() => {
     return connectedPlatformSlugs.map((platform) => {
@@ -380,15 +386,6 @@ function InboxDashboardComponent({
       };
     });
   }, [connectedPlatformSlugs, mergedPlatforms, workspacePreferenceMap]);
-  const updatingExtensionPlatform = updatingWorkspacePlatform || updatingBrowserPlatform;
-  const linkedInBrowserState = extensionPanelPlatforms.find((platform) => platform.platform === 'linkedin');
-  const genericBrowserPlatforms = useMemo(
-    () =>
-      extensionPanelPlatforms.filter((platform) =>
-        GENERIC_BROWSER_ASSIST_PLATFORM_SET.has(platform.platform)
-      ),
-    [extensionPanelPlatforms]
-  );
   const getBrowserPlatformState = useCallback(
     (platform: string) => {
       const browserPlatform = getBrowserActionPlatform(platform);
@@ -417,12 +414,6 @@ function InboxDashboardComponent({
     }
     return `${normalized} engagement actions require a verified browser-assisted send before Omnivyra can trust them.`;
   }, [getBrowserActionPlatform]);
-  const extensionUserLabel =
-    extensionAuth?.user?.email ||
-    extensionAuth?.user?.name ||
-    extensionAuth?.userId ||
-    null;
-
   const handleLike = useCallback(
     async (messageId: string, platform: string) => {
       if (!organizationId) return;
@@ -515,12 +506,15 @@ function InboxDashboardComponent({
     setAiDrawerOpen,
     authorFilter,
     threadIdFromUrl,
-    filteredItems,
+    filteredItems: chipFilteredItems,
     visibleQueueItems,
     actionableThreads,
     syncableBrowserPlatforms,
     getBrowserActionPlatform,
     handleLike,
+    linkedInConnection: linkedInConnectionFromList(integrationsListState, hasLinkedInConnection),
+    syncLinkedInNow,
+    extensionForOtherCompany: extensionHere.signedInForOtherCompany,
   });
   const { runPlatformSyncAndRefresh, handleRefresh } = orchestrator;
   const {
@@ -542,6 +536,8 @@ function InboxDashboardComponent({
     showNoActivityState,
     showAllCaughtUpState,
     conversationEmptyState,
+    inboxSyncNotice,
+    handleInboxSyncNoticeAction,
   } = orchestrator.emptyState;
 
   const queueEmptyState = useMemo(() => {
@@ -560,7 +556,9 @@ function InboxDashboardComponent({
             </button>
             <button
               type="button"
-              onClick={() => router.push('/social-platforms')}
+              onClick={() => router.push(
+                (selectedPlatform !== 'all' && engagementSettingsHref(selectedPlatform, 'connection')) || SOCIAL_ACCOUNTS_HREF
+              )}
               className="rounded-full border border-red-200 bg-white px-4 py-2 text-sm font-medium text-red-900 transition hover:bg-red-100"
             >
               Reconnect platform
@@ -582,23 +580,16 @@ function InboxDashboardComponent({
     }
 
     if (showSyncUnverifiedState) {
+      // D7: while browser collection is suspended (R-3), one line + a link to LinkedIn settings (details and the
+      // official-API check live there). The statement must stay: "suspended" is not "nothing there".
+      if (BROWSER_SYNC_SUSPENDED && inboxSyncNotice.kind === 'browser_collection_suspended') {
+        return <InboxSuspendedLine />;
+      }
       return (
-        <div className="mx-auto w-full max-w-sm rounded-2xl border border-amber-200 bg-amber-50 p-5 text-center">
-          <h3 className="text-base font-semibold text-amber-950">
-            Checking latest messages
-          </h3>
-          <p className="mt-2 text-sm leading-6 text-amber-900">
-            {platformSyncTrust.message
-              || 'Omnivyra is refreshing the browser inbox before showing the queue.'}
-          </p>
-          <button
-            type="button"
-            onClick={handleRefresh}
-            className="mt-4 rounded-full bg-amber-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-amber-800"
-          >
-            Check latest messages
-          </button>
-        </div>
+        <InboxSyncNoticeCard
+          notice={inboxSyncNotice}
+          onAction={() => { void handleInboxSyncNoticeAction(); }}
+        />
       );
     }
 
@@ -616,25 +607,23 @@ function InboxDashboardComponent({
     return undefined;
   }, [
     error,
+    handleInboxSyncNoticeAction,
     handleRefresh,
     hasBlockingError,
-    platformSyncTrust.message,
-    platformSyncTrust.status,
+    inboxSyncNotice,
     router,
+    selectedPlatform,
     showAllCaughtUpState,
     showNoActivityState,
     showSyncUnverifiedState,
   ]);
 
   // ── Phase 35-D-5b: 7 useCallback handlers extracted to hooks/useBrowserAssist.ts ──
+  // The operations handlers (toggle, refresh panel, LinkedIn sync, browser assist, capture) are used on the
+  // settings pages now; /engagement needs only the pairing bootstrap and the other-company guard.
   const {
-    handleToggleExtensionPlatform,
     bootstrapExtensionAuth,
-    handleRefreshExtensionPanel,
-    handleSyncLinkedIn,
-    handleRunLinkedInBrowserAssist,
-    handleRunPlatformBrowserAssist,
-    handleCaptureLinkedInSurface,
+    ensureExtensionForThisCompany,
   } = useBrowserAssistHandlers(browserState, {
     organizationId,
     extensionStatus,
@@ -666,9 +655,13 @@ function InboxDashboardComponent({
     organizationId,
     getBrowserPlatformState,
     hideThreadAfterResponse,
+    // G C-4: a browser-mode reply never polls / dispatches through another company's session; the throw makes useReply
+    // cancel its own unclaimed action and say delivery could not start
     bootstrapExtensionAuth: async () => {
+      ensureExtensionForThisCompany();
       await bootstrapExtensionAuth();
     },
+    ensureExtensionForThisCompany,
     pollExtensionCommandsNow,
     refresh,
     refreshMessages,
@@ -701,94 +694,16 @@ function InboxDashboardComponent({
   return (
     <div className={`flex h-full flex-col ${className}`}>
       <InboxHeader
-        platformConnections={{
-          reconnectPlatforms: reconnectPlatformSlugs,
-          notConnectedPlatforms: Object.keys(tabConnectionState).filter((slug) => tabConnectionState[slug] === 'not_connected'),
-          error: integrationsError,
-          onRetry: () => { void refreshIntegrations(); },
-        }}
-        queueStats={{
-          activeQueueFilter,
-          actionableThreads,
-          connectedPlatformsCount,
-          visibleThreadCount: dmThreads.length + postThreads.length,
-          refreshDisabled: loading || countsLoading || workQueueLoading,
-        }}
-        browserAssist={{
-          enabled: browserAssistEnabled,
-          hasLinkedInConnection,
-          extensionPanel: {
-            loading: extensionLoading || workspacePreferencesLoading || extensionAuthenticating,
-            error: extensionError,
-            authenticated: Boolean(extensionAuth?.isAuthenticated),
-            orgId: extensionAuth?.orgId ?? null,
-            userLabel: extensionUserLabel,
-            runtimeId: extensionStatus?.runtimeId ?? null,
-            version: extensionStatus?.version ?? null,
-            platforms: extensionPanelPlatforms,
-            updatingPlatform: updatingExtensionPlatform,
-            authenticating: extensionAuthenticating,
-            onRefresh: handleRefreshExtensionPanel,
-            onTogglePlatform: handleToggleExtensionPlatform,
-            onConnect: async () => {
-              if (!organizationId) return;
-              await authenticateExtensionViaClaimCode(organizationId);
-            },
-          },
-          linkedinPanel: {
-            loading: linkedinOverviewLoading,
-            syncing: linkedinSyncing,
-            surfaceActionBusy: linkedInSurfaceActionBusy,
-            error: browserAssistError || linkedinOverviewError,
-            surfaceActionStatus: linkedInSurfaceActionStatus,
-            overview: linkedinOverview,
-            lastSyncResult: linkedinLastSyncResult,
-            extensionAuthenticated: Boolean(extensionAuth?.isAuthenticated),
-            browserAssistAvailable: Boolean(linkedInBrowserState?.browserEnabled),
-            browserTabOpen: Boolean(linkedInBrowserState?.hasOpenTab),
-            browserMessagingTabOpen: Boolean(linkedInBrowserState?.hasMessagingTab),
-            browserFeedTabOpen: Boolean(linkedInBrowserState?.hasFeedTab),
-            browserSalesNavigatorTabOpen: Boolean(linkedInBrowserState?.hasSalesNavigatorTab),
-            browserRecruiterTabOpen: Boolean(linkedInBrowserState?.hasRecruiterTab),
-            onRefresh: refreshLinkedInOverview,
-            onSyncNow: handleSyncLinkedIn,
-            onRunBrowserAssist: linkedInBrowserState?.browserEnabled ? handleRunLinkedInBrowserAssist : null,
-            onCaptureSalesNavigator: linkedInBrowserState?.browserEnabled
-              ? () => handleCaptureLinkedInSurface('sales_navigator')
-              : null,
-            onCaptureRecruiter: linkedInBrowserState?.browserEnabled
-              ? () => handleCaptureLinkedInSurface('recruiter')
-              : null,
-          },
-          browserOpsPanel: {
-            loading: extensionLoading || extensionAuthenticating,
-            authenticated: Boolean(extensionAuth?.isAuthenticated),
-            platforms: genericBrowserPlatforms,
-            busyPlatform: browserAssistBusyPlatform,
-            statusByPlatform: browserAssistStatusByPlatform,
-            errorByPlatform: browserAssistErrorByPlatform,
-            onRunBrowserAssist: handleRunPlatformBrowserAssist,
-          },
-        }}
-        platformTabs={{
-          counts: platformCounts,
-          selectedPlatform,
-          onSelectPlatform: handleSelectPlatform,
-          workQueue: clientWorkQueue as typeof workQueue,
-          platforms: tabPlatformSlugs,
-          connectionState: tabConnectionState,
-          loading: countsLoading || workQueueLoading,
-        }}
-        platformHealth={{
-          platforms: connectedPlatformHealth,
-          selectedPlatform,
-          organizationId,
-          onSelectPlatform: handleSelectPlatform,
-          onHealthRefresh: refreshPlatformHealth,
-          loading: platformHealthLoading,
-        }}
-        onRefreshWorkspace={handleRefresh}
-        onSetQueueFilter={setActiveQueueFilter as (filter: string) => void}
+        chips={chips}
+        counts={chipCounts}
+        selectedPlatform={selectedPlatform}
+        onSelectPlatform={handleSelectPlatform}
+        platformsReadError={integrationsError}
+        onRetryPlatforms={() => { void refreshIntegrations(); }}
+        refreshDisabled={loading || countsLoading || workQueueLoading}
+        onRefresh={handleRefresh}
+        settingsHref={settingsHref}
+        countsAreLowerBound={inboxTruncated}
       />
 
       <div className="shrink-0 border-b border-slate-200 bg-white md:hidden">
@@ -845,9 +760,9 @@ function InboxDashboardComponent({
                 aria-pressed={activeQueueFilter !== 'People Reacted'}
                 className={`flex flex-1 items-center justify-center gap-2 border-b-2 px-3 py-3 text-sm font-semibold transition ${activeQueueFilter !== 'People Reacted' ? 'border-blue-600 bg-blue-50 text-blue-700' : 'border-transparent text-slate-600 hover:bg-slate-50'}`}
               >
-                <span>📥 Needs Response</span>
+                <span>Messages</span>
                 <span className={`rounded-full px-2 py-0.5 text-xs ${activeQueueFilter !== 'People Reacted' ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                  {actionableThreads}
+                  <span data-testid="queue-badge-messages">{formatQueueCount(actionableThreads, inboxTruncated)}</span>
                 </span>
               </button>
               <button
@@ -856,9 +771,9 @@ function InboxDashboardComponent({
                 aria-pressed={activeQueueFilter === 'People Reacted'}
                 className={`flex flex-1 items-center justify-center gap-2 border-b-2 px-3 py-3 text-sm font-semibold transition ${activeQueueFilter === 'People Reacted' ? 'border-emerald-600 bg-emerald-50 text-emerald-700' : 'border-transparent text-slate-600 hover:bg-slate-50'}`}
               >
-                <span>💬 People Reaction</span>
+                <span>Reactions</span>
                 <span className={`rounded-full px-2 py-0.5 text-xs ${activeQueueFilter === 'People Reacted' ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
-                  {peopleReactedCount}
+                  <span data-testid="queue-badge-reactions">{formatQueueCount(peopleReactedCount, inboxTruncated)}</span>
                 </span>
               </button>
             </div>
@@ -883,6 +798,7 @@ function InboxDashboardComponent({
             </div>
             <ThreadList
               items={visibleQueueItems}
+              rowRef={seenRowRef}
               loading={loading}
               selectedThreadId={selectedThread?.thread_id}
               recommendedThreadId={recommendedThread?.thread_id ?? null}

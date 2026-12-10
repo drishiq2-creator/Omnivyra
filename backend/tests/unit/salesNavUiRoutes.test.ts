@@ -239,3 +239,37 @@ describe('GET /runs/:id, resume, cancel', () => {
     expect(r2.res._json).toEqual({ resumed: true, nextPageIndex: 3 });
   });
 });
+
+describe('harness gap 2 (CT): GET /setup eligibility.allowance comes from C\'s limits (050 salesnav_allowance_status), never 150', () => {
+  // the setup route with its REAL eligibility wiring (no `eligibility` override): only the database RPC is a double,
+  // standing for 050's salesnav_allowance_status (policy + entitlement + eligibility computed in the database)
+  const statusRpc = (db: ReturnType<typeof fakeDb>, row: Record<string, unknown> | 'error') => {
+    const lease = leaseRpc(db, null, () => NOW) as any;
+    return (async (fn: string, args: unknown) => {
+      if (fn !== 'salesnav_allowance_status') return lease(fn, args);
+      if (row === 'error') return { data: null, error: { message: 'down' }, status: 500 };
+      return { data: [{ eligibility: 'verified', member_consumed: 0, member_remaining: 0, company_consumed: 0, company_remaining: 0, refusal: null, ...row }], error: null, status: 200 };
+    }) as never;
+  };
+  const setup = async (db: ReturnType<typeof fakeDb>, row: Record<string, unknown> | 'error') => {
+    const { req, res } = call('GET', { companyId: ORG });
+    await setupHandler(req, res, deps(db, { store: { table: db.table, rpc: statusRpc(db, row), now: () => NOW } }));
+    expect(res._status).toBe(200);
+    return res._json.eligibility.allowance;
+  };
+  it('a policy of 120 (the database answers member_allowance 120) shows 120 - not the old 150 constant', async () => {
+    const a = await setup(await boundDb(), { member_allowance: 120, member_consumed: 20, company_allowance: 300, company_consumed: 20 });
+    expect(a).toEqual({ dailyLimit: 120, usedToday: 20, remaining: 100, companyCap: 300, companyRemaining: 280, refusal: null });
+  });
+  it('the company aggregate is the stricter limit when it is lower', async () => {
+    const a = await setup(await boundDb(), { member_allowance: 150, member_consumed: 0, company_allowance: 40, company_consumed: 30 });
+    expect(a).toMatchObject({ dailyLimit: 150, remaining: 10, companyCap: 40, companyRemaining: 10 });
+  });
+  it('a refusal (company not entitled) shows 0 with the word', async () => {
+    const a = await setup(await boundDb(), { member_allowance: 0, member_consumed: 0, company_allowance: 0, company_consumed: 0, refusal: 'company_not_entitled' });
+    expect(a).toMatchObject({ dailyLimit: 0, remaining: 0, refusal: 'company_not_entitled' });
+  });
+  it('UNREADABLE -> null (the page shows "unknown"), never a number', async () => {
+    expect(await setup(await boundDb(), 'error')).toBeNull();
+  });
+});

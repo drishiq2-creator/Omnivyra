@@ -539,6 +539,9 @@ export const executeAction = async (
           acting_user_id: action.acting_user_id ?? null,
           status: 'pending',
           execution_correlation_id: correlationId,
+          // G D8 C-18: a CALLER idempotency key is stamped on the row it creates, so the (organization_id,
+          // idempotency_key) unique index (20260522) is the claim - checked BEFORE runExecution, not only at persist.
+          ...(options?.idempotency_key ? { idempotency_key: options.idempotency_key } : {}),
           // Round 28 (review K-1): approved_at is the approval of record the
           // scheduler, RPA retry and extension hand-out rely on. Only a human
           // initiated send (manual / bulk click in this request) may stamp it;
@@ -547,6 +550,17 @@ export const executeAction = async (
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         });
+      if (insertError && String(insertError.code || '') === '23505' && options?.idempotency_key) {
+        // G D8 C-18: another request already holds this caller key - running would be a second provider call.
+        return {
+          ok: false,
+          status: 'skipped',
+          reason: 'IDEMPOTENCY_KEY_IN_USE',
+          error: 'IDEMPOTENCY_KEY_IN_USE',
+          correlation_id: correlationId,
+          execution_mode: action.execution_mode ?? undefined,
+        } as ExecutionResult;
+      }
       if (insertError && !String(insertError.code || '').match(/^23505$/)) {
         // 23505 = unique_violation (row inserted concurrently) — safe to ignore.
         throw new Error(`community_ai_action_auto_insert_failed:${insertError.message}`);
@@ -592,10 +606,15 @@ export const executeAction = async (
     });
     if (!persistOutcome.ok) {
       // Persist failed but execution itself may have happened. Surface both.
+      // G D6 C-14: when the run was a SEND (anything the shared classifier does not call confirmed_not_sent:
+      // executed / sent_unverified / dispatched / outcome unknown) the outcome is UNKNOWN - say so with the reason, so no
+      // caller reads this 'failed' as "nothing was sent" and re-sends (classifyResultCertainty agrees via persist_error).
+      const ranASend = classifyResultCertainty(runResult) !== 'confirmed_not_sent';
       return {
         ...runResult,
         ok: false,
         status: 'failed',
+        ...(ranASend ? { reason: 'OUTCOME_UNKNOWN' } : {}),
         error: persistOutcome.error || 'PERSIST_FAILED',
         response: { ...(runResult.response || {}), persist_error: persistOutcome.error || 'PERSIST_FAILED', current_status: persistOutcome.current_status },
       };

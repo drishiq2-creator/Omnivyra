@@ -1,7 +1,9 @@
 import { createApiRoute as __createApiRoute } from '../../../lib/platform/routeFactory';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
-import { ingestLeadBatch, isLeadIngestionEnabled, resolveLeadIngestionGate, MAX_BATCH_SIZE } from '../../../backend/services/leadIngestion/orchestrator';
+import { ingestLeadBatch, isLeadIngestionEnabled, MAX_BATCH_SIZE } from '../../../backend/services/leadIngestion/orchestrator';
+import { resolveProspectImportGate, prospectImportClosedMessage } from '../../../backend/services/leadIngestion/prospectImportGate';
+import { toPublicGateReason } from '../../../backend/services/leadIngestion/publicGateReason';
 import { requireCapability } from '../../../backend/security/requireCapability';
 import { PROSPECT_INGEST } from '../../../shared/contracts/security';
 import { trackEvent } from '../../../backend/services/telemetry/telemetryDispatcher';
@@ -103,12 +105,29 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // have ingestion enabled; only a verified admin of THIS tenant learns its
   // state. The global kill switch above stays first because it is free and
   // leaks nothing.
-  const gate = await resolveLeadIngestionGate(companyId);
+  //
+  // D-7 (owner decision 2026-12-03): `prospect_import` is the control for bulk
+  // import of ANY kind, not only the CSV feature - this route accepts the same
+  // MAX_BATCH_SIZE records per call as /csv, so it resolves the SAME helper /csv
+  // uses (lead-ingestion gate + this tenant's own
+  // `prospect_import` flag; fails closed). Same response contract as /csv: a
+  // closed lead-ingestion gate still answers LEAD_INGESTION_DISABLED, a closed
+  // import gate answers PROSPECT_IMPORT_DISABLED.
+  // DECOUPLED (owner decision 2026-12-03): this route needs ONLY the tenant's prospect_import flag - not the
+  // PI-LDB schema switch, which /csv keeps. Same helper and the same flag read; see prospectImportGate.ts.
+  const gate = await resolveProspectImportGate(companyId, { requireSchemaReady: false });
   if (!gate.allowed) {
+    if (gate.reason.startsWith('ingestion:')) {
+      return res.status(404).json({
+        error: 'Lead ingestion is not enabled.',
+        code: 'LEAD_INGESTION_DISABLED',
+        reason: toPublicGateReason(gate.reason.slice('ingestion:'.length), { companyId, route: 'crm' }),
+      });
+    }
     return res.status(404).json({
-      error: 'Lead ingestion is not enabled.',
-      code: 'LEAD_INGESTION_DISABLED',
-      reason: gate.reason,
+      error: prospectImportClosedMessage(gate.reason),
+      code: 'PROSPECT_IMPORT_DISABLED',
+      reason: toPublicGateReason(gate.reason, { companyId, route: 'crm' }),
     });
   }
 
@@ -146,6 +165,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       source: CRM_SOURCE,
       records: records as Array<Record<string, unknown>>,
       ingestionRunId,
+      // CSV GA B-1: the orchestrator re-evaluates THIS route's own gate (same options as above) at batch time.
+      tenantGate: () => resolveProspectImportGate(companyId, { requireSchemaReady: false }),
     });
 
     // ONE durable event per ADMITTED batch — never per record, and never for a

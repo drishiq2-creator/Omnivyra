@@ -82,8 +82,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     if (action === 'retry') {
       try {
-        await retryFailed(id);
-        return res.status(200).json({ retried: true });
+        // G-S b0fbc4dae: answer what was actually queued (held recipients included); nothing queued throws
+        // WhatsAppNothingToRetryError, answered 400 below - never a 200 that did nothing.
+        const queued = await retryFailed(id);
+        return res.status(200).json({ retried: true, ...queued });
       } catch (err) {
         return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
       }

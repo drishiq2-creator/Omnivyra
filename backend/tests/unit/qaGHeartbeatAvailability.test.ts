@@ -92,7 +92,7 @@ describe('15. stale heartbeat data cannot establish eligibility', () => {
   const binding = (member: string | 'unreadable' = M1) => ({ path: 'salesnav_member_bindings', memberFor: async () => member, boundInCompany: async () => true, bind: async () => ({}) }) as never;
   const ask = (rows: any[], mode: 'interactive' | 'unattended', over: Record<string, unknown> = {}) => {
     const t = rowsTable(rows);
-    return eligibilityFor({ organizationId: ORG, memberId: M1, mode }, {
+    return eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode }, {
       table: t.table, now: () => T0, binding: binding(), membership: async () => ({ ok: true }) as never,
       providerAuth: async () => ({ state: 'unknown', observedAt: null, source: null }), ...over,
     });
@@ -129,7 +129,7 @@ describe('15. stale heartbeat data cannot establish eligibility', () => {
   });
   it('an unreadable heartbeat store is presence_unreadable (never eligible, never "no session")', async () => {
     const t = rowsTable([row({})], { fail: true });
-    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, mode: 'interactive' }, { table: t.table, now: () => T0, binding: binding() }))
+    expect(await eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'interactive' }, { table: t.table, now: () => T0, binding: binding() }))
       .toMatchObject({ eligible: false, reason: 'presence_unreadable' });
   });
   it('the mode is CLOSED: anything but exactly "interactive" gets the stricter unattended window', async () => {

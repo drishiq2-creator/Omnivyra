@@ -31,6 +31,8 @@ jest.mock('../../services/execution/executionAuditService', () => ({
 }));
 jest.mock('../../services/execution/suppressionService', () => ({
   releaseSuppression: jest.fn(), addSuppression: jest.fn(), isSuppressed: jest.fn(async () => ({ suppressed: false })),
+  normalizeSuppressionChannel: jest.requireActual('../../services/execution/suppressionService').normalizeSuppressionChannel,
+  WRITABLE_SUPPRESSION_CHANNELS: jest.requireActual('../../services/execution/suppressionService').WRITABLE_SUPPRESSION_CHANNELS,
 }));
 jest.mock('../../services/execution/executionControlService', () => ({
   setControl: jest.fn(), killSwitch: jest.fn(), isExecutionEnabled: jest.fn(async () => false),

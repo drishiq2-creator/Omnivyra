@@ -10,7 +10,8 @@
  *      closed; if no engine's gate is open the submission is REFUSED here, before any run exists;
  *   4. create exactly ONE canonical run (store.startSalesNavRun, 'queued'); a repeat submit of the same list returns
  *      the same run (073: one open run per member), a different list while one is open is refused;
- *   5. choose: the extension when a live 'salesnav' extension session of a user bound to the SAME member exists;
+ *   5. choose: the extension when a live 'salesnav' extension session of THE RUN'S OWN USER, bound to the SAME member,
+ *      exists (P0-5: never another user's session, even one bound to the same member);
  *      else Playwright when the worker runtime is available AND the tenant has an eligible session for the member
  *      (TenantSessionEligibility - Workstream 2 builds it; "unavailable" is ineligible) AND RPA login is not
  *      disabled; else customer intervention required;
@@ -31,7 +32,7 @@ import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
 import { rpaTenantSessionEligibility } from '../rpaWorker/tenantSessionEligibility';
 import { ownedDbTable } from '../../db/writeOwner';
 import { emitOrchestrationEvent, type OrchestrationEvent } from '../orchestration/orchestrationEventService';
-import { parseSalesNavUrl, type SalesNavCallerContext, type SalesNavGateDecision } from '../salesNav/contract';
+import { parseSubmittedSalesNavUrl, type SalesNavCallerContext, type SalesNavGateDecision } from '../salesNav/contract';
 import { salesNavRouteGate } from '../salesNav/gate';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../salesNav/memberBinding';
 import { selectRunEngine, type EngineSelectionReason, type LeaseEngine } from '../salesNav/runLease';
@@ -58,7 +59,8 @@ const RUN_TRANSPORT: SalesNavTransport = 'extension';
  * session for this LinkedIn member? Anything but an explicit `eligible: true` is ineligible.
  */
 export interface TenantSessionEligibility {
-  forMember(input: { organizationId: string; memberId: string }): Promise<
+  /** P0-5: `userId` is the run's user; only a session THAT user bound is eligible (missing -> ineligible). */
+  forMember(input: { organizationId: string; memberId: string; userId?: string | null }): Promise<
     | { readonly eligible: true; readonly sessionRef: string }
     | { readonly eligible: false; readonly reason: 'unavailable' | 'login_disabled' | 'no_session' | 'session_invalid' | 'unreadable' }>;
 }
@@ -160,7 +162,8 @@ export const ENTITLEMENT_NOT_WIRED: EntitlementPort = { decide: async () => ({ d
  * `extension` is D's `ExtensionAvailabilityRead.eligibilityFor`; `rpa` is D's composition over A's worker reader.
  */
 export interface EngineEligibilityRead {
-  eligibilityFor(input: { readonly organizationId: string; readonly memberId: string; readonly mode: SalesNavExecutionMode }):
+  /** P0-5: `userId` is the run's user (ctx.initiatedBy); a session of any other user is never eligible. */
+  eligibilityFor(input: { readonly organizationId: string; readonly memberId: string; readonly userId: string | null; readonly mode: SalesNavExecutionMode }):
     Promise<{ readonly eligible: true } | { readonly eligible: false; readonly reason: string }>;
 }
 export interface SalesNavAvailability {
@@ -277,10 +280,11 @@ function shapeRefusal(req: ExtractionSubmission): string | null {
 
 // -- the stand-in availability adapters (today's logic, behind D's interface) ----------------------------------------
 
-/** The extension: a live 'salesnav' session of a user bound to THIS member (unattended: a proven-fresh heartbeat). */
+/** The extension: a live 'salesnav' session of THE RUN'S USER, bound to THIS member (unattended: a proven-fresh heartbeat). */
 function extensionEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligibilityRead {
   return {
-    async eligibilityFor({ organizationId, memberId, mode }) {
+    async eligibilityFor({ organizationId, memberId, userId, mode }) {
+      if (!userId) return { eligible: false, reason: 'run_user_unknown' };
       const binding = deps.binding ?? activeExtensionBinding;
       const store = deps.store ?? {};
       const base = deps.presence ?? extensionSessionsPresence(store.table);
@@ -289,15 +293,19 @@ function extensionEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligibi
       try { live = await presence.liveSessions(organizationId); } catch { live = 'unreadable'; }
       if (live === 'unreadable' || !Array.isArray(live)) return { eligible: false, reason: 'presence_unreadable' };
       if (!live.length) return { eligible: false, reason: 'no_live_session' };
-      let found: 'eligible' | 'product' | 'member' | 'unreadable' = 'member';
+      let found: 'eligible' | 'product' | 'member' | 'unreadable' | 'user' = 'user';
       for (const s of live) {
-        if (s.product !== 'salesnav') { if (found === 'member') found = 'product'; continue; }
+        // P0-5: another user's session is never a candidate (even when that user is bound to the same member)
+        if (s.userId !== userId) continue;
+        if (s.product !== 'salesnav') { if (found === 'user' || found === 'member') found = 'product'; continue; }
+        if (found === 'user') found = 'member';
         const m = await binding.memberFor(organizationId, s.userId, store);
         if (m === 'unreadable') { found = 'unreadable'; continue; }
         if (m === memberId) { found = 'eligible'; break; }
       }
       if (found === 'eligible') return { eligible: true };
-      return { eligible: false, reason: found === 'product' ? 'product_not_salesnav' : found === 'unreadable' ? 'binding_unreadable' : 'member_mismatch' };
+      return { eligible: false, reason: found === 'product' ? 'product_not_salesnav' : found === 'unreadable' ? 'binding_unreadable'
+        : found === 'user' ? 'session_user_mismatch' : 'member_mismatch' };
     },
   };
 }
@@ -305,7 +313,7 @@ function extensionEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligibi
 /** Playwright: RPA login allowed, a worker runtime, and an eligible TENANT session for the member. */
 function playwrightEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligibilityRead {
   return {
-    async eligibilityFor({ organizationId, memberId }) {
+    async eligibilityFor({ organizationId, memberId, userId }) {
       if (deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED) return { eligible: false, reason: 'rpa_login_disabled' };
       let avail: boolean | 'unreadable';
       try { avail = await (deps.worker ?? WORKER_RUNTIME_NOT_WIRED).available(); } catch { avail = 'unreadable'; }
@@ -313,7 +321,7 @@ function playwrightEligibilityFromPorts(deps: EngineSelectionDeps): EngineEligib
       const store = deps.store ?? {};
       const sessions = deps.sessions ?? rpaTenantSessionEligibility({ table: store.table, rpaLoginDisabled: deps.rpaLoginDisabled });
       let s: Awaited<ReturnType<TenantSessionEligibility['forMember']>>;
-      try { s = await sessions.forMember({ organizationId, memberId }); } catch { s = { eligible: false, reason: 'unreadable' }; }
+      try { s = await sessions.forMember({ organizationId, memberId, userId }); } catch { s = { eligible: false, reason: 'unreadable' }; }
       if (s && s.eligible === true) return { eligible: true };
       return { eligible: false, reason: `session_${s && 'reason' in s ? s.reason : 'unreadable'}` };
     },
@@ -333,7 +341,9 @@ export async function evaluateEngineEligibility(
   const why: string[] = [];
   const ask = async (read: EngineEligibilityRead) => {
     try {
-      const r = await read.eligibilityFor({ organizationId: ctx.organizationId, memberId: member, mode });
+      // P0-5: the run's user (the submitter whose binding resolved `member`) - engines execute only that user's session
+      const userId = typeof ctx.initiatedBy === 'string' && ctx.initiatedBy ? ctx.initiatedBy : null;
+      const r = await read.eligibilityFor({ organizationId: ctx.organizationId, memberId: member, userId, mode });
       return r && r.eligible === true ? { eligible: true as const } : { eligible: false as const, reason: (r as { reason?: string } | null)?.reason ?? 'unreadable' };
     } catch { return { eligible: false as const, reason: 'unreadable' }; }
   };
@@ -403,7 +413,8 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
   // 1. shape (nothing read)
   const bad = shapeRefusal(req);
   if (bad) return refuse(bad);
-  const parsed = parseSalesNavUrl(req.url);
+  // owner 2026-12-04: a SUBMITTED link carries only known parameters (the shared client/server parser)
+  const parsed = parseSubmittedSalesNavUrl(req.url);
   if ('refused' in parsed) return refuse(`url_${parsed.refused}`);
   if (!req.organizationId || typeof req.actingUserId !== 'string' || !req.actingUserId) return refuse('member_unresolved');
   const ctx: SalesNavCallerContext = { organizationId: req.organizationId, initiatedBy: req.actingUserId };
@@ -452,9 +463,11 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
   }
 
   // 5. the gates, per engine, BEFORE any run exists (route gate + TPIG: THE execution governance)
+  //    G C-1: the account gate evaluates the member this submission resolved
+  const govCtx = { ...ctx, runMemberId: member } as SalesNavCallerContext;
   const gates = {
-    extension: asGateDecision(await evaluateExecutionGovernance(ctx, 'extension', deps)),
-    rpa: asGateDecision(await evaluateExecutionGovernance(ctx, 'rpa', deps)),
+    extension: asGateDecision(await evaluateExecutionGovernance(govCtx, 'extension', deps)),
+    rpa: asGateDecision(await evaluateExecutionGovernance(govCtx, 'rpa', deps)),
   };
   if (!gates.extension.allowed && !gates.rpa.allowed) {
     return refuse('gate_closed', { extension: gates.extension.reason, rpa: gates.rpa.reason });
@@ -509,8 +522,12 @@ async function submitInner(req: ExtractionSubmission, deps: EngineSelectionDeps)
     const ent = await entitlementRefusal(ctx.organizationId, theRun.id, deps);
     if (ent) return refuse(ent);
   }
-  // 8. choose under the request's execution policy, and record it on the run
-  const choice = await evaluateEngineEligibility(ctx, member, gates, deps, policy.mode);
+  // 8. choose under the request's execution policy, and record it on the run. P0-5: eligibility is evaluated for the
+  //    RUN'S user (theRun.initiated_by), never the submitter's: an adopted run (same-list reuse, idempotency key,
+  //    concurrent winner) may belong to another user of the same member, and that user's session must not be chosen.
+  //    A run with no recorded user evaluates with userId null -> run_user_unknown (fails closed).
+  const runOwner = typeof theRun.initiated_by === 'string' && theRun.initiated_by ? theRun.initiated_by : null;
+  const choice = await evaluateEngineEligibility({ ...ctx, initiatedBy: runOwner }, member, gates, deps, policy.mode);
   return recordSelection(ctx, theRun, choice, idempotent, store);
 }
 
@@ -533,7 +550,7 @@ export async function resumeExtraction(
   if (run === 'unreadable') return { resumed: false, reason: 'store_unreadable' };
   if (!run) return { resumed: false, reason: 'run_not_found' };
   if (run.active_route !== 'extension' && run.active_route !== 'rpa') return { resumed: false, reason: 'gate_closed', gate: 'not_browser_run' };
-  const gov = await evaluateExecutionGovernance(ctx, run.active_route, deps);
+  const gov = await evaluateExecutionGovernance({ ...ctx, runMemberId: run.member_id } as SalesNavCallerContext, run.active_route, deps);
   if (gov.decision === 'unreadable') return { resumed: false, reason: 'governance_unreadable', gate: gov.reason };
   if (gov.decision !== 'open') return { resumed: false, reason: 'gate_closed', gate: gov.reason };
   const ent = await entitlementRefusal(ctx.organizationId, run.id, deps);

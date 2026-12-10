@@ -42,6 +42,8 @@ jest.mock('../../services/execution/suppressionService', () => ({
   releaseSuppression: (...a: unknown[]) => (sinks.releaseSuppression as any)(...a),
   addSuppression: (...a: unknown[]) => (sinks.addSuppression as any)(...a),
   isSuppressed: (...a: unknown[]) => (sinks.isSuppressed as any)(...a),
+  normalizeSuppressionChannel: jest.requireActual('../../services/execution/suppressionService').normalizeSuppressionChannel,
+  WRITABLE_SUPPRESSION_CHANNELS: jest.requireActual('../../services/execution/suppressionService').WRITABLE_SUPPRESSION_CHANNELS,
 }));
 jest.mock('../../services/execution/executionControlService', () => ({
   setControl: (...a: unknown[]) => (sinks.setControl as any)(...a),

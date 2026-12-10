@@ -5,6 +5,7 @@ import useSWR from 'swr';
 import { useCompanyContext } from '../components/CompanyContext';
 import Header from '../components/Header';
 import { apiFetch } from '../lib/apiFetch';
+import { EngagementSettingsCardLink } from '../components/engagement/settings/EngagementSettingsCardLink';
 import { emitSetupChanged } from '../lib/setup/setupEvents';
 import {
   CheckCircle2,
@@ -745,6 +746,7 @@ export function useSocialPlatforms() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <EngagementSettingsCardLink platformKey={p.platform_key} label={p.platform_label} />
             {/* Content type config button */}
             <button
               onClick={() => toggleExpandContentTypes(p.platform_key)}
@@ -964,6 +966,7 @@ export function useSocialPlatforms() {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {!archived ? <EngagementSettingsCardLink platformKey={p.platform_key} label={p.platform_label} /> : null}
           {archived ? (
             <button
               onClick={() => restoreCommunity(p.platform_key)}

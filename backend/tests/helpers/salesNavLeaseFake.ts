@@ -165,6 +165,18 @@ export function leaseRpc(db: { t: Record<string, Row[]> }, inner: Rpc | null, cl
     calls.push(fn);
     const f = fns[fn];
     if (f) return f(args);
+    if (inner && fn === 'salesnav_allowance_status') {
+      // G C-1: /pages re-reads 050 salesnav_allowance_status (suspension / entitlement / seat) before importing. A quota
+      // stub that answers status itself is used as is; a generic RESERVE stub ({ granted, remaining, refusal? }) is
+      // asked as it always was and its answer is read as the status the database would give: its refusal word (never
+      // 'exhausted', which is the reserve's own word) and no limit (the read was already reserved at /next). An error
+      // or an empty answer stays an error (unreadable -> 503).
+      const r = await inner(fn, args);
+      const row = Array.isArray(r?.data) ? (r.data as Row[])[0] : undefined;
+      if (!row || r.error || Number.isInteger(row.member_allowance)) return r;
+      const refusal = typeof row.refusal === 'string' && row.refusal !== 'exhausted' ? row.refusal : null;
+      return { data: [{ eligibility: 'verified', member_allowance: 200, member_consumed: 0, company_allowance: 200, company_consumed: 0, refusal }], error: null, status: 200 };
+    }
     if (inner) return inner(fn, args);
     return { data: null, error: { message: `no fake for ${fn}` }, status: 404 };
   }) as Rpc & { calls: string[] };

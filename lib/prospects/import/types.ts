@@ -19,6 +19,7 @@
  */
 
 import type { LeadProjectionResult } from '@/lib/leadIntelligence/projectionResult';
+import type { AiMappingStatus } from '@/shared/leadMapping/aiMappingStatus';
 
 /* ── mapping proposal (from /api/lead-ingestion/mapping-proposal) ──────────*/
 
@@ -36,6 +37,7 @@ export type AmbiguityReason =
   | 'competing_source_fields'
   | 'composite_field'
   | 'identity_critical'
+  | 'contact_restriction'
   | 'schema_drift';
 
 export interface AmbiguityOptionView {
@@ -132,6 +134,11 @@ export interface MappingProposalResponse {
    * AI-assisted mapping when this is false.
    */
   aiAssisted: boolean;
+  /**
+   * CSV GA §4 / G-2 F-2: WHY AI did or did not assist (shared/leadMapping/aiMappingStatus.ts). The server derives
+   * `aiAssisted` from it. Optional for older servers; the wizard words it in ONE place (aiMappingNotice).
+   */
+  aiStatus?: AiMappingStatus;
 }
 
 /* ── ingestion outcome (from /api/lead-ingestion/csv) ──────────────────────*/
@@ -145,7 +152,13 @@ export type IngestionRejection =
   | 'duplicate_detection_failed'
   | 'account_resolution_failed'
   | 'prospect_resolution_failed'
-  | 'ingestion_disabled';
+  | 'ingestion_disabled'
+  /** G-2: the row carried an opt-out that could not be recorded; nothing was imported. */
+  | 'suppression_write_failed'
+  /** Operator evidence contradicted the person it would attach to; nothing was written. */
+  | 'identity_conflict'
+  /** The record's ingestion threw; reported by name and the batch continued. */
+  | 'unexpected_failure';
 
 export interface ImportOutcome {
   externalId: string | null;
@@ -169,6 +182,16 @@ export interface ImportOutcome {
   duplicatesAlreadyOpen?: number;
   rejection?: IngestionRejection;
   error?: string;
+  /** G-2: suppressions this row's opt-out values recorded (a count only). */
+  suppressionsRecorded?: number;
+  /** G-2: opt-outs already in force and left untouched (a count only). */
+  suppressionsPreserved?: number;
+  /**
+   * CLIENT-ONLY, never from the server: this record was sent but its answer was
+   * lost (network failure, 5xx, stopped in flight, or a short outcome list), so
+   * whether it landed is unknown. Retrying is safe and idempotent.
+   */
+  outcomeUnknown?: true;
 }
 
 /** Plain-language labels for the contract's rejection reasons. */
@@ -182,4 +205,7 @@ export const REJECTION_LABELS: Readonly<Record<string, string>> = {
   account_resolution_failed: 'The employer could not be resolved.',
   prospect_resolution_failed: 'The prospect record could not be resolved.',
   ingestion_disabled: 'Importing was switched off while this import was running.',
+  suppression_write_failed: 'This row is marked do-not-contact, and that could not be recorded, so the row was not imported.',
+  identity_conflict: 'This row would have been attached to a person its own details contradict, so nothing was written. Check its email, phone and reference.',
+  unexpected_failure: 'Something went wrong on our side while importing this row; it was not imported. Retrying is safe.',
 };

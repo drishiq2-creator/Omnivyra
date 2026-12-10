@@ -59,12 +59,14 @@ const deps = () => {
   expect(startSalesNavDispatch()).not.toBeNull();
   return created.deps;
 };
-const openFor = (urlKind = 'lead_list', memberId: string = MEMBER) => deps().readerSession.open({ organizationId: ORG, memberId, urlKind });
+const RUN_USER = 'user-d2';
+const openFor = (urlKind = 'lead_list', memberId: string = MEMBER, userId: string | null = RUN_USER) =>
+  deps().readerSession.open({ organizationId: ORG, memberId, urlKind, userId });
 
 beforeEach(() => {
   jest.spyOn(console, 'info').mockImplementation(() => undefined);
   for (const m of [gov, ent, openE, restore, wipe]) m.mockClear();
-  restore.mockResolvedValue({ ok: true, state: STATE, keyId: 'k1', version: VERSION });
+  restore.mockResolvedValue({ ok: true, state: STATE, keyId: 'k1', version: VERSION, boundByUserId: RUN_USER });
   script.mockReturnValue('/* reader */');
 });
 
@@ -147,6 +149,27 @@ describe('W2 reader session: E\'s opener behind A\'s port', () => {
     restore.mockResolvedValueOnce(answer);
     expect(await openFor()).toEqual({ ok: false, code: failure });
     expect(openE).not.toHaveBeenCalled();
+  });
+
+  // P0-5 (review finding 2): the binder is checked on the row actually restored, not only at eligibility time
+  it.each([
+    ['another user rebound the member', 'user-OTHER'],
+    ['the binder is unknown', null],
+  ])('the restored login was bound by %s -> no_session; E is never opened, nothing wiped', async (_n, binder) => {
+    restore.mockResolvedValueOnce({ ok: true, state: STATE, keyId: 'k1', version: VERSION, boundByUserId: binder });
+    expect(await openFor()).toEqual({ ok: false, code: 'no_session' });
+    expect(openE).not.toHaveBeenCalled();
+    expect(wipe).not.toHaveBeenCalled();
+  });
+  it('a run with no user -> no_session before any restore', async () => {
+    expect(await openFor('lead_list', MEMBER, null)).toEqual({ ok: false, code: 'no_session' });
+    expect(await openFor('lead_list', MEMBER, '')).toEqual({ ok: false, code: 'no_session' });
+    expect(restore).not.toHaveBeenCalled();
+  });
+  it('CONTROL: the run owner own login (binder = run user) opens', async () => {
+    openE.mockResolvedValueOnce({ ok: true, readPage: jest.fn(), readerVersion: 'v', isAvailable: () => true, diagnostics: () => ({}), close: jest.fn(async () => undefined) });
+    expect(await openFor()).toMatchObject({ ok: true });
+    expect(openE).toHaveBeenCalledTimes(1);
   });
 
   it('an invalid member -> no_session and an unknown url kind -> reader_missing, before any restore', async () => {

@@ -6,12 +6,14 @@
  *      SALESNAV_<TRANSPORT>_LEGAL_CLEARED === 'true' (strict; anything else is OFF);
  *   2. the company's `salesnav_extraction` flag AND its `salesnav_transport_<transport>` flag (featureFlagService; no
  *      row = OFF), flipped per company by the owner;
- *   3. a LinkedIn-restriction acknowledgement for (company, transport) at the CURRENT text version (restrictionAck).
+ *   3. the LinkedIn-restriction notice is FINAL or counsel-APPROVED (restrictionAck.noticeIsFinal; CT ruling
+ *      2026-12-04: a placeholder / draft notice never passes, whatever was acknowledged) - reason notice_not_final;
+ *   4. an acknowledgement for (company, transport) at the CURRENT notice version (restrictionAck).
  * The order is fixed so the first closed condition names itself in `reason`.
  */
 import { evaluateFeatureFlag } from '../featureFlagService';
 import type { SalesNavCallerContext, SalesNavGateDecision, SalesNavTransport } from './contract';
-import { ackCoversCurrentText, readLatestSalesNavAck } from './restrictionAck';
+import { noticeIsFinal, readLatestSalesNavAck, SALESNAV_RESTRICTION_ACK } from './restrictionAck';
 
 export const SALESNAV_EXTRACTION_FLAG = 'salesnav_extraction';
 export const salesNavTransportFlag = (t: SalesNavTransport): string => `salesnav_transport_${t}`;
@@ -42,6 +44,8 @@ export interface SalesNavGateDeps {
   readonly env?: Record<string, string | undefined>;
   readonly evaluate?: typeof evaluateFeatureFlag;
   readonly readAck?: typeof readLatestSalesNavAck;
+  /** Tests only: the notice in force (default: restrictionAck.SALESNAV_RESTRICTION_ACK, the repo's text). */
+  readonly notice?: { readonly version: string; readonly status: string };
 }
 
 export async function salesNavRouteGate(
@@ -59,8 +63,12 @@ export async function salesNavRouteGate(
     }
   }
 
+  // CT ruling (integration 2026-12-04, SAFETY): the notice's STATUS first - a placeholder / draft notice can never be
+  // relied on, whatever version was acknowledged (the client's onboarding step 4 says the same). Then the version.
+  const notice = deps.notice ?? SALESNAV_RESTRICTION_ACK;
+  if (!noticeIsFinal(notice.status)) return { allowed: false, reason: 'notice_not_final' };
   const latest = await (deps.readAck ?? readLatestSalesNavAck)(ctx.organizationId, transport);
   if (latest === 'unreadable') return { allowed: false, reason: 'ack_unreadable' };
-  if (!ackCoversCurrentText(latest)) return { allowed: false, reason: latest ? 'ack_text_changed' : 'ack_missing' };
+  if (!latest || latest.consent_version !== notice.version) return { allowed: false, reason: latest ? 'ack_text_changed' : 'ack_missing' };
   return { allowed: true, reason: 'cleared' };
 }

@@ -8,6 +8,10 @@ import { randomUUID } from 'crypto';
 
 export type Row = Record<string, unknown>;
 
+const APPEND_ONLY = new Set(['consent_records', 'integration_agreement_documents']);
+const CONSENT_MUTABLE = new Set(['revoked_at', 'revoked_by']);
+const DOCUMENT_RENDER_FIELDS = new Set(['storage_bucket', 'storage_path', 'document_sha256', 'rendered_at']);
+
 export class FakeTpigDb {
   tables: Record<string, Row[]> = {
     user_company_roles: [], consent_records: [], integration_agreement_documents: [], integration_agreement_requests: [],
@@ -20,7 +24,7 @@ export class FakeTpigDb {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const db = this;
     const filters: Array<[string, string, unknown]> = [];
-    let op: 'select' | 'insert' | 'update' = 'select';
+    let op: 'select' | 'insert' | 'update' | 'delete' = 'select';
     let payload: Row | null = null;
     let order: { col: string; asc: boolean } | null = null;
     let limit = Infinity;
@@ -35,8 +39,27 @@ export class FakeTpigDb {
         t.push(row);
         return { data: [row], error: null, status: 201 };
       }
+      // Round 32 F6: the real append-only triggers (consent_records: only revoked_at/revoked_by may change, once;
+      // integration_agreement_documents: only the one-way render reference; DELETE always raises). A refused statement
+      // changes NOTHING (the trigger aborts the whole statement).
+      if (op === 'delete') {
+        if (APPEND_ONLY.has(name)) return { data: null, error: { code: 'P0001', message: `${name} is append-only` }, status: 400 };
+        const keep = t.filter((r) => !match(r));
+        const gone = t.length - keep.length;
+        db.tables[name] = keep;
+        return { data: Array.from({ length: gone }, () => ({})), error: null, status: 200 };
+      }
       if (op === 'update') {
         const hit = t.filter(match);
+        const keys = Object.keys(payload ?? {});
+        if (name === 'consent_records'
+          && (keys.some((k) => !CONSENT_MUTABLE.has(k)) || hit.some((r) => r.revoked_at != null))) {
+          return { data: null, error: { code: 'P0001', message: 'consent_records is append-only' }, status: 400 };
+        }
+        if (name === 'integration_agreement_documents'
+          && (keys.some((k) => !DOCUMENT_RENDER_FIELDS.has(k)) || hit.some((r) => r.storage_path != null))) {
+          return { data: null, error: { code: 'P0001', message: 'integration_agreement_documents is append-only' }, status: 400 };
+        }
         for (const r of hit) Object.assign(r, payload);
         return { data: hit.map((r) => ({ ...r })), error: null, status: 200 };
       }
@@ -57,6 +80,7 @@ export class FakeTpigDb {
       limit: (n: number) => { limit = n; return b; },
       insert: (p: Row) => { op = 'insert'; payload = p; return b; },
       update: (p: Row) => { op = 'update'; payload = p; return b; },
+      delete: () => { op = 'delete'; return b; },
       then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => {
         try { return Promise.resolve(run()).then(resolve, reject); } catch (e) { return reject ? reject(e) : Promise.reject(e); }
       },

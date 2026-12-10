@@ -21,6 +21,7 @@ jest.mock('../../db/writeOwner', () => ({
     const eqs: Array<[string, unknown]> = [];
     const ins: Array<[string, unknown[]]> = [];
     const iss: Array<[string, unknown]> = [];
+    const likes: Array<[string, RegExp]> = [];
     const rows = (): Row[] => (db.tables[table] ??= []);
     const run = async () => {
       await Promise.resolve();
@@ -29,7 +30,8 @@ jest.mock('../../db/writeOwner', () => ({
       const matched = rows().filter((r) =>
         eqs.every(([c, v]) => r[c] === v)
         && ins.every(([c, vs]) => vs.includes(r[c] as never))
-        && iss.every(([c, v]) => (r[c] ?? null) === v));
+        && iss.every(([c, v]) => (r[c] ?? null) === v)
+        && likes.every(([c, re]) => re.test(String(r[c] ?? ''))));
       return { data: matched, error: null };
     };
     const api: Record<string, unknown> = {
@@ -37,6 +39,8 @@ jest.mock('../../db/writeOwner', () => ({
       eq: (c: string, v: unknown) => { eqs.push([c, v]); db.filters.push({ table, column: c, value: v }); return api; },
       in: (c: string, v: unknown[]) => { ins.push([c, v]); db.filters.push({ table, column: c, value: v }); return api; },
       is: (c: string, v: unknown) => { iss.push([c, v]); return api; },
+      // CT/G (2026-12-06): a phone target is read by a SQL LIKE pattern ('%' = any run).
+      like: (c: string, v: unknown) => { likes.push([c, new RegExp('^' + String(v).split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, (m) => '\\' + m)).join('.*') + '$')]); db.filters.push({ table, column: c, value: v }); return api; },
       or: () => api,
       order: () => api,
       limit: () => api,

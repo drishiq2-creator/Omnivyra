@@ -7,6 +7,8 @@
  *   governance   tpigSalesNavGovernance()        TPIG's composer over its central decision (governanceTpig.ts). While
  *                                                TPIG_ENFORCEMENT_MODE is 'off' (its default) the decision is null and
  *                                                every engine is CLOSED ('tpig_agreement:not_evaluated').
+ *                ROUND 32: composed with the ACCOUNT gate (executionGovernance.salesNavProductionGovernance):
+ *                membership now, the user's own bound member, Sales Navigator subscription ('unverified' = closed).
  *   availability D's read, one answer per engine (contracts/SESSION-AVAILABILITY.md; register D -> B, B #2):
  *                  extension  sessionAvailability.eligibilityFor   heartbeat online for the mode, product 'salesnav',
  *                                                (unattended) token not expiring, bound to exactly this member,
@@ -30,7 +32,7 @@ import {
   eligibilityFor, playwrightEligibilityFor, type SessionAvailabilityDeps,
 } from '../sessionAvailability/sessionAvailability';
 import { workerHealthRuntimeAvailability } from '../workerDispatch/workerRuntimeAvailability';
-import { tpigSalesNavGovernance } from './governanceTpig';
+import { salesNavProductionGovernance } from './executionGovernance';
 import type { EngineSelectionDeps, EntitlementPort, SalesNavAvailability } from './salesNavEngineSelection';
 
 const RUN_KEY_PREFIX = 'salesnav_run:';
@@ -56,7 +58,7 @@ export function controlTowerAvailability(deps: SessionAvailabilityDeps = {}): Sa
 export function controlTowerEngineDeps(): EngineSelectionDeps {
   const worker = workerHealthRuntimeAvailability();
   return {
-    governance: tpigSalesNavGovernance(),
+    governance: salesNavProductionGovernance(),
     sessions: RPA_TENANT_SESSION_ELIGIBILITY,
     worker,
     availability: controlTowerAvailability({ worker, sessions: RPA_TENANT_SESSION_ELIGIBILITY }),

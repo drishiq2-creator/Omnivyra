@@ -26,6 +26,7 @@
 
 import { supabase } from '../db/supabaseClient';
 import { executeAction } from './communityAiActionExecutor';
+import { classifyResultCertainty } from './communityAiPersistedStatus';
 import { listPlaybooks } from './playbooks/playbookService';
 import { recordReplyPerformance } from './responsePerformanceService';
 import { resolveOpportunityByReply } from './engagementOpportunityResolutionService';
@@ -242,6 +243,19 @@ export async function sendReply(
       // review N-2: a TRANSIENT unavailable (store unreadable) is "could not verify"; a DETERMINISTIC one is a safeguard refusal
       outcome: safeguardCode === OUTREACH_UNAVAILABLE_CODE && safeguardError?.deterministic !== true ? 'skipped_outcome_unknown' : 'skipped_recipient_safeguard',
       error: typeof safeguardError?.message === 'string' ? safeguardError.message : safeguardCode,
+    };
+  }
+  // G D6 C-14: a result the shared classifier does not call confirmed_not_sent (a PERSIST_FAILED after the send,
+  // skipped/OUTCOME_UNKNOWN, an accepted-but-unconfirmed sent_unverified) MAY already be delivered: never a plain
+  // 'failed_dispatch' (which reads as "safe to send again" on the next bulk run) and never counted as sent.
+  // The manual-simulation lane (recordManualSimulation: sent_unverified + response.simulated) sent NOTHING: it stays a
+  // plain failure (the P12 simulation defect), never "may have been delivered".
+  const simulated = Boolean(result.response && typeof result.response === 'object' && (result.response as { simulated?: unknown }).simulated === true);
+  if (!dispatched && !simulated && classifyResultCertainty(result) !== 'confirmed_not_sent') {
+    return {
+      ok: false,
+      outcome: 'skipped_outcome_unknown',
+      error: 'This reply may already have been delivered (its result could not be confirmed); check the platform before resending',
     };
   }
   if (!dispatched) {

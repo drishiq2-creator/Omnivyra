@@ -68,7 +68,14 @@ import { normalizePlatform } from '../constants/platforms';
 import { ownedDbTable } from '../db/writeOwner';
 import { isAuthorSelf } from '../../lib/engagement/messageRoles';
 
-export const CONTACTING_ACTION_TYPES: ReadonlySet<string> = new Set(['dm', 'reply', 'follow']);
+// DNC S1 / C-F: the browser DM chain steps SEND a message too - `start_new_dm` opens AND sends, `continue_thread`
+// types and submits (communityAiActionExecutorContracts: `autoSubmit: true`). Both are judged like a `dm`.
+// `open_thread` only navigates and stays non-contacting.
+export const CONTACTING_ACTION_TYPES: ReadonlySet<string> = new Set(['dm', 'reply', 'follow', 'continue_thread', 'start_new_dm']);
+
+/** The DM chain steps resolve the person exactly as a `dm` does. */
+const DM_CHAIN_STEPS: ReadonlySet<string> = new Set(['continue_thread', 'start_new_dm']);
+const identityKind = (actionType: string): string => (DM_CHAIN_STEPS.has(actionType) ? 'dm' : actionType);
 
 const METADATA_RECIPIENT_KEYS = ['dm_thread_url', 'dm_thread_id'] as const;
 
@@ -437,7 +444,7 @@ export async function checkCommunityActionContactGovernance(
   }
 
   // Round 26 (S-1/S-2): the PERSON reached must be known and is checked FIRST.
-  const actionType = String(input.action_type).trim().toLowerCase();
+  const actionType = identityKind(String(input.action_type).trim().toLowerCase());
   const md = input.metadata && typeof input.metadata === 'object' ? (input.metadata as Record<string, unknown>) : null;
   let person = personIdentifiers(actionType, md, input.target_id);
   if (person.length === 0) {

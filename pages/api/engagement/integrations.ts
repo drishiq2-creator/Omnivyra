@@ -22,17 +22,23 @@ import {
   getPlatformsWithTokensForOrg,
 } from '../../../backend/services/platformTokenService';
 
-/** Normalise and expand derived platforms (Meta -> its family; Instagram -> Threads), de-duplicated and sorted. */
+/**
+ * Normalise and expand derived platforms (Meta -> its family), de-duplicated and sorted.
+ *
+ * UAT-06 (owner 2026-12-03): Threads is NEVER derived from Instagram (or Meta). A company has Threads only when a
+ * social_accounts row with platform 'threads' exists - metaDerivedAccountsService writes one only when Graph returns a
+ * threads_account for the Instagram account - and that row reaches this list on its own. Before, every Instagram
+ * connection added a Threads tab although no Threads account was ever connected.
+ */
 function expandPlatforms(raw: string[]): string[] {
   return Array.from(
     new Set(
       raw
         .flatMap((platform) => {
           const normalized = normalizePlatform(platform);
-          if (normalized === 'meta') return ['facebook', 'instagram', 'threads', 'whatsapp'];
+          if (normalized === 'meta') return ['facebook', 'instagram', 'whatsapp'];
           return normalized ? [normalized] : [];
         })
-        .flatMap((platform) => platform === 'instagram' ? ['instagram', 'threads'] : [platform])
         .filter(Boolean)
     )
   ).sort();

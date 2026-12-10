@@ -102,6 +102,10 @@ async function mockRpc(fn: string, args: Record<string, any>) {
   return { data: null, error: null };
 }
 
+// Server-side revocation (a separate, explicit act) is exercised in extensionSessionRevocation.test.ts; this suite is
+// about MEMBERSHIP, so nothing is revoked here.
+jest.mock('../../services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
+jest.mock('@/backend/services/extensionSessionRevocation', () => ({ checkExtensionSessionRevocation: async () => 'active', supabaseRevocationPorts: () => ({}) }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => mockFrom(t), rpc: (f: string, a: any) => mockRpc(f, a) } }));
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
 // Browser ingestion is suspended in production (R-3, refused before auth). Lifted HERE so the ingest routes' auth
@@ -329,7 +333,7 @@ describe('F(2)/(3): pairing while suspended, and after reactivation', () => {
     expect((await redeem(early.body.data.claim_code)).statusCode).toBe(200); // the refused code was not consumed
   });
 
-  it('reactivated: a NEW pairing works, and the OLD (unexpired) session works again (decision: no revocation list)', async () => {
+  it('reactivated: a NEW pairing works, and the OLD (unexpired) session works again - suspension is not a revocation (an explicit revoke is: extensionSessionRevocation.test.ts)', async () => {
     const old = await pair();
     mockDb.companies.set(ORG, 'suspended');
     expect((await ROUTES[0][1](old)).statusCode).toBe(403);
@@ -531,7 +535,7 @@ describe('S-1: an outcome report for work already handed out is recorded after t
     const MEMBER_ID = 'ACwAAA1';
     const run = (over: Row = {}): Row => ({
       id: 'r1', organization_id: ORG, transport: 'extension', member_id: MEMBER_ID, status: 'running', active_route: 'extension',
-      next_page_index: 1, pending_page_index: null, pending_granted: null,
+      next_page_index: 1, pending_page_index: null, pending_granted: null, initiated_by: MEMBER,   // P0-5: the run's user (073)
       // 20270315000020's column default: a run no lease was ever taken on (a LEGACY run - review 2 S4-1). The engine
       // writes on a legacy run name lease_generation = 0, so a fixture row must carry the schema's default like the table.
       lease_generation: 0, lease_owner: null, lease_expires_at: null, uncertain_page_index: null, ...over,

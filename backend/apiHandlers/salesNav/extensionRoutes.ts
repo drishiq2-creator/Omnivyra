@@ -4,7 +4,10 @@
  *
  *   POST /api/salesnav/bind                 { memberId }   the extension ATTESTS the logged-in member (b3: path 2)
  *   POST /api/salesnav/runs/open            {}             the user's open run, or { run: null }
- *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run }
+ *   POST /api/salesnav/status               {}             { enabled, bound, remaining_today, cap, run,
+ *                                                            member_remaining_today, company_remaining_today, company_cap,
+ *                                                            run_unreadable?: true (only when a run read failed),
+ *                                                            allowance_refusal?: string (only when the allowance is 0 for a reason) }
  *   POST /api/salesnav/runs/:id/next        { attestedMemberId }   the SERVER decides; the 'read' answer is SIGNED
  *   POST /api/salesnav/runs/:id/pages       { pageIndex, finalUrl, outcome, ... leads, reader_version, attestedMemberId }
  *   POST /api/salesnav/runs/:id/pause       { status: 'auth_expired', code, pageDisposition? }
@@ -38,7 +41,7 @@ import {
 } from '../../services/extensionVersionPolicy';
 import type { ingestLeadBatch } from '../../services/leadIngestion/orchestrator';
 import type { ScreenFn } from '../../services/prospectImportReview/screen';
-import { resolveDailyCap } from '../../services/salesNav/contract';
+import type { SalesNavCallerContext } from '../../services/salesNav/contract';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import {
   decideNextPage, isLeaseManaged, reportClose, reportPause, submitPage,
@@ -50,7 +53,7 @@ import {
 } from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { evaluateExecutionGovernance, type SalesNavGovernance } from '../../services/automationControlPlane/executionGovernance';
-import { consumedToday, findOpenRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { allowanceStatusToday, findOpenRun, findRecentlyClosedRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
 import {
   evaluateExtensionProviderEvidence, extensionAttestationRequired,
@@ -151,26 +154,41 @@ async function reportOnlyOwnsRun(
 }
 
 /**
+ * P0-5: the run's OWN user. The session's user must be the user who owns the run (073 initiated_by); a run with no
+ * recorded user is owned by nobody (fail closed). Never "another user bound to the same member".
+ */
+function sessionUserOwnsRun(a: NonNullable<Awaited<ReturnType<typeof authed>>>, run: { initiated_by?: string | null }): 'owned' | 'other_user' | 'owner_unknown' {
+  const owner = typeof run.initiated_by === 'string' && run.initiated_by ? run.initiated_by : null;
+  if (!owner) return 'owner_unknown';
+  return typeof a.s.userId === 'string' && a.s.userId && a.s.userId === owner ? 'owned' : 'other_user';
+}
+
+/**
  * Review 2 S4-3: the lease of a run is taken, kept or given back ONLY by a session whose user has bound the run's OWN
  * LinkedIn member (the same rule reportOnlyOwnsRun applies to a report-only session, here for EVERY session): user B
- * of the same company, with another (or no) member bound, can neither claim nor renew user A's run. A second user
- * bound to the SAME member is the same member owner, which is also what the Control Plane's extension eligibility
- * accepts (salesNavEngineSelection.ts: any live session whose user is bound to the run's member). A missing run is
- * left to the lease function's own 404.
+ * of the same company, with another (or no) member bound, can neither claim nor renew user A's run.
+ * P0-5: AND the session's user must be the run's own user - a second user bound to the SAME member is refused
+ * (run_not_owned_by_session_user; a run with no recorded user: run_owner_unknown), matching the Control Plane's
+ * extension eligibility (only the run user's own live session). A missing run is left to the lease function's own 404.
  */
 async function sessionMemberOwnsRun(
   a: NonNullable<Awaited<ReturnType<typeof authed>>>, runId: string, res: NextApiResponse, deps: SalesNavExtensionDeps,
-): Promise<boolean> {
+): Promise<{ runMemberId: string | null } | null> {
   const run = await loadRun(a.ctx.organizationId, runId, a.store);
-  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
-  if (!run) return true;
+  if (run === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return null; }
+  if (!run) return { runMemberId: null };
   const member = await (deps.binding ?? activeExtensionBinding).memberFor(a.ctx.organizationId, a.s.userId, a.store);
-  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
+  if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return null; }
   if (!member || run.member_id !== member) {
     res.status(403).json({ error: 'LEASE_REFUSED', outcome: 'run_not_owned_by_session_member' });
-    return false;
+    return null;
   }
-  return true;
+  const user = sessionUserOwnsRun(a, run);
+  if (user !== 'owned') {
+    res.status(403).json({ error: 'LEASE_REFUSED', outcome: user === 'owner_unknown' ? 'run_owner_unknown' : 'run_not_owned_by_session_user' });
+    return null;
+  }
+  return { runMemberId: run.member_id };
 }
 
 /**
@@ -179,6 +197,7 @@ async function sessionMemberOwnsRun(
  * Before this, user B of the same company could /next, /pages, /pause or /close user A's legacy run by its id. A
  * lease-managed run is bound already: its lease was claimed through sessionMemberOwnsRun and every engine call is
  * fenced to that claimant. A missing run id / run is left to the handler's own 400 / 404.
+ * P0-5: and only by the run's OWN user (same rule as the lease): another user bound to the same member is refused.
  */
 async function legacyRunOwnedBySession(
   a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps,
@@ -192,6 +211,11 @@ async function legacyRunOwnedBySession(
   if (member === 'unreadable') { res.status(503).json({ error: 'STORE_UNREADABLE' }); return false; }
   if (!member || run.member_id !== member) {
     res.status(403).json({ error: 'RUN_NOT_OWNED_BY_SESSION_MEMBER' });
+    return false;
+  }
+  const user = sessionUserOwnsRun(a, run);
+  if (user !== 'owned') {
+    res.status(403).json({ error: user === 'owner_unknown' ? 'RUN_OWNER_UNKNOWN' : 'RUN_NOT_OWNED_BY_SESSION_USER' });
     return false;
   }
   return true;
@@ -287,20 +311,52 @@ export async function statusHandler(req: NextApiRequest, res: NextApiResponse, d
   if (!a) return;
   const gate = await (deps.gate ?? salesNavRouteGate)(a.ctx, 'extension');
   const member = await a.store.memberFor!(a.ctx.organizationId, a.s.userId, 'extension');
-  const cap = resolveDailyCap(undefined);
-  let remaining: number | null = null;
+  // Package G (20270316000050): the allowance comes from the database's own computation (salesnav_allowance_status).
+  // FIELD NAMES UNCHANGED (the RC6.1 popup reads them); meanings: cap = THIS account's daily allowance (0 when not
+  // eligible / suspended; was the fixed 150), member_remaining_today = cap - today's count, company_cap = the company's
+  // AGGREGATE allowance (sum of eligible allocations, capped by the entitlement; was the 300/600 ceiling),
+  // company_remaining_today = company_cap - the company's count, remaining_today = the STRICTEST. Unreadable -> every
+  // allowance figure null (never a default, never a full cap). ADDITIVE: allowance_refusal only when the database says
+  // why the account gets 0 (not_eligible | eligibility_expired | account_suspended | company_suspended | not_owner).
+  let cap: number | null = null;
+  let memberRemaining: number | null = null;
+  let companyRemaining: number | null = null;
+  let companyCap: number | null = null;
+  let allowanceRefusal: string | null = null;
   let run: ReturnType<typeof toRunStatusView> | null = null;
+  // G delta3 R-1: a FAILED run read is not "no run". run stays null, and the ADDITIVE run_unreadable: true says so;
+  // the key is OMITTED on success, so a successful payload is exactly today's (old extensions ignore the key).
+  let runUnreadable = false;
   if (typeof member === 'string') {
-    const used = await consumedToday(member, a.store);
-    // unreadable -> null, NEVER shown as a full cap
-    remaining = used === 'unreadable' ? null : Math.max(0, cap - used);
+    const allowance = await allowanceStatusToday(a.ctx.organizationId, member, a.store);
+    if (allowance !== 'unreadable') {
+      cap = allowance.memberAllowance;
+      memberRemaining = Math.max(0, allowance.memberAllowance - allowance.memberConsumed);
+      companyCap = allowance.companyAllowance;
+      companyRemaining = Math.max(0, allowance.companyAllowance - allowance.companyConsumed);
+      allowanceRefusal = allowance.refusal;
+    }
     const open = await findOpenRun(a.ctx.organizationId, member, a.store);
-    if (open && open !== 'unreadable') run = toRunStatusView(open, a.now);
+    if (open === 'unreadable') runUnreadable = true;
+    else if (open) run = toRunStatusView(open, a.now);
+    // G delta2: no OPEN run (a confirmed null, never a failed read - that could hide an open run) -> the member's most
+    // recent run CLOSED within 24 h, in the same view, so a server close (refused/quota_unreadable) is shown. A failed
+    // read of it is run: null + run_unreadable: true, like a failed open-run read: no run is invented.
+    else {
+      const closed = await findRecentlyClosedRun(a.ctx.organizationId, member, a.store);
+      if (closed === 'unreadable') runUnreadable = true;
+      else if (closed) run = toRunStatusView(closed, a.now);
+    }
   }
+  // the STRICTEST limit is what can be read; either count unreadable -> null (never the other figure, never a full cap)
+  const remaining = memberRemaining === null || companyRemaining === null ? null : Math.min(memberRemaining, companyRemaining);
   return res.status(200).json({
     enabled: gate.allowed, gateReason: gate.reason,
     bound: member === 'unreadable' ? null : member !== null,
     remaining_today: remaining, cap, run,
+    member_remaining_today: memberRemaining, company_remaining_today: companyRemaining, company_cap: companyCap,
+    ...(runUnreadable ? { run_unreadable: true } : {}),
+    ...(allowanceRefusal ? { allowance_refusal: allowanceRefusal } : {}),
   });
 }
 
@@ -480,7 +536,8 @@ export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, de
   // a lease is the lease-managed protocol itself: claim / renew need the minimum build (release only stops work)
   if (action !== 'release' && !(await versionAllowsLeaseManaged(a, req, res, deps, true))) return;
   // S4-3: claim, renew AND release - only for a session whose user has bound the run's own member
-  if (!(await sessionMemberOwnsRun(a, runId, res, deps))) return;
+  const owns = await sessionMemberOwnsRun(a, runId, res, deps);
+  if (!owns) return;
   if (action === 'release') {
     if (!(await reportOnlyOwnsRun(a, req, res, deps))) return;
     if (typeof gen !== 'number') return res.status(400).json({ error: 'LEASE_GENERATION_REQUIRED' });
@@ -488,7 +545,10 @@ export async function leaseHandler(req: NextApiRequest, res: NextApiResponse, de
   }
   // Fifth review finding 1 (B): taking or keeping a lease is CONTINUING work - the route gate AND TPIG, before the
   // lease write. Closed -> 403 (no lease, no write); unreadable -> 503 (no write). Release is never governed.
-  const gov = await evaluateExecutionGovernance(a.ctx, 'extension', { gate: deps.gate, governance: deps.governance });
+  // G C-1: the account gate evaluates the RUN's member (its ownership by this user + its own eligibility)
+  const gov = await evaluateExecutionGovernance({ ...a.ctx, runMemberId: owns.runMemberId } as SalesNavCallerContext, 'extension', {
+    gate: deps.gate, governance: deps.governance, store: a.store, binding: deps.binding,
+  });
   if (gov.decision === 'unreadable') return res.status(503).json({ error: 'GOVERNANCE_UNREADABLE', reason: gov.reason });
   if (gov.decision !== 'open') return res.status(403).json({ error: 'GATE_CLOSED', reason: gov.reason });
   if (action === 'claim') return leaseAnswer(res, await claimRunLease(a.ctx, runId, { engine: 'extension', owner }, a.store));

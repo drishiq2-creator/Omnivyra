@@ -267,12 +267,17 @@ describe('§8 failure safety', () => {
     expect(outgoing('A')).toHaveLength(0);
   });
 
-  it('an unknown terminal status is treated as failure, not success', async () => {
+  // G D6 C-14: an unknown terminal status is NOT success (unchanged) and NOT a plain failure either: 'failed_dispatch'
+  // reads as "safe to send again", and the shared classifier calls an unrecognised status outcome_unknown. It is
+  // skipped_outcome_unknown now (expectation corrected, not weakened: sent stays 0; the definite failure above stays
+  // failed_dispatch).
+  it('an unknown terminal status is treated as outcome-unknown: not success, not a plain failure', async () => {
     seed('A'); actionable.add('A');
     executeActionMock.mockResolvedValueOnce({ ok: true, status: 'pending', response: {} } as never);
     const r = await bulkReplyThreads(ORG, ['A'], textFor, USER);
     expect(r.sent).toBe(0);
-    expect(r.outcomes.failed_dispatch).toBe(1);
+    expect(r.outcomes.failed_dispatch).toBe(0);
+    expect(r.outcomes.skipped_outcome_unknown).toBe(1);
   });
 });
 

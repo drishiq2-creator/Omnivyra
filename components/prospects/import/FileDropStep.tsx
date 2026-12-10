@@ -32,6 +32,8 @@ const ACCEPTED_EXTENSIONS = ['.csv', '.tsv', '.txt'];
 
 export interface ParsedFile {
   fileName: string;
+  /** Owner brief §9: the original file's size in bytes, for the persistent file summary. */
+  fileSize: number;
   parsed: CsvParseResult;
   samples: Record<string, string[]>;
 }
@@ -82,6 +84,7 @@ export default function FileDropStep({
 
         onParsed({
           fileName: file.name,
+          fileSize: typeof file.size === 'number' ? file.size : 0,
           parsed,
           // Computed once here and recomputed from retained rows on any
           // re-proposal — never re-read from the file.

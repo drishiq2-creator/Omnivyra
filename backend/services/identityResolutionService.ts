@@ -10,6 +10,16 @@ export type IdentityResolutionInput = {
   companyId: string;
   email?: string | null;
   phone?: string | null;
+  /**
+   * OTHER EXACT FORMS of the SAME input phone (owner phone feature, CT/G
+   * 2026-12-06). When an import combines a national number with a separate
+   * calling code, `phone` is the new E.164 form and this carries the digits as
+   * typed - the form a person imported before the change was stored under.
+   * Each is normalised and matched EXACTLY; there is no fuzzy or trailing-digit
+   * matching, because over-merging two people is unsafe. Never written: the
+   * stored phone is `phone`.
+   */
+  phoneAlternates?: ReadonlyArray<string | null | undefined> | null;
   externalKeys?: IdentityExternalKeys | null;
   /**
    * OPT-IN conflict refusal for OPERATOR-ASSERTED evidence (CSV rows, manual
@@ -129,6 +139,9 @@ function findIdentityConflict(
   incoming: { email: string | null; phone: string | null; fullName: string | null },
 ): IdentityConflictError | null {
   if (matchedBy === 'external_keys') {
+    // (A person stored under an alternate phone form is found by the PHONE
+    // stage first - findExistingPerson tries every exact form - so this branch
+    // never sees the two forms of one input as a contradiction.)
     const emailDiffers = Boolean(incoming.email && person.primary_email && incoming.email !== person.primary_email);
     const phoneDiffers = Boolean(incoming.phone && person.primary_phone && incoming.phone !== person.primary_phone);
     if (emailDiffers || phoneDiffers) {
@@ -288,14 +301,18 @@ async function findExistingPerson(
   email: string | null,
   phone: string | null,
   externalKeys: IdentityExternalKeys,
+  phoneAlternates: readonly string[] = [],
 ): Promise<{ person: UnifiedPersonRow | null; matchedBy: IdentityResolutionResult['matchedBy'] }> {
   if (email) {
     const person = await findPersonByEmail(companyId, email);
     if (person) return { person, matchedBy: 'email' };
   }
   if (phone) {
-    const person = await findPersonByPhone(companyId, phone);
-    if (person) return { person, matchedBy: 'phone' };
+    // The given form first, then each exact alternate form of the same input.
+    for (const form of [phone, ...phoneAlternates]) {
+      const person = await findPersonByPhone(companyId, form);
+      if (person) return { person, matchedBy: 'phone' };
+    }
   }
 
   // ── EXTERNAL STAGE ──────────────────────────────────────────────────────
@@ -467,13 +484,16 @@ export async function resolveUnifiedPerson(input: IdentityResolutionInput): Prom
 
   const email = normalizeEmail(input.email);
   const phone = normalizePhone(input.phone);
+  const phoneAlternates = phone
+    ? [...new Set((input.phoneAlternates ?? []).map((p) => normalizePhone(p)).filter((p): p is string => Boolean(p) && p !== phone))]
+    : [];
   const externalKeys = cleanExternalKeys(input.externalKeys);
 
   const guard = input.conflictGuard
     ? { email, phone, fullName: input.conflictGuard.fullName ?? null }
     : null;
 
-  const found = await findExistingPerson(input.companyId, email, phone, externalKeys);
+  const found = await findExistingPerson(input.companyId, email, phone, externalKeys, phoneAlternates);
   let person: UnifiedPersonRow | null = found.person;
   const matchedBy: IdentityResolutionResult['matchedBy'] = found.matchedBy;
 
@@ -523,7 +543,7 @@ export async function resolveUnifiedPerson(input: IdentityResolutionInput): Prom
     // collision is also 23505 and must remain a failure — see
     // isIdentityUniquenessConflict.
     if (isIdentityUniquenessConflict(error)) {
-      const raced = await findExistingPerson(input.companyId, email, phone, externalKeys);
+      const raced = await findExistingPerson(input.companyId, email, phone, externalKeys, phoneAlternates);
       if (raced.person) {
         const conflict = guard ? findIdentityConflict(raced.person, raced.matchedBy, guard) : null;
         if (conflict) throw conflict;

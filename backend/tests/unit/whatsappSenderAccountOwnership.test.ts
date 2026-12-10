@@ -41,11 +41,13 @@ const fetchCalls: string[] = [];
 function table(name: string) {
   const st = {
     op: 'select' as 'select' | 'update' | 'insert', patch: null as Row | null, eq: [] as Array<[string, unknown]>, ins: [] as Array<[string, unknown[]]>,
-    gts: [] as Array<[string, string]>, limit: null as number | null,
+    gts: [] as Array<[string, string]>, limit: null as number | null, neqs: [] as Array<[string, unknown]>,
   };
   const rows = (): Row[] => ((db as unknown as Record<string, Row[]>)[name] ?? []);
   const match = (r: Row) => st.eq.every(([c, v]) => r[c] === v) && st.ins.every(([c, vs]) => vs.includes(r[c]))
-    && st.gts.every(([c, v]) => String(r[c]) > v);
+    && st.gts.every(([c, v]) => String(r[c]) > v)
+    // G-S NO on b0fbc4dae: the code under test now issues LIKE (phone-shaped claim / held-marker reads) and NEQ; the double honours them.
+    && st.neqs.every(([c, v]) => r[c] !== v);
   const run = async (): Promise<{ data: unknown; error: unknown; count?: number }> => {
     if (db.failTable === name) return { data: null, error: { message: `${name} unreadable` } };
     if (st.op === 'insert') {
@@ -78,6 +80,7 @@ function table(name: string) {
     range: () => api,
     order: () => api,
     gt: (c: string, v: string) => { st.gts.push([c, v]); return api; },
+    neq: (c: string, v: unknown) => { st.neqs.push([c, v]); return api; },
     limit: (n: number) => { st.limit = n; return api; },
     single: first,
     maybeSingle: first,

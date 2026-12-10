@@ -118,10 +118,24 @@ describe('UAT-001 /api/engagement/integrations', () => {
     expect(res.body.reconnect_platforms).toEqual([]);
   });
 
-  test('a parked Instagram account expands to instagram + threads in reconnect_platforms', async () => {
+  // UAT-06 (owner 2026-12-03): Threads is never derived from Instagram - only a real 'threads' row lists it.
+  test('a parked Instagram account is reported as instagram only (no derived threads)', async () => {
     db.accounts = [account({ platform: 'instagram', is_active: false })];
     const res = await call();
-    expect(res.body.reconnect_platforms).toEqual(['instagram', 'threads']);
+    expect(res.body.reconnect_platforms).toEqual(['instagram']);
+  });
+
+  test('UAT-06: an active Instagram account alone lists NO threads; a Meta row lists no threads either', async () => {
+    db.accounts = [account({ platform: 'instagram' }), account({ platform: 'meta', platform_user_id: 'meta-1' })];
+    const res = await call();
+    expect(res.body.platforms).toEqual(expect.arrayContaining(['facebook', 'instagram']));
+    expect(res.body.platforms).not.toContain('threads');
+  });
+
+  test('UAT-06 CONTROL: a REAL Threads row (platform threads, as metaDerivedAccountsService writes it) is listed', async () => {
+    db.accounts = [account({ platform: 'instagram' }), account({ platform: 'threads', platform_user_id: 'th-1' })];
+    const res = await call();
+    expect(res.body.platforms).toEqual(['instagram', 'threads']);
   });
 
   test.each(['social_accounts', 'user_company_roles'])('a failed %s read answers 503, never 200 with an empty list', async (table) => {

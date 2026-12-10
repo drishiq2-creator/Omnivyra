@@ -63,6 +63,12 @@ export interface AuthErrorState {
 
 type UserContext = {
   userId: string;
+  /**
+   * Where userId came from (G F-1, 2026-12-05). 'server' = public.users.id from /api/company-profile?mode=list;
+   * 'auth_fallback' = the Supabase AUTH user id (auth.users.id, which can differ); 'legacy' = a display sentinel.
+   * Only a 'server' id may be compared with ids issued by the server (e.g. the extension's session user).
+   */
+  userIdSource?: 'server' | 'auth_fallback' | 'legacy';
   role: 'admin' | 'user';
   companyIds: string[];
   defaultCompanyId: string;
@@ -72,6 +78,32 @@ type CompanyOption = {
   company_id: string;
   name: string;
 };
+
+/** G F-1: the context's user id and where it came from. The VALUE is unchanged for every existing consumer. */
+export function resolveContextUserId(
+  listUserId: string | null | undefined,
+  authUserId: string | null | undefined,
+): { userId: string; userIdSource: 'server' | 'auth_fallback' } {
+  if (typeof listUserId === 'string' && listUserId) return { userId: listUserId, userIdSource: 'server' };
+  return { userId: authUserId ?? '', userIdSource: 'auth_fallback' };
+}
+
+/** G C-2: the list user, built from ONE source - its userId and userIdSource both come from resolveContextUserId. */
+export function buildListUserContext(i: {
+  listUserId: string | null | undefined;
+  authUserId: string | null | undefined;
+  firstRole: string;
+  companyIds: string[];
+}): UserContext {
+  const { firstRole, companyIds } = i;
+  return {
+    ...resolveContextUserId(i.listUserId, i.authUserId),
+    // company fields stay company-derived (authReadiness D. security invariant pins these two expressions)
+    role: firstRole === 'SUPER_ADMIN' || firstRole === 'COMPANY_ADMIN' ? 'admin' : 'user',
+    companyIds,
+    defaultCompanyId: companyIds[0] || '',
+  };
+}
 
 type PermissionAction =
   | 'CREATE_CAMPAIGN'
@@ -546,9 +578,11 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // from the critical path to "active with user details" on every login.
       let resolvedName = listData?.userName || '';
       let resolvedUserId = listData?.userId || '';
+      let authUserId: string | null = null;
       if (!resolvedName || !resolvedUserId) {
         try {
           const { data: { user } } = await getSupabaseBrowser().auth.getUser();
+          authUserId = user?.id ?? null;
           if (!resolvedUserId) resolvedUserId = user?.id ?? '';
           if (!resolvedName) {
             resolvedName = user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'User';
@@ -558,18 +592,14 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!resolvedName) resolvedName = 'User';
       setUserName(resolvedName);
 
-      const nextUser: UserContext = {
-        userId: resolvedUserId, // prefer DB id if returned by API
-        role: firstRole === 'SUPER_ADMIN' || firstRole === 'COMPANY_ADMIN' ? 'admin' : 'user',
-        companyIds,
-        defaultCompanyId: companyIds[0] || '',
-      };
+      // G C-2: one source for the id and its tag (the DB id when the list returned one, else the auth user id)
+      const nextUser: UserContext = buildListUserContext({ listUserId: listData?.userId, authUserId, firstRole, companyIds });
 
       setUser(nextUser);
       setCompanies(list);
       setRolesByCompany(rolesMap);
 
-      const stored = resolveStoredCompanyId(resolvedUserId);
+      const stored = resolveStoredCompanyId(nextUser.userId);
       // A7P-C16 — the server's active company, then the user's own stored
       // choice, then a SINGLE membership. What is deliberately absent is the
       // old `companyIds[0]` tail: with more than one membership that picked a
@@ -629,6 +659,7 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const isSuperAdmin = firstRole === 'SUPER_ADMIN';
       setUser({
         userId: isSuperAdmin ? 'legacy_super_admin' : 'content_architect',
+        userIdSource: 'legacy',
         role: 'admin',
         companyIds,
         defaultCompanyId: companyIds[0] || '',

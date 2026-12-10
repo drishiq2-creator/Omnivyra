@@ -256,7 +256,8 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
     }
 
     let s: Awaited<ReturnType<TenantSessionEligibility['forMember']>>;
-    try { s = await deps.sessions.forMember({ organizationId: c.organization_id, memberId: c.member_id }); } catch { s = { eligible: false, reason: 'unreadable' }; }
+    // P0-5: the run's OWN user - another user's stored login for the same member is never used.
+    try { s = await deps.sessions.forMember({ organizationId: c.organization_id, memberId: c.member_id, userId: c.initiated_by }); } catch { s = { eligible: false, reason: 'unreadable' }; }
     if (!s || s.eligible !== true) {
       const reason = s && 'reason' in s ? s.reason : 'unreadable';
       if (reason === 'no_session' || reason === 'session_invalid') {
@@ -267,7 +268,7 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
     }
 
     let o: Awaited<ReturnType<ReaderSessionPort['open']>>;
-    try { o = await readerSession.open({ organizationId: c.organization_id, memberId: c.member_id, urlKind: c.url_kind }); } catch { o = { ok: false, code: 'launch_failed' }; }
+    try { o = await readerSession.open({ organizationId: c.organization_id, memberId: c.member_id, urlKind: c.url_kind, userId: c.initiated_by ?? null }); } catch { o = { ok: false, code: 'launch_failed' }; }
     if (!o || o.ok !== true) {
       const code: ReaderSessionFailure = o && o.ok === false ? o.code : 'launch_failed';
       if (AUTH_SESSION_FAILURES.has(code)) {
@@ -292,7 +293,8 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
 
   const runOne = async (c: DispatchCandidate): Promise<void> => {
     const startedAt = now().toISOString();
-    const ctx: SalesNavCallerContext = { organizationId: c.organization_id, initiatedBy: c.initiated_by };
+    // G C-1: the RUN's member rides on the context, so the account gate evaluates THAT member (never a rebind's)
+    const ctx: SalesNavCallerContext & { readonly runMemberId: string } = { organizationId: c.organization_id, initiatedBy: c.initiated_by, runMemberId: c.member_id };
     const opened: { session: ReaderSession | null } = { session: null };
     let generation: number | null = null;
     let result: DriveResult;

@@ -32,6 +32,16 @@ export const SALESNAV_RESTRICTION_ACK = {
   textSha256: createHash('sha256').update(TEXT, 'utf8').digest('hex'),
 };
 
+/**
+ * CT ruling (integration 2026-12-04, SAFETY): the notice statuses that may be relied on - the SAME set as the client
+ * (onboarding step 4, NOTICE_FINAL). Exact strings: no case folding, no trimming. Anything else (placeholder, draft,
+ * counsel review) can never satisfy the server gate, whatever version was acknowledged.
+ */
+export const SALESNAV_NOTICE_FINAL_STATUSES: ReadonlySet<string> = new Set(['final', 'approved']);
+export function noticeIsFinal(status: unknown): boolean {
+  return typeof status === 'string' && SALESNAV_NOTICE_FINAL_STATUSES.has(status);
+}
+
 export interface AckRow {
   readonly consent_version: string;
   readonly granted_by: string | null;

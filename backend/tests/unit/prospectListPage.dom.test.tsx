@@ -13,7 +13,7 @@
  */
 
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { SWRConfig } from 'swr';
 
@@ -59,15 +59,19 @@ const result = (rows: unknown[]) => ({
 
 // URL-aware: the page also mounts the R3 import review panel, which reads its
 // own endpoint. It gets an empty review list unless a test says otherwise.
+let mockImportAvailability: { status: number; body: unknown } = { status: 200, body: { allowed: true, reason: 'enabled', message: '' } };
 const respond = (body: unknown) => mockApiFetch.mockImplementation(async (u: string) => (
   String(u).startsWith('/api/prospect-sources/review-items')
     ? { ok: true, json: async () => ({ items: [], queue: { pendingRows: 0, oldestCreatedAt: null } }) }
-    : { json: async () => body }
+    : String(u).startsWith('/api/lead-ingestion/csv')
+      ? { ok: mockImportAvailability.status === 200, status: mockImportAvailability.status, json: async () => mockImportAvailability.body }
+      : { json: async () => body }
 ));
 
 beforeEach(() => {
   mockApiFetch.mockReset();
   mockCompanyId = 'company-1';
+  mockImportAvailability = { status: 200, body: { allowed: true, reason: 'enabled', message: '' } };
 });
 
 describe('A — prospects render from the API response', () => {
@@ -133,6 +137,27 @@ describe('C — empty state', () => {
       render(withSwr(<ProspectListPage />));
       await waitFor(() => expect(screen.getByText('Import prospects from a file')).toBeInTheDocument());
       expect(screen.getByText('Import prospects from a file').closest('a')).toHaveAttribute('href', '/prospects/import');
+    } finally {
+      delete process.env.NEXT_PUBLIC_PROSPECT_IMPORT_ENABLED;
+    }
+  });
+
+  // CSV-client 5: the switch alone is not enough - the company must be allowed.
+  it.each([
+    ['not allowed for this company', { status: 200, body: { allowed: false, reason: 'company_not_enabled', message: 'Not for this company.' } }],
+    ['status check unavailable (503)', { status: 503, body: { code: 'IMPORT_STATUS_UNAVAILABLE' } }],
+  ])('with the flag on but %s, no import link is shown', async (_label, availability) => {
+    process.env.NEXT_PUBLIC_PROSPECT_IMPORT_ENABLED = 'true';
+    mockImportAvailability = availability;
+    try {
+      respond(result([]));
+      render(withSwr(<ProspectListPage />));
+      await waitFor(() => expect(screen.getByText('No prospects yet')).toBeInTheDocument());
+      await waitFor(() => expect(mockApiFetch.mock.calls.some(([u]) => String(u).startsWith('/api/lead-ingestion/csv?company_id=company-1'))).toBe(true));
+      // let the availability promise settle
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.queryByText('Import prospects from a file')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('prospects-import-link')).not.toBeInTheDocument();
     } finally {
       delete process.env.NEXT_PUBLIC_PROSPECT_IMPORT_ENABLED;
     }

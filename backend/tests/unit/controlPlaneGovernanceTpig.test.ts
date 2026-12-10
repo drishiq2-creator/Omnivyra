@@ -22,7 +22,9 @@ const CAT = approvedCatalogue();
 const ctx = { organizationId: ORG, initiatedBy: 'user-a' };
 const CLEARED = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true' };
 const currentAck = { consent_version: SALESNAV_RESTRICTION_ACK.version } as never;
-const flagsOn = { evaluate: async () => ({ enabled: true }) as never, readAck: async () => currentAck };
+// CT ruling 2026-12-04: the gate requires a FINAL notice; the repo's is a placeholder -> a final test notice by DI
+const flagsOn = { evaluate: async () => ({ enabled: true }) as never, readAck: async () => currentAck,
+  notice: { version: SALESNAV_RESTRICTION_ACK.version, status: 'final' } };
 
 /** The REAL provider gate, with only its inputs injected. */
 const realGate = (env: Record<string, string | undefined>) =>

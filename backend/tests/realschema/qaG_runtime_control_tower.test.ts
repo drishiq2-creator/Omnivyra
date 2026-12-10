@@ -74,6 +74,7 @@ import { randomUUID } from 'crypto';
 import { Client } from 'pg';
 import { db, inRollback } from './setup';
 import { makeSupabaseModule } from './pgRestTranslator';
+import { configureSalesNavCompany, recordFixtureSeatEvidence } from './salesNavAllowanceFixture';
 
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { ownedDbTable } = require('../../db/writeOwner');
@@ -105,10 +106,17 @@ const urn = (m: string) => `urn:li:fsd_profile:${m}`;
 // =====================================================================================================================
 const ORG_P1 = '9a9a1111-0000-4000-8000-0000000000a1';
 async function seedP1() { await q('INSERT INTO public.companies (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING', [ORG_P1, 'QA G p1']); }
-async function assigned(org = ORG_P1) {
+/**
+ * 20270316000050 (applied) fails closed: a company with no entitlement / an account without Super Admin seat evidence
+ * is refused at the first /next reserve. The tests that READ configure what a Super Admin configures in production
+ * (salesNavAllowanceFixture: the real allowancePolicy writers); the CONTROL in Part 1 - 6 keeps the unconfigured refusal.
+ */
+async function configuredP1() { await seedP1(); await configureSalesNavCompany(ORG_P1); }
+async function assigned(org = ORG_P1, opts: { seat?: boolean } = {}) {
   const m = member();
   const ctx = { organizationId: org, initiatedBy: randomUUID() };
   await bindSalesNavMember(ctx, 'extension', m);
+  if (opts.seat) await recordFixtureSeatEvidence(org, m);
   const r = await startSalesNavRun(ctx, { transport: 'extension', url: LIST, queued: true });
   if (!('runId' in r)) throw new Error(`no run: ${JSON.stringify(r)}`);
   const sel = await selectRunEngine(ctx, r.runId, { engine: 'rpa', reason: 'playwright_eligible', detail: 'playwright:tenant_session' });
@@ -138,8 +146,8 @@ const tick = async (d: any) => { await d.tick(); await d.idle(); };
 
 describe('Part 1 - 6. the durable worker claims and executes a synthetic job on the real schema', () => {
   it('two ok pages: real claim -> 074 consume per page -> recorded -> completed -> lease released; the row is no longer a job', () => inRollback(async () => {
-    await seedP1();
-    const a = await assigned();
+    await configuredP1();
+    const a = await assigned(ORG_P1, { seat: true });
     const reads: number[] = [];
     const x = dispatcher(okRead(reads));
     await tick(x.d);
@@ -152,12 +160,35 @@ describe('Part 1 - 6. the durable worker claims and executes a synthetic job on 
     await tick(x.d);
     expect(reads).toEqual([0, 1]);   // nothing re-read
   }));
+  it('CONTROL (050 fail-closed): the same drive on an UNCONFIGURED company / account is refused at the first /next - nothing read, nothing consumed', () => inRollback(async () => {
+    await seedP1();
+    const a = await assigned();                                     // no entitlement, no seat evidence
+    const reads: number[] = [];
+    const x = dispatcher(okRead(reads));
+    await tick(x.d);
+    expect(reads).toEqual([]);
+    expect(await row(a.runId)).toMatchObject({ status: 'refused', status_code: 'gate_closed' });
+    // nothing consumed (050's reserve inserts the member's day row with 0 before it refuses - a 0 row, never a charge)
+    expect((await q('SELECT coalesce(sum(consumed),0)::int AS n FROM public.salesnav_daily_quota WHERE member_id = $1', [a.member])).rows[0].n).toBe(0);
+    // the exact reasons, step by step: no entitlement -> company_not_entitled; entitled, no seat evidence -> not_eligible
+    const b = await assigned();
+    const owner = `${workerLeaseOwner('qag-ctl', 'bootctl001')}.abababababab`;
+    const c = (await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'rpa', $3, 60)`, [b.runId, ORG_P1, owner])).rows[0];
+    const deps = { gate: OPEN, governance: OPEN, legalCleared: () => true };
+    expect(await decideNextPage(b.ctx, b.runId, { route: 'rpa', attestedMemberId: urn(b.member), lease: { owner, generation: Number(c.generation) } }, deps))
+      .toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed', reason: 'allowance_company_not_entitled' });
+    await configureSalesNavCompany(ORG_P1);
+    const e = await assigned();
+    const c2 = (await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'rpa', $3, 60)`, [e.runId, ORG_P1, owner])).rows[0];
+    expect(await decideNextPage(e.ctx, e.runId, { route: 'rpa', attestedMemberId: urn(e.member), lease: { owner, generation: Number(c2.generation) } }, deps))
+      .toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed', reason: 'allowance_not_eligible' });
+  }));
 });
 
 describe('Part 1 - 10. a lost page outcome is never re-read', () => {
   it('a /next re-asked by the SAME holder for an outstanding reservation answers resubmit and consumes NOTHING more', () => inRollback(async () => {
-    await seedP1();
-    const a = await assigned();
+    await configuredP1();
+    const a = await assigned(ORG_P1, { seat: true });
     const owner = `${workerLeaseOwner('qag-resub', 'bootresub1')}.cccccccccccc`;
     const c = (await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'rpa', $3, 60)`, [a.runId, ORG_P1, owner])).rows[0];
     const lease = { owner, generation: Number(c.generation) };
@@ -172,8 +203,8 @@ describe('Part 1 - 10. a lost page outcome is never re-read', () => {
 
 describe('Part 1 - 18. operator recovery never triggers an automatic resend', () => {
   /** A run closed unknown/response_lost with page 0 uncertain - through the real claim SQL (a crashed holder). */
-  async function lostRun() {
-    const a = await assigned();
+  async function lostRun(opts: { seat?: boolean } = {}) {
+    const a = await assigned(ORG_P1, opts);
     const dead = `${workerLeaseOwner('qag-dead', 'bootdead99')}.dddddddddddd`;
     const c = (await q(`SELECT * FROM public.salesnav_run_lease_claim($1, $2, 'rpa', $3, 60)`, [a.runId, ORG_P1, dead])).rows[0];
     await q(`UPDATE public.salesnav_extraction_runs SET pending_page_index = 0, pending_granted = 25 WHERE id = $1 AND lease_owner = $2 AND lease_generation = $3`, [a.runId, dead, c.generation]);
@@ -228,8 +259,8 @@ describe('Part 1 - 18. operator recovery never triggers an automatic resend', ()
     store: { boundInCompany: async () => true }, ...over,
   });
   it('I-1: confirmed_not_sent on an unknown/response_lost RPA run reopens it PAUSED - not re-executed until the customer resumes it through the Control Tower', () => inRollback(async () => {
-    await seedP1();
-    const a = await lostRun();
+    await configuredP1();
+    const a = await lostRun({ seat: true });
     expect(await reconcile(a, 'confirmed_not_sent')).toMatchObject({ status: 'applied', outcome: 'reopened' });
     expect(await row(a.runId)).toMatchObject({ status: 'paused_engine_unavailable', status_code: 'lease_unconfirmed', closed_at: null,
       uncertain_page_index: null, lease_owner: null, next_page_index: 0, reconcile_resolution: 'confirmed_not_sent' });

@@ -9,6 +9,11 @@ BEGIN;
 
 SET LOCAL lock_timeout = '5s';
 
+-- G 1-3 (2026-12-05): the FINAL lock first, before the count. The former order (count, then SHARE ROW EXCLUSIVE, then
+-- the ALTER's ACCESS EXCLUSIVE) upgraded the lock and could deadlock with the email drain (claim_email_jobs reads then
+-- updates email_jobs). The drain now waits for this short transaction; on 'lock timeout' (55P03) re-run.
+LOCK TABLE public.email_jobs IN ACCESS EXCLUSIVE MODE;
+
 DO $pre$
 DECLARE v_n bigint;
 BEGIN
@@ -18,9 +23,6 @@ BEGIN
   END IF;
 END
 $pre$;
-
--- Taken AFTER the count, and held to COMMIT: no new notice row can be inserted between the count and the narrowing.
-LOCK TABLE public.email_jobs IN SHARE ROW EXCLUSIVE MODE;
 
 DO $recheck$
 BEGIN

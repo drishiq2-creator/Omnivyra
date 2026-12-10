@@ -36,10 +36,41 @@ export interface SalesNavSetup {
   bound: boolean | null;
   /** 2026-12-01 (backend/services/salesNav/readiness.ts). Absent from an older server: the page says "couldn't check". */
   readiness?: SalesNavReadiness;
+  /**
+   * Round 32 (backend/services/salesNav/accountEligibilityRead.ts): the account signals + the saved-list request
+   * readiness for THIS user. Absent (an older server) = "couldn't check": the request form keeps submit CLOSED.
+   */
+  eligibility?: SalesNavEligibility;
+}
+
+/** The request readiness the server computed (accountEligibility.evaluateRequestReadiness). Codes only - no ids. */
+export interface SalesNavEligibility {
+  signals: {
+    omnivyraUser: string; companyMembership: string; linkedinOAuth: string; providerIdentity: string;
+    subscription: { state: string; mechanism: string | null; verifiedAt: string | null; expiresAt: string | null };
+    chromeSession: string; managedBrowserSession: string; agreement: string;
+    providerAuthorisation: { extension: boolean; playwright: boolean }; integration: string;
+  };
+  readiness: {
+    states: string[]; blockers: string[]; canSubmit: boolean;
+    account: { eligible: boolean; refusal: string | null };
+    engines: { chrome: { ready: boolean; why?: string }; managedBrowser: { ready: boolean; why?: string } };
+  };
+  /**
+   * null = could not be read, or no account is associated (never "plenty"). The numbers are the server's own
+   * (20270316000050 salesnav_allowance_status): this account's allowance, the company's aggregate, and why it is 0.
+   */
+  allowance: {
+    dailyLimit: number; usedToday: number; remaining: number;
+    companyCap?: number; companyRemaining?: number; refusal?: string | null;
+  } | null;
+  accountReadiness: { association: { state: string; reason?: string }; subscription: { state: string; reason?: string; verifiedAt?: string } };
+  subscriptionVerification: { mechanism: 'none' | 'authorised' };
+  quantityLimit: 'not_supported';
 }
 
 export type SalesNavReadinessReason =
-  | 'legal_not_cleared' | 'tenant_flag_off' | 'notice_not_accepted' | 'gate_not_checked' | 'governance_off'
+  | 'legal_not_cleared' | 'tenant_flag_off' | 'notice_not_accepted' | 'notice_not_final' | 'gate_not_checked' | 'governance_off'
   | 'provider_agreement_draft' | 'provider_agreement_unavailable' | 'browser_login_disabled';
 
 export interface SalesNavEngineReadiness { status: 'unavailable' | 'decided_at_submission'; reasons: SalesNavReadinessReason[] }
@@ -112,6 +143,18 @@ export async function getSalesNavExtraction(companyId: string, runId: string): P
   const res = await apiFetch(`/api/salesnav/extractions/${encodeURIComponent(runId)}${q(companyId)}`);
   if (!res.ok) throw await readError(res);
   return res.json();
+}
+
+/**
+ * Gap (b): THIS user's recent Sales Navigator runs in the company (GET /api/salesnav/runs), newest first, at most 20,
+ * in the same status view the monitor polls. Throws on a failed read (the page says "couldn't load", never "no runs").
+ */
+export async function listRecentSalesNavRuns(companyId: string): Promise<SalesNavRunView[]> {
+  const res = await apiFetch(`/api/salesnav/runs${q(companyId)}`);
+  if (!res.ok) throw await readError(res);
+  const j = await res.json();
+  if (!j || !Array.isArray(j.runs)) throw new SalesNavApiError('malformed recent runs', 'MALFORMED', 500, {});
+  return j.runs as SalesNavRunView[];
 }
 
 /** LEGACY (transport-specific POST /api/salesnav/runs) - kept for existing callers; the Extract page no longer uses it. */

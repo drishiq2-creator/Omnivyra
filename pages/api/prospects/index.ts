@@ -44,11 +44,20 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   const tenant = await requireTenantAccess(req, res, companyId);
   if (!tenant) return;
 
+  // gap (c): optional read-only filters - a source key and a run id (validated; nothing is read on a bad value)
+  const source = str(req.query.source);
+  const run = str(req.query.run);
+  if (source !== null && !/^[a-z0-9_]{1,64}$/.test(source)) return res.status(400).json({ error: 'invalid source' });
+  if (run !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(run)) return res.status(400).json({ error: 'invalid run' });
+
   try {
     const result = await listProspects({
       organizationId: companyId,
       limit: int(req.query.limit),
       offset: int(req.query.offset),
+      // only a filter the caller asked for (WS-10: the route invents no default filter)
+      ...(source ? { source } : {}),
+      ...(run ? { runId: run } : {}),
     });
     return res.status(200).json(result);
   } catch (e) {

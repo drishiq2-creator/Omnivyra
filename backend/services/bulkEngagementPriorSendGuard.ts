@@ -162,3 +162,53 @@ export async function refusePriorOrInFlightSend(
 
   return null;
 }
+
+// ── G D7 C-16: the MANUAL reply route's duplicate guard (same rows, same classifier as the bulk guard above) ────────
+// After a sent_unverified reply a second Send of the SAME text minted a new action id and posted a duplicate public
+// comment (the outreach safeguard covers DMs only and is off by default; THREAD_NOT_ACTIONABLE covers AI drafts only).
+// A prior community_ai_actions row to the same target (org, platform, action type, target id), within the window, whose
+// normalised text equals this reply and whose certainty is not settled (sent_unconfirmed / outcome_unknown / in_flight,
+// or still queued for the extension) refuses the reply before anything is sent. Same bounded query shape as the bulk
+// guard (company-scoped, newest first, PRIOR_SEND_SCAN_CAP); a read failure or a history over the cap is 'unreadable'
+// (the caller fails closed: nothing is sent).
+export const DUPLICATE_REPLY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export const normaliseReplyText = (text: unknown): string =>
+  String(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+export async function findUnconfirmedDuplicateReply(ctx: {
+  organizationId: string;
+  platform: string;
+  actionType: string;
+  targetId: string;
+  text: string;
+  nowMs?: number;
+}): Promise<{ kind: 'duplicate'; priorActionId: string | null } | { kind: 'unreadable' } | null> {
+  const nowMs = ctx.nowMs ?? Date.now();
+  const since = nowMs - DUPLICATE_REPLY_WINDOW_MS;
+  const { data, error } = await supabase
+    .from('community_ai_actions')
+    .select('id, status, skip_reason, execution_result, execution_mode, dispatch_lease_id, dispatch_lease_expires_at, final_text, suggested_text, created_at')
+    .eq('organization_id', ctx.organizationId)
+    .eq('platform', ctx.platform)
+    .eq('action_type', ctx.actionType)
+    .eq('target_id', ctx.targetId)
+    .in('status', PRIOR_SEND_STATUSES)
+    // G D8 C-19: the window is IN the query, so the scan cap counts only rows that can matter (201 old rows can no
+    // longer refuse this target forever)
+    .gte('created_at', new Date(since).toISOString())
+    .order('created_at', { ascending: false })
+    .limit(PRIOR_SEND_SCAN_CAP + 1);
+  if (error) return { kind: 'unreadable' };
+  const rows = (Array.isArray(data) ? data : []) as Array<Record<string, unknown>>;
+  if (rows.length > PRIOR_SEND_SCAN_CAP) return { kind: 'unreadable' };
+  const want = normaliseReplyText(ctx.text);
+  const hit = rows.find((r) => {
+    const created = Date.parse(String(r.created_at ?? ''));
+    if (!Number.isFinite(created) || created < since) return false;
+    if (normaliseReplyText(r.final_text ?? r.suggested_text) !== want) return false;
+    if (r.status === 'pending' && r.execution_mode === 'browser') return true;   // queued for the extension
+    return PRIOR_SEND_BLOCKING.has(classifyPersistedCertainty(r, nowMs));
+  });
+  return hit ? { kind: 'duplicate', priorActionId: typeof hit.id === 'string' ? hit.id : null } : null;
+}

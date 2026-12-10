@@ -30,10 +30,11 @@ const IDS = /[0-9a-f]{8}-[0-9a-f]{4}|ACoA|urn:li|wkr:|ext:/i;
 const hasOwn = (k: string) => Object.prototype.hasOwnProperty.call(EXTENSION_REASON_ACTIONS, k);
 
 describe('QA I-2: every availability / selection reason has a customer action', () => {
-  it('D\'s runtime reason list is the full union (10 reasons today, including the five that had no action)', () => {
+  it('D\'s runtime reason list is the full union (12 reasons today, including the five that had no action and P0-5\'s two)', () => {
     expect([...EXTENSION_INELIGIBLE_REASONS].sort()).toEqual([
       'binding_unreadable', 'member_mismatch', 'membership_revoked', 'membership_unknown', 'no_live_session',
-      'not_fresh_for_mode', 'presence_unreadable', 'product_not_salesnav', 'token_expiring', 'token_expiry_unknown',
+      'not_fresh_for_mode', 'presence_unreadable', 'product_not_salesnav', 'run_user_unknown', 'session_user_mismatch',
+      'token_expiring', 'token_expiry_unknown',
     ]);
   });
 

@@ -44,6 +44,15 @@ jest.mock('../../services/leadIngestion/orchestrator', () => ({
   MAX_BATCH_SIZE: 100,
 }));
 
+// D-7 (2026-12-03): the route resolves the SAME per-company gate as /csv (prospectImportGate.ts), which wraps
+// the tenant ingestion gate above. Doubled ALLOW, delegating to `tenantGateAllowed` with the real gate's
+// 'ingestion:' reason prefix so the existing LEAD_INGESTION_DISABLED cases still run through the route. Every
+// prospect_import flag state is d7ManualCrmImportGate.test.ts, on the REAL gate.
+jest.mock('../../services/leadIngestion/prospectImportGate', () => ({
+  resolveProspectImportGate: async () =>
+    (tenantGateAllowed ? { allowed: true, reason: 'tenant_flag:test' } : { allowed: false, reason: 'ingestion:test' }),
+}));
+
 jest.mock('../../services/leadIngestion', () => ({
   registerBuiltInLeadSources: () => { registeredAtImport += 1; return registerBuiltInLeadSources(); },
 }));
@@ -509,7 +518,14 @@ describe('LI-5E.2 — response safety and error handling', () => {
     await call();
     await call();
     expect(ingestLeadBatch).toHaveBeenCalledTimes(2);
-    expect(ingestLeadBatch.mock.calls[0][0]).toEqual(ingestLeadBatch.mock.calls[1][0]);
+    // CSV GA B-1: each call carries the route's own gate as a fresh closure (`tenantGate`), so the DATA is compared
+    // without it, and both calls must carry one (a gate that went missing would silently fall back to the old check).
+    const [a, b] = [ingestLeadBatch.mock.calls[0][0], ingestLeadBatch.mock.calls[1][0]];
+    expect(typeof a.tenantGate).toBe('function');
+    expect(typeof b.tenantGate).toBe('function');
+    const { tenantGate: _ga, ...dataA } = a;
+    const { tenantGate: _gb, ...dataB } = b;
+    expect(dataA).toEqual(dataB);
   });
 });
 

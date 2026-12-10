@@ -21,6 +21,7 @@
 import { useCallback } from 'react';
 import { isDmMessageType } from '@/lib/engagement/messageRoles';
 import { resolveEngagementCapability } from '@/lib/engagementCapabilities';
+import { REPLY_ALREADY_POSTED_MESSAGE, REPLY_MAY_HAVE_BEEN_SENT_MESSAGE, REPLY_SENT_UNCONFIRMED_MESSAGE, sendReplyRequest } from '@/lib/engagement/replyOutcome';
 import {
   cancelUnclaimedQueuedAction,
   waitForBrowserActionTerminalStatus,
@@ -36,6 +37,8 @@ export interface ExecuteReplyArgs {
   platform: string;
   replyText: string;
   messageType?: string | null;
+  /** G D8 C-18: the draft's idempotency key (reused on a resend after an unknown outcome). */
+  idempotencyKey?: string;
 }
 
 export interface ExecuteReplyResult {
@@ -49,6 +52,8 @@ export interface UseReplyDeps {
   getBrowserPlatformState: (platform: string) => { browserEnabled?: boolean } | null | undefined;
   hideThreadAfterResponse: (threadId: string) => void;
   bootstrapExtensionAuth: () => Promise<void>;
+  /** G D2 C-6: throws when the extension's session belongs to another company (checked BEFORE anything is queued). */
+  ensureExtensionForThisCompany?: () => void;
   pollExtensionCommandsNow: () => Promise<unknown>;
   refresh: () => unknown;
   refreshMessages: () => unknown;
@@ -62,6 +67,7 @@ export function useReply(deps: UseReplyDeps) {
     getBrowserPlatformState,
     hideThreadAfterResponse,
     bootstrapExtensionAuth,
+    ensureExtensionForThisCompany,
     pollExtensionCommandsNow,
     refresh,
     refreshMessages,
@@ -76,6 +82,7 @@ export function useReply(deps: UseReplyDeps) {
       platform,
       replyText,
       messageType,
+      idempotencyKey,
     }: ExecuteReplyArgs): Promise<ExecuteReplyResult> => {
       // DMs and comment-replies route through the same /api/engagement/reply
       // endpoint, but the capability key differs: 'dm' vs 'reply'. The
@@ -91,23 +98,30 @@ export function useReply(deps: UseReplyDeps) {
         );
       }
 
+      // G D2 C-6: browser delivery known UP FRONT + another company's session -> refuse before the POST, which would
+      // queue an action this session can never deliver (nothing is queued, so nothing can be duplicated later)
+      if (capability.mode === 'browser') ensureExtensionForThisCompany?.();
+
       const niceLabel = platform === 'twitter' ? 'X' : platform.charAt(0).toUpperCase() + platform.slice(1);
       const browserPlatformState = getBrowserPlatformState(platform);
-
-      const res = await fetch('/api/engagement/reply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          organization_id: organizationId,
-          thread_id: threadId,
-          message_id: messageId,
-          reply_text: replyText,
-          platform,
-        }),
+      // G D2 C-6: a cancel that was not confirmed must not invite a resend (the action may still be delivered)
+      const mayStillBeQueued = (why: string): ExecuteReplyResult => ({
+        mode: 'browser_unknown',
+        platform,
+        message: `${isDm ? 'DM' : 'Reply'} may still be queued or in flight for delivery on ${niceLabel} (${why}), and Omnivyra could not confirm it was withdrawn. Check the queue before sending it again.`,
       });
 
-      const json = (await res.json().catch(() => ({}))) as {
+      // G D5 C-13: ONE request + classification (lib/engagement/replyOutcome): a dropped request, an unparsable body,
+      // the catch-all 500 / any unnamed 5xx and an odd 2xx are outcome_unknown - never a thrown "failed, try again".
+      const sent = await sendReplyRequest({
+        organization_id: organizationId,
+        thread_id: threadId,
+        message_id: messageId,
+        reply_text: replyText,
+        platform,
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+      });
+      const json = (sent.json ?? {}) as {
         error?: string;
         status?: string;
         mode?: string;
@@ -117,21 +131,29 @@ export function useReply(deps: UseReplyDeps) {
         message?: string;
         action_id?: string | null;
       };
-      if (!res.ok && res.status !== 202) {
-        throw new Error(json.error || res.statusText || 'Failed to send reply');
+      if (sent.kind === 'outcome_unknown') {
+        return { mode: 'outcome_unknown', platform, message: REPLY_MAY_HAVE_BEEN_SENT_MESSAGE };
       }
-      // Server contract: 'executed' = platform confirmed; 'queued' = handed
-      // off to the Chrome extension for browser-mode delivery (DMs).
-      // Anything else is a failure.
-      const isQueued = json.status === 'queued' || json.mode === 'browser';
-      if (json.success !== true || (json.status !== 'executed' && !isQueued)) {
-        throw new Error(json.error || 'Platform did not confirm the reply was sent');
+      if (sent.kind === 'failed') {
+        throw new Error(json.error || 'Failed to send reply');
       }
+      // G D6 C-14: posted, not confirmed - never success, never a failure (the server already mirrored the reply).
+      // G D7 C-16: refresh so the mirrored reply is VISIBLE before the user decides anything (the composer clears).
+      if (sent.kind === 'sent_unconfirmed' || sent.kind === 'already_posted') {
+        await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+        return sent.kind === 'sent_unconfirmed'
+          ? { mode: 'sent_unconfirmed', platform, message: REPLY_SENT_UNCONFIRMED_MESSAGE }
+          : { mode: 'already_posted', platform, message: REPLY_ALREADY_POSTED_MESSAGE };
+      }
+      // Server contract: 'executed' = platform confirmed (kind 'sent'); 'queued' = handed off to the Chrome extension
+      // for browser-mode delivery (kind 'queued'). F-4: anything else was classified outcome_unknown above.
+      const isQueued = sent.kind === 'queued';
 
       if (isQueued) {
         if (browserPlatformState?.browserEnabled === false) {
-          await cancelUnclaimedQueuedAction(organizationId, json.action_id);
+          const withdrawn = await cancelUnclaimedQueuedAction(organizationId, json.action_id);
           await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+          if (!withdrawn) return mayStillBeQueued(`browser delivery is disabled for ${niceLabel}`);
           return {
             mode: 'browser_failed',
             platform,
@@ -175,16 +197,22 @@ export function useReply(deps: UseReplyDeps) {
           const claimedByExtension =
             Boolean(actionStatus?.claimed || actionStatus?.dispatch_lease_id)
             && actionStatus?.lease_expired !== true;
-          if (!claimedByExtension && dispatchedCount === 0) {
-            await cancelUnclaimedQueuedAction(organizationId, json.action_id);
-            await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
-          }
           if (claimedByExtension) {
             return {
               mode: 'browser_pending',
               platform,
               message: `${isDm ? 'DM' : 'Reply'} was claimed by Omnivyra and is still waiting for ${niceLabel} to report delivery. Keep ${niceLabel} Messaging open and refresh in a moment.`,
             };
+          }
+          // Not claimed. G D3 C-8: even when a tab already HAD the command (dispatchedCount > 0) the row may still be
+          // pending - withdraw it before any resend invitation; an unconfirmed withdrawal is "may still be queued or
+          // in flight", never "try Send again".
+          const withdrawn = await cancelUnclaimedQueuedAction(organizationId, json.action_id);
+          await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+          if (!withdrawn) {
+            return mayStillBeQueued(dispatchedCount > 0
+              ? `a ${niceLabel} tab received it but the extension did not claim it`
+              : 'the Omnivyra extension did not claim it');
           }
           return {
             mode: 'browser_failed',
@@ -196,8 +224,9 @@ export function useReply(deps: UseReplyDeps) {
           };
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Unable to wake the Omnivyra extension';
-          await cancelUnclaimedQueuedAction(organizationId, json.action_id);
+          const withdrawn = await cancelUnclaimedQueuedAction(organizationId, json.action_id);
           await Promise.allSettled([refreshMessages(), refresh(), refreshCounts(), refreshWorkQueue()]);
+          if (!withdrawn) return mayStillBeQueued(message);
           return {
             mode: 'browser_failed',
             platform,
@@ -222,6 +251,7 @@ export function useReply(deps: UseReplyDeps) {
       getBrowserPlatformState,
       hideThreadAfterResponse,
       organizationId,
+      ensureExtensionForThisCompany,
       pollExtensionCommandsNow,
       refresh,
       refreshCounts,

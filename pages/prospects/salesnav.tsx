@@ -3,6 +3,9 @@
  * Omnivyra, Extract, the extension navigates). A route shell around `SalesNavExtract`, following
  * pages/prospects/import.tsx: the page owns the title, the chrome and the tenant, and fetches nothing itself.
  * `companyId` comes from CompanyContext; every route re-validates it against live membership (requireTenantAccess).
+ *
+ * UAT-23/24 (2026-12-06): the OPERATIONAL page only. Setup/admin (extension pairing and session revoke, including the
+ * revoke result carry-over, agreement, allocation) lives on /settings/integrations/sales-navigator.
  */
 import React from 'react';
 import Head from 'next/head';
@@ -10,6 +13,7 @@ import Link from 'next/link';
 import type { GetServerSideProps } from 'next';
 import { useCompanyContext } from '@/components/CompanyContext';
 import SalesNavExtract from '@/components/prospects/salesnav/SalesNavExtract';
+import { canSeeRevokeAdminControls } from '@/components/prospects/salesnav/extensionSessionRevokeClient';
 import { isSalesNavUiEnabled } from '@/lib/prospects/salesnav/salesNavUi';
 
 /** Default OFF: the page does not exist until NEXT_PUBLIC_SALESNAV_UI_ENABLED=true. */
@@ -17,7 +21,9 @@ export const getServerSideProps: GetServerSideProps = async () =>
   (isSalesNavUiEnabled() ? { props: {} } : { notFound: true });
 
 export default function SalesNavExtractPage() {
-  const { selectedCompanyId } = useCompanyContext();
+  // display-only role (canSeeRevokeAdminControls: the admin role set minus the synthetic legacy super-admin role); the
+  // readiness state machine prefers the server's Company Admin answer
+  const { selectedCompanyId, userRole, user } = useCompanyContext();
   return (
     <>
       <Head><title>Sales Navigator | Omnivyra</title></Head>
@@ -35,7 +41,8 @@ export default function SalesNavExtractPage() {
               Select a company first.
             </div>
           ) : (
-            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} />
+            <SalesNavExtract key={selectedCompanyId} companyId={selectedCompanyId} isCompanyAdmin={canSeeRevokeAdminControls({ userRole, userId: user?.userId })}
+              currentUserId={user?.userIdSource === 'server' ? user.userId ?? null : null} />
           )}
         </div>
       </main>
