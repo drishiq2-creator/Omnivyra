@@ -129,17 +129,32 @@ export async function redirectIfNoIntegrationAgreement(
     await assertIntegrationAgreements(reqs);
     return false;
   } catch (e) {
-    const answer = tpigErrorResponse(e);
-    if (!answer) throw e;
-    const code = String(answer.body.error);
-    const provider = String(answer.body.provider ?? '');
-    const message = code === 'INTEGRATION_AGREEMENT_UNREADABLE'
-      ? 'The integration agreement could not be verified - please try again'
-      : 'Your company must accept the integration agreement for this provider before connecting it';
-    const extra: Record<string, string> = {};
-    if (answer.body.state) extra.state = String(answer.body.state);
-    if (Array.isArray(answer.body.missingScopes)) extra.missing_scopes = (answer.body.missingScopes as string[]).join(' ');
-    res.redirect(toUrl({ error: message, code, provider, ...extra }));
+    if (!redirectTpigRefusal(res, toUrl, e)) throw e;
     return true;
   }
+}
+
+/**
+ * The callback redirect for a central-gate refusal `e` (the one answer redirectIfNoIntegrationAgreement gives): the
+ * human message, the machine code, the provider key (+ state / missing_scopes). Returns false, writing nothing, when
+ * `e` is not a TPIG refusal - the caller handles it as before. Also used where a persistence backstop throws the
+ * refusal after the callback gate passed (TH-01, Threads), so the user sees the same answer.
+ */
+export function redirectTpigRefusal(
+  res: RedirectResponse,
+  toUrl: (params: Record<string, string>) => string,
+  e: unknown,
+): boolean {
+  const answer = tpigErrorResponse(e);
+  if (!answer) return false;
+  const code = String(answer.body.error);
+  const provider = String(answer.body.provider ?? '');
+  const message = code === 'INTEGRATION_AGREEMENT_UNREADABLE'
+    ? 'The integration agreement could not be verified - please try again'
+    : 'Your company must accept the integration agreement for this provider before connecting it';
+  const extra: Record<string, string> = {};
+  if (answer.body.state) extra.state = String(answer.body.state);
+  if (Array.isArray(answer.body.missingScopes)) extra.missing_scopes = (answer.body.missingScopes as string[]).join(' ');
+  res.redirect(toUrl({ error: message, code, provider, ...extra }));
+  return true;
 }

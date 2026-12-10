@@ -246,6 +246,11 @@ export async function persistThreadsConnection(input: {
     throw new ThreadsOAuthError('THREADS_INVALID_COMPANY', 'The company for this connection is not valid');
   }
   const companyId = input.companyId;
+  // TPIG: THE central integration-agreement gate for this company, BEFORE any read or write of the account or token
+  // (the persistence backstop, like dualWriteSocialAccount; the callback also gates before the token exchange).
+  // Mode 'off' (default) returns before any read; in 'enforce' a closed decision throws the central refusal.
+  const { assertIntegrationAgreements } = await import('./tpig/integrationGate');
+  await assertIntegrationAgreements([{ organizationId: companyId, providerKey: 'social:threads', entryPoint: 'oauth:threads' }]);
   const now = new Date().toISOString();
 
   let q = supabase

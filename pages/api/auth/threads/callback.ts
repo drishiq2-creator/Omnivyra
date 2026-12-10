@@ -5,7 +5,7 @@ import { getCanonicalOAuthRedirectUri } from '../../../../backend/auth/getCanoni
 import { decodeOAuthState } from '../../../../backend/auth/oauthState';
 import { logOAuthEvent, safeHost, type OAuthFailurePoint } from '../../../../backend/auth/oauthTelemetry';
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
-import { appendQuery, redirectIfNoIntegrationAgreement } from '../../../../backend/services/tpig/integrationGate';
+import { appendQuery, redirectIfNoIntegrationAgreement, redirectTpigRefusal } from '../../../../backend/services/tpig/integrationGate';
 import {
   THREADS_STATE_PROVIDER,
   ThreadsOAuthError,
@@ -110,6 +110,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     const label = connection.username ? `@${connection.username}` : 'Threads';
     return res.redirect(`${dest}${dest.includes('?') ? '&' : '?'}connected=threads&account=${encodeURIComponent(label)}&success=true`);
   } catch (e: any) {
+    // The persistence backstop (persistThreadsConnection) refused after the gate above passed (acceptance revoked or
+    // unreadable mid-flow): the SAME agreement answer as the gate above, never a generic failure. Nothing was saved.
+    if (redirectTpigRefusal(res, (q) => appendQuery(errDest, q), e)) return;
     const codeName = e instanceof ThreadsOAuthError ? e.code : 'THREADS_CALLBACK_FAILED';
     failure(codeName === 'THREADS_ACCOUNT_SAVE_FAILED' ? 'persistence_failed' : codeName.startsWith('THREADS_CODE_EXCHANGE') || codeName.startsWith('THREADS_LONG_LIVED') ? 'token_exchange_failed' : 'callback_exception', codeName);
     console.error('[Threads OAuth] callback failed:', codeName);
