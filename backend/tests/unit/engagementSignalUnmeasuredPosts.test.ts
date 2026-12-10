@@ -4,25 +4,38 @@
  * still count: they lower the confidence and raise a "could not be measured" warning, or a dashboard built on 2 of 10
  * posts would claim 'high' confidence. A failure to READ the post list or the coverage is never "all measured".
  */
-type Answer = { data: unknown; error: { message: string } | null; status?: number };
+type Answer = { data: unknown; error: { message: string } | null; status?: number; count?: number | null };
 let mockAnalyticsRows: Array<Record<string, unknown>> = [];
 let mockPublished: Answer = { data: [], error: null, status: 200 };
 let mockCoverage: Answer = { data: [], error: null, status: 200 };
-const mockCalls: Array<{ table: string; inIds?: unknown[] }> = [];
+/** CT G F4 (2026-12-10): PostgREST caps every answer at max-rows; the mock serves at most this many rows per request. */
+let mockRowCap = 1000;
+const mockCalls: Array<{ table: string; inIds?: unknown[]; range?: [number, number]; count?: unknown }> = [];
 
 function mockBuilder(table: string) {
-  const call: { table: string; inIds?: unknown[] } = { table };
+  const call: { table: string; inIds?: unknown[]; range?: [number, number]; count?: unknown } = { table };
   mockCalls.push(call);
   const b: Record<string, unknown> = {};
   const chain = () => b;
   Object.assign(b, {
-    select: chain, eq: chain, gte: chain, order: chain, limit: chain, not: chain,
+    eq: chain, gte: chain, order: chain, limit: chain, not: chain,
+    select: (_cols: string, opts?: { count?: unknown }) => { if (opts?.count) call.count = opts.count; return b; },
     in: (_c: string, ids: unknown[]) => { call.inIds = ids; return b; },
+    range: (from: number, to: number) => { call.range = [from, to]; return b; },
     then: (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => {
       let out: Answer;
       if (table === 'scheduled_posts') out = mockPublished;
-      else if (call.inIds) out = mockCoverage;
-      else out = { data: mockAnalyticsRows, error: null, status: 200 };
+      else if (call.inIds) {
+        // The coverage answer, served like PostgREST: the requested range, never more than the row cap; the exact
+        // count (when asked for) is the full match count.
+        const all = mockCoverage.data;
+        if (!Array.isArray(all)) out = mockCoverage;
+        else {
+          const [from, to] = call.range ?? [0, all.length - 1];
+          const page = all.slice(from, Math.min(to + 1, from + mockRowCap));
+          out = { ...mockCoverage, data: page, count: call.count ? (mockCoverage.count !== undefined ? mockCoverage.count : all.length) : null };
+        }
+      } else out = { data: mockAnalyticsRows, error: null, status: 200 };
       return Promise.resolve(out).then(res, rej);
     },
   });
@@ -47,15 +60,18 @@ beforeEach(() => {
   mockAnalyticsRows = [];
   mockPublished = { data: [], error: null, status: 200 };
   mockCoverage = { data: [], error: null, status: 200 };
+  mockRowCap = 1000;
 });
 
-it('10 published posts, 8 never measured, 2 good: low_confidence with a "could not be measured" warning', async () => {
+it('10 published posts, 8 never measured, 2 good: low_confidence with a "have no analytics yet" warning', async () => {
   mockAnalyticsRows = [goodRow(0), goodRow(1)];
   mockPublished = published(10);
   mockCoverage = covered([0, 1]);
   const d = await getEngagementSignalsDashboardData(CO);
   expect(d.confidence).toBe('low_confidence');
-  expect(d.warnings.join(' ')).toMatch(/8 of 10 published posts could not be measured/i);
+  // CT G F5: a post published minutes ago has not been polled yet - "no analytics yet", never "could not be measured".
+  expect(d.warnings.join(' ')).toMatch(/8 of 10 published posts have no analytics yet/i);
+  expect(d.warnings.join(' ')).not.toMatch(/could not be measured/i);
   expect(d.warnings.join(' ')).not.toMatch(/excluded/i);
 });
 
@@ -65,7 +81,7 @@ it('CONTROL: 10 of 10 published posts measured and good: high, no measurement wa
   mockCoverage = covered([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
   const d = await getEngagementSignalsDashboardData(CO);
   expect(d.confidence).toBe('high');
-  expect(d.warnings.join(' ')).not.toMatch(/could not be measured|could not be checked/i);
+  expect(d.warnings.join(' ')).not.toMatch(/no analytics yet|could not be measured|could not be checked/i);
 });
 
 it('a post measured BEFORE the window (a row on any date) counts as measured, not unmeasured', async () => {
@@ -74,7 +90,7 @@ it('a post measured BEFORE the window (a row on any date) counts as measured, no
   mockCoverage = covered([0, 1, 2]); // post-2 has an older row only
   const d = await getEngagementSignalsDashboardData(CO);
   expect(d.confidence).toBe('high');
-  expect(d.warnings.join(' ')).not.toMatch(/could not be measured/i);
+  expect(d.warnings.join(' ')).not.toMatch(/no analytics yet|could not be measured/i);
   expect(mockCalls.find((c) => c.inIds)?.inIds).toEqual([post(0), post(1), post(2)]);
 });
 
@@ -105,4 +121,57 @@ it('(b) CONTROL: 499 posts is not the cap: no partial-coverage warning', async (
   const d = await getEngagementSignalsDashboardData(CO);
   expect(d.warnings.join(' ')).not.toMatch(/latest 500 posts only/);
   expect(d.confidence).toBe('high');
+});
+
+describe('CT G NO on 593d83d17..2c561a5e7 (2026-12-10)', () => {
+  // 30 analytics rows per post (one per day): many rows per post, so 100 posts are 3000 rows.
+  const coveredDaily = (ids: number[], perPost = 30) => ({
+    data: ids.flatMap((i) => Array.from({ length: perPost }, () => ({ scheduled_post_id: post(i) }))), error: null, status: 200,
+  });
+
+  it('F4: the coverage read hits the row cap (100 posts x 30 rows, cap 1000): every post is still read as measured', async () => {
+    mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => goodRow(i));
+    mockPublished = published(100);
+    mockCoverage = coveredDaily(Array.from({ length: 100 }, (_, i) => i));
+    const d = await getEngagementSignalsDashboardData(CO);
+    expect(d.warnings.join(' ')).not.toMatch(/no analytics yet|could not be checked/i);
+    expect(d.confidence).toBe('high');
+  });
+
+  it('F4: a capped answer that cannot be completed (count missing) is never "measured" or "complete": could not be checked', async () => {
+    mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => goodRow(i));
+    mockPublished = published(100);
+    mockCoverage = { ...coveredDaily(Array.from({ length: 100 }, (_, i) => i)), count: null };
+    const d = await getEngagementSignalsDashboardData(CO);
+    expect(d.warnings.join(' ')).toMatch(/could not be checked/i);
+    expect(d.warnings.join(' ')).not.toMatch(/no analytics yet/i);
+    expect(d.confidence).toBe('low_confidence');
+  });
+
+  it('F4: the server answers an empty page while the count says more rows exist: could not be checked', async () => {
+    mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => goodRow(i));
+    mockPublished = published(100);
+    mockCoverage = { ...coveredDaily(Array.from({ length: 10 }, (_, i) => i)), count: 5000 };
+    const d = await getEngagementSignalsDashboardData(CO);
+    expect(d.warnings.join(' ')).toMatch(/could not be checked/i);
+    expect(d.confidence).toBe('low_confidence');
+  });
+
+  it('F6: 10 measured posts (300 good rows) + 100 unmeasured posts is NOT high confidence (post-level ratio)', async () => {
+    mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => Array.from({ length: 30 }, () => goodRow(i))).flat();
+    mockPublished = published(110);
+    mockCoverage = covered(Array.from({ length: 10 }, (_, i) => i));
+    const d = await getEngagementSignalsDashboardData(CO);
+    expect(d.warnings.join(' ')).toMatch(/100 of 110 published posts have no analytics yet/);
+    expect(d.confidence).toBe('low_confidence');
+  });
+
+  it('F6 CONTROL: 100 measured posts + 10 unmeasured stays high', async () => {
+    mockAnalyticsRows = Array.from({ length: 100 }, (_, i) => goodRow(i));
+    mockPublished = published(110);
+    mockCoverage = covered(Array.from({ length: 100 }, (_, i) => i));
+    const d = await getEngagementSignalsDashboardData(CO);
+    expect(d.warnings.join(' ')).toMatch(/10 of 110 published posts have no analytics yet/);
+    expect(d.confidence).toBe('high');
+  });
 });

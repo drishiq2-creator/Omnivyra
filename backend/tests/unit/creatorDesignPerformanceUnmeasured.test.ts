@@ -9,6 +9,8 @@
  */
 let mockAnalyticsError: { message: string } | null = null;
 let mockCampaignsError: { message: string } | null = null;
+/** CT G F2 (2026-12-10): postgrest-js turns a blank 404 into { data: null, error: null }. */
+let mockAnalyticsBlank = false;
 let mockPublishedCount: { count: number | null; error: { message: string } | null } = { count: 0, error: null };
 const mockCountCalls: Array<{ table: string; status?: unknown; ids?: unknown[] }> = [];
 
@@ -24,6 +26,7 @@ function mockBuilder(table: string) {
       let out: unknown;
       if (table === 'scheduled_posts') { mockCountCalls.push(call); out = { data: null, status: 200, ...mockPublishedCount }; }
       else if (table === 'campaigns') out = mockCampaignsError ? { data: null, error: mockCampaignsError } : { data: [{ id: 'camp-1' }], error: null };
+      else if (mockAnalyticsBlank) out = { data: null, error: null, status: 404 };
       else out = mockAnalyticsError ? { data: null, error: mockAnalyticsError } : { data: [], error: null, status: 200 }; // content_analytics: no measured rows
       return Promise.resolve(out).then(res, rej);
     },
@@ -105,5 +108,27 @@ describe('(a) a failed read is unreadable, never "nothing measured"', () => {
     const p = await getCampaignDesignPerformance('camp-1');
     expect(p.readState).toBe('ok');
     expect(p.recommendations[0]).toMatch(/no measurements yet/i);
+  });
+});
+
+describe('CT G NO on 593d83d17..2c561a5e7 (2026-12-10)', () => {
+  beforeEach(() => { mockCountCalls.length = 0; mockAnalyticsError = null; mockCampaignsError = null; mockAnalyticsBlank = false; mockPublishedCount = { count: 3, error: null }; });
+
+  it.each([
+    ['campaign', () => getCampaignDesignPerformance('camp-1')],
+    ['company-wide', () => getCompanyDesignPerformance('co-1')],
+  ])('F2: a blank analytics answer (data null, error null) is unreadable, never "nothing measured" (%s)', async (_l, read) => {
+    mockAnalyticsBlank = true;
+    const p = await read();
+    expect(p.readState).toBe('unreadable');
+    expect(p.recommendations).toEqual(['Performance could not be read right now.']);
+    expect(mockCountCalls).toHaveLength(0);
+  });
+
+  it('F5: posts measured WITHOUT a design link are not called "not measured": the published wording claims only "no design-linked measurement"', () => {
+    const r = buildCampaignPerformance([], [], 4).recommendations[0];
+    expect(r).not.toMatch(/have not been measured/i);
+    expect(r).toMatch(/4 published posts/);
+    expect(r).toMatch(/linked to a design/i);
   });
 });
