@@ -107,7 +107,45 @@ function normalizePostTitle(value: string | null | undefined): string {
   return text.length > 120 ? `${text.slice(0, 117)}...` : text;
 }
 
-function buildSignals(rows: ContentAnalyticsRow[]): {
+/**
+ * HP-4 (#499 consumer check, CT 2026-12-10): how many of the company's posts published in the window have NO analytics
+ * row on any date. Since #499 a failed or empty provider read writes no row (it used to write zeros, which counted as
+ * low-confidence rows below), so unmeasured posts must be counted here or the confidence would rise as reads fail.
+ * null = the post list or the coverage could not be read: unknown, never "all measured".
+ */
+type MeasurementCoverage = { published: number; unmeasured: number } | null;
+
+const COVERAGE_POST_LIMIT = 500;
+const COVERAGE_IN_CHUNK = 100;
+
+async function readMeasurementCoverage(companyId: string, since: string): Promise<MeasurementCoverage> {
+  try {
+    const posts = await supabase
+      .from('scheduled_posts')
+      .select('id')
+      .eq('company_id', companyId)
+      .eq('status', 'published')
+      .gte('published_at', since)
+      .limit(COVERAGE_POST_LIMIT);
+    if (posts.error || !Array.isArray(posts.data)) return null;
+    const ids = (posts.data as Array<{ id?: unknown }>).map((r) => String(r.id ?? '')).filter(Boolean);
+    if (ids.length === 0) return { published: 0, unmeasured: 0 };
+    const measured = new Set<string>();
+    for (let i = 0; i < ids.length; i += COVERAGE_IN_CHUNK) {
+      const cov = await supabase
+        .from('content_analytics')
+        .select('scheduled_post_id')
+        .in('scheduled_post_id', ids.slice(i, i + COVERAGE_IN_CHUNK));
+      if (cov.error || !Array.isArray(cov.data)) return null;
+      for (const r of cov.data as Array<{ scheduled_post_id?: unknown }>) measured.add(String(r.scheduled_post_id ?? ''));
+    }
+    return { published: ids.length, unmeasured: ids.filter((id) => !measured.has(id)).length };
+  } catch {
+    return null;
+  }
+}
+
+function buildSignals(rows: ContentAnalyticsRow[], coverage: MeasurementCoverage = { published: 0, unmeasured: 0 }): {
   signals: NormalizedEngagementSignal[];
   warnings: string[];
   confidence: EngagementSignalConfidence;
@@ -206,13 +244,22 @@ function buildSignals(rows: ContentAnalyticsRow[]): {
     warnings.push('Some social engagement rows were excluded because the data was incomplete or unreliable.');
   }
 
+  const unmeasured = coverage?.unmeasured ?? 0;
+  if (coverage === null) {
+    warnings.push('Whether every published post was measured could not be checked.');
+  } else if (unmeasured > 0) {
+    warnings.push(`${unmeasured} of ${coverage.published} published posts could not be measured: no analytics were read for them.`);
+  }
+
   if (signals.length === 0) {
     warnings.push('No reliable social engagement signals are available.');
   }
 
-  const confidence: EngagementSignalConfidence = signals.length === 0 || lowConfidenceRows > rows.length / 2
-    ? 'low_confidence'
-    : 'high';
+  // Unmeasured posts count against confidence like unreliable rows (HP-4): 2 good of 10 published is not 'high'.
+  const confidence: EngagementSignalConfidence =
+    signals.length === 0 || coverage === null || lowConfidenceRows + unmeasured > (rows.length + unmeasured) / 2
+      ? 'low_confidence'
+      : 'high';
 
   return {
     signals,
@@ -292,7 +339,7 @@ export async function getEngagementSignalsDashboardData(
     };
   }
 
-  const built = buildSignals((data ?? []) as ContentAnalyticsRow[]);
+  const built = buildSignals((data ?? []) as ContentAnalyticsRow[], await readMeasurementCoverage(companyId, since));
   return {
     label: ENGAGEMENT_LABEL,
     confidence: built.confidence,

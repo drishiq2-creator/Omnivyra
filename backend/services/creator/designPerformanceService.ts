@@ -41,9 +41,24 @@ function scoreSort(rollups: PerfRollup[]): ScoredRollup[] {
     .sort((a, b) => (b.performance.score - a.performance.score) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 
-function buildRecommendations(templates: ScoredRollup[], collections: ScoredRollup[], weakFamilies: string[], assetCount: number): string[] {
+/**
+ * HP-4 (#499 consumer check, CT 2026-12-10): since #499 a published post whose analytics could not be read has no
+ * row, so "no measured assets" no longer means "nothing published". `publishedCount`: the published posts in scope,
+ * null when it could not be read, undefined when the caller did not supply it (pure callers).
+ */
+function emptyRecommendation(publishedCount: number | null | undefined): string {
+  if (typeof publishedCount === 'number' && publishedCount > 0) {
+    return `No measurements yet: ${publishedCount} published posts have not been measured yet.`;
+  }
+  if (publishedCount === 0 || publishedCount === undefined) {
+    return 'No measured performance yet — publish assets to build design-system intelligence.';
+  }
+  return 'No measured performance yet.'; // the published count is unknown: claim neither
+}
+
+function buildRecommendations(templates: ScoredRollup[], collections: ScoredRollup[], weakFamilies: string[], assetCount: number, publishedCount?: number | null): string[] {
   const out: string[] = [];
-  if (assetCount === 0) return ['No measured performance yet — publish assets to build design-system intelligence.'];
+  if (assetCount === 0) return [emptyRecommendation(publishedCount)];
   const topCollection = collections[0];
   if (topCollection && topCollection.performance.score >= 60) out.push(`Reuse your strongest collection — ${topCollection.performance.score}/100 measured performance.`);
   const weakTemplate = [...templates].reverse().find((t) => t.impressions > 0 && t.performance.score < 40);
@@ -54,7 +69,7 @@ function buildRecommendations(templates: ScoredRollup[], collections: ScoredRoll
 }
 
 /** Build the deterministic dashboard payload from measured assets. */
-export function buildCampaignPerformance(assets: AssetPerformance[], requiredFamilies: string[] = []): CampaignPerformance {
+export function buildCampaignPerformance(assets: AssetPerformance[], requiredFamilies: string[] = [], publishedCount?: number | null): CampaignPerformance {
   const templates = scoreSort(aggregateTemplateMetrics(assets));
   const collections = scoreSort(aggregateCollectionMetrics(assets));
   const campaignDesign = scoreSort(aggregateCampaignDesignMetrics(assets));
@@ -66,7 +81,7 @@ export function buildCampaignPerformance(assets: AssetPerformance[], requiredFam
     collections,
     campaignDesign: campaignDesign[0] ?? null,
     weakFamilies,
-    recommendations: buildRecommendations(templates, collections, weakFamilies, assets.length),
+    recommendations: buildRecommendations(templates, collections, weakFamilies, assets.length, publishedCount),
   };
 }
 
@@ -151,12 +166,36 @@ async function loadAssetPerformanceForCampaigns(campaignIds: string[]): Promise<
   }
 }
 
+/**
+ * HP-4: the number of PUBLISHED posts in these campaigns (a head count), or null when it cannot be read - never 0 on a
+ * failure, which would turn "unknown" into "publish assets". Only read when no asset was measured.
+ */
+async function countPublishedPosts(campaignIds: string[]): Promise<number | null> {
+  if (!campaignIds.length) return 0;
+  try {
+    let total = 0;
+    for (let ci = 0; ci < campaignIds.length; ci += CAMPAIGN_IN_CHUNK) {
+      const { count, error } = await supabase
+        .from('scheduled_posts')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'published')
+        .in('campaign_id', campaignIds.slice(ci, ci + CAMPAIGN_IN_CHUNK));
+      if (error || typeof count !== 'number') return null;
+      total += count;
+    }
+    return total;
+  } catch {
+    return null;
+  }
+}
+
 /* ── Public API ────────────────────────────────────────────────────────── */
 
 export async function getCampaignDesignPerformance(campaignId: string): Promise<CampaignPerformance> {
   const ds = await getCampaignDesignSystem(campaignId);
   const assets = await loadAssetPerformanceForCampaigns([campaignId]);
-  return buildCampaignPerformance(assets, ds?.requiredFamilies ?? []);
+  const published = assets.length === 0 ? await countPublishedPosts([campaignId]) : undefined;
+  return buildCampaignPerformance(assets, ds?.requiredFamilies ?? [], published);
 }
 
 /**
@@ -167,7 +206,8 @@ export async function getCampaignDesignPerformance(campaignId: string): Promise<
 export async function getCompanyDesignPerformance(companyId: string): Promise<CampaignPerformance> {
   const campaignIds = await resolveCompanyCampaignIds(companyId);
   const assets = await loadAssetPerformanceForCampaigns(campaignIds);
-  return buildCampaignPerformance(assets);
+  const published = assets.length === 0 ? await countPublishedPosts(campaignIds) : undefined;
+  return buildCampaignPerformance(assets, [], published);
 }
 
 /**

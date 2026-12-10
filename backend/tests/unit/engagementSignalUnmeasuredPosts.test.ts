@@ -1,0 +1,90 @@
+/**
+ * HP-4 (#499 consumer check, CT 2026-12-10): since #499 a failed or empty provider read writes NO content_analytics
+ * row (it used to write zeros, which this dashboard counted as low-confidence rows). Unmeasured published posts must
+ * still count: they lower the confidence and raise a "could not be measured" warning, or a dashboard built on 2 of 10
+ * posts would claim 'high' confidence. A failure to READ the post list or the coverage is never "all measured".
+ */
+type Answer = { data: unknown; error: { message: string } | null; status?: number };
+let mockAnalyticsRows: Array<Record<string, unknown>> = [];
+let mockPublished: Answer = { data: [], error: null, status: 200 };
+let mockCoverage: Answer = { data: [], error: null, status: 200 };
+const mockCalls: Array<{ table: string; inIds?: unknown[] }> = [];
+
+function mockBuilder(table: string) {
+  const call: { table: string; inIds?: unknown[] } = { table };
+  mockCalls.push(call);
+  const b: Record<string, unknown> = {};
+  const chain = () => b;
+  Object.assign(b, {
+    select: chain, eq: chain, gte: chain, order: chain, limit: chain, not: chain,
+    in: (_c: string, ids: unknown[]) => { call.inIds = ids; return b; },
+    then: (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => {
+      let out: Answer;
+      if (table === 'scheduled_posts') out = mockPublished;
+      else if (call.inIds) out = mockCoverage;
+      else out = { data: mockAnalyticsRows, error: null, status: 200 };
+      return Promise.resolve(out).then(res, rej);
+    },
+  });
+  return b;
+}
+jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => mockBuilder(t) } }));
+
+import { getEngagementSignalsDashboardData } from '../../services/engagementSignalIntelligenceService';
+
+const CO = 'company-1';
+const post = (i: number) => `post-${i}`;
+const goodRow = (i: number) => ({
+  platform: 'linkedin', analytics_date: '2026-12-09', likes: 5, comments: 1, shares: 1, impressions: 100, views: 0,
+  platform_metrics: {}, scheduled_post_id: post(i),
+  scheduled_posts: { id: post(i), company_id: CO, campaign_id: null, content: `Post ${i}`, published_at: '2026-12-08T00:00:00Z' },
+});
+const published = (n: number) => ({ data: Array.from({ length: n }, (_, i) => ({ id: post(i) })), error: null, status: 200 });
+const covered = (ids: number[]) => ({ data: ids.map((i) => ({ scheduled_post_id: post(i) })), error: null, status: 200 });
+
+beforeEach(() => {
+  mockCalls.length = 0;
+  mockAnalyticsRows = [];
+  mockPublished = { data: [], error: null, status: 200 };
+  mockCoverage = { data: [], error: null, status: 200 };
+});
+
+it('10 published posts, 8 never measured, 2 good: low_confidence with a "could not be measured" warning', async () => {
+  mockAnalyticsRows = [goodRow(0), goodRow(1)];
+  mockPublished = published(10);
+  mockCoverage = covered([0, 1]);
+  const d = await getEngagementSignalsDashboardData(CO);
+  expect(d.confidence).toBe('low_confidence');
+  expect(d.warnings.join(' ')).toMatch(/8 of 10 published posts could not be measured/i);
+  expect(d.warnings.join(' ')).not.toMatch(/excluded/i);
+});
+
+it('CONTROL: 10 of 10 published posts measured and good: high, no measurement warning', async () => {
+  mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => goodRow(i));
+  mockPublished = published(10);
+  mockCoverage = covered([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  const d = await getEngagementSignalsDashboardData(CO);
+  expect(d.confidence).toBe('high');
+  expect(d.warnings.join(' ')).not.toMatch(/could not be measured|could not be checked/i);
+});
+
+it('a post measured BEFORE the window (a row on any date) counts as measured, not unmeasured', async () => {
+  mockAnalyticsRows = [goodRow(0), goodRow(1)];
+  mockPublished = published(3);
+  mockCoverage = covered([0, 1, 2]); // post-2 has an older row only
+  const d = await getEngagementSignalsDashboardData(CO);
+  expect(d.confidence).toBe('high');
+  expect(d.warnings.join(' ')).not.toMatch(/could not be measured/i);
+  expect(mockCalls.find((c) => c.inIds)?.inIds).toEqual([post(0), post(1), post(2)]);
+});
+
+it.each([
+  ['the published-post list', () => { mockPublished = { data: null, error: { message: 'boom' }, status: 500 }; }],
+  ['the measurement coverage', () => { mockPublished = published(2); mockCoverage = { data: null, error: { message: 'boom' }, status: 500 }; }],
+])('an unreadable %s is never "all measured": low_confidence and a "could not be checked" warning', async (_l, arrange) => {
+  mockAnalyticsRows = [goodRow(0), goodRow(1)];
+  arrange();
+  const d = await getEngagementSignalsDashboardData(CO);
+  expect(d.confidence).toBe('low_confidence');
+  expect(d.warnings.join(' ')).toMatch(/could not be checked/i);
+});
