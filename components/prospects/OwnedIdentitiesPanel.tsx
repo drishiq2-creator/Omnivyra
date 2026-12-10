@@ -281,7 +281,7 @@ const OwnedIdentitiesPanel: React.FC<OwnedIdentitiesPanelProps> = ({ companyId }
       const replay = body?.alreadyActive === true;
       setNotice(replay
         ? { kind: 'already', text: 'Already attested — nothing changed.' }
-        : { kind: 'recorded', text: 'Recorded. Messages from this identity will no longer be admitted as a prospect’s own statement.' });
+        : { kind: 'recorded', text: 'Recorded. Messages from this identity will no longer be admitted as a target’s own statement.' });
       setChosen(null);
       setConfirmed(false);
       setStatement('');
@@ -341,7 +341,7 @@ const OwnedIdentitiesPanel: React.FC<OwnedIdentitiesPanelProps> = ({ companyId }
       <p className="mt-0.5 text-xs text-gray-500">
         Engagement identities an administrator has attested as this organization’s own. An
         attestation is a stated record, not a finding about a person: it stops messages from that
-        identity being read as something a prospect said.
+        identity being read as something a target said.
       </p>
     </div>
   );
@@ -571,7 +571,7 @@ const OwnedIdentitiesPanel: React.FC<OwnedIdentitiesPanelProps> = ({ companyId }
             />
             <label className="text-xs text-gray-700" htmlFor="owned-identity-confirm">
               I confirm this identity is this organization’s own, and that messages from it must not
-              be admitted as a prospect’s own statement.
+              be admitted as a target’s own statement.
             </label>
           </div>
 

@@ -118,12 +118,13 @@ export const PRIMARY_NAV_ITEMS: PrimaryNavItem[] = [
     label: 'Engagement',
     href: '/command-center/engagement',
     icon: MessageSquare,
-    description: 'Monitor audience signals, leads, and conversations.',
-    matchers: ['/command-center/engagement', '/command-center/active-leads', '/engagement'],
+    description: 'Engage with conversations and work your leads.',
+    // NAV-ENGAGEMENT-001 (owner 2026-12-08): Engage + Leads (Market Pulse, Active Leads, Targets).
+    matchers: ['/command-center/engagement', '/command-center/active-leads', '/engagement', '/lead-intelligence', '/prospects'],
     children: [
       {
-        label: 'Engagement Center',
-        description: 'Respond to audience activity and track momentum.',
+        label: 'Engage',
+        description: 'Respond to conversations across your social platforms.',
         href: '/command-center/engagement',
         icon: MessageSquare,
       },
@@ -138,6 +139,12 @@ export const PRIMARY_NAV_ITEMS: PrimaryNavItem[] = [
         label: 'Active Leads',
         description: 'Review and manage the leads that need action.',
         href: '/command-center/active-leads',
+        icon: Users,
+      },
+      {
+        label: 'Targets',
+        description: 'People who fit your profile but have not shown interest yet.',
+        href: '/lead-intelligence',
         icon: Users,
       },
     ],

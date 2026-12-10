@@ -833,13 +833,13 @@ export default function ImportWizard({ companyId, companyName }: { companyId: st
         <h2 className="text-lg font-semibold text-gray-900">Importing is not available for this company</h2>
         <p className="mx-auto mt-2 max-w-xl text-sm text-gray-600">
           {message ||
-            'Prospect importing is not available for this company. Nothing is wrong with your file and nothing has been changed.'}
+            'Target importing is not available for this company. Nothing is wrong with your file and nothing has been changed.'}
         </p>
         <Link
           href="/prospects"
           className="mt-4 inline-block text-sm font-medium text-purple-600 hover:underline"
         >
-          ← Back to prospects
+          ← Back to targets
         </Link>
       </section>
     );

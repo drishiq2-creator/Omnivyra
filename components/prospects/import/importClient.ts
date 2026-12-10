@@ -87,7 +87,7 @@ export async function getImportAvailability(companyId: string, signal?: AbortSig
     message:
       typeof body.message === 'string' && body.message.trim() !== ''
         ? body.message
-        : 'Prospect importing is not available for this company.',
+        : 'Target importing is not available for this company.',
   };
 }
 

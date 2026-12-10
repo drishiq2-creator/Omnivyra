@@ -414,7 +414,7 @@ describe('§4 AI status is reported honestly', () => {
 });
 
 describe('§10 results distinguish overlapping categories', () => {
-  it('matched existing prospects, possible duplicates and do-not-contact are "of the imported", never "unimportable"', async () => {
+  it('matched existing targets, possible duplicates and do-not-contact are "of the imported", never "unimportable"', async () => {
     submitChunks.mockImplementation(async (args: { records: unknown[] }) => ({
       outcomes: [
         { externalId: 'csv:0', ok: true, prospectId: 'p-0', prospectOutcome: 'matched', suppressionsPreserved: 1, duplicatesParked: 1 },
@@ -429,7 +429,7 @@ describe('§10 results distinguish overlapping categories', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Import 2 records$/ })); });
     await waitFor(() => expect(screen.getByTestId('results-overlaps')).toBeInTheDocument());
     expect(screen.getByTestId('results-overlaps')).toHaveTextContent(
-      'Of the 2 imported: 1 matched existing prospects · 1 with possible duplicates parked for review · 1 with a do-not-contact restriction recorded or kept (stored, never contacted).',
+      'Of the 2 imported: 1 matched existing targets · 1 with possible duplicates parked for review · 1 with a do-not-contact restriction recorded or kept (stored, never contacted).',
     );
     expect(screen.getByTestId('results-reconciliation')).toHaveTextContent('2 rows in the file = 2 imported + 0 failed + 0 not sent');
   });
