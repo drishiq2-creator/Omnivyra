@@ -95,7 +95,9 @@ export type NormalisedEngagementRow = {
 /**
  * Paging (design §6 N2 + the 2026-12-10 pageToken freeze). Pages are newest-first.
  * - since (G F4): ISO 8601 UTC with 'Z' (e.g. '2026-12-10T08:00:00.000Z'). since: null = no lower bound: read to the
- *   end or to pageCap (a first backfill of a post). Every timestamp a source RETURNS is ISO UTC 'Z' too.
+ *   end or to pageCap (a first backfill of a post). since: null is for COMMENT / REPLY reads only (YT-01 + CT,
+ *   2026-12-11): listRecentPosts always gets the lookback window, and a null, empty or unparseable since there throws
+ *   RangeError before any read. Every timestamp a source RETURNS is ISO UTC 'Z' too.
  * - The since-cutoff applies to each row's OWN createdAt (a reply is kept when the REPLY is newer than since, even on
  *   an old comment). listComments returns top-level comments AND the replies the provider returns in the same read
  *   (Facebook filter=stream; Instagram via each comment's replies edge; YouTube inlined replies). A provider that
@@ -169,7 +171,7 @@ export interface NativeEngagementSource {
  *     through unchanged; the orchestrator maps its reason with YOUTUBE_QUOTA_REASON_TO_STOPPED.
  */
 export const NATIVE_SOURCE_ERROR_TABLE: ReadonlyArray<{ when: string; kind: ProviderFailureKind; stopped: NativeRunStopped | 'skip_post' }> = [
-  { when: '401, or a 403 whose provider reason is an AUTH reason (YouTube insufficientPermissions / authError; Meta OAuthException 190 / 102 / 10 / 200-299)', kind: 'auth', stopped: 'auth' },
+  { when: '401; or a provider AUTH reason, decided by the reason / code and not the status: YouTube 403 insufficientPermissions / authError; Meta OAuthException code 190 / 102 / 10 / 200-299 whatever the HTTP status (400 or 403)', kind: 'auth', stopped: 'auth' },
   { when: 'a 403 that is neither auth nor rate on ONE post\'s read (YouTube commentsDisabled / forbidden / no reason; the per-video rule live in youTubeFailure, G 12-09): skip that post, the account run continues', kind: 'provider', stopped: 'skip_post' },
   { when: 'a 403 that is neither auth nor rate on the ACCOUNT-level read (posts / channel listing)', kind: 'provider', stopped: 'provider' },
   { when: 'provider rate-limit codes: Google 403 reason rateLimitExceeded / userRateLimitExceeded / quotaExceeded / dailyLimitExceeded; Meta error code 4, 17, 32, 613 (on 400 or 403)', kind: 'rate_limited', stopped: 'rate_limited' },

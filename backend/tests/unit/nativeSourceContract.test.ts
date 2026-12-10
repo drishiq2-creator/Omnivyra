@@ -39,8 +39,9 @@ const FORBIDDEN: Array<[string, RegExp]> = [
 describe('native source contract: the registry', () => {
   it('nothing is registered before its owner\'s source passes G', () => {
     expect(registeredNativePlatforms()).toEqual([]);
-    // 'threads' is a NativePlatform (not in CANONICAL_PLATFORMS): typed without a cast since 2026-12-10.
-    const platforms: NativePlatform[] = ['facebook', 'instagram', 'youtube', 'threads', 'x', 'linkedin'];
+    // 'threads' is a NativePlatform (not in CANONICAL_PLATFORMS): typed without a cast since 2026-12-10. X is
+    // 'twitter' in CANONICAL_PLATFORMS ('x' is not a NativePlatform: TS2322, found by YT-01 12-10).
+    const platforms: NativePlatform[] = ['facebook', 'instagram', 'youtube', 'threads', 'twitter', 'linkedin'];
     for (const p of platforms) {
       expect(nativeSourceFor(p)).toBeNull();
     }
@@ -131,6 +132,10 @@ describe('native source contract: the shapes compile and the skip rule can reuse
     expect([disabled.kind, disabled.stopped]).toEqual(['provider', 'skip_post']);
     expect(byKind('auth')).toMatch(/insufficientPermissions/);
     expect(byKind('auth')).not.toMatch(/commentsDisabled/);
+    // Meta returns OAuthException auth codes on 400 as well as 403: the auth row is decided by the code, not the status.
+    const metaAuth = NATIVE_SOURCE_ERROR_TABLE.find((r) => /OAuthException/.test(r.when))!;
+    expect(metaAuth.kind).toBe('auth');
+    expect(metaAuth.when).toMatch(/whatever the HTTP status \(400 or 403\)/);
     expect(NATIVE_SOURCE_ERROR_TABLE.some((r) => r.stopped === 'skip_post')).toBe(true);
   });
 
