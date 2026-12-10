@@ -19,6 +19,12 @@
  */
 import { seed, invoke, rows, USER_A } from '../helpers/routeAuthHarness';
 
+// Native base gates 12-10: the long-lived Meta exchange now defaults to safeFetch (POST, credentials in the body).
+// Route safeFetch to this suite's global fetch stub so one stub answers every Graph call, and no real request is made.
+jest.mock('../../../lib/security/safeFetch', () => ({
+  ...jest.requireActual('../../../lib/security/safeFetch'),
+  safeFetch: (url: string, init?: RequestInit) => (global as any).fetch(url, init),
+}));
 jest.mock('@/config', () => ({
   config: { DEV_USER_ID: '', NODE_ENV: 'production', OAUTH_STATE_HMAC_KEY: 'meta-token-lifecycle-test-key' },
   getValidatedConfig: () => ({}),
@@ -67,9 +73,9 @@ const PAGE_A = { id: 'page-aaa-111', name: 'Acme Page', access_token: 'PAGE-TOKE
 const okJson = (body: unknown) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
 let longLivedFails = false;
 let pages: unknown[] = [PAGE_A];
-const fetchMock = jest.fn(async (input: unknown) => {
+const fetchMock = jest.fn(async (input: unknown, init?: { body?: unknown }) => {
   const url = String(input);
-  if (url.includes('fb_exchange_token')) {
+  if (String(init?.body ?? '').includes('fb_exchange_token')) {
     if (longLivedFails) return { ok: false, status: 400, json: async () => ({ error: { code: 100 } }), text: async () => '' } as any;
     return okJson({ access_token: 'LONG-USER-TOKEN-SECRET', expires_in: 5184000, scope: 'pages_show_list' }) as any;
   }

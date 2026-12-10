@@ -19,6 +19,8 @@
  * unauthorised) and by use (ingestion/publish classify 190/102 as auth).
  */
 
+import { safeFetch } from '../../lib/security/safeFetch';
+
 /** Meta documents long-lived user tokens as ~60 days; used only when `expires_in` is absent. */
 export const META_LONG_LIVED_USER_TOKEN_DEFAULT_SECONDS = 60 * 24 * 60 * 60;
 
@@ -26,7 +28,10 @@ export type MetaLongLivedExchange =
   | { ok: true; accessToken: string; expiresAt: string; scope: string | null }
   | { ok: false; httpStatus: number | null };
 
-type FetchLike = (url: string) => Promise<{ ok: boolean; status: number; json: () => Promise<any> }>;
+type FetchLike = (url: string, init?: RequestInit) => Promise<{ ok: boolean; status: number; json: () => Promise<any> }>;
+
+/** The Graph token endpoint. A constant: no caller-influenced URL reaches the network here. */
+export const META_OAUTH_TOKEN_URL = 'https://graph.facebook.com/v22.0/oauth/access_token';
 
 /**
  * Exchange a short-lived Meta user token for a long-lived one. Returns `ok: false`
@@ -35,20 +40,23 @@ type FetchLike = (url: string) => Promise<{ ok: boolean; status: number; json: (
 export async function exchangeForLongLivedMetaUserToken(
   shortLivedToken: string,
   credentials: { client_id: string; client_secret: string },
-  fetchImpl: FetchLike = (url) => fetch(url),
+  fetchImpl: FetchLike = safeFetch,
   now: () => number = Date.now,
 ): Promise<MetaLongLivedExchange> {
   let response: Awaited<ReturnType<FetchLike>>;
   try {
-    response = await fetchImpl(
-      'https://graph.facebook.com/v22.0/oauth/access_token?' +
-        new URLSearchParams({
-          grant_type: 'fb_exchange_token',
-          client_id: credentials.client_id,
-          client_secret: credentials.client_secret,
-          fb_exchange_token: shortLivedToken,
-        }),
-    );
+    // Native base gates 12-10 (check-outbound-ssrf + TOKEN-URL-1 class): the secret and the short-lived token travel
+    // in a POST form body, never in the URL (URLs reach logs, proxies and error text). Default transport: safeFetch.
+    response = await fetchImpl(META_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'fb_exchange_token',
+        client_id: credentials.client_id,
+        client_secret: credentials.client_secret,
+        fb_exchange_token: shortLivedToken,
+      }).toString(),
+    });
   } catch {
     return { ok: false, httpStatus: null };
   }

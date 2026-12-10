@@ -37,6 +37,7 @@ import { providerErrorFromResponse, ProviderRequestError } from './providerReque
 import { normaliseStoredScopes } from '../../auth/oauthScopePersistence';
 import { runJob } from '../jobRunner';
 import { integrationUseDecision, socialProviderKey } from '../tpig/integrationGate';
+import { safeFetch } from '../../../lib/security/safeFetch';
 
 export const X_API = 'https://api.x.com/2';
 export const X_PLATFORM = 'x';
@@ -82,8 +83,12 @@ export class XCreditsExhaustedError extends Error {
   constructor() { super('X API credits exhausted or spend cap reached'); this.name = 'XCreditsExhaustedError'; }
 }
 
-async function xGet(url: string, accessToken: string, category: string, fetchImpl: FetchLike): Promise<any> {
-  const res = await fetchImpl(url, { headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' } });
+/**
+ * Native base gates 12-10 (check-outbound-ssrf): xGet takes a PATH and can only address api.x.com (X_API is a
+ * constant); the default transport is safeFetch. A caller can no longer hand it a full URL.
+ */
+async function xGet(pathAndQuery: string, accessToken: string, category: string, fetchImpl: FetchLike): Promise<any> {
+  const res = await fetchImpl(`${X_API}${pathAndQuery}`, { headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' } });
   if (res.status === 402) throw new XCreditsExhaustedError();
   if (!res.ok) throw await providerErrorFromResponse(res as any, { provider: 'x', endpointCategory: category });
   return res.json();
@@ -159,7 +164,7 @@ async function authorFor(userId: string, users: Map<string, XUser>): Promise<str
   });
 }
 
-export async function ingestXMentions(account: XAccount, token: string, fetchImpl: FetchLike = fetch): Promise<number> {
+export async function ingestXMentions(account: XAccount, token: string, fetchImpl: FetchLike = safeFetch): Promise<number> {
   const sinceId = await newestIngestedId(account, 'mention');
   const params = new URLSearchParams({
     max_results: String(sinceId ? X_MENTIONS_PAGE_SIZE : X_FIRST_RUN_MENTIONS),
@@ -168,7 +173,7 @@ export async function ingestXMentions(account: XAccount, token: string, fetchImp
     'user.fields': 'username,name,profile_image_url',
   });
   if (sinceId) params.set('since_id', sinceId);
-  const body = await xGet(`${X_API}/users/${account.platform_user_id}/mentions?${params}`, token, 'mentions', fetchImpl);
+  const body = await xGet(`/users/${account.platform_user_id}/mentions?${params}`, token, 'mentions', fetchImpl);
   const tweets = (Array.isArray(body?.data) ? body.data : []) as Array<any>;
   if (tweets.length === 0) return 0;
   const users = usersById(body);
@@ -280,7 +285,7 @@ export async function companyOwnXIds(organizationId: string): Promise<string[]> 
     .map((r) => r.platform_user_id).filter((v): v is string => typeof v === 'string' && X_ID_RE.test(v)))];
 }
 
-export async function ingestXDirectMessages(account: XAccount, token: string, fetchImpl: FetchLike = fetch, pageSize: number = X_DM_PAGE_SIZE): Promise<number> {
+export async function ingestXDirectMessages(account: XAccount, token: string, fetchImpl: FetchLike = safeFetch, pageSize: number = X_DM_PAGE_SIZE): Promise<number> {
   const newest = await newestIngestedId(account, 'dm');
   const params = new URLSearchParams({
     event_types: 'MessageCreate',
@@ -289,7 +294,7 @@ export async function ingestXDirectMessages(account: XAccount, token: string, fe
     expansions: 'sender_id',
     'user.fields': 'username,name,profile_image_url',
   });
-  const body = await xGet(`${X_API}/dm_events?${params}`, token, 'dm_events', fetchImpl);
+  const body = await xGet(`/dm_events?${params}`, token, 'dm_events', fetchImpl);
   const events = (Array.isArray(body?.data) ? body.data : []) as Array<any>;
   const users = usersById(body);
   const sourceId = events.length ? await resolveSource(X_PLATFORM) : null;
@@ -342,7 +347,7 @@ export type XTriggeredIngestResult = { mentions: number; dms: number; skipped: s
 export async function ingestXForTriggeredAccount(
   socialAccountId: string,
   kinds: ReadonlyArray<'dm' | 'mention'>,
-  fetchImpl: FetchLike = fetch,
+  fetchImpl: FetchLike = safeFetch,
   trigger: { jobId?: string | null; attempt?: number | null } = {},
 ): Promise<XTriggeredIngestResult> {
   const out: XTriggeredIngestResult = { mentions: 0, dms: 0, skipped: null, stopped: null };
@@ -437,7 +442,7 @@ async function claimSharedDmPollSlot(now: number): Promise<boolean> {
 /** One ingestion run across all connected X accounts (each part behind its switch). */
 export async function ingestXEngagement(opts: { fetchImpl?: FetchLike; now?: () => number; claimDmPollSlot?: (now: number) => Promise<boolean> } = {}): Promise<XIngestSummary> {
   const now = opts.now ?? Date.now;
-  const fetchImpl = opts.fetchImpl ?? fetch;
+  const fetchImpl = opts.fetchImpl ?? safeFetch;
   const summary: XIngestSummary = { accounts: 0, mentions: 0, dms: 0, skipped: {}, stopped: null };
   const doMentions = xMentionsIngestEnabled();
   // In-process check first (no Redis round trip every tick), then the shared slot (N-10).
