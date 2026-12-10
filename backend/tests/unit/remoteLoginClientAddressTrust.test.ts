@@ -16,9 +16,11 @@ import { getTrustedClientIp } from '../../../lib/security/clientIp';
 
 const PEER = '203.0.113.7';
 /** remoteAddress null = no socket at all (an explicit undefined would hit the default). */
-const req = (headers: Record<string, string | undefined>, remoteAddress: string | null = PEER) =>
+const req = (headers: Record<string, string | string[] | undefined>, remoteAddress: string | null = PEER) =>
   ({ headers, socket: remoteAddress === null ? undefined : { remoteAddress } }) as never;
 const ON = { [REMOTE_LOGIN_TRUST_PROXY_ENV]: 'true' };
+/** Any quoted x-forwarded-for literal: a bracket read AND a headers.get(...) read (G NB4). Prose comments are not quoted. */
+const XFF_LITERAL = /['"`]x-forwarded-for['"`]/i;
 
 describe('remote-login clientAddress through the shared resolver', () => {
   const saved = { VERCEL: process.env.VERCEL, HOPS: process.env.TRUSTED_PROXY_HOPS };
@@ -36,6 +38,11 @@ describe('remote-login clientAddress through the shared resolver', () => {
   it('switch on: the LAST hop (the one the trusted proxy appended), never a client-set left entry', () => {
     expect(clientAddress(req({ 'x-forwarded-for': '6.6.6.6, 198.51.100.4' }), ON)).toBe('198.51.100.4');
     expect(clientAddress(req({ 'x-forwarded-for': '198.51.100.9' }), ON)).toBe('198.51.100.9');
+  });
+
+  it('an XFF given as an array: the FIRST element is used (Node joins duplicate XFF headers into one string)', () => {
+    expect(clientAddress(req({ 'x-forwarded-for': ['6.6.6.6, 198.51.100.4', '198.51.100.99'] }), ON)).toBe('198.51.100.4');
+    expect(clientAddress(req({ 'x-forwarded-for': ['198.51.100.4'] }), {})).toBe(PEER);
   });
 
   it('switch on, no header or a last hop that is not an IP: the socket peer', () => {
@@ -60,7 +67,14 @@ describe('remote-login clientAddress through the shared resolver', () => {
     const src = fs.readFileSync(path.join(__dirname, '../../workers/remoteLoginGateway.ts'), 'utf8');
     expect(src).toMatch(/import \{ getTrustedClientIp \} from '\.\.\/\.\.\/lib\/security\/clientIp';/);
     expect(src).toMatch(/getTrustedClientIp\(req, \{ trustedProxyHops: trusted \? 1 : 0 \}\)/);
-    expect(src).not.toMatch(/x-forwarded-for['"`]\s*\]/i);
+    expect(src).not.toMatch(XFF_LITERAL);
+  });
+
+  it('control: the source-pin pattern catches both read styles (bracket and headers.get)', () => {
+    expect(`const v = req.headers['x-forwarded-for'];`).toMatch(XFF_LITERAL);
+    expect(`const v = req.headers.get("X-Forwarded-For");`).toMatch(XFF_LITERAL);
+    expect('const v = req.headers[`x-forwarded-for`];').toMatch(XFF_LITERAL);
+    expect('// the last X-Forwarded-For entry (prose)').not.toMatch(XFF_LITERAL);
   });
 });
 
@@ -82,8 +96,25 @@ describe('getTrustedClientIp explicit trustedProxyHops option', () => {
     expect(getTrustedClientIp(req(h), { trustedProxyHops: 1 })).toBe('198.51.100.4');
     expect(getTrustedClientIp(req(h), { trustedProxyHops: 2 })).toBe('198.51.100.3');
   });
-  it('an invalid hop count trusts nothing (negative, fractional, too large, NaN)', () => {
-    for (const n of [-1, 1.5, 16, Number.NaN]) expect(getTrustedClientIp(req(h), { trustedProxyHops: n })).toBe(PEER);
+  /** 20 hops: 10.0.0.1 (leftmost) .. 10.0.0.20 (rightmost), so every hop count up to 20 points at a real IP (G NB1). */
+  const LONG = { 'x-forwarded-for': Array.from({ length: 20 }, (_, i) => `10.0.0.${i + 1}`).join(', ') };
+  it('upper bound: 15 hops is trusted, 16 is refused (socket peer) even though entry 16 is a valid IP', () => {
+    expect(getTrustedClientIp(req(LONG), { trustedProxyHops: 15 })).toBe('10.0.0.6');
+    expect(getTrustedClientIp(req(LONG), { trustedProxyHops: 16 })).toBe(PEER);
+  });
+  it('a non-integer hop count trusts nothing: the runtime string "1" and 1.5', () => {
+    expect(getTrustedClientIp(req(LONG), { trustedProxyHops: '1' as unknown as number })).toBe(PEER);
+    expect(getTrustedClientIp(req(LONG), { trustedProxyHops: 1.5 })).toBe(PEER);
+  });
+  it('a negative or NaN hop count trusts nothing', () => {
+    for (const n of [-1, Number.NaN]) expect(getTrustedClientIp(req(LONG), { trustedProxyHops: n })).toBe(PEER);
+  });
+  it('more hops than entries: the socket peer (2 hops, 1 entry)', () => {
+    expect(getTrustedClientIp(req({ 'x-forwarded-for': '198.51.100.4' }), { trustedProxyHops: 2 })).toBe(PEER);
+  });
+  it('an XFF array: its first element is the list', () => {
+    expect(getTrustedClientIp(req({ 'x-forwarded-for': ['6.6.6.6, 198.51.100.4', '198.51.100.99'] }), { trustedProxyHops: 1 }))
+      .toBe('198.51.100.4');
   });
   it('control: without the option the platform rule is unchanged (Vercel trusts x-real-ip)', () => {
     process.env.VERCEL = '1';
