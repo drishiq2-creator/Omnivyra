@@ -128,7 +128,7 @@ export async function prospectImportAccessHandler(
     if (!company) return;
     try {
       const result = await changeProspectImportAccess({ companyId: company.id, actorUserId: actor.id, action, reason });
-      if (!result.changed) {
+      if (result.changed === false) { // strict is off: an explicit comparison narrows the union
         // A2 G2 item 5: nothing to clear. Nothing was written and nothing was audited.
         return res.status(200).json({
           ok: true, changed: false, outcome: result.outcome, companyId: company.id, companyName: company.name,
