@@ -1,44 +1,46 @@
 /**
- * 5b NP-YT: YouTube native-post source functions (raw adapter layer, below the
- * v2.4 §6 contract). MOCKED: every provider read goes through the injected
- * YouTubeRead seam (or, in one test, a stubbed global fetch for the default
- * seam). No network, no token, no DB.
+ * 5b NP-YT: the YouTube native-post source (nativeSources/youtube.ts) and the raw functions under it
+ * (platformAdapters/youtubeAdapter.ts), against the frozen contract (nativeSources/types.ts, c71f67497).
+ *
+ * MOCKED: provider reads go through the injected YouTubeRead seam, or (for the source wrapper and the default seam) a
+ * stubbed global fetch. No network, no token, no DB.
  *
  * Pinned:
- *   - each read is one of 4 list resources at 1 quota unit per page, in step
- *     with the ledger's youtubeUnitsFor;
- *   - recent uploads: channels -> uploads playlist -> playlistItems, `since`,
- *     `pageCap` (capped => exhausted:false), ISO UTC timestamps, no metrics;
- *   - video comments: order=time, `since` stop, pageToken in / nextPageToken
- *     out, capped => exhausted:false + token, inline replies, incomplete
- *     threads, the per-video backoffs;
- *   - fetchYouTubeCommentReplies: comments.list?parentId paging, cap + token;
- *   - errors: a provider answer stays typed (quotaExceeded => rate_limited), a
- *     ledger refusal passes through, NO answer => 'provider' status 0, never empty;
- *   - normaliser: own channel => 'outgoing', counts YouTube did not send => null.
+ *   - each read is one of 4 list resources at 1 quota unit per page, in step with the ledger's youtubeUnitsFor;
+ *   - uploads: channels -> uploads playlist -> playlistItems, `since`, `pageCap` (capped => exhausted:false), ISO 'Z';
+ *   - comment threads (per video AND channel-wide): order=time; `since` on each row's OWN createdAt; no stop at the
+ *     first old thread (YouTube does not document the order's key) - a page with no row in the window ends the read;
+ *     pageToken in / nextPageToken out; capped => exhausted:false + token; inline replies linked to their parent;
+ *     repliesIncomplete on a parent with more replies than inlined; per-video backoffs (per-video read only);
+ *   - replies (sweep): comments.list?parentId paging, `since`, cap + token, the parent's video;
+ *   - errors THROW: provider answers stay typed (quotaExceeded => rate_limited; commentsDisabled stays per-video
+ *     'provider'), a ledger refusal passes through, no answer => provider status 0 'no_response';
+ *   - normalise: own channel => 'outgoing', counts YouTube did not send => null; the contract conformance helpers.
  */
 import {
   listYouTubeRecentUploads,
   listYouTubeVideoComments,
+  listYouTubeChannelComments,
   fetchYouTubeCommentReplies,
   normaliseYouTubeComment,
   YOUTUBE_NATIVE_READ_UNITS,
   youtubeCommentsDisabledBackoff,
   youtubeForbiddenStreak,
   youtubeForbiddenBackoff,
-  type YouTubeNativeAccount,
-  type YouTubeRawComment,
   type YouTubeRead,
 } from '../../services/platformAdapters/youtubeAdapter';
+import { youtubeNativeSource } from '../../services/engagement/nativeSources/youtube';
+import type { NativeAccount, RawComment } from '../../services/engagement/nativeSources/types';
 import { ProviderRequestError } from '../../services/engagement/providerRequestError';
 import { youtubeUnitsFor, YouTubeQuotaRefusedError } from '../../services/youtube/youtubeQuotaLedger';
+import { assertNormaliseConformance, assertListingShape } from '../helpers/nativeSourceConformance';
 
 const CHANNEL = 'UC_own_channel';
-const ACCT: YouTubeNativeAccount = {
+const ACCT: NativeAccount = {
   id: 'acct-1', company_id: 'co-1', platform: 'youtube', platform_user_id: CHANNEL, linked_page_id: null, granted_scopes: null,
 };
 const POST = { platformPostId: 'vid-1', createdAt: '2026-12-01T00:00:00.000Z', permalink: null };
-const SINCE = '2026-12-01T00:00:00Z';
+const SINCE = '2026-12-01T00:00:00.000Z';
 
 type Call = { resource: string; params: Record<string, string> };
 
@@ -60,16 +62,17 @@ const comment = (id: string, at: string, extra: Record<string, unknown> = {}) =>
   id,
   snippet: { videoId: 'vid-1', textDisplay: `text ${id}`, authorChannelId: { value: 'UC_viewer' }, authorDisplayName: 'Viewer', publishedAt: at, likeCount: 2, ...extra },
 });
-const thread = (id: string, at: string, opts: { total?: number | null; inline?: any[] } = {}) => ({
+const thread = (id: string, at: string, opts: { total?: number | null; inline?: any[]; videoId?: string } = {}) => ({
   id,
   snippet: {
-    videoId: 'vid-1',
-    topLevelComment: comment(id, at),
+    videoId: opts.videoId ?? 'vid-1',
+    topLevelComment: comment(id, at, opts.videoId ? { videoId: opts.videoId } : {}),
     ...(opts.total === null ? {} : { totalReplyCount: opts.total ?? 0 }),
   },
   ...(opts.inline ? { replies: { comments: opts.inline } } : {}),
 });
 const upload = (videoId: string, at: string) => ({ snippet: { publishedAt: at }, contentDetails: { videoId, videoPublishedAt: at } });
+const ids = (rows: RawComment[]) => rows.map((r) => r.platformCommentId);
 
 beforeEach(() => {
   youtubeCommentsDisabledBackoff.clear();
@@ -92,13 +95,14 @@ describe('read seam and quota cost', () => {
       const s = seam({
         channels: [{ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU1' } } }] }],
         playlistItems: [{ items: [upload('vid-1', '2026-12-02T00:00:00Z')] }],
-        commentThreads: [{ items: [thread('c1', '2026-12-02T00:00:00Z')] }],
+        commentThreads: [{ items: [thread('c1', '2026-12-02T00:00:00Z')] }, { items: [thread('c2', '2026-12-02T00:00:00Z')] }],
         comments: [{ items: [comment('c1.r1', '2026-12-02T01:00:00Z', { parentId: 'c1' })] }],
       });
       await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 2, read: s.read });
       await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 2, read: s.read });
-      await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', pageCap: 2, read: s.read });
-      expect(s.calls.map((c) => c.resource)).toEqual(['channels', 'playlistItems', 'commentThreads', 'comments']);
+      await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 2, read: s.read });
+      await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 2, read: s.read });
+      expect(s.calls.map((c) => c.resource)).toEqual(['channels', 'playlistItems', 'commentThreads', 'commentThreads', 'comments']);
       expect(s.calls.every((c) => c.resource in YOUTUBE_NATIVE_READ_UNITS)).toBe(true);
       expect(global.fetch).not.toHaveBeenCalled();
     } finally {
@@ -115,16 +119,14 @@ describe('read seam and quota cost', () => {
       return { ok: false, status: 403, text: async () => body, json: async () => JSON.parse(body) };
     });
     try {
-      const err = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', pageCap: 1 }).catch((e) => e);
-      expect(seen).toHaveLength(1);                     // scenario exists: one real (stubbed) request
+      const err = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1 }).catch((e) => e);
+      expect(seen).toHaveLength(1);                     // scenario exists: one (stubbed) request
       const url = new URL(seen[0].url);
       expect(`${url.host}${url.pathname}`).toBe('www.googleapis.com/youtube/v3/comments');
       expect(url.searchParams.get('parentId')).toBe('c1');
       expect(seen[0].auth).toBe('Bearer tok');
       expect(err).toBeInstanceOf(ProviderRequestError);
-      expect(err.kind).toBe('rate_limited');
-      expect(err.status).toBe(403);
-      expect(err.providerCode).toBe('quotaExceeded');
+      expect(err).toEqual(expect.objectContaining({ kind: 'rate_limited', status: 403, providerCode: 'quotaExceeded' }));
     } finally {
       (global as any).fetch = realFetch;
     }
@@ -134,7 +136,7 @@ describe('read seam and quota cost', () => {
 describe('listYouTubeRecentUploads', () => {
   const channels = { items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU_own' } } }] };
 
-  it('reads the channel by its id, then the uploads playlist, newest first, until a page has nothing in the window', async () => {
+  it('reads the channel by its id, then the uploads playlist, until a page has nothing in the window', async () => {
     const s = seam({
       channels: [channels],
       playlistItems: [
@@ -149,6 +151,7 @@ describe('listYouTubeRecentUploads', () => {
     expect(s.calls[1].params).toEqual(expect.objectContaining({ playlistId: 'UU_own', maxResults: '50' }));
     expect(r.posts.map((p) => p.platformPostId)).toEqual(['v1', 'v2', 'v3']);
     expect(r.exhausted).toBe(true);
+    assertListingShape(r);
   });
 
   it('CRITICAL: stopping at pageCap with more pages is exhausted:false', async () => {
@@ -163,12 +166,7 @@ describe('listYouTubeRecentUploads', () => {
     expect(s.calls).toHaveLength(3);
     expect(r.posts).toHaveLength(2);
     expect(r.exhausted).toBe(false);
-  });
-
-  it('the end of the playlist is exhausted:true', async () => {
-    const s = seam({ channels: [channels], playlistItems: [{ items: [upload('v1', '2026-12-05T00:00:00Z')] }] });
-    const r = await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 5, read: s.read });
-    expect(r).toEqual({ posts: [expect.objectContaining({ platformPostId: 'v1' })], exhausted: true });
+    assertListingShape(r);
   });
 
   it('a post: platformPostId is the video id, createdAt ISO UTC Z, a watch permalink, NO metrics (never zeros)', async () => {
@@ -176,6 +174,7 @@ describe('listYouTubeRecentUploads', () => {
     const r = await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read });
     expect(r.posts[0]).toEqual({ platformPostId: 'v1', createdAt: '2026-12-05T09:00:00.000Z', permalink: 'https://www.youtube.com/watch?v=v1' });
     expect(r.posts[0]).not.toHaveProperty('metrics');
+    expect(r.exhausted).toBe(true);
   });
 
   it('a channel with no uploads playlist answers no posts, complete (no playlist read)', async () => {
@@ -185,19 +184,17 @@ describe('listYouTubeRecentUploads', () => {
     expect(s.calls.map((c) => c.resource)).toEqual(['channels']);
   });
 
-  it('CRITICAL: no provider answer (network error) is a typed provider failure, status 0, never an empty list', async () => {
+  it('CRITICAL: no provider answer (network error) THROWS a typed provider failure, status 0, never an empty list', async () => {
     const s = seam({ channels: [() => { throw new TypeError('fetch failed'); }] });
     const err = await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 3, read: s.read }).catch((e) => e);
     expect(err).toBeInstanceOf(ProviderRequestError);
-    expect(err.kind).toBe('provider');
-    expect(err.status).toBe(0);
-    expect(err.providerCode).toBe('no_response');
+    expect(err).toEqual(expect.objectContaining({ kind: 'provider', status: 0, providerCode: 'no_response' }));
     expect(err.message).not.toMatch(/googleapis|tok/);
   });
 });
 
-describe('listYouTubeVideoComments', () => {
-  it('asks for one video, newest thread first, plain text; top-level rows plus inlined replies linked to their parent', async () => {
+describe('comment threads: per video (listComments) and channel-wide (listChannelComments)', () => {
+  it('per video: one video, newest thread first, plain text; top-level rows plus inlined replies linked to their parent', async () => {
     const reply = comment('c1.r1', '2026-12-03T00:00:00Z', { parentId: 'c1' });
     const s = seam({ commentThreads: [{ items: [thread('c1', '2026-12-02T00:00:00Z', { total: 1, inline: [reply] })] }] });
     const r = await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 3, read: s.read });
@@ -207,27 +204,63 @@ describe('listYouTubeVideoComments', () => {
       ['c1.r1', 'c1', 'vid-1'],
     ]);
     expect(r.rows[0].createdAt).toBe('2026-12-02T00:00:00.000Z');
-    expect(r.incompleteThreadIds).toEqual([]);
+    expect(r.rows[0].repliesIncomplete).toBeUndefined();
     expect(r).toEqual(expect.objectContaining({ exhausted: true, nextPageToken: null }));
+    assertListingShape(r);
   });
 
-  it('a thread with more replies than YouTube inlined is listed for the reply sweep; an unknown reply count is not', async () => {
+  it('CRITICAL channel-wide: filters by the CHANNEL (no videoId), each row carries ITS video id', async () => {
+    const s = seam({ commentThreads: [{ items: [
+      thread('a1', '2026-12-04T00:00:00Z', { videoId: 'vid-A' }),
+      thread('b1', '2026-12-03T00:00:00Z', { videoId: 'vid-B', inline: [comment('b1.r1', '2026-12-03T01:00:00Z', { parentId: 'b1', videoId: 'vid-B' })], total: 1 }),
+    ] }] });
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 2, read: s.read });
+    expect(s.calls[0].params).toEqual({ part: 'snippet,replies', allThreadsRelatedToChannelId: CHANNEL, order: 'time', maxResults: '100', textFormat: 'plainText' });
+    expect(s.calls[0].params).not.toHaveProperty('videoId');
+    expect(r.rows.map((x) => [x.platformCommentId, x.platformPostId, x.parentPlatformId])).toEqual([
+      ['a1', 'vid-A', null],
+      ['b1', 'vid-B', null],
+      ['b1.r1', 'vid-B', 'b1'],
+    ]);
+    assertListingShape(r);
+  });
+
+  it('CRITICAL: a parent with more replies than YouTube inlined is marked repliesIncomplete; an unknown count is not', async () => {
     const s = seam({ commentThreads: [{ items: [
       thread('c1', '2026-12-03T00:00:00Z', { total: 7, inline: [comment('c1.r1', '2026-12-03T01:00:00Z', { parentId: 'c1' })] }),
       thread('c2', '2026-12-02T00:00:00Z', { total: null }),
     ] }] });
-    const r = await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 1, read: s.read });
-    expect(r.incompleteThreadIds).toEqual(['c1']);
-    expect((r.rows.find((x) => x.platformCommentId === 'c2')!.resource as any).threadTotalReplyCount).toBeNull();
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read });
+    const byId = new Map(r.rows.map((x) => [x.platformCommentId, x]));
+    expect(byId.get('c1')!.repliesIncomplete).toBe(true);
+    expect(byId.get('c1.r1')!.repliesIncomplete).toBeUndefined();
+    expect(byId.get('c2')!.repliesIncomplete).toBeUndefined();
+    expect((byId.get('c2')!.resource as any).threadTotalReplyCount).toBeNull();
   });
 
-  it('stops at the first thread older than since: exhausted:true, no token, no further page', async () => {
+  it('CRITICAL since: each row by its OWN time - an old top-level is left out, its NEW inline reply is kept; no stop at the first old thread', async () => {
     const s = seam({ commentThreads: [
-      { items: [thread('c1', '2026-12-03T00:00:00Z'), thread('c0', '2026-11-29T00:00:00Z'), thread('cX', '2026-12-04T00:00:00Z')], nextPageToken: 't2' },
+      { items: [
+        thread('c1', '2026-12-03T00:00:00Z'),
+        thread('c0', '2026-11-29T00:00:00Z', { total: 1, inline: [comment('c0.r1', '2026-12-04T00:00:00Z', { parentId: 'c0' })] }),
+        thread('cX', '2026-12-02T00:00:00Z'),
+      ], nextPageToken: 't2' },
+      { items: [thread('old', '2026-11-20T00:00:00Z')], nextPageToken: 't3' },
     ] });
     const r = await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 5, read: s.read });
-    expect(s.calls).toHaveLength(1);
-    expect(r.rows.map((x) => x.platformCommentId)).toEqual(['c1']);
+    expect(ids(r.rows)).toEqual(['c1', 'c0.r1', 'cX']);
+    expect(r.rows.find((x) => x.platformCommentId === 'c0.r1')!.parentPlatformId).toBe('c0');
+    expect(s.calls).toHaveLength(2);                    // the page with nothing in the window ends the read
+    expect(r).toEqual(expect.objectContaining({ exhausted: true, nextPageToken: null }));
+  });
+
+  it('since:null is no lower bound: reads to the end', async () => {
+    const s = seam({ commentThreads: [
+      { items: [thread('c2', '2020-01-01T00:00:00Z')], nextPageToken: 't2' },
+      { items: [thread('c1', '2019-01-01T00:00:00Z')] },
+    ] });
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: null, pageCap: 5, read: s.read });
+    expect(ids(r.rows)).toEqual(['c2', 'c1']);
     expect(r).toEqual(expect.objectContaining({ exhausted: true, nextPageToken: null }));
   });
 
@@ -236,9 +269,10 @@ describe('listYouTubeVideoComments', () => {
       { items: [thread('c3', '2026-12-05T00:00:00Z')], nextPageToken: 't2' },
       { items: [thread('c2', '2026-12-04T00:00:00Z')], nextPageToken: 't3' },
     ] });
-    const r = await listYouTubeVideoComments(ACCT, 'tok', POST, { since: null, pageCap: 2, read: s.read });
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: null, pageCap: 2, read: s.read });
     expect(r).toEqual(expect.objectContaining({ exhausted: false, nextPageToken: 't3' }));
-    expect(r.rows.map((x) => x.platformCommentId)).toEqual(['c3', 'c2']);
+    expect(ids(r.rows)).toEqual(['c3', 'c2']);
+    assertListingShape(r);
 
     const resumed = seam({ commentThreads: [{ items: [thread('c1', '2026-12-03T00:00:00Z')] }] });
     const r2 = await listYouTubeVideoComments(ACCT, 'tok', POST, { since: null, pageCap: 2, pageToken: 't3', read: resumed.read });
@@ -246,17 +280,24 @@ describe('listYouTubeVideoComments', () => {
     expect(r2).toEqual(expect.objectContaining({ exhausted: true, nextPageToken: null }));
   });
 
-  it('a commentsDisabled 403 backs the video off: the next call is answered without a read', async () => {
+  it('per video: a commentsDisabled 403 stays a per-video provider failure and backs the video off (next call: no read)', async () => {
     const disabled = new ProviderRequestError({ provider: 'youtube', status: 403, endpointCategory: 'comments', kind: 'provider', providerCode: 'commentsDisabled' });
     const s = seam({ commentThreads: [() => { throw disabled; }] });
     await expect(listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 1, read: s.read })).rejects.toBe(disabled);
     const again = await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 1, read: s.read }).catch((e) => e);
     expect(s.calls).toHaveLength(1);
-    expect(again).toBeInstanceOf(ProviderRequestError);
-    expect(again.providerCode).toBe('commentsDisabled');
+    expect(again).toEqual(expect.objectContaining({ kind: 'provider', providerCode: 'commentsDisabled' }));
   });
 
-  it('CRITICAL: no answer is a typed provider failure (status 0) AND leaves the 403 streak untouched', async () => {
+  it('channel-wide reads do not touch the per-video backoffs', async () => {
+    youtubeCommentsDisabledBackoff.set('vid-1', Date.now() + 60_000);
+    const s = seam({ commentThreads: [{ items: [thread('c1', '2026-12-03T00:00:00Z')] }] });
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read });
+    expect(ids(r.rows)).toEqual(['c1']);
+    expect(s.calls).toHaveLength(1);
+  });
+
+  it('CRITICAL: no answer THROWS a typed provider failure (status 0) AND leaves the 403 streak untouched', async () => {
     youtubeForbiddenStreak.set('vid-1', 1);
     const s = seam({ commentThreads: [() => { throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }); }] });
     const err = await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 1, read: s.read }).catch((e) => e);
@@ -268,17 +309,17 @@ describe('listYouTubeVideoComments', () => {
   it('a ledger quota refusal passes through unchanged (not re-labelled provider)', async () => {
     const refusal = new YouTubeQuotaRefusedError('quota', 'read', 1);
     const s = seam({ commentThreads: [() => { throw refusal; }] });
-    await expect(listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 1, read: s.read })).rejects.toBe(refusal);
+    await expect(listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read })).rejects.toBe(refusal);
   });
 });
 
-describe('fetchYouTubeCommentReplies (reply sweep read)', () => {
-  it('pages comments.list by parentId to the end; rows are replies of that parent', async () => {
+describe('fetchYouTubeCommentReplies (the reply sweep read)', () => {
+  it('pages comments.list by parentId to the end; rows are replies of that parent, on the parent\'s video', async () => {
     const s = seam({ comments: [
       { items: [comment('c1.r1', '2026-12-03T00:00:00Z', { parentId: 'c1' })], nextPageToken: 'r2' },
       { items: [comment('c1.r2', '2026-12-03T01:00:00Z', { parentId: 'c1', videoId: undefined })] },
     ] });
-    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', pageCap: 5, read: s.read });
+    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 5, read: s.read });
     expect(s.calls.map((c) => c.params)).toEqual([
       { part: 'snippet', parentId: 'c1', maxResults: '100', textFormat: 'plainText' },
       { part: 'snippet', parentId: 'c1', maxResults: '100', textFormat: 'plainText', pageToken: 'r2' },
@@ -288,26 +329,46 @@ describe('fetchYouTubeCommentReplies (reply sweep read)', () => {
       ['c1.r2', 'c1', 'vid-1'],
     ]);
     expect(r).toEqual(expect.objectContaining({ exhausted: true, nextPageToken: null }));
+    assertListingShape(r);
+  });
+
+  it('since leaves out replies older than the window (no order, so it still pages to the end)', async () => {
+    const s = seam({ comments: [
+      { items: [comment('c1.r1', '2026-11-01T00:00:00Z', { parentId: 'c1' })], nextPageToken: 'r2' },
+      { items: [comment('c1.r2', '2026-12-03T00:00:00Z', { parentId: 'c1' })] },
+    ] });
+    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 5, read: s.read });
+    expect(ids(r.rows)).toEqual(['c1.r2']);
+    expect(s.calls).toHaveLength(2);
   });
 
   it('CRITICAL: capped is exhausted:false + the token; resuming starts there', async () => {
     const s = seam({ comments: [{ items: [comment('c1.r1', '2026-12-03T00:00:00Z', { parentId: 'c1' })], nextPageToken: 'r2' }] });
-    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', pageCap: 1, read: s.read });
+    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1, read: s.read });
     expect(r).toEqual(expect.objectContaining({ exhausted: false, nextPageToken: 'r2' }));
     const resumed = seam({ comments: [{ items: [] }] });
-    await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', pageCap: 1, pageToken: 'r2', read: resumed.read });
+    await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1, pageToken: 'r2', read: resumed.read });
     expect(resumed.calls[0].params.pageToken).toBe('r2');
   });
 });
 
 describe('normaliseYouTubeComment (pure)', () => {
-  const raw = (c: any, parent: string | null = null, total: number | null = null): YouTubeRawComment => ({
+  const raw = (c: any, parent: string | null = null, total: number | null = null): RawComment => ({
     platformCommentId: c.id,
     platformPostId: 'vid-1',
     parentPlatformId: parent,
     createdAt: c.snippet.publishedAt ?? null,
     authorPlatformId: c.snippet.authorChannelId?.value ?? null,
     resource: { comment: c, threadTotalReplyCount: total },
+  });
+
+  it('contract conformance (assertNormaliseConformance): pure, both directions, unknown counts null, ISO Z', () => {
+    assertNormaliseConformance(youtubeNativeSource, {
+      acct: ACCT,
+      own: raw(comment('c1', '2026-12-02T00:00:00Z', { authorChannelId: { value: CHANNEL } }), null, 1),
+      other: raw(comment('c2', '2026-12-02T00:00:00Z'), 'c1'),
+      unknownCounts: raw(comment('c3', '2026-12-02T00:00:00Z', { likeCount: undefined }), null, null),
+    });
   });
 
   it("CRITICAL: the connected channel's own comment is 'outgoing'; anyone else, or an unnamed author, is 'incoming'", () => {
@@ -321,16 +382,14 @@ describe('normaliseYouTubeComment (pure)', () => {
 
   it('CRITICAL: a count YouTube did not send is null, never 0; a sent 0 stays 0', () => {
     const noCounts = normaliseYouTubeComment(ACCT, raw(comment('c1', '2026-12-02T00:00:00Z', { likeCount: undefined }), null, null));
-    expect(noCounts!.like_count).toBeNull();
-    expect(noCounts!.reply_count).toBeNull();
+    expect([noCounts!.like_count, noCounts!.reply_count]).toEqual([null, null]);
     const zero = normaliseYouTubeComment(ACCT, raw(comment('c2', '2026-12-02T00:00:00Z', { likeCount: 0 }), null, 0));
-    expect(zero!.like_count).toBe(0);
-    expect(zero!.reply_count).toBe(0);
+    expect([zero!.like_count, zero!.reply_count]).toEqual([0, 0]);
     const some = normaliseYouTubeComment(ACCT, raw(comment('c3', '2026-12-02T00:00:00Z', { likeCount: 7 }), null, 5));
     expect([some!.like_count, some!.reply_count]).toEqual([7, 5]);
   });
 
-  it('a top-level comment and a reply map to the §6 row shape', () => {
+  it('a top-level comment and a reply map to the contract row', () => {
     const top = normaliseYouTubeComment(ACCT, raw(comment('c1', '2026-12-02T10:00:00+02:00', {
       authorChannelUrl: 'http://www.youtube.com/@some_viewer', authorDisplayName: 'Some Viewer',
     }), null, 3));
@@ -344,7 +403,7 @@ describe('normaliseYouTubeComment (pure)', () => {
       author: { platform_user_id: 'UC_viewer', username: 'some_viewer', display_name: 'Some Viewer', profile_url: 'http://www.youtube.com/@some_viewer' },
       like_count: 2,
       reply_count: 3,
-      raw_payload: { youtube_comment: expect.objectContaining({ id: 'c1' }), video_id: 'vid-1' },
+      raw_payload: { youtube_comment_id: 'c1', video_id: 'vid-1', parent_id: null },
     });
     const reply = normaliseYouTubeComment(ACCT, raw(comment('c1.r1', '2026-12-02T11:00:00Z', { parentId: 'c1' }), 'c1'));
     expect(reply).toEqual(expect.objectContaining({ platform_message_id: 'c1.r1', platform_parent_id: 'c1', message_type: 'reply', reply_count: null }));
@@ -354,15 +413,59 @@ describe('normaliseYouTubeComment (pure)', () => {
     expect(normaliseYouTubeComment(ACCT, { ...raw(comment('c1', '2026-12-02T00:00:00Z')), platformCommentId: '', resource: { comment: { snippet: {} }, threadTotalReplyCount: null } })).toBeNull();
     expect(normaliseYouTubeComment(ACCT, raw(comment('c2', '2026-12-02T00:00:00Z', { textDisplay: undefined })))).toBeNull();
   });
+});
 
-  it('is pure: no read, no fetch', () => {
-    const realFetch = global.fetch;
-    (global as any).fetch = jest.fn();
-    try {
-      normaliseYouTubeComment(ACCT, raw(comment('c1', '2026-12-02T00:00:00Z')));
-      expect(global.fetch).not.toHaveBeenCalled();
-    } finally {
-      (global as any).fetch = realFetch;
+describe('nativeSources/youtube.ts (the source) over the DEFAULT read path (stubbed fetch)', () => {
+  const realFetch = global.fetch;
+  let requests: URL[] = [];
+  function serve(bodies: Record<string, unknown[]>) {
+    requests = [];
+    (global as any).fetch = jest.fn(async (u: string) => {
+      const url = new URL(u);
+      requests.push(url);
+      const resource = url.pathname.split('/').pop()!;
+      const body = JSON.stringify((bodies[resource] ?? []).shift() ?? { items: [] });
+      return { ok: true, status: 200, text: async () => body, json: async () => JSON.parse(body) };
+    });
+  }
+  afterEach(() => { (global as any).fetch = realFetch; });
+
+  it('is the youtube source with every contract method, including the channel-wide reader and the reply sweep', () => {
+    expect(youtubeNativeSource.platform).toBe('youtube');
+    for (const m of ['listRecentPosts', 'listComments', 'listChannelComments', 'listReplies', 'normalise'] as const) {
+      expect(typeof youtubeNativeSource[m]).toBe('function');
     }
+    expect(youtubeNativeSource.listMentions).toBeUndefined();
+  });
+
+  it('listChannelComments passes since / pageCap / pageToken through and returns the contract listing', async () => {
+    serve({ commentThreads: [{ items: [thread('c1', '2026-12-03T00:00:00Z')], nextPageToken: 'n2' }] });
+    const r = await youtubeNativeSource.listChannelComments!(ACCT, 'tok', { since: SINCE, pageCap: 1, pageToken: 'p1' });
+    expect(requests[0].searchParams.get('allThreadsRelatedToChannelId')).toBe(CHANNEL);
+    expect(requests[0].searchParams.get('pageToken')).toBe('p1');
+    expect(r).toEqual({ rows: [expect.objectContaining({ platformCommentId: 'c1', platformPostId: 'vid-1' })], exhausted: false, nextPageToken: 'n2' });
+    assertListingShape(r);
+  });
+
+  it('listReplies reads the parent\'s replies and keeps the parent\'s post', async () => {
+    serve({ comments: [{ items: [comment('c9.r1', '2026-12-03T00:00:00Z', { parentId: 'c9', videoId: 'other' })] }] });
+    const r = await youtubeNativeSource.listReplies!(ACCT, 'tok', { platformCommentId: 'c9', platformPostId: 'vid-9' }, { since: null, pageCap: 1 });
+    expect(requests[0].searchParams.get('parentId')).toBe('c9');
+    expect(r.rows).toEqual([expect.objectContaining({ platformCommentId: 'c9.r1', parentPlatformId: 'c9', platformPostId: 'vid-9' })]);
+    expect(r).toEqual(expect.objectContaining({ exhausted: true, nextPageToken: null }));
+  });
+
+  it('listComments reads one named video; listRecentPosts the uploads playlist', async () => {
+    serve({
+      commentThreads: [{ items: [thread('c1', '2026-12-03T00:00:00Z')] }],
+      channels: [{ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU_own' } } }] }],
+      playlistItems: [{ items: [upload('v1', '2026-12-05T00:00:00Z')] }],
+    });
+    const c = await youtubeNativeSource.listComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 1 });
+    expect(requests[0].searchParams.get('videoId')).toBe('vid-1');
+    assertListingShape(c);
+    const p = await youtubeNativeSource.listRecentPosts(ACCT, 'tok', { since: SINCE, pageCap: 1 });
+    expect(p).toEqual({ posts: [expect.objectContaining({ platformPostId: 'v1' })], exhausted: true });
+    assertListingShape(p);
   });
 });

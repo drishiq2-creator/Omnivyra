@@ -16,6 +16,14 @@ import type {
 import { withRateLimit, fetchJsonWithBearer, COMMENT_FETCH_TIMEOUT_MS } from './baseAdapter';
 import { ProviderRequestError, type ProviderFailureKind } from '../engagement/providerRequestError';
 import { isYouTubeQuotaRefusal } from '../youtube/youtubeQuotaLedger';
+import type {
+  NativeAccount,
+  NativePost,
+  RawComment,
+  NormalisedEngagementRow,
+  PostListOptions,
+  CommentListOptions,
+} from '../engagement/nativeSources/types';
 
 const YOUTUBE_API = 'https://www.googleapis.com/youtube/v3';
 
@@ -263,21 +271,27 @@ function inlineReplies(threads: any[]): { replies: any[]; incompleteThreadIds: s
 /* ────────────────────────────────────────────────────────────────────────────
  * Native-post engagement: YouTube source functions (package 5b NP-YT).
  *
- * Shapes follow the FROZEN contract of NATIVE-POST-ENGAGEMENT-DESIGN v2.4 §6,
- * plus the approved additive freeze (listComments takes `pageToken`, returns
- * `nextPageToken`). They are mirrored here structurally until SOCIAL-3E's
- * nativeSources/types.ts exists; the nativeSources/youtube.ts wrapper then
- * imports those types and calls these functions.
+ * Raw provider reads + the pure normaliser behind nativeSources/youtube.ts,
+ * typed against the FROZEN contract (nativeSources/types.ts, SOCIAL-3E,
+ * c71f67497: design v2.5 §6 + the pageToken freeze + listChannelComments /
+ * listReplies).
  *
  * Rules every function keeps:
  *   - each provider read goes through ONE injected seam (YouTubeRead), which
  *     defaults to youTubeGet; when the quota ledger's read wrapper lands
  *     (5b-pre) the default is swapped, nothing else changes;
- *   - a capped read returns exhausted:false (+ nextPageToken where the
- *     contract has one), never a silently short "complete" answer;
- *   - a count YouTube did not send is null, never 0;
- *   - failures throw ProviderRequestError with the real status (youTubeGet);
- *   - pure functions read no token and touch no DB.
+ *   - a capped read returns exhausted:false + nextPageToken, never a silently
+ *     short "complete" answer;
+ *   - `since` applies to each row's OWN createdAt (contract); YouTube does not
+ *     document whether order=time ranks a thread by its top-level comment or
+ *     its latest activity, so a read never stops at the first old thread: it
+ *     stops after a page that held NO row in the window (at most one extra page);
+ *   - a count YouTube did not send is null, never 0; every time is ISO UTC 'Z';
+ *   - failures THROW (contract error table): a provider answer is a typed
+ *     ProviderRequestError (quotaExceeded / rateLimitExceeded 403 =>
+ *     rate_limited; commentsDisabled / forbidden 403 => provider, per video,
+ *     G 12-09); a ledger quota refusal passes through; no answer =>
+ *     provider, status 0, 'no_response'.
  * ──────────────────────────────────────────────────────────────────────────── */
 
 /** One YouTube Data API read: resource (e.g. 'commentThreads') + query params. Returns the parsed JSON body. */
@@ -298,46 +312,8 @@ export const YOUTUBE_NATIVE_READ_UNITS = { channels: 1, playlistItems: 1, commen
 const defaultYouTubeRead: YouTubeRead = (resource, params, token, signal) =>
   youTubeGet(resource, params, token, signal, resource === 'channels' || resource === 'playlistItems' ? 'posts' : 'comments');
 
-/** §6 NativeAccount (structural mirror). platform_user_id is the YouTube CHANNEL id (OAuth callback). */
-export type YouTubeNativeAccount = {
-  id: string;
-  company_id: string;
-  platform: string;
-  platform_user_id: string;
-  linked_page_id: string | null;
-  granted_scopes: string[] | null;
-};
-/** §6 NativePost (structural mirror). */
-export type YouTubeNativePost = {
-  platformPostId: string;
-  createdAt: string | null;
-  permalink: string | null;
-  metrics?: { likes?: number; comments?: number; reactions?: Record<string, number> };
-};
-/** §6 RawComment (structural mirror). `resource` is a YouTubeRawResource. */
-export type YouTubeRawComment = {
-  platformCommentId: string;
-  platformPostId: string;
-  parentPlatformId: string | null;
-  createdAt: string | null;
-  authorPlatformId: string | null;
-  resource: unknown;
-};
-/** What a YouTubeRawComment carries in `resource`: the comment resource and, for a top-level comment, its thread's reply count. */
+/** What a RawComment from these functions carries in `resource`: the comment resource and, for a top-level comment, its thread's reply count. */
 export type YouTubeRawResource = { comment: any; threadTotalReplyCount: number | null };
-/** §6 NormalisedEngagementRow (structural mirror). */
-export type YouTubeNormalisedRow = {
-  platform_message_id: string;
-  platform_parent_id: string | null;
-  message_type: 'comment' | 'reply' | 'mention';
-  direction: 'incoming' | 'outgoing';
-  content: string;
-  platform_created_at: string | null;
-  author: { platform_user_id: string | null; username: string | null; display_name: string | null; profile_url: string | null };
-  like_count: number | null;
-  reply_count: number | null;
-  raw_payload: Record<string, unknown>;
-};
 
 type NativeReadOptions = { read?: YouTubeRead; signal?: AbortSignal; timeoutMs?: number };
 
@@ -345,7 +321,7 @@ const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : nul
 const count = (v: unknown): number | null => {
   // YouTube sends counts as numbers in snippets and as strings in statistics.
   const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
-  return Number.isFinite(n) && n >= 0 ? n : null;
+  return Number.isInteger(n) && n >= 0 ? n : null;
 };
 const nextToken = (data: any): string | null => str(data?.nextPageToken);
 /** An ISO-8601 UTC ('Z') timestamp, or null when absent or unparseable. */
@@ -354,6 +330,15 @@ const isoUtc = (v: unknown): string | null => {
   const ms = s ? Date.parse(s) : NaN;
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 };
+const signalFor = (o: NativeReadOptions) => o.signal ?? AbortSignal.timeout(o.timeoutMs ?? COMMENT_FETCH_TIMEOUT_MS);
+/** true when a row is inside the window: no lower bound, an undated row (cannot be shown outside), or at/after since. */
+const inWindow = (createdAt: string | null, sinceMs: number): boolean =>
+  !Number.isFinite(sinceMs) || createdAt === null || Date.parse(createdAt) >= sinceMs;
+
+/** Positive whole number of pages, at least 1. */
+function pageCapOf(pageCap: number): number {
+  return Number.isFinite(pageCap) && pageCap >= 1 ? Math.floor(pageCap) : 1;
+}
 
 /**
  * A failed read as the contract's typed error. A ProviderRequestError (YouTube
@@ -383,30 +368,27 @@ async function nativeRead(read: YouTubeRead, resource: string, params: Record<st
     throw typedReadError(error, resource);
   }
 }
-const signalFor = (o: NativeReadOptions) => o.signal ?? AbortSignal.timeout(o.timeoutMs ?? COMMENT_FETCH_TIMEOUT_MS);
-
-/** Positive whole number of pages, at least 1. */
-function pageCapOf(pageCap: number): number {
-  return Number.isFinite(pageCap) && pageCap >= 1 ? Math.floor(pageCap) : 1;
-}
 
 /** A comment resource as a RawComment (null when it has no id). */
 function rawFromComment(
   comment: any,
-  fallbackVideoId: string,
+  fallbackVideoId: string | null,
   parentPlatformId: string | null,
   threadTotalReplyCount: number | null,
-): YouTubeRawComment | null {
+  repliesIncomplete: boolean,
+): RawComment | null {
   const id = str(comment?.id);
-  if (!id) return null;
   const s = comment?.snippet ?? {};
+  const postId = str(s.videoId) ?? fallbackVideoId;
+  if (!id || !postId) return null;
   const resource: YouTubeRawResource = { comment, threadTotalReplyCount };
   return {
     platformCommentId: id,
-    platformPostId: str(s.videoId) ?? fallbackVideoId,
+    platformPostId: postId,
     parentPlatformId: parentPlatformId ?? str(s.parentId),
     createdAt: isoUtc(s.publishedAt),
     authorPlatformId: str(s.authorChannelId?.value),
+    ...(repliesIncomplete ? { repliesIncomplete: true } : {}),
     resource,
   };
 }
@@ -415,26 +397,23 @@ function rawFromComment(
  * The channel's recent uploads, newest first: channels.list (the uploads
  * playlist) then playlistItems.list pages (50 per page). Each page costs 1 unit.
  *
- * Stops when a page holds nothing at or after `since` (YouTube lists the
- * uploads playlist newest first), at the end of the playlist, or at `pageCap`
- * playlist pages. Only the cap returns exhausted:false. No metrics are read
- * (playlistItems has none), so `metrics` is absent, never zeros.
+ * Stops when a page holds nothing at or after `since`, at the end of the
+ * playlist, or at `pageCap` playlist pages. Only the cap returns
+ * exhausted:false. No metrics are read (playlistItems has none), so `metrics`
+ * is absent, never zeros. A channel with no uploads playlist has no posts.
  */
 export async function listYouTubeRecentUploads(
-  acct: YouTubeNativeAccount,
+  acct: NativeAccount,
   token: string,
-  o: { since: string; pageCap: number } & NativeReadOptions,
-): Promise<{ posts: YouTubeNativePost[]; exhausted: boolean }> {
+  o: PostListOptions & NativeReadOptions,
+): Promise<{ posts: NativePost[]; exhausted: boolean }> {
   const read = o.read ?? defaultYouTubeRead;
   const signal = signalFor(o);
   const sinceMs = Date.parse(o.since);
   const channels = await nativeRead(read, 'channels', { part: 'contentDetails', id: acct.platform_user_id, maxResults: '1' }, token, signal);
   const uploads = str(channels?.items?.[0]?.contentDetails?.relatedPlaylists?.uploads);
-  if (!uploads) {
-    // The channel answered but has no uploads playlist (or is not visible): nothing to list, and that IS the answer.
-    return { posts: [], exhausted: true };
-  }
-  const posts: YouTubeNativePost[] = [];
+  if (!uploads) return { posts: [], exhausted: true };
+  const posts: NativePost[] = [];
   const seen = new Set<string>();
   let pageToken: string | null = null;
   const cap = pageCapOf(o.pageCap);
@@ -448,9 +427,7 @@ export async function listYouTubeRecentUploads(
       if (!videoId || seen.has(videoId)) continue;
       // videoPublishedAt is when the video went public; snippet.publishedAt is when it joined the playlist.
       const createdAt = isoUtc(item?.contentDetails?.videoPublishedAt) ?? isoUtc(item?.snippet?.publishedAt);
-      const createdMs = createdAt ? Date.parse(createdAt) : NaN;
-      // An undated item is kept (it cannot be shown to be outside the window).
-      if (Number.isFinite(createdMs) && Number.isFinite(sinceMs) && createdMs < sinceMs) continue;
+      if (!inWindow(createdAt, sinceMs)) continue;
       anyInWindow = true;
       seen.add(videoId);
       posts.push({ platformPostId: videoId, createdAt, permalink: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}` });
@@ -461,86 +438,112 @@ export async function listYouTubeRecentUploads(
   return { posts, exhausted: false };
 }
 
+type ThreadListing = { rows: RawComment[]; exhausted: boolean; nextPageToken: string | null };
+
 /**
- * Comments on one video, newest thread first (commentThreads, order=time, 100
- * per page, 1 unit each): every top-level comment at or after `since`, plus the
- * replies YouTube inlined in those threads.
- *
- * - Starts at `pageToken` when given (a resumed partial read).
- * - Stops at the first thread older than `since`: exhausted:true, no token.
- * - Stops at the end: exhausted:true, no token.
- * - Stops at `pageCap` pages with more to read: exhausted:FALSE and the
- *   nextPageToken to resume from.
- * Threads with more replies than YouTube inlined are listed in
- * `incompleteThreadIds`, for fetchYouTubeCommentReplies (the reply sweep).
- * The per-video backoffs (commentsDisabled, repeated 403) apply as in fetchComments.
+ * Pages commentThreads (order=time, 100 per page, plain text, 1 unit each)
+ * for ONE filter: a video (videoId) or the whole channel
+ * (allThreadsRelatedToChannelId). Rows: each top-level comment and each reply
+ * YouTube inlined, kept when its OWN createdAt is in the window. A top-level
+ * comment with more replies than inlined is marked repliesIncomplete (the
+ * reply sweep reads the rest). `onRead` sees each read's outcome (the per-video
+ * backoffs) with the ORIGINAL error.
  */
-export async function listYouTubeVideoComments(
-  acct: YouTubeNativeAccount,
+async function listCommentThreads(
   token: string,
-  post: YouTubeNativePost,
-  o: { since: string | null; pageCap: number; pageToken?: string | null } & NativeReadOptions,
-): Promise<{ rows: YouTubeRawComment[]; exhausted: boolean; nextPageToken: string | null; incompleteThreadIds: string[] }> {
-  const videoId = post.platformPostId;
-  const backedOff = backoffError(videoId);
-  if (backedOff) throw backedOff;
+  filter: { videoId: string } | { allThreadsRelatedToChannelId: string },
+  o: CommentListOptions & NativeReadOptions,
+  onRead?: (error: unknown | null) => void,
+): Promise<ThreadListing> {
   const read = o.read ?? defaultYouTubeRead;
   const signal = signalFor(o);
   const sinceMs = o.since ? Date.parse(o.since) : NaN;
-  const rows: YouTubeRawComment[] = [];
-  const incompleteThreadIds: string[] = [];
+  const fallbackVideoId = 'videoId' in filter ? filter.videoId : null;
+  const rows: RawComment[] = [];
   const seen = new Set<string>();
-  const push = (r: YouTubeRawComment | null) => {
-    if (r && !seen.has(r.platformCommentId)) { seen.add(r.platformCommentId); rows.push(r); }
+  const keep = (r: RawComment | null): boolean => {
+    if (!r || seen.has(r.platformCommentId) || !inWindow(r.createdAt, sinceMs)) return false;
+    seen.add(r.platformCommentId);
+    rows.push(r);
+    return true;
   };
   let pageToken: string | null = str(o.pageToken);
   const cap = pageCapOf(o.pageCap);
   for (let page = 0; page < cap; page += 1) {
-    const params: Record<string, string> = { part: 'snippet,replies', videoId, order: 'time', maxResults: '100', textFormat: 'plainText' };
+    const params: Record<string, string> = { part: 'snippet,replies', ...filter, order: 'time', maxResults: '100', textFormat: 'plainText' };
     if (pageToken) params.pageToken = pageToken;
     let data: any;
     try {
       data = await read('commentThreads', params, token, signal);
     } catch (error) {
       // The backoffs see the ORIGINAL error: a transport failure says nothing about the video.
-      recordCommentFetchOutcome(videoId, error);
+      onRead?.(error);
       throw typedReadError(error, 'commentThreads');
     }
-    recordCommentFetchOutcome(videoId, null);
-    let reachedSince = false;
+    onRead?.(null);
+    let anyInWindow = false;
     for (const thread of Array.isArray(data?.items) ? data.items : []) {
       const top = thread?.snippet?.topLevelComment;
-      const topAt = str(top?.snippet?.publishedAt);
-      const topMs = topAt ? Date.parse(topAt) : NaN;
-      if (Number.isFinite(topMs) && Number.isFinite(sinceMs) && topMs < sinceMs) { reachedSince = true; break; }
-      const threadId = str(thread?.id);
+      const videoId = str(thread?.snippet?.videoId) ?? str(top?.snippet?.videoId) ?? fallbackVideoId;
       const total = count(thread?.snippet?.totalReplyCount);
-      push(rawFromComment(top, videoId, null, total));
       const inline: any[] = Array.isArray(thread?.replies?.comments) ? thread.replies.comments : [];
-      const parentId = str(top?.id) ?? threadId;
-      inline.forEach((reply) => push(rawFromComment(reply, videoId, parentId, null)));
-      if (threadId && total !== null && total > inline.length) incompleteThreadIds.push(threadId);
+      const incomplete = total !== null && total > inline.length;
+      if (keep(rawFromComment(top, videoId, null, total, incomplete))) anyInWindow = true;
+      const parentId = str(top?.id) ?? str(thread?.id);
+      inline.forEach((reply) => { if (keep(rawFromComment(reply, videoId, parentId, null, false))) anyInWindow = true; });
     }
     pageToken = nextToken(data);
-    if (reachedSince || !pageToken) return { rows, exhausted: true, nextPageToken: null, incompleteThreadIds };
+    if (!pageToken || !anyInWindow) return { rows, exhausted: true, nextPageToken: null };
   }
-  return { rows, exhausted: false, nextPageToken: pageToken, incompleteThreadIds };
+  return { rows, exhausted: false, nextPageToken: pageToken };
+}
+
+/**
+ * Comments on ONE video (the contract's listComments: resume or backfill of a
+ * named post). The per-video backoffs (commentsDisabled, repeated 403) apply
+ * as in fetchComments: a backed-off video is answered without a read.
+ */
+export async function listYouTubeVideoComments(
+  _acct: NativeAccount,
+  token: string,
+  post: NativePost,
+  o: CommentListOptions & NativeReadOptions,
+): Promise<ThreadListing> {
+  const videoId = post.platformPostId;
+  const backedOff = backoffError(videoId);
+  if (backedOff) throw backedOff;
+  return listCommentThreads(token, { videoId }, o, (error) => recordCommentFetchOutcome(videoId, error));
+}
+
+/**
+ * Every comment thread on the channel's videos (the contract's
+ * listChannelComments: discovery, 1 unit per 100 threads for the whole
+ * channel). Each row's platformPostId is its video id. Posts (community
+ * posts) are not returned by YouTube for this filter.
+ */
+export async function listYouTubeChannelComments(
+  acct: NativeAccount,
+  token: string,
+  o: CommentListOptions & NativeReadOptions,
+): Promise<ThreadListing> {
+  return listCommentThreads(token, { allThreadsRelatedToChannelId: acct.platform_user_id }, o);
 }
 
 /**
  * Every reply to one top-level comment (comments.list?parentId, 100 per page,
- * 1 unit each) — the reply sweep's read, for threads whose replies YouTube did
- * not all inline. comments.list has no time order, so there is no `since`
- * stop: it pages to the end or to `pageCap` (then exhausted:false + the
- * nextPageToken to resume from).
+ * plain text, 1 unit each): the reply sweep's read (contract listReplies).
+ * comments.list has no time order, so there is no early stop: it pages to the
+ * end or to `pageCap` (then exhausted:false + nextPageToken). Rows outside
+ * `since` (their own createdAt) are left out.
  */
 export async function fetchYouTubeCommentReplies(
   token: string,
-  o: { parentId: string; videoId: string; pageCap: number; pageToken?: string | null } & NativeReadOptions,
-): Promise<{ rows: YouTubeRawComment[]; exhausted: boolean; nextPageToken: string | null }> {
+  o: { parentId: string; videoId: string } & CommentListOptions & NativeReadOptions,
+): Promise<ThreadListing> {
   const read = o.read ?? defaultYouTubeRead;
   const signal = signalFor(o);
-  const rows: YouTubeRawComment[] = [];
+  const sinceMs = o.since ? Date.parse(o.since) : NaN;
+  const rows: RawComment[] = [];
   const seen = new Set<string>();
   let pageToken: string | null = str(o.pageToken);
   const cap = pageCapOf(o.pageCap);
@@ -549,8 +552,9 @@ export async function fetchYouTubeCommentReplies(
     if (pageToken) params.pageToken = pageToken;
     const data = await nativeRead(read, 'comments', params, token, signal);
     for (const c of Array.isArray(data?.items) ? data.items : []) {
-      const r = rawFromComment(c, o.videoId, o.parentId, null);
-      if (r && !seen.has(r.platformCommentId)) { seen.add(r.platformCommentId); rows.push(r); }
+      // The parent's video, always: the reply belongs to that thread.
+      const r = rawFromComment({ ...c, snippet: { ...(c?.snippet ?? {}), videoId: o.videoId } }, o.videoId, o.parentId, null, false);
+      if (r && !seen.has(r.platformCommentId) && inWindow(r.createdAt, sinceMs)) { seen.add(r.platformCommentId); rows.push(r); }
     }
     pageToken = nextToken(data);
     if (!pageToken) return { rows, exhausted: true, nextPageToken: null };
@@ -559,12 +563,12 @@ export async function fetchYouTubeCommentReplies(
 }
 
 /**
- * PURE: one RawComment as a §6 row. The connected channel's own comments and
- * replies (author channel id == the account's channel id) are 'outgoing';
- * everything else, including an author YouTube did not name, is 'incoming'.
- * Returns null for a resource with no id or no text.
+ * PURE: one RawComment as a contract row. The connected channel's own
+ * comments and replies (author channel id == the account's channel id) are
+ * 'outgoing'; everything else, including an author YouTube did not name, is
+ * 'incoming'. Returns null for a resource with no id or no text.
  */
-export function normaliseYouTubeComment(acct: YouTubeNativeAccount, raw: YouTubeRawComment): YouTubeNormalisedRow | null {
+export function normaliseYouTubeComment(acct: NativeAccount, raw: RawComment): NormalisedEngagementRow | null {
   const res = (raw?.resource ?? {}) as Partial<YouTubeRawResource>;
   const comment = res.comment ?? {};
   const s = comment?.snippet ?? {};
@@ -585,14 +589,18 @@ export function normaliseYouTubeComment(acct: YouTubeNativeAccount, raw: YouTube
     platform_created_at: isoUtc(raw.createdAt) ?? isoUtc(s.publishedAt),
     author: {
       platform_user_id: authorId,
-      username: handle ? decodeURIComponent(handle) : null,
+      username: handle ? safeDecode(handle) : null,
       display_name: str(s.authorDisplayName),
       profile_url: profileUrl,
     },
     like_count: count(s.likeCount),
     reply_count: isReply ? null : (res.threadTotalReplyCount ?? null),
-    raw_payload: { youtube_comment: comment, video_id: raw.platformPostId },
+    raw_payload: { youtube_comment_id: id, video_id: raw.platformPostId, parent_id: isReply ? raw.parentPlatformId : null },
   };
+}
+
+function safeDecode(s: string): string {
+  try { return decodeURIComponent(s); } catch { return s; }
 }
 
 async function fetchJson(url: string, token: string, params?: Record<string, string>): Promise<any> {
