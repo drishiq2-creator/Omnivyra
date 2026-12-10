@@ -306,6 +306,9 @@ export type YouTubeRead = (
  * Quota units per page of each read these functions make, from Google's
  * published cost table (every *.list page = 1 unit). Kept in step with the
  * ledger's youtubeUnitsFor by a unit test.
+ * TODO(5b-pre, YT-01): once the seam default is meteredYouTubeRead the ledger
+ * prices each read itself; then this table is only documentation - derive it
+ * from youtubeUnitsFor or drop it in that change (G F5 on 885616f17).
  */
 export const YOUTUBE_NATIVE_READ_UNITS = { channels: 1, playlistItems: 1, commentThreads: 1, comments: 1 } as const;
 
@@ -330,14 +333,58 @@ const isoUtc = (v: unknown): string | null => {
   const ms = s ? Date.parse(s) : NaN;
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 };
+/**
+ * The signal for ONE read (G F3): a fresh timeout per page, so a long paged
+ * read is not cut off by one budget spanning every page. A caller-supplied
+ * signal is used as-is for every read: the caller owns that budget.
+ */
 const signalFor = (o: NativeReadOptions) => o.signal ?? AbortSignal.timeout(o.timeoutMs ?? COMMENT_FETCH_TIMEOUT_MS);
 /** true when a row is inside the window: no lower bound, an undated row (cannot be shown outside), or at/after since. */
 const inWindow = (createdAt: string | null, sinceMs: number): boolean =>
   !Number.isFinite(sinceMs) || createdAt === null || Date.parse(createdAt) >= sinceMs;
 
-/** Positive whole number of pages, at least 1. */
+/** A whole number of pages >= 1; anything else THROWS before any read (G F6: never spend a unit on a bad cap). */
 function pageCapOf(pageCap: number): number {
-  return Number.isFinite(pageCap) && pageCap >= 1 ? Math.floor(pageCap) : 1;
+  if (typeof pageCap !== 'number' || !Number.isFinite(pageCap) || pageCap < 1) {
+    throw new RangeError(`youtube native read: pageCap must be a number >= 1 (got ${String(pageCap)})`);
+  }
+  return Math.floor(pageCap);
+}
+
+/**
+ * `since` as epoch ms. null / undefined = no lower bound (NaN) where the
+ * contract allows it (comment reads); a value that does not parse THROWS before
+ * any read (G F7: never read as "no lower bound").
+ */
+function sinceMsOf(since: string | null | undefined, required: boolean): number {
+  if (since === null || since === undefined) {
+    if (required) throw new RangeError('youtube native read: since is required');
+    return NaN;
+  }
+  const ms = typeof since === 'string' && since ? Date.parse(since) : NaN;
+  if (!Number.isFinite(ms)) throw new RangeError('youtube native read: since is not a valid ISO time');
+  return ms;
+}
+
+const categoryOf = (resource: string): 'posts' | 'comments' =>
+  resource === 'channels' || resource === 'playlistItems' ? 'posts' : 'comments';
+
+/** A 2xx whose body is not the documented list shape (G F1): a typed provider failure, never "complete, empty". */
+function invalidResponse(resource: string, why: string): ProviderRequestError {
+  return new ProviderRequestError({
+    provider: 'youtube',
+    status: 200,
+    endpointCategory: categoryOf(resource),
+    kind: 'provider',
+    providerCode: 'invalid_response',
+    providerMessage: `${resource}: ${why}`,
+  });
+}
+
+/** The page's items; a missing or non-array `items` THROWS invalid_response. A real `items: []` is valid. */
+function itemsOf(data: any, resource: string): any[] {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.items)) throw invalidResponse(resource, 'no items array');
+  return data.items;
 }
 
 /**
@@ -354,7 +401,7 @@ function typedReadError(error: unknown, resource: string): unknown {
   return new ProviderRequestError({
     provider: 'youtube',
     status: 0,
-    endpointCategory: resource === 'channels' || resource === 'playlistItems' ? 'posts' : 'comments',
+    endpointCategory: categoryOf(resource),
     kind: 'provider',
     providerCode: 'no_response',
     providerMessage: `no provider answer (${name})`,
@@ -400,7 +447,9 @@ function rawFromComment(
  * Stops when a page holds nothing at or after `since`, at the end of the
  * playlist, or at `pageCap` playlist pages. Only the cap returns
  * exhausted:false. No metrics are read (playlistItems has none), so `metrics`
- * is absent, never zeros. A channel with no uploads playlist has no posts.
+ * is absent, never zeros. A 2xx without an items array THROWS invalid_response;
+ * a channels read with no channel THROWS not_found (account-level stop); a
+ * channel with no uploads playlist id THROWS invalid_response (G F1).
  */
 export async function listYouTubeRecentUploads(
   acct: NativeAccount,
@@ -408,21 +457,31 @@ export async function listYouTubeRecentUploads(
   o: PostListOptions & NativeReadOptions,
 ): Promise<{ posts: NativePost[]; exhausted: boolean }> {
   const read = o.read ?? defaultYouTubeRead;
-  const signal = signalFor(o);
-  const sinceMs = Date.parse(o.since);
-  const channels = await nativeRead(read, 'channels', { part: 'contentDetails', id: acct.platform_user_id, maxResults: '1' }, token, signal);
-  const uploads = str(channels?.items?.[0]?.contentDetails?.relatedPlaylists?.uploads);
-  if (!uploads) return { posts: [], exhausted: true };
+  const sinceMs = sinceMsOf(o.since, true);
+  const cap = pageCapOf(o.pageCap);
+  const channels = await nativeRead(read, 'channels', { part: 'contentDetails', id: acct.platform_user_id, maxResults: '1' }, token, signalFor(o));
+  const channelItems = itemsOf(channels, 'channels');
+  if (channelItems.length === 0) {
+    throw new ProviderRequestError({
+      provider: 'youtube',
+      status: 200,
+      endpointCategory: 'posts',
+      kind: 'not_found',
+      providerCode: 'channel_not_found',
+      providerMessage: 'channels: no channel for the connected id',
+    });
+  }
+  const uploads = str(channelItems[0]?.contentDetails?.relatedPlaylists?.uploads);
+  if (!uploads) throw invalidResponse('channels', 'no uploads playlist id');
   const posts: NativePost[] = [];
   const seen = new Set<string>();
   let pageToken: string | null = null;
-  const cap = pageCapOf(o.pageCap);
   for (let page = 0; page < cap; page += 1) {
     const params: Record<string, string> = { part: 'snippet,contentDetails', playlistId: uploads, maxResults: '50' };
     if (pageToken) params.pageToken = pageToken;
-    const data = await nativeRead(read, 'playlistItems', params, token, signal);
+    const data = await nativeRead(read, 'playlistItems', params, token, signalFor(o));
     let anyInWindow = false;
-    for (const item of Array.isArray(data?.items) ? data.items : []) {
+    for (const item of itemsOf(data, 'playlistItems')) {
       const videoId = str(item?.contentDetails?.videoId) ?? str(item?.snippet?.resourceId?.videoId);
       if (!videoId || seen.has(videoId)) continue;
       // videoPublishedAt is when the video went public; snippet.publishedAt is when it joined the playlist.
@@ -456,8 +515,8 @@ async function listCommentThreads(
   onRead?: (error: unknown | null) => void,
 ): Promise<ThreadListing> {
   const read = o.read ?? defaultYouTubeRead;
-  const signal = signalFor(o);
-  const sinceMs = o.since ? Date.parse(o.since) : NaN;
+  const sinceMs = sinceMsOf(o.since, false);
+  const cap = pageCapOf(o.pageCap);
   const fallbackVideoId = 'videoId' in filter ? filter.videoId : null;
   const rows: RawComment[] = [];
   const seen = new Set<string>();
@@ -468,13 +527,12 @@ async function listCommentThreads(
     return true;
   };
   let pageToken: string | null = str(o.pageToken);
-  const cap = pageCapOf(o.pageCap);
   for (let page = 0; page < cap; page += 1) {
     const params: Record<string, string> = { part: 'snippet,replies', ...filter, order: 'time', maxResults: '100', textFormat: 'plainText' };
     if (pageToken) params.pageToken = pageToken;
     let data: any;
     try {
-      data = await read('commentThreads', params, token, signal);
+      data = await read('commentThreads', params, token, signalFor(o));
     } catch (error) {
       // The backoffs see the ORIGINAL error: a transport failure says nothing about the video.
       onRead?.(error);
@@ -482,7 +540,7 @@ async function listCommentThreads(
     }
     onRead?.(null);
     let anyInWindow = false;
-    for (const thread of Array.isArray(data?.items) ? data.items : []) {
+    for (const thread of itemsOf(data, 'commentThreads')) {
       const top = thread?.snippet?.topLevelComment;
       const videoId = str(thread?.snippet?.videoId) ?? str(top?.snippet?.videoId) ?? fallbackVideoId;
       const total = count(thread?.snippet?.totalReplyCount);
@@ -549,17 +607,16 @@ export async function fetchYouTubeCommentReplies(
   o: { parentId: string; videoId: string } & CommentListOptions & NativeReadOptions,
 ): Promise<ThreadListing> {
   const read = o.read ?? defaultYouTubeRead;
-  const signal = signalFor(o);
-  const sinceMs = o.since ? Date.parse(o.since) : NaN;
+  const sinceMs = sinceMsOf(o.since, false);
+  const cap = pageCapOf(o.pageCap);
   const rows: RawComment[] = [];
   const seen = new Set<string>();
   let pageToken: string | null = str(o.pageToken);
-  const cap = pageCapOf(o.pageCap);
   for (let page = 0; page < cap; page += 1) {
     const params: Record<string, string> = { part: 'snippet', parentId: o.parentId, maxResults: '100', textFormat: 'plainText' };
     if (pageToken) params.pageToken = pageToken;
-    const data = await nativeRead(read, 'comments', params, token, signal);
-    for (const c of Array.isArray(data?.items) ? data.items : []) {
+    const data = await nativeRead(read, 'comments', params, token, signalFor(o));
+    for (const c of itemsOf(data, 'comments')) {
       // The parent's video, always: the reply belongs to that thread.
       const r = rawFromComment({ ...c, snippet: { ...(c?.snippet ?? {}), videoId: o.videoId } }, o.videoId, o.parentId, null, false);
       if (r && !seen.has(r.platformCommentId) && inWindow(r.createdAt, sinceMs)) { seen.add(r.platformCommentId); rows.push(r); }

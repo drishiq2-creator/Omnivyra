@@ -216,11 +216,27 @@ describe('listYouTubeRecentUploads', () => {
     expect(r.exhausted).toBe(true);
   });
 
-  it('a channel with no uploads playlist answers no posts, complete (no playlist read)', async () => {
+  it('G F1: a channels read with NO channel (items: []) THROWS not_found (account-level stop), never "no posts"', async () => {
     const s = seam({ channels: [{ items: [] }] });
+    const err = await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 3, read: s.read }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderRequestError);
+    expect(err).toEqual(expect.objectContaining({ kind: 'not_found', providerCode: 'channel_not_found' }));
+    expect(s.calls.map((c) => c.resource)).toEqual(['channels']);
+  });
+
+  it('G F1: a channel without an uploads playlist id THROWS invalid_response (no playlist read)', async () => {
+    const s = seam({ channels: [{ items: [{ contentDetails: { relatedPlaylists: {} } }] }] });
+    const err = await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 3, read: s.read }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderRequestError);
+    expect(err).toEqual(expect.objectContaining({ kind: 'provider', providerCode: 'invalid_response' }));
+    expect(s.calls.map((c) => c.resource)).toEqual(['channels']);
+  });
+
+  it('G F1: a REAL empty playlist page (items: []) is still a valid, complete answer', async () => {
+    const s = seam({ channels: [channels], playlistItems: [{ items: [] }] });
     const r = await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 3, read: s.read });
     expect(r).toEqual({ posts: [], exhausted: true });
-    expect(s.calls.map((c) => c.resource)).toEqual(['channels']);
+    expect(s.calls.map((c) => c.resource)).toEqual(['channels', 'playlistItems']);
   });
 
   it('CRITICAL: no provider answer (network error) THROWS a typed provider failure, status 0, never an empty list', async () => {
@@ -418,6 +434,88 @@ describe('fetchYouTubeCommentReplies (the reply sweep read)', () => {
   });
 });
 
+describe('G conditions on 885616f17 (CT 12-10): F1 malformed 2xx, F3 per-read timeout, F6 pageCap, F7 since', () => {
+  const channels = { items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU_own' } } }] };
+  const runs: Array<[string, (read: YouTubeRead, o: any) => Promise<unknown>, string, Record<string, unknown[]>]> = [
+    ['channels (uploads)', (read, o) => listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, ...o, read }), 'channels', {}],
+    ['playlistItems (uploads)', (read, o) => listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, ...o, read }), 'playlistItems', { channels: [channels] }],
+    ['commentThreads per video', (read, o) => listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, ...o, read }), 'commentThreads', {}],
+    ['commentThreads channel-wide', (read, o) => listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, ...o, read }), 'commentThreads', {}],
+    ['comments (reply sweep)', (read, o) => fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, ...o, read }), 'comments', {}],
+  ];
+
+  describe.each(runs)('F1 %s', (_name, call, resource, before) => {
+    it.each([
+      ['no body', null],
+      ['no items key', { nextPageToken: 'p2' }],
+      ['items not an array', { items: { 0: 'x' } }],
+      ['a non-JSON string body', 'Service Unavailable'],
+    ])('a 2xx with %s THROWS provider invalid_response, never "complete, empty"', async (_n, body) => {
+      const s = seam({ ...JSON.parse(JSON.stringify(before)), [resource]: [body] });
+      const err = await call(s.read, { pageCap: 3 }).catch((e) => e);
+      expect(s.calls.map((c) => c.resource)).toContain(resource); // scenario exists: the malformed answer was read
+      expect(err).toBeInstanceOf(ProviderRequestError);
+      expect(err).toEqual(expect.objectContaining({ kind: 'provider', providerCode: 'invalid_response' }));
+    });
+  });
+
+  it('F1: a real items:[] on threads and replies is a valid, complete, empty answer', async () => {
+    const s = seam({ commentThreads: [{ items: [] }, { items: [] }], comments: [{ items: [] }] });
+    expect(await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 3, read: s.read })).toEqual({ rows: [], exhausted: true, nextPageToken: null });
+    expect(await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 3, read: s.read })).toEqual({ rows: [], exhausted: true, nextPageToken: null });
+    expect(await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 3, read: s.read })).toEqual({ rows: [], exhausted: true, nextPageToken: null });
+  });
+
+  it('F3: with no caller signal, EACH read gets its own timeout signal (not one 15 s budget across all pages)', async () => {
+    const spy = jest.spyOn(AbortSignal, 'timeout');
+    try {
+      const signals: AbortSignal[] = [];
+      const pages = [{ items: [thread('c1', '2026-12-05T00:00:00Z')], nextPageToken: 'p2' }, { items: [thread('c2', '2026-12-04T00:00:00Z')], nextPageToken: 'p3' }, { items: [thread('c3', '2026-12-03T00:00:00Z')] }];
+      const read: YouTubeRead = async (_r, _p, _t, signal) => { signals.push(signal); return pages.shift(); };
+      await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 5, read, timeoutMs: 1234 });
+      expect(signals).toHaveLength(3);
+      expect(new Set(signals).size).toBe(3);
+      expect(spy).toHaveBeenCalledTimes(3);
+      expect(spy.mock.calls.every((c) => c[0] === 1234)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('F3: a caller-supplied signal is passed to every read unchanged (the caller owns that budget)', async () => {
+    const own = new AbortController().signal;
+    const signals: AbortSignal[] = [];
+    const pages = [{ items: [upload('v1', '2026-12-05T00:00:00Z')], nextPageToken: 'p2' }, { items: [upload('v2', '2026-12-04T00:00:00Z')] }];
+    const read: YouTubeRead = async (r, _p, _t, signal) => { signals.push(signal); return r === 'channels' ? channels : pages.shift(); };
+    await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 5, read, signal: own });
+    expect(signals).toHaveLength(3);
+    expect(signals.every((x) => x === own)).toBe(true);
+  });
+
+  describe.each(runs)('F6/F7 %s', (_name, call) => {
+    it.each([0, -1, NaN, Infinity, 0.5])('pageCap %p THROWS before any read (no unit spent)', async (pageCap) => {
+      const s = seam({});
+      await expect(call(s.read, { pageCap })).rejects.toThrow(RangeError);
+      expect(s.calls).toHaveLength(0);
+    });
+
+    it.each(['not-a-date', '', '2026-13-45T00:00:00Z'])('an invalid since %p THROWS before any read, never "no lower bound"', async (since) => {
+      const s = seam({});
+      await expect(call(s.read, { pageCap: 1, since })).rejects.toThrow(RangeError);
+      expect(s.calls).toHaveLength(0);
+    });
+  });
+
+  it('F7: since:null on comment reads stays "no lower bound"; listRecentPosts REQUIRES a since (contract option A, 3E + CT 12-11)', async () => {
+    const s = seam({ commentThreads: [{ items: [thread('c1', '2001-01-01T00:00:00Z')] }] });
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: null, pageCap: 1, read: s.read });
+    expect(ids(r.rows)).toEqual(['c1']);
+    const u = seam({});
+    await expect(listYouTubeRecentUploads(ACCT, 'tok', { since: null as any, pageCap: 1, read: u.read })).rejects.toThrow(RangeError);
+    expect(u.calls).toHaveLength(0);
+  });
+});
+
 describe('normaliseYouTubeComment (pure)', () => {
   const raw = (c: any, parent: string | null = null, total: number | null = null): RawComment => ({
     platformCommentId: c.id,
@@ -444,6 +542,22 @@ describe('normaliseYouTubeComment (pure)', () => {
     expect(own!.direction).toBe('outgoing');
     expect(other!.direction).toBe('incoming');
     expect(unnamed!.direction).toBe('incoming');
+  });
+
+  it("G F4: the connected channel's own REPLY (inlined and from the sweep) is 'outgoing'; a viewer's reply is 'incoming'", async () => {
+    const own = { authorChannelId: { value: CHANNEL }, parentId: 'c1' };
+    const s = seam({
+      commentThreads: [{ items: [thread('c1', '2026-12-02T00:00:00Z', { total: 2, inline: [comment('c1.own', '2026-12-02T01:00:00Z', own), comment('c1.v', '2026-12-02T02:00:00Z', { parentId: 'c1' })] })] }],
+      comments: [{ items: [comment('c1.own2', '2026-12-02T03:00:00Z', own)] }],
+    });
+    const t = await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read });
+    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 1, read: s.read });
+    const rows = [...t.rows, ...r.rows].map((raw) => normaliseYouTubeComment(ACCT, raw)!);
+    const by = Object.fromEntries(rows.map((x) => [x.platform_message_id, x]));
+    expect(by['c1.own']).toEqual(expect.objectContaining({ message_type: 'reply', platform_parent_id: 'c1', direction: 'outgoing' }));
+    expect(by['c1.own2']).toEqual(expect.objectContaining({ message_type: 'reply', platform_parent_id: 'c1', direction: 'outgoing' }));
+    expect(by['c1.v']).toEqual(expect.objectContaining({ message_type: 'reply', direction: 'incoming' }));
+    expect(by['c1']).toEqual(expect.objectContaining({ message_type: 'comment', direction: 'incoming' }));
   });
 
   it('CRITICAL: a count YouTube did not send is null, never 0; a sent 0 stays 0', () => {
