@@ -27,6 +27,8 @@ import { getCampaignDesignSystem } from './campaignDesignSystemService';
 
 export interface ScoredRollup extends PerfRollup { performance: PerformanceScore }
 export interface CampaignPerformance {
+  /** HP-4 (a): 'unreadable' when the analytics (or campaign) read FAILED - never shown as "nothing measured". */
+  readState: 'ok' | 'unreadable';
   assetCount: number;
   templates: ScoredRollup[];
   collections: ScoredRollup[];
@@ -76,6 +78,7 @@ export function buildCampaignPerformance(assets: AssetPerformance[], requiredFam
   const families = aggregateFamilyMetrics(assets);
   const weakFamilies = weakAssetFamilies(families, requiredFamilies);
   return {
+    readState: 'ok',
     assetCount: assets.length,
     templates,
     collections,
@@ -85,7 +88,22 @@ export function buildCampaignPerformance(assets: AssetPerformance[], requiredFam
   };
 }
 
-/* ── Analytics reader (reuses content_analytics; best-effort) ──────────── */
+/** HP-4 (a): a failed read. Callers answer it as unreadablePerformance(), never as an empty (unmeasured) result. */
+class DesignPerformanceUnreadable extends Error {
+  constructor(what: string) { super(`design_performance_unreadable:${what}`); }
+}
+
+export const PERFORMANCE_UNREADABLE_MESSAGE = 'Performance could not be read right now.';
+
+/** The answer when the read failed: no rollups, no count, no publish advice. */
+function unreadablePerformance(): CampaignPerformance {
+  return {
+    readState: 'unreadable', assetCount: 0, templates: [], collections: [], campaignDesign: null, weakFamilies: [],
+    recommendations: [PERFORMANCE_UNREADABLE_MESSAGE],
+  };
+}
+
+/* ── Analytics reader (reuses content_analytics) ───────────────────────── */
 
 function mapRow(attribution: DesignAttribution, post: Record<string, unknown>, r: Record<string, unknown>): AssetPerformance {
   const n = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -115,11 +133,15 @@ const CAMPAIGN_IN_CHUNK = 100; // bound the IN-list size for company-wide rollup
  * so there is zero cross-company leakage.
  */
 async function resolveCompanyCampaignIds(companyId: string): Promise<string[]> {
+  // HP-4 (a): a failed read throws (unreadable); only a proven empty list is "no campaigns".
+  let answer: { data?: unknown; error?: unknown };
   try {
-    const { data, error } = await supabase.from('campaigns').select('id').eq('company_id', companyId);
-    if (error || !data) return [];
-    return (data as Record<string, unknown>[]).map((r) => String(r.id)).filter(Boolean);
-  } catch { return []; }
+    answer = await supabase.from('campaigns').select('id').eq('company_id', companyId);
+  } catch {
+    throw new DesignPerformanceUnreadable('campaigns');
+  }
+  if (answer.error || !Array.isArray(answer.data)) throw new DesignPerformanceUnreadable('campaigns');
+  return (answer.data as Record<string, unknown>[]).map((r) => String(r.id)).filter(Boolean);
 }
 
 /**
@@ -135,6 +157,7 @@ async function resolveCompanyCampaignIds(companyId: string): Promise<string[]> {
  */
 async function loadAssetPerformanceForCampaigns(campaignIds: string[]): Promise<AssetPerformance[]> {
   if (!campaignIds.length) return [];
+  // HP-4 (a): a failed page read throws (unreadable); it never ends the loop as if there were no more rows.
   try {
     const out: AssetPerformance[] = [];
     for (let ci = 0; ci < campaignIds.length; ci += CAMPAIGN_IN_CHUNK) {
@@ -146,7 +169,8 @@ async function loadAssetPerformanceForCampaigns(campaignIds: string[]): Promise<
           .in('scheduled_posts.campaign_id', chunk)
           .order('id', { ascending: true })
           .range(offset, offset + ANALYTICS_PAGE_SIZE - 1);
-        if (error || !data?.length) break;
+        if (error || (data != null && !Array.isArray(data))) throw new DesignPerformanceUnreadable('content_analytics');
+        if (!data?.length) break;
         for (const r of data as Record<string, unknown>[]) {
           const post = (r.scheduled_posts && typeof r.scheduled_posts === 'object' ? r.scheduled_posts : {}) as Record<string, unknown>;
           const raw = (post.design_attribution && typeof post.design_attribution === 'object' ? post.design_attribution : {}) as Partial<DesignAttribution>;
@@ -161,8 +185,9 @@ async function loadAssetPerformanceForCampaigns(campaignIds: string[]): Promise<
       }
     }
     return out;
-  } catch {
-    return [];
+  } catch (e) {
+    if (e instanceof DesignPerformanceUnreadable) throw e;
+    throw new DesignPerformanceUnreadable('content_analytics');
   }
 }
 
@@ -193,7 +218,13 @@ async function countPublishedPosts(campaignIds: string[]): Promise<number | null
 
 export async function getCampaignDesignPerformance(campaignId: string): Promise<CampaignPerformance> {
   const ds = await getCampaignDesignSystem(campaignId);
-  const assets = await loadAssetPerformanceForCampaigns([campaignId]);
+  let assets: AssetPerformance[];
+  try {
+    assets = await loadAssetPerformanceForCampaigns([campaignId]);
+  } catch (e) {
+    if (e instanceof DesignPerformanceUnreadable) return unreadablePerformance();
+    throw e;
+  }
   const published = assets.length === 0 ? await countPublishedPosts([campaignId]) : undefined;
   return buildCampaignPerformance(assets, ds?.requiredFamilies ?? [], published);
 }
@@ -204,8 +235,15 @@ export async function getCampaignDesignPerformance(campaignId: string): Promise<
  * campaign dashboards. Empty only when the company has no measured assets.
  */
 export async function getCompanyDesignPerformance(companyId: string): Promise<CampaignPerformance> {
-  const campaignIds = await resolveCompanyCampaignIds(companyId);
-  const assets = await loadAssetPerformanceForCampaigns(campaignIds);
+  let campaignIds: string[];
+  let assets: AssetPerformance[];
+  try {
+    campaignIds = await resolveCompanyCampaignIds(companyId);
+    assets = await loadAssetPerformanceForCampaigns(campaignIds);
+  } catch (e) {
+    if (e instanceof DesignPerformanceUnreadable) return unreadablePerformance();
+    throw e;
+  }
   const published = assets.length === 0 ? await countPublishedPosts(campaignIds) : undefined;
   return buildCampaignPerformance(assets, [], published);
 }
@@ -215,8 +253,14 @@ export async function getCompanyDesignPerformance(companyId: string): Promise<Ca
  * collection, company-wide. Replaces the previous placeholder.
  */
 export async function getStrategistPerformanceSignals(companyId: string): Promise<{ historicalCompatibility: Record<string, number>; performanceReasons: Record<string, string[]> }> {
-  const campaignIds = await resolveCompanyCampaignIds(companyId);
-  const assets = await loadAssetPerformanceForCampaigns(campaignIds);
+  let assets: AssetPerformance[];
+  try {
+    assets = await loadAssetPerformanceForCampaigns(await resolveCompanyCampaignIds(companyId));
+  } catch (e) {
+    // Unchanged contract for the strategist (optional enrichment): an unreadable history is "no signals", as before.
+    if (e instanceof DesignPerformanceUnreadable) return { historicalCompatibility: {}, performanceReasons: {} };
+    throw e;
+  }
   if (!assets.length) return { historicalCompatibility: {}, performanceReasons: {} };
 
   const collections = aggregateCollectionMetrics(assets);

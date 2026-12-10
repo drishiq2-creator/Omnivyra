@@ -88,3 +88,21 @@ it.each([
   expect(d.confidence).toBe('low_confidence');
   expect(d.warnings.join(' ')).toMatch(/could not be checked/i);
 });
+
+it('(b) the 500-post cap was hit: coverage is partial, said so, and never presented as complete', async () => {
+  mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => goodRow(i));
+  mockPublished = published(500);
+  mockCoverage = covered(Array.from({ length: 500 }, (_, i) => i));
+  const d = await getEngagementSignalsDashboardData(CO);
+  expect(d.warnings.join(' ')).toMatch(/Measurement coverage was checked for the latest 500 posts only/);
+  expect(mockCalls.filter((c) => c.inIds).flatMap((c) => c.inIds as unknown[])).toHaveLength(500);
+});
+
+it('(b) CONTROL: 499 posts is not the cap: no partial-coverage warning', async () => {
+  mockAnalyticsRows = Array.from({ length: 10 }, (_, i) => goodRow(i));
+  mockPublished = published(499);
+  mockCoverage = covered(Array.from({ length: 499 }, (_, i) => i));
+  const d = await getEngagementSignalsDashboardData(CO);
+  expect(d.warnings.join(' ')).not.toMatch(/latest 500 posts only/);
+  expect(d.confidence).toBe('high');
+});

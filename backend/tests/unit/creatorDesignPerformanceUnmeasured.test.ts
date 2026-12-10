@@ -3,7 +3,12 @@
  * content_analytics row. With assets published but none measured, the design dashboard must say "no measurements
  * yet", not "publish assets to build design-system intelligence" (they WERE published). Nothing published keeps the
  * publish advice; an unreadable published count gives neither claim.
+ * CT 2026-12-10 (a): a FAILED analytics or campaign read used to become [] ("no measured assets"), which item 3 would
+ * now turn into "N published posts have not been measured". A failed read is UNREADABLE: "Performance could not be
+ * read right now", with no count and no publish advice.
  */
+let mockAnalyticsError: { message: string } | null = null;
+let mockCampaignsError: { message: string } | null = null;
 let mockPublishedCount: { count: number | null; error: { message: string } | null } = { count: 0, error: null };
 const mockCountCalls: Array<{ table: string; status?: unknown; ids?: unknown[] }> = [];
 
@@ -18,7 +23,8 @@ function mockBuilder(table: string) {
     then: (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => {
       let out: unknown;
       if (table === 'scheduled_posts') { mockCountCalls.push(call); out = { data: null, status: 200, ...mockPublishedCount }; }
-      else out = { data: [], error: null, status: 200 }; // content_analytics: no measured rows at all
+      else if (table === 'campaigns') out = mockCampaignsError ? { data: null, error: mockCampaignsError } : { data: [{ id: 'camp-1' }], error: null };
+      else out = mockAnalyticsError ? { data: null, error: mockAnalyticsError } : { data: [], error: null, status: 200 }; // content_analytics: no measured rows
       return Promise.resolve(out).then(res, rej);
     },
   });
@@ -27,7 +33,7 @@ function mockBuilder(table: string) {
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (t: string) => mockBuilder(t) } }));
 jest.mock('../../services/creator/campaignDesignSystemService', () => ({ getCampaignDesignSystem: async () => null }));
 
-import { buildCampaignPerformance, getCampaignDesignPerformance } from '../../services/creator/designPerformanceService';
+import { buildCampaignPerformance, getCampaignDesignPerformance, getCompanyDesignPerformance } from '../../services/creator/designPerformanceService';
 
 const PUBLISH_ADVICE = /publish assets to build/i;
 
@@ -52,7 +58,7 @@ describe('the empty-state recommendation', () => {
 });
 
 describe('getCampaignDesignPerformance reads the published count', () => {
-  beforeEach(() => { mockCountCalls.length = 0; });
+  beforeEach(() => { mockCountCalls.length = 0; mockAnalyticsError = null; mockCampaignsError = null; });
 
   it('published posts with no analytics rows: "no measurements yet"', async () => {
     mockPublishedCount = { count: 3, error: null };
@@ -69,5 +75,35 @@ describe('getCampaignDesignPerformance reads the published count', () => {
   it('an unreadable count is unknown, never 0 (no publish advice)', async () => {
     mockPublishedCount = { count: null, error: { message: 'boom' } };
     expect((await getCampaignDesignPerformance('camp-1')).recommendations[0]).not.toMatch(PUBLISH_ADVICE);
+  });
+});
+
+describe('(a) a failed read is unreadable, never "nothing measured"', () => {
+  const NOT_READ = /^Performance could not be read right now\.?$/;
+  beforeEach(() => { mockCountCalls.length = 0; mockAnalyticsError = null; mockCampaignsError = null; mockPublishedCount = { count: 3, error: null }; });
+
+  it('the analytics read fails (campaign): the unreadable text, no count, no publish advice, no "not measured"', async () => {
+    mockAnalyticsError = { message: 'connection reset' };
+    const p = await getCampaignDesignPerformance('camp-1');
+    expect(p.readState).toBe('unreadable');
+    expect(p.recommendations).toEqual([expect.stringMatching(NOT_READ)]);
+    expect(JSON.stringify(p.recommendations)).not.toMatch(/publish|not been measured|No measured|No measurements/i);
+    expect(mockCountCalls).toHaveLength(0); // no count is read or shown
+  });
+
+  it.each([
+    ['the analytics read', () => { mockAnalyticsError = { message: 'boom' }; }],
+    ['the campaign list read', () => { mockCampaignsError = { message: 'boom' }; }],
+  ])('company-wide: %s fails -> unreadable', async (_l, arrange) => {
+    arrange();
+    const p = await getCompanyDesignPerformance('co-1');
+    expect(p.readState).toBe('unreadable');
+    expect(p.recommendations).toEqual([expect.stringMatching(NOT_READ)]);
+  });
+
+  it('CONTROL: a readable empty result is ok and keeps the measured/published wording', async () => {
+    const p = await getCampaignDesignPerformance('camp-1');
+    expect(p.readState).toBe('ok');
+    expect(p.recommendations[0]).toMatch(/no measurements yet/i);
   });
 });

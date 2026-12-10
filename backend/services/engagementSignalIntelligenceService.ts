@@ -113,7 +113,7 @@ function normalizePostTitle(value: string | null | undefined): string {
  * low-confidence rows below), so unmeasured posts must be counted here or the confidence would rise as reads fail.
  * null = the post list or the coverage could not be read: unknown, never "all measured".
  */
-type MeasurementCoverage = { published: number; unmeasured: number } | null;
+type MeasurementCoverage = { published: number; unmeasured: number; partial: boolean } | null;
 
 const COVERAGE_POST_LIMIT = 500;
 const COVERAGE_IN_CHUNK = 100;
@@ -126,10 +126,11 @@ async function readMeasurementCoverage(companyId: string, since: string): Promis
       .eq('company_id', companyId)
       .eq('status', 'published')
       .gte('published_at', since)
+      .order('published_at', { ascending: false })
       .limit(COVERAGE_POST_LIMIT);
     if (posts.error || !Array.isArray(posts.data)) return null;
     const ids = (posts.data as Array<{ id?: unknown }>).map((r) => String(r.id ?? '')).filter(Boolean);
-    if (ids.length === 0) return { published: 0, unmeasured: 0 };
+    if (ids.length === 0) return { published: 0, unmeasured: 0, partial: false };
     const measured = new Set<string>();
     for (let i = 0; i < ids.length; i += COVERAGE_IN_CHUNK) {
       const cov = await supabase
@@ -139,13 +140,14 @@ async function readMeasurementCoverage(companyId: string, since: string): Promis
       if (cov.error || !Array.isArray(cov.data)) return null;
       for (const r of cov.data as Array<{ scheduled_post_id?: unknown }>) measured.add(String(r.scheduled_post_id ?? ''));
     }
-    return { published: ids.length, unmeasured: ids.filter((id) => !measured.has(id)).length };
+    // CT (b): exactly the cap means more posts may exist: the coverage is partial, never presented as complete.
+    return { published: ids.length, unmeasured: ids.filter((id) => !measured.has(id)).length, partial: ids.length >= COVERAGE_POST_LIMIT };
   } catch {
     return null;
   }
 }
 
-function buildSignals(rows: ContentAnalyticsRow[], coverage: MeasurementCoverage = { published: 0, unmeasured: 0 }): {
+function buildSignals(rows: ContentAnalyticsRow[], coverage: MeasurementCoverage = { published: 0, unmeasured: 0, partial: false }): {
   signals: NormalizedEngagementSignal[];
   warnings: string[];
   confidence: EngagementSignalConfidence;
@@ -249,6 +251,9 @@ function buildSignals(rows: ContentAnalyticsRow[], coverage: MeasurementCoverage
     warnings.push('Whether every published post was measured could not be checked.');
   } else if (unmeasured > 0) {
     warnings.push(`${unmeasured} of ${coverage.published} published posts could not be measured: no analytics were read for them.`);
+  }
+  if (coverage?.partial) {
+    warnings.push(`Measurement coverage was checked for the latest ${COVERAGE_POST_LIMIT} posts only.`);
   }
 
   if (signals.length === 0) {
