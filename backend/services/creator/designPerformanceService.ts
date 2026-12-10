@@ -50,7 +50,9 @@ function scoreSort(rollups: PerfRollup[]): ScoredRollup[] {
  */
 function emptyRecommendation(publishedCount: number | null | undefined): string {
   if (typeof publishedCount === 'number' && publishedCount > 0) {
-    return `No measurements yet: ${publishedCount} published posts have not been measured yet.`;
+    // CT G F5 (2026-12-10): a post measured WITHOUT a design link is skipped by the rollup, so the honest claim is
+    // "no design-linked measurement", never "not measured".
+    return `No measurements yet: none of the ${publishedCount} published posts has measured performance linked to a design.`;
   }
   if (publishedCount === 0 || publishedCount === undefined) {
     return 'No measured performance yet — publish assets to build design-system intelligence.';
@@ -169,8 +171,10 @@ async function loadAssetPerformanceForCampaigns(campaignIds: string[]): Promise<
           .in('scheduled_posts.campaign_id', chunk)
           .order('id', { ascending: true })
           .range(offset, offset + ANALYTICS_PAGE_SIZE - 1);
-        if (error || (data != null && !Array.isArray(data))) throw new DesignPerformanceUnreadable('content_analytics');
-        if (!data?.length) break;
+        // CT G F2 (2026-12-10): postgrest-js turns a blank 404 into { data: null, error: null }. Only an ARRAY is an
+        // answer; anything else is unreadable, never "no more rows".
+        if (error || !Array.isArray(data)) throw new DesignPerformanceUnreadable('content_analytics');
+        if (data.length === 0) break;
         for (const r of data as Record<string, unknown>[]) {
           const post = (r.scheduled_posts && typeof r.scheduled_posts === 'object' ? r.scheduled_posts : {}) as Record<string, unknown>;
           const raw = (post.design_attribution && typeof post.design_attribution === 'object' ? post.design_attribution : {}) as Partial<DesignAttribution>;

@@ -56,14 +56,19 @@ export async function getCreatorObservabilityReport(companyId: string): Promise<
   ]));
   const resolve: TemplateResolver = allIds.length ? await buildResolver(allIds, companyId) : ((id) => getTemplateById(id) ?? null);
 
-  // Performance (best-effort).
+  // Performance (best-effort). CT G F3 (HP-4, 2026-12-10): a failed read (readState 'unreadable', or a throw) is
+  // UNKNOWN - never "0 measured assets" and never a missing-performance finding on every collection.
   let measuredAssets = 0;
+  let performanceUnreadable = false;
   const measuredTemplateIds = new Set<string>();
   try {
     const perf = await getCompanyDesignPerformance(companyId);
-    measuredAssets = perf.assetCount;
-    for (const t of perf.templates) if (t.impressions > 0) measuredTemplateIds.add(t.key);
-  } catch { /* best-effort */ }
+    if (perf.readState === 'unreadable') performanceUnreadable = true;
+    else {
+      measuredAssets = perf.assetCount;
+      for (const t of perf.templates) if (t.impressions > 0) measuredTemplateIds.add(t.key);
+    }
+  } catch { performanceUnreadable = true; }
 
   // ── User-template facts ──
   let failedPreviews = 0, pendingPreviews = 0, missingDiagnostics = 0;
@@ -104,8 +109,8 @@ export async function getCreatorObservabilityReport(companyId: string): Promise<
     renderQueue: { configured: safeBool(isDurableCreatorRenderQueueConfigured), active: 0, failed: 0, deadLetter: 0 },
     aiAssist: { configured: aiConfigured(), recentCalls: 0, recentFailures: 0 },
     publishing: { recentPublishes: 0, recentFailures: 0 },
-    analytics: { assetsWithData: measuredAssets, attributedAssets: measuredAssets },
-    performance: { measuredAssets },
+    analytics: { assetsWithData: measuredAssets, attributedAssets: measuredAssets, unreadable: performanceUnreadable },
+    performance: { measuredAssets, unreadable: performanceUnreadable },
     evolution: { recommendationsAvailable: 0 },
   };
 
@@ -117,7 +122,7 @@ export async function getCreatorObservabilityReport(companyId: string): Promise<
     userTemplates: userTemplateFacts,
     templateExists,
     collectionVersion,
-    measuredTemplateIds,
+    measuredTemplateIds: performanceUnreadable ? null : measuredTemplateIds,
   });
 
   const graph = buildDependencyGraph({
