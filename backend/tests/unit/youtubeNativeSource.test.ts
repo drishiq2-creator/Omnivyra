@@ -133,6 +133,45 @@ describe('read seam and quota cost', () => {
   });
 });
 
+describe('Google error reason -> ProviderRequestError.providerCode (the 5b-pre ledger marks the day exhausted from it)', () => {
+  const realFetch = global.fetch;
+  afterEach(() => { (global as any).fetch = realFetch; });
+  const answer = (status: number, reasons: string[]) => {
+    (global as any).fetch = jest.fn(async () => {
+      const body = JSON.stringify({ error: { code: status, message: 'm', errors: reasons.map((reason) => ({ reason, domain: 'youtube' })) } });
+      return { ok: false, status, text: async () => body, json: async () => JSON.parse(body) };
+    });
+  };
+  const readErr = () => listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1 }).catch((e) => e);
+
+  it.each([
+    ['quotaExceeded', 403, 'rate_limited'],
+    ['dailyLimitExceeded', 403, 'rate_limited'],
+    ['rateLimitExceeded', 403, 'rate_limited'],
+    ['userRateLimitExceeded', 403, 'rate_limited'],
+    ['commentsDisabled', 403, 'provider'],
+    ['forbidden', 403, 'provider'],
+    ['insufficientPermissions', 403, 'auth'],
+    ['authError', 401, 'auth'],
+  ] as const)('%s (HTTP %i) -> providerCode %s, kind %s', async (reason, status, kind) => {
+    answer(status, [reason]);
+    const err = await readErr();
+    expect(global.fetch).toHaveBeenCalledTimes(1);   // scenario exists: the default read path answered
+    expect(err).toBeInstanceOf(ProviderRequestError);
+    expect(err).toEqual(expect.objectContaining({ providerCode: reason, kind, status }));
+  });
+
+  it('several reasons: a quota/rate reason anywhere in errors[] is the providerCode (not just errors[0])', async () => {
+    answer(403, ['forbidden', 'quotaExceeded']);
+    expect(await readErr()).toEqual(expect.objectContaining({ providerCode: 'quotaExceeded', kind: 'rate_limited' }));
+  });
+
+  it('no readable reason: providerCode is undefined (never invented), a 403 stays provider', async () => {
+    answer(403, []);
+    expect(await readErr()).toEqual(expect.objectContaining({ providerCode: undefined, kind: 'provider', status: 403 }));
+  });
+});
+
 describe('listYouTubeRecentUploads', () => {
   const channels = { items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU_own' } } }] };
 
@@ -252,6 +291,33 @@ describe('comment threads: per video (listComments) and channel-wide (listChanne
     expect(r.rows.find((x) => x.platformCommentId === 'c0.r1')!.parentPlatformId).toBe('c0');
     expect(s.calls).toHaveLength(2);                    // the page with nothing in the window ends the read
     expect(r).toEqual(expect.objectContaining({ exhausted: true, nextPageToken: null }));
+  });
+
+  it('CRITICAL exception (contract ac84dc601, option a): an OLD top-level that is repliesIncomplete AND has an in-window inlined reply is returned, so the sweep can reach it', async () => {
+    const s = seam({ commentThreads: [{ items: [
+      thread('old1', '2026-11-20T00:00:00Z', { total: 9, inline: [comment('old1.r1', '2026-12-04T00:00:00Z', { parentId: 'old1' })] }),
+    ] }] });
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read });
+    expect(ids(r.rows)).toEqual(['old1', 'old1.r1']);
+    expect(r.rows[0]).toEqual(expect.objectContaining({ platformCommentId: 'old1', repliesIncomplete: true, createdAt: '2026-11-20T00:00:00.000Z' }));
+  });
+
+  it('exception: a newer updatedAt on an old, repliesIncomplete top-level also counts as in-window activity', async () => {
+    const top = thread('old2', '2026-11-20T00:00:00Z', { total: 6 });
+    (top.snippet.topLevelComment.snippet as any).updatedAt = '2026-12-05T00:00:00Z';
+    const s = seam({ commentThreads: [{ items: [top] }] });
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read });
+    expect(ids(r.rows)).toEqual(['old2']);
+    expect(r.rows[0].repliesIncomplete).toBe(true);
+  });
+
+  it('CRITICAL exception is narrow: an old top-level stays OUT when it is complete (even with a new reply) or has no in-window activity', async () => {
+    const s = seam({ commentThreads: [{ items: [
+      thread('oldComplete', '2026-11-20T00:00:00Z', { total: 1, inline: [comment('oldComplete.r1', '2026-12-04T00:00:00Z', { parentId: 'oldComplete' })] }),
+      thread('oldQuiet', '2026-11-20T00:00:00Z', { total: 9, inline: [comment('oldQuiet.r1', '2026-11-21T00:00:00Z', { parentId: 'oldQuiet' })] }),
+    ] }] });
+    const r = await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read });
+    expect(ids(r.rows)).toEqual(['oldComplete.r1']);
   });
 
   it('since:null is no lower bound: reads to the end', async () => {

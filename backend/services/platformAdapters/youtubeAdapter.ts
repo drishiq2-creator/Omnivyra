@@ -461,8 +461,8 @@ async function listCommentThreads(
   const fallbackVideoId = 'videoId' in filter ? filter.videoId : null;
   const rows: RawComment[] = [];
   const seen = new Set<string>();
-  const keep = (r: RawComment | null): boolean => {
-    if (!r || seen.has(r.platformCommentId) || !inWindow(r.createdAt, sinceMs)) return false;
+  const keep = (r: RawComment | null, evenIfOld = false): boolean => {
+    if (!r || seen.has(r.platformCommentId) || (!evenIfOld && !inWindow(r.createdAt, sinceMs))) return false;
     seen.add(r.platformCommentId);
     rows.push(r);
     return true;
@@ -488,9 +488,17 @@ async function listCommentThreads(
       const total = count(thread?.snippet?.totalReplyCount);
       const inline: any[] = Array.isArray(thread?.replies?.comments) ? thread.replies.comments : [];
       const incomplete = total !== null && total > inline.length;
-      if (keep(rawFromComment(top, videoId, null, total, incomplete))) anyInWindow = true;
       const parentId = str(top?.id) ?? str(thread?.id);
-      inline.forEach((reply) => { if (keep(rawFromComment(reply, videoId, parentId, null, false))) anyInWindow = true; });
+      const replyRows = inline.map((reply) => rawFromComment(reply, videoId, parentId, null, false));
+      // Contract exception (ac84dc601, decided with YT-01): an OLD top-level that is repliesIncomplete is still
+      // returned when its thread shows activity in the window (an inlined reply newer than since, or a newer
+      // updatedAt), so the reply sweep can reach its un-inlined replies. The writer merge is idempotent.
+      const activeInWindow = Number.isFinite(sinceMs) && (
+        replyRows.some((r) => r !== null && r.createdAt !== null && Date.parse(r.createdAt) >= sinceMs)
+        || (() => { const u = isoUtc(top?.snippet?.updatedAt); return u !== null && Date.parse(u) >= sinceMs; })()
+      );
+      if (keep(rawFromComment(top, videoId, null, total, incomplete), incomplete && activeInWindow)) anyInWindow = true;
+      replyRows.forEach((r) => { if (keep(r)) anyInWindow = true; });
     }
     pageToken = nextToken(data);
     if (!pageToken || !anyInWindow) return { rows, exhausted: true, nextPageToken: null };
