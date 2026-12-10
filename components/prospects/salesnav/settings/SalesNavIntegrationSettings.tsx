@@ -19,6 +19,7 @@
  */
 import ServerSignInPanel, { isServerSignInUiEnabled } from './ServerSignInPanel';
 import UnboundMembersPanel from './UnboundMembersPanel';
+import AccountAccessPanel from './AccountAccessPanel';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { pairExtensionWithClaimCode, pairProductExtension, requestProductExtensionStatus } from '@/hooks/useExtensionBridge';
 import SalesNavAccountsPanel from '@/components/prospects/salesnav/accounts/SalesNavAccountsPanel';
@@ -116,6 +117,9 @@ export default function SalesNavIntegrationSettings({
         <SalesNavAccountsPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId} />
         {/* G N-3 / brief §3: a Company Admin releases a LinkedIn account no user here is linked to (the server re-checks) */}
         <UnboundMembersPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
+        {/* SN B3: invitations + usage grants. Company Admin of THIS company only (canAcceptCompanyAgreements: a platform
+            Super Admin has no company role and every route refuses it); display only, the routes re-check */}
+        <AccountAccessPanel companyId={companyId} isCompanyAdmin={canAcceptCompanyAgreements} />
       </Section>
 
       <Section id="provider" title="Provider authorisation & execution readiness" testId="sn-settings-provider">

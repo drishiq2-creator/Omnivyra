@@ -43,7 +43,8 @@ import {
 } from '../../services/extensionVersionPolicy';
 import type { ingestLeadBatch } from '../../services/leadIngestion/orchestrator';
 import type { ScreenFn } from '../../services/prospectImportReview/screen';
-import type { SalesNavCallerContext } from '../../services/salesNav/contract';
+import { canonicalMemberId, type SalesNavCallerContext } from '../../services/salesNav/contract';
+import { openExtensionInvitation, redeemExtensionInvitation } from '../../services/salesNav/accountInvitations';
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import {
   decideNextPage, isLeaseManaged, reportClose, reportPause, submitPage,
@@ -55,7 +56,7 @@ import {
 } from '../../services/salesNav/runLease';
 import { SALESNAV_NEXT_TTL_SECONDS, signNextEnvelope, type SalesNavNextEnvelope } from '../../services/salesNav/nextEnvelope';
 import { evaluateExecutionGovernance, type SalesNavGovernance } from '../../services/automationControlPlane/executionGovernance';
-import { allowanceStatusToday, findOpenRun, findRecentlyClosedRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
+import { allowanceStatusToday, boundMember, findOpenRun, findRecentlyClosedRun, loadRun, toRunStatusView, type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { cancelRunCore } from './uiRoutes';
 import {
   evaluateExtensionProviderEvidence, extensionAttestationRequired,
@@ -92,10 +93,12 @@ export interface SalesNavExtensionDeps {
    */
   readonly companyRole?: (userId: string, organizationId: string) => Promise<string | null>;
   /**
-   * SN B1: does the session user hold a LIVE Sales Navigator account invitation for themselves in the session company?
-   * Default: false (defaultHasAccountInvitation; invitations are package B2). Injected by tests and, later, by B2.
+   * SN B3 (replaces B1's hasAccountInvitation seam): the session user's OPEN extension invitation in the session company
+   * (its id; null = none; 'unreadable' = fail closed). Default: openExtensionInvitation over the store's table. Tests only.
    */
-  readonly hasAccountInvitation?: (ctx: SalesNavCallerContext) => Promise<boolean>;
+  readonly accountInvitation?: (ctx: SalesNavCallerContext) => Promise<string | null | 'unreadable'>;
+  /** SN B3: the database-function caller for the invitation redeem (default: ownedDbRpc). Tests only. */
+  readonly rpc?: (fn: string, args: Record<string, unknown>) => PromiseLike<any>;
 }
 
 /** The route-reportable close pairs live in loop.ts (ONE allowlist for every browser route). */
@@ -286,11 +289,6 @@ export const SALESNAV_BIND_ROLE_REFUSED_BODY = Object.freeze({
   error: 'BIND_NOT_PERMITTED', reason: 'company_admin_or_invitation_required',
 } as const);
 
-/**
- * TODO(B2): replace with the real invitation read (a live, unredeemed Sales Navigator account invitation issued by
- * the Company Admin to THIS user in THIS company). Until B2 lands no invitation exists, so only a Company Admin binds.
- */
-const defaultHasAccountInvitation = async (_ctx: SalesNavCallerContext): Promise<boolean> => false;
 const defaultCompanyRole = async (userId: string, organizationId: string): Promise<string | null> =>
   (await getUserRole(userId, organizationId)).role;
 
@@ -299,21 +297,56 @@ const defaultCompanyRole = async (userId: string, organizationId: string): Promi
  * may bind only as a COMPANY_ADMIN of the session company, or with a live account invitation for themselves there.
  * Runs after the signature and the legal stop, BEFORE anything is read or bound. Fail closed: a lookup that throws or
  * answers no role is a refusal (fixed 403). The role comes only from the server (never from the request).
+ * SN B3: the invitation is the session user's OPEN extension invitation in the session company (080); its id is returned
+ * so /bind can REDEEM it. A Company Admin never reads or redeems an invitation (the ordinary bind path).
  */
-async function bindRoleRefused(
+async function bindRoleGate(
   a: NonNullable<Awaited<ReturnType<typeof authed>>>, res: NextApiResponse, deps: SalesNavExtensionDeps,
-): Promise<boolean> {
-  let allowed = false;
+): Promise<{ admin: true } | { invitationId: string } | null> {
   try {
     const role = normalizeRole(await (deps.companyRole ?? defaultCompanyRole)(a.s.userId, a.ctx.organizationId));
-    allowed = role === Role.COMPANY_ADMIN;
-    if (!allowed) allowed = (await (deps.hasAccountInvitation ?? defaultHasAccountInvitation)(a.ctx)) === true;
+    if (role === Role.COMPANY_ADMIN) return { admin: true };
+    const inv = deps.accountInvitation
+      ? await deps.accountInvitation(a.ctx)
+      : await openExtensionInvitation(a.ctx.organizationId, a.s.userId, { table: deps.store?.table });
+    if (typeof inv === 'string' && inv !== 'unreadable') return { invitationId: inv };
   } catch {
-    allowed = false;
+    // fail closed below
   }
-  if (allowed) return false;
   res.status(403).json({ ...SALESNAV_BIND_ROLE_REFUSED_BODY });
-  return true;
+  return null;
+}
+
+/** SN B3: redeem answers that are about the INVITATION's state -> the one fixed role refusal (nothing about it leaks). */
+const REDEEM_NOT_PERMITTED = new Set([
+  'invitee_not_member', 'invitation_not_found', 'invitation_redeemed', 'invitation_revoked', 'invitation_expired',
+  'transport_not_invited', 'invitation_not_open',
+]);
+
+/**
+ * SN B3: an invited ordinary member binds by REDEEMING the invitation (the 080 redeem function, called ONLY from
+ * backend/services/salesNav/accountInvitations.ts: the CAS,
+ * the 073 owner claim and the binding in ONE transaction). The member is the extension's ATTESTED member (this signed
+ * request), canonicalised; user and company are the session's. C7 is kept: a server-login binding of this user naming
+ * ANOTHER member refuses first (the RPC only checks the extension transport). A lost answer is 'unknown' (it may have
+ * redeemed): never "not bound".
+ */
+async function redeemInvitedBind(
+  a: NonNullable<Awaited<ReturnType<typeof authed>>>, req: NextApiRequest, res: NextApiResponse, deps: SalesNavExtensionDeps, invitationId: string,
+) {
+  const member = canonicalMemberId(body(req).memberId);
+  if (!member) return res.status(422).json({ error: 'MEMBER_UNRESOLVED' });
+  const srv = await boundMember(a.ctx.organizationId, a.s.userId, 'rpa', a.store);
+  if (srv === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  if (srv && srv !== member) return res.status(409).json({ error: 'ACCOUNT_BINDING_CONFLICT' });
+  const out = await redeemExtensionInvitation(invitationId, a.s.userId, a.ctx.organizationId, member, { rpc: deps.rpc });
+  if (out.kind === 'lost') return res.status(200).json({ bound: 'unknown' });
+  if (out.kind !== 'answered') return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  if (out.code === 'redeemed') return res.status(200).json({ bound: true });
+  if (REDEEM_NOT_PERMITTED.has(out.code)) return res.status(403).json({ ...SALESNAV_BIND_ROLE_REFUSED_BODY });
+  if (out.code === 'member_owned_by_another_company') return res.status(409).json({ error: 'MEMBER_OWNED_BY_ANOTHER_COMPANY' });
+  if (out.code === 'account_binding_conflict') return res.status(409).json({ error: 'ACCOUNT_BINDING_CONFLICT' });
+  return res.status(503).json({ error: 'STORE_UNREADABLE' });   // store_conflict, invalid_arguments, an unknown code
 }
 
 // -- POST /bind ---------------------------------------------------------------------------------------------------
@@ -321,7 +354,9 @@ export async function bindHandler(req: NextApiRequest, res: NextApiResponse, dep
   const a = await authed(req, res, deps);
   if (!a) return;
   if (legalStop(res, deps)) return;
-  if (await bindRoleRefused(a, res, deps)) return;
+  const gate = await bindRoleGate(a, res, deps);
+  if (!gate) return;
+  if ('invitationId' in gate) return redeemInvitedBind(a, req, res, deps, gate.invitationId);
   const out = await (deps.binding ?? activeExtensionBinding).bind(a.ctx, body(req).memberId, a.store);
   // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back
   if (!('reason' in out)) return res.status(200).json({ bound: true });

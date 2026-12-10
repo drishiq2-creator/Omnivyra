@@ -78,6 +78,7 @@ import {
   currentPolicyMax, readCompanyEntitlement, readMemberSubscriptionEligibility, recordSeatEvidence, setCentralPolicy, setCompanyAllowance,
 } from '../../services/salesNav/allowancePolicy';
 import { SALESNAV_ELIGIBILITY_MECHANISM, SALESNAV_SOURCE, salesNavSourceType } from '../../services/salesNav/contract';
+import { bindSalesNavMember } from '../../services/salesNav/store';
 import { normalizeSalesNavLocation } from '../../services/salesNav/location';
 import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 import { accountKeyFor, allocationHandler } from '../../apiHandlers/salesNav/allocationRoutes';
@@ -146,8 +147,18 @@ function extDeps(userId: string, orgId = ids.ORG): SalesNavExtensionDeps {
     auth: async () => ({ session: sessionOf(userId, orgId) }), gate: w.gate, governance: w.governance, legalCleared: w.legalCleared,
     store: w.store, screen: w.pi.screen as any, ingest: w.pi.ingest as any, secretFor: () => 'test-only-secret',
     // SN B1: /bind needs a Company Admin or a live account invitation. The role is the production read (getUserRole
-    // over the FakeTpigDb roles); the invitation is B2's, not built yet - stand-in: the account owner holds one.
-    hasAccountInvitation: async () => true,
+    // over the FakeTpigDb roles). SN B3: an invited member's bind REDEEMS the invitation (080). Stand-in here: the
+    // account owner holds one, and the redeem is performed by the store's own extension bind (the same 073 rules the
+    // RPC applies: one owning company per member, one member per user and transport) - the throwaway schema's harness
+    // RPC serves salesnav_* functions only and the member roles live in the FakeTpigDb, so the real 080 redeem (with its
+    // membership check) is proven by the 080 replay and the bind-role unit suite, not here.
+    accountInvitation: async () => 'synthetic-invitation',
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      if (fn !== 'redeem_salesnav_account_invitation') return { data: null, error: { code: 'PGRST202' }, status: 404 };
+      const out = await bindSalesNavMember({ organizationId: String(args.p_organization_id), initiatedBy: String(args.p_user_id) } as never,
+        'extension', String(args.p_member_id), w.store);
+      return { data: 'reason' in out ? out.reason : 'redeemed', error: null, status: 200 };
+    },
   };
 }
 function engineDeps(): EngineSelectionDeps {
