@@ -13,6 +13,8 @@
  *   - it reads no env switch and registers no job.
  */
 import type { CanonicalPlatform } from '../../../constants/platforms';
+import type { ProviderFailureKind } from '../providerRequestError';
+import type { YouTubeQuotaRefusal } from '../../youtube/youtubeQuotaLedger';
 
 /** The connected account the orchestrator runs (one social_accounts row, company-bound, active). */
 export type NativeAccount = {
@@ -26,7 +28,16 @@ export type NativeAccount = {
 };
 
 export type NativePost = {
-  /** EXACTLY the scheduled_posts.platform_post_id format, so the skip rule can match a post Omnivyra published. */
+  /**
+   * EXACTLY the scheduled_posts.platform_post_id format, so the skip rule can match a post Omnivyra published (G F5).
+   * What the publish paths store today:
+   *   - Facebook: the Graph feed id `{pageId}_{postId}` (adapters/facebookAdapter.ts:502-510, response.data.id);
+   *   - Instagram: the published media id (adapters/instagramAdapter.ts:459, published.id);
+   *   - YouTube: the video id (adapters/youtubeAdapter.ts, the uploaded / existing video id);
+   *   - Threads: none yet (TH-01 states it with its publish path).
+   * A future Facebook /photos publish must store the photo's post_id (`{pageId}_{postId}`), not the photo id, or the
+   * skip rule cannot match it.
+   */
   platformPostId: string;
   createdAt: string | null;
   permalink: string | null;
@@ -38,8 +49,14 @@ export type RawComment = {
   /** The post (or, for a mention, the mentioning item) this row belongs to; it becomes the thread key. */
   platformPostId: string;
   parentPlatformId: string | null;
+  /** ISO 8601 UTC with 'Z' (G F4: normalise provider formats such as Facebook's '+0000'). */
   createdAt: string | null;
   authorPlatformId: string | null;
+  /**
+   * YouTube (G F3): true when the provider inlined only part of this top-level comment's replies
+   * (totalReplyCount > inlined); the orchestrator schedules it for listReplies (the NB5 reply sweep).
+   */
+  repliesIncomplete?: boolean;
   /** The provider resource as read; only normalise() looks inside it. */
   resource: unknown;
 };
@@ -68,11 +85,19 @@ export type NormalisedEngagementRow = {
 
 /**
  * Paging (design §6 N2 + the 2026-12-10 pageToken freeze). Pages are newest-first.
+ * - since (G F4): ISO 8601 UTC with 'Z' (e.g. '2026-12-10T08:00:00.000Z'). since: null = no lower bound: read to the
+ *   end or to pageCap (a first backfill of a post). Every timestamp a source RETURNS is ISO UTC 'Z' too.
+ * - The since-cutoff applies to each row's OWN createdAt (a reply is kept when the REPLY is newer than since, even on
+ *   an old comment). listComments returns top-level comments AND the replies the provider returns in the same read
+ *   (Facebook filter=stream; Instagram via each comment's replies edge; YouTube inlined replies). A provider that
+ *   orders by top-level thread (YouTube) stops on the thread order it documents; replies that order cannot surface
+ *   are the reply sweep's job (listReplies), never silently dropped.
  * - pageCap: the most provider pages this call may read.
  * - exhausted: true only when the read reached the END (nothing older left within `since`); false at a cap / stop.
  * - pageToken (comments): resume from this provider page; null or absent = start from `since`.
  * - nextPageToken: the page to resume from when exhausted is false; null / absent = the provider has no stable token
  *   (the orchestrator then re-reads from `since` next run).
+ * - Posts have NO cursor (G F8, accepted): listRecentPosts reads the whole lookback window every run.
  */
 export type PostListOptions = { since: string; pageCap: number };
 export type CommentListOptions = { since: string | null; pageCap: number; pageToken?: string | null };
@@ -91,12 +116,59 @@ export interface NativeEngagementSource {
     token: string,
     o: CommentListOptions,
   ): Promise<{ rows: RawComment[]; exhausted: boolean; nextPageToken?: string | null }>;
+  /**
+   * G F3 (decided with YT-01, 2026-12-10): CHANNEL-WIDE discovery, for a provider that can list every comment on the
+   * account in one paged read (YouTube commentThreads allThreadsRelatedToChannelId, order=time: 1 unit per page for
+   * the whole channel, instead of >=1 page per video per run). When present, the orchestrator uses it for discovery
+   * and calls listComments only to resume or backfill a post it names. Each row's platformPostId is the post the
+   * comment is on (YouTube snippet.videoId). The channel-level cursor belongs to the ACCOUNT and is kept by the
+   * orchestrator (4a), never by the source. YT-01 confirms the filter against the current commentThreads.list
+   * reference before building it.
+   */
+  listChannelComments?(
+    acct: NativeAccount,
+    token: string,
+    o: CommentListOptions,
+  ): Promise<{ rows: RawComment[]; exhausted: boolean; nextPageToken?: string | null }>;
+  /**
+   * The NB5 reply sweep for a provider that inlines only part of a thread's replies (YouTube comments.list?parentId,
+   * 1 unit per page). The orchestrator chooses the parents (rows marked repliesIncomplete, oldest-checked first,
+   * capped per run). Rows keep the parent's platformPostId.
+   */
+  listReplies?(
+    acct: NativeAccount,
+    token: string,
+    parent: { platformCommentId: string; platformPostId: string },
+    o: CommentListOptions,
+  ): Promise<{ rows: RawComment[]; exhausted: boolean; nextPageToken?: string | null }>;
   /** PURE (no I/O). null = not an engagement row (deleted, hidden, unsupported kind). Mentions use raw.platformPostId as the thread. */
   normalise(acct: NativeAccount, raw: RawComment): NormalisedEngagementRow | null;
 }
-// Errors: a source THROWS ProviderRequestError (backend/services/engagement/providerRequestError.ts) with kind
-// auth | rate_limited | provider | not_found, or YouTubeQuotaExceededError for the YouTube ledger. It never returns
-// an empty list for a failed read.
+
+/**
+ * ERRORS (G F1 + F2). A source never returns an empty list for a read it could not complete: it THROWS.
+ *   - ProviderRequestError (backend/services/engagement/providerRequestError.ts), with the kind decided IN THE SOURCE
+ *     before throwing, per this table. Do not rely on the shared classifyStatus for 403/400: it maps 403 -> 'auth'
+ *     (providerRequestError.ts:47), which would put a rate-limited account into backoff until reconnect.
+ *   - YouTubeQuotaRefusedError (backend/services/youtube/youtubeQuotaLedger.ts:38) from the YouTube ledger, passed
+ *     through unchanged; the orchestrator maps its reason with YOUTUBE_QUOTA_REASON_TO_STOPPED.
+ */
+export const NATIVE_SOURCE_ERROR_TABLE: ReadonlyArray<{ when: string; kind: ProviderFailureKind; stopped: NativeRunStopped | 'skip_post' }> = [
+  { when: '401, or 403 that is NOT a provider rate/quota code (Google reason, Meta code)', kind: 'auth', stopped: 'auth' },
+  { when: 'provider rate-limit codes: Google 403 reason rateLimitExceeded / userRateLimitExceeded / quotaExceeded / dailyLimitExceeded; Meta error code 4, 17, 32, 613 (on 400 or 403)', kind: 'rate_limited', stopped: 'rate_limited' },
+  { when: '429', kind: 'rate_limited', stopped: 'rate_limited' },
+  { when: '5xx', kind: 'provider', stopped: 'provider' },
+  { when: '404 on ONE post (deleted / hidden): skip that post, the account run continues', kind: 'not_found', stopped: 'skip_post' },
+  { when: '404 on the account-level read (posts / channel): stop the account', kind: 'not_found', stopped: 'provider' },
+  { when: 'no answer: network error, timeout, abort, lost response -> status 0, providerCode no_response', kind: 'provider', stopped: 'provider' },
+];
+
+/** G F1: YouTubeQuotaRefusedError.reason -> the run's stopped value. */
+export const YOUTUBE_QUOTA_REASON_TO_STOPPED: Readonly<Record<YouTubeQuotaRefusal, NativeRunStopped>> = {
+  quota: 'quota',
+  quota_exhausted: 'quota',
+  quota_unknown: 'quota_unknown',
+};
 
 export type NativeRunStopped =
   | null | 'quota' | 'quota_unknown' | 'auth' | 'tpig' | 'rate_limited' | 'provider' | 'facebook_page_not_selected' | 'tenant';
@@ -170,6 +242,10 @@ export interface NativeBackoff {
  * this; one function, no copy) is { state: 'resolved', organizationId } equal to the org. A post refused by the
  * scheduled path for a company mismatch is NOT skipped. A failed read (or resolveIngestTenant 'lookup_failed')
  * answers 'unknown' for the affected posts: the native path does not read them this run (posts_skip_unknown).
+ * Known residual (G F9): resolveIngestTenant's campaign step (resolveCampaignCompanyId) swallows its own read error and
+ * returns null, so a campaign_versions read failure arrives as "campaign has no owner" rather than lookup_failed (the
+ * post then resolves by its account's company, or falls to the role lookup). The skip rule inherits that; it does not
+ * re-implement or work around it.
  * Read-only: no writes. Every requested id gets an answer.
  */
 export type ScheduledSkipDecision = 'skip_scheduled' | 'read_native' | 'unknown';

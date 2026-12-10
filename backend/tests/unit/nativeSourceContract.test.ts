@@ -12,13 +12,19 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { nativeSourceFor, registeredNativePlatforms } from '../../services/engagement/nativeSources';
 import type { NativeEngagementSource, NativeAccount, RawComment } from '../../services/engagement/nativeSources/types';
-import { NATIVE_BACKOFF_KEY, NATIVE_BACKOFF_RATE_START_SECONDS, NATIVE_BACKOFF_RATE_MAX_SECONDS } from '../../services/engagement/nativeSources/types';
+import {
+  NATIVE_BACKOFF_KEY, NATIVE_BACKOFF_RATE_START_SECONDS, NATIVE_BACKOFF_RATE_MAX_SECONDS,
+  NATIVE_SOURCE_ERROR_TABLE, YOUTUBE_QUOTA_REASON_TO_STOPPED,
+} from '../../services/engagement/nativeSources/types';
+import { assertNormaliseConformance, assertListingShape } from '../helpers/nativeSourceConformance';
 
 const REPO = path.resolve(__dirname, '../../..');
 const DIR = path.join(REPO, 'backend/services/engagement/nativeSources');
 
-// Executable source of a file with line and block comments removed (a rule explained in prose is not a violation).
-const code = (file: string) => fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+// Executable source with comments removed (a rule explained in prose is not a violation). A line comment is `//` at the
+// start of a line or after whitespace only (G F7): `https://...` and a template join like `${base}//youtube/v3` stay code.
+const strip = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+const code = (file: string) => strip(fs.readFileSync(file, 'utf8'));
 
 const FORBIDDEN: Array<[string, RegExp]> = [
   ['database client', /db\/supabaseClient|db\/writeOwner|ownedDbTable|ownedDbRpc|supabase\.from|\.rpc\(/],
@@ -59,6 +65,12 @@ describe('native source contract: what a file under nativeSources/ may not touch
     expect(caught).toEqual(['database client', 'a raw YouTube API URL']);
   });
 
+  it('CONTROL (G F7): a URL joined in a template (`${base}//youtube/v3`) is still caught after comment stripping', () => {
+    const tpl = 'const u = `${base}//youtube/v3/commentThreads`; // a trailing comment';
+    expect(FORBIDDEN.filter(([, re]) => re.test(strip(tpl))).map(([w]) => w)).toEqual(['a raw YouTube API URL']);
+    expect(strip('x(); // youtube/v3 in prose only')).not.toMatch(/youtube\/v3/);
+  });
+
   it('CONTROL: a forbidden word inside a comment is not a violation', () => {
     expect(FORBIDDEN.some(([, re]) => re.test(code(path.join(DIR, 'types.ts'))))).toBe(false);
     expect(fs.readFileSync(path.join(DIR, 'types.ts'), 'utf8')).toMatch(/youtube\/v3/); // the prose names it
@@ -82,6 +94,37 @@ describe('native source contract: the shapes compile and the skip rule can reuse
     const raw: RawComment = { platformCommentId: 'c1', platformPostId: 'p1', parentPlatformId: null, createdAt: null, authorPlatformId: 'p', resource: {} };
     expect(fixture.normalise(acct, raw)?.direction).toBe('outgoing');
     expect(fixture.normalise(acct, { ...raw, authorPlatformId: 'someone' })?.direction).toBe('incoming');
+    // G F6: the shared conformance helper passes on a conforming source ...
+    assertNormaliseConformance(fixture, { acct, own: raw, other: { ...raw, authorPlatformId: 'someone' }, unknownCounts: raw });
+  });
+
+  it('CONTROL (G F6): the conformance helper rejects an impure normaliser, an invented 0 count and a non-Z time', async () => {
+    const acct: NativeAccount = { id: 'a', company_id: 'c', platform: 'facebook', platform_user_id: 'u', linked_page_id: 'p', granted_scopes: null };
+    const raw: RawComment = { platformCommentId: 'c1', platformPostId: 'p1', parentPlatformId: null, createdAt: null, authorPlatformId: 'p', resource: {} };
+    const row = (r: RawComment) => ({
+      platform_message_id: r.platformCommentId, platform_parent_id: null, message_type: 'comment' as const,
+      direction: (r.authorPlatformId === 'p' ? 'outgoing' : 'incoming') as 'outgoing' | 'incoming', content: '', platform_created_at: null,
+      author: { platform_user_id: null, username: null, display_name: null, profile_url: null }, like_count: null, reply_count: null, raw_payload: {},
+    });
+    const fx = { acct, own: raw, other: { ...raw, authorPlatformId: 'x' }, unknownCounts: raw };
+    let n = 0;
+    expect(() => assertNormaliseConformance({ normalise: (_a, r) => ({ ...row(r), content: String(n++) }) }, fx)).toThrow();
+    expect(() => assertNormaliseConformance({ normalise: (_a, r) => { (global as any).fetch('x'); return row(r); } }, fx)).toThrow();
+    expect(() => assertNormaliseConformance({ normalise: (_a, r) => ({ ...row(r), like_count: 0 }) }, fx)).toThrow();
+    expect(() => assertNormaliseConformance({ normalise: (_a, r) => ({ ...row(r), platform_created_at: '2026-12-10T08:00:00+0000' }) }, fx)).toThrow();
+    expect(() => assertListingShape({ rows: [], exhausted: 'yes' })).toThrow();
+    expect(() => assertListingShape({ rows: [{ ...raw, createdAt: '2026-12-10T08:00:00+0000' }], exhausted: true })).toThrow();
+    assertListingShape({ rows: [{ ...raw, createdAt: '2026-12-10T08:00:00.000Z' }], exhausted: false, nextPageToken: 'tok' });
+  });
+
+  it('G F1/F2: every YouTube quota reason maps to a stop; 403 rate codes are rate_limited, not auth', () => {
+    expect(YOUTUBE_QUOTA_REASON_TO_STOPPED).toEqual({ quota: 'quota', quota_exhausted: 'quota', quota_unknown: 'quota_unknown' });
+    const byKind = (k: string) => NATIVE_SOURCE_ERROR_TABLE.filter((r) => r.kind === k).map((r) => r.when).join(' | ');
+    expect(byKind('rate_limited')).toMatch(/rateLimitExceeded/);
+    expect(byKind('rate_limited')).toMatch(/613/);
+    expect(byKind('rate_limited')).toMatch(/429/);
+    expect(byKind('provider')).toMatch(/no answer/);
+    expect(NATIVE_SOURCE_ERROR_TABLE.some((r) => r.stopped === 'skip_post')).toBe(true);
   });
 
   it('backoff constants match the design (15 min start, 4 h cap) and the key is per account', () => {
