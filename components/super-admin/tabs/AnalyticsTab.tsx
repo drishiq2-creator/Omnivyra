@@ -63,7 +63,7 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
               <div className="flex items-center gap-3">
                 <div className="p-3 bg-blue-100 rounded-lg"><BarChart3 className="h-6 w-6 text-blue-600" /></div>
                 <div>
-                  <p className="text-sm text-slate-600">Total Posts</p>
+                  <p className="text-sm text-slate-600" title="Posts with at least one analytics read. Posts whose analytics could not be read are not counted.">Measured posts</p>
                   <p className="text-2xl font-bold text-slate-900">
                     {isLoadingAnalytics ? '—' : (analyticsSummary?.total_posts ?? 0).toLocaleString()}
                   </p>
@@ -139,7 +139,7 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
                   <thead className="bg-slate-50 border-b border-slate-200">
                     <tr>
                       <th className="px-6 py-3 text-left text-xs font-medium text-slate-600 uppercase tracking-wider">Platform</th>
-                      <th className="px-6 py-3 text-left text-xs font-medium text-slate-600 uppercase tracking-wider">Posts</th>
+                      <th className="px-6 py-3 text-left text-xs font-medium text-slate-600 uppercase tracking-wider">Measured posts</th>
                       <th className="px-6 py-3 text-left text-xs font-medium text-slate-600 uppercase tracking-wider">Engagement</th>
                       <th className="px-6 py-3 text-left text-xs font-medium text-slate-600 uppercase tracking-wider">Reach</th>
                       <th className="px-6 py-3 text-left text-xs font-medium text-slate-600 uppercase tracking-wider">Avg Rate</th>

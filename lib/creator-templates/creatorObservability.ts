@@ -30,10 +30,17 @@ export interface ObservabilitySnapshot {
   renderQueue: { configured: boolean; active: number; failed: number; deadLetter: number };
   aiAssist: { configured: boolean; recentCalls: number; recentFailures: number };
   publishing: { recentPublishes: number; recentFailures: number };
-  analytics: { assetsWithData: number; attributedAssets: number };
-  performance: { measuredAssets: number };
+  /**
+   * CT G F3 (HP-4, 2026-12-10): `unreadable: true` = the performance read FAILED, so the counts are unknown (not 0).
+   * The section then says "could not be read" and reports no count.
+   */
+  analytics: { assetsWithData: number; attributedAssets: number; unreadable?: boolean };
+  performance: { measuredAssets: number; unreadable?: boolean };
   evolution: { recommendationsAvailable: number };
 }
+
+/** CT G F3 (HP-4): the reason given when the performance read failed - unknown, never "nothing measured". */
+export const PERFORMANCE_READ_UNKNOWN = 'Performance could not be read right now: measured assets are unknown.';
 
 function section(name: string, status: HealthStatus, reasons: string[], metrics?: Record<string, number>): SectionHealth {
   return { section: name, status, reasons: reasons.length ? reasons : ['Healthy.'], metrics };
@@ -99,13 +106,17 @@ export function evaluateHealth(s: ObservabilitySnapshot): { sections: SectionHea
     s.publishing.recentFailures > 0 ? [`${s.publishing.recentFailures} recent publish failure(s).`] : [],
     { recentPublishes: s.publishing.recentPublishes, recentFailures: s.publishing.recentFailures }));
 
-  sections.push(section('Analytics',
+  if (s.analytics.unreadable === true) {
+    sections.push(section('Analytics', 'WARNING', [PERFORMANCE_READ_UNKNOWN]));
+  } else sections.push(section('Analytics',
     s.analytics.assetsWithData === 0 ? 'WARNING' : 'PASS',
     s.analytics.assetsWithData === 0 ? ['No analytics rows yet for creator assets.']
       : s.analytics.attributedAssets === 0 ? ['Analytics present but no design attribution detected.'] : [],
     { assetsWithData: s.analytics.assetsWithData, attributedAssets: s.analytics.attributedAssets }));
 
-  sections.push(section('Performance Intelligence',
+  if (s.performance.unreadable === true) {
+    sections.push(section('Performance Intelligence', 'WARNING', [PERFORMANCE_READ_UNKNOWN]));
+  } else sections.push(section('Performance Intelligence',
     s.performance.measuredAssets === 0 ? 'WARNING' : 'PASS',
     s.performance.measuredAssets === 0 ? ['No measured performance yet.'] : [],
     { measuredAssets: s.performance.measuredAssets }));
@@ -138,8 +149,8 @@ export interface IntegrityInput {
   templateExists: (id: string) => boolean;
   /** Current collection version, or null if the collection no longer exists. */
   collectionVersion: (id: string) => number | null;
-  /** Template ids that have measured performance data. */
-  measuredTemplateIds: Set<string>;
+  /** Template ids that have measured performance data; null = the performance read failed (unknown: no finding). */
+  measuredTemplateIds: Set<string> | null;
 }
 
 export function runIntegrityChecks(input: IntegrityInput): IntegrityFinding[] {
@@ -154,9 +165,10 @@ export function runIntegrityChecks(input: IntegrityInput): IntegrityFinding[] {
     if (c.coverTemplateId && !c.templateIds.includes(c.coverTemplateId)) {
       push({ type: 'invalid_reference', severity: 'warning', objectType: 'collection', objectId: c.id, detail: `Cover ${c.coverTemplateId} is not a member.` });
     }
+    const measuredIds = input.measuredTemplateIds;
     let measured = false;
-    for (const tid of c.templateIds) if (input.measuredTemplateIds.has(tid)) { measured = true; break; }
-    if (c.templateIds.length > 0 && !measured) push({ type: 'missing_performance', severity: 'warning', objectType: 'collection', objectId: c.id, detail: 'No measured performance for any member.' });
+    if (measuredIds !== null) for (const tid of c.templateIds) if (measuredIds.has(tid)) { measured = true; break; }
+    if (measuredIds !== null && c.templateIds.length > 0 && !measured) push({ type: 'missing_performance', severity: 'warning', objectType: 'collection', objectId: c.id, detail: 'No measured performance for any member.' });
   }
 
   for (const ds of input.campaignDesignSystems) {
