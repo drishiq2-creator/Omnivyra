@@ -5,7 +5,9 @@
  *
  * - Write = public.tpig_record_acceptance(jsonb): ONE transaction for the consent row + the document row, the
  *   Company Admin check repeated in the database, idempotent by (organization_id, idempotency_key).
- * - Read  = the newest rows INCLUDING withdrawn ones (a withdrawn newest row is 'withdrawn', not 'required').
+ * - Read  = the newest rows INCLUDING withdrawn ones. Which row is "current" is decided ONLY by
+ *   governanceService.findCurrentAcceptance (option (i): any live row at the current version + text); with no such row
+ *   a withdrawn newest row is 'withdrawn', not 'required'. Nothing in this file decides currency.
  *   A read that did not ANSWER (error, non-2xx such as a blank 204, non-array, throw) is LEDGER_UNREADABLE -
  *   never [] (a null error is not an answer).
  * - Withdraw = the ledger's own one-way transition (revoked_at/revoked_by), scoped to the TPIG capabilities.
@@ -37,18 +39,51 @@ function answered(res: unknown): unknown[] | LedgerUnreadable {
   return data;
 }
 
+/** How many newest rows readTpigRows returns. A full window may not hold every row (see readCurrentPairRows). */
+export const TPIG_ROW_WINDOW = 20;
+/** Cap of the pair read: the 20270316000100 index allows at most ONE live row per pair; a few more absorb drift. */
+export const TPIG_PAIR_CAP = 5;
+const ROW_COLUMNS = 'id, consent_version, granted_by, granted_at, revoked_at, scope_snapshot, metadata';
+
+/**
+ * BOUNDED read of exactly one (version, text) pair: the LIVE rows (revoked_at IS NULL) of this company + capability +
+ * ledger platform at `version` whose metadata->>text_sha256 = `textSha256`, newest first, at most TPIG_PAIR_CAP.
+ * The same key as the DB index uq_consent_tpig_live_version, so a current acceptance older than the newest-20 window
+ * is never missed. Unreadable is LEDGER_UNREADABLE, never [] (a null error is not an answer).
+ */
+export async function readCurrentPairRows(
+  organizationId: string, capability: TpigCapability, platform: string, version: string, textSha256: string,
+): Promise<TpigLedgerRow[] | LedgerUnreadable> {
+  try {
+    const res = await ownedDbTable('consent_records')
+      .select(ROW_COLUMNS)
+      .eq('organization_id', organizationId)
+      .eq('capability', capability)
+      .eq('platform', platform)
+      .eq('consent_version', version)
+      .eq('metadata->>text_sha256', textSha256)
+      .is('revoked_at', null)
+      .order('granted_at', { ascending: false })
+      .limit(TPIG_PAIR_CAP);
+    const rows = answered(res);
+    return rows === LEDGER_UNREADABLE ? rows : (rows as TpigLedgerRow[]);
+  } catch {
+    return LEDGER_UNREADABLE;
+  }
+}
+
 /** The newest TPIG rows for (company, ledger platform), newest first, withdrawn rows included. */
 export async function readTpigRows(
   organizationId: string, capability: TpigCapability, platform: string,
 ): Promise<TpigLedgerRow[] | LedgerUnreadable> {
   try {
     const res = await ownedDbTable('consent_records')
-      .select('id, consent_version, granted_by, granted_at, revoked_at, scope_snapshot, metadata')
+      .select(ROW_COLUMNS)
       .eq('organization_id', organizationId)
       .eq('capability', capability)
       .eq('platform', platform)
       .order('granted_at', { ascending: false })
-      .limit(20);
+      .limit(TPIG_ROW_WINDOW);
     const rows = answered(res);
     return rows === LEDGER_UNREADABLE ? rows : (rows as TpigLedgerRow[]);
   } catch {
@@ -87,7 +122,16 @@ export interface RecordAcceptanceResult {
 }
 
 export class TpigLedgerWriteFailed extends Error {
-  constructor(readonly reason: 'not_company_admin' | 'idempotency_conflict' | 'write_failed') { super(`tpig ledger write failed: ${reason}`); this.name = 'TpigLedgerWriteFailed'; }
+  constructor(readonly reason: 'not_company_admin' | 'idempotency_conflict' | 'already_accepted_current_version' | 'write_failed') { super(`tpig ledger write failed: ${reason}`); this.name = 'TpigLedgerWriteFailed'; }
+}
+
+/** SQLSTATE -> reason. TP410 (20270316000100): the live once-per-version index refused a second acceptance of the same
+ * version and text under another key; it is a definite refusal (nothing was written), never a "try again". */
+function writeFailureReason(code: unknown): TpigLedgerWriteFailed['reason'] {
+  if (code === '42501') return 'not_company_admin';
+  if (code === 'TP409') return 'idempotency_conflict';
+  if (code === 'TP410') return 'already_accepted_current_version';
+  return 'write_failed';
 }
 
 /** Record ONE acceptance atomically (consent row + document row). Replays return the first acceptance. */
@@ -99,7 +143,7 @@ export async function recordTpigAcceptance(p: RecordAcceptancePayload): Promise<
     throw new TpigLedgerWriteFailed('write_failed');
   }
   if (res?.error) {
-    throw new TpigLedgerWriteFailed(res.error.code === '42501' ? 'not_company_admin' : res.error.code === 'TP409' ? 'idempotency_conflict' : 'write_failed');
+    throw new TpigLedgerWriteFailed(writeFailureReason(res.error.code));
   }
   const d = (res?.data ?? null) as { replayed?: unknown; consent_record_id?: unknown; document_id?: unknown; agreement_id?: unknown; agreement_version?: unknown } | null;
   if (!d || typeof d.consent_record_id !== 'string' || typeof d.document_id !== 'string' || typeof d.replayed !== 'boolean') {

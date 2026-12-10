@@ -33,6 +33,19 @@ export default function CommunityAiTab({
           Sales Navigator seats and allowance
         </a>
       </div>
+      {/* GAP-CSV-01 / A2 (owner 2026-12-09): grant / suspend / clear one company's CSV import, same one-click pattern. */}
+      <div className="flex items-center justify-between rounded-md border border-indigo-200 bg-indigo-50 p-4">
+        <div>
+          <p className="font-semibold text-indigo-900">CSV import</p>
+          <p className="text-sm text-indigo-800">Grant, suspend or clear a company&apos;s permission to import targets from a file.</p>
+        </div>
+        <a
+          href="/super-admin/csv-import-access"
+          className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+        >
+          CSV import access
+        </a>
+      </div>
       {(communityPolicy?.execution_enabled ?? defaultPolicy.execution_enabled) === false && (
         <div className="rounded-md bg-yellow-50 border border-yellow-200 p-4">
           <div className="flex items-start gap-2">

@@ -73,7 +73,7 @@ export interface BridgeOutcome {
   /** True when the prospect is keyed by THIS event's externalRef (this source originated it). */
   leadCreated?: boolean;
   /** How the prospect was found: own key, an existing prospect of the same person / handle, or created now. */
-  prospectPath?: 'own_key' | 'existing_person' | 'existing_handle' | 'created' | 'matched_on_create';
+  prospectPath?: 'own_key' | 'own_contribution' | 'existing_person' | 'existing_handle' | 'created' | 'matched_on_create';
   /** Identity verification verdict for the author (`verifiedIdentity.ts`). */
   identityStatus?: 'verified' | 'unverified';
   /** True when THIS call attached the verified person to a prospect that had none. */
@@ -101,6 +101,13 @@ export interface BridgeDeps {
    * Never creates a person: an unverified handle yields `personId: null`.
    */
   resolveVerifiedPerson: (organizationId: string, platform: string, platformUserId: string) => Promise<SocialIdentityVerdict>;
+  /**
+   * The lead an EARLIER contribution of this exact source event (organization_id, external_ref) is recorded on, or
+   * null. Tenant-scoped, read-only. OPTIONAL — absent ⇒ not consulted (older fakes). Since no source creates a
+   * prospect any more (REVIEW FOR ALL SOURCES), a replay after identity reconciliation can no longer find its event's
+   * own-key prospect; this lookup keeps the replay on the lead it was first recorded on (G N1, 2026-12-09).
+   */
+  findContributionLeadByExternalRef?: (organizationId: string, externalRef: string) => Promise<string | null>;
   /** `prospectResolution.resolveProspectShadow` — read-only lookup by key. */
   findProspectByKey: (organizationId: string, externalLeadKey: string, source: string) => Promise<string | null>;
   /** Tenant-scoped read of canonical_leads anchored to a person (≤ 2 ids). */

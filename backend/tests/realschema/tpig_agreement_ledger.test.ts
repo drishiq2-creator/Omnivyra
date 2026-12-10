@@ -48,10 +48,12 @@ describe('20270312000001: the consent ledger admits exactly the two TPIG accepta
 
   it('the existing data-controller acknowledgement is still admitted (unaffected); a made-up value is still refused', () => inRollback(async () => {
     await seedTenants();
-    const ins = (cap: string) => attempt(
-      `INSERT INTO public.consent_records (organization_id, platform, capability, consent_version, granted_at) VALUES ($1, 'pi_data', $2, 'v', now())`, [ORG_A, cap]);
+    // 20270316000100: a TPIG row carries metadata.text_sha256 (64 lower-case hex) - the CHECK consent_records_tpig_text_hash_chk.
+    const ins = (cap: string, metadata: Record<string, unknown> = {}) => attempt(
+      `INSERT INTO public.consent_records (organization_id, platform, capability, consent_version, granted_at, metadata) VALUES ($1, 'pi_data', $2, 'v', now(), $3::jsonb)`,
+      [ORG_A, cap, JSON.stringify(metadata)]);
     expect(await ins('tenant_data_controller_ack')).toBe('ok');
-    expect(await ins('tpig_provider_agreement')).toBe('ok');
+    expect(await ins('tpig_provider_agreement', { text_sha256: SHA })).toBe('ok');
     expect(await ins('tpig_made_up')).toBe('23514');
   }));
 });
@@ -186,12 +188,53 @@ describe('20270312000002: tpig_record_acceptance + write-once documents', () => 
     const ALIAS = '00000000-0000-4000-8000-0000000000a5';
     await db.query(`INSERT INTO public.users (id, email) VALUES ($1, 'alias-a@example.test')`, [ALIAS]);
     await db.query(`INSERT INTO public.user_company_roles (user_id, company_id, role, status) VALUES ($1, $2, ' company admin ', 'active')`, [ALIAS, ORG_A]);
-    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0001` }))])).toBe('ok');
-    // re-review N-7: a tab/newline around the role is trimmed like JS trim (accepted, as by the app).
+    // kept (effect, not a probe): the acceptance stays, so the next calls meet a LIVE acceptance of v1 / SHA
+    expect(await effect(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0001` }))])).toBe('ok');
+    // re-review N-7: a tab/newline around the role is trimmed like JS trim (accepted, as by the app). The role check runs
+    // BEFORE any insert, so reaching the once-per-version refusal (TP410, 20270316000100) - not 42501 - proves the alias
+    // passed. The same version AND text under a NEW key is refused: TP410 (the app answers 409
+    // already_accepted_current_version: unit suite tpigOncePerVersionTp410.test.ts).
     await db.query(`UPDATE public.user_company_roles SET role = E'admin	' WHERE user_id = $1`, [ALIAS]);
-    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0003` }))])).toBe('ok');
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0003` }))])).toBe('TP410');
+    // CONTROL (positive): the same version with a DIFFERENT text (text_changed) is a genuine re-accept -> recorded.
+    const SHA2 = 'b'.repeat(64);
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0004`,
+      text_sha256: SHA2, consent_metadata: { text_sha256: SHA2, agreement_id: 'provider-social-linkedin', agreement_status: 'approved' } }))])).toBe('ok');
     await db.query(`UPDATE public.user_company_roles SET role = 'content_creator' WHERE user_id = $1`, [ALIAS]);
     expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ accepted_by: ALIAS, idempotency_key: `${ALIAS}:key-0002` }))])).toBe('42501');
+  }));
+
+  it('20270316000100: the same version AND text under a NEW key -> TP410 and NO row; the same key still replays', () => inRollback(async () => {
+    await seedPeople();
+    const first = await record(payload());
+    expect(first.replayed).toBe(false);
+    const counts = async () => (await db.query(
+      `SELECT (SELECT count(*) FROM public.consent_records WHERE organization_id = $1 AND capability = 'tpig_provider_agreement')::int AS c,
+              (SELECT count(*) FROM public.integration_agreement_documents WHERE organization_id = $1)::int AS d`, [ORG_A])).rows[0];
+    expect(await counts()).toEqual({ c: 1, d: 1 });
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ idempotency_key: `${ADMIN_A}:key-0002` }))])).toBe('TP410');
+    expect(await counts()).toEqual({ c: 1, d: 1 });
+    // CONTROL: the same key replays the first acceptance (unchanged), and another company is independent.
+    expect(await record(payload())).toMatchObject({ replayed: true, consent_record_id: first.consent_record_id });
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(payload({ organization_id: ORG_B, accepted_by: ADMIN_B,
+      idempotency_key: `${ADMIN_B}:key-0001`, legal_company_name: 'Tenant B Ltd' }))])).toBe('ok');
+  }));
+
+  it('20270316000100: a TPIG ledger row without a valid text hash -> 23514; a non-TPIG row is unaffected', () => inRollback(async () => {
+    await seedTenants();
+    const ins = (cap: string, metadata: unknown) => attempt(
+      `INSERT INTO public.consent_records (organization_id, platform, capability, consent_version, granted_at, metadata) VALUES ($1, 'tpig:social:linkedin', $2, 'v1', now(), $3::jsonb)`,
+      [ORG_A, cap, JSON.stringify(metadata)]);
+    expect(await ins('tpig_provider_agreement', {})).toBe('23514');
+    expect(await ins('tpig_general_agreement', { text_sha256: null })).toBe('23514');
+    expect(await ins('tpig_provider_agreement', { text_sha256: 'A'.repeat(64) })).toBe('23514');
+    // CONTROLS: a valid hash is admitted; a non-TPIG capability needs no hash.
+    expect(await ins('tpig_provider_agreement', { text_sha256: SHA })).toBe('ok');
+    expect(await ins('tenant_data_controller_ack', {})).toBe('ok');
+    const { rows } = await db.query(
+      `SELECT (SELECT convalidated FROM pg_constraint WHERE conrelid = 'public.consent_records'::regclass AND conname = 'consent_records_tpig_text_hash_chk') AS chk,
+              (SELECT indisunique FROM pg_index WHERE indexrelid = to_regclass('public.uq_consent_tpig_live_version')) AS idx`);
+    expect(rows[0]).toEqual({ chk: true, idx: true });
   }));
 
   it('client roles cannot reach any TPIG object (RLS on, no privilege, function not executable)', async () => {

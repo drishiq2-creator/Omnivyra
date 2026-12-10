@@ -175,7 +175,7 @@ describePg('SN synthetic acceptance - MANAGED PLAYWRIGHT engine, fake browser dr
     expect(await bindSalesNavMember({ organizationId: ids.ORG, initiatedBy: ids.USER }, 'extension', ids.M_EXT, w.store)).toEqual({ bound: true });
     // the LinkedIn notice acknowledged for both transports (the REAL recordSalesNavAck; its ledger write is the double)
     for (const transport of ['extension', 'rpa'] as const) {
-      await recordSalesNavAck({ organizationId: ids.ORG, initiatedBy: ids.USER }, { transport, shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { record: ackLedgerDouble(mockTpig) });
+      await recordSalesNavAck({ organizationId: ids.ORG, initiatedBy: ids.USER }, { transport, shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { record: ackLedgerDouble(mockTpig), notice: SALESNAV_RESTRICTION_ACK });
     }
     const r = call({}, {});
     const actor = await resolveAllowanceActor(r.req, r.res, { organizationId: ids.ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: ids.SUPER }) });

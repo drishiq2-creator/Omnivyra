@@ -115,7 +115,8 @@ export interface HistoryEntryStatusOnly {
   agreementId: string | null;
   version: string;
   status: HistoryStatus;
-  /** The governance state of the group's newest row (null for older rows). */
+  /** The group's governance state, on the row it is about: the live row matching the current (version, text)
+   *  (option (i)), else the newest row; null on every other row. */
   decisionState: TpigState | null;
   acceptedAt: string;
   timezone: string | null;
@@ -175,12 +176,16 @@ export function buildHistoryEntries(
     const agreementOk = !!agreement && agreement.kind === kind && (kind === 'general' || agreement.providerKey === providerKey);
     const groupDecision = decideFromRows({ agreement: platformOk && agreementOk ? agreement : null, providerKey, rows: g, now });
 
-    g.forEach((r, i) => {
+    // The row the decision is about: the live row matching the current (version, text) when there is one (option (i),
+    // governanceService.findCurrentAcceptance), else the newest row - never a second copy of the rule here.
+    const decidedId = groupDecision?.consentRecordId ?? g[0]?.id ?? null;
+    g.forEach((r) => {
       const m = meta(r);
       const doc = docByConsent.get(r.id) ?? null;
+      const isDecided = r.id === decidedId;
       let status: HistoryStatus;
       if (r.revoked_at) status = 'withdrawn';
-      else if (i === 0 && groupDecision?.allowed) status = 'current';
+      else if (isDecided && groupDecision?.allowed) status = 'current';
       else status = 'superseded';
       out.push({
         consentRecordId: r.id,
@@ -191,7 +196,7 @@ export function buildHistoryEntries(
         agreementId: doc?.agreement_id ?? str(m.agreement_id) ?? agreementId,
         version: r.consent_version,
         status,
-        decisionState: i === 0 ? groupDecision?.state ?? null : null,
+        decisionState: isDecided ? groupDecision?.state ?? null : null,
         acceptedAt: r.granted_at,
         timezone: doc?.accepted_timezone ?? str(m.accepted_timezone),
         fingerprint: doc?.text_sha256 ?? str(m.text_sha256),

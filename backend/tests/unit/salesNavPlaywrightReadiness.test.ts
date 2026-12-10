@@ -164,7 +164,9 @@ describe('5. browser lifecycle and process cleanup (fake playwright; no browser 
     __resetBrowserRegistryForTests();
     procRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'r32-proc-'));
     kill = jest.fn();
-    __setLauncherDepsForTests({ procRoot, platform: 'linux', kill });
+    // BROWSER-ROOT-1: uid 0 = today's root image, so this lifecycle suite never depends on the host's uid or on a real
+    // namespace probe (a non-root Linux runner would otherwise probe for real). Sandbox branches: browserLauncherSandbox.test.ts.
+    __setLauncherDepsForTests({ procRoot, platform: 'linux', kill, getuid: () => 0 });
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     jest.spyOn(console, 'info').mockImplementation(() => undefined);
   });

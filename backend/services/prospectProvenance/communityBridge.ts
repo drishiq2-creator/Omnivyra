@@ -35,10 +35,14 @@
  * carries platform, handle, originating feed record, source URL, observed time,
  * evidence and tenant.
  *
- * --- NEW PROSPECTS (owner decision 3) --------------------------------------
- * Community / listening / scheduled-detection events may create a prospect
- * (discovery sources). An engagement event may only ENRICH an existing one,
- * unless it passes the explicit rule in bridge/engagementQualification.ts.
+ * --- NEW PROSPECTS: REVIEW FOR ALL SOURCES (owner, 2026-12-09) --------------
+ * Supersedes owner decision 3 (2026-10-30, "discovery sources may create"). NO
+ * source creates a prospect automatically: community feed, listening /
+ * scheduled-detection and engagement events may only ENRICH an EXISTING
+ * prospect (newProspect.allowed is always false). A person becomes a prospect /
+ * lead only through a deliberate user promotion via the canonical ingestion
+ * path (leadIngestion/orchestrator.ts ingestLeadBatch). The engagement
+ * qualification rule is still computed and recorded as evidence only.
  *
  * ─── NEVER THROWS ─────────────────────────────────────────────────────────
  * All entry points return a `BridgeOutcome` and never throw; outcomes are
@@ -54,8 +58,12 @@ import type { BridgeDeps, BridgeKind, BridgeOutcome, BridgeSourceEvent, GateDeci
 export type { BridgeOutcome } from './bridge/types';
 export { qualifyEngagementForNewProspect, ENGAGEMENT_NEW_PROSPECT_MIN_INTENT, ENGAGEMENT_QUALIFICATION_RULE } from './bridge/engagementQualification';
 
-/** Discovery sources (community / listening) may create a prospect; the rule name is recorded as evidence. */
-const DISCOVERY_NEW_PROSPECT = { allowed: true, rule: 'discovery_source', reason: 'discovery_source' } as const;
+/**
+ * Owner 2026-12-09 (REVIEW FOR ALL SOURCES): community-feed and listening (scheduled-detection) events may only
+ * ENRICH an existing prospect; they never create one. Before, they used { allowed: true, rule: 'discovery_source' }.
+ */
+export const SOURCE_REQUIRES_REVIEW = 'source_requires_review' as const;
+const DISCOVERY_ENRICH_ONLY = { allowed: false, rule: 'review_for_all_sources', reason: SOURCE_REQUIRES_REVIEW } as const;
 export { getBridgeCounters, resetBridgeCounters } from './bridge/observability';
 
 type Row = Record<string, unknown>;
@@ -122,9 +130,11 @@ export function feedAuthorPlatformUserId(feed: Row): string | null {
 }
 
 /**
- * The feed row as handed to `adoptLead('community', …)`, with the author id also
- * lifted to the top level so the existing adapter resolves the person. Additive:
- * every original key is kept; nothing is overwritten.
+ * The feed row in the shape `adoptLead('community', …)` expects, with the author id also lifted to the top level so
+ * the adapter resolves the person. Additive: every original key is kept; nothing is overwritten.
+ * NOTE (REVIEW FOR ALL SOURCES, 2026-12-09): no production caller since the community feed stopped adopting into
+ * Lead Intelligence; kept because the adoption-runtime identity tests (piProvIdentityVerification) build their input
+ * with it.
  */
 export function withCommunityAuthorIdentity(feed: Row): Row {
   const platformUserId = feedAuthorPlatformUserId(feed);
@@ -186,7 +196,7 @@ export function buildCommunityFeedEvent(feed: Row, signal: Row | null): BuildRes
         platformUserId: feedAuthorPlatformUserId(feed) ?? str(sig.platform_user_id),
         authorHandle: str(author.author_handle) ?? str(sigMeta.author_handle),
       },
-      newProspect: { ...DISCOVERY_NEW_PROSPECT },
+      newProspect: { ...DISCOVERY_ENRICH_ONLY },
       platform: lower(feed.platform),
       sourceUrl: contentUrl,
       observedAt: observed.observedAt,
@@ -249,6 +259,15 @@ export function buildCommunityFeedEvent(feed: Row, signal: Row | null): BuildRes
  *   sourceUrl     metadata.content_url (none today: messages carry no URL on the signal)
  *   run id        none (engagement ingestion has no run entity)
  */
+/**
+ * Owner decision 2026-12-09 (REVIEW FOR ALL, via CT): no engagement comment — on an Omnivyra-published OR a
+ * native post — may automatically create a canonical prospect or be adopted into Lead Intelligence. A comment
+ * creates a SIGNAL; it may ENRICH an EXISTING prospect (activity / intent evidence); becoming a lead takes a
+ * deliberate review step through the canonical ingestion path (leadIngestion/orchestrator.ts ingestLeadBatch).
+ * Before this, a gate-open tenant's engagement at intent >= 0.7 created a prospect and was adopted.
+ */
+export const ENGAGEMENT_REQUIRES_REVIEW = 'engagement_requires_review' as const;
+
 export function buildEngagementSignalEvent(signal: Row, qualification: EngagementQualification = qualifyEngagementForNewProspect(signal)): BuildResult {
   const org = str(signal.organization_id);
   const id = str(signal.id);
@@ -272,8 +291,9 @@ export function buildEngagementSignalEvent(signal: Row, qualification: Engagemen
       sourceRecordKey: messageId,
       prospectSource: 'engagement',
       identity: { platform, platformUserId: str(signal.platform_user_id), authorHandle: str(meta.author_handle) },
-      // Engagement may ENRICH any existing prospect; it CREATES one only when qualified.
-      newProspect: { allowed: qualification.qualified, rule: qualification.rule, reason: qualification.reason },
+      // Engagement may ENRICH any existing prospect; it NEVER creates one (owner 2026-12-09, REVIEW FOR ALL).
+      // The qualification is still computed and kept as evidence, but it no longer grants creation.
+      newProspect: { allowed: false, rule: qualification.rule, reason: ENGAGEMENT_REQUIRES_REVIEW },
       platform: lower(platform),
       sourceUrl: str(meta.content_url),
       observedAt: observed.observedAt,
@@ -289,6 +309,8 @@ export function buildEngagementSignalEvent(signal: Row, qualification: Engagemen
         // Campaign/content attribution (previously dropped at engagementNormalizationService).
         scheduledPostId: str(meta.scheduled_post_id),
         scores: { scale: 'unit', intent: num(signal.intent_score), total: num(signal.total_score), confidence: num(signal.confidence_score) },
+        // G N3: the qualification VERDICT is kept as evidence (it no longer grants creation: REVIEW FOR ALL).
+        qualification: { rule: qualification.rule, qualified: qualification.qualified, reason: qualification.reason, intentScore: qualification.intentScore },
       },
       sourceMetadata: { migrationSource: str(signal.migration_source), contactKey: str(signal.contact_key) },
       rawPayload: {
@@ -339,7 +361,7 @@ export function buildScheduledDetectionEvent(signal: Row): BuildResult {
       sourceRecordKey: id,
       prospectSource: 'listening',
       identity: { platform, platformUserId: str(signal.platform_user_id), authorHandle: str(meta.author_handle) },
-      newProspect: { ...DISCOVERY_NEW_PROSPECT },
+      newProspect: { ...DISCOVERY_ENRICH_ONLY },
       platform: lower(platform),
       sourceUrl: url,
       observedAt: observed.observedAt,
@@ -449,13 +471,12 @@ export interface EngagementAdmission {
   /** The explicit new-prospect qualification of this signal. */
   qualification: EngagementQualification;
   /**
-   * May the signal be ADOPTED into Lead Intelligence (`adoptLead('engagement')`)?
-   * Only when the gate is open AND it either enriched an existing prospect /
-   * created a qualified one (`bridged`) or itself qualifies. An unqualified
-   * engagement with no prospect to enrich creates NOTHING, anywhere.
+   * May the signal be ADOPTED into Lead Intelligence (`adoptLead('engagement')`)? NEVER (owner 2026-12-09,
+   * REVIEW FOR ALL): `adopt` is always false for an engagement signal. With the gate open the bridge may still
+   * ENRICH an existing prospect (`bridge.status === 'bridged'`, `leadCreated: false`); it never creates one.
    */
-  adopt: boolean;
-  adoptReason: 'gate_closed' | 'bridged' | 'qualified' | 'not_qualified_no_existing_prospect';
+  adopt: false;
+  adoptReason: 'gate_closed' | typeof ENGAGEMENT_REQUIRES_REVIEW;
 }
 
 /**
@@ -479,9 +500,8 @@ export async function admitEngagementSignal(signal: Row, deps: BridgeDeps = defa
   }
   const bridge = await bridgeEngagementSignal(signal, deps, { gateDecision: gate });
   if (!gate.allowed) return { gate, bridge, qualification, adopt: false, adoptReason: 'gate_closed' };
-  if (bridge.status === 'bridged') return { gate, bridge, qualification, adopt: true, adoptReason: 'bridged' };
-  if (qualification.qualified) return { gate, bridge, qualification, adopt: true, adoptReason: 'qualified' };
-  return { gate, bridge, qualification, adopt: false, adoptReason: 'not_qualified_no_existing_prospect' };
+  // Gate open: the bridge above may have ENRICHED an existing prospect; nothing is ever adopted.
+  return { gate, bridge, qualification, adopt: false, adoptReason: ENGAGEMENT_REQUIRES_REVIEW };
 }
 
 /**

@@ -25,6 +25,8 @@ export type TestConnectionResult = {
   latency_ms: number;
   /** Set only when the test was refused before any request (see PLATFORM_SOURCE_SUPER_ADMIN_ONLY). */
   code?: string;
+  /** G on 991a56f19 N-c-1: with code YOUTUBE_QUOTA_REFUSED, the typed HTTP answer (same body as the other routes). */
+  refusal?: { status: number; body: Record<string, unknown> };
 };
 
 /**
@@ -179,10 +181,15 @@ export async function testApiConnection(input: {
     // network. A blocked target throws and surfaces as a normal failed result
     // via the catch below (no behavior change for legitimate external APIs).
     const { safeFetch } = await import('../../lib/security/safeFetch');
+    // WP-YT-LEDGER: a connection test against a YouTube Data API URL costs real quota (search.list = 100 units).
+    // It is metered like every other external YouTube request; a refusal surfaces as a failed test via the catch.
+    const { meterExternalYouTubeAttempt, observeExternalYouTubeResponse } = await import('./youtube/youtubeQuotaLedger');
+    await meterExternalYouTubeAttempt(details.url, details.method);
     const response = await safeFetch(details.url, {
       method: details.method,
       headers: details.headers as Record<string, string>,
     }, { timeoutMs: DEFAULT_TIMEOUT_MS, maxBytes: 2 * 1024 * 1024 });
+    await observeExternalYouTubeResponse(details.url, response);
     const latencyMs = Date.now() - start;
 
     let message: string;
@@ -216,6 +223,13 @@ export async function testApiConnection(input: {
     return result;
   } catch (error: any) {
     const latencyMs = Date.now() - start;
+    // G on 991a56f19 N-c: the YouTube quota ledger refused this (single-attempt) test, so it was not sent: reported
+    // as such, and NOT persisted as a failed test (that would penalise health for a request that never happened).
+    const { youtubeQuotaRefusalResponse } = await import('./youtube/youtubeQuotaLedger');
+    const refusal = youtubeQuotaRefusalResponse(error);
+    if (refusal) {
+      return { success: false, status: 0, message: String(error.message), latency_ms: latencyMs, code: 'YOUTUBE_QUOTA_REFUSED', refusal };
+    }
     const msg =
       error?.name === 'AbortError'
         ? 'Request timed out'

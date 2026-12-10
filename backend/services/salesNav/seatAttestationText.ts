@@ -11,6 +11,18 @@ import { createHash } from 'crypto';
 
 export const SALESNAV_SEAT_ATTESTATION_TEXT_VERSION = 'sn-seat-attest-v1';
 
+/**
+ * SN B1: the approval STATUS of the wording above. 'proposed' until counsel approves it; attestSeat refuses every
+ * attestation (ATTESTATION_TEXT_NOT_APPROVED) unless the status is one of SALESNAV_SEAT_ATTESTATION_APPROVED_STATUSES.
+ * Registering approved wording = new text + version bump + this constant set to 'approved', in one reviewed commit.
+ */
+export const SALESNAV_SEAT_ATTESTATION_TEXT_STATUS: string = 'proposed';
+export const SALESNAV_SEAT_ATTESTATION_APPROVED_STATUSES: ReadonlySet<string> = new Set(['approved']);
+/** Exact strings only (no case folding, no trimming), like noticeIsFinal. */
+export function seatAttestationTextApproved(status: unknown): boolean {
+  return typeof status === 'string' && SALESNAV_SEAT_ATTESTATION_APPROVED_STATUSES.has(status);
+}
+
 export const SALESNAV_SEAT_ATTESTATION_TEXT = [
   'PROPOSED wording (pending counsel approval).',
   'As a Company Admin of this company, I confirm that the LinkedIn account named here is used by a member of our team',

@@ -19,7 +19,7 @@ import {
   isAllowedAdsTransparencyNavigation, scrubbedBrowserEnv, type SandboxDecision,
 } from '../../services/browserSecurity/launchBaseline';
 import { SECURE_BROWSER_ARGS } from '../../services/browserSecurity/secureBrowserContext';
-import { buildLaunchOptions } from '../../services/browserRuntime/browserLauncher';
+import { __setLauncherDepsForTests, buildLaunchOptions } from '../../services/browserRuntime/browserLauncher';
 
 const NON_ROOT = () => 10001;
 const ROOT = () => 0;
@@ -29,6 +29,11 @@ const WORKER_ENV = {
   SUPABASE_SERVICE_ROLE_KEY: 'placeholder-not-a-key', REDIS_URL: 'redis://localhost:6379', ENCRYPTION_KEY: 'placeholder',
   NODE_OPTIONS: '--max-old-space-size=4096', LD_PRELOAD: '/tmp/evil.so', OMNIVYRA_BROWSER_RUNTIME: 'worker',
 };
+// BROWSER-ROOT-1: the CURRENT GAP pins below describe today's ROOT worker image, so the launcher's uid is pinned to 0
+// (otherwise they would depend on the host: no getuid on Windows, uid 1001 on a Linux runner). The non-root
+// conformance of the launcher is pinned in browserLauncherSandbox.test.ts.
+beforeAll(() => __setLauncherDepsForTests({ getuid: () => 0 }));
+afterAll(() => __setLauncherDepsForTests(null));
 
 describe('browserSandboxDecision', () => {
   it('non-root: Chromium sandbox ON', () => {

@@ -42,20 +42,108 @@ function buildInvitationToken(email: string, companyId: string, idempotencyKey?:
   return createHmac('sha256', getInvitationSecret()).update(basis).digest('hex');
 }
 
-async function normalizeInvitationState(email: string, companyId: string): Promise<void> {
+/**
+ * Revokes the pending invitations that would block a new one under
+ * invitations_active_unique (one pending invitation per lower(email), company).
+ *
+ * Default: only EXPIRED pending invitations are revoked.
+ * supersedeActive: every pending invitation is revoked — the new invitation
+ * replaces it (a re-invite). The superseded link stops working, and its queued
+ * email, if not yet sent, is skipped by the drain (/api/cron/email-jobs).
+ */
+/**
+ * Revoke the invitations a new one replaces: expired ones always, and (supersedeActive) still-pending ones.
+ * Returns the revoke stamp and the ids THIS call revoked, so a failed insert can restore exactly those (NB-1).
+ */
+async function normalizeInvitationState(
+  email: string,
+  companyId: string,
+  supersedeActive = false,
+): Promise<{ revokedAt: string; revokedIds: string[] }> {
   const now = new Date().toISOString();
 
-  const { error } = await ownedDbTable('invitations')
+  let revoke = ownedDbTable('invitations')
     .update({ revoked_at: now })
     .eq('company_id', companyId)
     .eq('email', email.toLowerCase())
     .is('accepted_at', null)
-    .is('revoked_at', null)
-    .lt('expires_at', now);
+    .is('revoked_at', null);
+  if (!supersedeActive) revoke = revoke.lt('expires_at', now);
 
-  if (error) {
+  const { data, error, status } = await revoke.select('id') as {
+    data: unknown; error: { message?: string; code?: string } | null; status?: number;
+  };
+
+  // A refusal with a database code did not run: proven failed, nothing revoked.
+  if (error && typeof error.code === 'string' && error.code !== '') {
     throw new Error(`INVITATION_NORMALIZE_FAILED:${error.message}`);
   }
+  // #513 G2 B1: a lost or unproven answer (no code, a non-200, no row list) may have COMMITTED the revoke. Refuse
+  // before any insert, and never as 'none': with supersedeActive a live invitation may now be revoked.
+  if (error || status !== 200 || !Array.isArray(data)) {
+    throw Object.assign(new Error('INVITATION_NORMALIZE_UNCONFIRMED'), {
+      previousInvitation: (supersedeActive ? 'unconfirmed' : 'none') as PreviousInvitationOutcome,
+    });
+  }
+  const revokedIds = (data as Array<{ id?: unknown }>)
+    .map((r) => r?.id).filter((id): id is string => typeof id === 'string');
+  return { revokedAt: now, revokedIds };
+}
+
+/**
+ * What happened to the invitations a failed re-invite had revoked (#513 CI, 2026-12-10):
+ *  - 'none': this call revoked nothing;
+ *  - 'restored': every invitation it revoked is live again (proven by the rows the update returned);
+ *  - 'not_restored_newer_exists': the database refused or matched fewer rows - an invitation created meanwhile is the
+ *    live one (invitations_active_unique), or the revoked one was accepted / revoked again by someone else;
+ *  - 'unconfirmed': the restore errored, threw or did not prove its rows - it may or may not have applied, so the
+ *    earlier invitation may no longer work.
+ */
+export type PreviousInvitationOutcome = 'none' | 'restored' | 'not_restored_newer_exists' | 'unconfirmed';
+/**
+ * #513 G NB-1: the new invitation was not created, so the pending ones this call revoked are made live again. Only
+ * those ids, only while they still carry THIS call's stamp and are still unaccepted, so nothing revoked or accepted
+ * by anyone else is revived. A restore that collides with an invitation created meanwhile (invitations_active_unique)
+ * is refused by the database, which is correct: that newer invitation is the live one.
+ * #513 CI: never throws, and the outcome is PROVEN (exact rows), never assumed; anything but 'none' / 'restored' is
+ * logged at error level and surfaced to the caller.
+ */
+async function restoreSupersededInvitations(
+  companyId: string,
+  revoked: { revokedAt: string; revokedIds: string[] },
+  supersedeActive: boolean,
+): Promise<PreviousInvitationOutcome> {
+  if (revoked.revokedIds.length === 0) return 'none';
+  let outcome: PreviousInvitationOutcome;
+  let dbCode: string | null = null;
+  try {
+    const answer = await ownedDbTable('invitations')
+      .update({ revoked_at: null })
+      .in('id', revoked.revokedIds)
+      .eq('company_id', companyId)
+      .eq('revoked_at', revoked.revokedAt)
+      .is('accepted_at', null)
+      .select('id') as { data: unknown; error: { code?: string } | null; status?: number };
+    dbCode = answer.error?.code ?? null;
+    if (answer.error) {
+      // 23505 rolls the whole statement back: proven not applied, and a newer live invitation exists.
+      outcome = answer.error.code === '23505' ? 'not_restored_newer_exists' : 'unconfirmed';
+    } else if (answer.status !== 200 || !Array.isArray(answer.data)) {
+      outcome = 'unconfirmed';
+    } else {
+      const back = new Set((answer.data as Array<{ id?: unknown }>).map((r) => r?.id));
+      outcome = revoked.revokedIds.every((id) => back.has(id)) ? 'restored' : 'not_restored_newer_exists';
+    }
+  } catch {
+    outcome = 'unconfirmed';
+  }
+  if (outcome !== 'restored') {
+    // G2 N2: a supersede revoked LIVE invitations (error); otherwise only expired ones were revoked (warn).
+    const detail = { outcome, ids: revoked.revokedIds, companyId, code: dbCode, supersedeActive };
+    if (supersedeActive) logger.error('invitation_restore_not_proven', detail);
+    else logger.warn('invitation_restore_not_proven', detail);
+  }
+  return outcome;
 }
 
 async function findExistingByIdempotencyKey(idempotencyKey: string): Promise<{ id: string; expires_at: string } | null> {
@@ -77,6 +165,8 @@ export async function createInvitation(input: {
   role: string;
   invitedBy: string | null;
   idempotencyKey?: string;
+  /** Replace a still-pending invitation for the same email + company (re-invite). */
+  supersedeActive?: boolean;
 }): Promise<{ id: string; rawToken: string; inviteLink: string; expiresAt: string; replayed: boolean }> {
   const normalizedEmail = input.email.toLowerCase();
   const ctx = getRequestContext();
@@ -96,7 +186,7 @@ export async function createInvitation(input: {
     }
   }
 
-  await normalizeInvitationState(normalizedEmail, input.companyId);
+  const superseded = await normalizeInvitationState(normalizedEmail, input.companyId, input.supersedeActive === true);
 
   const rawToken = buildInvitationToken(normalizedEmail, input.companyId, effectiveIdempotencyKey ?? undefined);
   const tokenHash = hashInvitationToken(rawToken);
@@ -119,9 +209,27 @@ export async function createInvitation(input: {
     .single();
 
   if (error || !data?.id) {
-    if (error?.code === '23505' && effectiveIdempotencyKey) {
-      const existing = await findExistingByIdempotencyKey(effectiveIdempotencyKey);
+    // #513 G NB-1: no new invitation was created, so the ones this call revoked go live again (also on the replay
+    // path below: a replayed re-invite must not leave its own original invitation revoked).
+    const previousInvitation = await restoreSupersededInvitations(input.companyId, superseded, input.supersedeActive === true);
+    // #513 G2 N3: no error but no row = the insert's answer was lost; the invitation may exist. Never "not created".
+    if (!error) {
+      throw Object.assign(new Error('INVITATION_CREATE_UNCONFIRMED'), { previousInvitation });
+    }
+    if (error.code === '23505' && effectiveIdempotencyKey) {
+      let existing: { id: string; expires_at: string } | null;
+      try {
+        existing = await findExistingByIdempotencyKey(effectiveIdempotencyKey);
+      } catch (lookupErr) {
+        // G2 N4: the earlier invitation's fate rides on this error too.
+        throw Object.assign(lookupErr instanceof Error ? lookupErr : new Error(String(lookupErr)), { previousInvitation });
+      }
       if (existing) {
+        // #513 CI / G2 N2: this request's supersede may have revoked THAT invitation. If it did, the replay is a
+        // success only when the restore was proven; never a success with a possibly revoked link.
+        if (superseded.revokedIds.includes(existing.id) && previousInvitation !== 'restored') {
+          throw Object.assign(new Error('INVITATION_REPLAY_UNCONFIRMED'), { previousInvitation });
+        }
         return {
           id: existing.id,
           rawToken,
@@ -131,7 +239,17 @@ export async function createInvitation(input: {
         };
       }
     }
-    throw new Error(error?.message || 'INVITATION_CREATE_FAILED');
+    // The Postgres code is kept on the error so a route can answer a 23505
+    // (a concurrent invitation won invitations_active_unique) without echoing
+    // the raw constraint text. The message is unchanged for existing callers.
+    const createError = new Error(error?.message || 'INVITATION_CREATE_FAILED') as Error & {
+      code?: string;
+      previousInvitation?: PreviousInvitationOutcome;
+    };
+    if (error?.code) createError.code = error.code;
+    // #513 CI: the caller's answer says what happened to the earlier invitation, never implies it is still valid.
+    createError.previousInvitation = previousInvitation;
+    throw createError;
   }
 
   const inviteLink = `${getAppUrl()}/auth/accept-invite?token=${rawToken}`;
@@ -164,7 +282,9 @@ export async function createAndSendInvitation(input: {
   role: string;
   invitedBy: string | null;
   idempotencyKey?: string;
-}): Promise<{ id: string; inviteLink: string; expiresAt: string; replayed: boolean }> {
+  /** See createInvitation. */
+  supersedeActive?: boolean;
+}): Promise<{ id: string; inviteLink: string; expiresAt: string; replayed: boolean; emailJobId: string; emailJobReplayed: boolean }> {
   const invitation = await createInvitation(input);
   const requestIdempotencyKey = input.idempotencyKey ?? getRequestContext().idempotencyKey ?? null;
   const correlationId = requestIdempotencyKey ?? `invitation:${invitation.id}`;
@@ -193,8 +313,9 @@ export async function createAndSendInvitation(input: {
     });
   }
 
+  let enqueued: { jobId: string; replayed: boolean };
   try {
-    await enqueueEmailJob({
+    enqueued = await enqueueEmailJob({
       templateKey: 'team_invite_magic_link',
       recipientEmail: input.email.toLowerCase(),
       invitationId: invitation.id,
@@ -229,5 +350,7 @@ export async function createAndSendInvitation(input: {
     inviteLink: invitation.inviteLink,
     expiresAt: invitation.expiresAt,
     replayed: invitation.replayed,
+    emailJobId: enqueued.jobId,
+    emailJobReplayed: enqueued.replayed,
   };
 }

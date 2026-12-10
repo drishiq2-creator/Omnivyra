@@ -26,7 +26,9 @@ import {
   canonicalMemberId, DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM,
   SALESNAV_ELIGIBILITY_MECHANISM,
 } from './contract';
-import { SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, seatAttestationTextSha256 } from './seatAttestationText';
+import {
+  SALESNAV_SEAT_ATTESTATION_TEXT_STATUS, SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, seatAttestationTextApproved, seatAttestationTextSha256,
+} from './seatAttestationText';
 import type { TpigDecision } from '../tpig/governanceService';
 import type { SalesNavStoreDeps } from './store';
 import { isResolvedAllowanceActor, type ResolvedAllowanceActor } from './allowanceActor';
@@ -499,7 +501,9 @@ const defaultDecideAgreement: DecideAgreement = async (req) => (await import('..
 
 export type AttestResult = AllowanceResult | {
   readonly ok: false;
-  readonly error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' | 'EVIDENCE_HISTORY_FULL' | 'SUPER_ADMIN_REVOKED' | 'AGREEMENT_NOT_ACCEPTED' | 'CONSENT_TEXT_MISMATCH';
+  readonly error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' | 'EVIDENCE_HISTORY_FULL' | 'SUPER_ADMIN_REVOKED' | 'AGREEMENT_NOT_ACCEPTED' | 'CONSENT_TEXT_MISMATCH'
+    /** SN B1: the attestation wording is not counsel-approved (seatAttestationText status), so nothing is attested. */
+    | 'ATTESTATION_TEXT_NOT_APPROVED';
 };
 
 /**
@@ -515,9 +519,15 @@ export type AttestResult = AllowanceResult | {
 export async function attestSeat(
   actor: AllowanceActor,
   input: { organizationId: string; memberId: string; evidenceRef: string; consentTextVersion: string; consentTextHash: string; termDays?: number; mustExist?: boolean },
-  deps: SalesNavStoreDeps & { decideAgreement?: DecideAgreement } = {},
+  deps: SalesNavStoreDeps & { decideAgreement?: DecideAgreement; attestationTextStatus?: string } = {},
 ): Promise<AttestResult> {
   if (!okActor(actor) || actor.role !== 'company_admin' || actor.organizationId !== input?.organizationId) return fail('FORBIDDEN');
+  // SN B1: draft / proposed wording is never attested to (owner brief 2026-12-08 §4: no draft or unapproved text).
+  // Before any read or write. Deliberately blocks every Company Admin attestation until counsel approves the wording;
+  // the Super Admin seat-evidence path (recordSeatEvidence) does not use this text and is unaffected.
+  if (!seatAttestationTextApproved(deps.attestationTextStatus ?? SALESNAV_SEAT_ATTESTATION_TEXT_STATUS)) {
+    return { ok: false, error: 'ATTESTATION_TEXT_NOT_APPROVED' };
+  }
   const member = canonicalMemberId(input.memberId);
   if (!member || typeof input.organizationId !== 'string' || !UUID.test(input.organizationId)) return fail('INVALID');
   if (typeof input.evidenceRef !== 'string' || !EVIDENCE_REF.test(input.evidenceRef)) return fail('INVALID');
