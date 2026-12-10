@@ -382,45 +382,44 @@ describe('S-3: RPA retry flush re-checks contact governance', () => {
   });
 });
 
-describe('S-4: pages/api/social/comments.ts direct reply (manual)', () => {
+describe('S-4 → G-02: pages/api/social/comments.ts direct reply is RETIRED (2026-12-08)', () => {
+  // It called LinkedIn/X with a placeholder token and answered success for FB/IG without
+  // a provider call. Replies go through executeAction (gated above). Nothing is sent here.
   function mockRes() {
     const res: any = { statusCode: 0, body: undefined };
     res.status = (c: number) => { res.statusCode = c; return res; };
     res.json = (p: unknown) => { res.body = p; return res; };
     return res as NextApiResponse & { statusCode: number; body: any };
   }
-  async function reply(commentId = '123') {
+  async function call(action: string, platform = 'linkedin') {
     db.tables.social_accounts = [{ id: 'acct-1', user_id: 'user-1', company_id: ORG_A }];
     const res = mockRes();
     await (commentsRoute as any)({
       method: 'POST', headers: {}, query: {},
-      body: { action: 'reply', platform: 'linkedin', postId: 'post-1', accountId: 'acct-1', commentId, replyText: 'Thanks!' },
+      body: { action, platform, postId: 'post-1', accountId: 'acct-1', commentId: '123', replyText: 'Thanks!' },
     } as unknown as NextApiRequest, res);
     return res;
   }
   const linkedInSends = () => fetchSpy.mock.calls.filter((c: any[]) => String(c[0]).includes('api.linkedin.com')).length;
 
-  it('suppressed comment author → 403 CONTACT_SUPPRESSED, nothing sent', async () => {
-    suppress();
-    seedAuthor(ORG_A, PERSON, { platformMessageId: 'urn:li:comment:123' });
-    const res = await reply();
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ code: 'CONTACT_SUPPRESSED' });
-    expect(linkedInSends()).toBe(0);
-  });
-
-  it('unresolvable author → 403 CONTACT_IDENTITY_UNRESOLVED (clear reason code), nothing sent', async () => {
-    const res = await reply('999');
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ code: 'CONTACT_IDENTITY_UNRESOLVED', reason: 'reply_author_unresolved' });
-    expect(linkedInSends()).toBe(0);
-  });
-
-  it('CONTROL: an unrestricted author is replied to', async () => {
+  it('reply to an unrestricted author → 410 COMMENT_ACTION_RETIRED, nothing sent (was 200 + a mock-token call)', async () => {
     seedAuthor(ORG_A, CLEAN_PERSON, { platformMessageId: 'urn:li:comment:123' });
-    const res = await reply();
-    expect(res.statusCode).toBe(200);
-    expect(linkedInSends()).toBe(1);
+    const res = await call('reply');
+    expect(res.statusCode).toBe(410);
+    expect(res.body).toMatchObject({ code: 'COMMENT_ACTION_RETIRED', success: false });
+    expect(linkedInSends()).toBe(0);
+  });
+
+  it.each(['facebook', 'instagram'])('%s reply never answers success (was a fabricated "Reply posted successfully")', async (platform) => {
+    const res = await call('reply', platform);
+    expect(res.statusCode).toBe(410);
+    expect(res.body?.success).toBe(false);
+  });
+
+  it('delete never answers success either', async () => {
+    const res = await call('delete', 'facebook');
+    expect(res.statusCode).toBe(410);
+    expect(res.body?.success).toBe(false);
   });
 });
 
@@ -493,33 +492,6 @@ describe('M-5: LinkedIn comment ids are matched in every stored form', () => {
     expect(linkedInCommentIdCandidates('urn:li:comment:(urn:li:activity:1,123)')).toEqual(expect.arrayContaining(['(urn:li:activity:1,123)', '123']));
   });
 
-  function mockRes() {
-    const res: any = { statusCode: 0, body: undefined };
-    res.status = (c: number) => { res.statusCode = c; return res; };
-    res.json = (p: unknown) => { res.body = p; return res; };
-    return res as NextApiResponse & { statusCode: number; body: any };
-  }
-  async function reply(accountCompany: string | null) {
-    db.tables.social_accounts = [{ id: 'acct-1', user_id: 'user-1', company_id: accountCompany }];
-    const res = mockRes();
-    await (commentsRoute as any)({
-      method: 'POST', headers: {}, query: {},
-      body: { action: 'reply', platform: 'linkedin', postId: 'urn:li:activity:1', accountId: 'acct-1', commentId: '123', replyText: 'Thanks!' },
-    } as unknown as NextApiRequest, res);
-    return res;
-  }
-
-  it.each(['(urn:li:activity:1,123)', '123', 'urn:li:comment:(urn:li:activity:1,123)'])('stored as %s: the suppressed author is found → 403 CONTACT_SUPPRESSED', async (stored) => {
-    suppress();
-    seedAuthor(ORG_A, PERSON, { platformMessageId: stored });
-    const res = await reply(ORG_A);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toMatchObject({ code: 'CONTACT_SUPPRESSED' });
-  });
-
-  it('a user-owned account with no company → 503 CONTACT_GOVERNANCE_UNAVAILABLE (as documented), nothing sent', async () => {
-    const res = await reply(null);
-    expect(res.statusCode).toBe(503);
-    expect(res.body).toMatchObject({ code: 'CONTACT_GOVERNANCE_UNAVAILABLE' });
-  });
+  // The route-level cases (stored id forms, no-company 503) exercised the RETIRED direct reply
+  // (G-02, 2026-12-08). The candidate expansion above is what the governance gate still uses.
 });

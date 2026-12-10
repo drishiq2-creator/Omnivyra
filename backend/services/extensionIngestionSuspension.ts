@@ -14,12 +14,12 @@ import type { NextApiResponse } from 'next';
  *   POST /api/extension/events/dms
  *   POST /api/extension/events/comments
  *   POST /api/engagement/platform-sync   (queues sync_*_inbox browser commands)
+ *   GET|POST /api/engagement/sync        (claimed a browser sync; P0 2026-12-09)
  * Never offered to an extension: sync_dm_inbox / sync_comments_inbox commands
  *   (pages/api/extension/commands.ts).
  *
  * Not affected: official-API ingestion, the inbox read paths,
- * GET /api/engagement/platform-sync (freshness read), /api/engagement/sync
- * (stores nothing), and every action/command route.
+ * GET /api/engagement/platform-sync (freshness read), and every action/command route.
  *
  * This is a code constant, not an environment flag, on purpose: re-enabling
  * browser ingestion requires a reviewed code change after the separate

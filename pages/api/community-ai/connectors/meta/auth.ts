@@ -48,6 +48,9 @@ const INSTAGRAM_SCOPES: ReadonlyArray<string> = [
   'instagram_manage_comments',
   'instagram_manage_insights',
   'pages_show_list',
+  // G-07: Meta requires pages_read_engagement for Instagram comment reads with
+  // Facebook Login (ig-comment reference); it was missing from this list.
+  'pages_read_engagement',
   'business_management',
   'public_profile',
 ];

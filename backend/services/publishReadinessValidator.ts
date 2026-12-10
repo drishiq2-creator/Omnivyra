@@ -102,6 +102,12 @@ export function adapterCanPublishMedia(platform: string): boolean {
   if (platform === 'linkedin') {
     return String(process.env.LINKEDIN_MEDIA_UPLOAD_ENABLED ?? 'false').trim().toLowerCase() === 'true';
   }
+  // X closure (2026-12-08): same pattern as LinkedIn. The X upload pipeline (xMedia.ts,
+  // all-or-nothing) is implemented; enabling it is an operational decision made after one
+  // live test, so it is CONFIGURATION, default off (unchanged behaviour until set).
+  if (platform === 'x' || platform === 'twitter') {
+    return String(process.env.X_MEDIA_UPLOAD_ENABLED ?? 'false').trim().toLowerCase() === 'true';
+  }
   return STATIC_ADAPTER_CAN_PUBLISH_MEDIA[platform] !== false;
 }
 /** Platforms with a working canonical publish case in platformAdapter.ts. */

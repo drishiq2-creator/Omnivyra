@@ -85,7 +85,7 @@ export async function publishToSuno(
   // Suno AI API not yet available
   // This is a placeholder for future implementation
   
-  const formattedContent = formatContentForPlatform('suno', post.content, {
+  const formattedContent = formatContentForPlatform(post.content, 'suno', {
     hashtags: post.hashtags || [],
   });
 

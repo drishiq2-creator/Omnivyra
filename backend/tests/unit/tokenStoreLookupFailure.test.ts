@@ -48,6 +48,7 @@ jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: () => {
     const chain: any = {
       select: () => chain,
+      or: () => chain, // G round 2 NB-6: the relaxed lookup excludes deletion records in SQL
       eq: () => chain,
       order: () => chain,
       limit: () => chain,

@@ -232,8 +232,8 @@ beforeEach(() => {
 
 // ── Path runners: each returns how many sends reached the provider/hand-off ───
 
-/** Row 9: pages/api/social/comments.ts action=reply (LinkedIn) — direct fetch. */
-async function socialCommentReply(): Promise<number> {
+/** Row 9 (RETIRED 2026-12-08, G-02): pages/api/social/comments.ts action=reply no longer sends anything. */
+async function socialCommentReplyRetired(): Promise<number> {
   db.social_accounts = [{ id: 'acct-1', user_id: 'user-1', company_id: ORG }];
   await callRoute(commentsRoute, {
     method: 'POST',
@@ -316,9 +316,15 @@ const ENFORCED_PATHS: Array<[string, () => Promise<number>]> = [
   ['community runExecution RPA mode (runRpaExecution → executeRpaTask)', communityRpaReply],
   ['community runExecution browser dispatch (prepareBrowserDispatch)', communityBrowserDm],
   ['extension lease handout (GET /api/extension/commands)', extensionLeaseHandout],
-  // Round 26 (review S-4 / GD-3, owner: D): the direct reply is now gated on the comment's author.
-  ['social/comments direct reply (pages/api/social/comments.ts)', socialCommentReply],
+  // Row 9 was the social/comments direct reply. RETIRED (G-02, 2026-12-08): it never sends, so it
+  // has no send to gate; pinned below as "never sends, even for an unrestricted recipient".
 ];
+
+describe('G-02: the retired social/comments direct reply never sends', () => {
+  it('no provider call, even when the recipient holds no restriction', async () => {
+    expect(await socialCommentReplyRetired()).toBe(0);
+  });
+});
 
 const PATHS: Array<[string, () => Promise<number>]> = [
   ['WhatsApp broadcast person anchor (whatsappBroadcastService.processBatch)', whatsappPersonAnchor],

@@ -39,6 +39,12 @@ export type NormalizedMessageInput = {
   sentiment_score?: number | null;
   platform_created_at?: string | null;
   post_comment_id?: string | null;
+  /**
+   * Direction decided from evidence the caller holds (e.g. X DM sender_id vs the connected account id). When set it
+   * is written IN the upsert (no second write that could fail and leave a wrong direction). When unset the column is
+   * not stated (a re-sync never overwrites an 'outgoing' set elsewhere) and a new row is normalised as below.
+   */
+  direction?: 'incoming' | 'outgoing';
 };
 
 const normalizePlatform = (p: string) => (p || '').toString().trim().toLowerCase();
@@ -424,6 +430,7 @@ export async function insertMessage(input: NormalizedMessageInput): Promise<stri
     sentiment_score: input.sentiment_score ?? null,
     platform_created_at: input.platform_created_at ?? null,
     post_comment_id: input.post_comment_id ?? null,
+    ...(input.direction ? { direction: input.direction } : {}),
   };
 
   const { data: inserted, error } = await ownedDbTable('engagement_messages')

@@ -228,7 +228,7 @@ async function sweepMetaConnections(summary: OAuthLifecycleSweepSummary): Promis
   const cutoff = new Date(Date.now() + REFRESH_BUFFER_MS).toISOString();
   const { data: rows, error } = await supabase
     .from('meta_oauth_connections')
-    .select('id, token_expires_at, refresh_failed_at')
+    .select('id, token_expires_at, refresh_failed_at, connection_state')
     .lt('token_expires_at', cutoff);
 
   if (error) {
@@ -236,7 +236,11 @@ async function sweepMetaConnections(summary: OAuthLifecycleSweepSummary): Promis
     return;
   }
 
-  const conns = (rows ?? []) as Array<{ id: string; token_expires_at: string; refresh_failed_at: string | null }>;
+  // NB-4 (CT G review, 2026-12-08): an explicitly DISCONNECTED connection (deauthorized, or scrubbed by a
+  // Meta data-deletion request) stays DISCONNECTED; the expiry classification must not overwrite it.
+  // Filtered here, not with .neq() in the query: SQL `<>` would also drop rows whose state is NULL.
+  const conns = ((rows ?? []) as Array<{ id: string; token_expires_at: string; refresh_failed_at: string | null; connection_state?: string | null }>)
+    .filter((r) => r.connection_state !== 'DISCONNECTED');
   summary.meta.connectionsChecked = conns.length;
 
   const now = Date.now();
@@ -261,6 +265,34 @@ async function sweepMetaConnections(summary: OAuthLifecycleSweepSummary): Promis
       if (nextState === 'TOKEN_REFRESH_REQUIRED') summary.meta.extended += 1;
     }
   });
+}
+
+/**
+ * social_accounts.refresh_status holds the refresh core's vocabulary (social_accounts_refresh_status_chk:
+ * CONNECTED, PROVIDER_REAUTH_REQUIRED, REFRESH_FAILED_FATAL, ...), while deriveConnectionState takes
+ * 'success' | 'failed' | 'requires_reconnect'. The raw value was cast straight through, so the
+ * 'requires_reconnect' branch never fired and a refresh-detected reauth was re-derived away too.
+ */
+export function lastRefreshStatusOf(raw: string | null | undefined): 'success' | 'failed' | 'requires_reconnect' | null {
+  switch (raw) {
+    case 'PROVIDER_REAUTH_REQUIRED':
+    case 'REFRESH_FAILED_FATAL':
+    case 'requires_reconnect':
+      return 'requires_reconnect';
+    case 'REFRESH_FAILED_RETRYABLE':
+    case 'failed':
+      return 'failed';
+    case 'CONNECTED':
+    case 'success':
+      return 'success';
+    default:
+      return null;
+  }
+}
+
+const LIVE_CHECK_STATUSES = new Set(['ok', 'unauthorised', 'forbidden', 'rate_limited', 'server_error']);
+export function liveCheckStatusOf(raw: string | null | undefined): 'ok' | 'unauthorised' | 'forbidden' | 'rate_limited' | 'server_error' | null {
+  return typeof raw === 'string' && LIVE_CHECK_STATUSES.has(raw) ? (raw as 'ok') : null;
 }
 
 // ── Public sweep entry point ───────────────────────────────────────────────
@@ -315,7 +347,7 @@ export async function runOAuthLifecycleSweep(): Promise<OAuthLifecycleSweepSumma
   try {
     const { data: rows } = await supabase
       .from('social_accounts')
-      .select('id, is_active, token_expires_at, refresh_token, access_token, refresh_status, connection_state')
+      .select('id, is_active, token_expires_at, refresh_token, access_token, refresh_status, connection_state, last_live_check_status, last_live_check_at')
       .eq('is_active', true);
     const accounts = (rows ?? []) as Array<{
       id: string;
@@ -325,12 +357,19 @@ export async function runOAuthLifecycleSweep(): Promise<OAuthLifecycleSweepSumma
       access_token: string | null;
       refresh_status: string | null;
       connection_state: string | null;
+      last_live_check_status: string | null;
+      last_live_check_at: string | null;
     }>;
     for (const acc of accounts) {
       const derived = deriveConnectionState({
         tokenExpiresAt: acc.token_expires_at ? new Date(acc.token_expires_at) : null,
         isExplicitlyDisconnected: !acc.is_active,
-        lastRefreshStatus: (acc.refresh_status as 'success' | 'failed' | 'requires_reconnect' | null) ?? null,
+        lastRefreshStatus: lastRefreshStatusOf(acc.refresh_status),
+        // NB-1 (CT G review, 2026-12-08): the probe's verdict is an input. Without it this step
+        // re-derived CONNECTED from the timestamp on the next tick and erased the probe's
+        // PROVIDER_REAUTH_REQUIRED (healthProbeService writes last_live_check_status).
+        lastLiveCheckStatus: liveCheckStatusOf(acc.last_live_check_status),
+        lastLiveCheckAt: acc.last_live_check_at ? new Date(acc.last_live_check_at) : null,
         hasRefreshToken: !!acc.refresh_token,
         hasAccessToken: !!acc.access_token,
       });

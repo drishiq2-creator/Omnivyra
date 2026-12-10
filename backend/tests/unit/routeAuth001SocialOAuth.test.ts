@@ -21,7 +21,7 @@
  * provider HTTP calls are fake.
  */
 import {
-  seed, invoke, writeCalls, rows, leaksB, CO_A, CO_B, CANARY_B, UNKNOWN_ID, USER_A, USER_B,
+  seed, invoke, writeCalls, rows, leaksB, failTable, CO_A, CO_B, CANARY_B, UNKNOWN_ID, USER_A, USER_B,
 } from '../helpers/routeAuthHarness';
 
 jest.mock('@/config', () => ({ config: { DEV_USER_ID: '', NODE_ENV: 'production', OAUTH_STATE_HMAC_KEY: 'route-auth-001-test-hmac-key' } }));
@@ -302,6 +302,56 @@ describe('/api/social/comments', () => {
     const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
     expect(r.status).toBe(200);
     expect(mockIngestComments).toHaveBeenCalledWith('sp-a');
+  });
+
+  it('G (b) item 8: a failed platform fetch is NOT success: 502, success:false, no stale comment list', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'No access token for social account' }) as any);
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(r.status).toBe(502);
+    expect(r.body).toMatchObject({ success: false, code: 'COMMENT_FETCH_FAILED' });
+    expect((r.body as any).data).toBeUndefined();
+    expect(mockGetComments).not.toHaveBeenCalled();
+  });
+
+  it('G (b) round 2 item 4: not connected -> 409, integration refused -> 403; the raw service error is never echoed', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'No access token for social account (internal detail)', failure: 'config' }) as any);
+    const a = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(a.status).toBe(409);
+    expect(a.body).toMatchObject({ success: false, code: 'ACCOUNT_NOT_CONNECTED' });
+    expect(JSON.stringify(a.body)).not.toContain('internal detail');
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'AGREEMENT_NOT_IN_FORCE', failure: 'integration_refused' }) as any);
+    const b = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(b.status).toBe(403);
+    expect(b.body).toMatchObject({ success: false, code: 'INTEGRATION_NOT_PERMITTED' });
+    expect(JSON.stringify(b.body)).not.toContain('AGREEMENT_NOT_IN_FORCE');
+  });
+
+  it('G (b) round 2 item 4 (PL-219): the stored-comments read fails -> 503, never 200 success with []', async () => {
+    mockGetComments.mockImplementationOnce(async () => { throw new Error('post_comments read failed'); });
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(r.status).toBe(503);
+    expect(r.body).toMatchObject({ success: false, code: 'COMMENTS_READ_FAILED' });
+  });
+
+  it('G (b)(c) round 3 NB-1: an UNREADABLE integration agreement is 503 (retryable), not 403 "not enabled"', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'TPIG_AGREEMENT_UNREADABLE:social:linkedin', failure: 'integration_unreadable' }) as any);
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(r.status).toBe(503);
+    expect(r.body).toMatchObject({ success: false, code: 'INTEGRATION_STATE_UNREADABLE', retryable: true });
+  });
+
+  it('G (b)(c) round 3 NB-4: the platform says not found -> 404, NOT retryable', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'not found', failure: 'not_found' }) as any);
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(r.status).toBe(404);
+    expect(r.body).toMatchObject({ success: false, code: 'COMMENTS_NOT_AVAILABLE', retryable: false });
+  });
+
+  it('G (b) item 8: a failed (platform, postId, accountId) lookup is 503, not 400 "provide scheduled_post_id"', async () => {
+    failTable('scheduled_posts', 'select');
+    const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', platform: 'linkedin', postId: 'pp-a', accountId: 'sa-a' } });
+    expect(r.status).toBe(503);
+    expect(mockIngestComments).not.toHaveBeenCalled();
   });
 
   it('member of the account\'s company (teammate\'s account) → 200', async () => {

@@ -19,7 +19,11 @@ export type ExecutionResult = {
 };
 
 export interface PlatformConnector {
-  executeAction: (action: CommunityAiAction, authToken: string) => Promise<ExecutionResult>;
+  /**
+   * ctx.socialAccountId: the social account that OWNS authToken (G (c) N-4: a per-account check, e.g. X DM scope and
+   * consent, is made against the account whose token sends, never "any account of the company").
+   */
+  executeAction: (action: CommunityAiAction, authToken: string, ctx?: { socialAccountId?: string | null }) => Promise<ExecutionResult>;
 }
 
 /**
