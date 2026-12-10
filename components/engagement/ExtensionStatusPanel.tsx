@@ -82,11 +82,16 @@ interface ExtensionStatusPanelProps {
    * flag is on. Defaults to true so existing callers keep their behaviour.
    */
   showPlatformGrid?: boolean;
+  /**
+   * Engagement redesign (map 4b): false when the page renders RevokeResultCarryOver itself OUTSIDE its per-company key
+   * (the settings page, as the Sales Navigator page does), so a carried result is shown once. Default true.
+   */
+  showRevokeCarryOver?: boolean;
 }
 
 /** UAT-001: what the pairing-only view says about scope - accurate about what this extension does and does not do. */
 export const PAIRING_SCOPE_NOTE =
-  'This connects the "Omnivyra for LinkedIn" extension, which works on LinkedIn only. The separate Omnivyra Sales Navigator extension is signed in from Prospects → Sales Navigator, once Sales Navigator is enabled after legal review.';
+  'This connects the "Omnivyra for LinkedIn" extension, which works on LinkedIn only. The separate Omnivyra Sales Navigator extension is signed in from Settings → Integrations → Sales Navigator, when Sales Navigator is enabled.';
 
 function getPlatformStateMeta(platform: PlatformRow, authenticated: boolean) {
   if (!platform.workspaceEnabled) {
@@ -181,6 +186,7 @@ export function ExtensionStatusPanel({
   onTogglePlatform,
   onConnect,
   showPlatformGrid = true,
+  showRevokeCarryOver = true,
 }: ExtensionStatusPanelProps) {
   const pairingOnly = !showPlatformGrid;
   const trusted = useTrustedIdentity();
@@ -252,7 +258,7 @@ export function ExtensionStatusPanel({
   const description = error
     ? (pairingOnly
       ? 'The Omnivyra for LinkedIn extension was not detected in this browser. Install it, then press Refresh extension.'
-      : 'The Engagement Center cannot currently reach the browser extension on this page.')
+      : 'Omnivyra cannot currently reach the browser extension on this page.')
     : authenticated
       ? (pairingOnly
         ? 'The Omnivyra for LinkedIn extension is connected to Omnivyra.'
@@ -344,7 +350,7 @@ export function ExtensionStatusPanel({
           ) : null}
         </div>
       </div>
-      {trusted ? <RevokeResultCarryOver companies={trusted.companies} /> : null}
+      {trusted && showRevokeCarryOver ? <RevokeResultCarryOver companies={trusted.companies} /> : null}
       {revokeCompanyId && revokeOpen ? (
         <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700" data-testid="engagement-revoke">
           <p>
@@ -366,64 +372,86 @@ export function ExtensionStatusPanel({
 
       {showPlatformGrid ? (
       <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {platforms.map((platform) => {
-          const meta = getPlatformStateMeta(platform, authenticated);
-          const label = getPlatformLabel(platform.platform);
-          const isUpdating = updatingPlatform === platform.platform;
-
-          return (
-            <div
-              key={platform.platform}
-              className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3"
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <PlatformIcon platform={platform.platform} size={16} />
-                  <div>
-                    <p className="text-sm font-semibold text-slate-900">{label}</p>
-                    <div className="mt-1 flex items-center gap-2 text-xs text-slate-500">
-                      <span className={`h-2 w-2 rounded-full ${meta.dot}`} />
-                      <span>{meta.label}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <label className="relative inline-flex cursor-pointer items-center">
-                  <input
-                    type="checkbox"
-                    className="peer sr-only"
-                    checked={platform.workspaceEnabled}
-                    disabled={isUpdating}
-                    onChange={(event) => void onTogglePlatform(platform.platform, event.target.checked)}
-                  />
-                  <div className="h-6 w-11 rounded-full bg-slate-300 transition peer-checked:bg-blue-600 peer-disabled:opacity-50 after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all after:content-[''] peer-checked:after:translate-x-full" />
-                </label>
-              </div>
-
-              <p className="mt-3 text-xs text-slate-500">
-                {platform.connected
-                  ? platform.browserEnabled
-                    ? platform.platform === 'linkedin' && platform.hasMessagingTab
-                      ? 'Connected for this company. LinkedIn Messaging is open and browser fallback is ready for DM actions.'
-                      : platform.platform === 'linkedin' && platform.hasFeedTab
-                        ? 'Connected for this company. A LinkedIn feed tab is open, but DM actions still need LinkedIn Messaging.'
-                        : platform.platform === 'linkedin' && platform.hasSalesNavigatorTab
-                          ? 'Connected for this company. Sales Navigator is open and ready for browser-assisted lead workflows.'
-                          : platform.platform === 'linkedin' && platform.hasRecruiterTab
-                            ? 'Connected for this company. Recruiter is open and ready for browser-assisted candidate workflows.'
-                        : platform.hasMessagingTab
-                          ? `Connected for this company. ${label} messaging surface is open and browser fallback is ready.`
-                          : platform.hasFeedTab
-                            ? `Connected for this company. ${label} feed surface is open.`
-                        : 'Connected for this company and available in the browser extension.'
-                    : 'Connected for this company, but disabled in the browser extension.'
-                  : 'Not connected for this company yet.'}
-              </p>
-            </div>
-          );
-        })}
+        {platforms.map((platform) => (
+          <ExtensionPlatformCard
+            key={platform.platform}
+            platform={platform}
+            authenticated={authenticated}
+            updating={updatingPlatform === platform.platform}
+            onTogglePlatform={onTogglePlatform}
+          />
+        ))}
       </div>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * One platform's browser-extension card (status line, description, workspace on/off switch). Used by the panel's grid
+ * and, in the Engagement redesign, on that platform's settings page.
+ */
+export function ExtensionPlatformCard({
+  platform,
+  authenticated,
+  updating,
+  onTogglePlatform,
+}: {
+  platform: PlatformRow;
+  authenticated: boolean;
+  updating: boolean;
+  onTogglePlatform: (platform: string, enabled: boolean) => Promise<void>;
+}) {
+  const meta = getPlatformStateMeta(platform, authenticated);
+  const label = getPlatformLabel(platform.platform);
+  const isUpdating = updating;
+  return (
+    <div
+      className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3"
+    >
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <PlatformIcon platform={platform.platform} size={16} />
+          <div>
+            <p className="text-sm font-semibold text-slate-900">{label}</p>
+            <div className="mt-1 flex items-center gap-2 text-xs text-slate-500">
+              <span className={`h-2 w-2 rounded-full ${meta.dot}`} />
+              <span>{meta.label}</span>
+            </div>
+          </div>
+        </div>
+
+        <label className="relative inline-flex cursor-pointer items-center">
+          <input
+            type="checkbox"
+            className="peer sr-only"
+            checked={platform.workspaceEnabled}
+            disabled={isUpdating}
+            onChange={(event) => void onTogglePlatform(platform.platform, event.target.checked)}
+          />
+          <div className="h-6 w-11 rounded-full bg-slate-300 transition peer-checked:bg-blue-600 peer-disabled:opacity-50 after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all after:content-[''] peer-checked:after:translate-x-full" />
+        </label>
+      </div>
+
+      <p className="mt-3 text-xs text-slate-500">
+        {platform.connected
+          ? platform.browserEnabled
+            ? platform.platform === 'linkedin' && platform.hasMessagingTab
+              ? 'Connected for this company. LinkedIn Messaging is open and browser fallback is ready for DM actions.'
+              : platform.platform === 'linkedin' && platform.hasFeedTab
+                ? 'Connected for this company. A LinkedIn feed tab is open, but DM actions still need LinkedIn Messaging.'
+                : platform.platform === 'linkedin' && platform.hasSalesNavigatorTab
+                  ? 'Connected for this company. Sales Navigator is open and ready for browser-assisted lead workflows.'
+                  : platform.platform === 'linkedin' && platform.hasRecruiterTab
+                    ? 'Connected for this company. Recruiter is open and ready for browser-assisted candidate workflows.'
+                : platform.hasMessagingTab
+                  ? `Connected for this company. ${label} messaging surface is open and browser fallback is ready.`
+                  : platform.hasFeedTab
+                    ? `Connected for this company. ${label} feed surface is open.`
+                : 'Connected for this company and available in the browser extension.'
+            : 'Connected for this company, but disabled in the browser extension.'
+          : 'Not connected for this company yet.'}
+      </p>
     </div>
   );
 }

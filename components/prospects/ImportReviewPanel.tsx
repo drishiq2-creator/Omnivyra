@@ -72,7 +72,7 @@ export default function ImportReviewPanel({ companyId }: { companyId: string }) 
       if (!res.ok || !outcome) {
         setMessage('The decision could not be saved. Nothing was changed.');
       } else if (outcome.status === 'imported') {
-        setMessage('Imported as a new prospect.');
+        setMessage('Imported as a new target.');
       } else if (outcome.status === 'skipped') {
         setMessage('Skipped. It was not imported.');
       } else if (outcome.status === 'not_pending') {
@@ -103,7 +103,7 @@ export default function ImportReviewPanel({ companyId }: { companyId: string }) 
       </h2>
       <p className="mt-1 text-sm text-gray-600">
         A search found these leads, but each looks like someone you already have, so they were not imported.
-        Import adds the lead as a new prospect; it never merges two people. Skip discards it.
+        Import adds the lead as a new target; it never merges two people. Skip discards it.
         Undecided leads expire after 30 days and can be found again by a later search.
       </p>
       {message ? <p className="mt-3 text-sm text-gray-800" role="status">{message}</p> : null}

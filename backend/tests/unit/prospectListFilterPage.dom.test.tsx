@@ -32,15 +32,15 @@ beforeEach(() => {
 });
 afterEach(() => window.history.pushState({}, '', '/'));
 
-it('the monitor\'s link (source + run) filters the list and the page says so, with "Show all prospects"', async () => {
+it('the monitor\'s link (source + run) filters the list and the page says so, with "Show all targets"', async () => {
   window.history.pushState({}, '', `/prospects?source=linkedin_sales_navigator&run=${RUN}`);
   render(withSwr(<ProspectListPage />));
   await waitFor(() => expect(listCalls()).toHaveLength(1));
   expect(listCalls()[0]).toBe(`/api/prospects?companyId=company-1&source=linkedin_sales_navigator&run=${RUN}`);
   const banner = await screen.findByTestId('prospects-filter');
-  expect(banner).toHaveTextContent('Showing prospects imported by Sales Navigator run');
+  expect(banner).toHaveTextContent('Showing targets imported by Sales Navigator run');
   expect(banner).toHaveTextContent(RUN.slice(0, 8));
-  expect(screen.getByRole('link', { name: 'Show all prospects' })).toHaveAttribute('href', '/prospects');
+  expect(screen.getByRole('link', { name: 'Show all targets' })).toHaveAttribute('href', '/prospects');
 });
 
 it('G review Q4: a TRUNCATED run filter says so in the banner; control: not truncated says nothing of it', async () => {
@@ -49,7 +49,7 @@ it('G review Q4: a TRUNCATED run filter says so in the banner; control: not trun
     ? { ok: true, json: async () => ({ items: [], queue: { pendingRows: 0, oldestCreatedAt: null } }) }
     : { ok: true, json: async () => ({ ...body, truncated: true }) }));
   const { unmount } = render(withSwr(<ProspectListPage />));
-  expect(await screen.findByTestId('prospects-filter-truncated')).toHaveTextContent('Showing the first 1000 prospects from this run');
+  expect(await screen.findByTestId('prospects-filter-truncated')).toHaveTextContent('Showing the first 1000 targets from this run');
   unmount();
   mockApiFetch.mockImplementation(async (u: string) => (String(u).startsWith('/api/prospect-sources/review-items')
     ? { ok: true, json: async () => ({ items: [], queue: { pendingRows: 0, oldestCreatedAt: null } }) }

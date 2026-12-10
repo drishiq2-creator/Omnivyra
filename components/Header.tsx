@@ -60,9 +60,11 @@ const NAV_ITEMS = [
     label: 'Engagement',
     icon: MessageSquare,
     children: [
-      { label: 'Engagement Center', href: '/command-center/engagement' },
+      // NAV-ENGAGEMENT-001 (owner 2026-12-08): same Engagement menu as the global header.
+      { label: 'Engage',            href: '/command-center/engagement' },
       { label: 'Market Pulse',      href: '/dashboard/intelligence?intelTab=market-pulse' },
       { label: 'Active Leads',      href: '/command-center/active-leads' },
+      { label: 'Targets',           href: '/lead-intelligence' },
       { label: 'Intelligence',      href: '/intelligence' },
     ],
   },

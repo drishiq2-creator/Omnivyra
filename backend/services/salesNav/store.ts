@@ -19,6 +19,9 @@ import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 // Round 4 (Agent B): the internal run-transition event (emit lines only; a no-op while the workflow runtime is off)
 import { emitRunTransition } from '../orchestration/distributed/domain/browserExtractionRunEvents';
 import {
+  cooldownEndOf, MEMBER_COOLDOWN_READ_TIMEOUT_MS, readCooldownSignals, recordMemberCooldownSignal, resolveAuditCompany, signalEndOf,
+} from './memberCooldown';
+import {
   canonicalMemberId, effectiveRunStatus, isAllowedClose, isAllowedPause, isRepeatedPage, parseListTotal,
   parseSalesNavUrl, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_ALLOWANCE_UNIT, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_RUN_STALE_SECONDS,
   type SalesNavCallerContext, type SalesNavResumableStatus, type SalesNavRunStatus, type SalesNavTerminalStatus,
@@ -56,6 +59,8 @@ export interface SalesNavStoreDeps {
   readonly now?: () => Date;
   /** The delay before re-checking a missing quota function (G delta1 N-3). Default: a real timer. Tests inject. */
   readonly sleep?: (ms: number) => Promise<void>;
+  /** The bound of the cancel's cool-down-signal check (default MEMBER_COOLDOWN_READ_TIMEOUT_MS). Tests inject. */
+  readonly cooldownTimeoutMs?: number;
 }
 
 /** G delta1 N-3: how long to wait before confirming a "function not found" (PostgREST reloads its schema cache). */
@@ -129,11 +134,96 @@ export async function bindSalesNavMember(
   });
   if (ins.error) {
     // a concurrent bind for the same (company, user, transport) won: report it as the conflict it is, and give back
-    // an ownership this call created (the member is then bound nowhere by it)
-    if (claimedNow) await table(OWNER).delete().eq('member_id', member).eq('organization_id', ctx.organizationId);
+    // an ownership this call created - ONLY through the 090 release (lock, check, delete in the database). Never a raw
+    // DELETE: bindings FK to the owner ON DELETE CASCADE, so a delete here could take another user's binding of the
+    // member written meanwhile. Unavailable -> the claim is kept (fail closed; the member stays this company's).
+    if (claimedNow) {
+      const given = await releaseMemberOwner(ctx.organizationId, member, deps);
+      // G N-1: never silent - an unanswered release may have committed; a refused one kept the claim (both logged, ids only)
+      if (given === 'unknown' || given === 'unavailable') {
+        console.warn('[salesnav] bind give-back release not confirmed', { outcome: given, organization_id: ctx.organizationId, member_id: member });
+      }
+      // G NB-5: an UNKNOWN give-back (it may have committed) is AUDITED, not only logged - ids only. Fail-safe: an audit
+      // failure is logged and never changes the bind's answer.
+      if (given === 'unknown') await auditGiveBackUnknown(ctx.organizationId, member, table);
+    }
     return { bound: false, reason: errCode(ins) === '23505' ? 'account_binding_conflict' : 'store_unreadable' };
   }
   return { bound: true };
+}
+
+/**
+ * G NB-5: audit salesnav_member.owner_release_unknown for the bind give-back, through the store's own table (the same
+ * audit_events row shape as auditEventService.recordAuditEvent). company_id is resolved like the routes do
+ * (resolveAuditCompany; unreadable / not a company -> null, the ids stay in the metadata). Never throws.
+ */
+async function auditGiveBackUnknown(organizationId: string, member: string, table: (name: string) => any): Promise<void> {
+  try {
+    const company = await resolveAuditCompany(organizationId, table);
+    const r = await table('audit_events').insert({
+      company_id: company === 'unreadable' ? null : company, actor_user_id: null, actor_type: 'system',
+      action: 'salesnav_member.owner_release_unknown', resource_type: 'salesnav_member', resource_id: member, severity: 'warning',
+      metadata: { organization_id: organizationId, member_id: member, source: 'bind_give_back' },
+    });
+    if (!r || r.error) console.warn('[salesnav] give-back audit not recorded', { organization_id: organizationId, member_id: member });
+  } catch {
+    console.warn('[salesnav] give-back audit not recorded', { organization_id: organizationId, member_id: member });
+  }
+}
+
+/**
+ * 20270316000090: release the company's ownership of a member ONLY when no binding of it remains in the company. The
+ * database function locks the owner row (FOR UPDATE: it waits for an in-flight binding insert), checks, and deletes in one
+ * transaction; it never touches another company's row ('other_company').
+ * G N-1 (lost-response rule): 'unavailable' = the database ANSWERED with an error (a coded error with an HTTP status:
+ * the function is missing, not permitted, or failed) - nothing was committed, the owner row is kept. 'unknown' = no answer
+ * (a throw, no response, an uncoded / status-0 error, or an answer outside the closed set): the release MAY have committed.
+ * The caller must say so and audit it, never report it as "kept" or "released".
+ */
+export type OwnerReleaseOutcome = 'released' | 'in_use' | 'absent' | 'other_company' | 'unavailable' | 'unknown';
+const OWNER_RELEASE_ANSWERS: readonly OwnerReleaseOutcome[] = ['released', 'in_use', 'absent', 'other_company'];
+
+/**
+ * G N-1: did a PostgREST call get an ANSWER? 'refused' = a coded error that came back with an HTTP status (the database or
+ * PostgREST answered: nothing committed); 'lost' = no usable answer (thrown, missing, uncoded or status 0) - the write may
+ * or may not have happened; 'answered' = no error.
+ */
+export function answerKind(r: unknown): 'answered' | 'refused' | 'lost' {
+  if (!r || typeof r !== 'object') return 'lost';
+  const res = r as { error?: unknown; status?: unknown };
+  if (!res.error) return 'answered';
+  const code = typeof (res.error as { code?: unknown })?.code === 'string' ? String((res.error as { code: string }).code) : '';
+  const status = typeof res.status === 'number' ? res.status : 0;
+  return code && status > 0 ? 'refused' : 'lost';
+}
+
+/** 080 NB-3: the database answered "no such function" (PGRST202 / 42883) - e.g. 080 not applied yet. */
+export function rpcFunctionMissing(r: unknown): boolean {
+  return functionMissing(r as DbResult);
+}
+
+/** The default delay before re-checking a "function not found" (G delta1 N-3 / G NB-3). */
+export const realSleep = (ms: number): Promise<void> => new Promise<void>((res) => setTimeout(res, ms));
+
+export async function releaseMemberOwner(organizationId: string, member: string, deps: SalesNavStoreDeps = {}): Promise<OwnerReleaseOutcome> {
+  const call = async (): Promise<{ r: unknown } | null> => {
+    try { return { r: await (deps.rpc ?? ownedDbRpc)('salesnav_release_member_owner', { p_member: member, p_org: organizationId }) }; } catch { return null; }
+  };
+  let got = await call();
+  // G NB-3 (round 2): a "function not found" may be a STALE schema cache while 090 IS applied - re-checked once after
+  // QUOTA_FUNCTION_RECHECK_MS (the same rule as the quota reserve). Still missing -> 'unavailable' (the owner row is kept;
+  // never 'released'); the retry's own answer decides otherwise.
+  if (got && answerKind(got.r) === 'refused' && functionMissing(got.r as DbResult)) {
+    await (deps.sleep ?? realSleep)(QUOTA_FUNCTION_RECHECK_MS);
+    got = await call();
+  }
+  if (!got) return 'unknown';
+  const r = got.r;
+  const kind = answerKind(r);
+  if (kind === 'lost') return 'unknown';
+  if (kind === 'refused') return 'unavailable';
+  const v = (r as { data?: unknown }).data;
+  return typeof v === 'string' && (OWNER_RELEASE_ANSWERS as readonly string[]).includes(v) ? (v as OwnerReleaseOutcome) : 'unknown';
 }
 
 /** The member a USER of the company has bound for a transport: the id, null when none, or 'unreadable'. */
@@ -568,7 +658,50 @@ export async function pauseSalesNavRun(
     updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
   if (r === 'ok') emitRunTransition(ctx.organizationId, input.runId, input.status, input.code);
+  if (r === 'ok') await recordStopSignal(ctx, input.runId, input.code, input.retryAfterAt ?? null, deps);
   return r;
+}
+
+/**
+ * G-FLOW B-1: a checkpoint pause or a site rate-limit close is recorded DURABLY (memberCooldown.recordMemberCooldownSignal)
+ * - a later resume (status_code null) or cancel (status_code overwritten) must not lift the member's cool-down. A failed
+ * signal write is logged loudly; the transition itself stands.
+ */
+export async function recordStopSignal(
+  ctx: SalesNavCallerContext, runId: string, code: string, retryAfterAt: string | null, deps: SalesNavStoreDeps,
+): Promise<void> {
+  if (code !== 'checkpoint' && code !== 'site_rate_limit') return;
+  try {
+    const run = await loadRun(ctx.organizationId, runId, deps);
+    const member = run && run !== 'unreadable' ? run.member_id : null;
+    const ok = member
+      ? await recordMemberCooldownSignal({ organizationId: ctx.organizationId, memberId: member, cause: code, retryAfterAt, runId },
+        { table: deps.table, now: deps.now })
+      : false;
+    if (!ok) console.error('[salesnav-store] member cool-down signal NOT recorded', { organizationId: ctx.organizationId, runId, code });
+  } catch {
+    console.error('[salesnav-store] member cool-down signal NOT recorded', { organizationId: ctx.organizationId, runId, code });
+  }
+}
+
+/** G-FLOW D2: before a cancel, make sure a live stop's cool-down signal exists. 'ok' also when there is nothing to keep. */
+async function ensureStopSignalBeforeCancel(
+  ctx: SalesNavCallerContext, runId: string, deps: SalesNavStoreDeps,
+): Promise<'ok' | 'unrecorded'> {
+  const run = await loadRun(ctx.organizationId, runId, deps);
+  if (!run || run === 'unreadable') return 'ok';                       // the close itself reports the read problem
+  const code = run.status_code;
+  if (code !== 'checkpoint' && code !== 'site_rate_limit') return 'ok';
+  const nowMs = (deps.now ?? (() => new Date()))().getTime();
+  const end = cooldownEndOf(run as unknown as Parameters<typeof cooldownEndOf>[0]);
+  if (!end || end.endMs <= nowMs) return 'ok';
+  const existing = await readCooldownSignals(ctx.organizationId, run.member_id, { table: deps.table, now: deps.now });
+  if (existing !== 'unreadable' && existing.some((s) => { const e = signalEndOf(s); return !!e && e.endMs >= end.endMs; })) return 'ok';
+  const ok = await recordMemberCooldownSignal(
+    { organizationId: ctx.organizationId, memberId: run.member_id, cause: code, retryAfterAt: run.retry_after_at ?? null, runId: run.id },
+    { table: deps.table, now: () => new Date(Date.parse(String(run.last_activity_at ?? '')) || nowMs) },
+  );
+  return ok ? 'ok' : 'unrecorded';
 }
 
 /**
@@ -611,14 +744,27 @@ export async function closeSalesNavRun(
     fence?: SalesNavEngineFence;
   },
   deps: SalesNavStoreDeps = {},
-): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed'> {
+): Promise<'ok' | 'not_in_expected_state' | 'unreadable' | 'code_not_allowed' | 'signal_unrecorded'> {
   if (!isAllowedClose(input.status, input.code)) return 'code_not_allowed';
+  // G-FLOW D2: a user's CANCEL overwrites status_code - if the run is still carrying a checkpoint / site rate-limit stop
+  // inside its cool-down, the durable signal must exist FIRST (read; write when absent). If it cannot be recorded the
+  // cancel is refused (503) - never the pause or close itself.
+  if (input.status === 'cancelled') {
+    // G-FLOW (review of fe68a5f8b): bounded like the cool-down read - a slow read / write refuses the cancel (fail closed)
+    const ensured = await new Promise<'ok' | 'unrecorded'>((resolve) => {
+      const t = setTimeout(() => resolve('unrecorded'), deps.cooldownTimeoutMs ?? MEMBER_COOLDOWN_READ_TIMEOUT_MS);
+      if (typeof (t as { unref?: () => void }).unref === 'function') (t as { unref: () => void }).unref();
+      ensureStopSignalBeforeCancel(ctx, input.runId, deps).then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve('unrecorded'); });
+    });
+    if (ensured === 'unrecorded') return 'signal_unrecorded';
+  }
   const now = (deps.now ?? (() => new Date()))().toISOString();
   const r = await guardedUpdate(ctx.organizationId, input.runId, { status: [...SALESNAV_OPEN_STATUSES], fence: input.fence }, {
     status: input.status, status_code: input.code, retry_after_at: input.retryAfterAt ?? null,
     closed_at: now, updated_at: now, last_activity_at: now, pending_page_index: null, pending_granted: null, 
   }, deps.table ?? ownedDbTable);
   if (r === 'ok') emitRunTransition(ctx.organizationId, input.runId, input.status, input.code);
+  if (r === 'ok') await recordStopSignal(ctx, input.runId, input.code, input.retryAfterAt ?? null, deps);
   return r;
 }
 
@@ -666,7 +812,7 @@ export async function reserveSalesNavQuota(
     if (functionMissing(answer)) {
       // G delta1 N-3 (kept): a single miss may be a STALE schema cache right after the apply. Confirm it once, after a
       // short delay; only a CONFIRMED absence is "unavailable". The key makes this second call safe in any case.
-      const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
+      const sleep = deps.sleep ?? realSleep;
       await sleep(QUOTA_FUNCTION_RECHECK_MS);
       answer = await rpc(RESERVE, args) as DbResult;
       if (functionMissing(answer)) { unavailable = true; return null; }

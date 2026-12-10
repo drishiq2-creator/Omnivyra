@@ -131,6 +131,8 @@ export default function EnterpriseScalePanel({ companyId, fetchWithAuth }: Props
   const [flags, setFlags] = useState<FeatureFlag[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  /** CSV GA (CT 12-08): a refused or unconfirmed flag change is SHOWN on its row, never silently reloaded as if it worked. */
+  const [flagNotice, setFlagNotice] = useState<{ flagId: string; text: string } | null>(null);
 
   const load = useCallback(async (which: Tab) => {
     if (!companyId) return;
@@ -195,12 +197,31 @@ export default function EnterpriseScalePanel({ companyId, fetchWithAuth }: Props
 
   const toggleFlag = useCallback(async (flagId: string, activate: boolean) => {
     setBusy(flagId);
+    setFlagNotice(null);
     try {
-      await fetchWithAuth('/api/active-leads/feature-flags', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ companyId, action: activate ? 'activate' : 'revert', flagId }),
-      });
+      let notice: string | null = null;
+      try {
+        const r = await fetchWithAuth('/api/active-leads/feature-flags', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ companyId, action: activate ? 'activate' : 'revert', flagId }),
+        });
+        if (!r.ok) {
+          let code: unknown = null;
+          try { code = (await r.json())?.code; } catch { code = null; }
+          notice = r.status === 403 && code === 'SUPER_ADMIN_ONLY_FLAG'
+            ? 'Only a platform admin can change this. Nothing was changed.'
+            : r.status === 403
+              ? 'You do not have permission to change this. Nothing was changed.'
+              : r.status === 409 && code === 'FLAG_NOT_CHANGED'
+                ? 'This flag was changed or removed before your change was saved. Nothing was changed.'
+                : `The change was not saved (error ${r.status}).`;
+        }
+      } catch {
+        // No answer: the outcome is unknown, so say so - the reload below shows the current state.
+        notice = 'The change could not be confirmed. The list below shows the current state.';
+      }
+      if (notice) setFlagNotice({ flagId, text: notice });
       await load('flags');
     } finally {
       setBusy(null);
@@ -387,6 +408,9 @@ export default function EnterpriseScalePanel({ companyId, fetchWithAuth }: Props
                     {f.enabled ? 'Revert' : 'Activate'}
                   </button>
                 </div>
+                {flagNotice?.flagId === f.id && (
+                  <p role="alert" data-testid={`flag-notice-${f.id}`} className="mt-1 text-[11px] text-rose-700">{flagNotice.text}</p>
+                )}
               </li>
             ))}
           </ul>

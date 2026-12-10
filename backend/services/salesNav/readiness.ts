@@ -11,7 +11,7 @@
  * or 'decided_at_submission' (no blocker is known here; the Runtime Control Tower decides when a list is submitted,
  * after the per-company agreement, flags, worker and session reads this module deliberately does not make).
  */
-import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
+import { SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED } from '../rpaWorker/rpaLoginBlock';
 import { getAgreementCatalogue, resolveAgreement, resolveProvider } from '../tpig/agreementCatalogue';
 // review M-4: the TPIG mode is used for the governance_off reason only; it is internal posture, never sent to tenants
 import { tpigEnforcementMode } from '../tpig/governanceService';
@@ -91,7 +91,7 @@ export function buildSalesNavReadiness(input: SalesNavReadinessInput, deps: Sale
   const playwrightLegal = salesNavLegalCleared('rpa', env);
   const mode = tpigEnforcementMode(env);
   const agreement = (deps.providerAgreement ?? salesNavProviderAgreementStatus)();
-  const loginDisabled = deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED;
+  const loginDisabled = deps.rpaLoginDisabled ?? SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED;
 
   const governance: SalesNavReadinessReason[] = [];
   if (mode === 'off') governance.push('governance_off');

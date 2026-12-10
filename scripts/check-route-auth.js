@@ -125,6 +125,13 @@ const PRIMITIVES = {
   withRBAC: { from: /^backend\/middleware\/withRBAC$/, level: 'tenant' },
   enforceRole: { from: /^backend\/services\/rbacService$/, level: 'tenant' },
   requireCapability: { from: /^backend\/security\/requireCapability$/, level: 'tenant' },
+  // CSV GA (12-08): the shared prospect-import guard. authorizeProspectImportCaller validates company_id (uuid), then
+  // enforceCompanyAccess on THAT company (active membership), then requireCapability(PROSPECT_INGEST) bound to it, and
+  // only then resolves the import gate; it returns null after writing every refusal. Composite like
+  // requireCompanyContext / loadAuthorizedPlanRow: it lives under backend/services (outside DELEGATION_ROOTS), so it
+  // must be registered here to be credited. Behaviour pinned by csvGaAcceptanceMatrix (non-member / no capability ->
+  // 403, suspended / unentitled -> 404). REVIEW: a scanner-trust change.
+  requireProspectImportAccess: { from: /^backend\/services\/leadIngestion\/prospectImportAccess$/, level: 'tenant' },
   resolveCompanyAccess: { from: /^backend\/services\/contentArchitectService$/, level: 'tenant' },
   resolveCompanyId: { from: /^backend\/services\/reportsCompanyAccessService$/, level: 'tenant' },
   getUserCompanyRole: { from: /^backend\/services\/rbacService$/, level: 'tenant' },

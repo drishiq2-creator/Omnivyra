@@ -54,7 +54,9 @@ describe('worker public port surface', () => {
       expect(r.status).toBe(200);
       const text = await r.text();
       const body = JSON.parse(text) as Record<string, unknown>;
+      // CT 12-08: C10 browser_runtime is NOT on this public port (it is a /metrics posture gauge)
       expect(Object.keys(body).sort()).toEqual(['cron_status', 'status', 'ts', 'uptime']);
+      expect(text).not.toMatch(/browser_runtime/);
       expect(body).toMatchObject({ status: 'ok', cron_status: 'degraded' });
       for (const leak of ['ECONNREFUSED', 'redis', 's3cret', '10.0.0.5', 'CRON_SERVICE_MODE']) expect(text).not.toContain(leak);
     } finally {

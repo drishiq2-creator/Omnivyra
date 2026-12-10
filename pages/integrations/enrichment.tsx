@@ -149,12 +149,12 @@ export default function EnrichmentProvidersPage() {
             enrichment provider is verified yet, so a stored key is preparation, not activation.
           </p>
           <p className="mt-2">
-            Looking for where prospects come from?{' '}
+            Looking for where targets come from?{' '}
             <Link
               href="/integrations/prospect-sources"
               className="font-medium text-indigo-700 hover:text-indigo-900"
             >
-              Prospect Sources
+              Target Sources
             </Link>
             . Enrichment adds detail to records you already hold; it never finds new ones.
           </p>

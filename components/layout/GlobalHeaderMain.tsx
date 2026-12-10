@@ -55,7 +55,7 @@ import {
 import { creatorOutcomeFirstEnabled } from '../../lib/creator-outcomes/outcomeRegistry';
 import { roleCanAccessArea } from '../../config/commandCenterCards';
 
-import { HEADER_NAV_ITEMS, getRoleLabel, isPathMatch, useClickOutside, CreditPill, NavDropdown, type HeaderNavItem } from './GlobalHeaderNav';
+import { HEADER_NAV_ITEMS, getRoleLabel, isPathMatch, navChildCount, useClickOutside, CreditPill, NavDropdown, type HeaderNavItem } from './GlobalHeaderNav';
 import { fitNavItems } from '../../lib/nav/fitNavItems';
 import { isCompanyAdminRole } from '../../lib/nav/websiteLeadCapture';
 
@@ -563,7 +563,7 @@ const GlobalHeader: React.FC<GlobalHeaderProps> = () => {
                     <item.icon className="h-4 w-4 text-slate-500" />
                     <div className="text-sm font-semibold text-slate-900">{item.id === 'content' && creatorOutcomeFirstEnabled() ? 'Create Marketing' : item.label}</div>
                     <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-500">
-                      {item.children.length}
+                      {navChildCount(item)}
                     </span>
                   </div>
                   {item.id === 'content' ? (
@@ -632,9 +632,26 @@ const GlobalHeader: React.FC<GlobalHeaderProps> = () => {
                     </div>
                   ) : (
                     <div className="space-y-1 px-1 pb-1 pt-2">
-                      {item.children.map((child) => (
+                      {item.children.map((child, childIndex) => {
+                      const previousGroup = childIndex > 0 ? item.children[childIndex - 1].group : undefined;
+                      const showGroupHeading = Boolean(child.group) && child.group !== previousGroup;
+                      return (
+                      <React.Fragment key={child.href}>
+                      {showGroupHeading ? (
+                        <div className="px-3 pt-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">{child.group}</div>
+                      ) : null}
+                      {child.disabled ? (
+                        <div aria-disabled="true" className="block cursor-default rounded-xl px-3 py-2 text-sm text-slate-400">
+                          <div className="flex items-center gap-2 font-medium">
+                            {child.label}
+                            {child.badge ? (
+                              <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-500">{child.badge}</span>
+                            ) : null}
+                          </div>
+                          <div className="mt-0.5 text-xs text-slate-400">{child.description}</div>
+                        </div>
+                      ) : (
                       <Link
-                        key={child.href}
                         href={child.href}
                         onClick={() => setMobileOpen(false)}
                         className={`block rounded-xl px-3 py-2 text-sm ${
@@ -646,7 +663,10 @@ const GlobalHeader: React.FC<GlobalHeaderProps> = () => {
                         <div className="font-medium">{child.label}</div>
                         <div className="mt-0.5 text-xs text-slate-500">{child.description}</div>
                       </Link>
-                      ))}
+                      )}
+                      </React.Fragment>
+                      );
+                      })}
                     </div>
                   )}
                 </div>

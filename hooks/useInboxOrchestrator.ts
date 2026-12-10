@@ -60,7 +60,8 @@ import { BROWSER_SYNC_SUSPENDED, BROWSER_SYNC_SUSPENDED_NOTICE } from '@/lib/eng
 import { EXTENSION_OTHER_COMPANY_MESSAGE } from '@/hooks/useBrowserAssist';
 import {
   deriveInboxSyncNotice,
-  LinkedInSyncError,
+  officialCheckOutcomeFromError,
+  officialCheckOutcomeFromResult,
   type LinkedInConnectionState,
   type OfficialApiCheckState,
 } from '@/lib/engagement/inboxSyncNotice';
@@ -684,22 +685,12 @@ export function useInboxOrchestrator(deps: UseInboxOrchestratorDeps) {
     setOfficialApiCheck({ status: 'running' });
     let outcome: OfficialApiCheckState;
     try {
-      const result = await syncLinkedInNow();
-      outcome = result
-        ? {
-            status: 'done',
-            processedPosts: result.processedPosts,
-            ingestedComments: result.ingestedComments,
-            failedPosts: result.failedPosts,
-          }
-        // syncNow returns null only when it did not send anything (LinkedIn not enabled / no org).
-        : { status: 'failed', message: 'The LinkedIn check did not run.' };
+      // syncNow returns null only when it did not send anything (LinkedIn not enabled / no org).
+      outcome = officialCheckOutcomeFromResult(await syncLinkedInNow());
     } catch (checkError) {
       // L-1: only a refusal before any work is a failure. A lost response, a 5xx partway or anything unexpected
       // may have stored comments, so the result is unknown.
-      outcome = checkError instanceof LinkedInSyncError && checkError.outcome === 'refused'
-        ? { status: 'failed', message: checkError.message }
-        : { status: 'unknown' };
+      outcome = officialCheckOutcomeFromError(checkError);
     } finally {
       if (officialCheckInFlightOrgRef.current === checkOrg) officialCheckInFlightOrgRef.current = null;
     }

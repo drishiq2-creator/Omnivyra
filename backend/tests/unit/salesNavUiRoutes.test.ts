@@ -278,3 +278,25 @@ describe('harness gap 2 (CT): GET /setup eligibility.allowance comes from C\'s l
     expect(await setup(await boundDb(), 'error')).toBeNull();
   });
 });
+
+describe('G-FLOW B-1 / N-1: POST /runs/:id/resume of a member cooling down', () => {
+  async function started() {
+    const db = await boundDb();
+    const s = call('POST', { companyId: ORG }, { transport: 'extension', url: LIST });
+    await startRunHandler(s.req, s.res, deps(db));
+    return { db, runId: s.res._json.runId as string };
+  }
+  it('a checkpoint signal recorded 1 h ago -> 429 MEMBER_COOLING_DOWN with the end time, not resumed; CONTROL: daily-cap resume above is 200', async () => {
+    const { db, runId } = await started();
+    Object.assign(db.t.salesnav_extraction_runs[0], { status: 'auth_expired', status_code: null, next_page_index: 3 });
+    db.t.companies.push({ id: ORG });
+    const until = new Date(NOW.getTime() + 23 * 3_600_000).toISOString();
+    db.t.audit_events.push({ company_id: ORG, action: 'salesnav_member.cooldown', resource_id: M1, created_at: new Date().toISOString(),
+      metadata: { cause: 'checkpoint', until, organization_id: ORG } });
+    const r = call('POST', { companyId: ORG, id: runId });
+    await resumeRunHandler(r.req, r.res, deps(db));
+    expect(r.res._status).toBe(429);
+    expect(r.res._json).toEqual({ error: 'MEMBER_COOLING_DOWN', until, cause: 'checkpoint', retryable: false });
+    expect(db.t.salesnav_extraction_runs[0].status).toBe('auth_expired');
+  });
+});

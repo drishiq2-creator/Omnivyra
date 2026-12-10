@@ -41,14 +41,16 @@ import {
   mergeRetryOutcomes,
   retryPositions,
   submitChunks,
+  type SubmitArgs,
   type SubmitProgress,
+  type SubmitResult,
 } from '@/lib/prospects/import/submitChunks';
 import {
   confirmationLimitProblem,
   contactPreferenceBlocks,
   type ContactPreferenceBlock,
 } from '@/lib/prospects/import/contactPreferenceGuard';
-import { isContactPreferenceField } from '@/lib/leadIngestion/contactPreferenceKeys';
+import { contactPreferenceHeadingKind, isContactPreferenceField } from '@/lib/leadIngestion/contactPreferenceKeys';
 import type { ImportOutcome, MappingProposalResponse } from '@/lib/prospects/import/types';
 import { invalidateLeadIntelligenceReads } from '@/components/lead-intelligence/leadIntelligenceClient';
 import {
@@ -64,8 +66,33 @@ import ConfirmStep from './ConfirmStep';
 import FileDropStep, { type ParsedFile } from './FileDropStep';
 import MappingStep, { type Decision } from './MappingStep';
 import ResultsTable from './ResultsTable';
+import ImportFileSummary, { type ImportStage } from './ImportFileSummary';
+import { importRowCounts } from '@/lib/prospects/import/importRowCounts';
+import { newImportBatchRef, sanitizeImportFileName } from '@/lib/prospects/import/importFileReference';
+import { columnConfidence, type ColumnConfidence } from '@/lib/prospects/import/mappingConfidence';
 
 const SOURCE = 'csv';
+
+/**
+ * G-1 (6): after a 409 IDEMPOTENCY_IN_PROGRESS the server is STILL running those rows. Retry is held for this long
+ * (with the reason shown) so the same rows are not re-sent while that run may still land them.
+ */
+export const IN_PROGRESS_RETRY_HOLD_MS = 45_000;
+
+/**
+ * The parse's opt-out-like columns by heading or by VALUES (the guard with no destinations). With `definiteOnly`,
+ * only the guard's NON-overridable detections (heading, opt-out words in the values, status / consent columns):
+ * G-2 F-5 makes exactly those governance columns. An overridable yes/no detection stays an ordinary column that the
+ * guard blocks (owner UAT 5: it keeps Ignore, and the tenant may confirm "not an opt-out").
+ */
+function detectedOptOutColumns(parsed: CsvParseResult | null, definiteOnly = false): Set<string> {
+  if (!parsed) return new Set();
+  return new Set(
+    contactPreferenceBlocks(parsed, {})
+      .filter((b) => !definiteOnly || !b.overridable)
+      .map((b) => b.sourceField),
+  );
+}
 
 /**
  * How ONE column's destination was decided - the single rule used both for a
@@ -82,7 +109,7 @@ function decisionMethod(
 
 type Phase = 'choose' | 'map' | 'confirm' | 'results';
 
-export default function ImportWizard({ companyId }: { companyId: string }) {
+export default function ImportWizard({ companyId, companyName }: { companyId: string; companyName?: string }) {
   const { mutate } = useSWRConfig();
 
   /** The retained parse. The reason a correction costs nothing. */
@@ -95,9 +122,14 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   const submittedRef = useRef<Array<Record<string, unknown>>>([]);
   const rowNumbersRef = useRef<number[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  /** Owner UAT 3: one batch reference per chosen FILE (a retry keeps it; a new file gets a new one). */
+  const importBatchRefRef = useRef<string | null>(null);
+  /** Owner UAT 4: bumped whenever the file changes, so a late mapping answer for the old file is discarded. */
+  const fileEpochRef = useRef(0);
 
   const [phase, setPhase] = useState<Phase>('choose');
   const [fileName, setFileName] = useState('');
+  const [fileSize, setFileSize] = useState(0);
   const [samples, setSamples] = useState<Record<string, string[]>>({});
   const [proposal, setProposal] = useState<MappingProposalResponse | null>(null);
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
@@ -119,6 +151,13 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
    */
   const [notOptOut, setNotOptOut] = useState<Record<string, true>>({});
 
+  /**
+   * Owner brief 2026-12-07: a governance (restriction) column's meaning, scope and value interpretation are
+   * confirmed EXPLICITLY, per column and per destination (column -> the restriction it was confirmed for).
+   * Never seeded, never carried to another file, never implied by a confidence.
+   */
+  const [governanceConfirmed, setGovernanceConfirmed] = useState<Record<string, string>>({});
+
   const [rememberMapping, setRememberMapping] = useState(false);
   const [profileSaveNote, setProfileSaveNote] = useState<string | null>(null);
 
@@ -132,6 +171,20 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   const [transportError, setTransportError] = useState<string | null>(null);
   const [unknownCount, setUnknownCount] = useState(0);
   const [aborted, setAborted] = useState(false);
+  /** G-1 (6): until when Retry is held after a 409 IDEMPOTENCY_IN_PROGRESS (epoch ms), and the clock that counts it down. */
+  const [retryHoldUntil, setRetryHoldUntil] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  /**
+   * CSV GA (B-2): a chunk answered 401. Nothing ran for it, so this is NOT a failure. The EXACT submission
+   * (same run id, same records, same mapping) and what already landed are kept so the tenant can sign in again
+   * and resume - the server derives the same idempotency key - without re-mapping. Cleared if the mapping changes.
+   */
+  const [authResume, setAuthResume] = useState<{
+    args: Omit<SubmitArgs, 'onProgress' | 'signal'>;
+    prior: SubmitResult;
+    retry: { positions: number[]; previous: ImportOutcome[] } | null;
+  } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -147,17 +200,24 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   }, [companyId, availabilityAttempt]);
 
   /** Seeds one decision per column from the engine's verdict. */
-  const seedDecisions = useCallback((response: MappingProposalResponse): Record<string, Decision> => {
+  const seedDecisions = useCallback((response: MappingProposalResponse, detected: ReadonlySet<string>): Record<string, Decision> => {
     const seeded: Record<string, Decision> = {};
     for (const p of response.proposals) {
-      // A column the engine will not decide starts UNANSWERED and ignored, so
-      // nothing is silently applied on the tenant's behalf. A confident
-      // suggestion is pre-selected but still fully editable.
-      const autoApplied =
-        p.status === 'approved_profile_match' || p.status === 'high_confidence_suggestion';
+      // Owner brief 2026-12-07 - AI maps, the user reviews, by evidence-based band (mappingConfidence.ts):
+      //   GREEN (not governance) -> applied, no confirmation required, still editable;
+      //   AMBER                  -> pre-selected, UNANSWERED until confirmed or corrected;
+      //   governance             -> a suggested restriction is pre-selected, NEVER answered: confirm meaning;
+      //   RED / review / none    -> nothing selected; RED and review need an explicit decision.
+      // G-2 F-5: a column is an opt-out column by its HEADING or its VALUES; a weak (RED) AI restriction guess on an
+      // ordinary column is not pre-selected and does not make it one.
+      const optOutColumn = detected.has(p.sourceField) || contactPreferenceHeadingKind(p.sourceField) !== null;
+      const c = columnConfidence(p, p.candidate?.target ?? null, { optOutDetected: optOutColumn });
+      const suggestion = p.candidate?.target ?? null;
+      const green = c.band === 'green' && !c.governance;
+      const preselect = suggestion !== null && (green || c.band === 'amber' || (optOutColumn && isContactPreferenceField(suggestion)));
       seeded[p.sourceField] = {
-        target: autoApplied && p.candidate ? p.candidate.target : null,
-        answered: autoApplied,
+        target: preselect ? suggestion : null,
+        answered: green,
         keepAsNote: false,
       };
     }
@@ -167,6 +227,9 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
   const propose = useCallback(
     async (headers: readonly string[], columnSamplesForCall: Record<string, string[]>, isRepropose: boolean) => {
       const setBusy = isRepropose ? setReproposing : setProposing;
+      // Owner UAT 4: an answer for a file that has since been changed is discarded, never applied to the new one.
+      const epoch = fileEpochRef.current;
+      const stale = () => fileEpochRef.current !== epoch;
       setBusy(true);
       setError(null);
       try {
@@ -176,16 +239,17 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           headers,
           samples: columnSamplesForCall,
         });
+        if (stale()) return;
         setProposal(response);
         setDecisions((previous) => {
-          const seeded = seedDecisions(response);
+          const flagged = detectedOptOutColumns(parsedRef.current);
+          const seeded = seedDecisions(response, detectedOptOutColumns(parsedRef.current, true));
           // G review F-4: an AUTO-applied destination is never silently given to
           // a column the opt-out guard flags (by heading, words or yes/no
           // values) unless it is one of the four restrictions. Such a column
           // starts unanswered, so the tenant decides.
           const p = parsedRef.current;
           if (p) {
-            const flagged = new Set(contactPreferenceBlocks(p, {}).map((b) => b.sourceField));
             for (const [field, d] of Object.entries(seeded)) {
               if (flagged.has(field) && d.target !== null && !isContactPreferenceField(d.target)) {
                 seeded[field] = { target: null, answered: false, keepAsNote: false };
@@ -202,6 +266,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
         });
         setPhase('map');
       } catch (e) {
+        if (stale()) return;
         if (e instanceof ImportApiError && e.isGateClosed) {
           setGateMessage(e.message || null);
           setGateClosed(true);
@@ -213,7 +278,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
             : 'The column mapping could not be worked out. Nothing has been imported.',
         );
       } finally {
-        setBusy(false);
+        if (!stale()) setBusy(false);
       }
     },
     [companyId, seedDecisions],
@@ -221,14 +286,18 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
 
   const handleParsed = useCallback(
     (result: ParsedFile) => {
+      fileEpochRef.current += 1;
       parsedRef.current = result.parsed;
+      importBatchRefRef.current = newImportBatchRef();
       setFileName(result.fileName);
+      setFileSize(result.fileSize);
       setSamples(result.samples);
       setOutcomes([]);
       setTransportError(null);
       setAborted(false);
       setProfileSaveNote(null);
-      setNotOptOut({});
+      // G-2 F-6: the per-file confirmations (governance meaning, "not an opt-out") are cleared in ONE place,
+      // handleStartOver - the only way back to the file picker - so a test of "Change file" pins that reset.
       void propose(result.parsed.headers, result.samples, false);
     },
     [propose],
@@ -247,21 +316,32 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       [sourceField]: {
         target,
         answered: true,
+        byUser: true,
         // Choosing a destination makes "keep as a note" meaningless.
         keepAsNote: target === null ? (d[sourceField]?.keepAsNote ?? false) : false,
       },
     }));
   }, []);
 
+  /**
+   * G-2 F-1: "Keep the values as a note" IS the tenant's answer for the column (left out of the destinations, its
+   * values kept as a note), so ticking it sets answered AND byUser together - one state, every badge and count
+   * agreeing. Unticking restores exactly the state before the tick (an undecided column is undecided again).
+   */
   const setKeepAsNote = useCallback((sourceField: string, keep: boolean) => {
-    setDecisions((d) => ({
-      ...d,
-      [sourceField]: {
-        target: d[sourceField]?.target ?? null,
-        answered: d[sourceField]?.answered ?? true,
-        keepAsNote: keep,
-      },
-    }));
+    setDecisions((d) => {
+      const current = d[sourceField] ?? { target: null, answered: false, keepAsNote: false };
+      if (keep) {
+        const before: Decision = {
+          target: current.target,
+          answered: current.answered,
+          keepAsNote: false,
+          ...(current.byUser === true ? { byUser: true } : {}),
+        };
+        return { ...d, [sourceField]: { target: null, answered: true, byUser: true, keepAsNote: true, beforeNote: before } };
+      }
+      return { ...d, [sourceField]: current.beforeNote ?? { target: current.target, answered: false, keepAsNote: false } };
+    });
   }, []);
 
   /**
@@ -310,13 +390,53 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
     return map;
   }, [applied]);
 
-  const unansweredCount = useMemo(
-    () =>
-      (proposal?.proposals ?? []).filter(
-        (p) => p.ambiguity !== null && decisions[p.sourceField]?.answered !== true,
-      ).length,
-    [proposal, decisions],
+  /**
+   * G-2 F-5: the columns that ARE opt-out columns by heading or by their values (the guard's non-overridable
+   * detections, whatever they are mapped to). These - and only these, plus a column set to a restriction - are
+   * governance: no Ignore / Keep-as-note, explicit confirmation. An AI suggestion alone never adds one.
+   */
+  const optOutDetected = useMemo(
+    () => (proposal ? detectedOptOutColumns(parsedRef.current, true) : new Set<string>()),
+    [proposal],
   );
+
+  /** Evidence-based confidence of each column's suggestion; governance judged on the CURRENT destination too. */
+  const confidences = useMemo(() => {
+    const out: Record<string, ColumnConfidence> = {};
+    for (const p of proposal?.proposals ?? []) {
+      out[p.sourceField] = columnConfidence(p, decisions[p.sourceField]?.target ?? null, {
+        optOutDetected: optOutDetected.has(p.sourceField),
+      });
+    }
+    return out;
+  }, [proposal, decisions, optOutDetected]);
+
+  /** Columns whose band or governance requires a decision the tenant has not yet given. */
+  const undecidedColumns = useMemo(() => {
+    const out: string[] = [];
+    for (const p of proposal?.proposals ?? []) {
+      const c = confidences[p.sourceField];
+      const d = decisions[p.sourceField];
+      if (!c?.requiresDecision) continue;
+      const target = d?.target ?? null;
+      const decided = c.governance
+        ? target !== null && isContactPreferenceField(target)
+          ? governanceConfirmed[p.sourceField] === target
+          : d?.answered === true
+        : d?.answered === true;
+      if (!decided) out.push(p.sourceField);
+    }
+    return out;
+  }, [proposal, decisions, confidences, governanceConfirmed]);
+
+  const setColumnGovernanceConfirmed = useCallback((sourceField: string, target: string | null) => {
+    setGovernanceConfirmed((current) => {
+      const next = { ...current };
+      if (target !== null) next[sourceField] = target;
+      else delete next[sourceField];
+      return next;
+    });
+  }, []);
 
   const parsed = parsedRef.current;
   const fileIsImportable = parsed?.importable ?? false;
@@ -365,11 +485,62 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       : columnBlocks;
   }, [columnBlocks, confirmedNotOptOut]);
 
+  /** Owner UAT 6: THE row counts, from the one `applied` result, for every page. */
+  const counts = useMemo(() => (applied ? importRowCounts(applied) : null), [applied]);
+
+  /**
+   * G-2 F-4: the columns an opt-out block or an unsubmittable destination holds back. A block naming two columns
+   * (one restriction fed twice) holds back both. '(confirmations)' is not a column: it is counted on its own.
+   */
+  const blockedColumns = useMemo(() => {
+    const fields = new Set((proposal?.proposals ?? []).map((p) => p.sourceField));
+    const out = new Set<string>(Object.keys(blockedByColumn));
+    for (const b of optOutBlocks) {
+      if (fields.has(b.sourceField)) out.add(b.sourceField);
+      else for (const part of b.sourceField.split(' + ')) if (fields.has(part)) out.add(part);
+    }
+    return out;
+  }, [proposal, optOutBlocks, blockedByColumn]);
+  /** Blocks that belong to no single column (the confirmation limit). */
+  const fileLevelBlocks = optOutBlocks.filter((b) => b.reason === 'confirmation_limit').length;
+
+  /**
+   * Owner brief §6 + G-2 F-4 - THE confirmation state, one per column, used by every surface (row, counts, filters,
+   * summary, Continue). `decidedByUser`: the tenant's own decision is in force (for a restriction: its meaning
+   * confirmed for the CURRENT destination) and nothing holds the column back. `needsAction`: the band / governance
+   * still requires a decision, OR an opt-out block / unsubmittable destination holds it back (`blocked`).
+   */
+  const columnStates = useMemo(() => {
+    const undecided = new Set(undecidedColumns);
+    const out: Record<string, { decidedByUser: boolean; needsAction: boolean; blocked: boolean }> = {};
+    for (const p of proposal?.proposals ?? []) {
+      const c = confidences[p.sourceField];
+      const d = decisions[p.sourceField];
+      const target = d?.target ?? null;
+      const blocked = blockedColumns.has(p.sourceField);
+      const decided = c?.governance
+        ? target !== null && isContactPreferenceField(target) && governanceConfirmed[p.sourceField] === target
+        : d?.byUser === true && d.answered === true;
+      out[p.sourceField] = {
+        decidedByUser: decided && !blocked,
+        needsAction: undecided.has(p.sourceField) || blocked,
+        blocked,
+      };
+    }
+    return out;
+  }, [proposal, decisions, confidences, governanceConfirmed, undecidedColumns, blockedColumns]);
+
+  /** Owner UAT 2: columns still needing a decision or blocking the import (each column once) - from columnStates. */
+  const unresolvedCount = useMemo(
+    () => Object.values(columnStates).filter((s) => s.needsAction).length + fileLevelBlocks,
+    [columnStates, fileLevelBlocks],
+  );
+
   const canContinue =
     fileIsImportable &&
+    unresolvedCount === 0 &&
+    // Belt and braces: never continue past a block, even one that names no known column.
     optOutBlocks.length === 0 &&
-    unansweredCount === 0 &&
-    Object.keys(blockedByColumn).length === 0 &&
     mappedTargets.length > 0 &&
     (applied?.records.length ?? 0) > 0;
 
@@ -426,13 +597,14 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       records: Array<Record<string, unknown>>,
       rowNumbers: number[],
       retry: { positions: number[]; previous: ImportOutcome[] } | null,
+      resume: NonNullable<typeof authResume> | null = null,
     ) => {
       const isRetry = retry !== null;
       if (records.length === 0) return;
 
       const controller = new AbortController();
       abortRef.current = controller;
-      if (!isRetry) {
+      if (!isRetry && !resume) {
         submittedRef.current = records;
         rowNumbersRef.current = rowNumbers;
       }
@@ -446,11 +618,15 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       setPhase('confirm');
 
       // A retry is a NEW decision by the operator, so it gets a new run id and
-      // is visible as its own unit of work in the audit trail.
-      const result = await submitChunks({
+      // is visible as its own unit of work in the audit trail. A RESUME after a 401 is not: it re-sends the
+      // same submission (same run id, same records) from the chunk that was not run.
+      const args: Omit<SubmitArgs, 'onProgress' | 'signal'> = resume ? resume.args : {
         companyId,
         records,
         ingestionRunId: newRunId(),
+        // Owner UAT 3: the original file name (sanitized here AND again by the server) and this file's batch
+        // reference, recorded only in the tenant's own import event and provenance. Never inside a record.
+        importFile: { fileName: sanitizeImportFileName(fileName), batchRef: importBatchRefRef.current },
         // PI-LDB D: describe the mapping these records were produced with, so
         // the server can stamp per-field provenance. Advisory: the server
         // re-verifies it against the stored profile and trusts no id from here.
@@ -468,9 +644,35 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
               : {}),
           },
         } : {}),
+      };
+      const sent = await submitChunks({
+        ...args,
+        records: resume ? args.records.slice(resume.prior.outcomes.length) : args.records,
         onProgress: setProgress,
         signal: controller.signal,
       });
+      // A resume's answers follow what had already landed, position for position.
+      const result: SubmitResult = resume
+        ? {
+            ...sent,
+            outcomes: [...resume.prior.outcomes, ...sent.outcomes],
+            succeeded: resume.prior.succeeded + sent.succeeded,
+            failed: resume.prior.failed + sent.failed,
+            unknownCount: resume.prior.unknownCount + sent.unknownCount,
+            recordsSent: resume.prior.recordsSent + sent.recordsSent,
+          }
+        : sent;
+
+      if (result.authRequired === true) {
+        // Not an import failure: keep everything, ask for sign-in, offer Resume. No results page.
+        setAuthResume({ args, prior: result, retry });
+        setProgress(null);
+        setRunning(false);
+        setRetrying(false);
+        abortRef.current = null;
+        return;
+      }
+      setAuthResume(null);
 
       if (retry) {
         // Merged into the ORIGINAL results by position - a retry never
@@ -488,6 +690,8 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       }
       setTransportError(result.transportError);
       setAborted(result.aborted);
+      // G-1 (6): the server said those rows are STILL being imported - hold Retry, with the reason, for a while.
+      setRetryHoldUntil(result.inProgress === true ? Date.now() + IN_PROGRESS_RETRY_HOLD_MS : null);
       setRunning(false);
       setRetrying(false);
       abortRef.current = null;
@@ -506,8 +710,18 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       if (!isRetry) await saveProfileIfAsked();
       setPhase('results');
     },
-    [companyId, mutate, saveProfileIfAsked, confirmedNotOptOut],
+    [companyId, mutate, saveProfileIfAsked, confirmedNotOptOut, fileName, proposal, decisions],
   );
+
+  const handleResume = useCallback(() => {
+    if (!authResume) return;
+    void run(authResume.args.records as Array<Record<string, unknown>>, [], authResume.retry, authResume);
+  }, [authResume, run]);
+
+  // A changed mapping makes the kept submission stale: a later Import starts afresh.
+  useEffect(() => {
+    setAuthResume(null);
+  }, [applied]);
 
   const handleImport = useCallback(() => {
     if (!applied) return;
@@ -535,14 +749,38 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
     [outcomes],
   );
 
+  // G-1 (6): a once-a-second clock while Retry is held, so the remaining time is shown and Retry returns on its own.
+  useEffect(() => {
+    if (retryHoldUntil === null) return undefined;
+    setNow(Date.now());
+    const timer = setInterval(() => {
+      const t = Date.now();
+      setNow(t);
+      if (t >= retryHoldUntil) {
+        clearInterval(timer);
+        setRetryHoldUntil(null);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [retryHoldUntil]);
+  const retryHoldSeconds = retryHoldUntil === null ? 0 : Math.max(0, Math.ceil((retryHoldUntil - now) / 1000));
+
   const handleStartOver = useCallback(() => {
+    fileEpochRef.current += 1;
     parsedRef.current = null;
+    importBatchRefRef.current = null;
+    setProposing(false);
+    setReproposing(false);
     submittedRef.current = [];
     rowNumbersRef.current = [];
     setUnknownCount(0);
+    setRetryHoldUntil(null);
+    // G-2 F-6: THE reset of the per-file confirmations (handleParsed no longer repeats it).
     setNotOptOut({});
+    setGovernanceConfirmed({});
     setPhase('choose');
     setFileName('');
+    setFileSize(0);
     setSamples({});
     setProposal(null);
     setDecisions({});
@@ -595,17 +833,38 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
         <h2 className="text-lg font-semibold text-gray-900">Importing is not available for this company</h2>
         <p className="mx-auto mt-2 max-w-xl text-sm text-gray-600">
           {message ||
-            'Prospect importing is not available for this company. Nothing is wrong with your file and nothing has been changed.'}
+            'Target importing is not available for this company. Nothing is wrong with your file and nothing has been changed.'}
         </p>
         <Link
           href="/prospects"
           className="mt-4 inline-block text-sm font-medium text-purple-600 hover:underline"
         >
-          ← Back to prospects
+          ← Back to targets
         </Link>
       </section>
     );
   }
+
+  // Owner brief §9 stages. The mapping page also holds the validation forecast and the preview: while any column
+  // still needs a decision the stage is Mapping; G-2 F-8: once none does, the stage is Validation while the forecast
+  // names rows that will be rejected or not sent (or row-level issues), and Preview when it names none.
+  const forecastHasIssues =
+    (counts?.rejected ?? 0) > 0 || (counts?.withheld ?? 0) > 0 || (applied?.rowIssues.length ?? 0) > 0;
+  const summaryStage: ImportStage =
+    phase === 'results' ? 'results'
+      : phase === 'confirm' ? (running ? 'running' : 'confirm')
+        : phase === 'choose' ? 'map'
+          : unresolvedCount > 0 ? 'map' : forecastHasIssues ? 'validate' : 'preview';
+  // G-2 F-8: the results summary shows what HAPPENED (the same numbers as the results' reconciliation line).
+  const actualOutcome = phase === 'results' && counts
+    ? {
+        imported: succeeded,
+        failed,
+        unknown: unknownCount,
+        notAttempted: Math.max(0, counts.sent - succeeded - failed - unknownCount),
+        notSent: counts.withheld,
+      }
+    : undefined;
 
   return (
     <div className="space-y-6">
@@ -624,6 +883,37 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
         </>
       ) : null}
 
+      {/* G-2 F-8: the persistent summary is there while the FIRST proposal is still being worked out. */}
+      {phase === 'choose' && proposing && parsed ? (
+        <ImportFileSummary
+          fileName={fileName}
+          fileSize={fileSize}
+          columnCount={parsed.headers.length}
+          rowCount={parsed.rows.length}
+          excludedRows={parsed.excludedRows ?? 0}
+          companyName={companyName}
+          stage="map"
+          unresolvedCount={0}
+          loading
+        />
+      ) : null}
+
+      {/* Owner UAT 1/2: ONE summary, the same component on every step after the file is read. */}
+      {phase !== 'choose' && proposal && applied && counts ? (
+        <ImportFileSummary
+          fileName={fileName}
+          fileSize={fileSize}
+          columnCount={parsed?.headers.length ?? proposal.proposals.length}
+          excludedRows={parsed?.excludedRows ?? 0}
+          companyName={companyName}
+          stage={summaryStage}
+          unresolvedCount={unresolvedCount}
+          counts={counts}
+          actual={actualOutcome}
+          onChangeFile={phase === 'map' || (phase === 'confirm' && !running) ? handleStartOver : undefined}
+        />
+      ) : null}
+
       {phase === 'map' && proposal && applied ? (
         <MappingStep
           proposal={proposal}
@@ -632,16 +922,22 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           columnOutcomes={applied.columns}
           previewRecords={applied.records}
           recordCount={applied.records.length}
+          counts={counts ?? undefined}
           emptyRows={applied.emptyRows}
           diagnostics={parsed?.diagnostics ?? []}
           metadataTruncated={applied.metadataTruncated}
           blockedByColumn={blockedByColumn}
-          unansweredCount={unansweredCount}
+          unansweredCount={unresolvedCount}
           canContinue={canContinue}
           optOutBlocks={optOutBlocks}
           notOptOutColumns={confirmedNotOptOut}
           onConfirmNotOptOut={setColumnNotOptOut}
           rowIssues={applied.rowIssues}
+          confidences={confidences}
+          governanceConfirmed={governanceConfirmed}
+          onGovernanceConfirm={setColumnGovernanceConfirmed}
+          columnStates={columnStates}
+          optOutColumns={[...optOutDetected]}
           reproposing={reproposing}
           onDecision={setDecision}
           onKeepAsNote={setKeepAsNote}
@@ -654,6 +950,7 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
       {phase === 'confirm' && proposal && applied ? (
         <ConfirmStep
           recordCount={applied.records.length}
+          counts={counts ?? undefined}
           mappedTargets={mappedTargets}
           allowedTargets={proposal.allowedTargets}
           notedFields={applied.notedFields}
@@ -667,6 +964,8 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           onRememberMappingChange={setRememberMapping}
           onBack={() => setPhase('map')}
           onImport={handleImport}
+          authRequired={authResume !== null}
+          onResume={handleResume}
           onCancel={() => abortRef.current?.abort()}
         />
       ) : null}
@@ -688,6 +987,8 @@ export default function ImportWizard({ companyId }: { companyId: string }) {
           aborted={aborted}
           profileSaveNote={profileSaveNote}
           excludedRows={parsedRef.current?.excludedRows ?? 0}
+          counts={counts ?? undefined}
+          retryHoldSeconds={retryHoldSeconds}
           onRetry={handleRetry}
           onStartOver={handleStartOver}
         />

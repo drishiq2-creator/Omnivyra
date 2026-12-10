@@ -39,20 +39,10 @@ export type SalesNavTransport = (typeof SALESNAV_TRANSPORTS)[number];
 
 /** Leads per submitSalesNavPage call (the extension's batch; API transports split bigger vendor pages). */
 export const MAX_SALESNAV_PAGE = 25;
-/** Per-LinkedIn-member daily cap, shared by ALL transports (owner 2026-11-21): default 150, HARD MAX 200. */
-export const DEFAULT_SALESNAV_DAILY_CAP = 150;
-export const MAX_SALESNAV_DAILY_CAP = 200;
-
-/**
- * The company's effective cap. A company setting is honoured only as an integer in 1..200; anything else - absent,
- * malformed, above the hard max - yields the DEFAULT (150), never more. Fails toward LESS reading, never more.
- */
-export function resolveDailyCap(companySetting: unknown): number {
-  const n = typeof companySetting === 'number' ? companySetting
-    : typeof companySetting === 'string' && /^\d{1,4}$/.test(companySetting.trim()) ? Number(companySetting.trim()) : Number.NaN;
-  if (!Number.isInteger(n) || n < 1 || n > MAX_SALESNAV_DAILY_CAP) return DEFAULT_SALESNAV_DAILY_CAP;
-  return n;
-}
+// G-FLOW N-8: DEFAULT_SALESNAV_DAILY_CAP (150) / MAX_SALESNAV_DAILY_CAP / resolveDailyCap were REMOVED - nothing enforced
+// them. THE daily contact limit is the database's (20270316000050 salesnav_allowance_reserve, unit imported_lead): with
+// no central policy row 200/200 (owner 2026-12-04); the owner's 150 default / 200 max is a Super Admin policy row
+// (POST /api/super-admin/salesnav-seat-evidence { action: 'set_policy', defaultDaily: 150, maxDaily: 200 }).
 
 /**
  * The REVISED daily allowance (round32 OWNER-BRIEF section 10, Package G, 2026-12-03; supersedes the 300/600 company

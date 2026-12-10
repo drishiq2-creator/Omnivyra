@@ -48,8 +48,7 @@ import { fromWire, registerSalesNavLeadSource, toBatchRecord } from './ingestAda
 import {
   allowanceStatusToday, claimPageSubmission, closeSalesNavRun, LEGACY_UNLEASED, loadRun, markPendingReservation, pauseSalesNavRun, recordSalesNavPage,
   releasePageSubmission, reserveSalesNavQuota, toRunStatusView, type SalesNavEngineFence, type SalesNavRunRow,
-  type SalesNavStoreDeps,
-} from './store';
+  type SalesNavStoreDeps, recordStopSignal } from './store';
 import {
   claimRunLease, instanceLeaseOwner, isRunLease, releaseRunLease, renewRunLease, stopRunNotAttempted,
   type NotAttemptedStopStatus, type RunLease,
@@ -501,7 +500,11 @@ async function stopNotAttemptedOrNull(
   if (disposition !== 'not_attempted' || 'legacy' in fence) return null;
   if (run.pending_page_index === null || run.pending_page_index === undefined) return null;
   const r = await stopRunNotAttempted(ctx, run.id, { lease: fence, pageIndex: run.pending_page_index, ...stop }, store);
-  return r.outcome === 'released_not_attempted' ? { kind: 'ok', pageDisposition: 'not_attempted' } : null;
+  if (r.outcome !== 'released_not_attempted') return null;
+  // G-FLOW D1: the not-attempted path goes through the SQL function, not pauseSalesNavRun / closeSalesNavRun - record the
+  // member cool-down signal here too (a checkpoint / site rate limit), so a later cancel or resume cannot erase it
+  await recordStopSignal(ctx, run.id, stop.code, stop.retryAfterAt ?? null, store);
+  return { kind: 'ok', pageDisposition: 'not_attempted' };
 }
 
 /**

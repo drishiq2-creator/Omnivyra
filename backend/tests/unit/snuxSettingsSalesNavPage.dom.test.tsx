@@ -68,7 +68,10 @@ const agreementsBody = (isCompanyAdmin: boolean, state = 'required') => ({
   authorityDeclaration: { prefix: 'I confirm ', suffix: '.' }, viewer: { isCompanyAdmin },
 });
 
-function serve(routes: Record<string, unknown>) {
+function serve(given: Record<string, unknown>) {
+  // G N-3 (brief §3): the page now also reads the Company Admin's unbound-member list; the served answer by default is
+  // "none" (an unserved route would show that panel's "couldn't load" alert)
+  const routes: Record<string, unknown> = { 'GET /api/salesnav/members/unbound': json(200, { members: [] }), ...given };
   mockApiFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
     const r = routes[`${init?.method ?? 'GET'} ${url.split('?')[0]}`];
     if (typeof r === 'function') return (r as () => unknown)();

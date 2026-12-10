@@ -64,11 +64,28 @@ export type RpaSessionMetadata = {
   last_verified_at?: string | null;
 };
 
-/** Identity of one stored session. Every read and write takes all three. */
+/**
+ * C1 (SALESNAV-PLAYWRIGHT-READINESS 6): what a stored session may be USED for. The purpose is sealed INSIDE the
+ * ciphertext (no column, no migration), so it cannot be changed without the key ring, and a restore must name it:
+ *   salesnav_read        a Sales Navigator read session (captured by the server-browser sign-in, C5);
+ *   rpa_linkedin_action  a LinkedIn engagement-action session (like / reply via rpaPlaywrightRunner).
+ * A Sales Navigator session can therefore never drive LinkedIn like / reply / DM actions.
+ */
+export type RpaSessionPurpose = 'salesnav_read' | 'rpa_linkedin_action';
+export const RPA_SESSION_PURPOSES: ReadonlySet<RpaSessionPurpose> = new Set<RpaSessionPurpose>(['salesnav_read', 'rpa_linkedin_action']);
+/** Status-only checks (checkRpaSessionRow for "is something connected"): any sealed purpose. Never restores state. */
+export const RPA_SESSION_ANY_PURPOSE = 'any' as const;
+
+/**
+ * Identity of one stored session. Every read and write takes all three; the row is keyed by them.
+ * `purpose` is not part of the row key: it is sealed in the envelope plaintext and must match EXACTLY on restore
+ * (absent = an unscoped legacy session, restorable only by an unscoped caller; every production caller names one).
+ */
 export type RpaSessionKey = {
   organizationId: string;
   platform: string;
   providerAccountId: string;
+  purpose?: RpaSessionPurpose | typeof RPA_SESSION_ANY_PURPOSE;
 };
 
 /** Who caused a lifecycle change (audited; never a secret). */
@@ -97,7 +114,9 @@ export type RpaSessionReauthReason =
   | 'login_wall'
   | 'account_unspecified'
   /** Workstream B: the restored session is logged in as a DIFFERENT account than the one it is bound to. */
-  | 'account_mismatch';
+  | 'account_mismatch'
+  /** C1: the sealed purpose is not the purpose the caller restores for (never wiped: the session may be valid). */
+  | 'purpose_mismatch';
 
 export type RpaSessionRowStatus =
   | { status: 'connected' }
@@ -152,7 +171,16 @@ export function normaliseRpaSessionKey(key: RpaSessionKey): RpaSessionKey {
   if (!organizationId || !platform || !providerAccountId || providerAccountId.length > MAX_ACCOUNT_ID_LENGTH) {
     throw new Error('RPA_SESSION_KEY_INVALID');
   }
-  return { organizationId, platform, providerAccountId };
+  const purpose = key?.purpose;
+  if (purpose === undefined) return { organizationId, platform, providerAccountId };
+  if (purpose !== RPA_SESSION_ANY_PURPOSE && !RPA_SESSION_PURPOSES.has(purpose)) throw new Error('RPA_SESSION_KEY_INVALID');
+  return { organizationId, platform, providerAccountId, purpose };
+}
+
+/** The purpose sealed for a key: null = unscoped. 'any' can never be sealed. */
+function sealedPurposeOf(k: RpaSessionKey): RpaSessionPurpose | null {
+  if (k.purpose === RPA_SESSION_ANY_PURPOSE) throw new Error('RPA_SESSION_PURPOSE_INVALID');
+  return k.purpose ?? null;
 }
 
 /** Directory of the legacy plaintext copies this module used to write. */
@@ -204,6 +232,7 @@ export function sealRpaSession(
   ring?: EncryptionKeyRing,
 ): SealedRpaSession {
   const k = normaliseRpaSessionKey(key);
+  const purpose = sealedPurposeOf(k);
   if (!state || typeof state !== 'object' || Array.isArray(state)) throw new Error('RPA_SESSION_STATE_INVALID');
   let ciphertext: string;
   let keyId: string;
@@ -214,6 +243,8 @@ export function sealRpaSession(
         organization_id: k.organizationId,
         platform: k.platform,
         provider_account_id: k.providerAccountId,
+        // C1: only a scoped seal carries the field (an unscoped seal stays byte-compatible with the legacy shape)
+        ...(purpose ? { purpose } : {}),
         state,
       }),
       r,
@@ -232,7 +263,7 @@ export function sealRpaSession(
 }
 
 type OpenResult =
-  | { ok: true; state: PlaywrightStorageState; keyId: string }
+  | { ok: true; state: PlaywrightStorageState; keyId: string; purpose: RpaSessionPurpose | null }
   | { ok: false; reason: RpaSessionReauthReason };
 
 /**
@@ -249,7 +280,7 @@ function openRpaSessionDetailed(
   if (structural) return { ok: false, reason: structural };
   let k: RpaSessionKey;
   try { k = normaliseRpaSessionKey(key); } catch { return { ok: false, reason: 'account_unspecified' }; }
-  let parsed: { organization_id?: unknown; platform?: unknown; provider_account_id?: unknown; state?: unknown };
+  let parsed: { organization_id?: unknown; platform?: unknown; provider_account_id?: unknown; purpose?: unknown; state?: unknown };
   let keyId: string;
   try {
     const opened = decryptWithKeyRingDetailed((envelope as SessionEnvelope).ciphertext);
@@ -265,10 +296,16 @@ function openRpaSessionDetailed(
   ) {
     return { ok: false, reason: 'binding_mismatch' };
   }
+  // C1: the sealed purpose must be EXACTLY the caller's (absent on both sides = unscoped). 'any' is status-only.
+  if (k.purpose !== RPA_SESSION_ANY_PURPOSE) {
+    const sealed = parsed?.purpose === undefined ? null : parsed.purpose;
+    if (sealed !== (k.purpose ?? null)) return { ok: false, reason: 'purpose_mismatch' };
+  }
   if (expectedKeyId !== undefined && expectedKeyId !== keyId) return { ok: false, reason: 'key_id_mismatch' };
   const state = parsed.state as PlaywrightStorageState | null | undefined;
   if (!state || typeof state !== 'object' || Array.isArray(state)) return { ok: false, reason: 'undecryptable' };
-  return { ok: true, state, keyId };
+  const sealedPurpose = parsed?.purpose === 'salesnav_read' || parsed?.purpose === 'rpa_linkedin_action' ? parsed.purpose : null;
+  return { ok: true, state, keyId, purpose: sealedPurpose };
 }
 
 const REFUSAL_CODE: Record<RpaSessionReauthReason, string> = {
@@ -282,6 +319,7 @@ const REFUSAL_CODE: Record<RpaSessionReauthReason, string> = {
   login_wall: 'RPA_SESSION_LOGIN_WALL',
   account_unspecified: 'RPA_SESSION_ACCOUNT_UNSPECIFIED',
   account_mismatch: 'RPA_SESSION_ACCOUNT_MISMATCH',
+  purpose_mismatch: 'RPA_SESSION_PURPOSE_MISMATCH',
 };
 
 export function rpaSessionRefusalCode(reason: RpaSessionReauthReason): string {
@@ -298,6 +336,20 @@ export function openRpaSession(envelope: unknown, key: RpaSessionKey): Playwrigh
     return null;
   }
   return r.state;
+}
+
+/**
+ * Disconnect support: the purpose SEALED in a stored envelope for `key` (org / platform / account must match), without
+ * returning any state. 'unscoped' = a legacy seal without a purpose; 'not_envelope' = a marker / plaintext (nothing to
+ * destroy, purpose unknowable); 'unreadable' = does not open under the ring or is bound elsewhere. Never logs.
+ */
+export function storedEnvelopePurpose(
+  envelope: unknown, key: RpaSessionKey,
+): RpaSessionPurpose | 'unscoped' | 'not_envelope' | 'unreadable' {
+  if (!isEncryptedSessionEnvelope(envelope)) return 'not_envelope';
+  const r = openRpaSessionDetailed(envelope, { ...key, purpose: RPA_SESSION_ANY_PURPOSE });
+  if (r.ok === false) return 'unreadable';
+  return r.purpose ?? 'unscoped';
 }
 
 /** Row shape the classifier needs. Only format/alg/ciphertext of storage_state are read. */
@@ -374,6 +426,8 @@ export type RpaSessionRestore =
 export async function restoreRpaSession(key: RpaSessionKey, nowMs: number = Date.now()): Promise<RpaSessionRestore> {
   let k: RpaSessionKey;
   try { k = normaliseRpaSessionKey(key); } catch { return { ok: false, reason: 'account_unspecified' }; }
+  // C1: a restore hands out session material, so it must name ONE purpose ('any' is for status checks only)
+  if (k.purpose === RPA_SESSION_ANY_PURPOSE) return { ok: false, reason: 'purpose_mismatch' };
   try {
     const { data, error } = await ownedDbTable('rpa_sessions')
       .select(ROW_COLUMNS)
@@ -469,6 +523,7 @@ export async function saveRpaSession(
       platform: k.platform,
       provider_account_id: k.providerAccountId,
       encryption_key_id: keyId,
+      purpose: k.purpose ?? null,
       cookie_count: Array.isArray(state.cookies) ? state.cookies.length : 0,
       origin_count: Array.isArray(state.origins) ? state.origins.length : 0,
     },

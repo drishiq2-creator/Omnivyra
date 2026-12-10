@@ -97,12 +97,12 @@ describe('W1 availability: the extension engine is decided by D\'s eligibilityFo
     expect(extEligibility).toHaveBeenCalledWith({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' }, expect.anything());   // P0-5
   });
 
-  it('D ineligible (a D-only reason) -> its reason in the detail; Playwright answers rpa_login_disabled (owner #17)', async () => {
+  it('D ineligible (a D-only reason) -> its reason in the detail; Playwright answers its next refusal (C11: the login block no longer answers first)', async () => {
     extEligibility.mockResolvedValue({ eligible: false, reason: 'token_expiring', sessions: 1 });
     const w = await world();
     const r = await submit(w.deps);
     expect(r).toMatchObject({ outcome: 'customer_intervention_required' });
-    expect((r as { detail: string }).detail).toBe('extension:token_expiring,playwright:rpa_login_disabled');
+    expect((r as { detail: string }).detail).toBe('extension:token_expiring,playwright:worker_unreadable');
   });
 });
 
@@ -119,8 +119,10 @@ describe('W1 availability: the Playwright engine is D\'s composition of A\'s wor
       .toEqual({ eligible: false, reason: 'worker_unavailable' });
     expect(await read({ worker: { available: async () => 'unreadable' }, sessions: sessionsOk, rpaLoginDisabled: false }))
       .toEqual({ eligible: false, reason: 'worker_unreadable' });
-    expect(await read({ worker: { available: async () => true }, sessions: sessionsOk }))
+    expect(await read({ worker: { available: async () => true }, sessions: sessionsOk, rpaLoginDisabled: true }))
       .toEqual({ eligible: false, reason: 'rpa_login_disabled' });
+    // C11: the production default no longer blocks a server-sign-in session
+    expect(await read({ worker: { available: async () => true }, sessions: sessionsOk })).toEqual({ eligible: true });
   });
   it('an unreadable heartbeat store never decides Playwright (it reads no extension heartbeat)', async () => {
     const broken = rowsTable([], { fail: true });

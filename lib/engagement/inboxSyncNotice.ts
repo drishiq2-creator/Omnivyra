@@ -37,7 +37,11 @@ export function linkedInConnectionFromList(
 export type OfficialApiCheckState =
   | { status: 'not_run' }
   | { status: 'running' }
-  | { status: 'done'; processedPosts: number; ingestedComments: number; failedPosts: number }
+  | {
+      status: 'done'; processedPosts: number; ingestedComments: number; failedPosts: number;
+      /** The sync result's posts[0].published_at over the same window: null = nothing published; undefined = not known. */
+      latestPublishedAt?: string | null;
+    }
   | { status: 'failed'; message: string }
   /** Lost response, network drop or a 5xx partway: the server may have stored comments. */
   | { status: 'unknown' };
@@ -56,6 +60,32 @@ export class LinkedInSyncError extends Error {
     this.outcome = outcome;
     this.status = status;
   }
+}
+
+/**
+ * The outcome of one official-API check, from what syncNow answered. ONE classification for every caller (the inbox
+ * notice and the LinkedIn settings page): null = nothing was sent (LinkedIn not enabled / no company) -> failed;
+ * a 4xx refusal before any work -> failed; anything else thrown (lost response, 5xx partway, timeout) -> unknown,
+ * because comments may already be stored.
+ */
+export function officialCheckOutcomeFromResult(result: {
+  processedPosts: number; ingestedComments: number; failedPosts: number; latestPublishedAt?: string | null;
+} | null): OfficialApiCheckState {
+  if (!result) return { status: 'failed', message: 'The LinkedIn check did not run.' };
+  return {
+    status: 'done',
+    processedPosts: result.processedPosts,
+    ingestedComments: result.ingestedComments,
+    failedPosts: result.failedPosts,
+    // C6: tells "nothing published" from "published, none checkable"; a response without the field = not known
+    latestPublishedAt: result.latestPublishedAt,
+  };
+}
+
+export function officialCheckOutcomeFromError(error: unknown): OfficialApiCheckState {
+  return error instanceof LinkedInSyncError && error.outcome === 'refused'
+    ? { status: 'failed', message: error.message }
+    : { status: 'unknown' };
 }
 
 // Bounds of syncLinkedInEngagement (backend/services/linkedinEngagementWorkspaceService.ts: SYNC_LOOKBACK_DAYS,
@@ -91,11 +121,17 @@ function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-function officialApiText(connection: LinkedInConnectionState, check: OfficialApiCheckState): string {
-  if (connection === 'loading') return 'Waiting for the LinkedIn connection status.';
-  if (connection === 'not_connected') return 'Not available: no LinkedIn account is connected.';
-  if (connection === 'unknown') return 'Unknown: the LinkedIn connection could not be read.';
+/**
+ * Engagement redesign C6 (map 1j, owner defect): the outcome of the official-API comment check, always named.
+ *   (a) nothing published in the window; (b) published, but none checkable (no LinkedIn post id / linked account);
+ *   (c) N checked, M stored, K unreadable; (d) failed / unknown / running. null = not run.
+ * `publishedPosts` is the overview's count (optional): it names the number in (b) and decides when the sync result
+ * does not carry latestPublishedAt. With neither, no reason is invented.
+ */
+export function officialCheckResultText(check: OfficialApiCheckState, publishedPosts?: number | null): string | null {
   switch (check.status) {
+    case 'not_run':
+      return null;
     case 'running':
       return 'Checking comments on your published LinkedIn posts…';
     case 'failed':
@@ -104,7 +140,21 @@ function officialApiText(connection: LinkedInConnectionState, check: OfficialApi
       return OFFICIAL_CHECK_UNKNOWN_TEXT;
     case 'done': {
       if (check.processedPosts === 0) {
-        return `Last check: no LinkedIn posts published through Omnivyra in the last ${OFFICIAL_CHECK_LOOKBACK_DAYS} days.`;
+        const count = typeof publishedPosts === 'number' && Number.isFinite(publishedPosts) ? publishedPosts : null;
+        const published = check.latestPublishedAt === null ? false
+          : typeof check.latestPublishedAt === 'string' ? true
+          : count === null ? null : count > 0;
+        if (published === false) {
+          return `No LinkedIn posts published from Omnivyra in the last ${OFFICIAL_CHECK_LOOKBACK_DAYS} days, so there are no comments to check.`;
+        }
+        if (published === true) {
+          const head = count && count > 0
+            ? `${plural(count, 'LinkedIn post', 'LinkedIn posts')} published`
+            : 'Posts were published';
+          return `${head} from Omnivyra in the last ${OFFICIAL_CHECK_LOOKBACK_DAYS} days, but none can be checked `
+            + '(missing LinkedIn post id or account).';
+        }
+        return 'No LinkedIn posts were checked.';
       }
       const parts = [
         `${plural(check.processedPosts, 'post', 'posts')} checked`,
@@ -113,8 +163,29 @@ function officialApiText(connection: LinkedInConnectionState, check: OfficialApi
       if (check.failedPosts > 0) {
         parts.push(`${plural(check.failedPosts, 'post', 'posts')} could not be read`);
       }
-      return `Last check: ${parts.join(', ')}.`;
+      return `${parts.join(', ')}.`;
     }
+    default:
+      return null;
+  }
+}
+
+/** "No ..." -> "no ...", "Posts ..." -> "posts ..."; a leading digit is kept. */
+function lowerFirst(text: string): string {
+  return /^[A-Z][a-z]/.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
+}
+
+function officialApiText(connection: LinkedInConnectionState, check: OfficialApiCheckState): string {
+  if (connection === 'loading') return 'Waiting for the LinkedIn connection status.';
+  if (connection === 'not_connected') return 'Not available: no LinkedIn account is connected.';
+  if (connection === 'unknown') return 'Unknown: the LinkedIn connection could not be read.';
+  switch (check.status) {
+    case 'running':
+    case 'failed':
+    case 'unknown':
+      return officialCheckResultText(check) ?? '';
+    case 'done':
+      return `Last check: ${lowerFirst(officialCheckResultText(check) ?? '')}`;
     default:
       return `When you run a check, Omnivyra reads comments from the official LinkedIn API for up to ${OFFICIAL_CHECK_MAX_POSTS} posts `
         + `published through Omnivyra in the last ${OFFICIAL_CHECK_LOOKBACK_DAYS} days. It does not run continuously, and `

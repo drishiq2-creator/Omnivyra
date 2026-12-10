@@ -3,7 +3,7 @@ import { NextApiRequest, NextApiResponse } from 'next';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { supabase } from '../../../backend/db/supabaseClient';
 import { getPlatformsWithTokensForOrg } from '../../../backend/services/platformTokenService';
-import { getPublicListeningPlatforms } from '../../../backend/services/postDiscoveryConnectors';
+import { getPublicListeningPlatforms, isListeningPlatformImplemented } from '../../../backend/services/postDiscoveryConnectors';
 import { getCanonicalProfile as getProfile } from '@/backend/services/context/canonicalProfileAdapter';
 
 type ExternalApiRow = {
@@ -24,7 +24,9 @@ type AssignmentRow = {
 type ListeningPlatform = {
   id: string;
   label: string;
-  availability: 'connected' | 'public';
+  /** PL-212 NB-3: 'connected_not_listenable' = an account is connected, but lead listening has no implemented
+   *  connector for it (a lead job there would be refused). Never offered as a listening source. */
+  availability: 'connected' | 'public' | 'connected_not_listenable';
   recommended?: boolean;
   recommendation_reason?: string | null;
 };
@@ -308,6 +310,7 @@ function buildIntegrationReadinessSummary(
 ): IntegrationReadinessSummary {
   const connectedCount = platforms.filter((platform) => platform.availability === 'connected').length;
   const publicCount = platforms.filter((platform) => platform.availability === 'public').length;
+  const notListenableCount = platforms.filter((platform) => platform.availability === 'connected_not_listenable').length;
 
   const highlights: string[] = [];
   if (connectedCount > 0) {
@@ -315,6 +318,9 @@ function buildIntegrationReadinessSummary(
   }
   if (publicCount > 0) {
     highlights.push(`${publicCount} public listening source${publicCount === 1 ? '' : 's'} ready`);
+  }
+  if (notListenableCount > 0) {
+    highlights.push(`${notListenableCount} connected account${notListenableCount === 1 ? '' : 's'} not available for lead listening`);
   }
   if (communityCount > 0) {
     highlights.push(`${communityCount} communit${communityCount === 1 ? 'y' : 'ies'} assigned`);
@@ -326,7 +332,10 @@ function buildIntegrationReadinessSummary(
   if (connectedCount > 0 && (communityCount > 0 || externalApiCount > 0)) {
     return {
       headline: 'Integration setup is in a strong place',
-      body: 'You already have a mix of connected sources and added signal coverage, so Active Leads can scan beyond a basic public listening pass without creating clutter here.',
+      // PL-212 N-2: only mention public listening when a public source actually exists.
+      body: publicCount > 0
+        ? 'You already have a mix of connected sources and added signal coverage, so Active Leads can scan beyond a basic public listening pass without creating clutter here.'
+        : 'You already have a mix of connected sources and added signal coverage, so Active Leads can scan these sources without creating clutter here.',
       status: 'strong',
       highlights,
     };
@@ -341,9 +350,12 @@ function buildIntegrationReadinessSummary(
     };
   }
 
+  // PL-212 NB-c: with no connected-and-listenable and no public listening source, the old copy ("can still rely on
+  // public listening paths") was false. Say what is true.
   return {
-    headline: 'Integration setup is still limited',
-    body: 'Active Leads can still rely on public listening paths, but lead quality will stay shallow until more business-relevant sources are connected or assigned.',
+    headline: 'No listening source is available yet',
+    // (No "promote from the inbox" here: that action is not built yet — WP-PROMOTE adds the sentence when it ships.)
+    body: 'Active Leads cannot scan social conversations right now: lead listening is not yet available for any connected or public platform. You can still add leads through imports.',
     status: 'limited',
     highlights,
   };
@@ -436,6 +448,18 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     for (const platform of connectedPlatforms) {
       const normalized = String(platform ?? '').trim().toLowerCase();
       if (!normalized) continue;
+      // PL-212 NB-3: a connected account is a listening source only if its connector is implemented
+      // (consistent with getPublicListeningPlatforms() and the 422 refusal in /api/leads/job/create).
+      if (!isListeningPlatformImplemented(normalized)) {
+        platformMap.set(normalized, {
+          id: normalized,
+          label: getPlatformLabel(normalized),
+          availability: 'connected_not_listenable',
+          recommended: false,
+          recommendation_reason: null,
+        });
+        continue;
+      }
       const recommendation = getPlatformRecommendation(normalized, profileText);
       platformMap.set(normalized, {
         id: normalized,
@@ -464,7 +488,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         return left.recommended ? -1 : 1;
       }
       if (left.availability !== right.availability) {
-        return left.availability === 'connected' ? -1 : 1;
+        const rank = (a: string) => (a === 'connected' ? 0 : a === 'public' ? 1 : 2); // not-listenable last
+        return rank(left.availability) - rank(right.availability);
       }
       return left.label.localeCompare(right.label);
     });

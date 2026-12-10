@@ -58,7 +58,7 @@ describe('Prospects header -> Sales Navigator page', () => {
       if (value === undefined) delete process.env.NEXT_PUBLIC_SALESNAV_UI_ENABLED;
       else process.env.NEXT_PUBLIC_SALESNAV_UI_ENABLED = value;
       renderPage();
-      await waitFor(() => expect(screen.getByText('No prospects yet')).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByText('No targets yet')).toBeInTheDocument());
       expect(screen.queryByTestId('prospects-salesnav-link')).toBeNull();
       expect(document.querySelector('a[href="/prospects/salesnav"]')).toBeNull();
     },

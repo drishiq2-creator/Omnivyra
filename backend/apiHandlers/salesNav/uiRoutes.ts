@@ -197,6 +197,7 @@ export function legacyStartAnswer(result: ControlPlaneSubmitResult, url: unknown
       return { status: 403, body: { error: 'GATE_CLOSED', reason: reasons.length && reasons.every((r) => r === 'legal_not_cleared') ? 'legal_not_cleared' : 'gate_closed' } };
     }
     if (result.reason.startsWith('url_')) return { status: 422, body: { error: 'URL_REFUSED', refused: result.reason.slice(4) } };
+    if (result.reason === 'member_cooldown') return { status: 429, body: { error: 'MEMBER_COOLING_DOWN', until: result.until ?? null, retryable: false } };
     const [status, error] = LEGACY_REFUSAL[result.reason] ?? [503, 'SUBMIT_FAILED'];
     return { status, body: { error } };
   }
@@ -294,6 +295,10 @@ export async function resumeRunHandler(req: NextApiRequest, res: NextApiResponse
   if (out.reason === 'entitlement_unavailable') return res.status(503).json({ error: 'ENTITLEMENT_UNAVAILABLE' });
   if (out.reason === 'entitlement_quota_exceeded') return res.status(403).json({ error: 'PLAN_LIMIT_EXCEEDED' });
   if (out.reason === 'gate_closed') return res.status(403).json({ error: 'GATE_CLOSED', reason: (out as { gate?: string }).gate ?? 'gate_closed' });
+  // G-FLOW B-1 / N-1: a dedicated status with the end time, never "try again"
+  if (out.reason === 'member_cooldown') {
+    return res.status(429).json({ error: 'MEMBER_COOLING_DOWN', until: (out as { until?: string }).until ?? null, cause: (out as { cause?: string }).cause ?? null, retryable: false });
+  }
   return res.status(409).json({ error: 'RUN_NOT_RESUMABLE', reason: out.reason });
 }
 
@@ -308,6 +313,8 @@ export async function cancelRunCore(
   const r = await closeSalesNavRun({ organizationId: org, initiatedBy: userId }, { runId, status: 'cancelled', code: 'user_cancelled' }, store);
   if (r === 'ok') return res.status(200).json({ cancelled: true });
   if (r === 'unreadable') return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  // G-FLOW D2: the member's cool-down could not be recorded durably - the cancel would erase it; refused, nothing changed
+  if (r === 'signal_unrecorded') return res.status(503).json({ error: 'COOLDOWN_SIGNAL_UNRECORDED' });
   return res.status(409).json({ error: 'RUN_NOT_OPEN' });
 }
 

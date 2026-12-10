@@ -1,20 +1,8 @@
-import type { RawPost, SearchPostsParams } from './types';
+import { notImplementedListeningConnector } from './types';
 
-export async function searchPosts(params: SearchPostsParams): Promise<RawPost[]> {
-  const { region, keywords } = params;
-  const k = keywords.length ? keywords[0] : 'brand';
-  const posted_at = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
-  return [
-    {
-      platform: 'instagram',
-      raw_text: `Public post about ${k} in ${region}. Interested in solutions.`,
-      snippet: `Interested in ${k}...`,
-      source_url: `https://instagram.com/p/mock-${region}-1`,
-      author_handle: 'user_' + region.toLowerCase(),
-      region,
-      language: 'en',
-      posted_at,
-    },
-  ];
-}
-
+/**
+ * instagram lead listening: NOT IMPLEMENTED. This file used to return a fixed fabricated post for every search
+ * (PL-212). It now refuses with LISTENING_CONNECTOR_NOT_IMPLEMENTED (see types.ts) until a real, authorised
+ * instagram source is built and reviewed.
+ */
+export const searchPosts = notImplementedListeningConnector('instagram');

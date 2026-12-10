@@ -4,7 +4,6 @@ export { ThreadView } from './ThreadView';
 export { ReplyComposer } from './ReplyComposer';
 export { AISuggestionPanel } from './AISuggestionPanel';
 export { InboxDashboard } from './InboxDashboard';
-export { PlatformTabs } from './PlatformTabs';
 export { OpportunityRadar } from './OpportunityRadar';
 export { AIEngagementAssistant } from './AIEngagementAssistant';
 export { ConversationMonitorHeader } from './ConversationMonitorHeader';

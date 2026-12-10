@@ -30,7 +30,7 @@
 import type { ExtensionMembershipDecision } from '../extensionMembershipService';
 import { activeExtensionBinding, type ExtensionMemberBindingPort } from '../salesNav/memberBinding';
 import type { SalesNavStoreDeps } from '../salesNav/store';
-import { RPA_LOGIN_DISABLED } from '../rpaWorker/rpaLoginBlock';
+import { SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED } from '../rpaWorker/rpaLoginBlock';
 import { rpaTenantSessionEligibility } from '../rpaWorker/tenantSessionEligibility';
 import { ownedDbTable } from '../../db/writeOwner';
 import { readHeartbeatRows, type HeartbeatRow } from './heartbeatRows';
@@ -285,7 +285,7 @@ async function rpaAvailability(
   try { avail = await (deps.worker ?? WORKER_AVAILABILITY_NOT_WIRED).available({ organizationId: input.organizationId, provider: 'linkedin_sales_navigator' }); } catch { avail = 'unreadable'; }
   const connectivity: Connectivity = avail === true ? 'online' : avail === 'unreadable' ? 'unreadable' : 'offline';
   const capability = { product: (avail === true ? 'salesnav' : 'unknown') as 'salesnav' | 'unknown', version: null };
-  const loginDisabled = deps.rpaLoginDisabled ?? RPA_LOGIN_DISABLED;
+  const loginDisabled = deps.rpaLoginDisabled ?? SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED;
   let identity: EngineAvailability['providerIdentity'] = { memberId: null, matches: false };
   let sessionReason: string | null = null;
   if (!loginDisabled) {
