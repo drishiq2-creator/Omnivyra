@@ -4,6 +4,7 @@ import {
   startRemoteLogin, type RemoteLoginHandle, type RemoteLoginHooks, type RemoteLoginRegistry, type StartRemoteLoginInput,
 } from '../services/browserSecurity/remoteLoginSession';
 import { consumeRemoteLoginToken, type RemoteLoginTokenPayload } from '../services/rpaWorker/rpaAuthTokens';
+import { getTrustedClientIp } from '../../lib/security/clientIp';
 
 /**
  * C6 option A1 (SALESNAV-PLAYWRIGHT-READINESS 6; threat model: docs/automation-control-plane/REMOTE-LOGIN-THREAT-MODEL.md):
@@ -80,14 +81,16 @@ export function tokenFromProtocols(header: unknown): string | null {
   return /^[A-Za-z0-9_-]{16,2048}\.[A-Za-z0-9_-]{16,128}$/.test(parts[1]) ? parts[1] : null;
 }
 
-/** The client address for the per-IP limits. Behind Railway's proxy only when explicitly trusted (UNVERIFIED header). */
+/**
+ * The client address for the per-IP limits, through the shared resolver (lib/security/clientIp, SEC91-W2E). Behind
+ * Railway's proxy only when explicitly trusted (UNVERIFIED header): SALESNAV_REMOTE_LOGIN_TRUST_PROXY exactly 'true'
+ * trusts ONE hop (the last X-Forwarded-For entry, the one the proxy appended); otherwise the socket peer. The worker's
+ * own switch is the only trust source (VERCEL / TRUSTED_PROXY_HOPS are ignored here). A last hop that is not an IP
+ * falls back to the socket peer.
+ */
 export function clientAddress(req: http.IncomingMessage, env: Env = process.env): string {
-  if (env[REMOTE_LOGIN_TRUST_PROXY_ENV] === 'true') {
-    const xff = req.headers['x-forwarded-for'];
-    const list = (Array.isArray(xff) ? xff.join(',') : String(xff ?? '')).split(',').map((s) => s.trim()).filter(Boolean);
-    if (list.length) return list[list.length - 1];           // the hop the trusted proxy appended
-  }
-  return String(req.socket?.remoteAddress ?? 'unknown');
+  const trusted = env[REMOTE_LOGIN_TRUST_PROXY_ENV] === 'true';
+  return getTrustedClientIp(req, { trustedProxyHops: trusted ? 1 : 0 });
 }
 
 function refuseUpgrade(socket: Duplex, status: number, text: string): void {
