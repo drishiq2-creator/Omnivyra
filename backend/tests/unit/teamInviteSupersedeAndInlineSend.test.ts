@@ -29,6 +29,12 @@ let mockFailInvitationInsert = false;
 let mockInvokeMode: 'ok' | 'error' | 'throw' = 'ok';
 let mockFinalizeFails = false;
 let mockSeq = 0;
+/** #513 CI shape C (2026-12-10): how the NB-1 restore (an invitations update setting revoked_at = null) fails. */
+let mockRestoreFault: null | 'error' | 'throw' | 'unique' | 'status204' = null;
+/** Runs just before the restore applies (simulates another request accepting / replacing the invitation). */
+let mockBeforeRestore: (() => void) | null = null;
+/** Runs once just after an idempotency-key lookup on invitations (simulates a concurrent same-key request). */
+let mockAfterKeyLookup: (() => void) | null = null;
 
 function mockMatch(r: Row, filters: Array<[string, unknown[]]>): boolean {
   return filters.every(([m, a]) => {
@@ -58,6 +64,18 @@ function mockBuilder(table: string) {
   b.then = (res: (v: Res) => unknown, rej: (e: unknown) => unknown) => {
     const rows = (mockTables[table] ??= []);
     let out: Res;
+    const isRestore = table === 'invitations' && op === 'update' && (payload as Row | null)?.revoked_at === null;
+    if (isRestore && mockBeforeRestore) { const f = mockBeforeRestore; mockBeforeRestore = null; f(); }
+    if (isRestore && mockRestoreFault) {
+      const fault = mockRestoreFault;
+      mockRestoreFault = null;
+      if (fault === 'throw') return Promise.reject(new Error('synthetic socket hang up (restore answer lost)')).then(res, rej);
+      if (fault === 'unique') {
+        return Promise.resolve({ data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "invitations_active_unique"' }, status: 409 } as Res).then(res, rej);
+      }
+      if (fault === 'status204') return Promise.resolve({ data: null, error: null, status: 204 } as Res).then(res, rej);
+      return Promise.resolve({ data: null, error: { code: '08006', message: 'synthetic connection failure' }, status: 503 } as Res).then(res, rej);
+    }
     if (table === 'invitations' && op === 'select' && mockFailInvitationRead) {
       out = { data: null, error: { message: 'synthetic read failure' }, status: 500 };
     } else if (op === 'insert' && table === 'invitations' && mockFailInvitationInsert) {
@@ -70,8 +88,12 @@ function mockBuilder(table: string) {
         && r.company_id === p.company_id
         && (r.accepted_at ?? null) === null
         && (r.revoked_at ?? null) === null);
+      const keyClash = table === 'invitations' && p.idempotency_key != null
+        && rows.some((r) => r.idempotency_key === p.idempotency_key);
       if (activeClash) {
         out = { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "invitations_active_unique"' }, status: 409 };
+      } else if (keyClash) {
+        out = { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "invitations_idempotency_key"' }, status: 409 };
       } else {
         p.id = p.id ?? `${table}-${++mockSeq}`;
         rows.push(p);
@@ -85,6 +107,9 @@ function mockBuilder(table: string) {
     } else {
       const hit = rows.filter((r) => mockMatch(r, filters)).map((r) => ({ ...r }));
       out = { data: single ? (hit[0] ?? null) : hit, error: null, status: 200 };
+      if (table === 'invitations' && mockAfterKeyLookup && filters.some(([m, a]) => m === 'eq' && a[0] === 'idempotency_key')) {
+        const f = mockAfterKeyLookup; mockAfterKeyLookup = null; f();
+      }
     }
     return Promise.resolve(out).then(res, rej);
   };
@@ -135,6 +160,9 @@ function reset(): void {
   mockFailInvitationInsert = false;
   mockInvokeMode = 'ok';
   mockFinalizeFails = false;
+  mockRestoreFault = null;
+  mockBeforeRestore = null;
+  mockAfterKeyLookup = null;
 }
 
 function seedPendingInvitation(id: string, extra: Row = {}): void {
@@ -351,5 +379,90 @@ describe('4. createInvitation — a failed re-invite restores the invitation it 
       email: EMAIL, companyId: COMPANY, role: 'CONTENT_CREATOR', invitedBy: 'admin-1', supersedeActive: true,
     })).rejects.toBeTruthy();
     expect(mockTables.invitations.find((r) => r.id === 'inv-other-co')?.revoked_at).toBe('2026-01-01T00:00:00.000Z');
+  });
+});
+
+// #513 CI (2026-12-10, check-dropped-supabase-error shape C): the NB-1 restore only console.warned its error, so a
+// failed restore was invisible: the route said "Nothing was sent" while the earlier invitation stayed revoked, and the
+// replay path could answer SUCCESS with a revoked invitation's link. The restore now has a PROVEN outcome, carried on
+// the error (previousInvitation), logged at error level, and a replay succeeds only when that outcome is safe.
+describe('5. the restore outcome is proven and surfaced, never swallowed', () => {
+  const reinvite = (extra: Row = {}) => createInvitation({
+    email: EMAIL, companyId: COMPANY, role: 'CONTENT_CREATOR', invitedBy: 'admin-1', supersedeActive: true, ...extra,
+  });
+  let errorLog: jest.SpyInstance;
+  beforeEach(() => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    errorLog = jest.spyOn(require('../../services/logger').logger, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => errorLog.mockRestore());
+
+  it.each([
+    ['answers an error', 'error'],
+    ['throws (its answer was lost)', 'throw'],
+    ['answers without proving its rows (204)', 'status204'],
+  ] as const)('the restore %s: previousInvitation "unconfirmed" on the error, logged at error level', async (_l, fault) => {
+    seedPendingInvitation('inv-old');
+    mockFailInvitationInsert = true;
+    mockRestoreFault = fault;
+    const err = await reinvite().then(() => null, (e: unknown) => e as Record<string, unknown>);
+    expect(err).not.toBeNull();
+    expect(err!.previousInvitation).toBe('unconfirmed');
+    expect(errorLog).toHaveBeenCalledWith('invitation_restore_not_proven', expect.objectContaining({ outcome: 'unconfirmed', ids: ['inv-old'] }));
+  });
+
+  it('the restore collides with a newer live invitation (23505): "not_restored_newer_exists", the newer one stands', async () => {
+    seedPendingInvitation('inv-old');
+    mockFailInvitationInsert = true;
+    mockRestoreFault = 'unique';
+    const err = await reinvite().then(() => null, (e: unknown) => e as Record<string, unknown>);
+    expect(err!.previousInvitation).toBe('not_restored_newer_exists');
+  });
+
+  it('the revoked invitation was accepted meanwhile (0 rows restored): "not_restored_newer_exists", nothing revived', async () => {
+    seedPendingInvitation('inv-old');
+    mockFailInvitationInsert = true;
+    mockBeforeRestore = () => { Object.assign(mockTables.invitations.find((r) => r.id === 'inv-old')!, { accepted_at: '2026-12-10T00:00:00.000Z' }); };
+    const err = await reinvite().then(() => null, (e: unknown) => e as Record<string, unknown>);
+    expect(err!.previousInvitation).toBe('not_restored_newer_exists');
+    expect(mockTables.invitations.find((r) => r.id === 'inv-old')?.revoked_at).toBeTruthy();
+  });
+
+  it('CONTROL: a restore that worked is "restored" (the old invitation is live) and nothing is logged as an error', async () => {
+    seedPendingInvitation('inv-old');
+    mockFailInvitationInsert = true;
+    const err = await reinvite().then(() => null, (e: unknown) => e as Record<string, unknown>);
+    expect(err!.previousInvitation).toBe('restored');
+    expect(mockTables.invitations.find((r) => r.id === 'inv-old')).toMatchObject({ revoked_at: null });
+    expect(errorLog).not.toHaveBeenCalled();
+  });
+
+  it('CONTROL: nothing was revoked: "none"', async () => {
+    mockFailInvitationInsert = true;
+    const err = await reinvite().then(() => null, (e: unknown) => e as Record<string, unknown>);
+    expect(err!.previousInvitation).toBe('none');
+  });
+
+  // A same-key request created the invitation between this request's key lookup and its supersede, so the supersede
+  // revoked it, the insert hit the key (23505), and the replay would hand back that invitation's link.
+  const sameKeyRace = () => {
+    mockAfterKeyLookup = () => seedPendingInvitation('inv-same-key', { idempotency_key: 'idem-race' });
+  };
+
+  it('REPLAY: the same-key invitation could not be restored: never a success, INVITATION_REPLAY_UNCONFIRMED', async () => {
+    sameKeyRace();
+    mockRestoreFault = 'error';
+    const err = await reinvite({ idempotencyKey: 'idem-race' }).then(() => null, (e: unknown) => e as Record<string, unknown>);
+    expect(err).not.toBeNull();
+    expect(String(err!.message)).toMatch(/^INVITATION_REPLAY_UNCONFIRMED/);
+    expect(err!.previousInvitation).toBe('unconfirmed');
+    expect(mockTables.invitations.find((r) => r.id === 'inv-same-key')?.revoked_at).toBeTruthy(); // the scenario: it IS revoked
+  });
+
+  it('REPLAY CONTROL: the same-key invitation was restored: the replay succeeds with that live invitation', async () => {
+    sameKeyRace();
+    const out = await reinvite({ idempotencyKey: 'idem-race' });
+    expect(out).toMatchObject({ id: 'inv-same-key', replayed: true });
+    expect(mockTables.invitations.find((r) => r.id === 'inv-same-key')).toMatchObject({ revoked_at: null });
   });
 });

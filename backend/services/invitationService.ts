@@ -82,21 +82,55 @@ async function normalizeInvitationState(
 }
 
 /**
+ * What happened to the invitations a failed re-invite had revoked (#513 CI, 2026-12-10):
+ *  - 'none': this call revoked nothing;
+ *  - 'restored': every invitation it revoked is live again (proven by the rows the update returned);
+ *  - 'not_restored_newer_exists': the database refused or matched fewer rows - an invitation created meanwhile is the
+ *    live one (invitations_active_unique), or the revoked one was accepted / revoked again by someone else;
+ *  - 'unconfirmed': the restore errored, threw or did not prove its rows - it may or may not have applied, so the
+ *    earlier invitation may no longer work.
+ */
+export type PreviousInvitationOutcome = 'none' | 'restored' | 'not_restored_newer_exists' | 'unconfirmed';
+/**
  * #513 G NB-1: the new invitation was not created, so the pending ones this call revoked are made live again. Only
  * those ids, only while they still carry THIS call's stamp and are still unaccepted, so nothing revoked or accepted
- * by anyone else is revived. Best effort: a failed restore is logged and the original error still surfaces. A restore
- * that collides with an invitation created meanwhile (invitations_active_unique) is refused by the database, which is
- * correct: that newer invitation is the live one.
+ * by anyone else is revived. A restore that collides with an invitation created meanwhile (invitations_active_unique)
+ * is refused by the database, which is correct: that newer invitation is the live one.
+ * #513 CI: never throws, and the outcome is PROVEN (exact rows), never assumed; anything but 'none' / 'restored' is
+ * logged at error level and surfaced to the caller.
  */
-async function restoreSupersededInvitations(companyId: string, revoked: { revokedAt: string; revokedIds: string[] }): Promise<void> {
-  if (revoked.revokedIds.length === 0) return;
-  const { error } = await ownedDbTable('invitations')
-    .update({ revoked_at: null })
-    .in('id', revoked.revokedIds)
-    .eq('company_id', companyId)
-    .eq('revoked_at', revoked.revokedAt)
-    .is('accepted_at', null);
-  if (error) console.warn('[invitationService] superseded invitation restore failed', { code: (error as any).code ?? null });
+async function restoreSupersededInvitations(
+  companyId: string,
+  revoked: { revokedAt: string; revokedIds: string[] },
+): Promise<PreviousInvitationOutcome> {
+  if (revoked.revokedIds.length === 0) return 'none';
+  let outcome: PreviousInvitationOutcome;
+  let dbCode: string | null = null;
+  try {
+    const answer = await ownedDbTable('invitations')
+      .update({ revoked_at: null })
+      .in('id', revoked.revokedIds)
+      .eq('company_id', companyId)
+      .eq('revoked_at', revoked.revokedAt)
+      .is('accepted_at', null)
+      .select('id') as { data: unknown; error: { code?: string } | null; status?: number };
+    dbCode = answer.error?.code ?? null;
+    if (answer.error) {
+      // 23505 rolls the whole statement back: proven not applied, and a newer live invitation exists.
+      outcome = answer.error.code === '23505' ? 'not_restored_newer_exists' : 'unconfirmed';
+    } else if (answer.status !== 200 || !Array.isArray(answer.data)) {
+      outcome = 'unconfirmed';
+    } else {
+      const back = new Set((answer.data as Array<{ id?: unknown }>).map((r) => r?.id));
+      outcome = revoked.revokedIds.every((id) => back.has(id)) ? 'restored' : 'not_restored_newer_exists';
+    }
+  } catch {
+    outcome = 'unconfirmed';
+  }
+  if (outcome !== 'restored') {
+    logger.error('invitation_restore_not_proven', { outcome, ids: revoked.revokedIds, companyId, code: dbCode });
+  }
+  return outcome;
 }
 
 async function findExistingByIdempotencyKey(idempotencyKey: string): Promise<{ id: string; expires_at: string } | null> {
@@ -164,10 +198,15 @@ export async function createInvitation(input: {
   if (error || !data?.id) {
     // #513 G NB-1: no new invitation was created, so the ones this call revoked go live again (also on the replay
     // path below: a replayed re-invite must not leave its own original invitation revoked).
-    await restoreSupersededInvitations(input.companyId, superseded);
+    const previousInvitation = await restoreSupersededInvitations(input.companyId, superseded);
     if (error?.code === '23505' && effectiveIdempotencyKey) {
       const existing = await findExistingByIdempotencyKey(effectiveIdempotencyKey);
       if (existing) {
+        // #513 CI: this request's supersede may have revoked that very invitation. The replay is a success only when
+        // nothing was revoked or everything was proven restored; never a success with a possibly revoked link.
+        if (previousInvitation !== 'none' && previousInvitation !== 'restored') {
+          throw Object.assign(new Error('INVITATION_REPLAY_UNCONFIRMED'), { previousInvitation });
+        }
         return {
           id: existing.id,
           rawToken,
@@ -180,8 +219,13 @@ export async function createInvitation(input: {
     // The Postgres code is kept on the error so a route can answer a 23505
     // (a concurrent invitation won invitations_active_unique) without echoing
     // the raw constraint text. The message is unchanged for existing callers.
-    const createError = new Error(error?.message || 'INVITATION_CREATE_FAILED') as Error & { code?: string };
+    const createError = new Error(error?.message || 'INVITATION_CREATE_FAILED') as Error & {
+      code?: string;
+      previousInvitation?: PreviousInvitationOutcome;
+    };
     if (error?.code) createError.code = error.code;
+    // #513 CI: the caller's answer says what happened to the earlier invitation, never implies it is still valid.
+    createError.previousInvitation = previousInvitation;
     throw createError;
   }
 

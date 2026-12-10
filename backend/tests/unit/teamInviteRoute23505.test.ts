@@ -186,3 +186,46 @@ it('a failure with no recognisable code answers the generic FAILED_TO_INVITE_USE
   expect(res.body.code).toBe('FAILED_TO_INVITE_USER');
   expect(JSON.stringify(res.body)).not.toContain('socket hang up');
 });
+
+// #513 CI (2026-12-10): the earlier invitation's fate after a failed re-invite is part of the answer and the audit.
+describe('the earlier invitation (previousInvitation) is never left implied', () => {
+  const failWith = (message: string, previousInvitation: string, extra: Record<string, unknown> = {}) =>
+    mockCreateAndSend.mockRejectedValue(Object.assign(new Error(message), { previousInvitation }, extra));
+  const failedAudit = () => mockAudit.mock.calls.map((c) => c[0] as { action: string; metadata: Record<string, unknown> })
+    .find((a) => a.action === 'INVITE_FAILED');
+
+  it('"unconfirmed": 400 says the earlier invitation may no longer work and to send again; audited', async () => {
+    failWith('INVITATION_CREATE_FAILED', 'unconfirmed');
+    const res = await call();
+    expect(res.statusCode).toBe(400);
+    expect(res.body.previousInvitation).toBe('unconfirmed');
+    expect(res.body.error).toMatch(/earlier invitation for this email may no longer work/i);
+    expect(res.body.error).toMatch(/send the invitation again/i);
+    expect(failedAudit()!.metadata).toMatchObject({ previous_invitation: 'unconfirmed' });
+  });
+
+  it('INVITATION_REPLAY_UNCONFIRMED: never "Nothing was sent" (the first request may have sent it); send again', async () => {
+    failWith('INVITATION_REPLAY_UNCONFIRMED', 'unconfirmed');
+    const res = await call();
+    expect(res.statusCode).toBe(400);
+    expect(res.body.code).toBe('INVITATION_REPLAY_UNCONFIRMED');
+    expect(res.body.error).not.toMatch(/nothing was sent/i);
+    expect(res.body.error).toMatch(/send the invitation again/i);
+    expect(failedAudit()!.metadata).toMatchObject({ error: 'INVITATION_REPLAY_UNCONFIRMED', previous_invitation: 'unconfirmed' });
+  });
+
+  it('CONTROL "restored": the plain message, no "may no longer work"; previousInvitation reported', async () => {
+    failWith('INVITATION_CREATE_FAILED', 'restored');
+    const res = await call();
+    expect(res.body.error).toBe('The invitation could not be created. Nothing was sent.');
+    expect(res.body.previousInvitation).toBe('restored');
+    expect(failedAudit()!.metadata).toMatchObject({ previous_invitation: 'restored' });
+  });
+
+  it('a 23505 race also carries previousInvitation', async () => {
+    failWith('duplicate key value violates unique constraint "invitations_active_unique"', 'not_restored_newer_exists', { code: '23505' });
+    const res = await call();
+    expect(res.statusCode).toBe(409);
+    expect(res.body.previousInvitation).toBe('not_restored_newer_exists');
+  });
+});

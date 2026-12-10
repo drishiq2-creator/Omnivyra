@@ -12,6 +12,7 @@ import {
   Role,
 } from '../../../backend/services/rbacService';
 import { createAndSendInvitation } from '../../../backend/services/invitationService';
+import { PREVIOUS_INVITATION_UNCONFIRMED } from '../../../backend/services/invitationOutcomeMessages';
 import { dispatchEmailJobNow } from '../cron/email-jobs';
 
 /**
@@ -278,24 +279,41 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         message: INVITE_DELIVERY_MESSAGE[delivery],
       });
     } catch (error: any) {
+      const code = inviteFailureCode(error);
+      // #513 CI: what happened to the earlier invitation this re-invite had revoked (invitationService).
+      const previousInvitation: string | null = typeof error?.previousInvitation === 'string' ? error.previousInvitation : null;
       await insertAuditLog({
         actorUserId: access.userId,
         action: 'INVITE_FAILED',
         companyId,
         // #513 G NB-6: a code, never the raw database text (constraint names, row values).
-        metadata: { error: inviteFailureCode(error) },
+        metadata: { error: code, ...(previousInvitation ? { previous_invitation: previousInvitation } : {}) },
       });
+      const previousField = previousInvitation ? { previousInvitation } : {};
       // 23505 here = another invitation for this email was created at the same
       // moment (a double click). Never echo the raw constraint text.
       if (error?.code === '23505') {
         return res.status(409).json({
           error: 'An invitation for this email was just sent. Refresh the list before sending another.',
+          ...previousField,
+        });
+      }
+      // #513 CI: a replayed request whose invitation could not be confirmed as still valid. The first request may
+      // have sent its email, so never "Nothing was sent".
+      if (code === 'INVITATION_REPLAY_UNCONFIRMED') {
+        return res.status(400).json({
+          error: `This invitation request was already made, but its invitation could not be confirmed. ${PREVIOUS_INVITATION_UNCONFIRMED}`,
+          code,
+          ...previousField,
         });
       }
       // #513 G B-NB1: a fixed message and a stable code, never the raw error text (it can carry database detail).
       return res.status(400).json({
-        error: 'The invitation could not be created. Nothing was sent.',
-        code: inviteFailureCode(error),
+        error: previousInvitation === 'unconfirmed'
+          ? `The invitation could not be created. Nothing was sent. ${PREVIOUS_INVITATION_UNCONFIRMED}`
+          : 'The invitation could not be created. Nothing was sent.',
+        code,
+        ...previousField,
       });
     }
   }
