@@ -30,7 +30,9 @@ jest.mock('../../adapters/youtubeThumbnail', () => ({
   generateBrandedYouTubeThumbnail: jest.fn(async () => null),
   setYouTubeThumbnail: jest.fn(async () => undefined),
 }));
+const mockSafeFetch = jest.fn();
 jest.mock('../../../lib/security/safeFetch', () => ({
+  safeFetch: (...a: any[]) => mockSafeFetch(...a),
   assertUrlSafe: jest.fn(async () => undefined),
   outboundBreakerFor: () => ({ call: (fn: any) => fn() }),
 }));
@@ -71,10 +73,13 @@ const load = async () => (await import('../../adapters/youtubeAdapter')).publish
 
 /** The video download that precedes any upload. */
 function stubDownload() {
-  // The adapter streams the download (responseType 'stream'); a Readable stands in.
-  mockGet.mockImplementation(async () => ({
-    data: require('stream').Readable.from([Buffer.alloc(16)]),
-    headers: { 'content-type': 'video/mp4' },
+  // The adapter streams the download through safeFetch; a Readable body stands in.
+  mockSafeFetch.mockImplementation(async () => ({
+    status: 200,
+    ok: true,
+    url: '',
+    headers: { get: (k: string) => (k.toLowerCase() === 'content-type' ? 'video/mp4' : null) },
+    body: require('stream').Readable.from([Buffer.alloc(16)]),
   }));
 }
 
@@ -276,6 +281,7 @@ describe('scope protection', () => {
 
     expect(r.error?.code).toBe('YOUTUBE_NO_TITLE');
     expect(mockGet).not.toHaveBeenCalled();
+    expect(mockSafeFetch).not.toHaveBeenCalled();
     expect(mockPost).not.toHaveBeenCalled();
   });
 

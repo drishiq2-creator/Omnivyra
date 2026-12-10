@@ -194,36 +194,56 @@ async function openRemoteVideo(videoUrl: string): Promise<{ stream: MediaStream;
   if (!/^https?:\/\//i.test(videoUrl)) {
     throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', 'YouTube upload expects an HTTP(S) video URL', false, 'not_sent');
   }
+  // HARDEN-005 + SSRF (CT 12-10): videoUrl is user-controlled media. safeFetch
+  // validates and DNS-pins the URL and RE-VALIDATES EVERY REDIRECT HOP. The old
+  // assertUrlSafe + axios.get checked only the first URL, so a public URL that
+  // redirected to an internal address was fetched and uploaded to YouTube.
+  const { safeFetch } = await import('../../lib/security/safeFetch');
+  const abort = new AbortController();
+  const maxBytes = youtubeUploadTuning.maxVideoBytes;
+  let response: Response;
   try {
-    // HARDEN-005: videoUrl is user-controlled media — block internal targets first.
-    const { assertUrlSafe } = await import('../../lib/security/safeFetch');
-    await assertUrlSafe(videoUrl);
+    // Streamed, not buffered: the body is read chunk by chunk by
+    // fixedSizeChunks, which also enforces maxBytes on the streamed size.
+    // timeoutMs is undici's header wait and its idle time between body
+    // chunks; it does not run while the reader is paused uploading a chunk.
+    response = await safeFetch(videoUrl, { method: 'GET', signal: abort.signal }, { maxBytes, timeoutMs: 60_000 });
   } catch (error: any) {
-    throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', `Video URL refused: ${error?.message || 'unsafe URL'}`, false, 'not_sent');
-  }
-  let response: any;
-  try {
-    response = await axios.get(videoUrl, { responseType: 'stream', maxContentLength: youtubeUploadTuning.maxVideoBytes });
-  } catch (error: any) {
-    // The status is the MEDIA host's, not YouTube's: it must not be read as a
-    // YouTube 401/403/429 by the status classification below.
-    const status = error?.response?.status;
+    // Matched by name: the class may be absent where safeFetch is mocked.
+    if (error?.name === 'SsrfBlockedError') {
+      if (error.reason === 'response_too_large') {
+        throw new YouTubePublishStepError('YOUTUBE_MEDIA_TOO_LARGE', `Video exceeds the ${maxBytes}-byte limit`, false, 'not_sent');
+      }
+      throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', `Video URL refused: ${error?.message || 'unsafe URL'}`, false, 'not_sent');
+    }
     throw new YouTubePublishStepError(
       'YOUTUBE_MEDIA_FETCH_FAILED',
-      `Could not download the video${status ? ` (HTTP ${status})` : ''}: ${error?.message || 'download failed'}`,
+      `Could not download the video: ${error?.message || 'download failed'}`,
       true,
       'not_sent',
     );
   }
-  const declared = Number(response?.headers?.['content-length']);
-  if (Number.isFinite(declared) && declared > youtubeUploadTuning.maxVideoBytes) {
-    response.data?.destroy?.();
-    throw new YouTubePublishStepError('YOUTUBE_MEDIA_TOO_LARGE', `Video is ${declared} bytes; the limit is ${youtubeUploadTuning.maxVideoBytes}`, false, 'not_sent');
+  if (response.status < 200 || response.status >= 300) {
+    // The status is the MEDIA host's, not YouTube's: it must not be read as a
+    // YouTube 401/403/429 by the status classification below.
+    abort.abort();
+    throw new YouTubePublishStepError('YOUTUBE_MEDIA_FETCH_FAILED', `Could not download the video (HTTP ${response.status})`, true, 'not_sent');
   }
-  const rawContentType = response?.headers?.['content-type'];
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    abort.abort();
+    throw new YouTubePublishStepError('YOUTUBE_MEDIA_TOO_LARGE', `Video is ${declared} bytes; the limit is ${maxBytes}`, false, 'not_sent');
+  }
+  const body = response.body as unknown as AsyncIterable<Uint8Array> | null;
+  const stream: MediaStream = {
+    [Symbol.asyncIterator]: () => (body ?? (async function* () { /* empty body */ })())[Symbol.asyncIterator](),
+    // Aborting also ends a body whose reader is still locked mid-read.
+    destroy: () => abort.abort(),
+  };
+  const rawContentType = response.headers.get('content-type');
   return {
-    stream: response.data as MediaStream,
-    contentType: typeof rawContentType === 'string' && rawContentType ? rawContentType : 'application/octet-stream',
+    stream,
+    contentType: rawContentType || 'application/octet-stream',
   };
 }
 
@@ -425,8 +445,8 @@ async function sendUploadChunk(
   while (true) {
     let response: any = null;
     try {
-      // ssrf-ok: uploadUrl returned by the YouTube resumable-upload API (trusted platform response)
       response = needQuery
+        // ssrf-ok: uploadUrl returned by the YouTube resumable-upload API (trusted platform response)
         ? await axios.put(uploadUrl, Buffer.alloc(0), {
           headers: {
             Authorization: `Bearer ${token.access_token}`,
@@ -435,6 +455,7 @@ async function sendUploadChunk(
           },
           validateStatus: () => true,
         })
+        // ssrf-ok: uploadUrl returned by the YouTube resumable-upload API (trusted platform response)
         : await axios.put(uploadUrl, data.subarray(confirmed - start), {
           headers: {
             Authorization: `Bearer ${token.access_token}`,

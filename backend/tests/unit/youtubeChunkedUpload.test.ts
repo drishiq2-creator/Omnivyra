@@ -12,8 +12,10 @@
  * had answered, so a CDN 403 read as "check the youtube.upload scope" and a CDN
  * 5xx read as "the post may exist".
  *
- * Every test is MOCKED: axios is replaced, nothing reaches YouTube, Google or
- * any media host, and no credential is used. Provider behaviour encoded here
+ * Every test is MOCKED: axios (YouTube) and safeFetch (the media download) are
+ * replaced, nothing reaches YouTube, Google or any media host, and no credential
+ * is used. The redirect re-validation itself is pinned with the REAL safeFetch in
+ * youtubeMediaSsrf.test.ts. Provider behaviour encoded here
  * (308 + Range, Content-Range: bytes * /total status queries) is the documented
  * resumable-upload protocol, not an observation of a live call.
  */
@@ -28,7 +30,12 @@ jest.mock('../../adapters/youtubeThumbnail', () => ({
   generateBrandedYouTubeThumbnail: jest.fn(async () => null),
   setYouTubeThumbnail: jest.fn(async () => undefined),
 }));
+const mockSafeFetch = jest.fn();
+const mockBufferedRead = jest.fn(async () => { throw new Error('the video must be streamed, never buffered'); });
 jest.mock('../../../lib/security/safeFetch', () => ({
+  safeFetch: (...a: any[]) => mockSafeFetch(...a),
+  readCapped: (...a: any[]) => (mockBufferedRead as any)(...a),
+  safeFetchBuffer: (...a: any[]) => (mockBufferedRead as any)(...a),
   assertUrlSafe: jest.fn(async () => undefined),
   outboundBreakerFor: () => ({ call: (fn: any) => fn() }),
 }));
@@ -66,12 +73,18 @@ async function loadModule() {
   return mod;
 }
 
+/** A safeFetch Response stand-in: status, headers, and a streamed body. */
+function mediaResponse(status: number, body: AsyncIterable<unknown> | null, headers: Record<string, string> = { 'content-type': 'video/mp4' }) {
+  const h = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  return { status, ok: status >= 200 && status < 300, url: '', headers: { get: (k: string) => h.get(k.toLowerCase()) ?? null }, body };
+}
+
 /** The media host streams `bytes` in pieces of `piece` bytes. */
 function stubMedia(bytes: number, piece = 5, headers: Record<string, string> = { 'content-type': 'video/mp4' }) {
-  mockGet.mockImplementation(async () => {
+  mockSafeFetch.mockImplementation(async () => {
     const pieces: Buffer[] = [];
     for (let i = 0; i < bytes; i += piece) pieces.push(Buffer.alloc(Math.min(piece, bytes - i), i % 251));
-    return { data: Readable.from(pieces), headers };
+    return mediaResponse(200, Readable.from(pieces), headers);
   });
 }
 
@@ -101,8 +114,13 @@ describe('YT-1 streamed, chunked upload (mocked)', () => {
 
     expect(r.success).toBe(true);
     expect(r.platform_post_id).toBe('vid-1');
-    expect(mockGet.mock.calls[0][1]).toEqual(expect.objectContaining({ responseType: 'stream' }));
-    expect(mockGet.mock.calls[0][1]?.responseType).not.toBe('arraybuffer');
+    // Downloaded through safeFetch (every redirect hop re-validated) with the
+    // byte cap, and read as a stream: no buffered read, no raw axios download.
+    expect(mockSafeFetch).toHaveBeenCalledTimes(1);
+    expect(mockSafeFetch.mock.calls[0][0]).toBe('https://cdn.example.com/clip.mp4');
+    expect(mockSafeFetch.mock.calls[0][2]).toEqual(expect.objectContaining({ maxBytes: mod.youtubeUploadTuning.maxVideoBytes }));
+    expect(mockBufferedRead).not.toHaveBeenCalled();
+    expect(mockGet).not.toHaveBeenCalled();
   });
 
   it('CRITICAL: each PUT carries at most one chunk, with the total only on the last', async () => {
@@ -406,7 +424,7 @@ describe('publish outcomes (mocked)', () => {
 
   it('CRITICAL: a media-host failure is YOUTUBE_MEDIA_FETCH_FAILED and not_sent, with no YouTube request', async () => {
     const mod = await loadModule();
-    mockGet.mockRejectedValue({ message: 'Request failed', response: { status: 503 } });
+    mockSafeFetch.mockResolvedValue(mediaResponse(503, null));
 
     const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
 
@@ -418,7 +436,7 @@ describe('publish outcomes (mocked)', () => {
 
   it("a media host's 403 is not reported as a YouTube permission problem", async () => {
     const mod = await loadModule();
-    mockGet.mockRejectedValue({ message: 'Forbidden', response: { status: 403 } });
+    mockSafeFetch.mockResolvedValue(mediaResponse(403, null));
 
     const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
 
@@ -426,17 +444,52 @@ describe('publish outcomes (mocked)', () => {
     expect(r.error?.message).not.toMatch(/youtube\.upload scope/);
   });
 
+  it('a transport failure on the download is YOUTUBE_MEDIA_FETCH_FAILED, retryable, not_sent, with no YouTube request', async () => {
+    const mod = await loadModule();
+    mockSafeFetch.mockRejectedValue(new Error('ECONNRESET'));
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_MEDIA_FETCH_FAILED');
+    expect(r.error?.retryable).toBe(true);
+    expect(r.error?.delivery).toBe('not_sent');
+    expect(mockPost).not.toHaveBeenCalled();
+  });
+
+  it('CRITICAL: a URL safeFetch refuses (SSRF) is not_sent and NOT retryable, with no YouTube request', async () => {
+    const mod = await loadModule();
+    mockSafeFetch.mockRejectedValue(Object.assign(new Error('SSRF blocked (private_ip) for https://169.254.169.254/'), { name: 'SsrfBlockedError', reason: 'private_ip' }));
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_MEDIA_FETCH_FAILED');
+    expect(r.error?.message).toMatch(/Video URL refused/);
+    expect(r.error?.retryable).toBe(false);
+    expect(r.error?.delivery).toBe('not_sent');
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(mockPut).not.toHaveBeenCalled();
+  });
+
+  it("safeFetch's declared-size refusal is YOUTUBE_MEDIA_TOO_LARGE, not a refused URL", async () => {
+    const mod = await loadModule();
+    mockSafeFetch.mockRejectedValue(Object.assign(new Error('SSRF blocked (response_too_large)'), { name: 'SsrfBlockedError', reason: 'response_too_large' }));
+
+    const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
+
+    expect(r.error?.code).toBe('YOUTUBE_MEDIA_TOO_LARGE');
+    expect(r.error?.retryable).toBe(false);
+    expect(r.error?.delivery).toBe('not_sent');
+    expect(mockPost).not.toHaveBeenCalled();
+  });
+
   it('a stream that breaks mid-download stops before the final chunk: not_sent', async () => {
     const mod = await loadModule();
     stubSession();
-    mockGet.mockImplementation(async () => ({
-      data: Readable.from((async function* () {
-        yield Buffer.alloc(8);
-        yield Buffer.alloc(8);
-        throw new Error('connection reset by media host');
-      })()),
-      headers: { 'content-type': 'video/mp4' },
-    }));
+    mockSafeFetch.mockImplementation(async () => mediaResponse(200, Readable.from((async function* () {
+      yield Buffer.alloc(8);
+      yield Buffer.alloc(8);
+      throw new Error('connection reset by media host');
+    })())));
     mockPut.mockResolvedValue({ status: 308, headers: { range: 'bytes=0-7' } });
 
     const r = await mod.publishToYouTube(basePost() as any, ACCOUNT as any, TOKEN);
