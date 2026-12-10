@@ -30,7 +30,9 @@ jest.mock('../../adapters/youtubeThumbnail', () => ({
   generateBrandedYouTubeThumbnail: jest.fn(async () => null),
   setYouTubeThumbnail: jest.fn(async () => undefined),
 }));
+const mockSafeFetch = jest.fn();
 jest.mock('../../../lib/security/safeFetch', () => ({
+  safeFetch: (...a: any[]) => mockSafeFetch(...a),
   assertUrlSafe: jest.fn(async () => undefined),
   outboundBreakerFor: () => ({ call: (fn: any) => fn() }),
 }));
@@ -71,10 +73,14 @@ const load = async () => (await import('../../adapters/youtubeAdapter')).publish
 
 /** The video download that precedes any upload. */
 function stubDownload() {
-  mockGet.mockResolvedValue({
-    data: new ArrayBuffer(16),
-    headers: { 'content-type': 'video/mp4' },
-  });
+  // The adapter streams the download through safeFetch; a Readable body stands in.
+  mockSafeFetch.mockImplementation(async () => ({
+    status: 200,
+    ok: true,
+    url: '',
+    headers: { get: (k: string) => (k.toLowerCase() === 'content-type' ? 'video/mp4' : null) },
+    body: require('stream').Readable.from([Buffer.alloc(16)]),
+  }));
 }
 
 beforeEach(() => {
@@ -172,15 +178,20 @@ describe('resumable upload failures keep their status', () => {
     expect(r.error?.retryable).toBe(false);
   });
 
-  it('a 5xx on the upload PUT stays a retryable generic API error', async () => {
+  it('a 5xx on the FINAL upload PUT that YouTube never resolves is outcome-unknown, never retried (YT-01)', async () => {
+    // Changed by YT-01: the final chunk may have completed before the 5xx, so
+    // this is no longer a "retryable generic error" that would upload a second
+    // copy. The session is queried; with no answer the outcome is unknown.
+    (await import('../../adapters/youtubeAdapter')).youtubeUploadTuning.retryDelaysMs = [0, 0];
     stubDownload();
     mockPost.mockResolvedValue({ status: 200, headers: { location: 'https://upload.example/session' }, data: {} });
     mockPut.mockResolvedValue({ status: 503, data: { error: { message: 'Backend Error' } } });
 
     const r = await (await load())(basePost() as any, ACCOUNT as any, TOKEN as any);
 
-    expect(r.error?.code).toBe('YOUTUBE_API_ERROR');
-    expect(r.error?.retryable).toBe(true);
+    expect(r.error?.code).toBe('YOUTUBE_UPLOAD_OUTCOME_UNKNOWN');
+    expect(r.error?.retryable).toBe(false);
+    expect((r.error as any)?.delivery).toBeUndefined();
   });
 
   it('a successful upload is still reported as published (happy path preserved)', async () => {
@@ -206,8 +217,59 @@ describe('scope protection', () => {
       'utf8',
     );
     expect(src).toContain('https://www.googleapis.com/upload/youtube/v3/videos');
-    expect(src).toContain('https://www.googleapis.com/youtube/v3/videos');
     expect(src).not.toMatch(/youtube\/v[^3]/);
+    // YT-01 / YT-3: the non-upload videos endpoint was used ONLY to rewrite an
+    // existing video's metadata. That path is removed, so the URL must not return.
+    // Any spelling of the URL (quotes, template, concatenated params) except
+    // the /upload/ endpoint the resumable upload uses.
+    // G item 5: the pattern forbids the whole NON-upload v3 base, so a base
+    // constant + `/videos` (`${YT_API}/videos`) is caught too. This file needs
+    // no other v3 endpoint (thumbnails live in youtubeThumbnail.ts). Limit: a
+    // URL assembled from fragments ('googleapis' + '.com/...') is not caught.
+    const nonUploadV3 = /googleapis\.com(?!\/upload)\/youtube\/v3/;
+    expect(src).not.toMatch(nonUploadV3);
+    // Controls: the pattern catches the removed call's URL and a base constant,
+    // and does not catch the upload endpoint.
+    expect('axios.put(`https://www.googleapis.com/youtube/v3/videos`').toMatch(nonUploadV3);
+    expect("const YT_API = 'https://www.googleapis.com/youtube/v3';").toMatch(nonUploadV3);
+    expect("'https://www.googleapis.com/upload/youtube/v3/videos'").not.toMatch(nonUploadV3);
+  });
+
+  // G 12-10 item 4: the ENGAGEMENT adapter defines YOUTUBE_API = the v3 base,
+  // so `${YOUTUBE_API}/videos` with PUT/PATCH there would rewrite an existing
+  // video and escape the pin above. Any `videos` path in that file may only be
+  // read (GET): a write method near it fails the pin.
+  const WRITE_NEAR_VIDEOS_WINDOW = 400;
+  const writeMethod = /method\s*:\s*['"`](PUT|PATCH|POST|DELETE)['"`]|axios\s*\.\s*(put|patch|post|delete)\s*\(|\.\s*(put|patch|delete)\s*\(/i;
+  const videosPath = /\/videos\b|['"`]videos['"`]/g;
+  function videosWrites(src: string): string[] {
+    const hits: string[] = [];
+    for (const m of src.matchAll(videosPath)) {
+      const at = m.index ?? 0;
+      const near = src.slice(Math.max(0, at - WRITE_NEAR_VIDEOS_WINDOW), at + WRITE_NEAR_VIDEOS_WINDOW);
+      if (writeMethod.test(near)) hits.push(near.replace(/\s+/g, ' ').slice(0, 160));
+    }
+    return hits;
+  }
+
+  it('the engagement adapter never writes to a videos path (only GET may touch /videos)', () => {
+    const src = require('fs').readFileSync(
+      require('path').join(__dirname, '../../services/platformAdapters/youtubeAdapter.ts'),
+      'utf8',
+    );
+    expect(videosWrites(src)).toEqual([]);
+  });
+
+  it('videos-write pin controls: write forms are caught, reads and other paths are not', () => {
+    // Positive controls (must be caught).
+    expect(videosWrites("fetch(`${YOUTUBE_API}/videos?part=snippet`, { method: 'PUT', body })")).toHaveLength(1);
+    expect(videosWrites("await fetchJsonWithBearer(`${YOUTUBE_API}/videos`, token, { method: \"PATCH\" })")).toHaveLength(1);
+    expect(videosWrites("axios.put(`${YOUTUBE_API}/videos`, body)")).toHaveLength(1);
+    expect(videosWrites("youTubeGet('videos', q, token, signal, 'x'); http.delete(u)")).toHaveLength(1);
+    // Negative controls (must not be caught).
+    expect(videosWrites("fetch(`${YOUTUBE_API}/videos?part=snippet&id=x`, { headers })")).toEqual([]);
+    expect(videosWrites("youTubeGet('videos', { part: 'snippet', id }, token, signal, 'videos')")).toEqual([]);
+    expect(videosWrites("fetch(`${YOUTUBE_API}/comments?part=snippet`, { method: 'POST' })")).toEqual([]);
   });
 
   it('a missing title is still rejected before any network call', async () => {
@@ -219,12 +281,17 @@ describe('scope protection', () => {
 
     expect(r.error?.code).toBe('YOUTUBE_NO_TITLE');
     expect(mockGet).not.toHaveBeenCalled();
+    expect(mockSafeFetch).not.toHaveBeenCalled();
     expect(mockPost).not.toHaveBeenCalled();
   });
 
   it('a 429 is still the retryable rate-limit failure', async () => {
+    // YT-01: the 429 now comes from YouTube (upload INIT). It used to be
+    // simulated on the media DOWNLOAD, i.e. a CDN's 429 was reported as a
+    // YouTube rate limit; that is now YOUTUBE_MEDIA_FETCH_FAILED (see
+    // youtubeChunkedUpload.test.ts).
     stubDownload();
-    mockGet.mockRejectedValueOnce({ response: { status: 429, data: { error: { message: 'slow down' } } } });
+    mockPost.mockResolvedValue({ status: 429, headers: {}, data: { error: { message: 'slow down' } } });
 
     const r = await (await load())(basePost() as any, ACCOUNT as any, TOKEN as any);
 
