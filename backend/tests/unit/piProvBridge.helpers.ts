@@ -84,6 +84,11 @@ export function makeWorld(): FakeWorld {
       w.calls.push('findProspectsForPerson');
       return w.prospects.filter((p) => p.org === org && p.personId === personId).map((p) => p.id).slice(0, 2);
     },
+    findContributionLeadByExternalRef: async (org, externalRef) => {
+      w.calls.push('findContributionLeadByExternalRef');
+      const lead = w.contributions.find((c) => c.organization_id === org && c.external_ref === externalRef)?.canonical_lead_id;
+      return typeof lead === 'string' ? lead : null;
+    },
     findProspectsForHandle: async (org, platform, handle) => {
       w.calls.push('findProspectsForHandle');
       return w.prospects.filter((p) => {
@@ -189,7 +194,8 @@ export function makeFakeDb(handler: DbHandler) {
       in: chain((k, v) => op.filters.push([String(k), v])),
       contains: chain((k, v) => op.filters.push([`contains:${String(k)}`, v])),
       not: chain((k, o2, v) => op.filters.push([`not:${String(k)}:${String(o2)}`, v])),
-      neq: chain(), order: chain(), limit: chain(),
+      neq: chain(), limit: chain(),
+      order: chain((k) => op.filters.push([`order:${String(k)}`, true])),
       single: () => run('single'),
       maybeSingle: () => run('maybeSingle'),
       then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => run('many').then(res, rej),
@@ -197,4 +203,14 @@ export function makeFakeDb(handler: DbHandler) {
     return b;
   };
   return { ops, table };
+}
+
+/**
+ * REVIEW FOR ALL SOURCES (owner 2026-12-09): no bridge source creates a prospect any more, so tests that need a
+ * prospect to bridge INTO seed one, as an existing handle-anchored prospect (what a deliberate promotion or an
+ * import would have created). Returns its id.
+ */
+export function seedHandleProspect(w: FakeWorld, org: string, platform: string, platformUserId: string, id = 'lead-existing'): string {
+  w.prospects.push({ id, org, key: `import:${id}`, personId: null, source: 'import', metadata: { sourceIdentity: { platform, platformUserId } } });
+  return id;
 }

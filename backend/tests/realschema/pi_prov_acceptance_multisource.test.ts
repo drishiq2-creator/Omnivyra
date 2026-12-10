@@ -81,6 +81,18 @@ jest.mock('../../db/supabaseClient', () => {
     }
   });
 
+  // PostgREST's HTTP status for a PostgreSQL error (SQLSTATE), as postgrest-js reports it in `status`.
+  const pgErrorStatus = (code: unknown): number => {
+    const c = String(code ?? '');
+    if (c === '23505' || c === '23503') return 409;               // unique / foreign key violation
+    if (c === '42501') return 403;                                // insufficient privilege
+    if (c === '42883' || c === '42P01' || c === 'PGRST202') return 404;   // undefined function / table
+    if (c.startsWith('40') || c.startsWith('53') || c.startsWith('57') || c.startsWith('XX')) return 500;
+    return 400;                                                   // everything else (CHECK, raise, data errors, ...)
+  };
+  const statusTextOf = (s: number): string =>
+    ({ 200: 'OK', 201: 'Created', 204: 'No Content', 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found', 406: 'Not Acceptable', 409: 'Conflict', 500: 'Internal Server Error' } as Record<number, string>)[s] ?? '';
+
   const typeCache = new Map<string, Map<string, string>>();
   const colTypes = async (table: string): Promise<Map<string, string>> => {
     const hit = typeCache.get(table);
@@ -144,7 +156,10 @@ jest.mock('../../db/supabaseClient', () => {
         return `"${f.col}" ${f.op} $${params.length}`;
       }).join(' AND ')}`;
     };
-    const exec = async (): Promise<{ data: unknown; error: unknown }> => {
+    // FAITHFUL HTTP status (postgrest-js 2.x): the production readers check `status` (e.g. findContributionLeadByExternalRef
+    // throws unless 200), so every answer carries the status PostgREST would send: 200 read / maybeSingle (0 rows too),
+    // 201 insert / upsert, 200 update / delete with a representation (204 without), 406 + PGRST116, 4xx/5xx on a PG error.
+    const exec = async (): Promise<{ data: unknown; error: unknown; status: number; statusText: string }> => {
       const types = await colTypes(table);
       const params: unknown[] = [];
       let sql: string;
@@ -176,14 +191,16 @@ jest.mock('../../db/supabaseClient', () => {
         if (st.limit !== null) sql += ` LIMIT ${st.limit}`;
       }
       const r = await run(sql, params);
-      if (r.error) return { data: null, error: r.error };
+      if (r.error) { const s = pgErrorStatus((r.error as Row).code); return { data: null, error: r.error, status: s, statusText: statusTextOf(s) }; }
       const rows = (r.res.rows as Row[]).map((x) => normalize(r.res.fields, x));
-      if (st.op !== 'select' && !st.selected) return { data: null, error: null };
-      if (st.mode === 'many') return { data: rows, error: null };
+      const okStatus = st.op === 'insert' || st.op === 'upsert' ? 201 : (st.op !== 'select' && !st.selected ? 204 : 200);
+      const ok = (data: unknown) => ({ data, error: null, status: okStatus, statusText: statusTextOf(okStatus) });
+      if (st.op !== 'select' && !st.selected) return ok(null);
+      if (st.mode === 'many') return ok(rows);
       if (rows.length > 1 || (st.mode === 'single' && rows.length === 0)) {
-        return { data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: `${rows.length} rows`, hint: null } };
+        return { data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: `${rows.length} rows`, hint: null }, status: 406, statusText: 'Not Acceptable' };
       }
-      return { data: rows[0] ?? null, error: null };
+      return ok(rows[0] ?? null);
     };
     const b: Record<string, unknown> = {
       select: (c?: string) => { st.selected = true; if (typeof c === 'string') st.selectCols = c; return b; },
@@ -231,8 +248,8 @@ jest.mock('../../db/supabaseClient', () => {
     const keys = Object.keys(args);
     const params = keys.map((k) => { const v = args[k]; return v !== null && typeof v === 'object' ? JSON.stringify(v) : v; });
     const r = await run(`SELECT public."${fn}"(${keys.map((k, i) => `${k} => $${i + 1}`).join(', ')}) AS result`, params);
-    if (r.error) return { data: null, error: r.error };
-    return { data: r.res.rows[0]?.result ?? null, error: null };
+    if (r.error) { const s = pgErrorStatus((r.error as Row).code); return { data: null, error: r.error, status: s, statusText: statusTextOf(s) }; }
+    return { data: r.res.rows[0]?.result ?? null, error: null, status: 200, statusText: 'OK' };
   }
 
   return {
