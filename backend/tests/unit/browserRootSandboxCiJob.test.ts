@@ -203,3 +203,61 @@ describe('sandbox-check.js judge (pure) - G F-4: evidence must DIFFER from the h
     expect(check.statusField('Seccomp:\t2\n', 'Seccomp')).toBe('2');
   });
 });
+
+// CI run 48706017615 @ b01293134 (2026-12-11): "Sandbox ON as uid 10001" failed "no renderer observed" although pid 69
+// had Seccomp 2, a filter, NoNewPrivs 1 and its own uid_map. Chromium children rewrite their process title
+// (setproctitle), so /proc/<pid>/cmdline is ONE space-joined string: `--type=renderer` sits inside a single argv entry
+// and never starts it. Fixed: the type is read from tokens split on NUL OR space. Fixtures: a fake /proc for both shapes.
+describe('sandbox-check.js chromiumProcs - the process type from BOTH cmdline shapes (CI 48706017615)', () => {
+  const os = require('os');
+  const STATUS = 'Name:\tchrome\nSeccomp:\t2\nSeccomp_filters:\t1\nNoNewPrivs:\t1\n';
+  const OWN_MAP = '         0      10001          1\n';
+  let root: string;
+  const proc = (pid: number, comm: string, cmdline: string, uidMap = OWN_MAP) => {
+    const d = path.join(root, String(pid));
+    fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, 'stat'), `${pid} (${comm}) S 1 ${pid} ${pid} 0 -1`);
+    fs.writeFileSync(path.join(d, 'cmdline'), cmdline);
+    fs.writeFileSync(path.join(d, 'status'), STATUS);
+    fs.writeFileSync(path.join(d, 'uid_map'), uidMap);
+  };
+  const typeOf = (pid: number) => (check.chromiumProcs(root) as Array<{ pid: number; type: string }>).find((p) => p.pid === pid)?.type;
+  const BIN = '/ms-playwright/chromium_headless_shell-1161/chrome-linux/headless_shell';
+
+  beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'fakeproc-')); });
+  afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+  it('NUL-separated argv (no title rewrite): --type=renderer / zygote; no --type = browser', () => {
+    proc(101, 'headless_shell', `${BIN}\0--type=renderer\0--lang=en-US\0`);
+    proc(102, 'headless_shell', `${BIN}\0--type=zygote\0--no-zygote-sandbox\0`);
+    proc(103, 'headless_shell', `${BIN}\0--headless\0--remote-debugging-pipe\0`);
+    expect([typeOf(101), typeOf(102), typeOf(103)]).toEqual(['renderer', 'zygote', 'browser']);
+  });
+
+  it('a rewritten title (ONE space-joined string, NUL padding) still yields its --type', () => {
+    proc(69, 'headless_shell', `${BIN} --type=renderer --lang=en-US --num-raster-threads=2 --enable-main-frame-before-activation\0\0\0`);
+    proc(26, 'headless_shell', `${BIN} --type=zygote --no-zygote-sandbox\0`);
+    proc(28, 'headless_shell', `${BIN} --type=zygote\0`);
+    proc(30, 'headless_shell', `${BIN} --type=gpu-process --use-gl=angle\0`);
+    expect([typeOf(69), typeOf(26), typeOf(28), typeOf(30)]).toEqual(['renderer', 'zygote', 'zygote', 'gpu-process']);
+  });
+
+  it('end to end: the CI table (rewritten titles) now meets --expect=sandboxed (was "no renderer observed")', () => {
+    proc(20, 'headless_shell', `${BIN}\0--headless\0--remote-debugging-pipe\0`, '         0          0 4294967295\n');
+    proc(26, 'headless_shell', `${BIN} --type=zygote --no-zygote-sandbox\0`);
+    proc(69, 'headless_shell', `${BIN} --type=renderer --lang=en-US\0`);
+    const procs = check.chromiumProcs(root);
+    const parent = { seccomp: '2', seccompFilters: 0, noNewPrivs: '0' };
+    expect(check.judge('sandboxed', { decision: { kind: 'sandboxed' }, chromiumSandbox: true, parent, procs })).toMatchObject({ ok: true });
+  });
+
+  it('CONTROL: --type= only counts at the START of a token (a value that merely contains it is not a type)', () => {
+    proc(40, 'headless_shell', `${BIN} --js-flags=--type=renderer --headless\0`);
+    expect(typeOf(40)).toBe('browser');
+  });
+
+  it('CONTROL: a non-Chromium process is never listed, whatever its cmdline says', () => {
+    proc(50, 'node', '/usr/local/bin/node /tmp/sc.js --type=renderer\0');
+    expect(typeOf(50)).toBeUndefined();
+  });
+});

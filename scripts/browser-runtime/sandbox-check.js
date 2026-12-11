@@ -72,7 +72,9 @@ function chromiumProcs(procRoot = '/proc') {
     const stat = parseStat(readProc(procRoot, n, 'stat'));
     if (!stat) continue;
     const cmd = readProc(procRoot, n, 'cmdline') || '';
-    const argv = cmd.split('\0').filter(Boolean);
+    // CI 48706017615: Chromium children rewrite their title (setproctitle) into ONE space-joined string, so split on NUL
+    // OR space; the type is a token that STARTS with --type= (never a value that merely contains it).
+    const argv = cmd.split(/[\0 ]+/).filter(Boolean);
     const byArgv = argv.some((a) => /chrom|headless_shell/i.test(path.basename(a)));
     if (!byArgv && !CHROMIUM_COMM.test(stat.comm)) continue;
     const type = (argv.find((a) => a.startsWith('--type=')) || (argv.length ? '--type=browser' : '--type=unknown')).slice(7);
