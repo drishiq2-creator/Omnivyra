@@ -232,6 +232,16 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
     expect(identifierUses(file, src, 'unmeteredYouTubeRead')).toBe(1);
     expect(src).toContain('meteredYouTubeRead({ companyId: company }, unmeteredYouTubeRead)');
   });
+  // G on 5271b3d73 (N3): youTubeGet itself is pinned at its current identifier count (its declaration, the metered seam's
+  // inner read, and the legacy fetchComments read - PL-265, owner YT-01). A new call site, metered or not, fails here.
+  it('METERED_SEAM (N3): youTubeGet has exactly 3 identifier uses in the adapter', () => {
+    const file = 'backend/services/platformAdapters/youtubeAdapter.ts';
+    expect(identifierUses(file, read(file), 'youTubeGet')).toBe(3);
+  });
+  it('RED CONTROL (N3): a planted youTubeGet call changes its count', () => {
+    const src = read('backend/services/platformAdapters/youtubeAdapter.ts') + "\nexport const leak2 = () => youTubeGet('videos', {}, 't', new AbortController().signal, 'posts');\n";
+    expect(identifierUses('x.ts', src, 'youTubeGet')).toBe(4);
+  });
   it('RED CONTROL (METERED_SEAM): a second, unmetered use of the inner read changes its count', () => {
     const src = read('backend/services/platformAdapters/youtubeAdapter.ts') + '\nexport const leak = unmeteredYouTubeRead;\n';
     expect(identifierUses('x.ts', src, 'unmeteredYouTubeRead')).toBe(2);

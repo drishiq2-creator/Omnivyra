@@ -244,9 +244,93 @@ describe('D1 one company id space (CT 2026-12-11)', () => {
     expect(r).toMatch(/company_id\.eq\.\$\{organizationId\}/);
   });
   it('the connector meters under organization_id, the same value as the resolved account company_id', () => {
-    expect(src('backend/services/platformConnectors/youtubeConnector.ts')).toMatch(/meterYouTubeReplyWrite\(\{ companyId: action\.organization_id \}/);
+    // G N1: companyId is the checked organization_id (requireYouTubeMeterCompany returns its input), and only it is metered.
+    const s = src('backend/services/platformConnectors/youtubeConnector.ts');
+    expect(s).toMatch(/companyId = requireYouTubeMeterCompany\(action\.organization_id, /);
+    expect(s.match(/meterYouTubeReplyWrite\(/g)).toHaveLength(1);
+    expect(s).toMatch(/meterYouTubeReplyWrite\(\{ companyId \}\)/);
   });
   it('DOCUMENTED (PL-255, flip deliberately when fixed): a NULL-company account of an org member is still used to send for that org', () => {
     expect(resolver()).toMatch(/company_id\.is\.null/);
+  });
+});
+
+// ── G on 5271b3d73 (F3): a meter refusal for a missing tenant and an unpriceable resource are TYPED errors of OUR code,
+// not a lost provider answer: the native read passes them through unchanged (never 'no_response'), and the source
+// contract maps YT_METER_NO_TENANT to the run's stopped value 'tenant'.
+import { YouTubeMeterNoTenantError } from '../../services/youtube/youtubeNativeMeter';
+import { NATIVE_SOURCE_REFUSAL_CODE_TO_STOPPED } from '../../services/engagement/nativeSources/types';
+
+describe('G F3 typed meter errors pass through the native read unchanged', () => {
+  const runs: Array<[string, (read: YouTubeRead) => Promise<unknown>]> = [
+    ['uploads', (read) => listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 1, read })],
+    ['video threads', (read) => listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 1, read })],
+    ['channel threads', (read) => listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read })],
+    ['replies', (read) => fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 1, read })],
+  ];
+  for (const [label, run] of runs) {
+    it(`CRITICAL ${label}: a YouTubeMeterNoTenantError from the seam is rethrown as the SAME error (code YT_METER_NO_TENANT)`, async () => {
+      const thrown = new YouTubeMeterNoTenantError('test seam');
+      const err = await run(jest.fn(async () => { throw thrown; })).catch((e) => e);
+      expect(err).toBe(thrown);
+    });
+    it(`CRITICAL ${label}: YOUTUBE_READ_RESOURCE_UNKNOWN from the seam is rethrown as the SAME error`, async () => {
+      const thrown = new Error('YOUTUBE_READ_RESOURCE_UNKNOWN: search is not a native read resource');
+      const err = await run(jest.fn(async () => { throw thrown; })).catch((e) => e);
+      expect(err).toBe(thrown);
+    });
+    it(`CONTROL ${label}: any other error is still a provider failure, status 0, no_response`, async () => {
+      const err = await run(jest.fn(async () => { throw new TypeError('fetch failed'); })).catch((e) => e);
+      expect(err).toEqual(expect.objectContaining({ kind: 'provider', status: 0, providerCode: 'no_response' }));
+    });
+  }
+  it('the source error contract maps YT_METER_NO_TENANT to stopped = tenant', () => {
+    expect(NATIVE_SOURCE_REFUSAL_CODE_TO_STOPPED).toEqual({ YT_METER_NO_TENANT: 'tenant' });
+    expect(new YouTubeMeterNoTenantError('x').code).toBe('YT_METER_NO_TENANT');
+  });
+});
+
+// ── G on 5271b3d73 (N1): the connector refuses a missing tenant with the meter's OWN predicate, so the two can never
+// diverge (a divergence would let the meter throw inside the send path and surface as outcome_unknown).
+describe('G N1 the connector uses requireYouTubeMeterCompany, not a second predicate', () => {
+  const CONNECTOR = 'backend/services/platformConnectors/youtubeConnector.ts';
+  it('the connector calls requireYouTubeMeterCompany and has no hand-written blank check on organization_id', () => {
+    const s = src(CONNECTOR);
+    expect(s).toMatch(/requireYouTubeMeterCompany\(action\.organization_id,/);
+    expect(s).not.toMatch(/organizationId\.trim\(\) === ''/);
+    expect(s).toMatch(/meterYouTubeReplyWrite\(\{ companyId \}\)/);
+  });
+});
+
+// ── G on 5271b3d73 (N4): an injected read seam is for tests only. No production file passes `read:` into a native
+// YouTube read, which would bypass the meter. Each call's argument list is scanned (balanced parentheses).
+const NATIVE_READ_FNS = /\b(listYouTubeRecentUploads|listYouTubeVideoComments|listYouTubeChannelComments|fetchYouTubeCommentReplies)\s*\(/g;
+function injectedReadCalls(file: string, text: string): string[] {
+  const hits: string[] = [];
+  for (const m of text.matchAll(NATIVE_READ_FNS)) {
+    const at = m.index!;
+    if (/function\s+$/.test(text.slice(Math.max(0, at - 20), at))) continue; // the declaration itself
+    let depth = 0; let end = at + m[0].length - 1;
+    for (; end < text.length; end++) {
+      if (text[end] === '(') depth++;
+      else if (text[end] === ')' && --depth === 0) break;
+    }
+    if (/\bread\s*[:,}]/.test(text.slice(at + m[0].length, end))) hits.push(`${file}: ${m[1]}`);
+  }
+  return hits;
+}
+describe('G N4 no production code injects a read seam into a native YouTube read', () => {
+  it('REPO SCAN: zero production calls of listYouTube* / fetchYouTubeCommentReplies pass read', () => {
+    const files = filesMatching('(listYouTube(RecentUploads|VideoComments|ChannelComments)|fetchYouTubeCommentReplies)', { includeTests: true });
+    expect(files).toContain('backend/services/engagement/nativeSources/youtube.ts'); // CONTROL: the real callers are scanned
+    expect(files).toContain('backend/tests/unit/youtubeNativeMeterSeam.test.ts'); // and this file's own injected calls
+    expect(injectedReadCalls('seam', src('backend/tests/unit/youtubeNativeMeterSeam.test.ts')).length).toBeGreaterThan(0);
+    const prod = files.filter((rel) => !isTestPath(rel));
+    expect(prod.flatMap((rel) => injectedReadCalls(rel, src(rel)))).toEqual([]);
+  });
+  it('RED CONTROL: a planted production call with read: is found (also as shorthand)', () => {
+    expect(injectedReadCalls('x.ts', 'await listYouTubeVideoComments(acct, token, post, { since, read: myRead });')).toHaveLength(1);
+    expect(injectedReadCalls('x.ts', 'await fetchYouTubeCommentReplies(co, t, {\n  parentId,\n  read,\n});')).toHaveLength(1);
+    expect(injectedReadCalls('x.ts', 'export async function listYouTubeVideoComments(acct, token, post, o: { read?: YouTubeRead }) {}')).toHaveLength(0);
   });
 });

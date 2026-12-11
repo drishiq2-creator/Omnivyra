@@ -169,6 +169,11 @@ export interface NativeEngagementSource {
  *     (providerRequestError.ts:47), which would put a rate-limited account into backoff until reconnect.
  *   - YouTubeQuotaRefusedError (backend/services/youtube/youtubeQuotaLedger.ts:38) from the YouTube ledger, passed
  *     through unchanged; the orchestrator maps its reason with YOUTUBE_QUOTA_REASON_TO_STOPPED.
+ *   - YouTubeMeterNoTenantError (backend/services/youtube/youtubeNativeMeter.ts, code YT_METER_NO_TENANT): the account
+ *     has no company to meter the read against; passed through unchanged, never as 'no_response'; the orchestrator
+ *     maps its code with NATIVE_SOURCE_REFUSAL_CODE_TO_STOPPED (G F3 on 5271b3d73).
+ *   - YOUTUBE_READ_RESOURCE_UNKNOWN (youtubeReadUnitsFor: an unpriceable resource): a code defect, passed through
+ *     unchanged, never as 'no_response' (it is not a lost provider answer).
  */
 export const NATIVE_SOURCE_ERROR_TABLE: ReadonlyArray<{ when: string; kind: ProviderFailureKind; stopped: NativeRunStopped | 'skip_post' }> = [
   { when: '401; or a provider AUTH reason, decided by the reason / code and not the status: YouTube 403 insufficientPermissions / authError; Meta OAuthException code 190 / 102 / 10 / 200-299 whatever the HTTP status (400 or 403) - isMetaGraphAuthError in backend/services/meta/metaGraphErrorCodes.ts', kind: 'auth', stopped: 'auth' },
@@ -187,6 +192,11 @@ export const YOUTUBE_QUOTA_REASON_TO_STOPPED: Readonly<Record<YouTubeQuotaRefusa
   quota: 'quota',
   quota_exhausted: 'quota',
   quota_unknown: 'quota_unknown',
+};
+
+/** G F3 on 5271b3d73: a typed source refusal's code -> the run's stopped value. */
+export const NATIVE_SOURCE_REFUSAL_CODE_TO_STOPPED: Readonly<Record<'YT_METER_NO_TENANT', NativeRunStopped>> = {
+  YT_METER_NO_TENANT: 'tenant',
 };
 
 export type NativeRunStopped =

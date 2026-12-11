@@ -158,9 +158,12 @@ export function meteredYouTubeRead(
     } catch {
       throw new YouTubeQuotaRefusedError('quota_unknown', 'read', units);
     }
-    const r = Number(result);
-    if (r === -1) throw new YouTubeQuotaRefusedError('quota_exhausted', 'read', units);
-    if (r !== 1) throw new YouTubeQuotaRefusedError('quota', 'read', units);
+    // Only the script's own integer replies mean something (G F2 on 5271b3d73): -1 the day is marked, 0 over a limit
+    // (a definite 'quota'), 1 admitted. Anything else (null, a string, NaN, another number) is an unreadable ledger
+    // answer: 'quota_unknown', fail closed, never 'quota'.
+    if (result === -1) throw new YouTubeQuotaRefusedError('quota_exhausted', 'read', units);
+    if (result === 0) throw new YouTubeQuotaRefusedError('quota', 'read', units);
+    if (result !== 1) throw new YouTubeQuotaRefusedError('quota_unknown', 'read', units);
     try {
       return await get(resource, params, token, signal);
     } catch (error) {

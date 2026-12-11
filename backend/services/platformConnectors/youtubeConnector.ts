@@ -1,5 +1,5 @@
 import { connectorFailure, providerRequest, type PlatformConnector } from './baseConnector';
-import { meterYouTubeReplyWrite } from '../youtube/youtubeNativeMeter';
+import { meterYouTubeReplyWrite, requireYouTubeMeterCompany } from '../youtube/youtubeNativeMeter';
 
 /**
  * The comment a YouTube reply must be attached to.
@@ -36,14 +36,17 @@ export const executeAction: PlatformConnector['executeAction'] = async (action, 
 
   // 5b-pre (CT D2): a reply with no organization has no company to meter the quota against: refused before any
   // request, with an error-level log (upstream validateAction already refuses it; this is the last line).
-  const organizationId = action.organization_id;
-  if (typeof organizationId !== 'string' || organizationId.trim() === '') {
+  // G N1 on 5271b3d73: the meter's OWN predicate, so this check and the meter can never diverge.
+  let companyId: string;
+  try {
+    companyId = requireYouTubeMeterCompany(action.organization_id, 'youtubeConnector reply');
+  } catch {
     console.error('[youtubeConnector] YT_METER_NO_TENANT: reply refused before any request (no organization_id)');
     return { success: false, error: 'YOUTUBE_METER_NO_TENANT' };
   }
   // CT D1 / Q1: metered BEFORE the send under the organization (= the resolved account's company_id), so a failed
   // send still counts (over-counts: the safe direction). Never refused, never throws (C2): the send is unchanged.
-  await meterYouTubeReplyWrite({ companyId: action.organization_id });
+  await meterYouTubeReplyWrite({ companyId });
 
   try {
     // Review F-1: refusal (readable 4xx) vs outcome-unknown (see baseConnector).

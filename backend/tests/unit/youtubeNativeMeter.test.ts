@@ -294,3 +294,144 @@ describe('LUA TEXT PIN: the model above and the scripts share the key list and t
     expect(k.writeCompany).toBe(`yt:q:{${DATE}}:write:co-1`);
   });
 });
+
+// ── G on 5271b3d73 (F1): the scripts are pinned EXACTLY against the reviewed text. The regex pin above missed the key
+// indices (a read of total from KEYS[3], the per-company key, passed all tests and let each company spend up to the
+// daily limit), the ARGV[1] units and the EXPIRE ttl argument. Any change to a script now needs a reviewed constant.
+const REVIEWED_READ_DEBIT_SCRIPT = `
+if redis.call('EXISTS', KEYS[4]) == 1 then return -1 end
+local units = tonumber(ARGV[1])
+local total = tonumber(redis.call('GET', KEYS[1]) or '0')
+local read = tonumber(redis.call('GET', KEYS[2]) or '0')
+if total + units > tonumber(ARGV[2]) or read + units > tonumber(ARGV[3]) then return 0 end
+for i = 1, 3 do
+  redis.call('INCRBY', KEYS[i], units)
+  redis.call('EXPIRE', KEYS[i], tonumber(ARGV[4]))
+end
+return 1
+`;
+const REVIEWED_REPLY_WRITE_SCRIPT = `
+local units = tonumber(ARGV[1])
+for i = 1, 4 do
+  redis.call('INCRBY', KEYS[i], units)
+  redis.call('EXPIRE', KEYS[i], tonumber(ARGV[2]))
+end
+return 1
+`;
+
+describe('G F1 EXACT SCRIPT PIN: each Lua script equals its reviewed text (key indices, ARGV indices, TTL)', () => {
+  it('the read debit script is byte-equal to the reviewed text', () => {
+    expect(meter().YOUTUBE_NATIVE_READ_DEBIT_SCRIPT).toBe(REVIEWED_READ_DEBIT_SCRIPT);
+  });
+  it('the reply write script is byte-equal to the reviewed text', () => {
+    expect(meter().YOUTUBE_REPLY_WRITE_DEBIT_SCRIPT).toBe(REVIEWED_REPLY_WRITE_SCRIPT);
+  });
+  it('RED CONTROL: a key swap (total read from the per-company KEYS[3]) is NOT equal', () => {
+    const swapped = REVIEWED_READ_DEBIT_SCRIPT.replace("GET', KEYS[1])", "GET', KEYS[3])");
+    expect(swapped).not.toBe(REVIEWED_READ_DEBIT_SCRIPT);
+  });
+  it('the read call passes KEYS total, read, read:<co>, exhausted and ARGV units, daily, readPool, 48 h ttl - in that order', async () => {
+    const r = modelRedis();
+    await meter().meteredYouTubeRead({ companyId: 'co-1' }, okGet(), depsFor(r.redis))('comments', {}, 'tok', signal());
+    const k = meter().youtubeNativeMeterKeys(DATE, 'co-1');
+    const limits = youtubeQuotaLimits(ENV);
+    expect(r.evals[0].keys).toEqual([k.total, k.read, k.readCompany, k.exhausted]);
+    expect(r.evals[0].args).toEqual(['1', String(limits.daily), String(limits.readPool), String(48 * 3600)]);
+  });
+  it('the reply call passes KEYS total, read, write, write:<co> and ARGV write units, 48 h ttl - in that order', async () => {
+    const r = modelRedis();
+    await meter().meterYouTubeReplyWrite({ companyId: 'co-1' }, depsFor(r.redis));
+    const k = meter().youtubeNativeMeterKeys(DATE, 'co-1');
+    expect(r.evals[0].keys).toEqual([k.total, k.read, k.write, k.writeCompany]);
+    expect(r.evals[0].args).toEqual([String(YOUTUBE_UNIT_COSTS.write), String(48 * 3600)]);
+  });
+});
+
+// ── G on 5271b3d73 (F2): only an exact 0 is "over a limit" (quota, a definite refusal). Any other reply that is not
+// -1 / 1 means the ledger's answer is unreadable: quota_unknown (fail closed, 503), and the read is not made.
+describe('G F2 an unexpected eval reply => quota_unknown (never quota); the read is not made', () => {
+  it.each([[null], [undefined], ['OK'], ['1'], [2], [Number.NaN], [{}]])('CRITICAL eval reply %p => quota_unknown, get not called', async (reply) => {
+    const get = okGet();
+    const redis = { eval: jest.fn(async () => reply), set: jest.fn(async () => 'OK') };
+    const err = await meter().meteredYouTubeRead({ companyId: 'co-1' }, get, depsFor(redis))('comments', {}, 'tok', signal()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(YouTubeQuotaRefusedError);
+    expect((err as YouTubeQuotaRefusedError).reason).toBe('quota_unknown');
+    expect(get).not.toHaveBeenCalled();
+  });
+  it.each([[0, 'quota'], [-1, 'quota_exhausted']])('CONTROL eval reply %p => %s', async (reply, reason) => {
+    const get = okGet();
+    const redis = { eval: jest.fn(async () => reply), set: jest.fn(async () => 'OK') };
+    const err = await meter().meteredYouTubeRead({ companyId: 'co-1' }, get, depsFor(redis))('comments', {}, 'tok', signal()).catch((e: unknown) => e);
+    expect((err as YouTubeQuotaRefusedError).reason).toBe(reason);
+    expect(get).not.toHaveBeenCalled();
+  });
+  it('CONTROL eval reply 1 => the read is made', async () => {
+    const get = okGet();
+    const redis = { eval: jest.fn(async () => 1), set: jest.fn(async () => 'OK') };
+    await meter().meteredYouTubeRead({ companyId: 'co-1' }, get, depsFor(redis))('comments', {}, 'tok', signal());
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── G on 5271b3d73 (F1, the stronger fix): both scripts run on a REAL Redis, as the ledger's own block does. Skipped
+// without YT_LEDGER_TEST_REDIS_URL; the YouTube Quota Ledger CI job sets it and fails on ANY skipped test.
+import IORedis from 'ioredis';
+const METER_REDIS_URL = process.env.YT_LEDGER_TEST_REDIS_URL;
+(METER_REDIS_URL ? describe : describe.skip)('LOCAL INTEGRATION: the native meter Lua scripts (throwaway Redis)', () => {
+  let client: IORedis;
+  const deps = () => ({ redis: () => client, now: () => NOW, env: ENV });
+  const k = (co = 'co-1') => meter().youtubeNativeMeterKeys(DATE, co);
+  const limits = youtubeQuotaLimits(ENV); // daily 1000, readPool 500
+  const read = (co = 'co-1') => meter().meteredYouTubeRead({ companyId: co }, okGet(), deps())('comments', {}, 'tok', signal());
+  beforeAll(() => { client = new IORedis(METER_REDIS_URL!, { lazyConnect: false, maxRetriesPerRequest: 1 }); });
+  afterAll(async () => { await client.quit(); });
+  beforeEach(async () => { await client.flushdb(); });
+
+  it('CRITICAL a read debits total, read and read:<co> by its units, with the 48 h TTL; nothing else', async () => {
+    await read();
+    expect(await client.get(k().total)).toBe('1');
+    expect(await client.get(k().read)).toBe('1');
+    expect(await client.get(k().readCompany)).toBe('1');
+    expect(await client.get(k().write)).toBeNull();
+    for (const key of [k().total, k().read, k().readCompany]) expect(await client.ttl(key)).toBeGreaterThan(40 * 3600);
+  });
+  it('CRITICAL the DAILY TOTAL is compared, not the per-company counter: another company\'s spend refuses this one', async () => {
+    await client.set(k().total, String(limits.daily)); // the day is spent (by publishing, by other companies)
+    const err = await read('co-2').catch((e: unknown) => e);
+    expect((err as YouTubeQuotaRefusedError).reason).toBe('quota');
+    expect(await client.get(k('co-2').readCompany)).toBeNull();
+  });
+  it('CRITICAL the READ POOL is compared: a full read pool refuses even with total headroom', async () => {
+    await client.set(k().read, String(limits.readPool));
+    const err = await read().catch((e: unknown) => e);
+    expect((err as YouTubeQuotaRefusedError).reason).toBe('quota');
+    expect(await client.get(k().total)).toBeNull();
+  });
+  it('CONTROL a high per-company counter alone does not refuse (it is a record, not a budget)', async () => {
+    await client.set(k().readCompany, String(limits.daily));
+    await read();
+    expect(await client.get(k().total)).toBe('1');
+  });
+  it('CRITICAL a marked-exhausted day refuses (quota_exhausted) and debits nothing', async () => {
+    await client.set(k().exhausted, '1');
+    const err = await read().catch((e: unknown) => e);
+    expect((err as YouTubeQuotaRefusedError).reason).toBe('quota_exhausted');
+    expect(await client.get(k().total)).toBeNull();
+  });
+  it('concurrent reads never overshoot the read pool (atomic)', async () => {
+    await client.set(k().read, String(limits.readPool - 5));
+    const results = await Promise.all(Array.from({ length: 12 }, () => read().then(() => 'ok', () => 'refused')));
+    expect(results.filter((r) => r === 'ok')).toHaveLength(5);
+    expect(await client.get(k().read)).toBe(String(limits.readPool));
+  });
+  it('CRITICAL a reply is counted on total, read, write and write:<co> with the 48 h TTL, and never refused past the limit', async () => {
+    await client.set(k().total, String(limits.daily));
+    await meter().meterYouTubeReplyWrite({ companyId: 'co-1' }, deps());
+    const w = String(YOUTUBE_UNIT_COSTS.write);
+    expect(await client.get(k().total)).toBe(String(limits.daily + YOUTUBE_UNIT_COSTS.write));
+    expect(await client.get(k().read)).toBe(w);
+    expect(await client.get(k().write)).toBe(w);
+    expect(await client.get(k().writeCompany)).toBe(w);
+    for (const key of [k().total, k().read, k().write, k().writeCompany]) expect(await client.ttl(key)).toBeGreaterThan(40 * 3600);
+  });
+});

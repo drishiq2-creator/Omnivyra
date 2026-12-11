@@ -105,3 +105,31 @@ describe('(b) a YouTube reply without a tenant never reaches runApiExecution (th
     expect(s.split('runApiExecution(').length - 1).toBe(1);
   });
 });
+
+// ── G on 5271b3d73 (N2): the "only caller" claims are REPO-WIDE, not one file: a second production path into the
+// connector (which could skip validateAction) fails here. Shared git-grep scanner (never a Node tree walk).
+import { filesMatching, isTestPath } from '../helpers/sourcePopulation';
+
+describe('G N2 repo-wide: the only production paths into a connector', () => {
+  const RUN_API = 'runApiExecution[[:space:]]*[(]';
+  const CONNECTOR_EXEC = '[.]executeAction[[:space:]]*[(]';
+  it('runApiExecution( is called in exactly one production file: communityAiActionExecutorRuntime.ts', () => {
+    const all = filesMatching(RUN_API, { includeTests: true });
+    expect(all).toContain('backend/tests/unit/communityAiCredentialsUnavailableB2.test.ts'); // CONTROL: the scan sees a real call
+    expect(all.filter((rel) => !isTestPath(rel))).toEqual(['backend/services/communityAiActionExecutorRuntime.ts']);
+  });
+  it('connector .executeAction( is called in exactly one production file: communityAiActionExecutorContracts.ts (inside runApiExecution)', () => {
+    const all = filesMatching(CONNECTOR_EXEC, { includeTests: true });
+    expect(all).toContain('backend/tests/unit/communityAiOutcomeResolutionF3.test.ts'); // CONTROL: the scan sees a real call
+    expect(all.filter((rel) => !isTestPath(rel))).toEqual(['backend/services/communityAiActionExecutorContracts.ts']);
+    const fs = require('fs'); const path = require('path');
+    const s: string = fs.readFileSync(path.join(__dirname, '../../services/communityAiActionExecutorContracts.ts'), 'utf8');
+    expect(s.match(/\.executeAction\s*\(/g)).toHaveLength(1);
+    const def = s.search(/(function|const)\s+runApiExecution\b/);
+    const call = s.search(/connector\.executeAction\(/);
+    expect(def).toBeGreaterThan(-1);
+    expect(call).toBeGreaterThan(def);
+    const nextTop = s.slice(def + 1).search(/\n(export )?(const|function|async function) /);
+    expect(nextTop === -1 || call < def + 1 + nextTop).toBe(true); // the call is INSIDE runApiExecution
+  });
+});

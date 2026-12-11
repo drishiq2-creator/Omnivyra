@@ -16,7 +16,7 @@ import type {
 import { withRateLimit, fetchJsonWithBearer, COMMENT_FETCH_TIMEOUT_MS } from './baseAdapter';
 import { ProviderRequestError, type ProviderFailureKind } from '../engagement/providerRequestError';
 import { isYouTubeQuotaRefusal, youtubeReadUnitsFor } from '../youtube/youtubeQuotaLedger';
-import { meteredYouTubeRead, requireYouTubeMeterCompany } from '../youtube/youtubeNativeMeter';
+import { meteredYouTubeRead, requireYouTubeMeterCompany, YouTubeMeterNoTenantError } from '../youtube/youtubeNativeMeter';
 import type {
   NativeAccount,
   NativePost,
@@ -413,6 +413,10 @@ function itemsOf(data: any, resource: string): any[] {
  */
 function typedReadError(error: unknown, resource: string): unknown {
   if (error instanceof ProviderRequestError || isYouTubeQuotaRefusal(error)) return error;
+  // G F3 on 5271b3d73: OUR typed refusals are not a lost provider answer. A missing tenant (the contract maps
+  // YT_METER_NO_TENANT to stopped 'tenant') and an unpriceable resource (a code defect) pass through unchanged.
+  if (error instanceof YouTubeMeterNoTenantError) return error;
+  if (error instanceof Error && error.message.startsWith('YOUTUBE_READ_RESOURCE_UNKNOWN:')) return error;
   const name = typeof (error as any)?.name === 'string' ? String((error as any).name).slice(0, 40) : 'Error';
   return new ProviderRequestError({
     provider: 'youtube',
