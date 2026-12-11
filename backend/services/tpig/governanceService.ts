@@ -42,6 +42,12 @@ export interface TpigDecision {
   graceEndsAt: string | null;
   /** Requested scopes the acceptance does not cover (material change). */
   missingScopes: readonly string[];
+  /**
+   * P1b C2: WHY a decision is 'unreadable' - 'catalogue' (the agreement catalogue could not be loaded: a broken deploy,
+   * logged at ERROR), 'ledger' (the acceptance ledger read failed) or 'internal' (anything else inside decide). The
+   * state stays 'unreadable' (503 INTEGRATION_AGREEMENT_UNREADABLE, never "accept"); this only tells them apart.
+   */
+  unreadableSource?: 'catalogue' | 'ledger' | 'internal';
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -114,7 +120,7 @@ export function decideFromRows(input: {
   if (!a) return decision('agreement_unavailable', base);
   // round 32: a placeholder text is never a valid instrument, whatever its declared status
   if (a.status !== 'approved' || a.placeholder === true) return decision('draft_agreement', base);
-  if (input.rows === LEDGER_UNREADABLE || !Array.isArray(input.rows)) return decision('unreadable', base);
+  if (input.rows === LEDGER_UNREADABLE || !Array.isArray(input.rows)) return decision('unreadable', { ...base, unreadableSource: 'ledger' });
 
   const grace = () => {
     const g = input.transition ? transitionGrace(input.transition, input.now) : null;
@@ -192,11 +198,28 @@ function resolveRequestProvider(c: AgreementCatalogue, req: DecideRequest): Prov
   return null;
 }
 
+/**
+ * P1b C2: the catalogue read, narrowed so ONLY its failure is labelled 'catalogue'. A committed catalogue that cannot
+ * load is a broken deploy, not a missing acceptance: it is logged at ERROR (inside its own try - logging never decides)
+ * and answered with the existing 'unreadable' state, never a prompt to accept.
+ */
+function readCatalogueForDecision(deps: GovernanceDeps, where: string): AgreementCatalogue | null {
+  try {
+    return deps.catalogue ?? getAgreementCatalogue();
+  } catch (e) {
+    try {
+      console.error('[tpig] catalogue unreadable', JSON.stringify({ where, unreadableSource: 'catalogue', error: e instanceof Error ? e.message : String(e) }));
+    } catch { /* logging never decides */ }
+    return null;
+  }
+}
+
 /** THE decision for a provider integration. Never throws: every failure is a closed state. */
 export async function decideIntegrationAgreement(req: DecideRequest, deps: GovernanceDeps = {}): Promise<TpigDecision> {
   try {
     if (typeof req.organizationId !== 'string' || !UUID.test(req.organizationId)) return decision('tenant_unresolved');
-    const c = deps.catalogue ?? getAgreementCatalogue();
+    const c = readCatalogueForDecision(deps, 'decideIntegrationAgreement');
+    if (!c) return decision('unreadable', { providerKey: req.providerKey ?? null, unreadableSource: 'catalogue' });
     const p = resolveRequestProvider(c, req);
     if (!p) return decision('provider_unresolved', { providerKey: req.providerKey ?? null });
     const a = resolveAgreement(c, p.agreementId);
@@ -214,7 +237,8 @@ export async function decideIntegrationAgreement(req: DecideRequest, deps: Gover
       now: (deps.now ?? (() => new Date()))(),
     });
   } catch {
-    return decision('unreadable', { providerKey: req.providerKey ?? null });
+    // Anything AFTER the catalogue loaded (provider resolution, the ledger reader throwing, the decision itself).
+    return decision('unreadable', { providerKey: req.providerKey ?? null, unreadableSource: 'internal' });
   }
 }
 
@@ -222,14 +246,15 @@ export async function decideIntegrationAgreement(req: DecideRequest, deps: Gover
 export async function decideGeneralAcknowledgement(organizationId: unknown, deps: GovernanceDeps = {}): Promise<TpigDecision> {
   try {
     if (typeof organizationId !== 'string' || !UUID.test(organizationId)) return decision('tenant_unresolved');
-    const c = deps.catalogue ?? getAgreementCatalogue();
+    const c = readCatalogueForDecision(deps, 'decideGeneralAcknowledgement');
+    if (!c) return decision('unreadable', { unreadableSource: 'catalogue' });
     const a = resolveAgreement(c, c.generalAgreementId);
     if (!a || a.kind !== 'general') return decision('agreement_unavailable', { agreementId: c.generalAgreementId });
     if (a.status !== 'approved') return decideFromRows({ agreement: a, providerKey: null, rows: [], now: new Date(0) });
     const rows = await readRowsForDecision(organizationId, TPIG_GENERAL_CAPABILITY, TPIG_GENERAL_PLATFORM, a, deps);
     return decideFromRows({ agreement: a, providerKey: null, rows, now: (deps.now ?? (() => new Date()))() });
   } catch {
-    return decision('unreadable');
+    return decision('unreadable', { unreadableSource: 'internal' });
   }
 }
 
