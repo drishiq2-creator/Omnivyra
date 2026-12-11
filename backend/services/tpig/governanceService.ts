@@ -256,16 +256,37 @@ export function tpigEnforcementMode(env: Record<string, string | undefined> = pr
  * TPIG_ENFORCEMENT_MODE=enforce, so setting the mode alone can never close every integration (only four agreement
  * texts exist). A listed category takes TPIG_ENFORCEMENT_MODE; an unlisted one behaves exactly as 'off'.
  * NOTE: 'off' for salesnav still means Sales Navigator is CLOSED (salesNavTpigCondition: not_evaluated).
+ * G F2: an unknown token is NOT silent - it is logged once per process (per configured value) at warn, with the
+ * effective set; tpigEnforcementStatus exposes the same effective configuration for an internal ops read.
  */
 export function tpigEnforcedCategories(env: Record<string, string | undefined> = process.env): ReadonlySet<ProviderCategory> {
-  try {
-    const raw = env.TPIG_ENFORCED_CATEGORIES;
-    if (typeof raw !== 'string' || !raw.trim()) return new Set();
-    const known = new Set<string>(PROVIDER_CATEGORIES);
-    return new Set(raw.split(',').map((s) => s.trim()).filter((s): s is ProviderCategory => known.has(s)));
-  } catch {
-    return new Set();
+  return new Set(parseEnforcedCategories(env).enforced);
+}
+
+const warnedCategoryValues = new Set<string>();
+function parseEnforcedCategories(env: Record<string, string | undefined>): { enforced: ProviderCategory[]; ignored: string[] } {
+  let raw: unknown;
+  try { raw = env.TPIG_ENFORCED_CATEGORIES; } catch { return { enforced: [], ignored: [] }; }
+  if (typeof raw !== 'string' || !raw.trim()) return { enforced: [], ignored: [] };
+  const known = new Set<string>(PROVIDER_CATEGORIES);
+  const tokens = raw.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+  const enforced = [...new Set(tokens.filter((s): s is ProviderCategory => known.has(s)))].sort();
+  const ignored = [...new Set(tokens.filter((s) => !known.has(s)))].sort();
+  if (ignored.length && !warnedCategoryValues.has(raw)) {
+    warnedCategoryValues.add(raw);
+    try {
+      console.warn('[tpig] TPIG_ENFORCED_CATEGORIES has unknown tokens (ignored)', JSON.stringify({ ignored, enforced }));
+    } catch { /* logging never decides */ }
   }
+  return { enforced, ignored };
+}
+
+/** G F2: the effective enforcement configuration (internal / ops only - never sent to tenants). Pure; no reads. */
+export function tpigEnforcementStatus(env: Record<string, string | undefined> = process.env): {
+  mode: TpigEnforcementMode; enforcedCategories: ProviderCategory[]; ignoredTokens: string[];
+} {
+  const { enforced, ignored } = parseEnforcedCategories(env);
+  return { mode: tpigEnforcementMode(env), enforcedCategories: enforced, ignoredTokens: ignored };
 }
 
 /** The mode for ONE category: TPIG_ENFORCEMENT_MODE when the category is listed, else 'off'. Null category = 'off'. */
@@ -277,19 +298,25 @@ export function tpigEnforcementModeFor(
 }
 
 /**
- * The category a request belongs to, from the catalogue ONLY (pure; no ledger, no company): the resolved provider's
- * category, else the provider key's prefix ('salesnav:somebody' -> 'salesnav', so an unknown key in a LISTED category
- * is still decided - provider_unresolved, closed - never silently 'off'), else null (an unresolvable entry point).
+ * The KNOWN category a request belongs to, from the catalogue ONLY (pure; no ledger, no company): the resolved
+ * provider's category, else the provider key's prefix when that prefix IS a category ('salesnav:somebody' ->
+ * 'salesnav', so an unknown key in a listed category is still decided). Otherwise NULL = "cannot be placed": an
+ * unresolvable entry point, a null / blank key, a prefix that is no category - and ANY catalogue read failure (G F1:
+ * a catalogue that cannot be read never maps a request to "unlisted").
+ * G F6 - a FAILED catalogue load is deliberately not cached: the catalogue is bundled JSON (static imports in
+ * agreementCatalogue.ts, no I/O), so a failure is deterministic for the deploy and a retry is an in-memory re-parse;
+ * caching the failure would add process state without changing any answer (every request fails closed either way).
  */
-export function tpigRequestCategory(req: Pick<DecideRequest, 'providerKey' | 'entryPoint'>, c?: AgreementCatalogue): string | null {
+export function tpigRequestCategory(req: Pick<DecideRequest, 'providerKey' | 'entryPoint'>, c?: AgreementCatalogue): ProviderCategory | null {
   try {
     const cat = c ?? getAgreementCatalogue();
     const p = resolveRequestProvider(cat, req as DecideRequest);
-    if (p) return p.category;
-    if (typeof req.providerKey === 'string' && req.providerKey.includes(':')) return req.providerKey.split(':')[0];
-    return null;
+    if (p) return (PROVIDER_CATEGORIES as readonly string[]).includes(p.category) ? p.category as ProviderCategory : null;
+    if (typeof req.providerKey !== 'string' || !req.providerKey.includes(':')) return null;
+    const prefix = req.providerKey.split(':')[0].trim();
+    return (PROVIDER_CATEGORIES as readonly string[]).includes(prefix) ? prefix as ProviderCategory : null;
   } catch {
-    return typeof req.providerKey === 'string' && req.providerKey.includes(':') ? req.providerKey.split(':')[0] : null;
+    return null;
   }
 }
 
@@ -297,12 +324,17 @@ export function tpigRequestCategory(req: Pick<DecideRequest, 'providerKey' | 'en
  * The mode for ONE request, cheapest test first, so mode 'off' keeps its contract of reading NOTHING (no ledger, and
  * no catalogue either): the global mode, then the listed categories (both env only), and only when both could enforce
  * is the request's category resolved from the catalogue.
+ * G F1 (fail closed): a request that cannot be placed in a known category (tpigRequestCategory null, incl. a catalogue
+ * read failure) takes the GLOBAL mode - it is decided and closes (unreadable / provider_unresolved), never 'off'.
+ * Named cost: while the catalogue cannot be read and any category is listed, EVERY TPIG-wrapped integration closes
+ * (CMS/CRM too) - a committed catalogue that does not load is a broken deploy (CT 2026-12-11).
  */
 export function tpigModeForRequest(
   req: Pick<DecideRequest, 'providerKey' | 'entryPoint'>, c?: AgreementCatalogue, env: Record<string, string | undefined> = process.env,
 ): TpigEnforcementMode {
   if (tpigEnforcementMode(env) === 'off' || tpigEnforcedCategories(env).size === 0) return 'off';
-  return tpigEnforcementModeFor(tpigRequestCategory(req, c), env);
+  const category = tpigRequestCategory(req, c);
+  return category === null ? tpigEnforcementMode(env) : tpigEnforcementModeFor(category, env);
 }
 
 export class TpigAgreementRequired extends Error {

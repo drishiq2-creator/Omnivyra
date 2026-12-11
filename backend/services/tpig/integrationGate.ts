@@ -10,7 +10,9 @@
  *
  * Mode 'off' (the default: TPIG_ENFORCEMENT_MODE unset or anything other than exactly 'enforce' / 'observe'; and, since
  * P1a, ANY category not listed in TPIG_ENFORCED_CATEGORIES) makes assertIntegrationAgreement return before any ledger
- * read, so every wrapped entry point behaves exactly as before. (The category comes from the catalogue alone.) Removing access (disconnect, revoke, delete) and token refresh are deliberately never routed through here.
+ * read, so every wrapped entry point behaves exactly as before. (The category comes from the catalogue alone; a
+ * request that cannot be placed in a known category takes the GLOBAL mode - G F1, fail closed.) Removing access
+ * (disconnect, revoke, delete) and token refresh are deliberately never routed through here.
  */
 import {
   assertIntegrationAgreement, type DecideRequest, TpigAgreementRequired, TpigAgreementUnreadable, tpigErrorResponse,
