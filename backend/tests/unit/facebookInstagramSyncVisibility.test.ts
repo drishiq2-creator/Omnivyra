@@ -27,6 +27,12 @@ const warns: string[] = [];
 
 let syncImpl: () => Promise<unknown> = async () => ({ instagramAccounts: [], threadsAccounts: [] });
 
+// Native base gates 12-10: the long-lived Meta exchange now defaults to safeFetch (same GET as before).
+// Route safeFetch to this suite's global fetch stub so one stub answers every Graph call, and no real request is made.
+jest.mock('../../../lib/security/safeFetch', () => ({
+  ...jest.requireActual('../../../lib/security/safeFetch'),
+  safeFetch: (url: string, init?: RequestInit) => (global as any).fetch(url, init),
+}));
 jest.mock('@/config', () => ({ config: {} }));
 jest.mock('../../../lib/platform/routeFactory', () => ({
   createApiRoute: (h: unknown) => h,

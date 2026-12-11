@@ -86,7 +86,7 @@ export async function publishToStarMaker(
   // Star Maker API not yet available
   // This is a placeholder for future implementation
   
-  const formattedContent = formatContentForPlatform('starmaker', post.content, {
+  const formattedContent = formatContentForPlatform(post.content, 'starmaker', {
     hashtags: post.hashtags || [],
   });
 

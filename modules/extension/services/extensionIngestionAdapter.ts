@@ -5,7 +5,7 @@
  * engagement pipeline without modifying any pipeline code.
  *
  * Pipeline (unchanged):
- *   resolveSource → resolveThread → resolveAuthor → insertMessage
+ *   resolveSource → resolveThread → resolveAuthor → mergeMessage
  *
  * Guards added here (adapter layer only):
  *   1. Hard dedup check before pipeline entry — prevents duplicate AI triggers,
@@ -25,7 +25,7 @@ import {
   resolveSource,
   resolveThread,
   resolveAuthor,
-  insertMessage,
+  mergeMessage,
 } from '../../../backend/services/engagementNormalizationService';
 import { extensionEventService } from './extensionEventService';
 
@@ -237,7 +237,9 @@ export async function ingestExtensionEvent(
     avatar_url,
   });
 
-  const message_id = await insertMessage({
+  // NP-3 G F3: the merge writer may merge into the tenant's existing row under ANOTHER thread (ENG-004) and returns
+  // that row's thread; everything downstream uses the RETURNED thread.
+  const merged = await mergeMessage({
     thread_id,
     source_id,
     author_id,
@@ -250,15 +252,17 @@ export async function ingestExtensionEvent(
     platform_created_at,
     post_comment_id:    null,   // extension events have no post_comments row
   });
+  const message_id = merged?.id ?? null;
+  const message_thread_id = merged?.thread_id ?? thread_id;
 
   // ── 5. Async post-processing (fire-and-forget) ────────────────────────────────
   // Mirrors the pattern in syncFromPostComments — non-blocking intelligence chain.
   // Only fires when message_id is present, which means the dedup guard passed
-  // AND insertMessage succeeded. No duplicate AI triggers possible.
+  // AND mergeMessage succeeded. No duplicate AI triggers possible.
 
   if (message_id) {
     void import('../../../backend/services/engagementConversationIntelligenceService')
-      .then(({ analyzeMessage }) => analyzeMessage(message_id))
+      .then(({ analyzeMessage }) => analyzeMessage(message_id, org_id)) // ENG-004 G-04: the tenant is required (refused without it)
       .catch((err: Error) =>
         console.warn('[extensionIngestionAdapter] analyzeMessage error', err?.message),
       );
@@ -268,7 +272,7 @@ export async function ingestExtensionEvent(
         processMessageForLeads({
           organization_id: org_id,
           message_id,
-          thread_id,
+          thread_id:      message_thread_id,
           author_id:      author_id ?? null,
           content,
           intent:         null,
@@ -284,5 +288,5 @@ export async function ingestExtensionEvent(
     void extensionEventService.markProcessed(event_id).catch(() => {});
   }
 
-  return { event_id, skipped: false, thread_id, author_id, message_id };
+  return { event_id, skipped: false, thread_id: message_thread_id, author_id, message_id };
 }

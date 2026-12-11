@@ -201,3 +201,33 @@ describe('C — the fix is platform-agnostic', () => {
     }
   });
 });
+
+// ── G pass (a) round 2 (2026-12-09) ──
+describe('B-1 / NB-3: an unknown refresh state never parks; publish defers honestly', () => {
+  it('CRITICAL (B-1): the app OAuth config cannot be read -> NOT parked, retryable CREDENTIALS_TEMPORARILY_UNAVAILABLE, nothing sent', async () => {
+    const { PlatformOAuthConfigUnreadableError } = jest.requireActual('../../services/platformOauthConfigService');
+    mockRefresh.mockRejectedValueOnce(new PlatformOAuthConfigUnreadableError('linkedin', 'read'));
+    const r = await attempt();
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
+    expect(r.error).toMatchObject({ code: 'CREDENTIALS_TEMPORARILY_UNAVAILABLE', retryable: true, delivery: 'not_sent' });
+    expect(r.error.message).not.toMatch(/session has expired/i);
+    expect(mockPublishLinkedIn).not.toHaveBeenCalled();
+  });
+
+  it('CRITICAL (NB-3): X refresh_failed with parkable:false (re-read failed / rotation unverified) -> NOT parked, deferred', async () => {
+    mockGetScheduledPost.mockResolvedValue({ id: 'sp-1', platform: 'x', content: 'body', social_account_id: 'acct-1', status: 'scheduled' });
+    mockGetSocialAccount.mockResolvedValue({ id: 'acct-1', platform: 'x', is_active: true });
+    mockRefreshTwitter.mockResolvedValueOnce({ status: 'refresh_failed', parkable: false });
+    const r = await attempt();
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
+    expect(r.error).toMatchObject({ code: 'CREDENTIALS_TEMPORARILY_UNAVAILABLE', retryable: true });
+  });
+
+  it('CONTROL: an X requires_reconnect still parks', async () => {
+    mockGetScheduledPost.mockResolvedValue({ id: 'sp-1', platform: 'x', content: 'body', social_account_id: 'acct-1', status: 'scheduled' });
+    mockGetSocialAccount.mockResolvedValue({ id: 'acct-1', platform: 'x', is_active: true });
+    mockRefreshTwitter.mockResolvedValueOnce({ status: 'requires_reconnect' });
+    await attempt();
+    expect(mockMarkNeedsReauth).toHaveBeenCalledTimes(1);
+  });
+});

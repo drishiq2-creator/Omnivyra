@@ -67,13 +67,13 @@ jobs:
       - name: Run the ledger suites (no skips allowed)
         run: |
           set -euo pipefail
-          SUITES="backend/tests/unit/youtubeQuotaLedger.test.ts backend/tests/unit/youtubeQuotaExternalGuard.test.ts backend/tests/unit/youtubeTrendCacheBehaviour.test.ts backend/tests/unit/youtubeLedgerNoBypass.test.ts"
+          SUITES="backend/tests/unit/youtubeQuotaLedger.test.ts backend/tests/unit/youtubeQuotaExternalGuard.test.ts backend/tests/unit/youtubeTrendCacheBehaviour.test.ts backend/tests/unit/youtubeLedgerNoBypass.test.ts backend/tests/unit/youtubeNativeMeter.test.ts"
           for s in $SUITES; do test -f "$s" || { echo "missing gated suite: $s"; exit 1; }; done
           npx jest --ci --runInBand --json --outputFile=ledger-results.json $SUITES
           node -e "
             const r = require('./ledger-results.json');
             const suites = r.testResults.length;
-            if (suites !== 4) { console.error('expected 4 suites, jest ran ' + suites); process.exit(1); }
+            if (suites !== 5) { console.error('expected 5 suites, jest ran ' + suites); process.exit(1); }
             if (r.numPendingTests !== 0 || r.numTodoTests !== 0) {
               console.error('skipped tests: ' + r.numPendingTests + ' (the Redis-gated Lua tests must RUN here)');
               process.exit(1);

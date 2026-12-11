@@ -19,6 +19,7 @@ import { getToken, isTokenExpiringSoon } from '../auth/tokenStore';
 import { refreshPlatformToken } from '../auth/tokenRefresh';
 import { resolveCampaignCompanyId } from './campaignAccessService';
 import { syncFromPostComments } from './engagementNormalizationService';
+import { knownCount } from './engagement/knownCount';
 import { getPlatformAdapter } from './platformAdapters';
 import { COMMENT_FETCH_TIMEOUT_MS } from './platformAdapters/baseAdapter';
 import { getPlatformCategory } from './platformRegistryService';
@@ -56,8 +57,9 @@ export type IngestCommentRow = {
   author_avatar_url?: string | null;
   content: string;
   platform_created_at?: string | null;
-  like_count?: number;
-  reply_count?: number;
+  /** NP-3 G F1: null = the platform gave no number (unknown); never invented as 0. */
+  like_count?: number | null;
+  reply_count?: number | null;
 };
 
 // ---- Platform fetch (extracted from pages/api/social/comments.ts) ----
@@ -117,7 +119,8 @@ async function fetchFacebookComments(accessToken: string, platformPostId: string
     }
   );
   if (!response.ok) {
-    throw new Error(`Facebook comments fetch failed: ${response.statusText}`);
+    // G-16: typed, so an invalid token (Graph 400 + code 190/102) is an AUTH failure.
+    throw await providerErrorFromResponse(response, { provider: 'facebook', endpointCategory: 'comments' });
   }
   return response.json();
 }
@@ -135,7 +138,8 @@ async function fetchInstagramComments(accessToken: string, platformPostId: strin
     }
   );
   if (!response.ok) {
-    throw new Error(`Instagram comments fetch failed: ${response.statusText}`);
+    // G-16: typed, so an invalid token (Graph 400 + code 190/102) is an AUTH failure.
+    throw await providerErrorFromResponse(response, { provider: 'instagram', endpointCategory: 'comments' });
   }
   return response.json();
 }
@@ -225,8 +229,8 @@ function normalizeLinkedInComments(
       author_avatar_url: null,
       content: typeof message === 'string' ? message : JSON.stringify(message) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: typeof c.likesSummary?.totalLikes === 'number' ? c.likesSummary.totalLikes : 0,
-      reply_count: typeof c.commentsSummary?.totalFirstLevelComments === 'number' ? c.commentsSummary.totalFirstLevelComments : 0,
+      like_count: knownCount(c.likesSummary?.totalLikes),
+      reply_count: knownCount(c.commentsSummary?.totalFirstLevelComments),
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
 }
@@ -253,8 +257,9 @@ function normalizeTwitterComments(
       author_avatar_url: null,
       content: typeof text === 'string' ? text : JSON.stringify(text) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: 0,
-      reply_count: 0,
+      // NP-3 G F1: was a hard-coded 0; X returns public_metrics when asked, otherwise the counts are unknown.
+      like_count: knownCount(c.public_metrics?.like_count),
+      reply_count: knownCount(c.public_metrics?.reply_count),
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
 }
@@ -289,8 +294,8 @@ function normalizeFacebookComments(
       author_avatar_url: null,
       content: typeof message === 'string' ? message : JSON.stringify(message) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: typeof c.like_count === 'number' ? c.like_count : 0,
-      reply_count: typeof c.comment_count === 'number' ? c.comment_count : 0,
+      like_count: knownCount(c.like_count),
+      reply_count: knownCount(c.comment_count),
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
 }
@@ -319,7 +324,7 @@ function normalizeInstagramComments(
     const createdAt = c.timestamp ?? c.created_time ?? null;
     const replyCount = Array.isArray(c?.replies?.data)
       ? c.replies.data.length
-      : typeof c.reply_count === 'number' ? c.reply_count : 0;
+      : knownCount(c.reply_count);
     return {
       scheduled_post_id: scheduledPostId,
       platform_comment_id: String(id),
@@ -330,7 +335,7 @@ function normalizeInstagramComments(
       author_avatar_url: null,
       content: typeof text === 'string' ? text : JSON.stringify(text) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: typeof c.like_count === 'number' ? c.like_count : 0,
+      like_count: knownCount(c.like_count),
       reply_count: replyCount,
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
@@ -359,8 +364,10 @@ function normalizeYouTubeComments(
       author_avatar_url: snippet?.authorProfileImageUrl ?? null,
       content: typeof text === 'string' ? text : JSON.stringify(text) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: typeof snippet?.likeCount === 'number' ? snippet.likeCount : 0,
-      reply_count: typeof snippet?.totalReplyCount === 'number' ? snippet.totalReplyCount : 0,
+      like_count: knownCount(snippet?.likeCount),
+      // totalReplyCount lives on the commentThread's own snippet (item.snippet), not on topLevelComment.snippet:
+      // the old read always found nothing there and wrote 0.
+      reply_count: knownCount(item?.snippet?.totalReplyCount ?? snippet?.totalReplyCount),
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
 }
@@ -392,8 +399,9 @@ function normalizeRedditComments(
         author_avatar_url: null,
         content: typeof body === 'string' ? body : JSON.stringify(body) || '',
         platform_created_at: createdAt,
-        like_count: typeof d.ups === 'number' ? d.ups : 0,
-        reply_count: typeof d.replies === 'object' ? (d.replies?.data?.children?.length ?? 0) : 0,
+        like_count: knownCount(d.ups),
+        // Reddit answers "" for a comment with no replies (a real 0); a loaded listing is counted; anything else is unknown.
+        reply_count: d.replies === '' ? 0 : Array.isArray(d.replies?.data?.children) ? d.replies.data.children.length : null,
       };
     })
     .filter((r: IngestCommentRow | null): r is IngestCommentRow => r !== null && r.platform_comment_id && r.content !== undefined);
@@ -497,7 +505,7 @@ async function persistComments(rows: IngestCommentRow[]): Promise<void> {
  * than proceeding, while a post whose account resolves no company is counted
  * into an explicit orphan bucket and skipped.
  */
-type IngestTenantResolution =
+export type IngestTenantResolution =
   | { state: 'resolved'; organizationId: string }
   | { state: 'unowned' }
   | { state: 'refused'; reason: IngestAttributionRefusal; candidateCount: number }
@@ -563,7 +571,8 @@ function readCompanyId(value: unknown): { kind: 'absent' } | { kind: 'id'; id: s
  * lookup. Closing that requires changing that seam's signature, which is shared
  * with 13 authorization callers.
  */
-async function resolveIngestTenant(post: {
+// Exported for the native-post skip rule (design §3): one tenant rule, never a copy.
+export async function resolveIngestTenant(post: {
   campaign_id?: string | null;
   social_account_id?: string | null;
   user_id?: string | null;
@@ -663,8 +672,9 @@ async function syncToUnifiedEngagement(
       author_avatar_url: r.author_avatar_url ?? null,
       content: r.content,
       platform_created_at: r.platform_created_at ?? null,
-      like_count: r.like_count ?? 0,
-      reply_count: r.reply_count ?? 0,
+      // NP-3 G F1: unknown stays null (was ?? 0, which erased a stored count on every scheduled poll).
+      like_count: r.like_count ?? null,
+      reply_count: r.reply_count ?? null,
     }));
     const result = await syncFromPostComments(syncRows, context);
     if (result.errors > 0) {
@@ -691,6 +701,9 @@ export type IngestFailureKind =
   | 'not_found'       // endpoint/resource absent — no credential will fix this
   | 'refresh_deferred' // D2: the cycle's refresh budget was spent; refresh tried next cycle
   | 'timeout'         // D2b: the provider did not answer within the request timeout
+  | 'integration_refused' // TPIG: the tenant's integration agreement refused this use (nothing read or sent)
+  | 'integration_unreadable' // TPIG: the agreement could not be READ (a read failure, not a refusal; retry)
+  | 'not_published'   // the post has no platform_post_id yet (nothing to read)
   | 'provider';       // any other provider or persistence failure
 
 export type IngestCommentsResult = {
@@ -794,6 +807,12 @@ async function lastRefreshTimedOut(socialAccountId: string): Promise<boolean> {
   }
 }
 
+/** True for a refresh that could not decide anything about the credential (round 3 N2 / round 2 B-1). */
+function isRefreshStateUnknown(err: unknown): boolean {
+  const name = (err as { name?: unknown } | null)?.name;
+  return name === 'RefreshStateUnknownError' || name === 'PlatformOAuthConfigUnreadableError';
+}
+
 /** refreshPlatformToken, within the cycle budget when there is one (no budget = unchanged). */
 async function refreshWithinBudget(
   budget: RefreshBudget | undefined,
@@ -801,7 +820,17 @@ async function refreshWithinBudget(
   socialAccountId: string,
   token: Awaited<ReturnType<typeof getToken>>,
 ): Promise<{ deferred: true } | { deferred: false; token: Awaited<ReturnType<typeof refreshPlatformToken>> }> {
-  if (!budget) return { deferred: false, token: await refreshPlatformToken(platform, socialAccountId, token as any) };
+  if (!budget) {
+    try {
+      return { deferred: false, token: await refreshPlatformToken(platform, socialAccountId, token as any) };
+    } catch (err) {
+      if (isRefreshStateUnknown(err)) {
+        console.warn('[engagementIngestion] refresh_deferred: refresh state unknown', { platform, error: (err as Error).name });
+        return { deferred: true };
+      }
+      throw err;
+    }
+  }
   const until = refreshBackoffUntil.get(socialAccountId);
   if (until !== undefined && Date.now() < until) {
     budget.backedOff += 1;
@@ -818,6 +847,14 @@ async function refreshWithinBudget(
   let refreshed: Awaited<ReturnType<typeof refreshPlatformToken>> = null;
   try {
     refreshed = await refreshPlatformToken(platform, socialAccountId, token as any);
+  } catch (err) {
+    // G pass (a) round 3 N2 (+ round 2 B-1): the refresh state is UNKNOWN (unreadable OAuth config, or an X refresh that
+    // proves nothing). Not a rejection: deferred to the next cycle, never parked.
+    if (isRefreshStateUnknown(err)) {
+      console.warn('[engagementIngestion] refresh_deferred: refresh state unknown', { platform, error: (err as Error).name });
+      return { deferred: true };
+    }
+    throw err;
   } finally {
     budget.remainingMs += budget.reserveMs - (Date.now() - started);
   }
@@ -851,7 +888,7 @@ export async function ingestComments(
   }
   const platformPostId = post.platform_post_id;
   if (!platformPostId) {
-    return { success: false, ingested: 0, error: 'Post not yet published (no platform_post_id)' };
+    return { success: false, ingested: 0, error: 'Post not yet published (no platform_post_id)', failure: 'not_published' };
   }
   // TPIG (Phase B, WS-C) USE gate, UNCONDITIONAL for every caller (polling processor, scheduler batch, LinkedIn
   // workspace, /api/social/comments): the company is derived server-side from the post's OWN social account
@@ -862,7 +899,10 @@ export async function ingestComments(
     providerKey: socialProviderKey(post.platform),
     resolveOrganizationId: () => resolvePublishingOrganization({ socialAccountId: post.social_account_id || null }),
   });
-  if (tpigUse.use === false) return { success: false, ingested: 0, error: tpigUse.reason };
+  if (tpigUse.use === false) {
+    // G (b)(c) round 3 NB-1: an UNREADABLE agreement is not a refusal (carry the code).
+    return { success: false, ingested: 0, error: tpigUse.reason, failure: tpigUse.code === 'TPIG_AGREEMENT_UNREADABLE' ? 'integration_unreadable' : 'integration_refused' };
+  }
   let token = await getToken(post.social_account_id);
   if (!token?.access_token) {
     return { success: false, ingested: 0, error: 'No access token for social account', failure: 'config' };
@@ -1235,11 +1275,18 @@ export async function ingestCommunityChannel(
 /**
  * Return comments from DB for a scheduled post (after ingestion).
  */
+/**
+ * Stored comments for a post. THROWS on a read failure (PL-219, G pass b round 2 item 4): it answered [] and the
+ * route reported 200 success with no comments.
+ */
+export class CommentsReadError extends Error {
+  constructor() { super('post_comments read failed'); this.name = 'CommentsReadError'; }
+}
 export async function getCommentsForScheduledPost(scheduled_post_id: string): Promise<any[]> {
   const { data, error } = await ownedDbTable('post_comments')
     .select('*')
     .eq('scheduled_post_id', scheduled_post_id)
     .order('platform_created_at', { ascending: true });
-  if (error) return [];
+  if (error) throw new CommentsReadError();
   return data ?? [];
 }

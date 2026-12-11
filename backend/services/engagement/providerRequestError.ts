@@ -1,3 +1,4 @@
+import { isMetaAuthErrorBody } from '../../auth/metaLongLivedToken';
 /**
  * Typed provider request failures for engagement ingestion.
  *
@@ -115,14 +116,21 @@ export async function providerErrorFromResponse(
 ): Promise<ProviderRequestError> {
   let providerCode: string | undefined;
   let providerMessage: string | undefined;
+  let kind: ProviderFailureKind | undefined;
 
   try {
     const body = (await response.text()) ?? '';
     if (body) {
       try {
         const parsed = JSON.parse(body);
+        // Meta Graph nests its error: { error: { code, message } }. Read as a flat
+        // `error` it became the code "[object Object]", and an invalid token
+        // (HTTP 400, code 190/102) was classified as a generic provider failure,
+        // so ingestion never treated it as an auth failure (G-16).
+        const metaError = parsed && typeof parsed.error === 'object' && parsed.error !== null ? parsed.error : null;
+        if (metaError && isMetaAuthErrorBody(parsed)) kind = 'auth';
         // The union of the shapes LinkedIn, X, Meta and Google actually return.
-        const code = parsed?.code ?? parsed?.error ?? parsed?.serviceErrorCode ?? parsed?.status;
+        const code = parsed?.code ?? (metaError ? metaError.code : parsed?.error) ?? parsed?.serviceErrorCode ?? parsed?.status;
         const message = parsed?.detail ?? parsed?.title ?? parsed?.message
           ?? parsed?.error_description ?? parsed?.error?.message;
         if (code !== undefined && code !== null) providerCode = redact(String(code)).slice(0, 80);
@@ -143,6 +151,7 @@ export async function providerErrorFromResponse(
     provider: opts.provider,
     status: response.status,
     endpointCategory: opts.endpointCategory,
+    ...(kind ? { kind } : {}),
     providerCode,
     providerMessage,
   });

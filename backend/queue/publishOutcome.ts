@@ -265,6 +265,11 @@ const NO_POST_CREATED_CODES: ReadonlySet<string> = new Set([
   'TWITTER_UNAUTHORIZED',
   'TWITTER_VALIDATION_ERROR',
   'TWITTER_RATE_LIMIT',
+  // X closure 3 (177ff1d06): explicit 402 (credits exhausted / spend cap) and 403 (permission or policy)
+  // answers to POST /2/tweets. The adapter returned them as definite refusals, but they were missing here, so
+  // the processor marked them 'outcome uncertain' (never resent) instead of a plain failure.
+  'X_CREDITS_EXHAUSTED',
+  'TWITTER_FORBIDDEN',
   'FACEBOOK_UNAUTHORIZED',
   'FACEBOOK_PERMISSION_DENIED',
   'FACEBOOK_VALIDATION_ERROR',
