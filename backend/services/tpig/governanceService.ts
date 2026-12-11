@@ -14,7 +14,7 @@
  * 'transition_grace' (D-4 mechanism, inactive until the owner sets a duration).
  */
 import {
-  type AgreementCatalogue, type AgreementVersion, type ProviderCategory, type ProviderEntry, getAgreementCatalogue,
+  type AgreementCatalogue, type AgreementVersion, type ProviderCategory, type ProviderEntry, agreementKeyFor, getAgreementCatalogue,
   PROVIDER_CATEGORIES, resolveAgreement, resolveProvider, resolveProviderForEntryPoint, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
@@ -200,11 +200,14 @@ export async function decideIntegrationAgreement(req: DecideRequest, deps: Gover
     const p = resolveRequestProvider(c, req);
     if (!p) return decision('provider_unresolved', { providerKey: req.providerKey ?? null });
     const a = resolveAgreement(c, p.agreementId);
-    if (!a || a.kind !== 'provider' || a.providerKey !== p.key) {
+    // P1b: a provider in an umbrella category (social, incl. community connectors) is decided under the umbrella key -
+    // ONE acceptance ('tpig:social:all') answers every provider of the category; other categories use their own key.
+    const agreementKey = agreementKeyFor(c, p);
+    if (!a || a.kind !== 'provider' || a.providerKey !== agreementKey) {
       return decision('agreement_unavailable', { providerKey: p.key, agreementId: p.agreementId });
     }
     if (a.status !== 'approved') return decideFromRows({ agreement: a, providerKey: p.key, rows: [], now: new Date(0) });
-    const rows = await readRowsForDecision(req.organizationId, TPIG_PROVIDER_CAPABILITY, tpigProviderPlatform(p.key), a, deps);
+    const rows = await readRowsForDecision(req.organizationId, TPIG_PROVIDER_CAPABILITY, tpigProviderPlatform(agreementKey), a, deps);
     const transition = req.transition && !p.immediateSuspension ? { ...req.transition, policy: req.transition.policy ?? c.transition } : null;
     return decideFromRows({
       agreement: a, providerKey: p.key, rows, requestedScopes: req.requestedScopes, transition,

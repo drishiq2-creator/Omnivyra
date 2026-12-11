@@ -86,10 +86,17 @@ describe('catalogue', () => {
     }
   });
 
-  it('each provider has its OWN agreement id (D-5: no shared generic agreement)', () => {
+  // P1b NAMED CHANGE (CT decision A): D-5 now holds OUTSIDE the umbrella categories; inside one (social, incl.
+  // community connectors) every provider shares the umbrella agreement - no generic agreement spans categories.
+  it('each provider outside an umbrella category has its OWN agreement id (D-5); an umbrella category shares exactly one', () => {
     const c = loadAgreementCatalogue();
-    const ids = c.providers.map((p) => p.agreementId);
+    const umbrellaCats = new Set(Object.keys(c.categoryAgreements));
+    expect([...umbrellaCats]).toEqual(['social']);
+    const ids = c.providers.filter((p) => !umbrellaCats.has(p.category)).map((p) => p.agreementId);
     expect(new Set(ids).size).toBe(ids.length);
+    const umbrellaIds = new Set(c.providers.filter((p) => umbrellaCats.has(p.category)).map((p) => p.agreementId));
+    expect([...umbrellaIds]).toEqual(['social-platforms']);
+    expect(ids).not.toContain('social-platforms');
   });
 
   it('entry-point resolution is unambiguous; an unknown entry point resolves to nothing (never a guess)', () => {

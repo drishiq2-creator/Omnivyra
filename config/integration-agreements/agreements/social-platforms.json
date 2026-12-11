@@ -1,0 +1,119 @@
+{
+  "$comment": "DRAFT PLACEHOLDER built from legal-drafts/social-platforms-agreement.DRAFT.md (counsel review pending). status draft + [BRACKETED] placeholders: can NEVER satisfy a TPIG gate (decideFromRows: draft_agreement). Counsel-approved text = a new version, status approved, in one reviewed commit.",
+  "agreementId": "social-platforms",
+  "kind": "provider",
+  "providerKey": "social:all",
+  "version": "draft-1",
+  "status": "draft",
+  "publishedAt": "2026-12-11T00:00:00.000Z",
+  "material": true,
+  "title": "[DRAFT FIXTURE] Omnivyra Social Platforms Agreement",
+  "sections": [
+    {
+      "heading": "[DRAFT FIXTURE] Placeholder",
+      "body": "[DRAFT FIXTURE - NOT AGREEMENT TEXT - PENDING COUNSEL] The sections below mirror the counsel DRAFT (legal-drafts/social-platforms-agreement.DRAFT.md) so the umbrella can be built and tested. They are not agreement wording, are not in force, and must never be shown to a customer as an agreement. Counsel approves the final text."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 1. Who accepts this agreement",
+      "body": "This agreement is between [OMNIVYRA LEGAL ENTITY NAME] (\"Omnivyra\", \"we\") and the company that uses the Omnivyra service (the \"Customer\", \"you\").\n\nIt is accepted by a Company Admin on behalf of the Customer. By accepting, the Company Admin confirms: \"I am authorised to accept this agreement and bind [CUSTOMER LEGAL COMPANY NAME] to its applicable terms.\" If you are not authorised, do not accept, and ask someone who is.\n\nIt is accepted once per company, the first time the company connects a social media account. Existing companies are asked at their next Company Admin login (see section 9).\n\nThis agreement adds to, and does not replace, the [OMNIVYRA MAIN SERVICE AGREEMENT / TERMS OF SERVICE] and the [DATA PROCESSING AGREEMENT]. If they conflict, [ORDER OF PRECEDENCE]."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 2. What this agreement covers",
+      "body": "It covers every connection between your Omnivyra workspace and a social media platform made through that platform's official sign-in (OAuth) or official API. Today this includes LinkedIn, Facebook, Instagram, X, YouTube, Pinterest, TikTok, Threads, WhatsApp Business and Reddit, and any other social platform listed in the connection screen.\n\nIt also covers social platforms that Omnivyra adds later. A new platform is covered by this agreement without a new acceptance, as long as Omnivyra connects to it through that platform's official sign-in or API and handles its data as described here. If adding a platform needs anything this agreement does not describe, that is a material change (section 10).\n\n**LinkedIn engagement through the Omnivyra browser extension.** Some LinkedIn actions are not available through LinkedIn's official API. For those, the Omnivyra browser extension, running in the user's own browser while they are signed in to LinkedIn, performs actions on that user's own LinkedIn account: publishing posts, replying to comments and messages, reacting, and sending direct messages (including starting a new conversation). It does so only for actions the user has reviewed and approved in Omnivyra. This is not an official LinkedIn API connection: LinkedIn's terms may restrict automated activity, and LinkedIn may restrict or suspend the account. Accepting this agreement is not LinkedIn's permission. By using these features you accept that risk. [COUNSEL: confirm this belongs here; see COUNSEL-QUESTIONS.md.]\n\nIt does not cover LinkedIn Sales Navigator, which has its own agreement, or other integrations such as CRM, website or data-vendor connections."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 3. What Omnivyra does with a connection",
+      "body": "When you connect a social account, you sign in on the platform's own page and grant Omnivyra the permissions shown there. Omnivyra receives an access credential (token) from the platform. We never see or store your platform password.\n\nWe use each connection only to:\n\n- publish, schedule, edit or delete content that your users create or approve in Omnivyra, on the accounts you connected;\n- read the content, comments, messages, reactions and engagement metrics of those accounts, so your team can see, answer and report on them;\n- read basic profile information about the connected account (name, handle, profile image, account or page identifiers);\n- keep the connection working (refreshing tokens, checking the connection status).\n\nWe do not use the connection to act on any account you did not connect, and we do not sell data obtained through it. We do not use it for any purpose not listed above without a new acceptance.\n\nSome of the data we read is personal data about other people, for example the names, handles and messages of people who comment on or message your accounts."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 4. Storage and retention",
+      "body": "Access tokens are stored encrypted. Content and engagement data are stored in your company's workspace in [HOSTING REGION(S)].\n\nWe keep data obtained through a connection for as long as the connection is active and your company's subscription continues, or for a shorter period where the platform's own terms require it ([PLATFORM-SPECIFIC RETENTION LIMITS])."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 5. Disconnecting an account",
+      "body": "A Company Admin can disconnect any social account at any time in [SETTINGS LOCATION]. You can also revoke Omnivyra's access from inside the platform itself.\n\nWhen an account is disconnected:\n\n- we stop all publishing, reading and scheduled actions for that account straight away;\n- we delete or revoke the stored access token;\n- we delete the data obtained through that connection within [N] days, except (a) content your team created in Omnivyra, which stays in your workspace as your draft content, (b) aggregated reports that do not identify individuals, and (c) records we must keep by law or for security and audit, which are kept for [AUDIT RETENTION PERIOD]."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 6. Your responsibilities",
+      "body": "You are responsible for:\n\n- **Authorisation.** Connecting only accounts your company owns or is authorised to manage, and only giving Omnivyra access your company is allowed to give.\n- **Platform rules.** Following each platform's terms of service, developer and content policies, advertising and branding rules, and any limits they set, for everything published or done through Omnivyra on your instruction.\n- **Your content.** The content you publish, and having the rights to it.\n- **Personal data.** Having a lawful basis under the data-protection laws that apply to you, which may include the EU GDPR, the UK GDPR and the California Consumer Privacy Act ([APPLICABLE DATA-PROTECTION LAWS]), for the personal data you ask Omnivyra to collect, store and use, and giving any notices those laws require.\n- **Access control.** Keeping your Omnivyra logins and the connected platform accounts secure, giving access only to people who need it, removing access promptly when someone leaves, and telling us at [SECURITY CONTACT] if you suspect misuse."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 7. The platforms' own terms apply",
+      "body": "Each platform's own terms and policies apply to your accounts and to what you do on them. Omnivyra is not a party to them and does not control them.\n\nPlatforms may change their APIs, permissions or policies, restrict features, or limit, suspend or close accounts, at their own discretion. When they do, connections may stop working or features may be withdrawn. Omnivyra does not control this and cannot prevent it. We will tell you when a connection stops working and, where we can, why."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 8. Data roles",
+      "body": "For personal data obtained through your social connections, the Customer is the [CONTROLLER / BUSINESS] and Omnivyra processes it on your behalf as a [PROCESSOR / SERVICE PROVIDER], under the [DATA PROCESSING AGREEMENT]. [COUNSEL TO CONFIRM ROLES — see COUNSEL-QUESTIONS.md.]"
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 9. Existing companies and the grace period",
+      "body": "A company that already has social connections when this agreement takes effect is asked to accept it at a Company Admin's next login. Until it is accepted, existing connections continue for a grace period of [N] days from [GRACE PERIOD START EVENT]. After the grace period, publishing, reading and other social actions pause until a Company Admin accepts. Nothing is deleted because of the pause."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 10. Changes to this agreement",
+      "body": "We may update this agreement. A **material change** needs a new acceptance by a Company Admin before the change applies to your company. A material change is any change that:\n\n- lets Omnivyra access new kinds of data, or use data for a new purpose;\n- changes how long data is kept, or where it is stored;\n- changes your responsibilities or Omnivyra's commitments;\n- adds a way of connecting that is not the platform's official sign-in or API;\n- changes data roles or liability.\n\nOther changes (for example, clearer wording, contact details, or adding a platform covered by section 2) are not material. We will tell you about them, and your acceptance continues. Until a material change is accepted, [SOCIAL ACTIONS PAUSE / THE PREVIOUS VERSION CONTINUES — COUNSEL TO DECIDE]."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 11. Withdrawing acceptance",
+      "body": "A Company Admin can withdraw the company's acceptance at any time in [SETTINGS LOCATION] or by writing to [CONTACT ADDRESS]. When acceptance is withdrawn, every social connection stops, as if each account had been disconnected, and section 5 applies to the data. You can accept again later and reconnect."
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 12. Liability and indemnity",
+      "body": "[COUNSEL TO DRAFT]"
+    },
+    {
+      "heading": "[DRAFT FIXTURE] 13. Governing law",
+      "body": "This agreement is governed by [GOVERNING LAW], and disputes are subject to [JURISDICTION / DISPUTE FORUM]."
+    }
+  ],
+  "scopes": [
+    "boards:read",
+    "business_management",
+    "email",
+    "follows.write",
+    "https://www.googleapis.com/auth/youtube",
+    "https://www.googleapis.com/auth/youtube.force-ssl",
+    "https://www.googleapis.com/auth/youtube.upload",
+    "identity",
+    "instagram_basic",
+    "instagram_content_publish",
+    "instagram_manage_comments",
+    "instagram_manage_insights",
+    "like.write",
+    "media.write",
+    "offline.access",
+    "openid",
+    "pages_manage_engagement",
+    "pages_manage_posts",
+    "pages_read_engagement",
+    "pages_show_list",
+    "pins:read",
+    "pins:write",
+    "profile",
+    "public_profile",
+    "read",
+    "submit",
+    "subscribe",
+    "threads_basic",
+    "threads_business_basic",
+    "threads_content_publish",
+    "threads_delete",
+    "threads_keyword_search",
+    "threads_location_tagging",
+    "threads_manage_insights",
+    "threads_manage_mentions",
+    "threads_manage_replies",
+    "threads_profile_discovery",
+    "threads_read_replies",
+    "threads_share_to_instagram",
+    "tweet.read",
+    "tweet.write",
+    "user.info.basic",
+    "user_accounts:read",
+    "users.read",
+    "video.list",
+    "video.upload",
+    "vote",
+    "w_member_social"
+  ]
+}

@@ -9,7 +9,7 @@
  *     text. The provider keys and entry points are the repository's own (catalogue.json), never re-typed here.
  */
 import catalogueJson from '../../../config/integration-agreements/catalogue.json';
-import { type AgreementCatalogue, loadAgreementCatalogue, PROVIDER_CATEGORIES } from '../../services/tpig/agreementCatalogue';
+import { type AgreementCatalogue, agreementKeyFor, loadAgreementCatalogue, PROVIDER_CATEGORIES } from '../../services/tpig/agreementCatalogue';
 import type { TpigLedgerRow } from '../../services/tpig/integrationAgreementLedger';
 
 export const ORG = '11111111-1111-4111-8111-111111111111';
@@ -31,12 +31,23 @@ export const ALL_REQUESTED_SCOPES: readonly string[] = [
 type RawCat = Parameters<typeof loadAgreementCatalogue>[0];
 type RawSources = Parameters<typeof loadAgreementCatalogue>[1];
 
-/** The repository catalogue, with an APPROVED synthetic agreement for every provider (and the general one). */
+/**
+ * The repository catalogue, with an APPROVED synthetic agreement for every AGREEMENT (and the general one). P1b: the
+ * providers of an umbrella category share ONE agreement, built once with the umbrella key as its provider key; every
+ * other agreement is built exactly as before (one per provider, providerKey = the provider's key).
+ */
 export function approvedCatalogue(): AgreementCatalogue {
-  const raw = catalogueJson as unknown as { providers: Array<{ key: string; agreementId: string }>; general: { agreementId: string } };
+  const raw = catalogueJson as unknown as {
+    providers: Array<{ key: string; category: string; agreementId: string }>; general: { agreementId: string };
+    categoryAgreements?: Record<string, string>;
+  };
+  const umbrellaKeyOf = (p: { key: string; category: string }) => raw.categoryAgreements?.[p.category] ?? p.key;
+  const seen = new Set<string>();
   const sources = [
     { agreementId: raw.general.agreementId, kind: 'general', providerKey: null },
-    ...raw.providers.map((p) => ({ agreementId: p.agreementId, kind: 'provider', providerKey: p.key })),
+    ...raw.providers
+      .filter((p) => (seen.has(p.agreementId) ? false : (seen.add(p.agreementId), true)))
+      .map((p) => ({ agreementId: p.agreementId, kind: 'provider', providerKey: umbrellaKeyOf(p) })),
   ].map((s) => ({
     ...s, version: 'v1', status: 'approved', publishedAt: '2027-03-01T00:00:00.000Z', material: true,
     title: `Synthetic ${s.agreementId}`, sections: [{ heading: 'Synthetic', body: 'Synthetic test text.' }], scopes: [],
@@ -62,12 +73,20 @@ export const providerOfPlatform = (platform: string): string => platform.replace
 /**
  * A readTpigRows implementation: providers in `accepted` (or all, when 'all') answer an accepted row for ORG only;
  * everything else answers [] (no acceptance -> 'required').
+ * P1b: "accepted X" means "the company accepted the agreement covering X". Each listed key is translated to the key
+ * its agreement is decided under (social:instagram -> social:all) - per provider only, never across categories; a key
+ * that is not a catalogued provider THROWS (never silently widened). Non-umbrella keys translate to themselves.
  */
 export function ledgerAccepting(cat: AgreementCatalogue, accepted: 'all' | readonly string[], scopes?: readonly string[]) {
+  const acceptedKeys = accepted === 'all' ? null : new Set(accepted.map((k) => {
+    const p = cat.providers.find((x) => x.key === k);
+    if (!p) throw new Error(`test fixture: ledgerAccepting got an unknown provider ${k}`);
+    return agreementKeyFor(cat, p);
+  }));
   return async (org: string, _cap: string, platform: string): Promise<TpigLedgerRow[]> => {
     const key = providerOfPlatform(platform);
     if (org !== ORG) return [];
-    if (accepted !== 'all' && !accepted.includes(key)) return [];
+    if (acceptedKeys && !acceptedKeys.has(key)) return [];
     return [acceptedRow(cat, key, scopes)];
   };
 }

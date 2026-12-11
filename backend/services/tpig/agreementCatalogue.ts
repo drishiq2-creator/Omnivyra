@@ -15,6 +15,7 @@
 import { createHash } from 'crypto';
 import catalogueJson from '../../../config/integration-agreements/catalogue.json';
 import tpigGeneral from '../../../config/integration-agreements/agreements/tpig-general.json';
+import socialPlatforms from '../../../config/integration-agreements/agreements/social-platforms.json';
 import crmHubspot from '../../../config/integration-agreements/agreements/provider-crm-hubspot.json';
 import salesNav from '../../../config/integration-agreements/agreements/provider-salesnav-linkedin_sales_navigator.json';
 
@@ -76,6 +77,13 @@ export interface AgreementCatalogue {
   agreements: ReadonlyMap<string, AgreementVersion>;
   transition: TransitionPolicy;
   onboardingPlatforms: OnboardingPlatformConfig;
+  /**
+   * P1b (CT decision A): category -> its UMBRELLA provider key (e.g. social -> 'social:all'). Every provider of such a
+   * category points at the umbrella's agreement and is decided under the umbrella key (agreementKeyFor).
+   */
+  categoryAgreements: Readonly<Record<string, string>>;
+  /** P1b: key prefix -> category, only into an umbrella category (community -> social). Read by tpigRequestCategory. */
+  categoryAliases: Readonly<Record<string, string>>;
 }
 
 interface RawAgreement {
@@ -86,7 +94,7 @@ interface RawAgreement {
 
 /** Registered agreement texts. Counsel-approved text = a new JSON file (new version, status 'approved') + one line here. */
 export const AGREEMENT_SOURCES: readonly RawAgreement[] = [
-  tpigGeneral as RawAgreement, crmHubspot as RawAgreement, salesNav as RawAgreement,
+  tpigGeneral as RawAgreement, socialPlatforms as RawAgreement, crmHubspot as RawAgreement, salesNav as RawAgreement,
 ];
 
 /** Deterministic plain-text rendering: the EXACT text a signer sees, stores and later verifies. */
@@ -132,16 +140,41 @@ interface RawCatalogue {
   providers: Array<Omit<ProviderEntry, 'immediateSuspension'> & { immediateSuspension?: boolean }>;
   transition: { graceDays: number | null; startsAt: string | null };
   onboardingPlatforms: { selection: string[] | null; candidates: Record<string, { source: string; platforms: string[] }> };
+  categoryAgreements?: Record<string, string>;
+  categoryAliases?: Record<string, string>;
+}
+
+/** A declaration map without its "$comment" key; every value must be a string. */
+function declarationMap(raw: unknown, name: string): Record<string, string> {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`tpig catalogue: ${name} must be an object`);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '$comment') continue;
+    if (typeof v !== 'string') throw new Error(`tpig catalogue: ${name}.${k} must be a string`);
+    out[k] = v;
+  }
+  return out;
 }
 
 export function loadAgreementCatalogue(
   raw: RawCatalogue = catalogueJson as unknown as RawCatalogue,
   sources: readonly RawAgreement[] = AGREEMENT_SOURCES,
 ): AgreementCatalogue {
+  const categoryAgreements = declarationMap(raw.categoryAgreements, 'categoryAgreements');
+  const categoryAliases = declarationMap(raw.categoryAliases, 'categoryAliases');
+  // P1b: an alias may only map a key prefix INTO a category that has an umbrella (narrow, data-declared exception).
+  for (const [prefix, target] of Object.entries(categoryAliases)) {
+    if (!categoryAgreements[target] || !(PROVIDER_CATEGORIES as readonly string[]).includes(prefix)) {
+      throw new Error(`tpig catalogue: categoryAliases.${prefix} -> '${target}' is not an umbrella category`);
+    }
+  }
   const keys = new Set<string>();
   const providers: ProviderEntry[] = raw.providers.map((p) => {
     if (!/^[a-z_]+:[a-z0-9_]+$/.test(p.key)) throw new Error(`tpig catalogue: bad provider key '${p.key}'`);
-    if (!(PROVIDER_CATEGORIES as readonly string[]).includes(p.category) || !p.key.startsWith(`${p.category}:`)) {
+    const prefix = p.key.split(':')[0];
+    // The category is the key's prefix, or the prefix's declared alias (community -> social). Nothing else.
+    if (!(PROVIDER_CATEGORIES as readonly string[]).includes(p.category) || p.category !== (categoryAliases[prefix] ?? prefix)) {
       throw new Error(`tpig catalogue: provider '${p.key}' has category '${p.category}'`);
     }
     if (keys.has(p.key)) throw new Error(`tpig catalogue: duplicate provider '${p.key}'`);
@@ -153,6 +186,29 @@ export function loadAgreementCatalogue(
     const a = parseAgreement(s);
     if (agreements.has(a.agreementId)) throw new Error(`tpig catalogue: two current versions of '${a.agreementId}'`);
     agreements.set(a.agreementId, a);
+  }
+  // P1b umbrella rules: the umbrella key is a catalogued provider OF that category; every provider of the category
+  // points at the umbrella's agreement; the umbrella agreement (when present) carries the umbrella key; and NO other
+  // agreement may claim a provider key of an umbrella category (a per-provider social agreement cannot coexist).
+  for (const [category, umbrellaKey] of Object.entries(categoryAgreements)) {
+    const u = providers.find((p) => p.key === umbrellaKey);
+    if (!u || u.category !== category) throw new Error(`tpig catalogue: categoryAgreements.${category} -> '${umbrellaKey}' is not a ${category} provider`);
+    for (const p of providers) {
+      if (p.category === category && p.agreementId !== u.agreementId) {
+        throw new Error(`tpig catalogue: provider '${p.key}' must use the ${category} umbrella agreement '${u.agreementId}'`);
+      }
+    }
+    const ua = agreements.get(u.agreementId);
+    if (ua && (ua.kind !== 'provider' || ua.providerKey !== umbrellaKey)) {
+      throw new Error(`tpig catalogue: umbrella agreement '${u.agreementId}' must be a provider agreement for '${umbrellaKey}'`);
+    }
+    for (const a of agreements.values()) {
+      const owner = a.providerKey ? providers.find((p) => p.key === a.providerKey) : null;
+      const claimsCategory = owner ? owner.category === category : !!a.providerKey && (categoryAliases[a.providerKey.split(':')[0]] ?? a.providerKey.split(':')[0]) === category;
+      if (claimsCategory && a.agreementId !== u.agreementId) {
+        throw new Error(`tpig catalogue: agreement '${a.agreementId}' (${a.providerKey}) conflicts with the ${category} umbrella '${u.agreementId}'`);
+      }
+    }
   }
   const g = raw.transition?.graceDays;
   const graceDays = g === null || g === undefined ? null : Number.isInteger(g) && g >= 0 ? g : null;
@@ -168,6 +224,8 @@ export function loadAgreementCatalogue(
       selection: Array.isArray(sel) && sel.length > 0 && sel.every((x) => typeof x === 'string') ? [...sel] : null,
       candidates: raw.onboardingPlatforms?.candidates ?? {},
     },
+    categoryAgreements,
+    categoryAliases,
   };
 }
 
@@ -191,6 +249,22 @@ export function resolveProviderForEntryPoint(c: AgreementCatalogue, entryPoint: 
 
 export function resolveAgreement(c: AgreementCatalogue, agreementId: string): AgreementVersion | null {
   return c.agreements.get(agreementId) ?? null;
+}
+
+/**
+ * P1b: the provider key a provider is DECIDED and RECORDED under - its category's umbrella key when the category has
+ * one (every social:* / community:* -> 'social:all', ledger platform 'tpig:social:all'), else its own key (D-5).
+ */
+export function agreementKeyFor(c: AgreementCatalogue, p: Pick<ProviderEntry, 'key' | 'category'>): string {
+  return c.categoryAgreements?.[p.category] ?? p.key;
+}
+
+/** P1b: every catalogued provider key decided under the same agreement key as `providerKey` (itself included). */
+export function providersCoveredBy(c: AgreementCatalogue, providerKey: string): string[] {
+  const p = resolveProvider(c, providerKey);
+  if (!p) return [providerKey];
+  const k = agreementKeyFor(c, p);
+  return c.providers.filter((x) => agreementKeyFor(c, x) === k).map((x) => x.key);
 }
 
 /** The ledger 'platform' value for an acceptance. */
