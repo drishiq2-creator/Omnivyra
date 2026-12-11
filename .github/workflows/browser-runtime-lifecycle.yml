@@ -96,8 +96,11 @@ jobs:
           mkdir -p out
           chmod 0777 out   # the image's uid 10001 writes the summaries
           HARNESS=(-v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app)
-          MAIN_ARGS="--cycles=$CYCLES --concurrency=3,8 --rounds=3 --contexts=30 --crashes=5 --shutdowns=3"
-          SHM_ARGS="--scenarios=network,sequential --cycles=30 --heavy"
+          # ci-diag ROOT-1 r7b: --browser-log keeps Playwright's pw:browser log (Chromium stderr + exit code/signal)
+          # for every failed launch/cycle in the summary JSON. Host kernel log is marked before and captured after.
+          sudo dmesg --ctime | tail -n 1 > out/host-dmesg-mark.txt || true
+          MAIN_ARGS="--cycles=$CYCLES --concurrency=3,8 --rounds=3 --contexts=30 --crashes=5 --shutdowns=3 --browser-log"
+          SHM_ARGS="--scenarios=network,sequential --cycles=30 --heavy --browser-log"
           run_variant() {
             local name="$1"; shift
             set +e
@@ -115,6 +118,13 @@ jobs:
           # small /dev/shm, with and without --disable-dev-shm-usage
           run_variant shm-small --shm-size=16m "$IMAGE" node /harness/lifecycle-soak.js --variant=shm-small --out=/out/shm-small.json $SHM_ARGS
           run_variant shm-small-noflag --shm-size=16m "$IMAGE" node /harness/lifecycle-soak.js --variant=shm-small-noflag --out=/out/shm-small-noflag.json $SHM_ARGS --drop-arg=--disable-dev-shm-usage
+
+      - name: Host kernel log (segfault / general protection / OOM lines during the soak)
+        if: always()
+        run: |
+          sudo dmesg --ctime > out/host-dmesg-full.txt || true
+          grep -iE 'segfault|general protection|traps:|oom|killed process|pids' out/host-dmesg-full.txt > out/host-dmesg-faults.txt || true
+          echo "fault lines: $(wc -l < out/host-dmesg-faults.txt)"; tail -n 40 out/host-dmesg-faults.txt
 
       - name: Verdicts (fails only if a required variant failed)
         run: node scripts/browser-runtime/compare-variants.js out
