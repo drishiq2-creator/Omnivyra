@@ -1,5 +1,5 @@
 {
-  "$comment": "TPIG provider catalogue (owner directive 2026-11-27, Phase B). Maps each integration a tenant can establish to its PROVIDER-SPECIFIC agreement. It is NOT a new platform catalogue: social keys mirror pages/api/social-accounts/status.ts SUPPORTED_PLATFORMS (pinned by a parity test), CMS/CRM/webhook keys mirror pages/api/integrations ALLOWED_TYPES, data vendors mirror ACQUISITION_SOURCES. A provider whose agreement file is missing, or is a draft, can never satisfy the gate. NO agreement in this repository is approved: every text is a DRAFT FIXTURE pending counsel.",
+  "$comment": "TPIG provider catalogue (owner directive 2026-11-27, Phase B). Maps each integration a tenant can establish to its agreement: PROVIDER-SPECIFIC (D-5) except in a category with an umbrella (categoryAgreements: social, incl. community connectors), where ONE agreement covers every provider. It is NOT a new platform catalogue: social keys mirror pages/api/social-accounts/status.ts SUPPORTED_PLATFORMS (pinned by a parity test), CMS/CRM/webhook keys mirror pages/api/integrations ALLOWED_TYPES, data vendors mirror ACQUISITION_SOURCES. A provider whose agreement file is missing, or is a draft, can never satisfy the gate. NO agreement in this repository is approved: every text is a DRAFT FIXTURE pending counsel.",
   "version": 1,
   "onboardingPlatforms": {
     "$comment": "D-1 UNRESOLVED (owner). The canonical onboarding platform list is NOT selected. While `selection` is null the onboarding declaration cannot be completed and the general acknowledgement refuses (platform_selection_unresolved). The candidates are recorded with their sources only; neither is chosen.",
@@ -31,24 +31,33 @@
     "decision": "D-4"
   },
   "general": { "agreementId": "tpig-general" },
+  "categoryAgreements": {
+    "$comment": "P1b (CT decision A, 2026-12-11): ONE agreement per listed category. Every provider of the category MUST point at the umbrella's agreement (loader-enforced); one acceptance of it answers every provider; a newly catalogued provider is covered without a new acceptance; an unknown key stays provider_unresolved (no wildcard). Unlisted categories stay per provider (D-5).",
+    "social": "social:all"
+  },
+  "categoryAliases": {
+    "$comment": "P1b: key prefix -> category, ONLY into a category that has an umbrella. community:* connectors are category 'social' so that TPIG_ENFORCED_CATEGORIES=social covers them (CT decision A). Any other prefix/category mismatch is refused by the loader.",
+    "community": "social"
+  },
   "providers": [
-    { "key": "social:linkedin",  "category": "social", "name": "LinkedIn",  "integrationName": "LinkedIn account connection (publishing and analytics)", "agreementId": "provider-social-linkedin", "entryPoints": ["oauth:linkedin"] },
-    { "key": "social:x",         "category": "social", "name": "X",         "integrationName": "X account connection (publishing and analytics)", "agreementId": "provider-social-x", "entryPoints": ["oauth:x"] },
-    { "key": "social:youtube",   "category": "social", "name": "YouTube",   "integrationName": "YouTube channel connection", "agreementId": "provider-social-youtube", "entryPoints": ["oauth:youtube"] },
-    { "key": "social:instagram", "category": "social", "name": "Instagram", "integrationName": "Instagram account connection", "agreementId": "provider-social-instagram", "entryPoints": ["oauth:instagram"] },
-    { "key": "social:facebook",  "category": "social", "name": "Facebook",  "integrationName": "Facebook Page connection", "agreementId": "provider-social-facebook", "entryPoints": ["oauth:facebook"] },
-    { "key": "social:whatsapp",  "category": "social", "name": "WhatsApp",  "integrationName": "WhatsApp Business connection", "agreementId": "provider-social-whatsapp", "entryPoints": ["oauth:meta"] },
-    { "key": "social:tiktok",    "category": "social", "name": "TikTok",    "integrationName": "TikTok account connection", "agreementId": "provider-social-tiktok", "entryPoints": ["oauth:tiktok"] },
-    { "key": "social:pinterest", "category": "social", "name": "Pinterest", "integrationName": "Pinterest account connection", "agreementId": "provider-social-pinterest", "entryPoints": ["oauth:pinterest"] },
-    { "key": "social:threads",   "category": "social", "name": "Threads",   "integrationName": "Threads account connection (via Instagram)", "agreementId": "provider-social-threads", "entryPoints": ["oauth:threads"] },
-    { "key": "social:reddit",    "category": "social", "name": "Reddit",    "integrationName": "Reddit account connection", "agreementId": "provider-social-reddit", "entryPoints": ["oauth:reddit"] },
-    { "key": "social:spotify",   "category": "social", "name": "Spotify",   "integrationName": "Spotify account connection", "agreementId": "provider-social-spotify", "entryPoints": ["oauth:spotify"] },
+    { "key": "social:all",       "category": "social", "name": "Social platforms", "integrationName": "Social media and community platform connections (all platforms)", "agreementId": "social-platforms", "entryPoints": [] },
+    { "key": "social:linkedin",  "category": "social", "name": "LinkedIn",  "integrationName": "LinkedIn account connection (publishing and analytics)", "agreementId": "social-platforms", "entryPoints": ["oauth:linkedin"] },
+    { "key": "social:x",         "category": "social", "name": "X",         "integrationName": "X account connection (publishing and analytics)", "agreementId": "social-platforms", "entryPoints": ["oauth:x"] },
+    { "key": "social:youtube",   "category": "social", "name": "YouTube",   "integrationName": "YouTube channel connection", "agreementId": "social-platforms", "entryPoints": ["oauth:youtube"] },
+    { "key": "social:instagram", "category": "social", "name": "Instagram", "integrationName": "Instagram account connection", "agreementId": "social-platforms", "entryPoints": ["oauth:instagram"] },
+    { "key": "social:facebook",  "category": "social", "name": "Facebook",  "integrationName": "Facebook Page connection", "agreementId": "social-platforms", "entryPoints": ["oauth:facebook"] },
+    { "key": "social:whatsapp",  "category": "social", "name": "WhatsApp",  "integrationName": "WhatsApp Business connection", "agreementId": "social-platforms", "entryPoints": ["oauth:meta"] },
+    { "key": "social:tiktok",    "category": "social", "name": "TikTok",    "integrationName": "TikTok account connection", "agreementId": "social-platforms", "entryPoints": ["oauth:tiktok"] },
+    { "key": "social:pinterest", "category": "social", "name": "Pinterest", "integrationName": "Pinterest account connection", "agreementId": "social-platforms", "entryPoints": ["oauth:pinterest"] },
+    { "key": "social:threads",   "category": "social", "name": "Threads",   "integrationName": "Threads account connection", "agreementId": "social-platforms", "entryPoints": ["oauth:threads"] },
+    { "key": "social:reddit",    "category": "social", "name": "Reddit",    "integrationName": "Reddit account connection", "agreementId": "social-platforms", "entryPoints": ["oauth:reddit"] },
+    { "key": "social:spotify",   "category": "social", "name": "Spotify",   "integrationName": "Spotify account connection", "agreementId": "social-platforms", "entryPoints": ["oauth:spotify"] },
 
-    { "key": "community:linkedin", "category": "community", "name": "LinkedIn", "integrationName": "Community engagement connector (LinkedIn)", "agreementId": "provider-community-linkedin", "entryPoints": ["community:linkedin"] },
-    { "key": "community:x",        "category": "community", "name": "X",        "integrationName": "Community engagement connector (X)", "agreementId": "provider-community-x", "entryPoints": ["community:x"] },
-    { "key": "community:youtube",  "category": "community", "name": "YouTube",  "integrationName": "Community engagement connector (YouTube)", "agreementId": "provider-community-youtube", "entryPoints": ["community:youtube"] },
-    { "key": "community:meta",     "category": "community", "name": "Meta (Facebook, Instagram, WhatsApp)", "integrationName": "Community engagement connector (Meta)", "agreementId": "provider-community-meta", "entryPoints": ["community:meta"] },
-    { "key": "community:reddit",   "category": "community", "name": "Reddit",   "integrationName": "Community engagement connector (Reddit)", "agreementId": "provider-community-reddit", "entryPoints": ["community:reddit"] },
+    { "key": "community:linkedin", "category": "social", "name": "LinkedIn", "integrationName": "Community engagement connector (LinkedIn)", "agreementId": "social-platforms", "entryPoints": ["community:linkedin"] },
+    { "key": "community:x",        "category": "social", "name": "X",        "integrationName": "Community engagement connector (X)", "agreementId": "social-platforms", "entryPoints": ["community:x"] },
+    { "key": "community:youtube",  "category": "social", "name": "YouTube",  "integrationName": "Community engagement connector (YouTube)", "agreementId": "social-platforms", "entryPoints": ["community:youtube"] },
+    { "key": "community:meta",     "category": "social", "name": "Meta (Facebook, Instagram, WhatsApp)", "integrationName": "Community engagement connector (Meta)", "agreementId": "social-platforms", "entryPoints": ["community:meta"] },
+    { "key": "community:reddit",   "category": "social", "name": "Reddit",   "integrationName": "Community engagement connector (Reddit)", "agreementId": "social-platforms", "entryPoints": ["community:reddit"] },
 
     { "key": "crm:hubspot",       "category": "crm",     "name": "HubSpot",      "integrationName": "HubSpot CRM integration", "agreementId": "provider-crm-hubspot", "entryPoints": ["integration:hubspot"] },
     { "key": "cms:wordpress",     "category": "cms",     "name": "WordPress",    "integrationName": "WordPress site connection", "agreementId": "provider-cms-wordpress", "entryPoints": ["integration:wordpress"] },

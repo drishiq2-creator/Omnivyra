@@ -125,7 +125,7 @@ const U_IN = '55555555-5555-4555-8555-555555555554'; // inactive ADMIN
 const U_CC = '55555555-5555-4555-8555-555555555555'; // CONTENT_CREATOR
 const U_OB = '55555555-5555-4555-8555-555555555556'; // admin of ANOTHER company
 
-const TEXT = renderAgreementText({ agreementId: 'provider-social-linkedin', version: 'v1', title: 'Synthetic', sections: [{ heading: 'S', body: 'Synthetic.' }] });
+const TEXT = renderAgreementText({ agreementId: 'provider-crm-hubspot', version: 'v1', title: 'Synthetic', sections: [{ heading: 'S', body: 'Synthetic.' }] });
 
 function seed(emails: Partial<Record<string, string | null>> = {}) {
   for (const k of Object.keys(mockTables)) delete mockTables[k];
@@ -142,8 +142,8 @@ function seed(emails: Partial<Record<string, string | null>> = {}) {
   mockTables.companies = [{ id: ORG_A, name: 'Example Test Co' }];
   mockTables.consent_records = [{ id: CONSENT, organization_id: ORG_A, revoked_at: null }];
   mockTables.integration_agreement_documents = [{
-    id: DOC_A, organization_id: ORG_A, consent_record_id: CONSENT, agreement_kind: 'provider', provider_key: 'social:linkedin',
-    integration_name: 'LinkedIn publishing', agreement_id: 'provider-social-linkedin', agreement_version: 'v1',
+    id: DOC_A, organization_id: ORG_A, consent_record_id: CONSENT, agreement_kind: 'provider', provider_key: 'crm:hubspot',
+    integration_name: 'HubSpot CRM integration', agreement_id: 'provider-crm-hubspot', agreement_version: 'v1',
     agreement_status: 'approved', accepted_text: TEXT, text_sha256: sha256Hex(TEXT), accepted_scopes: [], declarations: null,
     accepted_by: U_CA, accepted_by_name: 'Synthetic Admin', accepted_by_role: 'COMPANY_ADMIN', legal_company_name: 'Example Test Pvt Ltd',
     authority_declaration: 'x', accepted_at: '2027-03-15T12:00:00.000Z', accepted_timezone: 'Asia/Kolkata',
@@ -297,9 +297,9 @@ describe('enqueueAgreementNotices (real enqueueEmailJob over the in-memory outbo
     const p = tpigJobs()[0].payload as Row;
     expect(p).toMatchObject({
       organizationId: ORG_A, consentRecordId: CONSENT, documentId: DOC_A, event: 'accepted', companyName: 'Example Test Co',
-      platformName: 'LinkedIn', integrationName: 'LinkedIn publishing', acceptedByName: 'Synthetic Admin',
+      platformName: 'HubSpot', integrationName: 'HubSpot CRM integration', acceptedByName: 'Synthetic Admin',
       occurredAt: '2027-03-15 17:30:00 (Asia/Kolkata, GMT+05:30)', occurredAtIso: '2027-03-15T12:00:00.000Z',
-      agreementId: 'provider-social-linkedin', agreementVersion: 'v1', fingerprint: sha256Hex(TEXT),
+      agreementId: 'provider-crm-hubspot', agreementVersion: 'v1', fingerprint: sha256Hex(TEXT),
       historyUrl: `https://app.example.test/settings/integration-governance?document=${DOC_A}`,
       supportEmail: 'support@omnivyra.com',
     });
@@ -320,7 +320,7 @@ describe('enqueueAgreementNotices (real enqueueEmailJob over the in-memory outbo
 
   it('hooks: accept -> "accepted"; a real withdrawal -> "withdrawn"; a no-op withdrawal queues nothing', async () => {
     setEnv('VERCEL_ENV', 'production');
-    await acceptanceNoticeHook().run({ organizationId: ORG_A, kind: 'provider', providerKey: 'social:linkedin', result: { replayed: false, consentRecordId: CONSENT, documentId: DOC_A } });
+    await acceptanceNoticeHook().run({ organizationId: ORG_A, kind: 'provider', providerKey: 'crm:hubspot', result: { replayed: false, consentRecordId: CONSENT, documentId: DOC_A } });
     expect(new Set(tpigJobs().map((j) => (j.payload as Row).event))).toEqual(new Set(['accepted']));
 
     const noop = await withdrawIntegrationAgreement({ organizationId: ORG_A, userId: U_CA, consentRecordId: CONSENT },
@@ -342,8 +342,8 @@ describe('the drain enforces the allowlist AGAIN before sending (TPIG type only)
   const tpigJob = (email: string): Row => ({
     id: `claimed-${email}`, job_type: 'tpig_agreement_notice', template_key: 'tpig_agreement_notice', recipient_email: email,
     payload: {
-      event: 'accepted', companyName: 'Example Test Co', platformName: 'LinkedIn', integrationName: 'LinkedIn publishing',
-      acceptedByName: 'Synthetic Admin', occurredAt: '2027-03-15 17:30:00 (Asia/Kolkata, GMT+05:30)', agreementId: 'provider-social-linkedin',
+      event: 'accepted', companyName: 'Example Test Co', platformName: 'HubSpot', integrationName: 'HubSpot CRM integration',
+      acceptedByName: 'Synthetic Admin', occurredAt: '2027-03-15 17:30:00 (Asia/Kolkata, GMT+05:30)', agreementId: 'provider-crm-hubspot',
       agreementVersion: 'v1', fingerprint: 'a'.repeat(64), historyUrl: `https://app.example.test/settings/integration-governance?document=${DOC_A}`,
       supportEmail: 'support@omnivyra.com',
     },
@@ -379,7 +379,7 @@ describe('the drain enforces the allowlist AGAIN before sending (TPIG type only)
     const { body } = await run();
     expect(body).toMatchObject({ claimed: 2, sent: 1, skipped: 1 });
     expect(mockInvocations).toHaveLength(1);
-    expect(mockInvocations[0].body).toMatchObject({ type: 'tpig_agreement_notice', recipientEmail: 'ca@example.test', platformName: 'LinkedIn' });
+    expect(mockInvocations[0].body).toMatchObject({ type: 'tpig_agreement_notice', recipientEmail: 'ca@example.test', platformName: 'HubSpot' });
   });
 });
 

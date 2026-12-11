@@ -48,7 +48,7 @@ const agreementsBody = (a: Record<string, unknown>, d: Record<string, unknown>, 
   readable: true, general: { agreementId: 'tpig-general', agreement: null, decision: decision('draft_agreement') },
   onboardingPlatforms: { selection: null, status: 'configuration_pending', declarationStates: [] },
   providers: [
-    { key: 'social:linkedin', category: 'social', name: 'LinkedIn', integrationName: 'x', agreementId: 'provider-social-linkedin', agreement: null, decision: decision('draft_agreement') },
+    { key: 'social:linkedin', category: 'social', name: 'LinkedIn', integrationName: 'x', agreementId: 'social-platforms', agreement: null, decision: decision('draft_agreement') },
     { key: SN, category: 'salesnav', name: 'LinkedIn Sales Navigator', integrationName: 'Sales Navigator transfer into your Omnivyra tenant', agreementId: 'provider-salesnav-linkedin_sales_navigator', agreement: a, decision: d },
   ],
   authorityDeclaration: { prefix: 'I confirm that I am authorised to accept this agreement and bind ', suffix: ' to its applicable terms.' },

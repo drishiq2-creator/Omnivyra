@@ -11,8 +11,8 @@
  * A read that did not answer is 'unreadable' (the route answers 503), never an empty history.
  */
 import {
-  type AgreementCatalogue, type AgreementVersion, authorityDeclaration, getAgreementCatalogue, resolveAgreement,
-  resolveProvider, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
+  type AgreementCatalogue, type AgreementVersion, agreementKeyFor, authorityDeclaration, getAgreementCatalogue, isUmbrellaKey,
+  resolveAgreement, resolveProvider, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
   decideFromRows, decideGeneralAcknowledgement, decideIntegrationAgreement, type TpigDecision, type TpigState,
@@ -82,7 +82,12 @@ export async function buildAgreementsView(organizationId: string, deps: HistoryD
   const selection = c.onboardingPlatforms.selection;
   const providers = [];
   for (const p of c.providers) {
-    const d = await decideIntegrationAgreement({ organizationId, providerKey: p.key }, gdeps);
+    // G S3: the gate refuses an umbrella key ('social:all') as a platform; the view shows the umbrella's state by
+    // deciding through a provider it covers (same agreement, same ledger key 'tpig:social:all').
+    const decideAs = isUmbrellaKey(c, p.key)
+      ? (c.providers.find((x) => x.key !== p.key && agreementKeyFor(c, x) === p.key)?.key ?? p.key)
+      : p.key;
+    const d = await decideIntegrationAgreement({ organizationId, providerKey: decideAs }, gdeps);
     providers.push({
       key: p.key, category: p.category, name: p.name, integrationName: p.integrationName, agreementId: p.agreementId,
       agreement: agreementView(resolveAgreement(c, p.agreementId)),

@@ -15,12 +15,18 @@
 import { createHash } from 'crypto';
 import catalogueJson from '../../../config/integration-agreements/catalogue.json';
 import tpigGeneral from '../../../config/integration-agreements/agreements/tpig-general.json';
-import socialLinkedin from '../../../config/integration-agreements/agreements/provider-social-linkedin.json';
+import socialPlatforms from '../../../config/integration-agreements/agreements/social-platforms.json';
 import crmHubspot from '../../../config/integration-agreements/agreements/provider-crm-hubspot.json';
 import salesNav from '../../../config/integration-agreements/agreements/provider-salesnav-linkedin_sales_navigator.json';
 
+/**
+ * The provider categories (TPIG_ENFORCED_CATEGORIES tokens). P1b (G S1, agreed with SN-82): 'community' is NOT a
+ * category any more - community:* connectors are category 'social' through categoryAliases - so the token
+ * 'community' in TPIG_ENFORCED_CATEGORIES is an UNKNOWN token (ignored WITH the unknown-token warning and listed in
+ * tpigEnforcementStatus().ignoredTokens) instead of silently enforcing nothing.
+ */
 export const PROVIDER_CATEGORIES = [
-  'social', 'community', 'crm', 'cms', 'webhook', 'data_vendor', 'custom_api', 'sending_domain', 'salesnav', 'analytics',
+  'social', 'crm', 'cms', 'webhook', 'data_vendor', 'custom_api', 'sending_domain', 'salesnav', 'analytics',
 ] as const;
 export type ProviderCategory = (typeof PROVIDER_CATEGORIES)[number];
 
@@ -35,7 +41,20 @@ export interface ProviderEntry {
   entryPoints: readonly string[];
 }
 
-export interface AgreementSection { heading: string; body: string }
+/**
+ * P1b (CT D2=(a), for SN-82's P2): a section's ROLE, so a consumer selects a section by meaning, never by index.
+ * 'seat_attestation' = the SN agreement section served as the per-member seat attestation. Rules (loader): only on a
+ * provider agreement, at most one section per role, an unknown role is refused, absent = an ordinary section.
+ * The role is NOT part of the accepted text (renderAgreementText = heading + body), so it never changes textSha256.
+ * Therefore MOVING the role to another section is a wording change for the attestation that the agreement fingerprint
+ * does not see: bump the agreement VERSION when you move it. (G N2: today attestSeat checks the attestation text's own
+ * version/hash, not this section; SN-82's P2 will hash the ROLE section - heading + body - and pin "role moved =>
+ * version changed". Until P2 lands, nothing reads this role.)
+ */
+export const AGREEMENT_SECTION_ROLES = ['seat_attestation'] as const;
+export type AgreementSectionRole = (typeof AGREEMENT_SECTION_ROLES)[number];
+
+export interface AgreementSection { heading: string; body: string; role?: AgreementSectionRole }
 
 export interface AgreementVersion {
   agreementId: string;
@@ -77,17 +96,24 @@ export interface AgreementCatalogue {
   agreements: ReadonlyMap<string, AgreementVersion>;
   transition: TransitionPolicy;
   onboardingPlatforms: OnboardingPlatformConfig;
+  /**
+   * P1b (CT decision A): category -> its UMBRELLA provider key (e.g. social -> 'social:all'). Every provider of such a
+   * category points at the umbrella's agreement and is decided under the umbrella key (agreementKeyFor).
+   */
+  categoryAgreements: Readonly<Record<string, string>>;
+  /** P1b: key prefix -> category, only into an umbrella category (community -> social). Read by tpigRequestCategory. */
+  categoryAliases: Readonly<Record<string, string>>;
 }
 
 interface RawAgreement {
   agreementId: string; kind: string; providerKey: string | null; version: string; status: string;
-  publishedAt: string; material?: boolean; title: string; sections: Array<{ heading: string; body: string }>;
+  publishedAt: string; material?: boolean; title: string; sections: Array<{ heading: string; body: string; role?: unknown }>;
   scopes?: string[];
 }
 
 /** Registered agreement texts. Counsel-approved text = a new JSON file (new version, status 'approved') + one line here. */
 export const AGREEMENT_SOURCES: readonly RawAgreement[] = [
-  tpigGeneral as RawAgreement, socialLinkedin as RawAgreement, crmHubspot as RawAgreement, salesNav as RawAgreement,
+  tpigGeneral as RawAgreement, socialPlatforms as RawAgreement, crmHubspot as RawAgreement, salesNav as RawAgreement,
 ];
 
 /** Deterministic plain-text rendering: the EXACT text a signer sees, stores and later verifies. */
@@ -114,16 +140,33 @@ export function parseAgreement(raw: RawAgreement): AgreementVersion {
     throw new Error(`tpig agreement ${raw.agreementId}: sections must be non-empty heading/body pairs`);
   }
   if (!Number.isFinite(Date.parse(raw.publishedAt))) throw new Error(`tpig agreement ${raw.agreementId}: publishedAt is not a date`);
+  const roles = new Set<string>();
+  for (const s of raw.sections) {
+    if (!('role' in s) || s.role === undefined) continue;
+    if (typeof s.role !== 'string' || !(AGREEMENT_SECTION_ROLES as readonly string[]).includes(s.role)) {
+      throw new Error(`tpig agreement ${raw.agreementId}: unknown section role '${String(s.role)}'`);
+    }
+    if (raw.kind !== 'provider') throw new Error(`tpig agreement ${raw.agreementId}: a section role is allowed only on a provider agreement`);
+    if (roles.has(s.role)) throw new Error(`tpig agreement ${raw.agreementId}: more than one section with role '${s.role}'`);
+    roles.add(s.role);
+  }
   // Only the exact token 'approved' is approved; anything else (missing, 'APPROVED', 'pending') is a draft.
   const status: 'approved' | 'draft' = raw.status === 'approved' ? 'approved' : 'draft';
   const text = renderAgreementText(raw);
+  // The TYPED sections, built once after validation (CI TS2345 on 88880c5dd: the raw role is `unknown`); the role
+  // is kept only when it is a validated AgreementSectionRole.
+  const sections: AgreementSection[] = raw.sections.map((s) => {
+    const role = AGREEMENT_SECTION_ROLES.find((r) => r === s.role);
+    return role ? { heading: s.heading, body: s.body, role } : { heading: s.heading, body: s.body };
+  });
   return {
     agreementId: raw.agreementId, kind: raw.kind, providerKey: raw.kind === 'provider' ? raw.providerKey : null,
     version: raw.version, status, publishedAt: raw.publishedAt, material: raw.material !== false,
-    title: raw.title, sections: raw.sections.map((s) => ({ heading: s.heading, body: s.body })),
+    title: raw.title,
+    sections,
     scopes: Array.isArray(raw.scopes) ? raw.scopes.filter((x) => typeof x === 'string') : [],
     text, textSha256: sha256Hex(text),
-    placeholder: isPlaceholderAgreement(raw),
+    placeholder: isPlaceholderAgreement({ title: raw.title, sections }),
   };
 }
 
@@ -133,16 +176,52 @@ interface RawCatalogue {
   providers: Array<Omit<ProviderEntry, 'immediateSuspension'> & { immediateSuspension?: boolean }>;
   transition: { graceDays: number | null; startsAt: string | null };
   onboardingPlatforms: { selection: string[] | null; candidates: Record<string, { source: string; platforms: string[] }> };
+  categoryAgreements?: Record<string, string>;
+  categoryAliases?: Record<string, string>;
+}
+
+/**
+ * A declaration map without its "$comment" key; every value must be a string. G N1: a NULL-PROTOTYPE object, so a
+ * lookup with a key like 'constructor' / '__proto__' / 'toString' never reaches Object.prototype; read it with
+ * declared() / Object.hasOwn only.
+ */
+function declarationMap(raw: unknown, name: string): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
+  if (raw === undefined || raw === null) return out;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`tpig catalogue: ${name} must be an object`);
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '$comment') continue;
+    if (typeof v !== 'string') throw new Error(`tpig catalogue: ${name}.${k} must be a string`);
+    out[k] = v;
+  }
+  return out;
+}
+
+/** G N1: an OWN declared entry of a declaration map, else undefined (never an inherited property). */
+export function declared(map: Readonly<Record<string, string>> | undefined, key: string): string | undefined {
+  return map && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
 }
 
 export function loadAgreementCatalogue(
   raw: RawCatalogue = catalogueJson as unknown as RawCatalogue,
   sources: readonly RawAgreement[] = AGREEMENT_SOURCES,
 ): AgreementCatalogue {
+  const categoryAgreements = declarationMap(raw.categoryAgreements, 'categoryAgreements');
+  const categoryAliases = declarationMap(raw.categoryAliases, 'categoryAliases');
+  // P1b: an alias may only map a key prefix INTO a category that has an umbrella (narrow, data-declared exception).
+  // G S1 / N1: the alias PREFIX must NOT itself be a category (it is a key prefix only - e.g. 'community'), so a
+  // category can never be re-routed ({ social: 'crm' } is refused) and the prefix has no providers of its own.
+  for (const [prefix, target] of Object.entries(categoryAliases)) {
+    if (declared(categoryAgreements, target) === undefined || (PROVIDER_CATEGORIES as readonly string[]).includes(prefix)) {
+      throw new Error(`tpig catalogue: categoryAliases.${prefix} -> '${target}' is not a key prefix aliased into an umbrella category`);
+    }
+  }
   const keys = new Set<string>();
   const providers: ProviderEntry[] = raw.providers.map((p) => {
     if (!/^[a-z_]+:[a-z0-9_]+$/.test(p.key)) throw new Error(`tpig catalogue: bad provider key '${p.key}'`);
-    if (!(PROVIDER_CATEGORIES as readonly string[]).includes(p.category) || !p.key.startsWith(`${p.category}:`)) {
+    const prefix = p.key.split(':')[0];
+    // The category is the key's prefix, or the prefix's declared alias (community -> social). Nothing else.
+    if (!(PROVIDER_CATEGORIES as readonly string[]).includes(p.category) || p.category !== (declared(categoryAliases, prefix) ?? prefix)) {
       throw new Error(`tpig catalogue: provider '${p.key}' has category '${p.category}'`);
     }
     if (keys.has(p.key)) throw new Error(`tpig catalogue: duplicate provider '${p.key}'`);
@@ -154,6 +233,34 @@ export function loadAgreementCatalogue(
     const a = parseAgreement(s);
     if (agreements.has(a.agreementId)) throw new Error(`tpig catalogue: two current versions of '${a.agreementId}'`);
     agreements.set(a.agreementId, a);
+  }
+  // P1b umbrella rules: the umbrella key is a catalogued provider OF that category; every provider of the category
+  // points at the umbrella's agreement; the umbrella agreement (when present) carries the umbrella key; and NO other
+  // agreement may claim a provider key of an umbrella category (a per-provider social agreement cannot coexist).
+  for (const [category, umbrellaKey] of Object.entries(categoryAgreements)) {
+    const u = providers.find((p) => p.key === umbrellaKey);
+    if (!u || u.category !== category) throw new Error(`tpig catalogue: categoryAgreements.${category} -> '${umbrellaKey}' is not a ${category} provider`);
+    for (const p of providers) {
+      if (p.category === category && p.agreementId !== u.agreementId) {
+        throw new Error(`tpig catalogue: provider '${p.key}' must use the ${category} umbrella agreement '${u.agreementId}'`);
+      }
+      // G N4: the umbrella agreement covers ITS category only - a provider of another category cannot point at it.
+      if (p.category !== category && p.agreementId === u.agreementId) {
+        throw new Error(`tpig catalogue: provider '${p.key}' (${p.category}) cannot use the ${category} umbrella agreement '${u.agreementId}'`);
+      }
+    }
+    const ua = agreements.get(u.agreementId);
+    if (ua && (ua.kind !== 'provider' || ua.providerKey !== umbrellaKey)) {
+      throw new Error(`tpig catalogue: umbrella agreement '${u.agreementId}' must be a provider agreement for '${umbrellaKey}'`);
+    }
+    for (const a of agreements.values()) {
+      const owner = a.providerKey ? providers.find((p) => p.key === a.providerKey) : null;
+      const keyPrefix = a.providerKey ? a.providerKey.split(':')[0] : '';
+      const claimsCategory = owner ? owner.category === category : !!a.providerKey && (declared(categoryAliases, keyPrefix) ?? keyPrefix) === category;
+      if (claimsCategory && a.agreementId !== u.agreementId) {
+        throw new Error(`tpig catalogue: agreement '${a.agreementId}' (${a.providerKey}) conflicts with the ${category} umbrella '${u.agreementId}'`);
+      }
+    }
   }
   const g = raw.transition?.graceDays;
   const graceDays = g === null || g === undefined ? null : Number.isInteger(g) && g >= 0 ? g : null;
@@ -169,6 +276,8 @@ export function loadAgreementCatalogue(
       selection: Array.isArray(sel) && sel.length > 0 && sel.every((x) => typeof x === 'string') ? [...sel] : null,
       candidates: raw.onboardingPlatforms?.candidates ?? {},
     },
+    categoryAgreements,
+    categoryAliases,
   };
 }
 
@@ -192,6 +301,36 @@ export function resolveProviderForEntryPoint(c: AgreementCatalogue, entryPoint: 
 
 export function resolveAgreement(c: AgreementCatalogue, agreementId: string): AgreementVersion | null {
   return c.agreements.get(agreementId) ?? null;
+}
+
+/** The section of `a` carrying `role` (at most one, loader-enforced), or null. */
+export function agreementSectionByRole(a: Pick<AgreementVersion, 'sections'>, role: AgreementSectionRole): AgreementSection | null {
+  return a.sections.find((s) => s.role === role) ?? null;
+}
+
+/**
+ * P1b: the provider key a provider is DECIDED and RECORDED under - its category's umbrella key when the category has
+ * one (every social:* / community:* -> 'social:all', ledger platform 'tpig:social:all'), else its own key (D-5).
+ */
+export function agreementKeyFor(c: AgreementCatalogue, p: Pick<ProviderEntry, 'key' | 'category'>): string {
+  return declared(c.categoryAgreements, p.category) ?? p.key;
+}
+
+/**
+ * G S3: an UMBRELLA key (a categoryAgreements value, e.g. 'social:all') is an agreement handle, not a platform. Gate
+ * decisions refuse it as provider_unresolved (socialProviderKey('all') must never ride the umbrella); acceptance,
+ * admin requests and the history view may still use it.
+ */
+export function isUmbrellaKey(c: Pick<AgreementCatalogue, 'categoryAgreements'>, providerKey: string): boolean {
+  return Object.values(c.categoryAgreements ?? {}).includes(providerKey);
+}
+
+/** P1b: every catalogued provider key decided under the same agreement key as `providerKey` (itself included). */
+export function providersCoveredBy(c: AgreementCatalogue, providerKey: string): string[] {
+  const p = resolveProvider(c, providerKey);
+  if (!p) return [providerKey];
+  const k = agreementKeyFor(c, p);
+  return c.providers.filter((x) => agreementKeyFor(c, x) === k).map((x) => x.key);
 }
 
 /** The ledger 'platform' value for an acceptance. */

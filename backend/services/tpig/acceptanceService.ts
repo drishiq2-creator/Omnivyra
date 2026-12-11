@@ -19,8 +19,8 @@
  * REQUEST (D-2): an employee who may not accept routes the provider agreement to the company's admins.
  */
 import {
-  type AgreementCatalogue, authorityDeclaration, getAgreementCatalogue, resolveAgreement, resolveProvider,
-  tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
+  type AgreementCatalogue, agreementKeyFor, authorityDeclaration, getAgreementCatalogue, providersCoveredBy, resolveAgreement,
+  resolveProvider, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
   LEDGER_UNREADABLE, readCurrentPairRows, readTpigRows, type RecordAcceptanceResult, recordTpigAcceptance, TPIG_GENERAL_CAPABILITY,
@@ -114,7 +114,10 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   if (input.kind === 'provider') {
     const p = resolveProvider(c, input.providerKey);
     if (!p) throw new TpigAcceptRefused('provider_unresolved');
-    providerKey = p.key; integrationName = p.integrationName; providerDisplayName = p.name; agreementId = p.agreementId;
+    // P1b: accepting through ANY provider of an umbrella category (e.g. the Threads connect button) records the
+    // UMBRELLA ('social:all', ledger 'tpig:social:all') under its own name - one acceptance for the whole category.
+    const recordAs = resolveProvider(c, agreementKeyFor(c, p)) ?? p;
+    providerKey = recordAs.key; integrationName = recordAs.integrationName; providerDisplayName = recordAs.name; agreementId = p.agreementId;
   } else if (input.kind === 'general') {
     agreementId = c.generalAgreementId;
   } else {
@@ -329,15 +332,20 @@ export async function requestAgreementFromAdmins(
   return { request: row, created: true, notified };
 }
 
-/** Post-commit hook: mark this company's pending request for the provider as accepted by the acceptance. */
-export function resolvePendingRequestHook(resolvedBy: string) {
+/**
+ * Post-commit hook: mark this company's pending requests answered by the acceptance as accepted. P1b: a request keeps
+ * the provider the employee asked for (e.g. social:threads); an umbrella acceptance ('social:all') resolves the
+ * pending requests of EVERY provider it covers, never another category's.
+ */
+export function resolvePendingRequestHook(resolvedBy: string, deps: { catalogue?: AgreementCatalogue } = {}) {
   return {
     name: 'resolve_pending_request',
     run: async (ctx: PostCommitContext) => {
       if (ctx.kind !== 'provider' || !ctx.providerKey || ctx.result.replayed) return;
+      const covered = providersCoveredBy(deps.catalogue ?? getAgreementCatalogue(), ctx.providerKey);
       const { error } = await ownedDbTable('integration_agreement_requests')
         .update({ status: 'accepted', resolved_by: resolvedBy, resolved_at: new Date().toISOString(), consent_record_id: ctx.result.consentRecordId })
-        .eq('organization_id', ctx.organizationId).eq('provider_key', ctx.providerKey).eq('status', 'pending');
+        .eq('organization_id', ctx.organizationId).in('provider_key', covered).eq('status', 'pending');
       if (error) throw new Error('request resolution failed');
     },
   };

@@ -70,6 +70,26 @@ describe('20270312000002: tpig_record_acceptance + write-once documents', () => 
       legal_company_name: 'Tenant A Ltd', accepted_by_role: 'COMPANY_ADMIN', accepted_timezone: 'Asia/Kolkata', storage_path: null });
   }));
 
+  // P1b (CT decision A): the social UMBRELLA is a provider acceptance with the pseudo provider key 'social:all'
+  // (agreement 'social-platforms'). No migration: the 002/100 RPC accepts any provider key of 3..200 characters and
+  // requires platform = 'tpig:' || provider_key. One live acceptance per (org, platform, capability, version, text).
+  it('P1b: the social umbrella (provider social:all, agreement social-platforms) records on the real schema, once per version', () => inRollback(async () => {
+    await seedPeople();
+    const umbrella = (over: Record<string, unknown> = {}) => payload({
+      platform: 'tpig:social:all', provider_key: 'social:all', integration_name: 'Social media and community platform connections (all platforms)',
+      agreement_id: 'social-platforms', accepted_scopes: ['threads_basic', 'w_member_social'], idempotency_key: `${ADMIN_A}:umbrella-0001`,
+      consent_metadata: { text_sha256: SHA, agreement_id: 'social-platforms', agreement_status: 'approved', provider_key: 'social:all' }, ...over,
+    });
+    const r = await record(umbrella());
+    expect(r).toMatchObject({ replayed: false, agreement_id: 'social-platforms', agreement_version: 'v1' });
+    const c = await db.query(`SELECT capability, platform, consent_version, revoked_at FROM public.consent_records WHERE id = $1`, [r.consent_record_id]);
+    expect(c.rows[0]).toMatchObject({ capability: 'tpig_provider_agreement', platform: 'tpig:social:all', consent_version: 'v1', revoked_at: null });
+    const again = await record(umbrella({ accepted_at: '2027-03-15T12:05:00Z' }));
+    expect(again).toMatchObject({ replayed: true, consent_record_id: r.consent_record_id, agreement_id: 'social-platforms' });
+    // CONTROL: the platform must still be 'tpig:' || provider_key (no wildcard platform accepted)
+    expect(await attempt(`SELECT public.tpig_record_acceptance($1::jsonb)`, [JSON.stringify(umbrella({ platform: 'tpig:social:threads', idempotency_key: `${ADMIN_A}:umbrella-0002` }))])).not.toBe('ok');
+  }));
+
   it('a non-admin member is refused (42501) and NOTHING is written', () => inRollback(async () => {
     await seedPeople();
     const before = Number((await db.query(`SELECT count(*) FROM public.consent_records WHERE organization_id = $1`, [ORG_A])).rows[0].count);
