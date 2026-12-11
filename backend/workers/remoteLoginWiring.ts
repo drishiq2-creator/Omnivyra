@@ -198,7 +198,8 @@ export function loginAuditHook(p: RemoteLoginTokenPayload): (e: RemoteLoginAudit
  * connection (remote/playwrightConnection), which the worker never uses. remoteLoginDebugGuard*.test.ts compare this
  * guard with the INSTALLED bundle: 83/83 against 1.59.1 and against 1.65.2 (SPARE-86 2026-12-11).
  */
-export const PLAYWRIGHT_LOGGING_NAMESPACES: readonly string[] = ['pw:protocol', 'pw:channel', 'pw:api'];
+// pw:server:channel (CT 12-11, defence in depth): full channel messages; remote-server connection only, unused today
+export const PLAYWRIGHT_LOGGING_NAMESPACES: readonly string[] = ['pw:protocol', 'pw:channel', 'pw:api', 'pw:server:channel'];
 /** G-SEC N1 (review of 9df71975a): bounds that keep the guard's own work small (it runs at worker boot). */
 export const DEBUG_GUARD_MAX_LENGTH = 256;
 export const DEBUG_GUARD_MAX_WILDCARDS_PER_PATTERN = 8;
