@@ -61,7 +61,10 @@ async function resolveSocialAccountIdForOrg(
     .in('user_id', userIds)
     .eq('is_active', true)
     .in('platform', platformsToMatch)
-    .or(`company_id.eq.${organizationId},company_id.is.null`)
+    // PL-255 (1): only the org's OWN account. The former `company_id.is.null` branch let a member's legacy
+    // NULL-company account send for ANY org that member belongs to. (3): a parameterised eq, never a PostgREST filter
+    // string built from organizationId.
+    .eq('company_id', organizationId)
     .order('updated_at', { ascending: false })
     .limit(1);
 
