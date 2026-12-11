@@ -79,8 +79,8 @@ const MATRIX: Row[] = [
   // Threads' own OAuth (TH-01): start (before the provider redirect), callback (before the app credentials / token
   // exchange) and the persistence seam (before any social_accounts read or write; it saves via setToken).
   { ...social('threads', 'pages/api/auth/threads.ts', 'res.redirect('), needs: ["'social:threads'", "'oauth:threads'", 'THREADS_OAUTH_SCOPES'], entryPoints: ['oauth:threads'] },
-  { ...social('threads', 'pages/api/auth/threads/callback.ts', 'resolveThreadsAppCredentials('), fn: 'handler (callback)', needs: ["'social:threads'", "'oauth:threads'", 'companyId'], entryPoints: ['oauth:threads'] },
-  { cat: '1 social OAuth (seam)', file: 'backend/services/threadsOAuthService.ts', fn: 'persistThreadsConnection', needs: ["'social:threads'", "'oauth:threads'", 'organizationId: companyId'], guarded: ".from('social_accounts')", providers: ['social:threads'], entryPoints: ['oauth:threads'] },
+  { ...social('threads', 'pages/api/auth/threads/callback.ts', 'resolveThreadsAppCredentials('), fn: 'handler (callback)', needs: ["'social:threads'", "'oauth:threads'", 'organizationId: companyId ?? undefined'], entryPoints: ['oauth:threads'] },
+  { cat: '1 social OAuth (seam)', file: 'backend/services/threadsOAuthService.ts', fn: 'persistThreadsConnection', needs: ["'social:threads'", "'oauth:threads'", 'organizationId: companyId', 'requestedScopes: c.grantedScopes'], guarded: ".from('social_accounts')", providers: ['social:threads'], entryPoints: ['oauth:threads'] },
   { cat: '1 social OAuth (seam)', file: 'backend/auth/tokenStore.ts', fn: 'dualWriteSocialAccount', needs: ['socialProviderKey(platform)'], guarded: "ownedDbTable('social_accounts')", providers: [] },
   { cat: '1 social OAuth (seam)', file: 'backend/services/metaDerivedAccountsService.ts', fn: 'syncInstagramAndThreadsFromMeta', needs: ["'social:instagram'", "'social:threads'"], guarded: 'fetch(', providers: ['social:instagram', 'social:threads'] },
   // 2. community-ai connectors

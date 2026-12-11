@@ -103,7 +103,7 @@ describe('persistThreadsConnection: the central gate runs before any social_acco
     await expect(persist()).rejects.toThrow('database touched');
     expect(supabase.from).toHaveBeenCalledWith('social_accounts');
     expect(ledger.readTpigRows).not.toHaveBeenCalled();
-    expect(gateCalls()).toEqual([THREADS_GATE]);
+    expect(gateCalls()).toEqual([{ ...THREADS_GATE, requestedScopes: ['threads_basic'] }]); // G F1: the granted scopes
   });
 
   it('enforce, no acceptance: throws the central refusal; no read, no write, no token saved', async () => {
@@ -114,9 +114,9 @@ describe('persistThreadsConnection: the central gate runs before any social_acco
     expect(setToken).not.toHaveBeenCalled();
   });
 
-  it('enforce, accepted: reaches the database (failing control for the refusal above)', async () => {
+  it('enforce, accepted (covering the granted Threads scopes): reaches the database (failing control for the refusal above)', async () => {
     setTpigMode('enforce');
-    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:threads']));
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:threads'], THREADS_ACCEPTED_SCOPES));
     await expect(persist()).rejects.toThrow('database touched');
     expect(supabase.from).toHaveBeenCalledWith('social_accounts');
   });
@@ -126,6 +126,16 @@ describe('persistThreadsConnection: the central gate runs before any social_acco
     ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:instagram', 'social:facebook']));
     await expect(persist()).rejects.toMatchObject({ decision: expect.objectContaining({ providerKey: 'social:threads' }) });
     expect(supabase.from).not.toHaveBeenCalled();
+  });
+
+  it('G F1: enforce, a social:threads acceptance WITHOUT the threads_* scopes: refused scope_not_accepted at persist, nothing written', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:threads'])); // default snapshot: no threads_*
+    await expect(persist()).rejects.toMatchObject({
+      decision: expect.objectContaining({ providerKey: 'social:threads', state: 'scope_not_accepted', missingScopes: ['threads_basic'] }),
+    });
+    expect(supabase.from).not.toHaveBeenCalled();
+    expect(setToken).not.toHaveBeenCalled();
   });
 
   it('enforce, ledger unreadable: throws "unreadable" (never "not accepted"); nothing touched', async () => {
@@ -172,6 +182,17 @@ describe('start /api/auth/threads: the gate runs before the provider redirect', 
     ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:threads'], THREADS_ACCEPTED_SCOPES));
     const res = await start();
     expect(String(res.redirectUrl)).toMatch(/^https:\/\/threads\.com\/oauth\/authorize\?/);
+  });
+
+  it('G F2: enforce, a social:threads acceptance WITHOUT the threads_* scopes: refused scope_not_accepted naming them; no app config read', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:threads'])); // default snapshot: no threads_*
+    const res = await start();
+    const u = new URL(String(res.redirectUrl), 'http://x.test');
+    expect([u.hostname, u.pathname, u.searchParams.get('code'), u.searchParams.get('provider'), u.searchParams.get('state')])
+      .toEqual(['x.test', '/social-platforms', 'INTEGRATION_AGREEMENT_REQUIRED', 'social:threads', 'scope_not_accepted']);
+    expect(u.searchParams.get('missing_scopes')).toBe(THREADS_OAUTH_SCOPES.join(' '));
+    expect(getPlatformOAuthConfig).not.toHaveBeenCalled();
   });
 });
 
@@ -229,7 +250,7 @@ describe('callback /api/auth/threads/callback (invoked directly): the gate runs 
       let n = 0;
       return (...a: any[]) => (n++ === 0 ? first(...a) : then(...a));
     };
-    const accepted = ledgerAccepting(CAT, ['social:threads']);
+    const accepted = ledgerAccepting(CAT, ['social:threads'], THREADS_ACCEPTED_SCOPES);
 
     it('revoked mid-flow: the redirect equals the callback gate\'s own INTEGRATION_AGREEMENT_REQUIRED redirect', async () => {
       setTpigMode('enforce');
@@ -242,7 +263,7 @@ describe('callback /api/auth/threads/callback (invoked directly): the gate runs 
       const before = gateCalls().length; // the reference run's own gate call
       const res = await callback();
       expect(done).toHaveBeenCalledTimes(1); // the callback gate passed; the token exchange ran
-      expect(gateCalls().slice(before)).toEqual([THREADS_GATE, THREADS_GATE]); // ...and the persist gate is what refused
+      expect(gateCalls().slice(before)).toEqual([THREADS_GATE, { ...THREADS_GATE, requestedScopes: ['threads_basic'] }]); // ...and the persist gate is what refused
       expect(res.redirectUrl).toBe(reference.redirectUrl);
       expect(supabase.from).not.toHaveBeenCalled();
       expect(setToken).not.toHaveBeenCalled();
@@ -259,6 +280,18 @@ describe('callback /api/auth/threads/callback (invoked directly): the gate runs 
       const res = await callback();
       expect(res.redirectUrl).toBe(reference.redirectUrl);
       expect(supabase.from).not.toHaveBeenCalled();
+    });
+
+    it('G F1: a scope-short acceptance at callback time: the persist gate refuses scope_not_accepted (redirect names the scope), nothing saved', async () => {
+      setTpigMode('enforce');
+      jest.spyOn(threadsOAuthService, 'completeThreadsConnection').mockResolvedValue(connection);
+      ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:threads'])); // default snapshot: no threads_*
+      const res = await callback();
+      const u = new URL(String(res.redirectUrl), 'http://x.test');
+      expect([u.pathname, u.searchParams.get('code'), u.searchParams.get('state'), u.searchParams.get('missing_scopes')])
+        .toEqual(['/back', 'INTEGRATION_AGREEMENT_REQUIRED', 'scope_not_accepted', 'threads_basic']);
+      expect(supabase.from).not.toHaveBeenCalled();
+      expect(setToken).not.toHaveBeenCalled();
     });
 
     it('CONTROL: a non-TPIG save failure still answers the generic Threads failure (only TPIG refusals are mapped)', async () => {

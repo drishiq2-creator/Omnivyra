@@ -249,8 +249,12 @@ export async function persistThreadsConnection(input: {
   // TPIG: THE central integration-agreement gate for this company, BEFORE any read or write of the account or token
   // (the persistence backstop, like dualWriteSocialAccount; the callback also gates before the token exchange).
   // Mode 'off' (default) returns before any read; in 'enforce' a closed decision throws the central refusal.
+  // G F1: requestedScopes = the scopes ACTUALLY being established (granted), so an acceptance that does not cover them
+  // is refused here even if it changed after the start route's scope check (the callback gate asks no scopes).
   const { assertIntegrationAgreements } = await import('./tpig/integrationGate');
-  await assertIntegrationAgreements([{ organizationId: companyId, providerKey: 'social:threads', entryPoint: 'oauth:threads' }]);
+  await assertIntegrationAgreements([{
+    organizationId: companyId, providerKey: 'social:threads', entryPoint: 'oauth:threads', requestedScopes: c.grantedScopes,
+  }]);
   const now = new Date().toISOString();
 
   let q = supabase
