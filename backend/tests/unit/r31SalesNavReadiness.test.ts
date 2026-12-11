@@ -53,8 +53,10 @@ describe('buildSalesNavReadiness', () => {
     const reasonsFor = (gate: { allowed: boolean; reason: string } | null) =>
       buildSalesNavReadiness({ extensionGate: gate, ...notice }, { env, rpaLoginDisabled: true, providerAgreement: () => 'approved' }).engines.chrome.reasons;
     expect(reasonsFor({ allowed: false, reason: 'tenant_flag_off:salesnav_extraction' })).toEqual(['tenant_flag_off']);
-    expect(reasonsFor({ allowed: false, reason: 'ack_missing' })).toEqual(['notice_not_accepted']);
-    expect(reasonsFor({ allowed: false, reason: 'ack_text_changed' })).toEqual(['notice_not_accepted']);
+    // SN switch-on P2 (CT D1 2026-12-11), NAMED CONTRACT CHANGE: the gate reasons are tpig_agreement:<state> (was ack_*)
+    expect(reasonsFor({ allowed: false, reason: 'tpig_agreement:required' })).toEqual(['notice_not_accepted']);
+    expect(reasonsFor({ allowed: false, reason: 'tpig_agreement:superseded' })).toEqual(['notice_not_accepted']);
+    expect(reasonsFor({ allowed: false, reason: 'tpig_agreement:unreadable' })).toEqual(['gate_not_checked']);
     expect(reasonsFor({ allowed: false, reason: 'flag_unreadable:salesnav_extraction' })).toEqual(['gate_not_checked']);
     expect(reasonsFor({ allowed: false, reason: 'something_new' })).toEqual(['gate_not_checked']);
     expect(reasonsFor(null)).toEqual(['gate_not_checked']);

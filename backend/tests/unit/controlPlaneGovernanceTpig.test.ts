@@ -9,7 +9,6 @@
 import { tpigSalesNavGovernance } from '../../services/automationControlPlane/governanceTpig';
 import { submitSalesNavExtraction, type EngineSelectionDeps } from '../../services/automationControlPlane/salesNavEngineSelection';
 import { salesNavRouteGate } from '../../services/salesNav/gate';
-import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { decideIntegrationAgreement, TpigAgreementRequired } from '../../services/tpig/governanceService';
 import { LEDGER_UNREADABLE } from '../../services/tpig/integrationAgreementLedger';
@@ -21,10 +20,10 @@ import { ORG, approvedCatalogue, ledgerAccepting } from '../helpers/tpigGateHarn
 const CAT = approvedCatalogue();
 const ctx = { organizationId: ORG, initiatedBy: 'user-a' };
 const CLEARED = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true' };
-const currentAck = { consent_version: SALESNAV_RESTRICTION_ACK.version } as never;
-// CT ruling 2026-12-04: the gate requires a FINAL notice; the repo's is a placeholder -> a final test notice by DI
-const flagsOn = { evaluate: async () => ({ enabled: true }) as never, readAck: async () => currentAck,
-  notice: { version: SALESNAV_RESTRICTION_ACK.version, status: 'final' } };
+// SN switch-on P2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the gate's steps 3-4 are the SN AGREEMENT (approved in
+// the catalogue + accepted). The REAL gate is opened with the APPROVED test catalogue and an ACCEPTING ledger (the real
+// decide), so - as before - the provider gate is open and the TPIG governance input alone decides the matrix.
+const flagsOn = { evaluate: async () => ({ enabled: true }) as never, catalogue: CAT, read: ledgerAccepting(CAT, 'all') as never };
 
 /** The REAL provider gate, with only its inputs injected. */
 const realGate = (env: Record<string, string | undefined>) =>

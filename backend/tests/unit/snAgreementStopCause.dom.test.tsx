@@ -83,7 +83,9 @@ describe('A-1: a run closed because the customer agreement no longer covers it n
 describe('G 1-1: the cause follows the server order exactly (legal -> tenant flags -> notice -> agreement -> account)', () => {
   const AGREEMENT_NOT_IN_FORCE = 'Sales Navigator customer agreement is not in force for your company';
   const FLAG_OFF = 'not switched on for your company';
-  const NOTICE = 'LinkedIn notice';
+  // P2 (CT D1 2026-12-11) NAMED COPY CHANGE: was 'LinkedIn notice'. The gate's message (integration
+  // notice_not_accepted) is the only one that says "at its current version" - the TPIG agreement messages do not.
+  const NOTICE = 'has not accepted the Sales Navigator agreement at its current version';
   it.each(['pending', 'not_evaluated', 'draft_agreement'])('agreement %s + subscription_unverified -> the AGREEMENT message (it closes first)', (agreement) => {
     const m = buildMonitorModel(closed, { agreement, providerAuthorisation: AUTHORISED, integration: 'enabled', accountRefusal: 'subscription_unverified' });
     expect(m.detail).toContain(AGREEMENT_NOT_IN_FORCE);

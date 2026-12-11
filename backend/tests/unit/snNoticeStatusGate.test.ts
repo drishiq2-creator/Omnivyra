@@ -10,40 +10,56 @@
 import { salesNavRouteGate } from '../../services/salesNav/gate';
 import { SALESNAV_NOTICE_FINAL_STATUSES, SALESNAV_RESTRICTION_ACK, noticeIsFinal } from '../../services/salesNav/restrictionAck';
 import { gateCategory } from '../../services/automationControlPlane/customerExecutionStatus';
+import { SALESNAV_TPIG_PROVIDER_KEY } from '../../services/tpig/salesNavTpigCondition';
+import { approvedCatalogue } from '../helpers/tpigGateHarness';
 
 const ctx = { organizationId: '00000000-0000-4000-8000-0000000000c1', initiatedBy: '00000000-0000-4000-8000-0000000000c2' };
 const LEGAL_TEST_ENV = Object.freeze({ SALESNAV_EXTENSION_LEGAL_CLEARED: 'true' });
 const flagsOn = (async () => ({ enabled: true })) as never;
-const ackOf = (version: string) => async () => ({ consent_version: version, granted_by: ctx.initiatedBy, granted_at: '2026-12-04T10:00:00Z' });
 
-describe('the server gate checks the notice STATUS, not only its version', () => {
-  it('the repo notice today is a placeholder', () => {
+/**
+ * SN switch-on P2 (CT D1, 2026-12-11) - NAMED CONTRACT CHANGE: the STATUS checked at step 3 is now the SN AGREEMENT's
+ * catalogue status (the restriction notice's wording became the agreement's own section). Same CT 2026-12-04 rule: a
+ * draft / placeholder text never passes, whatever was accepted - reason notice_not_final (same code). The restriction
+ * notice constants below stay true of the retired notice (its ledger rows are untouched), but no longer gate.
+ */
+const SN_AGREEMENT_ID = 'provider-salesnav-linkedin_sales_navigator';
+const withSnStatus = (status: string) => {
+  const c = approvedCatalogue();
+  const agreements = new Map(c.agreements);
+  agreements.set(SN_AGREEMENT_ID, { ...c.agreements.get(SN_AGREEMENT_ID)!, status } as never);
+  return { ...c, agreements } as never;
+};
+const decided = (state: string, allowed: boolean) => jest.fn(async () => ({
+  allowed, state, providerKey: SALESNAV_TPIG_PROVIDER_KEY, agreementId: SN_AGREEMENT_ID, agreementVersion: 'v1', missingScopes: [],
+}) as never);
+
+describe('the server gate checks the SN agreement STATUS, not only the acceptance', () => {
+  it('the retired restriction notice is still a placeholder (its rows untouched; it no longer gates)', () => {
     expect(SALESNAV_RESTRICTION_ACK.status).toBe('placeholder');
     expect([...SALESNAV_NOTICE_FINAL_STATUSES].sort()).toEqual(['approved', 'final']);
   });
-  it('REFUSED: legal switch true (test env only), flags on, the CURRENT placeholder version acknowledged -> notice_not_final', async () => {
-    const d = await salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, readAck: ackOf(SALESNAV_RESTRICTION_ACK.version) as never });
+  it('REFUSED: legal switch true (test env only), flags on, the REPOSITORY SN agreement (a draft) ACCEPTED -> notice_not_final', async () => {
+    const d = await salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, decide: decided('current', true) } as never);
     expect(d).toEqual({ allowed: false, reason: 'notice_not_final' });
   });
-  it.each(['placeholder', 'draft', 'counsel_review', '', 'FINAL'])('status %p is not final -> refused', async (status) => {
-    const notice = { ...SALESNAV_RESTRICTION_ACK, status } as never;
-    const d = await salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, notice, readAck: ackOf(SALESNAV_RESTRICTION_ACK.version) as never });
+  it.each(['draft', 'placeholder', 'counsel_review', '', 'APPROVED', 'final'])('agreement status %p is not approved -> refused', async (status) => {
+    const d = await salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, catalogue: withSnStatus(status), decide: decided('current', true) } as never);
     expect(d).toEqual({ allowed: false, reason: 'notice_not_final' });
   });
-  it.each(['final', 'approved'])('CONTROL: a %s notice whose version was acknowledged passes the notice check (cleared)', async (status) => {
-    const notice = { ...SALESNAV_RESTRICTION_ACK, version: 'final-v1', status } as never;
-    const d = await salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, notice, readAck: ackOf('final-v1') as never });
+  it('CONTROL: an APPROVED agreement that was accepted passes (cleared)', async () => {
+    const d = await salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, catalogue: withSnStatus('approved'), decide: decided('current', true) } as never);
     expect(d).toEqual({ allowed: true, reason: 'cleared' });
   });
-  it('CONTROL: a final notice NOT acknowledged at its version is still refused by the version check (ack_text_changed)', async () => {
-    const notice = { ...SALESNAV_RESTRICTION_ACK, version: 'final-v2', status: 'final' } as never;
-    const d = await salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, notice, readAck: ackOf('final-v1') as never });
-    expect(d).toEqual({ allowed: false, reason: 'ack_text_changed' });
+  it('CONTROL: an approved agreement NOT accepted at its version is still refused by the acceptance (tpig_agreement:superseded)', async () => {
+    const d = await salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, catalogue: withSnStatus('approved'), decide: decided('superseded', false) } as never);
+    expect(d).toEqual({ allowed: false, reason: 'tpig_agreement:superseded' });
   });
-  it('the legal switch still comes FIRST: no env -> legal_not_cleared, the notice is never consulted', async () => {
-    const readAck = jest.fn();
-    expect(await salesNavRouteGate(ctx, 'extension', { env: {}, evaluate: flagsOn, readAck: readAck as never })).toEqual({ allowed: false, reason: 'legal_not_cleared' });
-    expect(readAck).not.toHaveBeenCalled();
+  it('the legal switch still comes FIRST: no env -> legal_not_cleared, the agreement is never consulted', async () => {
+    const decide = decided('current', true);
+    expect(await salesNavRouteGate(ctx, 'extension', { env: {}, evaluate: flagsOn, catalogue: withSnStatus('approved'), decide } as never))
+      .toEqual({ allowed: false, reason: 'legal_not_cleared' });
+    expect(decide).not.toHaveBeenCalled();
   });
   it('noticeIsFinal is exact (no case folding, no trimming)', () => {
     expect(noticeIsFinal('final')).toBe(true);
@@ -80,31 +96,29 @@ describe('the refusal reads as Omnivyra\'s to fix everywhere it is shown', () =>
 });
 
 /**
- * F-2: the gate checks the notice STATUS (notice_not_final) BEFORE the acknowledgement VERSION. A placeholder notice is
- * refused as notice_not_final WHATEVER the acknowledgement says - matching, missing, for another version, or
- * unreadable - and the acknowledgement ledger is not even read. Swapping the two checks (mutant F2-M1) would answer
- * ack_missing / ack_text_changed / ack_unreadable for a placeholder notice and would read the ledger first.
+ * F-2 (kept, NAMED CONTRACT CHANGE P2): the gate checks the AGREEMENT STATUS (notice_not_final) BEFORE the acceptance.
+ * A draft agreement is refused notice_not_final WHATEVER the acceptance says - current, missing, for another version,
+ * or unreadable - and the acceptance is not even decided. Swapping the two checks (mutant F2-M1) would answer
+ * tpig_agreement:<state> for a draft agreement and would read the ledger first.
  */
-describe('F-2: the NOTICE ORDER - status before the acknowledgement version', () => {
-  const placeholder = { ...SALESNAV_RESTRICTION_ACK } as never;          // status 'placeholder' (asserted above)
-  const final = { ...SALESNAV_RESTRICTION_ACK, version: 'final-v1', status: 'final' } as never;
-  const gate = (notice: never, readAck: unknown) =>
-    salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, notice, readAck: readAck as never });
+describe('F-2: the ORDER - agreement status before the acceptance', () => {
+  const gate = (status: string, decide: unknown) =>
+    salesNavRouteGate(ctx, 'extension', { env: LEGAL_TEST_ENV, evaluate: flagsOn, catalogue: withSnStatus(status), decide } as never);
 
-  it('a placeholder notice with a MATCHING acknowledgement is still refused notice_not_final', async () => {
-    expect(await gate(placeholder, ackOf(SALESNAV_RESTRICTION_ACK.version))).toEqual({ allowed: false, reason: 'notice_not_final' });
+  it('a draft agreement with a CURRENT acceptance is still refused notice_not_final', async () => {
+    expect(await gate('draft', decided('current', true))).toEqual({ allowed: false, reason: 'notice_not_final' });
   });
   it.each([
-    ['missing', async () => null, 'ack_missing'],
-    ['for another version', ackOf('some-other-version'), 'ack_text_changed'],
-    ['unreadable', async () => 'unreadable', 'ack_unreadable'],
-  ])('a placeholder notice with an acknowledgement %s -> notice_not_final (the ledger is never read); CONTROL: under a FINAL notice it reaches the version check', async (_l, ack, finalReason) => {
-    const readAck = jest.fn(ack as never);
-    expect(await gate(placeholder, readAck)).toEqual({ allowed: false, reason: 'notice_not_final' });
-    expect(readAck).not.toHaveBeenCalled();
-    // CONTROL: the scenario exists - the same acknowledgement under a FINAL notice reaches the version check
-    const readAck2 = jest.fn(ack as never);
-    expect(await gate(final, readAck2)).toEqual({ allowed: false, reason: finalReason });
-    expect(readAck2).toHaveBeenCalledTimes(1);
+    ['missing', 'required'],
+    ['for another version', 'superseded'],
+    ['unreadable', 'unreadable'],
+  ])('a draft agreement with an acceptance %s -> notice_not_final (the acceptance is never decided); CONTROL: under an APPROVED agreement it reaches the acceptance', async (_l, state) => {
+    const decide = decided(state, false);
+    expect(await gate('draft', decide)).toEqual({ allowed: false, reason: 'notice_not_final' });
+    expect(decide).not.toHaveBeenCalled();
+    // CONTROL: the scenario exists - the same acceptance under an APPROVED agreement reaches the acceptance check
+    const decide2 = decided(state, false);
+    expect(await gate('approved', decide2)).toEqual({ allowed: false, reason: `tpig_agreement:${state}` });
+    expect(decide2).toHaveBeenCalledTimes(1);
   });
 });

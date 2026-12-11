@@ -50,7 +50,7 @@ import {
   SalesNavApiError, submitSalesNavExtraction, type SalesNavExecution, type SalesNavExtractionView, type SalesNavRunView,
   type SalesNavSetup,
 } from './salesNavClient';
-import { SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_SOURCE } from '@/backend/services/salesNav/contract';
+import { salesNavAgreementGateClass, SALESNAV_OPEN_STATUSES, SALESNAV_RESUMABLE_STATUSES, SALESNAV_SOURCE } from '@/backend/services/salesNav/contract';
 import SalesNavRequestForm from './request/SalesNavRequestForm';
 import SalesNavStoppedState from './SalesNavStoppedState';
 import SalesNavRunMonitor from './run/SalesNavRunMonitor';
@@ -68,10 +68,14 @@ const POLL_MS = 5000;
 export function gateMessage(reason: string): string {
   if (reason === 'legal_not_cleared') return 'Sales Navigator extraction is not yet enabled for this route. Omnivyra enables it after its legal review.';
   if (reason.startsWith('tenant_flag_off')) return 'Sales Navigator extraction is not switched on for your company yet.';
-  if (reason.startsWith('flag_unreadable') || reason === 'ack_unreadable') return "We couldn't check whether extraction is enabled right now. Please try again.";
-  if (reason === 'ack_missing') return 'The LinkedIn notice has not been accepted. Read and accept it in Sales Navigator settings (Customer agreement).';
-  if (reason === 'ack_text_changed') return 'The LinkedIn notice has changed. Read and accept it again in Sales Navigator settings (Customer agreement).';
-  if (reason === 'notice_not_final') return "The LinkedIn notice is still awaiting Omnivyra's legal approval, so extraction cannot start yet.";
+  if (reason.startsWith('flag_unreadable')) return "We couldn't check whether extraction is enabled right now. Please try again.";
+  // P2 (CT D1): the SN agreement (gate step 4) - one classifier, so "unreadable" can never read as "accept"
+  const agreement = salesNavAgreementGateClass(reason);
+  if (agreement === 'unreadable') return "We couldn't check your company's Sales Navigator agreement right now. Please try again.";
+  if (agreement === 'not_accepted') return 'Your company has not accepted the Sales Navigator agreement. A Company Admin can accept the Sales Navigator agreement in Sales Navigator settings (Customer agreement).';
+  if (agreement === 'changed') return 'The Sales Navigator agreement has changed. A Company Admin can read it and accept it again in Sales Navigator settings (Customer agreement).';
+  if (agreement === 'unavailable') return 'Sales Navigator extraction is not available for your company yet. Omnivyra is working on it; no action is needed from you.';
+  if (reason === 'notice_not_final') return "The Sales Navigator agreement is still awaiting Omnivyra's legal approval, so extraction cannot start yet.";
   return 'Sales Navigator extraction is not available right now.';
 }
 

@@ -450,6 +450,26 @@ export interface ReserveSalesNavQuotaResult {
 
 export interface SalesNavGateDecision { readonly allowed: boolean; readonly reason: string }
 
+/**
+ * SN switch-on P2 (CT D1 2026-12-11): the route gate's agreement reasons are 'tpig_agreement:<TPIG state>' (gate.ts
+ * step 4). ONE classifier for every consumer, so the customer meaning cannot drift between screens:
+ *   not_accepted  required / withdrawn                              -> a Company Admin accepts the SN agreement
+ *   changed       superseded / text_changed / scope_not_accepted    -> a Company Admin accepts it again
+ *   unreadable    unreadable                                         -> "we couldn't check - try again" (NEVER "accept")
+ *   unavailable   anything else (tenant/provider unresolved, provider_mismatch, agreement_unavailable, draft_agreement,
+ *                 not_evaluated, unknown)                            -> Omnivyra's to fix (NEVER "accept")
+ * null = not an agreement reason. Pure; safe for client code.
+ */
+export type SalesNavAgreementGateClass = 'not_accepted' | 'changed' | 'unreadable' | 'unavailable';
+export function salesNavAgreementGateClass(reason: unknown): SalesNavAgreementGateClass | null {
+  if (typeof reason !== 'string' || !reason.startsWith('tpig_agreement:')) return null;
+  const state = reason.slice('tpig_agreement:'.length);
+  if (state === 'unreadable') return 'unreadable';
+  if (state === 'required' || state === 'withdrawn') return 'not_accepted';
+  if (state === 'superseded' || state === 'text_changed' || state === 'scope_not_accepted') return 'changed';
+  return 'unavailable';
+}
+
 export interface SalesNavContract {
   salesNavRouteGate(ctx: SalesNavCallerContext, transport: SalesNavTransport): Promise<SalesNavGateDecision>;
   /** Records ONLY the opaque canonical member id for this company + transport (no name). */

@@ -31,7 +31,7 @@ import {
   type MembershipSignal, type OAuthSignal, type RequestReadiness, type SalesNavEligibilitySignals,
 } from './accountEligibility';
 import { extensionMembershipSignal, type MembershipReader, type SubscriptionVerifier } from './accountEligibilityGate';
-import type { SalesNavGateDecision } from './contract';
+import { salesNavAgreementGateClass, type SalesNavGateDecision } from './contract';
 import { normaliseSeatEvidence, seatEvidenceSubscriptionPort } from './seatEvidence';
 import { salesNavLegalCleared, salesNavLegalSwitch, salesNavRouteGate } from './gate';
 import { activeExtensionBinding, type ExtensionMemberBindingPort } from './memberBinding';
@@ -99,12 +99,14 @@ export function agreementFromReason(d: SalesNavGateDecision | null | undefined):
   return 'pending';
 }
 
-function integrationFromGate(g: SalesNavGateDecision | null): IntegrationSignal {
+export function integrationFromGate(g: SalesNavGateDecision | null): IntegrationSignal {
   if (!g) return 'unreadable';
   if (g.allowed === true) return 'enabled';
   const r = String(g.reason ?? '');
   if (r.startsWith('tenant_flag_off')) return 'not_enabled';
-  if (r === 'ack_missing' || r === 'ack_text_changed') return 'notice_not_accepted';
+  // P2 (CT D1): the SN agreement; unreadable and Omnivyra's states fall through to 'unreadable' (never "accept")
+  const agreement = salesNavAgreementGateClass(r);
+  if (agreement === 'not_accepted' || agreement === 'changed') return 'notice_not_accepted';
   if (r === 'notice_not_final') return 'notice_not_final';     // CT ruling: the notice itself is not final
   return 'unreadable';
 }

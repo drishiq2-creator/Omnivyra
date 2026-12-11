@@ -6,14 +6,22 @@
  *      SALESNAV_<TRANSPORT>_LEGAL_CLEARED === 'true' (strict; anything else is OFF);
  *   2. the company's `salesnav_extraction` flag AND its `salesnav_transport_<transport>` flag (featureFlagService; no
  *      row = OFF), flipped per company by the owner;
- *   3. the LinkedIn-restriction notice is FINAL or counsel-APPROVED (restrictionAck.noticeIsFinal; CT ruling
- *      2026-12-04: a placeholder / draft notice never passes, whatever was acknowledged) - reason notice_not_final;
- *   4. an acknowledgement for (company, transport) at the CURRENT notice version (restrictionAck).
+ *   3. the SALES NAVIGATOR AGREEMENT in the catalogue is APPROVED (SN switch-on P2, CT D1 2026-12-11; it replaces the
+ *      retired LinkedIn-restriction notice, whose wording is now the agreement's own section): a draft / placeholder
+ *      never passes - reason notice_not_final (same code, new source); a catalogue that cannot be read ->
+ *      tpig_agreement:unreadable;
+ *   4. the company's acceptance of that agreement: decideIntegrationAgreement for salesnav:linkedin_sales_navigator is
+ *      allowed - else tpig_agreement:<state> (required / withdrawn / superseded / text_changed / ... / unreadable). DECIDE,
+ *      not assert: SN is closed until accepted in EVERY TPIG mode, independent of TPIG_ENFORCED_CATEGORIES. One
+ *      acceptance is company-wide (every transport). A read failure is never "not accepted" (unreadable).
+ *   The retired restriction acknowledgement (restrictionAck / 073 rows) is no longer read here: its rows are untouched.
  * The order is fixed so the first closed condition names itself in `reason`.
  */
 import { evaluateFeatureFlag } from '../featureFlagService';
 import type { SalesNavCallerContext, SalesNavGateDecision, SalesNavTransport } from './contract';
-import { noticeIsFinal, readLatestSalesNavAck, SALESNAV_RESTRICTION_ACK } from './restrictionAck';
+import { type AgreementCatalogue, getAgreementCatalogue, resolveAgreement, resolveProvider } from '../tpig/agreementCatalogue';
+import { decideIntegrationAgreement, type GovernanceDeps, type TpigDecision } from '../tpig/governanceService';
+import { SALESNAV_TPIG_ENTRY_POINT, SALESNAV_TPIG_PROVIDER_KEY } from '../tpig/salesNavTpigCondition';
 
 export const SALESNAV_EXTRACTION_FLAG = 'salesnav_extraction';
 export const salesNavTransportFlag = (t: SalesNavTransport): string => `salesnav_transport_${t}`;
@@ -43,10 +51,15 @@ export const SALESNAV_LEGAL_STOP_BODY = Object.freeze({ error: 'GATE_CLOSED', re
 export interface SalesNavGateDeps {
   readonly env?: Record<string, string | undefined>;
   readonly evaluate?: typeof evaluateFeatureFlag;
-  readonly readAck?: typeof readLatestSalesNavAck;
-  /** Tests only: the notice in force (default: restrictionAck.SALESNAV_RESTRICTION_ACK, the repo's text). */
-  readonly notice?: { readonly version: string; readonly status: string };
+  /** Tests only: the agreement catalogue (default: the repository catalogue). */
+  readonly catalogue?: AgreementCatalogue;
+  /** Tests only: the TPIG ledger read handed to decide (default: the real ledger). */
+  readonly read?: GovernanceDeps['read'];
+  /** Tests only: replaces the decision itself (to prove a throw / shapeless answer is closed). */
+  readonly decide?: typeof decideIntegrationAgreement;
 }
+
+const UNREADABLE: SalesNavGateDecision = Object.freeze({ allowed: false, reason: 'tpig_agreement:unreadable' });
 
 export async function salesNavRouteGate(
   ctx: SalesNavCallerContext, transport: SalesNavTransport, deps: SalesNavGateDeps = {},
@@ -63,12 +76,31 @@ export async function salesNavRouteGate(
     }
   }
 
-  // CT ruling (integration 2026-12-04, SAFETY): the notice's STATUS first - a placeholder / draft notice can never be
-  // relied on, whatever version was acknowledged (the client's onboarding step 4 says the same). Then the version.
-  const notice = deps.notice ?? SALESNAV_RESTRICTION_ACK;
-  if (!noticeIsFinal(notice.status)) return { allowed: false, reason: 'notice_not_final' };
-  const latest = await (deps.readAck ?? readLatestSalesNavAck)(ctx.organizationId, transport);
-  if (latest === 'unreadable') return { allowed: false, reason: 'ack_unreadable' };
-  if (!latest || latest.consent_version !== notice.version) return { allowed: false, reason: latest ? 'ack_text_changed' : 'ack_missing' };
+  // 3. the SN agreement's STATUS first (CT ruling 2026-12-04, kept): a draft / placeholder text can never be relied on.
+  let catalogue: AgreementCatalogue;
+  let approved: boolean;
+  try {
+    catalogue = deps.catalogue ?? getAgreementCatalogue();
+    const provider = resolveProvider(catalogue, SALESNAV_TPIG_PROVIDER_KEY);
+    const agreement = provider ? resolveAgreement(catalogue, provider.agreementId) : null;
+    approved = !!agreement && agreement.status === 'approved';
+  } catch {
+    return UNREADABLE;
+  }
+  if (!approved) return { allowed: false, reason: 'notice_not_final' };
+
+  // 4. the company's acceptance, decided (never asserted: the TPIG mode does not open or close Sales Navigator here).
+  let d: TpigDecision | null | undefined;
+  try {
+    d = await (deps.decide ?? decideIntegrationAgreement)(
+      { organizationId: ctx.organizationId, providerKey: SALESNAV_TPIG_PROVIDER_KEY, entryPoint: SALESNAV_TPIG_ENTRY_POINT },
+      { catalogue, ...(deps.read ? { read: deps.read } : {}) },
+    );
+  } catch {
+    return UNREADABLE;
+  }
+  if (!d || typeof d !== 'object' || typeof d.state !== 'string' || !d.state) return UNREADABLE;
+  if (d.providerKey !== SALESNAV_TPIG_PROVIDER_KEY) return { allowed: false, reason: 'tpig_agreement:provider_mismatch' };
+  if (d.allowed !== true) return { allowed: false, reason: `tpig_agreement:${d.state}` };
   return { allowed: true, reason: 'cleared' };
 }

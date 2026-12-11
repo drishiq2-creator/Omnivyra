@@ -108,8 +108,8 @@ export function sameOmnivyraUser(extensionUserId: unknown, currentUserId: unknow
 export const ENGINE_REASON_TEXT: Record<SalesNavReadinessReason, string> = {
   legal_not_cleared: "Omnivyra has not completed its legal review of LinkedIn's terms for this use.",
   tenant_flag_off: 'Sales Navigator is not switched on for your company.',
-  notice_not_accepted: 'The LinkedIn notice has not been accepted for your company.',
-  notice_not_final: "The LinkedIn notice is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.",
+  notice_not_accepted: 'Your company has not accepted the Sales Navigator agreement.',
+  notice_not_final: "The Sales Navigator agreement is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.",
   gate_not_checked: "Omnivyra couldn't check whether this is enabled right now.",
   governance_off: "Omnivyra's integration-agreement controls are not switched on yet.",
   provider_agreement_draft: 'The Sales Navigator integration agreement is still a draft awaiting legal review.',
@@ -396,7 +396,7 @@ function engineStep(i: OnboardingInput): Draft {
   const reasons = Array.from(new Set([...e.chrome.reasons, ...e.playwright.reasons]));
   const first = reasons[0];
   return block('unavailable', reasons.map((r) => ENGINE_REASON_TEXT[r] ?? 'Not available right now.').join(' '),
-    first === 'notice_not_accepted' ? 'Acknowledge the LinkedIn notice when it is offered.' : null, first ? REASON_ACTOR[first] ?? 'omnivyra_admin' : 'omnivyra_admin', null, perEngine);
+    first === 'notice_not_accepted' ? 'A Company Admin accepts the Sales Navigator agreement in Sales Navigator settings.' : null, first ? REASON_ACTOR[first] ?? 'omnivyra_admin' : 'omnivyra_admin', null, perEngine);
 }
 
 const META: Record<OnboardingStepId, { title: string; purpose: string }> = {

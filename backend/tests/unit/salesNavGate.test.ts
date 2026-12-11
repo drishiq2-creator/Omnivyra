@@ -8,25 +8,32 @@ import {
   ackCoversCurrentText, readLatestSalesNavAck, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
 } from '../../services/salesNav/restrictionAck';
 
+import { approvedCatalogue } from '../helpers/tpigGateHarness';
+import { SALESNAV_TPIG_PROVIDER_KEY } from '../../services/tpig/salesNavTpigCondition';
+
 const ctx = { organizationId: 'org-1', initiatedBy: 'user-1' };
 /** SN B1: recordSalesNavAck refuses a non-final notice; these cases record the repo text as if counsel-final (TEST ONLY). */
 const FINAL_ACK_NOTICE = { ...SALESNAV_RESTRICTION_ACK, status: 'final' };
 const CURRENT = { consent_version: SALESNAV_RESTRICTION_ACK.version, granted_by: 'user-1', granted_at: '2026-11-21T00:00:00Z' };
 const flagsOn = async () => ({ enabled: true, reason: 'on' }) as never;
-// CT ruling 2026-12-04: the gate also requires a FINAL notice; the repo's text is a placeholder, so the open fixture
-// supplies a final notice at the same version (test DI only, like the legal switch env)
-const FINAL_NOTICE = { version: SALESNAV_RESTRICTION_ACK.version, status: 'final' };
+// SN switch-on P2 (CT D1, 2026-12-11) - NAMED CONTRACT CHANGE: steps 3-4 are the SN AGREEMENT (approved in the
+// catalogue + the company's acceptance via decide), no longer the restriction acknowledgement. The open fixture supplies
+// an APPROVED catalogue and an allowed decision (test DI only, like the legal switch env). Full matrix:
+// snGateAgreement.test.ts.
+const decision = (state: string, allowed: boolean) => async () => ({
+  allowed, state, providerKey: SALESNAV_TPIG_PROVIDER_KEY, agreementId: 'a', agreementVersion: 'v1', missingScopes: [],
+}) as never;
 const open = {
   env: { [salesNavLegalSwitch('unipile')]: 'true' },
   evaluate: flagsOn,
-  readAck: async () => CURRENT,
-  notice: FINAL_NOTICE,
+  catalogue: approvedCatalogue(),
+  decide: decision('current', true),
 };
 
 describe('salesNavRouteGate', () => {
-  it('the SAME open fixture with the REPO notice (a placeholder) is refused notice_not_final (CT ruling)', async () => {
-    const { notice: _final, ...withRepoNotice } = open;
-    expect(await salesNavRouteGate(ctx, 'unipile', withRepoNotice)).toEqual({ allowed: false, reason: 'notice_not_final' });
+  it('the SAME open fixture with the REPO catalogue (SN agreement is a draft) is refused notice_not_final (CT ruling)', async () => {
+    const { catalogue: _approved, ...withRepoCatalogue } = open;
+    expect(await salesNavRouteGate(ctx, 'unipile', withRepoCatalogue)).toEqual({ allowed: false, reason: 'notice_not_final' });
   });
   it('CONTROL: everything open -> allowed', async () => {
     expect(await salesNavRouteGate(ctx, 'unipile', open)).toEqual({ allowed: true, reason: 'cleared' });
@@ -53,17 +60,16 @@ describe('salesNavRouteGate', () => {
       .toBe(`flag_unreadable:${SALESNAV_EXTRACTION_FLAG}`);
   });
 
-  it('no acknowledgement -> closed (ack_missing)', async () => {
-    expect((await salesNavRouteGate(ctx, 'unipile', { ...open, readAck: async () => null })).reason).toBe('ack_missing');
+  it('agreement not accepted -> closed (tpig_agreement:required; was ack_missing)', async () => {
+    expect((await salesNavRouteGate(ctx, 'unipile', { ...open, decide: decision('required', false) })).reason).toBe('tpig_agreement:required');
   });
 
-  it('an acknowledgement of an OLDER text -> closed (re-ack required)', async () => {
-    const old = { ...CURRENT, consent_version: 'placeholder-v-old' };
-    expect((await salesNavRouteGate(ctx, 'unipile', { ...open, readAck: async () => old })).reason).toBe('ack_text_changed');
+  it('acceptance of an OLDER agreement version -> closed (tpig_agreement:superseded; was ack_text_changed)', async () => {
+    expect((await salesNavRouteGate(ctx, 'unipile', { ...open, decide: decision('superseded', false) })).reason).toBe('tpig_agreement:superseded');
   });
 
-  it('an UNREADABLE ledger fails CLOSED - never "no ack needed"', async () => {
-    expect((await salesNavRouteGate(ctx, 'unipile', { ...open, readAck: async () => 'unreadable' as const })).reason).toBe('ack_unreadable');
+  it('an UNREADABLE ledger fails CLOSED - never "not needed" (tpig_agreement:unreadable; was ack_unreadable)', async () => {
+    expect((await salesNavRouteGate(ctx, 'unipile', { ...open, decide: decision('unreadable', false) })).reason).toBe('tpig_agreement:unreadable');
   });
 });
 

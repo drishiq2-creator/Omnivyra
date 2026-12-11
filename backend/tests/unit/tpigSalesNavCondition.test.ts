@@ -1,7 +1,8 @@
 /**
  * TPIG Phase B, WS-C - category 9, Sales Navigator. The pure composer adds the TPIG provider agreement as an EXTRA
  * condition after the existing salesNavRouteGate; the Sales Navigator refusal (legal_not_cleared first) always wins.
- * The REAL salesNavRouteGate is used (read-only; gate.ts is not modified), with its flag/ack inputs injected.
+ * The REAL salesNavRouteGate is used, with its flag inputs injected. (SN switch-on P2, 2026-12-11: gate.ts step 4 now
+ * DECIDES the SN agreement itself - see the wiring pin at the end; this composer stays execution governance's.)
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -12,7 +13,7 @@ import { ORG, approvedCatalogue, ledgerAccepting } from '../helpers/tpigGateHarn
 
 const CAT = approvedCatalogue();
 const ctx = { organizationId: ORG } as never;
-const flagsOn = { evaluate: async () => ({ enabled: true }) as never, readAck: async () => null as never };
+const flagsOn = { evaluate: async () => ({ enabled: true }) as never };
 
 async function acceptedTpig(): Promise<TpigDecision> {
   return decideIntegrationAgreement(
@@ -47,7 +48,7 @@ describe('composeSalesNavWithTpig', () => {
 
   it('every Sales Navigator refusal reason is preserved first and unchanged', async () => {
     const accepted = await acceptedTpig();
-    for (const reason of ['legal_not_cleared', 'tenant_flag_off:salesnav_extraction', 'flag_unreadable:x', 'ack_missing', 'ack_text_changed', 'ack_unreadable']) {
+    for (const reason of ['legal_not_cleared', 'tenant_flag_off:salesnav_extraction', 'flag_unreadable:x', 'notice_not_final', 'tpig_agreement:required', 'tpig_agreement:unreadable']) {
       expect(composeSalesNavWithTpig({ allowed: false, reason }, accepted)).toEqual({ allowed: false, reason });
       expect(composeSalesNavWithTpig({ allowed: false, reason }, await refusedTpig())).toEqual({ allowed: false, reason });
     }
@@ -75,10 +76,17 @@ describe('composeSalesNavWithTpig', () => {
     expect(composeSalesNavWithTpig({ allowed: true, reason: 'cleared' }, d).allowed).toBe(false);
   });
 
-  it('gate.ts is NOT wired yet (PR #471 owns it): it neither imports the composer nor the TPIG gate', () => {
+  // NAMED CONTRACT CHANGE (SN switch-on P2, CT D1 2026-12-11): the route gate now DECIDES the SN agreement (step 4,
+  // decideIntegrationAgreement - mode-independent). It still never ASSERTS (that would make SN depend on the TPIG mode)
+  // and never composes (composeSalesNavWithTpig stays execution governance's, governanceTpig.ts).
+  it('gate.ts decides the SN agreement (decide), never asserts it and never imports the composer', () => {
     const src = readFileSync(join(process.cwd(), 'backend/services/salesNav/gate.ts'), 'utf8');
-    expect(src).not.toMatch(/tpig/i);
-    // control: the probe does find the token where it exists
-    expect(readFileSync(join(process.cwd(), 'backend/services/tpig/salesNavTpigCondition.ts'), 'utf8')).toMatch(/tpig/i);
+    expect(src).toMatch(/\bdecideIntegrationAgreement\b/);
+    expect(src).not.toMatch(/\bassertIntegrationAgreement\b/);
+    expect(src).not.toMatch(/\bcomposeSalesNavWithTpig\b/);
+    expect(src).not.toMatch(/\btpigEnforcementMode/);
+    // control: the probes do find the tokens where they exist
+    expect(readFileSync(join(process.cwd(), 'backend/services/tpig/salesNavTpigCondition.ts'), 'utf8')).toMatch(/\bcomposeSalesNavWithTpig\b/);
+    expect(readFileSync(join(process.cwd(), 'backend/services/automationControlPlane/governanceTpig.ts'), 'utf8')).toMatch(/\bassertIntegrationAgreement\b/);
   });
 });

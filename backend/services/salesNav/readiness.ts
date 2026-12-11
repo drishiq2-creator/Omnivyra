@@ -16,7 +16,7 @@ import { getAgreementCatalogue, resolveAgreement, resolveProvider } from '../tpi
 // review M-4: the TPIG mode is used for the governance_off reason only; it is internal posture, never sent to tenants
 import { tpigEnforcementModeFor } from '../tpig/governanceService';
 import { SALESNAV_TPIG_PROVIDER_KEY } from '../tpig/salesNavTpigCondition';
-import type { SalesNavGateDecision } from './contract';
+import { salesNavAgreementGateClass, type SalesNavGateDecision } from './contract';
 import { salesNavLegalCleared } from './gate';
 
 /** Closed set: the UI maps each to fixed words. */
@@ -80,9 +80,11 @@ function gateReasons(gate: SalesNavGateDecision | null): SalesNavReadinessReason
   const r = String(gate.reason ?? '');
   if (r === 'legal_not_cleared') return ['legal_not_cleared'];
   if (r.startsWith('tenant_flag_off')) return ['tenant_flag_off'];
-  if (r === 'ack_missing' || r === 'ack_text_changed') return ['notice_not_accepted'];
   if (r === 'notice_not_final') return ['notice_not_final'];
-  return ['gate_not_checked'];                         // flag_unreadable / ack_unreadable / anything unknown
+  // P2 (CT D1): the SN agreement - accepting it (again) is the customer's action; unreadable / Omnivyra's -> not checked
+  const agreement = salesNavAgreementGateClass(r);
+  if (agreement === 'not_accepted' || agreement === 'changed') return ['notice_not_accepted'];
+  return ['gate_not_checked'];                         // flag_unreadable / tpig_agreement:unreadable / anything unknown
 }
 
 export function buildSalesNavReadiness(input: SalesNavReadinessInput, deps: SalesNavReadinessDeps = {}): SalesNavReadiness {
