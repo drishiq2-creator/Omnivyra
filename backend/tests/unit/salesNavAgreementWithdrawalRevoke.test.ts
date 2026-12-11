@@ -16,7 +16,7 @@ import { nextHandler, pagesHandler, leaseHandler, type SalesNavExtensionDeps } f
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
 import {
   runSalesNavWithdrawalRevoke, salesNavWithdrawalRevokeHook, SalesNavWithdrawalRevokeIncomplete,
-  SALESNAV_WITHDRAWAL_AUDIT_ACTION, type WithdrawalRevokeDeps, type WithdrawalRevokeOutcome,
+  SALESNAV_WITHDRAWAL_AUDIT_ACTION, SALESNAV_WITHDRAWAL_STARTED_ACTION, type WithdrawalRevokeDeps, type WithdrawalRevokeOutcome,
 } from '../../services/salesNav/agreementWithdrawalRevoke';
 
 /** The incomplete list of a revoke run; a no-op outcome has none (narrowed, never cast). */
@@ -60,13 +60,16 @@ function world(over: {
     storage_state: { purpose: s.purpose }, updated_at: T0.toISOString() }));
   const revoke = jest.fn(async (_key: any, _actor: any, _obs: any) => ({ credentials_deleted: true, session_state: 'revoked' }));
   const decide = jest.fn(async (_req: any) => NOT_COVERED);
+  // G F-3: the company's active Company Admins (none by default; tests that need one set it)
+  const listAdmins = jest.fn(async (_org: string): Promise<string[]> => []);
   const deps: WithdrawalRevokeDeps = {
-    table: db.table, revoke: revoke as never, decide: decide as never,
+    table: db.table, revoke: revoke as never, decide: decide as never, listAdmins,
     purposeOf: ((env: any) => env?.purpose ?? 'not_envelope') as never,
   };
   const audit = () => db.t.audit_events.filter((e) => e.action === SALESNAV_WITHDRAWAL_AUDIT_ACTION);
+  const started = () => db.t.audit_events.filter((e) => e.action === SALESNAV_WITHDRAWAL_STARTED_ACTION);
   const signals = () => db.t.audit_events.filter((e) => e.action === 'salesnav_login.revoke_requested');
-  return { db, revoke, decide, deps, audit, signals };
+  return { db, revoke, decide, listAdmins, deps, audit, started, signals };
 }
 
 async function seedRuns(w: ReturnType<typeof world>) {
@@ -106,9 +109,10 @@ describe('decision F: the pinned no-ops (nothing revoked, closed, signalled or r
     expect(w.db.t.salesnav_extraction_runs.find((r) => r.id === runA)!.status).toBe('running');
     expect(w.signals()).toHaveLength(0);
     expect(w.audit()).toHaveLength(0);
+    expect(w.started()).toHaveLength(0);
   });
 
-  it('still covered by another current Sales Navigator acceptance -> still_covered (decided by the governance, for the SN key)', async () => {
+  it('still covered by another current Sales Navigator acceptance -> still_covered, with ONE info row (G F-4), nothing else', async () => {
     const w = world();
     const { runA } = await seedRuns(w);
     w.decide.mockResolvedValue({ allowed: true, state: 'current' });
@@ -117,6 +121,23 @@ describe('decision F: the pinned no-ops (nothing revoked, closed, signalled or r
     expect(w.revoke).not.toHaveBeenCalled();
     expect(w.db.t.salesnav_extraction_runs.find((r) => r.id === runA)!.status).toBe('running');
     expect(w.signals()).toHaveLength(0);
+    expect(w.started()).toHaveLength(0);
+    expect(w.audit()).toHaveLength(1);
+    expect(w.audit()[0]).toMatchObject({ severity: 'info', resource_id: CONSENT,
+      metadata: { organization_id: ORG, consent_record_id: CONSENT, outcome: 'still_covered', state: 'current' } });
+  });
+
+  it('G F-5: a consent id this company does not hold -> consent_not_found (distinct, never not_salesnav); the hook throws on it', async () => {
+    const w = world();
+    const other = '88888888-8888-4888-8888-888888888888';
+    expect(w.db.t.consent_records.some((r) => r.id === other)).toBe(false);
+    expect(await runSalesNavWithdrawalRevoke(ORG, other, w.deps)).toEqual({ kind: 'consent_not_found' });
+    // the same id under ANOTHER company is not this company's row either (tenant-scoped read)
+    w.db.t.consent_records.push({ id: other, organization_id: OTHER_ORG, capability: 'tpig_provider_agreement', revoked_at: T0.toISOString() });
+    expect(await runSalesNavWithdrawalRevoke(ORG, other, w.deps)).toEqual({ kind: 'consent_not_found' });
+    await expect(salesNavWithdrawalRevokeHook(w.deps).run({ organizationId: ORG, kind: 'unknown', providerKey: null,
+      result: { replayed: false, consentRecordId: other, documentId: '' } })).rejects.toBeInstanceOf(SalesNavWithdrawalRevokeIncomplete);
+    expect(w.revoke).not.toHaveBeenCalled();
   });
 });
 
@@ -165,6 +186,8 @@ describe('decision F: a real Sales Navigator withdrawal', () => {
     expect(w.db.t.salesnav_member_bindings.some((b) => b.user_id === unbound)).toBe(false);
     await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
     expect(w.signals().some((s) => s.resource_id === unbound)).toBe(false);
+    // POSITIVE CONTROL (G F-6): in the same run a BOUND user is signalled, so "no signal" above is not a dead pipe
+    expect(w.signals().some((s) => s.resource_id === USER)).toBe(true);
   });
 
   it('keyset-pages past one page of sessions (150 rows, page 100): every salesnav_read row revoked exactly once', async () => {
@@ -210,25 +233,34 @@ describe('decision F: incomplete is recorded (critical, re-runnable) and thrown 
     expect(out).toMatchObject({ runs: { closed: 2 } });
   });
 
-  it.each([
+  // CI (PR #533) TS2339: one shape for every case - failOp is optional on all of them, never read off a narrower member
+  type FailCase = { readonly failTable: string; readonly failOp?: 'select' | 'insert' | 'update' | 'upsert' | 'delete' };
+  const FAIL_CASES: ReadonlyArray<readonly [string, FailCase, string]> = [
     ['the consent row unreadable', { failTable: 'consent_records' }, 'identity_unreadable'],
     ['the agreement document unreadable', { failTable: 'integration_agreement_documents' }, 'identity_unreadable'],
     ['the sessions unreadable', { failTable: 'rpa_sessions' }, 'sessions_unreadable'],
     ['the runs unreadable', { failTable: 'salesnav_extraction_runs', failOp: 'select' }, 'runs_unreadable'],
     ['the bindings unreadable', { failTable: 'salesnav_member_bindings', failOp: 'select' }, 'signal_bindings_unreadable'],
-  ])('%s -> incomplete (%s), critical, never a no-op', async (_label, fail, code) => {
+  ];
+  it.each(FAIL_CASES)('%s -> incomplete (%s), critical, never a no-op', async (_label, fail, code) => {
     const w = world();
     await seedRuns(w);
+    const OPS = new Set(['select', 'insert', 'update', 'upsert', 'delete']);
     const failing = (name: string) => {
-      if (name === fail.failTable) {
-        const b = w.db.table(name);
-        const failed = { data: null, error: { message: 'down' }, status: 500 };
-        const chain: any = new Proxy(b, { get: (tgt: any, p) => (p === 'then'
-          ? (res: (v: unknown) => void) => res((!fail.failOp || fail.failOp === 'select') ? failed : undefined)
-          : typeof tgt[p] === 'function' ? (...a: unknown[]) => { tgt[p](...a); return chain; } : tgt[p]) });
-        return chain;
-      }
-      return w.db.table(name);
+      if (name !== fail.failTable) return w.db.table(name);
+      // G: honour failOp PER OPERATION - only the named operation fails; every other one is the fake's real answer
+      const b = w.db.table(name);
+      let op: string | null = null;
+      const failed = { data: null, error: { message: 'down' }, status: 500 };
+      const chain: any = new Proxy(b, { get: (tgt: any, p) => {
+        if (p === 'then') {
+          const fails = !fail.failOp || fail.failOp === op;
+          return (res: (v: unknown) => void, rej?: (e: unknown) => void) => (fails ? res(failed) : tgt.then(res, rej));
+        }
+        if (typeof tgt[p] !== 'function') return tgt[p];
+        return (...a: unknown[]) => { if (typeof p === 'string' && OPS.has(p)) op = p; tgt[p](...a); return chain; };
+      } });
+      return chain;
     };
     const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, { ...w.deps, table: failing as never });
     expect(out.kind).toBe('revoked_and_closed');
@@ -289,6 +321,137 @@ describe('decision F: incomplete is recorded (critical, re-runnable) and thrown 
     expect(out.outcome).toBe('not_found_or_already_withdrawn');
     expect(run).not.toHaveBeenCalled();
     expect(w.revoke).not.toHaveBeenCalled();
+  });
+});
+
+// ---- G conditions on b628e7de0 (F-1, F-2a, F-3, F-5, F-6) -----------------------------------------------------------
+/** A table whose audit_events insert FAILS for one action (every other table / action is the fake's). */
+function failingAuditInsert(w: ReturnType<typeof world>, action: string) {
+  return (name: string) => {
+    const b = w.db.table(name);
+    if (name !== 'audit_events') return b;
+    const orig = b.insert;
+    b.insert = (row: any) => (row?.action === action
+      ? { then: (res: (v: unknown) => void) => res({ data: null, error: { message: 'down' }, status: 500 }) }
+      : orig(row));
+    return b;
+  };
+}
+
+describe('decision F, G round: an unreadable seal, admins, invalid bindings, run-close answers, caps, lost records', () => {
+  it('G F-1 (BLOCKING): a seal that does not open (unreadable) is purpose_unreadable -> incomplete + critical, NEVER "nothing to revoke"', async () => {
+    // the web ring behind the worker's after a rotation: every SN envelope reads 'unreadable'
+    const w = world({ sessions: [{ member: M1, purpose: 'unreadable' }, { member: M3, purpose: 'unreadable' }] });
+    expect(w.db.t.rpa_sessions.filter((s) => s.organization_id === ORG && s.session_state === 'active')).toHaveLength(2);
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
+    expect(out).toMatchObject({ kind: 'revoked_and_closed', complete: false, sessions: { revoked: 0,
+      unconfirmed: [{ member: M1, reason: 'purpose_unreadable' }, { member: M3, reason: 'purpose_unreadable' }] } });
+    expect(incompleteOf(out)).toContain('revoke_unconfirmed');
+    expect(w.audit().at(-1)).toMatchObject({ severity: 'critical', metadata: { complete: false, sessions_revoked: 0 } });
+    await expect(salesNavWithdrawalRevokeHook(w.deps).run({ organizationId: ORG, kind: 'unknown', providerKey: null,
+      result: { replayed: false, consentRecordId: CONSENT, documentId: '' } })).rejects.toBeInstanceOf(SalesNavWithdrawalRevokeIncomplete);
+  });
+
+  it('CONTROL (F-1): an unscoped legacy seal, a non-envelope marker and another purpose are still skipped (complete, nothing revoked)', async () => {
+    const w = world({ sessions: [{ member: M1, purpose: 'unscoped' }, { member: M2, purpose: 'rpa_linkedin_action' }, { member: M3, purpose: 'not_envelope' }] });
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
+    expect(out).toMatchObject({ complete: true, sessions: { revoked: 0, unconfirmed: [] } });
+    expect(w.revoke).not.toHaveBeenCalled();
+  });
+
+  it('G F-2a: a started row is written BEFORE the signals, sessions and runs (a hook cut off mid-way leaves a trace)', async () => {
+    const w = world();
+    await seedRuns(w);
+    await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
+    expect(w.started()).toHaveLength(1);
+    expect(w.started()[0]).toMatchObject({ severity: 'info', resource_id: CONSENT, metadata: { organization_id: ORG, consent_record_id: CONSENT } });
+    const idx = (e: unknown) => w.db.t.audit_events.indexOf(e as never);
+    expect(idx(w.started()[0])).toBeLessThan(Math.min(...w.signals().map(idx)));
+    expect(idx(w.started()[0])).toBeLessThan(idx(w.audit()[0]));
+  });
+
+  it('G F-2a: the started row NOT written -> incomplete (started_record_not_written), the work still runs', async () => {
+    const w = world();
+    await seedRuns(w);
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, { ...w.deps, table: failingAuditInsert(w, SALESNAV_WITHDRAWAL_STARTED_ACTION) as never });
+    expect(incompleteOf(out)).toContain('started_record_not_written');
+    expect(out).toMatchObject({ sessions: { revoked: 2 }, runs: { closed: 2 } });
+  });
+
+  it('G F-3: an active Company Admin with NO binding (mid-way through a FIRST server sign-in) is signalled too', async () => {
+    const w = world();
+    await seedRuns(w);
+    const admin = '99999999-9999-4999-8999-999999999999';
+    w.listAdmins.mockResolvedValue([admin, USER]);   // USER is also bound: one signal each, no duplicate
+    expect(w.db.t.salesnav_member_bindings.some((b) => b.user_id === admin)).toBe(false);
+    await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
+    expect(w.listAdmins).toHaveBeenCalledWith(ORG);
+    expect(w.signals().map((s) => s.resource_id).sort()).toEqual([admin, USER, USER2].sort());
+  });
+
+  it('G F-3: the admin list unreadable -> incomplete (signal_admins_unreadable); bound users are still signalled', async () => {
+    const w = world();
+    await seedRuns(w);
+    w.listAdmins.mockRejectedValue(new Error('AdminListUnreadable'));
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
+    expect(incompleteOf(out)).toContain('signal_admins_unreadable');
+    expect(w.signals().map((s) => s.resource_id).sort()).toEqual([USER, USER2].sort());
+  });
+
+  it('G F-5: a binding with a null / non-UUID user id -> incomplete (signal_binding_user_invalid), never silently dropped', async () => {
+    const w = world();
+    await seedRuns(w);
+    w.db.t.salesnav_member_bindings.push({ organization_id: ORG, user_id: null, transport: 'extension', member_id: M1 });
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
+    expect(incompleteOf(out)).toContain('signal_binding_user_invalid');
+    expect(w.audit().at(-1)).toMatchObject({ severity: 'critical' });
+  });
+
+  it.each([
+    ['not_in_expected_state (the run had already ended)', 'not_in_expected_state', { closed: 0, alreadyEnded: 2 }, null],
+    ['unreadable', 'unreadable', { closed: 0, alreadyEnded: 0 }, 'run_close_unreadable'],
+  ])('G F-6: closeSalesNavRun answering %s', async (_label, answer, runs, code) => {
+    const w = world();
+    await seedRuns(w);
+    const closeRun = jest.fn(async () => answer);
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, { ...w.deps, closeRun: closeRun as never });
+    expect(closeRun).toHaveBeenCalledTimes(2);
+    expect(out).toMatchObject({ runs });
+    if (code) expect(incompleteOf(out)).toContain(code); else expect(out).toMatchObject({ complete: true });
+  });
+
+  it('G F-6: more sessions than the page cap allows -> incomplete (sessions_over_cap), never "done"', async () => {
+    const five = Array.from({ length: 5 }, (_, i) => ({ member: `ACoAAAcap${String(i).padStart(11, '0')}`, purpose: 'salesnav_read' }));
+    const w = world({ sessions: five });
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, { ...w.deps, limits: { sessionPage: 2, sessionMaxPages: 2 } });
+    expect(w.revoke).toHaveBeenCalledTimes(4);
+    expect(incompleteOf(out)).toContain('sessions_over_cap');
+  });
+
+  it('CONTROL (F-6 cap): the same 5 sessions within the cap (page 2 x 3 pages + the empty page) -> complete', async () => {
+    const five = Array.from({ length: 5 }, (_, i) => ({ member: `ACoAAAcap${String(i).padStart(11, '0')}`, purpose: 'salesnav_read' }));
+    const w = world({ sessions: five });
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, { ...w.deps, limits: { sessionPage: 2, sessionMaxPages: 4 } });
+    expect(w.revoke).toHaveBeenCalledTimes(5);
+    expect(out).toMatchObject({ complete: true });
+  });
+
+  it('G F-6: the final record NOT written -> incomplete (record_not_written) and the hook throws', async () => {
+    const w = world();
+    await seedRuns(w);
+    const deps = { ...w.deps, table: failingAuditInsert(w, SALESNAV_WITHDRAWAL_AUDIT_ACTION) as never };
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, deps);
+    expect(incompleteOf(out)).toEqual(['record_not_written']);
+    expect(w.audit()).toHaveLength(0);
+    await expect(salesNavWithdrawalRevokeHook(deps).run({ organizationId: ORG, kind: 'unknown', providerKey: null,
+      result: { replayed: false, consentRecordId: CONSENT, documentId: '' } })).rejects.toBeInstanceOf(SalesNavWithdrawalRevokeIncomplete);
+  });
+
+  it('G F-6: a sign-in that saved CONCURRENTLY (stale_observation) is unconfirmed -> incomplete, never counted revoked', async () => {
+    const w = world({ sessions: [{ member: M1, purpose: 'salesnav_read' }] });
+    w.revoke.mockResolvedValue({ credentials_deleted: false, credentials_reason: 'stale_observation', session_state: 'active' } as never);
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
+    expect(out).toMatchObject({ complete: false, sessions: { revoked: 0, unconfirmed: [{ member: M1, reason: 'stale_observation' }] } });
   });
 });
 
