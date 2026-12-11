@@ -2,6 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
 import { NextApiRequest, NextApiResponse } from 'next';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { setToken, encryptTokenColumns, TokenObject } from '../../../../backend/auth/tokenStore';
+import { persistGrantedScopes } from '../../../../backend/auth/oauthScopePersistence';
 import { getOAuthCredentialsForPlatform } from '../../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 import { decodeOAuthState } from '../../../../backend/auth/oauthState';
@@ -284,6 +285,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     // Save encrypted tokens
     await setToken(accountId, tokenObj);
+    // G1 (YouTube capability matrix, CT 2026-12-12): record what Google actually GRANTED on the account, like the
+    // Facebook / Instagram / LinkedIn / X callbacks - social_accounts.granted_scopes stayed NULL for YouTube, so the
+    // capability / health views could not show its scopes. Best-effort: persistGrantedScopes never throws (a missing
+    // column only logs), so it cannot break a connect.
+    await persistGrantedScopes({ socialAccountId: accountId, platform: 'youtube', grantedScopes });
 
     console.log('✅ YouTube account saved successfully:', { accountId, accountName });
 
