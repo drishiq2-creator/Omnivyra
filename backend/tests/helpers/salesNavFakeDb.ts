@@ -12,8 +12,6 @@ export function fakeDb(opts: { failTable?: string; failOp?: string } = {}) {
     salesnav_allowance_policy: [], salesnav_company_allowance: [], salesnav_account_allowance: [],
     // G-3: Super Admin seat evidence (the ONLY eligibility record)
     salesnav_account_eligibility: [],
-    // SN §3 / CT D-B: attestSeat writes the paid-through evidence row here before it attests
-    audit_events: [],
     // G-FLOW B-1: the durable member cool-down signal (audit_events) and its company lookup
     companies: [], audit_events: [] };
   let seq = 0;

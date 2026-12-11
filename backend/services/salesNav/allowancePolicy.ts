@@ -57,7 +57,7 @@ export const MAX_SALESNAV_COMPANY_ENTITLEMENT = 100_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type DbResult = { data?: unknown; error?: unknown };
-const fail = (error: Extract<AllowanceResult, { ok: false }>['error']): AllowanceResult => ({ ok: false, error });
+const fail = (error: Extract<AllowanceResult, { ok: false }>['error']): Extract<AllowanceResult, { ok: false }> => ({ ok: false, error });   // §3: the failure case only (AttestResult reuses it)
 const isInt = (v: unknown, lo: number, hi: number): v is number => typeof v === 'number' && Number.isInteger(v) && v >= lo && v <= hi;
 /** G-2: only an actor minted by resolveAllowanceActor (server-resolved, frozen) - never a caller-supplied object. */
 const okActor = (a: unknown): a is AllowanceActor =>
