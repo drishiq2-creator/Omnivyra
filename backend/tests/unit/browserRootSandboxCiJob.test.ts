@@ -17,6 +17,21 @@ const check = require(path.join(REPO, 'scripts', 'browser-runtime', 'sandbox-che
 /** G F-1: the CI probe is EXACTLY the launcher's probe (same command, same args). */
 const PROBE_IN_IMAGE = `--entrypoint ${USERNS_PROBE_CMD} "$IMAGE" ${USERNS_PROBE_ARGS.join(' ')}`;
 
+/**
+ * r7f CI 48816401569: inline generation left a LITERAL `\n` where a `\` + newline continuation belonged
+ * (`-w /app \n "$IMAGE"`), so the shell passed "n" as the image. The YAML parses either way, so only this catches it:
+ * a backslash + n/t/b followed by whitespace or end of line, OUTSIDE quotes, in any run script of ANY job.
+ */
+export function literalEscapeLines(run: string): string[] {
+  return run.split('\n').filter((l) => /\\[ntb](\s|$)/.test(l.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, "''")));
+}
+function workflowEscapeProblems(wf: any): string[] {
+  const p: string[] = [];
+  for (const [name, job] of Object.entries<any>(wf?.jobs ?? {})) {
+    for (const s of job.steps ?? []) for (const l of literalEscapeLines(String(s.run || ''))) p.push(`${name}: literal backslash escape in a run script: ${l.trim().slice(0, 60)}`);
+  }
+  return p;
+}
 /** the step that RUNS the hermeticity probe in the image (the selftest step also names the script) */
 const PROBE_RUN = /docker run[\s\S]*hermetic-probe\.js/;
 const runOf = (job: any, re: RegExp) => (job.steps as any[]).findIndex((s) => re.test(String(s.run || '')));
@@ -203,6 +218,25 @@ describe('nonroot-sandbox CI job (BROWSER-ROOT-1)', () => {
     const es = stepOf(eqForm, /jest\.js/);
     es.run = String(es.run).replace('docker run --rm $LIMITS $SANDBOX_OPTS', 'docker run --rm --net=none $LIMITS $SANDBOX_OPTS');
     expect(jobProblems(eqForm)).toEqual([expect.stringMatching(/^docker run sets the network outside \$LIMITS: /)]);
+  });
+  it('r7f CI 48816401569: no run script in ANY job holds a literal backslash escape (the YAML parses; the shell would not)', () => {
+    expect(workflowEscapeProblems(wf)).toEqual([]);
+  });
+  it('r7f FAILING CONTROLS: the exact CI bug, a literal \\t, in another job; quoted escapes and real continuations pass', () => {
+    const BS = String.fromCharCode(92);
+    const clone = () => JSON.parse(JSON.stringify(wf));
+    const probeStep = (w: any) => w.jobs['nonroot-sandbox'].steps.find((s: any) => PROBE_RUN.test(String(s.run || '')));
+    const bug = clone();
+    probeStep(bug).run = String(probeStep(bug).run).replace(`-w /app ${BS}\n`, `-w /app ${BS}n`);
+    expect(String(probeStep(bug).run)).toMatch(/-w \/app \\n\s+"\$IMAGE"/);   // the exact r7f text (YAML strips the block indent)
+    expect(workflowEscapeProblems(bug)).toEqual([expect.stringMatching(/^nonroot-sandbox: literal backslash escape in a run script: docker run --rm \$LIMITS/)]);
+    const tab = clone();
+    tab.jobs.lifecycle.steps.push({ name: 'x', run: `echo a ${BS}t b` });
+    expect(workflowEscapeProblems(tab)).toEqual(['lifecycle: literal backslash escape in a run script: echo a \\t b']);
+    expect(literalEscapeLines(`docker run -w /app ${BS}`)).toEqual([]);
+    expect(literalEscapeLines(`printf '%s${BS}n' x`)).toEqual([]);
+    expect(literalEscapeLines(`echo "one${BS}n two"`)).toEqual([]);
+    expect(literalEscapeLines(`grep -E 'a${BS}b' x`)).toEqual([]);
   });
   it('G r7e F3 holds: a container ARGUMENT (unshare --net after the image) is not a docker network option', () => {
     expect(String(wf.jobs['nonroot-sandbox'].steps.map((s: any) => s.run || '').join('\n'))).toMatch(/"\$IMAGE" --user --map-root-user --pid --net --fork true/);

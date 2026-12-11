@@ -317,7 +317,8 @@ jobs:
         env:
           LIMITS: --network omnivyra-suites-internal --memory=3g --memory-swap=3g --pids-limit=1024 --cpus=2
         run: |
-          docker run --rm $LIMITS -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \n            "$IMAGE" node /harness/hermetic-probe.js --out=/out/hermetic-probe.json
+          docker run --rm $LIMITS -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+            "$IMAGE" node /harness/hermetic-probe.js --out=/out/hermetic-probe.json
 
       - name: Browser security suites inside the image as uid 10001, sandbox ON
         env:
