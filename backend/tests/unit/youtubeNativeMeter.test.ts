@@ -12,9 +12,11 @@
  *     into the send path (C2).
  *   - no company (null / undefined / '' / whitespace) => a typed refusal before ANY ledger or provider call (R10).
  *
- * MOCKED: Redis is a JS MODEL of the two Lua scripts (jest cannot run Lua - the existing ledger precedent). The model
- * and the scripts are tied together by the TEXT PIN below (same key list, same comparison operators), so neither can
- * drift silently. No network, no real Redis.
+ * MOCKED (most blocks): Redis is a JS MODEL of the two Lua scripts. The model and the scripts are tied together by the
+ * TEXT PIN and the EXACT SCRIPT PIN below (each script byte-equal to its reviewed text), so neither can drift silently.
+ * REAL REDIS (one block, G F1 on 5271b3d73): "LOCAL INTEGRATION" runs both scripts on a throwaway Redis when
+ * YT_LEDGER_TEST_REDIS_URL is set, and is skipped otherwise; the YouTube Quota Ledger CI job sets it and fails on any
+ * skipped test. No network: no YouTube / Google endpoint is contacted.
  *
  * The module is loaded lazily in each test so that, before it exists, each test fails on its own (red-first).
  */

@@ -17,6 +17,7 @@ import {
   NATIVE_SOURCE_ERROR_TABLE, YOUTUBE_QUOTA_REASON_TO_STOPPED,
 } from '../../services/engagement/nativeSources/types';
 import { assertNormaliseConformance, assertListingShape } from '../helpers/nativeSourceConformance';
+import { youtubeNativeSource } from '../../services/engagement/nativeSources/youtube';
 
 const REPO = path.resolve(__dirname, '../../..');
 const DIR = path.join(REPO, 'backend/services/engagement/nativeSources');
@@ -37,12 +38,13 @@ const FORBIDDEN: Array<[string, RegExp]> = [
 ];
 
 describe('native source contract: the registry', () => {
-  it('nothing is registered before its owner\'s source passes G', () => {
-    expect(registeredNativePlatforms()).toEqual([]);
+  it('only sources that passed G are registered: youtube (5b G YES, 5b-pre meter G YES 2026-12-11)', () => {
+    expect(registeredNativePlatforms()).toEqual(['youtube']);
+    expect(nativeSourceFor('youtube')).toBe(youtubeNativeSource);
     // 'threads' is a NativePlatform (not in CANONICAL_PLATFORMS): typed without a cast since 2026-12-10. X is
     // 'twitter' in CANONICAL_PLATFORMS ('x' is not a NativePlatform: TS2322, found by YT-01 12-10).
-    const platforms: NativePlatform[] = ['facebook', 'instagram', 'youtube', 'threads', 'twitter', 'linkedin'];
-    for (const p of platforms) {
+    const unregistered: NativePlatform[] = ['facebook', 'instagram', 'threads', 'twitter', 'linkedin'];
+    for (const p of unregistered) {
       expect(nativeSourceFor(p)).toBeNull();
     }
   });
