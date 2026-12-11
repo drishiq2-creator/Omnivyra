@@ -218,7 +218,9 @@ jobs:
           persist-credentials: false
 
       - name: Harness selftests (no browser)
-        run: node scripts/browser-runtime/sandbox-check.js --selftest
+        run: |
+          node scripts/browser-runtime/sandbox-check.js --selftest
+          node scripts/browser-runtime/hermetic-probe.js --selftest
 
       - name: Build Dockerfile.worker
         run: docker build --file Dockerfile.worker --tag "$IMAGE" .
@@ -300,8 +302,22 @@ jobs:
       # 9.8's WebRTC failing control needs a non-loopback interface: on --network none Chromium gathers no ICE network
       # (r7d 48775803698; diag matrix 48784916942: the network, not the sandbox). A docker --internal network gives
       # the container eth0 and still NO egress. Only the network differs from the job LIMITS.
-      - name: Hermetic suites network (docker --internal, no egress)
-        run: docker network create --internal omnivyra-suites-internal
+      # G r7e F1: the bridge gets NO host address (gateway_mode_ipv4=isolated), checked on the host below; the
+      # hermeticity probe then proves no egress from INSIDE the image on this network before any suite runs.
+      - name: Hermetic suites network (docker --internal, isolated bridge, no egress)
+        run: |
+          docker version --format '{{.Server.Version}}' | tee out/docker-server-version.txt
+          docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated omnivyra-suites-internal
+          docker network inspect omnivyra-suites-internal | tee out/suites-network.json
+          br="br-$(docker network inspect -f '{{.Id}}' omnivyra-suites-internal | cut -c1-12)"
+          ip -4 addr show dev "$br" | tee out/suites-bridge-addr.txt
+          if grep -q 'inet ' out/suites-bridge-addr.txt; then echo "the suites bridge $br has a host IPv4 address: not isolated"; exit 1; fi
+
+      - name: Hermeticity probe on the suites network (no default route, no external name, no metadata TCP)
+        env:
+          LIMITS: --network omnivyra-suites-internal --memory=3g --memory-swap=3g --pids-limit=1024 --cpus=2
+        run: |
+          docker run --rm $LIMITS -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \n            "$IMAGE" node /harness/hermetic-probe.js --out=/out/hermetic-probe.json
 
       - name: Browser security suites inside the image as uid 10001, sandbox ON
         env:

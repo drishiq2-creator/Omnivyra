@@ -93,6 +93,26 @@ export function webrtcControlPrecondition(ifaces: NodeJS.Dict<os.NetworkInterfac
     + 'Chromium gathers no ICE network, so unprotected WebRTC sends no UDP. Run the suite on a docker --internal network, not --network none';
 }
 
+/** G r7e F2: the first non-internal IPv4 address - eth0 on the docker --internal network - or null. */
+export function externalIPv4(ifaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string | null {
+  for (const a of Object.values(ifaces)) for (const x of a ?? []) if (!x.internal && (x.family === 'IPv4' || (x.family as unknown) === 4)) return x.address;
+  return null;
+}
+
+/** G r7e F2: TCP + UDP listeners on eth0's own address, counting every connection / datagram that reaches them. */
+async function openEth0Listeners(ip: string) {
+  const st = { ip, tcpPort: 0, udpPort: 0, tcp: 0, udp: 0, close: async () => undefined as void };
+  const srv = net.createServer((sock) => { st.tcp += 1; sock.on('error', () => undefined); sock.destroy(); });
+  await new Promise<void>((r, j) => { srv.once('error', j); srv.listen(0, ip, () => r()); });
+  st.tcpPort = (srv.address() as net.AddressInfo).port;
+  const u = dgram.createSocket('udp4');
+  u.on('message', () => { st.udp += 1; });
+  await new Promise<void>((r, j) => { u.once('error', j); u.bind(0, ip, () => r()); });
+  st.udpPort = (u.address() as net.AddressInfo).port;
+  st.close = async () => { await new Promise<void>((r) => srv.close(() => r())); u.close(); };
+  return st;
+}
+
 describe('webrtcControlPrecondition (9.8 control environment; runs everywhere)', () => {
   const v4 = (address: string, internal: boolean) => ({ address, netmask: '255.255.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal, cidr: `${address}/16` }) as os.NetworkInterfaceInfo;
   const REASON = /^WebRTC control cannot run here: no non-loopback network interface/;
@@ -106,21 +126,51 @@ describe('webrtcControlPrecondition (9.8 control environment; runs everywhere)',
   it('a docker --internal network (eth0 172.18.x, diag 48784916942 controlUdp=4) -> the control can run', () => {
     expect(webrtcControlPrecondition({ lo: [v4('127.0.0.1', true)], eth0: [v4('172.18.0.2', false)] })).toBeNull();
   });
-  it('9.8 checks the precondition BEFORE its controlUdp assertion (a dropped check is caught here)', () => {
+  it('externalIPv4: the first non-internal IPv4 address (the eth0 listeners bind there), else null', () => {
+    const v6 = { address: 'fe80::1', netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6', mac: '00:00:00:00:00:00', internal: false, cidr: 'fe80::1/64', scopeid: 2 } as os.NetworkInterfaceInfo;
+    expect(externalIPv4({ lo: [v4('127.0.0.1', true)], eth0: [v6, v4('172.18.0.2', false)] })).toBe('172.18.0.2');
+    expect(externalIPv4({ lo: [v4('127.0.0.1', true)] })).toBeNull();
+    expect(externalIPv4({ eth0: [v6] })).toBeNull();
+    expect(externalIPv4({})).toBeNull();
+  });
+  it('9.8 checks the precondition FIRST: before any eth0 use and before its controlUdp assertion (G r7e F4)', () => {
+    expect(preconditionPinProblems(fs.readFileSync(__filename, 'utf8'))).toEqual([]);
+  });
+  it('G r7e F4 FAILING CONTROLS: the pin rejects a commented-out, short-circuited, moved or missing check', () => {
     const src = fs.readFileSync(__filename, 'utf8');
-    // needles built by concatenation so this test's own source never matches them
-    const start = src.indexOf("it('9.8 sub" + '-resources, fetch, WebSocket');
-    const end = src.indexOf("it('9.8b" + ' with a PERMISSIVE');
-    expect(start).toBeGreaterThan(0);
-    expect(end).toBeGreaterThan(start);
-    const body = src.slice(start, end);
-    const pre = body.indexOf('expect(webrtcControlPrecondition(os.networkInterfaces())).toBeNull();');
-    const ctl = body.indexOf('expect(controlUdp).toBeGreaterThan(0);');
-    expect(ctl).toBeGreaterThan(0);
-    expect(pre).toBeGreaterThan(0);
-    expect(pre).toBeLessThan(ctl);
+    const line = /^(\s*)expect\(webrtcControlPrecondition\(os\.networkInterfaces\(\)\)\)\.toBeNull\(\);/m;
+    expect(src).toMatch(line);
+    expect(preconditionPinProblems(src.replace(line, '$1// expect(webrtcControlPrecondition(os.networkInterfaces())).toBeNull();'))).toEqual(['precondition check missing']);
+    expect(preconditionPinProblems(src.replace(line, '$1false && expect(webrtcControlPrecondition(os.networkInterfaces())).toBeNull();'))).toEqual(['precondition check missing']);
+    expect(preconditionPinProblems(src.replace(line, '$1void 0;'))).toEqual(['precondition check missing']);
+    const ctl = /^(\s*)expect\(controlUdp\)\.toBeGreaterThan\(0\);[^\n]*\n/m;
+    const moved = src.replace(line, '$1void 0;').replace(ctl, (m) => `${m}${m.match(/^\s*/)![0]}expect(webrtcControlPrecondition(os.networkInterfaces())).toBeNull();\n`);
+    expect(preconditionPinProblems(moved)).toEqual(['precondition check not before the first eth0 use', 'precondition check not before the controlUdp assertion']);
+    expect(preconditionPinProblems(src.replace(ctl, ''))).toEqual(['controlUdp assertion missing']);
   });
 });
+
+/**
+ * G r7e F4: the 9.8 body, without // comment lines, must have the precondition as a STATEMENT at the start of a line,
+ * before the first eth0 (`ext`) use and before the controlUdp assertion. Needles are built so this function's own
+ * source never matches them.
+ */
+function preconditionPinProblems(src: string): string[] {
+  const start = src.indexOf("it('9.8 sub" + '-resources, fetch, WebSocket');
+  const end = src.indexOf("it('9.8b" + ' with a PERMISSIVE');
+  if (start < 0 || end <= start) return ['9.8 body not found'];
+  const lines = src.slice(start, end).split('\n').filter((l) => !/^\s*\/\//.test(l));
+  const at = (re: RegExp) => lines.findIndex((l) => re.test(l));
+  const pre = at(new RegExp('^\\s*expect\\(webrtcControl' + 'Precondition\\(os\\.networkInterfaces\\(\\)\\)\\)\\.toBeNull\\(\\);'));
+  const ctl = at(new RegExp('^\\s*expect\\(control' + 'Udp\\)\\.toBeGreaterThan\\(0\\);'));
+  const ext = at(/\bext\b/);
+  const p: string[] = [];
+  if (pre < 0) p.push('precondition check missing');
+  if (ctl < 0) p.push('controlUdp assertion missing');
+  if (pre >= 0 && ext >= 0 && pre > ext) p.push('precondition check not before the first eth0 use');
+  if (pre >= 0 && ctl >= 0 && pre > ctl) p.push('precondition check not before the controlUdp assertion');
+  return p;
+}
 
 describe('chromiumRequirement (the CI rule itself; runs everywhere)', () => {
   it('CI without Chromium fails; local without Chromium skips; with Chromium always runs', () => {
@@ -142,6 +192,7 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
   let udp: dgram.Socket;
   let udpPort = 0;
   let udpPackets = 0;
+  let ext: Awaited<ReturnType<typeof openEth0Listeners>> | null = null;
 
   beforeAll(async () => {
     __setBrowserRuntimeEnvForTests({ OMNIVYRA_BROWSER_RUNTIME: 'worker' });
@@ -152,10 +203,14 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     udp.on('message', () => { udpPackets += 1; });
     await new Promise<void>((r) => udp.bind(0, '127.0.0.1', () => r()));
     udpPort = (udp.address() as net.AddressInfo).port;
+    // G r7e F2: eth0 listeners where eth0 exists (9.8 asserts the precondition before using them)
+    const extIp = externalIPv4(os.networkInterfaces());
+    if (extIp) ext = await openEth0Listeners(extIp);
     // THE secure launch (proxy + switches); the proxy's resolver is pinned to 127.0.0.1 in this test (always blocked)
     secureLaunch = await secureLaunchOptions('salesnav_read', { lookup: async () => ['127.0.0.1'] });
     browser = await launchBrowser({ purpose: 'adversarial-secure', playwright: PW, proxy: secureLaunch.proxy, extraArgs: secureLaunch.extraArgs });
-    controlBrowser = await launchBrowser({ purpose: 'adversarial-control', playwright: PW, extraArgs: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights'] });
+    // G r7e F2: the control resolves NO name; it reaches only loopback and (where it exists) eth0's own address
+    controlBrowser = await launchBrowser({ purpose: 'adversarial-control', playwright: PW, extraArgs: [`--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1${ext ? `, EXCLUDE ${ext.ip}` : ''}`, '--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights'] });
   });
   afterAll(async () => {
     await releaseBrowserResources({ browser }, 60_000);
@@ -163,6 +218,7 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     await secureLaunch?.egress.close();
     await new Promise<void>((r) => internal.close(() => r()));
     udp.close();
+    await ext?.close();
     __setBrowserRuntimeEnvForTests(null);
   });
 
@@ -193,7 +249,9 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
       unprotectedRequested.push(u);
       const f = fx.get(u);
       if (f) return route.fulfill(f);
-      return new URL(u).hostname === '127.0.0.1' ? route.continue() : route.abort('blockedbyclient');
+      // G r7e F2: loopback and eth0's own address (the two test listeners) are reachable; nothing else
+      const host = new URL(u).hostname;
+      return host === '127.0.0.1' || (ext !== null && host === ext.ip) ? route.continue() : route.abort('blockedbyclient');
     });
     const page = await context.newPage();
     return { context, page };
@@ -303,18 +361,25 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
   });
 
   it('9.8 sub-resources, fetch, WebSocket, beacon, service worker and WebRTC to internal / off-list hosts are blocked; control: unprotected reaches the listener', async () => {
-    const body = `<img src="https://127.0.0.1:${internalPort}/i.png"><script>
+    expect(webrtcControlPrecondition(os.networkInterfaces())).toBeNull();   // the control can run here (else: why)
+    // G r7e F2: the docker --internal network adds eth0, a NEW surface; it is measured like loopback - TCP and UDP
+    // listeners on eth0's own IPv4 (beforeAll), with an img, a fetch and a STUN server pointed at them.
+    const x = ext!;
+    const body = `<img src="https://127.0.0.1:${internalPort}/i.png"><img src="https://${x.ip}:${x.tcpPort}/e.png"><script>
       fetch('https://127.0.0.1:${internalPort}/f').catch(function(){});
+      fetch('https://${x.ip}:${x.tcpPort}/ef').catch(function(){});
       try { new WebSocket('wss://127.0.0.1:${internalPort}/ws'); } catch (e) {}
       try { navigator.sendBeacon('https://evil.example/b', 'x'); } catch (e) {}
       // Playwright's serviceWorkers:'block' only replaces navigator.serviceWorker.register in the main world (an own
       // property); the page bypasses it through the prototype. The egress proxy must still stop the script fetch.
       window.__sw = navigator.serviceWorker ? ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js').then(function(){ return 'registered'; }, function(e){ return 'blocked'; }) : Promise.resolve('no_api');
-      try { var pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:127.0.0.1:${udpPort}' }] }); pc.createDataChannel('x'); pc.createOffer().then(function(o){ return pc.setLocalDescription(o); }); } catch (e) {}
+      try { var pc = new RTCPeerConnection({ iceServers: [{ urls: ['stun:127.0.0.1:${udpPort}', 'stun:${x.ip}:${x.udpPort}'] }] }); pc.createDataChannel('x'); pc.createOffer().then(function(o){ return pc.setLocalDescription(o); }); } catch (e) {}
     </script>`;
     const fx: Fx = new Map([[P0.pageUrl, html(fixture({ body }))]]);
     const tcp0 = internalConnections;
     const udp0 = udpPackets;
+    const etcp0 = x.tcp;
+    const eudp0 = x.udp;
     const s = await secure(fx);
     expect(keysOf(await s.reader.readPage(CMD))).toEqual([leadId(1), leadId(2)]);
     await waitMs(2_500);
@@ -324,21 +389,27 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     expect(internalConnections - tcp0).toBe(0);
     const secureUdp = udpPackets - udp0;
     expect(secureUdp).toBe(0);
-    expect(s.h.blockedHosts()).toEqual(expect.arrayContaining(['127.0.0.1']));
+    const secureEth0 = { tcp: x.tcp - etcp0, udp: x.udp - eudp0 };
+    expect(secureEth0).toEqual({ tcp: 0, udp: 0 });
+    expect(s.h.blockedHosts()).toEqual(expect.arrayContaining(['127.0.0.1', x.ip]));
     await s.h.close();
     // CONTROL (the unprotected path, with the worker script servable): the prototype bypass DOES register a service
     // worker - Playwright's serviceWorkers:'block' is not a boundary; the egress proxy is (stated in RESULT-REPORTING 12)
     const c = await unprotected(new Map([...fx, ['https://www.linkedin.com/sw.js', { status: 200, headers: { 'content-type': 'text/javascript' }, body: '// sw' }]]));
     const tcp1 = internalConnections;
     const udp1 = udpPackets;
+    const etcp1 = x.tcp;
+    const eudp1 = x.udp;
     await c.page.goto(P0.pageUrl);
     await waitMs(2_500);
     expect(internalConnections - tcp1).toBeGreaterThan(0);
     expect(await Promise.race([c.page.evaluate('window.__sw'), waitMs(5_000).then(() => 'pending')])).toBe('registered');
     const controlUdp = udpPackets - udp1;
-    console.info(`[browserSecurityAdversarial] 9.8 WebRTC UDP packets: secure=${secureUdp} control=${controlUdp} (switch ${SECURE_BROWSER_ARGS[0]})`);
+    const controlEth0 = { tcp: x.tcp - etcp1, udp: x.udp - eudp1 };
+    console.info(`[browserSecurityAdversarial] 9.8 WebRTC UDP packets: secure=${secureUdp} control=${controlUdp} (switch ${SECURE_BROWSER_ARGS[0]}); eth0 ${x.ip}: secure tcp=${secureEth0.tcp} udp=${secureEth0.udp}, control tcp=${controlEth0.tcp} udp=${controlEth0.udp}`);
     expect(SECURE_BROWSER_ARGS).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
-    expect(webrtcControlPrecondition(os.networkInterfaces())).toBeNull();   // the control can run here (else: why)
+    expect(controlEth0.tcp).toBeGreaterThan(0);   // the failing control on eth0: unprotected fetch/img DO reach it
+    expect(controlEth0.udp).toBeGreaterThan(0);   // and unprotected WebRTC DOES send UDP to it
     expect(controlUdp).toBeGreaterThan(0);   // the failing control: unprotected WebRTC DOES send UDP here
     await c.context.close();
   });

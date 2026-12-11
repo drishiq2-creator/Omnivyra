@@ -17,6 +17,8 @@ const check = require(path.join(REPO, 'scripts', 'browser-runtime', 'sandbox-che
 /** G F-1: the CI probe is EXACTLY the launcher's probe (same command, same args). */
 const PROBE_IN_IMAGE = `--entrypoint ${USERNS_PROBE_CMD} "$IMAGE" ${USERNS_PROBE_ARGS.join(' ')}`;
 
+/** the step that RUNS the hermeticity probe in the image (the selftest step also names the script) */
+const PROBE_RUN = /docker run[\s\S]*hermetic-probe\.js/;
 const runOf = (job: any, re: RegExp) => (job.steps as any[]).findIndex((s) => re.test(String(s.run || '')));
 
 function jobProblems(wf: any): string[] {
@@ -61,12 +63,33 @@ function jobProblems(wf: any): string[] {
     const net = /--network (\S+)/.exec(sl)?.[1];
     if (!net || ['none', 'host', 'bridge', 'default'].includes(net)) p.push('suites not on a docker --internal network');
     else {
-      const create = runOf(job, new RegExp(`docker network create --internal ${net.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`));
-      if (create < 0) p.push('suites network not created with --internal');
+      const createRe = new RegExp(`docker network create\\b[^\\n]*\\s${net.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`);
+      const create = runOf(job, createRe);
+      const line = create >= 0 ? (createRe.exec(String(steps[create].run))?.[0] ?? '') : '';
+      if (create < 0 || !/\s--internal\s/.test(line)) p.push('suites network not created with --internal');
       else if (create > suites) p.push('suites network created after the suites');
+      // G r7e F1: no host address on the bridge (the container cannot even reach the runner)
+      if (create >= 0 && !/-o com\.docker\.network\.bridge\.gateway_mode_ipv4=isolated\s/.test(line)) p.push('suites network bridge not isolated (gateway_mode_ipv4=isolated)');
     }
     const rest = (x: string) => x.replace(/--network \S+/, '').trim().split(/\s+/).sort().join(' ');
     if (net && rest(sl) !== rest(limits)) p.push('suites LIMITS differ from the job LIMITS beyond the network');
+    // G r7e F1: hermeticity PROVEN in the job, on the suites' own network, before the suites (hermetic-probe.js fails
+    // on a default route, a resolving external name, or a TCP connect to the metadata address), output kept in out/
+    const probe = runOf(job, PROBE_RUN);
+    if (probe < 0) p.push('no in-job hermeticity probe');
+    else {
+      const pr = String(steps[probe].run);
+      if (String(steps[probe].env?.LIMITS ?? '') !== sl) p.push('hermeticity probe not on the suites LIMITS');
+      if (probe > suites) p.push('hermeticity probe after the suites');
+      if (!/docker run --rm \$LIMITS [^\n]*"\$IMAGE" node \/harness\/hermetic-probe\.js --out=\/out\/hermetic-probe\.json/.test(pr.replace(/\\\n\s*/g, ''))) p.push('hermeticity probe not run in the image with its output in out/');
+      if (/\|\|\s*true|continue-on-error/.test(pr) || steps[probe]['continue-on-error']) p.push('hermeticity probe cannot fail the job');
+    }
+  }
+  // G r7e F3: the network comes ONLY from $LIMITS. Any --net/--network among a docker run's OWN options (before the
+  // image; the container's arguments, e.g. `unshare --net`, are not docker options) is a problem.
+  for (const l of commands.filter((x) => /\bdocker run\b/.test(x))) {
+    const opts = l.split('"$IMAGE"')[0].replace(/\$LIMITS/g, '');
+    if (/--net(work)?[ =]/.test(opts)) p.push(`docker run sets the network outside $LIMITS: ${l.trim().slice(0, 60)}`);
   }
   if (build >= 0 && sandboxed >= 0 && build > sandboxed) p.push('image built after the checks');
   return p;
@@ -126,26 +149,97 @@ describe('nonroot-sandbox CI job (BROWSER-ROOT-1)', () => {
     const clone = () => JSON.parse(JSON.stringify(wf));
     const job = (w: any) => w.jobs['nonroot-sandbox'];
     const suitesStep = (w: any) => job(w).steps.find((s: any) => /jest\.js/.test(String(s.run || '')));
-    const netOf = (w: any) => /--network (\S+)/.exec(String(suitesStep(w).env?.LIMITS ?? ''))![1];
+    // the suites network is ONE setting: change it on every step that carries a step-level LIMITS (probe + suites)
+    const setNet = (w: any, f: (l: string) => string) => { for (const s of job(w).steps) if (s.env?.LIMITS) s.env.LIMITS = f(s.env.LIMITS); };
+    const createIdx = (w: any) => job(w).steps.findIndex((s: any) => /docker network create\b/.test(String(s.run || '')));
     const none = clone();
-    suitesStep(none).env.LIMITS = suitesStep(none).env.LIMITS.replace(/--network \S+/, '--network none');
+    setNet(none, (l) => l.replace(/--network \S+/, '--network none'));
     expect(jobProblems(none)).toEqual(['suites not on a docker --internal network']);
     const noEnv = clone();
-    delete suitesStep(noEnv).env;
+    for (const s of job(noEnv).steps) if (s.env?.LIMITS) delete s.env;
     expect(jobProblems(noEnv)).toEqual(['suites not on a docker --internal network']);
     const notInternal = clone();
-    const n = netOf(notInternal);
-    for (const s of job(notInternal).steps) if (s.run) s.run = String(s.run).replace(`docker network create --internal ${n}`, `docker network create ${n}`);
+    job(notInternal).steps[createIdx(notInternal)].run = String(job(notInternal).steps[createIdx(notInternal)].run).replace(' --internal ', ' ');
     expect(jobProblems(notInternal)).toEqual(['suites network not created with --internal']);
     const late = clone();
     const steps = job(late).steps as any[];
-    const ci = steps.findIndex((s) => String(s.run || '').includes(`docker network create --internal ${netOf(late)}`));
-    const [createStep] = steps.splice(ci, 1);
+    const [createStep] = steps.splice(createIdx(late), 1);
     steps.push(createStep);
     expect(jobProblems(late)).toEqual(['suites network created after the suites']);
     const looser = clone();
-    suitesStep(looser).env.LIMITS = suitesStep(looser).env.LIMITS.replace('--memory=3g', '--memory=8g');
+    setNet(looser, (l) => l.replace('--memory=3g', '--memory=8g'));
     expect(jobProblems(looser)).toEqual(['suites LIMITS differ from the job LIMITS beyond the network']);
+  });
+  it('G r7e F1/F3: FAILING CONTROLS - bridge not isolated, probe missing / late / elsewhere / not failing, a --network on the run line', () => {
+    const clone = () => JSON.parse(JSON.stringify(wf));
+    const job = (w: any) => w.jobs['nonroot-sandbox'];
+    const stepOf = (w: any, re: RegExp) => job(w).steps.find((s: any) => re.test(String(s.run || '')));
+    const notIsolated = clone();
+    const cs = stepOf(notIsolated, /docker network create\b/);
+    cs.run = String(cs.run).replace('-o com.docker.network.bridge.gateway_mode_ipv4=isolated ', '');
+    expect(jobProblems(notIsolated)).toEqual(['suites network bridge not isolated (gateway_mode_ipv4=isolated)']);
+    const noProbe = clone();
+    job(noProbe).steps = job(noProbe).steps.filter((s: any) => !PROBE_RUN.test(String(s.run || '')));
+    expect(jobProblems(noProbe)).toEqual(['no in-job hermeticity probe']);
+    const lateProbe = clone();
+    const ls = job(lateProbe).steps as any[];
+    const pi = ls.findIndex((s) => PROBE_RUN.test(String(s.run || '')));
+    ls.push(ls.splice(pi, 1)[0]);
+    expect(jobProblems(lateProbe)).toEqual(['hermeticity probe after the suites']);
+    const probeElsewhere = clone();
+    stepOf(probeElsewhere, PROBE_RUN).env.LIMITS = String(stepOf(probeElsewhere, PROBE_RUN).env.LIMITS).replace(/--network \S+/, '--network bridge');
+    expect(jobProblems(probeElsewhere)).toEqual(['hermeticity probe not on the suites LIMITS']);
+    const swallowed = clone();
+    stepOf(swallowed, PROBE_RUN).run += ' || true';
+    expect(jobProblems(swallowed)).toEqual(['hermeticity probe cannot fail the job']);
+    const outLost = clone();
+    stepOf(outLost, PROBE_RUN).run = String(stepOf(outLost, PROBE_RUN).run).replace('--out=/out/hermetic-probe.json', '');
+    expect(jobProblems(outLost)).toEqual(['hermeticity probe not run in the image with its output in out/']);
+    const hostNet = clone();
+    const ss = stepOf(hostNet, /jest\.js/);
+    ss.run = String(ss.run).replace('docker run --rm $LIMITS $SANDBOX_OPTS', 'docker run --rm $LIMITS $SANDBOX_OPTS --network host');
+    expect(jobProblems(hostNet)).toEqual([expect.stringMatching(/^docker run sets the network outside \$LIMITS: /)]);
+    const eqForm = clone();
+    const es = stepOf(eqForm, /jest\.js/);
+    es.run = String(es.run).replace('docker run --rm $LIMITS $SANDBOX_OPTS', 'docker run --rm --net=none $LIMITS $SANDBOX_OPTS');
+    expect(jobProblems(eqForm)).toEqual([expect.stringMatching(/^docker run sets the network outside \$LIMITS: /)]);
+  });
+  it('G r7e F3 holds: a container ARGUMENT (unshare --net after the image) is not a docker network option', () => {
+    expect(String(wf.jobs['nonroot-sandbox'].steps.map((s: any) => s.run || '').join('\n'))).toMatch(/"\$IMAGE" --user --map-root-user --pid --net --fork true/);
+    expect(jobProblems(wf)).toEqual([]);
+  });
+});
+
+describe('hermetic-probe.js judge (pure) - G r7e F1', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const hp = require(path.join(REPO, 'scripts', 'browser-runtime', 'hermetic-probe.js'));
+  // the docker --internal network's route table from diag run 48784916942 (out/internal-net.txt): no default route
+  const ROUTE_INTERNAL = 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n'
+    + 'eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n';
+  const ROUTE_DEFAULT = ROUTE_INTERNAL + 'eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n';
+  const sealed = {
+    route: ROUTE_INTERNAL,
+    getentExternal: { rc: 2 }, lookupExternal: { ok: false, code: 'ENOTFOUND' }, tcpMetadata: { connected: false, error: 'ENETUNREACH' },
+    getentLocalhost: { rc: 0 }, tcpLocalControl: { connected: true },
+  };
+  it('the internal network (no default route, no resolution, no metadata) passes', () => {
+    expect(hp.judge(sealed)).toEqual({ ok: true, reasons: [] });
+  });
+  it('each leak has its OWN reason', () => {
+    expect(hp.judge({ ...sealed, route: ROUTE_DEFAULT }).reasons).toEqual(['default route present']);
+    expect(hp.judge({ ...sealed, getentExternal: { rc: 0 } }).reasons).toEqual(['external name resolves (getent hosts example.com)']);
+    expect(hp.judge({ ...sealed, lookupExternal: { ok: true, address: '93.184.215.14' } }).reasons).toEqual(['external name resolves (dns.lookup example.com)']);
+    expect(hp.judge({ ...sealed, tcpMetadata: { connected: true } }).reasons).toEqual(['TCP to 169.254.169.254:80 connected']);
+  });
+  it('fails closed: an unreadable route table, or probes that could not have seen a leak (CONTROLS)', () => {
+    expect(hp.judge({ ...sealed, route: null }).reasons).toEqual(['route table unreadable']);
+    expect(hp.judge({ ...sealed, getentLocalhost: { rc: 127 } }).reasons).toEqual(['control: getent cannot resolve localhost here, so its external result proves nothing']);
+    expect(hp.judge({ ...sealed, tcpLocalControl: { connected: false } }).reasons).toEqual(['control: the TCP probe cannot connect to a local listener, so its metadata result proves nothing']);
+  });
+  it('parses the route table by column (a default route on another interface counts; the header never does)', () => {
+    expect(hp.defaultRoutes(ROUTE_DEFAULT)).toEqual(['eth0']);
+    expect(hp.defaultRoutes(ROUTE_INTERNAL)).toEqual([]);
+    expect(hp.defaultRoutes(ROUTE_INTERNAL + 'eth1\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n')).toEqual(['eth1']);
   });
 });
 
