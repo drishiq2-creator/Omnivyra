@@ -1,6 +1,8 @@
 /**
  * In-memory stand-in for ownedDbTable / ownedDbRpc used by the TPIG Workstream F tests. It implements ONLY the query
- * shapes the TPIG modules use (select/eq/in/is/order/limit, insert().select(), update().select()) and the
+ * shapes the TPIG modules use (select/eq/in/is/gt/order/limit/range, insert().select(), update().select()) and the
+ * (order: EVERY .order call is a sort key, applied in call order like PostgREST's `order=a,b`; gt: a keyset cursor,
+ * compared as strings - the TPIG keyset columns are uuids, so string order is the database's order)
  * tpig_record_acceptance RPC (consent row + document row, admin re-check, idempotency). Every answer is a real
  * PostgREST-like { data, error, status } so the "a null error is not an answer" guards are exercised.
  */
@@ -26,11 +28,12 @@ export class FakeTpigDb {
     const filters: Array<[string, string, unknown]> = [];
     let op: 'select' | 'insert' | 'update' | 'delete' = 'select';
     let payload: Row | null = null;
-    let order: { col: string; asc: boolean } | null = null;
+    const orders: Array<{ col: string; asc: boolean }> = [];   // G2-5: every key kept, in call order
     let limit = Infinity;
     let offset = 0;   // .range(from, to) (PostgREST offset paging): rows from..to inclusive, after the order
     const match = (r: Row) => filters.every(([kind, col, v]) =>
-      kind === 'eq' ? r[col] === v : kind === 'in' ? (v as unknown[]).includes(r[col]) : kind === 'is' ? (r[col] ?? null) === v : true);
+      kind === 'eq' ? r[col] === v : kind === 'in' ? (v as unknown[]).includes(r[col]) : kind === 'is' ? (r[col] ?? null) === v
+        : kind === 'gt' ? (r[col] != null && String(r[col]) > String(v)) : true);
     const run = () => {
       db.calls.push({ table: name, op, filters: [...filters] });
       if (db.failTable === name) return { data: null, error: { message: 'boom' }, status: 500 };
@@ -65,9 +68,14 @@ export class FakeTpigDb {
         return { data: hit.map((r) => ({ ...r })), error: null, status: 200 };
       }
       let rows = t.filter(match).map((r) => ({ ...r }));
-      if (order) {
-        const { col, asc } = order;
-        rows.sort((a, b) => (String(a[col]) < String(b[col]) ? (asc ? -1 : 1) : String(a[col]) > String(b[col]) ? (asc ? 1 : -1) : 0));
+      if (orders.length > 0) {
+        rows.sort((a, b) => {
+          for (const { col, asc } of orders) {
+            const x = String(a[col]); const y = String(b[col]);
+            if (x !== y) return x < y ? (asc ? -1 : 1) : (asc ? 1 : -1);
+          }
+          return 0;
+        });
       }
       rows = rows.slice(offset, limit === Infinity ? undefined : offset + limit);
       return { data: rows, error: null, status: 200 };
@@ -77,7 +85,8 @@ export class FakeTpigDb {
       eq: (c: string, v: unknown) => { filters.push(['eq', c, v]); return b; },
       in: (c: string, v: unknown[]) => { filters.push(['in', c, v]); return b; },
       is: (c: string, v: unknown) => { filters.push(['is', c, v]); return b; },
-      order: (c: string, o?: { ascending?: boolean }) => { order = { col: c, asc: o?.ascending !== false }; return b; },
+      order: (c: string, o?: { ascending?: boolean }) => { orders.push({ col: c, asc: o?.ascending !== false }); return b; },
+      gt: (c: string, v: unknown) => { filters.push(['gt', c, v]); return b; },
       limit: (n: number) => { limit = n; return b; },
       range: (from: number, to: number) => { offset = from; limit = to - from + 1; return b; },
       insert: (p: Row) => { op = 'insert'; payload = p; return b; },
