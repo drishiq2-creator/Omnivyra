@@ -37,8 +37,9 @@ function fakeDeps(throwAt: Step | null) {
   return { deps, steps };
 }
 
-const reply = { tenant_id: 't', organization_id: 'o', action_type: 'reply' as const, target_url: 'https://www.reddit.com/r/x/comments/1/', text: 'hi', action_id: 'act-1' };
-const like = { ...reply, action_type: 'like' as const, text: null };
+type Task = Parameters<typeof executeRedditRpaTask>[0];
+const reply: Task = { tenant_id: 't', organization_id: 'o', action_type: 'reply', target_url: 'https://www.reddit.com/r/x/comments/1/', text: 'hi', action_id: 'act-1' };
+const like: Task = { ...reply, action_type: 'like', text: null };
 
 describe('PL-262 a throw after the side effect began => outcome_unknown, never a definite failure', () => {
   it('CONTROL scenario exists: a reply with no throw succeeds, after the submit click', async () => {
@@ -48,7 +49,7 @@ describe('PL-262 a throw after the side effect began => outcome_unknown, never a
     expect(steps).toContain('click:[data-test-id="comment-submit-button"]');
   });
 
-  it.each<[string, typeof reply, Step]>([
+  it.each<[string, Task, Step]>([
     ['reply: a throw AT the submit click', reply, 'click:[data-test-id="comment-submit-button"]'],
     ['reply: a throw right AFTER the submit click (screenshot)', reply, 'screenshot'],
     ['like: a throw AT the upvote click', like, 'click:[aria-label="upvote"]'],
@@ -63,7 +64,7 @@ describe('PL-262 a throw after the side effect began => outcome_unknown, never a
     expect(Object.keys(r).sort()).toEqual(['error', 'outcome_unknown', 'success']); // no retry advice, no other claim
   });
 
-  it.each<[string, typeof reply, Step]>([
+  it.each<[string, Task, Step]>([
     ['reply: goto', reply, 'goto'],
     ['reply: the composer-open click', reply, 'click:[data-test-id="comment-button"]'],
     ['reply: fill (typing only)', reply, 'fill'],
