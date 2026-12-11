@@ -36,6 +36,20 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
     setGaNotice, setGaRefreshing, setGaSelectingProperty, setGaSummary, setGscConnecting, setGscRefreshing, setGscSelectingProperty,
     setGscSummary, setIsLoadingGaAnalytics, setSelectedGscPropertyId, setSelectedPropertyId
   } = f;
+  // PL-241: a summary that was not read (null once loading ended: the API answered 503 ANALYTICS_UNREADABLE or failed)
+  // or that is malformed is UNKNOWN - never rendered as 0. Read = all four totals are finite numbers AND platforms is an
+  // array (G F6): one missing or non-numeric total makes the whole summary unknown, never a partly-zero card row.
+  const readSummary =
+    analyticsSummary
+    && Number.isFinite(analyticsSummary.total_posts)
+    && Number.isFinite(analyticsSummary.total_engagement)
+    && Number.isFinite(analyticsSummary.total_reach)
+    && Number.isFinite(analyticsSummary.avg_engagement_rate)
+    && Array.isArray(analyticsSummary.platforms)
+      ? analyticsSummary
+      : null;
+  const cardValue = (value: (s: NonNullable<typeof readSummary>) => string): string =>
+    isLoadingAnalytics ? '—' : readSummary ? value(readSummary) : 'Unknown';
   return (
     <div className="space-y-6">
       <div className="flex gap-2 bg-white rounded-lg p-2 w-fit border border-slate-200 shadow-sm">
@@ -65,7 +79,7 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
                 <div>
                   <p className="text-sm text-slate-600" title="Posts with at least one analytics read. Posts whose analytics could not be read are not counted.">Measured posts</p>
                   <p className="text-2xl font-bold text-slate-900">
-                    {isLoadingAnalytics ? '—' : (analyticsSummary?.total_posts ?? 0).toLocaleString()}
+                    {cardValue((s) => s.total_posts.toLocaleString())}
                   </p>
                 </div>
               </div>
@@ -77,7 +91,7 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
                 <div>
                   <p className="text-sm text-slate-600">Total Engagement</p>
                   <p className="text-2xl font-bold text-slate-900">
-                    {isLoadingAnalytics ? '—' : (analyticsSummary?.total_engagement ?? 0).toLocaleString()}
+                    {cardValue((s) => (s.total_engagement ?? 0).toLocaleString())}
                   </p>
                 </div>
               </div>
@@ -89,7 +103,7 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
                 <div>
                   <p className="text-sm text-slate-600">Total Reach</p>
                   <p className="text-2xl font-bold text-slate-900">
-                    {isLoadingAnalytics ? '—' : (analyticsSummary?.total_reach ?? 0).toLocaleString()}
+                    {cardValue((s) => (s.total_reach ?? 0).toLocaleString())}
                   </p>
                 </div>
               </div>
@@ -101,7 +115,7 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
                 <div>
                   <p className="text-sm text-slate-600">Avg Engagement Rate</p>
                   <p className="text-2xl font-bold text-slate-900">
-                    {isLoadingAnalytics ? '—' : `${(analyticsSummary?.avg_engagement_rate ?? 0).toFixed(2)}%`}
+                    {cardValue((s) => `${(s.avg_engagement_rate ?? 0).toFixed(2)}%`)}
                   </p>
                 </div>
               </div>
@@ -134,7 +148,9 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
             <div className="overflow-x-auto">
               {isLoadingAnalytics ? (
                 <div className="px-6 py-8 text-sm text-slate-600">Loading analytics…</div>
-              ) : analyticsSummary?.platforms?.length ? (
+              ) : !readSummary ? (
+                <div className="px-6 py-8 text-sm text-slate-600">Analytics could not be read, so these numbers are unknown (not zero). Refresh to try again.</div>
+              ) : readSummary.platforms?.length ? (
                 <table className="w-full">
                   <thead className="bg-slate-50 border-b border-slate-200">
                     <tr>
@@ -146,7 +162,7 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
                     </tr>
                   </thead>
                   <tbody className="bg-white divide-y divide-slate-200">
-                    {analyticsSummary.platforms.map((row) => (
+                    {readSummary.platforms.map((row) => (
                       <tr key={row.platform} className="hover:bg-slate-50">
                         <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-slate-900 capitalize">{row.platform}</td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-600">{row.total_posts.toLocaleString()}</td>
