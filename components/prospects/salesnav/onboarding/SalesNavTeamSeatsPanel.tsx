@@ -9,6 +9,8 @@
  *    unapproved agreement) NO attest control is shown
  *  - attest needs an evidence reference, the seat's PAID-THROUGH date (CT D-B) AND the confirmation; the term is 365 days
  *    unless chosen (max 400) and never outlasts the paid-through date - the server reports which limit applied
+ *  - G F1 on §3: an attested seat that no longer counts (the server's currency) says why and offers Renew
+ *  - G F6: the paid-through date is a UTC calendar day (labelled so; no day before today, UTC)
  *  - a failed read says so; it is never shown as "no accounts"
  */
 import React, { useCallback, useEffect, useState } from 'react';
@@ -17,6 +19,8 @@ import { apiFetch } from '@/lib/apiFetch';
 type Member = {
   memberId: string; state: 'verified' | 'unverified' | 'expired' | 'unreadable'; mechanism: string | null;
   verifiedAt: string | null; expiresAt: string | null; evidenceRef: string | null;
+  /** G F1: on a verified seat, whether it still counts (the server asks the run gate's adapter). */
+  currency?: 'current' | 'agreement_lapsed' | 'wording_changed' | 'unreadable';
 };
 type Listing = {
   members: Member[];
@@ -42,6 +46,14 @@ const ERROR_TEXT: Record<string, string> = {
 };
 const READ_ERROR = 'The team seats could not be read. Try again in a moment.';
 const STATE_TEXT: Record<Member['state'], string> = { verified: 'Attested', unverified: 'Not attested', expired: 'Expired', unreadable: 'Could not be read' };
+const CURRENCY_TEXT: Record<string, string> = {
+  wording_changed: 'Lapsed: the attestation wording changed - renew it',
+  agreement_lapsed: 'Lapsed: accept the current Sales Navigator agreement, then renew',
+  unreadable: 'Attested - could not be checked',
+};
+const stateText = (m: Member) => (m.state === 'verified' && m.currency && CURRENCY_TEXT[m.currency]) || STATE_TEXT[m.state];
+/** G F6: today as a UTC calendar day (the server checks paidThrough in UTC). */
+const todayUtc = () => new Date().toISOString().slice(0, 10);
 const mechanismText = (m: string | null) =>
   m === 'company_admin_seat_attestation' ? 'Company Admin attestation' : m === 'super_admin_seat_evidence' ? 'Omnivyra seat evidence' : '-';
 const day = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString() : '-');
@@ -127,7 +139,7 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
               return (
                 <li key={m.memberId} className="text-sm">
                   <code>{m.memberId}</code>{' '}
-                  <span data-testid={`team-seat-${m.memberId}-state`}>{STATE_TEXT[m.state]}</span>{' · '}
+                  <span data-testid={`team-seat-${m.memberId}-state`}>{stateText(m)}</span>{' · '}
                   <span data-testid={`team-seat-${m.memberId}-mechanism`}>{mechanismText(m.mechanism)}</span>
                   {' · expires '}{day(m.expiresAt)}{m.evidenceRef ? ` · ref ${m.evidenceRef}` : ''}
                   {canAttest && (
@@ -137,8 +149,8 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
                       <input aria-label="Days" type="number" min={1} max={data.defaults.maxTermDays} placeholder={String(data.defaults.termDays)}
                         value={days[m.memberId] ?? ''} onChange={(e) => setDays((x) => ({ ...x, [m.memberId]: e.target.value }))} style={{ width: 80 }} />
                       <label>
-                        Seat paid through{' '}
-                        <input aria-label="Seat paid through" type="date" value={paid[m.memberId] ?? ''} data-testid={`team-seat-${m.memberId}-paid-through`}
+                        Seat paid through (UTC){' '}
+                        <input aria-label="Seat paid through (UTC)" type="date" min={todayUtc()} value={paid[m.memberId] ?? ''} data-testid={`team-seat-${m.memberId}-paid-through`}
                           onChange={(e) => setPaid((x) => ({ ...x, [m.memberId]: e.target.value }))} />
                       </label>
                       <label>

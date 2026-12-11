@@ -11,6 +11,9 @@
  * ONE rule, reused by every display path (/api/salesnav/status, the Company Admin allocation view, the readiness read):
  *   - the adapter answers 'unverified' with reason 'attestation_agreement_lapsed' -> the account's allowance is 0 and
  *     the refusal is 'attestation_agreement_lapsed' (the existing contract word; both UIs already have its copy);
+ *   - §3 (G F1): the adapter answers 'unverified' with reason 'attestation_wording_changed' (agreement current, the
+ *     attestation wording is not) -> allowance 0, refusal 'attestation_wording_changed' (DISPLAY-only: 060's SQL does
+ *     not see the wording version and still counts the seat - documented as F5, tpigCurrencyFixturePort knownSqlLooser);
  *   - the adapter cannot answer -> 'unreadable' (every figure null; never a figure the gate might refuse);
  *   - anything else -> the database's figures unchanged (its own refusals - not eligible, expired, ... - stand).
  */
@@ -26,6 +29,12 @@ export const ALLOWANCE_CURRENCY_LAPSED = 'attestation_agreement_lapsed' as const
  * REFUSAL_TEXT and requestReadinessText ALLOWANCE_REFUSAL_TEXT.
  */
 export const ALLOWANCE_NEWER_ACCEPTANCE_LIVE = 'attestation_newer_acceptance_live' as const;
+/**
+ * DISPLAY-only refusal (G F1 on §3): the agreement acceptance is current but the attestation was made under other
+ * WORDING (the seat_attestation section changed). Remedy: the Company Admin renews the attestation. Copy:
+ * SalesNavAllocationPanel REFUSAL_TEXT and requestReadinessText ALLOWANCE_REFUSAL_TEXT.
+ */
+export const ALLOWANCE_WORDING_CHANGED = 'attestation_wording_changed' as const;
 
 /** PURE: the database's allowance after the currency check (the adapter's answer for the same member). */
 export function allowanceAfterCurrency(
@@ -36,6 +45,9 @@ export function allowanceAfterCurrency(
   if (!e || typeof e.state !== 'string' || e.state === 'unreadable') return 'unreadable';
   if (e.state !== 'verified' && e.reason === ALLOWANCE_CURRENCY_LAPSED) {
     return { ...status, memberAllowance: 0, refusal: ALLOWANCE_CURRENCY_LAPSED };
+  }
+  if (e.state !== 'verified' && e.reason === ALLOWANCE_WORDING_CHANGED) {
+    return { ...status, memberAllowance: 0, refusal: ALLOWANCE_WORDING_CHANGED };
   }
   // The other direction (coordinator 2026-12-08, 060 kept as applied): the app honours the attestation (its acceptance
   // is the current one), but the database lapses it because a NEWER acceptance row exists for the agreement (060's

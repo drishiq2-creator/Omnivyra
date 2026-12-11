@@ -48,7 +48,8 @@ const ATT_CAT = loadAgreementCatalogue(catalogueJson as never, [
       { heading: 'Seat attestation', body: 'I confirm the named account holds a paid Sales Navigator seat our company may use.', role: 'seat_attestation' }] },
 ] as never);
 const WORDING = seatAttestationText(ATT_CAT) as { status: 'ok'; text: string; sha256: string; version: string };
-const TEXT_HASH = createHash('sha256').update(WORDING.text, 'utf8').digest('hex');
+// G F2 on §3 (NAMED contract change): the hash input is "<role>\n" + the text shown (the role is attested too)
+const TEXT_HASH = createHash('sha256').update(`seat_attestation\n${WORDING.text}`, 'utf8').digest('hex');
 const TEXT_VERSION = WORDING.version;
 /** CT D-B: paidThrough is REQUIRED; far beyond every term used here, so the TERM binds (expiries unchanged). */
 const PAID_THROUGH = '2028-12-31';
@@ -82,9 +83,10 @@ describe('the mechanism, the text, the refusal word', () => {
     expect(contract.SALESNAV_ALLOWANCE_REFUSALS).toContain('attestation_agreement_lapsed');
   });
   // SN §3 (NAMED): was "PROPOSED wording, sn-seat-attest-v<n>" - now the approved agreement section, hashed by the server
-  it('the attestation text is the agreement section, versioned <agreementVersion>.<12 hex> and hashed by the server', () => {
+  // G F2 on §3 (NAMED): the version is the section hash alone - sn-att.<12 hex> (no agreement version)
+  it('the attestation text is the agreement section, versioned sn-att.<12 hex> and hashed by the server', () => {
     expect(WORDING.status).toBe('ok');
-    expect(TEXT_VERSION).toMatch(/^v1\.[0-9a-f]{12}$/);
+    expect(TEXT_VERSION).toMatch(/^sn-att\.[0-9a-f]{12}$/);
     expect(WORDING.sha256).toBe(TEXT_HASH);
     expect(WORDING.text).toBe('Seat attestation\n\nI confirm the named account holds a paid Sales Navigator seat our company may use.');
   });
@@ -416,6 +418,28 @@ describe('POST/GET /api/salesnav/seat-attestation (company admins only)', () => 
     expect(c.res._json.agreement).toEqual({ accepted: true, state: 'current', agreementVersion: 'v1' });
     expect(c.res._json.attestationText).toEqual({ version: TEXT_VERSION, text: WORDING.text, sha256: TEXT_HASH });
     expect(c.res._json.defaults).toEqual({ termDays: 365, maxTermDays: 400 });
+  });
+  // G F1 on §3: GET says, per attested seat, whether the attestation still COUNTS (the run gate's own adapter, asked now)
+  it.each([
+    ['current (control)', async () => decision(), undefined, 'current'],
+    ['the agreement acceptance lapsed', async () => decision({ allowed: false, state: 'withdrawn' }), undefined, 'agreement_lapsed'],
+    ['the wording changed (agreement still current)', async () => decision(), 'edited', 'wording_changed'],
+    ['the decision cannot be read', async () => { throw new Error('down'); }, undefined, 'unreadable'],
+  ])('GET currency: %s -> %s', async (_l, laterDecide, catalogue, currency) => {
+    const e = await routeEnv('COMPANY_ADMIN');
+    expect((await post(e.deps, attestBody()))._status).toBe(200);
+    const edited = loadAgreementCatalogue(catalogueJson as never, [
+      { agreementId: 'tpig-general', kind: 'general', providerKey: null, version: 'g-1', status: 'approved', publishedAt: '2026-12-01T00:00:00.000Z',
+        material: true, title: 'General', sections: [{ heading: 'S', body: 'General terms.' }], scopes: [] },
+      { agreementId: 'provider-salesnav-linkedin_sales_navigator', kind: 'provider', providerKey: 'salesnav:linkedin_sales_navigator', version: 'v1',
+        status: 'approved', publishedAt: '2026-12-01T00:00:00.000Z', material: true, title: 'Sales Navigator (TEST)', scopes: ['page_transfer'],
+        sections: [{ heading: 'Transfer', body: 'Pages are transferred.' },
+          { heading: 'Seat attestation', body: 'I confirm the named account holds a paid Sales Navigator seat (revised).', role: 'seat_attestation' }] },
+    ] as never);
+    const c = call('GET');
+    await seatAttestationHandler(c.req, c.res, { ...e.deps, decideAgreement: laterDecide as never, ...(catalogue ? { catalogue: edited } : {}) });
+    expect(c.res._status).toBe(200);
+    expect(c.res._json.members.find((m: any) => m.memberId === M1)).toMatchObject({ state: 'verified', currency });
   });
   it('an unknown action -> 400; another method -> 405; a missing companyId -> 400', async () => {
     const e = await routeEnv('COMPANY_ADMIN');
