@@ -43,9 +43,9 @@ import {
 } from '../../services/extensionVersionPolicy';
 import type { ingestLeadBatch } from '../../services/leadIngestion/orchestrator';
 import type { ScreenFn } from '../../services/prospectImportReview/screen';
-import { canonicalMemberId, type SalesNavCallerContext } from '../../services/salesNav/contract';
+import { canonicalMemberId, type SalesNavCallerContext, type SalesNavGateDecision } from '../../services/salesNav/contract';
 import { openExtensionInvitation, redeemExtensionInvitation } from '../../services/salesNav/accountInvitations';
-import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
+import { SALESNAV_LEGAL_STOP_BODY, salesNavAgreementOutcome, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import {
   decideNextPage, isLeaseManaged, reportClose, reportPause, submitPage,
   type LoopRefusal, type NextDecision, type ReportResult, type SubmitResult,
@@ -103,6 +103,8 @@ export interface SalesNavExtensionDeps {
   readonly accountInvitation?: (ctx: SalesNavCallerContext) => Promise<string | null | 'unreadable'>;
   /** SN B3: the database-function caller for the invitation redeem (default: ownedDbRpc). Tests only. */
   readonly rpc?: (fn: string, args: Record<string, unknown>) => PromiseLike<any>;
+  /** SN P2-B3: the company's SN agreement decision (default: gate.salesNavAgreementDecision). Tests only. */
+  readonly agreement?: (organizationId: string) => Promise<SalesNavGateDecision>;
 }
 
 /** The route-reportable close pairs live in loop.ts (ONE allowlist for every browser route). */
@@ -378,6 +380,15 @@ export async function bindHandler(req: NextApiRequest, res: NextApiResponse, dep
   const gate = await bindRoleGate(a, req, res, deps);
   if (!gate) return;
   if ('alreadyBound' in gate) return res.status(200).json({ bound: true });
+  // SN P2-B3 (CT decision E): adding an account needs the company's accepted SN agreement - the route gate's own
+  // decision, before any write / redeem. The idempotent already-bound answer above writes nothing and is unchanged.
+  // A member cannot accept it (403 BIND_AGREEMENT_REQUIRED: ask the Company Admin); the admin can (409).
+  const agreement = await salesNavAgreementOutcome(a.ctx.organizationId, deps.agreement);
+  if (agreement === 'unreadable') return res.status(503).json({ error: 'AGREEMENT_UNREADABLE' });
+  if (agreement === 'unavailable') return res.status(409).json({ error: 'AGREEMENT_UNAVAILABLE' });
+  if (agreement === 'required') {
+    return 'invitationId' in gate ? res.status(403).json({ error: 'BIND_AGREEMENT_REQUIRED' }) : res.status(409).json({ error: 'AGREEMENT_REQUIRED' });
+  }
   if ('invitationId' in gate) return redeemInvitedBind(a, req, res, deps, gate.invitationId);
   const out = await (deps.binding ?? activeExtensionBinding).bind(a.ctx, body(req).memberId, a.store);
   // `in`, not a boolean test: tsconfig.json:11 is "strict": false (repo-wide), so a boolean-literal discriminant does NOT narrow a union here - do not 'simplify' back

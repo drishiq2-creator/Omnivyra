@@ -35,6 +35,13 @@ const REFUSAL_TEXT: Record<string, string> = {
   COMPANY_ADMIN_REQUIRED: 'Only a Company Admin can do this.',
   RATE_LIMITED: 'Too many changes in a short time. Wait a minute and try again.',
   EXPIRY_INVALID: 'The invitation must last between 1 hour and 7 days.',
+  // SN P2-B3 (CT decision E): adding an account needs the company's accepted Sales Navigator agreement
+  AGREEMENT_REQUIRED: 'Accept the current Sales Navigator agreement for your company first (Sales Navigator setup), then invite.',
+  AGREEMENT_UNAVAILABLE: 'The Sales Navigator agreement is not available to accept yet, so no account can be added.',
+};
+/** SN P2-B3: a 503 with a named cause (said plainly; still "nothing was changed"). */
+const UNAVAILABLE_TEXT: Record<string, string> = {
+  AGREEMENT_UNREADABLE: 'The Sales Navigator agreement could not be checked right now.',
 };
 
 /** Map a write's answer to what the admin is told. Only answers the routes give count; anything else is unknown. */
@@ -44,6 +51,7 @@ export function writeOutcomeOf(status: number, body: Record<string, unknown> | n
   if (status === 200 && (body?.outcome === 'created' || (typeof body?.revoked === 'number' && body.revoked > 0))) return { kind: 'done', text: doneText };
   if (status === 200 && body?.revoked === 0) return { kind: 'refused', text: 'Nothing to revoke: it was already revoked, used or expired.' };
   if (status >= 400 && status < 500 && error) return { kind: 'refused', text: `${REFUSAL_TEXT[error] ?? `Not saved (${error}).`} Nothing was changed.` };
+  if (status === 503 && error && UNAVAILABLE_TEXT[error]) return { kind: 'refused', text: `${UNAVAILABLE_TEXT[error]} Nothing was changed. Try again later.` };
   if (status === 503 && error && error !== 'UNEXPECTED_ANSWER') return { kind: 'refused', text: 'Unavailable right now. Nothing was changed. Try again later.' };
   return { kind: 'unknown', text: UNKNOWN_TEXT };
 }

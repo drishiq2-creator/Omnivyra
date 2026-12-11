@@ -18,7 +18,7 @@
  * The order is fixed so the first closed condition names itself in `reason`.
  */
 import { evaluateFeatureFlag } from '../featureFlagService';
-import type { SalesNavCallerContext, SalesNavGateDecision, SalesNavTransport } from './contract';
+import { salesNavAgreementGateClass, type SalesNavCallerContext, type SalesNavGateDecision, type SalesNavTransport } from './contract';
 import { type AgreementCatalogue, getAgreementCatalogue, resolveAgreement, resolveProvider } from '../tpig/agreementCatalogue';
 import { decideIntegrationAgreement, type GovernanceDeps, type TpigDecision } from '../tpig/governanceService';
 import { SALESNAV_TPIG_ENTRY_POINT, SALESNAV_TPIG_PROVIDER_KEY } from '../tpig/salesNavTpigCondition';
@@ -78,6 +78,17 @@ export async function salesNavRouteGate(
     }
   }
 
+  return salesNavAgreementDecision(ctx.organizationId, deps);
+}
+
+/**
+ * Steps 3-4 of the route gate, alone: the company's Sales Navigator AGREEMENT decision. SN P2-B3 (CT decision E,
+ * 2026-12-11): THE one decision every caller uses - the route gate above, Company Admin invitation create, the admin's
+ * own /bind and the invited member's /bind (redeem). Never throws (a failure is tpig_agreement:unreadable).
+ */
+export async function salesNavAgreementDecision(
+  organizationId: string, deps: Pick<SalesNavGateDeps, 'catalogue' | 'read' | 'decide'> = {},
+): Promise<SalesNavGateDecision> {
   // 3. the SN agreement's STATUS first (CT ruling 2026-12-04, kept): a draft / placeholder text can never be relied on.
   let catalogue: AgreementCatalogue;
   let approved: boolean;
@@ -96,7 +107,7 @@ export async function salesNavRouteGate(
   let d: TpigDecision | null | undefined;
   try {
     d = await (deps.decide ?? decideIntegrationAgreement)(
-      { organizationId: ctx.organizationId, providerKey: SALESNAV_TPIG_PROVIDER_KEY, entryPoint: SALESNAV_TPIG_ENTRY_POINT },
+      { organizationId, providerKey: SALESNAV_TPIG_PROVIDER_KEY, entryPoint: SALESNAV_TPIG_ENTRY_POINT },
       { catalogue, ...(deps.read ? { read: deps.read } : {}) },
     );
   } catch {
@@ -116,4 +127,28 @@ export async function salesNavRouteGate(
   if (d.providerKey !== SALESNAV_TPIG_PROVIDER_KEY) return { allowed: false, reason: 'tpig_agreement:provider_mismatch' };
   if (typeof d.consentRecordId !== 'string' || !d.consentRecordId.trim()) return UNREADABLE;   // an acceptance we cannot point at
   return { allowed: true, reason: 'cleared' };
+}
+
+/**
+ * SN P2-B3: what an agreement decision means for ADDING an account (invitation create / bind / redeem):
+ *   accepted    - allowed and cleared;
+ *   required    - not accepted, withdrawn, or a newer version / text awaits acceptance (contract class not_accepted /
+ *                 changed): a Company Admin can accept it;
+ *   unavailable - no approved, final SN agreement (notice_not_final), or a refusal the company cannot cure
+ *                 (provider unresolved / mismatch, ...): never "accept";
+ *   unreadable  - the decision could not be read, was malformed, or threw: never "accept", never a write.
+ */
+export type SalesNavAgreementOutcome = 'accepted' | 'required' | 'unavailable' | 'unreadable';
+export async function salesNavAgreementOutcome(
+  organizationId: string, agreement: (org: string) => Promise<SalesNavGateDecision> = (org) => salesNavAgreementDecision(org),
+): Promise<SalesNavAgreementOutcome> {
+  let d: unknown;
+  try { d = await agreement(organizationId); } catch { return 'unreadable'; }
+  const x = (d && typeof d === 'object' ? d : null) as { allowed?: unknown; reason?: unknown } | null;
+  if (!x || typeof x.reason !== 'string') return 'unreadable';
+  if (x.allowed === true) return x.reason === 'cleared' ? 'accepted' : 'unreadable';
+  const cls = salesNavAgreementGateClass(x.reason);
+  if (cls === 'unreadable') return 'unreadable';
+  if (cls === 'not_accepted' || cls === 'changed') return 'required';
+  return 'unavailable';
 }

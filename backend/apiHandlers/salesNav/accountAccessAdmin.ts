@@ -4,7 +4,8 @@ import { ownedDbRpc, ownedDbTable } from '../../db/writeOwner';
 import { normalizePermissionRole, Role } from '../../services/rbacService';
 import { recordAuditEvent } from '../../services/auditEventService';
 import { answerKind } from '../../services/salesNav/store';
-import { canonicalMemberId } from '../../services/salesNav/contract';
+import { canonicalMemberId, type SalesNavGateDecision } from '../../services/salesNav/contract';
+import { salesNavAgreementOutcome } from '../../services/salesNav/gate';
 import { resolveAuditCompany } from '../../services/salesNav/memberCooldown';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 
@@ -58,6 +59,8 @@ export interface AccountAccessDeps {
   readonly rateLimit?: (identifier: string) => Promise<boolean>;
   /** The server clock (ms). Tests only. */
   readonly now?: () => number;
+  /** SN P2-B3: the company's SN agreement decision (default: gate.salesNavAgreementDecision). Tests only. */
+  readonly agreement?: (organizationId: string) => Promise<SalesNavGateDecision>;
 }
 
 const defaultRateLimit = async (identifier: string) => {
@@ -159,6 +162,12 @@ export async function accountAccessInvitationsHandler(req: NextApiRequest, res: 
   if (typeof transport !== 'string' || !TRANSPORTS.has(transport)) return res.status(400).json({ error: 'TRANSPORT_INVALID' });
   const hours = expiresInHours === undefined ? INVITATION_DEFAULT_HOURS : expiresInHours;
   if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1 || hours > INVITATION_MAX_HOURS) return res.status(400).json({ error: 'EXPIRY_INVALID' });
+  // SN P2-B3 (CT decision E): no invitation to add an account until the company accepted the SN agreement - the route
+  // gate's own decision, before the RPC (nothing is written on a refusal)
+  const agreement = await salesNavAgreementOutcome(ctx.org, deps.agreement);
+  if (agreement === 'unreadable') return res.status(503).json({ error: 'AGREEMENT_UNREADABLE' });
+  if (agreement === 'required') return res.status(409).json({ error: 'AGREEMENT_REQUIRED' });
+  if (agreement === 'unavailable') return res.status(409).json({ error: 'AGREEMENT_UNAVAILABLE' });
   const r = await callRpc(ctx, 'create_salesnav_account_invitation', {
     p_organization_id: ctx.org, p_invitee_user_id: inviteeUserId, p_invited_by: ctx.caller, p_transport: transport,
     p_expires_at: new Date(now + hours * 3600e3).toISOString(),

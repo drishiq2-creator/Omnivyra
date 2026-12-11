@@ -93,6 +93,16 @@ describe('AccountAccessPanel', () => {
     expect(writeOutcomeOf(200, { outcome: 'created' }, 'Done.')).toEqual({ kind: 'done', text: 'Done.' });
   });
 
+  // SN P2-B3: an invitation needs the company's accepted SN agreement - each refusal says what to do, never a raw code
+  it('P2-B3: AGREEMENT_REQUIRED / AGREEMENT_UNAVAILABLE / AGREEMENT_UNREADABLE are explained; nothing was changed', () => {
+    expect(writeOutcomeOf(409, { error: 'AGREEMENT_REQUIRED' }, 'x')).toEqual({ kind: 'refused', text: expect.stringMatching(/Accept the current Sales Navigator agreement.*Nothing was changed/) });
+    expect(writeOutcomeOf(409, { error: 'AGREEMENT_UNAVAILABLE' }, 'x')).toEqual({ kind: 'refused', text: expect.stringMatching(/not available to accept yet.*Nothing was changed/) });
+    expect(writeOutcomeOf(503, { error: 'AGREEMENT_UNREADABLE' }, 'x')).toEqual({ kind: 'refused', text: expect.stringMatching(/agreement could not be checked.*Nothing was changed/) });
+    // each code at the status the route sends it with (accountAccessAdmin: 409 / 409 / 503)
+    for (const [status, code] of [[409, 'AGREEMENT_REQUIRED'], [409, 'AGREEMENT_UNAVAILABLE'], [503, 'AGREEMENT_UNREADABLE']] as const) {
+      expect(writeOutcomeOf(status, { error: code }, 'x').text).not.toContain(code);
+    }
+  });
   it('grant: account + member posted; revoke posts exactly that grant id', async () => {
     serve();
     render(<AccountAccessPanel companyId={COMPANY} isCompanyAdmin />);

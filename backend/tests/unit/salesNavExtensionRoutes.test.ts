@@ -59,6 +59,8 @@ function env(opts: { granted?: number; gate?: boolean } = {}) {
   }));
   const screen = jest.fn(async ({ records }: any) => ({ toIngest: records, skippedDuplicates: 0, heldForReview: 0, probeUnknown: 0 }));
   const deps: SalesNavExtensionDeps = {
+    // SN P2-B3 (named migration): an ACCEPTED SN agreement (refusals: snAgreementBindInvite.test.ts)
+    agreement: async () => ({ allowed: true, reason: 'cleared' }),
     auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' } }),
     gate: async () => ({ allowed: opts.gate ?? true, reason: opts.gate === false ? 'tenant_flag_off:salesnav_extraction' : 'cleared' }),
     governance: TPIG_PASS_THROUGH as never,

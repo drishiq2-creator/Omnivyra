@@ -60,6 +60,8 @@ function extDeps(db = fakeDb(), over: Partial<SalesNavExtensionDeps> = {}) {
   const screen = jest.fn(async () => { throw new Error('screen must not be reached'); });
   const table = jest.fn((name: string) => db.table(name));
   const deps: SalesNavExtensionDeps = {
+    // SN P2-B3 (named migration): an ACCEPTED SN agreement (refusals: snAgreementBindInvite.test.ts)
+    agreement: async () => ({ allowed: true, reason: 'cleared' }),
     auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' } }),
     store: { table, now: () => NOW },
     screen: screen as never,

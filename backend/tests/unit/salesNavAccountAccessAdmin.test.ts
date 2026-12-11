@@ -112,7 +112,10 @@ async function call(h: Handler, caller: { userId: string; role: string } | null,
   };
   await h({ method, query: { companyId: ORG }, body, headers: {} }, res, {
     requireTenant: requireTenant as never, table: fakeTable, rpc: fakeRpc, rateLimit: async () => true,
-    audit: (async (e: Row) => { audits.push(e); }) as never, now: () => NOW, ...over,
+    audit: (async (e: Row) => { audits.push(e); }) as never, now: () => NOW,
+    // SN P2-B3 (named migration): an ACCEPTED SN agreement (refusals: snAgreementBindInvite.test.ts)
+    agreement: async () => ({ allowed: true, reason: 'cleared' }),
+    ...over,
   });
   return res;
 }

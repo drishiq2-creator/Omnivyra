@@ -31,6 +31,8 @@ function call(body: unknown) {
 function env(over: Partial<SalesNavExtensionDeps> = {}) {
   const db = fakeDb();
   const deps: SalesNavExtensionDeps = {
+    // SN P2-B3 (named migration): an ACCEPTED SN agreement (refusals: snAgreementBindInvite.test.ts)
+    agreement: async () => ({ allowed: true, reason: 'cleared' }),
     auth: async () => ({ session: { userId: USER, orgId: ORG, expiresAt: 9e12, hmacNonce: 'n' } }),
     legalCleared: () => true,
     heartbeat: async () => undefined,
