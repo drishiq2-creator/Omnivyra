@@ -17,6 +17,14 @@
  *   - https://developers.facebook.com/docs/messenger-platform/error-codes/
  *       "100 - 33 | Unsupported get request. Object with ID * does not exist, cannot be loaded due to missing
  *       permissions, or does not support this operation." (No other official page read names subcode 33.)
+ *   - https://developers.facebook.com/documentation/instagram-platform/instagram-graph-api/reference/error-codes
+ *       "400 | 9 | 2207042 | You reached maximum number of posts that is allowed to be published by Content
+ *       Publishing API." (code 9 = the daily PUBLISH limit). Names no 80007.
+ *
+ * CLASSIFICATION ORDER (G F1): one response can satisfy several predicates (a 404 or 429 carrying code 190). Sources
+ * call classifyMetaGraphError, which decides auth > rate_limited > not_found, so Facebook and Instagram cannot diverge.
+ * CODES may arrive as JSON numbers or strings (G F5): a finite integer, or a string of digits only, is read as that
+ * number; anything else ('190.5', '1e2', '', 'abc') matches nothing.
  *
  * THE TWO OLDER SETS - neither is changed by this module, and the relation is pinned in
  * backend/tests/unit/metaGraphErrorCodes.test.ts so neither can gain a code silently:
@@ -46,23 +54,48 @@ export const META_RATE_CODES_ONLY_IN_PUBLISH_CLASSIFIER: Readonly<Record<number,
   80007: 'named on no official Meta page read 2026-12-11 (rate-limiting, error-handling, Messenger and Instagram error-code pages)',
 };
 
+/** A Graph error code or subcode as Meta may send it (number or JSON string). */
+export type MetaGraphCode = number | string | null | undefined;
+
+/** G F5: a finite non-negative integer, or a string of digits only, is that number; anything else is null. */
+function toCode(v: MetaGraphCode): number | null {
+  if (typeof v === 'number') return Number.isInteger(v) && v >= 0 ? v : null;
+  if (typeof v === 'string' && /^\d{1,9}$/.test(v)) return Number(v);
+  return null;
+}
+
 /** True when the response is a throttle: HTTP 429, or a documented Meta rate-limit code on any status. */
-export function isMetaGraphRateLimit(status: number, code: number | null | undefined): boolean {
+export function isMetaGraphRateLimit(status: number, code: MetaGraphCode): boolean {
   if (status === 429) return true;
-  return typeof code === 'number' && META_GRAPH_RATE_LIMIT_CODES.has(code);
+  const c = toCode(code);
+  return c !== null && META_GRAPH_RATE_LIMIT_CODES.has(c);
 }
 
 /** Auth (reconnect needed): code 190 / 102 / 10 / 200-299, whatever the HTTP status (Meta sends these on 400 too). */
-export function isMetaGraphAuthError(_status: number, code: number | null | undefined): boolean {
-  if (typeof code !== 'number') return false;
-  return code === 190 || code === 102 || code === 10 || (code >= 200 && code <= 299);
+export function isMetaGraphAuthError(_status: number, code: MetaGraphCode): boolean {
+  const c = toCode(code);
+  if (c === null) return false;
+  return c === 190 || c === 102 || c === 10 || (c >= 200 && c <= 299);
 }
 
 /**
  * Not found (deleted / hidden / not visible): HTTP 404, or Meta's documented 400 + code 100 + subcode 33. A code 100
  * WITHOUT subcode 33 is an invalid parameter, not a missing object, and is NOT not-found.
  */
-export function isMetaGraphNotFound(status: number, code: number | null | undefined, subcode: number | null | undefined): boolean {
+export function isMetaGraphNotFound(status: number, code: MetaGraphCode, subcode: MetaGraphCode): boolean {
   if (status === 404) return true;
-  return status === 400 && code === 100 && subcode === 33;
+  return status === 400 && toCode(code) === 100 && toCode(subcode) === 33;
+}
+
+export type MetaGraphErrorKind = 'auth' | 'rate_limited' | 'not_found';
+
+/**
+ * G F1: THE classification of one Meta Graph error response, in the one order: auth > rate_limited > not_found.
+ * null = none of these (the source maps it per the contract table: 5xx / other -> provider).
+ */
+export function classifyMetaGraphError(status: number, code: MetaGraphCode, subcode: MetaGraphCode): MetaGraphErrorKind | null {
+  if (isMetaGraphAuthError(status, code)) return 'auth';
+  if (isMetaGraphRateLimit(status, code)) return 'rate_limited';
+  if (isMetaGraphNotFound(status, code, subcode)) return 'not_found';
+  return null;
 }
