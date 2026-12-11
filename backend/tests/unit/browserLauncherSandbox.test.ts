@@ -240,6 +240,27 @@ describe('isChromiumSandboxStartFailure (G R2-2: the FATAL sandbox signatures on
     '[pid=7][err] [1205/120000.000:WARNING:credentials.cc(98)] Check failed: . : Permission denied (13)',
     '[pid=7][err] [1205/120000.000:fatal:credentials.cc(127)] Check failed: . : Permission denied (13)',
   ])('CONTROL: not a sandbox start failure: %p', (m) => expect(isChromiumSandboxStartFailure(m)).toBe(false));
+
+  // PL-251 bump (G pw165 F5, CI 48857441916): chrome-headless-shell 1255 logs FATAL:<path>/<file>.cc:<line>] instead of
+  // 1217's FATAL:<file>.cc(<line>)]. The credentials.cc alternative (G D3-1) must accept both formats.
+  const ZYGOTE_1255_REAL = '[1211/192734.884451:FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:145] No usable sandbox! If you are running on Ubuntu 23.10+ or another Linux distro that has disabled unprivileged user namespaces with AppArmor, see https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md.';
+  // built from the observed 1255 format (no real 1255 credentials line captured yet: follow-up under PL-251)
+  const CREDENTIALS_1255 = '[1211/192734.884451:FATAL:sandbox/linux/services/credentials.cc:127] Check failed: . : Permission denied (13)';
+  it.each([
+    ['the REAL 1255 zygote line (CI 48857441916)', ZYGOTE_1255_REAL],
+    ['a 1255-format credentials FATAL, alone', CREDENTIALS_1255],
+    ['a 1255-format credentials FATAL with a short path', '[1211/192734.884451:FATAL:credentials.cc:127] Check failed: . : Permission denied (13)'],
+    ['the 1217 credentials fixture still', '[pid=7][err] [1205/120000.000:FATAL:credentials.cc(127)] Check failed: . : Permission denied (13)'],
+  ])('1255 format: recognises %s', (_n, m) => expect(isChromiumSandboxStartFailure(m)).toBe(true));
+  it.each([
+    ['a 1255-format NON-fatal credentials line', '[1211/192735.000000:ERROR:sandbox/linux/services/credentials.cc:98] Check failed: drop capabilities (non-fatal, retried)'],
+    ['a 1255-format WARNING credentials line', '[1211/192735.000000:WARNING:sandbox/linux/services/credentials.cc:98] Check failed: . : Permission denied (13)'],
+    ['a 1255-format lower-case fatal credentials line', '[1211/192735.000000:fatal:sandbox/linux/services/credentials.cc:127] Check failed: . : Permission denied (13)'],
+    ['the REAL 1255 dbus ERROR line of a launching browser (CI control)', '[1211/192735.317188:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /run/dbus/system_bus_socket: No such file or directory'],
+    ['a FATAL credentials line that is not a Check failed', '[1211/192735.000000:FATAL:sandbox/linux/services/credentials.cc:127] something else'],
+    ['a file merely ENDING in credentials.cc', '[1211/192735.000000:FATAL:sandbox/linux/services/notcredentials.cc:127] Check failed: x'],
+  ])('1255 format CONTROL: not a sandbox start failure: %s', (_n, m) => expect(isChromiumSandboxStartFailure(m)).toBe(false));
+
   it('CONTROL: a launch failing with a NON-fatal zygote line keeps its original error (not remapped)', async () => {
     __setLauncherDepsForTests({ platform: 'linux', getuid: NON_ROOT, execFile: okExec() as never, now });
     __setBrowserRuntimeEnvForTests(WORKER);

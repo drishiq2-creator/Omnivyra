@@ -183,7 +183,10 @@ export function probeUserNamespaceCapability(execFile: ExecFileLike): Promise<Sa
  */
 // G D3-1: the AppArmor / uid_map failure is often logged ONLY as "[FATAL:credentials.cc(N)] Check failed: ..." (no
 // clone() line). Case-sensitive and anchored on FATAL: an ERROR / WARNING credentials.cc line is not the signature.
-const CHROMIUM_SANDBOX_START_FAILURE = /No usable sandbox|Failed to move to new namespace|The SUID sandbox helper binary|clone\(\) failed: Operation not permitted|FATAL:credentials\.cc\(\d+\)\] Check failed/;
+// PL-251 bump (G pw165 F5, CI 48857441916): chrome-headless-shell 1255 logs FATAL:<path>/<file>.cc:<line>] instead
+// of 1217's FATAL:<file>.cc(<line>)], so both forms are accepted; a path prefix must end at '/', so a file merely
+// ending in "credentials.cc" is not the signature.
+const CHROMIUM_SANDBOX_START_FAILURE = /No usable sandbox|Failed to move to new namespace|The SUID sandbox helper binary|clone\(\) failed: Operation not permitted|FATAL:(?:[\w./-]*\/)?credentials\.cc(?:\(\d+\)|:\d+)\] Check failed/;
 export function isChromiumSandboxStartFailure(message: string): boolean {
   return CHROMIUM_SANDBOX_START_FAILURE.test(String(message ?? ''));
 }
