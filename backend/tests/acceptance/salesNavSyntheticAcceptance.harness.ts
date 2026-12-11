@@ -37,7 +37,7 @@ export const LEGAL_TEST_ENV: Readonly<Record<string, string>> = Object.freeze({
   SALESNAV_EXTENSION_LEGAL_CLEARED: 'true',
   SALESNAV_RPA_LEGAL_CLEARED: 'true',
 });
-export const TPIG_TEST_ENV: Readonly<Record<string, string>> = Object.freeze({ TPIG_ENFORCEMENT_MODE: 'enforce' });
+export const TPIG_TEST_ENV: Readonly<Record<string, string>> = Object.freeze({ TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' });
 
 // -- the database ---------------------------------------------------------------------------------------------------
 export const PG_URL = process.env.SN_ACCEPT_PG_URL ?? '';

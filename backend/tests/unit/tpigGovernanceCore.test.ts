@@ -221,12 +221,12 @@ describe('enforcement mode', () => {
     expect(await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read, env: {} })).toEqual({ mode: 'off', decision: null });
     expect(read).not.toHaveBeenCalled();
     const log = jest.fn();
-    const r = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read, env: { TPIG_ENFORCEMENT_MODE: 'observe' }, log });
+    const r = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read, env: { TPIG_ENFORCEMENT_MODE: 'observe', TPIG_ENFORCED_CATEGORIES: 'social' }, log });
     expect(r.decision!.state).toBe('required');
     expect(log).toHaveBeenCalledWith({ provider: 'social:linkedin', state: 'required', allowed: false });
   });
   it('enforce: required -> 403, unreadable -> 503, allowed passes', async () => {
-    const env = { TPIG_ENFORCEMENT_MODE: 'enforce' };
+    const env = { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'social' };
     const e1 = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read: async () => [], env }).catch((e) => e);
     expect(e1).toBeInstanceOf(TpigAgreementRequired);
     expect(tpigErrorResponse(e1)).toMatchObject({ status: 403, body: { error: 'INTEGRATION_AGREEMENT_REQUIRED', state: 'required' } });

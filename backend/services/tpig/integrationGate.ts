@@ -8,12 +8,13 @@
  *     503 INTEGRATION_AGREEMENT_UNREADABLE);
  *   - a worker gets a recorded skip reason instead of a throw (USE of an account stops; nothing is deleted).
  *
- * Mode 'off' (the default: TPIG_ENFORCEMENT_MODE unset or anything other than exactly 'enforce' / 'observe') makes
- * assertIntegrationAgreement return before any catalogue or ledger read, so every wrapped entry point behaves exactly
- * as before. Removing access (disconnect, revoke, delete) and token refresh are deliberately never routed through here.
+ * Mode 'off' (the default: TPIG_ENFORCEMENT_MODE unset or anything other than exactly 'enforce' / 'observe'; and, since
+ * P1a, ANY category not listed in TPIG_ENFORCED_CATEGORIES) makes assertIntegrationAgreement return before any ledger
+ * read, so every wrapped entry point behaves exactly as before. (The category comes from the catalogue alone.) Removing access (disconnect, revoke, delete) and token refresh are deliberately never routed through here.
  */
 import {
-  assertIntegrationAgreement, type DecideRequest, TpigAgreementRequired, TpigAgreementUnreadable, tpigEnforcementMode, tpigErrorResponse,
+  assertIntegrationAgreement, type DecideRequest, TpigAgreementRequired, TpigAgreementUnreadable, tpigErrorResponse,
+  tpigModeForRequest,
 } from './governanceService';
 
 /**
@@ -93,7 +94,12 @@ export async function integrationUseDecisionFor(input: {
   entryPoint?: string;
   resolveOrganizationId: () => Promise<string | null | undefined>;
 }): Promise<IntegrationUse> {
-  if (tpigEnforcementMode() === 'off') return { use: true };
+  // P1a: the mode of THIS request's category - 'off' (mode unset, no categories, or an unlisted category) resolves no
+  // company and reads nothing; the catalogue is consulted only when the env could enforce at all.
+  if (tpigModeForRequest({
+    ...(input.providerKey ? { providerKey: input.providerKey } : {}),
+    ...(input.entryPoint ? { entryPoint: input.entryPoint } : {}),
+  }) === 'off') return { use: true };
   let organizationId: string | null = null;
   try {
     organizationId = (await input.resolveOrganizationId()) ?? null;

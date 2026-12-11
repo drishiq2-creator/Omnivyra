@@ -9,7 +9,7 @@
  *     text. The provider keys and entry points are the repository's own (catalogue.json), never re-typed here.
  */
 import catalogueJson from '../../../config/integration-agreements/catalogue.json';
-import { type AgreementCatalogue, loadAgreementCatalogue } from '../../services/tpig/agreementCatalogue';
+import { type AgreementCatalogue, loadAgreementCatalogue, PROVIDER_CATEGORIES } from '../../services/tpig/agreementCatalogue';
 import type { TpigLedgerRow } from '../../services/tpig/integrationAgreementLedger';
 
 export const ORG = '11111111-1111-4111-8111-111111111111';
@@ -72,9 +72,20 @@ export function ledgerAccepting(cat: AgreementCatalogue, accepted: 'all' | reado
   };
 }
 
-export function setTpigMode(mode: 'enforce' | 'observe' | undefined): void {
-  if (mode === undefined) delete process.env.TPIG_ENFORCEMENT_MODE;
-  else process.env.TPIG_ENFORCEMENT_MODE = mode;
+/**
+ * P1a (2026-12-11): enforcement is per category (TPIG_ENFORCED_CATEGORIES; unset = nothing enforced). The default
+ * lists EVERY category, so a suite that sets a mode keeps exactly its pre-P1a meaning ("the mode applies to all").
+ * Pass `categories` to test a narrower rollout. `mode` undefined clears both variables.
+ */
+export const ALL_TPIG_CATEGORIES = PROVIDER_CATEGORIES.join(',');
+export function setTpigMode(mode: 'enforce' | 'observe' | undefined, categories: string = ALL_TPIG_CATEGORIES): void {
+  if (mode === undefined) {
+    delete process.env.TPIG_ENFORCEMENT_MODE;
+    delete process.env.TPIG_ENFORCED_CATEGORIES;
+  } else {
+    process.env.TPIG_ENFORCEMENT_MODE = mode;
+    process.env.TPIG_ENFORCED_CATEGORIES = categories;
+  }
 }
 
 /** A minimal NextApiResponse double that records status/json/redirect. */

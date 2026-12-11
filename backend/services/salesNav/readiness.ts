@@ -14,7 +14,7 @@
 import { SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED } from '../rpaWorker/rpaLoginBlock';
 import { getAgreementCatalogue, resolveAgreement, resolveProvider } from '../tpig/agreementCatalogue';
 // review M-4: the TPIG mode is used for the governance_off reason only; it is internal posture, never sent to tenants
-import { tpigEnforcementMode } from '../tpig/governanceService';
+import { tpigEnforcementModeFor } from '../tpig/governanceService';
 import { SALESNAV_TPIG_PROVIDER_KEY } from '../tpig/salesNavTpigCondition';
 import type { SalesNavGateDecision } from './contract';
 import { salesNavLegalCleared } from './gate';
@@ -89,7 +89,8 @@ export function buildSalesNavReadiness(input: SalesNavReadinessInput, deps: Sale
   const env = deps.env ?? process.env;
   const extensionLegal = salesNavLegalCleared('extension', env);
   const playwrightLegal = salesNavLegalCleared('rpa', env);
-  const mode = tpigEnforcementMode(env);
+  // P1a: the mode for the SALESNAV category (unlisted in TPIG_ENFORCED_CATEGORIES -> off -> governance_off).
+  const mode = tpigEnforcementModeFor('salesnav', env);
   const agreement = (deps.providerAgreement ?? salesNavProviderAgreementStatus)();
   const loginDisabled = deps.rpaLoginDisabled ?? SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED;
 

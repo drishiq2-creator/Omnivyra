@@ -40,7 +40,7 @@ describe('buildSalesNavReadiness', () => {
   });
 
   it('CONTROL: every known blocker cleared -> decided_at_submission with no reasons (never "available")', () => {
-    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' };
+    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' };
     const r = buildSalesNavReadiness({ extensionGate: OPEN, noticeWordingStatus: 'final', noticeAccepted: true },
       { env, rpaLoginDisabled: false, providerAgreement: () => 'approved' });
     expect(r.engines.chrome).toEqual({ status: 'decided_at_submission', reasons: [] });
@@ -49,7 +49,7 @@ describe('buildSalesNavReadiness', () => {
   });
 
   it('the route gate reasons map to the closed set; an unreadable or missing gate is never cleared', () => {
-    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'observe' };
+    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'observe', TPIG_ENFORCED_CATEGORIES: 'salesnav' };
     const reasonsFor = (gate: { allowed: boolean; reason: string } | null) =>
       buildSalesNavReadiness({ extensionGate: gate, ...notice }, { env, rpaLoginDisabled: true, providerAgreement: () => 'approved' }).engines.chrome.reasons;
     expect(reasonsFor({ allowed: false, reason: 'tenant_flag_off:salesnav_extraction' })).toEqual(['tenant_flag_off']);
@@ -62,7 +62,7 @@ describe('buildSalesNavReadiness', () => {
   });
 
   it('an unregistered agreement / unreadable catalogue is provider_agreement_unavailable, never approved', () => {
-    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' };
+    const env = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' };
     const r = buildSalesNavReadiness({ extensionGate: OPEN, ...notice }, { env, rpaLoginDisabled: true, providerAgreement: () => 'unavailable' });
     expect(r.engines.chrome).toEqual({ status: 'unavailable', reasons: ['provider_agreement_unavailable'] });
   });
@@ -70,16 +70,16 @@ describe('buildSalesNavReadiness', () => {
   it('the repository Sales Navigator agreement is a DRAFT today, so the default readiness can never open an engine', () => {
     expect(salesNavProviderAgreementStatus()).toBe('draft');
     const r = buildSalesNavReadiness({ extensionGate: OPEN, ...notice },
-      { env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, rpaLoginDisabled: false });
+      { env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, rpaLoginDisabled: false });
     expect(r.engines.chrome.reasons).toEqual(['provider_agreement_draft']);
   });
 
   it('C11: the deployed Playwright login block is lifted (server sign-in only): by default it is no longer named; set, it is', () => {
     const r = buildSalesNavReadiness({ extensionGate: OPEN, ...notice },
-      { env: { SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, providerAgreement: () => 'approved' });
+      { env: { SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, providerAgreement: () => 'approved' });
     expect(r.engines.playwright).toEqual({ status: 'decided_at_submission', reasons: [] });
     const blocked = buildSalesNavReadiness({ extensionGate: OPEN, ...notice },
-      { env: { SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, providerAgreement: () => 'approved', rpaLoginDisabled: true });
+      { env: { SALESNAV_RPA_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, providerAgreement: () => 'approved', rpaLoginDisabled: true });
     expect(blocked.engines.playwright).toEqual({ status: 'unavailable', reasons: ['browser_login_disabled'] });
   });
 });
@@ -135,7 +135,7 @@ describe('GET /setup carries readiness', () => {
       requireTenant: (async () => ({ userId: 'user-a' })) as never,
       gate: async () => OPEN, readAck: async () => null,
       store: { table: db.table } as never,
-      readiness: { env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce' }, rpaLoginDisabled: true, providerAgreement: () => 'approved' },
+      readiness: { env: { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, rpaLoginDisabled: true, providerAgreement: () => 'approved' },
     };
     const { req, res } = call({ companyId: 'org-a', transport: 'rpa' });
     await setupHandler(req, res, deps);

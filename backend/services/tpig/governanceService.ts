@@ -14,8 +14,8 @@
  * 'transition_grace' (D-4 mechanism, inactive until the owner sets a duration).
  */
 import {
-  type AgreementCatalogue, type AgreementVersion, type ProviderEntry, getAgreementCatalogue, resolveAgreement,
-  resolveProvider, resolveProviderForEntryPoint, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
+  type AgreementCatalogue, type AgreementVersion, type ProviderCategory, type ProviderEntry, getAgreementCatalogue,
+  PROVIDER_CATEGORIES, resolveAgreement, resolveProvider, resolveProviderForEntryPoint, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
   LEDGER_UNREADABLE, type LedgerUnreadable, readCurrentPairRows, readTpigRows, TPIG_GENERAL_CAPABILITY, TPIG_PROVIDER_CAPABILITY,
@@ -249,6 +249,62 @@ export function tpigEnforcementMode(env: Record<string, string | undefined> = pr
   }
 }
 
+/**
+ * P1a (SN switch-on, CT decision C 2026-12-11) - enforcement PER CATEGORY. TPIG_ENFORCED_CATEGORIES is a
+ * comma-separated list of catalogue categories (PROVIDER_CATEGORIES; each token trimmed, matched EXACTLY - no case
+ * folding; unknown tokens ignored). FAIL-SAFE: unset / empty = NO category is enforced, even with
+ * TPIG_ENFORCEMENT_MODE=enforce, so setting the mode alone can never close every integration (only four agreement
+ * texts exist). A listed category takes TPIG_ENFORCEMENT_MODE; an unlisted one behaves exactly as 'off'.
+ * NOTE: 'off' for salesnav still means Sales Navigator is CLOSED (salesNavTpigCondition: not_evaluated).
+ */
+export function tpigEnforcedCategories(env: Record<string, string | undefined> = process.env): ReadonlySet<ProviderCategory> {
+  try {
+    const raw = env.TPIG_ENFORCED_CATEGORIES;
+    if (typeof raw !== 'string' || !raw.trim()) return new Set();
+    const known = new Set<string>(PROVIDER_CATEGORIES);
+    return new Set(raw.split(',').map((s) => s.trim()).filter((s): s is ProviderCategory => known.has(s)));
+  } catch {
+    return new Set();
+  }
+}
+
+/** The mode for ONE category: TPIG_ENFORCEMENT_MODE when the category is listed, else 'off'. Null category = 'off'. */
+export function tpigEnforcementModeFor(
+  category: string | null | undefined, env: Record<string, string | undefined> = process.env,
+): TpigEnforcementMode {
+  if (typeof category !== 'string' || !tpigEnforcedCategories(env).has(category as ProviderCategory)) return 'off';
+  return tpigEnforcementMode(env);
+}
+
+/**
+ * The category a request belongs to, from the catalogue ONLY (pure; no ledger, no company): the resolved provider's
+ * category, else the provider key's prefix ('salesnav:somebody' -> 'salesnav', so an unknown key in a LISTED category
+ * is still decided - provider_unresolved, closed - never silently 'off'), else null (an unresolvable entry point).
+ */
+export function tpigRequestCategory(req: Pick<DecideRequest, 'providerKey' | 'entryPoint'>, c?: AgreementCatalogue): string | null {
+  try {
+    const cat = c ?? getAgreementCatalogue();
+    const p = resolveRequestProvider(cat, req as DecideRequest);
+    if (p) return p.category;
+    if (typeof req.providerKey === 'string' && req.providerKey.includes(':')) return req.providerKey.split(':')[0];
+    return null;
+  } catch {
+    return typeof req.providerKey === 'string' && req.providerKey.includes(':') ? req.providerKey.split(':')[0] : null;
+  }
+}
+
+/**
+ * The mode for ONE request, cheapest test first, so mode 'off' keeps its contract of reading NOTHING (no ledger, and
+ * no catalogue either): the global mode, then the listed categories (both env only), and only when both could enforce
+ * is the request's category resolved from the catalogue.
+ */
+export function tpigModeForRequest(
+  req: Pick<DecideRequest, 'providerKey' | 'entryPoint'>, c?: AgreementCatalogue, env: Record<string, string | undefined> = process.env,
+): TpigEnforcementMode {
+  if (tpigEnforcementMode(env) === 'off' || tpigEnforcedCategories(env).size === 0) return 'off';
+  return tpigEnforcementModeFor(tpigRequestCategory(req, c), env);
+}
+
 export class TpigAgreementRequired extends Error {
   constructor(readonly decision: TpigDecision) {
     super(`integration agreement required (${decision.providerKey ?? 'unknown provider'}: ${decision.state})`);
@@ -272,7 +328,8 @@ export async function assertIntegrationAgreement(
   req: DecideRequest,
   deps: GovernanceDeps & { env?: Record<string, string | undefined>; log?: (line: Record<string, unknown>) => void } = {},
 ): Promise<AssertResult> {
-  const mode = tpigEnforcementMode(deps.env);
+  // P1a: the mode of THIS request's category (unlisted -> 'off': nothing is read, nothing refused).
+  const mode = tpigModeForRequest(req, deps.catalogue, deps.env);
   if (mode === 'off') return { mode, decision: null };
   const d = await decideIntegrationAgreement(req, deps);
   if (mode === 'observe') {
