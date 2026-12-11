@@ -190,6 +190,13 @@ export function loginAuditHook(p: RemoteLoginTokenPayload): (e: RemoteLoginAudit
  * pattern compiled UNESCAPED and case-sensitive, '-' prefix = skip; a namespace ending in '*' is always enabled.
  * Refuses when that says any of PLAYWRIGHT_LOGGING_NAMESPACES is on, when a pattern does not compile, and - belt and
  * braces - whenever DEBUG contains any regex metacharacter. Over-refusal is fine.
+ * Playwright 1.65.2 (PL-251 bump) bundles debug 4.4: whitespace -> ',' then split, '-' prefix = skip, and a glob
+ * matcher where ONLY '*' is special (no regex). For every DEBUG this guard does not refuse (no metacharacter, so the
+ * 1.59.1 regex and the 1.65.2 glob read it identically) the decision is the same; where 1.65.2 treats a metacharacter
+ * literally, the guard still refuses (over-refusal). The CDP SEND/RECV line is still `pw:protocol`, the client channel
+ * `pw:channel`, API calls `pw:api`. `pw:server:channel` (full channel messages) exists only in the remote-server
+ * connection (remote/playwrightConnection), which the worker never uses. remoteLoginDebugGuard*.test.ts compare this
+ * guard with the INSTALLED bundle: 83/83 against 1.59.1 and against 1.65.2 (SPARE-86 2026-12-11).
  */
 export const PLAYWRIGHT_LOGGING_NAMESPACES: readonly string[] = ['pw:protocol', 'pw:channel', 'pw:api'];
 /** G-SEC N1 (review of 9df71975a): bounds that keep the guard's own work small (it runs at worker boot). */
