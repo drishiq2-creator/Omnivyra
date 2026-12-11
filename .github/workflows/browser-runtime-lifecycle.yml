@@ -167,6 +167,12 @@ jobs:
       - name: Ephemeral test encryption key
         run: echo "ENCRYPTION_KEY=$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")" >> "$GITHUB_ENV"
 
+      # G (pw165) F3: the remote-login DEBUG guard suites below compare the guard with the REAL installed playwright
+      # bundle, so prove first that what npm ci installed IS the package.json pin (playwright and playwright-core).
+      - name: The installed playwright is the pinned one
+        run: |
+          node -e "const want = require('./package.json').dependencies.playwright; const pw = require('playwright/package.json').version; const core = require('playwright-core/package.json').version; console.log(JSON.stringify({ want, pw, core })); if (pw !== want || core !== want) { console.error('installed playwright differs from the pin'); process.exit(1); }"
+
       # Hermetic placeholders (as pi-verification.yml): they satisfy backend/tests/setupEnv.ts and reach nothing.
       - name: Adversarial plan + browser-security units
         env:
@@ -190,7 +196,10 @@ jobs:
             backend/tests/unit/rpaSessionIdentity.test.ts \
             backend/tests/unit/browserSecurityLaunchBaseline.test.ts \
             backend/tests/unit/browserSecurityLaunchBaselineChromium.test.ts \
-            backend/tests/unit/browserSecurityCiWorkflow.test.ts
+            backend/tests/unit/browserSecurityCiWorkflow.test.ts \
+            backend/tests/unit/remoteLoginDebugGuard.test.ts \
+            backend/tests/unit/remoteLoginDebugGuardDelta3Pins.test.ts \
+            backend/tests/unit/remoteLoginDebugGuardServerChannel.test.ts
 
   # BROWSER-ROOT-1 (round33/BROWSER-ROOT-1-PROPOSAL.md section 5; BROWSER-SECURITY-BASELINE 5.4 steps 1, 2, 4): the
   # REAL worker image, run as its non-root user, launches Chromium through the compiled launcher WITH Chromium's own
@@ -221,6 +230,7 @@ jobs:
         run: |
           node scripts/browser-runtime/sandbox-check.js --selftest
           node scripts/browser-runtime/hermetic-probe.js --selftest
+          node scripts/browser-runtime/sandbox-failure-signature.js --selftest
 
       - name: Build Dockerfile.worker
         run: docker build --file Dockerfile.worker --tag "$IMAGE" .
@@ -337,6 +347,18 @@ jobs:
               backend/tests/unit/browserSecurityLaunchBaselineChromium.test.ts \
               backend/tests/unit/qaGMaliciousPageChromium.test.ts \
             2>&1 | tee out/suites-in-image.log; exit "${PIPESTATUS[0]}"
+
+      # G (pw165) F5: Chromium's OWN sandbox-start failure on THIS build must still match the launcher's
+      # isChromiumSandboxStartFailure, or a host that passes the probe but cannot sandbox would surface a raw error
+      # instead of BROWSER_SANDBOX_REFUSED: sandbox_unavailable. The headless shell is started directly in the STOCK
+      # container (no $SANDBOX_OPTS: user namespaces blocked, see stock_userns); CONTROL: the same binary in the
+      # provisioned container renders and does not match. Both record the executable path and build number.
+      - name: Chromium sandbox-start failure on this build maps to sandbox_unavailable (and the control launches)
+        run: |
+          docker run --rm $LIMITS -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+            "$IMAGE" node /harness/sandbox-failure-signature.js --expect=signature --out=/out/sandbox-failure-signature.json
+          docker run --rm $LIMITS $SANDBOX_OPTS -v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app \
+            "$IMAGE" node /harness/sandbox-failure-signature.js --expect=launches --out=/out/sandbox-failure-control.json
 
       - name: Summary
         if: always()

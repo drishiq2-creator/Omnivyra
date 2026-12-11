@@ -100,6 +100,17 @@ function jobProblems(wf: any): string[] {
       if (/\|\|\s*true|continue-on-error/.test(pr) || steps[probe]['continue-on-error']) p.push('hermeticity probe cannot fail the job');
     }
   }
+  // G (pw165) F5: Chromium's OWN sandbox-start failure on THIS build must match isChromiumSandboxStartFailure (else a
+  // host that passes the probe but cannot sandbox would surface the raw error, not sandbox_unavailable). The headless
+  // shell is started directly in the STOCK container (no $SANDBOX_OPTS: user namespaces blocked); CONTROL: the same
+  // binary in the provisioned container renders and does not match.
+  const sigLines = commands.filter((x) => /sandbox-failure-signature\.js/.test(x));
+  const blocked = sigLines.find((x) => /--expect=signature\b/.test(x));
+  const ctl = sigLines.find((x) => /--expect=launches\b/.test(x));
+  if (!blocked) p.push('sandbox start-failure signature not checked on this build');
+  else if (/\$SANDBOX_OPTS/.test(blocked) || !/--out=\/out\/\S+\.json/.test(blocked)) p.push('signature check not in the stock (blocked) container, or its output not kept');
+  if (!ctl) p.push('signature check has no launching control');
+  else if (!/\$LIMITS \$SANDBOX_OPTS/.test(ctl) || !/--out=\/out\/\S+\.json/.test(ctl)) p.push('signature control not in the provisioned container, or its output not kept');
   // G r7e F3: the network comes ONLY from $LIMITS. Any --net/--network among a docker run's OWN options (before the
   // image; the container's arguments, e.g. `unshare --net`, are not docker options) is a problem.
   for (const l of commands.filter((x) => /\bdocker run\b/.test(x))) {
@@ -238,9 +249,56 @@ describe('nonroot-sandbox CI job (BROWSER-ROOT-1)', () => {
     expect(literalEscapeLines(`echo "one${BS}n two"`)).toEqual([]);
     expect(literalEscapeLines(`grep -E 'a${BS}b' x`)).toEqual([]);
   });
+  it('G (pw165) F5 FAILING CONTROLS: signature check missing, run provisioned, control missing or not provisioned', () => {
+    const clone = () => JSON.parse(JSON.stringify(wf));
+    const job = (w: any) => w.jobs['nonroot-sandbox'];
+    const sigStep = (w: any) => job(w).steps.find((s: any) => /sandbox-failure-signature\.js --expect=signature/.test(String(s.run || '')));
+    const gone = clone();
+    job(gone).steps = job(gone).steps.filter((s: any) => !/sandbox-failure-signature\.js/.test(String(s.run || '')));
+    expect(jobProblems(gone)).toEqual(['sandbox start-failure signature not checked on this build', 'signature check has no launching control']);
+    const provisioned = clone();
+    sigStep(provisioned).run = String(sigStep(provisioned).run).replace(/(docker run --rm \$LIMITS) (-v "\$PWD\/scripts\/browser-runtime:\/harness:ro" -v "\$PWD\/out:\/out" -w \/app \\\n\s*"\$IMAGE" node \/harness\/sandbox-failure-signature\.js --expect=signature)/, '$1 $SANDBOX_OPTS $2');
+    expect(jobProblems(provisioned)).toEqual(['signature check not in the stock (blocked) container, or its output not kept']);
+    const noCtl = clone();
+    sigStep(noCtl).run = String(sigStep(noCtl).run).replace('--expect=launches', '--expect=nothing');
+    expect(jobProblems(noCtl)).toEqual(['signature check has no launching control']);
+    const ctlStock = clone();
+    sigStep(ctlStock).run = String(sigStep(ctlStock).run).replace(/\$LIMITS \$SANDBOX_OPTS(\s+-v "\$PWD\/scripts\/browser-runtime:\/harness:ro" -v "\$PWD\/out:\/out" -w \/app \\\n\s*"\$IMAGE" node \/harness\/sandbox-failure-signature\.js --expect=launches)/, '$LIMITS$1');
+    expect(jobProblems(ctlStock)).toEqual(['signature control not in the provisioned container, or its output not kept']);
+  });
   it('G r7e F3 holds: a container ARGUMENT (unshare --net after the image) is not a docker network option', () => {
     expect(String(wf.jobs['nonroot-sandbox'].steps.map((s: any) => s.run || '').join('\n'))).toMatch(/"\$IMAGE" --user --map-root-user --pid --net --fork true/);
     expect(jobProblems(wf)).toEqual([]);
+  });
+});
+
+describe('sandbox-failure-signature.js judge (pure) - G (pw165) F5', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const sf = require(path.join(REPO, 'scripts', 'browser-runtime', 'sandbox-failure-signature.js'));
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { isChromiumSandboxStartFailure } = require(path.join(REPO, 'backend', 'services', 'browserRuntime', 'browserSandbox'));
+  const FATAL_1217 = '[1211/120000.000000:FATAL:credentials.cc(131)] Check failed: . : Permission denied (13)';
+  const EXE = '/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell';
+  const failed = { exe: EXE, build: '1255', rendered: false, matches: true, stderrHead: FATAL_1217 };
+  const launched = { exe: EXE, build: '1255', rendered: true, matches: false, stderrHead: '' };
+  it('signature: the blocked launch did NOT render and its stderr matches the launcher pattern', () => {
+    expect(sf.judge('signature', failed)).toEqual({ ok: true, reasons: [] });
+    expect(sf.judge('signature', { ...failed, matches: false }).reasons).toEqual(['the sandbox-start failure does not match isChromiumSandboxStartFailure on this build']);
+    expect(sf.judge('signature', { ...failed, rendered: true }).reasons).toEqual(['the browser rendered: user namespaces were NOT blocked here, so nothing was measured']);
+  });
+  it('launches (CONTROL): the provisioned launch rendered and nothing matched', () => {
+    expect(sf.judge('launches', launched)).toEqual({ ok: true, reasons: [] });
+    expect(sf.judge('launches', { ...launched, rendered: false }).reasons).toEqual(['the provisioned launch did not render']);
+    expect(sf.judge('launches', { ...launched, matches: true }).reasons).toEqual(['a launching browser matched the failure pattern (the pattern is too broad)']);
+  });
+  it('the executable is the ONE headless-shell build on disk, and its build number is recorded', () => {
+    expect(sf.judge('signature', { ...failed, exe: null }).reasons).toEqual(['no single chromium_headless_shell build found']);
+    expect(sf.buildOf(EXE)).toBe('1255');
+    expect(sf.buildOf('/x/chrome')).toBeNull();
+  });
+  it('the 1217 FATAL line format is what the launcher pattern matches (fixture sanity), and a non-FATAL line is not', () => {
+    expect(isChromiumSandboxStartFailure(FATAL_1217)).toBe(true);
+    expect(isChromiumSandboxStartFailure('[1211/120000.000000:ERROR:credentials.cc(131)] x')).toBe(false);
   });
 });
 

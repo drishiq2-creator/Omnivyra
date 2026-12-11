@@ -11,6 +11,8 @@ const yaml = require('js-yaml');
 
 const WF = path.join(__dirname, '..', '..', '..', '.github', 'workflows', 'browser-runtime-lifecycle.yml');
 
+const DEBUG_GUARD_SUITES = ['remoteLoginDebugGuard.test.ts', 'remoteLoginDebugGuardDelta3Pins.test.ts', 'remoteLoginDebugGuardServerChannel.test.ts'];
+
 function jobProblems(wf: any): string[] {
   const p: string[] = [];
   const job = wf?.jobs?.['browser-security-adversarial'];
@@ -28,6 +30,15 @@ function jobProblems(wf: any): string[] {
   for (const suite of ['browserSecurityLaunchBaseline.test.ts', 'browserSecurityLaunchBaselineChromium.test.ts']) {
     if (run >= 0 && !String(steps[run].run || '').includes(`backend/tests/unit/${suite}`)) p.push(`${suite} not run`);
   }
+  // G (pw165) F3: the remote-login DEBUG guard is compared with the REAL installed playwright bundle (not a mapped
+  // copy), so its suites run here after a step that proves the installed playwright + core ARE the package.json pin
+  for (const suite of DEBUG_GUARD_SUITES) {
+    if (run >= 0 && !String(steps[run].run || '').includes(`backend/tests/unit/${suite}`)) p.push(`${suite} not run`);
+  }
+  const pin = steps.findIndex((s) => /require\('\.\/package\.json'\)\.dependencies\.playwright/.test(String(s.run || ''))
+    && /playwright-core\/package\.json/.test(String(s.run || '')) && /process\.exit\(1\)/.test(String(s.run || '')));
+  if (pin < 0) p.push('installed playwright not checked against the pin');
+  else if (run >= 0 && pin > run) p.push('installed playwright checked AFTER the suites');
   return p;
 }
 
@@ -60,5 +71,26 @@ describe('browser-security-adversarial CI job', () => {
     const rs = noChromiumBaseline.jobs['browser-security-adversarial'].steps.find((s: any) => /browserSecurityAdversarial/.test(String(s.run || '')));
     rs.run = String(rs.run).replace(/[^\n]*browserSecurityLaunchBaselineChromium\.test\.ts[^\n]*\n/, '');
     expect(jobProblems(noChromiumBaseline)).toEqual(['browserSecurityLaunchBaselineChromium.test.ts not run']);
+  });
+  it('G (pw165) F3 FAILING CONTROLS: a DEBUG-guard suite dropped; the installed-version check dropped, swallowed or moved after the suites', () => {
+    const clone = () => JSON.parse(JSON.stringify(wf));
+    const job = (w: any) => w.jobs['browser-security-adversarial'];
+    const pinIdx = (w: any) => job(w).steps.findIndex((s: any) => /dependencies\.playwright/.test(String(s.run || '')));
+    for (const suite of DEBUG_GUARD_SUITES) {
+      const w = clone();
+      const rs = job(w).steps.find((s: any) => /browserSecurityAdversarial/.test(String(s.run || '')));
+      rs.run = String(rs.run).replace(`backend/tests/unit/${suite}`, '');
+      expect(jobProblems(w)).toEqual([`${suite} not run`]);
+    }
+    const noPin = clone();
+    job(noPin).steps.splice(pinIdx(noPin), 1);
+    expect(jobProblems(noPin)).toEqual(['installed playwright not checked against the pin']);
+    const swallowed = clone();
+    job(swallowed).steps[pinIdx(swallowed)].run = String(job(swallowed).steps[pinIdx(swallowed)].run).replace('process.exit(1)', 'void 0');
+    expect(jobProblems(swallowed)).toEqual(['installed playwright not checked against the pin']);
+    const late = clone();
+    const st = job(late).steps;
+    st.push(st.splice(pinIdx(late), 1)[0]);
+    expect(jobProblems(late)).toEqual(['installed playwright checked AFTER the suites']);
   });
 });

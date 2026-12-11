@@ -211,7 +211,8 @@ export function debugEnablesPlaywrightLogging(debug: unknown, stats?: { compiled
   if (raw.length > DEBUG_GUARD_MAX_LENGTH) return true;
   // belt and braces: ANY regex metacharacter refuses (the bundle compiles patterns UNESCAPED)
   if (/[.+?^$|()[\]{}\\]/.test(raw)) return true;
-  // the bundle's exact algorithm (playwright-core 1.59.1 utilsBundleImpl debug.enable / debug.enabled)
+  // the bundle's algorithm: playwright-core 1.59.1 utilsBundleImpl debug.enable / debug.enabled (regex); 1.65.2
+  // lib/utilsBundle.js (debug 4.4 glob) reads every input that reaches here identically (see the comment above)
   const names: RegExp[] = [];
   const skips: RegExp[] = [];
   try {

@@ -20,7 +20,9 @@ describe('DEBUG guard: pw:server:channel (full channel messages) is a guarded na
     expect([...PLAYWRIGHT_LOGGING_NAMESPACES].sort()).toEqual(['pw:api', 'pw:channel', 'pw:protocol', 'pw:server:channel']);
   });
 
-  const ENABLING = ['pw:server:channel', 'pw:server:*', 'pw:server*', 'pw:server:chan*', 'pw:*:channel', 'x,pw:server:channel', 'pw:server:channel,-pw:api'];
+  // G (pw165) F1: whitespace forms too - surrounding spaces, and a tab separator
+  const ENABLING = ['pw:server:channel', 'pw:server:*', 'pw:server*', 'pw:server:chan*', 'pw:*:channel', 'x,pw:server:channel', 'pw:server:channel,-pw:api',
+    '  pw:server:channel  ', 'x\tpw:server:channel'];
   it('every DEBUG the REAL bundle reads as enabling pw:server:channel is refused', () => {
     for (const v of ENABLING) {
       expect([v, enablesServerChannel(v)]).toEqual([v, true]);   // the scenario exists in the installed bundle
@@ -29,7 +31,8 @@ describe('DEBUG guard: pw:server:channel (full channel messages) is a guarded na
   });
 
   it('CONTROL: neighbours that do NOT enable it (and nothing else guarded) are not refused', () => {
-    for (const v of ['pw:server', 'pw:server:metadata', 'pw:browser', 'pw:server:channel-x', '-pw:server:channel']) {
+    // G (pw165) F1: a wildcard with the channel SKIPPED enables only unguarded server namespaces
+    for (const v of ['pw:server', 'pw:server:metadata', 'pw:browser', 'pw:server:channel-x', '-pw:server:channel', 'pw:server:*,-pw:server:channel']) {
       expect([v, enablesServerChannel(v)]).toEqual([v, false]);
       expect([v, debugEnablesPlaywrightLogging(v)]).toEqual([v, false]);
     }
