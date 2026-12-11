@@ -423,3 +423,103 @@ jobs:
           path: out/
           retention-days: 14
           if-no-files-found: warn
+
+  # PL-251 diag branch only (never merged): does a newer Playwright / chrome-headless-shell still SIGSEGV at launch?
+  # ONE variable: the worker image is built as-is, then a derived image differs ONLY in the playwright version and its
+  # matching headless shell (the baseline 1.59.1 goes through the SAME derived build, so the build path is not a
+  # variable). Each runs the sequential scenario under tini and docker-init with --browser-log, so every launch-closed
+  # carries its signal and frames. Records, never enforces: a soak failure does not fail the job; a variant that did not
+  # run, or a version that did not take effect, DOES.
+  pw-version-ab:
+    name: DIAG PL-251 playwright ${{ matrix.pw }} - sequential launch soak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        pw: ['1.59.1', '1.65.2', '1.66.0']
+    env:
+      BASE_IMAGE: omnivyra-worker-pwab-base:${{ github.sha }}
+      IMAGE: omnivyra-worker-pwab:${{ github.sha }}-${{ matrix.pw }}
+      PW: ${{ matrix.pw }}
+      CYCLES: '1500'
+      LIMITS: --network none --memory=3g --memory-swap=3g --pids-limit=1024 --cpus=2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Dockerfile.worker, then the derived image with playwright ${{ matrix.pw }}
+        run: |
+          mkdir -p out && chmod 0777 out
+          docker build --file Dockerfile.worker --tag "$BASE_IMAGE" .
+          printf '%s\n' \
+            'ARG BASE' \
+            'FROM ${BASE}' \
+            'USER root' \
+            'WORKDIR /app' \
+            'ARG PW' \
+            'RUN npm install --no-save --omit=dev --legacy-peer-deps "playwright@${PW}" "playwright-core@${PW}" && rm -rf /ms-playwright/* && npx playwright install --with-deps chromium && chmod -R a+rX /ms-playwright && rm -rf /var/lib/apt/lists/*' \
+            'USER 10001:10001' > Dockerfile.pwab
+          cat Dockerfile.pwab | tee out/Dockerfile.pwab
+          docker build --file Dockerfile.pwab --build-arg BASE="$BASE_IMAGE" --build-arg PW="$PW" --tag "$IMAGE" .
+
+      - name: The version took effect (playwright, playwright-core, the headless shell build on disk)
+        run: |
+          docker run --rm $LIMITS --entrypoint sh "$IMAGE" -c 'cd /app && node -e "console.log(JSON.stringify({playwright:require(\"playwright/package.json\").version,core:require(\"playwright-core/package.json\").version}))"; ls -d /ms-playwright/*; id' | tee out/versions.txt
+          grep -q "\"playwright\":\"$PW\",\"core\":\"$PW\"" out/versions.txt || { echo "playwright $PW did not take effect"; exit 1; }
+          test "$(grep -c '^/ms-playwright/chromium_headless_shell-' out/versions.txt)" = 1 || { echo "expected exactly one headless shell build"; exit 1; }
+          grep -q '^uid=10001' out/versions.txt || { echo "derived image does not run as 10001"; exit 1; }
+
+      - name: Sandbox provisioning (same as the lifecycle job)
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if docker run --rm $LIMITS --entrypoint unshare "$IMAGE" --user --map-root-user --pid --net --fork true; then
+            echo "SANDBOX_OPTS=" >> "$GITHUB_ENV"
+          else
+            echo "SANDBOX_OPTS=--security-opt seccomp=unconfined" >> "$GITHUB_ENV"
+          fi
+
+      - name: Sequential soak, tini and docker-init, --browser-log
+        run: |
+          HARNESS=(-v "$PWD/scripts/browser-runtime:/harness:ro" -v "$PWD/out:/out" -w /app)
+          ARGS="--scenarios=network,sequential --cycles=$CYCLES --browser-log"
+          missing=0
+          for v in tini docker-init; do
+            if [ "$v" = tini ]; then EXTRA=(); ENTRY=("$IMAGE" node); else EXTRA=(--init --entrypoint node); ENTRY=("$IMAGE"); fi
+            set +e
+            docker run --rm $LIMITS $SANDBOX_OPTS "${HARNESS[@]}" "${EXTRA[@]}" "${ENTRY[@]}" /harness/lifecycle-soak.js \
+              --variant="pw$PW-$v" --out="/out/$v.json" $ARGS > "out/$v.log" 2> "out/$v.stderr"
+            rc=$?
+            set -e
+            echo "$v exit=$rc" | tee -a out/exits.txt
+            test -s "out/$v.json" || { echo "$v produced no JSON"; missing=1; }
+          done
+          exit $missing
+
+      - name: Tally (launch failures, SIGSEGV, frames) per variant
+        if: always()
+        run: |
+          for v in tini docker-init; do
+            f="out/$v.json"; [ -f "$f" ] || { echo "$v: no json" | tee -a out/tally.txt; continue; }
+            node -e '
+              const j = require(process.argv[1]); const v = process.argv[2];
+              const seq = (j.checks || []).find((c) => c.name && c.name.startsWith("sequential:") && c.name.includes("cycles"));
+              const fails = (seq && seq.detail && seq.detail.failures) || [];
+              const s = JSON.stringify(j);
+              const sig = (s.match(/Received signal 11/g) || []).length;
+              const frames = [...new Set(s.match(/chrome-headless-shell\+0x[0-9a-f]+/g) || [])];
+              console.log(JSON.stringify({ variant: v, pw: j.playwright, launches: j.config && j.config.cycles, launch_failures: fails.length, cycles: fails.map((x) => x.cycle), signal11_lines: sig, frames, ok: j.ok }));
+            ' "$PWD/$f" "$v" | tee -a out/tally.txt
+          done
+          { echo "## PL-251 playwright $PW"; echo '```'; cat out/versions.txt out/exits.txt out/tally.txt 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pl251-pw-${{ matrix.pw }}-${{ github.run_id }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: warn
